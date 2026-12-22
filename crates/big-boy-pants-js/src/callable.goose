@@ -16,7 +16,7 @@ fn same(a: source::Value, b: source::Value) -> bool { return source::same_bits(a
 fn same(a: source::Node, b: source::Node) -> bool {
     return a.kind == b.kind && a.function == b.function && a.start == b.start && a.count == b.count && a.keys == b.keys && a.key_count == b.key_count && a.key_capacity == b.key_capacity && a.length == b.length && a.initialized == b.initialized && a.immutable == b.immutable && a.non_extensible == b.non_extensible
         && same(a.value, b.value) && same(a.namespace_value, b.namespace_value) && same(a.metadata, b.metadata) && a.origin == b.origin && a.location == b.location
-        && a.shape == b.shape && same(a.proto, b.proto) && source::plain_rows(a.slots) == source::plain_rows(b.slots);
+        && a.shape == b.shape && same(a.proto, b.proto);
 }
 fn code_prefix(p: const Publication&, bytes: const u8[:], functions: const source::Function[:], constants: const source::Value[:], children: const u32[:], ops: const source::Op[:], units: const u16[:], strings: const source::Str[:], sites: const source::Site[:], site_sources: const source::SiteSource[:], site_records: const u8[:], patterns: const program::Pattern[:], pattern_ops: const program::PatternOp[:], c: snapshot::Control&) -> bool {
     let s .= p.image; let e = p.base.ends;
@@ -69,7 +69,7 @@ fn base_node<H>(p: const Publication&, heap: const H&, id: i64, c: snapshot::Con
         let spilled = source::overflow(n);
         if !snapshot::range(n.keys, spilled, heap.values.len) { return fail(c, snapshot::Error.Link); }
         for at in n.keys..(n.keys + spilled) { if !snapshot::poll(c) { return false; } if !same(s.values[at], heap.values[at]) || !same_pair(s, heap, s.values[at]) { return fail(c, snapshot::Error.Link); } }
-        for v, i in n.slots { if i < n.key_count && !same_pair(s, heap, v) { return fail(c, snapshot::Error.Link); } }
+        for i in min(source::inline_slots(n.kind), n.key_count) { if !same_pair(s, heap, source::inline_field(n, i)) { return fail(c, snapshot::Error.Link); } }
         var at: i64 = n.shape;
         while at != 0 {
             if !snapshot::poll(c) { return false; }
@@ -102,7 +102,7 @@ fn edge(s: const snapshot::Snapshot&, n: source::Node, i: i64, c: snapshot::Cont
     if snapshot::has_values(n.kind) { if rest < n.count { return s.values[n.start + rest]; } rest -= n.count; }
     // Each own property: its value, or an accessor's getter and setter.
     let k = rest / 2;
-    let v = if snapshot::dictionary(n) { s.properties[n.keys + k].value } else if k < source::inline_slots() { n.slots[k] } else { s.values[n.keys + k - source::inline_slots()] };
+    let v = if snapshot::dictionary(n) { s.properties[n.keys + k].value } else if k < source::inline_slots(n.kind) { source::inline_field(n, k) } else { s.values[n.keys + k - source::inline_slots(n.kind)] };
     return match v { Accessor x => if rest % 2 == 0 { s.accessors[x.a].get } else { s.accessors[x.a].set }, _ => if rest % 2 == 0 { v } else { source::Value.Undefined } };
 }
 fn graph<H>(p: const Publication&, expected: snapshot::Header, heap: const H&, ids: i64[>..]&, slots: i64[>..]&, c: snapshot::Control&) -> bool {
@@ -151,7 +151,7 @@ fn graph<H>(p: const Publication&, expected: snapshot::Header, heap: const H&, i
             } else {
                 // A cell reference (18) is shareable; an atom was made one
                 // before the publication (source::publish_cells).
-                if n.kind == node_kind::Object || n.kind == node_kind::Array || n.kind > node_kind::Concat && n.kind != node_kind::Cell && !source::shared_struct(n) || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.proto.is_hole() || source::plain_rows(n.slots) != source::plain_rows([source::Value.Undefined, source::Value.Undefined]) || n.kind == node_kind::Binding && (!n.immutable || !n.initialized) { return fail(c); }
+                if n.kind == node_kind::Object || n.kind == node_kind::Array || n.kind > node_kind::Concat && n.kind != node_kind::Cell && !source::shared_struct(n) || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.proto.is_hole() || n.kind == node_kind::Binding && (!n.immutable || !n.initialized) { return fail(c); }
                 ids[id] = heap.nodes.len + slots.len; slots.push(id);
             }
         }

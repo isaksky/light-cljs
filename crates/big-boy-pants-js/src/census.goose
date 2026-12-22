@@ -64,7 +64,7 @@ fn take(heap: const source::Heap&, roots: const source::Value[:]) -> Census {
             var at = s.first; while at != source::no_row() { let r = source::reaction(heap, at); mark(heap, source::object(r.target), nodes, units, work); at = r.next; }
         }
         if snapshot::shaped(n) {
-            for v, i in n.slots { if i < n.key_count { mark_slot(heap, v, nodes, units, work); } }
+            for i in min(source::inline_slots(n.kind), n.key_count) { mark_slot(heap, source::inline_field(n, i), nodes, units, work); }
             for row in n.keys..min(n.keys + source::overflow(n), values.len) { values[row] = true; mark_slot(heap, source::slot(heap, row), nodes, units, work); }
         } else if snapshot::record_run(n) {
             for p in n.keys..min((n.keys + n.key_count) as i64, properties.len) {

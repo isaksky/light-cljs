@@ -20,7 +20,8 @@ struct Binding { id: i64, generation: i64, value: source::Value }
 // Version 5 stores compact source::Op rows.
 // Version 6 stores callbacks and rejection tracking with promise reactions.
 // Version 10 moves compiler source spans to the location table, end 27.
-let VERSION: i64 = 10;
+// Version 11 shares ordinary property slots with the node payload.
+let VERSION: i64 = 11;
 struct Header {
     version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
     ends:    i64[28] = [0; 28], buffer_end: i64 = 0, limits: source::Limits = source::Limits {},
@@ -81,7 +82,7 @@ fn map_row<S>(s: const S&, v: source::Value) -> bool { return v.is_object() && v
 fn shared_regexp_layout<S>(s: const S&, n: source::Node) -> bool {
     let t = source::regexp_template_row();
     if n.kind != node_kind::RegExp || !n.immutable || !n.non_extensible || n.initialized || t >= s.nodes.len || n.function >= s.patterns.len { return false; }
-    return n.shape == s.nodes[t].shape && n.key_count == 1 && n.keys == 0 && n.key_capacity == 0 && source::same_bits(n.proto, source::object(source::regexp_prototype_row())) && source::same_bits(n.slots[0], source::number(0)) && n.slots[1].is_undefined() && n.metadata.is_undefined() && !source::stateful_pattern(s.patterns[n.function]);
+    return n.shape == s.nodes[t].shape && n.key_count == 1 && n.keys == 0 && n.key_capacity == 0 && source::same_bits(n.proto, source::object(source::regexp_prototype_row())) && source::same_bits(n.namespace_value, source::number(0)) && n.metadata.is_undefined() && !source::stateful_pattern(s.patterns[n.function]);
 }
 // Whether struct row n (light-cljs-920) has a struct type of as many fields,
 // is immutable unless that type is Mutable, and has an extension map or
@@ -247,10 +248,10 @@ fn key_runs<T>(s: const T&, c: Control&) -> bool {
     var used: bool[>..] = []; used.resize(s.properties.len, false); var records: i64 = 0;
     for n in s.nodes {
         if !poll(c, 1 + n.key_capacity) { return false; }
-        if n.key_count > n.key_capacity + (if shaped(n) { source::inline_slots() } else { 0 }) { return reject(c, Error.Link); }
+        if n.key_count > n.key_capacity + (if shaped(n) { source::inline_slots(n.kind) } else { 0 }) { return reject(c, Error.Link); }
         if !shaped(n) && n.shape != 0 { return reject(c, Error.Link); }
-        for v, i in n.slots { if (if shaped(n) && i < n.key_count { !slot_value(s, v) } else { !v.is_undefined() }) { return reject(c, Error.Link); } }
         if shaped(n) {
+            if n.key_count == 1 && source::inline_slots(n.kind) == 2 && !n.namespace_value.is_null() && !n.namespace_value.is_undefined() { return reject(c, Error.Link); }
             if !range(n.keys, n.key_capacity, s.values.len) || n.shape != 0 && !range(n.shape, 1, s.shapes.len) || (if n.shape == 0 { 0 } else { s.shapes[n.shape].count }) != n.key_count { return reject(c, Error.Link); }
             continue;
         }
@@ -1154,7 +1155,7 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
     if !code_valid(s, c) { return false; }
     if !value(s, s.header.global) || !s.header.global.is_object() || s.nodes[s.header.global.id()].kind != node_kind::Object { return reject(c, Error.Link); }
     if !value(s, s.header.call_method) || !s.header.call_method.is_object() || s.nodes[s.header.call_method.id()].kind != node_kind::Builtin || s.nodes[s.header.call_method.id()].function != 14 { return reject(c, Error.Link); }
-    if !source::realm_valid(s.nodes, s.accessors, s.header.global, s.header.call_method) { return reject(c, Error.Link); }
+    if !source::realm_valid(s.nodes, s.values, s.accessors, s.header.global, s.header.call_method) { return reject(c, Error.Link); }
 
     // A header names a run of its own table; a wide run must need two bytes
     // (some unit above 255), so the encoding stays canonical (source::Str).
@@ -1218,7 +1219,7 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         // A RegExp (light-cljs-932, source::node_kind::RegExp) names a compiled
         // program of the code's and holds its pattern text, a string, and
         // no element run.
-        if n.kind == node_kind::RegExp && (n.function >= s.patterns.len || s.patterns[n.function].failure != regexp_failure::None || !n.value.is_string() || n.count != 0 || n.start != 0 || n.length != 0 || !n.namespace_value.is_null()) { return reject(c, Error.Link); }
+        if n.kind == node_kind::RegExp && (n.function >= s.patterns.len || s.patterns[n.function].failure != regexp_failure::None || !n.value.is_string() || n.count != 0 || n.start != 0 || n.length != 0 || n.initialized && !n.namespace_value.is_undefined()) { return reject(c, Error.Link); }
         // A shareable regex value (light-cljs-935) keeps its layout.
         if n.kind == node_kind::RegExp && n.immutable && !shared_regexp_layout(s, n) { return reject(c, Error.Link); }
         // A struct type (light-cljs-920, source::node_kind::StructType) is
@@ -1286,7 +1287,12 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         // A key list (node_kind::KeyList): its walk position lies in its
         // records, and it walks an object or nothing.
         if (n.kind == node_kind::Object || n.kind == node_kind::Arguments) && n.length != 0 || n.kind == node_kind::KeyList && (n.count != 0 || n.initialized || n.start > n.length || n.length > n.key_count || !n.value.is_undefined() && !n.value.is_object()) { return reject(c, Error.Link); }
-        if !value(s, n.value) || !value(s, n.namespace_value) || !value(s, n.metadata) || n.location != source::no_row() && n.location >= s.locations.len || n.origin < -1 || !n.proto.is_hole() && !n.proto.is_null() && (!n.proto.is_object() || !value(s, n.proto)) { return reject(c, Error.Link); }
+        // Accessor rows are only valid in occupied property positions.
+        let local = if shaped(n) { min(source::inline_slots(n.kind), n.key_count) } else { 0 };
+        let first = local > 0 && n.kind != node_kind::RegExp;
+        let second = local > 1 || local > 0 && n.kind == node_kind::RegExp;
+        if !(if first { slot_value(s, n.value) } else { value(s, n.value) }) ||
+            !(if second { slot_value(s, n.namespace_value) } else { value(s, n.namespace_value) }) || !value(s, n.metadata) || n.location != source::no_row() && n.location >= s.locations.len || n.origin < -1 || !n.proto.is_hole() && !n.proto.is_null() && (!n.proto.is_object() || !value(s, n.proto)) { return reject(c, Error.Link); }
         has_memo = has_memo || shaped(n) && n.key_capacity > 0 || n.kind == node_kind::ArgumentMap && n.count > 0 || n.kind == node_kind::Collection && n.count > 0;
         if !argument_links(s, n, row, c) { return reject(c, Error.Link); }
         // A closure's value is its home object (light-cljs-888), if any.

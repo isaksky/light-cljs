@@ -109,7 +109,7 @@ fn pattern_failure(job: Job&, p: program::Pattern) {
 fn new_regexp(job: Job&, program: i64, source: Value, proto: Value) -> Value {
     let heap .= job.heap;
     let t .= node(heap, regexp_template_row());
-    return allocate(heap, Node { kind: node_kind::RegExp, function: program as u32, key_count: 1, value: source, shape: t.shape, proto: proto, slots: [number(0), Value.Undefined] });
+    return allocate(heap, Node { kind: node_kind::RegExp, function: program as u32, key_count: 1, value: source, namespace_value: number(0), shape: t.shape, proto: proto });
 }
 // RegExpLiteral (light-cljs-932) at instruction row `at`, whose constant
 // `encoded` is the literal's flags, NUL and pattern: a new RegExp of the
@@ -515,7 +515,7 @@ fn exec_method(job: Job&, at: i64, b: Builtin, r: Value, s: Value, f: Value, bas
 fn exec_last_index(job: Job&, at: i64, b: Builtin, r: Value, s: Value, base: i64) {
     let heap .= job.heap;
     var v = Value.Undefined; var getter = Value.Undefined;
-    if template_layout(heap, r) { v = node(heap, r.id()).slots[0]; }
+    if template_layout(heap, r) { v = node(heap, r.id()).namespace_value; }
     else {
         v, getter = lookup(heap, r, last_index_key(heap));
         if heap.fault != Fault.None { return; }
@@ -576,7 +576,7 @@ fn template_layout(heap: const Heap&, r: Value) -> bool {
 fn set_last_index(job: Job&, b: Builtin, r: Value, n: i64) -> bool {
     let heap .= job.heap;
     let k = last_index_key(heap);
-    if template_layout(heap, r) && writable(job, r.id()) { node_mut(heap, r.id()).slots[0] = number(n); record(job, r, k, number(n)); return heap.fault == Fault.None; }
+    if template_layout(heap, r) && writable(job, r.id()) { node_mut(heap, r.id()).namespace_value = number(n); record(job, r, k, number(n)); return heap.fault == Fault.None; }
     // lastIndex is a non-configurable data property: never a setter.
     if set_or_throw(job, b, r, k, number(n)) { heap.fault = Fault.InvalidState; }
     return heap.fault == Fault.None;
@@ -793,7 +793,7 @@ fn define_shared_regexp(job: Job&, k: Value, d: PropertyDescriptor) -> bool {
 // `source`.
 fn new_shared_regexp(heap: Heap&, program: i64, source: Value) -> Value {
     let t .= node(heap, regexp_template_row());
-    return allocate(heap, Node { kind: node_kind::RegExp, function: program as u32, key_count: 1, immutable: true, non_extensible: true, value: source, shape: t.shape, proto: object(regexp_prototype_row()), slots: [number(0), Value.Undefined] });
+    return allocate(heap, Node { kind: node_kind::RegExp, function: program as u32, key_count: 1, immutable: true, non_extensible: true, value: source, namespace_value: number(0), shape: t.shape, proto: object(regexp_prototype_row()) });
 }
 // Whether program p matches statefully (`g` or `y`), as no shareable regex
 // value does.

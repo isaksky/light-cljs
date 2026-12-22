@@ -245,7 +245,7 @@ checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
                 if site.shape == n.shape && site.key == w { position = (site.count as i64) - 1; }
                 else { let row, _ = shape_find(h, n.shape, key); position = row; }
                 if position >= 0 {
-                    let value = if position < inline_slots() { n.slots[position] } else { slot(h, n.keys + position - inline_slots()) };
+                    let value = shaped_value(h, n, position);
                     return if value.is_accessor() { Value.Empty } else { value };
                 }
             }

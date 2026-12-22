@@ -215,7 +215,6 @@ fn same_bits(a: Value, b: Value) -> bool { return bytes_of([plain(a)]) == bytes_
 fn plain_bytes(n: Node, out: u8[>..]&) {
     out.append(bytes_of([n.kind as i64, n.function, n.start, n.count, n.keys, n.key_count, n.key_capacity, n.length, n.origin, n.location, n.shape])); out.append(bytes_of([n.initialized, n.immutable, n.non_extensible]));
     plain_bytes(n.value, out); plain_bytes(n.namespace_value, out); plain_bytes(n.metadata, out); plain_bytes(n.proto, out);
-    for v in n.slots { plain_bytes(v, out); }
 }
 let native_code_base::CollectionForEach = -15001;
 let native_code_base::Date = -16001;
@@ -687,8 +686,8 @@ inline fn hash_ordered(n: Node) -> bool { return (n.kind == node_kind::Map || n.
 // An ordinary object (node_kind::Object) keeps its key_count properties in one of two
 // modes. Shape mode (`initialized` clear): `shape` names a row of
 // heap.shapes whose chain holds every key and its attributes, oldest first;
-// property i's value is slots[i] for i < inline_slots() and otherwise
-// heap.values[keys + i - inline_slots()], in a run of key_capacity rows.
+// property i's value occupies an available payload field (inline_slots)
+// or heap.values[keys + i - inline_slots(kind)] in a run of key_capacity rows.
 // Dictionary mode (`initialized` set, after a delete, an attribute change or
 // more than shape_limit() keys; also a sparse array's elements): shape is 0
 // and the properties are Property records heap.properties[keys + i], in
@@ -705,7 +704,7 @@ inline fn hash_ordered(n: Node) -> bool { return (n.kind == node_kind::Map || n.
 // array and a closure in shape mode (their `start` and `count` are the
 // elements or the captures), a dictionary array's names among its index
 // records. Other kinds keep no own properties.
-struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, metadata: Value = Value.Undefined, origin: i32 = -1, location: u32 = 4294967295, shape: u32 = 0, proto: Value = Value.Empty, slots: Value[2] = [Value.Undefined; 2] }
+struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, metadata: Value = Value.Undefined, origin: i32 = -1, location: u32 = 4294967295, shape: u32 = 0, proto: Value = Value.Empty }
 // Imported forms alone need source spans. The immutable location table
 // shares the source table's lifetime and moves with its owner at publication.
 // JS objects, closures, bindings and arrays reserve just a row reference.
@@ -1915,9 +1914,20 @@ let half::Complete: i64 = 3;
 // The keys a shape-mode object holds before it turns to dictionary mode (the
 // Pants engine's object/shape.rs).
 fn shape_limit() -> i64 { return 64; }
-checkfree inline fn inline_slots() -> i64 { return 2; }
+// Reuse payload fields for named properties where their kind permits it.
+// An Object or Array has both fields free. Arguments keeps its parameter
+// map in namespace_value and RegExp its pattern in value. Other kinds
+// need their payload independently of their named properties.
+// Internal promise records use Object with no named properties.
+checkfree inline fn inline_slots(kind: i64 = node_kind::Object) -> i64 {
+    if kind == node_kind::Object || kind == node_kind::Array { return 2; }
+    return if kind == node_kind::Arguments || kind == node_kind::RegExp { 1 } else { 0 };
+}
+checkfree inline fn inline_field(n: const Node&, i: i64) -> Value {
+    return if i == 0 && n.kind != node_kind::RegExp { n.value } else { n.namespace_value };
+}
 // Values a shape-mode object keeps in its overflow run.
-fn overflow(n: const Node&) -> i64 { return max(0, n.key_count - inline_slots()); }
+fn overflow(n: const Node&) -> i64 { return max(0, n.key_count - inline_slots(n.kind)); }
 checkfree inline fn shape_row(h: const Heap&, s: i64) -> const Shape& { let heap .= heap_view(h); if s < 0 || s >= heap.shapes.len { abort("row is not in table shapes"); } return heap.shapes[s]; }
 inline fn shape_mut(heap: Heap&, s: i64) -> Shape& { if s < 0 || s >= heap.shapes.len { abort("row is not in table shapes"); } return heap.shapes[s]; }
 fn accessor_row(heap: const Heap&, a: i64) -> Pair { if a < 0 || a >= heap.accessors.len { abort("row is not in table accessors"); } return heap.accessors[a]; }
@@ -2016,10 +2026,18 @@ checkfree fn shape_find(heap: Heap&, s: i64, k: Value) -> i64, u8 {
 // Property i's value of a shape-mode object.
 checkfree fn slot_value(heap: const Heap&, o: i64, i: i64) -> Value {
     let n .= node(heap, o);
-    return if i >= 0 && i < inline_slots() { n.slots[i] } else { slot(heap, n.keys + i - inline_slots()) };
+    return shaped_value(heap, n, i);
+}
+checkfree inline fn shaped_value(heap: const Heap&, n: const Node&, i: i64) -> Value {
+    let local = inline_slots(n.kind);
+    return if i >= 0 && i < local { inline_field(n, i) } else { slot(heap, n.keys + i - local) };
 }
 fn set_slot_value(heap: Heap&, o: i64, i: i64, v: Value) {
-    if i >= 0 && i < inline_slots() { node_mut(heap, o).slots[i] = v; } else { set_slot(heap, node(heap, o).keys + i - inline_slots(), v); }
+    let kind = node(heap, o).kind; let local = inline_slots(kind);
+    if i >= 0 && i < local {
+        if i == 0 && kind != node_kind::RegExp { node_mut(heap, o).value = v; }
+        else { node_mut(heap, o).namespace_value = v; }
+    } else { set_slot(heap, node(heap, o).keys + i - local, v); }
 }
 // Record i of a dictionary-mode object.
 checkfree fn dict_at(heap: const Heap&, o: i64, i: i64) -> Property { return property_row(heap, node(heap, o).keys + i); }
@@ -2100,7 +2118,7 @@ fn add_own(heap: Heap&, o: i64, k: Value, v: Value, attrs: u8) -> bool {
 }
 fn append_field(heap: Heap&, o: i64, s: i64, v: Value) -> bool {
     let count: i64 = node(heap, o).key_count;
-    let spilled = count - inline_slots();
+    let spilled = count - inline_slots(node(heap, o).kind);
     if spilled >= 0 && spilled == node(heap, o).key_capacity {
         let start = node(heap, o).keys; let capacity = max(4, spilled * 2);
         if !values_fit(heap, capacity) { return memory(heap); }
@@ -4871,7 +4889,7 @@ fn native_value(heap: Heap&, id: i64, args: const Value[:]) -> Value {
         // `length` its argument count) is read from its run; any other
         // through its `length` and elements (light-cljs-854).
         let o: i64 = object.id(); let n .= node(heap, o);
-        let length = n.slots[0];
+        let length = n.value;
         if heap.global.is_object() && !n.initialized && (n.shape == node(heap, arguments_template_row(false)).shape || n.shape == node(heap, arguments_template_row(true)).shape) && length.is_number() && length.num() == n.count {
             let count: i64 = n.count; let offset = min(count, skip.num() as i64); var whole = true;
             for v in run(heap, n.start + offset, count - offset) { if v.is_hole() { whole = false; } }
@@ -6873,15 +6891,15 @@ fn call(job: Job&, top: i64, at: i64, argc: i64, method: bool) {
 // object's is (parameter aliasing is light-cljs-860's); every other gets
 // the %ThrowTypeError% accessor pair, neither enumerable nor configurable.
 // Every later read, write, delete, definition and enumeration is an
-// ordinary object's. Creation copies the shape and the two inline slots
-// of the realm's template (arguments_template_row), so it costs one node
-// and one run of values: the arguments, then `callee`'s overflow slot.
+// ordinary object's. Creation copies the template shape and keeps length
+// inline. One run holds the arguments, the iterator and `callee`.
 // Without a realm the object gets `length`, and `callee` when mapped,
 // one property at a time.
 fn new_arguments(heap: Heap&, args: const Value[:], callee: Value, mapped: bool) -> Value {
     let argc = args.len;
-    if !values_fit(heap, argc + 1) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
-    if !charge(heap, argc + 1) { return Value.Undefined; }
+    let required = argc + (if heap.global.is_object() { 2 } else { 1 });
+    if !values_fit(heap, required) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
+    if !charge(heap, required) { return Value.Undefined; }
     if !heap.global.is_object() {
         let offset = add_values(heap, args);
         if offset < 0 { return Value.Undefined; }
@@ -6893,10 +6911,12 @@ fn new_arguments(heap: Heap&, args: const Value[:], callee: Value, mapped: bool)
         return o;
     }
     let t = arguments_template_row(mapped);
-    let shape = node(heap, t).shape; let iterator = node(heap, t).slots[1]; let extra: i64 = overflow(node(heap, t));
-    let offset = add_values(heap, args, extra, if mapped { callee } else { slot(heap, node(heap, t).keys) });
+    let shape = node(heap, t).shape; let iterator = slot_value(heap, t, 1);
+    let target = if mapped { callee } else { slot_value(heap, t, 2) };
+    let offset = add_values(heap, args, 2, target);
     if offset < 0 { return Value.Undefined; }
-    return allocate(heap, Node { kind: node_kind::Arguments, start: offset as u32, count: argc as u32, keys: (offset + argc) as u32, key_count: (extra + inline_slots()) as u32, key_capacity: extra as u32, shape: shape, slots: [number(argc), iterator] });
+    set_slot(heap, offset + argc, iterator);
+    return allocate(heap, Node { kind: node_kind::Arguments, start: offset as u32, count: argc as u32, keys: (offset + argc) as u32, key_count: 3, key_capacity: 2, value: number(argc), shape: shape });
 }
 // Strict, unmapped arguments have their own data properties for length
 // and each supplied argument. Nothing can have changed those properties
