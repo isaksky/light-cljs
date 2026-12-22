@@ -11,7 +11,7 @@ use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::compiler::analyze_namespace_entry_with_sources;
 use light_cljs::emitter::emit_js_unit;
 use light_cljs::evaluator::RUNTIME_SOURCE;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::runtime_manifest::CORE_HUB;
 use light_cljs::{
@@ -271,7 +271,7 @@ fn out_works_in_macro_computations() {
     for pass in 0..2 {
         let program = analyze_with_macros(&source, &parse(&source).unwrap(), &mut host)
             .unwrap_or_else(|error| panic!("pass {pass}: {error}"));
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         {
             let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
             assert_eq!(

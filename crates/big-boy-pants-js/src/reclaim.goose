@@ -2,6 +2,7 @@ import std;
 import .source_vm;
 import .snapshot;
 import .continuations;
+import .ephemerons;
 
 namespace source;
 
@@ -53,12 +54,9 @@ namespace source;
 // too: it is rebuilt from the live key headers. So is the index of a Map or
 // Set (light-cljs-943; collections.goose) whose object or symbol-row keys
 // moved, since those keys hash by their rows (rehash_collections), and of a
-// WeakMap or WeakSet (light-cljs-945), the same Collection rows. Their
-// entries are not weak yet: until light-cljs-951 makes them ephemerons, a
-// WeakMap's or WeakSet's run is traced as a Map's is (has_values), keys and
-// values strongly, which ECMA-262 permits (liveness is the
-// implementation's to approximate); the job's truncation drops them with
-// the job's other rows.
+// WeakMap or WeakSet. Writable weak collections keep a value only for a
+// live key (ephemerons.goose). A locked publication and a non-moving
+// inspection via reach retain their original complete graphs.
 //
 // The pass reaches the same links snapshot::validate checks: a node's
 // values, element or capture run (has_values), shape-mode overflow run or
@@ -114,16 +112,16 @@ fn disarm(job: Job&) {
 // or above the floor and one more: 1 for a row a root reaches, then (number)
 // the count of reached rows before it, the extra entry their total.
 root struct Evacuation {
-    floor: Tops     = Tops {},
-    nodes: u32[>..] = [], values: u32[>..] = [], properties: u32[>..] = [], strings: u32[>..] = [],
-    units: u32[>..] = [], latin1: u32[>..] = [], accessors: u32[>..] = [], conts: u32[>..] = [],
-    // Code-unit coverage by the reached strings: +1 where one's units
-    // start, -1 past their end.
-    wide: i32[>..]  = [], narrow: i32[>..] = [],
-    work: i64[>..<] = [], pending: i64[>..<] = [],
+    floor: Tops      = Tops {},
+    nodes: u32[>..]  = [], values: u32[>..] = [], properties: u32[>..] = [], strings: u32[>..] = [],
+    units: u32[>..]  = [], latin1: u32[>..] = [], accessors: u32[>..] = [], conts: u32[>..] = [],
+    work:  i64[>..<] = [], pending: i64[>..<] = [],
     // Mapped parameter cells above the floor (weak links, mark_cells) and
     // the value each would keep once detached.
-    cells: i64[>..] = [], kept_values: Value[>..] = [],
+    cells:      i64[>..] = [], kept_values: Value[>..] = [],
+    weak_floor: i64      = 0x7fffffffffffffff, weak_foreign: u32[>..] = [],
+    weak_maps:  u32[>..] = [], weak_fixed: bool[>..] = [],
+    weak_heads: u32[>..] = [], waiting: WaitingValue[>..] = [],
 }
 // An object, symbol row (light-cljs-885) or string link (an accessor
 // pair's halves hold no accessor).
@@ -132,6 +130,7 @@ fn mark_link(e: Evacuation&, heap: const Heap&, v: Value) {
         Object x => { mark_object(e, x.o); },
         Symbol => { let r = symbol_node(v); if r >= 0 { mark_object(e, r); } },
         String x => { mark_string(e, heap, x.s); },
+        BigInt x => { mark_string(e, heap, x.b); },
         _ => {},
     }
 }
@@ -151,7 +150,10 @@ fn mark_string(e: Evacuation&, heap: const Heap&, s: i64) {
     let r = header(heap, s); let floor = if r.wide { e.floor.units } else { e.floor.latin1 };
     let start: i64 = r.start; let first = max(start, floor); let end = start + r.len;
     if end <= first { return; }
-    if r.wide { e.wide[first - floor] += 1; e.wide[end - floor] -= 1; } else { e.narrow[first - floor] += 1; e.narrow[end - floor] -= 1; }
+    // Several substring headers can cover the same run. At each start
+    // keep the furthest exclusive end. No separate per-unit counters.
+    let at = first - floor; let until = (end - floor) as u32;
+    if r.wide { e.units[at] = max(e.units[at], until); } else { e.latin1[at] = max(e.latin1[at], until); }
 }
 fn mark_object(e: Evacuation&, row: i64) {
     let i = row - e.floor.nodes;
@@ -185,7 +187,9 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
     if n.kind == node_kind::MappedBinding && o >= e.floor.nodes { e.cells.push(o); } else { mark(e, heap, n.value); }
     mark(e, heap, n.namespace_value); mark(e, heap, n.metadata); mark(e, heap, n.proto);
     for v in n.slots { mark(e, heap, v); }
-    if snapshot::has_values(n.kind) { mark_values(e, heap, n.start, n.count); }
+    if n.kind == node_kind::Collection && weak_flavor(n.length) && weak_owner(e, o) { trace_weak(e, heap, o); }
+    else if snapshot::has_values(n.kind) { mark_values(e, heap, n.start, n.count); }
+    if e.weak_heads.len != 0 { mark_waiting(e, heap, o); }
     if snapshot::shaped(n) { mark_values(e, heap, n.keys, n.key_capacity); } else if snapshot::record_run(n) { mark_properties(e, heap, n.keys, n.key_capacity); }
     if n.kind == node_kind::Generator || n.kind == node_kind::Promise { mark_cont(e, n.function); }
 }
@@ -194,7 +198,7 @@ fn trace_cont(e: Evacuation&, heap: const Heap&, r: i64) {
         Activation x => { mark_conts(e, x.a.frames, x.a.frame_capacity); mark_conts(e, x.a.handlers, x.a.handler_capacity); mark_values(e, heap, x.a.values, x.a.capacity); },
         Saved x => { mark(e, heap, x.h.value); },
         Promise x => { mark(e, heap, x.p.result); mark_cont(e, x.p.first); mark_cont(e, x.p.last); mark_cont(e, x.p.activation); },
-        Reaction x => { mark_object(e, x.r.target); mark_cont(e, x.r.next); },
+        Reaction x => { mark_object(e, x.r.target); mark_cont(e, x.r.next); mark(e, heap, x.r.success); mark(e, heap, x.r.failure); },
         Frame x => { mark(e, heap, x.f.callee); mark(e, heap, x.f.receiver); mark(e, heap, x.f.input); mark(e, heap, x.f.output); },
     }
 }
@@ -208,7 +212,6 @@ fn reach(e: Evacuation&, heap: const Heap&, v: Value) {
     e.nodes.resize(lengths.nodes + 1, 0); e.values.resize(lengths.values + 1, 0); e.properties.resize(lengths.properties + 1, 0);
     e.strings.resize(lengths.strings + 1, 0); e.units.resize(lengths.units + 1, 0); e.latin1.resize(lengths.latin1 + 1, 0);
     e.accessors.resize(lengths.accessors + 1, 0); e.conts.resize(lengths.conts + 1, 0);
-    e.wide.resize(e.units.len, 0); e.narrow.resize(e.latin1.len, 0);
     mark(e, heap, v);
     var resolved: i64 = 0;
     while true {
@@ -226,7 +229,9 @@ fn mark_range(e: Evacuation&, row: i64, count: i64) { for r in max(row, e.floor.
 fn mark_roots(e: Evacuation&, job: const Job&) {
     let heap .= job.heap;
     for o in e.floor.nodes { trace_node(e, heap, o); }
-    for r in e.floor.values { mark(e, heap, heap.values[r]); }
+    for r in e.floor.values {
+        if e.weak_fixed.len == 0 || !e.weak_fixed[r] { mark(e, heap, heap.values[r]); }
+    }
     for r in e.floor.properties { let p = heap.properties[r]; mark(e, heap, p.key); mark(e, heap, p.value); }
     for r in e.floor.accessors { let p = heap.accessors[r]; mark_link(e, heap, p.get); mark_link(e, heap, p.set); }
     for r in e.floor.conts { trace_cont(e, heap, r); }
@@ -239,10 +244,10 @@ fn mark_roots(e: Evacuation&, job: const Job&) {
     for v in job.locals { mark(e, heap, v); }
     for v in job.operands { mark(e, heap, v); }
     for h in job.handlers { mark(e, heap, h.value); }
-    mark(e, heap, job.result); mark(e, heap, job.lexicals); mark(e, heap, job.root_receiver); mark(e, heap, job.entry);
+    mark(e, heap, job.result); mark(e, heap, job.lexicals); mark(e, heap, job.root_receiver); mark(e, heap, job.entry); mark(e, heap, job.rejection_observer);
     for v in job.effect_args { mark(e, heap, v); }
     mark_frame(e, heap, job.effect_frame);
-    for t in job.queue[job.queue_head..] { mark_object(e, t.target); if t.thenable != no_row() { mark_object(e, t.thenable); } mark(e, heap, t.value); }
+    for t in job.queue[job.queue_head..] { mark_object(e, t.target); if t.thenable != no_row() { mark_object(e, t.thenable); } mark(e, heap, t.value); mark(e, heap, t.callback); }
     for r in job.rejections { mark_object(e, r); }
     for t in job.templates { mark_object(e, t.object); }
     for c in job.cell_rows { mark_range(e, c.row, c.count); }
@@ -313,10 +318,16 @@ fn number(marks: u32[>..]&) {
     for i in marks.len - 1 { let m = marks[i]; marks[i] = total; total += m; }
     marks[marks.len - 1] = total;
 }
-// Marks the code units some reached string covers.
-fn covered(cover: const i32[:], marks: u32[>..]&) {
-    var depth: i64 = 0;
-    for i in marks.len - 1 { depth += cover[i]; marks[i] = if depth > 0 { 1 } else { 0 }; }
+// Convert the union of all live string ranges directly into the relocation
+// table. The largest end seen through i covers i iff that end is past i.
+fn number_units(marks: u32[>..]&) {
+    var end: u32 = 0; var total: u32 = 0;
+    for i in marks.len - 1 {
+        end = max(end, marks[i]);
+        marks[i] = total;
+        if i < end { total += 1; }
+    }
+    marks[marks.len - 1] = total;
 }
 inline fn kept(marks: const u32[:], floor: i64, r: i64) -> bool { return r < floor || marks[r - floor + 1] != marks[r - floor]; }
 // A row's (or a run's start's, kept or not) place after the slide.
@@ -340,6 +351,7 @@ fn relink(e: const Evacuation&, v: Value&) -> bool {
     match v {
         Object x => { if x.o >= e.floor.nodes { let r = node_link(e, x.o); if r != x.o { v = Value.Object { o: r }; return true; } } },
         Symbol => { let o = symbol_node(v); if o >= e.floor.nodes { let r = node_link(e, o as u32); if r != o { v = symbol_at(r); return true; } } },
+        BigInt x => { if x.b >= e.floor.strings { let r = link(e.strings[..], e.floor.strings, x.b); if r != x.b { v = Value.BigInt { b: r as u32 }; return true; } } },
         String x => { if x.s >= e.floor.strings { let r = link(e.strings[..], e.floor.strings, x.s); if r != x.s { v = Value.String { s: r as u32 }; return true; } } },
         Accessor x => { if x.a >= e.floor.accessors { let r = link(e.accessors[..], e.floor.accessors, x.a); if r != x.a { v = Value.Accessor { a: r as u32 }; return true; } } },
         _ => {},
@@ -348,7 +360,7 @@ fn relink(e: const Evacuation&, v: Value&) -> bool {
 }
 // A weak link: undefined when only it named the row.
 fn relink_weak(e: const Evacuation&, v: Value&) {
-    let dead = match v { Object x => !kept(e.nodes[..], e.floor.nodes, x.o), Symbol => symbol_node(v) >= 0 && !kept(e.nodes[..], e.floor.nodes, symbol_node(v)), String x => !kept(e.strings[..], e.floor.strings, x.s), _ => false };
+    let dead = match v { Object x => !kept(e.nodes[..], e.floor.nodes, x.o), Symbol => symbol_node(v) >= 0 && !kept(e.nodes[..], e.floor.nodes, symbol_node(v)), String x => !kept(e.strings[..], e.floor.strings, x.s), BigInt x => !kept(e.strings[..], e.floor.strings, x.b), _ => false };
     if dead { v = Value.Undefined; } else { relink(e, v); }
 }
 fn relink(e: const Evacuation&, n: Node&) -> bool {
@@ -386,7 +398,7 @@ fn relink(e: const Evacuation&, c: Cont&) -> bool {
             changed = relink(e, p.result); changed = reseat(p.first, cont_link(e, p.first)) || changed; changed = reseat(p.last, cont_link(e, p.last)) || changed; changed = reseat(p.activation, cont_link(e, p.activation)) || changed;
             Cont.Promise { p: p }
         },
-        Reaction x => { var r = x.r; changed = reseat(r.target, node_link(e, r.target)); changed = reseat(r.next, cont_link(e, r.next)) || changed; Cont.Reaction { r: r } },
+        Reaction x => { var r = x.r; changed = reseat(r.target, node_link(e, r.target)); changed = reseat(r.next, cont_link(e, r.next)) || changed; changed = relink(e, r.success) || changed; changed = relink(e, r.failure) || changed; Cont.Reaction { r: r } },
         Frame x => { var f = x.f; changed = relink(e, f); Cont.Frame { f: f } },
     };
     if changed { c = m; }
@@ -436,18 +448,21 @@ fn rewrite_job(e: const Evacuation&, job: Job&) {
     let heap .= job.heap;
     relink(e, heap.global); relink(e, heap.call_method); relink(e, heap.pending); relink(e, heap.proxy_at); relink(e, heap.proxy_key); relink(e, heap.registry);
     for i in heap.shapes.len { relink(e, heap.shapes[i].key); }
+    for i in heap.shape_sites_cache.len { heap.shape_sites_cache[i] = ShapeSite {}; }
+    for i in heap.initializers.len { heap.initializers[i] = Initializer {}; }
+    for i in heap.transition_cache.len { heap.transition_cache[i] = 0; }
     for i in heap.constants.len { relink(e, heap.constants[i]); }
     for i in job.frames.len { relink(e, job.frames[i]); }
     for i in job.locals.len { relink(e, job.locals[i]); }
     for i in job.operands.len { relink(e, job.operands[i]); }
     for i in job.handlers.len { relink(e, job.handlers[i].value); }
-    relink(e, job.result); relink(e, job.lexicals); relink(e, job.root_receiver); relink(e, job.entry);
+    relink(e, job.result); relink(e, job.lexicals); relink(e, job.root_receiver); relink(e, job.entry); relink(e, job.rejection_observer);
     for i in job.effect_args.len { relink(e, job.effect_args[i]); }
     relink(e, job.effect_frame);
     for i in job.writes.len { relink_weak(e, job.writes[i].object); relink(e, job.writes[i].key); if job.logged_values { relink(e, job.writes[i].value); } else { relink_weak(e, job.writes[i].value); } }
     // The promise queue keeps its tasks from the head on.
     var tasks: Task[>..] = [];
-    for t in job.queue[job.queue_head..] { var u = t; u.target = node_link(e, t.target); if t.thenable != no_row() { u.thenable = node_link(e, t.thenable); } relink(e, u.value); tasks.push(u); }
+    for t in job.queue[job.queue_head..] { var u = t; u.target = node_link(e, t.target); if t.thenable != no_row() { u.thenable = node_link(e, t.thenable); } relink(e, u.value); relink(e, u.callback); tasks.push(u); }
     job.queue.clear(); job.queue.append(tasks); job.queue_head = 0;
     for i in job.rejections.len { job.rejections[i] = node_link(e, job.rejections[i]); }
     for i in job.templates.len { job.templates[i].object = node_link(e, job.templates[i].object); }
@@ -482,12 +497,32 @@ fn rehash_collections(e: const Evacuation&, heap: Heap&, owned: i64) {
         if stale { reindex_run(heap, o); heap.rehashes += 1; }
     }
 }
+// Live buffer owners are still in allocation order. Slide each byte
+// range to the left once, preserving any unmaterialized zero suffix.
+// Views use relative offsets so aliases need only the usual value relink.
+fn compact_buffers(h: Heap&) {
+    var cursor: i64 = 0; var written: i64 = 0;
+    for i in h.nodes.len {
+        if node(h, i).kind != node_kind::ArrayBuffer { continue; }
+        let at: i64 = node(h, i).start; let len: i64 = node(h, i).length;
+        let used = min(len, max(0, h.buffer_data.len - at));
+        assert(cursor <= at);
+        if cursor < at {
+            for j in used { h.buffer_data[cursor + j] = h.buffer_data[at + j]; }
+            node_mut(h, i).start = cursor as u32;
+        }
+        if used > 0 { written = cursor + used; }
+        cursor += len;
+    }
+    h.buffer_end = cursor; h.buffer_data.resize(written);
+}
 // The collection, at a safe point (run_claimed). Only the heap's one live
 // job collects, and only a job that armed (start, resume_stack).
 fn reclaim(job: Job&) {
     let heap .= job.heap; heap.reclaim = false;
     if !job.reclaimable || !job.registered || heap.live_jobs != 1 || heap.fault != Fault.None { return; }
-    var e = Evacuation { floor: job.floor };
+    var e = Evacuation { floor: job.floor, weak_floor: max(job.protected_nodes, job.owned_nodes) };
+    e.weak_foreign.append(job.foreign);
     // Rows below the write boundary are never the job's to move.
     e.floor.nodes = max(e.floor.nodes, max(job.owned_nodes, job.protected_nodes));
     let lengths = tops(heap);
@@ -495,7 +530,6 @@ fn reclaim(job: Job&) {
     e.nodes.resize(lengths.nodes - e.floor.nodes + 1, 0); e.values.resize(lengths.values - e.floor.values + 1, 0); e.properties.resize(lengths.properties - e.floor.properties + 1, 0);
     e.strings.resize(lengths.strings - e.floor.strings + 1, 0); e.units.resize(lengths.units - e.floor.units + 1, 0); e.latin1.resize(lengths.latin1 - e.floor.latin1 + 1, 0);
     e.accessors.resize(lengths.accessors - e.floor.accessors + 1, 0); e.conts.resize(lengths.conts - e.floor.conts + 1, 0);
-    e.wide.resize(e.units.len, 0); e.narrow.resize(e.latin1.len, 0);
     mark_roots(e, job);
     var resolved: i64 = 0;
     while true {
@@ -506,12 +540,24 @@ fn reclaim(job: Job&) {
         if resolved == e.cells.len { break; }
         resolved = mark_cells(e, heap, resolved);
     }
+    sweep_weak(e, heap);
     detach_cells(e, heap);
-    covered(e.wide[..], e.units); covered(e.narrow[..], e.latin1);
-    number(e.nodes); number(e.values); number(e.properties); number(e.strings); number(e.units); number(e.latin1); number(e.accessors); number(e.conts);
+    number(e.nodes); number(e.values); number(e.properties); number(e.strings); number_units(e.units); number_units(e.latin1); number(e.accessors); number(e.conts);
+    // A compiler handle can escape an invocation through a closure or a
+    // returned data structure. Wait for the weak-key fixed point before
+    // notifying the host, then rebase the surviving weak row numbers.
+    var retained: i64 = 0;
+    for row in heap.tokens {
+        if kept(e.nodes[..], e.floor.nodes, row) {
+            heap.tokens[retained] = moved_row(e.nodes[..], e.floor.nodes, row) as u32;
+            retained += 1;
+        } else { heap.released.push(node(heap, row).function); }
+    }
+    heap.tokens.resize(retained);
     // Every table keeps its rows' order, so a run whose rows are all kept
     // stays a run and an earlier row stays earlier.
     slide(e, heap.nodes, e.nodes[..], e.floor.nodes, 0);
+    if heap.buffer_end > 0 { compact_buffers(heap); }
     slide(e, heap.values, e.values[..], e.floor.values, 0);
     heap.property_rows -= slide(e, heap.properties, e.properties[..], e.floor.properties, 0);
     slide(e, heap.accessors, e.accessors[..], e.floor.accessors, 0);

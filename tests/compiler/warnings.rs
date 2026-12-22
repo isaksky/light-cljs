@@ -516,7 +516,7 @@ fn deferred_warning_placeholders_reuse_later_definition_identity() {
             .count(),
         1
     );
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let evaluator = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
         assert_eq!(
@@ -880,7 +880,7 @@ fn resolve_probes_quietly_without_host_fallback_and_keeps_shadow_warnings() {
     )
     .unwrap();
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let evaluator = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
         assert_eq!(
@@ -1134,7 +1134,7 @@ fn unreachable_lcljs_reader_branch_warns_under_warning_mode_and_dev_builds() {
 
     // Interactive scripts (`-e` / `.cljc`) also warn under `--warnings` and stay
     // quiet without it.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let script_warn = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .current_dir(cli_root.path())
@@ -1566,7 +1566,7 @@ fn warnings_name_source_path_and_line_column_for_every_source_kind() {
     assert_eq!(provider_warnings[0].line_column, Some((2, 12)));
 
     // REPL :reload reports each source's warnings once with the exact same path/line/col format.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let repl_in = "(require 'app.one)\n\
                        (require 'app.one :reload)\n\

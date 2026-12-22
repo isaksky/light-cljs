@@ -158,7 +158,7 @@ fn length_value(job: Job&, b: Builtin) -> f64, bool {
 // is a fault.
 fn push_fast(job: Job&, o: Value, items: const Value[:]) -> i64 {
     let heap .= job.heap;
-    if !dense(job, o) || !writable(job, o.id()) || node(heap, o.id()).initialized || !node(heap, o.id()).proto.is_hole() { return -1; }
+    if !dense_access(job, o) || !writable(job, o.id()) { return -1; }
     let len: i64 = node(heap, o.id()).length;
     if len + items.len > 4294967295 { return -1; }
     for v, i in items { if !set_element(heap, o, len + i, v) { return -2; } }
@@ -238,7 +238,6 @@ fn join_step(job: Job&, frame: Frame) {
                 if push_operand(job, s) { start_convert(job, Hint.String, true, 1, 1); }
                 return;
             }
-            if s.is_bigint() { unsupported_step(job, b, "a BigInt separator"); return; }
             let t = primitive_string(job, b, s);
             if heap.fault != Fault.None { return; }
             job.frames[at].receiver = t; job.frames[at].pc = 3;
@@ -281,8 +280,7 @@ fn join_element(job: Job&, at: i64, value: Value) {
         job.frames[at].pc = 5;
         if push_operand(job, v) { start_convert(job, Hint.String, true, 1, 1); }
         return;
-    } else if v.is_bigint() { unsupported_step(job, b, "a BigInt element"); return; }
-    else {
+    } else {
         s = primitive_string(job, b, v);
         if heap.fault != Fault.None { return; }
     }

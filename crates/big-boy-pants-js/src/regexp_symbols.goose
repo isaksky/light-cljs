@@ -320,7 +320,7 @@ fn sym_append(job: Job&, at: i64, v: Value) -> bool {
     return true;
 }
 // Whether the frame's result has reached split's limit, a number in callee.
-inline fn split_full(job: const Job&, at: i64) -> bool { return (job.frames[at].argument_count as f64) >= job.frames[at].callee.num(); }
+inline fn split_full(job: const Job&, at: i64) -> bool { return job.frames[at].argument_count >= job.frames[at].callee.num(); }
 // The answer of the frame at `at`.
 fn sym_answer(job: Job&, at: i64, v: Value) { if job.heap.fault == Fault.None { finish_native(job, job.frames[at], v); } }
 // One phase of the symbol frame at `at`: true when the step ends.
@@ -610,7 +610,7 @@ fn split_capture(job: Job&, at: i64, b: Builtin) -> bool {
     let heap .= job.heap;
     let i = sym_number(job, at, sym_reg::Capture); let n = sym_get(job, at, sym_reg::Captures);
     if heap.fault != Fault.None || !n.is_number() { heap.fault = Fault.InvalidState; return true; }
-    if (i as f64) > n.num() {
+    if i > n.num() {
         sym_put(job, at, sym_reg::Q, sym_get(job, at, sym_reg::P));
         job.frames[at].pc = sym_pc::SplitLoop;
         return false;

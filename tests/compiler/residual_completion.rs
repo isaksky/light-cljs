@@ -1,7 +1,7 @@
 //! Complete remaining assertion-free upstream bodies; preserve actual oracles.
 use crate::temp_dir::TempDir;
 use light_cljs::MacroHost;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 
 fn both(source: &str, expected: &str, macro_phase: bool) {
@@ -27,7 +27,7 @@ fn both(source: &str, expected: &str, macro_phase: bool) {
         &mut MacroHost::new(),
     )
     .unwrap_or_else(|error| panic!("macro_phase={macro_phase}: {source}: {error}"));
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(

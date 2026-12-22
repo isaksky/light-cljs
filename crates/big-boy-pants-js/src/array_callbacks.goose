@@ -1,6 +1,7 @@
 import std;
 import math;
 import .source_vm;
+import .buffers;
 import .realm;
 import .function_calls;
 import .runtime_compile;
@@ -11,6 +12,7 @@ import .regexp_object;
 import .string_methods;
 import .collections;
 import .date;
+import .json;
 
 namespace source;
 
@@ -59,15 +61,18 @@ namespace source;
 // native_step dispatches by `match` on its Native variant.
 
 // Whether built-in b runs as a native frame (native_start).
-fn native_builtin(b: Builtin) -> bool { return array_callback(b) || array_search(b) || array_mutator(b) || b == Builtin.Swap || b == Builtin.SwapVals || generator_method(b) || b == Builtin.FunctionPrototypeHasInstance || array_method(b) || iterator_native(b) || forwarding(b) || b == Builtin.FunctionPrototypeBind || b == Builtin.Eval || b == Builtin.Function || b == Builtin.IsInstance || descriptor_native(b) || prototype_native(b) || statics_native(b) || b == Builtin.MathSumPrecise || regexp_native(b) || string_native(b) || collection_for_each(b) || date_native(b); }
+fn native_builtin(b: Builtin) -> bool { return b == Builtin.TypedSet || array_callback(b) || array_search(b) || array_mutator(b) || b == Builtin.Swap || b == Builtin.SwapVals || generator_method(b) || b == Builtin.FunctionPrototypeHasInstance || array_method(b) || iterator_native(b) || forwarding(b) || b == Builtin.FunctionPrototypeBind || b == Builtin.Eval || b == Builtin.Function || b == Builtin.IsInstance || descriptor_native(b) || prototype_native(b) || statics_native(b) || b == Builtin.MathSumPrecise || regexp_native(b) || string_native(b) || collection_for_each(b) || date_native(b) || json_builtin(b) || promise_builtin(b); }
 // Start built-in b, called with `receiver` and `args`, as a native frame
 // whose operand base is `base`, where the call's operands began: the
 // dispatch loop's `call` cuts the operands to it and the finished frame
 // pushes its result there.
 fn native_start(job: Job&, b: Builtin, receiver: Value, args: const Value[:], base: i64) {
+    if b == Builtin.TypedSet { start_view_copy(job, b, receiver, args, base); return; }
     if collection_for_each(b) { start_collection_for_each(job, b, receiver, args, base); return; }
     if string_native(b) { start_string_method(job, b, receiver, args, base); return; }
     // Date.UTC, the setters, toJSON and @@toPrimitive (light-cljs-940; date.goose).
+    if promise_builtin(b) { start_promise(job, b, receiver, args, base); return; }
+    if json_builtin(b) { start_json(job, b, args, base); return; }
     if date_native(b) { start_date(job, b, receiver, args, base); return; }
     // swap! and swap-vals! (cells.goose).
     if b == Builtin.Swap || b == Builtin.SwapVals { var copied: Value[>..] = []; copied.append(args); start_swap(job, b, copied, base); return; }
@@ -109,13 +114,18 @@ fn native_start(job: Job&, b: Builtin, receiver: Value, args: const Value[:], ba
     if array_search(b) { start_array_search(job, b, receiver, args, base); return; }
     // The mutators and toSpliced (light-cljs-909; array_mutators.goose).
     if copier_static(b) { start_array_static(job, b, receiver, args, base); return; }
-    if array_mutator(b) { start_array_mutator(job, b, receiver, args, base); return; }
+    if array_mutator(b) { start_mutator_or_slice(job, b, receiver, args, base); return; }
     // The callback methods (light-cljs-789, -908).
     if array_callback(b) { start_array_callbacks(job, b, receiver, args, base); return; }
     // push, join and toString (light-cljs-842; array_methods.goose), last:
     // a push the fast path finished cuts the operands `args` views.
     let r = start_array_method(job, b, receiver, args, base);
     if r >= 0 { job.operands.resize(base); job.operands.push(number(r)); }
+}
+fn start_mutator_or_slice(job: Job&, b: Builtin, receiver: Value, args: const Value[:], base: i64) {
+    let value = if b == Builtin.ArrayPrototypeSlice && job.inline_calls { plain_slice(job, receiver, args) } else { Value.Empty };
+    if value.is_hole() { start_array_mutator(job, b, receiver, args, base); }
+    else if job.heap.fault == Fault.None { job.operands.resize(base); job.operands.push(value); }
 }
 // The callback methods (light-cljs-908): map and forEach above, filter,
 // some, every, reduce, reduceRight, flatMap, find, findIndex, findLast and
@@ -496,7 +506,7 @@ fn array_call(job: Job&, at: i64, b: Builtin, args: const Value[:]) {
         if forwarding(cb) { native_start(job, cb, this_arg, args, job.operands.len); return; }
         // So do the Object statics (light-cljs-884; object_statics.goose)
         // and Math.sumPrecise (light-cljs-901; math_object.goose).
-        if statics_native(cb) || cb == Builtin.MathSumPrecise || regexp_native(cb) || date_native(cb) { native_start(job, cb, this_arg, args, job.operands.len); return; }
+        if statics_native(cb) || cb == Builtin.MathSumPrecise || regexp_native(cb) || date_native(cb) || json_builtin(cb) { native_start(job, cb, this_arg, args, job.operands.len); return; }
         // So do the error built-ins when a step runs JavaScript (light-cljs-870).
         if conditional_native(cb) { start_conditional_native(job, cb, this_arg, args, job.operands.len); return; }
         if effect_builtin(cb) || cb == Builtin.Mapv || cb == Builtin.MapSeq { unsupported_step(job, b, "a host-effect built-in callback"); return; }

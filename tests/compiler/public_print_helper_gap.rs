@@ -69,7 +69,7 @@ fn public_print_helper_rejection_and_actual_macro_recovery() {
                 fs::write(folder.join("recovery.cljs"), control).unwrap();
                 let js = light_cljs::compile_with_macros(control, host).unwrap();
                 fs::write(folder.join("recovery.js"), &js).unwrap();
-                #[cfg(light_v8)]
+                #[cfg(light_native)]
                 {
                     let context = crate::embedded_js::EmbeddedJs::new();
                     let value = context.number(&js).unwrap();

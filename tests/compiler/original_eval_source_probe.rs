@@ -1,6 +1,6 @@
 //! Diagnostic only: unchanged original eval expressions through installed EvalSession.
 //! No coverage registration and no replacement runtime evaluator.
-#![cfg(light_v8)]
+#![cfg(light_native)]
 
 use light_cljs::{EvalOptions, EvalSession, source_provider::SourceInput};
 use std::{fs, io::Write};

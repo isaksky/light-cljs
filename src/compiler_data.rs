@@ -111,6 +111,12 @@ pub struct FormNode {
 /// ([`crate::generated_names`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SourceId(u64);
+#[cfg(light_bbp)]
+impl SourceId {
+    pub(crate) fn get(self) -> u64 {
+        self.0
+    }
+}
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
 struct SourceFile {
     id: SourceId,
@@ -938,7 +944,7 @@ impl Datum {
 // lookup finishes. Mix aligned addresses into both bucket bits and control tags
 // with the same scheme as the native bridge's identity tables.
 #[derive(Default)]
-struct ProvenanceIdentityHasher(u64);
+pub(crate) struct ProvenanceIdentityHasher(u64);
 
 impl std::hash::Hasher for ProvenanceIdentityHasher {
     fn finish(&self) -> u64 {
@@ -966,6 +972,18 @@ type DatumOccurrences = std::collections::HashMap<
 impl Form {
     /// A pure generated form keeps every reused input datum's exact provenance.
     pub(crate) fn from_expansion(data: Datum, original: &Form, name: Name) -> Self {
+        Self::from_sized_expansion(data, original, name, 0, 0)
+    }
+
+    /// Reuse counts from the native macro's depth checks. A view may be a
+    /// tiny subtree in a very large file, so never size from its entire arena.
+    pub(crate) fn from_sized_expansion(
+        data: Datum,
+        original: &Form,
+        name: Name,
+        inputs: usize,
+        outputs: usize,
+    ) -> Self {
         fn collect(f: FormView<'_>, originals: &mut DatumOccurrences) {
             originals.insert(f.data().identity(), f.id);
             for child in f.children() {
@@ -981,6 +999,7 @@ impl Form {
         // Every entry belongs to this borrowed arena. Keep only occurrence IDs;
         // temporary owned handles would clone its Arcs at every visited edge.
         let mut originals = DatumOccurrences::default();
+        originals.reserve(inputs.min(8192));
         collect(original.view(), &mut originals);
         Self::from_expansion_lookup(
             data,
@@ -991,6 +1010,7 @@ impl Form {
                 definition: None,
                 helpers: vec![],
             },
+            outputs.min(8192),
             |identity| {
                 originals.get(&identity).map(|&id| FormView {
                     owner: original,
@@ -1005,7 +1025,7 @@ impl Form {
         expansion: ExpansionOrigin,
         originals: &std::collections::HashMap<usize, Form, S>,
     ) -> Self {
-        Self::from_expansion_lookup(data, original, expansion, |identity| {
+        Self::from_expansion_lookup(data, original, expansion, 0, |identity| {
             originals.get(&identity).map(Form::view)
         })
     }
@@ -1014,13 +1034,14 @@ impl Form {
         data: Datum,
         original: &Form,
         expansion: ExpansionOrigin,
+        capacity: usize,
         original_for: impl Fn(usize) -> Option<FormView<'a>>,
     ) -> Self {
         fn add<'a>(
             data: Datum,
             original: &Form,
             original_for: &impl Fn(usize) -> Option<FormView<'a>>,
-            name: &Name,
+            name: &Arc<Name>,
             nodes: &mut Vec<FormNode>,
             values: &mut Vec<Datum>,
             spans: &mut FormSpanBuilder,
@@ -1033,7 +1054,7 @@ impl Form {
             };
             let origin = reused
                 .map(|f| f.node().origin.clone())
-                .unwrap_or_else(|| Origin::MacroExpansion(Arc::new(name.clone())));
+                .unwrap_or_else(|| Origin::MacroExpansion(Arc::clone(name)));
             let kind = match data.kind() {
                 DatumKind::Collection { kind, children } => FormKind::Collection {
                     kind: *kind,
@@ -1071,12 +1092,14 @@ impl Form {
             spans.push(span);
             id
         }
-        let (mut nodes, mut values, mut spans) = (vec![], vec![], FormSpanBuilder::default());
+        let mut nodes = Vec::with_capacity(capacity);
+        let mut values = Vec::with_capacity(capacity);
+        let mut spans = FormSpanBuilder::default();
         let id = add(
             data,
             original,
             &original_for,
-            &expansion.macro_name,
+            &Arc::new(expansion.macro_name.clone()),
             &mut nodes,
             &mut values,
             &mut spans,

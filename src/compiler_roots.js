@@ -369,6 +369,16 @@
     if (overlays.has(name)) return overlays.get(name);
     const owner = installing.at(-1);
     if (owner?.group && owner.names.includes(name)) return forceSlot(name, {unit: -1, bundle: owner});
+    // Reading an already materialized, ordinary Var is the common case.
+    // Check the same catalog frontier as ensureName. A bundle still needs
+    // the declaration frontier and once may have a previous definition.
+    if (rootService === null || !overlayMode && (nameSynced.get(name) ?? 0) >= catalogCursor) {
+      const slot = slots.get(name);
+      if (slot && slot.unit !== null && !slot.bundle && !slot.oncePrevious && slot.state === 'ready') {
+        if (reads !== null && slot.unit >= 0 && readMarks[slot.unit] !== readEpoch) noteRead(slot.unit);
+        return slot.value;
+      }
+    }
     return forceSlot(name, declarationSlot(name));
   }
   function forceSlot(name, slot) {

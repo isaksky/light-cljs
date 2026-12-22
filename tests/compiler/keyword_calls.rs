@@ -9,7 +9,7 @@
 //! Every program runs at every level in Node and in the embedded engine and must give
 //! the same value.
 use super::optimization::{execute, readable};
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{
     ApplicationOptions, OptimizationLevel, Program, analyze, parse, prepare_application,
@@ -20,7 +20,7 @@ fn program(source: &str) -> Program {
 }
 
 // Runs the program in the embedded engine.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 fn embedded(expression: &str) -> String {
     let evaluator = Evaluator::new(EvaluatorOptions {
         memory_limit: 1 << 30,
@@ -46,7 +46,7 @@ fn every_level(source: &str, expected: &str) -> Vec<String> {
                 format!("{expected}\n"),
                 "Node at {level}: {source}"
             );
-            #[cfg(light_v8)]
+            #[cfg(light_native)]
             assert_eq!(
                 embedded(&js),
                 expected,

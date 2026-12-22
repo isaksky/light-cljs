@@ -1,3 +1,0 @@
-// The C boundaries every VM program links: the run-time compiler
-// (light-cljs-856) and the platform's libm for Math (light-cljs-901).
-c_headers = ["runtime_compiler.h", "math_libm.h"];

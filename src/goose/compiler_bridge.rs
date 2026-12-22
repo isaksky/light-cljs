@@ -53,7 +53,7 @@ impl Budget {
         }
         let pending = self.pending.get();
         if pending == 0 {
-            self.control.poll_many(0)?;
+            self.control.poll()?;
         }
         self.pending.set(pending + 1);
         if pending + 1 == POLL_BATCH {
@@ -61,8 +61,12 @@ impl Budget {
         }
         Ok(())
     }
+    pub(super) fn remaining(&self) -> usize {
+        self.remaining.get()
+    }
     pub fn finish(&self) -> Result<(), EvalError> {
-        self.control.poll_many(self.pending.replace(0))
+        self.pending.set(0);
+        self.control.poll()
     }
     pub fn settle<T>(&self, result: Result<T, EvalError>) -> Result<T, EvalError> {
         self.finish().and(result)
@@ -82,7 +86,7 @@ impl Budget {
         if self.remaining.get() < checks || self.bytes.get() < bytes {
             return Ok(false);
         }
-        self.control.poll_many(0)?;
+        self.control.poll()?;
         self.pending.set(self.pending.get() + polls as u64);
         self.finish()?;
         self.remaining.set(self.remaining.get() - checks);
@@ -1635,7 +1639,7 @@ impl Graph {
 mod tests {
     use super::*;
     use crate::evaluator::EvaluatorOptions;
-    use std::sync::{Arc, Barrier};
+    use std::sync::Barrier;
 
     /// form_bridge.goose declares `let form_tag::<Name> = <n>;` for exactly
     /// the tags [`form_tag::NAMED`] lists, with the same numbers, and
@@ -1658,101 +1662,75 @@ mod tests {
         assert_eq!(declared("let literal_tag::"), literal_tag::NAMED);
     }
 
-    fn control(polls: u64) -> ExecutionControl {
-        ExecutionControl::new(&EvaluatorOptions {
-            poll_budget: polls,
-            timeout: std::time::Duration::from_secs(60),
-            ..Default::default()
-        })
-        .unwrap()
+    fn control() -> ExecutionControl {
+        ExecutionControl::new(&EvaluatorOptions::default()).unwrap()
     }
 
     #[test]
-    fn goose_compiler_bridge_shared_exact_debits_and_exhaustion() {
-        const COST: u64 = POLL_BATCH * 3 + 17;
-        for consumers in [1, 2, 4, 8] {
-            for shortage in [0, 1] {
-                let c = control(COST * consumers - shortage);
-                let barrier = Arc::new(Barrier::new(consumers as usize));
-                let outcomes = std::thread::scope(|scope| {
-                    (0..consumers)
-                        .map(|_| {
-                            let c = c.clone();
-                            let barrier = barrier.clone();
-                            scope.spawn(move || {
-                                let budget = Budget::new(COST as usize, c);
-                                barrier.wait();
-                                let result = (|| {
-                                    for _ in 0..COST {
-                                        budget.check()?;
-                                    }
-                                    Ok(())
-                                })();
-                                budget.settle(result)
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .map(|thread| thread.join().unwrap())
-                        .collect::<Vec<_>>()
-                });
-                if shortage == 0 {
-                    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
-                    assert_eq!(c.remaining_polls(), 0);
-                    assert!(c.poll_many(0).is_ok(), "zero fuel permits no-cost checks");
-                    assert!(c.poll().unwrap_err().0.contains("budget exhausted"));
-                    assert_eq!(c.remaining_polls(), 0);
-                } else {
-                    assert!(outcomes.iter().any(Result::is_err));
-                    assert!(c.remaining_polls() < COST, "no underflow/wraparound");
+    fn goose_compiler_bridge_concurrent_cancellation_and_exact_debits() {
+        // Master bounds conversions by nodes and bytes. The deadline and
+        // cancellation state are shared across independently metered jobs.
+        for n in [1, 2, 4, 8] {
+            let c = control();
+            let barrier = Barrier::new(n);
+            std::thread::scope(|scope| {
+                for worker in 0..n {
+                    let c = c.clone();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let b = Budget::new(801, c.clone());
+                        b.check().unwrap();
+                        assert!(!b.debit(801, 801, 10).unwrap());
+                        assert!(!b.debit(1, 1, MAX_BYTES * 4 + 1).unwrap());
+                        assert_eq!(b.remaining(), 800);
+                        assert_eq!(b.bytes.get(), MAX_BYTES * 4);
+                        assert!(b.debit(800, 800, MAX_BYTES * 4).unwrap());
+                        assert_eq!(b.remaining(), 0);
+                        assert!(b.check().unwrap_err().0.contains("conversion limit"));
+                        assert!(b.bytes(1).unwrap_err().0.contains("byte/work limit"));
+                        let pending = Budget::new(12, c.clone());
+                        pending.check().unwrap();
+                        barrier.wait();
+                        if worker == 0 {
+                            c.cancel();
+                        }
+                        barrier.wait();
+                        assert!(pending.settle(Ok(())).unwrap_err().0.contains("cancelled"));
+                        assert!(c.check().is_err());
+                    });
                 }
-                assert!(c.poll_many(0).unwrap_err().0.contains("budget exhausted"));
-                assert!(c.check().is_err(), "caught exhaustion remains terminal");
-            }
+            });
         }
     }
 
     #[test]
     fn goose_compiler_bridge_nested_tails_and_error_cleanup() {
-        let reentrant = control(3);
-        let shared = Budget::new(1000, reentrant.clone());
-        shared.check().unwrap();
-        let nested_result = shared.bytes(1);
-        shared.settle(nested_result).unwrap();
-        assert_eq!(reentrant.remaining_polls(), 1);
-        shared.check().unwrap();
-        shared.finish().unwrap();
-        assert_eq!(reentrant.remaining_polls(), 0);
-
-        let c = control(POLL_BATCH + 2);
-        let outer = Budget::new(1000, c.clone());
+        let c = control();
+        let outer = Budget::new(2, c.clone());
         outer.check().unwrap();
-        // A nested converter takes only its actual cost; the outer's unpaid
-        // tail holds no reservation and does not cause premature exhaustion.
-        let nested = Budget::new(1000, c.clone());
-        for _ in 0..POLL_BATCH {
-            nested.check().unwrap();
-        }
-        nested.finish().unwrap();
-        assert_eq!(c.remaining_polls(), 2);
-        outer.finish().unwrap();
-        assert_eq!(c.remaining_polls(), 1);
-        // Failed immutable work is charged even if its error is caught.
-        let failed = Budget::new(0, c.clone());
-        assert!(failed.check().is_err());
-        drop(failed);
-        assert_eq!(c.remaining_polls(), 0);
-        assert!(c.poll_many(0).is_ok());
+        let nested = Budget::new(1, c.clone());
+        nested.check().unwrap();
+        let failure = nested.settle(nested.check()).unwrap_err();
+        assert!(failure.0.contains("conversion limit"));
+        assert_eq!(nested.pending.get(), 0);
+        assert_eq!(outer.remaining(), 1);
         outer.check().unwrap();
-        assert!(outer.finish().unwrap_err().0.contains("budget exhausted"));
-        assert!(outer.finish().is_err());
-        assert!(control(1).poll().is_ok(), "fresh session recovers");
+        c.cancel();
+        assert!(
+            outer
+                .settle(Err::<(), _>(failure))
+                .unwrap_err()
+                .0
+                .contains("cancelled")
+        );
+        assert_eq!(outer.pending.get(), 0);
+        assert!(control().poll().is_ok());
     }
 
     #[test]
     fn goose_compiler_bridge_terminal_observation_is_bounded() {
         for cancel in [false, true] {
-            let c = control(1_000_000);
+            let c = control();
             let budget = Budget::new(1_000_000, c.clone());
             for _ in 0..POLL_BATCH - 1 {
                 budget.check().unwrap();
@@ -1760,17 +1738,21 @@ mod tests {
             if cancel {
                 c.cancel();
             } else {
-                c.expire_for_test();
+                c.begin(&EvaluatorOptions {
+                    timeout: std::time::Duration::ZERO,
+                    ..Default::default()
+                })
+                .unwrap_err();
             }
             let expected = if cancel { "cancelled" } else { "deadline" };
             assert!(budget.check().unwrap_err().0.contains(expected));
             assert!(budget.finish().unwrap_err().0.contains(expected));
             assert!(c.poll().unwrap_err().0.contains(expected));
             assert!(c.check().is_err(), "caught terminal failure stays sticky");
-            assert!(control(1).poll().is_ok());
+            assert!(control().poll().is_ok());
         }
         // Publication checks the terminal state even for a one-check tail.
-        let c = control(100);
+        let c = control();
         let budget = Budget::new(100, c.clone());
         budget.bytes(1).unwrap();
         c.cancel();
@@ -1783,7 +1765,7 @@ mod tests {
         let nil = Datum::new(DatumKind::Nil);
         // A scalar datum costs its entry and final node/work check. Exercise
         // actual graph construction, including the non-multiple-of-128 tail.
-        let c = control(20_002);
+        let c = control();
         let budget = Budget::new(limits.nodes, c.clone());
         let mut graph = Graph::default();
         for _ in 0..10_001 {
@@ -1791,9 +1773,9 @@ mod tests {
         }
         budget.finish().unwrap();
         assert_eq!(graph.nodes.len(), 10_001);
-        assert_eq!(c.remaining_polls(), 0);
+        assert_eq!(budget.remaining(), limits.nodes - 20_002);
         for cancel in [false, true] {
-            let c = control(100_000);
+            let c = control();
             let budget = Budget::new(limits.nodes, c.clone());
             let mut graph = Graph::default();
             for _ in 0..5000 {
@@ -1802,7 +1784,11 @@ mod tests {
             if cancel {
                 c.cancel();
             } else {
-                c.expire_for_test();
+                c.begin(&EvaluatorOptions {
+                    timeout: std::time::Duration::ZERO,
+                    ..Default::default()
+                })
+                .unwrap_err();
             }
             let failure = loop {
                 match graph.datum(&nil, 1, limits, &budget) {
@@ -1819,7 +1805,7 @@ mod tests {
                 budget.settle(Ok(graph)).is_err(),
                 "partial graph stays private"
             );
-            assert!(c.poll_many(0).is_err());
+            assert!(c.poll().is_err());
         }
     }
     #[test]
@@ -2440,7 +2426,7 @@ mod tests {
             CollectionKind::Vector,
             vec![keyword(Some("k"), "v"), symbol(None, "/"), deep],
         ));
-        let budget = Budget::new(limits.nodes, control(1_000_000));
+        let budget = Budget::new(limits.nodes, control());
         let mut full = Graph::default();
         let root = full.datum(&whole, 1, limits, &budget).unwrap();
         let cache = OmitCache::default();
@@ -2491,7 +2477,7 @@ mod tests {
             .chain(accepted.into_iter().map(|p| (p, false)))
         {
             let (view, whole) = environment_with(probe.clone());
-            let budget = Budget::new(limits.nodes, control(1_000_000));
+            let budget = Budget::new(limits.nodes, control());
             let mut full = Graph::default();
             full.datum(&whole, 1, limits, &budget).unwrap();
             // Walked, then from the cached cost of the inventory.

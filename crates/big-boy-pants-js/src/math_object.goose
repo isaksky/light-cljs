@@ -28,14 +28,9 @@ namespace source;
 // computes; min, max and hypot convert every argument, even after a NaN or
 // an infinity, and charge one work unit an argument (hypot two: its
 // conversion and its scaled sum), all in one step (light-cljs-913 budgets
-// long calls in steps, as the Pants engine does). The results are the
-// Pants engine's: floor, ceil, trunc, abs, sqrt, and the
-// platform's libm for the transcendental functions, as both oracles use on
-// this machine; Goose's `math` module has sin to pow, and the rest (sinh,
-// cosh, tanh, asinh, acosh, atanh, expm1, log1p and cbrt) are libm's own
-// through math_libm.h, which every VM program's sidecar links. `goose run`
-// (TinyCC, the --debug runs without `build`) has no libm, so there each of
-// those fails by name instead of answering an approximation. pow is
+// long calls in steps). Goose's math module supplies the transcendental
+// functions. The three inverse hyperbolic functions call platform libm
+// directly with scalar arguments. pow is
 // Number::exponentiate (`**`, light-cljs-829); round rounds half up; fround
 // and f16round round to binary32 and binary16 (ties to even, directly from
 // binary64); log2 is exact for powers of two.
@@ -70,17 +65,9 @@ namespace source;
 // carries it (continuations.goose SavedFrame) and snapshot validation
 // checks it (snapshot.goose sum_frame_valid).
 
-// The platform's libm functions Goose's `math` module lacks (math_libm.h).
-extern fn libm_available() -> bool = "goose_math_libm";
-extern fn libm_sinh(x: f64) -> f64 = "goose_math_sinh";
-extern fn libm_cosh(x: f64) -> f64 = "goose_math_cosh";
-extern fn libm_tanh(x: f64) -> f64 = "goose_math_tanh";
-extern fn libm_asinh(x: f64) -> f64 = "goose_math_asinh";
-extern fn libm_acosh(x: f64) -> f64 = "goose_math_acosh";
-extern fn libm_atanh(x: f64) -> f64 = "goose_math_atanh";
-extern fn libm_expm1(x: f64) -> f64 = "goose_math_expm1";
-extern fn libm_log1p(x: f64) -> f64 = "goose_math_log1p";
-extern fn libm_cbrt(x: f64) -> f64 = "goose_math_cbrt";
+extern fn inverse_sinh(x: f64) -> f64 = "asinh";
+extern fn inverse_cosh(x: f64) -> f64 = "acosh";
+extern fn inverse_tanh(x: f64) -> f64 = "atanh";
 
 // A binary64's bits and the binary64 of bits.
 fn f64_bits(x: f64) -> u64 { let one: f64[1] = [x]; let b, ok = binary::read_u64le(bytes_of(one), 0); assert(ok); return b; }
@@ -104,10 +91,6 @@ fn math_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
             if b == Builtin.MathImul { let p = ((to_uint32(x) as u64) * (to_uint32(y) as u64)) & 4294967295; let r: f64 = signed32(p as i64); return number(r); }
             return number(if b == Builtin.MathPow { exponentiate(x, y) } else { atan2(x, y) });
         },
-        MathSinh, MathCosh, MathTanh, MathAsinh, MathAcosh, MathAtanh, MathExpm1, MathLog1p, MathCbrt => {
-            if !libm_available() { return unsupported_step(job, b, "the platform's libm, which goose run does not link"); }
-            return number(libm_unary(b, x));
-        },
         _ => { return number(math_unary(b, x)); },
     }
 }
@@ -119,15 +102,12 @@ fn math_unary(b: Builtin, x: f64) -> f64 {
         MathRound => math_round(x), MathSign => if x != x || x == 0 { x } else if x > 0 { 1.0 } else { -1.0 },
         MathAcos => acos(x), MathAsin => asin(x), MathAtan => atan(x), MathCos => cos(x), MathSin => sin(x), MathTan => tan(x),
         MathExp => exp(x), MathLog => log(x), MathLog2 => math_log2(x), MathLog10 => log10(x),
+        MathSinh => sinh(x), MathCosh => cosh(x), MathTanh => tanh(x),
+        MathAsinh => inverse_sinh(x), MathAcosh => inverse_cosh(x), MathAtanh => inverse_tanh(x),
+        MathExpm1 => expm1(x), MathLog1p => log1p(x), MathCbrt => cbrt(x),
         MathFround => fround(x), MathF16round => f16round(x),
         MathClz32 => { let n: u64 = to_uint32(x) as u64; let z: f64 = clz(n) - 32; z },
         _ => 0.0 / 0.0,
-    };
-}
-fn libm_unary(b: Builtin, x: f64) -> f64 {
-    return match b {
-        MathSinh => libm_sinh(x), MathCosh => libm_cosh(x), MathTanh => libm_tanh(x), MathAsinh => libm_asinh(x), MathAcosh => libm_acosh(x), MathAtanh => libm_atanh(x),
-        MathExpm1 => libm_expm1(x), MathLog1p => libm_log1p(x), _ => libm_cbrt(x),
     };
 }
 // |x| with its sign bit clear, as C's fabs: +0 for -0 (std's abs keeps -0).

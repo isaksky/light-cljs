@@ -58,6 +58,8 @@ pub mod evaluator;
 pub mod folding;
 pub mod generated_names;
 pub mod git_resolver;
+#[cfg(light_bbp)]
+pub mod goose_evaluator;
 pub mod inference;
 pub mod inlining;
 pub mod jar_extractor;
@@ -81,6 +83,7 @@ pub use eval_session::{
     UnhandledRejections, WarningOutput,
 };
 pub use evaluator::EvalEngine;
+mod environment_cache;
 mod eval_compiler;
 pub mod form_bridge;
 pub mod host_evaluator;

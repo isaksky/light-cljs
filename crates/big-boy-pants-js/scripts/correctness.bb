@@ -99,9 +99,8 @@
   (doseq [row cases] (spit (str (fs/path temporary (str (:id row) ".js"))) (:source row)))
   (spit (str (fs/path temporary "inputs.json")) (json/generate-string cases))
   (println "Generated manifest v1, seeds" seeds "rows" (count cases) "(retained with source on failure)")
-  (println "LAYER source capture/export and independent V8/Pants expectations")
+  (println "LAYER corpus metadata and independent V8 expectations")
   (run! 900 false "bb" (str (fs/path directory "regenerate.bb")) "--check")
-  (run! 300 false "cargo" "test" "--locked" "-p" "big-boy-pants-js" "--lib" "frontend::goose::serial_tests::generated_sources_for_goose" "--" "--ignored" "--exact")
   (let [reference (json/parse-string (run! 30 true "node" "-e" reference-js (str (fs/path temporary "inputs.json"))) true)]
     (compare! reference reference)
     (doseq [bad ["" "{} {}" "{:status"]]
@@ -113,7 +112,7 @@
     (doseq [mode [["--debug"] []]]
       (apply run! 180 false goose "build" (str (fs/path root "src/execute.goose")) (concat mode ["-o" (str (fs/path temporary "execute"))]))
       (let [actual (mapv (fn [row]
-                           (let [result (read-one! (run! 10 true (str (fs/path temporary "execute")) (str (fs/path temporary (str (:id row) ".gsp"))) "--outcome"))]
+                           (let [result (read-one! (run! 10 true (str (fs/path temporary "execute")) (str (fs/path temporary (str (:id row) ".js"))) "--outcome"))]
                              (assert (= #{:status :value :effects :stdout} (set (keys result))) "Malformed outcome record")
                              (assoc result :id (:id row) :status (name (:status result))))) cases)]
         (compare! reference actual)
@@ -121,9 +120,8 @@
         (println "LAYER generated + typed V8/Goose outcomes" mode "PASS" (count actual)))))
   (println "LAYER serial source-derived macros: owned forms/provenance/identity/counts")
   (run! 300 false "bb" (str (fs/path directory "macros.bb")))
-  (println "LAYER actual compiler adapter: V8/Pants/Goose workers 1/2/4/8")
+  (println "LAYER actual compiler adapter: BBP compiler and bridge")
   (run! 900 false "bb" (str (fs/path directory "compiler.bb")))
-  (run! 300 false "cargo" "test" "--locked" "--no-default-features" "--features" "quickjs,goose-macros" "--lib" "goose_compiler_bridge")
   (fs/delete-tree temporary)
   (println "Bounded correctness PASS; all owned processes reaped")
   (catch Throwable error

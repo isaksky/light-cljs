@@ -74,14 +74,14 @@ fn execute(script: &str) -> (String, String) {
             String::from_utf8_lossy(&result.stderr).replace(['\n', '\t'], " ")
         )
     };
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     let context = crate::embedded_js::EmbeddedJs::new();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     let embedded = match context.string(script) {
         Ok(value) => value,
         Err(error) => format!("HARNESS:{error:?}").replace(['\n', '\t'], " "),
     };
-    #[cfg(not(light_v8))]
+    #[cfg(not(light_native))]
     let embedded = String::new();
     (node, embedded)
 }
@@ -150,7 +150,7 @@ fn library_import_fixture_preserves_values_and_callbacks_in_both_engines() {
                     let script = script(id, declarations, source, &root.join(id)).unwrap();
                     let (node, _embedded) = execute(&script);
                     assert_eq!(node, expected, "Node {id}");
-                    #[cfg(light_v8)]
+                    #[cfg(light_native)]
                     assert_eq!(_embedded, expected, "embedded engine {id}");
                 })
             })

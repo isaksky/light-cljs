@@ -30,10 +30,14 @@ mod sha256;
 use js_syntax::{Join, Kind, Shape, TerseWriter};
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(light_native)");
     println!("cargo::rustc-check-cfg=cfg(light_v8)");
+    println!("cargo::rustc-check-cfg=cfg(light_bbp)");
+    println!("cargo::rustc-check-cfg=cfg(light_bbp_linked)");
+    let bbp = build_bbp();
     println!(
         "cargo::rustc-env=LIGHT_CLJS_COMPILER_IDENTITY={}",
-        sha256::hex(&compiler_identity())
+        sha256::hex(&compiler_identity(bbp))
     );
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
@@ -47,6 +51,7 @@ fn main() {
         && matches!(os.as_str(), "macos" | "linux" | "windows")
     {
         println!("cargo::rustc-cfg=light_v8");
+        println!("cargo::rustc-cfg=light_native");
         println!("cargo::rerun-if-changed=src/v8_stack.cc");
         println!("cargo::rerun-if-changed=src/v8_thread_stack.cc");
         println!("cargo::rerun-if-changed=src/v8_buffers.cc");
@@ -76,20 +81,77 @@ fn main() {
     let out = Path::new(&out);
 
     println!("cargo::rerun-if-changed=src/js_runtime.js");
+    println!("cargo::rerun-if-changed=src/compiler_chunks.js");
+    println!("cargo::rerun-if-changed=src/compiler_folds.js");
+    println!("cargo::rerun-if-changed=src/compiler_maps.js");
     println!("cargo::rerun-if-changed=src/js_syntax.rs");
     let source = fs::read_to_string("src/js_runtime.js").expect("read src/js_runtime.js");
     let runtime = source
         .split_inclusive('\n')
         .filter(|line| !line.trim_start().starts_with("//@"))
         .collect::<String>();
-    fs::write(
-        out.join("js_compiler_runtime.js"),
-        compiler_runtime(&runtime),
-    )
-    .expect("write the compile-time runtime");
+    let compiler = compiler_runtime(&runtime);
+    fs::write(out.join("js_compiler_runtime.js"), &compiler)
+        .expect("write the compile-time runtime");
+    println!("cargo::rerun-if-changed=src/v8_services.js");
+    let mut services = fs::read_to_string("src/v8_services.js")
+        .expect("read evaluator services")
+        .replace("__LIGHT_RUNTIME_SOURCE__", &compiler);
+    services.push_str("\n__lightEvaluator");
+    fs::write(out.join("compiler_services.js"), &services).expect("write host services");
+    if bbp.is_some() {
+        println!("cargo::rerun-if-changed=src/goose/services.js");
+        println!("cargo::rerun-if-changed=src/goose/intrinsics.js");
+        // Only the private BBP service image carries the bindings for the
+        // interpreter. Never expose them to emitted programs or other hosts.
+        let anchor = "  return Object.freeze({setDeclarationDemand,";
+        assert_eq!(services.matches(anchor).count(), 1);
+        services.insert_str(
+            services.find(anchor).unwrap(),
+            include_str!("src/goose/intrinsics.js"),
+        );
+        let leaf = "          let tag, a, b;\n          if (v === null) tag";
+        assert_eq!(services.matches(leaf).count(), 1);
+        services.insert_str(services.find(leaf).unwrap(), concat!(
+            "          if (bridgeBrand && kind === \"object\") {\n",
+            "            const leaf = bbpNamedLeaf(v);\n",
+            "            if (leaf !== undefined) {\n",
+            "              unseen?.delete(v);\n",
+            "              leaf[1] = (leaf[0] === \"keyword\" ? primitives.get(v) : borrowed.get(v)) ?? null;\n",
+            "              return leaf;\n",
+            "            }\n",
+            "          }\n",
+        ));
+        let visit = "      return visit(value, \"$\", 0);";
+        assert_eq!(services.matches(visit).count(), 1);
+        services.insert_str(services.find(visit).unwrap(), concat!(
+            "      const encoded = bbpEncode(value, limit, depthLimit, unseen, borrowed, primitives, negativeZero, active, literals);\n",
+            "      if (encoded !== undefined) { remaining -= encoded[1]; return encoded[0]; }\n",
+        ));
+        let demand = "demandHost = demand; // interpreterDispatch";
+        assert_eq!(services.matches(demand).count(), 1);
+        services = services.replace(demand, "demandHost = demand; bbpIntrinsics.extended = demandGate; bbpIntrinsics.methodNames = methodProtocols;");
+        services.push_str(";\n");
+        services.push_str(&fs::read_to_string("src/goose/services.js").expect("read BBP adapter"));
+        build_service_image(out, &services);
+        if link_bbp() {
+            let freeze = std::process::Command::new(out.join("bbp-runner"))
+                .arg("--freeze")
+                .arg(out.join("bbp-services.gsp"))
+                .arg(out.join("bbp-services.img"))
+                .output()
+                .expect("capture BBP services");
+            assert!(
+                freeze.status.success(),
+                "BBP service initialization failed\n{}{}",
+                String::from_utf8_lossy(&freeze.stdout),
+                String::from_utf8_lossy(&freeze.stderr)
+            );
+        }
+    }
     fs::write(out.join("js_runtime.js"), runtime).expect("write the embedded runtime");
     fs::write(out.join("js_dev_runtime.js"), dev_runtime(&source)).expect("write the dev runtime");
-    fs::write(out.join("terse_runtime.rs"), terse_runtime(&source))
+    fs::write(out.join("terse_runtime.rs"), terse_runtime(&source, out))
         .expect("write the terse runtime");
 
     println!("cargo::rerun-if-changed=src/core_operations.tsv");
@@ -97,6 +159,207 @@ fn main() {
         fs::read_to_string("src/core_operations.tsv").expect("read src/core_operations.tsv");
     fs::write(out.join("core_operations.rs"), core_operation_index(&table))
         .expect("write the core operation index");
+}
+
+/// Precompile the same JavaScript that a ScriptHost opens. All JS parsing,
+/// lowering and image validation, including cross-builds, happen in Goose.
+fn build_service_image(out: &Path, services: &str) {
+    let input = out.join("bbp-services.js");
+    fs::write(&input, services).expect("write BBP service program");
+    let mut export = if env::var_os("HOST") == env::var_os("TARGET") {
+        let mut cmd = std::process::Command::new(out.join("bbp-runner"));
+        cmd.arg("--export");
+        cmd
+    } else {
+        let mut cmd =
+            std::process::Command::new(env::var_os("GOOSE").unwrap_or_else(|| "goose".into()));
+        cmd.env("GOOSE_HOME", out.join("goose")).args([
+            "crates/big-boy-pants-js/src/js_export.goose",
+            "--offline",
+            "--",
+        ]);
+        cmd
+    };
+    let result = export
+        .arg(&input)
+        .arg(out.join("bbp-services.gsp"))
+        .output()
+        .expect("compile the BBP service program");
+    assert!(
+        result.status.success(),
+        "BBP services failed to compile\n{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+/// Native Unix CLI builds link the same Goose object into the CLI and
+/// the helper. A library user can run the helper without adapting main.
+fn link_bbp() -> bool {
+    env::var_os("LIGHT_CLJS_BBP_BINARY").is_none()
+        && env::var_os("HOST") == env::var_os("TARGET")
+        && matches!(
+            env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            Ok("macos" | "linux")
+        )
+}
+
+fn compile_bbp_object(
+    goose: &std::ffi::OsStr,
+    src: &str,
+    out: &Path,
+    object: &Path,
+    runner: &Path,
+) {
+    let header = out.join("bbp.h");
+    let program = out.join("bbp.c");
+    let result = std::process::Command::new(goose)
+        .env("GOOSE_HOME", out.join("goose"))
+        .args(["--offline", "--standalone", "--header"])
+        .arg(&header)
+        .arg("-o")
+        .arg(&program)
+        .arg(format!("{src}/compiler_session.goose"))
+        .output()
+        .expect("emit native BBP");
+    assert!(
+        result.status.success(),
+        "Goose failed\n{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    // Match the export signatures used in src/goose/child.rs. The header
+    // is generated by Goose and describes this toolchain's slice layout.
+    let abi = fs::read_to_string(&header).expect("read Goose header");
+    assert!(
+        abi.contains("typedef struct { uint8_t *data; int64_t len; } sl_u8;")
+            && abi.contains("void bbp_open(sl_u8 ")
+            && abi.contains("void goose_init(int argc, char **argv);")
+            && abi.contains("void goose_exit(void);"),
+        "unsupported Goose host ABI"
+    );
+
+    let mut build = cc::Build::new();
+    build
+        .include(src)
+        .file(&program)
+        .warnings(false)
+        .opt_level(2)
+        .debug(false);
+    let objects = build.compile_intermediates();
+    fs::rename(&objects[0], object).expect("install Goose object");
+    let main = out.join("bbp-main.c");
+    fs::write(&main,"#include \"bbp.h\"\nint main(int argc, char **argv) { goose_init(argc, argv); goose_exit(); return 0; }\n").expect("write Goose launcher");
+    let mut link = build.get_compiler().to_command();
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        link.arg("-Wl,-stack_size,0x4000000");
+    }
+    assert!(
+        link.arg(&main)
+            .arg(object)
+            .args(["-lm", "-pthread", "-o"])
+            .arg(runner)
+            .status()
+            .expect("link Goose launcher")
+            .success(),
+        "could not link BBP"
+    );
+}
+
+/// Compile the Goose process for native BBP builds only. Its source and
+/// compiler version participate in both Cargo invalidation and the
+/// light-cljs artifact identity. Keep the compiled process in OUT_DIR and
+/// include it in the Rust executable, including for cargo install.
+fn build_bbp() -> Option<[u8; 32]> {
+    if env::var_os("CARGO_FEATURE_GOOSE_MACROS").is_none()
+        || env::var_os("CARGO_FEATURE_V8_MACROS").is_some()
+        || env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32"
+    {
+        return None;
+    }
+    println!("cargo::rustc-cfg=light_bbp");
+    println!("cargo::rustc-cfg=light_native");
+    println!("cargo::rerun-if-env-changed=GOOSE");
+    println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_BINARY");
+    let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let runner = out.join("bbp-runner");
+    let src = "crates/big-boy-pants-js/src";
+    println!("cargo::rerun-if-changed={src}");
+    let mut inputs = Vec::new();
+    collect_files(Path::new(src), &mut inputs);
+    inputs.sort();
+    let mut fingerprint = sha256::Fingerprint::new("big-boy-pants-js compiler session");
+    let telemetry = "src/goose/telemetry.h";
+    println!("cargo::rerun-if-changed={telemetry}");
+    fingerprint.bytes(&fs::read(telemetry).expect("read BBP host telemetry"));
+    for file in inputs {
+        if file.ends_with(".goose") || file.ends_with(".build") || file.ends_with(".h") {
+            fingerprint
+                .text(&file)
+                .bytes(&fs::read(&file).expect("read BBP source"));
+        }
+    }
+    let stamp = out.join("bbp-build-id");
+    if let Some(binary) = env::var_os("LIGHT_CLJS_BBP_BINARY") {
+        let binary = Path::new(&binary);
+        println!("cargo::rerun-if-changed={}", binary.display());
+        let bytes = fs::read(binary).expect("read LIGHT_CLJS_BBP_BINARY");
+        fingerprint.bytes(&bytes);
+        fs::copy(binary, &runner).expect("bundle precompiled BBP runner");
+        fs::write(&stamp, "precompiled").expect("write BBP stamp");
+        return Some(fingerprint.finish());
+    }
+    assert_eq!(
+        env::var_os("HOST"),
+        env::var_os("TARGET"),
+        "Cross-compiling BBP needs LIGHT_CLJS_BBP_BINARY built for the target"
+    );
+    let goose = env::var_os("GOOSE").unwrap_or_else(|| "goose".into());
+    let version = std::process::Command::new(&goose)
+        .arg("version")
+        .output()
+        .expect("BBP requires the Goose compiler on PATH or GOOSE pointing to it");
+    assert!(version.status.success(), "goose version failed");
+    fingerprint.bytes(&version.stdout).bytes(&version.stderr);
+    fingerprint.flag(link_bbp());
+    let key = fingerprint.finish();
+    let hex = sha256::hex(&key);
+    if link_bbp() {
+        let object = out.join("bbp-session.o");
+        if !object.is_file()
+            || !runner.is_file()
+            || fs::read_to_string(&stamp).ok().as_ref() != Some(&hex)
+        {
+            compile_bbp_object(&goose, src, &out, &object, &runner);
+            fs::write(&stamp, hex).expect("write BBP build identity");
+        }
+        cc::Build::new().object(&object).compile("bbp_session");
+        println!("cargo::rustc-cfg=light_bbp_linked");
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+            println!("cargo::rustc-link-arg-bin=light-cljs=-Wl,-stack_size,0x4000000");
+        }
+        return Some(key);
+    }
+    if !runner.is_file() || fs::read_to_string(&stamp).ok().as_ref() != Some(&hex) {
+        let file = out.join(format!("compiler-session{}", env::consts::EXE_SUFFIX));
+        let build = std::process::Command::new(goose)
+            .env("GOOSE_HOME", out.join("goose"))
+            .args(["build", "--offline", "-o"])
+            .arg(&file)
+            .arg(format!("{src}/compiler_session.goose"))
+            .output()
+            .expect("build the BBP runner with Goose");
+        if !build.status.success() {
+            panic!(
+                "Goose build failed\n{}{}",
+                String::from_utf8_lossy(&build.stdout),
+                String::from_utf8_lossy(&build.stderr)
+            );
+        }
+        fs::rename(file, &runner).expect("install BBP runner");
+        fs::write(&stamp, hex).expect("write BBP build identity");
+    }
+    Some(key)
 }
 
 /// The trees and files whose every byte the compiler identity covers: the
@@ -118,7 +381,7 @@ const IDENTITY_INPUTS: [&str; 5] = [
 /// then the enabled features, the profile and optimization level, the
 /// target and the `rustc` version. Any change to a source file, even a
 /// comment, gives another compiler.
-fn compiler_identity() -> [u8; 32] {
+fn compiler_identity(bbp: Option<[u8; 32]>) -> [u8; 32] {
     let mut files = Vec::new();
     for input in IDENTITY_INPUTS {
         println!("cargo::rerun-if-changed={input}");
@@ -126,6 +389,9 @@ fn compiler_identity() -> [u8; 32] {
     }
     files.sort();
     let mut fingerprint = sha256::Fingerprint::new("light-cljs compiler identity");
+    if let Some(engine) = bbp {
+        fingerprint.digest(&engine);
+    }
     fingerprint.count(files.len());
     for file in &files {
         let content = fs::read(file).unwrap_or_else(|error| panic!("read {file}: {error}"));
@@ -636,7 +902,26 @@ fn compiler_hooks(runtime: &str) -> String {
         "    if (!declared.native?.(value)) throw new Error(\"No protocol method \" + key.key + \" defined for this value\"); // interpreterDispatch\n",
         "    return undefined; }; // interpreterDispatch\n",
     );
-    const HOOKS: [(&str, &str, &str); 19] = [
+    const HOOKS: [(&str, &str, &str); 21] = [
+        // Borrowed primitives have neither children nor metadata. A
+        // successful private-brand test cannot become false as a user
+        // getter runs. Negative tests must still be repeated in order.
+        (
+            "        if (object) active.add(v);\n",
+            "",
+            concat!(
+                "        if (v === null || kind === \"boolean\" || kind === \"string\" || kind === \"number\") // bridgeValue\n",
+                "          return [v === null ? \"nil\" : kind === \"boolean\" ? \"bool\" : kind, primitives.get(primitiveKey(v)) ?? null, null, v === null ? undefined : v, undefined]; // bridgeValue\n",
+                "        const bridgeBrand = object && stamped(v); // bridgeValue\n",
+            ),
+        ),
+        // A script host receives an index where the in-process bridge can
+        // send a second reference to the same descriptor array.
+        (
+            "          if (d[5] != null) environments.set(d[5], value);\n",
+            "",
+            "          if (d !== root && d.length > 6) root[6][d[6]][1] = d; // environmentRows\n",
+        ),
         (
             "    let terminal = null;\n    const fail = (category, path) => {\n",
             "    let terminal",
@@ -739,6 +1024,38 @@ fn compiler_hooks(runtime: &str) -> String {
         ),
     ];
     let mut runtime = runtime.to_owned();
+    let visit = runtime
+        .find("      function visit(v, path, depth) {")
+        .unwrap();
+    let end = visit
+        + runtime[visit..]
+            .find("      return visit(value, \"$\", 0);")
+            .unwrap();
+    let body = runtime[visit..end].replace("stamped(v)", "(bridgeBrand || stamped(v))");
+    runtime.replace_range(visit..end, &body);
+    // The evaluator loads the full runtime and can use the class stamps
+    // and dispatch guards to avoid allocating an intermediate seq at each
+    // offset. Keep this out of emitted programs and the slicing manifest.
+    const CHUNKS: &str = "  function chunkNth(chunk, i, fallback = missing) {";
+    assert_eq!(runtime.matches(CHUNKS).count(), 1);
+    let chunks = include_str!("src/compiler_chunks.js")
+        .lines()
+        .map(|line| format!("{line} // compilerChunks\n"))
+        .collect::<String>();
+    runtime.insert_str(runtime.find(CHUNKS).unwrap(), &chunks);
+    const EXPORT: &str = "  return Object.freeze({setDeclarationDemand,";
+    assert_eq!(runtime.matches(EXPORT).count(), 1);
+    let folds = include_str!("src/compiler_folds.js")
+        .lines()
+        .chain(include_str!("src/compiler_maps.js").lines())
+        .map(|line| format!("{line} // compilerFolds\n"))
+        .collect::<String>();
+    runtime.insert_str(runtime.find(EXPORT).unwrap(), &folds);
+    runtime = runtime.replacen(
+        EXPORT,
+        "  return Object.freeze({setDeclarationDemand, compiledCall, compiledFold, compiledNumeric, compiledRange, compiledMapStep, compiledZipmap,",
+        1,
+    );
     for (anchor, before, hook) in HOOKS {
         assert_eq!(
             runtime.matches(anchor).count(),
@@ -850,7 +1167,7 @@ const CLOSE: char = '\u{2}';
 /// (`src/runtime_manifest.rs`) parses the annotated source at run time; the
 /// unit tests of `src/terse.rs` check that these units match it and rename
 /// without capture.
-fn terse_runtime(source: &str) -> String {
+fn terse_runtime(source: &str, out: &Path) -> String {
     assert!(
         !source.contains([OPEN, CLOSE]),
         "src/js_runtime.js must not contain U+0001 or U+0002"
@@ -904,6 +1221,43 @@ fn terse_runtime(source: &str) -> String {
             (tokens, resolution)
         })
         .collect::<Vec<_>>();
+    // The interactive emitter also needs the manifest's binding tables.
+    // Analyze each body here while its tokens are live. Identifier lists
+    // contain no ASCII whitespace, so one tab-separated row per unit keeps
+    // the data small and free of pointer relocations at process startup.
+    let mut facts = String::new();
+    for (range, (tokens, _)) in units.iter().zip(&parsed) {
+        let unit = js_syntax::analyze(source, tokens).unwrap_or_else(|(offset, message)| {
+            panic!("src/js_runtime.js byte {offset}: {message}")
+        });
+        write!(
+            facts,
+            "{}\t{}\t{}",
+            range.start,
+            range.end,
+            u8::from(unit.has_effect_statements)
+        )
+        .unwrap();
+        for names in [
+            unit.declares,
+            unit.references,
+            unit.load_time_calls,
+            unit.load_time_runs,
+            unit.assigns,
+            unit.call_time_assigns,
+            unit.load_time_appends,
+        ] {
+            assert!(
+                names
+                    .iter()
+                    .all(|name| !name.is_empty() && !name.bytes().any(|b| b.is_ascii_whitespace()))
+            );
+            facts.push('\t');
+            facts.push_str(&names.join(" "));
+        }
+        facts.push('\n');
+    }
+    fs::write(out.join("runtime-facts.tsv"), facts).expect("write runtime body analysis");
     let bindings = parsed
         .iter()
         .flat_map(|(_, resolution)| {

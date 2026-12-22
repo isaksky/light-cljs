@@ -1,4 +1,7 @@
 import std;
+import .bigint;
+import .buffers;
+import .uri;
 import .source_vm;
 import .array_callbacks;
 import .array_methods;
@@ -231,11 +234,19 @@ enum Builtin {
     DatePrototypeSetTime, DatePrototypeSetMilliseconds, DatePrototypeSetUTCMilliseconds, DatePrototypeSetSeconds, DatePrototypeSetUTCSeconds,
     DatePrototypeSetMinutes, DatePrototypeSetUTCMinutes, DatePrototypeSetHours, DatePrototypeSetUTCHours, DatePrototypeSetDate, DatePrototypeSetUTCDate,
     DatePrototypeSetMonth, DatePrototypeSetUTCMonth, DatePrototypeSetYear, DatePrototypeSetFullYear, DatePrototypeSetUTCFullYear, DatePrototypeToJSON,
+    JsonParse, JsonStringify,
+    Promise, PromiseResolve, PromiseReject, PromiseThen, PromiseCatch, PromiseFinally, ResolveCapability, RejectCapability,
+    PromiseAll, PromiseAllSettled, PromiseRace, PromiseAny, PromiseWithResolvers, PromiseTry,
+    BigIntFunction, BigIntAsIntN, BigIntAsUintN, BigIntValueOf, BigIntToString, BigIntToLocaleString,
+    ArrayBuffer, DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, BufferIsView, BufferSlice, BufferByteLength, DataBuffer, DataByteLength, DataByteOffset, TypedBuffer, TypedByteLength, TypedByteOffset, TypedLength, TypedSet, TypedSlice, TypedSubarray, DataGetInt8, DataSetInt8, DataGetUint8, DataSetUint8, DataGetInt16, DataSetInt16, DataGetUint16, DataSetUint16, DataGetInt32, DataSetInt32, DataGetUint32, DataSetUint32, DataGetFloat32, DataSetFloat32, DataGetFloat64, DataSetFloat64, DataGetBigInt64, DataSetBigInt64, DataGetBigUint64, DataSetBigUint64,
+    EncodeURI, EncodeURIComponent, DecodeURI, DecodeURIComponent, Escape, Unescape, RegExpEscape,
+    DateParse, DatePrototypeToString, DatePrototypeToDateString, DatePrototypeToTimeString, DatePrototypeToUTCString,
+    AsyncIteratorIdentity, AsyncGeneratorNext, AsyncGeneratorReturn, AsyncGeneratorThrow,
 }
 // A built-in's code (its position here, a node's `function`), its `name`,
 // its `length` and its conversion plan (coerce.goose; plan::None for none).
 struct BuiltinInfo { which: Builtin, name: u8[..32], length: u8 = 0, plan: u8 = 0 }
-let BUILTINS: BuiltinInfo[381] = [
+let BUILTINS: BuiltinInfo[465] = [
     BuiltinInfo { which: Builtin.MacroReaderFunction, name: "macroReaderFunction", length: 1 }, BuiltinInfo { which: Builtin.Inc, name: "inc", length: 1 },
     BuiltinInfo { which: Builtin.Mapv, name: "mapv", length: 2 }, BuiltinInfo { which: Builtin.Vec, name: "vec", length: 1 }, BuiltinInfo { which: Builtin.Into, name: "into", length: 2 },
     BuiltinInfo { which: Builtin.Gensym, name: "gensym" }, BuiltinInfo { which: Builtin.SharedIncrement, name: "sharedIncrement" }, BuiltinInfo { which: Builtin.SharedRead, name: "sharedRead" },
@@ -489,6 +500,90 @@ let BUILTINS: BuiltinInfo[381] = [
     BuiltinInfo { which: Builtin.DatePrototypeSetYear, name: "setYear", length: 1 },
     BuiltinInfo { which: Builtin.DatePrototypeSetFullYear, name: "setFullYear", length: 3 }, BuiltinInfo { which: Builtin.DatePrototypeSetUTCFullYear, name: "setUTCFullYear", length: 3 },
     BuiltinInfo { which: Builtin.DatePrototypeToJSON, name: "toJSON", length: 1 },
+    BuiltinInfo { which: Builtin.JsonParse, name: "parse", length: 2 },
+    BuiltinInfo { which: Builtin.JsonStringify, name: "stringify", length: 3 },
+    BuiltinInfo { which: Builtin.Promise, name: "Promise", length: 1 },
+    BuiltinInfo { which: Builtin.PromiseResolve, name: "resolve", length: 1 },
+    BuiltinInfo { which: Builtin.PromiseReject, name: "reject", length: 1 },
+    BuiltinInfo { which: Builtin.PromiseThen, name: "then", length: 2 },
+    BuiltinInfo { which: Builtin.PromiseCatch, name: "catch", length: 1 },
+    BuiltinInfo { which: Builtin.PromiseFinally, name: "finally", length: 1 },
+    BuiltinInfo { which: Builtin.ResolveCapability, name: "", length: 1 },
+    BuiltinInfo { which: Builtin.RejectCapability, name: "", length: 1 },
+    BuiltinInfo { which: Builtin.PromiseAll, name: "all", length: 1 },
+    BuiltinInfo { which: Builtin.PromiseAllSettled, name: "allSettled", length: 1 },
+    BuiltinInfo { which: Builtin.PromiseRace, name: "race", length: 1 },
+    BuiltinInfo { which: Builtin.PromiseAny, name: "any", length: 1 },
+    BuiltinInfo { which: Builtin.PromiseWithResolvers, name: "withResolvers", length: 0 },
+    BuiltinInfo { which: Builtin.PromiseTry, name: "try", length: 1 },
+    BuiltinInfo { which: Builtin.BigIntFunction, name: "BigInt", length: 1, plan: plan::BigInt },
+    BuiltinInfo { which: Builtin.BigIntAsIntN, name: "asIntN", length: 2, plan: plan::BigWidth },
+    BuiltinInfo { which: Builtin.BigIntAsUintN, name: "asUintN", length: 2, plan: plan::BigWidth },
+    BuiltinInfo { which: Builtin.BigIntValueOf, name: "valueOf" },
+    BuiltinInfo { which: Builtin.BigIntToString, name: "toString", length: 1, plan: plan::BigRadix },
+    BuiltinInfo { which: Builtin.BigIntToLocaleString, name: "toLocaleString" },
+    BuiltinInfo { which: Builtin.ArrayBuffer, name: "ArrayBuffer", length: 1, plan: plan::Number },
+    BuiltinInfo { which: Builtin.DataView, name: "DataView", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.Int8Array, name: "Int8Array", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.Uint8Array, name: "Uint8Array", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.Uint8ClampedArray, name: "Uint8ClampedArray", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.Int16Array, name: "Int16Array", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.Uint16Array, name: "Uint16Array", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.Int32Array, name: "Int32Array", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.Uint32Array, name: "Uint32Array", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.Float32Array, name: "Float32Array", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.Float64Array, name: "Float64Array", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.BigInt64Array, name: "BigInt64Array", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.BigUint64Array, name: "BigUint64Array", length: 3, plan: plan::BinaryView },
+    BuiltinInfo { which: Builtin.BufferIsView, name: "isView", length: 1 },
+    BuiltinInfo { which: Builtin.BufferSlice, name: "slice", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.BufferByteLength, name: "get byteLength" },
+    BuiltinInfo { which: Builtin.DataBuffer, name: "get buffer" },
+    BuiltinInfo { which: Builtin.DataByteLength, name: "get byteLength" },
+    BuiltinInfo { which: Builtin.DataByteOffset, name: "get byteOffset" },
+    BuiltinInfo { which: Builtin.TypedBuffer, name: "get buffer" },
+    BuiltinInfo { which: Builtin.TypedByteLength, name: "get byteLength" },
+    BuiltinInfo { which: Builtin.TypedByteOffset, name: "get byteOffset" },
+    BuiltinInfo { which: Builtin.TypedLength, name: "get length" },
+    BuiltinInfo { which: Builtin.TypedSet, name: "set", length: 1, plan: plan::TypedSet },
+    BuiltinInfo { which: Builtin.TypedSlice, name: "slice", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.TypedSubarray, name: "subarray", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.DataGetInt8, name: "getInt8", length: 1, plan: plan::OneNumber },
+    BuiltinInfo { which: Builtin.DataSetInt8, name: "setInt8", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.DataGetUint8, name: "getUint8", length: 1, plan: plan::OneNumber },
+    BuiltinInfo { which: Builtin.DataSetUint8, name: "setUint8", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.DataGetInt16, name: "getInt16", length: 1, plan: plan::OneNumber },
+    BuiltinInfo { which: Builtin.DataSetInt16, name: "setInt16", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.DataGetUint16, name: "getUint16", length: 1, plan: plan::OneNumber },
+    BuiltinInfo { which: Builtin.DataSetUint16, name: "setUint16", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.DataGetInt32, name: "getInt32", length: 1, plan: plan::OneNumber },
+    BuiltinInfo { which: Builtin.DataSetInt32, name: "setInt32", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.DataGetUint32, name: "getUint32", length: 1, plan: plan::OneNumber },
+    BuiltinInfo { which: Builtin.DataSetUint32, name: "setUint32", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.DataGetFloat32, name: "getFloat32", length: 1, plan: plan::OneNumber },
+    BuiltinInfo { which: Builtin.DataSetFloat32, name: "setFloat32", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.DataGetFloat64, name: "getFloat64", length: 1, plan: plan::OneNumber },
+    BuiltinInfo { which: Builtin.DataSetFloat64, name: "setFloat64", length: 2, plan: plan::TwoNumbers },
+    BuiltinInfo { which: Builtin.DataGetBigInt64, name: "getBigInt64", length: 1, plan: plan::OneNumber },
+    BuiltinInfo { which: Builtin.DataSetBigInt64, name: "setBigInt64", length: 2, plan: plan::BinaryBig },
+    BuiltinInfo { which: Builtin.DataGetBigUint64, name: "getBigUint64", length: 1, plan: plan::OneNumber },
+    BuiltinInfo { which: Builtin.DataSetBigUint64, name: "setBigUint64", length: 2, plan: plan::BinaryBig },
+    BuiltinInfo { which: Builtin.EncodeURI, name: "encodeURI", length: 1, plan: plan::OneString },
+    BuiltinInfo { which: Builtin.EncodeURIComponent, name: "encodeURIComponent", length: 1, plan: plan::OneString },
+    BuiltinInfo { which: Builtin.DecodeURI, name: "decodeURI", length: 1, plan: plan::OneString },
+    BuiltinInfo { which: Builtin.DecodeURIComponent, name: "decodeURIComponent", length: 1, plan: plan::OneString },
+    BuiltinInfo { which: Builtin.Escape, name: "escape", length: 1, plan: plan::OneString },
+    BuiltinInfo { which: Builtin.Unescape, name: "unescape", length: 1, plan: plan::OneString },
+    BuiltinInfo { which: Builtin.RegExpEscape, name: "escape", length: 1 },
+    BuiltinInfo { which: Builtin.DateParse, name: "parse", length: 1, plan: plan::OneString },
+    BuiltinInfo { which: Builtin.DatePrototypeToString, name: "toString" },
+    BuiltinInfo { which: Builtin.DatePrototypeToDateString, name: "toDateString" },
+    BuiltinInfo { which: Builtin.DatePrototypeToTimeString, name: "toTimeString" },
+    BuiltinInfo { which: Builtin.DatePrototypeToUTCString, name: "toUTCString" },
+    BuiltinInfo { which: Builtin.AsyncIteratorIdentity, name: "[Symbol.asyncIterator]" },
+    BuiltinInfo { which: Builtin.AsyncGeneratorNext, name: "next", length: 1 },
+    BuiltinInfo { which: Builtin.AsyncGeneratorReturn, name: "return", length: 1 },
+    BuiltinInfo { which: Builtin.AsyncGeneratorThrow, name: "throw", length: 1 },
 ];
 // The fixed rows (realm_row). The error types are indexed as ERROR_NAMES:
 // Error, its six native subclasses, and QuickJS's InternalError (the stack
@@ -507,6 +602,7 @@ inline fn error_constructor_row(t: i64) -> i64 { return 15 + t; }
 inline fn iterator_prototype_row() -> i64 { return 23; }
 inline fn generator_prototype_row() -> i64 { return 24; }
 inline fn promise_prototype_row() -> i64 { return 25; }
+inline fn promise_row() -> i64 { return fixed_rows() + 313; }
 // The primitive wrappers (light-cljs-832), indexed as WRAPPER_NAMES:
 // %Number.prototype%, %String.prototype% and %Boolean.prototype%, which are
 // themselves wrapper objects (node_kind::Wrapper) of +0, "" and false, then the three
@@ -571,7 +667,16 @@ inline fn regexp_string_iterator_prototype_row() -> i64 { return 51; }
 // %Date.prototype% (light-cljs-940; date.goose), an ordinary object
 // inheriting %Object.prototype%, not a Date (ECMAScript 21.4.4).
 inline fn date_prototype_row() -> i64 { return 52; }
-inline fn fixed_rows() -> i64 { return 53; }
+inline fn json_row() -> i64 { return 53; }
+inline fn bigint_prototype_row() -> i64 { return 54; }
+inline fn bigint_row() -> i64 { return fixed_rows() + 325; }
+inline fn buffer_row() -> i64 { return fixed_rows() + 331; }
+inline fn buffer_prototype_row() -> i64 { return 55; }
+inline fn typed_prototype_row() -> i64 { return 56; }
+inline fn view_prototype_row(t: i64) -> i64 { return 57 + t; }
+inline fn async_iterator_row() -> i64 { return view_prototype_row(element_type::Count); }
+inline fn async_generator_row() -> i64 { return async_iterator_row() + 1; }
+inline fn fixed_rows() -> i64 { return async_generator_row() + 1; }
 struct Name { text: u8[..24] }
 let FUNCTION_KIND_TAGS: Name[3] = [Name { text: "GeneratorFunction" }, Name { text: "AsyncFunction" }, Name { text: "AsyncGeneratorFunction" }];
 // The function_kind:: of closure o's code, -1 for an ordinary function.
@@ -610,7 +715,7 @@ let ERROR_BUILTINS: Builtin[8] = [Builtin.Error, Builtin.EvalError, Builtin.Rang
 // row function (symbol_row, proxy_row), so a fixed row added before them
 // moves it with them.
 struct Method { which: Builtin, holder: i64 }
-let REALM_FUNCTIONS: Method[311] = [
+let REALM_FUNCTIONS: Method[393] = [
     Method { which: Builtin.FunctionPrototypeCall, holder: 2 },
     Method { which: Builtin.ObjectGetPrototypeOf, holder: 12 }, Method { which: Builtin.ObjectIs, holder: 12 }, Method { which: Builtin.ObjectHasOwn, holder: 12 },
     Method { which: Builtin.ObjectPrototypeHasOwnProperty, holder: 1 }, Method { which: Builtin.ObjectPrototypeValueOf, holder: 1 }, Method { which: Builtin.ObjectPrototypeToString, holder: 1 },
@@ -821,7 +926,7 @@ let REALM_FUNCTIONS: Method[311] = [
     Method { which: Builtin.RegExpPrototypeSplit, holder: regexp_prototype_row() },
     Method { which: Builtin.RegExpStringIteratorPrototypeNext, holder: regexp_string_iterator_prototype_row() },
     // The global Date (light-cljs-940; date.goose), row date_row(), its
-    // statics now and UTC (parse is pending for light-cljs-941), then
+    // statics now and UTC, then
     // Date.prototype's methods in QuickJS's order; its string formats are
     // pending (light-cljs-941) and @@toPrimitive is keyed by the symbol.
     Method { which: Builtin.Date, holder: 0 },
@@ -847,6 +952,87 @@ let REALM_FUNCTIONS: Method[311] = [
     Method { which: Builtin.DatePrototypeSetYear, holder: date_prototype_row() },
     Method { which: Builtin.DatePrototypeSetFullYear, holder: date_prototype_row() }, Method { which: Builtin.DatePrototypeSetUTCFullYear, holder: date_prototype_row() },
     Method { which: Builtin.DatePrototypeToJSON, holder: date_prototype_row() },
+    Method { which: Builtin.JsonParse, holder: json_row() }, Method { which: Builtin.JsonStringify, holder: json_row() },
+    Method { which: Builtin.Promise, holder: global_row() },
+    Method { which: Builtin.PromiseResolve, holder: promise_row() },
+    Method { which: Builtin.PromiseReject, holder: promise_row() },
+    Method { which: Builtin.PromiseThen, holder: promise_prototype_row() },
+    Method { which: Builtin.PromiseCatch, holder: promise_prototype_row() },
+    Method { which: Builtin.PromiseFinally, holder: promise_prototype_row() },
+    Method { which: Builtin.PromiseAll, holder: promise_row() },
+    Method { which: Builtin.PromiseAllSettled, holder: promise_row() },
+    Method { which: Builtin.PromiseRace, holder: promise_row() },
+    Method { which: Builtin.PromiseAny, holder: promise_row() },
+    Method { which: Builtin.PromiseWithResolvers, holder: promise_row() },
+    Method { which: Builtin.PromiseTry, holder: promise_row() },
+    Method { which: Builtin.BigIntFunction, holder: global_row() },
+    Method { which: Builtin.BigIntAsIntN, holder: bigint_row() },
+    Method { which: Builtin.BigIntAsUintN, holder: bigint_row() },
+    Method { which: Builtin.BigIntValueOf, holder: bigint_prototype_row() },
+    Method { which: Builtin.BigIntToString, holder: bigint_prototype_row() },
+    Method { which: Builtin.BigIntToLocaleString, holder: bigint_prototype_row() },
+    Method { which: Builtin.ArrayBuffer, holder: global_row() },
+    Method { which: Builtin.DataView, holder: global_row() },
+    Method { which: Builtin.Int8Array, holder: global_row() },
+    Method { which: Builtin.Uint8Array, holder: global_row() },
+    Method { which: Builtin.Uint8ClampedArray, holder: global_row() },
+    Method { which: Builtin.Int16Array, holder: global_row() },
+    Method { which: Builtin.Uint16Array, holder: global_row() },
+    Method { which: Builtin.Int32Array, holder: global_row() },
+    Method { which: Builtin.Uint32Array, holder: global_row() },
+    Method { which: Builtin.Float32Array, holder: global_row() },
+    Method { which: Builtin.Float64Array, holder: global_row() },
+    Method { which: Builtin.BigInt64Array, holder: global_row() },
+    Method { which: Builtin.BigUint64Array, holder: global_row() },
+    Method { which: Builtin.BufferIsView, holder: buffer_row() },
+    Method { which: Builtin.BufferSlice, holder: buffer_prototype_row() },
+    Method { which: Builtin.BufferByteLength, holder: buffer_prototype_row() },
+    Method { which: Builtin.DataBuffer, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataByteLength, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataByteOffset, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.TypedBuffer, holder: typed_prototype_row() },
+    Method { which: Builtin.TypedByteLength, holder: typed_prototype_row() },
+    Method { which: Builtin.TypedByteOffset, holder: typed_prototype_row() },
+    Method { which: Builtin.TypedLength, holder: typed_prototype_row() },
+    Method { which: Builtin.TypedSet, holder: typed_prototype_row() },
+    Method { which: Builtin.TypedSlice, holder: typed_prototype_row() },
+    Method { which: Builtin.TypedSubarray, holder: typed_prototype_row() },
+    Method { which: Builtin.DataGetInt8, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataSetInt8, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataGetUint8, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataSetUint8, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataGetInt16, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataSetInt16, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataGetUint16, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataSetUint16, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataGetInt32, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataSetInt32, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataGetUint32, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataSetUint32, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataGetFloat32, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataSetFloat32, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataGetFloat64, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataSetFloat64, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataGetBigInt64, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataSetBigInt64, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataGetBigUint64, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.DataSetBigUint64, holder: view_prototype_row(element_type::Data) },
+    Method { which: Builtin.EncodeURI, holder: global_row() },
+    Method { which: Builtin.EncodeURIComponent, holder: global_row() },
+    Method { which: Builtin.DecodeURI, holder: global_row() },
+    Method { which: Builtin.DecodeURIComponent, holder: global_row() },
+    Method { which: Builtin.Escape, holder: global_row() },
+    Method { which: Builtin.Unescape, holder: global_row() },
+    Method { which: Builtin.RegExpEscape, holder: regexp_row() },
+    Method { which: Builtin.DateParse, holder: date_row() },
+    Method { which: Builtin.DatePrototypeToString, holder: date_prototype_row() },
+    Method { which: Builtin.DatePrototypeToDateString, holder: date_prototype_row() },
+    Method { which: Builtin.DatePrototypeToTimeString, holder: date_prototype_row() },
+    Method { which: Builtin.DatePrototypeToUTCString, holder: date_prototype_row() },
+    Method { which: Builtin.AsyncIteratorIdentity, holder: async_iterator_row() },
+    Method { which: Builtin.AsyncGeneratorNext, holder: async_generator_row() },
+    Method { which: Builtin.AsyncGeneratorReturn, holder: async_generator_row() },
+    Method { which: Builtin.AsyncGeneratorThrow, holder: async_generator_row() },
 ];
 // cljs.core's ExceptionInfo.prototype (light-cljs-872), after the
 // REALM_FUNCTIONS: an ordinary object inheriting %Error.prototype%, the
@@ -903,7 +1089,7 @@ inline fn date_row() -> i64 { return fixed_rows() + 269; }
 // A pending property of the fixed row `holder`: a name, or with `symbol`
 // >= 0 a well-known symbol (export_well_known_symbol).
 struct PendingName { holder: i64, key: u8[..32], symbol: i64 = -1 }
-let PENDING: PendingName[77] = [
+let PENDING: PendingName[44] = [
     // Object.prototype
     // Array.prototype
 
@@ -924,31 +1110,24 @@ let PENDING: PendingName[77] = [
     PendingName { holder: 23, key: "find" }, PendingName { holder: 23, key: "flatMap" }, PendingName { holder: 23, key: "forEach" }, PendingName { holder: 23, key: "map" },
     PendingName { holder: 23, key: "reduce" }, PendingName { holder: 23, key: "some" }, PendingName { holder: 23, key: "take" }, PendingName { holder: 23, key: "toArray" },
     PendingName { holder: 23, key: "", symbol: 4 }, PendingName { holder: 24, key: "constructor" },
-    PendingName { holder: 25, key: "constructor" }, PendingName { holder: 25, key: "then" }, PendingName { holder: 25, key: "catch" }, PendingName { holder: 25, key: "finally" },
     // Array
     PendingName { holder: 14, key: "fromAsync" },
     // The global object's other standard names.
-    PendingName { holder: 0, key: "AggregateError" }, PendingName { holder: 0, key: "ArrayBuffer" }, PendingName { holder: 0, key: "Atomics" }, PendingName { holder: 0, key: "BigInt" },
-    PendingName { holder: 0, key: "BigInt64Array" }, PendingName { holder: 0, key: "BigUint64Array" }, PendingName { holder: 0, key: "DataView" },
-    PendingName { holder: 0, key: "FinalizationRegistry" }, PendingName { holder: 0, key: "Float32Array" }, PendingName { holder: 0, key: "Float64Array" },
-    // Date.parse and Date.prototype's string formats (light-cljs-941; the
-    // locale forms are Intl.DateTimeFormat's, light-cljs-774).
-    PendingName { holder: date_row(), key: "parse" }, PendingName { holder: date_prototype_row(), key: "toString" },
-    PendingName { holder: date_prototype_row(), key: "toUTCString" }, PendingName { holder: date_prototype_row(), key: "toGMTString" },
-    PendingName { holder: date_prototype_row(), key: "toDateString" }, PendingName { holder: date_prototype_row(), key: "toTimeString" },
+    PendingName { holder: 0, key: "AggregateError" }, PendingName { holder: 0, key: "Atomics" },
+
+    PendingName { holder: 0, key: "FinalizationRegistry" },
+    // The locale forms use Intl.DateTimeFormat (light-cljs-774).
+
     PendingName { holder: date_prototype_row(), key: "toLocaleString" }, PendingName { holder: date_prototype_row(), key: "toLocaleDateString" },
     PendingName { holder: date_prototype_row(), key: "toLocaleTimeString" },
-    PendingName { holder: 0, key: "Int8Array" }, PendingName { holder: 0, key: "Int16Array" }, PendingName { holder: 0, key: "Int32Array" }, PendingName { holder: 0, key: "Iterator" },
+    PendingName { holder: 0, key: "Iterator" },
     // Intl (ECMA-402; the Intl area, light-cljs-774), a global of both oracles:
     // a read fails by name rather than as an undefined global (light-cljs-940).
     PendingName { holder: 0, key: "Intl" },
-    PendingName { holder: 0, key: "JSON" },
-    PendingName { holder: 0, key: "Promise" },
     PendingName { holder: 0, key: "SharedArrayBuffer" },
-    PendingName { holder: 0, key: "Uint8Array" }, PendingName { holder: 0, key: "Uint8ClampedArray" }, PendingName { holder: 0, key: "Uint16Array" }, PendingName { holder: 0, key: "Uint32Array" },
-    PendingName { holder: 0, key: "WeakRef" }, PendingName { holder: 0, key: "decodeURI" },
-    PendingName { holder: 0, key: "decodeURIComponent" }, PendingName { holder: 0, key: "encodeURI" }, PendingName { holder: 0, key: "encodeURIComponent" }, PendingName { holder: 0, key: "escape" },
-    PendingName { holder: 0, key: "unescape" },
+
+    PendingName { holder: 0, key: "WeakRef" },
+
     // %Number.prototype% (light-cljs-832; the core-builtins area makes
     // them, light-cljs-767; Number's statics are light-cljs-900's).
     PendingName { holder: 26, key: "toLocaleString" },
@@ -960,7 +1139,7 @@ let PENDING: PendingName[77] = [
     // are light-cljs-770's eighth child's (exec and test are
     // light-cljs-933's, @@replace light-cljs-934's, the other symbol
     // methods light-cljs-937's).
-    PendingName { holder: regexp_row(), key: "escape" },
+
     PendingName { holder: regexp_prototype_row(), key: "compile" },
     // Map, Set and their prototypes: Map.groupBy, getOrInsert,
     // getOrInsertComputed and the Set methods that take another set are
@@ -1041,6 +1220,8 @@ fn code(b: Builtin) -> u32 {
     for e, i in BUILTINS { if e.which == b { return i as u32; } }
     abort("builtin is not in BUILTINS"); return 0;
 }
+// The image already stores the index. Check it before reading the table.
+inline fn builtin_code_is(c: u32, b: Builtin) -> bool { return c < BUILTINS.len && BUILTINS[c].which == b; }
 inline fn builtin_count() -> i64 { return BUILTINS.len; }
 // The Builtin of built-in function object o (node_kind::Builtin); its code was checked
 // when the row was made or restored (snapshot::validate).
@@ -1095,7 +1276,7 @@ fn kind_prototype(heap: const Heap&, o: i64) -> Value {
 fn wrapper_type(v: Value) -> i64 { return match v { Number => 0, String => 1, Bool => 2, _ => -1 }; }
 // The realm's prototype for primitive v's wrapper (ToObject's), Null for a
 // primitive without one: a symbol's is %Symbol.prototype% (light-cljs-885).
-fn primitive_prototype(v: Value) -> Value { if v.is_symbol() { return object(symbol_prototype_row()); } let t = wrapper_type(v); return if t < 0 { Value.Null } else { object(wrapper_prototype_row(t)) }; }
+fn primitive_prototype(v: Value) -> Value { if v.is_symbol() { return object(symbol_prototype_row()); } if v.is_bigint() { return object(bigint_prototype_row()); } let t = wrapper_type(v); return if t < 0 { Value.Null } else { object(wrapper_prototype_row(t)) }; }
 // Whether node o is a realm row: the image owner made it in initialize.
 inline fn realm_row(o: i64) -> bool { return o >= 0 && o < realm_nodes(); }
 // Whether a compiler job reads node o through its prototype chain although
@@ -1133,9 +1314,10 @@ fn realm_valid(nodes: const Node[:], accessors: const Pair[:], global: Value, ca
     let iterator_prototypes: i64[] = [array_iterator_prototype_row(), string_iterator_prototype_row(), map_iterator_prototype_row(), set_iterator_prototype_row(), regexp_string_iterator_prototype_row()];
     for o in iterator_prototypes { if nodes[o].kind != node_kind::Object || !nodes[o].proto.is_object() || nodes[o].proto.id() != iterator_prototype_row() { return false; } }
     // Symbol.prototype is an ordinary object (light-cljs-885).
+    if nodes[bigint_prototype_row()].kind != node_kind::Object || nodes[bigint_prototype_row()].proto != object(object_prototype_row()) { return false; }
     if nodes[symbol_prototype_row()].kind != node_kind::Object || !nodes[symbol_prototype_row()].proto.is_object() || nodes[symbol_prototype_row()].proto.id() != object_prototype_row() { return false; }
     // Reflect (light-cljs-851) and Math (light-cljs-901) are ordinary objects.
-    for o in [reflect_row(), math_row()] { if nodes[o].kind != node_kind::Object || !nodes[o].proto.is_object() || nodes[o].proto.id() != object_prototype_row() { return false; } }
+    for o in [reflect_row(), math_row(), json_row()] { if nodes[o].kind != node_kind::Object || !nodes[o].proto.is_object() || nodes[o].proto.id() != object_prototype_row() { return false; } }
     // RegExp.prototype (light-cljs-932) is an ordinary object; the RegExp
     // template is shape-mode with `lastIndex` 0 alone, no elements and no
     // prototype, since every RegExp takes its shape (new_regexp).
@@ -1145,6 +1327,11 @@ fn realm_valid(nodes: const Node[:], accessors: const Pair[:], global: Value, ca
     // %WeakMap.prototype% and %WeakSet.prototype% (light-cljs-945), and
     // %Date.prototype% (light-cljs-940), are ordinary objects.
     for o in [map_prototype_row(), set_prototype_row(), weak_map_prototype_row(), weak_set_prototype_row(), date_prototype_row()] { if nodes[o].kind != node_kind::Object || !nodes[o].proto.is_object() || nodes[o].proto.id() != object_prototype_row() { return false; } }
+    for i in (view_prototype_row(element_type::Count) - buffer_prototype_row()) {
+        let o = buffer_prototype_row() + i;
+        let p = if o <= view_prototype_row(element_type::Data) { object_prototype_row() } else { typed_prototype_row() };
+        if nodes[o].kind != node_kind::Object || !nodes[o].proto.is_object() || nodes[o].proto.id() != p { return false; }
+    }
     // The arguments templates (light-cljs-854): shape-mode, three properties,
     // no elements, `length` 0 and @@iterator %Array.prototype.values%.
     for mapped in [false, true] {
@@ -1155,9 +1342,13 @@ fn realm_valid(nodes: const Node[:], accessors: const Pair[:], global: Value, ca
     // Its prototype and properties are JavaScript's to change (an unprotected
     // job may delete or add names), so only its kind is layout.
     if nodes[array_unscopables_row()].kind != node_kind::Object { return false; }
+    if nodes[async_iterator_row()].kind != node_kind::Object ||
+        nodes[async_iterator_row()].proto != object(object_prototype_row()) ||
+        nodes[async_generator_row()].kind != node_kind::Object ||
+        nodes[async_generator_row()].proto != object(async_iterator_row()) { return false; }
     // %GeneratorFunction.prototype% and its siblings (light-cljs-857).
     for k in FUNCTION_KIND_TAGS.len { let n .= nodes[function_kind_prototype_row(k)]; if n.kind != node_kind::Object || !n.proto.is_object() || n.proto.id() != function_prototype_row() { return false; } }
-    for m, j in REALM_FUNCTIONS { let o = fixed_rows() + j; if nodes[o].kind != node_kind::Builtin || nodes[o].function != code(m.which) || m.which == Builtin.FunctionPrototypeCall && (!call.is_object() || call.id() != o) { return false; } }
+    for m, j in REALM_FUNCTIONS { let o = fixed_rows() + j; if nodes[o].kind != node_kind::Builtin || !builtin_code_is(nodes[o].function, m.which) || m.which == Builtin.FunctionPrototypeCall && (!call.is_object() || call.id() != o) { return false; } }
     // Object.prototype's `__proto__` pair (light-cljs-883) holds its getter and setter.
     let pp .= accessors[proto_pair()]; let getter = realm_function_row(Builtin.ObjectPrototypeProtoGetter); let setter = realm_function_row(Builtin.ObjectPrototypeProtoSetter);
     if !pp.get.is_object() || pp.get.id() != getter || !pp.set.is_object() || pp.set.id() != setter { return false; }
@@ -1211,6 +1402,13 @@ fn build_realm(heap: Heap&) -> bool {
     rows.push(Node { kind: node_kind::Object, proto: object(object_prototype_row()) }); rows.push(Node { kind: node_kind::Object, proto: object(object_prototype_row()) });
     rows.push(Node { kind: node_kind::Object, proto: object(iterator_prototype_row()) });
     rows.push(Node { kind: node_kind::Object, proto: object(object_prototype_row()) });
+    rows.push(Node { kind: node_kind::Object, proto: object(object_prototype_row()) });
+    rows.push(Node { kind: node_kind::Object, proto: object(object_prototype_row()) });
+    rows.push(Node { kind: node_kind::Object, proto: object(object_prototype_row()) });
+    rows.push(Node { kind: node_kind::Object, proto: object(object_prototype_row()) });
+    for t in element_type::Count { rows.push(Node { kind: node_kind::Object, proto: object(if t == element_type::Data { object_prototype_row() } else { typed_prototype_row() }) }); }
+    rows.push(Node { kind: node_kind::Object, proto: object(object_prototype_row()) });
+    rows.push(Node { kind: node_kind::Object, proto: object(async_iterator_row()) });
     assert(rows.len == fixed_rows());
     for m in REALM_FUNCTIONS { rows.push(Node { kind: node_kind::Builtin, function: code(m.which) }); }
     rows.push(Node { kind: node_kind::Object, proto: object(error_prototype_row(0)) });
@@ -1232,6 +1430,10 @@ fn build_realm(heap: Heap&) -> bool {
     }
     var thrower_pair = Value.Undefined;
     for m, j in REALM_FUNCTIONS {
+        if m.which == Builtin.AsyncIteratorIdentity {
+            if !add_own(heap, m.holder, Value.Symbol { s: well_known::AsyncIterator }, object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; }
+            continue;
+        }
         if m.which == Builtin.IteratorPrototypeIterator || m.which == Builtin.StringPrototypeIterator { if !add_own(heap, m.holder, Value.Symbol { s: well_known::Iterator }, object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; } continue; }
         // Non-writable, non-enumerable, non-configurable (ECMAScript 20.2.3.6).
         if m.which == Builtin.FunctionPrototypeHasInstance { if !add_own(heap, m.holder, Value.Symbol { s: well_known::HasInstance }, object(fixed_rows() + j), 0) { return false; } continue; }
@@ -1278,7 +1480,7 @@ fn build_realm(heap: Heap&) -> bool {
         // %RegExp.prototype%'s getters and RegExp[@@species] (light-cljs-932;
         // ECMAScript 22.2.6 and 22.2.5.2): accessors with no setter,
         // configurable, each keyed by its function's name after "get ".
-        if regexp_accessor(m.which) {
+        if regexp_accessor(m.which) || binary_accessor(m.which) {
             let a = add_accessor(heap, Pair { get: object(fixed_rows() + j) });
             if a < 0 { if heap.fault == Fault.None { memory(heap); } return false; }
             let k: Value = if m.which == Builtin.RegExpSpecies { Value.Symbol { s: well_known::Species } } else { key_named(heap, BUILTINS[code(m.which)].name[4..]) };
@@ -1338,6 +1540,8 @@ fn build_realm(heap: Heap&) -> bool {
     // configurable only (ECMAScript 23.1.3.41).
     for n in UNSCOPABLE_NAMES { if !realm_value(heap, array_unscopables_row(), n.text, boolean(true), attr_writable() | attr_enumerable() | attr_configurable()) { return false; } }
     if !add_own(heap, array_prototype_row(), Value.Symbol { s: well_known::Unscopables }, object(array_unscopables_row()), attr_configurable()) { return false; }
+    // Annex B toGMTString is the same function, including its name.
+    if !realm_value(heap, date_prototype_row(), "toGMTString", object(realm_function_row(Builtin.DatePrototypeToUTCString)), attr_writable() | attr_configurable()) { return false; }
     // Annex B trim aliases share their function objects and canonical names.
     if !realm_value(heap, wrapper_prototype_row(1), "trimLeft", object(realm_function_row(Builtin.StringPrototypeTrimStart)), attr_writable() | attr_configurable())
         || !realm_value(heap, wrapper_prototype_row(1), "trimRight", object(realm_function_row(Builtin.StringPrototypeTrimEnd)), attr_writable() | attr_configurable()) { return false; }
@@ -1353,12 +1557,16 @@ fn build_realm(heap: Heap&) -> bool {
     // %ArrayIteratorPrototype%[@@toStringTag] and %StringIteratorPrototype%[@@toStringTag].
     if !add_own(heap, array_iterator_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Array Iterator"), attr_configurable()) || !add_own(heap, string_iterator_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "String Iterator"), attr_configurable()) { return false; }
     // %GeneratorPrototype%[@@toStringTag] and %Promise.prototype%[@@toStringTag].
-    if !add_own(heap, generator_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Generator"), attr_configurable()) || !add_own(heap, promise_prototype_row(), Value.Symbol { s: 4 }, key_named(heap, "Promise"), attr_configurable()) { return false; }
+    if !add_own(heap, generator_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Generator"), attr_configurable()) || !add_own(heap, promise_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Promise"), attr_configurable()) { return false; }
     // %GeneratorFunction.prototype% and its siblings: @@toStringTag
     // (ECMAScript 27.3.3.3 and its siblings), and for generators `prototype`
     // = %GeneratorPrototype% (27.3.3.2), configurable only.
     for t, k in FUNCTION_KIND_TAGS { if !add_own(heap, function_kind_prototype_row(k), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, t.text), attr_configurable()) { return false; } }
     if !realm_value(heap, function_kind_prototype_row(function_kind::Generator), "prototype", object(generator_prototype_row()), attr_configurable()) { return false; }
+    let async_fn = function_kind_prototype_row(function_kind::AsyncGenerator);
+    if !realm_value(heap, async_fn, "prototype", object(async_generator_row()), attr_configurable()) ||
+       !realm_value(heap, async_generator_row(), "constructor", object(async_fn), attr_configurable()) ||
+       !add_own(heap, async_generator_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "AsyncGenerator"), attr_configurable()) { return false; }
     // Reflect[@@toStringTag] (ECMAScript 28.1.14).
     if !add_own(heap, reflect_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Reflect"), attr_configurable()) { return false; }
     // Math[@@toStringTag] (ECMAScript 21.3.1.9), configurable only, after
@@ -1366,9 +1574,13 @@ fn build_realm(heap: Heap&) -> bool {
     // neither writable, enumerable nor configurable, in QuickJS's order
     // (light-cljs-901).
     if !add_own(heap, math_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Math"), attr_configurable()) { return false; }
+    if !add_own(heap, json_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "JSON"), attr_configurable()) { return false; }
     for c in MATH_CONSTANTS { if !realm_value(heap, math_row(), c.name.text, number(c.value), 0) { return false; } }
     // Symbol.prototype and its `constructor`, and its @@toStringTag (ECMAScript
     // 20.4.3.6), configurable only (light-cljs-885).
+    if !link_buffers(heap) { return false; }
+    assert(REALM_FUNCTIONS[bigint_row() - fixed_rows()].which == Builtin.BigIntFunction);
+    if !link_constructor(heap, bigint_row(), bigint_prototype_row()) || !add_own(heap, bigint_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "BigInt"), attr_configurable()) { return false; }
     if !link_constructor(heap, symbol_row(), symbol_prototype_row()) || !add_own(heap, symbol_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Symbol"), attr_configurable()) { return false; }
     // The well-known symbols, Symbol's non-writable, non-enumerable,
     // non-configurable data properties; their values are the exporter's
@@ -1392,6 +1604,8 @@ fn build_realm(heap: Heap&) -> bool {
     if !link_constructor(heap, weak_map_row(), weak_map_prototype_row()) || !link_constructor(heap, weak_set_row(), weak_set_prototype_row()) { return false; }
     if !add_own(heap, weak_map_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "WeakMap"), attr_configurable()) || !add_own(heap, weak_set_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "WeakSet"), attr_configurable()) { return false; }
     // Date and Date.prototype (light-cljs-940): `prototype` and `constructor`.
+    assert(REALM_FUNCTIONS[promise_row() - fixed_rows()].which == Builtin.Promise);
+    if !link_constructor(heap, promise_row(), promise_prototype_row()) { return false; }
     assert(REALM_FUNCTIONS[date_row() - fixed_rows()].which == Builtin.Date);
     if !link_constructor(heap, date_row(), date_prototype_row()) { return false; }
     var s: i64 = 0;
@@ -1400,6 +1614,7 @@ fn build_realm(heap: Heap&) -> bool {
     if !realm_value(heap, global_row(), "globalThis", heap.global, attr_writable() | attr_configurable()) { return false; }
     let globals: i64[] = [object_constructor_row(), function_constructor_row(), array_constructor_row(), wrapper_constructor_row(0), wrapper_constructor_row(1), wrapper_constructor_row(2)];
     for o in globals { if !realm_value(heap, global_row(), BUILTINS[node(heap, o).function].name, object(o), attr_writable() | attr_configurable()) { return false; } }
+    if !realm_value(heap, global_row(), "JSON", object(json_row()), attr_writable() | attr_configurable()) { return false; }
     if !realm_value(heap, global_row(), "Reflect", object(reflect_row()), attr_writable() | attr_configurable()) || !realm_value(heap, global_row(), "Math", object(math_row()), attr_writable() | attr_configurable()) { return false; }
     for t in ERROR_NAMES.len { if !realm_value(heap, global_row(), ERROR_NAMES[t].text, object(error_constructor_row(t)), attr_writable() | attr_configurable()) { return false; } }
     if !realm_value(heap, global_row(), "NaN", number(0.0 / 0.0), 0) || !realm_value(heap, global_row(), "Infinity", number(1.0 / 0.0), 0) || !realm_value(heap, global_row(), "undefined", Value.Undefined, 0) { return false; }
@@ -1498,7 +1713,7 @@ fn sized_object(heap: Heap&, fields: i64) -> Value {
 }
 
 // The error type (ERROR_NAMES) a catchable fault raises.
-fn fault_type(fault: Fault) -> i64 { return match fault { TypeError => 5, ReferenceError => 3, RangeError => 2, SyntaxError => 4, StackLimit => 7, _ => 0 }; }
+fn fault_type(fault: Fault) -> i64 { return match fault { TypeError => 5, ReferenceError => 3, RangeError => 2, SyntaxError => 4, URIError => 6, StackLimit => 7, _ => 0 }; }
 // An error object (node_kind::Error): `code` is error_code of the VM fault it was
 // raised for, 0 for one JavaScript made; its prototype is its type's. A
 // fault's error also keeps its message in the node's value, out of
@@ -1545,6 +1760,7 @@ fn fault_words(fault: Fault, op: i64) -> const u8[:] {
             _ => "invalid operand",
         },
         SyntaxError => "invalid global declaration",
+        URIError => "URI malformed",
         _ => "host effect failed",
     };
 }
@@ -1632,7 +1848,7 @@ fn to_object(job: Job&, v: Value) -> Value {
     return wrap(job, v, primitive_prototype(v));
 }
 fn wrap(job: Job&, v: Value, proto: Value) -> Value {
-    if wrapper_type(v) < 0 && !v.is_symbol() { unsupported_detail(job, "ToObject: BigInt wrapper objects"); return Value.Undefined; }
+    if wrapper_type(v) < 0 && !v.is_symbol() && !v.is_bigint() { return type_error(job, "cannot convert to object"); }
     return allocate(job.heap, Node { kind: node_kind::Wrapper, value: v, proto: proto });
 }
 // thisNumberValue, thisStringValue and thisBooleanValue for built-in b: the
@@ -1651,7 +1867,7 @@ fn primitive_number(job: Job&, b: Builtin, v: Value) -> f64 {
     let heap .= job.heap;
     let x = form_value(heap, v);
     if x.is_symbol() { type_error(job, "Cannot convert a Symbol value to a number"); return 0; }
-    if x.is_bigint() { unsupported_step(job, b, "a BigInt argument"); return 0; }
+    if x.is_bigint() { type_error(job, "Cannot convert a BigInt value to a number"); return 0; }
     if x.is_object() { unsupported_step(job, b, if convertible(heap, x) { "ToNumber of an object outside a call instruction" } else { "ToNumber of a light-cljs runtime value" }); return 0; }
     return numeric(heap, x);
 }
@@ -1668,6 +1884,7 @@ fn wrapper_value(job: Job&, b: Builtin, t: i64, args: const Value[:], construct:
     if t == 2 { return boolean(truthy(heap, v)); }
     if t == 0 {
         if args.len == 0 { return number(0); }
+        if v.is_bigint() { return number(big_number(heap, v)); }
         let n = primitive_number(job, b, v);
         return if heap.fault == Fault.None { number(n) } else { Value.Undefined };
     }
@@ -1677,7 +1894,6 @@ fn wrapper_value(job: Job&, b: Builtin, t: i64, args: const Value[:], construct:
         if !units_fit(heap, units.len) { memory(heap); return Value.Undefined; }
         return string(heap, units);
     }
-    if v.is_bigint() { return unsupported_step(job, b, "a BigInt argument"); }
     if v.is_object() { return unsupported_step(job, b, if convertible(heap, v) { "ToString of an object outside a call instruction" } else { "ToString of a light-cljs runtime value" }); }
     if v.is_symbol() { return type_error(job, "Cannot convert a Symbol value to a string"); }
     return to_string(heap, v);
@@ -2537,6 +2753,13 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
         MapIteratorPrototypeNext, SetIteratorPrototypeNext => { return collection_next(job, b, receiver); },
         MapPrototypeForEach, SetPrototypeForEach => { return unsupported_step(job, b, "a callback needs a native frame"); },
         // Symbol values (light-cljs-885; symbols.goose).
+        ArrayBuffer, DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, BufferIsView, BufferSlice, BufferByteLength, DataBuffer, DataByteLength, DataByteOffset, TypedBuffer, TypedByteLength, TypedByteOffset, TypedLength, TypedSet, TypedSlice, TypedSubarray, DataGetInt8, DataSetInt8, DataGetUint8, DataSetUint8, DataGetInt16, DataSetInt16, DataGetUint16, DataSetUint16, DataGetInt32, DataSetInt32, DataGetUint32, DataSetUint32, DataGetFloat32, DataSetFloat32, DataGetFloat64, DataSetFloat64, DataGetBigInt64, DataSetBigInt64, DataGetBigUint64, DataSetBigUint64 => { return binary_builtin(job, b, receiver, args); },
+        EncodeURI, EncodeURIComponent, DecodeURI, DecodeURIComponent, Escape, Unescape => { return uri_builtin(job, b, args); },
+        RegExpEscape => { return regexp_escape(job, arg(args, 0)); },
+        DateParse, DatePrototypeToString, DatePrototypeToDateString, DatePrototypeToTimeString, DatePrototypeToUTCString => { return date_builtin(job, b, receiver, args); },
+        AsyncIteratorIdentity => { return receiver; },
+        AsyncGeneratorNext, AsyncGeneratorReturn, AsyncGeneratorThrow => { return unsupported_step(job, b, "without a resume frame"); },
+        BigIntFunction, BigIntAsIntN, BigIntAsUintN, BigIntValueOf, BigIntToString, BigIntToLocaleString => { return big_builtin(job, b, receiver, args); },
         SymbolFunction, SymbolFor, SymbolKeyFor, SymbolPrototypeToString, SymbolPrototypeValueOf, SymbolPrototypeDescription, SymbolPrototypeToPrimitive => { return symbol_builtin(job, b, receiver, args); },
         NativeCoreBinding => { return core_binding(job, b, arg(args, 0)); },
         Atom, Deref, Reset, CompareAndSet, ResetVals, Volatile, Vreset, AddWatch, RemoveWatch, SetValidator => { return cell_builtin(job, b, args); },
@@ -2646,7 +2869,9 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
         // Date (light-cljs-940; date.goose): Date called, Date.now, the
         // getters and toISOString are plain; Date.UTC, the setters, toJSON
         // and @@toPrimitive run as Date native frames (native_start).
-        DateUTC, DatePrototypeToPrimitive, DatePrototypeToJSON, DatePrototypeSetTime, DatePrototypeSetMilliseconds, DatePrototypeSetUTCMilliseconds, DatePrototypeSetSeconds, DatePrototypeSetUTCSeconds,
+        Promise, PromiseResolve, PromiseReject, PromiseThen, PromiseCatch, PromiseFinally, ResolveCapability, RejectCapability,
+        PromiseAll, PromiseAllSettled, PromiseRace, PromiseAny, PromiseWithResolvers, PromiseTry,
+        JsonParse, JsonStringify, DateUTC, DatePrototypeToPrimitive, DatePrototypeToJSON, DatePrototypeSetTime, DatePrototypeSetMilliseconds, DatePrototypeSetUTCMilliseconds, DatePrototypeSetSeconds, DatePrototypeSetUTCSeconds,
         DatePrototypeSetMinutes, DatePrototypeSetUTCMinutes, DatePrototypeSetHours, DatePrototypeSetUTCHours, DatePrototypeSetDate, DatePrototypeSetUTCDate,
         DatePrototypeSetMonth, DatePrototypeSetUTCMonth, DatePrototypeSetYear, DatePrototypeSetFullYear, DatePrototypeSetUTCFullYear => { return unsupported_step(job, b, "called outside a native frame"); },
         Date, DateNow, DatePrototypeValueOf, DatePrototypeToISOString, DatePrototypeGetTimezoneOffset, DatePrototypeGetTime, DatePrototypeGetYear,

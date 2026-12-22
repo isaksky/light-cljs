@@ -263,7 +263,12 @@ pub fn compiler_identity(host: &MacroHost) -> Digest {
     }
     #[cfg(light_v8)]
     fingerprint.text("v8").text(v8::V8::get_version());
-    #[cfg(not(light_v8))]
+    #[cfg(light_bbp)]
+    fingerprint.text("big-boy-pants-js").flag(
+        host.session_handle()
+            .is_some_and(|s| s.shared().form_graphs()),
+    );
+    #[cfg(not(any(light_v8, light_bbp)))]
     fingerprint.text("no-embedded-engine");
     fingerprint.finish()
 }

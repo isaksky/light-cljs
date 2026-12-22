@@ -4383,6 +4383,12 @@ fn analyze_input(
         requires: &[],
         resolution: NamespaceResolution::default(),
     });
+    #[cfg(light_bbp)]
+    let _names = (!crate::generated_names::scoped()).then(|| {
+        crate::generated_names::enter_namespace(crate::generated_names::namespace_discriminator(
+            namespace, source,
+        ))
+    });
     // Whether the program analyzed from has the namespace, from the
     // session's index when there is one; a definition snapshot's program has
     // it, as the analysis it was taken from added it before any form.

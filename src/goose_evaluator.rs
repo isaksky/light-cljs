@@ -1,7 +1,7 @@
-//! Explicitly gated source-macro execution in the native Goose prototype.
+//! Native Goose process transport and the compiler's form-graph adapter.
 //!
 //! The compiler still owns reading, declaration resolution and helper emission.
-//! This adapter never opens ScriptHost or installs the canonical JS runtime.
+//! The canonical runtime adapter lives in `goose/application.rs`.
 use crate::compiler_data::{Datum, ExpansionOrigin, Form};
 use crate::evaluator::{EvalError, EvaluatorOptions, ExecutionControl, MacroEvaluator, ValueId};
 use crate::form_bridge::ConversionLimits;
@@ -52,6 +52,7 @@ enum Event {
     Start,
     Produced,
     Resumed,
+    Names(Vec<u8>),
     /// A finished job: the next number of its gensym scope's count if
     /// the compiler gave it one, and its result graph.
     Done(Option<u64>, Vec<u8>),
@@ -67,13 +68,14 @@ enum Event {
 /// the base image and the definition exports. Every file either side
 /// creates there is counted (light-cljs-822): see [`GooseSession::files`].
 pub struct GooseSession {
+    _live: crate::compile_stats::Live,
     directory: PathBuf,
     /// The names of the files this adapter created in `directory`, in order.
     created: Mutex<Vec<String>>,
     /// The runner's count of the files it created there, from its `FILES 0 n`
     /// line, printed just before `CLOSED 1`.
     runner_files: Arc<Mutex<Option<u64>>>,
-    process: Mutex<Option<Child>>,
+    process: Mutex<Option<(Child, crate::compile_stats::LiveChild)>>,
     input: Mutex<Option<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Event>>>>,
     next: AtomicU64,
@@ -143,46 +145,72 @@ pub struct SessionStats {
     pub argument_source_bytes: u64,
     pub result_bytes: u64,
 }
+#[cfg(light_bbp_linked)]
+static CLI: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Only the native light-cljs executable knows how to enter its BBP
+/// subprocess. Embedders use the self-contained helper instead.
+#[cfg(light_bbp_linked)]
+#[doc(hidden)]
+pub fn enable_native_cli() {
+    if let Ok(path) = std::env::current_exe() {
+        let _ = CLI.set(path);
+    }
+}
+
+pub(crate) fn runner_command(directory: &Path) -> std::io::Result<(Command, bool)> {
+    #[cfg(light_bbp_linked)]
+    if let Some(path) = CLI.get() {
+        let mut cmd = Command::new(path);
+        cmd.arg("--bbp-session");
+        return Ok((cmd, true));
+    }
+    Ok((Command::new(install_runner(directory)?), false))
+}
+/// Each compilation owns a private directory and child process. Install
+/// the embedded native program there so a copied light-cljs binary keeps
+/// the same engine and never searches PATH at run time.
+pub(crate) fn install_runner(directory: &Path) -> std::io::Result<std::path::PathBuf> {
+    let path = directory.join(format!("bbp{}", std::env::consts::EXE_SUFFIX));
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file.mode(0o700);
+    }
+    file.open(&path)?
+        .write_all(include_bytes!(concat!(env!("OUT_DIR"), "/bbp-runner")))?;
+    Ok(path)
+}
+
 impl GooseSession {
+    pub(crate) fn compiler(
+        workers: usize,
+        options: &EvaluatorOptions,
+    ) -> Result<Arc<Self>, EvalError> {
+        // All form jobs share one coordinator. Reserve space for a private
+        // realm and its pristine snapshot before adding another worker.
+        let available = options.memory_limit.min(i64::MAX as usize);
+        let workers = workers.min((available / (4 << 20)).max(1));
+        let session = Self::launch(
+            None,
+            workers,
+            None,
+            &[
+                ("BBP_FORM_MEMORY", available.to_string()),
+                (
+                    "BBP_FORM_STACK",
+                    options.stack_limit.min(i64::MAX as usize).to_string(),
+                ),
+            ],
+        )?;
+        session.claim_compilation()?;
+        session.begin_compilation();
+        Ok(session)
+    }
     pub fn start(executable: &Path, workers: usize) -> Result<Arc<Self>, EvalError> {
         Self::start_mode(executable, workers, None)
-    }
-    /// A session with no subprocess, for tests that select the Goose
-    /// compiler path without a runner: every Goose call on it fails.
-    #[cfg(test)]
-    pub(crate) fn detached() -> Arc<Self> {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        Arc::new(Self {
-            directory: std::env::temp_dir().join(format!(
-                "light-cljs-goose-detached-{}-{id}",
-                std::process::id()
-            )),
-            created: Mutex::new(Vec::new()),
-            runner_files: Default::default(),
-            process: Mutex::new(None),
-            input: Mutex::new(None),
-            pending: Default::default(),
-            next: AtomicU64::new(1),
-            readers: Mutex::new(Vec::new()),
-            starts: AtomicU64::new(0),
-            exports: AtomicU64::new(0),
-            preparations: Default::default(),
-            export_ns: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
-            transport: Transport::default(),
-            started: Instant::now(),
-            spawn_ns: 0,
-            bridge_ns: AtomicU64::new(0),
-            control: Mutex::new(None),
-            trace: Default::default(),
-            lines: Default::default(),
-            costs: Default::default(),
-            definitions: Mutex::new(HashMap::new()),
-            stderr: Default::default(),
-            terminal: Default::default(),
-            claimed: AtomicBool::new(false),
-            compiling: AtomicBool::new(false),
-        })
     }
     fn start_mode(
         executable: &Path,
@@ -215,6 +243,14 @@ impl GooseSession {
         mode: Option<&str>,
         env: &[(&str, String)],
     ) -> Result<Arc<Self>, EvalError> {
+        Self::launch(Some(executable), workers, mode, env)
+    }
+    fn launch(
+        executable: Option<&Path>,
+        workers: usize,
+        mode: Option<&str>,
+        env: &[(&str, String)],
+    ) -> Result<Arc<Self>, EvalError> {
         let started = Instant::now();
         if !(1..=8).contains(&workers) {
             return Err(error("worker count must be 1..8"));
@@ -222,11 +258,24 @@ impl GooseSession {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let directory =
             std::env::temp_dir().join(format!("light-cljs-goose-{}-{id}", std::process::id()));
-        std::fs::create_dir(&directory).map_err(error)?;
-        let base = big_boy_pants_js::frontend::goose::export_source("goose-base.js", "rt => null")
-            .map_err(error)?;
-        std::fs::write(directory.join("base.gsp"), base.bytes).map_err(error)?;
-        let mut command = Command::new(executable);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&directory).map_err(error)?;
+        let mut command = match executable {
+            Some(path) => Command::new(path),
+            None => {
+                runner_command(&directory)
+                    .map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&directory);
+                        error(e)
+                    })?
+                    .0
+            }
+        };
         command.arg(&directory).arg(workers.to_string());
         for (name, value) in env {
             command.env(name, value);
@@ -247,6 +296,7 @@ impl GooseSession {
                 command.arg("serial");
             }
         }
+        let live = crate::compile_stats::LiveChild::starting();
         let mut child = match command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -268,6 +318,7 @@ impl GooseSession {
         let mailboxes = pending.clone();
         let trace = Arc::new(Mutex::new(Vec::new()));
         let traces = trace.clone();
+        let tracing = cfg!(test) || mode.is_some();
         let lines = Arc::new(AtomicU64::new(0));
         let read = lines.clone();
         let costs = Arc::new(Mutex::new([0u64; 5]));
@@ -357,6 +408,9 @@ impl GooseSession {
                             let next = parts[2].parse::<u64>().ok()?;
                             Event::Done((next > 0).then_some(next), Vec::new())
                         }
+                        "NAMES" if parts.len() == 3 && parts[2].parse::<usize>().is_ok() => {
+                            Event::Names(Vec::new())
+                        }
                         "NEED"
                             if parts.len() == 6
                                 && parts[4..].iter().all(|s| s.parse::<u64>().is_ok()) =>
@@ -373,8 +427,10 @@ impl GooseSession {
                 })();
                 match parsed {
                     Some((id, mut event)) => {
-                        if let Event::Done(_, bytes) = &mut event {
-                            let length = parts[7].parse::<usize>().unwrap();
+                        if let Event::Done(_, bytes) | Event::Names(bytes) = &mut event {
+                            let length = parts[if parts[0] == "DONE" { 7 } else { 2 }]
+                                .parse::<usize>()
+                                .unwrap();
                             if length > bridge::MAX_BYTES {
                                 terminal_reason = "oversized subprocess reply";
                                 break;
@@ -388,40 +444,44 @@ impl GooseSession {
                         if parts[0] == "PREPARED" {
                             prepared.fetch_add(1, Ordering::Relaxed);
                         }
-                        let mut costs = measured.lock().unwrap();
-                        if parts[0] == "READY" && parts.len() == 6 {
-                            for i in 0..3 {
-                                costs[i] = parts[i + 3].parse().unwrap();
+                        if tracing {
+                            let mut costs = measured.lock().unwrap();
+                            if parts[0] == "READY" && parts.len() == 6 {
+                                for i in 0..3 {
+                                    costs[i] = parts[i + 3].parse().unwrap();
+                                }
                             }
-                        }
-                        if parts[0] == "COST" || parts[0] == "DONE" {
-                            let at = if parts[0] == "COST" { 2 } else { 5 };
-                            for i in 0..2 {
-                                costs[i + 3] = costs[i + 3]
-                                    .saturating_add(parts[at + i].parse::<u64>().unwrap());
+                            if parts[0] == "COST" || parts[0] == "DONE" {
+                                let at = if parts[0] == "COST" { 2 } else { 5 };
+                                for i in 0..2 {
+                                    costs[i + 3] = costs[i + 3]
+                                        .saturating_add(parts[at + i].parse::<u64>().unwrap());
+                                }
                             }
-                        }
-                        drop(costs);
-                        if parts[0] == "FILES" {
-                            *counted.lock().unwrap() = parts[2].parse().ok();
-                        }
-                        let mut trace = traces.lock().unwrap();
-                        if trace.len() == 4096
-                            && matches!(
-                                parts[0],
-                                "JOBS" | "TRIM" | "THREADS" | "FILES" | "CLOSED" | "FAULT"
-                            )
-                        {
-                            trace.remove(0);
-                        }
-                        let traced = if parts[0] == "DONE" {
-                            reply_lines(&parts)
-                        } else {
-                            vec![line.trim().to_owned()]
-                        };
-                        for line in traced {
-                            if trace.len() < 4096 {
-                                trace.push(line);
+                            drop(costs);
+                            if parts[0] == "FILES" {
+                                *counted.lock().unwrap() = parts[2].parse().ok();
+                            }
+                            let mut trace = traces.lock().unwrap();
+                            if trace.len() == 4096
+                                && matches!(
+                                    parts[0],
+                                    "JOBS" | "TRIM" | "THREADS" | "FILES" | "CLOSED" | "FAULT"
+                                )
+                            {
+                                trace.remove(0);
+                            }
+                            let traced = if trace.len() >= 4096 {
+                                Vec::new()
+                            } else if parts[0] == "DONE" {
+                                reply_lines(&parts)
+                            } else {
+                                vec![line.trim().to_owned()]
+                            };
+                            for line in traced {
+                                if trace.len() < 4096 {
+                                    trace.push(line);
+                                }
                             }
                         }
                         let boxes = mailboxes.lock().unwrap();
@@ -479,10 +539,11 @@ impl GooseSession {
             }
         });
         let session = Arc::new(Self {
+            _live: crate::compile_stats::Live::new(&crate::compile_stats::LIVE_ENGINES),
             directory,
-            created: Mutex::new(vec!["base.gsp".to_owned()]),
+            created: Mutex::new(Vec::new()),
             runner_files,
-            process: Mutex::new(Some(child)),
+            process: Mutex::new(Some((child, live))),
             input: Mutex::new(Some(input)),
             pending,
             next: AtomicU64::new(1),
@@ -584,7 +645,7 @@ impl GooseSession {
     /// waits for it within the quiet bound, then kills the runner, which
     /// fails that write (light-cljs-816).
     fn close_within(&self, quiet_limit: Duration, limit: Duration) {
-        if let Some(mut child) = self.process.lock().unwrap().take() {
+        if let Some((mut child, _live)) = self.process.lock().unwrap().take() {
             let started = Instant::now();
             // Held: a writer kept the input past the quiet bound.
             let (input, held) = loop {
@@ -647,13 +708,11 @@ impl GooseSession {
     /// start. It records every write into the session directory by name.
     fn export(&self, path: &Path, source: &str) -> Result<(), EvalError> {
         let started = Instant::now();
-        let export = big_boy_pants_js::frontend::goose::export_source("compiler-macro.js", source)
-            .map_err(error)?;
         if let Ok(name) = path.strip_prefix(&self.directory) {
             let name = name.to_string_lossy().into_owned();
             self.created.lock().unwrap().push(name);
         }
-        std::fs::write(path, &export.bytes).map_err(error)?;
+        std::fs::write(path, source).map_err(error)?;
         self.exports.fetch_add(1, Ordering::Relaxed);
         self.export_ns
             .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -696,11 +755,8 @@ impl GooseSession {
                 )))
             };
         }
-        if definitions.len() >= 1024 {
-            return Err(error("definition budget"));
-        }
         let id = definitions.len() as u64 + 1;
-        self.export(&self.directory.join(format!("definition-{id}.gsp")), source)?;
+        self.export(&self.directory.join(format!("definition-{id}.js")), source)?;
         definitions.insert(key, (id, source.to_owned()));
         Ok(id)
     }
@@ -796,6 +852,9 @@ impl GooseSession {
                         };
                         self.answer_key(id, sequence, &key)?;
                     }
+                    Ok(Event::Names(bytes)) => {
+                        crate::generated_names::record_bbp(&bytes).map_err(error)?;
+                    }
                     Ok(Event::Produced) => {}
                     Ok(Event::Resumed) => {}
                     Ok(Event::Failure(message)) => {
@@ -848,13 +907,13 @@ impl Drop for GooseSession {
 }
 #[derive(Clone)]
 enum Stored {
-    Source(DefinitionKey, String),
+    Source(DefinitionKey, Arc<str>),
     Form(Form, ConversionLimits),
     Data(Datum, ConversionLimits),
     /// A narrowed environment and the one it was narrowed from, whose
     /// conversion still checks and charges what it leaves out.
     Environment(Datum, Datum, ConversionLimits),
-    Result(Vec<u8>, Arc<bridge::Originals>, Rc<bridge::Budget>),
+    Result(Arc<[u8]>, Arc<bridge::Originals>, Rc<bridge::Budget>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DefinitionKey {
@@ -875,18 +934,22 @@ type HelperService =
 pub(crate) fn helper_owner() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+struct Handle {
+    value: Stored,
+    _live: crate::compile_stats::Live,
+    _bridge: Option<crate::compile_stats::Live>,
+}
 /// A thread-local compiler view with session/version-scoped, non-reused handles.
 pub struct GooseEvaluator {
     session: Arc<GooseSession>,
     identity: u64,
-    slots: RefCell<HashMap<u64, Stored>>,
+    slots: RefCell<HashMap<u64, Handle>>,
     next: Cell<u64>,
     control: ExecutionControl,
     /// The helper service and the token of the view that installed it.
     helper: RefCell<Option<(u64, HelperService)>>,
-    /// How many times a helper service was installed.
-    helper_installs: Cell<usize>,
     budget: RefCell<Option<Rc<bridge::Budget>>>,
+    encode_peak: Cell<usize>,
     functions: RefCell<HashMap<usize, ValueId>>,
     /// The generated-name scope the compiler last put the evaluator's
     /// `gensym` in ([`crate::generated_names::sync_gensym_scope`]): its
@@ -913,6 +976,12 @@ impl GooseEvaluator {
             }
             control.as_ref().unwrap().clone()
         };
+        Self::with_control(session, control)
+    }
+    pub(crate) fn with_control(
+        session: Arc<GooseSession>,
+        control: ExecutionControl,
+    ) -> Result<Self, EvalError> {
         Ok(Self {
             session,
             identity: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -920,7 +989,7 @@ impl GooseEvaluator {
             next: Cell::new(0),
             control,
             helper: RefCell::new(None),
-            helper_installs: Cell::new(0),
+            encode_peak: Cell::new(0),
             budget: RefCell::new(None),
             functions: RefCell::new(HashMap::new()),
             gensym: RefCell::new(None),
@@ -930,13 +999,22 @@ impl GooseEvaluator {
             helper_delay: Cell::new(Duration::ZERO),
         })
     }
-    pub(crate) fn session(&self) -> Arc<GooseSession> {
-        self.session.clone()
+    pub(crate) fn take_encode_peak(&self) -> usize {
+        self.encode_peak.take()
     }
     fn store(&self, value: Stored) -> ValueId {
         let index = self.next.get();
         self.next.set(index + 1);
-        self.slots.borrow_mut().insert(index, value);
+        use crate::compile_stats::{LIVE_BRIDGE_PAYLOADS, LIVE_ENGINE_HANDLES, Live};
+        self.slots.borrow_mut().insert(
+            index,
+            Handle {
+                _live: Live::new(&LIVE_ENGINE_HANDLES),
+                _bridge: (!matches!(value, Stored::Source(..)))
+                    .then(|| Live::new(&LIVE_BRIDGE_PAYLOADS)),
+                value,
+            },
+        );
         ValueId {
             session: self.identity,
             index,
@@ -962,7 +1040,7 @@ impl GooseEvaluator {
         self.slots
             .borrow()
             .get(&id.index)
-            .cloned()
+            .map(|handle| handle.value.clone())
             .ok_or_else(|| error("released handle"))
     }
     /// Install the helper service of the view `owner` names, unless it is
@@ -977,7 +1055,6 @@ impl GooseEvaluator {
             return;
         }
         *self.helper.borrow_mut() = Some((owner, helper()));
-        self.helper_installs.set(self.helper_installs.get() + 1);
     }
     /// Start reporting, for the compilation that prepares this evaluator,
     /// that its compile-time code has installed no extension environment
@@ -996,11 +1073,6 @@ impl GooseEvaluator {
             tracking.set(crate::evaluator::EnvironmentExtensions::None);
         }
     }
-    /// How many times a helper service was installed.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn helper_installs(&self) -> usize {
-        self.helper_installs.get()
-    }
     /// Retire the session after an outermost call or export failed: every
     /// worker goes with it. The control stays failed as it was, cancelled or
     /// past its deadline, or else is invalidated, as an engine failure
@@ -1009,14 +1081,46 @@ impl GooseEvaluator {
     /// the failing unit's own error rather than charging the polls of the
     /// units before it as a cancellation.
     fn retire(&self) {
-        let _ = self.control.poll_many(0);
+        let _ = self.control.poll();
         self.control.invalidate();
         self.session.close();
     }
 }
+impl crate::compiler_evaluator::CompilerEvaluator for GooseEvaluator {
+    #[cfg(test)]
+    fn number(&self, id: ValueId) -> Result<f64, EvalError> {
+        self.get(id)?;
+        Err(error("form graph handles require export_form"))
+    }
+    fn evaluate_js(&self, _expression: &str) -> Result<ValueId, EvalError> {
+        Err(error("unsupported compiler operation: script evaluation"))
+    }
+    fn install_compiler_service(
+        self: Rc<Self>,
+        name: &str,
+        _callback: crate::compiler_evaluator::UnitService,
+    ) -> Result<(), EvalError> {
+        Err(error(format!("unsupported compiler service: {name}")))
+    }
+    fn install_string_service(
+        &self,
+        name: &str,
+        _callback: crate::compiler_evaluator::StringService,
+    ) -> Result<(), EvalError> {
+        Err(error(format!("unsupported string service: {name}")))
+    }
+}
 impl MacroEvaluator for GooseEvaluator {
-    fn source_only(&self) -> bool {
-        true
+    fn goose(&self) -> Option<&Self> {
+        Some(self)
+    }
+    fn sync_catalog(
+        &self,
+        _cursor: usize,
+        _bundles: usize,
+        _new_protocols: &[String],
+    ) -> Result<(), EvalError> {
+        Ok(())
     }
     fn control(&self) -> ExecutionControl {
         self.control.clone()
@@ -1026,9 +1130,6 @@ impl MacroEvaluator for GooseEvaluator {
     }
     fn needs_reader_registration(&self) -> bool {
         false
-    }
-    fn has_native_bridge(&self) -> bool {
-        true
     }
     fn environment_extensions(&self) -> Option<crate::evaluator::EnvironmentTracking> {
         Some(self.environment_extensions.clone())
@@ -1056,17 +1157,14 @@ impl MacroEvaluator for GooseEvaluator {
         self.available()?;
         Ok(self.store(Stored::Source(
             DefinitionKey::Anonymous(NEXT.fetch_add(1, Ordering::Relaxed)),
-            source.to_owned(),
+            Arc::from(source),
         )))
-    }
-    fn cached_source_macro_function(&self, identity: usize) -> Option<ValueId> {
-        self.functions.borrow().get(&identity).copied()
     }
     fn source_macro_function(&self, identity: usize, source: &str) -> Result<ValueId, EvalError> {
         self.available()?;
-        if let Some(id) = self.cached_source_macro_function(identity) {
+        if let Some(id) = self.functions.borrow().get(&identity).copied() {
             if let Stored::Source(_, previous) = self.get(id)?
-                && previous == source
+                && previous.as_ref() == source
             {
                 return Ok(id);
             }
@@ -1074,7 +1172,7 @@ impl MacroEvaluator for GooseEvaluator {
         }
         let id = self.store(Stored::Source(
             DefinitionKey::Compiler(identity),
-            source.to_owned(),
+            Arc::from(source),
         ));
         self.functions.borrow_mut().insert(identity, id);
         Ok(id)
@@ -1131,7 +1229,7 @@ impl MacroEvaluator for GooseEvaluator {
                     .map_err(error)?;
             }
             Ok(self.store(Stored::Result(
-                bytes,
+                bytes.into(),
                 Arc::new(graph.originals),
                 budget.clone(),
             )))
@@ -1182,6 +1280,13 @@ impl MacroEvaluator for GooseEvaluator {
         let result = bridge::Graph::decode(&bytes, &originals, limits, &budget)
             .and_then(|graph| graph.expansion(call, origin, &originals, limits, &budget));
         let result = budget.settle(result);
+        // The binary bridge meters the full input and output in one
+        // budget, including environment entries elided on the wire.
+        self.encode_peak.set(
+            self.encode_peak
+                .get()
+                .max(limits.nodes.saturating_sub(budget.remaining())),
+        );
         self.session
             .bridge_ns
             .fetch_add(bridged.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1191,13 +1296,23 @@ impl MacroEvaluator for GooseEvaluator {
         result
     }
     fn release(&self, id: ValueId) -> Result<(), EvalError> {
-        if let Stored::Source(DefinitionKey::Compiler(identity), _) = self.get(id)? {
+        if id.session != self.identity {
+            return Err(error("foreign handle"));
+        }
+        let removed = self
+            .slots
+            .borrow_mut()
+            .remove(&id.index)
+            .ok_or_else(|| error("released handle"))?;
+        if let Stored::Source(DefinitionKey::Compiler(identity), _) = removed.value {
             self.functions.borrow_mut().remove(&identity);
         }
-        self.slots.borrow_mut().remove(&id.index);
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) static APPLICATION_STARTS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 mod bridge_control_tests {
@@ -1227,8 +1342,7 @@ mod bridge_control_tests {
                     None
                 };
                 let c = e.control();
-                c.poll_many(c.remaining_polls() - if output { 1 } else { 2 })
-                    .unwrap();
+                c.cancel();
                 let error = if let Some(result) = result {
                     let source = crate::compiler_data::Source::new("tail.cljs", "nil");
                     let call = Form::from_data(
@@ -1251,7 +1365,7 @@ mod bridge_control_tests {
                 } else {
                     e.call(function, &[data, data]).unwrap_err()
                 };
-                assert!(error.0.contains("budget exhausted"), "{error}");
+                assert!(error.0.contains("cancelled"), "{error}");
                 if !output {
                     assert!(
                         !session
@@ -1319,6 +1433,7 @@ mod tests {
                         .lock()
                         .unwrap() = Some(Vec::new());
                     let mut host = crate::MacroHost::new();
+                    host.tables.bbp_reference = !goose;
                     host.evaluator_options.memory_limit = 512 << 20;
                     if goose {
                         host.use_goose_source_macros(session.clone()).unwrap();
@@ -1426,7 +1541,7 @@ mod tests {
             let session = GooseSession::start(&runner(), 1).unwrap();
             let mut host = crate::MacroHost::new();
             if limited {
-                host.limits.generated_nodes = 4200;
+                host.set_conversion_limit_for_test(4200);
             }
             host.use_goose_source_macros(session.clone()).unwrap();
             let result = crate::compile_with_macros(&source, &mut host);

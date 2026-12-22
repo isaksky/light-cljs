@@ -580,3 +580,36 @@ fn from_unit(job: Job&, m: Micro&) {
     m.stop = true;
     raise(job, job.operands[m.base + mutate_slot::Held], job.frames[m.at]);
 }
+
+// The frame above is also the fallback for sparse descriptors, inherited
+// elements, coercion, overridden species and proxies. With the original
+// prototype chain and ordinary element storage, HasProperty and Get for a
+// hole cannot observe anything. Copy the run once, preserving holes, even
+// for a short slice of a much larger array. No receiver-length scan.
+fn plain_slice(job: Job&, receiver: Value, args: const Value[:]) -> Value {
+    let h .= job.heap;
+    if !receiver.is_object() || job.protected_nodes != 0 ||
+        h.limits.work != 0x7fffffffffffffff || h.limits.steps != 0x7fffffffffffffff ||
+        job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + 64 >= h.limits.stack { return Value.Empty; }
+    let id = receiver.id();
+    let source .= node(h, id);
+    if source.kind != node_kind::Array || source.initialized || !source.proto.is_hole() || !clean_indices(h) { return Value.Empty; }
+    let from = arg(args, 0); let to = arg(args, 1);
+    if (!from.is_number() && !from.is_undefined()) || (!to.is_number() && !to.is_undefined()) { return Value.Empty; }
+    let len: i64 = source.length;
+    let start = if from.is_undefined() { 0 } else { relative_index(to_integer_or_infinity(from.num()), len) };
+    let end = if to.is_undefined() { len } else { relative_index(to_integer_or_infinity(to.num()), len) };
+    let count = max(0, end - start);
+    if count > mutator_fast_limit() || !values_fit(h, count) || !nodes_fit(h, 1) { return Value.Empty; }
+    let key = find_key(h, "constructor");
+    if !key.is_string() { return Value.Empty; }
+    let own = find_own(h, id, key);
+    let ctor = if own.found { own } else { find_own(h, array_prototype_row(), key) };
+    if !ctor.found || ctor.value != object(array_constructor_row()) || !intrinsic_species(h) { return Value.Empty; }
+    let stored = min(count, max(0, source.count - start));
+    let at = if stored > 0 { source.start + start } else { 0 };
+    if !charge(h, stored) { return Value.Undefined; }
+    let base = add_values(h, run(h, at, stored));
+    if base < 0 { return Value.Undefined; }
+    return allocate(h, Node { kind: node_kind::Array, start: base as u32, count: stored as u32, length: count as u32 });
+}

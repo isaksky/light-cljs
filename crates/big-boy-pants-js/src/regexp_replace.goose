@@ -217,7 +217,6 @@ fn replace_budget(job: const Job&, at: i64) -> i64 {
 // frame at the top.
 fn get_any(job: Job&, b: Builtin, o: Value, k: Value) {
     let heap .= job.heap;
-    if o.is_bigint() { unsupported_step(job, b, "a BigInt search value"); return; }
     let v, getter = read(heap, o, k);
     if heap.fault != Fault.None { return; }
     if getter.is_object() { run_getter(job, b, getter, o); } else { push_operand(job, v); }

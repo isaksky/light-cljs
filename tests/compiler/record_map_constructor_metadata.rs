@@ -111,22 +111,22 @@ fn record_factory_metadata_executes_in_actual_phases_and_lifecycles() {
                     )
                 };
                 fs::write(root.join("script.js"), &script).unwrap();
-                #[cfg(light_v8)]
+                #[cfg(light_native)]
                 let context = crate::embedded_js::EmbeddedJs::new();
                 let embedded_input = format!("(0, eval)({script:?})");
                 fs::write(root.join("embedded.stdin"), &embedded_input).unwrap();
-                #[cfg(light_v8)]
+                #[cfg(light_native)]
                 let embedded = context
                     .string(&script)
                     .unwrap_or_else(|e| panic!("{id} {lifecycle} {phase} observer: {e}"));
-                #[cfg(light_v8)]
+                #[cfg(light_native)]
                 fs::write(root.join("embedded.raw"), &embedded).unwrap();
-                #[cfg(light_v8)]
+                #[cfg(light_native)]
                 assert_eq!(
                     embedded, expected,
                     "{id} {lifecycle} {phase} embedded engine"
                 );
-                #[cfg(light_v8)]
+                #[cfg(light_native)]
                 println!(
                     "record-metadata-observation\t{id}\t{lifecycle}\t{phase}\tembedded engine\t{embedded}"
                 );
@@ -181,7 +181,7 @@ fn reflected_factory_metadata_does_not_force_unrelated_roots_and_failure_recover
 (pr-str (recovered))
 "#;
         let js = light_cljs::compile_with_macros(recovered, &mut host).unwrap();
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         {
             let evaluator = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
             assert_eq!(

@@ -82,10 +82,8 @@ namespace source;
 // as `===` compares it). WeakMap.prototype.set and WeakSet.prototype.add
 // throw a TypeError for any other key; get, has and delete answer
 // undefined or false for one. They have no size, clear, forEach or
-// iterators. Liveness is the implementation's to approximate: until
-// light-cljs-951 makes their entries ephemerons, in-job reclamation traces
-// their keys and values strongly, as a Map's, and the job's truncation
-// drops them with their rows.
+// iterators. During in-job collection the key must be reachable elsewhere
+// to retain the entry and its value (ephemerons.goose).
 
 // A collection's flavor, its node's `length`.
 let collection::Map = 0;
@@ -165,6 +163,7 @@ fn same_entry_key(heap: const Heap&, a: Value, b: Value) -> bool {
     return match a {
         Number x => b.is_number() && (x.v == b.num() || x.v != x.v && b.num() != b.num()),
         String => b.is_string() && same_text(heap, a, b),
+        BigInt => b.is_bigint() && same_text(heap, big_raw(a), big_raw(b)),
         Object x => b.is_object() && (x.o == b.id() || keyword_key(heap, x.o) && keyword_key(heap, b.id()) && same_named_key(heap, x.o, b.id())),
         Symbol x => b.is_symbol() && x.s == symbol_index(b),
         Bool x => b.is_bool() && x.v == b.flag(),
@@ -198,6 +197,7 @@ fn number_entry_hash(x: f64) -> u32 {
 fn entry_hash(heap: const Heap&, v: Value) -> u32 {
     return match v {
         String x => string_entry_hash(key_hash(heap, header(heap, x.s))),
+        BigInt x => string_entry_hash(key_hash(heap, header(heap, x.b))),
         Object x => {
             if !keyword_key(heap, x.o) { plain_entry_hash(v) } else {
                 let n .= node(heap, x.o);
@@ -378,20 +378,12 @@ fn collection_writable(job: Job&, o: i64) -> bool {
     image_write(job, Value.Undefined, if flavor == collection::Map { "a Map entry" } else if flavor == collection::Set { "a Set entry" } else if flavor == collection::WeakMap { "a WeakMap entry" } else { "a WeakSet entry" });
     return false;
 }
-// A key built-in b cannot take yet: a BigInt (light-cljs-771). A weak
-// flavor never gets here: a BigInt is no key it can hold (weak_key_error).
-fn bigint_key(job: Job&, b: Builtin) -> Value {
-    job.detail.clear();
-    for c in (if builtin_flavor(b) == collection::Map { "Map key: BigInt (light-cljs-771)" } else { "Set key: BigInt (light-cljs-771)" }) { job.detail.push(c); }
-    if job.heap.fault == Fault.None { job.heap.fault = Fault.UnsupportedOperand; }
-    return Value.Undefined;
-}
 // WeakMap.prototype.set's and WeakSet.prototype.add's TypeError for a key
 // CanBeHeldWeakly refuses (QuickJS's message).
 fn weak_key_error(job: Job&, flavor: i64) -> Value { return type_error(job, if flavor == collection::WeakMap { "invalid value used as WeakMap key" } else { "invalid value used as WeakSet key" }); }
 // The work an operation on key k costs: one, and a string's length, which
 // hashing and comparing it read.
-inline fn key_work(heap: const Heap&, k: Value) -> i64 { return 1 + str_len(heap, k); }
+inline fn key_work(heap: const Heap&, k: Value) -> i64 { return 1 + str_len(heap, if k.is_bigint() { big_raw(k) } else { k }); }
 
 // ---- The plain built-ins
 // Map.prototype's get, set, has, delete, clear and size, Set.prototype's
@@ -424,7 +416,7 @@ fn collection_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[
         if adds { return weak_key_error(job, flavor); }
         return if b == Builtin.WeakMapPrototypeGet { Value.Undefined } else { boolean(false) };
     }
-    if k.is_bigint() { return bigint_key(job, b); }
+
     if !valid(heap, k) || !charge(heap, key_work(heap, k)) { return Value.Undefined; }
     if adds {
         if !collection_writable(job, o) || !put_entry(heap, o, k, arg(args, 1)) { return Value.Undefined; }
@@ -747,7 +739,7 @@ fn add_entry(job: Job&, at: i64, b: Builtin, k: Value, v: Value) {
     if realm_adder(heap, b, adder) {
         let flavor = constructor_flavor(b);
         if weak_flavor(flavor) && !held_weakly(heap, k) { if charge(heap) { weak_key_error(job, flavor); } return; }
-        if k.is_bigint() { bigint_key(job, b); return; }
+
         if !valid(heap, k) || !charge(heap, key_work(heap, k)) || !put_entry(heap, c.id(), k, v) { return; }
         close_unguard(job, at, collection_pc::Close);
         next_entry(job, at, b); return;
@@ -799,7 +791,7 @@ fn fast_step(job: Job&, at: i64, b: Builtin) {
     // A key a weak flavor cannot hold throws, which closes the iterator:
     // the protocol, from this element, reads its `return`.
     if weak_flavor(constructor_flavor(b)) && !held_weakly(heap, k) { leave_fast(job, at, b); return; }
-    if k.is_bigint() { bigint_key(job, b); return; }
+
     if !valid(heap, k) || !charge(heap, key_work(heap, k)) || !put_entry(heap, frame.receiver.id(), k, v) { return; }
     job.frames[at].index = i + 1;
 }

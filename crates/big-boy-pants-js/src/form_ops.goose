@@ -581,7 +581,7 @@ fn seal_one(job: Job&, v: Value) -> bool {
     let heap .= job.heap; let o: i64 = v.id(); let kind = node(heap, o).kind;
     if seal_keeps(heap, o) { return true; }
     let takes = kind == node_kind::Object || kind == node_kind::Array || kind == node_kind::Closure || kind == node_kind::BoundFunction;
-    if !takes || private_row(heap, v) >= 0 {
+    if !takes || has_private(heap, v) {
         var message: u8[>..] = []; message.append("cannot seal "); message.append(seal_refusal(heap, o)); message.append(": only ordinary objects, arrays and functions are sealed");
         type_error(job, message[..]); return false;
     }
@@ -610,7 +610,7 @@ fn seal_value(job: Job&, v: Value) -> Value {
 // naming f (none at all counts, as in the Pants engine).
 fn untouched_prototype(job: Job&, p: Value, f: i64) -> bool {
     let heap .= job.heap;
-    if !p.is_object() || node(heap, p.id()).kind != node_kind::Object || realm_row(heap, p.id()) || !writable(job, p.id()) || private_row(heap, p) >= 0 { return false; }
+    if !p.is_object() || node(heap, p.id()).kind != node_kind::Object || realm_row(heap, p.id()) || !writable(job, p.id()) || has_private(heap, p) { return false; }
     if test_integrity(job, Builtin.ObjectIsFrozen, p, true) || heap.fault != Fault.None { return false; }
     var keys: OwnKey[>..] = [];
     if !own_property_keys(heap, p, keys) { return false; }
@@ -657,7 +657,7 @@ fn seal_reachable(job: Job&, v: Value, functions: bool) -> i64 {
         let f = object(r);
         var frozen = test_integrity(job, Builtin.ObjectIsFrozen, f, true);
         if heap.fault != Fault.None { return 0; }
-        if !frozen && writable(job, r) && private_row(heap, f) < 0 {
+        if !frozen && writable(job, r) && !has_private(heap, f) {
             if !set_integrity(job, Builtin.ObjectFreeze, f, true) { return 0; }
             frozen = true; sealed += 1;
         }

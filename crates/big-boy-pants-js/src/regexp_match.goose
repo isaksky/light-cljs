@@ -1,6 +1,7 @@
 import std;
 import .program;
 import .export_schema;
+import .regexp_case;
 
 namespace source;
 
@@ -36,17 +37,13 @@ namespace source;
 // going: the oracles disagree, and Goose follows the Pants engine), or its
 // work limit when the job's remaining work was the smaller allowance.
 //
-// Case-insensitive matching needs Canonicalize (light-cljs-936): a Char,
-// Class or Backreference with regexp_op_flag::IgnoreCase that runs ends the
-// search with match_status::IgnoreCase, which the caller fails by name. A
-// word-boundary assertion needs none: its word characters gain only U+017F
-// and U+212A under `i` with `u` or `v` (WordCharacters, ECMAScript 22.2.2.9.3).
+// Case-insensitive literals, ranges and backreferences use the same
+// ECMAScript Canonicalize tables (regexp_case.goose).
 
 // A search's outcome.
 let match_status::None = 0;
 let match_status::Matched = 1;
 let match_status::Limit = 2;
-let match_status::IgnoreCase = 3;
 // A program whose instructions break the matcher's invariants (a LookEnd
 // with no Look before it, an End before its Start): the image validator
 // checks operands only, so a malformed program ends here, never in a
@@ -125,12 +122,12 @@ inline fn word_unit(c: i64, folded: bool) -> bool { return c >= 48 && c <= 57 ||
 fn space_char(c: i64) -> bool {
     return line_terminator(c) || c == 9 || c == 11 || c == 12 || c == 32 || c == 160 || c == 5760 || c >= 8192 && c <= 8202 || c == 8239 || c == 8287 || c == 12288 || c == 65279;
 }
-fn class_escape(escape: i64, c: i64) -> bool {
+fn class_escape(escape: i64, c: i64, folded: bool = false) -> bool {
     return match escape {
         regexp_escape::Digit => c >= 48 && c <= 57,
         regexp_escape::NotDigit => !(c >= 48 && c <= 57),
-        regexp_escape::Word => word_unit(c, false),
-        regexp_escape::NotWord => !word_unit(c, false),
+        regexp_escape::Word => word_unit(c, folded),
+        regexp_escape::NotWord => !word_unit(c, folded),
         regexp_escape::Space => space_char(c),
         _ => !space_char(c),
     };
@@ -165,11 +162,11 @@ fn search<T>(m: Matcher&, ops: const program::PatternOp[:], p: program::Pattern,
             var ok = true;
             match kind {
                 regexp_op::Char => {
-                    if op.flags & regexp_op_flag::IgnoreCase != 0 { return match_status::IgnoreCase; }
+                    let ignore_case = op.flags & regexp_op_flag::IgnoreCase != 0;
                     ok = false;
                     if pos < len {
                         let c, w = character(input, pos, unicode);
-                        if c == op.a { pos += w; ok = true; }
+                        if c == op.a || ignore_case && regexp::canonical(c, unicode) == regexp::canonical(op.a, unicode) { pos += w; ok = true; }
                     }
                 },
                 regexp_op::Dot => {
@@ -180,7 +177,7 @@ fn search<T>(m: Matcher&, ops: const program::PatternOp[:], p: program::Pattern,
                     }
                 },
                 regexp_op::Class => {
-                    if op.flags & regexp_op_flag::IgnoreCase != 0 { return match_status::IgnoreCase; }
+                    let ignore_case = op.flags & regexp_op_flag::IgnoreCase != 0;
                     ok = false;
                     if pos < len {
                         let c, w = character(input, pos, unicode);
@@ -189,7 +186,9 @@ fn search<T>(m: Matcher&, ops: const program::PatternOp[:], p: program::Pattern,
                         for member in ops[first..(first + count)] {
                             if !spend(m, 1) { return match_status::Limit; }
                             let mk: i64 = member.kind;
-                            found = if mk == regexp_op::Range { c >= member.a && c <= member.b } else { class_escape(member.a, c) };
+                            found = if mk == regexp_op::Range {
+                                if ignore_case { regexp::in_range(c, member.a, member.b, unicode) } else { c >= member.a && c <= member.b }
+                            } else { class_escape(member.a, c, ignore_case && unicode) };
                             if found { break; }
                         }
                         if found != (op.flags & regexp_op_flag::Inverted != 0) { pos += w; ok = true; }
@@ -209,7 +208,7 @@ fn search<T>(m: Matcher&, ops: const program::PatternOp[:], p: program::Pattern,
                     };
                 },
                 regexp_op::Backreference => {
-                    if op.flags & regexp_op_flag::IgnoreCase != 0 { return match_status::IgnoreCase; }
+                    let ignore_case = op.flags & regexp_op_flag::IgnoreCase != 0;
                     let first: i64 = op.a; let count: i64 = op.b;
                     var start: i64 = -1; var end: i64 = -1;
                     for member in ops[first..(first + count)] {
@@ -223,7 +222,7 @@ fn search<T>(m: Matcher&, ops: const program::PatternOp[:], p: program::Pattern,
                         let expected, width = character(input, i, unicode);
                         if pos >= len { ok = false; break; }
                         let actual, actual_width = character(input, pos, unicode);
-                        if actual != expected { ok = false; break; }
+                        if actual != expected && (!ignore_case || regexp::canonical(actual, unicode) != regexp::canonical(expected, unicode)) { ok = false; break; }
                         pos += actual_width; i += width;
                     }
                 },

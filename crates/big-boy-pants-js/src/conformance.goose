@@ -94,7 +94,7 @@ fn main() {
         match job.fault {
             // The catchable faults, uncaught, named as the Pants engine and
             // QuickJS name them (light-cljs-786).
-            TypeError, ReferenceError, RangeError, SyntaxError, StackLimit => { format(out, "{:status :thrown :value \"error:", source::error_name(job.fault), "\" :steps ", job.steps, "}"); },
+            TypeError, ReferenceError, RangeError, SyntaxError, URIError, StackLimit => { format(out, "{:status :thrown :value \"error:", source::error_name(job.fault), "\" :steps ", job.steps, "}"); },
             MemoryLimit, WorkLimit, InstructionLimit => { located(out, "limit", heap, job); },
             InvalidState, StaleID, None => { var detail: u8[>..] = []; format(detail, job.fault); infrastructure("fault:", detail); return; },
             _ => { located(out, "unsupported", heap, job); },

@@ -1,4 +1,24 @@
-//! Lifecycle fixtures complement the actual .cljs compiler tests in capture.rs.
+//! Compare the native form graph with the canonical ClojureScript runtime
+//! on the same BBP engine. Standalone V8 comparisons live in the paired
+//! compiler scripts. Run these process-wide measurements serially.
+#[derive(Debug, Clone, Copy)]
+struct ApplicationStarts(u64);
+impl ApplicationStarts {
+    fn now() -> Self {
+        Self(APPLICATION_STARTS.load(Ordering::Relaxed))
+    }
+    fn since(self, earlier: Self) -> Self {
+        Self(self.0 - earlier.0)
+    }
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+fn fixture_host() -> crate::MacroHost {
+    let mut host = crate::MacroHost::default();
+    host.tables.bbp_reference = true;
+    host
+}
 use super::*;
 use crate::compiler_data::{DatumKind, Name, Origin, Source};
 
@@ -69,7 +89,6 @@ fn cleaned(s: &GooseSession) {
     assert!(s.pending.lock().unwrap().is_empty());
     assert!(!s.directory.exists());
 }
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_generated_assembly() {
@@ -146,7 +165,7 @@ fn goose_compiler_generated_assembly() {
     let mut mapped_goose: Option<(Form, Form)> = None;
     for workers in [0, 1, 2, 4, 8] {
         let _names = crate::generated_names::enter_namespace(0);
-        let mut host = crate::macro_host::MacroHost::new();
+        let mut host = fixture_host();
         let session = (workers != 0).then(|| GooseSession::start(&runner(), workers).unwrap());
         if let Some(s) = &session {
             host.use_goose_source_macros(s.clone()).unwrap();
@@ -757,7 +776,7 @@ fn goose_compiler_variadic_wrappers() {
     let mut expected = None;
     for goose in [false, true] {
         let _names = crate::generated_names::enter_namespace(0);
-        let mut host = crate::macro_host::MacroHost::new();
+        let mut host = fixture_host();
         let session = goose.then(|| GooseSession::start(&runner(), 1).unwrap());
         if let Some(s) = &session {
             host.use_goose_source_macros(s.clone()).unwrap();
@@ -1186,7 +1205,7 @@ fn goose_compiler_prepared_definition_keeps_live_helper_contexts() {
                 // while another published declaration still holds its code.
                 let function = if invocation == 2 {
                     e.release(f).unwrap();
-                    assert!(e.cached_source_macro_function(777).is_none());
+                    assert!(!e.functions.borrow().contains_key(&777));
                     assert!(e.call(f, &args).unwrap_err().0.contains("released"));
                     e.source_macro_function(777, source).unwrap()
                 } else {
@@ -1314,10 +1333,10 @@ fn goose_compiler_handles_are_owner_scoped() {
     assert_eq!(z.index, x.index);
     assert!(c.release(x).is_err());
     assert!(a.release(x).unwrap_err().0.contains("released"));
-    let mut owner = crate::MacroHost::new();
+    let mut owner = fixture_host();
     owner.use_goose_source_macros(session.clone()).unwrap();
     assert!(
-        crate::MacroHost::new()
+        fixture_host()
             .use_goose_source_macros(session.clone())
             .is_err()
     );
@@ -1478,7 +1497,7 @@ fn goose_compiler_input_credit_lifetimes_stay_bounded() {
             rx
         })
         .collect::<Vec<_>>();
-    let pid = session.process.lock().unwrap().as_ref().unwrap().id();
+    let pid = session.process.lock().unwrap().as_ref().unwrap().0.id();
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = {
         let stop = stop.clone();
@@ -1623,7 +1642,7 @@ fn goose_compiler_close_watchdog_bounds_the_wait() {
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_worker_failure_and_owned_diagnostic() {
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
     let source = "(defmacro bad [] (nth [1] 10))\n(bad)";
     let error = crate::analyzer::analyze_named_with_macro_warnings(
@@ -1653,7 +1672,7 @@ fn goose_compiler_worker_failure_and_owned_diagnostic() {
         "negative.cljs",
         source,
         &crate::parse(source).unwrap(),
-        &mut crate::MacroHost::new(),
+        &mut fixture_host(),
         Default::default(),
         &mut Vec::new(),
     )
@@ -1669,7 +1688,7 @@ fn goose_compiler_worker_failure_and_owned_diagnostic() {
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_helper_failure_keeps_instruction_context() {
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
     let source = "(def broken (nth [1] 10))\n(defmacro bad [] broken)\n(bad)";
     let error = crate::analyzer::analyze_named_with_macro_warnings(
@@ -1708,10 +1727,10 @@ fn goose_compiler_caught_runtime_errors_preserve_identity() {
         let source = format!(
             "(defmacro caught [] (js* \"(() => {{try {{{body}}} catch(e) {{return e === null;}}}})()\")) (caught)"
         );
-        let reference = crate::compile_with_macros(&source, &mut crate::MacroHost::new()).unwrap();
+        let reference = crate::compile_with_macros(&source, &mut fixture_host()).unwrap();
         assert!(reference.contains("false"), "{reference}");
         let session = GooseSession::start(&runner(), 1).unwrap();
-        let mut host = crate::MacroHost::new();
+        let mut host = fixture_host();
         host.use_goose_source_macros(session.clone()).unwrap();
         assert_eq!(
             crate::compile_with_macros(&source, &mut host).unwrap(),
@@ -1722,9 +1741,9 @@ fn goose_compiler_caught_runtime_errors_preserve_identity() {
     }
     // Explicitly thrown primitive values keep their ordinary JS semantics.
     let source = "(defmacro caught [] (js* \"(() => {try {throw null;} catch(e) {return e === null;}})()\")) (caught)";
-    let reference = crate::compile_with_macros(source, &mut crate::MacroHost::new()).unwrap();
+    let reference = crate::compile_with_macros(source, &mut fixture_host()).unwrap();
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
     assert_eq!(
         crate::compile_with_macros(source, &mut host).unwrap(),
@@ -1735,10 +1754,10 @@ fn goose_compiler_caught_runtime_errors_preserve_identity() {
     // The caught error is the realm's (light-cljs-788): its type's `name`
     // and prototype, as in the V8 build.
     let source = "(defmacro caught [] (js* \"(() => {try {null.x;} catch(e) {return e.name === 'TypeError' && Object.getPrototypeOf(e) === TypeError.prototype;}})()\")) (caught)";
-    let reference = crate::compile_with_macros(source, &mut crate::MacroHost::new()).unwrap();
+    let reference = crate::compile_with_macros(source, &mut fixture_host()).unwrap();
     assert!(reference.contains("true"), "{reference}");
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
     assert_eq!(
         crate::compile_with_macros(source, &mut host).unwrap(),
@@ -1753,16 +1772,14 @@ fn goose_compiler_caught_runtime_errors_preserve_identity() {
 /// JavaScript exception, the Goose path fails with an uncaught exception of
 /// that fault, never a NativeBoundary (the diagnostic's text is
 /// light-cljs-874's).
-#[cfg(light_v8)]
 fn macro_errors_match_v8(body: &str, uncaught: Option<(&str, &str)>) {
     source_matches_v8(&format!("(defmacro m [] {body}) (def x (m))"), uncaught);
 }
 /// [`macro_errors_match_v8`] of a whole compiled `source`.
-#[cfg(light_v8)]
 fn source_matches_v8(source: &str, uncaught: Option<(&str, &str)>) {
-    let reference = crate::compile_with_macros(source, &mut crate::MacroHost::new());
+    let reference = crate::compile_with_macros(source, &mut fixture_host());
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
     let goose = crate::compile_with_macros(source, &mut host);
     session.close();
@@ -1786,7 +1803,6 @@ fn source_matches_v8(source: &str, uncaught: Option<(&str, &str)>) {
     }
 }
 /// An Error a macro constructs with `js/Error.` (light-cljs-872).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_constructs_an_error() {
@@ -1798,7 +1814,6 @@ fn goose_compiler_macro_constructs_an_error() {
 }
 /// `js/` globals, which the emitter reads through its `host` helper, and
 /// compiled member reads of them (light-cljs-872).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_reads_host_globals() {
@@ -1807,7 +1822,6 @@ fn goose_compiler_macro_reads_host_globals() {
     macro_errors_match_v8(r#"(js/Array.isArray (js* "[1]"))"#, None);
 }
 /// A thrown Error caught by a macro's `try` (light-cljs-872).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_catches_a_thrown_error() {
@@ -1822,7 +1836,6 @@ fn goose_compiler_macro_catches_a_thrown_error() {
     );
 }
 /// A property read of nil is a TypeError, caught or uncaught (light-cljs-872).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_property_read_of_nil_is_a_type_error() {
@@ -1840,7 +1853,6 @@ fn goose_compiler_macro_property_read_of_nil_is_a_type_error() {
     );
 }
 /// ex-info, its readers and an uncaught ExceptionInfo (light-cljs-872).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_throws_and_catches_ex_info() {
@@ -1864,7 +1876,6 @@ fn goose_compiler_macro_throws_and_catches_ex_info() {
 /// cljs.core's ExceptionInfo constructor (light-cljs-875): direct
 /// construction, `instance?`, a `catch` of the type, constructor identity,
 /// its `name` and `length`, and `new` from JavaScript.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_uses_the_exception_info_constructor() {
@@ -1930,15 +1941,14 @@ fn goose_compiler_macro_uses_the_exception_info_constructor() {
 /// the V8 build fills ExceptionInfo.prototype in, while the Goose path's
 /// write rule (decision 3) faults NativeBoundary, which JavaScript cannot
 /// catch, before any field changes.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_exception_info_call_cannot_write_realm_rows() {
     let call = r#"(defmacro m [] (do (.call ExceptionInfo (.-prototype ExceptionInfo) "q" 1 2) (js* "Object.hasOwn(~{}, 'data')" (.-prototype ExceptionInfo)))) (def x (m))"#;
-    let reference = crate::compile_with_macros(call, &mut crate::MacroHost::new()).unwrap();
+    let reference = crate::compile_with_macros(call, &mut fixture_host()).unwrap();
     assert!(reference.contains("true"), "{reference}");
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
     let message = crate::compile_with_macros(call, &mut host)
         .unwrap_err()
@@ -1950,7 +1960,6 @@ fn goose_compiler_exception_info_call_cannot_write_realm_rows() {
 }
 /// cljs.core's identical? (light-cljs-876): `val(a) === val(b)`, with the
 /// V8 build's interned keywords (literals and a macro argument's).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_identical_matches_v8() {
@@ -1977,7 +1986,6 @@ fn goose_compiler_macro_identical_matches_v8() {
 /// (a literal, a helper's, a published definition's and a macro
 /// argument's alike), and an empty literal is its kind's one empty
 /// collection, while an imported `[]` is its own.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_literal_identity_matches_v8() {
@@ -2021,7 +2029,6 @@ fn goose_compiler_literal_identity_matches_v8() {
 /// cljs.core's str and pr-str (light-cljs-876): scalars, collections, a
 /// macro's arguments, atoms, volatiles, delays, errors and functions, and
 /// both as callbacks.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_str_and_pr_str_match_v8() {
@@ -2054,7 +2061,6 @@ fn goose_compiler_macro_str_and_pr_str_match_v8() {
 /// ExceptionInfo printed by its prototype's toString (light-cljs-876),
 /// which 875 left pending: `#error {:message ..., :data ..., :cause ...}`
 /// through str, pr-str and `.toString`, of any receiver.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_prints_exception_info_as_v8() {
@@ -2082,7 +2088,6 @@ fn goose_compiler_macro_prints_exception_info_as_v8() {
 /// than 8 members, or one an assoc or conj took past 8 entries, in
 /// ClojureScript's hash order, kept through updates, metadata, cell values
 /// and published definitions.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_prints_hash_ordered_collections_as_v8() {
@@ -2156,7 +2161,6 @@ fn goose_compiler_macro_prints_hash_ordered_collections_as_v8() {
 /// string, each result quoted. cljs.core's errors match its messages when
 /// caught and are
 /// uncaught exceptions, never a NativeBoundary, when not.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_plain_form_operations_match_v8() {
@@ -2222,7 +2226,6 @@ fn goose_compiler_plain_form_operations_match_v8() {
 /// decodes it (light-cljs-879): the first key with the last value, the
 /// first member; a set is hash-ordered past 8 distinct members, a map past
 /// 16 operands. Returned unchanged, it is the reader's form again.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_merges_equal_keys_of_macro_arguments_as_v8() {
@@ -2297,7 +2300,6 @@ fn goose_compiler_merges_equal_keys_of_macro_arguments_as_v8() {
 /// cljs.core's range (light-cljs-877), realized: empty and one-element
 /// boundaries, fractional and negative steps, NaN bounds, and an integer
 /// range's indexing, which floors a fractional index, after rest too.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_range_matches_v8() {
@@ -2313,7 +2315,7 @@ fn goose_compiler_macro_range_matches_v8() {
     // build's macros have no __rt.
     let source = r#"(defmacro m [] [(pr-str (js* "__rt.formMap(2, 'b', 1, 'a')")) (pr-str (js* "__rt.formMap(32, 0, 1, 0)"))]) (def x (m))"#;
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
     let js = crate::compile_with_macros(source, &mut host).unwrap();
     assert!(
@@ -2367,7 +2369,6 @@ fn goose_compiler_cells_keep_hash_order() {
 /// hash-ordered map or set holding an object the V8 build hashes by its
 /// identity (light-cljs-877) are UnsupportedOperand faults naming the
 /// built-in, never a NativeBoundary or a different text.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_printer_fails_by_name() {
@@ -2400,9 +2401,9 @@ fn goose_compiler_printer_fails_by_name() {
             "UnsupportedOperand:str:-the-source-text-of-a-light-cljs-runtime-function",
         ),
     ] {
-        crate::compile_with_macros(source, &mut crate::MacroHost::new()).unwrap();
+        crate::compile_with_macros(source, &mut fixture_host()).unwrap();
         let session = GooseSession::start(&runner(), 1).unwrap();
-        let mut host = crate::MacroHost::new();
+        let mut host = fixture_host();
         host.use_goose_source_macros(session.clone()).unwrap();
         let message = crate::compile_with_macros(source, &mut host)
             .unwrap_err()
@@ -2416,7 +2417,6 @@ fn goose_compiler_printer_fails_by_name() {
 /// Symbol values (light-cljs-885): inside one job, a macro's own symbols,
 /// registered ones included, behave as the V8 build's, and `str` prints one
 /// as its descriptive string.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_symbols_match_v8() {
@@ -2457,7 +2457,7 @@ fn goose_compiler_job_symbols_are_not_shareable() {
         ),
     ] {
         let session = GooseSession::start(&runner(), 1).unwrap();
-        let mut host = crate::MacroHost::new();
+        let mut host = fixture_host();
         host.use_goose_source_macros(session.clone()).unwrap();
         let message = crate::compile_with_macros(source, &mut host)
             .unwrap_err()
@@ -2477,7 +2477,7 @@ fn goose_compiler_job_symbols_are_not_shareable() {
 fn goose_compiler_printer_output_is_bounded() {
     let source = r#"(defmacro m [] (let [s (js* "(() => { let s = 'x'; for (let i = 0; i < 18; i++) s = s + s; return s; })()") v [s s s s s s s s s s] w [v v v v v v v v v v] y [w w w w w w w w w w]] (pr-str [y y y y y y y y y y]))) (def x (m))"#;
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
     let message = crate::compile_with_macros(source, &mut host)
         .unwrap_err()
@@ -2488,7 +2488,6 @@ fn goose_compiler_printer_output_is_bounded() {
     cleaned(&session);
 }
 /// get-in, whose `get` of a number is nil, inside a `js*` try (light-cljs-872).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_get_in_matches_v8() {
@@ -2503,7 +2502,6 @@ fn goose_compiler_macro_get_in_matches_v8() {
 }
 /// The runtime's own Errors (light-cljs-872): a wrong arity of ex-info or
 /// get-in, caught as an Error with the V8 build's message, or uncaught.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_runtime_errors_match_v8() {
@@ -2520,14 +2518,13 @@ fn goose_compiler_macro_runtime_errors_match_v8() {
 /// the description where the V8 build does, after the same location and
 /// macro name; the V8 build's is `v8`, the Goose path's `goose` followed by
 /// its fault details.
-#[cfg(light_v8)]
 fn uncaught_matches_v8(body: &str, v8: &str, goose: &str) {
     let source = format!("(defmacro m [] {body}) (def x (m))");
-    let reference = crate::compile_with_macros(&source, &mut crate::MacroHost::new())
+    let reference = crate::compile_with_macros(&source, &mut fixture_host())
         .unwrap_err()
         .to_string();
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
     let message = crate::compile_with_macros(&source, &mut host)
         .unwrap_err()
@@ -2553,7 +2550,6 @@ fn uncaught_matches_v8(body: &str, v8: &str, goose: &str) {
 /// The pellet's macros (light-cljs-874): a thrown primitive, an Error that
 /// JavaScript or cljs.core makes, an ExceptionInfo, and an engine-raised
 /// TypeError (the same name, Goose's message, light-cljs-871).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_uncaught_macro_exceptions_are_described_as_v8() {
@@ -2682,7 +2678,6 @@ fn goose_compiler_uncaught_exceptions_are_described() {
 /// Each call of `calls` in a macro's `(try call (catch :default e ...))`,
 /// giving the caught error's name and message (or the call's value), on
 /// the Goose path as on the V8 build (light-cljs-873).
-#[cfg(light_v8)]
 fn core_errors_match_v8(calls: &[&str]) {
     let caught: Vec<String> = calls
         .iter()
@@ -2693,7 +2688,6 @@ fn core_errors_match_v8(calls: &[&str]) {
 /// The pellet's cases (light-cljs-873): a cljs.core operation's error caught
 /// in a `js*` try is the V8 build's Error, and uncaught it fails the macro
 /// with that Error, not a TypeError.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_core_operations_raise_cljs_core_errors() {
@@ -2719,7 +2713,6 @@ fn goose_compiler_macro_core_operations_raise_cljs_core_errors() {
 /// nth and a vector's call (light-cljs-873): the index's type, bounds as
 /// the runtime finds them (a vector's and a string's index truncated, a
 /// list walked) and the collection's type.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_nth_errors_match_v8() {
@@ -2757,7 +2750,6 @@ fn goose_compiler_macro_nth_errors_match_v8() {
 }
 /// count, seq, first, rest and next of a value that is not seqable: its
 /// text in the message (light-cljs-873).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_seq_and_count_errors_match_v8() {
@@ -2783,7 +2775,6 @@ fn goose_compiler_macro_seq_and_count_errors_match_v8() {
 }
 /// assoc and conj (light-cljs-873): a vector's key and bounds, a type that
 /// does not support the operation, assoc of nil, and a map's entries.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_assoc_and_conj_errors_match_v8() {
@@ -2821,7 +2812,6 @@ fn goose_compiler_macro_assoc_and_conj_errors_match_v8() {
 }
 /// Atoms, volatiles and the runtime leaves that seq their source
 /// (light-cljs-873): the protocol errors and deref's.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_macro_reference_and_leaf_errors_match_v8() {
@@ -3098,7 +3088,7 @@ fn goose_compiler_rejects_shared_writes_before_mutation() {
         "(defmacro effect [] (js* \"(typeof globalThis.gooseAbsentName === 'undefined' ? 1 : 2)\")) (effect)",
     ] {
         let session = GooseSession::start(&runner(), 1).unwrap();
-        let mut host = crate::MacroHost::new();
+        let mut host = fixture_host();
         host.use_goose_source_macros(session.clone()).unwrap();
         let error = crate::compile_with_macros(source, &mut host)
             .unwrap_err()
@@ -3109,7 +3099,7 @@ fn goose_compiler_rejects_shared_writes_before_mutation() {
         );
         cleaned(&session);
         assert!(
-            crate::compile_with_macros(source, &mut crate::MacroHost::new()).is_ok(),
+            crate::compile_with_macros(source, &mut fixture_host()).is_ok(),
             "V8 separately supports this explicitly rejected Goose job"
         );
     }
@@ -3130,9 +3120,9 @@ fn goose_compiler_names_unsupported_builtin_steps() {
         let source = format!(
             "(defmacro m [] (js* \"(() => {{ try {{ {body}; return 1; }} catch (e) {{ return 2; }} }})()\")) (m)"
         );
-        assert!(crate::compile_with_macros(&source, &mut crate::MacroHost::new()).is_ok());
+        assert!(crate::compile_with_macros(&source, &mut fixture_host()).is_ok());
         let session = GooseSession::start(&runner(), 1).unwrap();
-        let mut host = crate::MacroHost::new();
+        let mut host = fixture_host();
         host.use_goose_source_macros(session.clone()).unwrap();
         let error = crate::compile_with_macros(&source, &mut host)
             .unwrap_err()
@@ -3177,11 +3167,11 @@ fn goose_compiler_names_what_a_native_boundary_lacks() {
     ] {
         let source = format!("(defmacro m [x] (list 'quote {macro_body})) (m [1 2 3])");
         assert!(
-            crate::compile_with_macros(&source, &mut crate::MacroHost::new()).is_ok(),
+            crate::compile_with_macros(&source, &mut fixture_host()).is_ok(),
             "{source}"
         );
         let session = GooseSession::start(&runner(), 1).unwrap();
-        let mut host = crate::MacroHost::new();
+        let mut host = fixture_host();
         host.use_goose_source_macros(session.clone()).unwrap();
         let error = crate::compile_with_macros(&source, &mut host)
             .unwrap_err()
@@ -3750,7 +3740,6 @@ fn goose_compiler_reclamation_moves_struct_type_rows() {
 /// (each its own job), a direct declaration's products are the job's own
 /// roots, and a definition that holds a reify site publishes (its site is a
 /// struct type, no longer a symbol the job made).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_struct_types_match_v8() {
@@ -3780,7 +3769,6 @@ fn goose_compiler_struct_types_match_v8() {
 /// literal whose payload is `(?flags)source`, and a regex literal argument
 /// arrives as a shareable regex value that matches, prints and goes back
 /// as V8's does.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_regexes_match_v8() {
@@ -3840,7 +3828,6 @@ fn goose_compiler_regexes_match_v8() {
 /// a hash map or set in its traversal order), as the V8 build restores
 /// only unchanged arguments; two `#inst` members of one time value merge as
 /// the V8 build's setFromArray merges them.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_instants_match_v8() {
@@ -3868,14 +3855,14 @@ fn goose_compiler_instants_match_v8() {
     // (V8 restores the unchanged argument), which the analyzer then refuses
     // for its duplicate member.
     let source = r#"(defmacro m [s] (let [d (get s (js/Date. 1577836800000))] (.setTime d 0) (.setTime d 1577836800000) s)) (def x (m #{#inst "2020-01-01" #inst "2020"}))"#;
-    let reference = crate::compile_with_macros(source, &mut crate::MacroHost::new())
+    let reference = crate::compile_with_macros(source, &mut fixture_host())
         .unwrap_err()
         .to_string();
     assert!(reference.contains("duplicate set member"), "{reference}");
     assert_eq!(goose_compile(source, None).unwrap_err(), reference);
     // An invalid Date in a result fails by name on both builds.
     let source = r#"(defmacro m [] [(js/Date. js/NaN)]) (def x (m))"#;
-    let reference = crate::compile_with_macros(source, &mut crate::MacroHost::new())
+    let reference = crate::compile_with_macros(source, &mut fixture_host())
         .unwrap_err()
         .to_string();
     assert!(reference.contains("invalid instant"), "{reference}");
@@ -3891,7 +3878,6 @@ fn goose_compiler_instants_match_v8() {
 /// dissoc, disj, with-meta and a later conj or assoc keep it there. A key
 /// taken after its Date changed (a promotion, or a new set) takes the
 /// changed hash, on both builds.
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_hash_routes_match_v8() {
@@ -4009,14 +3995,14 @@ fn goose_compiler_publishes_shareable_regexes() {
 fn goose_compiler_rejects_root_reads_that_bypass_the_compiler_intrinsic() {
     let source = "(def value 1) (defmacro bypass [] (js* \"globalThis.__lightCompilerRoots['cljs.user/value']\")) (bypass)";
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
     let error = crate::compile_with_macros(source, &mut host)
         .unwrap_err()
         .to_string();
     assert!(error.contains("DependencyNeed"), "{error}");
     cleaned(&session);
-    assert!(crate::compile_with_macros(source, &mut crate::MacroHost::new()).is_ok());
+    assert!(crate::compile_with_macros(source, &mut fixture_host()).is_ok());
 }
 
 #[test]
@@ -4255,7 +4241,7 @@ fn goose_compiler_calls_create_no_per_call_files() {
     let mut builds = Vec::new();
     for workers in [1, 4] {
         let session = GooseSession::start(&runner(), workers).unwrap();
-        let mut host = crate::MacroHost::new();
+        let mut host = fixture_host();
         host.evaluator_options.memory_limit = 512 << 20;
         host.use_goose_source_macros(session.clone()).unwrap();
         let _names = crate::generated_names::enter_namespace(0);
@@ -4588,6 +4574,7 @@ fn reuse_session(
                 Event::Start
                 | Event::Resumed
                 | Event::Produced
+                | Event::Names(_)
                 | Event::Need(_, _)
                 | Event::Ready => {}
             }
@@ -5266,10 +5253,7 @@ fn goose_compiler_large_continuations_reclaim_across_batches() {
     // Retention 0 saves every wait, as this test's continuations need.
     let session =
         GooseSession::start_retaining(&runner(), 1, Some("readiness-test"), Some(0)).unwrap();
-    // Transport visits alone exceed the default one-million session polls.
-    // Keep a finite test budget, below the generated project's 100 billion.
     let options = EvaluatorOptions {
-        poll_budget: 100_000_000,
         timeout: Duration::from_secs(120),
         ..Default::default()
     };
@@ -5645,7 +5629,6 @@ fn goose_compiler_callable_throw_and_publication_errors() {
     }
 }
 
-#[cfg(light_v8)]
 #[test]
 #[ignore = "full pinned target; build native runner and run explicitly"]
 fn generated_200k_complete_forms() {
@@ -5666,19 +5649,16 @@ fn generated_200k_complete_forms() {
     for workers in [0, 1, 2, 4, 8] {
         eprintln!("begin complete generated forms workers={workers}");
         let _names = crate::generated_names::enter_namespace(0);
-        let mut host = crate::MacroHost::new();
-        host.limits.expansions = 10_000_000;
-        host.limits.generated_nodes = 1_000_000_000;
+        let mut host = fixture_host();
         host.evaluator_options.timeout = std::time::Duration::from_secs(3600);
         host.evaluator_options.memory_limit = 2_147_483_648;
-        host.evaluator_options.poll_budget = 100_000_000_000;
         let session = (workers != 0)
             .then(|| GooseSession::start_mode(&runner, workers, Some("readiness-test")).unwrap());
         if let Some(s) = &session {
             host.use_goose_source_macros(s.clone()).unwrap();
         }
         *GENERATED_FORMS.lock().unwrap() = Some(Vec::new());
-        let census = crate::engine_census::EngineCensus::now();
+        let census = ApplicationStarts::now();
         let program = crate::compiler::analyze_namespace_entry_recorded(
             "workload.main",
             &[generated.join("src"), generated.join("macros")],
@@ -5692,7 +5672,7 @@ fn generated_200k_complete_forms() {
         )
         .unwrap_or_else(|e| panic!("workers={workers}: {e}"));
         // The Goose builds create no engine (light-cljs-778).
-        let created = crate::engine_census::EngineCensus::now().since(census);
+        let created = ApplicationStarts::now().since(census);
         assert!(
             workers == 0 || created.is_empty(),
             "workers={workers}: {created:?}"
@@ -5837,7 +5817,7 @@ fn pooled_build(
 ) -> (
     Result<String, String>,
     crate::compile_stats::CompileStats,
-    crate::engine_census::EngineCensus,
+    ApplicationStarts,
 ) {
     pooled_build_seeded(files, slots, goose, options, 0)
 }
@@ -5853,10 +5833,10 @@ fn pooled_build_seeded(
 ) -> (
     Result<String, String>,
     crate::compile_stats::CompileStats,
-    crate::engine_census::EngineCensus,
+    ApplicationStarts,
 ) {
     let _ = seed;
-    let before = crate::engine_census::EngineCensus::now();
+    let before = ApplicationStarts::now();
     let provider = |request: &crate::source_provider::LoadRequest| {
         let name = String::from_utf16_lossy(request.namespace.name());
         let extension = if name.starts_with("m.") {
@@ -5871,7 +5851,7 @@ fn pooled_build_seeded(
             )
         }))
     };
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.evaluator_options = options;
     if let Some(session) = goose {
         host.use_goose_source_macros(session.clone()).unwrap();
@@ -5901,7 +5881,7 @@ fn pooled_build_seeded(
     .map(|(program, _)| crate::emit_js(&program))
     .map_err(|error| error.to_string());
     drop(host);
-    let census = crate::engine_census::EngineCensus::now().since(before);
+    let census = ApplicationStarts::now().since(before);
     (result, stats, census)
 }
 
@@ -5911,7 +5891,6 @@ fn pooled_build_seeded(
 /// two expansions to a unit: at compiler slots 1/2/4/8 on the Goose path
 /// the JavaScript is the V8 build's, names included, since each job numbers
 /// in the compiler's scope of the unit it expands in (light-cljs-798).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_gensym_numbers_in_compiler_scopes() {
@@ -5979,7 +5958,6 @@ fn goose_compiler_gensym_numbers_in_compiler_scopes() {
 /// calls `count`, on a quoted vector, on `&env` and on the call's argument:
 /// at compiler slots 1/2/4/8 on the Goose path the JavaScript is the V8
 /// build's (light-cljs-821).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_defn_helpers_that_count_at_every_slot_count() {
@@ -6022,7 +6000,6 @@ fn goose_compiler_defn_helpers_that_count_at_every_slot_count() {
 
 /// A macro that quotes a compiled `(def x (gensym))`: the definition's
 /// prologue reads `rt.nativeCoreBinding("gensym")` (light-cljs-807).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_def_gensym_used_by_a_macro() {
@@ -6059,7 +6036,6 @@ fn goose_compiler_def_gensym_used_by_a_macro() {
 /// under the scheduler's stress seeds, the JavaScript is the V8 build's,
 /// since the helper's initializers number in their bundle's own frozen
 /// scope (`_iN`) whichever job demands them first (light-cljs-802).
-#[cfg(light_v8)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_helper_initializer_gensym_names_alike_at_every_slot_count() {
@@ -6133,13 +6109,12 @@ fn goose_compiler_helper_initializer_gensym_names_alike_at_every_slot_count() {
 
 /// A namespace build on the Goose compiler path at compiler slots 1/2/4/8
 /// declares and expands its macros, and its pool's Goose-bound workers
-/// analyze macro units that demand a helper, with no bootstrap: no V8
-/// platform request, V8 isolate, QuickJS runtime or Pants runtime
-/// (light-cljs-778). The output is the V8 build's. The census is
+/// analyze macro units that demand a helper without starting a second
+/// runtime. Compare with the canonical implementation. The census is
 /// process-wide: run sequentially (compiler.bb does).
 #[test]
 #[ignore = "build native runner with compiler.bb"]
-fn goose_compiler_namespace_pool_runs_no_engine() {
+fn goose_compiler_namespace_pool_needs_no_application_runtime() {
     let files = pooled_sources("");
     let (reference, _, _) = pooled_build(&files, 1, None, Default::default());
     let reference = reference.unwrap();
@@ -6231,25 +6206,32 @@ fn goose_compiler_namespace_pool_failure_and_cancellation_tear_down() {
     }
 }
 
-/// Fresh unit isolates, the reference for persistent V8 isolates, have no
-/// meaning on the Goose compiler path, which runs none: a pooled build
-/// asking for them fails with a named error before its pool starts, and
-/// creates no engine (light-cljs-778).
+/// With a fresh adapter per unit the pool must still use the same BBP
+/// session for the compilation. No canonical runtime process is necessary.
 #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
-fn goose_compiler_refuses_fresh_unit_isolates() {
+fn goose_compiler_fresh_unit_adapters_share_the_session() {
     let session = GooseSession::start(&runner(), 2).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     host.use_goose_source_macros(session.clone()).unwrap();
-    let census = crate::engine_census::EngineCensus::now();
+    let census = ApplicationStarts::now();
+    let sources = pooled_sources("");
     let provider = |request: &crate::source_provider::LoadRequest| {
         let name = String::from_utf16_lossy(request.namespace.name());
-        Ok((name == "app.main").then(|| {
-            crate::source_provider::SourceInput::new("app/main.cljs", "(ns app.main) (defn f [] 1)")
+        let ext = if name.starts_with("m.") {
+            "cljc"
+        } else {
+            "cljs"
+        };
+        Ok(sources.get(&name).map(|source| {
+            crate::source_provider::SourceInput::new(
+                format!("{}.{ext}", name.replace('.', "/")),
+                source.clone(),
+            )
         }))
     };
-    let error = crate::compiler::analyze_namespace_entry_recorded_with_provider(
+    crate::compiler::analyze_namespace_entry_recorded_with_provider(
         "app.main",
         &provider,
         &mut host,
@@ -6264,20 +6246,9 @@ fn goose_compiler_refuses_fresh_unit_isolates() {
             ..Default::default()
         },
     )
-    .map(drop)
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains(&crate::compilation_session::goose_fresh_error(
-            crate::compiler_bootstrap::BUILD_ENGINE
-        )),
-        "{error}"
-    );
-    assert!(
-        crate::engine_census::EngineCensus::now()
-            .since(census)
-            .is_empty()
-    );
+    .unwrap();
+    assert!(ApplicationStarts::now().since(census).is_empty());
+    assert_eq!(session.stats().jobs, 64);
     drop(host);
     session.close();
     cleaned(&session);
@@ -6293,9 +6264,6 @@ fn goose_compiler_profile_restore_worker() {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&directory).unwrap();
-    let base =
-        big_boy_pants_js::frontend::goose::export_source("goose-base.js", "rt => null").unwrap();
-    std::fs::write(directory.join("base.gsp"), base.bytes).unwrap();
     let mut child = std::process::Command::new(runner())
         .arg(&directory)
         .args(["1", "profile"])
@@ -7886,7 +7854,6 @@ fn goose_environment_build(
     assert!(census.is_empty(), "slots={slots}: {census:?}");
     session.close();
     cleaned(&session);
-    #[cfg(light_v8)]
     {
         let (reference, _, _) = pooled_build(files, 1, None, Default::default());
         assert_eq!(Ok(output.as_str()), reference.as_deref(), "slots={slots}");
@@ -8031,7 +7998,6 @@ fn goose_compiler_compile_time_code_installs_no_extension() {
         );
         session.close();
         cleaned(&session);
-        #[cfg(light_v8)]
         {
             let (reference, _, _) = pooled_build(&files, 1, None, Default::default());
             assert!(reference.is_ok(), "{body}: {reference:?}");
@@ -8069,7 +8035,6 @@ fn goose_compiler_a_blind_source_macro_still_reports_an_unconvertible_environmen
         session.close();
         cleaned(&session);
     }
-    #[cfg(light_v8)]
     {
         let (reference, _, _) = pooled_build(&files(r#"#"[""#), 1, None, Default::default());
         let reference = reference.unwrap_err();
@@ -8085,9 +8050,9 @@ fn goose_compiler_a_blind_source_macro_still_reports_an_unconvertible_environmen
 /// given: its JavaScript or its error.
 fn goose_compile(source: &str, nodes: Option<usize>) -> Result<String, String> {
     let session = GooseSession::start(&runner(), 1).unwrap();
-    let mut host = crate::MacroHost::new();
+    let mut host = fixture_host();
     if let Some(nodes) = nodes {
-        host.limits.generated_nodes = nodes;
+        host.set_conversion_limit_for_test(nodes);
     }
     host.use_goose_source_macros(session.clone()).unwrap();
     let result = crate::compile_with_macros(source, &mut host).map_err(|e| e.to_string());
@@ -8419,7 +8384,6 @@ fn goose_compiler_pins_per_call_transport_volume() {
         let trace = session.trace();
         session.close();
         cleaned(&session);
-        #[cfg(light_v8)]
         {
             let (reference, _, _) = pooled_build(&files, 1, None, Default::default());
             assert_eq!(Ok(output.as_str()), reference.as_deref(), "slots={slots}");

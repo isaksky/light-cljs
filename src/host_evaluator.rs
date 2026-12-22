@@ -19,9 +19,9 @@ use crate::{
     CollectionKind as C,
     compiler_data::{CompilerLiteralKind as L, Datum, DatumKind as D, ExpansionOrigin, Form},
     compiler_evaluator::{CompilerEvaluator, StringService, UnitService},
+    environment_cache::{ChildImport, EnvironmentCache},
     evaluator::{
-        EvalError, EvaluatorOptions, ExecutionControl, MacroEvaluator, NEXT_SESSION,
-        RUNTIME_SOURCE, ValueId,
+        EvalError, EvaluatorOptions, ExecutionControl, MacroEvaluator, NEXT_SESSION, ValueId,
     },
     form_bridge::ConversionLimits,
 };
@@ -59,11 +59,8 @@ pub trait ScriptHost {
 
 thread_local! {
     static SESSIONS: RefCell<HashMap<u64, Weak<State>>> = RefCell::new(HashMap::new());
-    static SERVICES: String = format!(
-        "{}\n__lightEvaluator",
-        include_str!("v8_services.js").replace("__LIGHT_RUNTIME_SOURCE__", RUNTIME_SOURCE)
-    );
 }
+const SERVICES: &str = include_str!(concat!(env!("OUT_DIR"), "/compiler_services.js"));
 
 /// Answer a compiler service the host's session called: the unit or string
 /// service `index` that the session installed with
@@ -101,7 +98,13 @@ pub fn serve(session: u64, index: usize, strings: bool, request: &str) -> Result
 }
 
 struct State {
+    #[cfg(light_bbp)]
+    _live: crate::compile_stats::Live,
+    #[cfg(light_bbp)]
+    handles: RefCell<HashMap<u64, crate::compile_stats::Live>>,
     host: Rc<dyn ScriptHost>,
+    #[cfg(light_bbp)]
+    application: application::Bindings,
     control: ExecutionControl,
     generation: u64,
     interactive: bool,
@@ -135,17 +138,21 @@ impl Drop for State {
 }
 
 /// A compiler macro session in a [`ScriptHost`].
-pub(crate) struct HostEvaluator(Rc<State>);
+pub struct HostEvaluator(Rc<State>);
+
+#[cfg(light_bbp)]
+#[path = "goose/application.rs"]
+mod application;
 
 impl HostEvaluator {
-    pub(crate) fn new(
+    pub(crate) fn with_host(
         host: Rc<dyn ScriptHost>,
         options: &EvaluatorOptions,
     ) -> Result<Self, EvalError> {
         let control = ExecutionControl::new(options)?;
         Self::open(host, control, false)
     }
-    pub(crate) fn interactive_with_control(
+    pub(crate) fn interactive_with_host(
         host: Rc<dyn ScriptHost>,
         control: ExecutionControl,
     ) -> Result<Self, EvalError> {
@@ -159,7 +166,13 @@ impl HostEvaluator {
         control.poll()?;
         let generation = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let state = Rc::new(State {
+            #[cfg(light_bbp)]
+            _live: crate::compile_stats::Live::new(&crate::compile_stats::LIVE_ENGINES),
+            #[cfg(light_bbp)]
+            handles: RefCell::default(),
             host,
+            #[cfg(light_bbp)]
+            application: application::Bindings::default(),
             control,
             generation,
             interactive,
@@ -177,13 +190,11 @@ impl HostEvaluator {
         });
         let evaluator = Self(state);
         evaluator.enter(|| {
-            SERVICES.with(|services| {
-                evaluator
-                    .0
-                    .host
-                    .open(generation, services)
-                    .map_err(EvalError)
-            })
+            evaluator
+                .0
+                .host
+                .open(generation, SERVICES)
+                .map_err(EvalError)
         })?;
         // In a scope of generated names, `gensym` numbers from the
         // compiler's count of the scope (light-cljs-432).
@@ -264,6 +275,13 @@ impl HostEvaluator {
         }
     }
     fn value(&self, index: u64) -> ValueId {
+        #[cfg(light_bbp)]
+        self.0.handles.borrow_mut().entry(index).or_insert_with(|| {
+            crate::compile_stats::Live::new(&crate::compile_stats::LIVE_ENGINE_HANDLES)
+        });
+        self.value_id(index)
+    }
+    fn value_id(&self, index: u64) -> ValueId {
         ValueId {
             session: self.0.generation,
             index,
@@ -307,7 +325,110 @@ impl HostEvaluator {
     }
 }
 
+// Every row carries fresh arrays, including for repeated full registrations.
+// The service calls the current registerReaderNamespace in program order.
+// Two fields add bindings, three replace without a reader context, five
+// replace with aliases, refers, excludes and the namespace's macro names.
+fn reader_rows(registration: &crate::reader_registration::Registration<'_>) -> String {
+    use crate::source_map::json_string;
+    fn list<T>(
+        out: &mut String,
+        items: impl IntoIterator<Item = T>,
+        mut item: impl FnMut(&mut String, T),
+    ) {
+        out.push('[');
+        for (i, value) in items.into_iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            item(out, value);
+        }
+        out.push(']');
+    }
+    let tables = registration.tables;
+    let mut args = String::from("[");
+    list(&mut args, registration.plan, |out, row| {
+        let context = row
+            .full
+            .then(|| tables.reader_contexts.get(row.namespace))
+            .flatten();
+        out.push('[');
+        json_string(out, row.namespace);
+        out.push(',');
+        let names = row.ids.iter().map(|id| tables.globals[id.0].name.as_str());
+        let macros = context
+            .into_iter()
+            .flat_map(|ctx| &ctx.macros)
+            .map(String::as_str);
+        list(out, names.chain(macros), json_string);
+        if let Some(ctx) = context {
+            out.push(',');
+            list(out, &ctx.aliases, |out, (a, b)| {
+                list(out, [a.as_str(), b.as_str()], json_string)
+            });
+            out.push(',');
+            list(out, &ctx.refers, |out, (a, b, c)| {
+                list(out, [a.as_str(), b.as_str(), c.as_str()], json_string)
+            });
+            out.push(',');
+            list(out, ctx.excludes.iter().map(String::as_str), json_string);
+        } else if row.full {
+            out.push_str(",[]");
+        }
+        out.push(']');
+    });
+    args.push(']');
+    args
+}
+
 impl MacroEvaluator for HostEvaluator {
+    fn heap(&self) -> usize {
+        self.0.generation.try_into().unwrap_or_default()
+    }
+    fn register_readers(
+        &self,
+        registration: crate::reader_registration::Registration<'_>,
+    ) -> Result<(), EvalError> {
+        let args = reader_rows(&registration);
+        let result =
+            self.enter_recoverable(|| self.invoke_recoverable("registerReaderRows", &args))?;
+        match result {
+            Json::Boolean(true) => Ok(()),
+            // Evaluating the original unit is observable if a macro replaced eval.
+            Json::Boolean(false) => registration.evaluate(self),
+            _ => Err(EvalError("Invalid reader registration reply".into())),
+        }
+    }
+    fn sync_catalog(
+        &self,
+        cursor: usize,
+        bundles: usize,
+        new_protocols: &[String],
+    ) -> Result<(), EvalError> {
+        let mut args = format!("[{cursor},{bundles},[");
+        for (index, name) in new_protocols.iter().enumerate() {
+            if index > 0 {
+                args.push(',');
+            }
+            crate::source_map::json_string(&mut args, name);
+        }
+        args.push_str("]]");
+        self.enter_recoverable(|| self.invoke_recoverable("syncCatalog", &args).map(drop))
+    }
+    fn gensym_scope(
+        &self,
+        serial: u64,
+        prefix: &str,
+        retired: &str,
+        native: bool,
+    ) -> Result<(), EvalError> {
+        let mut args = format!("[{serial},");
+        crate::source_map::json_string(&mut args, prefix);
+        args.push(',');
+        crate::source_map::json_string(&mut args, retired);
+        write!(args, ",{native}]").unwrap();
+        self.enter_recoverable(|| self.invoke_recoverable("gensymScope", &args).map(drop))
+    }
     fn control(&self) -> ExecutionControl {
         self.0.control.clone()
     }
@@ -357,6 +478,56 @@ impl MacroEvaluator for HostEvaluator {
     ) -> Result<ValueId, EvalError> {
         self.0.bridge.borrow_mut().retain(form);
         self.import(&form.data(), limits, "importMacroForm")
+    }
+    fn import_environment(
+        &self,
+        data: &Datum,
+        limits: ConversionLimits,
+    ) -> Result<ValueId, EvalError> {
+        let D::Collection {
+            kind: C::Map,
+            children,
+        } = data.kind()
+        else {
+            return self.import_data(data, limits);
+        };
+        if data.metadata().is_some() || self.0.bridge.borrow().importing_environment {
+            return self.import_data(data, limits);
+        }
+        self.0.bridge.borrow_mut().importing_environment = true;
+        let result = self.enter(|| {
+            let mut args = String::from("[");
+            self.0.bridge.borrow_mut().encode_environment(
+                &mut args,
+                children,
+                &self.0.control,
+                limits,
+            )?;
+            write!(args, ",{},{}]", limits.nodes, limits.depth).unwrap();
+            let result = self.invoke("importEnvironment", &args)?;
+            let id = result.at(0).id()?;
+            let snapshots = (|| {
+                let mut bridge = self.0.bridge.borrow_mut();
+                for snapshot in result.at(1).items()? {
+                    bridge.decode(snapshot, &self.0.control, limits, true)?;
+                }
+                if !matches!(result.at(2), Json::Boolean(true)) {
+                    bridge.environments.clear_children();
+                }
+                Ok(())
+            })();
+            if let Err(e) = snapshots {
+                self.release_index(id);
+                return Err(e);
+            }
+            Ok(self.value(id))
+        });
+        let mut bridge = self.0.bridge.borrow_mut();
+        bridge.importing_environment = false;
+        if result.is_err() {
+            bridge.environments = Default::default();
+        }
+        result
     }
     fn macro_arguments(
         &self,
@@ -425,11 +596,34 @@ impl MacroEvaluator for HostEvaluator {
     }
     fn release(&self, id: ValueId) -> Result<(), EvalError> {
         let id = self.check(id)?;
-        self.enter(|| self.invoke("release", &format!("[{id}]")).map(drop))
+        self.enter(|| self.invoke("release", &format!("[{id}]")).map(drop))?;
+        #[cfg(light_bbp)]
+        self.0.handles.borrow_mut().remove(&id);
+        Ok(())
     }
 }
 
 impl CompilerEvaluator for HostEvaluator {
+    #[cfg(light_bbp)]
+    fn headroom_held(&self) -> usize {
+        self.0.application.headroom.get()
+    }
+    fn export_data(&self, id: ValueId, limits: ConversionLimits) -> Result<Datum, EvalError> {
+        let id = self.check(id)?;
+        let descriptor = self.enter_recoverable(|| {
+            self.invoke_recoverable(
+                "exportForm",
+                &format!("[{id},{},{}]", limits.nodes, limits.depth),
+            )
+        })?;
+        self.0
+            .bridge
+            .borrow_mut()
+            .decode(&descriptor, &self.0.control, limits, false)
+    }
+    fn value_roots(&self) -> Result<usize, EvalError> {
+        self.enter(|| self.invoke_id("valueCount", "[]").map(|v| v as usize))
+    }
     fn evaluate_js(&self, expression: &str) -> Result<ValueId, EvalError> {
         self.evaluate_unit(&format!("(rt) => ({expression}\n)"))
     }
@@ -457,7 +651,7 @@ impl CompilerEvaluator for HostEvaluator {
                 .map_err(EvalError)
         })
     }
-    #[cfg(all(test, light_v8))]
+    #[cfg(all(test, light_native))]
     fn number(&self, id: ValueId) -> Result<f64, EvalError> {
         let id = self.check(id)?;
         self.enter(|| match self.invoke("number", &format!("[{id}]"))? {
@@ -481,9 +675,11 @@ fn error(message: &str) -> EvalError {
 }
 
 /// Borrowed compiler data behind one provenance number (the V8 bridge's
-/// wrapped `Provenance`). The session keeps every one until it closes: the
-/// host engine has no finalization this synchronous bridge could observe.
+/// wrapped `Provenance`). A BBP session reports unreachable tokens after
+/// collection. Browser hosts keep them through the end of the session.
 struct Borrowed {
+    #[cfg(light_bbp)]
+    _live: crate::compile_stats::Live,
     original: Datum,
     canonical: Option<Datum>,
     form: Option<Form>,
@@ -491,9 +687,13 @@ struct Borrowed {
 
 #[derive(Default)]
 struct Bridge {
+    importing_environment: bool,
+    environments: EnvironmentCache,
     forms: HashMap<usize, Form>,
-    /// Provenance `n` is `borrowed[n - 1]`.
-    borrowed: Vec<Borrowed>,
+    // IDs never repeat, even after the collector has retired an entry.
+    managed_tokens: bool,
+    next_token: u32,
+    borrowed: HashMap<u32, Borrowed>,
 }
 
 impl Bridge {
@@ -516,10 +716,68 @@ impl Bridge {
         control: &ExecutionControl,
         limits: ConversionLimits,
     ) -> Result<(), EvalError> {
-        let result = self.encode_node(out, data, control, limits.depth, &mut limits.nodes.clone());
+        let result = self.encode_node(
+            out,
+            data,
+            control,
+            limits.depth,
+            &mut limits.nodes.clone(),
+            (true, false, None),
+        );
         self.forms.clear();
         result
     }
+    fn encode_environment(
+        &mut self,
+        out: &mut String,
+        children: &[Datum],
+        control: &ExecutionControl,
+        limits: ConversionLimits,
+    ) -> Result<(), EvalError> {
+        control.poll()?;
+        if limits.depth < 2 || limits.nodes == 0 {
+            control.invalidate();
+            return Err(error("compiler input conversion limit"));
+        }
+        let mut remaining = limits.nodes - 1;
+        let mut sharing = ChildImport::new();
+        out.push_str("[\"map\",null,null,[");
+        for (i, data) in children.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            let value = i % 2 == 1;
+            if value
+                && let Some(slot) =
+                    self.environments
+                        .root(data, &mut remaining, limits.depth - 1, control)?
+            {
+                write!(out, "[\"environment\",null,null,{slot}]").unwrap();
+            } else {
+                self.encode_node(
+                    out,
+                    data,
+                    control,
+                    limits.depth - 1,
+                    &mut remaining,
+                    (value, value, value.then_some(&mut sharing)),
+                )?;
+            }
+        }
+        out.push_str("],null,null,[");
+        for (i, (data, ())) in sharing.added.into_iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            let slot = self.environments.insert_child(data);
+            // Decode fills each pair with its descriptor by index. JSON
+            // cannot carry the native bridge's second reference to it.
+            write!(out, "[{slot},null]").unwrap();
+        }
+        out.push_str("]]");
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
     fn encode_node(
         &mut self,
         out: &mut String,
@@ -527,11 +785,22 @@ impl Bridge {
         control: &ExecutionControl,
         depth: usize,
         remaining: &mut usize,
+        (provenance, root, mut sharing): (bool, bool, Option<&mut ChildImport<()>>),
     ) -> Result<(), EvalError> {
         control.poll()?;
         if depth == 0 || *remaining == 0 {
             control.invalidate();
             return Err(error("compiler input conversion limit"));
+        }
+        if sharing.is_some()
+            && let Some(slot) = self.environments.child(data, remaining, depth, control)?
+        {
+            write!(out, "[\"environment\",null,null,{slot}").unwrap();
+            if root && let Some(id) = self.environments.insert_root(data) {
+                write!(out, ",null,{id}").unwrap();
+            }
+            out.push(']');
+            return Ok(());
         }
         *remaining -= 1;
         let tag = match data.kind() {
@@ -562,14 +831,41 @@ impl Bridge {
                 L::BigInteger => unreachable!(),
             },
         };
-        self.borrowed.push(Borrowed {
-            original: data.clone(),
-            canonical: None,
-            form: self.forms.get(&data.identity()).map(Form::compact_leaf),
-        });
-        let _ = write!(out, "[\"{tag}\",{},", self.borrowed.len());
+        if provenance {
+            self.next_token = self
+                .next_token
+                .checked_add(1)
+                .ok_or_else(|| error("compiler provenance limit"))?;
+            let id = self.next_token;
+            self.borrowed.insert(
+                id,
+                Borrowed {
+                    #[cfg(light_bbp)]
+                    _live: crate::compile_stats::Live::new(
+                        &crate::compile_stats::LIVE_BRIDGE_PAYLOADS,
+                    ),
+                    original: data.clone(),
+                    canonical: None,
+                    form: self.forms.get(&data.identity()).map(Form::compact_leaf),
+                },
+            );
+            if self.managed_tokens {
+                write!(out, "[\"{tag}\",{{\"$p\":{id}}},").unwrap();
+            } else {
+                write!(out, "[\"{tag}\",{id},").unwrap();
+            }
+        } else {
+            write!(out, "[\"{tag}\",null,").unwrap();
+        }
         match data.metadata() {
-            Some(meta) => self.encode_node(out, &meta, control, depth - 1, remaining)?,
+            Some(meta) => self.encode_node(
+                out,
+                &meta,
+                control,
+                depth - 1,
+                remaining,
+                (provenance, false, sharing.as_deref_mut()),
+            )?,
             None => out.push_str("null"),
         }
         match data.kind() {
@@ -606,7 +902,14 @@ impl Bridge {
                     if i > 0 {
                         out.push(',');
                     }
-                    self.encode_node(out, child, control, depth - 1, remaining)?;
+                    self.encode_node(
+                        out,
+                        child,
+                        control,
+                        depth - 1,
+                        remaining,
+                        (provenance, false, sharing.as_deref_mut()),
+                    )?;
                 }
                 out.push(']');
             }
@@ -625,7 +928,33 @@ impl Bridge {
             }
             D::CompilerLiteral { payload, .. } => {
                 out.push(',');
-                self.encode_node(out, payload, control, depth - 1, remaining)?;
+                self.encode_node(
+                    out,
+                    payload,
+                    control,
+                    depth - 1,
+                    remaining,
+                    (provenance, false, sharing.as_deref_mut()),
+                )?;
+            }
+        }
+        if let Some(sharing) = sharing {
+            let slot = if root {
+                self.environments.insert_root(data)
+            } else {
+                None
+            };
+            let update = sharing.remember(data, ());
+            if slot.is_some() || update.is_some() {
+                out.push_str(",null,");
+                if let Some(slot) = slot {
+                    write!(out, "{slot}").unwrap();
+                } else {
+                    out.push_str("null");
+                }
+                if let Some(index) = update {
+                    write!(out, ",{index}").unwrap();
+                }
             }
         }
         out.push(']');
@@ -665,7 +994,16 @@ impl Bridge {
         let Json::String(tag) = descriptor.at(0) else {
             return Err(error("invalid descriptor tag"));
         };
-        let tag = String::from_utf16_lossy(tag);
+        // ABI tags are short ASCII tokens. Keep arbitrary UTF-16 in the
+        // payload and avoid a String allocation for each node.
+        let mut text = [0u8; 16];
+        if tag.len() > text.len() || tag.iter().any(|&ch| ch > 127) {
+            return Err(error("unknown compiler output descriptor"));
+        }
+        for (byte, &unit) in text.iter_mut().zip(tag) {
+            *byte = unit as u8;
+        }
+        let tag = std::str::from_utf8(&text[..tag.len()]).unwrap();
         let (metadata, canonical_metadata) = match descriptor.at(2) {
             Json::Null => (None, None),
             metadata => {
@@ -674,26 +1012,26 @@ impl Bridge {
                 (Some(value), Some(canonical))
             }
         };
-        let (kind, canonical_kind) = match tag.as_str() {
-            "nil" => (D::Nil, D::Nil),
+        // A snapshot needs only the canonical graph. At export allocate a
+        // second node only on paths to a restored borrowed child.
+        let mut restored = None;
+        let canonical_kind = match tag {
+            "nil" => D::Nil,
             "bool" => {
                 let Json::Boolean(value) = descriptor.at(3) else {
                     return Err(error("invalid bool descriptor"));
                 };
-                (D::Boolean(*value), D::Boolean(*value))
+                D::Boolean(*value)
             }
             "number" => {
                 let Json::Number(value) = descriptor.at(3) else {
                     return Err(error("Expected compiler Number"));
                 };
-                (D::Double(*value), D::Double(*value))
+                D::Double(*value)
             }
             "string" | "character" => {
                 let value = descriptor.at(3).text()?;
-                (
-                    D::String(value.to_vec().into()),
-                    D::String(value.to_vec().into()),
-                )
+                D::String(value.into())
             }
             "symbol" | "keyword" => {
                 let namespace = match descriptor.at(3) {
@@ -702,47 +1040,51 @@ impl Bridge {
                 };
                 let name =
                     crate::compiler_data::Name::from_utf16(namespace, descriptor.at(4).text()?);
-                let kind = if tag == "symbol" {
+                if tag == "symbol" {
                     D::Symbol(name)
                 } else {
                     D::Keyword(name)
-                };
-                (kind.clone(), kind)
+                }
             }
             "list" | "vector" | "map" | "set" => {
                 let children = descriptor.at(3).items()?;
-                let mut values = Vec::with_capacity(children.len());
+                let mut values: Option<Vec<Datum>> = None;
                 let mut canonical = Vec::with_capacity(children.len());
                 for child in children {
                     let (value, canon) =
                         self.decode_node(child, control, depth - 1, remaining, snapshot)?;
-                    values.push(value);
+                    if values.is_none() && value.identity() != canon.identity() {
+                        let mut prior = Vec::with_capacity(children.len());
+                        prior.extend_from_slice(&canonical);
+                        values = Some(prior);
+                    }
+                    if let Some(values) = &mut values {
+                        values.push(value);
+                    }
                     canonical.push(canon);
                 }
-                let kind = match tag.as_str() {
+                let kind = match tag {
                     "list" => C::List,
                     "vector" => C::Vector,
                     "map" => C::Map,
                     _ => C::Set,
                 };
-                if kind == C::Map && values.len() % 2 != 0 {
+                if kind == C::Map && children.len() % 2 != 0 {
                     return Err(error("odd map descriptor"));
                 }
-                (
-                    D::Collection {
-                        kind,
-                        children: values.into(),
-                    },
-                    D::Collection {
-                        kind,
-                        children: canonical.into(),
-                    },
-                )
+                restored = values.map(|values| D::Collection {
+                    kind,
+                    children: values.into(),
+                });
+                D::Collection {
+                    kind,
+                    children: canonical.into(),
+                }
             }
             "regex" | "instant" | "uuid" | "js-array" | "js-object" | "queue" => {
                 let (payload, canonical) =
                     self.decode_node(descriptor.at(3), control, depth - 1, remaining, snapshot)?;
-                let kind = match tag.as_str() {
+                let kind = match tag {
                     "regex" => L::Regex,
                     "instant" => L::Instant,
                     "uuid" => L::Uuid,
@@ -762,42 +1104,52 @@ impl Bridge {
                         return Err(error("unsupported invalid UUID at $.payload"));
                     }
                 }
-                (
-                    D::CompilerLiteral { kind, payload },
-                    D::CompilerLiteral {
-                        kind,
-                        payload: canonical,
-                    },
-                )
+                if canonical.identity() != payload.identity() {
+                    restored = Some(D::CompilerLiteral { kind, payload });
+                }
+                D::CompilerLiteral {
+                    kind,
+                    payload: canonical,
+                }
             }
             _ => return Err(error("unknown compiler output descriptor")),
         };
-        let mut value = Datum::new(kind);
         let mut canonical = Datum::new(canonical_kind);
-        if let Some(metadata) = metadata {
-            value = value.with_metadata(metadata);
+        if let Some(canon) = canonical_metadata {
+            if restored.is_none()
+                && metadata
+                    .as_ref()
+                    .is_some_and(|m| m.identity() != canon.identity())
+            {
+                restored = Some(canonical.kind().clone());
+            }
+            canonical = canonical.with_metadata(canon);
         }
-        if let Some(metadata) = canonical_metadata {
-            canonical = canonical.with_metadata(metadata);
-        }
+        let mut value = if let Some(kind) = restored {
+            let value = Datum::new(kind);
+            match metadata {
+                Some(m) => value.with_metadata(m),
+                None => value,
+            }
+        } else {
+            canonical.clone()
+        };
         match descriptor.at(1) {
             Json::Null => {}
             Json::Number(id) => {
-                let index =
-                    (*id >= 1.0 && id.fract() == 0.0 && *id as usize <= self.borrowed.len())
-                        .then(|| *id as usize - 1)
-                        .ok_or_else(|| error("invalid compiler provenance"))?;
-                let borrowed = &mut self.borrowed[index];
+                let borrowed = (*id >= 1.0 && id.fract() == 0.0 && *id <= f64::from(u32::MAX))
+                    .then(|| self.borrowed.get_mut(&(*id as u32)))
+                    .flatten()
+                    .ok_or_else(|| error("invalid compiler provenance"))?;
                 if snapshot {
                     borrowed.canonical = Some(canonical.clone());
-                }
-                if borrowed
+                } else if borrowed
                     .canonical
                     .as_ref()
                     .is_some_and(|c| crate::form_bridge::exact(c, &canonical))
                 {
                     value = borrowed.original.clone();
-                    if !snapshot && let Some(form) = borrowed.form.clone() {
+                    if let Some(form) = borrowed.form.clone() {
                         self.retain(&form);
                     }
                 }
@@ -1074,7 +1426,8 @@ mod tests {
     #[test]
     fn hosted_reader_registration_names_only_what_changed() {
         let host = Rc::new(Recording::default());
-        let evaluator = HostEvaluator::new(host.clone(), &EvaluatorOptions::default()).unwrap();
+        let evaluator =
+            HostEvaluator::with_host(host.clone(), &EvaluatorOptions::default()).unwrap();
         let source = "(def x 1)";
         let program = crate::analyze(source, &crate::parse(source).unwrap()).unwrap();
         let mut tables = crate::reader_registration::ReaderTables::of(&program);
@@ -1174,7 +1527,7 @@ mod tests {
             calls: RefCell::default(),
         });
         let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
-        let evaluator = HostEvaluator::interactive_with_control(host.clone(), control).unwrap();
+        let evaluator = HostEvaluator::interactive_with_host(host.clone(), control).unwrap();
         let err = evaluator.evaluate_unit("() => { throw new Error('boom'); }");
         assert!(err.is_err());
         assert!(evaluator.control().poll().is_ok());
@@ -1186,7 +1539,7 @@ mod tests {
             fail_next: std::cell::Cell::new(true),
             calls: RefCell::default(),
         });
-        let clean = HostEvaluator::new(clean_host, &EvaluatorOptions::default()).unwrap();
+        let clean = HostEvaluator::with_host(clean_host, &EvaluatorOptions::default()).unwrap();
         assert!(
             clean
                 .evaluate_unit("() => { throw new Error('boom'); }")
@@ -1212,8 +1565,7 @@ mod tests {
             fn close(&self, _: u64) {}
         }
         let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
-        let bad_json =
-            HostEvaluator::interactive_with_control(Rc::new(BadJsonHost), control).unwrap();
+        let bad_json = HostEvaluator::interactive_with_host(Rc::new(BadJsonHost), control).unwrap();
         assert!(bad_json.evaluate_unit("() => 1").is_err());
         assert!(bad_json.control().poll().is_err());
 
@@ -1242,7 +1594,7 @@ mod tests {
         }
         let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
         let bridge_limit =
-            HostEvaluator::interactive_with_control(Rc::new(BridgeLimitHost), control).unwrap();
+            HostEvaluator::interactive_with_host(Rc::new(BridgeLimitHost), control).unwrap();
         let id = bridge_limit.evaluate_unit("() => 1").unwrap();
         let source = crate::compiler_data::Source::new("t.cljs", "1");
         let span = source.span(0..1).unwrap();
@@ -1303,7 +1655,7 @@ mod tests {
             installed: RefCell::new(None),
         });
         let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
-        let cb_eval = Rc::new(HostEvaluator::interactive_with_control(cb_host, control).unwrap());
+        let cb_eval = Rc::new(HostEvaluator::interactive_with_host(cb_host, control).unwrap());
         cb_eval
             .clone()
             .install_compiler_service("__testFail", Rc::new(|_, _| Err("unit failed".into())))

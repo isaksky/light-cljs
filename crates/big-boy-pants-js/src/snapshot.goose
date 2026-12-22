@@ -2,6 +2,7 @@ import std;
 import os;
 import math;
 import .source_vm;
+import .buffers;
 import .export_schema;
 import .program;
 import .private;
@@ -16,9 +17,12 @@ namespace snapshot;
 struct Binding { id: i64, generation: i64, value: source::Value }
 // Version 3 (light-cljs-858) adds the code's direct-eval sites, ends 21..23;
 // version 4 (light-cljs-932) its regular expressions, ends 24 and 25.
+// Version 5 stores compact source::Op rows.
+// Version 6 stores callbacks and rejection tracking with promise reactions.
+let VERSION: i64 = 8;
 struct Header {
-    version: i64     = 4, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
-    ends:    i64[26] = [0; 26], limits: source::Limits = source::Limits {},
+    version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
+    ends:    i64[27] = [0; 27], buffer_end: i64 = 0, limits: source::Limits = source::Limits {},
     work:    i64     = 0, global: source::Value = source::Value.Undefined, call_method: source::Value = source::Value.Undefined,
     boot:    i64     = 0, initializers: i64 = 0, producers: i64 = 0, property_rows: i64 = 0,
     // The Symbol.for registry's newest symbol (source::Heap.registry,
@@ -36,7 +40,7 @@ struct Snapshot {
     units:      u16[]              = [], strings: source::Str[] = [], constants: source::Value[] = [], bytes: u8[] = [], sources: source::SourceRange[] = [], bindings: Binding[] = [], latin1: u8[] = [],
     shapes:     source::Shape[]    = [], accessors: source::Pair[] = [], keys: source::KeySlot[] = [], conts: source::Cont[] = [],
     sites:      source::Site[]     = [], site_sources: source::SiteSource[] = [], site_records: u8[] = [],
-    patterns:   program::Pattern[] = [], pattern_ops: program::PatternOp[] = [],
+    patterns:   program::Pattern[] = [], pattern_ops: program::PatternOp[] = [], buffer_data: u8[] = [],
 }
 // A borrowing counterpart lets capture validate before allocating a copy.
 struct View {
@@ -47,7 +51,7 @@ struct View {
     units:      const u16[:], strings: const source::Str[:], constants: const source::Value[:], bytes: const u8[:], sources: const source::SourceRange[:], bindings: const Binding[:], latin1: const u8[:],
     shapes:     const source::Shape[:], accessors: const source::Pair[:], keys: const source::KeySlot[:], conts: const source::Cont[:],
     sites:      const source::Site[:], site_sources: const source::SiteSource[:], site_records: const u8[:],
-    patterns:   const program::Pattern[:], pattern_ops: const program::PatternOp[:],
+    patterns:   const program::Pattern[:], pattern_ops: const program::PatternOp[:], buffer_data: const u8[:],
 }
 enum Error { None, Boundary, Version, Allocator, Identity, Length, Link, Code, Unsupported, Bytes, Work, Destination }
 struct Control {
@@ -216,7 +220,7 @@ fn index_text<T>(s: const T&, k: source::Value, i: i64) -> bool {
 // arrays and closures (light-cljs-805), built-in functions and error objects
 // (light-cljs-788), generators, promises and primitive wrappers, iterators,
 // bound functions and arguments objects (light-cljs-854).
-fn named(kind: i64) -> bool { return kind >= node_kind::Object && kind <= node_kind::Closure || kind == node_kind::Arguments || kind == node_kind::Builtin || kind == node_kind::Error || kind == node_kind::Generator || kind == node_kind::Promise || kind == node_kind::Wrapper || kind == node_kind::Iterator || kind == node_kind::RegExp || kind == node_kind::Collection || kind == node_kind::Date || kind == node_kind::BoundFunction; }
+fn named(kind: i64) -> bool { return kind >= node_kind::Object && kind <= node_kind::Closure || kind == node_kind::Arguments || kind == node_kind::Builtin || kind == node_kind::Error || kind == node_kind::Generator || kind == node_kind::Promise || kind == node_kind::Wrapper || kind == node_kind::Iterator || kind == node_kind::RegExp || kind == node_kind::Collection || kind == node_kind::Date || kind == node_kind::BoundFunction || kind == node_kind::ArrayBuffer || kind == node_kind::BinaryView; }
 // A shape-mode object, dense array or closure: without `initialized`.
 fn shaped(n: const source::Node&) -> bool { return named(n.kind) && !n.initialized; }
 // A dictionary-mode object, a dictionary array or a closure's records.
@@ -367,7 +371,7 @@ fn native_valid<T>(s: const T&, f: source::SavedFrame) -> bool {
         ArrayCallbacks a => object_of(s, f.input, node_kind::None) && f.pc >= callbacks_pc::Length && f.pc <= callbacks_pc::InnerStored && (f.pc < callbacks_pc::InnerLength || a.which == source::Builtin.ArrayPrototypeFlatMap) && (f.pc < callbacks_pc::Constructor || source::callbacks_species(a.which)) && f.argument_count >= 0 && f.index >= -1 && (!source::callbacks_species(a.which) || f.pc == callbacks_pc::Length || f.pc >= callbacks_pc::Constructor && f.pc <= callbacks_pc::Created || object_of(s, f.output, node_kind::None)),
         // A GetIterator frame awaits one of its three phases; from `next`'s
         // getter on, it holds the iterator (light-cljs-843).
-        GetIterator => f.pc >= 1 && f.pc <= 3 && (f.pc != 3 || object_of(s, f.input, node_kind::None)),
+        GetIterator => f.pc >= 1 && f.pc <= 4 && f.index >= 0 && f.index <= 2 && (f.pc != 3 || object_of(s, f.input, node_kind::None)),
         // An array iterator's `next` awaits its length or an element and
         // holds an array cursor, its source object and index;
         // String.prototype[@@iterator] awaits its string (light-cljs-844).
@@ -445,6 +449,11 @@ fn native_valid<T>(s: const T&, f: source::SavedFrame) -> bool {
         Collection x => collection_frame_valid(s, f, x.which),
         // A Date frame (light-cljs-940, date.goose) awaits a date_pc:: phase.
         Date d => date_frame_valid(s, f, d.which),
+        Binary x => (x.which == source::Builtin.TypedSet || source::binary_kind(x.which) > element_type::Data)
+            && f.index >= 0 && f.argument_count >= 0 && f.argument_count <= 9007199254740991 && (f.pc == view_pc::Write && object_of(s, f.receiver, node_kind::BinaryView) && source::typed(s.nodes[f.receiver.id()]) && f.input.is_string() ||
+                  (f.pc == view_pc::Copy || (f.pc == view_pc::Element || f.pc == view_pc::Converted) && object_of(s, f.input, node_kind::Array) && object_of(s, f.output, node_kind::BinaryView) && source::typed(s.nodes[f.output.id()]))),
+        Promise p => source::promise_builtin(p.which) && f.pc >= 0 && f.pc <= promise_pc::Begin && object_of(s, f.output, node_kind::Promise) && (f.pc < promise_pc::Iterator || object_of(s, f.receiver, node_kind::Object)),
+        Json j => source::json_builtin(j.which) && f.pc <= json_pc::Revived && f.index >= 0 && f.index <= f.argument_count && f.argument_count <= 9007199254740991,
         CollectionForEach x => source::collection_for_each(x.which) && (f.pc == for_each_pc::Next || f.pc == for_each_pc::Call)
             && object_of(s, f.input, node_kind::Collection) && s.nodes[f.input.id()].length == (if x.which == source::Builtin.MapPrototypeForEach { collection::Map } else { collection::Set })
             && object_of(s, f.callee, node_kind::None) && callable_kind(s.nodes[f.callee.id()].kind)
@@ -585,6 +594,7 @@ fn collection_holes<T>(s: const T&, n: const source::Node&, c: Control&) -> i64 
 fn collection_key_hash<T>(s: const T&, k: source::Value) -> u32 {
     return match k {
         String x => source::string_entry_hash(key_hash(s, s.strings[x.s])),
+        BigInt x => source::string_entry_hash(key_hash(s, s.strings[x.b])),
         Object x => {
             let n = s.nodes[x.o];
             if n.kind != node_kind::Keyword || n.initialized || !n.value.is_string() || !n.namespace_value.is_null() && !n.namespace_value.is_string() { source::plain_entry_hash(k) } else {
@@ -611,6 +621,7 @@ fn same_collection_key<T>(s: const T&, a: source::Value, b: source::Value) -> bo
     return match a {
         Number x => b.is_number() && (x.v == b.num() || x.v != x.v && b.num() != b.num()),
         String => b.is_string() && same_strings(s, a, b),
+        BigInt => b.is_bigint() && same_strings(s, source::big_raw(a), source::big_raw(b)),
         Object x => b.is_object() && (x.o == b.id() || keyword_row(s, x.o) && keyword_row(s, b.id()) && same_strings(s, s.nodes[x.o].value, s.nodes[b.id()].value) && s.nodes[x.o].namespace_value.is_string() == s.nodes[b.id()].namespace_value.is_string() && (!s.nodes[x.o].namespace_value.is_string() || same_strings(s, s.nodes[x.o].namespace_value, s.nodes[b.id()].namespace_value))),
         Symbol x => b.is_symbol() && x.s == source::symbol_index(b),
         Bool x => b.is_bool() && x.v == b.flag(),
@@ -944,7 +955,7 @@ fn conts_valid<T>(s: const T&, c: Control&) -> bool {
             },
             Reaction x => {
                 let r = x.r;
-                if r.target >= s.nodes.len || s.nodes[r.target].kind != node_kind::Promise || !link_or_none(s, r.next, 3) { return reject(c, Error.Link); }
+                if r.target >= s.nodes.len || s.nodes[r.target].kind != node_kind::Promise || !link_or_none(s, r.next, 3) || !value(s, r.success) || !value(s, r.failure) || r.mode > reaction_mode::Any || r.mode < reaction_mode::PreserveValue && !accessor_half(s, r.success) || r.mode < reaction_mode::All && !accessor_half(s, r.failure) || r.mode >= reaction_mode::All && (!object_of(s, r.success, node_kind::Object) || !r.failure.is_number() || !(r.failure.num() >= 0 && r.failure.num() < 4294967295) || r.failure.num() != r.failure.num() as u32) { return reject(c, Error.Link); }
             },
         }
     }
@@ -957,28 +968,38 @@ fn same_units<T>(s: const T&, r: source::Str, units: const u16[:]) -> bool {
     for b, i in s.latin1[r.start..(r.start + r.len)] { if units[i] != b { return false; } }
     return true;
 }
-fn ends<T>(s: const T&) -> i64[26] {
+fn ends<T>(s: const T&) -> i64[27] {
     return [s.code_bytes.len, s.functions.len, s.code_constants.len, s.children.len, s.ops.len, s.code_units.len,
             s.nodes.len, s.values.len, s.properties.len, s.units.len, s.constants.len, s.bytes.len, s.sources.len, s.bindings.len, s.code_strings.len, s.strings.len, s.latin1.len, s.shapes.len, s.accessors.len, s.keys.len, s.conts.len,
-            s.sites.len, s.site_sources.len, s.site_records.len, s.patterns.len, s.pattern_ops.len];
+            s.sites.len, s.site_sources.len, s.site_records.len, s.patterns.len, s.pattern_ops.len, s.buffer_data.len];
 }
 fn payload_bytes<T>(s: const T&) -> i64 {
     return bytes_of(s.code_bytes).len + bytes_of(s.functions).len + bytes_of(s.code_constants).len + bytes_of(s.children).len + bytes_of(s.ops).len + bytes_of(s.code_units).len
          + bytes_of(s.nodes).len + bytes_of(s.values).len + bytes_of(s.properties).len + bytes_of(s.units).len + bytes_of(s.constants).len + bytes_of(s.bytes).len + bytes_of(s.sources).len + bytes_of(s.bindings).len + bytes_of(s.latin1).len + bytes_of(s.code_strings).len + bytes_of(s.strings).len
          + bytes_of(s.shapes).len + bytes_of(s.accessors).len + bytes_of(s.keys).len + bytes_of(s.conts).len
-         + bytes_of(s.sites).len + bytes_of(s.site_sources).len + bytes_of(s.site_records).len + bytes_of(s.patterns).len + bytes_of(s.pattern_ops).len;
+         + bytes_of(s.sites).len + bytes_of(s.site_sources).len + bytes_of(s.site_records).len + bytes_of(s.patterns).len + bytes_of(s.pattern_ops).len + s.buffer_data.len;
 }
 fn footprint<T>(s: const T&) -> i64 { let empty: Snapshot[] = [Snapshot {}]; return bytes_of(empty).len + payload_bytes(s); }
 // Whether v is a symbol row Symbol.for registered (light-cljs-885).
 fn registered<T>(s: const T&, v: source::Value) -> bool { let r = source::symbol_node(v); return r >= 0 && r < s.nodes.len && s.nodes[r].kind == node_kind::JsSymbol && s.nodes[r].initialized; }
+// Validate the canonical sign and high digit before the VM can treat
+// a header as an integer. Code stores u16 runs and the live heap may
+// also store a run in its narrow table.
+fn integer_value<T>(s: const T&, id: i64, code: bool) -> bool {
+    if !range(id, 1, if code { s.code_strings.len } else { s.strings.len }) { return false; }
+    let r = if code { s.code_strings[id] } else { s.strings[id] };
+    if r.len == 0 || !range(r.start, r.len, if code { s.code_units.len } else if r.wide { s.units.len } else { s.latin1.len }) { return false; }
+    let sign = if code { s.code_units[r.start] as u32 } else { unit_at(s, r, 0) };
+    let high = if code { s.code_units[r.start + r.len - 1] as u32 } else { unit_at(s, r, r.len - 1) };
+    return sign <= 1 && (if r.len == 1 { sign == 0 } else { high != 0 });
+}
 fn value<T>(s: const T&, v: source::Value, code: bool = false, constant: bool = false) -> bool {
-    // Symbol and BigInt constants carry no runtime value (source::load).
     return match v {
         // A well-known symbol is also a row value (the realm's Symbol
         // properties, light-cljs-788), and so is a symbol row
         // (light-cljs-885), which code never names.
         Symbol x => if code || constant { export_well_known_symbol(x.s).len > 0 } else { source::symbol_payload(s.nodes, x.s) },
-        BigInt x => (code || constant) && x.b == 0,
+        BigInt x => integer_value(s, x.b, code),
         Empty, Accessor => false,
         Object o => !code && range(o.o, 1, s.nodes.len),
         String x => range(x.s, 1, if code { s.code_strings.len } else { s.strings.len }),
@@ -1007,13 +1028,13 @@ fn code_valid<T>(s: const T&, c: Control&) -> bool {
             if !poll(c) { return false; }
             if used[pc] { return reject(c, Error.Code); } used[pc] = true;
             let op = s.ops[pc]; let descriptor = export_descriptor(op.code);
-            if descriptor < 0 || op.direct_eval && !export_direct_eval_call(op.code) || op.arg < 0 || op.offset != offset || op.start < 0 || op.end < op.start || !range(op.start, op.end - op.start, s.code_bytes.len) || op.depth < -1 || op.depth > 65536 { return reject(c, Error.Code); }
+            if descriptor < 0 || op.direct_eval && !export_direct_eval_call(op.code) || op.offset != offset || op.end < op.start || !range(op.start, op.end - op.start, s.code_bytes.len) || op.depth < -1 || op.depth > 65536 { return reject(c, Error.Code); }
             if !program::boundary(s.code_bytes, op.start) || !program::boundary(s.code_bytes, op.end) { return reject(c, Error.Code); }
             let kind = (descriptor >> 8) & 255; let width = descriptor >> 16; offset += width + 1;
             if width == 0 && op.arg != 0 || width == 2 && op.arg > 65535 { return reject(c, Error.Code); }
             if kind == operand::Const && !range(op.arg, 1, s.code_constants.len - f.constants) || kind == operand::Local && op.arg >= f.locals || kind == operand::Function && !range(op.arg, 1, s.children.len - f.children) || kind == operand::Capture && op.arg >= f.captures { return reject(c, Error.Code); }
             if kind == operand::Const && export_name_operand(op.code) && !s.code_constants[f.constants + op.arg].is_string() { return reject(c, Error.Code); }
-            if kind == operand::Target && !range(op.arg - f.start, 1, f.count) || op.code == opcode::FormOp && export_form_arity(op.arg) < 0 || kind == operand::Immediate && !program::selector(op.code, op.arg) { return reject(c, Error.Code); }
+            if kind == operand::Target && !range(op.arg as i64 - f.start, 1, f.count) || op.code == opcode::FormOp && export_form_arity(op.arg) < 0 || kind == operand::Immediate && !program::selector(op.code, op.arg) { return reject(c, Error.Code); }
             // Check stack flow without allocating another decoded Code owner.
             let pop, push = effect(s, f, op);
             if pop < 0 || push < 0 { return reject(c, Error.Code); }
@@ -1024,7 +1045,7 @@ fn code_valid<T>(s: const T&, c: Control&) -> bool {
                     for edge in (if next_flow == flow::Branch || next_flow == flow::Catch { 2 } else { 1 }) {
                         let target = if next_flow != flow::Next && edge == 0 { op.arg } else { pc + 1 };
                         let extra = if next_flow == flow::Catch && edge == 0 { 1 } else { 0 };
-                        if !range(target - f.start, 1, f.count) || s.ops[target].depth != op.depth - pop + push + extra { return reject(c, Error.Code); }
+                        if !range(target as i64 - f.start, 1, f.count) || s.ops[target].depth != op.depth - pop + push + extra { return reject(c, Error.Code); }
                     }
                 }
             }
@@ -1108,7 +1129,7 @@ fn effect<T>(s: const T&, f: source::Function, op: source::Op) -> i64, i64 {
 }
 fn validate<T>(s: const T&, c: Control&) -> bool {
     if !poll(c) { return false; }
-    if s.header.version != 4 { return reject(c, Error.Version); }
+    if s.header.version != VERSION { return reject(c, Error.Version); }
     if s.header.allocator != 1 { return reject(c, Error.Allocator); }
     if s.header.base <= 0 || s.header.base > 2147483647 || s.header.checkpoint <= 0 || s.header.checkpoint > 2147483647 || s.header.checkpoint == s.header.base { return reject(c, Error.Identity); }
     let lengths = ends(s);
@@ -1116,8 +1137,9 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
     for n in lengths { if n < 0 || n > 8388608 { return reject(c, Error.Length); } }
     c.snapshot_bytes = footprint(s);
     if c.snapshot_bytes > c.bytes { return reject(c, Error.Bytes); }
-    if !poll(c, s.code_bytes.len + s.code_units.len + s.units.len + s.latin1.len + s.bytes.len) { return false; }
+    if !poll(c, s.code_bytes.len + s.code_units.len + s.units.len + s.latin1.len + s.bytes.len + s.buffer_data.len) { return false; }
     let l = s.header.limits;
+    if s.header.buffer_end < s.buffer_data.len || s.header.buffer_end > min(4294967295, l.buffer_bytes) { return reject(c, Error.Length); }
     if l.nodes < 0 || l.values < 0 || l.units < 0 || l.properties < 0 || l.shapes < 0 || l.work < 0 || l.steps < 0 || l.frames < 0 || l.stack < 0 || s.header.work < 0 || s.header.work > l.work || s.header.property_rows < 0 || s.header.property_rows > s.properties.len || s.header.boot < 0 || s.header.boot > 1 || s.header.initializers < 0 || s.header.producers < 0 { return reject(c, Error.Allocator); }
     if !code_valid(s, c) { return false; }
     if !value(s, s.header.global) || !s.header.global.is_object() || s.nodes[s.header.global.id()].kind != node_kind::Object { return reject(c, Error.Link); }
@@ -1142,11 +1164,11 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         // Live compiler sessions append code after runtime strings exist.
         // String constants keep exact UTF-16 contents, but their runtime range
         // need not have the same offset as the immutable code's string pool.
-        if original.is_string() {
-            let o = s.code_strings[original.sid()];
+        if original.is_string() || original.is_bigint() {
+            let o = s.code_strings[source::text_id(original)];
             if !poll(c, o.len) { return false; }
-            if !v.is_string() { return reject(c, Error.Link); }
-            let r = s.strings[v.sid()];
+            if original.tag() != v.tag() { return reject(c, Error.Link); }
+            let r = s.strings[source::text_id(v)];
             if r.len != o.len || !same_units(s, r, s.code_units[o.start..(o.start + o.len)]) { return reject(c, Error.Link); }
         } else if !source::same_bits(v, original) { return reject(c, Error.Link); }
     }
@@ -1161,10 +1183,20 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         if source::has_text(r) && !utf8(s.bytes[r.start..(r.start + r.count)]) { return reject(c, Error.Link); }
     }
     var has_memo = false; var array_holes: i64 = 0; var registrations: i64 = 0;
-    var owners: i64 = 0; var private_rows: i64 = 0;
+    var owners: i64 = 0; var private_rows: i64 = 0; var end_of_buffers: i64 = 0;
     for n, row in s.nodes {
         if !poll(c) { return false; }
-        if n.kind < node_kind::Object || n.kind > node_kind::Date { return reject(c, Error.Unsupported); }
+        if n.kind < node_kind::Object || n.kind > node_kind::BinaryView { return reject(c, Error.Unsupported); }
+        if n.kind == node_kind::ArrayBuffer {
+            if n.start != end_of_buffers || n.function != 0 || n.count != 0 || !n.value.is_undefined() { return reject(c, Error.Link); }
+            end_of_buffers += n.length;
+        }
+        if n.kind == node_kind::BinaryView {
+            if n.count != 0 || !n.value.is_object() || n.value.id() >= row || s.nodes[n.value.id()].kind != node_kind::ArrayBuffer ||
+               !range(n.start, n.length, s.nodes[n.value.id()].length) { return reject(c, Error.Link); }
+            let width = source::view_width(n.function);
+            if width == 0 || n.start % width != 0 || n.length % width != 0 { return reject(c, Error.Link); }
+        }
         // A Date (light-cljs-940, source::node_kind::Date) holds a time value
         // TimeClip gives and no element run; one the form bridge imported
         // (light-cljs-963) also the time value it came with.
@@ -1204,7 +1236,7 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         if n.kind == node_kind::Proxy && (!n.value.is_object() || n.value.id() >= row || !n.namespace_value.is_object() || n.count != 0 || n.start != 0 || !n.proto.is_null()) { return reject(c, Error.Link); }
         // A revoke function (Proxy.revocable, light-cljs-891) names its
         // proxy, an earlier row, until it revokes it (null).
-        if n.kind == node_kind::Builtin && n.function == source::code(source::Builtin.ProxyRevoke) && !n.value.is_null() && !(n.value.is_object() && n.value.id() < row && s.nodes[n.value.id()].kind == node_kind::Proxy) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Builtin && source::builtin_code_is(n.function, source::Builtin.ProxyRevoke) && !n.value.is_null() && !(n.value.is_object() && n.value.id() < row && s.nodes[n.value.id()].kind == node_kind::Proxy) { return reject(c, Error.Link); }
         // A bound function (light-cljs-852) binds a callable target, an
         // earlier row, and has no code or length; its arguments are a run
         // (has_values) and its bound `this` a value.
@@ -1217,7 +1249,7 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         if n.kind == node_kind::Iterator && !iterator_valid(s, n) { return reject(c, Error.Link); }
         // A primitive wrapper (22, light-cljs-832) holds a number, string,
         // boolean or symbol (light-cljs-885) and keeps no element run.
-        if n.kind == node_kind::Wrapper && (source::wrapper_type(n.value) < 0 && !n.value.is_symbol() || n.count != 0 || n.start != 0) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Wrapper && (source::wrapper_type(n.value) < 0 && !n.value.is_symbol() && !n.value.is_bigint() || n.count != 0 || n.start != 0) { return reject(c, Error.Link); }
         // A generator (20) names its activation or nothing and has a state,
         // 0 to 3; a promise (21) names its state row (light-cljs-790).
         if n.kind == node_kind::Generator && (n.length > generator_state::Completed || n.function != source::no_row() && !cont_is(s, n.function, 0) || n.length != generator_state::Completed && n.function == source::no_row()) || n.kind == node_kind::Promise && !cont_is(s, n.function, 2) { return reject(c, Error.Link); }
@@ -1301,6 +1333,7 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         }
         if n.kind == node_kind::PrivateElements { private_rows += 1; }
     }
+    if end_of_buffers != s.header.buffer_end { return reject(c, Error.Link); }
     if private_rows > 0 && !private_owners(s, c, owners, private_rows) { return false; }
     // The registry (light-cljs-885) is a chain from the header through every
     // registered symbol row, each once: a row off the chain would be a
@@ -1327,10 +1360,10 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
 }
 fn borrow(heap: const source::Heap&, bindings: const Binding[:], checkpoint: i64) -> View {
     let code .= heap.code;
-    var v = View { header: Header { base: heap.identity, checkpoint: checkpoint, limits: heap.limits, work: heap.work, global: heap.global, call_method: heap.call_method, boot: heap.boot_count, initializers: heap.initializer_count, producers: heap.producer_count, property_rows: heap.property_rows, registry: heap.registry, random: heap.random },
+    var v = View { header: Header { base: heap.identity, checkpoint: checkpoint, limits: heap.limits, work: heap.work, global: heap.global, call_method: heap.call_method, boot: heap.boot_count, initializers: heap.initializer_count, producers: heap.producer_count, property_rows: heap.property_rows, registry: heap.registry, random: heap.random, buffer_end: heap.buffer_end },
         code_bytes: code.source_bytes, functions: code.functions, code_constants: code.constants, children: code.children, ops: code.ops, code_units: code.units, code_strings: code.strings,
         nodes:      heap.nodes, values: heap.values, properties: heap.properties, units: heap.units, strings: heap.strings, constants: heap.constants, bytes: heap.source_bytes, sources: heap.source_ranges, bindings: bindings, latin1: heap.latin1[..source::latin1_len(heap)],
-        shapes: heap.shapes, accessors: heap.accessors, keys: heap.keys, conts: heap.conts, sites: code.sites, site_sources: code.site_sources, site_records: code.site_records, patterns: code.patterns, pattern_ops: code.pattern_ops };
+        shapes: heap.shapes, accessors: heap.accessors, keys: heap.keys, conts: heap.conts, sites: code.sites, site_sources: code.site_sources, site_records: code.site_records, patterns: code.patterns, pattern_ops: code.pattern_ops, buffer_data: heap.buffer_data };
     v.header.ends = ends(v); return v;
 }
 // `live`: the heap's one job is running a built-in that only reads it (a
@@ -1338,7 +1371,7 @@ fn borrow(heap: const source::Heap&, bindings: const Binding[:], checkpoint: i64
 // hold no half-made state.
 fn capture(heap: const source::Heap&, bindings: const Binding[:], c: Control&, checkpoint: i64 = 0, live: bool = false) -> Snapshot {
     let started = clock_ns(); defer { c.capture_ns += clock_ns() - started; }
-    if heap.live_jobs != 0 && !(live && heap.live_jobs == 1) || heap.fault != source::Fault.None || !heap.code.valid { reject(c, Error.Boundary); return Snapshot {}; }
+    if heap.code.cold.len != 0 || heap.live_jobs != 0 && !(live && heap.live_jobs == 1) || heap.fault != source::Fault.None || !heap.code.valid { reject(c, Error.Boundary); return Snapshot {}; }
     var s = borrow(heap, bindings, if heap.identity == 1 { 2 } else { 1 });
     if !validate(s, c) { return Snapshot {}; }
     // Snapshot identities and private arena identities share the coordinator's
@@ -1350,7 +1383,7 @@ fn capture(heap: const source::Heap&, bindings: const Binding[:], c: Control&, c
     c.copied_bytes += footprint(s);
     return Snapshot { header: s.header, code_bytes: s.code_bytes, functions: s.functions, code_constants: s.code_constants, children: s.children, ops: s.ops, code_units: s.code_units, code_strings: s.code_strings,
         nodes: s.nodes, values: s.values, properties: s.properties, units: s.units, strings: s.strings, constants: s.constants, bytes: s.bytes, sources: s.sources, bindings: s.bindings, latin1: s.latin1, shapes: s.shapes, accessors: s.accessors, keys: s.keys, conts: s.conts,
-        sites: s.sites, site_sources: s.site_sources, site_records: s.site_records, patterns: s.patterns, pattern_ops: s.pattern_ops };
+        sites: s.sites, site_sources: s.site_sources, site_records: s.site_records, patterns: s.patterns, pattern_ops: s.pattern_ops, buffer_data: s.buffer_data };
 }
 // Reset only after the dispatch's job has retired. This reestablishes every
 // restore destination invariant; restore still validates the entire image and
@@ -1358,9 +1391,9 @@ fn capture(heap: const source::Heap&, bindings: const Binding[:], c: Control&, c
 fn reset(code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&) -> bool {
     if !(heap.code .== code) || heap.live_jobs != 0 { return false; }
     bindings.clear();
-    heap.nodes.clear(); heap.values.clear(); heap.properties.clear(); heap.units.clear(); heap.latin1.clear(); heap.latin1_spare = 0; heap.strings.clear(); heap.constants.clear(); heap.source_bytes.clear(); heap.source_ranges.clear();
-    heap.shapes.clear(); heap.accessors.clear(); heap.keys.clear(); heap.interned = 0; heap.image_written = false; heap.conts.clear();
-    code.source_bytes.clear(); code.functions.clear(); code.constants.clear(); code.children.clear(); code.ops.clear(); code.units.clear(); code.strings.clear(); code.ins.clear(); code.effects.clear(); code.heights.clear(); code.decoded = 0;
+    heap.buffer_data.clear(); heap.buffer_end = 0; heap.nodes.clear(); heap.values.clear(); heap.properties.clear(); heap.units.clear(); heap.latin1.clear(); heap.latin1_spare = 0; heap.strings.clear(); heap.constants.clear(); heap.source_bytes.clear(); heap.source_ranges.clear();
+    source::clear_indexes(heap); heap.clean_object_shape = 0; heap.shapes.clear(); heap.accessors.clear(); heap.keys.clear(); heap.interned = 0; heap.image_written = false; heap.conts.clear();
+    code.source_bytes.clear(); code.functions.clear(); code.constants.clear(); code.children.clear(); code.ops.clear(); code.units.clear(); code.strings.clear(); code.ins.clear(); code.heights.clear(); code.decoded = 0;
     code.sites.clear(); code.site_sources.clear(); code.site_records.clear(); code.patterns.clear(); code.pattern_ops.clear();
     code.valid = false; code.error = tiny::LoadError.None; code.error_pc = -1;
     heap.identity = 0; heap.limits = source::Limits {}; heap.work = 0; heap.fault = source::Fault.None; heap.global = source::Value.Undefined; heap.call_method = source::Value.Undefined; heap.registry = source::Value.Null; heap.random = 0;
@@ -1369,7 +1402,7 @@ fn reset(code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&) -> b
 }
 fn restore(s: const Snapshot&, code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&, identity: i64, c: Control&) -> bool {
     let started = clock_ns(); defer { c.restore_ns += clock_ns() - started; }
-    if !(heap.code .== code) || heap.identity != 0 || heap.live_jobs != 0 || heap.nodes.len != 0 || heap.values.len != 0 || heap.properties.len != 0 || heap.units.len != 0 || heap.latin1.len != 0 || heap.strings.len != 0 || heap.constants.len != 0 || heap.source_bytes.len != 0 || heap.source_ranges.len != 0 || heap.shapes.len != 0 || heap.accessors.len != 0 || heap.keys.len != 0 || heap.conts.len != 0 || code.valid || code.source_bytes.len != 0 || code.functions.len != 0 || code.constants.len != 0 || code.children.len != 0 || code.ops.len != 0 || code.units.len != 0 || code.strings.len != 0 || code.sites.len != 0 || code.site_sources.len != 0 || code.site_records.len != 0 || code.patterns.len != 0 || code.pattern_ops.len != 0 || bindings.len != 0 { return reject(c, Error.Destination); }
+    if !(heap.code .== code) || heap.identity != 0 || heap.live_jobs != 0 || heap.buffer_data.len != 0 || heap.nodes.len != 0 || heap.values.len != 0 || heap.properties.len != 0 || heap.units.len != 0 || heap.latin1.len != 0 || heap.strings.len != 0 || heap.constants.len != 0 || heap.source_bytes.len != 0 || heap.source_ranges.len != 0 || heap.shapes.len != 0 || heap.accessors.len != 0 || heap.keys.len != 0 || heap.conts.len != 0 || code.valid || code.source_bytes.len != 0 || code.functions.len != 0 || code.constants.len != 0 || code.children.len != 0 || code.ops.len != 0 || code.units.len != 0 || code.strings.len != 0 || code.sites.len != 0 || code.site_sources.len != 0 || code.site_records.len != 0 || code.patterns.len != 0 || code.pattern_ops.len != 0 || bindings.len != 0 { return reject(c, Error.Destination); }
     if identity <= 0 || identity > 2147483647 || identity == s.header.base || identity == s.header.checkpoint { return reject(c, Error.Identity); }
     if !validate(s, c) { return false; }
     // No initialization, producer, publication cache, claim or waiter code.
@@ -1382,7 +1415,7 @@ fn restore(s: const Snapshot&, code: source::Code&, heap: source::Heap&, binding
     // destination's empty tables give every row its captured index); the
     // tables' one allocation functions (source_vm) add rows above it.
     heap.nodes.append(s.nodes); heap.values.append(s.values); heap.properties.append(s.properties);
-    heap.units.append(s.units); heap.latin1.append(s.latin1); heap.strings.append(s.strings); heap.constants.append(s.constants);
+    heap.buffer_data.append(s.buffer_data); heap.units.append(s.units); heap.latin1.append(s.latin1); heap.strings.append(s.strings); heap.constants.append(s.constants);
     heap.source_bytes.append(s.bytes); heap.source_ranges.append(s.sources);
     heap.shapes.append(s.shapes); heap.accessors.append(s.accessors); heap.keys.append(s.keys); heap.interned = interned(s); heap.image_written = false; heap.conts.append(s.conts);
     // The restored rows are the image: table limits count rows added above it.
@@ -1406,11 +1439,11 @@ fn truncate(twin: const Snapshot&, service: const i64[:], identity: i64, code: s
     code.source_bytes.resize(twin.code_bytes.len); code.functions.resize(twin.functions.len); code.constants.resize(twin.code_constants.len); code.children.resize(twin.children.len);
     code.ops.resize(twin.ops.len); code.units.resize(twin.code_units.len); code.strings.resize(twin.code_strings.len);
     code.sites.resize(twin.sites.len); code.site_sources.resize(twin.site_sources.len); code.site_records.resize(twin.site_records.len); code.patterns.resize(twin.patterns.len); code.pattern_ops.resize(twin.pattern_ops.len);
-    code.ins.resize(twin.ops.len); code.effects.resize(twin.ops.len); code.heights.resize(twin.functions.len); code.decoded = twin.functions.len;
+    code.ins.resize(twin.ops.len); code.heights.resize(twin.functions.len); code.decoded = twin.functions.len;
     heap.nodes.resize(twin.nodes.len); heap.values.resize(twin.values.len); heap.properties.resize(twin.properties.len);
-    heap.units.resize(twin.units.len); heap.latin1.resize(twin.latin1.len); heap.latin1_spare = 0; heap.strings.resize(twin.strings.len); heap.constants.resize(twin.constants.len);
+    heap.buffer_data.resize(twin.buffer_data.len); heap.units.resize(twin.units.len); heap.latin1.resize(twin.latin1.len); heap.latin1_spare = 0; heap.strings.resize(twin.strings.len); heap.constants.resize(twin.constants.len);
     heap.source_bytes.resize(twin.bytes.len); heap.source_ranges.resize(twin.sources.len);
-    heap.shapes.resize(twin.shapes.len); heap.accessors.resize(twin.accessors.len); heap.conts.resize(twin.conts.len);
+    source::clear_indexes(heap); heap.clean_object_shape = 0; heap.shapes.resize(twin.shapes.len); heap.accessors.resize(twin.accessors.len); heap.conts.resize(twin.conts.len);
     for r in service { service_row(heap, twin, twin, r); }
     // A job's transitions from image shapes and its interned keys wrote the
     // image's shape rows and key index (source::Heap.image_written): both
@@ -1431,7 +1464,7 @@ fn service_row(heap: source::Heap&, from: const Snapshot&, twin: const Snapshot&
 }
 // The heap's state fields, as a restore of this header sets them.
 fn state(h: const Header&, identity: i64, heap: source::Heap&) {
-    heap.identity = identity; heap.limits = h.limits; heap.work = h.work; heap.global = h.global; heap.call_method = h.call_method; heap.registry = h.registry; heap.random = h.random; heap.fault = source::Fault.None;
+    heap.buffer_end = h.buffer_end; heap.identity = identity; heap.limits = h.limits; heap.work = h.work; heap.global = h.global; heap.call_method = h.call_method; heap.registry = h.registry; heap.random = h.random; heap.fault = source::Fault.None;
     heap.boot_count = h.boot; heap.initializer_count = h.initializers; heap.producer_count = h.producers; heap.property_rows = h.property_rows;
 }
 fn same_rows<T>(a: const T[:], b: const T[:]) -> bool { return a.len == b.len && bytes_of(a) == bytes_of(b); }
@@ -1443,7 +1476,7 @@ fn pristine(twin: const Snapshot&, identity: i64, code: const source::Code&, hea
     if heap.boot_count != h.boot || heap.initializer_count != h.initializers || heap.producer_count != h.producers || heap.property_rows != h.property_rows || code.decoded != twin.functions.len || code.heights.len != twin.functions.len || code.ins.len != twin.ops.len { return false; }
     return same_rows(code.source_bytes, twin.code_bytes) && same_rows(code.functions, twin.functions) && same_rows(code.constants, twin.code_constants) && same_rows(code.children, twin.children) && same_rows(code.ops, twin.ops) && same_rows(code.units, twin.code_units) && same_rows(code.strings, twin.code_strings)
         && same_rows(code.sites, twin.sites) && same_rows(code.site_sources, twin.site_sources) && same_rows(code.site_records, twin.site_records) && same_rows(code.patterns, twin.patterns) && same_rows(code.pattern_ops, twin.pattern_ops)
-        && same_rows(heap.nodes, twin.nodes) && same_rows(heap.values, twin.values) && same_rows(heap.properties, twin.properties) && same_rows(heap.units, twin.units) && same_rows(heap.latin1, twin.latin1) && same_rows(heap.strings, twin.strings) && same_rows(heap.constants, twin.constants)
+        && heap.buffer_end == h.buffer_end && same_rows(heap.buffer_data, twin.buffer_data) && same_rows(heap.nodes, twin.nodes) && same_rows(heap.values, twin.values) && same_rows(heap.properties, twin.properties) && same_rows(heap.units, twin.units) && same_rows(heap.latin1, twin.latin1) && same_rows(heap.strings, twin.strings) && same_rows(heap.constants, twin.constants)
         && same_rows(heap.source_bytes, twin.bytes) && same_rows(heap.source_ranges, twin.sources) && same_rows(bindings, twin.bindings)
         && same_rows(heap.shapes, twin.shapes) && same_rows(heap.accessors, twin.accessors) && same_rows(heap.keys, twin.keys) && heap.interned == interned(twin) && same_rows(heap.conts, twin.conts);
 }
@@ -1465,7 +1498,7 @@ fn over_image(s: const Snapshot&, twin: const Snapshot&, service: const i64[:]) 
     return same_rows(s.code_bytes[..twin.code_bytes.len], twin.code_bytes) && same_rows(s.functions[..twin.functions.len], twin.functions) && same_rows(s.code_constants[..twin.code_constants.len], twin.code_constants) && same_rows(s.children[..twin.children.len], twin.children)
         && same_rows(s.ops[..twin.ops.len], twin.ops) && same_rows(s.code_units[..twin.code_units.len], twin.code_units) && same_rows(s.code_strings[..twin.code_strings.len], twin.code_strings)
         && same_rows(s.sites[..twin.sites.len], twin.sites) && same_rows(s.site_sources[..twin.site_sources.len], twin.site_sources) && same_rows(s.site_records[..twin.site_records.len], twin.site_records) && same_rows(s.patterns[..twin.patterns.len], twin.patterns) && same_rows(s.pattern_ops[..twin.pattern_ops.len], twin.pattern_ops)
-        && same_rows(s.units[..twin.units.len], twin.units) && same_rows(s.latin1[..twin.latin1.len], twin.latin1) && same_rows(s.strings[..twin.strings.len], twin.strings)
+        && same_rows(s.buffer_data[..twin.buffer_data.len], twin.buffer_data) && same_rows(s.units[..twin.units.len], twin.units) && same_rows(s.latin1[..twin.latin1.len], twin.latin1) && same_rows(s.strings[..twin.strings.len], twin.strings)
         && same_rows(s.constants[..twin.constants.len], twin.constants) && same_rows(s.bytes[..twin.bytes.len], twin.bytes) && same_rows(s.sources[..twin.sources.len], twin.sources);
 }
 // Install a job's snapshot over the image (light-cljs-795): validate all of
@@ -1485,12 +1518,12 @@ fn extend(s: const Snapshot&, twin: const Snapshot&, service: const i64[:], code
     code.sites.append(s.sites[twin.sites.len..]); code.site_sources.append(s.site_sources[twin.site_sources.len..]); code.site_records.append(s.site_records[twin.site_records.len..]); code.patterns.append(s.patterns[twin.patterns.len..]); code.pattern_ops.append(s.pattern_ops[twin.pattern_ops.len..]); source::decode(code);
     state(s.header, identity, heap);
     heap.nodes.append(s.nodes[twin.nodes.len..]); heap.values.append(s.values[twin.values.len..]); heap.properties.append(s.properties[twin.properties.len..]);
-    heap.units.append(s.units[twin.units.len..]); heap.latin1.append(s.latin1[twin.latin1.len..]); heap.strings.append(s.strings[twin.strings.len..]); heap.constants.append(s.constants[twin.constants.len..]);
+    heap.buffer_data.append(s.buffer_data[twin.buffer_data.len..]); heap.units.append(s.units[twin.units.len..]); heap.latin1.append(s.latin1[twin.latin1.len..]); heap.strings.append(s.strings[twin.strings.len..]); heap.constants.append(s.constants[twin.constants.len..]);
     heap.source_bytes.append(s.bytes[twin.bytes.len..]); heap.source_ranges.append(s.sources[twin.sources.len..]);
     heap.accessors.append(s.accessors[twin.accessors.len..]); heap.conts.append(s.conts[twin.conts.len..]);
     // The job's shapes and key index replace the image's whole (truncate
     // restores the image's).
-    heap.shapes.clear(); heap.shapes.append(s.shapes); heap.keys.clear(); heap.keys.append(s.keys); heap.interned = interned(s); heap.image_written = true;
+    source::clear_indexes(heap); heap.clean_object_shape = 0; heap.shapes.clear(); heap.shapes.append(s.shapes); heap.keys.clear(); heap.keys.append(s.keys); heap.interned = interned(s); heap.image_written = true;
     for r in service { service_row(heap, s, twin, r); }
     heap.image = source::tops(heap);
     bindings.clear(); bindings.append(s.bindings);
@@ -1498,9 +1531,8 @@ fn extend(s: const Snapshot&, twin: const Snapshot&, service: const i64[:], code
 }
 // A snapshot over a base image, kept as what it adds to that image
 // (light-cljs-960): the coordinator keeps each prepared definition so, not as
-// a whole copy that repeats the base, and rebuilds the whole snapshot
-// (rebase) for every job it starts from one, which the job's worker
-// validates and installs over its image as before (extend). `above` holds
+// a whole copy that repeats the base. A worker appends these rows after
+// resetting to the same image (install_definition). `above` holds
 // the snapshot's header and bindings and every table's rows from the base's
 // length on. The patches are the image rows the snapshot holds differently
 // from the base, by row, in the tables a job writes below the image's
@@ -1528,7 +1560,7 @@ fn changed<T>(rows: const T[:], image: const T[:], at: u32[>..]&, out: T[>..]&) 
 // not base's.
 fn delta(s: const Snapshot&, base: const Snapshot&) -> Delta, bool {
     if !(over(s.code_bytes, base.code_bytes) && over(s.functions, base.functions) && over(s.code_constants, base.code_constants) && over(s.children, base.children) && over(s.ops, base.ops) && over(s.code_units, base.code_units) && over(s.code_strings, base.code_strings)
-         && over(s.units, base.units) && over(s.strings, base.strings) && over(s.constants, base.constants) && over(s.bytes, base.bytes) && over(s.sources, base.sources) && over(s.latin1, base.latin1) && over(s.accessors, base.accessors) && over(s.conts, base.conts)
+         && over(s.buffer_data, base.buffer_data) && over(s.units, base.units) && over(s.strings, base.strings) && over(s.constants, base.constants) && over(s.bytes, base.bytes) && over(s.sources, base.sources) && over(s.latin1, base.latin1) && over(s.accessors, base.accessors) && over(s.conts, base.conts)
          && over(s.sites, base.sites) && over(s.site_sources, base.site_sources) && over(s.site_records, base.site_records) && over(s.patterns, base.patterns) && over(s.pattern_ops, base.pattern_ops)) { return Delta {}, false; }
     if s.nodes.len < base.nodes.len || s.values.len < base.values.len || s.properties.len < base.properties.len || s.shapes.len < base.shapes.len || s.keys.len < base.keys.len { return Delta {}, false; }
     var node_rows:     u32[>..] = []; var nodes: source::Node[>..] = []; changed(s.nodes, base.nodes, node_rows, nodes);
@@ -1540,7 +1572,7 @@ fn delta(s: const Snapshot&, base: const Snapshot&) -> Delta, bool {
             code_bytes: s.code_bytes[base.code_bytes.len..], functions: s.functions[base.functions.len..], code_constants: s.code_constants[base.code_constants.len..], children: s.children[base.children.len..], ops: s.ops[base.ops.len..], code_units: s.code_units[base.code_units.len..], code_strings: s.code_strings[base.code_strings.len..],
             nodes:      s.nodes[base.nodes.len..], values: s.values[base.values.len..], properties: s.properties[base.properties.len..], units: s.units[base.units.len..], strings: s.strings[base.strings.len..], constants: s.constants[base.constants.len..], bytes: s.bytes[base.bytes.len..], sources: s.sources[base.sources.len..], bindings: copy(s.bindings), latin1: s.latin1[base.latin1.len..],
             shapes:     s.shapes[base.shapes.len..], accessors: s.accessors[base.accessors.len..], keys: s.keys[base.keys.len..], conts: s.conts[base.conts.len..],
-            sites: s.sites[base.sites.len..], site_sources: s.site_sources[base.site_sources.len..], site_records: s.site_records[base.site_records.len..], patterns: s.patterns[base.patterns.len..], pattern_ops: s.pattern_ops[base.pattern_ops.len..] },
+            sites: s.sites[base.sites.len..], site_sources: s.site_sources[base.site_sources.len..], site_records: s.site_records[base.site_records.len..], patterns: s.patterns[base.patterns.len..], pattern_ops: s.pattern_ops[base.pattern_ops.len..], buffer_data: s.buffer_data[base.buffer_data.len..] },
         node_rows: node_rows[..], nodes: nodes[..], value_rows: value_rows[..], values: values[..], property_rows: property_rows[..], properties: properties[..], shape_rows: shape_rows[..], shapes: shapes[..], key_rows: key_rows[..], keys: keys[..] }, true;
 }
 fn joined<T>(image: const T[:], rows: const T[:]) -> T[>..] { var out: T[>..] = []; out.append(image); out.append(rows); return out; }
@@ -1554,13 +1586,50 @@ fn rebase(d: const Delta&, base: const Snapshot&) -> Snapshot {
         nodes:      patched(base.nodes, a.nodes, d.node_rows, d.nodes), values: patched(base.values, a.values, d.value_rows, d.values), properties: patched(base.properties, a.properties, d.property_rows, d.properties),
         units:      joined(base.units, a.units), strings: joined(base.strings, a.strings), constants: joined(base.constants, a.constants), bytes: joined(base.bytes, a.bytes), sources: joined(base.sources, a.sources), bindings: copy(a.bindings), latin1: joined(base.latin1, a.latin1),
         shapes:     patched(base.shapes, a.shapes, d.shape_rows, d.shapes), accessors: joined(base.accessors, a.accessors), keys: patched(base.keys, a.keys, d.key_rows, d.keys), conts: joined(base.conts, a.conts),
-        sites: joined(base.sites, a.sites), site_sources: joined(base.site_sources, a.site_sources), site_records: joined(base.site_records, a.site_records), patterns: joined(base.patterns, a.patterns), pattern_ops: joined(base.pattern_ops, a.pattern_ops) };
+        sites: joined(base.sites, a.sites), site_sources: joined(base.site_sources, a.site_sources), site_records: joined(base.site_records, a.site_records), patterns: joined(base.patterns, a.patterns), pattern_ops: joined(base.pattern_ops, a.pattern_ops), buffer_data: joined(base.buffer_data, a.buffer_data) };
 }
 // The bytes a Delta holds, as footprint counts a snapshot's.
 fn delta_footprint(d: const Delta&) -> i64 {
     let empty: Delta[] = [Delta {}];
     return bytes_of(empty).len + payload_bytes(d.above) + bytes_of(d.node_rows).len + bytes_of(d.nodes).len + bytes_of(d.value_rows).len + bytes_of(d.values).len + bytes_of(d.property_rows).len + bytes_of(d.properties).len
          + bytes_of(d.shape_rows).len + bytes_of(d.shapes).len + bytes_of(d.key_rows).len + bytes_of(d.keys).len;
+}
+// A prepared definition is created only from a captured, validated
+// snapshot over this exact base. The coordinator checks over_image before
+// publishing its immutable delta. Job messages transfer the delta by
+// value. External images and saved continuations still use extend, which
+// validates every link before it is followed.
+fn patch_rows<T>(table: T[>..]&, rows: const T[:], indices: const u32[:], replacements: const T[:]) -> bool {
+    if indices.len != replacements.len { return false; }
+    for index, i in indices {
+        if index >= table.len { return false; }
+        table[index] = replacements[i];
+    }
+    table.append(rows); return true;
+}
+fn install_definition(d: const Delta&, base: const Snapshot&, code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&, identity: i64, c: Control&) -> bool {
+    let started = clock_ns(); defer { c.restore_ns += clock_ns() - started; }
+    let a .= d.above;
+    if !(heap.code .== code) || heap.live_jobs != 0 || heap.latin1_spare != 0 || d.image != base.header.checkpoint { return reject(c, Error.Destination); }
+    if identity <= 0 || identity > 2147483647 || identity == a.header.checkpoint || identity == a.header.base { return reject(c, Error.Identity); }
+    let current = borrow(heap, bindings, 1);
+    if ends(current) != base.header.ends || !code.valid { return reject(c, Error.Destination); }
+    code.source_bytes.append(a.code_bytes); code.functions.append(a.functions); code.constants.append(a.code_constants); code.children.append(a.children);
+    code.ops.append(a.ops); code.units.append(a.code_units); code.strings.append(a.code_strings);
+    code.sites.append(a.sites); code.site_sources.append(a.site_sources); code.site_records.append(a.site_records);
+    code.patterns.append(a.patterns); code.pattern_ops.append(a.pattern_ops);
+    if !patch_rows(heap.nodes, a.nodes, d.node_rows, d.nodes) || !patch_rows(heap.values, a.values, d.value_rows, d.values)
+        || !patch_rows(heap.properties, a.properties, d.property_rows, d.properties) || !patch_rows(heap.shapes, a.shapes, d.shape_rows, d.shapes)
+        || !patch_rows(heap.keys, a.keys, d.key_rows, d.keys) { return reject(c, Error.Link); }
+    heap.buffer_data.append(a.buffer_data); heap.units.append(a.units); heap.latin1.append(a.latin1); heap.strings.append(a.strings); heap.constants.append(a.constants);
+    heap.source_bytes.append(a.bytes); heap.source_ranges.append(a.sources); heap.accessors.append(a.accessors); heap.conts.append(a.conts);
+    heap.image_written = true; heap.interned = interned(heap);
+    bindings.clear(); bindings.append(a.bindings);
+    let installed = borrow(heap, bindings, 1);
+    if ends(installed) != a.header.ends { return reject(c, Error.Length); }
+    source::decode(code); state(a.header, identity, heap); heap.image = source::tops(heap);
+    c.copied_bytes += payload_bytes(a) + bytes_of(d.nodes).len + bytes_of(d.values).len + bytes_of(d.properties).len + bytes_of(d.shapes).len + bytes_of(d.keys).len;
+    return true;
 }
 // Optional local codec: Goose's checked flat image format plus our semantic
 // version/allocator checks. This is compiler-ABI-specific, not a wire standard.

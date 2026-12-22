@@ -4,6 +4,9 @@
 (fs/create-dirs instrument-dir)
 (doseq [pattern ["*.goose" "*.build" "*.h"] file (fs/glob (fs/path root "src") pattern)]
   (fs/copy file (fs/path instrument-dir (fs/file-name file)) {:replace-existing true}))
+(fs/copy (fs/path root ".." ".." "src" "goose" "telemetry.h")
+         (fs/path instrument-dir "measurement.h") {:replace-existing true})
+(spit (str (fs/path instrument-dir "compiler_session.build")) "c_headers = [\"measurement.h\"];\n")
 (def activity-c "
 /* Separate measurement build: append flat interval/queue records. */
 #include <fcntl.h>

@@ -1765,6 +1765,7 @@ impl DevSession {
             retained,
             self.compiler.borrow().namespace_globals(),
             self.compiler.borrow().namespace_positions(),
+            self.operation.is_none() && cfg!(light_native),
         );
         // The unit is named as the dev build's file of its namespace, which
         // a reload of the namespace replaces.

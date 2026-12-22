@@ -53,7 +53,7 @@ const MAIN: &str = "(ns app.main (:require [clojure.reader :as r :refer [read-st
 [(r/read-string \"{:a 1}\") (read-string \"[2]\") (clojure.reader/read-string \":k\") (cljs.reader/read-string \"3\")
  f/v v clojure.foo/v cljs.foo/v]";
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn eval_falls_back_from_clojure_to_bundled_and_source_cljs_namespaces() {
     let dir = TempDir::new("eval-clojure-fallback");
@@ -95,7 +95,7 @@ fn eval_falls_back_from_clojure_to_bundled_and_source_cljs_namespaces() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn repl_falls_back_from_clojure_to_bundled_and_source_cljs_namespaces() {
     let dir = TempDir::new("repl-clojure-fallback");

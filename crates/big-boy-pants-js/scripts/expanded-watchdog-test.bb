@@ -1,7 +1,6 @@
 (require '[babashka.process :as p] '[babashka.fs :as fs] '[clojure.string :as s])
-(def source-text (slurp "crates/big-boy-pants-js/scripts/expanded-benchmark.bb"))
-;; Load only the actual shared watchdog definition, not benchmark execution.
-(load-string (subs source-text (s/index-of source-text "(defn await-command") (s/index-of source-text "(defn command")))
+(load-file "benchmarks/compare-compilers.bb")
+(require '[benchmarks.compare-compilers :refer [await-command]])
 (def marker (str (fs/absolutize "target/watchdog-child.pid")))
 (fs/delete-if-exists marker)
 (def proc (p/process ["sh" "-c" "sleep 60 & echo $! > \"$WATCHDOG_CHILD_PID\"; wait"] {:env (assoc (into {} (System/getenv)) "WATCHDOG_CHILD_PID" marker) :out :string :err :string :continue true}))

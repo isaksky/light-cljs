@@ -103,7 +103,7 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
             14 => { bad.ops[0].depth = 1; }, 15 => { bad.nodes[0].kind = node_kind::Error; }, 16 => { bad.header.ends[13] += 1; },
             17 => { bad.header.base = 2147483648; },
             18 => { bad.code_bytes[0] = 255; }, 19 => { bad.nodes[bad.bindings[7].value.id()].span_start = 4294967295; bad.nodes[bad.bindings[7].value.id()].source = 0; },
-            20 => { bad.ops[0].arg = 9223372036854775807; }, 21 => { bad.values[0] = source::Value.Symbol { s: 99 }; }, 22 => { bad.header.checkpoint = 0; },
+            20 => { bad.ops[0].arg = 4294967295; }, 21 => { bad.values[0] = source::Value.Symbol { s: 99 }; }, 22 => { bad.header.checkpoint = 0; },
             23 => { bad.header.limits.nodes = -1; }, 24 => { bad.nodes[0].metadata = bad.bindings[5].value; }, 25 => { bad.nodes[bad.header.global.id()].keys = 4294967295; },
             26 => { bad.header.call_method = source::object(bad.nodes.len); }, 27 => { bad.header.call_method = bad.header.global; },
             // Key runs are exclusive over their whole capacity: another node
@@ -195,7 +195,7 @@ thread_fn live_boundary() {
     // our checkpoint boundary explicitly refuses to copy any live Job.
     var code = source::Code {};
     code.functions.push(source::Function { start: 0, count: 4, constants: 0, children: 0, params: 0, locals: 1, captures: 0, strict: true });
-    for op, i in [opcode::NewObject, opcode::SetLocal, opcode::GetLocal, opcode::Return] { code.ops.push(source::Op { code: op, arg: 0, offset: [0, 1, 4, 7][i], start: 0, end: 0, depth: [0, 1, 0, 1][i] }); } source::decode(code); code.valid = true;
+    for op, i in [opcode::NewObject, opcode::SetLocal, opcode::GetLocal, opcode::Return] { code.ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 1, 4, 7][i] as u32, start: 0, end: 0, depth: [0, 1, 0, 1][i] as i32 }); } source::decode(code); code.valid = true;
     var heap = source::Heap { code: code }; assert(source::initialize(heap)); let entry = source::closure(heap, 0, []);
     var job = source::Job { heap: heap }; assert(source::start(job, entry, []));
     assert(source::claim(job) && !source::retire(job) && job.registered && heap.live_jobs == 1);
@@ -3134,7 +3134,7 @@ thread_fn runtime_eval_producer(base: snapshot::Snapshot) {
     // with the global object as `this`.
     var job = source::Job { heap: heap, owned_nodes: heap.nodes.len, writable_code: code };
     let units = source::utf16(heap, source::text(heap, "const k = 41; const get = function () { return k; }; (function plus(x) { return get() + x; })"));
-    let root = source::compile_code(job, "eval", units, runtime_mode::IndirectEval, false, 0); assert(root == base.functions.len);
+    let root = source::compile_code(job, "eval", units, js::Mode.IndirectEval, false, 0); assert(root == base.functions.len);
     assert(source::start(job, source::closure(heap, root, []), [], heap.global) && source::run(job, -1) == tiny::Outcome.Complete);
     let plus = job.result; assert(source::retire(job));
     assert(plus.is_object() && source::node(heap, plus.id()).kind == node_kind::Closure);
@@ -3483,7 +3483,7 @@ thread_fn regexp_transport_producer(base: snapshot::Snapshot) {
     assert(snapshot::restore(base, code, heap, bindings, identity, r) && snapshot::truncate(base, rows, identity, code, heap, bindings));
     var job = source::Job { heap: heap, owned_nodes: heap.nodes.len, writable_code: code };
     let units = source::utf16(heap, source::text(heap, TRANSPORT_SCRIPT));
-    let root = source::compile_code(job, "eval", units, runtime_mode::IndirectEval, false, 0); assert(root == base.functions.len);
+    let root = source::compile_code(job, "eval", units, js::Mode.IndirectEval, false, 0); assert(root == base.functions.len);
     assert(source::start(job, source::closure(heap, root, []), [], heap.global) && source::run(job, -1) == tiny::Outcome.Complete);
     let probe = job.result; assert(source::retire(job));
     assert(probe.is_object() && source::node(heap, probe.id()).kind == node_kind::Closure);
@@ -3686,7 +3686,7 @@ thread_fn finite_map_malformed(parent: FiniteMap, mode: i64) {
         var dest = source::Code {}; var target = source::Heap { code: dest }; var roots: snapshot::Binding[>..] = []; var restore = snapshot::Control {};
         assert(!snapshot::restore(bad, dest, target, roots, source::reserve_identity(), restore) && restore.error == snapshot::Error.Link && restore.copied_bytes == 0);
         let empty = snapshot::borrow(target, roots, 1);
-        assert(snapshot::ends(empty) == [0; 26] && target.identity == 0 && !dest.valid && target.fault == source::Fault.None);
+        assert(snapshot::ends(empty) == [0; 27] && target.identity == 0 && !dest.valid && target.fault == source::Fault.None);
         var retry = snapshot::Control {}; assert(snapshot::restore(saved, dest, target, roots, source::reserve_identity(), retry));
     }
 }
@@ -3944,10 +3944,10 @@ fn extra_code(extra: source::Code&) {
     // source text its own code byte (light-cljs-853).
     extra.units.push(102);
     extra.functions.push(source::Function { start: 0, count: 3, constants: 0, children: 0, params: 0, locals: 0, captures: 2, strict: true, name_start: 0, name_len: 1, has_text: true, text_start: 0, text_end: 1 });
-    for op, i in [opcode::GetCapture, opcode::CellGet, opcode::Return] { extra.ops.push(source::Op { code: op, arg: if i == 0 { 1 } else { 0 }, offset: [0, 3, 4][i], start: 0, end: 1, depth: [0, 1, 1][i] }); }
+    for op, i in [opcode::GetCapture, opcode::CellGet, opcode::Return] { extra.ops.push(source::Op { code: op as u8, arg: if i == 0 { 1 } else { 0 }, offset: [0, 3, 4][i], start: 0, end: 1, depth: [0, 1, 1][i] }); }
     // A second unreachable function must still be validated on publication.
     extra.functions.push(source::Function { start: 3, count: 2, constants: 0, children: 0, params: 0, locals: 0, captures: 0, strict: true });
-    for op, i in [opcode::Undefined, opcode::Return] { extra.ops.push(source::Op { code: op, arg: 0, offset: i, start: 0, end: 1, depth: i }); } extra.valid = true;
+    for op, i in [opcode::Undefined, opcode::Return] { extra.ops.push(source::Op { code: op as u8, arg: 0, offset: i as u32, start: 0, end: 1, depth: i as i32 }); } extra.valid = true;
 }
 fn callable_publication() {
     heap_program::join(thread_spawn(callable_base)); let saved = qget<Saved>(); let base .= saved.image;
@@ -4179,8 +4179,8 @@ thread_fn array_run_malformed(saved: snapshot::Snapshot, mode: i64) {
     assert(!snapshot::restore(bad, code, heap, roots, source::reserve_identity(), restore) && restore.error == snapshot::Error.Link && restore.copied_bytes == 0);
     let unchanged = snapshot::borrow(heap, roots, 1);
     var actual: u8[>..] = []; to_bytes([unchanged.header], actual);
-    assert(snapshot::ends(unchanged) == [0; 26] && actual == initial);
-    assert(!code.valid && code.ins.len == 0 && code.effects.len == 0 && code.heights.len == 0 && code.decoded == 0 && code.error == tiny::LoadError.None && code.error_pc == -1);
+    assert(snapshot::ends(unchanged) == [0; 27] && actual == initial);
+    assert(!code.valid && code.ins.len == 0 && code.heights.len == 0 && code.decoded == 0 && code.error == tiny::LoadError.None && code.error_pc == -1);
     assert(roots.len == 0 && heap.fault == source::Fault.None && heap.live_jobs == 0 && !heap.image_written);
 }
 
@@ -4199,7 +4199,7 @@ fn callable_direct_eval_relocation() {
 fn callable_direct_eval_script(heap: source::Heap&, code: source::Code&, text: const u8[:]) -> source::Value {
     var job = source::Job { heap: heap, writable_code: code };
     let units = source::utf16(heap, source::text(heap, text));
-    let root = source::compile_code(job, "eval", units, runtime_mode::IndirectEval, false, 0); assert(root >= 0);
+    let root = source::compile_code(job, "eval", units, js::Mode.IndirectEval, false, 0); assert(root >= 0);
     assert(source::start(job, source::closure(heap, root, []), [], heap.global) && source::run(job, -1) == tiny::Outcome.Complete);
     let result = job.result; assert(source::retire(job));
     assert(result.is_object() && source::node(heap, result.id()).kind == node_kind::Closure);

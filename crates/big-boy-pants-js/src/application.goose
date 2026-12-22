@@ -1,0 +1,231 @@
+import std;
+import os;
+import .source_vm;
+import .vm;
+import .session_wire;
+import .session_common;
+import .realm;
+import .snapshot;
+import .service_image;
+import .reclaim;
+import .compiler_intrinsics;
+
+namespace application;
+
+// One private process per interactive session. The compiler's service
+// closure is the only entry point. A call suspended on a host request stays
+// on its own VM stack, including when the callback invokes another unit.
+fn input(bytes: u8[>..]&) -> bool {
+    var header: u8[>..] = [];
+    if !read_line(header) { return false; }
+    let n, ok = parse_int(header);
+    if !ok || n <= 0 || n > session_wire::max_bytes { return false; }
+    bytes.clear(); return read_exact(bytes, n);
+}
+fn send(tag: const u8[:], data: const u8[:], used: i64 = 0) {
+    print(tag, " ", data.len, " ", used); write_stdout(data); flush_stdout();
+}
+// Retire a batch at the next service boundary. Contiguous IDs are
+// common. Neither this report nor a grow request is a JS callback.
+fn release_handles(heap: source::Heap&, bytes: u8[>..]&) {
+    if heap.released.len == 0 { return; }
+    bytes.clear(); var i: i64 = 0;
+    while i < heap.released.len {
+        let first: i64 = heap.released[i]; var last = first; i += 1;
+        while i < heap.released.len && heap.released[i] == last + 1 {
+            last += 1; i += 1;
+        }
+        format(bytes, first, " ", last, " ");
+        if bytes.len >= 65536 { send("DROP", bytes); bytes.clear(); }
+    }
+    if bytes.len > 0 { send("DROP", bytes); }
+    heap.released.clear();
+}
+fn fail(msg: const u8[:]) { send("FAULT", msg); }
+fn message(job: source::Job&, out: u8[>..]&) {
+    if !source::describe_uncaught(out, job) {
+        source::describe_fault(out, job.heap.code, job);
+        if job.fault_pc >= 0 && job.fault_pc < job.heap.code.ops.len {
+            let op = job.heap.code.ops[job.fault_pc]; format(out, " at source bytes ", op.start, "..", op.end);
+        }
+    }
+}
+fn receive(heap: source::Heap&, bytes: u8[>..]&) -> source::Value, bool {
+    if !input(bytes) { return source::Value.Undefined, false; }
+    var elements: source::Value[>..] = []; var at: i64 = 0;
+    let v, ok = session_wire::read_value(heap, bytes, at, elements, 0);
+    return v, ok && at == bytes.len;
+}
+fn exchange(job: source::Job&, bytes: u8[>..]&) -> bool {
+    if job.effect_kind != source::code(source::Builtin.External) || job.effect_count != 1 { return false; }
+    bytes.clear();
+    if !session_wire::encode(job.heap, job.effect_args[0], bytes) { return false; }
+    if bytes == "[\"objectBytes\"]" {
+        let size = retained(job.heap) + bytes_of(job.heap.strings).len;
+        return source::deliver_effect(job, source::number(size));
+    }
+    if bytes == "[\"collect\"]" {
+        source::reclaim(job); return source::deliver_effect(job, source::Value.Null);
+    }
+    send("HOST", bytes);
+    let response, ok = receive(job.heap, bytes);
+    return ok && source::deliver_effect(job, response);
+}
+fn limits(limit: i64, stack_limit: i64) -> source::Limits {
+    return source::Limits { nodes: min(8388608, limit / 64), values: min(16777216, limit / 8),
+        units: min(16777216, limit / 2), properties: min(8388608, limit / 16),
+        work:  0x7fffffffffffffff, steps: 0x7fffffffffffffff,
+        frames: min(10000, max(16, stack_limit / 128)), stack: min(1048576, stack_limit), buffer_bytes: limit };
+}
+
+fn bootstrap(code: source::Code&, heap: source::Heap&, bytes: const u8[:],
+             roots: snapshot::Binding[>..]&) -> bool {
+    if !source::load_bytes(code, bytes) || !source::initialize(heap) { return false; }
+    let host = source::builtin(heap, source::code(source::Builtin.External));
+    if !source::install_field(heap, heap.global, "__lightSessionHost", host) { return false; }
+    var job = source::Job { heap: heap, effects_enabled: true, writable_code: code };
+    let entry = source::closure(heap, 0, []);
+    if !source::start(job, entry, []) { return false; }
+    defer { source::retire(job); }
+    // The canonical services create a closure. They cannot consult the
+    // embedder while constructing their initial state.
+    if source::run(job, -1) != tiny::Outcome.Complete || job.fault != source::Fault.None { return false; }
+    roots.push(snapshot::Binding { id: 0, generation: 1, value: job.result });
+    roots.push(snapshot::Binding { id: 1, generation: 1, value: job.lexicals });
+    return true;
+}
+
+// Only the build invokes this. An ordinary script never supplies snapshot
+// bytes. The fresh heap owns everything the captured closures refer to.
+fn freeze(input_path: const u8[:], output_path: const u8[:]) {
+    var code = source::Code {}; var heap = source::Heap { code: code };
+    var roots: snapshot::Binding[>..] = [];
+    var image: u8[>..]                = [];
+    assert(read_file(input_path, image));
+    assert(bootstrap(code, heap, image, roots));
+    var control = snapshot::Control {};
+    var frozen = snapshot::capture(heap, roots, control);
+    if control.error != snapshot::Error.None { print("Service snapshot: ", control.error); abort("Cannot freeze the service heap"); }
+    var result: u8[>..] = [];
+    services::encode(frozen, code.heights, result);
+    assert(write_file(output_path, result));
+}
+
+fn serve(memory: const u8[:], stack: const u8[:]) {
+    let limit, mem_ok = parse_int(memory); let stack_limit, stack_ok = parse_int(stack);
+    if !mem_ok || !stack_ok || limit < 1 || stack_limit < 1 { fail("Invalid BBP session limits"); return; }
+    var code = source::Code {}; var heap = source::Heap { code: code, limits: limits(limit, stack_limit) };
+    var roots: snapshot::Binding[>..] = [];
+    {
+        var image: u8[>..] = [];
+        if !input(image) { return; }
+        if !bootstrap(code, heap, image, roots) { fail("Invalid BBP service image"); return; }
+    }
+    dispatch(code, heap, roots, limit);
+}
+
+// Private entry of the statically linked CLI. `image` is the output of
+// freeze() embedded at link time. Read-only for the entire process. Never
+// accept a replacement from a file, command-line argument, or pipe.
+fn embedded(image: const u8[:], limit: i64, stack_limit: i64) {
+    if limit < 1 || stack_limit < 1 { fail("Invalid BBP session limits"); return; }
+    var code = source::Code {}; var heap = source::Heap { code: code };
+    var roots: snapshot::Binding[>..] = [];
+    if !services::install(image, code, heap, roots) { fail("Invalid embedded BBP services"); return; }
+    heap.limits = limits(limit, stack_limit);
+    dispatch(code, heap, roots, limit);
+}
+
+fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Binding[:], limit: i64) {
+    if roots.len != 2 || table_bytes(code, heap) > limit { send("MEMORY", "JavaScript memory limit exceeded"); return; }
+    // A standalone evaluator owns its full limit. An isolate in a compiler
+    // build starts with its guaranteed share. Ask the coordinator for
+    // additional bytes only if the live tables still need them after GC.
+    var grant = limit;
+    var share: u8[>..] = [];
+    if env("BBP_SESSION_SHARE", share) {
+        let base, valid = parse_int(share);
+        if !valid || base < 1 || base > limit { fail("Invalid BBP build share"); return; }
+        if table_bytes(code, heap) > base { send("MEMORY", "Insufficient BBP build share"); return; }
+        grant = base;
+    }
+    // Only this dispatcher runs with unlimited work. Metered jobs always
+    // charge each visited shape in the ordinary lookup loop.
+    if grant - table_bytes(code, heap) >= 1048576 {
+        heap.shape_sites_cache.resize(source::shape_sites, source::ShapeSite {});
+        heap.transition_cache.resize(source::shape_sites, 0);
+        heap.dictionary_sites.resize(source::shape_sites, 0);
+        heap.initializers.resize(source::initializer_sites, source::Initializer {});
+    }
+    var entry = roots[0].value; var lexicals = roots[1].value;
+    if entry.is_object() && source::node(heap, entry.id()).kind == node_kind::Array {
+        let api = source::dense_slot(heap, entry, 0);
+        let table = source::dense_slot(heap, entry, 1);
+        if !api.is_object() || !table.is_object() { fail("Invalid BBP service bindings"); return; }
+        source::install_intrinsics(heap, table);
+        if heap.fault != source::Fault.None || table_bytes(code, heap) > grant { send("MEMORY", "JavaScript memory limit exceeded"); return; }
+        entry = api;
+    }
+    let floor = source::tops(heap);
+    var bytes: u8[>..] = []; var reply: u8[>..] = [];
+    // Keep long sessions bounded even when the host grants a large
+    // budget. Grow the collection interval with retained program data so
+    // a growing live set is not rescanned on each dispatcher slice.
+    let initial = table_bytes(code, heap);
+    let growth_interval = 6 * 1024 * 1024;
+    var next_collection = initial + growth_interval;
+    send("OK", "null", initial);
+    // Field sites cache positions in the append-only code and shape tables.
+    // Reuse their storage across requests in this realm. Every compaction
+    // or host effect invalidates them. Loop traces belong to just one job.
+    var loops = source::LoopCache {};
+    loop {
+        heap.work = 0; heap.fault = source::Fault.None; reply.clear();
+        var job = source::Job { heap: heap, lexicals: lexicals, effects_enabled: true, writable_code: code };
+        job.rejection_observer = entry;
+        job.inline_calls = true;
+        defer { source::retire(job); }
+        let v, ok = receive(heap, bytes); if !ok { return; }
+        if !source::start(job, entry, [v]) { message(job, reply); fail(reply); return; }
+        job.floor = floor;
+        // When a preceding call allocated a large backing store, recover
+        // unreachable buffers before a new request can consume its budget.
+        if heap.buffer_end > grant / 4 { heap.reclaim = true; }
+        loops.header = -1; loops.active = false; loops.inline_ready = false;
+        loops.scratch.clear();
+        loop {
+            let outcome = source::run_application(job, 8192, loops);
+            if table_bytes(code, heap) > min(grant, next_collection) {
+                source::invalidate(loops);
+                source::reclaim(job);
+                let needed = table_bytes(code, heap);
+                // Large, mostly live program tables should not buy an
+                // unbounded amount of nursery space in every worker.
+                let interval = max(growth_interval, (needed - initial) * 3 / 4);
+                next_collection = needed + min(40 * 1024 * 1024, interval);
+                if needed > grant && needed <= limit {
+                    send("GROW", "", needed);
+                    if !input(share) { return; }
+                    let offered, valid = parse_int(share);
+                    if !valid || offered < grant || offered > limit { fail("Invalid BBP heap grant"); return; }
+                    grant = offered;
+                }
+                if needed > grant { send("MEMORY", "JavaScript memory limit exceeded"); return; }
+            }
+            if job.effect_pending {
+                if !exchange(job, bytes) { fail("Invalid BBP callback frame"); return; }
+            }
+            if outcome != tiny::Outcome.Yielded { break; }
+        }
+        lexicals = job.lexicals;
+        release_handles(heap, bytes);
+        if job.fault == source::Fault.MemoryLimit { send("MEMORY", "JavaScript memory limit exceeded"); return; }
+        if job.fault != source::Fault.None {
+            message(job, reply);
+            if (!job.thrown && !source::catchable(job.fault)) || job.fault == source::Fault.StackLimit { fail(reply); return; }
+            send("ERROR", reply, table_bytes(code, heap)); continue;
+        }
+        if !session_wire::encode(heap, job.result, reply) { fail("Unsupported BBP service result"); return; }
+        send("OK", reply, table_bytes(code, heap));
+    }
+}

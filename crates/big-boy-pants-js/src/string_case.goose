@@ -16,8 +16,7 @@ namespace source;
 // native/string_methods.rs (its case, locale and normalization stages) and
 // value/string_unicode.rs; QuickJS js_string_toLowerCase (the four case
 // methods by its magic argument), js_string_normalize and libunicode.c.
-// The Unicode 17.0.0 tables are static data (unicode_data.goose, generated
-// by scripts/unicode-data.bb), read by binary search, never heap rows.
+// The Unicode 17.0.0 tables are static data in unicode_data.goose, read by binary search, never heap rows.
 //
 // toUpperCase, toLowerCase and normalize are plain functions after their
 // conversion plans (the receiver's ToString, normalize's form's), as is a
@@ -346,7 +345,7 @@ fn locale_case_step(job: Job&, f: Frame, b: Builtin) {
             job.frames[at].pc = string_pc::LocaleElement;
         },
         string_pc::LocaleElement => {
-            if (f.index as f64) >= f.callee.num() {
+            if f.index >= f.callee.num() {
                 let r = string_case(job, f.receiver, string_lowers(b), if f.output.is_number() { f.output.num() as i64 } else { case_rules::Root });
                 if heap.fault == Fault.None { finish_native(job, f, r); }
                 return;

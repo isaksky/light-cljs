@@ -2,6 +2,7 @@ import std;
 import math;
 import .source_vm;
 import .realm;
+import .async_generators;
 
 namespace source;
 
@@ -43,17 +44,12 @@ namespace source;
 // Return gives it the value of {value, done: true} (state 3, completed). An
 // exception or cancellation unwinding the Resume frame completes the
 // generator (unwind_natives). return and throw on a generator in its
-// suspended start complete it without running it. GeneratorYieldStar and
-// async generators stay explicit Unsupported for the generators area
-// (light-cljs-768).
+// suspended start complete it without running it. A synchronous yield*
+// returns the delegate's actual iterator-result object to the caller.
 let generator_state::SuspendedStart = 0;
 let generator_state::SuspendedYield = 1;
 let generator_state::Executing = 2;
 let generator_state::Completed = 3;
-// A Resume frame's operation (Native.Resume's kind).
-let resume_kind::Next = 0;
-let resume_kind::Return = 1;
-let resume_kind::Throw = 2;
 //
 // Async functions: AsyncStart makes the function's promise (node_kind::Promise) and
 // pushes its Async handler, the frame's completion boundary (HandlerKind):
@@ -128,17 +124,24 @@ struct SavedHandler { frame: u32 = 0, pc: i64 = 0, operands: u32 = 0, locals: u3
 // pending reactions, activation an async function's detached activation
 // (no_row() for none). handled: a reaction was registered
 // ([[PromiseIsHandled]]).
-struct PromiseState { state: u8 = promise_status::Pending, result: Value = Value.Undefined, first: u32 = 4294967295, last: u32 = 4294967295, activation: u32 = 4294967295, handled: bool = false }
+struct PromiseState { state: u8 = promise_status::Pending, result: Value = Value.Undefined, first: u32 = 4294967295, last: u32 = 4294967295, activation: u32 = 4294967295, handled: bool = false, notified: bool = false }
 // A reaction of a pending promise: resume the activation of async function
 // promise `target` (resume) or settle promise `target` the same way (an
 // adoption); next is the promise's next reaction.
-struct Reaction { target: u32, resume: bool, next: u32 = 4294967295 }
+let reaction_mode::Then = 0;
+let reaction_mode::Finally = 1;
+let reaction_mode::PreserveValue = 2;
+let reaction_mode::PreserveError = 3;
+let reaction_mode::All = 4;
+let reaction_mode::AllSettled = 5;
+let reaction_mode::Any = 6;
+struct Reaction { target: u32, resume: bool, next: u32 = 4294967295, success: Value = Value.Undefined, failure: Value = Value.Undefined, mode: u8 = reaction_mode::Then }
 // A row of the continuation table heap.conts (decision 2's `conts`).
 enum Cont { Activation { a: Activation }, Saved { h: SavedHandler }, Promise { p: PromiseState }, Reaction { r: Reaction }, Frame { f: SavedFrame } }
 // A promise job (Job.queue): reaction `target`/`resume` with the settled
 // value, or, with `thenable` a promise row, the registration of target's
 // adoption of that promise.
-struct Task { target: u32, resume: bool = false, value: Value = Value.Undefined, rejected: bool = false, thenable: u32 = 4294967295 }
+struct Task { target: u32, resume: bool = false, value: Value = Value.Undefined, rejected: bool = false, thenable: u32 = 4294967295, callback: Value = Value.Undefined, mode: u8 = reaction_mode::Then, position: u32 = 0, getter: bool = false }
 
 // Exact bytes of rows with enum fields, for the differential tests'
 // comparisons (as source::plain_bytes for the other rows).
@@ -147,12 +150,12 @@ fn plain_bytes(c: Cont, out: u8[>..]&) {
     match c {
         Activation x => { let a = x.a; out.push(0); out.append(bytes_of([a.frames, a.frame_count, a.frame_capacity, a.values, a.locals, a.operands, a.capacity, a.handlers, a.handler_count, a.handler_capacity])); },
         Saved x => { out.push(1); out.append(bytes_of([x.h.pc])); out.append(bytes_of([x.h.frame, x.h.operands, x.h.locals])); out.push(handler_code(x.h.kind)); plain_bytes(x.h.value, out); },
-        Promise x => { out.push(2); out.push(x.p.state); plain_bytes(x.p.result, out); out.append(bytes_of([x.p.first, x.p.last, x.p.activation])); out.push(if x.p.handled { 1 } else { 0 }); },
-        Reaction x => { out.push(3); out.append(bytes_of([x.r.target, x.r.next])); out.push(if x.r.resume { 1 } else { 0 }); },
+        Promise x => { out.push(2); out.push(x.p.state); plain_bytes(x.p.result, out); out.append(bytes_of([x.p.first, x.p.last, x.p.activation])); out.push(if x.p.handled { 1 } else { 0 }); out.push(if x.p.notified { 1 } else { 0 }); },
+        Reaction x => { out.push(3); out.append(bytes_of([x.r.target, x.r.next])); out.push(if x.r.resume { 1 } else { 0 }); plain_bytes(x.r.success, out); plain_bytes(x.r.failure, out); out.push(x.r.mode); },
         Frame x => { let f = x.f; out.push(4); out.append(bytes_of([f.function, f.pc, f.local_base, f.operand_base])); out.append(bytes_of([f.argument_count, f.index, native_code(f.native)])); plain_bytes(f.callee, out); plain_bytes(f.receiver, out); plain_bytes(f.input, out); plain_bytes(f.output, out); },
     }
 }
-fn plain_bytes(t: Task, out: u8[>..]&) { out.append(bytes_of([t.target, t.thenable])); out.push(if t.resume { 1 } else { 0 }); out.push(if t.rejected { 1 } else { 0 }); plain_bytes(t.value, out); }
+fn plain_bytes(t: Task, out: u8[>..]&) { out.append(bytes_of([t.target, t.thenable])); out.push(if t.resume { 1 } else { 0 }); out.push(if t.rejected { 1 } else { 0 }); plain_bytes(t.value, out); plain_bytes(t.callback, out); out.push(t.mode); out.append(bytes_of([t.position])); out.push(if t.getter { 1 } else { 0 }); }
 
 inline fn is_promise(heap: const Heap&, v: Value) -> bool { return v.is_object() && node(heap, v.id()).kind == node_kind::Promise; }
 
@@ -286,7 +289,7 @@ fn attach_run(job: Job&, row: i64, charged: bool) -> bool {
 // ---------------------------------------------------------------- generators
 
 // Whether built-in b is a generator's next, return or throw (a native frame).
-fn generator_method(b: Builtin) -> bool { return b == Builtin.GeneratorPrototypeNext || b == Builtin.GeneratorPrototypeReturn || b == Builtin.GeneratorPrototypeThrow; }
+fn generator_method(b: Builtin) -> bool { return async_generator_method(b) || b == Builtin.GeneratorPrototypeNext || b == Builtin.GeneratorPrototypeReturn || b == Builtin.GeneratorPrototypeThrow; }
 // The generator a yield or an exception completes.
 fn complete_generator(heap: Heap&, g: i64) { if node(heap, g).kind == node_kind::Generator { node_mut(heap, g).length = generator_state::Completed; } }
 // {value, done}, a new ordinary object (CreateIterResultObject).
@@ -300,14 +303,17 @@ fn iter_result(job: Job&, value: Value, done: bool) -> Value {
 // else %GeneratorPrototype% (OrdinaryCreateFromConstructor). F's lazy
 // `prototype` is made first, as a read makes it.
 fn generator_prototype_of(job: Job&, callee: Value) -> Value {
-    return prototype_from_constructor(job, callee, object(generator_prototype_row()), "a generator function's prototype getter");
+    let async_gen = job.heap.code.functions[node(job.heap, callee.id()).function].asynchronous;
+    return prototype_from_constructor(job, callee, object(if async_gen { async_generator_row() } else { generator_prototype_row() }), "a generator function's prototype getter");
 }
 // GeneratorInitialYield at `at`, after the parameters are bound.
 fn initial_yield(job: Job&, top: i64, at: i64) {
     let heap .= job.heap;
     let proto = generator_prototype_of(job, job.frames[top].callee);
     if heap.fault != Fault.None { return; }
-    let g = allocate(heap, Node { kind: node_kind::Generator, function: no_row(), proto: proto });
+    let queue = if heap.code.functions[job.frames[top].function].asynchronous { new_array(heap, [Value.Undefined, Value.Undefined]) } else { Value.Undefined };
+    if heap.fault != Fault.None { return; }
+    let g = allocate(heap, Node { kind: node_kind::Generator, function: no_row(), value: queue, proto: proto });
     if heap.fault != Fault.None { return; }
     let row = detach(job, top, -1);
     if row < 0 { return; }
@@ -315,7 +321,7 @@ fn initial_yield(job: Job&, top: i64, at: i64) {
     deliver(job, g);
 }
 // GeneratorYield at `at`: the frame below is the generator's Resume frame.
-fn generator_yield(job: Job&, top: i64, at: i64) {
+fn generator_yield(job: Job&, top: i64, at: i64, delegated: bool) {
     let heap .= job.heap;
     if job.cancelling { unwind_cancel(job, frame_at(job, top, at)); return; }
     var resumed = false; if top > 0 { resumed = match job.frames[top - 1].native { Resume => true, _ => false }; }
@@ -325,6 +331,7 @@ fn generator_yield(job: Job&, top: i64, at: i64) {
     let row = detach(job, top, node(heap, g).function);
     if row < 0 { job.operands.push(value); return; }
     node_mut(heap, g).function = row as u32; node_mut(heap, g).length = generator_state::SuspendedYield;
+    if delegated { job.frames[top - 1].pc = 2; }
     job.operands.push(value);
 }
 // next(v), return(v) or throw(v) called on `receiver`: a Resume frame whose
@@ -332,17 +339,20 @@ fn generator_yield(job: Job&, top: i64, at: i64) {
 fn start_resume(job: Job&, b: Builtin, receiver: Value, v: Value, base: i64) {
     let heap .= job.heap;
     job.operands.resize(base);
-    if !receiver.is_object() || node(heap, receiver.id()).kind != node_kind::Generator { type_error(job, "not a generator"); return; }
+    if async_generator_method(b) { start_async_resume(job, b, receiver, v, base); return; }
+    if !receiver.is_object() || node(heap, receiver.id()).kind != node_kind::Generator || node(heap, receiver.id()).value.is_object() { type_error(job, "not a generator"); return; }
     if node(heap, receiver.id()).length == generator_state::Executing { type_error(job, "cannot invoke a running generator"); return; }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     let kind: u8 = if b == Builtin.GeneratorPrototypeNext { resume_kind::Next } else if b == Builtin.GeneratorPrototypeReturn { resume_kind::Return } else { resume_kind::Throw };
     job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: receiver, input: receiver, output: v, native: Native.Resume { kind: kind } });
 }
 // The Resume frame's steps: pc 0 starts the resumption, pc 1 takes the
-// value the generator yielded (state 1) or returned (still 2).
+// value the generator yielded (state 1) or returned (still 2). At pc 2
+// the delegate already supplied the result and its value getter is lazy.
 fn resume_step(job: Job&, frame: Frame) {
     let heap .= job.heap; let at = job.frames.len - 1; let g: i64 = frame.input.id();
     let kind: i64 = match frame.native { Resume r => r.kind, _ => resume_kind::Next };
+    if frame.index == 1 { async_resume_step(job, frame, kind); return; }
     if frame.pc == 0 {
         var state = node(heap, g).length;
         if state == generator_state::Executing { type_error(job, "cannot invoke a running generator"); return; }
@@ -365,6 +375,10 @@ fn resume_step(job: Job&, frame: Frame) {
         return;
     }
     let value = job.operands.pop();
+    if frame.pc == 2 {
+        if !value.is_object() { heap.fault = Fault.InvalidState; return; }
+        finish_native(job, frame, value); return;
+    }
     let done = node(heap, g).length != generator_state::SuspendedYield;
     if done { complete_generator(heap, g); }
     let r = iter_result(job, value, done);
@@ -385,16 +399,29 @@ fn queue_task(job: Job&, t: Task) {
     job.queue.push(t);
 }
 // Register reaction (target, resume) on promise q (PerformPromiseThen).
-fn add_reaction(job: Job&, q: i64, target: u32, resume: bool) {
+fn offer_reaction(job: Job&, r: Reaction, value: Value, rejected: bool) {
+    if r.mode >= reaction_mode::All {
+        queue_task(job, Task { target: r.target, value: value, rejected: rejected, callback: r.success, mode: r.mode, position: r.failure.num() as u32 });
+    } else if !rejected && r.mode >= reaction_mode::PreserveValue {
+        queue_task(job, Task { target: r.target, value: r.success, rejected: r.mode == reaction_mode::PreserveError });
+    } else {
+        queue_task(job, Task { target: r.target, resume: r.resume, value: value, rejected: rejected,
+            callback: if rejected { r.failure } else { r.success }, mode: r.mode });
+    }
+}
+fn add_reaction(job: Job&, q: i64, target: u32, resume: bool, success: Value = Value.Undefined, failure: Value = Value.Undefined, mode: u8 = reaction_mode::Then) {
+    let item = Reaction { target: target, resume: resume, success: success, failure: failure, mode: mode };
     let heap .= job.heap;
     var s = promise_state(heap, q);
     if s.state != promise_status::Pending {
-        if s.state == promise_status::Rejected && !s.handled { if !writable(job, q) { image_write(job, Value.Undefined, "a promise's state"); return; } s.handled = true; set_promise_state(heap, q, s); }
-        queue_task(job, Task { target: target, resume: resume, value: s.result, rejected: s.state == promise_status::Rejected });
+        if s.state == promise_status::Rejected && !s.handled { if !writable(job, q) { image_write(job, Value.Undefined, "a promise's state"); return; } s.handled = true; set_promise_state(heap, q, s);
+            if s.notified { job.rejections.push(q as u32); }
+        }
+        offer_reaction(job, item, s.result, s.state == promise_status::Rejected);
         return;
     }
     if !writable(job, q) { image_write(job, Value.Undefined, "a promise's state"); return; }
-    let row = add_conts(heap, Cont.Reaction { r: Reaction { target: target, resume: resume } }, 1);
+    let row = add_conts(heap, Cont.Reaction { r: item }, 1);
     if row < 0 { return; }
     if s.last != no_row() { var last = reaction(heap, s.last); last.next = row as u32; set_cont(heap, s.last, Cont.Reaction { r: last }); } else { s.first = row as u32; }
     s.last = row as u32; s.handled = true; set_promise_state(heap, q, s);
@@ -406,62 +433,21 @@ fn settle_promise(job: Job&, p: i64, value: Value, rejected: bool) {
     if s.state != promise_status::Pending { return; }
     if !writable(job, p) { image_write(job, Value.Undefined, "a promise's state"); return; }
     var at = s.first;
-    while at != no_row() && heap.fault == Fault.None { let x = reaction(heap, at); queue_task(job, Task { target: x.target, resume: x.resume, value: value, rejected: rejected }); at = x.next; }
+    while at != no_row() && heap.fault == Fault.None { let x = reaction(heap, at); offer_reaction(job, x, value, rejected); at = x.next; }
     if heap.fault != Fault.None { return; }
+    s.activation = no_row();
     s.state = if rejected { promise_status::Rejected } else { promise_status::Fulfilled }; s.result = value; s.first = no_row(); s.last = no_row();
     set_promise_state(heap, p, s);
     if rejected && !s.handled { job.rejections.push(p as u32); }
 }
-// Resolve promise p with v (the promise resolve functions): a promise is
-// adopted by a later job, p itself is a TypeError rejection, a thenable
-// object is not implemented, and anything else fulfills p.
+// Resolution of an async return or a forwarded reaction. An accessor can
+// run JavaScript and must use its own frame, clear of a detaching activation.
 fn resolve_promise(job: Job&, p: i64, v: Value) {
-    let heap .= job.heap;
-    if is_promise(heap, v) {
-        if v.id() == p {
-            let e = error_object(heap, fault_type(Fault.TypeError), error_code(Fault.TypeError), text(heap, "cannot resolve a promise with itself"));
-            if heap.fault == Fault.None { settle_promise(job, p, e, true); }
-            return;
-        }
-        // Adoption is the intrinsic `then` (still %Promise.prototype%'s);
-        // a promise whose visible `then` is gone or not callable is a value.
-        let t = promise_then(job, v);
-        if t < 0 { return; }
-        if t == 0 { queue_task(job, Task { target: p as u32, thenable: v.id() }); return; }
-        settle_promise(job, p, v, false);
-        return;
-    }
-    if v.is_object() && thenable(job, v) { return; }
-    if heap.fault == Fault.None { settle_promise(job, p, v, false); }
-}
-// Promise v's visible `then`: 0 the intrinsic one (no own `then`, its
-// [[Prototype]] %Promise.prototype% with its own, still the pending
-// placeholder the promises area replaces), 1 none callable, -1 a
-// different callable `then` or a getter, which fails by name.
-fn promise_then(job: Job&, v: Value) -> i64 {
-    let heap .= job.heap;
-    let k = key_named(heap, "then");
-    if heap.fault != Fault.None { return -1; }
-    let own = own_entry(heap, v, k);
-    if heap.fault != Fault.None { return -1; }
-    let proto = prototype(heap, v.id());
-    if !own.found && proto.is_object() && proto.id() == promise_prototype_row() {
-        let p = own_entry(heap, proto, k);
-        if heap.fault != Fault.None { return -1; }
-        if p.found && is_pending(p.value) { return 0; }
-    }
-    return if thenable(job, v) { -1 } else { 1 };
-}
-// Whether object v has a callable or getter `then`: a thenable, whose
-// resolution (calling `then`) is not implemented; it fails by name.
-fn thenable(job: Job&, v: Value) -> bool {
-    let heap .= job.heap;
-    let k = key_named(heap, "then");
-    if heap.fault != Fault.None { return true; }
-    let then, getter = lookup(heap, v, k);
-    if heap.fault != Fault.None { return true; }
-    if getter.is_object() || callable(heap, then) { unsupported_detail(job, "resolving with a thenable object"); return true; }
-    return false;
+    let then, getter = promise_lookup(job, object(p), v);
+    if job.heap.fault != Fault.None { return; }
+    if getter.is_object() {
+        queue_task(job, Task { target: p as u32, thenable: v.id(), callback: getter, getter: true });
+    } else { resolve_then(job, object(p), v, then); }
 }
 
 // ---------------------------------------------------------------- async functions
@@ -496,15 +482,27 @@ fn await_value(job: Job&, top: i64, at: i64) {
     let heap .= job.heap;
     if job.cancelling { unwind_cancel(job, frame_at(job, top, at)); return; }
     let i = async_handler(job, top);
-    if i < 0 { heap.fault = Fault.InvalidState; return; }
-    let p = job.handlers[i].value;
+    if i >= 0 {
+        let p = job.handlers[i].value;
+        await_request(job, top, p, p, at); return;
+    }
+    if top > 0 && job.frames[top - 1].index == 1 && (match job.frames[top - 1].native { Resume => true, _ => false }) {
+        let frame = job.frames[top - 1];
+        await_request(job, top - 1, frame.callee, frame.receiver, at); return;
+    }
+    heap.fault = Fault.InvalidState;
+}
+// Async functions park just the JS frame. Async generators also park
+// their native resume boundary. Both use the same FIFO reaction queue.
+fn await_request(job: Job&, top: i64, p: Value, result: Value, at: i64) {
+    let heap .= job.heap;
+    if !is_promise(heap, p) { heap.fault = Fault.InvalidState; return; }
     let v = job.operands[job.operands.len - 1];
     var q = v;
     if !is_promise(heap, v) {
-        if v.is_object() && thenable(job, v) { return; }
         q = new_promise(heap);
         if heap.fault != Fault.None { return; }
-        settle_promise(job, q.id(), v, false);
+        resolve_promise(job, q.id(), v);
         if heap.fault != Fault.None { return; }
     }
     if !conts_fit(heap, 1) { memory(heap); return; }
@@ -518,12 +516,12 @@ fn await_value(job: Job&, top: i64, at: i64) {
     var s = promise_state(heap, p.id()); s.activation = row as u32; set_promise_state(heap, p.id(), s);
     add_reaction(job, q.id(), p.id(), true);
     if heap.fault != Fault.None { end_with_fault(job, frame_at_row(job, row, at)); return; }
-    deliver(job, p);
+    deliver(job, result);
 }
 // A location for a fault after the frame at `at` detached.
 fn frame_at_row(job: const Job&, row: i64, at: i64) -> Frame {
     let f = saved_frame(job.heap, activation(job.heap, row).frames);
-    return Frame { function: f.function, pc: at, local_base: 0, operand_base: 0, callee: f.callee, receiver: f.receiver };
+    return Frame { function: if f.function == no_row() { -1 } else { f.function }, pc: at, local_base: 0, operand_base: 0, callee: f.callee, receiver: f.receiver };
 }
 
 // ---------------------------------------------------------------- the job queue
@@ -546,7 +544,8 @@ fn drain_step(job: Job&) {
     if job.queue_head >= job.queue.len { finish_jobs(job); return; }
     let t = job.queue[job.queue_head]; job.queue_head += 1;
     if job.queue_head == job.queue.len { job.queue.clear(); job.queue_head = 0; }
-    if t.thenable != no_row() { add_reaction(job, t.thenable, t.target, false); }
+    if t.callback.is_object() { start_promise_job(job, t); }
+    else if t.thenable != no_row() { add_reaction(job, t.thenable, t.target, false); }
     else if !t.resume { if t.rejected { settle_promise(job, t.target, t.value, true); } else { resolve_promise(job, t.target, t.value); } }
     else if attach(job, promise_state(heap, t.target).activation) {
         if t.rejected { raise(job, t.value, job.frames[job.frames.len - 1]); } else { job.operands.push(t.value); }
@@ -557,7 +556,19 @@ fn drain_step(job: Job&) {
 fn finish_jobs(job: Job&) {
     let heap .= job.heap; let e = job.entry;
     let entry: i64 = if is_promise(heap, e) { e.id() } else { -1 };
-    for r in job.rejections {
+    while job.rejection_head < job.rejections.len {
+        let r = job.rejections[job.rejection_head]; job.rejection_head += 1;
+        if job.rejection_observer.is_object() {
+            var observed = promise_state(heap, r);
+            if observed.handled == observed.notified {
+                observed.notified = !observed.handled;
+                set_promise_state(heap, r, observed);
+                start_bound(job, job.rejection_observer, Value.Undefined, [object(r), observed.result, boolean(observed.handled)], job.operands.len);
+                if heap.fault != Fault.None { fail(job, heap.fault, nowhere()); }
+                return;
+            }
+            continue;
+        }
         if r == entry { continue; }
         let s = promise_state(heap, r);
         if !s.handled { job.result = s.result; job.thrown = true; terminate(job, Fault.UnhandledRejection, nowhere()); return; }

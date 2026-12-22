@@ -40,6 +40,8 @@ cc = "=1.7.0"
 
 [features]
 default = ["v8-macros"]
+bbp-macros = ["goose-macros"]
+goose-macros = []
 # Test-only scheduler perturbation in optimized builds of large projects.
 # Ordinary release builds omit it; no engine or production default changes.
 scheduling-stress = []

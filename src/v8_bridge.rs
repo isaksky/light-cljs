@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     rc::Rc,
 };
 use v8::{Local, PinScope};
@@ -139,30 +139,12 @@ unsafe impl v8::cppgc::GarbageCollected for Provenance {
 const TAG: u16 = 1;
 fn empty(_: &mut PinScope<'_, '_>, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {}
 
-const ENVIRONMENT_SLOTS: usize = 64;
-const ENVIRONMENT_CHILD_SLOTS: usize = 128;
-#[derive(Clone)]
-struct EnvironmentEntry {
-    data: Datum,
-    slot: usize,
-    nodes: usize,
-    depth: usize,
-}
-/// The child collections one environment import adds to the cache, in the
-/// order it met them. They join the cache once the whole environment is
-/// encoded, so that its references name the cache as the engine holds it
-/// before the import, without a copy of the cache for each import.
-struct ChildImport<'s> {
-    added: Vec<(Datum, Local<'s, v8::Array>)>,
-    identities: std::collections::HashSet<usize>,
-}
+type ChildImport<'s> = crate::environment_cache::ChildImport<Local<'s, v8::Array>>;
 #[derive(Default)]
 pub(crate) struct BridgeState {
     pub forms: HashMap<usize, Form>,
     pub importing_environment: bool,
-    environments: Vec<EnvironmentEntry>,
-    environment_children: HashMap<usize, EnvironmentEntry>,
-    environment_child_order: VecDeque<usize>,
+    environments: crate::environment_cache::EnvironmentCache,
     constructor: Option<Root<v8::ObjectTemplate>>,
     external: Rc<Cell<i64>>,
     external_reported: i64,
@@ -185,12 +167,10 @@ impl BridgeState {
         self.constructor.take();
     }
     pub(crate) fn reset_environment_cache(&mut self) {
-        self.environments.clear();
-        self.reset_environment_children();
+        self.environments = Default::default();
     }
     pub(crate) fn reset_environment_children(&mut self) {
-        self.environment_children.clear();
-        self.environment_child_order.clear();
+        self.environments.clear_children();
     }
     fn constructor<'s>(
         &mut self,
@@ -259,30 +239,17 @@ impl BridgeState {
         }
         let constructor = self.constructor(scope)?;
         let mut remaining = limits.nodes - 1;
-        let mut sharing = ChildImport {
-            added: Vec::new(),
-            identities: Default::default(),
-        };
+        let mut sharing = ChildImport::new();
         let items = v8::Array::new(scope, 0);
         for (i, child) in children.iter().enumerate() {
-            let cached = (i % 2 == 1)
-                .then(|| {
-                    self.environments
-                        .iter()
-                        .position(|entry| entry.data.identity() == child.identity())
-                })
-                .flatten();
-            let descriptor = if let Some(position) = cached {
-                let entry = &self.environments[position];
-                if entry.nodes > remaining || entry.depth >= limits.depth {
-                    control.invalidate();
-                    return Err(error("compiler input conversion limit"));
-                }
-                remaining -= entry.nodes;
-                let entry = self.environments.remove(position);
-                let reference = environment_reference(scope, entry.slot)?;
-                self.environments.push(entry);
-                reference
+            let cached = if i % 2 == 1 {
+                self.environments
+                    .root(child, &mut remaining, limits.depth - 1, control)?
+            } else {
+                None
+            };
+            let descriptor = if let Some(slot) = cached {
+                environment_reference(scope, slot)?
             } else {
                 let descriptor = self.encode_node(
                     scope,
@@ -296,21 +263,11 @@ impl BridgeState {
                         if i % 2 == 1 { Some(&mut sharing) } else { None },
                     ),
                 )?;
-                if i % 2 == 1 && matches!(child.kind(), D::Collection { .. }) && immutable(child) {
-                    let slot = if self.environments.len() < ENVIRONMENT_SLOTS {
-                        self.environments.len()
-                    } else {
-                        self.environments.remove(0).slot
-                    };
+                if i % 2 == 1
+                    && let Some(slot) = self.environments.insert_root(child)
+                {
                     let slot_value = v8::Number::new(scope, slot as f64);
                     put(scope, descriptor, 5, slot_value.into())?;
-                    let (nodes, depth) = dimensions(child);
-                    self.environments.push(EnvironmentEntry {
-                        data: child.clone(),
-                        slot,
-                        nodes,
-                        depth,
-                    });
                 }
                 descriptor
             };
@@ -325,23 +282,7 @@ impl BridgeState {
         put(scope, result, 3, items.into())?;
         let updates = v8::Array::new(scope, 0);
         for (i, (data, descriptor)) in sharing.added.into_iter().enumerate() {
-            let slot = if self.environment_children.len() < ENVIRONMENT_CHILD_SLOTS {
-                ENVIRONMENT_SLOTS + self.environment_children.len()
-            } else {
-                let old = self.environment_child_order.pop_front().unwrap();
-                self.environment_children.remove(&old).unwrap().slot
-            };
-            let (nodes, depth) = dimensions(&data);
-            self.environment_child_order.push_back(data.identity());
-            self.environment_children.insert(
-                data.identity(),
-                EnvironmentEntry {
-                    data,
-                    slot,
-                    nodes,
-                    depth,
-                },
-            );
+            let slot = self.environments.insert_child(data);
             let pair = v8::Array::new(scope, 0);
             let slot = v8::Number::new(scope, slot as f64);
             put(scope, pair, 0, slot.into())?;
@@ -368,17 +309,10 @@ impl BridgeState {
             control.invalidate();
             return Err(error("compiler input conversion limit"));
         }
-        if let Some(entry) = sharing
-            .is_some()
-            .then(|| self.environment_children.get(&data.identity()))
-            .flatten()
+        if sharing.is_some()
+            && let Some(slot) = self.environments.child(data, remaining, depth, control)?
         {
-            if entry.nodes > *remaining || entry.depth > depth {
-                control.invalidate();
-                return Err(error("compiler input conversion limit"));
-            }
-            *remaining -= entry.nodes;
-            return environment_reference(scope, entry.slot);
+            return environment_reference(scope, slot);
         }
         *remaining -= 1;
         let nil = v8::null(scope).into();
@@ -543,13 +477,8 @@ impl BridgeState {
         };
         fields[0] = string(scope, tag)?.into();
         let result = v8::Array::new_with_elements(scope, &fields);
-        if let Some(sharing) = sharing
-            && matches!(data.kind(), D::Collection { .. })
-            && immutable(data)
-            && !self.environment_children.contains_key(&data.identity())
-            && sharing.identities.insert(data.identity())
-        {
-            sharing.added.push((data.clone(), result));
+        if let Some(sharing) = sharing {
+            sharing.remember(data, result);
         }
         Ok(result)
     }
@@ -767,30 +696,4 @@ fn environment_reference<'s>(
     let slot = v8::Number::new(scope, slot as f64);
     put(scope, result, 3, slot.into())?;
     Ok(result)
-}
-fn immutable(data: &Datum) -> bool {
-    data.metadata().is_none_or(|m| immutable(&m))
-        && match data.kind() {
-            D::CompilerLiteral { .. } => false,
-            D::Collection { children, .. } => children.iter().all(immutable),
-            _ => true,
-        }
-}
-fn dimensions(data: &Datum) -> (usize, usize) {
-    let mut nodes = 1;
-    let mut depth = 1;
-    let mut include = |child: &Datum| {
-        let (n, d) = dimensions(child);
-        nodes += n;
-        depth = depth.max(d + 1);
-    };
-    if let Some(meta) = data.metadata() {
-        include(&meta);
-    }
-    match data.kind() {
-        D::Collection { children, .. } => children.iter().for_each(include),
-        D::CompilerLiteral { payload, .. } => include(payload),
-        _ => {}
-    }
-    (nodes, depth)
 }
