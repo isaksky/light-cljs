@@ -94,6 +94,8 @@ fn sweep_weak(e: Evacuation&, h: Heap&) {
             n.count = count as u32;
             reindex_run(h, o);
         }
-        for r in max(start, e.floor.values)..(start + count) { retain_value(e.values[..], r - e.floor.values); }
+        let limit = start + live * stride;
+        keep_run(e, start, limit, false);
+        keep_run(e, limit, start + count, true);
     }
 }

@@ -112,13 +112,31 @@ fn disarm(job: Job&) {
 // arrays or dead closures leave long runs empty. A bit records reachability.
 // Each block later gets the count of live values strictly before it. One
 // extra bit covers a pointer to the end of the table, even on a word boundary.
-struct ValueBlock { live: u64 = 0, before: u32 = 0 }
+struct ValueBlock { live: u64 = 0, before: u32 = 0, scalar: bool = false }
 inline fn retain_value(blocks: ValueBlock[:], index: i64) -> bool {
     let word .= blocks[index >> 6];
     let mask = (1 as u64) << (index & 63);
     let seen = word.live & mask;
     word.live |= mask;
     return seen == 0;
+}
+// Collection runs end with empty entries and numeric hash buckets. Keep
+// the space, but only the used entries can hold links. A complete block
+// of scalars slides without a visit to each slot.
+fn keep_run(e: Evacuation&, start: i64, stop: i64, scalar: bool) {
+    let floor = e.floor.values;
+    if stop <= floor || stop <= start { return; }
+    let a = max(0, start - floor); let b = stop - floor;
+    let first = a >> 6; let end = b >> 6;
+    let left = ~(0 as u64) << (a & 63);
+    let right = ((1 as u64) << (b & 63)) - 1;
+    if first == end { e.values[first].live |= left & right; return; }
+    if (a & 63) != 0 { e.values[first].live |= left; }
+    for i in ((a + 63) >> 6)..end {
+        e.values[i].live = ~(0 as u64);
+        if scalar { e.values[i].scalar = true; }
+    }
+    e.values[end].live |= right;
 }
 fn number(blocks: ValueBlock[>..]&) {
     var before: u32 = 0;
@@ -140,6 +158,13 @@ fn slide_values(e: const Evacuation&, rows: Value[>..]&) {
     var dest = floor;
     for word, i in e.values {
         var mask = word.live;
+        if mask == ~(0 as u64) {
+            let from = floor + (i << 6);
+            if dest != from { rows[dest..(dest + 64)].move_from(rows[from..(from + 64)]); }
+            if !word.scalar { for r in dest..(dest + 64) { relink(e, rows[r]); } }
+            dest += 64;
+            continue;
+        }
         while mask != 0 {
             let r = floor + (i << 6) + ctz(mask);
             if r != dest { rows[dest] = rows[r]; }
@@ -228,6 +253,11 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
     if n.kind == node_kind::MappedBinding && o >= e.floor.nodes { e.cells.push(o); } else { mark(e, heap, n.value); }
     mark(e, heap, n.namespace_value); mark(e, heap, n.metadata()); mark(e, heap, n.proto());
     if n.kind == node_kind::Collection && weak_flavor(n.length) && weak_owner(e, o) { trace_weak(e, heap, o); }
+    else if n.kind == node_kind::Collection {
+        let used = n.function * entry_stride(n.length);
+        mark_values(e, heap, n.start, used);
+        keep_run(e, n.start + used, n.start + n.count, true);
+    }
     else if snapshot::has_values(n.kind) { mark_values(e, heap, n.start, n.count); }
     if e.weak_heads.len != 0 { mark_waiting(e, heap, o); }
     if snapshot::shaped(n) { mark_values(e, heap, n.keys, n.key_capacity); } else if snapshot::record_run(n) { mark_properties(e, heap, n.keys, n.key_capacity); }
@@ -483,7 +513,7 @@ fn slide_text<T>(rows: T[:], blocks: const ValueBlock[:], floor: i64) -> i64 {
             let holes = ~(mask >> offset);
             let width = if holes == 0 { 64 } else { ctz(holes) };
             let start = floor + (i << 6) + offset;
-            if dest != start { for j in width { rows[dest + j] = rows[start + j]; } }
+            if dest != start { rows[dest..(dest + width)].move_from(rows[start..(start + width)]); }
             dest += width;
             if offset + width == 64 { break; }
             mask &= ~(0 as u64) << (offset + width);
