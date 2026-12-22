@@ -1228,12 +1228,15 @@ fn record_branch(c: Code&, start: i64, constants: i64, pc: i64) {
 // Decode every function appended since the last call; earlier rows are
 // immutable, so this is idempotent. Every Code owner calls it after it appends
 // validated rows (load, append_code, snapshot restore, callable install).
-fn decode(code: Code&) {
+fn decode(code: Code&, original: const u32[:] = []) {
     // heights[i] is function i's: a Code reset (snapshot::reset) clears it
     // with the functions it describes.
     assert(code.heights.len == code.decoded);
     while code.ins.len < code.ops.len { code.ins.push(Ins.Pop); }
     for i in code.decoded..code.functions.len {
+        // A restored application rebuilds decoded instructions for warm
+        // functions. Unopened service bodies retain their embedded heights.
+        if i < code.cold.len && code.cold[i] != 0 { code.heights.push(original[i]); continue; }
         let f = code.functions[i]; var height: i64 = 0;
         for pc in f.start..(f.start + f.count) {
             let op = code.ops[pc]; let pop, push = stack_effect(code, f, op);
