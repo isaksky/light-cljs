@@ -142,9 +142,14 @@
       if (op.call !== fnCall || (op.f !== mapSeq && op.f !== filter) ||
           !foldPure(stages[i][1], 1, op.f === filter)) return foldGeneric(target, stages, source);
     }
-    let init = target[2], have = target.length === 3, step;
-    let n = source.count$LKEY, value = source.first$LKEY;
-    const stride = source.step$LKEY;
+    return foldRangeSteps(rf, stages, target[2], target.length === 3,
+      source.count$LKEY, source.first$LKEY, source.step$LKEY);
+  }
+  // Keep the loop separate from its guards. A host can implement these
+  // steps directly for the original numeric operations, after all the
+  // argument expressions and the observable range call have run.
+  function foldRangeSteps(rf, stages, init, have, n, value, stride) {
+    let step;
     // Complete each 32-element chunk of a stage before starting the next
     // stage. Empty filtered chunks never reach the reducing function.
     while (n > 0) {

@@ -1252,3 +1252,31 @@ fn integer_edits_keep_the_persistent_trie_layout_across_branch_changes() {
         "94,96,true,true,94,96,true,true,94,96,true,true,94,96,true,true",
     );
 }
+
+#[test]
+fn range_folds_preserve_order_empty_input_and_user_callbacks() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core, s = rt.compiledCall;
+        function run(a, b, d, pred, fn, rf, ...init) {
+            const target = [s(c.reduce), rf, ...init];
+            const stages = [[s(c.mapSeq), fn], [s(c.filter), pred]];
+            return rt.compiledFold(target, stages, [s(c.range), a, b, d]);
+        }
+        let seen = 0;
+        return [
+            run(17, -33, -1, c.isOdd, c.inc, c.add),
+            run(-44, 40, 3, c.isEven, c.dec, c.subtract, 4),
+            run(-11, -1, 1, c.isPositive, c.identity, c.add),
+            run(-4, 20, 1, c.isNegative, c.dec, c.multiply),
+            run(-4, 3, 2, c.isZero, c.identity, c.divide, -2),
+            run(-0, 30, 1, c.isZero, c.identity, c.divide, 2),
+            run(1, 99, 2, c.isInteger, c.inc, c.subtract),
+            run(0, 5, 1, c.isOdd, v => { seen++; return v * 2; }, c.add), seen
+        ].join();
+        "#,
+        "-150,88,0,120,-Infinity,Infinity,-2446,8,2",
+    );
+}
