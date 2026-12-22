@@ -95,7 +95,7 @@ fn root_proxy_value(job: Job&, proxy: Value, name: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let r .= k.registry;
     if !name.is_string() || !k.table.is_object() || h.fault != Fault.None ||
         job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack { return js_hole(); }
-    let roots = data_slot(h, k.table, r.root_proxy);
+    let roots = field_value(h, k.table, k.fields.root_proxy);
     if dense_slot(h, roots, 0) != proxy { return js_hole(); }
     let target = node(h, proxy.id()).value;
     if !target.is_object() || node(h, target.id()).kind != node_kind::Object ||
@@ -125,15 +125,15 @@ fn known_selector(job: Job&, protocol: Value, receiver: Value) -> bool {
     let h .= job.heap; let k .= h.intrinsic_keys; let r .= k.registry;
     if !receiver.is_number() && !receiver.is_string() &&
         (!receiver.is_object() || node(h, receiver.id()).kind != node_kind::Object) { return false; }
-    let registry = data_slot(h, k.table, r.reg);
+    let registry = field_value(h, k.table, k.fields.reg);
     let demand = dense_slot(h, registry, 0);
     // A program can itself set a declaration hook. Only the registered
     // closure and an ordinary constructor read admit this shortcut.
-    if !demand.is_object() || demand != data_slot(h, k.table, r.demand) ||
+    if !demand.is_object() || demand != field_value(h, k.table, k.fields.demand_host) ||
         !is_collection(h, r.names, collection::WeakMap) ||
         !builtin_slot(h, data_slot(h, r.names, k.get), Builtin.WeakMapPrototypeGet) ||
         lexical_entry(job, r.array).found ||
-        !builtin_slot(h, data_slot(h, data_slot(h, h.global, r.array), r.is_array), Builtin.ArrayIsArray) { return false; }
+        !builtin_slot(h, field_value(h, field_value(h, h.global, k.fields.global_array), k.fields.array_is_array), Builtin.ArrayIsArray) { return false; }
     var ctor = js_hole();
     var tag = r.object_type;
     if receiver.is_object() { ctor = data_slot(h, receiver, r.ctor); }

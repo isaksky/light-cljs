@@ -175,11 +175,11 @@ fn known_hash(job: Job&, value: Value, store: i64&, vector: bool&) -> Value {
     if value.is_null() || value.is_undefined() { return number(0); }
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
     let hooks = k.sequences.hooks;
-    if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) || data_slot(h, hooks, p.implements_key) != p.impl { return js_hole(); }
+    if field_value(h, k.slot_first, k.fields.on) != boolean(false) || field_value(h, hooks, k.fields.hooks_impl) != p.impl { return js_hole(); }
     if value.is_number() || value.is_string() || value.is_bool() { return scalar_hash(job, value); }
     if !value.is_object() || node(h, value.id()).kind != node_kind::Object { return js_hole(); }
     let cached = data_slot(h, value, p.stored);
-    if (!cached.is_number() && !cached.is_null()) || data_slot(h, hooks, p.builtin) != p.builtin_fn ||
+    if (!cached.is_number() && !cached.is_null()) || field_value(h, hooks, k.fields.builtin) != p.builtin_fn ||
         protocol_test(job, Intrinsic.Implements, [p.hash_test, value]) != boolean(true) { return js_hole(); }
     let method = known_method(job, Intrinsic.Builtin, [value, p.hash_method, number(1)]);
     if !method.is_object() || !ordinary_call(h, method) { return js_hole(); }
@@ -227,7 +227,7 @@ fn append_vector(job: Job&, args: const Value[:]) -> Value {
     let tail = data_slot(h, v, k.descriptors.tail);
     if shift.is_hole() || root.is_hole() || !tail.is_object() || node(h, tail.id()).kind != node_kind::Array ||
         node(h, tail.id()).initialized || node(h, tail.id()).length != (count & 31) || !clean_indices(h) ||
-        lexical_entry(job, k.registry.array).found || data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) { return js_hole(); }
+        lexical_entry(job, k.registry.array).found || field_value(h, h.global, k.fields.global_array) != object(array_constructor_row()) { return js_hole(); }
     let n = count & 31;
     if !nodes_fit(h, 2) || !values_fit(h, n + 5) { return js_hole(); }
     var items: Value[32] = [js_undefined(); 32];
@@ -273,8 +273,8 @@ fn vector_view(h: Heap&, v: Value, method: Value) -> Value {
 fn vector_from_items(job: Job&, items: Value, hash: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys;
     if !ordinary_routing_slots(h, items) || !intrinsic_species(h) ||
-       lexical_entry(job, k.registry.array).found || data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) ||
-       !builtin_slot(h, data_slot(h, object(array_constructor_row()), k.registry.is_array), Builtin.ArrayIsArray) { return js_hole(); }
+       lexical_entry(job, k.registry.array).found || field_value(h, h.global, k.fields.global_array) != object(array_constructor_row()) ||
+       !builtin_slot(h, field_value(h, object(array_constructor_row()), k.fields.array_is_array), Builtin.ArrayIsArray) { return js_hole(); }
     let n: i64 = node(h, items.id()).length;
     if !nodes_fit(h, 3) || !values_fit(h, n + 4) { return js_hole(); }
     var elements: Value[..32] = [];

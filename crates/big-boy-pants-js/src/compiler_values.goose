@@ -35,7 +35,7 @@ fn collection_meta(job: Job&, op: Intrinsic, v: Value) -> Value {
     let extensions = data_slot(h, p.extension, k.on);
     if !extensions.is_bool() { return js_hole(); }
     if extensions.flag() && (lexical_entry(job, k.descriptors.object_ctor).found ||
-        !builtin_slot(h, data_slot(h, h.global, k.descriptors.object_ctor), Builtin.Object) ||
+        !builtin_slot(h, field_value(h, h.global, k.fields.global_object), Builtin.Object) ||
         !data_slot(h, object(object_prototype_row()), p.method_name).is_undefined()) { return js_hole(); }
     let m = data_slot(h, v, k.meta);
     if m.is_undefined() && extensions.flag() && !absent_or_null(h, v, k.meta) { return js_hole(); }

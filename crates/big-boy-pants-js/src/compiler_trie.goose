@@ -245,7 +245,7 @@ fn trie_assoc(job: Job&, args: const Value[:]) -> Value {
         if shift < 0 || shift > 30 || levels.len >= 7 { return js_hole(); }
         let index = (hash >> shift) & 31;
         if current.is_null() || current.is_undefined() {
-            if lexical_entry(job, k.registry.array).found || data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) { return js_hole(); }
+            if lexical_entry(job, k.registry.array).found || field_value(h, h.global, k.fields.global_array) != object(array_constructor_row()) { return js_hole(); }
             levels.push(TrieLevel { kind: t.bitmap, slots: js_null(), index: index, count: number(1), capacity: number(if mutable { 4 } else { 1 }) });
             break;
         }
@@ -442,8 +442,8 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
         !edit.is_object() || node(h, edit.id()).kind != node_kind::Object ||
         !t.writer.is_object() || data_slot(h, k.atoms.hooks, t.put) != t.writer ||
         !plain_spread(h, true) || !builtin_slot(h, data_slot(h, entries, k.descriptors.push), Builtin.ArrayPrototypePush) ||
-        lexical_entry(job, k.registry.array).found || data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) ||
-        !builtin_slot(h, data_slot(h, object(array_constructor_row()), k.registry.is_array), Builtin.ArrayIsArray) ||
+        lexical_entry(job, k.registry.array).found || field_value(h, h.global, k.fields.global_array) != object(array_constructor_row()) ||
+        !builtin_slot(h, field_value(h, object(array_constructor_row()), k.fields.array_is_array), Builtin.ArrayIsArray) ||
         !is_collection(h, roots, collection::WeakMap) || !writable(job, roots.id()) ||
         !builtin_slot(h, data_slot(h, roots, k.has), Builtin.WeakMapPrototypeHas) ||
         !builtin_slot(h, data_slot(h, roots, k.get), Builtin.WeakMapPrototypeGet) ||

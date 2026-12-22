@@ -76,8 +76,8 @@ fn dispatch_key(job: Job&, wrapper: Value, argc: i64) -> Value {
     let length = node(h, arities.id()).length;
     if length == 1 {
         let p = object(array_prototype_row());
-        if dense_slot(h, arities, 0) != number(argc) || !builtin_slot(h, data_slot(h, p, k.imports.slice), Builtin.ArrayPrototypeSlice) ||
-           data_slot(h, p, k.registry.ctor) != object(array_constructor_row()) || !intrinsic_species(h) { return js_hole(); }
+        if dense_slot(h, arities, 0) != number(argc) || !builtin_slot(h, field_value(h, p, k.fields.proto_slice), Builtin.ArrayPrototypeSlice) ||
+           field_value(h, p, k.fields.proto_ctor) != object(array_constructor_row()) || !intrinsic_species(h) { return js_hole(); }
     } else {
         if length < 2 || length > 8 || !builtin_slot(h, data_slot(h, arities, k.vectors.includes), Builtin.ArrayPrototypeIncludes) { return js_hole(); }
         var found = false;
@@ -111,8 +111,8 @@ fn forward_dispatch(job: Job&, op: Intrinsic, callee: Value, first: i64, base: i
         if field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.builtin) != k.vectors.builtin_fn { return false; }
         if op == Intrinsic.ConjPath {
             if argc != 2 || !plain_spread(h, false) || lexical_entry(job, k.registry.array).found ||
-                data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) ||
-                !builtin_slot(h, data_slot(h, object(array_constructor_row()), d.from), Builtin.ArrayFrom) { return false; }
+                field_value(h, h.global, k.fields.global_array) != object(array_constructor_row()) ||
+                !builtin_slot(h, field_value(h, object(array_constructor_row()), k.fields.array_from), Builtin.ArrayFrom) { return false; }
             key = d.conj;
         } else { key = dispatch_key(job, callee, argc); }
     }
@@ -147,10 +147,10 @@ fn append_one(job: Job&, v: Value, item: Value) -> Value {
         data_slot(h, v, k.kind) != number(runtime_class::Vector) ||
         field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) ||
-        data_slot(h, k.sequences.hooks, p.builtin) != p.builtin_fn ||
+        field_value(h, k.sequences.hooks, k.fields.builtin) != p.builtin_fn ||
         !plain_spread(h, false) || lexical_entry(job, k.registry.array).found ||
-        data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) ||
-        !builtin_slot(h, data_slot(h, object(array_constructor_row()), d.from), Builtin.ArrayFrom) ||
+        field_value(h, h.global, k.fields.global_array) != object(array_constructor_row()) ||
+        !builtin_slot(h, field_value(h, object(array_constructor_row()), k.fields.array_from), Builtin.ArrayFrom) ||
         !p.conj_method.is_object() || known_method(job, Intrinsic.Builtin, [v, d.conj, number(2)]) != p.conj_method ||
         !ordinary_call(h, p.conj_method) { return js_hole(); }
     let meta = collection_meta(job, Intrinsic.PreservedMeta, v);
@@ -166,7 +166,7 @@ fn no_external_method(job: Job&, key: Value, receiver: Value) -> bool {
     let methods = d.native;
     if !is_collection(h, methods, collection::Map) || collection_size(node(h, methods.id())) != 0 ||
         prototype(h, methods.id()) != object(map_prototype_row()) || find_own(h, methods.id(), d.size).found ||
-        data_slot(h, k.sequences.hooks, d.external_key) != d.external { return false; }
+        field_value(h, k.sequences.hooks, k.fields.hooks_ext) != d.external { return false; }
     let size = find_own(h, map_prototype_row(), d.size);
     if !size.found || !size.value.is_accessor() || !builtin_slot(h, pair(h, size.value).get, Builtin.MapPrototypeSize) { return false; }
     let cell = data_slot(h, key, d.cell);
@@ -175,7 +175,7 @@ fn no_external_method(job: Job&, key: Value, receiver: Value) -> bool {
     if fn_value.is_hole() { return false; }
     let nil = receiver.is_null() || receiver.is_undefined();
     if !nil && (lexical_entry(job, k.registry.array).found ||
-        !builtin_slot(h, data_slot(h, data_slot(h, h.global, k.registry.array), k.registry.is_array), Builtin.ArrayIsArray)) { return false; }
+        !builtin_slot(h, field_value(h, field_value(h, h.global, k.fields.global_array), k.fields.array_is_array), Builtin.ArrayIsArray)) { return false; }
     if fn_value.is_undefined() || fn_value.is_null() { return true; }
     var name = d.null_name;
     if !nil {

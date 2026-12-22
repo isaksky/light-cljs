@@ -30,8 +30,9 @@ fn hash_keys(h: Heap&, t: Value) -> HashKeys {
 
 fn original_imul(job: Job&) -> bool {
     let h .= job.heap; let keys .= h.intrinsic_keys.hashing;
+    let f .= h.intrinsic_keys.fields;
     return !lexical_entry(job, keys.math).found &&
-        builtin_slot(h, data_slot(h, data_slot(h, h.global, keys.math), keys.imul), Builtin.MathImul);
+        builtin_slot(h, field_value(h, field_value(h, h.global, f.global_math), f.math_imul), Builtin.MathImul);
 }
 fn original_chars(h: Heap&, s: Value) -> bool {
     if !s.is_string() { return false; }

@@ -219,7 +219,8 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
     send("OK", "null", initial);
     // Field sites cache positions in the append-only code and shape tables.
     // Reuse their storage across requests in this realm. Every compaction
-    // or host effect invalidates them. Loop traces belong to just one job.
+    // invalidates them, including a host-requested collection. Loop traces
+    // belong to just one job and stop at each host effect.
     var native = jit::Cache {}; jit::open(native);
     defer { jit::close(native); }
     var loops = source::LoopCache { native_enabled: native.enabled };

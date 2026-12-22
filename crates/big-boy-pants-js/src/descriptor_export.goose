@@ -80,7 +80,7 @@ fn clean_entries(h: Heap&) -> bool {
 fn export_ready(job: Job&, args: const Value[:]) -> bool {
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.descriptors;
     let unseen = args[3]; let borrowed = args[4]; let primitives = args[5]; let active = args[7];
-    if !k.brand_id.is_symbol() || data_slot(h, k.brand, k.has) != k.brand_has ||
+    if !k.brand_id.is_symbol() || field_value(h, k.brand, k.fields.brand_has) != k.brand_has ||
         !is_collection(h, active, collection::WeakSet) ||
         !builtin_slot(h, data_slot(h, active, k.add), Builtin.WeakSetPrototypeAdd) ||
         !builtin_slot(h, data_slot(h, active, k.has), Builtin.WeakSetPrototypeHas) ||
@@ -91,7 +91,7 @@ fn export_ready(job: Job&, args: const Value[:]) -> bool {
         !builtin_slot(h, data_slot(h, k.callable_values, k.has), Builtin.WeakMapPrototypeHas) { return false; }
     if !unseen.is_null() && (!is_collection(h, unseen, collection::Set) || !writable(job, unseen.id()) ||
         !builtin_slot(h, data_slot(h, unseen, d.remove), Builtin.SetPrototypeDelete)) { return false; }
-    return clean_indices(h) && builtin_slot(h, data_slot(h, object(array_prototype_row()), d.push), Builtin.ArrayPrototypePush);
+    return clean_indices(h) && builtin_slot(h, field_value(h, object(array_prototype_row()), k.fields.proto_push), Builtin.ArrayPrototypePush);
 }
 
 // Many forms are vectors with just a tail, array maps, or small lists.
@@ -206,7 +206,7 @@ fn plan_item(job: Job&, plan: ExportPlan&, p: ExportItem&, args: const Value[:])
     else if v.is_number() {
         if !plan.numbers {
             if lexical_entry(job, d.object_ctor).found { return false; }
-            let ctor = data_slot(h, h.global, d.object_ctor);
+            let ctor = field_value(h, h.global, k.fields.global_object);
             if !builtin_slot(h, ctor, Builtin.Object) || !builtin_slot(h, data_slot(h, ctor, d.same), Builtin.ObjectIs) { return false; }
             plan.numbers = true;
         }

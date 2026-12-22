@@ -100,7 +100,7 @@ fn mapped_items(job: Job&, a: Value, values: Value, vector: bool, out: Value[>..
         data_slot(h, a, k.registry.ctor) != object(array_constructor_row()) || !intrinsic_species(h) { return false; }
     if vector {
         let proto = object(array_prototype_row());
-        if lexical_entry(job, k.registry.array).found || !builtin_slot(h, data_slot(h, data_slot(h, h.global, k.registry.array), k.registry.is_array), Builtin.ArrayIsArray) ||
+        if lexical_entry(job, k.registry.array).found || !builtin_slot(h, field_value(h, field_value(h, h.global, k.fields.global_array), k.fields.array_is_array), Builtin.ArrayIsArray) ||
             !builtin_slot(h, data_slot(h, proto, k.imports.slice), Builtin.ArrayPrototypeSlice) ||
             data_slot(h, proto, k.registry.ctor) != object(array_constructor_row()) { return false; }
     }
@@ -147,7 +147,7 @@ fn import_map(job: Job&, values: Value, payload: Value) -> Value {
     if !payload.is_object() || node(h, payload.id()).kind != node_kind::Array { return js_hole(); }
     let length = node(h, payload.id()).length;
     if length > 16 || length % 2 != 0 ||
-        !builtin_slot(h, data_slot(h, object(array_prototype_row()), k.descriptors.push), Builtin.ArrayPrototypePush) { return js_hole(); }
+        !builtin_slot(h, field_value(h, object(array_prototype_row()), k.fields.proto_push), Builtin.ArrayPrototypePush) { return js_hole(); }
     var pairs: Value[>..] = [];
     if !mapped_items(job, payload, values, false, pairs) { return js_hole(); }
     var used: i64 = 0;
@@ -234,7 +234,7 @@ fn import_leaf(job: Job&, args: const Value[:], row: Value, tag: Value, payload:
             var key = value;
             if value.is_number() {
                 if lexical_entry(job, d.object_ctor).found { return false; }
-                let ctor = data_slot(h, h.global, d.object_ctor);
+                let ctor = field_value(h, h.global, k.fields.global_object);
                 if !builtin_slot(h, ctor, Builtin.Object) || !builtin_slot(h, data_slot(h, ctor, d.same), Builtin.ObjectIs) { return false; }
                 if value.num() == 0 && 1.0 / value.num() < 0 { key = args[6]; }
             }

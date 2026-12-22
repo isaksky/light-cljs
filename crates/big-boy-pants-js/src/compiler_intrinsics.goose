@@ -250,6 +250,10 @@ checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
         let o = v.id(); let n .= node(h, o); let kind = n.kind;
         if kind != node_kind::Object && kind != node_kind::Array && kind != node_kind::Collection &&
             kind != node_kind::Closure && kind != node_kind::Builtin { return js_hole(); }
+        // A lazy closure can supply a virtual property anywhere in the
+        // chain. Let the ordinary JS lookup materialize it if needed.
+        if kind == node_kind::Closure && lazy_function(h, o) &&
+            (key == h.intrinsic_keys.hashing.protocol_name || key == h.intrinsic_keys.prototype_name) { return js_hole(); }
         // A data read needs just the current field value. Only the
         // unmetered application cache can bypass a full descriptor lookup.
         if !n.initialized && h.shape_sites_cache.len == shape_sites && h.fault == Fault.None {
@@ -268,7 +272,12 @@ checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
             let p = find_own(h, o, key);
             if p.found { return if p.value.is_accessor() { js_hole() } else { p.value }; }
         }
-        v = if n.proto().is_hole() { kind_prototype(h, o) } else { n.proto() };
+        v = match n.parent_link {
+            Object p => object(p.row),
+            Empty => kind_prototype(h, o),
+            Null => js_null(),
+            _ => js_hole(),
+        };
         if !v.is_object() { return if v.is_null() { js_undefined() } else { js_hole() }; }
     }
     return js_hole();
@@ -568,14 +577,14 @@ fn keyword_position(job: Job&, items: const Value[:], key: Value, start: i64) ->
 // guards and commit the field only after the final check.
 fn can_stamp(h: Heap&) -> bool {
     let k .= h.intrinsic_keys;
-    return k.brand_id.is_symbol() && k.brand.is_object() && data_slot(h, k.brand, k.add) == k.brand_add &&
-        prototype(h, k.brand.id()) == k.parent && data_slot(h, k.brand, k.prototype_name) == k.instance_proto;
+    return k.brand_id.is_symbol() && k.brand.is_object() && field_value(h, k.brand, k.fields.brand_add) == k.brand_add &&
+        prototype(h, k.brand.id()) == k.parent && field_value(h, k.brand, k.fields.brand_proto) == k.instance_proto;
 }
 fn stamp_value(job: Job&, v: Value, test: bool) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys;
     if !k.brand_id.is_symbol() || !k.brand.is_object() { return js_hole(); }
     if test {
-        if data_slot(h, k.brand, k.has) != k.brand_has { return js_hole(); }
+        if field_value(h, k.brand, k.fields.brand_has) != k.brand_has { return js_hole(); }
         if !v.is_object() { return boolean(false); }
         let i, _ = private_find(h, v, k.brand_id);
         return boolean(i >= 0);
@@ -755,9 +764,9 @@ fn direct_lookup(job: Job&, args: const Value[:]) -> Value {
     if kind != runtime_class::ArrayMap && kind != runtime_class::Record { return js_hole(); }
     if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) || data_slot(h, k.op_paths, k.get) != k.get_path { return js_hole(); }
     let bits = data_slot(h, obj, protocol_key(h, field_value(h, resolved, h.intrinsic_keys.fields.mask)));
-    let bit = data_slot(h, resolved, k.bit);
+    let bit = field_value(h, resolved, k.fields.bit);
     if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return js_hole(); }
-    let protocol = cached_mapping(h, field_value(h, k.table, h.intrinsic_keys.fields.names), data_slot(h, resolved, k.key));
+    let protocol = cached_mapping(h, field_value(h, k.table, k.fields.names), field_value(h, resolved, k.fields.key));
     if !no_demand(job, protocol, obj) { return js_hole(); }
     let slots = field_value(h, resolved, h.intrinsic_keys.fields.slots);
     if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return js_hole(); }
@@ -881,7 +890,7 @@ fn cons_cell(job: Job&, args: const Value[:]) -> Value {
     let kind = arg(args, 2); let tail = arg(args, 1);
     if !tail.is_object() || !kind.is_undefined() && (!kind.is_string() || !key_is(h, kind, "cons")) ||
         field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
-        !k.vectors.impl.is_object() || data_slot(h, s.hooks, k.vectors.implements_key) != k.vectors.impl ||
+        !k.vectors.impl.is_object() || field_value(h, s.hooks, k.fields.hooks_impl) != k.vectors.impl ||
         protocol_test(job, Intrinsic.Implements, [s.seq_protocol, tail, boolean(false)]) != boolean(true) { return js_hole(); }
     return stamped_cell(h, s.cons_cell, [arg(args, 0), tail]);
 }
