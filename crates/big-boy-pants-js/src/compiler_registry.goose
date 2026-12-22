@@ -14,7 +14,8 @@ struct RegistryKeys {
     ctor:        Value = Value.Empty, array: Value = Value.Empty, is_array: Value = Value.Empty,
     object_type: Value = Value.Empty, at: Value = Value.Empty, unit: Value = Value.Empty,
     bundle:      Value = Value.Empty, once: Value = Value.Empty, state: Value = Value.Empty,
-    ready:       Value = Value.Empty,
+    ready:       Value = Value.Empty, root_proxy: Value = Value.Empty, overlay: Value = Value.Empty,
+    cursor:      Value = Value.Empty, reads: Value = Value.Empty, epoch: Value = Value.Empty, result: Value = Value.Empty,
 }
 fn registry_keys(h: Heap&, t: Value) -> RegistryKeys {
     return RegistryKeys {
@@ -24,7 +25,8 @@ fn registry_keys(h: Heap&, t: Value) -> RegistryKeys {
         object_type: key_named(h, "object"), at: key_named(h, "at"),
         unit:        key_named(h, "unit"), bundle: key_named(h, "bundle"),
         once:        key_named(h, "oncePrevious"), state: key_named(h, "state"),
-        ready:       key_named(h, "ready"),
+        ready:       key_named(h, "ready"), root_proxy: key_named(h, "rootProxy"), overlay: key_named(h, "overlayMode"),
+        cursor:      key_named(h, "catalogCursor"), reads: key_named(h, "reads"), epoch: key_named(h, "readEpoch"), result: key_named(h, "value"),
     };
 }
 
@@ -53,6 +55,30 @@ fn ready_root(h: Heap&, args: const Value[:]) -> Value {
         if index < 0 || !args[4].is_number() || dense_slot(h, dense_slot(h, tables, 4), index) != args[4] { return Value.Empty; }
     }
     return row;
+}
+
+// A read of the registry's own demand proxy may avoid the trap frame and
+// force() call when both are effect-free. An own target property can impose
+// a proxy invariant. A substituted handler, missing field, changed view,
+// first traced read or accessor always runs ordinary [[Get]].
+fn root_proxy_value(job: Job&, proxy: Value, name: Value) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys; let r .= k.registry;
+    if !name.is_string() || !k.table.is_object() || h.fault != Fault.None ||
+        job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack { return Value.Empty; }
+    let roots = data_slot(h, k.table, r.root_proxy);
+    if dense_slot(h, roots, 0) != proxy { return Value.Empty; }
+    let target = node(h, proxy.id()).value;
+    if !target.is_object() || node(h, target.id()).kind != node_kind::Object ||
+        node(h, target.id()).key_count != 0 { return Value.Empty; }
+    let handler = node(h, proxy.id()).namespace_value;
+    if !handler.is_object() || node(h, handler.id()).kind != node_kind::Object ||
+        data_slot(h, handler, k.get) != dense_slot(h, roots, 1) { return Value.Empty; }
+    let view = dense_slot(h, roots, 3);
+    if data_slot(h, view, r.overlay) != boolean(false) { return Value.Empty; }
+    let args = [dense_slot(h, roots, 2), name, data_slot(h, view, r.cursor),
+        data_slot(h, view, r.reads), data_slot(h, view, r.epoch)];
+    let row = ready_root(h, args);
+    return if row.is_object() { data_slot(h, row, r.result) } else { Value.Empty };
 }
 
 // Exactly the JS selector cache hit: demanded.get(protocol)?.get(native)

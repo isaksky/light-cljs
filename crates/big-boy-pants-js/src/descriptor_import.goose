@@ -3,18 +3,23 @@ import .source_vm;
 import .compiler_intrinsics;
 import .collections;
 import .realm;
+import .array_callbacks;
+import .construct_cache;
+import .regexp_object;
 
 namespace source;
 
 // Both compilerFormBridge.decode and macroArguments visit the same tree
-// in post-order. Consume a run of ordinary stack operations and primitive
-// leaves. Stop at the exact JS continuation (including its pending metadata)
-// before doing anything that can invoke a constructor, user method or getter.
+// in post-order. Consume a run of stack operations and checked data cells.
+// Stop at the exact JS continuation (including pending metadata) before a
+// getter, callback, changed constructor or other observable operation.
 struct ImportKeys {
     pop:       Value = Value.Empty, set_method: Value = Value.Empty, environment: Value = Value.Empty,
     character: Value = Value.Empty, set_tag: Value = Value.Empty, regex: Value = Value.Empty,
     instant:   Value = Value.Empty, uuid: Value = Value.Empty, queue: Value = Value.Empty,
     js_array:  Value = Value.Empty, js_object: Value = Value.Empty,
+    slash:     Value = Value.Empty, slice: Value = Value.Empty, generated: Value = Value.Empty,
+    symbol:    Value = Value.Empty, vector: Value = Value.Empty, list: Value = Value.Empty, empty: Value = Value.Empty,
 }
 fn import_keys(h: Heap&, t: Value) -> ImportKeys {
     return ImportKeys {
@@ -24,6 +29,8 @@ fn import_keys(h: Heap&, t: Value) -> ImportKeys {
         instant:     key_named(h, "instant"), uuid: key_named(h, "uuid"),
         queue:       key_named(h, "queue"), js_array: key_named(h, "js-array"),
         js_object:   key_named(h, "js-object"),
+        slash:       key_named(h, "/"), slice: key_named(h, "slice"), generated: binding(h, t, "generatedNames"),
+        symbol:      binding(h, t, "SymbolCell"), vector: binding(h, t, "VectorCell"), list: binding(h, t, "ListCell"), empty: binding(h, t, "EmptyListCell"),
     };
 }
 
@@ -83,6 +90,95 @@ fn expand_descriptor(h: Heap&, stack: i64, top: i64, tag: Value, meta: Value, pa
     return true;
 }
 
+// The current realm's listFromArray and vectorFromArray read a.map,
+// ArraySpeciesCreate, and for vectors Array.isArray and a second slice.
+// Only ordinary, dense arrays with those original operations are eligible.
+fn mapped_items(job: Job&, a: Value, values: Value, vector: bool, out: Value[>..]&) -> bool {
+    let h .= job.heap; let k .= h.intrinsic_keys;
+    if !dense_access(job, a) || node(h, a.id()).length > (if vector { 32 } else { 512 }) ||
+        !builtin_slot(h, data_slot(h, a, k.descriptors.map), Builtin.ArrayPrototypeMap) ||
+        data_slot(h, a, k.registry.ctor) != object(array_constructor_row()) || !intrinsic_species(h) { return false; }
+    if vector {
+        let proto = object(array_prototype_row());
+        if lexical_entry(job, k.registry.array).found || !builtin_slot(h, data_slot(h, data_slot(h, h.global, k.registry.array), k.registry.is_array), Builtin.ArrayIsArray) ||
+            !builtin_slot(h, data_slot(h, proto, k.imports.slice), Builtin.ArrayPrototypeSlice) ||
+            data_slot(h, proto, k.registry.ctor) != object(array_constructor_row()) { return false; }
+    }
+    for i in node(h, a.id()).length {
+        let child = dense_slot(h, a, i);
+        if child.is_hole() { return false; }
+        let row = find_entry(h, values.id(), child, entry_hash(h, child));
+        if row < 0 { return false; }
+        out.push(slot(h, node(h, values.id()).start + row * entry_stride(collection::Map) + 1));
+    }
+    return true;
+}
+fn import_sequence(job: Job&, values: Value, payload: Value, vector: bool) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys;
+    var items: Value[>..] = [];
+    if !mapped_items(job, payload, values, vector, items) { return Value.Empty; }
+    if vector {
+        if !nodes_fit(h, 3) || !values_fit(h, items.len + 4) { return Value.Empty; }
+        let root = new_array(h, []);
+        let tail = new_array(h, items);
+        return stamped_cell(h, k.imports.vector, [Value.Null, number(items.len), number(5), root, tail, Value.Null]);
+    }
+    if items.len == 0 { return stamped_cell(h, k.imports.empty, []); }
+    if !nodes_fit(h, items.len) || !values_fit(h, items.len * 2) { return Value.Empty; }
+    var list = k.sequences.empty;
+    if !list.is_object() { return Value.Empty; }
+    for i in items.len {
+        list = stamped_cell(h, k.imports.list, [items[items.len - 1 - i], list, number(i + 1)]);
+        if list.is_hole() { return Value.Empty; }
+    }
+    return list;
+}
+// An array map keeps the first equal key and the last value. Use the
+// interpreter's guarded keyword lookup, preserving extension demand and
+// custom IEquiv. All other objects need a full equality call.
+fn import_map(job: Job&, values: Value, payload: Value) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys;
+    if !payload.is_object() || node(h, payload.id()).kind != node_kind::Array { return Value.Empty; }
+    let length = node(h, payload.id()).length;
+    if length > 16 || length % 2 != 0 ||
+        !builtin_slot(h, data_slot(h, object(array_prototype_row()), k.descriptors.push), Builtin.ArrayPrototypePush) { return Value.Empty; }
+    var pairs: Value[>..] = [];
+    if !mapped_items(job, payload, values, false, pairs) { return Value.Empty; }
+    var used: i64 = 0;
+    for i in pairs.len / 2 {
+        let key = pairs[i * 2]; let value = pairs[i * 2 + 1];
+        var at: i64 = -1;
+        if key.is_string() || key.is_number() || key.is_null() || key.is_undefined() {
+            for j in used / 2 {
+                let other = pairs[j * 2];
+                if equal(h, key, other) || (key.is_null() || key.is_undefined()) && (other.is_null() || other.is_undefined()) { at = j * 2; break; }
+            }
+        } else if key.is_object() {
+            let index = keyword_position(job, pairs[..used], key, 0);
+            if !index.is_number() { return Value.Empty; }
+            at = index.num() as i64;
+        } else { return Value.Empty; }
+        if at < 0 { at = used; pairs[at] = key; used += 2; }
+        pairs[at + 1] = value;
+    }
+    if !nodes_fit(h, 2) || !values_fit(h, used) { return Value.Empty; }
+    let array = new_array(h, pairs[..used]);
+    return stamped_cell(h, k.atoms.array_map, [number(used / 2), array]);
+}
+fn import_symbol(job: Job&, ns: Value, name: Value) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys;
+    if !name.is_string() || !ns.is_string() && !ns.is_null() && !ns.is_undefined() { return Value.Empty; }
+    let generated = k.imports.generated;
+    if !ns.is_string() && (!is_collection(h, generated, collection::Set) || !writable(job, generated.id()) ||
+        !builtin_slot(h, data_slot(h, generated, k.add), Builtin.SetPrototypeAdd)) { return Value.Empty; }
+    let space = if ns.is_string() { ns } else { Value.Null };
+    let spelling = if ns.is_string() { concat_mixed(h, concat_mixed(h, ns, k.imports.slash), name) } else { name };
+    let sym = stamped_cell(h, k.imports.symbol, [space, name, spelling, Value.Null, Value.Null]);
+    if !sym.is_object() { return Value.Empty; }
+    if !ns.is_string() && !put_entry(h, generated.id(), name, Value.Undefined) { return Value.Empty; }
+    return sym;
+}
+
 // A miss is side-effect free. Each successful descriptor is complete before
 // starting the next one, including the latest borrowed or scalar provenance.
 fn import_leaf(job: Job&, args: const Value[:], row: Value, tag: Value, payload: Value) -> bool {
@@ -91,6 +187,10 @@ fn import_leaf(job: Job&, args: const Value[:], row: Value, tag: Value, payload:
     let id = import_field(h, row, 1); let b = import_field(h, row, 4);
     if id.is_hole() || b.is_hole() { return false; }
     if !reuse {
+        // The service's seventh field points into root[6]. The ordinary
+        // decoder must record the descriptor there before the environment
+        // snapshot can publish its replacements (build.rs environmentRows).
+        if node(h, row.id()).length > 6 { return false; }
         let slot_id = import_field(h, row, 5);
         if !slot_id.is_null() && !slot_id.is_undefined() { return false; }
     }
@@ -101,6 +201,11 @@ fn import_leaf(job: Job&, args: const Value[:], row: Value, tag: Value, payload:
     else if same_text(h, tag, d.boolean_tag) || same_text(h, tag, d.number_tag) || same_text(h, tag, d.string_tag) ||
         same_text(h, tag, k.imports.character) { value = payload; }
     else if keyword { value = existing_keyword(h, payload, b); }
+    else if same_text(h, tag, d.map) { value = import_map(job, args[1], payload); }
+    else if same_text(h, tag, k.symbol) { value = import_symbol(job, payload, b); }
+    else if same_text(h, tag, d.list) || same_text(h, tag, d.vector) {
+        value = import_sequence(job, args[1], payload, same_text(h, tag, d.vector));
+    }
     else if same_text(h, tag, k.imports.environment) {
         value = cached_mapping(h, args[7], payload);
         return !value.is_hole() && put_entry(h, args[1].id(), row, value);

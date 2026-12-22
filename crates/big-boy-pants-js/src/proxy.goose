@@ -393,6 +393,10 @@ fn proxy_call(job: Job&, p: Value, receiver: Value, args: const Value[:], base: 
 fn proxy_get(job: Job&, p: Value, receiver: Value) {
     let x, k = take_proxy(job.heap);
     if !is_proxy(job.heap, p) || !(k.is_string() || k.is_symbol()) { job.heap.fault = Fault.InvalidState; return; }
+    if job.inline_calls {
+        let v = root_proxy_value(job, p, k);
+        if !v.is_hole() && job.heap.fault == Fault.None { job.operands.push(v); return; }
+    }
     proxy_start(job, proxy_method::Get, p, k, receiver);
 }
 // [[Set]], [[HasProperty]] or [[Delete]] of the recorded proxy

@@ -453,3 +453,103 @@ fn ordinary_constructors_still_run_fields_and_inherited_setters() {
         "0,1,1,2,2,3,3,4,4,5,2,10",
     );
 }
+
+#[test]
+fn vector_append_and_indexed_views_observe_inherited_setters() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core,
+            log = [],
+            seen = new Set();
+        rt.setDeclarationDemand(() => {}, seen);
+        const v = rt.vectorFromArray([6, 7, 8]);
+        let calls = 0;
+        for (let i = 0; i < 25; i++) c.conj(v, i);
+        let s = c.seq(v);
+        log.push(c.first(s), c.first(c.next(s)), c.first(c.rest(s)));
+        Object.defineProperty(v.tail$LKEY, 1, {
+            configurable: true,
+            get() {
+                calls++;
+                return 27;
+            },
+        });
+        let a = c.conj(v, 9);
+        log.push(c.nth(a, 1), c.nth(a, 3), calls);
+        const vp = Object.getPrototypeOf(v);
+        const key = "cnt$LKEY",
+            old = Object.getOwnPropertyDescriptor(vp, key);
+        Object.defineProperty(vp, key, {
+            configurable: true,
+            set(n) {
+                calls += 10;
+                Object.defineProperty(this, key, {
+                    value: n,
+                    configurable: true,
+                    writable: true,
+                });
+            },
+        });
+        try {
+            a = c.conj(v, 42);
+            log.push(c.nth(a, 3), calls);
+        } finally {
+            if (old) Object.defineProperty(vp, key, old);
+            else delete vp[key];
+        }
+        const p = Object.getPrototypeOf(s);
+        Object.defineProperty(p, "i$LKEY", {
+            configurable: true,
+            set(i) {
+                calls += 100;
+                Object.defineProperty(this, "i$LKEY", {
+                    value: i,
+                    configurable: true,
+                    writable: true,
+                });
+            },
+        });
+        try {
+            log.push(c.first(c.next(s)), calls);
+        } finally {
+            delete p.i$LKEY;
+        }
+        return log.join();
+        "#,
+        "6,7,7,27,9,1,42,12,27,113",
+    );
+}
+
+#[test]
+fn keyword_cache_uses_utf16_lengths_and_keeps_slash_keys_distinct() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const names = [
+                [null, "/ab"],
+                [null, "//ab"],
+                ["a", "b"],
+                ["", "b"],
+                ["\uD83E\uDD8A", "ab"],
+                ["η", "ᾱ"],
+                ["a", "b/"],
+                [null, "/1/ab"],
+                [null, "a/b"],
+                ["a/", "b"],
+            ],
+            make = () => names.map(([a, b]) => rt.keyword(a, b)),
+            xs = make(),
+            ys = make();
+        return [
+            new Set(xs).size,
+            xs.every((v, i) => v === ys[i]),
+            xs[2] === xs[7],
+            xs[0] === xs[9],
+        ].join();
+        "#,
+        "10,true,false,false",
+    );
+}
