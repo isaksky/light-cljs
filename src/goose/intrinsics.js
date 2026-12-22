@@ -88,6 +88,7 @@
     metaExtension: hostExt.imeta, meta, lazyRealized, lazyStep,
     implementsHook: protocolHooks.implements, satisfiesHook: protocolHooks.satisfies, protocolSentinel,
     IndexedSeqCell, indexedClass: IndexedSeqCell.prototype,
+    isEntryCell, keyProtocol, valProtocol,
     write, nth, nthPath, countPath, conjPath, nthKey: methodKeys[25],
     entryNthSlot, entryNth3: MapEntryType.prototype.cljs$core$IIndexed$_nth$arity$3$LKEY,
     vectorNth2: PersistentVectorValue.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY,

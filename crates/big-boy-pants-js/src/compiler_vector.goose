@@ -92,14 +92,15 @@ fn same_vector_items(job: Job&, left: Value, right: Value) -> bool {
     return vector_walk(job);
 }
 
-// For a Number with the original, unextended prototypes the native
-// hashableValue test returns false. Verify its includes call as well as
-// every global read in primitiveHash. Uncached and nonintegral object
-// hashes can execute user code and stay on the original path.
-fn numeric_hash(job: Job&, value: Value) -> Value {
+// For unextended primitive receivers the native hashableValue test
+// returns false. Verify its includes call as well as every observable read
+// in primitiveHash. Keep long string walks interruptible in JavaScript.
+fn scalar_hash(job: Job&, value: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors; let b .= k.hashing;
-    if !value.is_number() || !(value.num() >= -9007199254740991.0 && value.num() <= 9007199254740991.0) ||
-        value.num() != trunc(value.num()) || !primitive_lacks(h, value, k.kind) { return Value.Empty; }
+    if value.is_number() {
+        if !(value.num() >= -9007199254740991.0 && value.num() <= 9007199254740991.0) || value.num() != trunc(value.num()) { return Value.Empty; }
+    } else if value.is_string() && str_len(h, value) > 1024 { return Value.Empty; }
+    if !primitive_lacks(h, value, k.kind) { return Value.Empty; }
     let info = data_slot(h, p.hash_test, k.info);
     let mask = data_slot(h, info, k.mask);
     if data_slot(h, info, b.native) != p.native_hash || !data_slot(h, info, b.kinds).is_null() ||
@@ -107,6 +108,11 @@ fn numeric_hash(job: Job&, value: Value) -> Value {
         !primitive_lacks(h, value, protocol_key(h, data_slot(h, info, b.marker))) ||
         !no_demand(job, p.hash_name, value) ||
         !builtin_slot(h, data_slot(h, object(array_prototype_row()), p.includes), Builtin.ArrayPrototypeIncludes) { return Value.Empty; }
+    if value.is_string() {
+        if !original_imul(job) || !original_chars(h, value) { return Value.Empty; }
+        return number(signed32(hash_int(string_hash(h, value))));
+    }
+    if value.is_bool() { return number(if value == boolean(true) { 1231 } else { 1237 }); }
     return integer_hash(job, value);
 }
 
@@ -183,7 +189,7 @@ fn known_hash(job: Job&, value: Value, store: i64&, vector: bool&) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
     let hooks = k.sequences.hooks;
     if data_slot(h, k.slot_first, k.on) != boolean(false) || data_slot(h, hooks, p.implements_key) != p.impl { return Value.Empty; }
-    if value.is_number() { return numeric_hash(job, value); }
+    if value.is_number() || value.is_string() || value.is_bool() { return scalar_hash(job, value); }
     if !value.is_object() || node(h, value.id()).kind != node_kind::Object { return Value.Empty; }
     let cached = data_slot(h, value, p.stored);
     if (!cached.is_number() && !cached.is_null()) || data_slot(h, hooks, p.builtin) != p.builtin_fn ||

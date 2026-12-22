@@ -1237,6 +1237,72 @@ mod engine_tests {
     }
 
     #[test]
+    fn map_entry_dispatch_observes_replaced_index_and_value_methods() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, entry = c.first(rt.mapFromArray(['a', 11, 'b', 12]));
+                const pair = () => [c.keyProtocol(entry), c.valProtocol(entry)].join('/');
+                const before = pair();
+                let reads = 0;
+                Object.defineProperty(entry, 'cljs$core$IIndexed$_nth$arity$2$LKEY', {get() {
+                    ++reads;
+                    return function(self, i) { return this === entry && self === entry ? 31 + i : -1; };
+                }});
+                const after = pair();
+                entry.cljs$core$IMapEntry$_key$arity$1$LKEY = function(self) {
+                    self.cljs$core$IMapEntry$_val$arity$1$LKEY = () => 67;
+                    return 48;
+                };
+                return [before, after, pair(), reads].join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "a/11,31/32,48/67,2");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn primitive_hashes_observe_string_methods_and_protocol_getters() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, hash = c.hash;
+                const initial = [hash(''), hash('café'), hash('\ud800\udc04'), hash('x\ud800'), hash(true), hash(false)];
+                const imul = Math.imul, charAt = String.prototype.charCodeAt;
+                let reads = 0;
+                try {
+                    String.prototype.charCodeAt = function(i) { ++reads; return charAt.call(this, i); };
+                    const same = hash('café') === initial[1];
+                    String.prototype.charCodeAt = charAt;
+                    Math.imul = (a, b) => { ++reads; return imul(a, b); };
+                    const again = hash('café') === initial[1];
+                    Math.imul = imul;
+                    Object.defineProperty(String.prototype, 'cljs$core$IHash$$LKEY', {
+                        configurable: true, get() { ++reads; return undefined; }
+                    });
+                    const last = hash('café') === initial[1];
+                    return [...initial, same, again, last, reads].join(',');
+                } finally {
+                    String.prototype.charCodeAt = charAt;
+                    Math.imul = imul;
+                    delete String.prototype.cljs$core$IHash$$LKEY;
+                }
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "0,-885247158,1555641417,-1003620865,1231,1237,true,true,true,14"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn runtime_reduction_observes_replaced_steps_and_entry_slots() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator

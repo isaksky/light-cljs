@@ -3,6 +3,7 @@ import .source_vm;
 import .realm;
 import .compiler_intrinsics;
 import .compiler_values;
+import .compiler_reduce;
 import .array_callbacks;
 import .collections;
 
@@ -11,6 +12,7 @@ namespace source;
 // These are closure capture positions, discovered from one actual coreMethod
 // wrapper at bootstrap. A local function with the same name cannot qualify.
 struct DispatchKeys {
+    get_key:      Value = Value.Empty, get_val: Value = Value.Empty,
     maps:         Value = Value.Empty, sets: Value = Value.Empty, maps_has: Value = Value.Empty, sets_get: Value = Value.Empty,
     array_lookup: Value = Value.Empty, hash_lookup: Value = Value.Empty,
     array_key:    Value = Value.Empty, hash_key: Value = Value.Empty,
@@ -21,6 +23,7 @@ struct DispatchKeys {
 }
 fn install_dispatch(h: Heap&, t: Value) -> DispatchKeys {
     var result = DispatchKeys {
+        get_key:      binding(h, t, "keyProtocol"), get_val: binding(h, t, "valProtocol"),
         maps:         binding(h, t, "maps"), sets: binding(h, t, "sets"), maps_has: binding(h, t, "mapsHas"), sets_get: binding(h, t, "setsGet"),
         array_lookup: binding(h, t, "arrayMapLookup"), hash_lookup: binding(h, t, "hashMapLookup"),
         array_key:    key_named(h, "arrayMapLookup"), hash_key: key_named(h, "hashMapLookup"),
@@ -114,6 +117,20 @@ fn forward_dispatch(job: Job&, op: Intrinsic, callee: Value, first: i64, base: i
     }
     if !key.is_object() { return false; }
     let method = known_method(job, if direct { Intrinsic.Extended } else { Intrinsic.Builtin }, [receiver, key, number(argc)]);
+    // A map entry normally has no IMapEntry implementation. Its stock
+    // key and val dispatchers fall back to isEntryCell and then nth. Only
+    // a proven miss may take that route, and nth still observes its own
+    // protocol slot. A replacement can run JS between the two reads.
+    if method.is_undefined() && op == Intrinsic.CoreMethod && argc == 1 &&
+        (callee == d.get_key || callee == d.get_val) && runtime_value(h, Intrinsic.IsEntry, receiver) == boolean(true) {
+        let index = if callee == d.get_key { 0 } else { 1 };
+        let item = indexed_item(job, [receiver, number(index)]);
+        if !item.is_hole() && h.fault == Fault.None {
+            job.operands.resize(base);
+            job.operands.push(item);
+            return true;
+        }
+    }
     if !method.is_object() || method.id() >= h.intrinsics.len || node(h, method.id()).kind != node_kind::Closure ||
         !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) || h.fault != Fault.None { return false; }
     if enter_closure(job, method, receiver, job.operands[first..], false, base) { job.operands.resize(base); }

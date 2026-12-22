@@ -29,7 +29,7 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // Value.Empty is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
     walk:        WalkKeys       = WalkKeys {},
     folds:       FoldKeys       = FoldKeys {},
@@ -183,6 +183,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     bind_intrinsic(h, table, "symbolOf", Intrinsic.SymbolOf);
     bind_intrinsic(h, table, "vectorStore", Intrinsic.VectorStore);
     bind_intrinsic(h, table, "holdsVector", Intrinsic.HoldsVector);
+    bind_intrinsic(h, table, "isEntryCell", Intrinsic.IsEntry);
     bind_intrinsic(h, table, "mapOf", Intrinsic.MapOf);
     bind_intrinsic(h, table, "cellOf", Intrinsic.CellOf);
     bind_intrinsic(h, table, "isCell", Intrinsic.IsCell);
@@ -375,6 +376,7 @@ fn runtime_value(h: Heap&, op: Intrinsic, v: Value) -> Value {
     match op {
         KeywordOf => { if k == runtime_class::Keyword { key = keys.fqn; } },
         SymbolOf => { if k == runtime_class::Symbol { key = keys.spelling; } },
+        IsEntry => { if k == runtime_class::Entry { key = keys.count; } },
         VectorStore, HoldsVector => { if k >= runtime_class::Vector && k <= runtime_class::Entry { key = keys.count; } },
         MapOf => { if k == runtime_class::ArrayMap { key = keys.array; } else if k == runtime_class::HashMap || k == runtime_class::TreeMap { key = keys.count; } },
         IsCell, CellOf => { if !kind.is_undefined() { key = keys.cell; } },
@@ -410,7 +412,7 @@ fn runtime_value(h: Heap&, op: Intrinsic, v: Value) -> Value {
         else if op != Intrinsic.IsCell && op != Intrinsic.CellOf && !(op == Intrinsic.MapOf && k == runtime_class::ArrayMap) { return Value.Empty; }
     }
     return match op {
-        HoldsVector, IsCell, IsView, IsLazy, IsChunkedCons, IsTransientCell, IsMapTransient, IsTransient, IsAtomCell, QueueHas => boolean(result.is_object()),
+        HoldsVector, IsEntry, IsCell, IsView, IsLazy, IsChunkedCons, IsTransientCell, IsMapTransient, IsTransient, IsAtomCell, QueueHas => boolean(result.is_object()),
         _ => result,
     };
 }
@@ -645,7 +647,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         Get => direct_lookup(job, args),
         Seq, First, Rest, Next => Value.Empty,
         Keyword => existing_keyword(h, v, arg(args, 1)),
-        KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, SlotWrites => runtime_value(h, op, v),
+        KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, SlotWrites => runtime_value(h, op, v),
         OwnedKind => if v.is_number() { if class_index(v) < 0 { boolean(false) } else { dense_slot(h, h.intrinsic_keys.owned, class_index(v)) } } else { Value.Empty },
         KindIn => kind_bits(args),
         Extended, Builtin, KeyMethod => known_method(job, op, args),
