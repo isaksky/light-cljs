@@ -10,6 +10,7 @@
   // A miss leaves the canonical bridge in charge, including the complete
   // conversion-limit, metadata, getter and cycle checks.
   function bbpSameItems() { return false; }
+  function bbpNotStructural() { return false; }
   function bbpDefaultAtom() { return false; }
   function bbpDecode() { return false; }
   function bbpEncode() { return undefined; }
@@ -55,6 +56,8 @@
     atomClass: Atom.prototype, ArrayMapCell, arrayMapClass: ArrayMapCell.prototype,
     emptyArrayMap: new ArrayMapCell(0, []), derefKey: methodKeys[12],
     atomDeref: Atom.prototype.cljs$core$IDeref$_deref$arity$1$LKEY,
+    bbpNotStructural, vars, varHas: vars.has, uuids, uuidHas: uuids.has, queues, setsHas: sets.has,
+    comparedSeq: kindHooks.comparedSeq, equivNamed: kindHooks.equivNamed,
     bbpSameItems, count, classEquiv, equivSequential: kindHooks.equivSequential,
     sequentialTest: methodKeys[53], countedTest: methodKeys[11],
     vectorCountMethod: PersistentVectorValue.prototype.cljs$core$ICounted$_count$arity$1$LKEY,

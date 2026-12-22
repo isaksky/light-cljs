@@ -115,6 +115,12 @@ fn main() {
         let start = services.find(reduce).unwrap();
         let end = start + services[start..].find("\n  }\n").unwrap() + "\n  }\n".len();
         services.replace_range(start..end, include_str!("src/compiler_chunks.js"));
+        let date = "    if (left instanceof Date) return right instanceof Date && left.valueOf() === right.valueOf();";
+        assert_eq!(services.matches(date).count(), 1);
+        services.insert_str(
+            services.find(date).unwrap() + date.len(),
+            "\n    if (bbpNotStructural(left, right)) return false;",
+        );
         let same_items = "    let a = seq(left), b = seq(right);";
         assert_eq!(services.matches(same_items).count(), 1);
         services.insert_str(
