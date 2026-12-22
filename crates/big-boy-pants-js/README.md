@@ -17,6 +17,19 @@ on an installed Goose compiler or a V8 runtime.
 # 499500
 ```
 
+Native release builds on macOS and Linux can use Clang's profile-guided
+optimization. With Clang, Babashka and a matching `llvm-profdata` available,
+[the trainer](scripts/profile.bb) builds a temporary copy of the engine,
+runs synthetic collection and form conversions, then removes that copy.
+Cargo uses the profile when compiling the engine it ships. This adds a
+second C compilation to a clean release build. Training runs locally and
+reads no application sources.
+
+Set `LIGHT_CLJS_BBP_PGO=off` for a quicker build, or `LIGHT_CLJS_BBP_PGO=on`
+to make a missing tool or a training error fail the build. The default
+is `auto` for native releases and `off` for debug builds. Prebuilt engines
+keep the settings they were compiled with.
+
 To use just the engine, build the two command-line tools from the same root.
 The first takes source or a compiled image. The second writes an image you
 can save and run again.

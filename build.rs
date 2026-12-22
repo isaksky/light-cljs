@@ -34,11 +34,6 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(light_v8)");
     println!("cargo::rustc-check-cfg=cfg(light_bbp)");
     println!("cargo::rustc-check-cfg=cfg(light_bbp_linked)");
-    let bbp = build_bbp();
-    println!(
-        "cargo::rustc-env=LIGHT_CLJS_COMPILER_IDENTITY={}",
-        sha256::hex(&compiler_identity(bbp))
-    );
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     // The compiler runs on the main thread, which Windows gives 1 MiB by
@@ -99,7 +94,10 @@ fn main() {
         .replace("__LIGHT_RUNTIME_SOURCE__", &compiler);
     services.push_str("\n__lightEvaluator");
     fs::write(out.join("compiler_services.js"), &services).expect("write host services");
-    if bbp.is_some() {
+    let bbp = if env::var_os("CARGO_FEATURE_GOOSE_MACROS").is_some()
+        && env::var_os("CARGO_FEATURE_V8_MACROS").is_none()
+        && arch != "wasm32"
+    {
         println!("cargo::rerun-if-changed=src/goose/services.js");
         println!("cargo::rerun-if-changed=src/goose/intrinsics.js");
         // Only the private BBP service image carries the bindings for the
@@ -210,7 +208,9 @@ fn main() {
         let adapter = include_str!("src/goose/services.js");
         assert_eq!(adapter.matches("__LIGHT_COMPILER_REGISTRY__").count(), 1);
         services.push_str(&adapter.replace("__LIGHT_COMPILER_REGISTRY__", &registry));
-        build_service_image(out, &services);
+        fs::write(out.join("bbp-services.js"), &services).expect("write BBP service program");
+        let engine = build_bbp();
+        build_service_image(out);
         if link_bbp() {
             let freeze = std::process::Command::new(out.join("bbp-runner"))
                 .arg("--freeze")
@@ -225,7 +225,14 @@ fn main() {
                 String::from_utf8_lossy(&freeze.stderr)
             );
         }
-    }
+        Some(engine)
+    } else {
+        None
+    };
+    println!(
+        "cargo::rustc-env=LIGHT_CLJS_COMPILER_IDENTITY={}",
+        sha256::hex(&compiler_identity(bbp))
+    );
     fs::write(out.join("js_runtime.js"), runtime).expect("write the embedded runtime");
     fs::write(out.join("js_dev_runtime.js"), dev_runtime(&source)).expect("write the dev runtime");
     fs::write(out.join("terse_runtime.rs"), terse_runtime(&source, out))
@@ -240,9 +247,8 @@ fn main() {
 
 /// Precompile the same JavaScript that a ScriptHost opens. All JS parsing,
 /// lowering and image validation, including cross-builds, happen in Goose.
-fn build_service_image(out: &Path, services: &str) {
+fn build_service_image(out: &Path) {
     let input = out.join("bbp-services.js");
-    fs::write(&input, services).expect("write BBP service program");
     let mut export = if env::var_os("HOST") == env::var_os("TARGET") {
         let mut cmd = std::process::Command::new(out.join("bbp-runner"));
         cmd.arg("--export");
@@ -281,12 +287,15 @@ fn link_bbp() -> bool {
         )
 }
 
+const BBP_PROFILER: &str = "crates/big-boy-pants-js/scripts/profile.bb";
+
 fn compile_bbp_object(
     goose: &std::ffi::OsStr,
     src: &str,
     out: &Path,
     object: &Path,
     runner: &Path,
+    profiling: &str,
 ) {
     let header = out.join("bbp.h");
     let program = out.join("bbp.c");
@@ -322,15 +331,59 @@ fn compile_bbp_object(
         .file(&program)
         .warnings(false)
         .opt_level(2)
+        .flag("-ffp-contract=off")
+        .flag("-fno-strict-aliasing")
         .debug(false);
-    let objects = build.compile_intermediates();
-    fs::rename(&objects[0], object).expect("install Goose object");
     let main = out.join("bbp-main.c");
     fs::write(&main,"#include \"bbp.h\"\nint main(int argc, char **argv) { goose_init(argc, argv); goose_exit(); return 0; }\n").expect("write Goose launcher");
-    let mut link = build.get_compiler().to_command();
+    let compiler = build.get_compiler();
+    let mut link = compiler.to_command();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         link.arg("-Wl,-stack_size,0x4000000");
     }
+    // The temporary trainer and final object use the very same Goose
+    // output and compiler flags. Never ship an instrumented executable.
+    if profiling != "off" && compiler.is_like_clang() {
+        let result = std::process::Command::new("bb")
+            .arg(BBP_PROFILER)
+            .arg(out)
+            .arg(link.get_program())
+            .args(link.get_args())
+            .arg("-I")
+            .arg(src)
+            .arg(&main)
+            .arg(&program)
+            .args(["-lm", "-pthread"])
+            .output();
+        match result {
+            Ok(run) if run.status.success() => {
+                build.flag(format!(
+                    "-fprofile-use={}",
+                    out.join("bbp.profdata").display()
+                ));
+            }
+            Err(e) if profiling == "auto" && e.kind() == std::io::ErrorKind::NotFound => {}
+            failed => {
+                let message = match failed {
+                    Ok(run) => String::from_utf8_lossy(&run.stderr).into_owned(),
+                    Err(e) => e.to_string(),
+                };
+                assert_ne!(profiling, "on", "BBP profile generation failed: {message}");
+                println!(
+                    "cargo::warning=BBP profile unavailable, building without it ({})",
+                    message
+                        .lines()
+                        .find(|s| s.starts_with("Message:"))
+                        .or_else(|| message.lines().next())
+                        .unwrap_or("trainer failed")
+                );
+            }
+        }
+    } else if profiling == "on" {
+        panic!("LIGHT_CLJS_BBP_PGO=on requires Clang");
+    }
+    let objects = build.compile_intermediates();
+    fs::rename(&objects[0], object).expect("install Goose object");
     assert!(
         link.arg(&main)
             .arg(object)
@@ -347,13 +400,7 @@ fn compile_bbp_object(
 /// compiler version participate in both Cargo invalidation and the
 /// light-cljs artifact identity. Keep the compiled process in OUT_DIR and
 /// include it in the Rust executable, including for cargo install.
-fn build_bbp() -> Option<[u8; 32]> {
-    if env::var_os("CARGO_FEATURE_GOOSE_MACROS").is_none()
-        || env::var_os("CARGO_FEATURE_V8_MACROS").is_some()
-        || env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32"
-    {
-        return None;
-    }
+fn build_bbp() -> [u8; 32] {
     println!("cargo::rustc-cfg=light_bbp");
     println!("cargo::rustc-cfg=light_native");
     println!("cargo::rerun-if-env-changed=GOOSE");
@@ -385,7 +432,7 @@ fn build_bbp() -> Option<[u8; 32]> {
         fingerprint.bytes(&bytes);
         fs::copy(binary, &runner).expect("bundle precompiled BBP runner");
         fs::write(&stamp, "precompiled").expect("write BBP stamp");
-        return Some(fingerprint.finish());
+        return fingerprint.finish();
     }
     assert_eq!(
         env::var_os("HOST"),
@@ -400,6 +447,29 @@ fn build_bbp() -> Option<[u8; 32]> {
     assert!(version.status.success(), "goose version failed");
     fingerprint.bytes(&version.stdout).bytes(&version.stderr);
     fingerprint.flag(link_bbp());
+    println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_PGO");
+    let profiling = env::var("LIGHT_CLJS_BBP_PGO").unwrap_or_else(|_| {
+        if env::var("PROFILE").as_deref() == Ok("release") {
+            "auto"
+        } else {
+            "off"
+        }
+        .into()
+    });
+    assert!(
+        matches!(profiling.as_str(), "auto" | "on" | "off"),
+        "LIGHT_CLJS_BBP_PGO must be auto, on or off"
+    );
+    if link_bbp() {
+        fingerprint.text(&profiling);
+        if profiling != "off" {
+            println!("cargo::rerun-if-changed={BBP_PROFILER}");
+            fingerprint.bytes(include_bytes!("crates/big-boy-pants-js/scripts/profile.bb"));
+            fingerprint.bytes(
+                &fs::read(out.join("bbp-services.js")).expect("read BBP training image source"),
+            );
+        }
+    }
     let key = fingerprint.finish();
     let hex = sha256::hex(&key);
     if link_bbp() {
@@ -408,7 +478,7 @@ fn build_bbp() -> Option<[u8; 32]> {
             || !runner.is_file()
             || fs::read_to_string(&stamp).ok().as_ref() != Some(&hex)
         {
-            compile_bbp_object(&goose, src, &out, &object, &runner);
+            compile_bbp_object(&goose, src, &out, &object, &runner, &profiling);
             fs::write(&stamp, hex).expect("write BBP build identity");
         }
         cc::Build::new().object(&object).compile("bbp_session");
@@ -416,7 +486,7 @@ fn build_bbp() -> Option<[u8; 32]> {
         if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
             println!("cargo::rustc-link-arg-bin=light-cljs=-Wl,-stack_size,0x4000000");
         }
-        return Some(key);
+        return key;
     }
     if !runner.is_file() || fs::read_to_string(&stamp).ok().as_ref() != Some(&hex) {
         let file = out.join(format!("compiler-session{}", env::consts::EXE_SUFFIX));
@@ -437,7 +507,7 @@ fn build_bbp() -> Option<[u8; 32]> {
         fs::rename(file, &runner).expect("install BBP runner");
         fs::write(&stamp, hex).expect("write BBP build identity");
     }
-    Some(key)
+    key
 }
 
 /// The trees and files whose every byte the compiler identity covers: the
