@@ -1708,12 +1708,7 @@ impl MacroHost {
             // Root release is best effort after terminal engine failure.
             // Ordinary exceptions must not leave successfully imported args
             // rooted for the remainder of an interactive compilation.
-            if let Some(value) = result {
-                let _ = evaluator.release(value);
-            }
-            for id in args {
-                let _ = evaluator.release(id);
-            }
+            evaluator.release_expansion(result, &args);
             expanded
         };
         let expanded = {

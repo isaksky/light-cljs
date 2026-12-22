@@ -302,17 +302,42 @@ impl HostEvaluator {
                 .bridge
                 .borrow_mut()
                 .encode(&mut arguments, data, &self.0.control, limits)?;
-            arguments.push(']');
-            let index = self.invoke_id(service, &arguments)?;
+            // Only the embedded BBP service supports the combined request.
+            // Other script hosts keep the two calls from the public ABI.
+            #[cfg(light_bbp)]
+            let bundled = self.0.application.builtin_registry.get();
+            #[cfg(not(light_bbp))]
+            let bundled = false;
+            let reply = if bundled {
+                write!(
+                    arguments,
+                    ",{},{},{}]",
+                    service == "importMacroForm",
+                    limits.nodes,
+                    limits.depth
+                )
+                .unwrap();
+                self.invoke("importSnapshot", &arguments)?
+            } else {
+                arguments.push(']');
+                self.invoke(service, &arguments)?
+            };
+            let index = if bundled { reply.at(0) } else { &reply }.id()?;
             let snapshot = (|| {
-                let snapshot = self.invoke(
-                    "exportForm",
-                    &format!("[{index},{},{}]", limits.nodes, limits.depth),
-                )?;
+                let exported;
+                let descriptor = if bundled {
+                    reply.at(1)
+                } else {
+                    exported = self.invoke(
+                        "exportForm",
+                        &format!("[{index},{},{}]", limits.nodes, limits.depth),
+                    )?;
+                    &exported
+                };
                 self.0
                     .bridge
                     .borrow_mut()
-                    .decode(&snapshot, &self.0.control, limits, true)?;
+                    .decode(descriptor, &self.0.control, limits, true)?;
                 Ok(())
             })();
             if let Err(error) = snapshot {
@@ -593,6 +618,37 @@ impl MacroEvaluator for HostEvaluator {
             origin,
             &self.0.bridge.borrow().forms,
         ))
+    }
+    #[cfg(light_bbp)]
+    fn release_expansion(&self, result: Option<ValueId>, arguments: &[ValueId]) {
+        let ids = result.into_iter().chain(arguments.iter().copied());
+        if !self.0.application.builtin_registry.get()
+            || ids.clone().any(|id| self.check(id).is_err())
+        {
+            for id in ids {
+                let _ = self.release(id);
+            }
+            return;
+        }
+        if result.is_none() && arguments.is_empty() {
+            return;
+        }
+        let _ = self.enter(|| {
+            let mut text = String::from("[");
+            for (i, id) in ids.clone().enumerate() {
+                if i > 0 {
+                    text.push(',');
+                }
+                write!(text, "{}", id.index).unwrap();
+            }
+            text.push(']');
+            self.invoke("releaseExpansion", &text)?;
+            let mut handles = self.0.handles.borrow_mut();
+            for id in ids {
+                handles.remove(&id.index);
+            }
+            Ok(())
+        });
     }
     fn release(&self, id: ValueId) -> Result<(), EvalError> {
         let id = self.check(id)?;
