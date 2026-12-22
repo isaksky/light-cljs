@@ -5673,7 +5673,21 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                             GetNamed g => {
                                 let value = read_field(heap, loops.fields, pc, v, heap.constants[f.constants + g.k]);
                                 if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
-                                if !value.is_hole() { job.operands.push(value); pc += 1; ran += 1; continue; }
+                                if !value.is_hole() {
+                                    pc += 1; ran += 1;
+                                    if ran < left && pc + 1 < f.start + f.count && code.ops[pc + 1].code == opcode::CallMethod &&
+                                        code.ops[pc].code == opcode::GetLocal {
+                                        let first = job.locals[lb + code.ops[pc].arg];
+                                        if !first.is_hole() { job.operands.append([value, first]); pc += 1; ran += 1; continue; }
+                                    }
+                                    job.operands.push(value); continue;
+                                }
+                            },
+                            Store s => {
+                                if left - ran >= 2 && pc + 1 < f.start + f.count && code.ops[pc + 1].code == opcode::Pop {
+                                    job.locals[lb + s.slot] = job.operands.pop();
+                                    pc += 2; ran += 2; continue;
+                                }
                             },
                             _ => {},
                         }
@@ -5703,7 +5717,28 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                 Dup3 => { let n = job.operands.len; let a = job.operands[n - 3]; let b = job.operands[n - 2]; let c = job.operands[n - 1]; job.operands.push(a); job.operands.push(b); job.operands.push(c); },
                 Binary b => {
                     let y = job.operands.pop(); let x = job.operands.pop();
-                    if x.is_number() && y.is_number() { job.operands.push(arithmetic(b.op, x.num(), y.num())); }
+                    // Strict equality never asks JavaScript to convert an
+                    // operand. Keep the normal string and BigInt work charges
+                    // and the exact step where a following branch may yield.
+                    if job.inline_calls && b.op == opcode::StrictEq {
+                        let yes = equal(heap, x, y);
+                        if heap.fault != Fault.None { break; }
+                        left = min(left, heap.limits.work - heap.work);
+                        if !checked && !memo.active && ran < left && pc < f.start + f.count {
+                            match program[pc] {
+                                JumpUnless j => { ran += 1; pc = if yes { pc + 1 } else { j.to }; continue; },
+                                Not n => {
+                                    pc += 1; ran += 1;
+                                    if n.branch && ran < left { pc = if yes { n.to } else { pc + 1 }; ran += 1; }
+                                    else { job.operands.push(boolean(!yes)); }
+                                    continue;
+                                },
+                                _ => {},
+                            }
+                        }
+                        job.operands.push(boolean(yes));
+                    }
+                    else if x.is_number() && y.is_number() { job.operands.push(arithmetic(b.op, x.num(), y.num())); }
                     // A comparison with null or undefined cannot coerce the
                     // other operand, even for loose equality. Keep validation
                     // and any required faults of the general operation.
@@ -5917,6 +5952,20 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                             }
                             job.operands.push(x); continue;
                         }
+                    }
+                    // Closure creation often gathers several captures from
+                    // this same row. Leave a trailing binding load with its
+                    // own CellGet so it can take the path above.
+                    if job.inline_calls && !checked && !memo.active && left - ran >= 2 && pc + 1 < f.start + f.count &&
+                        code.ops[pc].code == opcode::GetCapture && code.ops[pc + 1].code != opcode::CellGet {
+                        let y = slot(heap, row.start + code.ops[pc].arg);
+                        job.operands.append([v, y]); pc += 1; ran += 1;
+                        while ran < left && pc + 1 < f.start + f.count && code.ops[pc].code == opcode::GetCapture &&
+                            code.ops[pc + 1].code != opcode::CellGet {
+                            job.operands.push(slot(heap, row.start + code.ops[pc].arg));
+                            pc += 1; ran += 1;
+                        }
+                        continue;
                     }
                     job.operands.push(v);
                 },
