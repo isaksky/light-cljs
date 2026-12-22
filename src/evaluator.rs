@@ -1703,6 +1703,65 @@ mod engine_tests {
     }
 
     #[test]
+    fn hot_nested_calls_follow_the_live_call_property_and_receiver() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                "use strict";
+                let scale = 3, f = function(a, b) { return (this.n + a) * scale + b; };
+                function path(fn, r, a, b) { return fn.call(r, a, b); }
+                function check(fn) { return fn.call(); }
+                function empty() { return this === undefined; }
+                const r = {n: 12};
+                let hits = 0, total = 0;
+                for (let i = 0; i < 4200; i++) {
+                    if (i === 1000) scale = 9;
+                    if (i === 1500) f.call = (a, b, c) => { hits++; return b + c; };
+                    if (i === 1510) delete f.call;
+                    if (i === 2000) Object.setPrototypeOf(f, {get call() { hits++; return Function.prototype.call; }});
+                    if (i === 2020) Object.setPrototypeOf(f, Function.prototype);
+                    if (i === 2500) f = ({f(a, b) { return (a - this.n) * 2 + b; }}).f;
+                    if (i === 3000) f = () => 5;
+                    total += path(f, r, i, 13) + check(empty);
+                }
+                return [total, hits].join();
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "27980010,30");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn hot_identity_and_index_guards_leave_getters_and_nan_to_js() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                "use strict";
+                function same(x, y) { return x === y; }
+                function index(t, i) { return t[i]; }
+                const r = {x: 11}, q = {x: 11}, a = [1, 3];
+                let n = 0, hits = 0;
+                for (let i = 0; i < 5012; i++) {
+                    if (i === 3000) Object.defineProperty(a, "1", {get() { hits++; return 8; }});
+                    n += same(r, i % 3 ? r : q);
+                    n += index(a, i < 2600 ? 1 : i % 2);
+                }
+                return [n, hits, same(NaN, NaN), same(0, -0), same(1, 1),
+                    same("hello", "he" + "llo"), same(r, q), same(2n, 2n)].join();
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "20995,1006,false,true,true,true,false,true"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn hot_reads_follow_prototype_changes_holes_and_array_lengths() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator

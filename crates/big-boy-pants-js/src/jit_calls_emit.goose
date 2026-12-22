@@ -171,6 +171,23 @@ fn load_u32(e: Emitter&, at: i64) {
 fn read(e: Emitter&, op: Step) -> bool {
     load(e, op.left);
     match op.action {
+        FunctionParent => {
+            node_address(e, node_kind::Closure);
+            check_byte(e, layout::Initialized, 0); check_field(e, layout::Shape, op.index);
+            check_byte(e, layout::Parent, link_tag(source::NodeLink.Empty));
+            check_field(e, layout::Function, op.right);
+            immediate(e, source::object(source::function_prototype_row()).word);
+        },
+        FunctionMember => {
+            if op.right >= 4096 { return false; }
+            node_address(e, node_kind::Builtin);
+            check_byte(e, layout::Initialized, 0); check_field(e, layout::Shape, op.index);
+            slot_value(e, layout::Keys, op.right);
+        },
+        CheckCall => {
+            node_address(e, node_kind::Builtin);
+            check_field(e, layout::Function, source::code(source::Builtin.FunctionPrototypeCall)); return true;
+        },
         CheckClosure => {
             if e.arm { arm64::emit(e.bytes, 0x2a0903ea); } else { e.bytes.append([0x41, 0x89, 0xc2]); }
             if op.right >= 0 { check_u32(e, op.right); }
@@ -325,9 +342,10 @@ fn lower(e: Emitter&, p: const Plan&, capacity: i64) -> bool {
                 save(e, op.out);
             },
             CheckWord => { load(e, op.left); immediate(e, op.word, true); compare(e); exit_if(e, arm64::ne); },
+            CheckReference => { load(e, op.left); node_address(e, op.index); },
             CheckObject => { load(e, op.left); guard_object(e); },
             CheckNumber => { load(e, op.left); guard_number(e); },
-            CheckClosure, Cell, Capture, Field, Parent, DefaultParent, Absent, Length, Element => { if !read(e, op) { return false; } },
+            FunctionMember, FunctionParent, CheckCall, CheckClosure, Cell, Capture, Field, Parent, DefaultParent, Absent, Length, Element => { if !read(e, op) { return false; } },
             Identical => { load(e, op.left); load(e, op.right, true); compare(e); set_if(e, arm64::eq); save(e, op.out); },
             IsNumber => {
                 load(e, op.left); immediate(e, (high_word::First as u64) << 32, true);

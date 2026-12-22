@@ -14,7 +14,7 @@ namespace calls;
 enum Type { Any, Literal, Number, Boolean, Constant }
 struct Row { value: source::Value, kind: Type = Type.Any }
 enum Action {
-    Literal, Constant, CheckNumber, CheckWord, CheckObject, CheckClosure,
+    Literal, Constant, CheckNumber, CheckWord, CheckObject, CheckReference, CheckClosure, FunctionParent, FunctionMember, CheckCall,
     Capture, Cell, Field, Parent, DefaultParent, Absent, Element, Length, Identical, Nullish, Invert, Arithmetic, Compare, IsNumber, IsKind,
 }
 struct Step {
@@ -103,6 +103,37 @@ fn push_frame(plan: Plan&, s: State&, h: const source::Heap&, callee: i64, recei
     plan.calls += 1; plan.work += row.locals + args.len;
     return true;
 }
+// JS generated for ClojureScript invokes ordinary functions through
+// .call. A closure's own fields can shadow the builtin, and its prototype
+// and the property on that prototype can each be replaced.
+fn call_member(plan: Plan&, h: const source::Heap&, a: i64, key: source::Value) -> i64 {
+    let id = plan.rows[a].value.id(); let n .= source::node(h, id);
+    if n.initialized || !n.proto().is_hole() || source::prototype(h, id) != source::object(source::function_prototype_row()) { return -1; }
+    var shape = n.shape;
+    while shape != 0 {
+        let prop .= source::shape_row(h, shape);
+        if prop.key == key { return -1; }
+        shape = prop.parent;
+    }
+    let fn_proto = source::object(source::function_prototype_row());
+    let parent .= source::node(h, fn_proto.id());
+    if parent.initialized || parent.kind != node_kind::Builtin { return -1; }
+    shape = parent.shape;
+    while shape != 0 {
+        let prop .= source::shape_row(h, shape);
+        if prop.key == key {
+            let pos = prop.count - 1;
+            let v = source::shaped_value(h, parent, pos);
+            if v.is_accessor() || v.is_hole() { return -1; }
+            let p = emit(plan, fn_proto, Type.Any, Action.FunctionParent, a, n.function, n.shape);
+            plan.reads += 1;
+            return emit(plan, v, Type.Any, Action.FunctionMember, p, pos, parent.shape);
+        }
+        shape = prop.parent;
+    }
+    return -1;
+}
+
 // Read through at most two prototype links. A negative lookup requires
 // reaching null through verified shapes. Never infer absence from a
 // dictionary length, and never depend on yesterday's property value.
@@ -124,6 +155,9 @@ fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Val
     }
     let key = source::trace_key(h, name);
     if !key.is_string() { return -1; }
+    if source::node(h, receiver.id()).kind == node_kind::Closure && narrow(h, key) == "call" {
+        return call_member(plan, h, source_row, key);
+    }
     for _ in 3 {
         let object = plan.rows[a].value;
         if !object.is_object() || object.id() >= h.nodes.len { return -1; }
@@ -154,9 +188,9 @@ fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Val
     return -1;
 }
 
-// Primitive comparisons only. Object equality can compare keyword
-// contents and string equality can compare distinct character runs.
-fn binary_step(plan: Plan&, code: u8, x: i64, y: i64) -> i64 {
+// Guard object identity when it suffices. Keyword and string comparisons
+// may need to inspect contents, even when the references differ.
+fn binary_step(plan: Plan&, h: const source::Heap&, code: u8, x: i64, y: i64) -> i64 {
     let a = plan.rows[x]; let b = plan.rows[y];
     if code == opcode::StrictEq || code == opcode::LooseEq {
         let i = if a.kind == Type.Literal { x } else { y };
@@ -169,6 +203,17 @@ fn binary_step(plan: Plan&, code: u8, x: i64, y: i64) -> i64 {
             if code == opcode::StrictEq && (marker.value.is_bool() || marker.value.is_null() || marker.value.is_undefined()) {
                 return emit(plan, source::boolean(marker.value == v), Type.Boolean, Action.Identical, x, y);
             }
+        }
+        // A non-keyword object is strictly equal only to its own
+        // reference. The other operand need not have the same type.
+        if code == opcode::StrictEq && (a.value.is_object() || b.value.is_object()) {
+            let obj = if a.value.is_object() { x } else { y };
+            let id = plan.rows[obj].value.id();
+            if id >= h.nodes.len { return -1; }
+            let kind = source::node(h, id).kind;
+            if kind == node_kind::Keyword { return -1; }
+            plan.code.push(Step { action: Action.CheckReference, left: obj, index: kind });
+            return emit(plan, source::boolean(a.value == b.value), Type.Boolean, Action.Identical, x, y);
         }
         if a.kind == Type.Boolean && b.kind == Type.Boolean {
             return emit(plan, source::boolean(a.value == b.value), Type.Boolean, Action.Identical, x, y);
@@ -297,8 +342,10 @@ fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: 
                 var name = source::js_undefined();
                 if ins.code == opcode::GetField { name = h.constants[f.constants + a]; }
                 else {
-                    let key = plan.rows[s.stack.pop()];
-                    if !(key.kind == Type.Constant && key.value.is_string() || key.kind == Type.Literal && key.value.is_number()) { return false; }
+                    let slot = s.stack.pop(); let key = plan.rows[slot];
+                    if key.value.is_number() {
+                        if key.kind != Type.Literal { plan.code.push(Step { action: Action.CheckWord, left: slot, word: key.value.word }); }
+                    } else if key.kind != Type.Constant || !key.value.is_string() { return false; }
                     name = key.value;
                 }
                 let id = field(plan, h, s.stack.pop(), name);
@@ -313,7 +360,7 @@ fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: 
             opcode::StrictEq, opcode::LooseEq, opcode::Lt, opcode::Le, opcode::Gt, opcode::Ge,
             opcode::CompareLt, opcode::CompareLe, opcode::CompareGt, opcode::CompareGe => {
                 let y = s.stack.pop(); let x = s.stack.pop();
-                let z = binary_step(plan, ins.code, x, y);
+                let z = binary_step(plan, h, ins.code, x, y);
                 if z < 0 { return false; }
                 s.stack.push(z);
             },
@@ -341,7 +388,13 @@ fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: 
                 if base < frame.operands { return false; }
                 let target_row = s.stack[first - 1];
                 let this_row = if method { s.stack[base] } else { s.missing };
-                if !push_frame(plan, s, h, target_row, this_row, s.stack[first..], base) { return false; }
+                let target_value = plan.rows[target_row].value;
+                if method && target_value.is_object() && target_value.id() < h.nodes.len && source::node(h, target_value.id()).kind == node_kind::Builtin &&
+                    source::builtin_of(h, target_value.id()) == source::Builtin.FunctionPrototypeCall {
+                    plan.code.push(Step { action: Action.CheckCall, left: target_row });
+                    let recv = if a == 0 { s.missing } else { s.stack[first] };
+                    if !push_frame(plan, s, h, this_row, recv, s.stack[(if a == 0 { first } else { first + 1 })..], base) { return false; }
+                } else if !push_frame(plan, s, h, target_row, this_row, s.stack[first..], base) { return false; }
                 s.stack.resize(base);
             },
             opcode::Return => {
