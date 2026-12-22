@@ -2886,7 +2886,10 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
 // `typeof v` (Typeof, ECMAScript TypeofOperator): closures, built-in
 // functions, bound functions and proxies of callable targets are "function", every other
 // object "object".
-fn type_name(heap: Heap&, v: Value) -> Value {
+fn type_spelling(heap: const Heap&, v: Value) -> const u8[:] {
     let t: i64 = match v.parts() { Undefined => 0, Null => 1, Bool => 2, Number => 3, String => 4, Symbol => 5, BigInt => 6, Object x => if node(heap, x.o).kind == node_kind::Closure || node(heap, x.o).kind == node_kind::Builtin || node(heap, x.o).kind == node_kind::BoundFunction || node(heap, x.o).kind == node_kind::Proxy && proxy_callable(heap, v) { 7 } else { 1 }, _ => 1 };
-    return key_named(heap, TYPE_NAMES[t].text);
+    return TYPE_NAMES[t].text;
+}
+fn type_name(heap: Heap&, v: Value) -> Value {
+    return key_named(heap, type_spelling(heap, v));
 }

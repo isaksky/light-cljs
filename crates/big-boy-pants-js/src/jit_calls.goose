@@ -14,16 +14,28 @@ extern fn enter_call(address: u64, bank: u64&, nodes: const u8&, values: const u
 let hot_call = 512;
 let call_disabled = 65535;
 
+// A host may reuse a backend across slices. Never take a page that
+// folded a service body or an uncharged lookup under different limits,
+// or that depended on another realm's constants and shapes.
+inline fn prepare_dispatch(c: jit::Cache&, job: const Job&, unlimited: bool) {
+    let h .= job.heap;
+    let cached = h.shape_sites_cache.len == shape_sites && h.dictionary_sites.len == shape_sites;
+    if c.realm != h.identity || c.unlimited != unlimited || c.cached != cached || job.floor.strings < c.string_floor {
+        if c.functions.len != 0 || c.fragments.len != 0 { jit::drop_calls(c); }
+        c.realm = h.identity; c.unlimited = unlimited; c.cached = cached;
+    }
+    c.string_floor = job.floor.strings;
+}
 fn compile_call(c: jit::Cache&, heap: const Heap&, fid: i64, target: Value, receiver: Value, args: const Value[:]) -> i64 {
     if c.functions.len >= jit::call_entries { return -1; }
     var p = calls::Plan {};
-    if !calls::record(p, heap, target, receiver, args) || p.cost < 3 { return -1; }
+    if !calls::record(p, heap, target, receiver, args) || p.required_strings > c.string_floor || p.cost < 3 { return -1; }
     var e = calls::Emitter { arm: c.arm };
     if !calls::lower(e, p, min(c.page_size, 4096)) { return -1; }
     // Separate guards and machine bytes from per-function accounting.
     // Repeated predicates in emitted namespaces often generate one leaf.
-    var entry = jit::CallPage { address: 0, function: fid, argc: args.len, steps: p.cost, work: p.work,
-        nested: p.calls - 1, reads: p.reads, constants: heap.constants.len };
+    var entry = jit::CallPage { address: 0, function: fid, argc: args.len, steps: p.cost, work: p.work - p.variable_work,
+        nested: p.calls - 1, reads: p.reads, constants: heap.constants.len, dense: p.dense, types: p.types };
     let remaining = c.call_spare - jit::memory(c) - bytes_of([entry]).len;
     if remaining < 0 { return -1; }
     var address: u64 = 0;
@@ -69,8 +81,8 @@ fn prepared_call(cache: jit::Cache&, owner: Job&, target: Value, receiver: Value
     }
     let p .= c.functions[page];
     // The caller settles the instructions immediately. Work must also
-    // cover the locals and arguments of every recorded activation.
-    if left < p.steps || h.limits.work - h.work < p.steps + p.work { return 0; }
+    // cover every activation and charged operation on this path.
+    if left < p.steps { return 0; }
     // A recorded path has at most max_rows virtual locals, max_rows
     // operands and max_args saved arguments per inlined activation.
     let extra = 2 * calls::max_rows + calls::max_frames * calls::max_args;
@@ -78,6 +90,13 @@ fn prepared_call(cache: jit::Cache&, owner: Job&, target: Value, receiver: Value
         h.constants.len == 0 || h.values.len == 0 || job.frames.len + calls::max_frames >= h.limits.frames ||
         job.locals.len + job.operands.len + extra >= h.limits.stack { return 0; }
 
+    var work = p.work;
+    if p.types.count != 0 {
+        let extra_work = calls::spelling_work(h, job.operands[first + p.types.input - 2]);
+        if extra_work < 0 { return 0; }
+        work += extra_work * p.types.count;
+    }
+    if h.limits.work - h.work < p.steps + work || p.dense && !clean_indices(h) { return 0; }
     c.arguments[0] = target.word; c.arguments[1] = receiver.word;
     for i in p.argc { c.arguments[i + 2] = job.operands[first + i].word; }
     if enter_call(p.address, c.arguments[0], bytes_of(h.nodes)[0], bytes_of(h.values)[0], bytes_of(h.constants)[0], h.nodes.len, h.values.len) == 0 {
@@ -86,10 +105,10 @@ fn prepared_call(cache: jit::Cache&, owner: Job&, target: Value, receiver: Value
         return 0;
     }
     let result = Value { word: c.arguments[0] };
-    if c.verify { verify_call(h, target, receiver, job.operands[first..], result, p.steps, p.work); }
+    if c.verify { verify_call(h, target, receiver, job.operands[first..], result, p.steps, work); }
     p.hits += 1; c.call_hits += 1; c.call_steps += p.steps;
     c.call_reads += p.reads; c.call_inlined += p.nested;
-    h.work += p.work;
+    h.work += work;
     job.operands.resize(base); job.operands.push(result);
     return p.steps;
 }
