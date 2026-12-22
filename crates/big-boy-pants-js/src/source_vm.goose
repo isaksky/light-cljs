@@ -6009,6 +6009,11 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                     // A dense run read neither charges nor faults.
                     if i >= 0 && dense_access(job, object) { job.operands.pop(); job.operands.pop(); let e, found = own_element(heap, object, i); job.operands.push(e); }
                     else if object_hit(job, object, i) { job.operands.pop(); job.operands.pop(); job.operands.push(slot(heap, node(heap, object.id()).start + i)); }
+                    else if i >= 0 && direct_number_view(job, object) {
+                        let view .= node(heap, object.id());
+                        job.operands.pop();
+                        job.operands[last - 1] = if i < view_count(view) { number(view_number(heap, view, i)) } else { Value.Undefined };
+                    }
                     // An object key: ToPropertyKey (ToPrimitive with hint
                     // string) in a Convert frame, then this instruction runs
                     // again (light-cljs-828), as in the arms below.
@@ -6039,6 +6044,10 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                     let value = job.operands.pop(); let v = job.operands.pop(); let object = job.operands[job.operands.len - 1]; let i = number_index(v);
                     if i >= 0 && dense_access(job, object) && writable(job, object.id()) { job.operands.pop(); if valid(heap, value) { set_element(heap, object, i, value); } job.operands.push(value); }
                     else if object_hit(job, object, i) && writable(job, object.id()) { job.operands.pop(); if valid(heap, value) { set_slot(heap, node(heap, object.id()).start + i, value); } job.operands.push(value); }
+                    else if i >= 0 && value.is_number() && direct_number_view(job, object) && writable(job, object.id()) && writable(job, node(heap, object.id()).value.id()) {
+                        view_store(heap, node(heap, object.id()), i, value);
+                        job.operands[job.operands.len - 1] = value;
+                    }
                     else { let k = key(heap, v); set_property(job, value, k, false, s.strict || f.strict); }
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
@@ -7740,6 +7749,14 @@ fn dense(job: Job&, object: Value) -> bool {
     let heap .= job.heap;
     if !object.is_object() || !valid(heap, object) || object.id() < job.protected_nodes || node(heap, object.id()).kind != node_kind::Array || node(heap, object.id()).non_extensible || node(heap, object.id()).function != 0 || !node(heap, object.id()).proto().is_hole() { return false; }
     return !(job.root_receiver.is_object() && object == job.root_receiver);
+}
+// Integer-indexed exotic objects stop lookup even for missing indices.
+// A Number element never allocates or invokes a coercion hook on a read.
+// Keep key construction and its charges in metered sessions.
+inline fn direct_number_view(job: const Job&, v: Value) -> bool {
+    if !job.inline_calls || !v.is_object() || v.id() < job.protected_nodes || v.id() >= job.heap.nodes.len || v == job.root_receiver { return false; }
+    let n .= node(job.heap, v.id());
+    return typed(n) && !big_view(n.function);
 }
 // An unprotected ordinary object other than the compiler roots object with
 // an element i (light-cljs-804): element opcodes read and write that element

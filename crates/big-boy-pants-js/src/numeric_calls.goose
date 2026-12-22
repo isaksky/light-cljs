@@ -2,6 +2,7 @@ import std;
 import math;
 import .source_vm;
 import .numeric_loop;
+import .buffers;
 import .export_schema;
 import .realm;
 
@@ -231,6 +232,16 @@ fn inline_index(t: NumericTrace&, r: Recorder&, h: const Heap&) -> bool {
     let k = r.stack.pop(); let ref = r.types[r.stack.pop()].object;
     if !ref.is_object() || r.types[k].kind != LoopType.Number { return false; }
     let row .= node(h, ref.id());
+    // A trace can write only ordinary objects and dense JS arrays.
+    // Even overlapping views cannot change while this trace runs.
+    if typed(row) && !big_view(row.function) {
+        let count = view_count(row); let x = t.regs[k];
+        if !(x >= 0 && x < count) || x != trunc(x) { return false; }
+        let reg = loop_reg(t, r, view_number(h, row, x as i64));
+        t.code.push(LoopIns { op: LoopOp.ViewRead, a: k, b: ref.id(), bound: count, out: reg });
+        r.stack.push(reg);
+        return true;
+    }
     if row.kind != node_kind::Array || row.initialized || !inline_array(r, t, ref.id()) { return false; }
     let bound = min(row.length, row.count);
     let x = t.regs[k];
@@ -241,6 +252,19 @@ fn inline_index(t: NumericTrace&, r: Recorder&, h: const Heap&) -> bool {
     t.code.push(LoopIns { op: LoopOp.Element, a: k, b: row.start, bound: bound, out: reg });
     r.stack.push(reg);
     return true;
+}
+// Typed array length is an inherited getter. Require the original
+// accessor and prove neither the view nor its concrete prototype shadows it.
+fn inline_view_length(t: NumericTrace&, r: Recorder&, h: const Heap&, v: Value, key: Value) -> bool {
+    let n .= node(h, v.id());
+    let name = trace_key(h, key);
+    if !typed(n) || !name.is_string() || name != find_key(h, "length") || n.initialized || !trace_field(h, v.id(), name).is_hole() { return false; }
+    let proto = view_prototype_row(n.function);
+    if prototype(h, v.id()) != object(proto) || node(h, proto).initialized || !trace_field(h, proto, name).is_hole() ||
+        prototype(h, proto) != object(typed_prototype_row()) { return false; }
+    let field = trace_field(h, typed_prototype_row(), name);
+    if !field.is_accessor() || pair(h, field).get != object(realm_function_row(Builtin.TypedLength)) { return false; }
+    return inline_push(t, r, number(view_count(n)));
 }
 fn inline_array_member(t: NumericTrace&, r: Recorder&, h: const Heap&, value: Value, key: Value) -> bool {
     let row .= node(h, value.id());
@@ -404,6 +428,8 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
                     let reg = loop_reg(t, r, t.regs[a]); r.stack.push(reg);
                 } else if r.types[a].object.is_object() && node(h, r.types[a].object.id()).kind == node_kind::Array {
                     if !inline_array_member(t, r, h, r.types[a].object, key) { return false; }
+                } else if r.types[a].object.is_object() && node(h, r.types[a].object.id()).kind == node_kind::BinaryView {
+                    if !inline_view_length(t, r, h, r.types[a].object, key) { return false; }
                 } else if !inline_member(t, r, h, r.types[a].object, key) { return false; }
             },
             GetIndexed => { if !inline_index(t, r, h) { return false; } },
@@ -500,7 +526,7 @@ fn fold_invariants(t: NumericTrace&) {
     for i in t.code.len {
         let op = t.code[i];
         let test = op.op == LoopOp.GuardTrue || op.op == LoopOp.GuardFalse;
-        let variable = dynamic[op.a] || op.op == LoopOp.Select && dynamic[op.bound] || !test && op.op != LoopOp.Not && op.op != LoopOp.Element && dynamic[op.b];
+        let variable = dynamic[op.a] || op.op == LoopOp.Select && dynamic[op.bound] || !test && op.op != LoopOp.Not && op.op != LoopOp.Element && op.op != LoopOp.ViewRead && dynamic[op.b];
         if !test { dynamic[op.out] = variable; }
         if variable { t.code[kept] = op; kept += 1; }
     }

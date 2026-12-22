@@ -45,6 +45,9 @@
    [:jit-indexed
     "(let [xs #js [1 2 3 4 5 6 7 8]] (loop [i 0 s 0] (if (< i 10000000) (recur (inc i) (+ s (aget xs (bit-and i 7)))) s)))"
     45000000]
+   [:jit-typed
+    "(let [xs (js/Int32Array. #js [1 -2 3 4 5 6 7 8])] (loop [i 0 s 0] (if (< i 10000000) (recur (inc i) (+ s (aget xs (bit-and i 7)))) s)))"
+    40000000]
    [:jit-bits
     "(loop [i 0 s 0] (if (< i 10000000) (recur (inc i) (bit-or (+ (- (bit-shift-left s 5) s) (bit-and i 255)) 0)) s))"
     1307953984]
