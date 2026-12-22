@@ -22,7 +22,8 @@ struct Binding { id: i64, generation: i64, value: source::Value }
 // Version 10 moves compiler source spans to the location table, end 27.
 // Version 11 shares ordinary property slots with the node payload.
 // Version 12 uses narrow links for prototypes and metadata.
-let VERSION: i64 = 12;
+// Version 13 stores a form's source links in the node's kind-specific fields.
+let VERSION: i64 = 13;
 struct Header {
     version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
     ends:    i64[28] = [0; 28], buffer_end: i64 = 0, limits: source::Limits = source::Limits {},
@@ -257,6 +258,7 @@ fn key_runs<T>(s: const T&, c: Control&) -> bool {
             continue;
         }
         if !record_run(n) && (n.key_count != 0 || n.key_capacity != 0) { return reject(c, Error.Link); }
+        if source::form_storage(n.kind) { continue; }
         if !range(n.keys, n.key_capacity, s.properties.len) { return reject(c, Error.Link); }
         for row in n.keys..(n.keys + n.key_capacity) { if used[row] { return reject(c, Error.Link); } used[row] = true; }
         for row in n.keys..(n.keys + n.key_capacity) {
@@ -1216,11 +1218,11 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         // A Date (light-cljs-940, source::node_kind::Date) holds a time value
         // TimeClip gives and no element run; one the form bridge imported
         // (light-cljs-963) also the time value it came with.
-        if n.kind == node_kind::Date && (!n.value.is_number() || !source::valid_time_value(n.value.num()) || n.count != 0 || n.start != 0 || n.length != 0 || n.function != 0 || !n.namespace_value.is_null() && !(n.namespace_value.is_number() && source::valid_time_value(n.namespace_value.num()))) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Date && (!n.value.is_number() || !source::valid_time_value(n.value.num()) || n.count != 0 || n.function != 0 || !n.namespace_value.is_null() && !(n.namespace_value.is_number() && source::valid_time_value(n.namespace_value.num()))) { return reject(c, Error.Link); }
         // A RegExp (light-cljs-932, source::node_kind::RegExp) names a compiled
         // program of the code's and holds its pattern text, a string, and
         // no element run.
-        if n.kind == node_kind::RegExp && (n.function >= s.patterns.len || s.patterns[n.function].failure != regexp_failure::None || !n.value.is_string() || n.count != 0 || n.start != 0 || n.length != 0 || n.initialized && !n.namespace_value.is_undefined()) { return reject(c, Error.Link); }
+        if n.kind == node_kind::RegExp && (n.function >= s.patterns.len || s.patterns[n.function].failure != regexp_failure::None || !n.value.is_string() || n.count != 0 || n.initialized && !n.namespace_value.is_undefined()) { return reject(c, Error.Link); }
         // A shareable regex value (light-cljs-935) keeps its layout.
         if n.kind == node_kind::RegExp && n.immutable && !shared_regexp_layout(s, n) { return reject(c, Error.Link); }
         // A struct type (light-cljs-920, source::node_kind::StructType) is
@@ -1293,7 +1295,7 @@ fn validate<T>(s: const T&, c: Control&) -> bool {
         let first = local > 0 && n.kind != node_kind::RegExp;
         let second = local > 1 || local > 0 && n.kind == node_kind::RegExp;
         if !(if first { slot_value(s, n.value) } else { value(s, n.value) }) ||
-            !(if second { slot_value(s, n.namespace_value) } else { value(s, n.namespace_value) }) || !value(s, n.metadata()) || n.location != source::no_row() && n.location >= s.locations.len || n.origin < -1 || !n.proto().is_hole() && !n.proto().is_null() && (!n.proto().is_object() || !value(s, n.proto())) { return reject(c, Error.Link); }
+            !(if second { slot_value(s, n.namespace_value) } else { value(s, n.namespace_value) }) || !value(s, n.metadata()) || n.site_row() != source::no_row() && n.site_row() >= s.locations.len || n.form_origin() > 2147483647 || !n.proto().is_hole() && !n.proto().is_null() && (!n.proto().is_object() || !value(s, n.proto())) { return reject(c, Error.Link); }
         has_memo = has_memo || shaped(n) && n.key_capacity > 0 || n.kind == node_kind::ArgumentMap && n.count > 0 || n.kind == node_kind::Collection && n.count > 0;
         if !argument_links(s, n, row, c) { return reject(c, Error.Link); }
         // A closure's value is its home object (light-cljs-888), if any.

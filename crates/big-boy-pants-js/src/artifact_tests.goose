@@ -15,8 +15,8 @@ fn produce(base: const snapshot::Snapshot&, which: i64, c: artifact::Control&) -
     let produced = snapshot_test::factory(heap, roots[which].value.num() as i64, roots[0].value); heap.producer_count += 1;
     let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, immutable: true, value: source::number(40 + which) });
     let closure = source::closure(heap, roots[4].value.num() as i64, [cell]);
-    let x = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(1), origin: 70 });
-    let y = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(1), origin: 71 });
+    let x = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(1) }, 70));
+    let y = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(1) }, 71));
     let root = source::form_collection(heap, node_kind::Vector, [produced, roots[5].value, closure, x, y, x]);
     let a = artifact::export_graph(heap, base, imports, root, which, 1, c); assert(c.error == artifact::Error.None); return copy(a);
 }
@@ -76,8 +76,8 @@ thread_fn join_order(base: snapshot::Snapshot, a: artifact::Artifact, b: artifac
         var dc = artifact::Control {}; let joined = artifact::import_graph(diamond, base, heap, imports, dc); assert(dc.error == artifact::Error.None);
         assert(source::form_nth(heap, joined, 0).id() == left.id() && source::form_nth(heap, joined, 2).id() == left.id() && source::form_nth(heap, joined, 1).id() == right.id());
         { var conflict = copy(a); conflict.version = 2; reject_import(conflict, base, heap, imports, artifact::Error.Conflict); }
-        { var conflict = copy(a); conflict.nodes[0].origin = 999; reject_import(conflict, base, heap, imports, artifact::Error.Conflict); }
-        { var conflict = copy(a); conflict.definition = 99; conflict.nodes[0].origin = 999; reject_import(conflict, base, heap, imports, artifact::Error.Conflict); }
+        { var conflict = copy(a); conflict.nodes[0].set_form_origin(999); reject_import(conflict, base, heap, imports, artifact::Error.Conflict); }
+        { var conflict = copy(a); conflict.definition = 99; conflict.nodes[0].set_form_origin(999); reject_import(conflict, base, heap, imports, artifact::Error.Conflict); }
         { var conflict = copy(a); conflict.base += 100; reject_import(conflict, base, heap, imports, artifact::Error.Context); }
         print("artifact join order=", reverse, " import-nodes=", ca.copied_nodes + cb.copied_nodes, " import-bytes=", ca.copied_bytes + cb.copied_bytes, " staged-bytes=", ca.staged_bytes + cb.staged_bytes, " import-ns=", ca.import_ns + cb.import_ns, " diamond-bytes=", dc.copied_bytes, " diamond-ns=", dc.import_ns);
     }
@@ -132,7 +132,7 @@ thread_fn invalid(base: snapshot::Snapshot, a: artifact::Artifact) {
             5 => { bad.keys[1] = bad.keys[0]; },
             6 => { bad.nodes[0].meta_link = source::object_link(bad.nodes.len); },
             7 => { bad.nodes[0].start = 4294967295; },
-            8 => { bad.nodes[0].location = bad.locations.len as u32; },
+            8 => { bad.nodes[0].set_site_row(bad.locations.len as u32); },
             9 => { bad.nodes[0].count = 4294967295; },
             10 => { bad.keys[0].arena = base.header.checkpoint; bad.keys[0].slot = 0; },
             11 => { bad.version = 0; },
@@ -287,8 +287,8 @@ thread_fn provenance_consumer(base: snapshot::Snapshot, a: artifact::Artifact, i
         let v = artifact::import_graph(a, base, heap, imports, c); assert(c.error == artifact::Error.None);
         let x = source::form_nth(heap, v, 0); let y = source::form_nth(heap, v, 1);
         assert(x.id() != y.id() && x.id() == source::form_nth(heap, v, 2).id() && source::form_equal(heap, x, y));
-        assert(source::node(heap, x.id()).origin == 10 && source::node(heap, y.id()).origin == 11 && source::location(heap.locations, source::node(heap, y.id()).location).start == 4);
-        assert(source::location(heap.locations, source::node(heap, x.id()).location).source == source::location(heap.locations, source::node(heap, y.id()).location).source);
+        assert(source::node(heap, x.id()).form_origin() == 10 && source::node(heap, y.id()).form_origin() == 11 && source::location(heap.locations, source::node(heap, y.id()).site_row()).start == 4);
+        assert(source::location(heap.locations, source::node(heap, x.id()).site_row()).source == source::location(heap.locations, source::node(heap, y.id()).site_row()).source);
         let text = source::form_value(heap, source::form_nth(heap, v, 3)); assert(source::utf16(heap, text) == [0xD83D as u16, 0xDE00, 0xD800]);
         let name = source::node(heap, source::form_nth(heap, v, 4).id()); assert(source::node(heap, name.metadata().id()).kind == node_kind::Map && source::utf16(heap, name.namespace_value) == ['n' as u16, 's']);
         var bc = bridge::Control {}; assert(bridge::export_graph(heap, [v], result, bc));
@@ -371,7 +371,7 @@ thread_fn signature_budgets(base: snapshot::Snapshot) {
     var units:  u16[>..]           = []; units.resize(256, 'x');
     var values: source::Value[>..] = []; values.resize(16, source::Value.String { s: 0 });
     let strings: source::Str[]         = [source::Str { start: 0, len: units.len as u32 }];
-    let nodes:   source::Node[]        = [source::Node { kind: node_kind::Vector, count: values.len as u32, location: 0 }];
+    let nodes:   source::Node[]        = [source::sourced(source::Node { kind: node_kind::Vector, count: values.len as u32 }, -1, 0)];
     let keys:    artifact::Key[]       = [artifact::Key { arena: source::reserve_identity(), slot: 0 }];
     let sources: source::SourceRange[] = [source::SourceRange { start: 0, count: 3 }];
     let a = artifact::Artifact { base: base.header.checkpoint, definition: 47, root: source::object(0), keys: keys[..], nodes: nodes[..], values: values[..], units: units[..], strings: copy(strings), bytes: "src", sources: sources[..], locations: [source::Location { source: 0, end: 3 }] };
@@ -428,8 +428,8 @@ thread_fn base_image() {
     var getter = source::Code {}; getter.functions.push(source::Function { start: 0, count: 3, constants: 0, children: 0, params: 0, locals: 0, captures: 1, strict: true });
     for op, i in [opcode::GetCapture, opcode::CellGet, opcode::Return] { getter.ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); } getter.valid = true; let read = source::append_code(code, getter);
     getter.functions[0].captures = 2; assert(source::append_code(code, getter) == read + 1);
-    assert(source::initialize(heap)); let rt = source::boot_runtime(heap); let shared = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(9), origin: 90 });
-    let named = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::text(heap, "x"), origin: 91 });
+    assert(source::initialize(heap)); let rt = source::boot_runtime(heap); let shared = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(9) }, 90));
+    let named = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::text(heap, "x") }, 91));
     let bindings: snapshot::Binding[] = [snapshot::Binding { id: 0, generation: 1, value: rt }, snapshot::Binding { id: 1, generation: 1, value: source::number(left) }, snapshot::Binding { id: 2, generation: 1, value: source::number(right) }, snapshot::Binding { id: 3, generation: 1, value: source::number(consumer) }, snapshot::Binding { id: 4, generation: 1, value: source::number(read) }, snapshot::Binding { id: 5, generation: 1, value: shared }, snapshot::Binding { id: 6, generation: 1, value: named }];
     var c = snapshot::Control {}; let base = snapshot::capture(heap, bindings, c); assert(c.error == snapshot::Error.None);
     assert(qput(Base { image: copy(base) }));

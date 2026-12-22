@@ -212,8 +212,10 @@ fn plain(v: Value) -> Plain {
 fn plain_bytes(v: Value, out: u8[>..]&) { out.append(bytes_of([plain(v)])); }
 // Bit-exact value identity: NaN equals itself, -0 differs from +0.
 fn same_bits(a: Value, b: Value) -> bool { return bytes_of([plain(a)]) == bytes_of([plain(b)]); }
-fn plain_bytes(n: Node, out: u8[>..]&) {
-    out.append(bytes_of([n.kind as i64, n.function, n.start, n.count, n.keys, n.key_count, n.key_capacity, n.length, n.origin, n.location, n.shape])); out.append(bytes_of([n.initialized, n.immutable, n.non_extensible]));
+fn plain_bytes(node: Node, out: u8[>..]&) {
+    // Keep the canonical fields independent of their in-memory representation.
+    let n = sourced(node, -1);
+    out.append(bytes_of([n.kind as i64, n.function, n.start, n.count, n.keys, n.key_count, n.key_capacity, n.length, node.form_origin(), node.site_row(), n.shape])); out.append(bytes_of([n.initialized, n.immutable, n.non_extensible]));
     plain_bytes(n.value, out); plain_bytes(n.namespace_value, out); plain_bytes(n.metadata(), out); plain_bytes(n.proto(), out);
 }
 let native_code_base::CollectionForEach = -15001;
@@ -726,10 +728,49 @@ checkfree inline fn unpack_link(link: NodeLink) -> Value {
 checkfree inline fn proto(n: const Node&) -> Value { return unpack_link(n.parent_link); }
 checkfree inline fn metadata(n: const Node&) -> Value { return unpack_link(n.meta_link); }
 
-struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, meta_link: NodeLink = NodeLink.Undefined, origin: i32 = -1, location: u32 = 4294967295, shape: u32 = 0, parent_link: NodeLink = NodeLink.Empty }
+struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, meta_link: NodeLink = NodeLink.Undefined, shape: u32 = 0, parent_link: NodeLink = NodeLink.Empty }
+// The form graph's identity and location are independent. A derived form
+// can forget its token while keeping its source span. Both links are
+// optional and stored one-based, so new nodes need no special setup.
+// The node kind selects disjoint storage. Form values have neither a
+// JavaScript function nor named properties. Date and RegExp literals have
+// properties but no element run or length. Ordinary JavaScript objects
+// therefore pay no space for compiler provenance.
+inline fn form_storage(kind: i64) -> bool { return kind >= node_kind::List && kind <= node_kind::Scalar; }
+inline fn literal_storage(kind: i64) -> bool { return kind == node_kind::Date || kind == node_kind::RegExp; }
+inline fn form_origin(n: const Node&) -> i64 {
+    let raw: i64 = if form_storage(n.kind) { n.function } else if literal_storage(n.kind) { n.start } else { 0 };
+    return raw - 1;
+}
+inline fn site_row(n: const Node&) -> u32 {
+    let raw = if form_storage(n.kind) { n.keys } else if literal_storage(n.kind) { n.length } else { 0 as u32 };
+    return if raw == 0 { no_row() } else { raw - 1 };
+}
+fn set_site_row(n: Node&, row: u32) {
+    let raw: u32 = if row == no_row() { 0 } else { row + 1 };
+    if form_storage(n.kind) { n.keys = raw; }
+    else if literal_storage(n.kind) { n.length = raw; }
+    else { assert(raw == 0); }
+}
+fn set_form_origin(n: Node&, origin: i64) {
+    assert(origin >= -1 && origin <= 2147483647);
+    let raw = (origin + 1) as u32;
+    if form_storage(n.kind) { n.function = raw; }
+    else if literal_storage(n.kind) { n.start = raw; }
+    else { assert(raw == 0); }
+}
+fn sourced(n: Node, origin: i64, row: u32 = 4294967295) -> Node {
+    var m = n; set_form_origin(m, origin); set_site_row(m, row);
+    return m;
+}
+
+// Transfer formats for closed values require no property storage or prototype.
+fn bare_node(n: const Node&) -> bool {
+    return (form_storage(n.kind) || n.keys == 0) && n.key_count == 0 && n.key_capacity == 0 && n.shape == 0 && n.proto().is_hole();
+}
+
 // Imported forms alone need source spans. The immutable location table
 // shares the source table's lifetime and moves with its owner at publication.
-// JS objects, closures, bindings and arrays reserve just a row reference.
 struct Location { source: u32 = 4294967295, start: u32 = 0, end: u32 = 0 }
 fn location(rows: const Location[:], row: u32) -> Location {
     return if row == no_row() { Location {} } else { rows[row] };
@@ -4127,7 +4168,7 @@ fn route_start(heap: const Heap&, n: const Node&) -> i64 {
 // entry's word in `words` and `hashed` once it has one. False on a fault.
 fn imported_routes(heap: Heap&, n: Node, routes: Value[>..]&, words: u32[>..]&, hashed: bool[>..]&) -> bool {
     routes.clear();
-    if !hash_ordered(n) || n.value.is_object() || n.origin < 0 { return true; }
+    if !hash_ordered(n) || n.value.is_object() || n.form_origin() < 0 { return true; }
     let stride: i64 = if n.kind == node_kind::Map { 2 } else { 1 };
     var changeable: bool[>..] = []; var any = false;
     for i in entry_count(n) {
@@ -4163,7 +4204,7 @@ fn added_routes(heap: Heap&, n: Node, k: Value, out: Value[>..]&) -> bool {
     let at = route_start(heap, n);
     let fresh = hash_may_change(heap, k);
     if heap.fault != Fault.None { return false; }
-    if at < 0 && !fresh && n.origin < 0 { return true; }
+    if at < 0 && !fresh && n.form_origin() < 0 { return true; }
     // Every entry's word, for a changeable key's least depth.
     var routes: Value[>..] = []; var words: u32[>..] = []; var hashed: bool[>..] = [];
     if at >= 0 { routes.append(run(heap, at, entries)); } else if !imported_routes(heap, n, routes, words, hashed) { return false; }
@@ -4322,7 +4363,7 @@ fn form_assoc(heap: Heap&, v: Value, k: Value, value: Value) -> Value {
         if !values_fit(heap, n.count + 2) { memory(heap); return Value.Undefined; }
         var pairs: Value[>..] = [];
         pairs.append(run(heap, n.start, n.count)); pairs.push(k); pairs.push(value);
-        var promoted = n; promoted.origin = -1; promoted.length = map_order::Hash; promoted.value = Value.Undefined;
+        var promoted = n; promoted.set_form_origin(-1); promoted.length = map_order::Hash; promoted.value = Value.Undefined;
         let made = form_construct(heap, node_kind::Map, pairs, promoted);
         return if heap.fault != Fault.None { Value.Undefined } else { with_routes(heap, made) };
     }
@@ -4346,7 +4387,7 @@ fn form_assoc(heap: Heap&, v: Value, k: Value, value: Value) -> Value {
         for child in run(heap, n.start, n.count) { if !valid(heap, child) { return Value.Undefined; } }
         if kind == node_kind::Map && !valid(heap, k) { return Value.Undefined; } if !valid(heap, value) { return Value.Undefined; }
     }
-    var made = n; made.kind = kind as i8; made.origin = -1;
+    var made = n; made.kind = kind as i8; made.set_form_origin(-1);
     if route_rows > 0 { made.value = form_collection(heap, node_kind::Vector, routes); if heap.fault != Fault.None { return Value.Undefined; } }
     made.start = heap.values.len as u32; made.count = count;
     if kind == node_kind::Vector { made.length = vector_flavor::Plain; }
@@ -4380,7 +4421,7 @@ fn form_conj(heap: Heap&, v: Value, value: Value) -> Value {
             if !values_fit(heap, n.count + 1) { memory(heap); return Value.Undefined; }
             var members: Value[>..] = [];
             members.append(run(heap, n.start, n.count)); members.push(value);
-            var promoted = n; promoted.origin = -1; promoted.length = map_order::Hash; promoted.value = Value.Undefined;
+            var promoted = n; promoted.set_form_origin(-1); promoted.length = map_order::Hash; promoted.value = Value.Undefined;
             let made = form_construct(heap, node_kind::Set, members, promoted);
             return if heap.fault != Fault.None { Value.Undefined } else { with_routes(heap, made) };
         }
@@ -4397,7 +4438,7 @@ fn form_conj(heap: Heap&, v: Value, value: Value) -> Value {
     for child in run(heap, n.start, n.count) { if !valid(heap, child) { return Value.Undefined; } }
     if kind != node_kind::List && !valid(heap, value) { return Value.Undefined; }
     // A sequence's conj is a new list, without the sequence's metadata.
-    var made = if found == node_kind::Concat { Node { kind: node_kind::List } } else { n }; made.kind = kind as i8; made.origin = -1;
+    var made = if found == node_kind::Concat { Node { kind: node_kind::List } } else { n }; made.kind = kind as i8; made.set_form_origin(-1);
     if route_rows > 0 { made.value = form_collection(heap, node_kind::Vector, routes); if heap.fault != Fault.None { return Value.Undefined; } }
     made.start = heap.values.len as u32; made.count = count;
     if kind == node_kind::Vector { made.length = vector_flavor::Plain; }
@@ -4776,7 +4817,7 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         form_op::Meta, form_op::CljMeta => { return if a.is_object() && !node(heap, a.id()).metadata().is_undefined() && !has_private(heap, a) { node(heap, a.id()).metadata() } else { nil() }; },
         form_op::WithMeta, form_op::CljWithMeta => {
             if record_value(heap, a) { return record_with_meta(heap, form_value(heap, a), args[1]); }
-            let kind = form_kind(heap, a); let meta = form_value(heap, args[1]); if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || (meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map) { heap.fault = Fault.TypeError; return Value.Undefined; } var n = node(heap, a.id()); n.meta_link = compact_link(if meta.tag() <= value_tag::Null { Value.Undefined } else { args[1] }); if n.kind == node_kind::Map || n.kind == node_kind::Set { n.value = kept_routes(heap, n); if heap.fault != Fault.None { return Value.Undefined; } } n.origin = -1; if n.kind == node_kind::Vector { n.length = vector_flavor::Plain; } return allocate(heap, n); },
+            let kind = form_kind(heap, a); let meta = form_value(heap, args[1]); if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || (meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map) { heap.fault = Fault.TypeError; return Value.Undefined; } var n = node(heap, a.id()); n.meta_link = compact_link(if meta.tag() <= value_tag::Null { Value.Undefined } else { args[1] }); if n.kind == node_kind::Map || n.kind == node_kind::Set { n.value = kept_routes(heap, n); if heap.fault != Fault.None { return Value.Undefined; } } n.set_form_origin(-1); if n.kind == node_kind::Vector { n.length = vector_flavor::Plain; } return allocate(heap, n); },
         form_op::Value => { return form_value(heap, a); },
         form_op::CljTruth => { let v = form_value(heap, a); return boolean(v.tag() > value_tag::Null && !(v.is_bool() && !v.flag())); },
         form_op::CljSeq, form_op::CljRest, form_op::CljNext => {
@@ -4986,7 +5027,7 @@ fn native_value(heap: Heap&, id: i64, args: const Value[:]) -> Value {
     if id == 3 && args.len == 1 {
         let kind = form_kind(heap, args[0]);
         // A map entry is an ordinary vector again (light-cljs-918).
-        if kind == node_kind::Vector { if node(heap, args[0].id()).length != vector_flavor::MapEntry { return args[0]; } var plain = node(heap, args[0].id()); plain.length = vector_flavor::Plain; plain.origin = -1; return allocate(heap, plain); }
+        if kind == node_kind::Vector { if node(heap, args[0].id()).length != vector_flavor::MapEntry { return args[0]; } var plain = node(heap, args[0].id()); plain.length = vector_flavor::Plain; plain.set_form_origin(-1); return allocate(heap, plain); }
         if kind == node_kind::List || kind == node_kind::Concat { let n = node(heap, args[0].id()); return form_collection(heap, node_kind::Vector, run(heap, n.start, n.count)); }
         // A map's entries, a set's members (in traversal order, as the
         // V8 build's `into` takes them) or a string's units (light-cljs-918).

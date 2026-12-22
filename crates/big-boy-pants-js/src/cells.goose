@@ -255,7 +255,7 @@ fn callable_unshareable(heap: Heap&, roots: const Value[:], atoms: i64[>..]&, cl
         // its prototype and shape are the realm's.
         if shared_regexp_node(n) { work.push(n.value); continue; }
         if n.kind == node_kind::Object || n.kind == node_kind::Array || n.kind > node_kind::Concat && n.kind != node_kind::Atom && n.kind != node_kind::Cell && n.kind != node_kind::Delay && !source::shared_struct(n) { return "a mutable JavaScript object"; }
-        if n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.proto().is_hole() { return if n.kind == node_kind::Closure { "a function with properties (a mutable JavaScript object)" } else { "a mutable JavaScript object" }; }
+        if !source::bare_node(n) { return if n.kind == node_kind::Closure { "a function with properties (a mutable JavaScript object)" } else { "a mutable JavaScript object" }; }
         if n.kind == node_kind::Atom || n.kind == node_kind::Delay { atoms.push(v.id()); }
         if n.kind == node_kind::Closure { closures.push(v.id()); }
         work.push(n.value); work.push(n.namespace_value); work.push(n.metadata());

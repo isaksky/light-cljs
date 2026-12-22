@@ -102,7 +102,7 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
             12 => { bad.header.work = bad.header.limits.work + 1; }, 13 => { bad.children[0] = bad.functions.len as u32; },
             14 => { bad.ops[0].depth = 1; }, 15 => { bad.nodes[0].kind = node_kind::Error; }, 16 => { bad.header.ends[13] += 1; },
             17 => { bad.header.base = 2147483648; },
-            18 => { bad.code_bytes[0] = 255; }, 19 => { bad.nodes[bad.bindings[7].value.id()].location = bad.locations.len as u32; },
+            18 => { bad.code_bytes[0] = 255; }, 19 => { bad.nodes[bad.bindings[7].value.id()].set_site_row(bad.locations.len as u32); },
             20 => { bad.ops[0].arg = 4294967295; }, 21 => { bad.values[0] = source::Value.Symbol { s: 99 }; }, 22 => { bad.header.checkpoint = 0; },
             23 => { bad.header.limits.nodes = -1; }, 24 => { bad.nodes[0].meta_link = source::compact_link(bad.bindings[5].value); }, 25 => { bad.nodes[bad.header.global.id()].keys = 4294967295; },
             26 => { bad.header.call_method = source::object(bad.nodes.len); }, 27 => { bad.header.call_method = bad.header.global; },
@@ -3760,8 +3760,8 @@ thread_fn assembly_parent() {
     defer { heap_program::finish(); }
     var code = source::Code {}; snapshot_test::append(code, embed_file("../corpus/serial/calls.gsp"));
     var heap = source::Heap { code: code }; assert(source::initialize(heap)); source::boot_runtime(heap);
-    let a = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(7), origin: 2 });
-    let b = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(7), origin: 3 });
+    let a = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(7) }, 2));
+    let b = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(7) }, 3));
     let left = source::form_collection(heap, node_kind::Vector, [a, b, a]); let joined = source::form_concat(heap, [left, left]);
     let array = source::allocate(heap, source::Node { kind: node_kind::Array });
     let length = source::text(heap, "length");
@@ -3972,7 +3972,7 @@ fn source_spans() {
 thread_fn source_span_target(saved: snapshot::Snapshot, id: i64, offset: i64, end: bool) {
     defer { heap_program::finish(); }
     {
-        var bad = copy(saved); let row = bad.nodes[id].location; if end { bad.locations[row].end = offset as u32; } else { bad.locations[row].start = offset as u32; }
+        var bad = copy(saved); let row = bad.nodes[id].site_row(); if end { bad.locations[row].end = offset as u32; } else { bad.locations[row].start = offset as u32; }
         var dest = source::Code {}; var target = source::Heap { code: dest }; var roots: snapshot::Binding[>..] = []; var check = snapshot::Control {};
         assert(!snapshot::restore(bad, dest, target, roots, source::reserve_identity(), check) && check.error == snapshot::Error.Link && roots.len == 0 && target.nodes.len == 0 && !dest.valid);
         var valid = snapshot::Control {}; assert(snapshot::validate(saved, valid));
@@ -3988,9 +3988,9 @@ thread_fn source_span_parent() {
     var c = snapshot::Control {}; let saved = snapshot::capture(heap, [snapshot::Binding { id: 0, generation: 1, value: values[0] }], c); assert(c.error == snapshot::Error.None);
     assert(qput(Saved { image: copy(saved) })); assert(qput(Handle { value: values[0] }));
     var invalid = copy(saved); invalid.bytes[0] = 255; var check = snapshot::Control {}; assert(!snapshot::validate(invalid, check) && check.error == snapshot::Error.Link);
-    var missing = copy(saved); missing.nodes[values[0].id()].location = saved.locations.len as u32;
+    var missing = copy(saved); missing.nodes[values[0].id()].set_site_row(saved.locations.len as u32);
     var absent = snapshot::Control {}; assert(!snapshot::validate(missing, absent) && absent.error == snapshot::Error.Link);
-    var unlinked = copy(saved); unlinked.nodes[values[0].id()].location = source::no_row();
+    var unlinked = copy(saved); unlinked.nodes[values[0].id()].set_site_row(source::no_row());
     unlinked.locations[0].source = unlinked.sources.len as u32;
     var invalid_source = snapshot::Control {}; assert(!snapshot::validate(unlinked, invalid_source) && invalid_source.error == snapshot::Error.Link);
     assert(source::form_value(heap, values[0]).num() == 7 && heap.live_jobs == 0);
@@ -4045,8 +4045,8 @@ thread_fn callable_producer(base: snapshot::Snapshot, identity: bool) {
     if identity { producer.source_ranges.push(source::SourceRange { start: 0, count: 3, identity: 77 }); } else { producer.source_bytes.append("a b"); producer.source_ranges.push(source::SourceRange { start: 0, count: 3 }); }
     let first = source::add_location(producer, source::Location { source: 0, start: 0, end: 1 });
     let second = source::add_location(producer, source::Location { source: 0, start: 2, end: 3 });
-    let one = source::allocate(producer, source::Node { kind: node_kind::Scalar, value: source::number(7), origin: 1, location: first });
-    let two = source::allocate(producer, source::Node { kind: node_kind::Scalar, value: source::number(7), origin: 2, location: second });
+    let one = source::allocate(producer, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(7) }, 1, first));
+    let two = source::allocate(producer, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(7) }, 2, second));
     let marked = source::form_op(producer, form_op::Keyword, [source::nil(), source::text(producer, "marked")]);
     let metadata = source::form_collection(producer, node_kind::Map, [marked, source::boolean(true)]); producer.nodes[one.id()].meta_link = source::compact_link(metadata); producer.nodes[two.id()].meta_link = source::compact_link(metadata);
     let forms = source::form_collection(producer, node_kind::Vector, [one, two, one]);
@@ -4072,7 +4072,7 @@ thread_fn callable_identity(base: snapshot::Snapshot, p: Published) {
     assert(target.locations[existing].source == own_row && target.locations[existing].end == 5);
     assert(check.error == snapshot::Error.None && imported.is_object());
     let result = snapshot_test::invoke(target, imported, []); let x = source::form_nth(target, result, 0); let y = source::form_nth(target, result, 1);
-    let nx = target.locations[target.nodes[x.id()].location]; let ny = target.locations[target.nodes[y.id()].location];
+    let nx = target.locations[target.nodes[x.id()].site_row()]; let ny = target.locations[target.nodes[y.id()].site_row()];
     assert(nx.source == ny.source && nx.source != own_row && nx.start == 0 && nx.end == 1 && ny.start == 2 && ny.end == 3);
     let r = target.source_ranges[nx.source]; assert(r.identity == 77 && r.count == 3 && r.start == 0 && !source::has_text(r));
     let mine = target.source_ranges[own_row]; assert(source::has_text(mine) && target.source_bytes[mine.start..(mine.start + mine.count)] == "(own)" && target.source_bytes.len == 5);
@@ -4104,7 +4104,7 @@ thread_fn callable_mode(base: snapshot::Snapshot, original: callable::Publicatio
             6 => { bad.image.nodes[function.id()].function = bad.image.functions.len as u32; },
             7 => { bad.image.nodes[rt_cell.id()].value = bad.image.header.global; },
             8 => { bad.image.latin1[0] = 255; },
-            9 => { bad.image.locations[bad.image.nodes[two.id()].location].start = 4; },
+            9 => { bad.image.locations[bad.image.nodes[two.id()].site_row()].start = 4; },
             10 => { bad.image.functions[entry].start = 0; },
             11 => { bad.image.nodes[forms.id()].meta_link = source::compact_link(bad.image.bindings[0].value); },
             12 => { bad.image.nodes[function.id()].count += 1; },
@@ -4133,7 +4133,7 @@ thread_fn callable_mode(base: snapshot::Snapshot, original: callable::Publicatio
             assert(captured == roots[0].value);
             let result = snapshot_test::invoke(target, imported, []); let x = source::form_nth(target, result, 0); let y = source::form_nth(target, result, 1);
             assert(x.id() != y.id() && x.id() == source::form_nth(target, result, 2).id() && source::form_equal(target, x, y));
-            assert(target.locations[target.nodes[x.id()].location].start == 0 && target.locations[target.nodes[y.id()].location].start == 2);
+            assert(target.locations[target.nodes[x.id()].site_row()].start == 0 && target.locations[target.nodes[y.id()].site_row()].start == 2);
             assert(target.nodes[x.id()].metadata().id() == target.nodes[y.id()].metadata().id() && target.nodes[target.nodes[x.id()].metadata().id()].kind == node_kind::Map);
             var valid = snapshot::Control {}; let finished = snapshot::capture(target, roots, valid); assert(valid.error == snapshot::Error.None);
         }

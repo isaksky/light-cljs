@@ -270,7 +270,7 @@ fn clj_pop(heap: Heap&, v: Value) -> Value {
     let x = form_value(heap, v); if x.tag() <= value_tag::Null { return nil(); }
     let n = node(heap, x.id());
     if n.kind == node_kind::List { return form_sequence(heap, x, 1, false); }
-    var made = n; made.origin = -1; made.count = n.count - 1; made.length = vector_flavor::Plain;
+    var made = n; made.set_form_origin(-1); made.count = n.count - 1; made.length = vector_flavor::Plain;
     return allocate(heap, made);
 }
 
@@ -317,7 +317,7 @@ fn form_remove(heap: Heap&, v: Value, k: Value, set: bool) -> Value {
     let route_rows = if routed { kept_routes.len } else { 0 };
     if !values_fit(heap, kept.len + route_rows) || !nodes_fit(heap, if routed { 2 } else { 1 }) { memory(heap); return Value.Undefined; }
     if !charge(heap, kept.len) { return Value.Undefined; }
-    var made = n; made.origin = -1; made.value = Value.Undefined;
+    var made = n; made.set_form_origin(-1); made.value = Value.Undefined;
     if routed { made.value = form_collection(heap, node_kind::Vector, kept_routes); if heap.fault != Fault.None { return Value.Undefined; } }
     made.start = heap.values.len as u32; made.count = kept.len as u32;
     let result = allocate(heap, made); if heap.fault != Fault.None { return Value.Undefined; }
@@ -330,7 +330,7 @@ fn form_empty(heap: Heap&, v: Value) -> Value {
     let x = form_value(heap, v); let kind = form_kind(heap, x);
     if heap.fault != Fault.None { return Value.Undefined; }
     if kind != node_kind::Map && kind != node_kind::Set { heap.fault = Fault.TypeError; return Value.Undefined; }
-    var made = node(heap, x.id()); made.origin = -1; made.value = Value.Undefined; made.start = heap.values.len as u32; made.count = 0;
+    var made = node(heap, x.id()); made.set_form_origin(-1); made.value = Value.Undefined; made.start = heap.values.len as u32; made.count = 0;
     return allocate(heap, made);
 }
 // `formKeys` (form.rs entries): a new vector of a map's keys or a set's
@@ -375,7 +375,7 @@ fn exported_meta(heap: Heap&, v: Value, m: Value) -> Value {
     if same && kind != node_kind::Symbol && !entry { return v; }
     var made = n; made.meta_link = compact_link(if none { Value.Undefined } else { m });
     if kind == node_kind::Map || kind == node_kind::Set { made.value = kept_routes(heap, n); if heap.fault != Fault.None { return Value.Undefined; } }
-    made.origin = -1;
+    made.set_form_origin(-1);
     if kind == node_kind::Vector { made.length = vector_flavor::Plain; }
     return allocate(heap, made);
 }
@@ -1007,7 +1007,7 @@ fn record_dissoc(heap: Heap&, x: Value, k: Value) -> Value {
     if i >= 0 {
         var m = record_as_map(heap, x);
         if heap.fault != Fault.None { return Value.Undefined; }
-        if n.metadata().is_object() { var made = node(heap, m.id()); made.meta_link = n.meta_link; made.origin = -1; m = allocate(heap, made); }
+        if n.metadata().is_object() { var made = node(heap, m.id()); made.meta_link = n.meta_link; made.set_form_origin(-1); m = allocate(heap, made); }
         if heap.fault != Fault.None { return Value.Undefined; }
         return form_remove(heap, m, k, false);
     }

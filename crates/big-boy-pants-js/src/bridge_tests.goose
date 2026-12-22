@@ -23,6 +23,16 @@ fn graph_init(g: bridge::Graph&) {
 }
 thread_fn roundtrip() {
     defer { heap_program::finish(); }
+    // The optional links are independent, including at the ends of their ranges.
+    let js = source::Node { kind: node_kind::Array, function: array_flag::ReadOnlyLength, keys: 77, start: 3, length: 44 };
+    assert(js.form_origin() == -1 && js.site_row() == source::no_row());
+    for original in [source::Node { kind: node_kind::Vector, start: 3, length: vector_flavor::MapEntry }, source::Node { kind: node_kind::Scalar }, source::Node { kind: node_kind::Date, keys: 9 }, source::Node { kind: node_kind::RegExp, keys: 27, function: 5 }] {
+        var n = source::sourced(original, 2147483647, source::no_row() - 1);
+        assert(n.form_origin() == 2147483647 && n.site_row() == source::no_row() - 1);
+        n.set_form_origin(-1); assert(n.form_origin() == -1 && n.site_row() == source::no_row() - 1);
+        n.set_site_row(source::no_row()); assert(bytes_of([n]) == bytes_of([original]));
+        n.set_form_origin(0); assert(n.form_origin() == 0 && n.site_row() == source::no_row());
+    }
     var code = source::Code {}; code_init(code); var output = bridge::Graph {};
     {
         var heap = source::Heap { code: code }; assert(source::initialize(heap)); var g = bridge::Graph {}; graph_init(g);
@@ -152,9 +162,9 @@ thread_fn merged_keys() {
     g.roots.push(merge_graph(g, form_tag::Map, [1, 2, 1])); g.roots.push(merge_graph(g, form_tag::Map, [1, 1, 2, 3, 4, 5, 6, 7, 8]));
     let inner = merge_graph(g, form_tag::Set, [1, 1]); let other = merge_graph(g, form_tag::Set, [1]); let start = g.children.len; g.children.append([inner, other]); g.nodes.push(bridge::Form { tag: form_tag::Set, start: start, count: 2 }); g.roots.push(g.nodes.len - 1);
     var roots: source::Value[>..] = []; var c = bridge::Control {}; assert(bridge::import_graph(heap, g, roots, c));
-    let first = source::node(heap, roots[0].id()); assert(first.count == 2 && first.origin == 7 && source::node(heap, source::slot(heap, first.start).id()).origin == 10 && order_of(heap, roots[0]) == map_order::Insertion);
+    let first = source::node(heap, roots[0].id()); assert(first.count == 2 && first.form_origin() == 7 && source::node(heap, source::slot(heap, first.start).id()).form_origin() == 10 && order_of(heap, roots[0]) == map_order::Insertion);
     assert(source::form_count(heap, roots[1]) == 8 && order_of(heap, roots[1]) == map_order::Insertion && source::form_count(heap, roots[2]) == 9 && order_of(heap, roots[2]) == map_order::Hash);
-    let map = source::node(heap, roots[3].id()); assert(map.count == 4 && source::node(heap, source::slot(heap, map.start).id()).origin == 10 && source::form_value(heap, source::slot(heap, map.start + 1)).num() == 102);
+    let map = source::node(heap, roots[3].id()); assert(map.count == 4 && source::node(heap, source::slot(heap, map.start).id()).form_origin() == 10 && source::form_value(heap, source::slot(heap, map.start + 1)).num() == 102);
     assert(source::form_count(heap, roots[4]) == 8 && order_of(heap, roots[4]) == map_order::Hash && source::form_count(heap, roots[5]) == 1);
     // A cell value's graph keeps every position.
     var cells: source::Value[>..] = []; var cc = bridge::Control { cells: true }; assert(bridge::import_graph(heap, g, cells, cc)); assert(source::node(heap, cells[0].id()).count == 3 && source::form_count(heap, cells[5]) == 2);
@@ -259,7 +269,7 @@ thread_fn regex_literals() {
     assert(bridge::import_graph(heap, g, roots, c, programs[..]));
     let v = source::node(heap, roots[0].id()); let a = source::slot(heap, v.start); let x = source::slot(heap, v.start + 1); let p = source::slot(heap, v.start + 2);
     assert(source::shared_regexp(heap, a.id()) && !source::shared_regexp(heap, x.id()) && source::is_regexp_object(heap, x) && source::shared_regexp(heap, p.id()));
-    assert(source::node(heap, a.id()).non_extensible && !source::node(heap, x.id()).non_extensible && source::node(heap, a.id()).origin == 4);
+    assert(source::node(heap, a.id()).non_extensible && !source::node(heap, x.id()).non_extensible && source::node(heap, a.id()).form_origin() == 4);
     assert(source::regexp_program(heap, a.id()).flags == regexp_flag::Multiline | regexp_flag::DotAll && source::same_text(heap, source::node(heap, a.id()).value, source::text(heap, "a/b")));
     assert(source::same_text(heap, source::node(heap, p.id()).value, source::text(heap, "(?:a)")) && source::regexp_program(heap, p.id()).flags == 0);
     // Back to the compiler: the escaped source and its flags; a global one is refused.
@@ -332,7 +342,7 @@ thread_fn instant_literals() {
     var programs: i64[>..] = []; var c = bridge::Control {}; var roots: source::Value[>..] = [];
     assert(bridge::compile_literals(job, g, programs, c) && programs.len == 0 && bridge::import_graph(heap, g, roots, c));
     let v = source::node(heap, roots[0].id()); let a = source::slot(heap, v.start); let z = source::slot(heap, v.start + 1); let nan = source::slot(heap, v.start + 2);
-    assert(time_of(heap, a) == 1577836800000 && source::node(heap, a.id()).origin == 4 && source::same_bits(source::node(heap, a.id()).proto(), source::object(source::date_prototype_row())));
+    assert(time_of(heap, a) == 1577836800000 && source::node(heap, a.id()).form_origin() == 4 && source::same_bits(source::node(heap, a.id()).proto(), source::object(source::date_prototype_row())));
     assert(time_of(heap, z) == 0 && 1.0 / time_of(heap, z) > 0 && time_of(heap, nan) != time_of(heap, nan) && source::intrinsic_date(source::node(heap, a.id())));
     // Back to the compiler: the time value; a fresh Date has no occurrence,
     // and a Date with an own property and another prototype still goes by
@@ -439,8 +449,8 @@ thread_fn instant_literals() {
     var start = merged.children.len; merged.children.append([s1, s2, s3, s4]); merged.nodes.push(bridge::Form { tag: form_tag::Set, start: start, count: 4 }); merged.roots.push(merged.nodes.len - 1);
     start = merged.children.len; merged.children.append([k1, v1, k2, v2]); merged.nodes.push(bridge::Form { tag: form_tag::Map, start: start, count: 4 }); merged.roots.push(merged.nodes.len - 1);
     var mc = bridge::Control {}; var mr: source::Value[>..] = []; assert(bridge::import_graph(heap, merged, mr, mc));
-    let set = source::node(heap, mr[0].id()); assert(set.count == 3 && source::node(heap, source::slot(heap, set.start).id()).origin == 10 && time_of(heap, source::slot(heap, set.start)) == 1000);
-    let map = source::node(heap, mr[1].id()); assert(map.count == 2 && source::node(heap, source::slot(heap, map.start).id()).origin == 14 && source::form_value(heap, source::slot(heap, map.start + 1)).num() == 2);
+    let set = source::node(heap, mr[0].id()); assert(set.count == 3 && source::node(heap, source::slot(heap, set.start).id()).form_origin() == 10 && time_of(heap, source::slot(heap, set.start)) == 1000);
+    let map = source::node(heap, mr[1].id()); assert(map.count == 2 && source::node(heap, source::slot(heap, map.start).id()).form_origin() == 14 && source::form_value(heap, source::slot(heap, map.start + 1)).num() == 2);
     print("compiler form bridge: instants import as Dates of their time values and go back with them, invalid, cell, malformed and metadata-bearing ones refused, changed arguments lose their occurrence, equal ones merge");
 }
 // light-cljs-965: a hash-ordered map's key or set's member keeps the route
@@ -558,8 +568,8 @@ thread_fn primitive_fallback() {
     let text = source::string(heap, [233, 55357, 56832, 55296]);
     let first = source::add_location(heap, source::Location { source: 0, start: 0, end: 3 });
     let second = source::add_location(heap, source::Location { source: 0, start: 4, end: 7 });
-    let argument = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: text, origin: 0, location: first });
-    let annotation = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: text, origin: 0, location: second });
+    let argument = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: text }, 0, first));
+    let annotation = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: text }, 0, second));
     let metadata = source::form_collection(heap, node_kind::Map, [source::number(1), annotation]);
     let call = source::form_collection(heap, node_kind::List, [source::nil(), argument]); source::node_mut(heap, call.id()).meta_link = source::compact_link(metadata);
     var c = bridge::Control {}; var out = bridge::Graph {}; assert(bridge::export_graph(heap, [text], out, c, call));
@@ -628,7 +638,7 @@ thread_fn update_boundary(operation: i64, mode: i64, cost: i64) {
             let equal_key = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(7) });
             let metadata = source::form_collection(heap, node_kind::Map, []);
             let old = if operation == 2 || operation == 3 { source::form_collection(heap, node_kind::Map, [key, source::number(1), equal_key, source::number(2)]) } else { source::form_collection(heap, if operation == 4 { node_kind::List } else { node_kind::Vector }, [key, equal_key]) };
-            source::node_mut(heap, old.id()).meta_link = source::compact_link(metadata); source::node_mut(heap, old.id()).origin = 17; let at = source::add_location(heap, source::Location { source: 3, start: 11, end: 22 }); source::node_mut(heap, old.id()).location = at;
+            source::node_mut(heap, old.id()).meta_link = source::compact_link(metadata); source::node_mut(heap, old.id()).set_form_origin(17); let at = source::add_location(heap, source::Location { source: 3, start: 11, end: 22 }); source::node_mut(heap, old.id()).set_site_row(at);
             let n = source::node(heap, old.id()); let nodes = heap.nodes.len; let values = heap.values.len; let work = heap.work;
             let count: i64 = if operation == 0 { 2 } else if operation == 1 { 3 } else if operation == 2 { 4 } else if operation == 3 { 6 } else if operation == 6 { 1 } else { 3 };
             if mode == 1 { heap.limits.work = work + cost; heap.limits.nodes = nodes + 1; heap.limits.values = values + count; }
@@ -645,9 +655,9 @@ thread_fn update_boundary(operation: i64, mode: i64, cost: i64) {
             if mode == 0 || mode == 1 {
                 assert(heap.fault == source::Fault.None && heap.nodes.len == nodes + 1 && heap.values.len == values + count);
                 if mode == 0 { assert(qput(Cost { work: heap.work - work })); }
-                let updated = source::node(heap, result.id()); assert(updated.start == values && updated.count == count && updated.origin == -1);
-                if operation != 6 { assert(updated.metadata().id() == metadata.id() && updated.location == at); }
-                assert(source::node(heap, old.id()).start == n.start && source::node(heap, old.id()).origin == 17 && source::slot(heap, n.start).id() == key.id());
+                let updated = source::node(heap, result.id()); assert(updated.start == values && updated.count == count && updated.form_origin() == -1);
+                if operation != 6 { assert(updated.metadata().id() == metadata.id() && updated.site_row() == at); }
+                assert(source::node(heap, old.id()).start == n.start && source::node(heap, old.id()).form_origin() == 17 && source::slot(heap, n.start).id() == key.id());
                 if operation == 0 { assert(source::slot(heap, updated.start).id() == key.id() && source::slot(heap, updated.start + 1).id() == equal_key.id()); }
                 if operation == 1 || operation == 5 { assert(source::slot(heap, updated.start + 2).id() == key.id() && source::slot(heap, updated.start + 1).id() == equal_key.id()); }
                 if operation == 2 { assert(source::slot(heap, updated.start).id() == key.id() && source::slot(heap, updated.start + 1).id() == key.id() && source::slot(heap, updated.start + 2).id() == equal_key.id() && source::slot(heap, updated.start + 3).num() == 2); }

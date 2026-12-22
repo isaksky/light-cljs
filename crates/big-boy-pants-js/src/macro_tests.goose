@@ -135,8 +135,8 @@ thread_fn callbacks_and_failures() {
     defer { heap_program::finish(); }
     var code = source::Code {}; decode(code, embed_file("../corpus/closure-captured.pants.gsp"));
     var heap = source::Heap { code: code }; assert(source::initialize(heap)); let rt = source::boot_runtime(heap); let macro = macro_factory(heap, rt);
-    let a = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(1), origin: 0, span_start: 0, span_end: 1 });
-    let b = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(1), origin: 0, span_start: 2, span_end: 3 });
+    let a = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(1) }, 0, source::add_location(heap, source::Location { start: 0, end: 1 })));
+    let b = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(1) }, 0, source::add_location(heap, source::Location { start: 2, end: 3 })));
     let input = source::form_collection(heap, node_kind::Vector, [a, b]); let params: source::Value[4] = [source::nil(), source::nil(), source::number(7), input];
     let before = heap.nodes.len; var whole = source::Job { heap: heap }; assert(source::start(whole, macro, params)); assert(source::run(whole, -1) == tiny::Outcome.Complete); let allocated = heap.nodes.len - before;
     for cut in (whole.steps + 1) {
