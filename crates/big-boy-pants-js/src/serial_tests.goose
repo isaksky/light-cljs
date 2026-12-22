@@ -1993,11 +1993,60 @@ fn dates() {
 // cut), their indexes rebuilt by collections that move their keys; and
 // weak collections a later job does not own, read but not written.
 fn weak_maps_and_sets() {
+    heap_program::join(thread_spawn(weak_waiting_values));
     let bytes = embed_file("../corpus/serial/weak-collections.gsp");
     check(bytes, "boolean:true");
     heap_program::join(thread_spawn(collection_rehash, str(bytes)));
     heap_program::join(thread_spawn(weak_image_rows, str(embed_file("../corpus/serial/weak-collections-image.gsp"))));
     print("serial source VM: WeakMap and WeakSet construction at every budget cut, their indexes rebuilt by collections that move their keys, and weak collections a later job does not own read but not written");
+}
+// Two WeakMaps wait for the same key. Resolving a mapped parameter
+// exposes that key after ordinary tracing finishes. Its arguments object
+// is itself a weak key in a dead cycle, so its cell must detach.
+thread_fn weak_waiting_values() {
+    defer { heap_program::finish(); }
+    var code = source::Code {}; decode(code, embed_file("../corpus/serial/calls.gsp"));
+    var heap = source::Heap { code: code }; assert(source::initialize(heap));
+    // Reserve one writable run below the job's floor.
+    let proto = source::object(source::weak_map_prototype_row());
+    let fixed = source::new_collection(heap, collection::WeakMap, proto);
+    assert(source::rebuild_run(heap, fixed.id()));
+    var job = source::Job { heap: heap }; assert(source::start(job, source::closure(heap, 0, []), []));
+    let base = job.operands.len;
+    let other = source::allocate(heap, source::Node { kind: node_kind::Object });
+    let key = source::allocate(heap, source::Node { kind: node_kind::Object });
+    var params: source::Value[1] = [key];
+    let dead = source::new_mapped_arguments(heap, [key], source::js_undefined(), params[..]);
+    assert(source::push_operand(job, params[0]));
+    let next = source::new_symbol(heap, source::js_undefined(), false);
+    let sibling = source::allocate(heap, source::Node { kind: node_kind::Object });
+    assert(source::put(heap, sibling, source::text(heap, "tag"), source::number(17)));
+    for i in 3 {
+        let m = if i == 1 { fixed } else { source::new_collection(heap, collection::WeakMap, proto) };
+        assert(source::push_operand(job, m));
+        assert(source::put_entry(heap, m.id(), dead, other) && source::put_entry(heap, m.id(), other, dead));
+        assert(source::put_entry(heap, m.id(), if i == 2 { next } else { key }, if i == 0 { next } else if i == 1 { sibling } else { source::number(42) }));
+    }
+    source::reclaim(job);
+    let cell = source::node(heap, job.operands[base].id());
+    let live = cell.value;
+    assert(cell.kind == node_kind::Binding && live.is_object() && live.id() < key.id());
+    var chained = source::js_undefined();
+    for i in 3 {
+        let m = job.operands[base + 1 + i];
+        let n = source::node(heap, m.id());
+        let k = if i == 2 { chained } else { live };
+        assert(source::collection_size(n) == 1 && source::find_entry(heap, m.id(), k, source::entry_hash(heap, k)) == 0);
+        let v = source::slot(heap, n.start + 1);
+        if i == 0 { assert(v.is_symbol() && source::symbol_node(v) < source::symbol_node(next)); chained = v; }
+        else if i == 1 { assert(v.is_object() && source::get(heap, v, source::text(heap, "tag")) == source::number(17)); }
+        else { assert(v == source::number(42)); }
+    }
+    assert(image_valid(heap));
+    job.operands[base] = source::js_undefined();
+    source::reclaim(job);
+    for i in 3 { assert(source::collection_size(source::node(heap, job.operands[base + 1 + i].id())) == 0); }
+    assert(image_valid(heap)); source::retire(job);
 }
 // weak-collections-image.js (light-cljs-945): a job's WeakMap and WeakSet,
 // refused by a publication and kept by a snapshot, read by later jobs that

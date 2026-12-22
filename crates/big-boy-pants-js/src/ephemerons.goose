@@ -26,8 +26,8 @@ fn weak_owner(e: const Evacuation&, o: i64) -> bool {
 }
 
 fn mark_waiting(e: Evacuation&, h: const Heap&, o: i64) {
-    if e.weak_heads.len == 0 || o < e.floor.nodes { return; }
-    var p = e.weak_heads[o - e.floor.nodes];
+    if o < e.floor.nodes { return; }
+    var p = e.nodes[o - e.floor.nodes] >> 1;
     while p != 0 {
         let entry = e.waiting[p - 1];
         mark(e, h, slot(h, entry.slot));
@@ -60,10 +60,12 @@ fn trace_weak(e: Evacuation&, h: const Heap&, o: i64) {
         if !valued_flavor(n.length) { continue; }
         let row = weak_row(key);
         if marked_node(e, row) { mark(e, h, slot(h, at + 1)); continue; }
-        if e.weak_heads.len == 0 { e.weak_heads.resize(e.nodes.len, 0); }
+        // Each map is traced once. Its exclusive run uses five slots
+        // per entry including the index. With u32 start and count, all
+        // runs end below 2^33, so fewer than 2^31 values can wait.
         let k = row - e.floor.nodes;
-        e.waiting.push(WaitingValue { slot: (at + 1) as u32, next: e.weak_heads[k] });
-        e.weak_heads[k] = e.waiting.len as u32;
+        e.waiting.push(WaitingValue { slot: (at + 1) as u32, next: e.nodes[k] >> 1 });
+        e.nodes[k] = (e.waiting.len << 1) as u32;
     }
 }
 
