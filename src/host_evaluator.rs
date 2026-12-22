@@ -287,6 +287,38 @@ impl HostEvaluator {
             index,
         }
     }
+    fn call_value(
+        &self,
+        function: ValueId,
+        arguments: &[ValueId],
+        _export: Option<ConversionLimits>,
+    ) -> Result<ValueId, EvalError> {
+        let mut text = format!("[{},[", self.check(function)?);
+        for (i, argument) in arguments.iter().enumerate() {
+            if i > 0 {
+                text.push(',');
+            }
+            let _ = write!(text, "{}", self.check(*argument)?);
+        }
+        text.push(']');
+        #[cfg(light_bbp)]
+        {
+            let probe = self.0.application.namespace_probe.borrow();
+            if let Some((index, empty)) = probe.as_ref()
+                && empty()
+            {
+                write!(text, ",{index}").unwrap();
+            } else if _export.is_some() {
+                text.push_str(",-1");
+            }
+            if let Some(limits) = _export {
+                write!(text, ",{},{}", limits.nodes, limits.depth).unwrap();
+            }
+        }
+        text.push(']');
+        let index = self.enter_recoverable(|| self.invoke_id_recoverable("call", &text))?;
+        Ok(self.value(index))
+    }
     fn release_index(&self, index: u64) {
         let _ = self.invoke("release", &format!("[{index}]"));
     }
@@ -434,23 +466,20 @@ impl MacroEvaluator for HostEvaluator {
         })
     }
     fn call(&self, function: ValueId, arguments: &[ValueId]) -> Result<ValueId, EvalError> {
-        let mut text = format!("[{},[", self.check(function)?);
-        for (i, argument) in arguments.iter().enumerate() {
-            if i > 0 {
-                text.push(',');
-            }
-            let _ = write!(text, "{}", self.check(*argument)?);
-        }
-        text.push(']');
-        #[cfg(light_bbp)]
-        if let Some((index, empty)) = self.0.application.namespace_probe.borrow().as_ref()
-            && empty()
-        {
-            write!(text, ",{index}").unwrap();
-        }
-        text.push(']');
-        let index = self.enter_recoverable(|| self.invoke_id_recoverable("call", &text))?;
-        Ok(self.value(index))
+        self.call_value(function, arguments, None)
+    }
+    #[cfg(light_bbp)]
+    fn invoke_macro(
+        &self,
+        function: ValueId,
+        args: &[ValueId],
+        call: &Form,
+        origin: ExpansionOrigin,
+        limits: ConversionLimits,
+    ) -> Result<Form, EvalError> {
+        let queue = self.0.application.builtin_registry.get() && !self.0.interactive;
+        let value = self.call_value(function, args, queue.then_some(limits));
+        crate::evaluator::export_macro_result(self, value, args, call, origin, limits)
     }
     fn import_form(&self, form: &Form, limits: ConversionLimits) -> Result<ValueId, EvalError> {
         self.0.bridge.borrow_mut().retain(form);
@@ -1440,6 +1469,83 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn macro_export_preserves_job_boundaries_and_handles_reentry() {
+        use crate::compiler_data::{Name, Source};
+
+        let evaluator = Rc::new(HostEvaluator::new(EvaluatorOptions::default()).unwrap());
+        let call = crate::MacroHost::new()
+            .read_compiler_form(&Source::new("nested.cljs", "(nested)"))
+            .unwrap()
+            .unwrap();
+        let origin = ExpansionOrigin {
+            macro_name: Name::new(None, "nested"),
+            call: call.span(),
+            definition: None,
+            helpers: vec![],
+        };
+        let limits = ConversionLimits::default();
+        let nested_call = call.clone();
+        let nested_origin = origin.clone();
+        evaluator
+            .clone()
+            .install_compiler_service(
+                "nestedInvocation",
+                Rc::new(move |active, request| {
+                    let run = || -> Result<String, EvalError> {
+                        let identity = active.evaluate_unit("rt => x => x")?;
+                        let arg = active.import_data(&Datum::new(D::Integer(41)), limits)?;
+                        let result = active.invoke_macro(
+                            identity,
+                            &[arg],
+                            &nested_call,
+                            nested_origin.clone(),
+                            limits,
+                        )?;
+                        assert!(matches!(result.data().kind(), D::Integer(41)));
+                        active.release(identity)?;
+                        Ok(request.to_string())
+                    };
+                    run().map_err(|e| e.0)
+                }),
+            )
+            .unwrap();
+        let f = evaluator
+            .evaluate_unit(
+                r#"rt => () => {
+            const v = rt.vector(+nestedInvocation(41));
+            queueMicrotask(() => { v.tail$LKEY[0]++; });
+            return v;
+        }"#,
+            )
+            .unwrap();
+        let handles = evaluator.0.handles.borrow().len();
+        let result = evaluator
+            .invoke_macro(f, &[], &call, origin.clone(), limits)
+            .unwrap();
+        let data = result.data();
+        let D::Collection {
+            kind: C::Vector,
+            children,
+        } = data.kind()
+        else {
+            panic!("expected a vector");
+        };
+        assert_eq!(children.len(), 1);
+        assert!(matches!(children[0].kind(), D::Integer(42)));
+        assert_eq!(evaluator.0.handles.borrow().len(), handles);
+
+        // A failed export invalidates this noninteractive session.
+        let tiny = ConversionLimits { nodes: 1, ..limits };
+        let error = evaluator
+            .invoke_macro(f, &[], &call, origin, tiny)
+            .err()
+            .unwrap();
+        assert!(error.0.contains("node limit"), "{}", error.0);
+        assert!(evaluator.control().poll().is_err());
+    }
 
     #[cfg(light_bbp)]
     #[test]

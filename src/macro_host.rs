@@ -1691,8 +1691,7 @@ impl MacroHost {
             // Its `gensym` names belong to the unit that expands it.
             crate::generated_names::sync_gensym_scope(evaluator)?;
             let mut args = Vec::new();
-            let mut result = None;
-            let expanded = (|| {
+            let imported = (|| -> Result<(), crate::evaluator::EvalError> {
                 args.push(evaluator.import_macro_form(call, limits)?);
                 args.push(match whole {
                     Some(full) => evaluator.import_environment_view(environment, full, limits)?,
@@ -1701,15 +1700,13 @@ impl MacroHost {
                 if ARGUMENTS {
                     args.extend(evaluator.macro_arguments(args[0], call, limits)?);
                 }
-                let value = evaluator.call(function, &args)?;
-                result = Some(value);
-                evaluator.export_form(value, call, origin.clone(), limits)
+                Ok(())
             })();
-            // Root release is best effort after terminal engine failure.
-            // Ordinary exceptions must not leave successfully imported args
-            // rooted for the remainder of an interactive compilation.
-            evaluator.release_expansion(result, &args);
-            expanded
+            if let Err(error) = imported {
+                evaluator.release_expansion(None, &args);
+                return Err(error);
+            }
+            evaluator.invoke_macro(function, &args, call, origin.clone(), limits)
         };
         let expanded = {
             EXPANDING.set(EXPANDING.get() + 1);

@@ -69,7 +69,7 @@
         try { api.release(id); } finally { throw e; }
       }
     }
-    if (name === "call" && args.length === 3) {
+    if (name === "call" && args.length >= 3) {
       emptyNamespaces = args[2];
       try { return api.call(args[0], args[1]); }
       finally { emptyNamespaces = -1; }
