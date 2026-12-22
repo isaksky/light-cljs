@@ -6730,7 +6730,7 @@ inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool 
     if callee.is_object() && node(job.heap, callee.id()).kind == node_kind::Closure {
         job.frames[top].pc = at + 1;
         let receiver = if method { job.operands[base] } else { Value.Undefined };
-        if try_intrinsic(job, callee, job.operands.len - argc, base) { return in_place(job, top, at); }
+        if try_intrinsic(job, callee, receiver, job.operands.len - argc, base) { return in_place(job, top, at); }
         if enter_closure(job, callee, receiver, job.operands[(job.operands.len - argc)..], false, base) { job.operands.resize(base); }
         return in_place(job, top, at);
     }
@@ -6743,7 +6743,7 @@ inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool 
             job.frames[top].pc = at + 1;
             let this = if argc > 0 { job.operands[base + 2] } else { Value.Undefined };
             let first = min(base + 3, job.operands.len);
-            if try_intrinsic(job, target, first, base) { return in_place(job, top, at); }
+            if try_intrinsic(job, target, this, first, base) { return in_place(job, top, at); }
             if enter_closure(job, target, this, job.operands[first..], false, base) { job.operands.resize(base); }
             return in_place(job, top, at);
         }

@@ -1112,3 +1112,64 @@ fn string_assembly_preserves_unicode_and_uses_string_only_when_required() {
         ",1😀01.5z,,7.25,Infinity-InfinityNaN,😃,hook,1object2,String,2k,false",
     );
 }
+
+#[test]
+fn callable_maps_use_the_actual_receiver_arity_and_storage() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const log = [], k = rt.keyword(null, "x");
+        rt.setDeclarationDemand(() => {}, new Set());
+        for (const kind of ["array-map", "hash-map"]) {
+            const m = rt.mapFromArray([k, 42, null, 7], kind);
+            const other = rt.mapFromArray([k, 87], kind);
+            const f = m.call;
+            log.push(m.call(null, k), m.call(null, "missing", 13), m.call(null, null),
+                     f.call(other, null, k), f.apply(m, [null, k]));
+            const field = kind === "hash-map" ? "cnt$LKEY" : "arr$LKEY", saved = m[field];
+            let reads = 0;
+            Object.defineProperty(m, field, {get() { reads++; return saved; }});
+            log.push(f.call(m, null, k, 9), reads);
+            try { m.call(null); } catch (e) { log.push("arity"); }
+            try { f.call({}, null, k); } catch (e) { log.push("wrong"); }
+        }
+        const b = rt.mapFromArray([k, 21], "hash-map");
+        Object.defineProperty(b, "call", {value(...xs) { log.push("override"); return xs.length; }});
+        log.push(b.call(null, k));
+        return log.join();
+        "#,
+        "42,13,7,87,42,42,3,arity,wrong,42,13,7,87,42,42,3,arity,wrong,override,2",
+    );
+}
+
+#[test]
+fn callable_vectors_copy_the_tail_and_observe_custom_array_operations() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core, log = [], a = [1, 2, 3], v = rt.vectorFromArray(a);
+        rt.setDeclarationDemand(() => {}, new Set());
+        a[0] = 99;
+        log.push(v.call(null, 0, 33), v.call(null, 1.7),
+                 v.call.call(rt.vector(7, 8), null, 1), v.call.apply(v, [null, 2]));
+        try { v.call(null, "0"); } catch (e) { log.push("type"); }
+        try { v.call(null, 3, 33); } catch (e) { log.push("bounds"); }
+        const x = [1, 2, 3];
+        x.slice = function () { log.push("slice"); return [91]; };
+        log.push(c.nth(rt.vectorFromArray(x), 0));
+        const y = [13, 14];
+        Object.defineProperty(y, 0, {get() { log.push("read"); return 19; }});
+        log.push(c.nth(rt.vectorFromArray(y), 0));
+        const z = [7, 8, 9];
+        z.constructor = {get [Symbol.species]() { log.push("species"); return Array; }};
+        log.push(c.nth(rt.vectorFromArray(z), 1));
+        const src = v.tail$LKEY;
+        Object.defineProperty(v, "tail$LKEY", {get() { log.push("tail"); return src; }});
+        log.push(v.call(null, 0));
+        return log.join();
+        "#,
+        "1,2,8,3,type,bounds,slice,91,read,19,species,8,tail,1",
+    );
+}

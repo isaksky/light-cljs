@@ -2,6 +2,7 @@ import std;
 import .source_vm;
 import .realm;
 import .compiler_intrinsics;
+import .compiler_values;
 import .array_callbacks;
 import .collections;
 
@@ -10,13 +11,19 @@ namespace source;
 // These are closure capture positions, discovered from one actual coreMethod
 // wrapper at bootstrap. A local function with the same name cannot qualify.
 struct DispatchKeys {
-    arities:   i64   = -1, resolved: i64 = -1, nth: Value = Value.Empty, count: Value = Value.Empty, conj: Value = Value.Empty,
-    from:      Value = Value.Empty, native: Value = Value.Empty, external: Value = Value.Empty, external_key: Value = Value.Empty,
-    cell:      Value = Value.Empty, dispatcher: Value = Value.Empty, size: Value = Value.Empty, default_name: Value = Value.Empty,
-    null_name: Value = Value.Empty, bool_name: Value = Value.Empty, array_name: Value = Value.Empty,
+    maps:         Value = Value.Empty, sets: Value = Value.Empty, maps_has: Value = Value.Empty, sets_get: Value = Value.Empty,
+    array_lookup: Value = Value.Empty, hash_lookup: Value = Value.Empty,
+    array_key:    Value = Value.Empty, hash_key: Value = Value.Empty,
+    arities:      i64   = -1, resolved: i64 = -1, nth: Value = Value.Empty, count: Value = Value.Empty, conj: Value = Value.Empty,
+    from:         Value = Value.Empty, native: Value = Value.Empty, external: Value = Value.Empty, external_key: Value = Value.Empty,
+    cell:         Value = Value.Empty, dispatcher: Value = Value.Empty, size: Value = Value.Empty, default_name: Value = Value.Empty,
+    null_name:    Value = Value.Empty, bool_name: Value = Value.Empty, array_name: Value = Value.Empty,
 }
 fn install_dispatch(h: Heap&, t: Value) -> DispatchKeys {
     var result = DispatchKeys {
+        maps:         binding(h, t, "maps"), sets: binding(h, t, "sets"), maps_has: binding(h, t, "mapsHas"), sets_get: binding(h, t, "setsGet"),
+        array_lookup: binding(h, t, "arrayMapLookup"), hash_lookup: binding(h, t, "hashMapLookup"),
+        array_key:    key_named(h, "arrayMapLookup"), hash_key: key_named(h, "hashMapLookup"),
         nth:          binding(h, t, "nthKey"), count: binding(h, t, "countKey"), conj: binding(h, t, "conjKey"),
         from:         key_named(h, "from"), native: binding(h, t, "nativeMethods"), external: binding(h, t, "externalMethod"),
         external_key: key_named(h, "externalMethod"), cell: key_named(h, "cell"), dispatcher: key_named(h, "dispatcher"),
@@ -145,4 +152,38 @@ fn no_external_method(job: Job&, key: Value, receiver: Value) -> bool {
     if method.is_hole() { return false; }
     let choice = if method.is_null() || method.is_undefined() { data_slot(h, fn_value, d.default_name) } else { method };
     return !choice.is_hole() && !truthy(h, choice);
+}
+
+// The compiler's callable map/vector slots are ordinary functions. Keep
+// the actual this value for both a method call and Function.prototype.call.
+// Accessors, unsupported arities and alternate layouts take the original
+// wrapper. The JS map lookup still runs hash and equality with the live key.
+fn callable_lookup(job: Job&, op: Intrinsic, receiver: Value, first: i64, base: i64) -> bool {
+    let args = job.operands[first..];
+    let plain = op == Intrinsic.Lookup;
+    if args.len < 2 || op == Intrinsic.MapCall && args.len > 3 { return false; }
+    let value = if plain { args[0] } else { receiver };
+    let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.dispatch;
+    if !value.is_object() || node(h, value.id()).kind != node_kind::Object { return false; }
+    let kind = class_index(data_slot(h, value, k.kind));
+    let key = args[1];
+    if op == Intrinsic.VectorCall {
+        if kind != runtime_class::Vector { return false; }
+        let item = indexed_vector(h, value, key);
+        if item.is_hole() || h.fault != Fault.None { return false; }
+        job.operands.resize(base); job.operands.push(item); return true;
+    }
+    let array = kind == runtime_class::ArrayMap;
+    if !array && kind != runtime_class::HashMap { return false; }
+    let storage = data_slot(h, value, if array { k.array } else { k.count });
+    if storage.is_hole() || storage.is_undefined() { return false; }
+    if !plain && (!d.maps_has.is_object() || data_slot(h, d.maps, k.has) != d.maps_has) { return false; }
+    if !d.sets_get.is_object() || data_slot(h, d.sets, k.get) != d.sets_get { return false; }
+    let hook = k.atoms.hooks;
+    let method = if array { d.array_lookup } else { d.hash_lookup };
+    if !method.is_object() || node(h, method.id()).kind != node_kind::Closure ||
+        data_slot(h, hook, if array { d.array_key } else { d.hash_key }) != method || h.fault != Fault.None { return false; }
+    let missing = if !plain && args.len == 2 { Value.Null } else { arg(args, 2) };
+    if enter_closure(job, method, hook, [value, key, missing], false, base) { job.operands.resize(base); }
+    return true;
 }
