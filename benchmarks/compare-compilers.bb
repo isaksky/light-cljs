@@ -79,6 +79,9 @@
    :peak-children (counter stats "memory.peak-children")})
 
 (defn with-peak [engine {:keys [compiler-bytes child-bytes peak-children] :as m}]
+  ;; Only a BBP build reports engine children, even when the count is zero.
+  (when (and (= engine :v8) (or child-bytes peak-children))
+    (throw (ex-info "Expected a V8 compiler, got BBP child counters" {:stats m})))
   (when-not (and (pos? (or compiler-bytes 0))
                  (or (= engine :v8) (and (pos? (or child-bytes 0)) (pos? (or peak-children 0)))))
     (throw (ex-info "Missing process RSS in --stats" {:engine engine :stats m})))

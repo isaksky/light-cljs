@@ -298,6 +298,7 @@ fn link_bbp() -> bool {
 const BBP_PROFILER: &str = "crates/big-boy-pants-js/scripts/profile.bb";
 
 fn compile_bbp_object(
+    mut build: cc::Build,
     goose: &std::ffi::OsStr,
     src: &str,
     out: &Path,
@@ -333,15 +334,7 @@ fn compile_bbp_object(
         "unsupported Goose host ABI"
     );
 
-    let mut build = cc::Build::new();
-    build
-        .include(src)
-        .file(&program)
-        .warnings(false)
-        .opt_level(2)
-        .flag("-ffp-contract=off")
-        .flag("-fno-strict-aliasing")
-        .debug(false);
+    build.file(&program);
     let main = out.join("bbp-main.c");
     fs::write(&main,"#include \"bbp.h\"\nint main(int argc, char **argv) { goose_init(argc, argv); goose_exit(); return 0; }\n").expect("write Goose launcher");
     let compiler = build.get_compiler();
@@ -468,7 +461,23 @@ fn build_bbp() -> [u8; 32] {
         matches!(profiling.as_str(), "auto" | "on" | "off"),
         "LIGHT_CLJS_BBP_PGO must be auto, on or off"
     );
+    // Cargo can rerun this script with a different CC or CFLAGS while
+    // preserving OUT_DIR. Check the actual command before reusing the object.
+    let mut build = cc::Build::new();
     if link_bbp() {
+        build
+            .include(src)
+            .warnings(false)
+            .opt_level(2)
+            .flag("-ffp-contract=off")
+            .flag("-fno-strict-aliasing")
+            .debug(false);
+        let command = build.get_compiler().to_command();
+        fingerprint.bytes(include_bytes!("build.rs"));
+        fingerprint.bytes(command.get_program().as_encoded_bytes());
+        for arg in command.get_args() {
+            fingerprint.bytes(arg.as_encoded_bytes());
+        }
         fingerprint.text(&profiling);
         if profiling != "off" {
             println!("cargo::rerun-if-changed={BBP_PROFILER}");
@@ -486,7 +495,7 @@ fn build_bbp() -> [u8; 32] {
             || !runner.is_file()
             || fs::read_to_string(&stamp).ok().as_ref() != Some(&hex)
         {
-            compile_bbp_object(&goose, src, &out, &object, &runner, &profiling);
+            compile_bbp_object(build, &goose, src, &out, &object, &runner, &profiling);
             fs::write(&stamp, hex).expect("write BBP build identity");
         }
         cc::Build::new().object(&object).compile("bbp_session");
