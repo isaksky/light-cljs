@@ -14,54 +14,181 @@
       (throw (ex-info (str (first cmd) " failed\n" err) {:exit exit})))
     out))
 
+;; A synthetic macro traverses forms, looks up local names and returns a
+;; quoted expansion. Keep this independent of projects and benchmarks.
 (def exercise
   "rt => {
   const c = rt.core;
   rt.setDeclarationDemand(() => {}, new Set());
-  const key = i => rt.keyword('demo', 'k' + i);
-  const fields = Array.from({length: 12}, (_, i) => key(i));
-  const pair = (k, v) => rt.vector(k, v);
-  return (xs, n) => {
-    const v = c.mapv(x => c.add(x, n), xs);
-    let row = rt.mapFromArray([]);
-    for (let i=0;i<c.count(v);++i) row = c.assoc(row, fields[i % fields.length], c.nth(v, i));
-    const total = c.reduce((s, e) => s + c.nth(e, 1), 0, row);
-    const items = c.mapv(x => pair(x, c.get(row, x, null)), fields);
-    const suffix = rt.symbol(null, 'item' + total);
-    const pairs = c.mapSeq(e => c.list(c.first(e), c.nth(e, 1)), items);
-    let result = c.assoc(row, suffix, total);
-    for (let s=c.seq(c.filter(x => c.nth(x,1) != null, pairs)); s!==null; s=c.next(s)) {
-      const e=c.first(s), k=rt.vector(c.nth(e,1), row);
-      if (!c.contains(result, k)) result=c.assoc(result, k, c.first(e));
+  const kw = (ns, n) => rt.keyword(ns, n);
+  const sym = (ns, n) => rt.symbol(ns, n);
+  const kName = kw(null, 'name'), kTag = kw(null, 'tag'), kMeta = kw(null, 'meta'),
+        kLocals = kw(null, 'locals'), kNs = kw(null, 'ns'), kCount = kw(null, 'count'),
+        kItems = kw(null, 'items'), kHash = kw(null, 'hash'), kLine = kw(null, 'line'),
+        kFlag = kw(null, 'flag');
+  const symLet = sym('demo.core', 'let'), symDo = sym('demo.core', 'do'),
+        symFn = sym('demo.core', 'fn');
+  const fields = Array.from({length: 14}, (_, i) => kw('demo', 'k' + i));
+  const state = c.atom(rt.mapFromArray([kCount, 0]));
+  function walk(node, env, depth) {
+    if (node == null || depth > 6) return node;
+    if (c.isSymbol(node)) {
+      const hit = c.get(env, node, null);
+      return hit != null ? hit : node;
     }
-    const sum=c.reduce((v, e) => {
-      const k=c.nth(e,0);
-      return c.isVector(k) && c.equal(c.nth(k,1),row) ? v+c.nth(k,0) : v;
-    },0,result);
-    return rt.vector(suffix, total, items, row, sum);
+    if (c.isKeyword(node) || typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean') {
+      return node;
+    }
+    if (c.isVector(node)) {
+      const out = c.mapv(x => walk(x, env, depth + 1), node);
+      const m = c.meta(node);
+      return m != null ? c.withMeta(out, m) : out;
+    }
+    if (c.isMap(node)) {
+      let acc = rt.mapFromArray([]);
+      for (let s = c.seq(node); s !== null; s = c.next(s)) {
+        const e = c.first(s);
+        acc = c.assoc(acc, c.nth(e, 0), walk(c.nth(e, 1), env, depth + 1));
+      }
+      return acc;
+    }
+    if (c.isSet(node)) {
+      return c.reduce((s, x) => c.conj(s, walk(x, env, depth + 1)), rt.setFromArray([]), node);
+    }
+    if (c.isSeq(node) || c.isList(node)) {
+      const items = [];
+      for (let s = c.seq(node); s !== null; s = c.next(s)) {
+        items.push(walk(c.first(s), env, depth + 1));
+      }
+      return c.apply(c.list, items);
+    }
+    return node;
+  }
+  return (form, env, bindingVec, opts, body) => {
+    const locals = c.get(env, kLocals, rt.mapFromArray([]));
+    const baseNs = c.get(c.get(env, kNs), kName, sym(null, 'demo.user'));
+    const fmeta = c.meta(form);
+    const line = fmeta != null ? c.get(fmeta, kLine, 0) : 0;
+    let symMap = locals;
+    const nbind = c.count(bindingVec);
+    for (let i = 0; i + 1 < nbind; i += 2) {
+      const k = c.nth(bindingVec, i), v = c.nth(bindingVec, i + 1);
+      symMap = c.assoc(symMap, k, walk(v, symMap, 0));
+    }
+    let row = rt.mapFromArray([kName, baseNs, kLine, line, kTag, c.get(opts, kTag, kFlag)]);
+    for (let i = 0; i < fields.length; ++i) {
+      row = c.assoc(row, fields[i], c.add(line, i));
+    }
+    const walkedBody = walk(body, symMap, 0);
+    const total = c.reduce((s, e) => {
+      const v = c.nth(e, 1);
+      return typeof v === 'number' ? s + v : s;
+    }, 0, row);
+    const xs = c.mapv(f => rt.vector(f, c.get(row, f, null)), fields);
+    const filtered = c.filter(e => c.nth(e, 1) != null, c.mapSeq(e => c.list(c.first(e), c.nth(e, 1)), xs));
+    let wide = row;
+    for (let s = c.seq(filtered); s !== null; s = c.next(s)) {
+      const e = c.first(s), k = rt.vector(c.nth(e, 1), baseNs);
+      if (!c.contains(wide, k)) wide = c.assoc(wide, k, c.first(e));
+    }
+    const eqCheck = c.equal(row, c.dissoc(c.assoc(row, kFlag, true), kFlag));
+    const gen = c.gensym('syn__');
+    c.swap(state, m => c.assoc(m, kCount, c.add(c.get(m, kCount, 0), 1)));
+    const seen = c.get(c.deref(state), kCount, 0);
+    const summary = rt.mapFromArray([
+      kName, gen, kCount, seen, kHash, c.hash(wide), kItems, walkedBody, kFlag, eqCheck, kMeta, fmeta
+    ]);
+    const out = c.list(symLet, bindingVec, c.list(symDo, symFn, rt.vector(gen, total, summary, wide)));
+    return fmeta != null ? c.withMeta(out, fmeta) : out;
   };
 }")
 
+(def training-rounds 600)
+(def collect-interval 150)
+
 (defn training-input [image]
-  (let [out (java.io.ByteArrayOutputStream.)]
+  (let [out (java.io.ByteArrayOutputStream.)
+        ;; The initial evaluation publishes the macro as handle 1. Source
+        ;; tokens have a separate lifetime and can be retired by a DROP.
+        next-leaf (atom 0)]
     (letfn [(frame [bytes]
               (.write out (.getBytes (str (alength bytes) "\n") "UTF-8"))
               (.write out bytes))
             (invoke [name & args]
               (frame (.getBytes (json/generate-string ["call" name (vec args)]) "UTF-8")))
-            (numeric [x] ["number" nil nil x])]
+            (tok [] {"$p" (swap! next-leaf inc)})
+            (d-nil [] ["nil" nil nil nil])
+            (d-bool [b] ["bool" nil nil b])
+            (d-num [x] ["number" nil nil x])
+            (d-str [s] ["string" (tok) nil s])
+            (d-sym
+              ([n] ["symbol" (tok) nil nil n])
+              ([ns n] ["symbol" nil nil ns n]))
+            (d-kw
+              ([n] ["keyword" (tok) nil nil n])
+              ([ns n] ["keyword" nil nil ns n]))
+            (env-key [n] ["keyword" nil nil nil n])
+            (d-vec [xs] ["vector" nil nil (vec xs)])
+            (d-list [meta xs] ["list" nil meta (vec xs)])
+            (d-map [pairs] ["map" nil nil (vec pairs)])
+            (d-set [xs] ["set" nil nil (vec xs)])]
       (frame (fs/read-all-bytes image))
       (invoke "evaluate" exercise)
-      (dotimes [n 500]
-        (let [id (+ 2 (* 3 n))]
-          (invoke "importForm" ["vector" nil nil (mapv numeric (range (+ 4 (mod n 37))))])
-          (invoke "importForm" (numeric n))
-          (invoke "call" 1 [id (inc id)])
-          (invoke "exportForm" (+ 2 id) 10000 128)
-          (invoke "releaseExpansion" id (inc id) (+ 2 id))))
+      (dotimes [n training-rounds]
+        (let [line (inc (mod n 97))
+              ;; Fill four pairs of environment slots before exercising reuse.
+              slot-ns (* 2 (mod n 4))
+              slot-loc (inc slot-ns)
+              cached? (>= n 4)
+              ns-desc (if cached?
+                        ["environment" nil nil slot-ns]
+                        ["map" nil nil [(d-kw "name") (d-sym (str "demo.ns" slot-ns))] nil slot-ns])
+              loc-desc (if cached?
+                         ["environment" nil nil slot-loc]
+                         ["map" nil nil
+                          [(d-sym "a") (d-num 10)
+                           (d-sym "b") (d-str "val-b")
+                           (d-sym "c") (d-kw "demo" "tag")
+                           (d-sym "d") (d-vec [(d-num 1) (d-num 2) (d-num 3)])]
+                          nil slot-loc])
+              env-desc ["map" nil nil
+                        [(env-key "ns") ns-desc
+                         (env-key "locals") loc-desc
+                         (env-key "line") (d-num line)
+                         (env-key "flag") (d-bool (even? n))]
+                        nil nil []]
+              ;; Each occurrence needs fresh provenance, even on equal metadata.
+              metadata #(d-map [(d-kw "line") (d-num line) (d-kw "column") (d-num (+ 2 (mod n 40)))])
+              bind-vec (d-vec (vec (mapcat (fn [k]
+                                             [(d-sym (str "v" k))
+                                              (d-vec [(d-num (+ n k)) (d-str (str "s" (mod (+ n k) 19))) (d-kw (str "p" k))])])
+                                           (range (+ 3 (mod n 5))))))
+              opts-map (d-map (vec (mapcat (fn [k]
+                                             [(d-kw (str "opt" k)) (if (even? k) (d-num (+ n k)) (d-str (str "o" k)))])
+                                           (range (+ 4 (mod n 8))))))
+              body-form (d-list (metadata)
+                                [(d-sym "demo.core" "do")
+                                 (d-sym "a") (d-sym "b") (d-sym "v0")
+                                 (d-set [(d-kw "s1") (d-kw "s2") (d-sym "c")])
+                                 (d-vec (mapv d-num (range (+ 4 (mod n 29)))))
+                                 (d-map [(d-kw "nested") (d-list nil [(d-sym "v1") (d-nil) (d-bool true)])])])
+              macro-form (d-list (metadata) [(d-sym "demo.core" "expand") bind-vec opts-map body-form])
+              ;; The input form, environment, three arguments and result each
+              ;; consume one consecutive handle, starting after the macro.
+              form-id (+ 2 (* 6 n))
+              args (vec (range form-id (+ form-id 5)))]
+          (invoke "importSnapshot" macro-form true 10000 128)
+          (invoke "importEnvironment" env-desc 10000 128)
+          (invoke "macroArguments" form-id 10000 128)
+          (invoke "call" 1 args -1 10000 128)
+          (apply invoke "releaseExpansion" (conj args (+ form-id 5)))
+          (when (and (pos? n) (zero? (mod n collect-interval)))
+            (invoke "collect"))))
       (java.io.ByteArrayInputStream. (.toByteArray out)))))
 
 (let [[out & compiler] *command-line-args*
+      ;; Startup, evaluation, five commands per round, and explicit collections.
+      expected-oks (+ 2 (* 5 training-rounds) (quot (dec training-rounds) collect-interval))
       profdata (or (fs/which "llvm-profdata")
                    (when (fs/which "xcrun")
                      (str/trim (run ["xcrun" "--find" "llvm-profdata"] {}))))]
@@ -74,9 +201,15 @@
       (run [runner "--export" (fs/path out "bbp-services.js") image]
            {:extra-env {"LLVM_PROFILE_FILE" (str (fs/path tmp "export.profraw"))}})
       (let [reply (run [runner "--application" 67108864 1048576]
-                       {:extra-env {"LLVM_PROFILE_FILE" (str profile) "BBP_JIT" "off"}
+                       ;; Train the default dispatch paths even if the developer
+                       ;; disabled a tier for a local diagnostic run.
+                       {:extra-env {"LLVM_PROFILE_FILE" (str profile)
+                                    "BBP_JIT" "on" "BBP_JIT_CALLS" "on"
+                                    "BBP_JIT_FRAGMENTS" "on"}
                         :in (training-input image)})]
-        (assert (and (= 2502 (count (re-seq #"OK \d+ \d+\n" reply)))
+        (assert (and (zero? (count (re-seq #"FAULT " reply)))
+                     (= expected-oks (count (re-seq #"OK \d+ \d+\n" reply)))
+                     (= training-rounds (count (re-seq #"EXPORT \d+ \d+\n" reply)))
                      (str/ends-with? reply "\nnull"))
                 "Unexpected BBP training result"))
       (run [profdata "merge" "-o" (fs/path out "bbp.profdata") profile] {}))))
