@@ -56,6 +56,7 @@ fn located(out: u8[>..]&, status: const u8[:], heap: const source::Heap&, job: c
 fn main() {
     let arguments = args();
     if arguments.len != 2 && !(arguments.len == 3 && arguments[2] == "heap") { infrastructure("usage: conformance PROGRAM.gsp [heap]"); return; }
+    let report_heap = arguments.len == 3;
     var bytes: u8[>..] = [];
     if !read_file(arguments[1], bytes) { infrastructure("cannot read program"); return; }
     var image = program::Image {};
@@ -103,7 +104,7 @@ fn main() {
         }
     }
     print(out);
-    if arguments.len == 3 {
+    if report_heap {
         var roots: source::Value[>..] = [job.result];
         for f in job.frames { roots.push(f.callee); roots.push(f.receiver); roots.push(f.input); roots.push(f.output); }
         for h in job.handlers { roots.push(h.value); }
