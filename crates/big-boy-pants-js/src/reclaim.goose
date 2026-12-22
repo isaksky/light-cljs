@@ -113,13 +113,6 @@ fn disarm(job: Job&) {
 // Each block later gets the count of live values strictly before it. One
 // extra bit covers a pointer to the end of the table, even on a word boundary.
 struct ValueBlock { live: u64 = 0, before: u32 = 0, scalar: bool = false }
-inline fn retain_value(blocks: ValueBlock[:], index: i64) -> bool {
-    let word .= blocks[index >> 6];
-    let mask = (1 as u64) << (index & 63);
-    let seen = word.live & mask;
-    word.live |= mask;
-    return seen == 0;
-}
 // Collection runs end with empty entries and numeric hash buckets. Keep
 // the space, but only the used entries can hold links. A complete block
 // of scalars slides without a visit to each slot.
@@ -184,6 +177,8 @@ root struct Evacuation {
     nodes: u32[>..]        = [], values: ValueBlock[>..] = [], properties: u32[>..] = [], strings: u32[>..] = [],
     units: ValueBlock[>..] = [], latin1: ValueBlock[>..] = [], accessors: u32[>..] = [], conts: u32[>..] = [],
     work:  i64[>..<]       = [], pending: i64[>..<] = [],
+    // Node and string rows below this bound stay put after numbering.
+    stable: i64 = 0,
     // Mapped parameter cells above the floor (weak links, mark_cells) and
     // the value each would keep once detached.
     cells:      i64[>..] = [], kept_values: Value[>..] = [],
@@ -227,9 +222,23 @@ inline fn mark_object(e: Evacuation&, row: i64) {
 }
 // The rows of a run at or above the floor, and what they hold.
 fn mark_values(e: Evacuation&, heap: const Heap&, start: i64, count: i64) {
-    for r in max(start, e.floor.values)..(start + count) {
-        let i = r - e.floor.values;
-        if retain_value(e.values[..], i) { mark(e, heap, slot(heap, r)); }
+    let floor = e.floor.values;
+    let end = start + count - floor;
+    var i = max(0, start - floor);
+    while i < end {
+        let word .= e.values[i >> 6];
+        let offset = i & 63;
+        let width = min(end - i, 64 - offset);
+        let mask = (~(0 as u64) >> (64 - width)) << offset;
+        var fresh = mask & ~word.live;
+        word.live |= mask;
+        // Trace in row order, once per slot even for overlapping runs.
+        let base = floor + i - offset;
+        while fresh != 0 {
+            mark(e, heap, slot(heap, base + ctz(fresh)));
+            fresh &= fresh - 1;
+        }
+        i += width;
     }
 }
 fn mark_properties(e: Evacuation&, heap: const Heap&, start: i64, count: i64) {
@@ -254,7 +263,7 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
     // A private bridge token can remember a string for a shorter reply.
     // Equal imports may already keep another copy alive as a map key.
     if !weak_payload(n) { mark(e, heap, n.namespace_value); }
-    mark(e, heap, n.metadata()); mark(e, heap, n.proto());
+    mark(e, n.meta_link); mark(e, n.parent_link);
     if n.kind == node_kind::Collection && weak_flavor(n.length) && weak_owner(e, o) { trace_weak(e, heap, o); }
     else if n.kind == node_kind::Collection {
         let used = n.function * entry_stride(n.length);
@@ -438,7 +447,14 @@ fn reseat(x: u32&, to: i64) -> bool {
     if x == to { return false; }
     x = to as u32; return true;
 }
-fn relink(e: const Evacuation&, v: Value&) -> bool {
+// Before the first gap every row is live and its number is unchanged.
+// Symbols encode the node row plus a nonnegative bias. Accessors have
+// their own numbering, so always check those. Scalars never need a fixup.
+inline fn relink(e: const Evacuation&, v: Value&) -> bool {
+    if v.payload() < e.stable && !v.is_accessor() { return false; }
+    return relocate(e, v);
+}
+fn relocate(e: const Evacuation&, v: Value&) -> bool {
     match v.parts() {
         Object x => { if x.o >= e.floor.nodes { let r = node_link(e, x.o); if r != x.o { v = object(r); return true; } } },
         Symbol => { let o = symbol_node(v); if o >= e.floor.nodes { let r = node_link(e, o as u32); if r != o { v = symbol_at(r); return true; } } },
@@ -576,11 +592,10 @@ fn rewrite_job(e: const Evacuation&, job: Job&) {
     for i in job.cell_rows.len { job.cell_rows[i].row = moved_row(e.nodes[..], e.floor.nodes, job.cell_rows[i].row); }
     for i in job.foreign.len { job.foreign[i] = moved_row(e.nodes[..], e.floor.nodes, job.foreign[i]) as u32; }
 }
-// The first node row the slide moved (rows below it kept their places; every
-// kept row at or above it moved down), or the table's length when none did.
-fn first_moved(e: const Evacuation&, heap: const Heap&) -> i64 {
-    for i in e.nodes.len - 1 { if e.nodes[i + 1] == e.nodes[i] { return e.floor.nodes + i; } }
-    return heap.nodes.len;
+// The first gap in the numbered table, or its end if all rows survived.
+fn first_gap(marks: const u32[:], floor: i64) -> i64 {
+    for i in marks.len - 1 { if marks[i + 1] == marks[i] { return floor + i; } }
+    return floor + marks.len - 1;
 }
 // Rebuild the index of every Map, Set, WeakMap and WeakSet (light-cljs-943,
 // light-cljs-945) one of whose live
@@ -588,8 +603,7 @@ fn first_moved(e: const Evacuation&, heap: const Heap&) -> i64 {
 // symbol row that the slide moved: those hash by their rows. A collection
 // below `owned` is one the job may not write, an image row, whose keys are
 // image rows that never move. Charges nothing, as the collection does not.
-fn rehash_collections(e: const Evacuation&, heap: Heap&, owned: i64) {
-    let moved = first_moved(e, heap);
+fn rehash_collections(heap: Heap&, owned: i64, moved: i64) {
     if moved >= heap.nodes.len { return; }
     for o in min(owned, heap.nodes.len)..heap.nodes.len {
         if node(heap, o).kind != node_kind::Collection || node(heap, o).count == 0 { continue; }
@@ -650,6 +664,8 @@ fn reclaim(job: Job&) {
     sweep_weak(e, heap);
     detach_cells(e, heap);
     number(e.nodes); number(e.values); number(e.properties); number(e.strings); number_units(e.units); number_units(e.latin1); number(e.accessors); number(e.conts);
+    let moved = first_gap(e.nodes[..], e.floor.nodes);
+    e.stable = min(moved, first_gap(e.strings[..], e.floor.strings));
     // A compiler handle can escape an invocation through a closure or a
     // returned data structure. Wait for the weak-key fixed point before
     // notifying the host, then rebase the surviving weak row numbers.
@@ -676,13 +692,29 @@ fn reclaim(job: Job&) {
     heap.latin1_spare += latin1_len(heap) - narrow;
     reindex(e, heap);
     rewrite_job(e, job);
-    rehash_collections(e, heap, max(job.owned_nodes, job.protected_nodes));
+    rehash_collections(heap, max(job.owned_nodes, job.protected_nodes), moved);
     heap.reclaims += 1;
     set_margins(heap);
 }
 
 inline fn relink(e: const Evacuation&, link: NodeLink&) -> bool {
-    var v = unpack_link(link);
-    if !relink(e, v) { return false; }
-    link = compact_link(v); return true;
+    match link {
+        Object x => {
+            let row = node_link(e, x.row);
+            if row != x.row { link = object_link(row); return true; }
+        },
+        Symbol x => {
+            var v = symbol_value(x.row);
+            if relink(e, v) { link = compact_link(v); return true; }
+        },
+        _ => {},
+    }
+    return false;
+}
+inline fn mark(e: Evacuation&, link: NodeLink) {
+    match link {
+        Object x => { mark_object(e, x.row); },
+        Symbol x => { let o = symbol_node(symbol_value(x.row)); if o >= 0 { mark_object(e, o); } },
+        _ => {},
+    }
 }
