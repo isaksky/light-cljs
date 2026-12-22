@@ -10,6 +10,16 @@ TodoMVC and simple with shadow-cljs's builds of the unmodified originals:
 release size raw, gzip and brotli with React counted apart, build time, and
 every port edit by cause (`bb benchmarks/re-frame.bb`).
 
+[Compare V8 and BBP release binaries](compare-bbp-apps.bb) with
+`bb benchmarks/compare-bbp-apps.bb V8 BBP NEW-OUT-DIR 1,8 5 todo abnf render main`.
+Choose job counts, pairs per count and one or more fixtures. TodoMVC and
+`app.main` use advanced optimization. `instaparse.abnf` and `app.render` use
+`none`. Set `TODOMVC_PORT` or `PENPOT_PORT` to override `research/todomvc-port`
+or `research/penpot-light`. Render and main use a temporary source copy where
+supplied shims replace matching vendor files. Each fixture's EDN report records
+alternating cold builds with default macro limits, output SHA-256 and separate
+`--stats` memory measurements. Node checks syntax outside the timer.
+
 [The edit-to-reload loop](watch-vs-shadow.md) times `light-cljs watch` against
 `shadow-cljs watch` on TodoMVC and the generated 200k re-frame app: from a
 save to the output written, the reload message and the new code running in
