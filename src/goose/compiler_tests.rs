@@ -2654,7 +2654,7 @@ fn goose_compiler_uncaught_exceptions_are_described() {
             "try { null['a\\nb'] = 1; } catch (e) { throw e; }",
             "TypeError: cannot set property 'a\\nb' of null",
         ),
-        (&long_key_body, &long_key_text),
+        (long_key_body, &long_key_text),
         // Spaces ending the description are the thrown value's.
         ("throw 'stop ';", "stop "),
         ("throw 'nb\\u00a0';", "nb\u{a0}"),

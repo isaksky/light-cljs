@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Rust 1.91+**, **babashka (`bb`)**, **Git**, and a **C/C++ toolchain** (for the V8 build).
+- **Rust 1.91+**, **Babashka (`bb`)**, **Git**, a **C compiler** and **Goose**. Follow the [build instructions](../README.md#build) to install the pinned Goose compiler in `target/bbp-tools`.
 - **Node.js** on `PATH` (or via `$NODE`) for JS execution and runtime tests.
 - **Optional upstream checkouts** in the gitignored `research/` directory (such as `research/clojurescript`; see [tests/reference/README.md](../tests/reference/README.md)). Tests resolve `research/` at run time rather than compile time, automatically reusing the main checkout's `research/` from linked git worktrees without a symlink; if absent everywhere, research-dependent tests print a `SKIPPED: ...` line and return early instead of failing to compile or run.
 - **[cargo-nextest](https://nexte.st)** (`cargo install cargo-nextest --locked` or `brew install cargo-nextest`) is strongly recommended: it runs each test in its own process across all binaries in parallel (~1.5 minutes on a 24-vCPU machine vs. ~4 minutes with plain `cargo test`).
@@ -77,7 +77,7 @@ bb benchmarks/nextest_times.bb before.log after.log   # compare two runs
 ## CI workflows
 
 - [`.github/workflows/conformance.yml`](../.github/workflows/conformance.yml):
-  - `fast-tests`: V8 test suite, strict Clippy, and Node runtime tests (downloads the prebuilt V8 engine just like local builds).
+  - `fast-tests` runs the Rust suite, strict Clippy and Node runtime tests in separate BBP and V8 builds.
   - `playground`: builds and checks the WebAssembly compiler with the browser macro host.
 - [`.github/workflows/pages.yml`](../.github/workflows/pages.yml): builds and publishes the project site and playground to GitHub Pages on pushes to `master`.
 

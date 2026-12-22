@@ -1276,7 +1276,10 @@ fn late_and_nested_units_keep_their_reader_contexts() {
 #[test]
 fn direct_reductions_preserve_function_names_and_current_core_definitions() {
     let mut s = EvalSession::new(EvalOptions::default()).unwrap();
-    assert_eq!(printed(&mut s, r#"
+    assert_eq!(
+        printed(
+            &mut s,
+            r#"
       (defn shift-twice [x] (inc (inc x)))
       (let [calls (atom 0)
             f (fn [x] (+ x 1))
@@ -1289,13 +1292,19 @@ fn direct_reductions_preserve_function_names_and_current_core_definitions() {
          (reduce + (filter neg? (range 120)))
          (reduce + 77 (map f (range 0)))
          (reduce + (map f (range 0 10 0.5)))])
-    "#), "[true 1 4355 2997 148 36 0 77 115]");
+    "#
+        ),
+        "[true 1 4355 2997 148 36 0 77 115]"
+    );
 }
 
 #[test]
 fn map_builders_preserve_previous_versions_and_dispatch() {
     let mut s = EvalSession::new(EvalOptions::default()).unwrap();
-    assert_eq!(printed(&mut s, r#"
+    assert_eq!(
+        printed(
+            &mut s,
+            r#"
       (let [saved (atom [])
             m (loop [i 0 m {}]
                 (if (< i 41)
@@ -1306,13 +1315,19 @@ fn map_builders_preserve_previous_versions_and_dispatch() {
             y (with-redefs [zipmap (fn [k v] [(first k) (first v)])]
                 (zipmap (range 100) (range 30 1 -1)))]
         [(count m) (= (map count @saved) (range 41)) x y])
-    "#), "[41 true 22 [0 30]]");
+    "#
+        ),
+        "[41 true 22 [0 30]]"
+    );
 }
 
 #[test]
 fn integer_map_construction_preserves_traversal_hash_and_subsequent_updates() {
     let mut s = EvalSession::new(EvalOptions::default()).unwrap();
-    assert_eq!(printed(&mut s, r#"
+    assert_eq!(
+        printed(
+            &mut s,
+            r#"
       (let [a (loop [i -181 m {}]
                 (if (< i 285) (recur (inc i) (assoc m (* i 1024) (* i i))) m))
             b (loop [i 0 m {}]
@@ -1329,5 +1344,8 @@ fn integer_map_construction_preserves_traversal_hash_and_subsequent_updates() {
          (same? d (expected (range 300 -401 -3) (range -17 400)))
          (same? e (expected (range -80 1000 2) (range 500 1 -1)))
          (get b 1) (get a 3) (get h 3) (get g (* -160 1024)) (get a (* -160 1024))])
-    "#), "[[466 87 39 234 499 467 465] true true 3918 nil 794 nil 25600]");
+    "#
+        ),
+        "[[466 87 39 234 499 467 465] true true 3918 nil 794 nil 25600]"
+    );
 }

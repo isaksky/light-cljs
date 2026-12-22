@@ -69,7 +69,7 @@ pub struct EvalOptions {
     pub aliases: Vec<(String, String)>,
     /// Limits for the runtime and macro heaps. A V8 heap needs at least 16 MiB.
     pub engine: EvaluatorOptions,
-    /// The session's JavaScript engine. Both evaluation and macros require V8.
+    /// The JavaScript engine compiled into this build.
     pub backend: EvalEngine,
     pub compiler: crate::MacroLimits,
     pub max_source_bytes: usize,
@@ -114,7 +114,7 @@ pub struct EvalOptions {
     pub opaque_packages: bool,
     /// Optional embedder-supplied JavaScript host for compile-time macro
     /// expansion in [`crate::dev_session::DevSession`] (used by WebAssembly
-    /// hosts without embedded V8).
+    /// hosts without an embedded engine).
     pub script_host: Option<Rc<dyn crate::host_evaluator::ScriptHost>>,
 }
 /// The receiver of analysis warnings ([`EvalOptions::warnings`]); an error

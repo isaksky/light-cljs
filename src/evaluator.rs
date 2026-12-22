@@ -500,12 +500,16 @@ pub enum Evaluator {}
 #[cfg(not(any(light_v8, light_bbp)))]
 fn no_embedded_engine() -> EvalError {
     EvalError(
-        "this light-cljs build embeds no JavaScript engine; use a V8 build or supply a ScriptHost for compiler macros".into(),
+        "this build embeds no JavaScript engine. Use a native build or supply a ScriptHost for compiler macros".into(),
     )
 }
 #[cfg(not(light_v8))]
 fn no_interactive_engine() -> EvalError {
-    EvalError("interactive sessions require a V8 build of light-cljs".into())
+    #[cfg(light_bbp)]
+    let message = "this light-cljs build uses --engine bbp";
+    #[cfg(not(light_bbp))]
+    let message = "interactive sessions require a native JavaScript engine";
+    EvalError(message.into())
 }
 #[cfg(not(any(light_v8, light_bbp)))]
 impl Evaluator {

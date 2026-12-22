@@ -1011,7 +1011,10 @@ fn native_engine_keeps_the_repl_and_eval_contract() {
     let output = run(&["--engine", "spidermonkey", "-e", "1"], "");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown engine spidermonkey"));
-    let output = run(&["repl", "--connect", "127.0.0.1:1", "--engine", engine], "");
+    let output = run(
+        &["repl", "--connect", "127.0.0.1:1", "--engine", engine],
+        "",
+    );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cljs-repl --connect"));
     let output = run(

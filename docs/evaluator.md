@@ -5,10 +5,29 @@ low-level `evaluator::Evaluator` executes compiler units against a single
 runtime. Applications that need interactive compiler symbol state use
 `EvalSession`.
 
-The V8 build exposes `V8Evaluator` as `Evaluator`. Clean compilations and
-interactive sessions use V8 for macros. Compiler data readers run in their own
-V8 isolate, with a separate registry and access to the compiler's reader build
-services. In a build, the reader shares the build's cancellation.
+## Native engines
+
+Native builds use [big-boy-pants-js](../crates/big-boy-pants-js/README.md)
+by default. `evaluator::Evaluator` exposes `HostEvaluator` with a BBP session.
+Goose parses JavaScript, generates bytecode and runs it. The compiler owns
+the ClojureScript source, namespace state, analysis and emission. A compiler
+data reader gets a separate registry and access to the build's reader services
+and cancellation.
+
+On macOS and Linux the CLI launches a copy of itself in a private child
+process. Library users get a bundled helper. Sessions keep their state across
+calls. The parent exchanges values, callbacks and errors over pipes and
+can stop a child that exceeds its deadline. An engine error never reruns
+the program under another engine.
+
+The BBP memory limit counts VM data, including program and object tables.
+It is not an operating system RSS limit. Use `--stats` to see the compiler
+and child memory counters separately. A child's peak and the parent's peak
+can occur at different times. For simultaneous memory, sample the process
+tree over the lifetime of the command.
+
+With `--no-default-features --features v8-macros`, `Evaluator` exposes
+`V8Evaluator`. This optional build embeds V8 in the compiler process.
 The V8 bridge preserves immutable form identity and namespace
 snapshots while releasing session roots on completion. Its interrupt scheduler
 runs on a shared thread.
@@ -26,8 +45,7 @@ compilations in an engine the embedder supplies through `ScriptHost`. The
 WebAssembly compiler embeds no engine and the playground supplies the browser's
 engine. [Browser macros](browser-macros.md)
 
-Embedded execution runs in-process. Node remains an independent runtime in
-execution tests.
+Execution tests also use Node as an independent reference.
 
 ## Evaluator methods used by the compiler and embedders
 
@@ -37,7 +55,7 @@ execution tests.
 | Run code and inspect values | `evaluate`, `evaluate_unit`, `evaluate_js`, `call`, `number`, `string`, `print`, and `release` |
 | Move compiler data across the engine boundary | `import_form`, `import_data`, `export_form`, and `export_data` |
 | Install capabilities | `install_callback`, `install_gc_callback`, `input_provider`, and `install_form_services` |
-| Reenter the compiler from an engine callback | The internal `CompilerEvaluator` service uses the active V8 scope |
+| Reenter the compiler from an engine callback | The internal `CompilerEvaluator` service uses the active session |
 | Observe heap ownership | `collect_garbage`, `value_roots`, and `memory_usage_bytes` |
 | Configure and control execution | `EvaluatorOptions::{memory_limit, stack_limit, timeout}` and `control` (cancellation and deadline checks) |
 
@@ -63,6 +81,8 @@ diagnostics come from the shared bridge and compiler.
 - `install_callback` accepts a string and returns a string. Callback failures
   return owned diagnostics and terminate the isolate's execution.
 
+### Runtime identity
+
 `emitter::emit_js` retains self-contained application output. `emit_js_unit`
 returns a function accepting a canonical runtime instance; `Evaluator::evaluate`
 uses this form. Each session loads the exact `src/js_runtime.js` factory once
@@ -80,7 +100,7 @@ is respected. Dynamic computed forms remain an explicit hosted service; these
 source macros do not provide bare-runtime `eval` or loading capabilities.
 
 `MacroHost::evaluator_options` contains reusable configuration.
-`MacroHost::new_evaluator()` creates a fresh V8 isolate. Compiler reentry
+`MacroHost::new_evaluator()` creates a fresh JavaScript heap. Compiler reentry
 uses an active engine scope and shares cancellation and resource limits
 with the outer operation.
 

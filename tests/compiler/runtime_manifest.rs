@@ -289,7 +289,10 @@ fn units_concatenate_back_to_the_annotated_file_and_the_embedded_runtime() {
             "readerViews",
             "environmentExtensions",
             "interpreterDispatch",
-            "compilerChunks", "compilerFolds", "environmentRows", "bridgeValue",
+            "compilerChunks",
+            "compilerFolds",
+            "environmentRows",
+            "bridgeValue",
             "namespaceLog",
         ]
         .iter()
@@ -303,7 +306,10 @@ fn units_concatenate_back_to_the_annotated_file_and_the_embedded_runtime() {
         "readerViews",
         "environmentExtensions",
         "interpreterDispatch",
-        "compilerChunks", "compilerFolds", "environmentRows", "bridgeValue",
+        "compilerChunks",
+        "compilerFolds",
+        "environmentRows",
+        "bridgeValue",
         "namespaceLog",
     ] {
         assert!(

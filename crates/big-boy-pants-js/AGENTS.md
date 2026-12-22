@@ -1,6 +1,6 @@
 # big-boy-pants-js (bbp)
 
-bbp is light-cljs's compile-time JavaScript runtime, implemented in Goose.
+bbp is light-cljs's native JavaScript runtime, implemented in Goose.
 See [README.md](README.md) for the layout.
 
 ## Skills
@@ -26,32 +26,28 @@ See [README.md](README.md) for the layout.
 - Work lands on `master`. The Goose runtime is `src/` here, with tests beside
   the modules they import, `corpus/` data, `scripts/` entry points and
   `evidence/` reports. Compiler adapters live in `src/goose/` at the repository
-  root; the exporter is `rust/src/frontend/goose.rs`.
-- `rust/` is bbp's first, Rust implementation. Read it freely as the
-  specification of JavaScript semantics, and change its parser, bytecode
-  compiler and exporter when Goose needs it. Do not extend or optimize its VM,
-  and never satisfy a Goose task by making Rust execute JavaScript.
+  root. The exporter is `src/js_export.goose`. The JavaScript parser,
+  bytecode compiler and VM all live in Goose. The earlier Rust prototype
+  is available in Git history for reference.
 - Read the selected pellet and its group context (`goose-generated-200k` for
   the compiler path, `goose-javascript` for JavaScript coverage). Pellets holds
   the implementation sequence and detailed acceptance criteria; do not
   duplicate that queue in repository Markdown.
 - light-cljs owns contextual reading, name/dependency resolution, macro
   expansion orchestration and analysis of returned forms. Goose executes the
-  emitted JavaScript. Reuse the Rust JavaScript frontend; do not add a Clojure
+  emitted JavaScript. Reuse the Goose JavaScript frontend. Do not add a Clojure
   interpreter or another JavaScript parser.
-- Keep Goose execution and its VM heap in Goose. Rust/C export and transport
+- Keep Goose execution and its VM heap in Goose. Rust and C transport
   glue may connect the runtime; reference engines provide independent
   expectations. Unsupported operations must fail explicitly without fallback,
   and the Goose compiler path must not use V8.
 - Use Babashka (`bb`) for new checked-in orchestration and fixture scripts.
 - No raw opcode, descriptor or tag numbers in Goose sources. Use the names
-  `src/export_schema.goose` generates from the Rust registry: `opcode::Add`,
+  in `src/export_schema.goose`, including `opcode::Add`,
   `form_op::CljCount`, `throw_kind::Uninitialized`, `constructor::Ordinary`,
   `well_known::ToPrimitive`, `operand::Target`, `count::Captures`,
-  `flow::Branch`, and `constant::Symbol` for a GSP constant record's tag. A
-  new numbering with a Rust-side source gets generated names the same way
-  (`inspection_schema()` in `rust/src/frontend/goose.rs`, then
-  `bb scripts/regenerate.bb`). Test a VM value's variant with the predicates
+  `flow::Branch`, and `constant::Symbol` for a GSP constant record's tag. Keep the frontend and loader in sync via that
+  registry and check the fixtures with `bb scripts/regenerate.bb --check`. Test a VM value's variant with the predicates
   in `src/source_vm.goose` (`v.is_object()`, `v.is_string()`, `v.is_hole()`)
   or a `match`; only ordered tests use `v.tag()`, against `value_tag::Null`
   and its siblings, never a number. A form-graph (GFB2) node's tag is a
@@ -103,6 +99,6 @@ See [README.md](README.md) for the layout.
   checks for changed integration boundaries. Keep synthetic VM, source-derived
   execution and real compiler/macro evidence distinct. JavaScript coverage
   work also runs the conformance harness for its area.
-- Measure matching supported work against V8 and Pants, including setup,
+- Measure matching supported work against V8 and the recorded baseline, including setup,
   copying, conversion and cleanup. Separate instrumented allocation runs from
   timing runs. A measured performance loss is a valid experimental result.

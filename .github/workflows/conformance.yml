@@ -7,14 +7,15 @@ on:
 permissions:
   contents: read
 
-# fast-tests runs strict Clippy and the V8 suite. The playground job builds
-# and checks the WebAssembly compiler with a browser macro host.
-#
-# V8 is the stock prebuilt engine of the pinned `v8` crate, which its build
-# script downloads; no engine is built from source.
+# Exercise the default Goose build and the explicit V8 build separately.
+# The pinned ClojureScript comparisons use the native default.
 jobs:
   fast-tests:
-    name: Rust and Node tests (V8)
+    name: Rust and Node tests (${{ matrix.engine }})
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [bbp-macros, v8-macros]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -23,6 +24,11 @@ jobs:
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
           bb: latest
+      - name: Build the pinned Goose compiler
+        if: matrix.engine == 'bbp-macros'
+        run: |
+          bb crates/big-boy-pants-js/scripts/build-goose.bb
+          echo "$PWD/target/bbp-tools/bin" >> "$GITHUB_PATH"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -37,10 +43,10 @@ jobs:
           git -C research/clojurescript fetch --depth 1 origin a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e
           git -C research/clojurescript checkout --detach FETCH_HEAD
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --no-default-features --features ${{ matrix.engine }} --all-targets -- -D warnings
       - env:
           LIGHT_CLJS_REQUIRE_RESEARCH: '1'
-        run: cargo nextest run --locked --profile ci
+        run: cargo nextest run --locked --no-default-features --features ${{ matrix.engine }} --profile ci
       - run: node tests/support/js_runtime.test.js
       - run: node tests/support/js_core_helpers.test.js
       - run: node tests/support/execution.test.js
@@ -55,6 +61,10 @@ jobs:
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
           bb: latest
+      - name: Build the pinned Goose compiler
+        run: |
+          bb crates/big-boy-pants-js/scripts/build-goose.bb
+          echo "$PWD/target/bbp-tools/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-node@v4
         with:
           node-version: '26.12.0'
