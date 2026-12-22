@@ -10,9 +10,7 @@
   (when-not (fs/which tool) (throw (ex-info (str "Missing required tool: " tool) {}))))
 (assert (empty? *command-line-args*) "Usage: bb correctness.bb")
 (def temporary (fs/create-temp-dir {:dir (str directory) :prefix ".goose-correctness-"}))
-(def environment (assoc (into {} (System/getenv)) "CARGO_BUILD_JOBS" "3" "LIGHT_CLJS_V8_CACHE" "require"
-                        "CARGO_TARGET_DIR" (str (fs/path repository "target"))
-                        "GOOSE_CORRECTNESS_INPUTS" (str temporary)))
+(def environment (assoc (into {} (System/getenv)) "CARGO_BUILD_JOBS" "3"))
 ;; Remember descendants while the parent lives; reparenting on failure must not
 ;; make a compiler session disappear from cleanup. Deadlines are watchdogs only.
 (defn run! [seconds capture? & command]
@@ -61,16 +59,19 @@
               :let [body (emit tree (= variant :alpha)) body (if (= variant :identity) (str "(once=>once)(" body ")") body)]]
           {:id (str "seed-" seed "-" (name variant)) :seed seed :version 1 :variant variant
            :source (str "function generated(){function observe(value){globalThis.observed=value;return value;}return " body ";}")})))))
-(def cases (vec (concat (mapcat generated seeds)
+(def functions (concat (mapcat generated seeds)
                        (map-indexed (fn [i body] {:id (str "typed-" i) :version 1 :source (str "function typed(){" body "}")})
                          ["return -0;" "return 0/0;" "return 1/0;" "return -1/0;" "return 'é😀\\ud800';"
                           "return '\\u00e9\\ud83d\\ude00\\ud800';" "return '';" "return undefined;" "return null;"
                           "globalThis.observed=1;globalThis.observed=-0;return 7;"
                           "globalThis.observed=1;globalThis.observed=2;return null.x;"
                           "globalThis.observed=1;return missing;" "return true;" "throw -0;" "throw 0/0;" "throw 1/0;" "throw 'é😀\\ud800';"
-                          "throw undefined;" "throw null;" "throw false;" "globalThis.observed=2;throw 7;"]))))
+                          "throw undefined;" "throw null;" "throw false;" "globalThis.observed=2;throw 7;"])))
+;; execute.goose runs a strict script. Give both engines the same invocation
+;; so the result and writes come from the function body.
+(def cases (mapv #(update % :source (fn [f] (str "\"use strict\";(" f ")()"))) functions))
 (def reference-js
-  "const fs=require('fs'),vm=require('vm');const rows=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));const canonical=v=>{if(v===undefined)return 'undefined';if(v===null)return 'null';if(typeof v==='number')return 'number:'+(Object.is(v,-0)?'-0':String(v));if(typeof v==='string')return 'utf16:['+Array.from({length:v.length},(_,i)=>v.charCodeAt(i)).join(',')+']';if(typeof v==='boolean')return 'boolean:'+v;throw Error('unsupported outcome')};console.log(JSON.stringify(rows.map(row=>{const effects=[],stdout=[];const context={console:{log:(...v)=>stdout.push(v.join(' '))}};Object.defineProperty(context,'observed',{set:v=>effects.push(v)});let status='returned',raw;try{raw=vm.runInNewContext('('+row.source+')()',context,{timeout:1000});}catch(e){status='thrown';raw=e;}let value;if(status==='thrown'&&require('util').types.isNativeError(raw)){if(!['TypeError','ReferenceError'].includes(raw.name))throw raw;value='error:'+raw.name;}else value=canonical(raw);return {id:row.id,status,value,effects:effects.map(canonical),stdout:stdout.join('')};})))")
+  "const fs=require('fs'),vm=require('vm');const rows=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));const canonical=v=>{if(v===undefined)return 'undefined';if(v===null)return 'null';if(typeof v==='number')return 'number:'+(Object.is(v,-0)?'-0':String(v));if(typeof v==='string')return 'utf16:['+Array.from({length:v.length},(_,i)=>v.charCodeAt(i)).join(',')+']';if(typeof v==='boolean')return 'boolean:'+v;throw Error('unsupported outcome')};console.log(JSON.stringify(rows.map(row=>{const effects=[],stdout=[];const context={console:{log:(...v)=>stdout.push(v.join(' '))}};Object.defineProperty(context,'observed',{set:v=>effects.push(v)});let status='returned',raw;try{raw=vm.runInNewContext(row.source,context,{timeout:1000});}catch(e){status='thrown';raw=e;}let value;if(status==='thrown'&&require('util').types.isNativeError(raw)){if(!['TypeError','ReferenceError'].includes(raw.name))throw raw;value='error:'+raw.name;}else value=canonical(raw);return {id:row.id,status,value,effects:effects.map(canonical),stdout:stdout.join('')};})))")
 (defn read-one! [text]
   (with-open [reader (java.io.PushbackReader. (java.io.StringReader. text))]
     (let [value (edn/read {:eof ::eof} reader)]

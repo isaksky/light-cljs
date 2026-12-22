@@ -86,7 +86,7 @@
   ;; overlapped any other child or the compiler at their respective peaks.
   (assoc m :peak-sum (+ compiler-bytes (* (or child-bytes 0) (or peak-children 0)))))
 
-(defn compile-once [{:keys [project flags stats-dir sample-tree-ms]} binary out jobs stats?]
+(defn compile-once [{:keys [project flags stats-dir sample-tree-ms]} engine binary out jobs stats?]
   (let [args (cond-> (into [binary] flags)
                true (conj "--jobs" (str jobs))
                stats? (conj "--stats"))
@@ -98,7 +98,8 @@
       (do
         (when stats-dir
           (fs/create-dirs stats-dir)
-          (spit (fs/file stats-dir (str (fs/file-name binary) "-" jobs ".stats")) err))
+          ;; Both executables may be named light-cljs in separate target directories.
+          (spit (fs/file stats-dir (str (name engine) "-" jobs ".stats")) err))
         (cond-> (assoc (memory err)
                        :calls (counter err "macro-calls")
                        :namespaces (counter err "namespaces"))
@@ -108,7 +109,7 @@
 (defn measure [{:keys [bins rounds verify] :as params} out jobs]
   (let [stats (into {}
                     (for [engine [:v8 :bbp]
-                          :let [m (compile-once params (bins engine) out jobs true)]]
+                          :let [m (compile-once params engine (bins engine) out jobs true)]]
                       (do
                         (verify out engine)
                         [engine (assoc (with-peak engine m) :sha256 (sha256 out))])))
@@ -118,7 +119,7 @@
         samples (mapv (fn [i]
                         (let [order (if (even? i) [:v8 :bbp] [:bbp :v8])
                               row (reduce (fn [r engine]
-                                            (let [ms (compile-once params (bins engine) out jobs false)]
+                                            (let [ms (compile-once params engine (bins engine) out jobs false)]
                                               (expect (sha256 out) expected [jobs i engine])
                                               (assoc r engine ms))) {:first (first order)} order)]
                           (println (format "%d jobs, pair %d   V8 %.1f ms   BBP %.1f ms"
