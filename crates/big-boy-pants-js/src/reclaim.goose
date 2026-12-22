@@ -155,10 +155,10 @@ fn slide_values(e: const Evacuation&, rows: Value[>..]&) {
 // the floor, plus a sentinel. Each 1 marks a reachable row. After number()
 // each entry counts the preceding live rows and the sentinel holds the total.
 root struct Evacuation {
-    floor: Tops      = Tops {},
-    nodes: u32[>..]  = [], values: ValueBlock[>..] = [], properties: u32[>..] = [], strings: u32[>..] = [],
-    units: u32[>..]  = [], latin1: u32[>..] = [], accessors: u32[>..] = [], conts: u32[>..] = [],
-    work:  i64[>..<] = [], pending: i64[>..<] = [],
+    floor: Tops            = Tops {},
+    nodes: u32[>..]        = [], values: ValueBlock[>..] = [], properties: u32[>..] = [], strings: u32[>..] = [],
+    units: ValueBlock[>..] = [], latin1: ValueBlock[>..] = [], accessors: u32[>..] = [], conts: u32[>..] = [],
+    work:  i64[>..<]       = [], pending: i64[>..<] = [],
     // Mapped parameter cells above the floor (weak links, mark_cells) and
     // the value each would keep once detached.
     cells:      i64[>..] = [], kept_values: Value[>..] = [],
@@ -193,10 +193,8 @@ fn mark_string(e: Evacuation&, heap: const Heap&, s: i64) {
     let r = header(heap, s); let floor = if r.wide { e.floor.units } else { e.floor.latin1 };
     let start: i64 = r.start; let first = max(start, floor); let end = start + r.len;
     if end <= first { return; }
-    // Several substring headers can cover the same run. At each start
-    // keep the furthest exclusive end. No separate per-unit counters.
-    let at = first - floor; let until = (end - floor) as u32;
-    if r.wide { e.units[at] = max(e.units[at], until); } else { e.latin1[at] = max(e.latin1[at], until); }
+    if r.wide { mark_text(e.units[..], first - floor, end - floor); }
+    else { mark_text(e.latin1[..], first - floor, end - floor); }
 }
 inline fn mark_object(e: Evacuation&, row: i64) {
     let i = row - e.floor.nodes;
@@ -252,7 +250,7 @@ fn trace_cont(e: Evacuation&, heap: const Heap&, r: i64) {
 fn reach(e: Evacuation&, heap: const Heap&, v: Value) {
     let lengths = tops(heap);
     e.nodes.resize(lengths.nodes + 1, 0); e.values.resize(lengths.values / 64 + 1, ValueBlock {}); e.properties.resize(lengths.properties + 1, 0);
-    e.strings.resize(lengths.strings + 1, 0); e.units.resize(lengths.units + 1, 0); e.latin1.resize(lengths.latin1 + 1, 0);
+    e.strings.resize(lengths.strings + 1, 0); e.units.resize(lengths.units / 64 + 1, ValueBlock {}); e.latin1.resize(lengths.latin1 / 64 + 1, ValueBlock {});
     e.accessors.resize(lengths.accessors + 1, 0); e.conts.resize(lengths.conts + 1, 0);
     mark(e, heap, v);
     var resolved: i64 = 0;
@@ -360,16 +358,34 @@ fn number(marks: u32[>..]&) {
     for i in marks.len - 1 { let m = marks[i]; marks[i] = total; total += m; }
     marks[marks.len - 1] = total;
 }
-// Convert the union of all live string ranges directly into the relocation
-// table. The largest end seen through i covers i iff that end is past i.
-fn number_units(marks: u32[>..]&) {
-    var end: u32 = 0; var total: u32 = 0;
-    for i in marks.len - 1 {
-        end = max(end, marks[i]);
-        marks[i] = total;
-        if i < end { total += 1; }
+// Substrings can overlap, even across many blocks. Mark both partial
+// words and record the exclusive end of the intervening whole words in
+// the first word's spare counter. This takes constant time per range.
+fn mark_text(blocks: ValueBlock[:], start: i64, end: i64) {
+    if start >= end { return; }
+    let first = start >> 6;
+    let last = end >> 6;
+    let left = ~(0 as u64) << (start & 63);
+    let right = ((1 as u64) << (end & 63)) - 1;
+    if first == last { blocks[first].live |= left & right; return; }
+    blocks[first].live |= left;
+    blocks[first].before = max(blocks[first].before, last as u32);
+    blocks[last].live |= right;
+}
+
+// Resolve the union of the ranges while replacing the end indices with
+// the prefix counts used to relocate string headers. Empty substrings
+// may still name the sentinel at the end of an exact multiple of 64.
+fn number_units(blocks: ValueBlock[>..]&) {
+    var stop:  u32 = 0;
+    var total: u32 = 0;
+    for i in blocks.len {
+        let word .= blocks[i];
+        if i < stop { word.live = ~(0 as u64); }
+        stop = max(stop, word.before);
+        word.before = total;
+        total += popcount(word.live) as u32;
     }
-    marks[marks.len - 1] = total;
 }
 inline fn kept(marks: const u32[:], floor: i64, r: i64) -> bool { return r < floor || marks[r - floor + 1] != marks[r - floor]; }
 // A row's (or a run's start's, kept or not) place after the slide.
@@ -416,7 +432,6 @@ fn relink(e: const Evacuation&, n: Node&) -> bool {
 fn relink(e: const Evacuation&, p: Property&) -> bool { let a = relink(e, p.key); let b = relink(e, p.value); return a || b; }
 fn relink(e: const Evacuation&, p: Pair&) -> bool { let a = relink(e, p.get); let b = relink(e, p.set); return a || b; }
 fn relink(e: const Evacuation&, s: Str&) -> bool { return reseat(s.start, if s.wide { moved_row(e.units[..], e.floor.units, s.start) } else { moved_row(e.latin1[..], e.floor.latin1, s.start) }); }
-fn relink(e: const Evacuation&, u: u16&) -> bool { return false; }
 fn relink(e: const Evacuation&, f: SavedFrame&) -> bool {
     var changed = relink(e, f.callee); changed = relink(e, f.receiver) || changed; changed = relink(e, f.input) || changed; changed = relink(e, f.output) || changed; return changed;
 }
@@ -457,13 +472,24 @@ fn slide<T>(e: const Evacuation&, rows: T[>..]&, marks: const u32[:], floor: i64
     let count = floor + marks[len - floor];
     rows.resize(count); return len - count;
 }
-// The Latin-1 table slides the same way but keeps its bytes: what it no
-// longer needs becomes its spare tail (Heap.latin1_spare), which add_latin1
-// writes over.
-fn slide_latin1(e: const Evacuation&, heap: Heap&) {
-    let floor = e.floor.latin1; let len = latin1_len(heap);
-    for r in floor..len { let i = r - floor; if e.latin1[i + 1] != e.latin1[i] { heap.latin1[floor + e.latin1[i]] = heap.latin1[r]; } }
-    heap.latin1_spare += len - (floor + e.latin1[len - floor]);
+// Copy whole runs in increasing address order. Source and destination
+// can overlap. The Latin-1 table keeps a spare tail, while UTF-16 shrinks.
+fn slide_text<T>(rows: T[:], blocks: const ValueBlock[:], floor: i64) -> i64 {
+    var dest = floor;
+    for word, i in blocks {
+        var mask = word.live;
+        while mask != 0 {
+            let offset = ctz(mask);
+            let holes = ~(mask >> offset);
+            let width = if holes == 0 { 64 } else { ctz(holes) };
+            let start = floor + (i << 6) + offset;
+            if dest != start { for j in width { rows[dest + j] = rows[start + j]; } }
+            dest += width;
+            if offset + width == 64 { break; }
+            mask &= ~(0 as u64) << (offset + width);
+        }
+    }
+    return dest;
 }
 // add_latin1 past a collection: over the spare tail first.
 fn reuse_latin1(heap: Heap&, bytes: const u8[:]) -> i64 {
@@ -571,7 +597,7 @@ fn reclaim(job: Job&) {
     let lengths = tops(heap);
     e.floor = Tops { nodes: min(e.floor.nodes, lengths.nodes), values: min(e.floor.values, lengths.values), properties: min(e.floor.properties, lengths.properties), units: min(e.floor.units, lengths.units), strings: min(e.floor.strings, lengths.strings), latin1: min(e.floor.latin1, lengths.latin1), shapes: lengths.shapes, accessors: min(e.floor.accessors, lengths.accessors), conts: min(e.floor.conts, lengths.conts) };
     e.nodes.resize(lengths.nodes - e.floor.nodes + 1, 0); e.values.resize((lengths.values - e.floor.values) / 64 + 1, ValueBlock {}); e.properties.resize(lengths.properties - e.floor.properties + 1, 0);
-    e.strings.resize(lengths.strings - e.floor.strings + 1, 0); e.units.resize(lengths.units - e.floor.units + 1, 0); e.latin1.resize(lengths.latin1 - e.floor.latin1 + 1, 0);
+    e.strings.resize(lengths.strings - e.floor.strings + 1, 0); e.units.resize((lengths.units - e.floor.units) / 64 + 1, ValueBlock {}); e.latin1.resize((lengths.latin1 - e.floor.latin1) / 64 + 1, ValueBlock {});
     e.accessors.resize(lengths.accessors - e.floor.accessors + 1, 0); e.conts.resize(lengths.conts - e.floor.conts + 1, 0);
     mark_roots(e, job);
     var resolved: i64 = 0;
@@ -606,8 +632,10 @@ fn reclaim(job: Job&) {
     slide(e, heap.accessors, e.accessors[..], e.floor.accessors, 0);
     slide(e, heap.conts, e.conts[..], e.floor.conts, 0);
     slide(e, heap.strings, e.strings[..], e.floor.strings, e.floor.strings);
-    slide(e, heap.units, e.units[..], e.floor.units, e.floor.units);
-    slide_latin1(e, heap);
+    let wide = slide_text(heap.units[..], e.units[..], e.floor.units);
+    heap.units.resize(wide);
+    let narrow = slide_text(heap.latin1[..], e.latin1[..], e.floor.latin1);
+    heap.latin1_spare += latin1_len(heap) - narrow;
     reindex(e, heap);
     rewrite_job(e, job);
     rehash_collections(e, heap, max(job.owned_nodes, job.protected_nodes));
