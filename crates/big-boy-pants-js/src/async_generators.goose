@@ -16,6 +16,7 @@ let request::Kind = 2;
 let request::Next = 3;
 let requests::Head = 0;
 let requests::Tail = 1;
+let async_resume_pc::AfterGetter = 5;
 
 fn async_generator_method(b: Builtin) -> bool {
     return b == Builtin.AsyncGeneratorNext || b == Builtin.AsyncGeneratorThrow || b == Builtin.AsyncGeneratorReturn;
@@ -24,6 +25,15 @@ fn request_array(h: const Heap&, a: Value, len: i64) -> bool {
     if !a.is_object() { return false; }
     let n .= node(h, a.id());
     return n.kind == node_kind::Array && !n.initialized && n.count == len && n.length == len;
+}
+// While a result's then getter runs the following request may be
+// queued but not yet running. A parked await already owns its request.
+fn ready_request(h: Heap&, head: Value) -> bool {
+    if head.is_undefined() { return false; }
+    if !request_array(h, head, 4) { h.fault = Fault.InvalidState; return false; }
+    let p = slot(h, node(h, head.id()).start + request::Promise);
+    if !is_promise(h, p) { h.fault = Fault.InvalidState; return false; }
+    return promise_state(h, p.id()).activation == no_row();
 }
 fn start_async_resume(job: Job&, b: Builtin, g: Value, value: Value, base: i64) {
     let h .= job.heap;
@@ -43,8 +53,18 @@ fn start_async_resume(job: Job&, b: Builtin, g: Value, value: Value, base: i64) 
     if h.fault != Fault.None { return; }
     if tail.is_object() {
         if !request_array(h, tail, 4) || !writable(job, tail.id()) { h.fault = Fault.InvalidState; return; }
+        let head = slot(h, links + requests::Head);
+        let resume = node(h, g.id()).length != generator_state::Executing && ready_request(h, head);
+        if h.fault != Fault.None { return; }
+        if resume && job.frames.len >= h.limits.frames { h.fault = Fault.StackLimit; return; }
         set_slot(h, node(h, tail.id()).start + request::Next, item); set_slot(h, links + requests::Tail, item);
-        deliver(job, p); return;
+        if !resume { deliver(job, p); return; }
+        // Reentry during Get starts the oldest queued request, but
+        // returns the promise belonging to this call.
+        job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base,
+             callee: p, receiver: p, input: g, index: 1 });
+        select_request(job, head);
+        return;
     }
     if job.frames.len >= h.limits.frames { h.fault = Fault.StackLimit; return; }
     set_slot(h, links + requests::Head, item); set_slot(h, links + requests::Tail, item);
@@ -63,19 +83,34 @@ fn complete_request(job: Job&, frame: Frame, value: Value, rejected: bool, done:
     let row = node(h, head.id()).start;
     if slot(h, row + request::Promise) != frame.callee { h.fault = Fault.InvalidState; return; }
     if done { complete_generator(h, g.id()); }
+    var result = js_undefined(); var getter = js_undefined();
     if rejected { settle_promise(job, frame.callee.id(), value, true); }
     else {
-        let result = iter_result(job, value, done);
-        if h.fault == Fault.None { resolve_promise(job, frame.callee.id(), result); }
+        result = iter_result(job, value, done);
+        if h.fault != Fault.None { return; }
+        getter = resolve_or_get(job, frame.callee, result);
     }
     if h.fault != Fault.None { return; }
+    // Remove the completed request before Get. With an empty queue a
+    // reentrant next() can immediately resume the suspended generator.
     let next = slot(h, row + request::Next);
     set_slot(h, links + requests::Head, next);
     if next.is_undefined() {
         set_slot(h, links + requests::Tail, js_undefined());
-        finish_native(job, frame, frame.receiver);
+        if getter.is_object() {
+            job.frames.pop();
+            promise_getter(job, frame.callee, result, getter, frame.operand_base, frame.receiver);
+        } else { finish_native(job, frame, frame.receiver); }
         return;
     }
+    select_request(job, next);
+    if h.fault == Fault.None && getter.is_object() {
+        job.frames[job.frames.len - 1].pc = async_resume_pc::AfterGetter;
+        promise_getter(job, frame.callee, result, getter, frame.operand_base, js_undefined());
+    }
+}
+fn select_request(job: Job&, next: Value) {
+    let h .= job.heap;
     if !request_array(h, next, 4) { h.fault = Fault.InvalidState; return; }
     let at = node(h, next.id()).start;
     let promise = slot(h, at + request::Promise); let kind = slot(h, at + request::Kind);
@@ -89,9 +124,21 @@ fn complete_request(job: Job&, frame: Frame, value: Value, rejected: bool, done:
 }
 
 // pc 0 starts the head, pc 1 receives a yield or normal completion, pc 3
-// receives an exception and pc 4 the awaited return of a closed generator.
+// receives an exception, pc 4 the awaited return of a closed generator,
+// and AfterGetter discards the resolver's result before the next request.
 fn async_resume_step(job: Job&, frame: Frame, kind: i64) {
     let h .= job.heap; let g = frame.input.id(); let at = job.frames.len - 1;
+    if frame.pc == async_resume_pc::AfterGetter {
+        if job.operands.len != frame.operand_base + 1 || !job.operands.pop().is_undefined() { h.fault = Fault.InvalidState; return; }
+        // A reentrant call may have drained the queue or parked its
+        // head at await. Only start a request that still needs a driver.
+        let queue = node(h, g).value;
+        if !request_array(h, queue, 2) { h.fault = Fault.InvalidState; return; }
+        let head = slot(h, node(h, queue.id()).start + requests::Head);
+        if ready_request(h, head) { job.frames[at].pc = 0; }
+        else if h.fault == Fault.None { finish_native(job, frame, frame.receiver); }
+        return;
+    }
     if frame.pc == 0 {
         let state = node(h, g).length;
         if state == generator_state::Completed || state == generator_state::SuspendedStart && kind != resume_kind::Next {

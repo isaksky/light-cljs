@@ -26,7 +26,8 @@ struct Binding { id: i64, generation: i64, value: source::Value }
 // Version 14 stores each JavaScript value in one word.
 // Version 15 saves the source and next element of a suspended TypedArray.set.
 // Older transfers used Array.from and cannot resume from that state.
-let VERSION: i64 = 15;
+// Version 16 adds the async generator phase waiting for an inherited then getter.
+let VERSION: i64 = 16;
 struct Header {
     version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
     ends:    i64[28] = [0; 28], buffer_end: i64 = 0, limits: source::Limits = source::Limits {},
@@ -354,7 +355,10 @@ fn object_of<T>(s: const T&, v: source::Value, kind: i64) -> bool { return v.is_
 // frame's function and a CopyData frame's key list or proxy source.
 fn native_valid<T>(s: const T&, f: source::SavedFrame) -> bool {
     return match f.native {
-        Resume => object_of(s, f.input, node_kind::Generator),
+        Resume r => object_of(s, f.input, node_kind::Generator) && r.kind <= resume_kind::Throw &&
+            (if f.index == 1 { f.pc <= async_resume_pc::AfterGetter && object_of(s, s.nodes[f.input.id()].value, node_kind::Array)
+            && object_of(s, f.callee, node_kind::Promise) && object_of(s, f.receiver, node_kind::Promise) }
+                else { f.index == 0 && f.pc <= 2 && s.nodes[f.input.id()].value.is_undefined() }),
         MapSeq => object_of(s, f.input, node_kind::LazySeq),
         Force => object_of(s, f.input, node_kind::None),
         Swap => object_of(s, f.callee, node_kind::None),
@@ -910,6 +914,17 @@ fn activation_valid<T>(s: const T&, a: source::Activation, c: Control&) -> bool 
             // lower one gets its operand from the frame above it). Split's
             // scanner owns its numeric cursor and cannot have a child frame.
             match f.native {
+                Resume => {
+                    if f.pc == async_resume_pc::AfterGetter {
+                        if i + 1 == count {
+                            if operands - f.operand_base != 1 || !s.values[a.values + locals + f.operand_base].is_undefined() { return reject(c, Error.Link); }
+                        } else {
+                            let child = match s.conts[a.frames + i + 1] { Frame y => y.f, _ => source::SavedFrame {} };
+                            if child.operand_base != f.operand_base || !child.receiver.is_undefined() ||
+                                !(match child.native { Promise p => p.which == source::Builtin.PromiseResolve, _ => false }) { return reject(c, Error.Link); }
+                        }
+                    }
+                },
                 Binary => {
                     // Element phases have no pending read or conversion.
                     if f.pc == view_pc::Element || f.pc == view_pc::SetElement {
