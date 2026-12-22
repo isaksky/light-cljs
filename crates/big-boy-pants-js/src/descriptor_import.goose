@@ -192,13 +192,21 @@ fn import_leaf(job: Job&, args: const Value[:], row: Value, tag: Value, payload:
     let reuse = args[3] == boolean(true);
     let id = import_field(h, row, 1); let b = import_field(h, row, 4);
     if id.is_hole() || b.is_hole() { return false; }
+    var slot_id = Value.Undefined; var update = Value.Undefined;
     if !reuse {
-        // The service's seventh field points into root[6]. The ordinary
-        // decoder must record the descriptor there before the environment
-        // snapshot can publish its replacements (build.rs environmentRows).
-        if node(h, row.id()).length > 6 { return false; }
-        let slot_id = import_field(h, row, 5);
-        if !slot_id.is_null() && !slot_id.is_undefined() { return false; }
+        slot_id = import_field(h, row, 5);
+        if !slot_id.is_null() && !slot_id.is_undefined() &&
+            (number_index(slot_id) < 0 || !is_collection(h, args[7], collection::Map) || !writable(job, args[7].id()) ||
+             !builtin_slot(h, data_slot(h, args[7], k.imports.set_method), Builtin.MapPrototypeSet)) { return false; }
+        // Environment children reference an update pair on the root by
+        // index. Check the entire write before touching provenance. The
+        // JS bridge publishes the pairs after its snapshot succeeds.
+        if node(h, row.id()).length > 6 && row != args[8] {
+            let index = number_index(dense_slot(h, row, 6));
+            update = dense_slot(h, dense_slot(h, args[8], 6), index);
+            if update == args[0] || !dense_access(job, update) || !writable(job, update.id()) ||
+                !dense_slot(h, update, 1).is_null() { return false; }
+        }
     }
     let keyword = same_text(h, tag, k.keyword);
     var value = Value.Empty;
@@ -213,8 +221,8 @@ fn import_leaf(job: Job&, args: const Value[:], row: Value, tag: Value, payload:
         value = import_sequence(job, args[1], payload, same_text(h, tag, d.vector));
     }
     else if same_text(h, tag, k.imports.environment) {
+        if !id.is_null() || update.is_object() || !slot_id.is_undefined() { return false; }
         value = cached_mapping(h, args[7], payload);
-        return !value.is_hole() && put_entry(h, args[1].id(), row, value);
     }
     if value.is_hole() { return false; }
     if !id.is_null() && !id.is_undefined() && !(id.is_number() && id.num() == 0) {
@@ -233,11 +241,15 @@ fn import_leaf(job: Job&, args: const Value[:], row: Value, tag: Value, payload:
             if !put_entry(h, args[5].id(), key, id) { return false; }
         }
     }
-    return reuse || put_entry(h, args[1].id(), row, value);
+    if reuse { return true; }
+    if !put_entry(h, args[1].id(), row, value) { return false; }
+    if slot_id.is_number() && !put_entry(h, args[7].id(), slot_id, value) { return false; }
+    if update.is_object() { set_slot(h, node(h, update.id()).start + 1, row); }
+    return true;
 }
 
 fn decode_descriptors(job: Job&, args: const Value[:]) -> bool {
-    if args.len != 8 || !import_stack(job, args) { return false; }
+    if args.len != 9 || !import_stack(job, args) { return false; }
     let h .= job.heap; let stack = args[0].id();
     // Bound a single call even if a replaced JS method retained and edited
     // the stack, e.g. by introducing a cycle.
