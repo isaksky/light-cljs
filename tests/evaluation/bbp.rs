@@ -553,3 +553,131 @@ fn keyword_cache_uses_utf16_lengths_and_keeps_slash_keys_distinct() {
         "10,true,false,false",
     );
 }
+
+#[test]
+fn protocol_calls_recheck_array_methods_iterators_and_method_getters() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core,
+            v = rt.vectorFromArray([12, 34, 56]);
+        rt.setDeclarationDemand(() => {}, new Set());
+        for (let i = 0; i < 25; i++) {
+            c.nthProtocol(v, 0);
+            c.conjProtocol(v, 1);
+            c.countProtocol(v);
+            c.nth(v, 0);
+        }
+        let slices = 0,
+            includes = 0,
+            steps = 0,
+            log = [];
+        const p = Array.prototype,
+            iterator = p[Symbol.iterator],
+            nextP = Object.getPrototypeOf(iterator.call([])),
+            next = nextP.next;
+        const sh = Object.getOwnPropertyDescriptor(p, "slice"),
+            ih = Object.getOwnPropertyDescriptor(p, "includes");
+        try {
+            Object.defineProperty(p, "slice", {
+                configurable: true,
+                get() {
+                    slices++;
+                    return sh.value;
+                },
+            });
+            Object.defineProperty(p, "includes", {
+                configurable: true,
+                get() {
+                    includes++;
+                    return ih.value;
+                },
+            });
+            p[Symbol.iterator] = function () {
+                return iterator.call([2]);
+            };
+            log.push(c.nthProtocol(v, 0), c.nth(c.conjProtocol(v, 47), 3), slices, includes);
+        } finally {
+            p[Symbol.iterator] = iterator;
+            Object.defineProperty(p, "includes", ih);
+            Object.defineProperty(p, "slice", sh);
+        }
+        try {
+            nextP.next = function () {
+                steps++;
+                return next.call(this);
+            };
+            log.push(c.nth(v, 0), c.nthProtocol(v, 0), steps);
+        } finally {
+            nextP.next = next;
+        }
+        const name = "cljs$core$IIndexed$_nth$arity$2$LKEY";
+        Object.defineProperty(v, name, {
+            get() {
+                steps++;
+                return function (self, i) {
+                    return this === v && self === v ? 90 + i : 3;
+                };
+            },
+        });
+        log.push(c.nth(v, 1), c.nthProtocol(v, 2), steps);
+        return log.join();
+        "#,
+        "56,2,1,1,12,12,5,91,92,7",
+    );
+}
+
+#[test]
+fn missing_protocol_checks_reread_dispatch_slots_and_map_size() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core,
+            f = c.equivProtocol,
+            log = [];
+        for (let i = 0; i < 12; i++) f("a", "b");
+        let effects = 0;
+        Object.defineProperty(f, "string", {
+            configurable: true,
+            get() {
+                effects++;
+                return () => "visible";
+            },
+        });
+        try {
+            log.push(f("a", "b"), effects);
+        } finally {
+            delete f.string;
+        }
+        const size = Object.getOwnPropertyDescriptor(Map.prototype, "size");
+        try {
+            Object.defineProperty(Map.prototype, "size", {
+                configurable: true,
+                get() {
+                    effects += 3;
+                    return size.get.call(this);
+                },
+            });
+            log.push(f("a", "b"), effects);
+        } finally {
+            Object.defineProperty(Map.prototype, "size", size);
+        }
+        Object.defineProperty(String.prototype, "cljs$core$IEquiv$_equiv$arity$2$LKEY", {
+            configurable: true,
+            get() {
+                effects += 100;
+                return (x, y) => x + y;
+            },
+        });
+        try {
+            log.push(f("a", "b"), effects);
+        } finally {
+            delete String.prototype["cljs$core$IEquiv$_equiv$arity$2$LKEY"];
+        }
+        return log.join();
+        "#,
+        "visible,1,false,7,ab,107",
+    );
+}
