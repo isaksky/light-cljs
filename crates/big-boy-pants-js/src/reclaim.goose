@@ -170,7 +170,9 @@ fn slide_values(e: const Evacuation&, rows: Value[>..]&) {
 }
 
 // Except for value blocks each table gets an entry per row at or above
-// the floor, plus a sentinel. Each 1 marks a reachable row. After number()
+// the floor, plus a sentinel. Bit zero marks a reachable row. A node's
+// upper bits hold the one-based head of its pending WeakMap values.
+// Marking a key preserves that head until trace_node runs. After number()
 // each entry counts the preceding live rows and the sentinel holds the total.
 root struct Evacuation {
     floor: Tops            = Tops {},
@@ -181,10 +183,10 @@ root struct Evacuation {
     stable: i64 = 0,
     // Mapped parameter cells above the floor (weak links, mark_cells) and
     // the value each would keep once detached.
-    cells:      i64[>..] = [], kept_values: Value[>..] = [],
-    weak_floor: i64      = 0x7fffffffffffffff, weak_foreign: u32[>..] = [],
-    weak_maps:  u32[>..] = [], weak_fixed: bool[>..] = [],
-    weak_heads: u32[>..] = [], waiting: WaitingValue[>..] = [],
+    cells:      i64[>..]          = [], kept_values: Value[>..] = [],
+    weak_floor: i64               = 0x7fffffffffffffff, weak_foreign: u32[>..] = [],
+    weak_maps:  u32[>..]          = [], weak_fixed: bool[>..] = [],
+    waiting:    WaitingValue[>..] = [],
 }
 // An object, symbol row (light-cljs-885) or string link (an accessor
 // pair's halves hold no accessor).
@@ -218,7 +220,7 @@ fn mark_string(e: Evacuation&, heap: const Heap&, s: i64) {
 }
 inline fn mark_object(e: Evacuation&, row: i64) {
     let i = row - e.floor.nodes;
-    if i >= 0 && e.nodes[i] == 0 { e.nodes[i] = 1; e.work.push(row); }
+    if i >= 0 && e.nodes[i] & 1 == 0 { e.nodes[i] |= 1; e.work.push(row); }
 }
 // The rows of a run at or above the floor, and what they hold.
 fn mark_values(e: Evacuation&, heap: const Heap&, start: i64, count: i64) {
@@ -271,7 +273,7 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
         keep_run(e, n.start + used, n.start + n.count, true);
     }
     else if snapshot::has_values(n.kind) { mark_values(e, heap, n.start, n.count); }
-    if e.weak_heads.len != 0 { mark_waiting(e, heap, o); }
+    if e.waiting.len != 0 { mark_waiting(e, heap, o); }
     if snapshot::shaped(n) { mark_values(e, heap, n.keys, n.key_capacity); } else if snapshot::record_run(n) { mark_properties(e, heap, n.keys, n.key_capacity); }
     if n.kind == node_kind::Generator || n.kind == node_kind::Promise { mark_cont(e, n.function); }
 }
@@ -355,7 +357,7 @@ fn mark_roots(e: Evacuation&, job: const Job&) {
 // anyway. A cell below the floor is not the job's to change and marks its
 // object as before. Only the collection pays: the VM's mapped paths are
 // unchanged, and code without mapped objects lists no cells.
-inline fn marked_node(e: const Evacuation&, r: i64) -> bool { return r < e.floor.nodes || e.nodes[r - e.floor.nodes] != 0; }
+inline fn marked_node(e: const Evacuation&, r: i64) -> bool { return r < e.floor.nodes || e.nodes[r - e.floor.nodes] & 1 != 0; }
 // Mapped cell c's value, as mapped_value finds it (its object's element, or
 // the own data property of the key the cell keeps), but without charging the
 // job's work: the collection is not the job's work, and a job at its work
@@ -394,10 +396,11 @@ fn detach_cells(e: const Evacuation&, heap: Heap&) {
     for c, k in e.cells { if !marked_node(e, node(heap, c).value.id()) { detach_cell(heap, c, e.kept_values[k]); } }
 }
 // After marking: entry i becomes the number of marked rows before floor + i,
-// the extra last entry their total.
+// the extra last entry their total. Discard all waiting heads here,
+// including those on keys that never became reachable.
 fn number(marks: u32[>..]&) {
     var total: u32 = 0;
-    for i in marks.len - 1 { let m = marks[i]; marks[i] = total; total += m; }
+    for i in marks.len - 1 { let m = marks[i]; marks[i] = total; total += m & 1; }
     marks[marks.len - 1] = total;
 }
 // Substrings can overlap, even across many blocks. Mark both partial
