@@ -204,25 +204,98 @@ fn body_op(out: u8[>..]&, exits: i64[..256]&, retries: i64[..642]&, inst: jit::O
     }
     return true;
 }
-fn encode(body: const jit::Body&, out: u8[>..]&) -> bool {
+// Five volatile registers besides the common ABI and the shift count
+// in rcx. The allocator can shorten the lifetimes of invariant inputs
+// before falling back to the floating-point leaf.
+let word_registers: i64 = 5;
+fn gp(r: i64) -> i64 {
+    assert(r >= 0 && (r < word_registers || r == jit::scratch));
+    if r == jit::scratch { return rcx; }
+    return if r == 0 { rdx } else { r + 7 };
+}
+fn word_register(out: u8[>..]&, opcode: u8, dst: i64, src: i64, wide: bool = true) {
+    if wide || src >= 8 || dst >= 8 { out.push(((if wide { 0x48 } else { 0x40 }) | ((src >> 3) << 2) | (dst >> 3)) as u8); }
+    out.push(opcode); out.push((0xc0 | ((src & 7) << 3) | (dst & 7)) as u8);
+}
+fn word_copy(out: u8[>..]&, dst: i64, src: i64) {
+    if dst != src { word_register(out, 0x89, dst, src); }
+}
+fn input_load(out: u8[>..]&, r: i64, slot: i64, words: bool) {
+    if !words { access(out, load, xmm(r), slot); return; }
+    if slot >= jit::output_base { return; }
+    // cvttsd2si r64, [rdi + displacement]
+    let dst = gp(r);
+    out.push(scalar); out.push(if dst >= 8 { 0x4c } else { 0x48 });
+    out.append([0x0f, cvttsd2si, (0x87 | ((dst & 7) << 3)) as u8]);
+    binary::write_u32le(out, (slot * 8) as u32);
+}
+fn word_op(out: u8[>..]&, exits: i64[..256]&, op: jit::Operation) -> bool {
+    let dst = gp(op.result); let a = gp(op.a); let b = gp(op.b);
+    match op.op {
+        Inc, Dec => {
+            word_copy(out, dst, a);
+            // add/sub r64, 1
+            word_register(out, 0x83, dst, if op.op == source::LoopOp.Inc { 0 } else { 5 });
+            out.push(1);
+        },
+        Add, Sub, Bitwise => {
+            let bits = op.op == source::LoopOp.Bitwise;
+            let shift: i64 = if !bits { 0 } else {
+                match op.selector { opcode::Shl => 4, opcode::UShr => 5, opcode::Sar => 7, _ => 0 }
+            };
+            if shift != 0 {
+                // Preserve the count before overwriting either input.
+                // Explicitly zero-extend even for an unsigned shift by 0.
+                word_register(out, 0x89, rcx, b, false);
+                if op.selector == opcode::UShr { word_register(out, 0x89, dst, a, false); }
+                else { word_copy(out, dst, a); }
+                word_register(out, 0xd3, dst, shift, false);
+            } else {
+                let code: u8 = if !bits { if op.op == source::LoopOp.Add { 0x01 } else { 0x29 } } else {
+                    match op.selector { opcode::BitAnd => 0x21, opcode::BitOr => 0x09, opcode::BitXor => 0x31, _ => 0 }
+                };
+                if code == 0 { return false; }
+                let tmp = if dst == b && dst != a { rcx } else { dst };
+                word_copy(out, tmp, a);
+                word_register(out, code, tmp, b, !bits);
+                word_copy(out, dst, tmp);
+            }
+            if bits && op.selector != opcode::UShr { word_register(out, 0x63, dst, dst); } // movsxd
+        },
+        Eq, Lt, Le, Gt, Ge => {
+            word_register(out, 0x39, a, b); // cmp r64, r64
+            let cond: u8 = match op.op { Eq => equal, Lt => 0x8c, Le => 0x8e, Gt => 0x8f, _ => 0x8d };
+            exits.push(branch(out, if op.use == jit::Use.Require { cond ^ 1 } else { cond }));
+        },
+        _ => { return false; },
+    }
+    return true;
+}
+fn encode(body: const jit::Body&, out: u8[>..]&, words: bool = false) -> bool {
     var exits:   i64[..256] = [];
     var retries: i64[..642] = [];
     out.append(endbr64); out.append(clear_count);
-    register(out, packed, xorpd, zero, zero);
-    access(out, load, one, jit::one_slot);
-    for input in body.loads { access(out, load, xmm(input.reg), input.slot); }
+    if !words {
+        register(out, packed, xorpd, zero, zero);
+        access(out, load, one, jit::one_slot);
+    }
+    for input in body.loads { input_load(out, input.reg, input.slot, words); }
     if body.counter >= 0 { exact_word(out, retries, r10, xmm(body.counter)); }
     let header = out.len;
     var next: i64 = 0;
     for op, i in body.ops {
         while next < body.reloads.len && body.reloads[next].at == i {
             let input = body.reloads[next];
-            access(out, load, xmm(input.reg), input.slot);
+            input_load(out, input.reg, input.slot, words);
             next += 1;
         }
-        if !body_op(out, exits, retries, op, body.counter) { return false; }
+        if words { if !word_op(out, exits, op) { return false; } }
+        else if !body_op(out, exits, retries, op, body.counter) { return false; }
     }
-    for move in body.moves { copy(out, xmm(move.dst), xmm(move.src)); }
+    for move in body.moves {
+        if words { word_copy(out, gp(move.dst), gp(move.src)); }
+        else { copy(out, xmm(move.dst), xmm(move.src)); }
+    }
     if body.counter >= 0 {
         if body.descending { out.append(dec_r10d); } else { out.append(inc_r10d); }
     }
@@ -234,7 +307,12 @@ fn encode(body: const jit::Body&, out: u8[>..]&) -> bool {
         out.append(retry_count);
     }
     for pos in exits { resolve(out, pos, out.len); }
-    for save in body.saves { access(out, store, xmm(save.reg), save.slot); }
+    for save in body.saves {
+        if words {
+            register(out, scalar, cvtsi2sd, 0, gp(save.reg), true);
+            access(out, store, 0, save.slot);
+        } else { access(out, store, xmm(save.reg), save.slot); }
+    }
     out.push(ret);
     return out.len <= jit::max_code_bytes;
 }
