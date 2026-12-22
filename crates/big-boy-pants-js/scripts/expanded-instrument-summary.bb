@@ -1,12 +1,24 @@
-;; Historical allocation and queue reports only. Current --instrument uses the compiler CLI statistics.
 #!/usr/bin/env bb
-(require '[babashka.fs :as fs] '[babashka.process :as p] '[clojure.edn :as edn] '[clojure.string :as str])
+;; Validate the archived expanded worker traces. Current --instrument writes
+;; paired compiler reports and raw CLI --stats files via macro-bench.bb.
+(require '[babashka.fs :as fs] '[clojure.java.io :as io] '[clojure.edn :as edn] '[clojure.string :as str])
 (def directory (fs/parent (fs/canonicalize *file*)))
 (def root (fs/parent directory))
-(def input (or (first *command-line-args*) (str (fs/path root "evidence/expanded-instrument-samples.edn"))))
-(def content (if (fs/exists? input) (slurp input) (:out (p/shell {:out :string} "gzip" "-cd" (str input ".gz")))))
-(def rows (mapv edn/read-string (str/split-lines content)))
-(def jobs (reduce + (:phase-counts (first rows))))
+(assert (<= (count *command-line-args*) 1) "Usage: bb expanded-instrument-summary.bb [ARCHIVE.edn[.gz]]")
+(def input (or (first *command-line-args*) (str (fs/path root "evidence/expanded-instrument-samples.edn.gz"))))
+(def content
+  (let [path (if (or (fs/exists? input) (str/ends-with? input ".gz")) input (str input ".gz"))]
+    (if (str/ends-with? path ".gz")
+      (with-open [in (io/input-stream path)] (slurp (java.util.zip.GZIPInputStream. in)))
+      (slurp path))))
+(def manifest (edn/read-string content))
+(assert (and (= :manifest (:kind manifest)) (seq (:phase-counts manifest))
+             (every? pos-int? (:phase-counts manifest)))
+        "Expected an archived expanded trace manifest. Current --instrument reports already contain the CLI measurements.")
+(def jobs (reduce + (:phase-counts manifest)))
+(def samples (filter #(and (= :sample (:kind %)) (= :goose (:engine %)) (= :branch (:control %)))
+                     (map edn/read-string (rest (str/split-lines content)))))
+(assert (seq samples) "No Goose branch samples in the archive")
 (defn peak [intervals]
   (let [events (sort-by (juxt first second) (mapcat (fn [x] [[(:start-ns x) 1] [(:end-ns x) -1]]) (filter #(< (:start-ns %) (:end-ns %)) intervals)))
         active (reductions + (map second events))]
@@ -14,7 +26,7 @@
 (defn distribution [xs]
   (let [v (vec (sort xs)) at (fn [p] (nth v (min (dec (count v)) (long (Math/floor (* p (count v)))))))]
     {:count (count v) :min-ms (/ (first v) 1e6) :median-ms (/ (at 0.5) 1e6) :p90-ms (/ (at 0.9) 1e6) :max-ms (/ (last v) 1e6)}))
-(doseq [r rows :when (and (= :sample (:kind r)) (= :goose (:engine r)) (= :branch (:control r)))]
+(doseq [r samples]
   (let [intervals (filter #(= :interval (:kind %)) (:activity r))
         phase (fn [n] (filter #(= n (:phase %)) intervals))
         body (vec (phase 0)) restore (vec (phase 2)) vm (vec (phase 1)) saves (vec (phase 3))

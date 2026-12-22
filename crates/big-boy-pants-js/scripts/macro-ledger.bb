@@ -97,14 +97,12 @@
              "(defn ^:export run [a] (let [loc a] (m/p " argument-form ")))\n"
              "(js/console.log (pr-str (run 1)))\n")))
 
-(defn run-process [{:keys [dir env timeout]} & command]
-  (let [proc (apply p/process {:dir (str dir) :env env :out :string :err :string :shutdown p/destroy-tree} command)
+(defn run-process [{:keys [dir timeout]} & command]
+  (let [proc (apply p/process {:dir (str dir) :out :string :err :string :shutdown p/destroy-tree} command)
         result (deref proc (* 1000 timeout) nil)]
     (or result
         (do (p/destroy-tree proc) (deref proc 5000 nil)
             {:exit :timeout :out "" :err (str "timed out after " timeout " s")}))))
-
-(def base-env (apply dissoc (into {} (System/getenv)) ["LIGHT_CLJS_GOOSE_RUNNER" "LIGHT_CLJS_GOOSE_WORKERS" "LIGHT_CLJS_GOOSE_REPORT"]))
 
 ;; The compiler's message without the build's preamble and the call site the
 ;; macro was expanded at, which every idiom shares.
@@ -115,9 +113,9 @@
       (str/replace #"^light-cljs release bench: \S+: macro expansion: while expanding \S+: \S+: " "")
       str/trim))
 
-(defn build [light dir env]
+(defn build [light dir]
   (fs/delete-tree (fs/path dir "out"))
-  (let [r (run-process {:dir dir :env env :timeout (:timeout options)} light "release" "bench" "--optimize" "advanced" "--jobs" "1" "--no-cache")
+  (let [r (run-process {:dir dir :timeout (:timeout options)} light "release" "bench" "--optimize" "advanced" "--jobs" "1" "--no-cache")
         out (fs/path dir "out" "probe.main.js")]
     (if (and (= 0 (:exit r)) (fs/exists? out))
       {:js (slurp (str out))}
@@ -126,7 +124,7 @@
 (defn node [dir file js]
   (let [f (str (fs/absolutize (fs/path dir file)))]
     (spit f js)
-    (let [r (run-process {:dir dir :env base-env :timeout 30} "node" f)]
+    (let [r (run-process {:dir dir :timeout 30} "node" f)]
       (if (= 0 (:exit r)) (str/trim (:out r)) (str "node failed: " (last (str/split-lines (str (:err r)))))))))
 
 (defn bounded [s n] (if (> (count s) n) (str (subs s 0 n) "...") s))
@@ -210,8 +208,8 @@
 (defn run-idiom [light runner {:keys [id v8-refuses] :as idiom}]
   (let [dir (str (fs/path out-dir "work" id))
         _ (project! dir idiom)
-        v8 (build light dir base-env)
-        g (when (:js v8) (build runner dir base-env))
+        v8 (build light dir)
+        g (when (:js v8) (build runner dir))
         row (merge (cond-> {:id id} v8-refuses (assoc :recorded v8-refuses)) (score v8 g))]
     (cond-> row
       (= :differs (:result row)) (assoc :v8-prints (node dir "v8.mjs" (:js v8)) :goose-prints (node dir "goose.mjs" (:js g))))))
@@ -234,7 +232,7 @@
 (defn run-core-boot! []
   (let [js (str (fs/path out-dir "boot.js"))
         execute (str (fs/path out-dir "execute"))
-        command (fn [& args] (apply run-process {:dir repository :env base-env :timeout (:timeout options)} args))
+        command (fn [& args] (apply run-process {:dir repository :timeout (:timeout options)} args))
         _ (when-not (:no-build options)
             (shell! goose "build" (str (fs/path root "src/execute.goose")) "-o" execute))
         _ (spit js (str "const rt = " (slurp (str (fs/path repository "src/js_runtime.js"))) ";\nObject.keys(rt.core).length;\n"))
