@@ -752,11 +752,14 @@ struct Shape { parent: u32 = 0, key: Value = Value.Undefined, attrs: u8 = 0, cou
 // nonempty cache entry stores row + 1 and an exact UTF-16 key.
 struct PatternSite { row: u32 = 0, flags: u32 = 0, offset: u32 = 0, length: u32 = 0 }
 fn clear_indexes(heap: Heap&) {
-    heap.name_sites.clear(); heap.shape_sites_cache.clear(); heap.dictionary_sites.clear(); heap.initializers.clear(); heap.transition_cache.clear();
+    heap.demand_sites.clear(); heap.name_sites.clear(); heap.shape_sites_cache.clear(); heap.dictionary_sites.clear(); heap.initializers.clear(); heap.transition_cache.clear();
     heap.pattern_cache.clear(); heap.pattern_chars.clear();
 }
 // Successful protocol-key resolutions. Invalidated with the shape cache.
 struct NameSite { text: u32 = 4294967295, row: u32 = 4294967295 }
+// A protocol absent at this insertion position of a particular Set.
+// Like name sites these index movable tables and own no roots.
+struct DemandSite { set: u32 = 4294967295, protocol: u32 = 4294967295, position: f64 = 0 }
 // Derived lookup state for long-lived unmetered applications only. The
 // shape parent chain is immutable. Cache the field position and attributes,
 // never the stored value. count is one-based, with zero for an absent key.
@@ -779,6 +782,7 @@ root struct Heap {
     // Shape proved to contain no indexed keys on Object.prototype.
     clean_object_shape: u32              = 0,
     field_cache_bytes:  i64              = 0,
+    demand_sites:       DemandSite[>..]  = [],
     name_sites:         NameSite[>..]    = [], shape_sites_cache: ShapeSite[>..] = [], dictionary_sites: u32[>..] = [],
     transition_cache:   u32[>..]         = [],
     initializers:       Initializer[>..] = [], dictionary_revision: i64 = 0,
@@ -5833,7 +5837,25 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                         code.ops[pc].code == opcode::CellGet && v.is_object() && v.id() < heap.nodes.len {
                         let binding .= node(heap, v.id());
                         if binding.kind == node_kind::Binding && binding.initialized {
-                            job.operands.push(binding.value); pc += 1; ran += 1; continue;
+                            // Keep the loaded callee and a ready argument
+                            // together. Leave the Call itself in dispatch so
+                            // direct eval, faults and budget edges stay live.
+                            let x = binding.value; pc += 1; ran += 1;
+                            if job.inline_calls && !memo.active && ran < left && pc < f.start + f.count {
+                                match program[pc] {
+                                    Load l => {
+                                        let y = job.locals[lb + l.slot];
+                                        if !y.is_hole() && pc + 1 < f.start + f.count && code.ops[pc + 1].code == opcode::Call {
+                                            job.operands.append([x, y]); pc += 1; ran += 1; continue;
+                                        }
+                                    },
+                                    Const c => {
+                                        if c.test == ShortCircuit.Plain { job.operands.append([x, heap.constants[f.constants + c.k]]); pc += 1; ran += 1; continue; }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            job.operands.push(x); continue;
                         }
                     }
                     job.operands.push(v);

@@ -124,6 +124,12 @@ fn import_sequence(job: Job&, values: Value, payload: Value, vector: bool) -> Va
         return stamped_cell(h, k.imports.vector, [Value.Null, number(items.len), number(5), root, tail, Value.Null]);
     }
     if items.len == 0 { return stamped_cell(h, k.imports.empty, []); }
+    return stamped_list(h, items);
+}
+// listFromArray starts at the shared empty list. Only a decoded empty
+// form above needs a fresh cell to carry its own provenance and metadata.
+fn stamped_list(h: Heap&, items: const Value[:]) -> Value {
+    let k .= h.intrinsic_keys;
     if !nodes_fit(h, items.len) || !values_fit(h, items.len * 2) { return Value.Empty; }
     var list = k.sequences.empty;
     if !list.is_object() { return Value.Empty; }

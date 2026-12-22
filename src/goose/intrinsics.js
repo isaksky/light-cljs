@@ -31,6 +31,7 @@
     parent: Object.getPrototypeOf(stampBrand), instancePrototype: stampBrand.prototype,
     get, noBranch, slotFirst, operationPaths, getPath, methodNames: null,
     seq, first, rest, next, emptyList, protocolHooks,
+    LazySeqCell, lazySequence, ConsCell, cons, list, str, seqProtocol: methodKeys[49],
     seqKey: methodKeys[52], firstKey: methodKeys[48], restKey: methodKeys[50], nextKey: methodKeys[40],
     selfSeqSlot, cellSeqSlot, emptySeqSlot, viewSeqSlot,
     cellFirstSlot, emptyFirstSlot, viewFirstSlot,
