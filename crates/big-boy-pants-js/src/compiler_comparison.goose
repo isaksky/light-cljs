@@ -70,7 +70,7 @@ fn string_count(job: Job&, v: Value) -> Value {
         !plain_protocol(job, info, v) || !primitive_lacks(h, v, k.walk.slots) ||
         data_slot(h, d.maps, k.has) != d.maps_has || data_slot(h, d.sets, k.has) != c.sets_has ||
         data_slot(h, c.queues, k.has) != c.queues_has || lexical_entry(job, k.registry.array).found ||
-        !builtin_slot(h, data_slot(h, data_slot(h, h.global, k.registry.array), k.registry.is_array), Builtin.ArrayIsArray) { return js_hole(); }
+        !builtin_slot(h, field_value(h, field_value(h, h.global, k.fields.global_array), k.fields.array_is_array), Builtin.ArrayIsArray) { return js_hole(); }
     return number(str_len(h, v));
 }
 

@@ -98,6 +98,21 @@
 (def fragment-probe
   "rt => {
   \"use strict\";
+  // An empty array can share the old prototype's shape. Its virtual
+  // length shadows both a deeper property and a cached absence.
+  for (const base of [Object.prototype,{length:42}]) {
+    const obj=Object.create(Object.create(base)), a=[];
+    a.length=9;
+    Object.setPrototypeOf(a,base);
+    const readProps=(o,k)=>[o.length,o[k],o.marker];
+    for (let i=0;i<12;i++) {
+      if (i===4) Object.setPrototypeOf(obj,a);
+      obj.marker=i;
+      if (i===8) globalThis.collectNow();
+      const values=readProps(obj,'length'), expected=i<4?base.length:9;
+      if (values[0]!==expected || values[1]!==expected || values[2]!==i) throw Error('cached property');
+    }
+  }
   let calls=0, gets=0, caught=0, sum=0;
   function bump(n) { return n+1; }
   function other(n) { return n-1; }

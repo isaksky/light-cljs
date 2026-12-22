@@ -79,11 +79,11 @@ fn ordinary_atom(h: Heap&, value: Value) -> bool {
 }
 fn deref_atom(job: Job&, v: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let a .= k.atoms;
-    if !ordinary_atom(h, v) || !a.method.is_object() || data_slot(h, k.sequences.hooks, a.builtin) != a.builtin_fn ||
+    if !ordinary_atom(h, v) || !a.method.is_object() || field_value(h, k.sequences.hooks, k.fields.builtin) != a.builtin_fn ||
         known_method(job, Intrinsic.Builtin, [v, a.key, number(1)]) != a.method ||
         !ordinary_call(h, a.method) ||
         lexical_entry(job, k.descriptors.object_ctor).found ||
-        !builtin_slot(h, data_slot(h, h.global, k.descriptors.object_ctor), Builtin.Object) ||
+        !builtin_slot(h, field_value(h, h.global, k.fields.global_object), Builtin.Object) ||
         !data_slot(h, object(object_prototype_row()), a.slot).is_undefined() { return js_hole(); }
     let state = find_own(h, v.id(), k.cells.atom_state);
     return if state.found && !state.value.is_accessor() { state.value } else { js_hole() };

@@ -2064,8 +2064,9 @@ struct Own { found: bool = false, index: i64 = -1, value: Value = js_undefined()
 // array, without the exotic cases (own_entry): newest first, one work unit
 // an entry visited.
 checkfree fn find_own(heap: Heap&, o: i64, k: Value) -> Own {
-    if node(heap, o).initialized {
-        let w = key_word(k); var i: i64 = node(heap, o).key_count;
+    let n .= node(heap, o);
+    if n.initialized {
+        let w = key_word(k); var i: i64 = n.key_count;
         // Look up a position hint, never a value. Insertions, deletes,
         // redefinitions and compaction may all change the dictionary.
         // Recheck the actual key in the live run before trusting any hint.
@@ -2073,12 +2074,12 @@ checkfree fn find_own(heap: Heap&, o: i64, k: Value) -> Own {
             let index = shape_index(o, w);
             let hint = heap.dictionary_sites[index];
             if hint < i {
-                let p = dict_at(heap, o, hint);
+                let p = property_row(heap, n.keys + hint);
                 if key_word(p.key) == w { return Own { found: true, index: hint, value: p.value, attrs: p.attrs }; }
             }
             while i > 0 {
                 i -= 1;
-                let p = dict_at(heap, o, i);
+                let p = property_row(heap, n.keys + i);
                 if key_word(p.key) == w {
                     heap.dictionary_sites[index] = i as u32;
                     return Own { found: true, index: i, value: p.value, attrs: p.attrs };
@@ -2089,14 +2090,25 @@ checkfree fn find_own(heap: Heap&, o: i64, k: Value) -> Own {
         while i > 0 {
             i -= 1;
             if !charge(heap) { return Own {}; }
-            let p = dict_at(heap, o, i);
+            let p = property_row(heap, n.keys + i);
             if key_word(p.key) == w { return Own { found: true, index: i, value: p.value, attrs: p.attrs }; }
         }
         return Own {};
     }
-    let i, attrs = shape_find(heap, node(heap, o).shape, k);
+    let s: i64 = n.shape;
+    if s == 0 { return Own {}; }
+    if heap.shape_sites_cache.len == shape_sites && heap.fault == Fault.None && k.is_string() {
+        let kw = k.sid();
+        let hit = heap.shape_sites_cache[shape_index(s, kw)];
+        if hit.shape == s && hit.key == kw {
+            if hit.count == 0 { return Own {}; }
+            let pos = (hit.count as i64) - 1;
+            return Own { found: true, index: pos, value: shaped_value(heap, n, pos), attrs: hit.attrs };
+        }
+    }
+    let i, attrs = shape_find(heap, s, k);
     if i < 0 { return Own {}; }
-    return Own { found: true, index: i, value: slot_value(heap, o, i), attrs: attrs };
+    return Own { found: true, index: i, value: shaped_value(heap, n, i), attrs: attrs };
 }
 // Replace own property i's value, keeping its attributes.
 fn write_own(heap: Heap&, o: i64, i: i64, v: Value) {
@@ -8765,16 +8777,21 @@ fn run_claimed(job: Job&, budget: i64) -> tiny::Outcome {
     var loops = LoopCache {}; var backend = Portable {};
     return run_slice(job, budget, loops, backend);
 }
-// The interactive caller owns this cache for exactly one VM job. Nothing
-// can modify that job between consecutive slices except a host effect.
-fn invalidate(loops: LoopCache&) {
+// Loop traces are job-local. Field positions survive host effects unless
+// the callback collected and moved rows while the job was suspended.
+fn invalidate_loops(loops: LoopCache&) {
     loops.header = -1; loops.inline_ready = false;
-    loops.active = false; loops.scratch.clear(); loops.fields.clear();
+    loops.active = false; loops.scratch.clear();
+}
+fn invalidate(loops: LoopCache&) {
+    invalidate_loops(loops);
+    loops.fields.clear();
 }
 fn run_application<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&) -> tiny::Outcome {
     if !claim(job) { return tiny::Outcome.Busy; }
+    if loops.fields_reclaims != job.heap.reclaims { loops.fields.clear(); loops.fields_reclaims = job.heap.reclaims; }
     let state = run_slice(job, budget, loops, backend);
-    if job.effect_pending { invalidate(loops); }
+    if job.effect_pending { invalidate_loops(loops); }
     return state;
 }
 fn run_slice<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&) -> tiny::Outcome {
