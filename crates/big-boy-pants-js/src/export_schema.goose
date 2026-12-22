@@ -445,6 +445,13 @@ let regexp_op::Range = 17;
 let regexp_op::Escape = 18;
 let regexp_op::Capture = 19;
 let regexp_op::Name = 20;
+// Reverse reads use the same operands and flags as their forward forms.
+// Direction is local to each instruction, including in nested assertions.
+let regexp_op::ReverseChar = 21;
+let regexp_op::ReverseDot = 22;
+let regexp_op::ReverseClass = 23;
+let regexp_op::ReverseBackreference = 24;
+let regexp_op::ReverseEnd = 25;
 // An op row's flags (bits 8..15 of its first word).
 let regexp_op_flag::IgnoreCase = 1;
 let regexp_op_flag::Multiline = 2;

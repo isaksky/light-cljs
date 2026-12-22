@@ -93,8 +93,16 @@ fn pattern_valid(p: Pattern, ops: const PatternOp[:], units: const u16[:]) -> bo
     if n == 0 || captures == 0 || p.names != captures - 1 || ops.len != n + members + captures - 1 || units.len != p.unit_count || captures > 1048576 || repeats > 1048576 { return false; }
     if ops[n - 1].kind as i64 != regexp_op::Accept { return false; }
     for x, i in ops {
-        let kind: i64 = x.kind; let a: i64 = x.a; let b: i64 = x.b; let c: i64 = x.c; let d: i64 = x.d;
+        let raw: i64 = x.kind; let a: i64 = x.a; let b: i64 = x.b; let c: i64 = x.c; let d: i64 = x.d;
         if i < n {
+            let kind = match raw {
+                regexp_op::ReverseChar => regexp_op::Char,
+                regexp_op::ReverseDot => regexp_op::Dot,
+                regexp_op::ReverseClass => regexp_op::Class,
+                regexp_op::ReverseBackreference => regexp_op::Backreference,
+                regexp_op::ReverseEnd => regexp_op::End,
+                _ => raw,
+            };
             if kind > regexp_op::Accept || x.flags & ~op_flags(kind) != 0 { return false; }
             let ok = match kind {
                 regexp_op::Char => a <= 1114111 && b == 0 && c == 0 && d == 0,
@@ -115,7 +123,7 @@ fn pattern_valid(p: Pattern, ops: const PatternOp[:], units: const u16[:]) -> bo
             if !ok { return false; }
         } else if i < n + members {
             if x.flags != 0 || c != 0 || d != 0 { return false; }
-            let ok = match kind {
+            let ok = match raw {
                 regexp_op::Range => a <= b && b <= 1114111,
                 regexp_op::Escape => a <= regexp_escape::NotSpace && b == 0,
                 regexp_op::Capture => a >= 1 && a < captures && b == 0,
@@ -124,7 +132,7 @@ fn pattern_valid(p: Pattern, ops: const PatternOp[:], units: const u16[:]) -> bo
             if !ok { return false; }
         } else {
             // A name: its text's range in the program's units, or none.
-            if kind != regexp_op::Name || x.flags != 0 || d != 0 || c > 1 || c == 0 && (a != 0 || b != 0) || !range(a, b, units.len) { return false; }
+            if raw != regexp_op::Name || x.flags != 0 || d != 0 || c > 1 || c == 0 && (a != 0 || b != 0) || !range(a, b, units.len) { return false; }
         }
     }
     return true;

@@ -4,6 +4,8 @@ import binary;
 import .source_vm;
 import .realm;
 import .array_copy;
+import .array_methods;
+import .regexp_object;
 import .array_callbacks;
 import .bigint;
 import .coerce;
@@ -319,13 +321,16 @@ let view_pc::Write = 1;
 let view_pc::Copy = 2;
 let view_pc::Element = 3;
 let view_pc::Converted = 4;
+let view_pc::SetLength = 5;
+let view_pc::SetElement = 6;
+let view_pc::SetValue = 7;
 fn start_view_write(job: Job&, object: Value, key: Value, value: Value, result: Value) {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return; }
     job.frames.push(Frame { function: -1, pc: view_pc::Write, local_base: job.locals.len, operand_base: job.operands.len,
            callee: js_undefined(), receiver: object, input: key, output: result, native: Native.Binary { which: Builtin.TypedSet } });
     job.operands.push(value); start_convert(job, Hint.Number, false, 1, 1);
 }
-// Array.from supplies the iterator and ordinary array-like cases, including
+// For constructors Array.from supplies iterators and array-like reads, including
 // getters, abrupt completions, and iterator closure. Typed array copies
 // additionally preserve the raw NaN payload for equal element types.
 fn start_view_copy(job: Job&, b: Builtin, receiver: Value, args: const Value[:], base: i64) {
@@ -333,8 +338,15 @@ fn start_view_copy(job: Job&, b: Builtin, receiver: Value, args: const Value[:],
     let src = arg(args, 0);
     let store = b == Builtin.TypedSet;
     if store && (!is_view(h, receiver) || !typed(node(h, receiver.id()))) { type_error(job, "Incompatible typed array receiver"); return; }
-    let offset = if store { binary_index(job, arg(args, 1)) } else { 0 };
-    if h.fault != Fault.None { return; }
+    var offset: i64 = 0;
+    if store {
+        let n = to_integer_or_infinity(primitive_number(job, b, arg(args, 1)));
+        if h.fault != Fault.None { return; }
+        if n < 0 { range_error(job, "Invalid typed array offset"); return; }
+        // Even +Infinity must wait for LengthOfArrayLike. Every view is
+        // shorter than the sentinel, so no oversized offset can fit.
+        offset = min(n, max_safe_integer()) as i64;
+    }
     if store && !writable(job, node(h, receiver.id()).value.id()) { image_write(job, key_named(h, "buffer")); return; }
     let t = if store { node(h, receiver.id()).function as i64 } else { binary_kind(b) };
     let is_typed = src.is_object() && typed(node(h, src.id()));
@@ -342,7 +354,7 @@ fn start_view_copy(job: Job&, b: Builtin, receiver: Value, args: const Value[:],
         let from = node(h, src.id()); let length = view_count(from);
         if store && offset + length > view_count(node(h, receiver.id())) { range_error(job, "Source is too large"); return; }
         if big_view(from.function) != big_view(t) { type_error(job, "Incompatible typed array elements"); return; }
-        if from.function == t {
+        if from.function == t || store && big_view(t) {
             var out = receiver;
             if !store {
                 let buf = new_buffer(h, from.length);
@@ -355,9 +367,70 @@ fn start_view_copy(job: Job&, b: Builtin, receiver: Value, args: const Value[:],
         }
     }
     if job.frames.len >= h.limits.frames { h.fault = Fault.StackLimit; return; }
-    job.frames.push(Frame { function: -1, pc: view_pc::Copy, local_base: job.locals.len, operand_base: base,
-         callee: js_undefined(), receiver: receiver, argument_count: offset, native: Native.Binary { which: b } });
-    start_array_static(job, Builtin.ArrayFrom, js_undefined(), [src], base);
+    if !store {
+        job.frames.push(Frame { function: -1, pc: view_pc::Copy, local_base: job.locals.len, operand_base: base,
+             callee: js_undefined(), receiver: receiver, native: Native.Binary { which: b } });
+        start_array_static(job, Builtin.ArrayFrom, js_undefined(), [src], base);
+        return;
+    }
+    // set never asks for an iterator. Keep the source, destination and
+    // captured length in the frame so a getter or conversion can suspend.
+    var frame = Frame { function: -1, pc: view_pc::SetLength, local_base: job.locals.len, operand_base: base,
+         callee: js_undefined(), receiver: receiver, argument_count: offset, native: Native.Binary { which: b } };
+    if is_typed {
+        let from = node(h, src.id()); let dest = node(h, receiver.id());
+        let first = dest.start + offset * view_width(t);
+        let length = view_count(from);
+        frame.input = src;
+        // Different element widths can overwrite unread bytes in either direction.
+        if from.value == dest.value && first < (from.start as i64) + from.length && from.start < first + length * view_width(t) {
+            let buf = new_buffer(h, from.length);
+            frame.input = new_view(h, from.function, buf, 0, from.length);
+            if h.fault != Fault.None { return; }
+            copy_bytes(h, node(h, buf.id()).start, view_at(h, from, 0), from.length);
+            if h.fault != Fault.None { return; }
+        }
+        frame.output = number(length); frame.pc = view_pc::SetElement;
+    } else {
+        frame.input = to_object(job, src);
+        if h.fault != Fault.None { return; }
+    }
+    job.operands.resize(base); job.frames.push(frame);
+    if !is_typed { get_named(job, b, frame.input, "length"); }
+}
+// SetTypedArrayFromArrayLike captures length once. Each step does at most
+// one Get, conversion and write, so later reads observe all earlier stores.
+fn view_set_step(job: Job&, f: Frame) {
+    let h .= job.heap; let at = job.frames.len - 1;
+    if f.pc == view_pc::SetLength {
+        let length, ready = length_value(job, Builtin.TypedSet);
+        if !ready { return; }
+        if f.argument_count + (length as i64) > view_count(node(h, f.receiver.id())) { range_error(job, "Source is too large"); return; }
+        job.frames[at].output = number(length); job.frames[at].pc = view_pc::SetElement;
+        return;
+    }
+    if f.index >= f.output.num() { finish_native(job, f, js_undefined()); return; }
+    var v = js_undefined();
+    if f.pc == view_pc::SetValue { v = job.operands.pop(); }
+    else if typed(node(h, f.input.id())) { v = view_load(h, node(h, f.input.id()), f.index); }
+    else {
+        var found = false;
+        if node(h, f.input.id()).kind == node_kind::Array && !node(h, f.input.id()).initialized {
+            v, found = own_element(h, f.input, f.index);
+        }
+        if !found {
+            let key = index_key(h, f.index); if h.fault != Fault.None { return; }
+            job.frames[at].pc = view_pc::SetValue;
+            get_key(job, Builtin.TypedSet, f.input, key); return;
+        }
+    }
+    if convertible(h, v) {
+        job.frames[at].pc = view_pc::SetValue;
+        if push_operand(job, v) { start_convert(job, Hint.Number, false, 1, 1); }
+        return;
+    }
+    if !view_store(h, node(h, f.receiver.id()), f.argument_count + f.index, v) { return; }
+    job.frames[at].index += 1; job.frames[at].pc = view_pc::SetElement;
 }
 fn binary_step(job: Job&, f: Frame, b: Builtin) {
     let h .= job.heap; let at = job.frames.len - 1;
@@ -366,21 +439,16 @@ fn binary_step(job: Job&, f: Frame, b: Builtin) {
         if h.fault == Fault.None && view_store(h, node(h, f.receiver.id()), i, v) { finish_native(job, f, f.output); }
         return;
     }
-    let store = b == Builtin.TypedSet;
+    if b == Builtin.TypedSet { view_set_step(job, f); return; }
     if f.pc == view_pc::Copy {
         let src = job.operands.pop(); let length = node(h, src.id()).length;
-        var out = f.receiver;
-        if store {
-            if f.argument_count + length > view_count(node(h, out.id())) { range_error(job, "Source is too large"); return; }
-        } else {
-            let t = binary_kind(b); let size = length * view_width(t);
-            let buf = new_buffer(h, size); out = new_view(h, t, buf, 0, size); if h.fault != Fault.None { return; }
-            if f.receiver.is_object() { node_mut(h, out.id()).parent_link = compact_link(f.receiver); }
-        }
+        let t = binary_kind(b); let size = length * view_width(t);
+        let buf = new_buffer(h, size); let out = new_view(h, t, buf, 0, size); if h.fault != Fault.None { return; }
+        if f.receiver.is_object() { node_mut(h, out.id()).parent_link = compact_link(f.receiver); }
         job.frames[at].input = src; job.frames[at].output = out; job.frames[at].pc = view_pc::Element;
         return;
     }
-    if f.index >= node(h, f.input.id()).length { finish_native(job, f, if store { js_undefined() } else { f.output }); return; }
+    if f.index >= node(h, f.input.id()).length { finish_native(job, f, f.output); return; }
     var v = js_undefined();
     if f.pc == view_pc::Converted { v = job.operands.pop(); }
     else {
@@ -388,6 +456,6 @@ fn binary_step(job: Job&, f: Frame, b: Builtin) {
         if ok { v = x; }
         if convertible(h, v) { job.frames[at].pc = view_pc::Converted; job.operands.push(v); start_convert(job, Hint.Number, false, 1, 1); return; }
     }
-    if !view_store(h, node(h, f.output.id()), f.argument_count + f.index, v) { return; }
+    if !view_store(h, node(h, f.output.id()), f.index, v) { return; }
     job.frames[at].index += 1; job.frames[at].pc = view_pc::Element;
 }

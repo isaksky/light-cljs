@@ -196,7 +196,13 @@ fn patterns(good: const u8[:]) {
     // Op rows: an unknown kind or flag, an operand past its range, a
     // last instruction other than Accept.
     let first = p.ops; let n = program::word(good, row + 24);
-    set_word(bad[..], first, regexp_op::Name + 1); assert(program::validate(bad) == program::Error.Operation); set_word(bad[..], first, program::word(good, first));
+    // Reverse reads have the same constraints as their forward forms.
+    for kind in [regexp_op::ReverseChar, regexp_op::ReverseDot, regexp_op::ReverseClass, regexp_op::ReverseBackreference, regexp_op::ReverseEnd] {
+        set_word(bad[..], first, kind | (regexp_op_flag::Negative << 8)); assert(program::validate(bad) == program::Error.Operation);
+        set_word(bad[..], first, kind); set_word(bad[..], first + 4, 1 << 31); assert(program::validate(bad) == program::Error.Operation);
+        set_word(bad[..], first + 4, program::word(good, first + 4));
+    }
+    set_word(bad[..], first, regexp_op::ReverseEnd + 1); assert(program::validate(bad) == program::Error.Operation); set_word(bad[..], first, program::word(good, first));
     set_word(bad[..], first, program::word(good, first) | 65536); assert(program::validate(bad) == program::Error.Operation);
     set_word(bad[..], first, program::word(good, first) | (regexp_op_flag::Negative << 8)); assert(program::validate(bad) == program::Error.Operation); set_word(bad[..], first, program::word(good, first));
     let last = first + (n - 1) * 20;

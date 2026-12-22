@@ -24,7 +24,9 @@ struct Binding { id: i64, generation: i64, value: source::Value }
 // Version 12 uses narrow links for prototypes and metadata.
 // Version 13 stores a form's source links in the node's kind-specific fields.
 // Version 14 stores each JavaScript value in one word.
-let VERSION: i64 = 14;
+// Version 15 saves the source and next element of a suspended TypedArray.set.
+// Older transfers used Array.from and cannot resume from that state.
+let VERSION: i64 = 15;
 struct Header {
     version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
     ends:    i64[28] = [0; 28], buffer_end: i64 = 0, limits: source::Limits = source::Limits {},
@@ -455,9 +457,7 @@ fn native_valid<T>(s: const T&, f: source::SavedFrame) -> bool {
         Collection x => collection_frame_valid(s, f, x.which),
         // A Date frame (light-cljs-940, date.goose) awaits a date_pc:: phase.
         Date d => date_frame_valid(s, f, d.which),
-        Binary x => (x.which == source::Builtin.TypedSet || source::binary_kind(x.which) > element_type::Data)
-            && f.index >= 0 && f.argument_count >= 0 && f.argument_count <= 9007199254740991 && (f.pc == view_pc::Write && object_of(s, f.receiver, node_kind::BinaryView) && source::typed(s.nodes[f.receiver.id()]) && f.input.is_string() ||
-                  (f.pc == view_pc::Copy || (f.pc == view_pc::Element || f.pc == view_pc::Converted) && object_of(s, f.input, node_kind::Array) && object_of(s, f.output, node_kind::BinaryView) && source::typed(s.nodes[f.output.id()]))),
+        Binary x => binary_frame_valid(s, f, x.which),
         Promise p => source::promise_builtin(p.which) && f.pc >= 0 && f.pc <= promise_pc::Begin && object_of(s, f.output, node_kind::Promise) && (f.pc < promise_pc::Iterator || object_of(s, f.receiver, node_kind::Object)),
         Json j => source::json_builtin(j.which) && f.pc <= json_pc::Revived && f.index >= 0 && f.index <= f.argument_count && f.argument_count <= 9007199254740991,
         CollectionForEach x => source::collection_for_each(x.which) && (f.pc == for_each_pc::Next || f.pc == for_each_pc::Call)
@@ -466,6 +466,23 @@ fn native_valid<T>(s: const T&, f: source::SavedFrame) -> bool {
             && f.index >= 0 && f.index <= s.nodes[f.input.id()].namespace_value.num(),
         _ => true,
     };
+}
+fn binary_frame_valid<T>(s: const T&, f: source::SavedFrame, b: source::Builtin) -> bool {
+    if f.index < 0 || f.argument_count < 0 || f.argument_count > 9007199254740991 { return false; }
+    if b != source::Builtin.TypedSet {
+        return source::binary_constructor(b) && source::binary_kind(b) > element_type::Data && f.argument_count == 0 &&
+            (f.pc == view_pc::Copy || (f.pc == view_pc::Element || f.pc == view_pc::Converted) && object_of(s, f.input, node_kind::Array) && object_of(s, f.output, node_kind::BinaryView) && source::typed(s.nodes[f.output.id()]));
+    }
+    if !object_of(s, f.receiver, node_kind::BinaryView) || !source::typed(s.nodes[f.receiver.id()]) { return false; }
+    if f.pc == view_pc::Write { return f.input.is_string(); }
+    if !object_of(s, f.input, node_kind::None) { return false; }
+    let src .= s.nodes[f.input.id()]; let dest .= s.nodes[f.receiver.id()];
+    if f.pc == view_pc::SetLength { return !source::typed(src) && f.index == 0 && f.output.is_undefined(); }
+    if !f.output.is_number() || source::view_width(dest.function) == 0 { return false; }
+    let len = f.output.num();
+    if !(len >= 0 && trunc(len) == len && len + f.argument_count <= source::view_count(dest)) { return false; }
+    if source::typed(src) && (f.pc != view_pc::SetElement || source::view_width(src.function) == 0 || len != source::view_count(src) || source::big_view(src.function) != source::big_view(dest.function)) { return false; }
+    return f.pc == view_pc::SetElement && f.index <= len || f.pc == view_pc::SetValue && f.index < len;
 }
 // The code units of string value v in the snapshot's tables, -1 for none.
 fn string_units<T>(s: const T&, v: source::Value) -> i64 { return if v.is_string() && v.sid() < s.strings.len { s.strings[v.sid()].len } else { -1 }; }
@@ -893,6 +910,12 @@ fn activation_valid<T>(s: const T&, a: source::Activation, c: Control&) -> bool 
             // lower one gets its operand from the frame above it). Split's
             // scanner owns its numeric cursor and cannot have a child frame.
             match f.native {
+                Binary => {
+                    // Element phases have no pending read or conversion.
+                    if f.pc == view_pc::Element || f.pc == view_pc::SetElement {
+                        if i + 1 != count || operands != f.operand_base { return reject(c, Error.Link); }
+                    } else if i + 1 == count && operands - f.operand_base != 1 { return reject(c, Error.Link); }
+                },
                 StringMethod m => {
                     if (m.which == source::Builtin.StringPrototypeSplit || source::string_pad(m.which)) && i + 1 == count && operands - f.operand_base != 1 { return reject(c, Error.Link); }
                     // A locale list's frame pops its one awaited value in
@@ -1427,8 +1450,7 @@ fn restore(s: const Snapshot&, code: source::Code&, heap: source::Heap&, binding
     // No initialization, producer, publication cache, claim or waiter code.
     code.source_bytes.append(s.code_bytes); code.functions.append(s.functions); code.constants.append(s.code_constants); code.children.append(s.children); code.ops.append(s.ops); code.units.append(s.code_units); code.strings.append(s.code_strings);
     code.sites.append(s.sites); code.site_sources.append(s.site_sources); code.site_records.append(s.site_records); code.patterns.append(s.patterns); code.pattern_ops.append(s.pattern_ops); source::decode(code); code.valid = true;
-    heap.identity = identity; heap.limits = s.header.limits; heap.work = s.header.work; heap.global = s.header.global; heap.call_method = s.header.call_method; heap.registry = s.header.registry; heap.random = s.header.random;
-    heap.boot_count = s.header.boot; heap.initializer_count = s.header.initializers; heap.producer_count = s.header.producers; heap.property_rows = s.header.property_rows;
+    state(s.header, identity, heap);
     // The image install, not an allocation: rows are copied verbatim into
     // empty tables (links count from each table's start, so the
     // destination's empty tables give every row its captured index); the

@@ -94,9 +94,8 @@ fn literal_program(code: const Code&, op: i64) -> i64 {
     return -1;
 }
 // Raise program p's failure: a SyntaxError with the parser's message, the
-// compilation step limit's RangeError, or, for a feature bbp's Rust matcher
-// compiler refuses (lookbehind, light-cljs-770's eighth child), an
-// UnsupportedOperand naming it (decision 1).
+// compilation step limit's RangeError, or an UnsupportedOperand naming
+// a feature the compiler refuses (decision 1).
 fn pattern_failure(job: Job&, p: program::Pattern) {
     let heap .= job.heap;
     job.detail.clear();

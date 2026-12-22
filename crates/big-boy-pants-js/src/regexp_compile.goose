@@ -12,7 +12,7 @@ fn instruction(p: Parser&, kind: i64, a: i64 = 0, b: i64 = 0, c: i64 = 0, d: i64
     if i >= 1048576 { problem(p, "Regular expression program limit exceeded", regexp_failure::Limit); return 0; }
     p.ops.push(Op { kind: kind, a: a, b: b, c: c, d: d, flags: flags }); return i;
 }
-fn reference(p: Parser&, t: Term) {
+fn reference(p: Parser&, t: Term, reverse: bool) {
     let first = p.members.len;
     if t.b == 0 { member(p, regexp_op::Capture, t.a); }
     else {
@@ -23,45 +23,57 @@ fn reference(p: Parser&, t: Term) {
         }
     }
     if first == p.members.len { problem(p, "Invalid named capture referenced"); return; }
-    instruction(p, regexp_op::Backreference, first, p.members.len - first, 0, 0, t.flags);
+    instruction(p, if reverse { regexp_op::ReverseBackreference } else { regexp_op::Backreference }, first, p.members.len - first, 0, 0, t.flags);
 }
-recursive fn emit_atom(p: Parser&, t: Term) {
+recursive fn emit_atom(p: Parser&, t: Term, reverse: bool) {
     match t.kind {
-        Char => { instruction(p, regexp_op::Char, t.a, 0, 0, 0, t.flags); },
-        Class => { instruction(p, regexp_op::Class, t.a, t.b, 0, 0, t.flags); },
+        Char => { instruction(p, if reverse { regexp_op::ReverseChar } else { regexp_op::Char }, t.a, 0, 0, 0, t.flags); },
+        Class => { instruction(p, if reverse { regexp_op::ReverseClass } else { regexp_op::Class }, t.a, t.b, 0, 0, t.flags); },
         Assert => { instruction(p, regexp_op::Assert, t.a, 0, 0, 0, t.flags); },
-        Dot => { instruction(p, regexp_op::Dot, 0, 0, 0, 0, t.flags); },
-        Backreference => { reference(p, t); },
+        Dot => { instruction(p, if reverse { regexp_op::ReverseDot } else { regexp_op::Dot }, 0, 0, 0, 0, t.flags); },
+        Backreference => { reference(p, t, reverse); },
         Group => {
             if t.b > 0 { instruction(p, regexp_op::Start, t.b); }
-            emit_branches(p, t.a);
-            if t.b > 0 { instruction(p, regexp_op::End, t.b); }
+            emit_branches(p, t.a, reverse);
+            if t.b > 0 { instruction(p, if reverse { regexp_op::ReverseEnd } else { regexp_op::End }, t.b); }
         },
-        Look => {
+        Look, Behind => {
             let head = instruction(p, regexp_op::Look, 0, 0, 0, 0, t.flags);
-            emit_branches(p, t.a); instruction(p, regexp_op::LookEnd);
+            emit_branches(p, t.a, t.kind == Atom.Behind); instruction(p, regexp_op::LookEnd);
             p.ops[head].a = p.ops.len;
         },
         Alternative => { problem(p, "Invalid regular expression alternative"); },
     }
 }
-recursive fn emit_term(p: Parser&, t: Term) {
-    if t.min_count < 0 { emit_atom(p, t); return; }
+recursive fn emit_term(p: Parser&, t: Term, reverse: bool) {
+    if t.min_count < 0 { emit_atom(p, t, reverse); return; }
     let slot = p.repeats; p.repeats += 1;
     instruction(p, regexp_op::RepeatInit, slot);
     let head = instruction(p, regexp_op::RepeatHead, slot, t.min_count, t.max_count, 0, if t.greedy { regexp_op_flag::Greedy } else { 0 });
     instruction(p, regexp_op::RepeatBegin, slot);
     if t.first_group <= t.last_group { instruction(p, regexp_op::Clear, t.first_group, t.last_group); }
-    emit_atom(p, t); instruction(p, regexp_op::RepeatEnd, slot, t.min_count, head);
+    emit_atom(p, t, reverse); instruction(p, regexp_op::RepeatEnd, slot, t.min_count, head);
     p.ops[head].d = p.ops.len;
 }
-recursive fn emit_branches(p: Parser&, first: i64) {
+// Each concatenation belongs to a single alternative and is emitted once.
+// Reverse only its term links. Alternatives retain source priority and
+// captures retain their parse-time numbers. Nested assertions set their
+// own direction, ordinary groups inherit the enclosing direction.
+fn reverse_terms(p: Parser&, first: i64) -> i64 {
+    var current = first; var head: i64 = 0;
+    while current != 0 {
+        let next = p.terms[current].next;
+        p.terms[current].next = head; head = current; current = next;
+    }
+    return head;
+}
+recursive fn emit_branches(p: Parser&, first: i64, reverse: bool) {
     var branch = first; var exits: i64 = -1;
     while branch != 0 && p.failure == regexp_failure::None {
         let t = p.terms[branch]; var split: i64 = -1;
         if t.next != 0 { split = instruction(p, regexp_op::Split); }
-        var term = t.a;
-        while term != 0 && p.failure == regexp_failure::None { let item = p.terms[term]; emit_term(p, item); term = item.next; }
+        var term = if reverse { reverse_terms(p, t.a) } else { t.a };
+        while term != 0 && p.failure == regexp_failure::None { let item = p.terms[term]; emit_term(p, item, reverse); term = item.next; }
         if split >= 0 && p.failure == regexp_failure::None {
             exits = instruction(p, regexp_op::Jump, exits); p.ops[split].a = p.ops.len;
         }
@@ -70,12 +82,15 @@ recursive fn emit_branches(p: Parser&, first: i64) {
     while exits >= 0 && p.failure == regexp_failure::None { let prev = p.ops[exits].a; p.ops[exits].a = p.ops.len; exits = prev; }
 }
 fn write_op(out: js::Output&, op: Op, instructions: i64) {
-    let a = if op.kind == regexp_op::Class || op.kind == regexp_op::Backreference { op.a + instructions } else { op.a };
+    let a = match op.kind {
+        regexp_op::Class, regexp_op::Backreference, regexp_op::ReverseClass, regexp_op::ReverseBackreference => op.a + instructions,
+        _ => op.a,
+    };
     for v in [op.kind | (op.flags << 8), a, op.b, op.c, op.d] { out.pattern_ops.push(v as u32); }
 }
 fn compile(out: js::Output&, input: const u16[:], flags: const u16[:], instruction_row: i64) -> i64 {
     var p = Parser {}; let root = parse(p, input, flags);
-    if p.failure == regexp_failure::None { emit_branches(p, root); instruction(p, regexp_op::Accept); }
+    if p.failure == regexp_failure::None { emit_branches(p, root, false); instruction(p, regexp_op::Accept); }
     if p.ops.len + p.members.len + p.groups.len - 1 + out.pattern_ops.len / 5 > 1048576 || p.names.len + out.pattern_units.len > 1048576 {
         problem(p, "Regular expression size limit exceeded", regexp_failure::Limit);
     }

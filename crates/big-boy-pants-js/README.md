@@ -192,7 +192,7 @@ path in the same engine. The compiler's hooks stay out of application output.
 BBP targets JavaScript used by the compiler and its applications. Some
 ECMAScript features are incomplete. The standalone tools accept scripts.
 They do not load modules. Date operations use UTC. Regular expression
-lookbehind and Unicode set syntax, legacy non-strict semantics and some
+Unicode set syntax, legacy non-strict semantics and some
 subclass or species behavior still have gaps. See the [case inventory](conformance/)
 for the precise coverage measured by the harness.
 

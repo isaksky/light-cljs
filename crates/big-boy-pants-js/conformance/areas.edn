@@ -105,6 +105,7 @@
   "bbp/regexp_flags_and_source" {:area :date-regexp}
   "bbp/regexp_exec_results" {:area :date-regexp}
   "bbp/regexp_last_index" {:area :date-regexp}
+  "bbp/regexp_lookbehind" {:area :date-regexp}
   "bbp/regexp_unicode_matching" {:area :date-regexp}
   "bbp/regexp_matcher_table" {:area :date-regexp}
   "bbp/strings_replace_string_patterns" {:area :core-builtins}
@@ -113,6 +114,7 @@
   "bbp/map_set_iterable_construction" {:area :collections-weak}
   "bbp/map_set_iteration" {:area :collections-weak}
   "bbp/map_set_for_each" {:area :collections-weak}
+  "bbp/typed_array_set" {:area :collections-weak}
   "bbp/weak_maps_and_sets" {:area :collections-weak :mode :sloppy}
   "bbp/weak_maps_and_sets_quickjs" {:area :collections-weak :pants-gap "the Pants engine gives WeakMap.length 1 and refuses writes to %IteratorPrototype% and %ArrayIteratorPrototype%"}
   "bbp/strings_replace_regexp" {:area :date-regexp}

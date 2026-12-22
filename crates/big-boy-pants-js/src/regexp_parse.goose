@@ -8,7 +8,7 @@ namespace regexp;
 // A compilation owns its input, group names, member rows and syntax.
 // The list of alternatives and every concatenation are flat. Recursion
 // follows only syntactically nested groups, with a checked depth.
-enum Atom { Char, Dot, Assert, Class, Group, Look, Backreference, Alternative }
+enum Atom { Char, Dot, Assert, Class, Group, Look, Behind, Backreference, Alternative }
 struct Term {
     kind:        Atom, a: i64 = 0, b: i64 = 0, flags: i64 = 0, next: i64 = 0,
     first_group: i64          = 0, last_group: i64 = 0,
@@ -227,7 +227,7 @@ fn quantifier(p: Parser&, term: Term&) {
         }
         if high < low { problem(p, "Numbers out of order in quantifier"); return; }
     } else { return; }
-    if term.kind == Atom.Assert || term.kind == Atom.Look && p.unicode { problem(p, "Invalid quantifier"); return; }
+    if term.kind == Atom.Assert || term.kind == Atom.Behind || term.kind == Atom.Look && p.unicode { problem(p, "Invalid quantifier"); return; }
     term.min_count = low; term.max_count = high; term.greedy = !eat(p, '?');
 }
 fn group_modifiers(p: Parser&) {
@@ -244,13 +244,13 @@ fn group_modifiers(p: Parser&) {
 }
 recursive fn group(p: Parser&) -> Term {
     let old = p.modifiers;
-    var capture = true; var look = false; var negative = false; var name = Name {};
+    var capture = true; var kind = Atom.Group; var negative = false; var name = Name {};
     if eat(p, '?') {
         capture = false;
         if eat(p, '<') {
-            if peek(p) == '=' || peek(p) == '!' { problem(p, "lookbehind", regexp_failure::Unsupported); return Term { kind: Atom.Group }; }
-            name = read_name(p); capture = true;
-        } else if peek(p) == '=' || peek(p) == '!' { look = true; negative = take(p) == '!'; }
+            if peek(p) == '=' || peek(p) == '!' { kind = Atom.Behind; negative = take(p) == '!'; }
+            else { name = read_name(p); capture = true; }
+        } else if peek(p) == '=' || peek(p) == '!' { kind = Atom.Look; negative = take(p) == '!'; }
         else if !eat(p, ':') { group_modifiers(p); }
     }
     var id: i64 = 0;
@@ -258,7 +258,7 @@ recursive fn group(p: Parser&) -> Term {
     let body = alternatives(p);
     if !eat(p, ')') { problem(p, "Unterminated group"); }
     p.modifiers = old;
-    if look { return Term { kind: Atom.Look, a: body, flags: if negative { regexp_op_flag::Negative } else { 0 } }; }
+    if kind != Atom.Group { return Term { kind: kind, a: body, flags: if negative { regexp_op_flag::Negative } else { 0 } }; }
     return Term { kind: Atom.Group, a: body, b: id };
 }
 recursive fn atom(p: Parser&) -> Term {
