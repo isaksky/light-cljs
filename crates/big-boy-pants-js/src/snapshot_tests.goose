@@ -834,12 +834,34 @@ thread_fn integrity_malformed(saved: snapshot::Snapshot, mode: i64) {
     }
 }
 // main builds no heap; every heap is its own thread program.
+// The first *movable* value may start partway through a word. Empty
+// runs can point at the end, including an exact multiple of 64.
+fn value_relocation() {
+    var e = source::Evacuation {};
+    e.floor.values = 3;
+    e.values.resize(4, source::ValueBlock {});
+    var rows: source::Value[>..] = [];
+    for i in 195 { rows.push(source::number(i)); }
+    for i in [0, 1, 63, 64, 65, 127, 191] {
+        assert(source::retain_value(e.values[..], i));
+        assert(!source::retain_value(e.values[..], i));
+    }
+    source::number(e.values);
+    for i, dest in [0, 1, 2, 3, 4, 66, 67, 68, 130, 194, 195] {
+        assert(source::moved_row(e.values[..], e.floor.values, i) == dest);
+    }
+    source::slide_values(e, rows);
+    assert(rows.len == 10);
+    for i, dest in [0, 1, 2, 3, 4, 66, 67, 68, 130, 194] { assert(rows[dest].num() == i); }
+}
+
 fn main() {
     let arguments = args();
     if arguments.len == 2 && arguments[1] == "--collections" { collection_iteration_snapshots(); return; }
     if arguments.len == 2 && arguments[1] == "--array-runs" { array_run_validation(); return; }
     if arguments.len == 2 && arguments[1] == "--callable-direct-eval" { callable_direct_eval_relocation(); return; }
     assert(arguments.len == 1);
+    value_relocation();
     array_run_validation();
     callable_direct_eval_relocation();
     dormant_constants(); callable_publication(); heap_program::join(thread_spawn(traversal_flags)); heap_program::join(thread_spawn(form_flavors)); heap_program::join(thread_spawn(binding_modes)); heap_program::join(thread_spawn(struct_kinds)); finite_map_ownership(); assembly_ownership(); source_spans(); argument_ownership(); isolation(); wrappers_roundtrip(); bound_roundtrip(); integrity_roundtrip(); malformed(); stale_classification(); reused_destination(); truncated_image(); reused_layouts(); suspended_continuations(); collection_iteration_snapshots(); runtime_code(); runtime_eval_callable_publication(); regexp_saved_frames(); regexp_code_transport(); heap_program::join(thread_spawn(live_boundary));
