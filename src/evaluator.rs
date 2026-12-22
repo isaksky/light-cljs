@@ -1031,6 +1031,44 @@ mod engine_tests {
     }
 
     #[test]
+    fn atom_construction_observes_inherited_properties_and_explicit_options() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, log = [], proto = Object.getPrototypeOf(c.atom(0));
+                for (let i = 0; i < 40; i++) c.atom(i);
+                Object.defineProperty(proto, "state", {
+                    configurable: true,
+                    set(v) {
+                        log.push("set", v);
+                        Object.defineProperty(this, "state", {value: v + 1});
+                    }
+                });
+                try { log.push(c.deref(c.atom(12))); }
+                finally { delete proto.state; }
+                Object.defineProperty(proto, "validator", {configurable: true, value: null});
+                try { c.atom(19); }
+                catch (e) { log.push(e instanceof TypeError); }
+                finally { delete proto.validator; }
+                const validate = n => n > 0;
+                const a = c.atom(-7, rt.keyword(null, "meta"), 31,
+                    rt.keyword(null, "validator"), validate);
+                log.push(c.deref(a), c.meta(a), a.validator === validate,
+                    c.deref(c.atom()) === undefined, c.deref(c.atom(56)));
+                return log.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "set,12,13,true,-7,31,true,true,56"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn vector_conj_in_swap_observes_metadata_watches_and_validators() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator

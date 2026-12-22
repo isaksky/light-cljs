@@ -113,28 +113,33 @@ fn initialize_fields(owner: Job&, callee: Value, proto: Value, base: i64, id: i6
     if h.initializers.len == 0 { return false; }
     let site .= h.initializers[id & (initializer_sites - 1)];
     if !ready_initializer(h, site, id, proto) { return false; }
+    let result = construct_fields(job, site, callee, proto, job.operands[(base + 1)..]);
+    if result.is_hole() || h.fault != Fault.None { return false; }
+    job.operands.resize(base + 1);
+    job.operands[base] = result;
+    return true;
+}
+
+fn construct_fields(job: Job&, site: const Initializer&, callee: Value, proto: Value, args: const Value[:]) -> Value {
+    let h .= job.heap;
     if site.initializer >= 0 {
         let fn_value = trace_cell(h, slot(h, node(h, callee.id()).start + site.initializer));
-        if !fn_value.is_object() || node(h, fn_value.id()).kind != node_kind::Closure { return false; }
+        if !fn_value.is_object() || node(h, fn_value.id()).kind != node_kind::Closure { return Value.Empty; }
         let id = node(h, fn_value.id()).function;
         let code .= h.code; let f .= code.functions[id];
         if id < code.cold.len && code.cold[id] != 0 || f.generator || f.asynchronous || f.kind >= constructor::BaseClass ||
             f.count != 2 || code.ops[f.start].code != opcode::Undefined || code.ops[f.start + 1].code != opcode::Return ||
-            job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + f.locals + code.functions[site.function].locals + 8 >= h.limits.stack { return false; }
+            job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + f.locals + code.functions[site.function].locals + 8 >= h.limits.stack { return Value.Empty; }
     }
     var brand = Value.Undefined;
     if site.stamp >= 0 {
         let fn_value = trace_cell(h, slot(h, node(h, callee.id()).start + site.stamp));
         if !fn_value.is_object() || fn_value.id() >= h.intrinsics.len || h.intrinsics[fn_value.id()] != Intrinsic.Stamp ||
-            !can_stamp(h) || job.frames.len + 8 >= h.limits.frames || job.locals.len + job.operands.len + 256 >= h.limits.stack { return false; }
+            !can_stamp(h) || job.frames.len + 8 >= h.limits.frames || job.locals.len + job.operands.len + 256 >= h.limits.stack { return Value.Empty; }
         brand = h.intrinsic_keys.brand_id;
     }
-    if h.fault != Fault.None { return false; }
-    let result = initialized_object(h, site, proto, job.operands[(base + 1)..], brand);
-    if result.is_hole() || h.fault != Fault.None { return false; }
-    job.operands.resize(base + 1);
-    job.operands[base] = result;
-    return true;
+    if h.fault != Fault.None { return Value.Empty; }
+    return initialized_object(h, site, proto, args, brand);
 }
 
 // The descriptor decoder constructs the very same stamped cells as the

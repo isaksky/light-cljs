@@ -133,10 +133,6 @@ fn main() {
             services.find(same_items).unwrap(),
             "    if (bbpSameItems(left, right)) return true;\n",
         );
-        let atom = "  function atom(state, ...options) {";
-        assert_eq!(services.matches(atom).count(), 1);
-        services.insert_str(services.find(atom).unwrap() + atom.len(),
-            "\n    if (options.length === 0 && bbpDefaultAtom()) return new Atom(state, null, null, null);");
         // Once a lazy tail or custom value requires the JS visitor, its
         // ordinary children can still be exported as independent subtrees.
         let visit = "        if (object && active.has(v)) fail(\"cyclic data\", path);";
