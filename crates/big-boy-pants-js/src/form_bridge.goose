@@ -171,7 +171,7 @@ fn validate_graph(g: const Graph&, c: Control&, sets: i64[>..]&, record: bool) -
         if n.tag == form_tag::Cell && (!c.cells || n.number < 0 || n.number > 2147483647 || n.number != (n.number as i64) || n.count < 0 || n.count > 2 || n.metadata >= 0) { return reject(c, Error.Unsupported); }
         if n.tag == form_tag::Literal && (c.cells || payload_tag(n.number) < 0 || n.metadata >= 0) { return reject(c, Error.Unsupported); }
         if n.tag == form_tag::Literal && (n.count != 1 || !range(n.start, n.count, g.children.len)) { return reject(c); }
-        if n.tag < form_tag::Nil || n.tag > form_tag::Literal || n.metadata < -1 || n.metadata >= g.nodes.len || n.source < -1 || n.source >= g.sources.len || n.origin < -1 { return reject(c); }
+        if n.tag < form_tag::Nil || n.tag > form_tag::Literal || n.metadata < -1 || n.metadata >= g.nodes.len || n.source < -1 || n.source >= g.sources.len || n.origin < -1 || n.origin > 2147483647 { return reject(c); }
         if n.source >= 0 && !range(n.span_start, n.span_end - n.span_start, g.sources[n.source].count) { return reject(c); }
         // An identity source has no text here: the compiler checks those
         // spans' UTF-8 boundaries against its own source.
@@ -542,9 +542,9 @@ fn import_graph(heap: source::Heap&, g: const Graph&, roots: source::Value[>..]&
     var links: source::Value[>..] = []; for id in g.children { links.push(imported_link(heap, g, base, id, c)); } for id in m.kids { links.push(imported_link(heap, g, base, id, c)); }
     let children = source::add_values(heap, links);
     for n, i in g.nodes {
-        var node = source::Node { kind: node_kind::Scalar, origin: n.origin, source: if n.source < 0 { source::no_row() } else { (sources + n.source) as u32 }, span_start: n.span_start as u32, span_end: n.span_end as u32 };
+        var node = source::Node { kind: node_kind::Scalar, origin: n.origin as i32, source: if n.source < 0 { source::no_row() } else { (sources + n.source) as u32 }, span_start: n.span_start as u32, span_end: n.span_end as u32 };
         if n.metadata >= 0 { node.metadata = imported_link(heap, g, base, n.metadata, c); }
-        if collection(n.tag) { node.kind = heap_kind(n.tag); node.start = (children + n.start) as u32; node.count = n.count as u32; if m.start.len > 0 && m.start[i] >= 0 { node.start = (children + g.children.len + m.start[i]) as u32; node.count = m.count[i] as u32; } if c.cells && n.number == 1 && n.tag == form_tag::List { node.kind = node_kind::Concat; node.length = seq_flavor::IntegerRange; } else if c.cells && n.number == 1 && n.tag == form_tag::Vector { node.length = vector_flavor::MapEntry; } else if c.cells && n.number == 1 || !c.cells && (decoded_hash_ordered(n) || n.tag == form_tag::Set && node.count > 8) { node.length = map_order::Hash; } }
+        if collection(n.tag) { node.kind = heap_kind(n.tag) as i8; node.start = (children + n.start) as u32; node.count = n.count as u32; if m.start.len > 0 && m.start[i] >= 0 { node.start = (children + g.children.len + m.start[i]) as u32; node.count = m.count[i] as u32; } if c.cells && n.number == 1 && n.tag == form_tag::List { node.kind = node_kind::Concat; node.length = seq_flavor::IntegerRange; } else if c.cells && n.number == 1 && n.tag == form_tag::Vector { node.length = vector_flavor::MapEntry; } else if c.cells && n.number == 1 || !c.cells && (decoded_hash_ordered(n) || n.tag == form_tag::Set && node.count > 8) { node.length = map_order::Hash; } }
         else if n.tag == form_tag::Cell { node = source::Node { kind: node_kind::Cell, function: n.number as u32, length: n.count as u32 }; }
         else if n.tag == form_tag::Literal && n.number == literal_tag::Instant {
             // An instant: a Date, as date.goose new_date makes one, its
@@ -561,7 +561,7 @@ fn import_graph(heap: source::Heap&, g: const Graph&, roots: source::Value[>..]&
             node.immutable = shared; node.non_extensible = shared;
         }
         else if named(n.tag) {
-            node.kind = heap_kind(n.tag); node.value = source::import_text(heap, g.units[n.start..(n.start + n.count)]);
+            node.kind = heap_kind(n.tag) as i8; node.value = source::import_text(heap, g.units[n.start..(n.start + n.count)]);
             if n.ns_count >= 0 { node.namespace_value = source::import_text(heap, g.units[n.ns_start..(n.ns_start + n.ns_count)]); }
         } else { node.value = if n.tag == form_tag::Nil { source::nil() } else if n.tag == form_tag::Boolean { source::boolean(n.number != 0) } else if n.tag == form_tag::Number { source::number(n.number) } else { source::import_text(heap, g.units[n.start..(n.start + n.count)]) }; }
         source::set_node(heap, base + i, node);

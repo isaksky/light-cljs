@@ -327,7 +327,7 @@ thread_fn reused_target(saved: snapshot::Snapshot) {
         assert(heap.identity == 0 && heap.global.is_undefined() && heap.live_jobs == 0 && heap.nodes.len == 0 && heap.work == 0 && roots.len == 0 && !code.valid && code.ops.len == 0 && code.heights.len == 0);
         var wrong = snapshot::Control {}; assert(!snapshot::restore(saved, code, heap, roots, saved.header.base, wrong) && wrong.error == snapshot::Error.Identity && heap.identity == 0);
     }
-    var corrupt = copy(saved); corrupt.nodes[0].kind = 999; var invalid = snapshot::Control {};
+    var corrupt = copy(saved); corrupt.nodes[0].kind = node_kind::None; var invalid = snapshot::Control {};
     assert(!snapshot::restore(corrupt, code, heap, roots, source::reserve_identity(), invalid) && heap.identity == 0 && roots.len == 0 && !code.valid);
     var restored = snapshot::Control {}; assert(snapshot::restore(saved, code, heap, roots, source::reserve_identity(), restored));
     snapshot_test::verify(heap, roots, 7);

@@ -93,7 +93,7 @@ fn form_name(heap: Heap&, v: Value, qualifier: bool) -> Value {
 fn new_named(heap: Heap&, kind: i64, ns: Value, name: Value) -> Value {
     if heap.fault != Fault.None { return Value.Undefined; }
     if !named_supported(heap, ns, name) { if heap.fault == Fault.None { heap.fault = Fault.NativeBoundary; } return Value.Undefined; }
-    return allocate(heap, Node { kind: kind, value: name, namespace_value: if ns.is_string() { ns } else { nil() }, initialized: kind == node_kind::Keyword });
+    return allocate(heap, Node { kind: kind as i8, value: name, namespace_value: if ns.is_string() { ns } else { nil() }, initialized: kind == node_kind::Keyword });
 }
 // The errors of the keyword and symbol constructors (the V8 build's
 // keywordCore and symbolCore): `(keyword ns name)` takes nil or a string

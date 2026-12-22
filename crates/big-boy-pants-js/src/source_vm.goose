@@ -213,7 +213,7 @@ fn plain_bytes(v: Value, out: u8[>..]&) { out.append(bytes_of([plain(v)])); }
 // Bit-exact value identity: NaN equals itself, -0 differs from +0.
 fn same_bits(a: Value, b: Value) -> bool { return bytes_of([plain(a)]) == bytes_of([plain(b)]); }
 fn plain_bytes(n: Node, out: u8[>..]&) {
-    out.append(bytes_of([n.kind, n.function, n.start, n.count, n.keys, n.key_count, n.key_capacity, n.length, n.origin, n.source, n.span_start, n.span_end, n.shape])); out.append(bytes_of([n.initialized, n.immutable, n.non_extensible]));
+    out.append(bytes_of([n.kind as i64, n.function, n.start, n.count, n.keys, n.key_count, n.key_capacity, n.length, n.origin, n.source, n.span_start, n.span_end, n.shape])); out.append(bytes_of([n.initialized, n.immutable, n.non_extensible]));
     plain_bytes(n.value, out); plain_bytes(n.namespace_value, out); plain_bytes(n.metadata, out); plain_bytes(n.proto, out);
     for v in n.slots { plain_bytes(v, out); }
 }
@@ -677,6 +677,8 @@ inline fn hash_ordered(n: Node) -> bool { return (n.kind == node_kind::Map || n.
 // Errors preserve object identity/truthiness;
 // property access/coercion and form transport reject unsupported inspection.
 // Metadata/origin belong to the occurrence, independently of value equality.
+// The private kind set fits in a signed byte (including node_kind::None).
+// The GFB2 occurrence is a signed 32-bit word, checked at import.
 // Links (function, start, keys, source) and counts are plain u32 rows;
 // source is no_row() for a node without provenance. origin is the compiler
 // occurrence the node came from, not a VM row, and stays -1 when absent.
@@ -703,7 +705,7 @@ inline fn hash_ordered(n: Node) -> bool { return (n.kind == node_kind::Map || n.
 // array and a closure in shape mode (their `start` and `count` are the
 // elements or the captures), a dictionary array's names among its index
 // records. Other kinds keep no own properties.
-struct Node { kind: i64, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, metadata: Value = Value.Undefined, origin: i64 = -1, source: u32 = 4294967295, span_start: u32 = 0, span_end: u32 = 0, shape: u32 = 0, proto: Value = Value.Empty, slots: Value[2] = [Value.Undefined; 2] }
+struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, metadata: Value = Value.Undefined, origin: i32 = -1, source: u32 = 4294967295, span_start: u32 = 0, span_end: u32 = 0, shape: u32 = 0, proto: Value = Value.Empty, slots: Value[2] = [Value.Undefined; 2] }
 // A form source row: its text in the owner's source bytes (`identity` -1),
 // or, from the compiler (GFB2, light-cljs-817), the compiler's identity for
 // the source and its byte length, with no text (`start` 0). Goose never
@@ -760,6 +762,7 @@ struct Tops { nodes: i64 = 0, values: i64 = 0, properties: i64 = 0, units: i64 =
 root struct Heap {
     // Shape proved to contain no indexed keys on Object.prototype.
     clean_object_shape: u32              = 0,
+    field_cache_bytes:  i64              = 0,
     shape_sites_cache:  ShapeSite[>..]   = [], dictionary_sites: u32[>..] = [],
     transition_cache:   u32[>..]         = [],
     initializers:       Initializer[>..] = [], dictionary_revision: i64 = 0,
@@ -3713,7 +3716,7 @@ fn form_collection(heap: Heap&, kind: i64, children: const Value[:], template: N
     if !values_fit(heap, children.len) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
     if !charge(heap, children.len) { return Value.Undefined; }
     for child in children { if !valid(heap, child) { return Value.Undefined; } }
-    var made = template; made.kind = kind; made.start = heap.values.len as u32; made.count = children.len as u32;
+    var made = template; made.kind = kind as i8; made.start = heap.values.len as u32; made.count = children.len as u32;
     add_values(heap, children); return allocate(heap, made);
 }
 // Ordinary constructors normalize equal keys/members. LiteralMap and the
@@ -4161,7 +4164,9 @@ recursive fn form_equal(heap: Heap&, a: Value, b: Value, depth: i64 = 0) -> bool
     if !charge(heap) { return false; }
     if depth >= 128 { heap.fault = Fault.StackLimit; return false; }
     if !valid(heap, a) || !valid(heap, b) { return false; }
-    if a.is_object() && a == b { return true; }
+    // A scalar wrapper identifies a source occurrence. NaN is unequal
+    // even to that same occurrence.
+    if a.is_object() && a == b && node(heap, a.id()).kind != node_kind::Scalar { return true; }
     let x = form_value(heap, a); let y = form_value(heap, b);
     if x.tag() <= value_tag::Null && y.tag() <= value_tag::Null { return true; }
     if x.tag() != y.tag() { return false; }
@@ -4212,7 +4217,7 @@ fn form_assoc(heap: Heap&, v: Value, k: Value, value: Value) -> Value {
     let n = node(heap, x.id()); var at: i64 = -1;
     if kind == node_kind::Vector {
         let i = form_value(heap, k);
-        if !i.is_number() || !(i.num() >= 0 && i.num() <= n.count) || i.num() != (i.num() as i64) { heap.fault = Fault.TypeError; return Value.Undefined; }
+        if !i.is_number() || !(i.num() >= 0 && i.num() <= n.count) { heap.fault = Fault.TypeError; return Value.Undefined; }
         at = i.num() as i64;
     } else {
         for i in (n.count / 2) { if form_equal(heap, slot(heap, n.start + i * 2), k) { at = i * 2 + 1; break; } }
@@ -4252,7 +4257,7 @@ fn form_assoc(heap: Heap&, v: Value, k: Value, value: Value) -> Value {
         for child in run(heap, n.start, n.count) { if !valid(heap, child) { return Value.Undefined; } }
         if kind == node_kind::Map && !valid(heap, k) { return Value.Undefined; } if !valid(heap, value) { return Value.Undefined; }
     }
-    var made = n; made.kind = kind; made.origin = -1;
+    var made = n; made.kind = kind as i8; made.origin = -1;
     if route_rows > 0 { made.value = form_collection(heap, node_kind::Vector, routes); if heap.fault != Fault.None { return Value.Undefined; } }
     made.start = heap.values.len as u32; made.count = count;
     if kind == node_kind::Vector { made.length = vector_flavor::Plain; }
@@ -4303,7 +4308,7 @@ fn form_conj(heap: Heap&, v: Value, value: Value) -> Value {
     for child in run(heap, n.start, n.count) { if !valid(heap, child) { return Value.Undefined; } }
     if kind != node_kind::List && !valid(heap, value) { return Value.Undefined; }
     // A sequence's conj is a new list, without the sequence's metadata.
-    var made = if found == node_kind::Concat { Node { kind: node_kind::List } } else { n }; made.kind = kind; made.origin = -1;
+    var made = if found == node_kind::Concat { Node { kind: node_kind::List } } else { n }; made.kind = kind as i8; made.origin = -1;
     if route_rows > 0 { made.value = form_collection(heap, node_kind::Vector, routes); if heap.fault != Fault.None { return Value.Undefined; } }
     made.start = heap.values.len as u32; made.count = count;
     if kind == node_kind::Vector { made.length = vector_flavor::Plain; }
@@ -4314,11 +4319,21 @@ fn form_conj(heap: Heap&, v: Value, value: Value) -> Value {
     if kind != node_kind::List { add_values(heap, [value]); }
     return result;
 }
+// The string lookup in cljs.core first compares a non-null key against
+// the bounds with JavaScript coercion, then applies ToInt32. Vector slots
+// require a number and check bounds before the trie masks the index.
+fn string_lookup_index(heap: Heap&, s: Value, k: Value) -> i64 {
+    let key = form_value(heap, k);
+    if !key.is_number() && !key.is_bool() && !key.is_string() { return -1; }
+    let n = numeric(heap, key);
+    return if n > -1 && n < str_len(heap, s) { n as i64 } else { -1 };
+}
 fn form_get(heap: Heap&, v: Value, k: Value, fallback: Value) -> Value {
     let x = form_value(heap, v); let kind = form_kind(heap, x);
     if x.tag() <= value_tag::Null { return fallback; }
-    if kind == node_kind::Vector || x.is_string() {
-        let i = form_value(heap, k); if !i.is_number() || !(i.num() >= 0 && i.num() < form_count(heap, x)) || i.num() != (i.num() as i64) { return fallback; }
+    if x.is_string() { return form_nth(heap, x, string_lookup_index(heap, x, k), fallback); }
+    if kind == node_kind::Vector {
+        let i = form_value(heap, k); if !i.is_number() || !(i.num() >= 0 && i.num() < form_count(heap, x)) { return fallback; }
         return form_nth(heap, x, i.num() as i64, fallback);
     }
     // As the V8 build's cljGet (the Pants engine's clj::get): a set's
@@ -4339,7 +4354,8 @@ fn form_get(heap: Heap&, v: Value, k: Value, fallback: Value) -> Value {
 fn form_contains(heap: Heap&, v: Value, k: Value) -> bool {
     let x = form_value(heap, v); let kind = form_kind(heap, x);
     if x.tag() <= value_tag::Null { return false; }
-    if kind == node_kind::Vector || x.is_string() {
+    if x.is_string() { return string_lookup_index(heap, x, k) >= 0; }
+    if kind == node_kind::Vector {
         let i = form_value(heap, k);
         return i.is_number() && i.num() >= 0 && i.num() < form_count(heap, x) && i.num() == trunc(i.num());
     }
@@ -4349,7 +4365,8 @@ fn form_contains(heap: Heap&, v: Value, k: Value) -> bool {
         return false;
     }
     if record_value(heap, x) { return record_contains(heap, x, k); }
-    heap.fault = Fault.UnsupportedOperand; return false;
+    if kind == node_kind::LazySeq { heap.fault = Fault.NativeBoundary; }
+    return false;
 }
 // Eager bounded syntax-quote assembly. Only sequential form ranges and nil
 // are admitted; arbitrary lazy/JS/protocol collections remain unsupported.
@@ -4450,9 +4467,8 @@ fn seq_error(heap: Heap&, coll: Value) -> CoreError {
     if x.tag() <= value_tag::Null || x.is_string() || kind >= node_kind::List && kind <= node_kind::Set || kind == node_kind::Concat || kind == node_kind::LazySeq || record_value(heap, x) { return CoreError.None; }
     return if x.is_number() || x.is_bool() || kind == node_kind::Symbol || kind == node_kind::Keyword { CoreError.NotSeqable } else { CoreError.Boundary };
 }
-// assoc's: nil and a map take any key; a vector a number in [0, count],
-// a fractional one inside it (which the runtime's trie lookup resolves)
-// failing by name.
+// assoc accepts a numeric vector key in [0,count]. Only the exact
+// count appends. An in-range key is truncated by vectorAssoc's bit masks.
 fn assoc_error(heap: Heap&, coll: Value, k: Value) -> CoreError {
     let x = form_value(heap, coll); let kind = form_kind(heap, x);
     if x.tag() <= value_tag::Null || kind == node_kind::Map || record_value(heap, x) { return CoreError.None; }
@@ -4460,7 +4476,7 @@ fn assoc_error(heap: Heap&, coll: Value, k: Value) -> CoreError {
     let i = form_value(heap, k); let n = node(heap, x.id()).count;
     if !i.is_number() { return CoreError.VectorKey; }
     if !(i.num() >= 0 && i.num() <= n) { return CoreError.OutOfBounds; }
-    return if i.num() == trunc(i.num()) { CoreError.None } else if i.num() < n { CoreError.Boundary } else { CoreError.OutOfBounds };
+    return CoreError.None;
 }
 // conj's, and the value its message names: nil, a list, sequence, vector
 // or set takes any item; a map takes nil, a vector (its first two items
@@ -6537,7 +6553,7 @@ fn enter_constructor(job: Job&, f: Value, nt: Value, proto: Value, base: i64) {
         let id = node(heap, f.id()).function; let body .= code.functions[id];
         let argc = job.operands.len - base - 1;
         if body.strict && (body.kind == constructor::Ordinary || body.kind == constructor::BaseClass) &&
-            !body.generator && !body.asynchronous && body.count >= 6 && body.count <= 39 &&
+            !body.generator && !body.asynchronous && body.count >= 6 && body.count <= 44 &&
             (id >= code.cold.len || code.cold[id] == 0) && job.frames.len < heap.limits.frames &&
             body.locals + argc + code.heights[id] <= heap.limits.stack - job.locals.len - base {
             if initialize_fields(job, f, proto, base, id) || heap.fault != Fault.None { return; }

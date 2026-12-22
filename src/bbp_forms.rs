@@ -123,7 +123,7 @@ impl<'a> Unit<'a> {
                 body
             };
             for &item in body {
-                self.walk(item, 0, &mut locals, &mut reads)?;
+                self.walk(item, 0, &mut locals, &mut reads, false)?;
             }
             for name in reads {
                 if let Some(&helper) = definitions.get(name) {
@@ -182,24 +182,59 @@ impl<'a> Unit<'a> {
             _ => false,
         }
     }
+    // Syntax-quote splices through concat. In the graph representation
+    // this accepts only sequences of forms, vectors and nil. A macro
+    // parameter can also be a string, a set or an arbitrary map.
+    fn splice_source(&self, node: NodeId, locals: &[Local<'a>]) -> bool {
+        if self.list_source(node, locals)
+            || matches!(
+                self.kind(node),
+                N::Collection {
+                    kind: C::Vector,
+                    ..
+                }
+            )
+        {
+            return true;
+        }
+        match self.file.collection_in(self.half, node, C::List) {
+            Some([head, args @ ..]) => match self.symbol(*head) {
+                Some("map" | "mapv" | "vector" | "list" | "vec") => true,
+                Some("rest" | "next" | "seq") => {
+                    args.len() == 1 && self.list_source(args[0], locals)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
     fn walk(
         &self,
         node: NodeId,
         depth: usize,
         locals: &mut Vec<Local<'a>>,
         reads: &mut Vec<&'a str>,
+        fully_consumed: bool,
     ) -> Option<()> {
         match self.kind(node) {
             N::Prefix {
                 kind: P::SyntaxQuote,
                 form,
-            } => self.walk(*form, depth + 1, locals, reads)?,
+            } => self.walk(*form, depth + 1, locals, reads, false)?,
             N::Prefix {
-                kind: P::Unquote | P::UnquoteSplicing,
+                kind: kind @ (P::Unquote | P::UnquoteSplicing),
                 form,
-            } => self.walk(*form, depth.checked_sub(1)?, locals, reads)?,
+            } => {
+                let splice = *kind == P::UnquoteSplicing && depth == 1;
+                if splice && !self.splice_source(*form, locals) {
+                    return None;
+                }
+                self.walk(*form, depth.checked_sub(1)?, locals, reads, splice)?;
+            }
             N::Prefix { kind: P::Quote, .. } if depth == 0 => {}
-            N::Prefix { form, .. } if depth != 0 => self.walk(*form, depth, locals, reads)?,
+            N::Prefix { form, .. } if depth != 0 => {
+                self.walk(*form, depth, locals, reads, false)?
+            }
             N::Symbol if depth == 0 => {
                 let name = self.symbol(node)?;
                 if !locals.iter().any(|v| v.name == name) {
@@ -207,8 +242,20 @@ impl<'a> Unit<'a> {
                 }
             }
             N::Collection { kind, children } => {
+                // The reader also accepts longhand unquotes. Without a
+                // prefix node we cannot treat their contents as literals.
+                if depth != 0
+                    && *kind == C::List
+                    && matches!(
+                        children.first().and_then(|n| self.symbol(*n)),
+                        Some("clojure.core/unquote" | "clojure.core/unquote-splicing")
+                    )
+                {
+                    return None;
+                }
                 let prior = locals.len();
                 let mut body = children.as_slice();
+                let mut consumer = None;
                 if depth == 0
                     && *kind == C::List
                     && let [head, args @ ..] = body
@@ -225,7 +272,7 @@ impl<'a> Unit<'a> {
                             let pairs = self.file.collection_in(self.half, *bindings, C::Vector)?;
                             for pair in pairs.chunks(2) {
                                 let [target, value] = pair else { return None };
-                                self.walk(*value, depth, locals, reads)?;
+                                self.walk(*value, depth, locals, reads, false)?;
                                 self.bind(*target, locals)?;
                             }
                             body = rest;
@@ -233,11 +280,52 @@ impl<'a> Unit<'a> {
                         Some(name) if locals.iter().any(|v| v.name == name) => return None,
                         Some(name) if core_call(name, args.len()) == Some(false) => return None,
                         Some(name) if core_call(name, args.len()) == Some(true) => {
+                            // Lazy map callbacks cannot be run eagerly for a
+                            // partial or unknown consumer. The graph runner only
+                            // forces maps for these operations and splices.
+                            consumer = match name {
+                                "count" | "vec" => Some(0),
+                                "into" => Some(1),
+                                "map" if !fully_consumed => return None,
+                                // A function-level recur can replace the rest
+                                // binding with something other than a list.
+                                "recur" if locals.iter().any(|l| l.rest) => return None,
+                                "gensym" if !args.is_empty() => {
+                                    let N::String(prefix) = self.kind(args[0]) else {
+                                        return None;
+                                    };
+                                    if prefix
+                                        .to_utf16(self.file.half_path_source(self.half).1)
+                                        .contains(&u16::from(b'/'))
+                                    {
+                                        return None;
+                                    }
+                                    None
+                                }
+                                _ => None,
+                            };
+                            // Other seqables (including strings) and computed
+                            // paths require the runtime's seq protocol.
+                            if name == "get-in"
+                                && !self.list_source(args[1], locals)
+                                && !matches!(
+                                    self.kind(args[1]),
+                                    N::Nil
+                                        | N::Collection {
+                                            kind: C::Vector,
+                                            ..
+                                        }
+                                )
+                            {
+                                return None;
+                            }
                             if matches!(name, "map" | "mapv") {
                                 let [callback, input] = args else { return None };
                                 // A dynamic callback may be an arbitrary IFn. The
                                 // graph runner calls an actual JS function here.
-                                if self.symbol(*callback) != Some("inc")
+                                let core_inc = self.symbol(*callback) == Some("inc")
+                                    && !locals.iter().any(|local| local.name == "inc");
+                                if !core_inc
                                     && !self
                                         .file
                                         .collection_in(self.half, *callback, C::List)
@@ -272,8 +360,8 @@ impl<'a> Unit<'a> {
                         _ => {}
                     }
                 }
-                for &item in body {
-                    self.walk(item, depth, locals, reads)?;
+                for (index, &item) in body.iter().enumerate() {
+                    self.walk(item, depth, locals, reads, consumer == Some(index))?;
                 }
                 locals.truncate(prior);
             }
@@ -296,7 +384,10 @@ fn core_call(name: &str, n: usize) -> Option<bool> {
     Some(match name {
         "if" | "nth" | "get" | "get-in" => matches!(n, 2 | 3),
         "inc" | "vec" | "first" | "rest" | "next" | "seq" | "count" => n == 1,
-        "map" | "mapv" | "into" | "contains?" | "identical?" | "=" => n == 2,
+        // The graph represents equivalent forms but need not preserve
+        // allocation identity (e.g. into an editable target with no inputs).
+        "identical?" => false,
+        "map" | "mapv" | "into" | "contains?" | "=" => n == 2,
         "assoc" => n >= 3 && n % 2 == 1,
         "conj" => n >= 2,
         "gensym" => n <= 1,
@@ -336,7 +427,17 @@ mod tests {
             "(defmacro m [& xs] (map inc xs xs))",
             "(defmacro m [& xs] (let [xs [1 2]] (map inc xs)))",
             "(defmacro m [f] (mapv f [1 2]))",
+            "(defmacro m [inc] (list 'quote (mapv inc [{:x 7}])))",
+            "(defmacro m [& xs] (let [inc :x] (map inc xs)))",
             "(defmacro m [f] (into [] f []))",
+            r#"(defmacro m [] (get-in {"x" 42} "x"))"#,
+            "(defmacro m [] (let [v [1]] (identical? v (into v []))))",
+            "(defmacro m [& xs] (first (map inc xs)))",
+            "(defmacro m [& xs] (if (seq xs) (recur []) (vec (map inc xs))))",
+            "(defmacro m [s] `(vector ~@s))",
+            "(defmacro m [] `(list (clojure.core/unquote (js/Math.abs -3))))",
+            "(defmacro m [] (gensym 42))",
+            r#"(defmacro m [] (gensym "ns/x"))"#,
             "(defmacro m [x] `(list ~(js/alert x)))",
             "(defn pair [x] (js/Array. x)) (defmacro m [x] (pair x))",
             "(defn inc [x] (js/alert x)) (defmacro m [x] (inc x))",

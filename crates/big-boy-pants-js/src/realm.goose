@@ -1414,7 +1414,7 @@ fn build_realm(heap: Heap&) -> bool {
     rows.push(Node { kind: node_kind::Object, proto: object(error_prototype_row(0)) });
     rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.ExceptionInfo) });
     rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.ExceptionInfoPrototypeToString) });
-    for k in node_kind::List..(node_kind::Set + 1) { rows.push(Node { kind: k }); }
+    for k in node_kind::List..(node_kind::Set + 1) { rows.push(Node { kind: k as i8 }); }
     if !charge(heap, rows.len) || add_nodes(heap, rows) != 0 { if heap.fault == Fault.None { memory(heap); } return false; }
     heap.global = object(global_row());
     // Every built-in function's `length` and `name`.

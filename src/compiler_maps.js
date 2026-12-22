@@ -2,10 +2,20 @@
   // The emitter proves that no prior version can be observed. Every key
   // and value is numeric, and no user code runs between the checks below
   // and the last update. The first nine keys go through normal promotion.
+  // Array.prototype.slice consults the species accessor when copying
+  // trie nodes. An edited map must not bypass a custom array constructor.
+  const editArray = Array, editSpecies = Symbol.species;
+  const editSpeciesDescriptor = foldDesc(editArray, editSpecies);
+  function defaultArraySpecies() {
+    const d = foldDesc(editArray, editSpecies);
+    return editSpeciesDescriptor === undefined ? d === undefined :
+      d !== undefined && foldOwn(d, "get") && d.get === editSpeciesDescriptor.get &&
+      d.set === editSpeciesDescriptor.set;
+  }
   const editArrayMap = ArrayMapCell.prototype;
   const editHashMap = HashMapCell.prototype;
   function canEditMap() {
-    return foldReady() && ArrayMapCell.prototype === editArrayMap &&
+    return foldReady() && defaultArraySpecies() && ArrayMapCell.prototype === editArrayMap &&
       HashMapCell.prototype === editHashMap && plainArrayMap(editArrayMap) && hashMapPlainCell();
   }
   // In this interval the ordinary primitive hash is exactly the signed

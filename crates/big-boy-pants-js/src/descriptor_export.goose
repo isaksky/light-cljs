@@ -1,6 +1,7 @@
 import std;
 import .source_vm;
 import .compiler_intrinsics;
+import .compiler_chunks;
 import .realm;
 import .export_schema;
 import .collections;
@@ -80,7 +81,7 @@ fn export_ready(job: Job&, args: const Value[:]) -> bool {
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.descriptors;
     let unseen = args[3]; let borrowed = args[4]; let primitives = args[5]; let active = args[7];
     if !k.brand_id.is_symbol() || data_slot(h, k.brand, k.has) != k.brand_has ||
-        !is_collection(h, active, collection::WeakSet) || collection_size(node(h, active.id())) != 0 ||
+        !is_collection(h, active, collection::WeakSet) ||
         !builtin_slot(h, data_slot(h, active, k.add), Builtin.WeakSetPrototypeAdd) ||
         !builtin_slot(h, data_slot(h, active, k.has), Builtin.WeakSetPrototypeHas) ||
         !builtin_slot(h, data_slot(h, active, d.remove), Builtin.WeakSetPrototypeDelete) ||
@@ -116,6 +117,37 @@ fn plan_array(h: Heap&, p: ExportItem&, plan: ExportPlan&, kind: i64) -> bool {
     return true;
 }
 
+// A view's rest ordinarily constructs one IndexedSeqCell per subsequent
+// element. Prove that all those fresh cells see the same class and that
+// none of the skipped field writes or reads can invoke JavaScript.
+fn ordinary_views(h: Heap&) -> bool {
+    let k .= h.intrinsic_keys; let c .= k.cells;
+    let proto = c.indexed_class;
+    return can_stamp(h) && data_slot(h, proto, k.kind) == number(runtime_class::IndexedSeq) &&
+        data_slot(h, proto, c.cell) == c.indexed_seq && data_slot(h, proto, c.vec).is_undefined() &&
+        data_slot(h, proto, k.cell).is_undefined() &&
+        chunk_prototype(h, c.indexed_seq, proto, [k.array, c.i, c.indexed, c.view]);
+}
+
+fn plan_indexed(h: Heap&, view: Value, depth: i64, plan: ExportPlan&) -> bool {
+    let k .= h.intrinsic_keys; let c .= k.cells;
+    let arr = data_slot(h, view, k.array);
+    let i = number_index(data_slot(h, view, c.i));
+    if i < 0 || !arr.is_object() || node(h, arr.id()).kind != node_kind::Array || node(h, arr.id()).initialized ||
+        !data_slot(h, view, c.vec).is_undefined() || !data_slot(h, view, k.cell).is_undefined() { return false; }
+    let n: i64 = node(h, arr.id()).length;
+    if i >= n { return true; }
+    let name = data_slot(h, view, c.view);
+    if i + 1 < n && (!name.is_string() || same_text(h, name, c.chunked) || data_slot(h, view, c.indexed).is_hole() ||
+            data_slot(h, view, c.cell) != c.indexed_seq || !ordinary_views(h)) { return false; }
+    // The caller paid for the current step. A nonempty indexed sequence
+    // takes one additional step per item, including its terminal null.
+    if n - i > (export_bound - plan.cost) / 2 { return false; }
+    plan.cost += n - i;
+    for j in i..n { if !add_item(plan, dense_slot(h, arr, j), depth) { return false; } }
+    return true;
+}
+
 // Account for every sequence step, including the final null or empty
 // list. The cap also bounds work on cyclic tails, which the JS path names.
 fn export_object(h: Heap&, v: Value) -> bool {
@@ -131,6 +163,8 @@ fn plan_list(job: Job&, p: ExportItem&, plan: ExportPlan&, literals: Value) -> b
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.descriptors;
     if !plan.lists {
         if lexical_entry(job, d.weak_set).found || !builtin_slot(h, data_slot(h, h.global, d.weak_set), Builtin.WeakSet) ||
+            !builtin_slot(h, data_slot(h, object(weak_set_prototype_row()), k.has), Builtin.WeakSetPrototypeHas) ||
+            !builtin_slot(h, data_slot(h, object(weak_set_prototype_row()), k.add), Builtin.WeakSetPrototypeAdd) ||
             !is_collection(h, literals, collection::WeakMap) || !builtin_slot(h, data_slot(h, literals, k.has), Builtin.WeakMapPrototypeHas) { return false; }
         plan.lists = true;
     }
@@ -143,6 +177,10 @@ fn plan_list(job: Job&, p: ExportItem&, plan: ExportPlan&, literals: Value) -> b
         if current.is_null() || current.is_undefined() { break; }
         if !export_object(h, current) { return false; }
         let kind = class_index(data_slot(h, current, k.kind));
+        if kind == runtime_class::IndexedSeq {
+            if !plan_indexed(h, current, p.depth + 1, plan) { return false; }
+            break;
+        }
         if kind < runtime_class::List || kind > runtime_class::Cons { return false; }
         let cell = data_slot(h, current, k.cell);
         if cell.is_string() && same_text(h, cell, d.list) {
@@ -176,7 +214,8 @@ fn plan_item(job: Job&, plan: ExportPlan&, p: ExportItem&, args: const Value[:])
         if v.num() == 0 && 1.0 / v.num() < 0 { key = args[6]; }
     } else if export_object(h, v) {
         let kind = class_index(data_slot(h, v, k.kind));
-        if find_entry(h, k.callable_values.id(), v, entry_hash(h, v)) >= 0 { return false; }
+        let code = entry_hash(h, v);
+        if find_entry(h, k.callable_values.id(), v, code) >= 0 || find_entry(h, args[7].id(), v, code) >= 0 { return false; }
         if kind != runtime_class::Keyword { table = args[4]; }
         if kind == runtime_class::Keyword || kind == runtime_class::Symbol {
             let keyword = kind == runtime_class::Keyword;
@@ -186,7 +225,7 @@ fn plan_item(job: Job&, plan: ExportPlan&, p: ExportItem&, args: const Value[:])
             if !text.is_string() || (!p.a.is_string() && !p.a.is_null()) || !p.b.is_string() { return false; }
         } else if kind == runtime_class::Vector || kind == runtime_class::ArrayMap {
             if !plan_array(h, p, plan, kind) { return false; }
-        } else if kind >= runtime_class::List && kind <= runtime_class::Cons {
+        } else if kind == runtime_class::IndexedSeq || kind >= runtime_class::List && kind <= runtime_class::Cons {
             if !plan_list(job, p, plan, args[8]) { return false; }
         } else { return false; }
         let meta = data_slot(h, v, k.meta);

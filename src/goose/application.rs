@@ -65,6 +65,7 @@ pub(super) struct Bindings {
     inputs: RefCell<Vec<Input>>,
     bytes: Cell<i64>,
     pub(super) headroom: Cell<usize>,
+    pub(super) builtin_registry: Cell<bool>,
 }
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;
@@ -364,12 +365,9 @@ impl ScriptHost for Bbp {
     fn open(&self, session: u64, _services: &str) -> Result<(), String> {
         // This private host only ever opens the canonical services that
         // build.rs compiled with the bundled engine.
-        self::session(session)
-            .map_err(|e| e.0)?
-            .0
-            .bridge
-            .borrow_mut()
-            .managed_tokens = true;
+        let current = self::session(session).map_err(|e| e.0)?;
+        current.0.bridge.borrow_mut().managed_tokens = true;
+        current.0.application.builtin_registry.set(true);
         self.exchange(
             session,
             Cow::Borrowed(if self.embedded { &[] } else { IMAGE }),
