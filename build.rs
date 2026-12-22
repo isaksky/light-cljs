@@ -154,14 +154,14 @@ fn main() {
         ));
         // Both descriptor walks use the same private stack. Resume the
         // original loop at the first conversion that may execute JS.
-        for (indent, table, input, reuse) in [
-            ("        ", "values", "macroInput", "false"),
-            ("            ", "input.values", "false", "true"),
+        for (indent, table, input, reuse, root) in [
+            ("        ", "values", "macroInput", "false", "root"),
+            ("            ", "input.values", "false", "true", "null"),
         ] {
             let line = format!("\n{indent}const ready = pending.pop(), d = pending.pop();");
             assert_eq!(services.matches(&line).count(), 1);
             services.insert_str(services.find(&line).unwrap(), &format!(
-                "\n{indent}if (bbpDecode(pending, {table}, {input}, {reuse}, borrowed, primitives, negativeZero, environments)) continue;"
+                "\n{indent}if (bbpDecode(pending, {table}, {input}, {reuse}, borrowed, primitives, negativeZero, environments, {root})) continue;"
             ));
         }
         let demand = "demandHost = demand; // interpreterDispatch";
