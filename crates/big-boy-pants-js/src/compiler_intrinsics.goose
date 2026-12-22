@@ -273,6 +273,22 @@ inline fn dense_slot(h: const Heap&, a: Value, i: i64) -> Value {
 inline fn builtin_slot(h: const Heap&, v: Value, b: Builtin) -> bool {
     return v.is_object() && node(h, v.id()).kind == node_kind::Builtin && builtin_code_is(node(h, v.id()).function, b);
 }
+// Hints are shared with property dictionaries. Only trust a position
+// after checking the actual key of this Map, even after collection.
+fn mapped_row(h: Heap&, table: Value, key: Value) -> i64 {
+    let o = table.id();
+    if h.dictionary_sites.len != shape_sites || !key.is_object() && !key.is_string() {
+        return find_entry(h, o, key, entry_hash(h, key));
+    }
+    let w: i64 = if key.is_object() { key.id() } else { key.sid() };
+    let index = shape_index(w, o);
+    let hint = h.dictionary_sites[index];
+    let map .= node(h, o);
+    if hint < map.function && same_entry_key(h, slot(h, map.start + hint * entry_stride(collection::Map)), key) { return hint; }
+    let pos = find_entry(h, o, key, entry_hash(h, key));
+    if pos >= 0 { h.dictionary_sites[index] = pos as u32; }
+    return pos;
+}
 fn existing_keyword(h: Heap&, ns: Value, name: Value) -> Value {
     if (!ns.is_null() && !ns.is_undefined() && !ns.is_string()) || !name.is_string() || str_len(h, name) == 0 { return Value.Empty; }
     let table = h.intrinsic_keys.keywords;
@@ -294,7 +310,7 @@ fn existing_keyword(h: Heap&, ns: Value, name: Value) -> Value {
         key = string(h, spelling);
         if !key.is_string() { return Value.Empty; }
     }
-    let i = find_entry(h, table.id(), key, entry_hash(h, key));
+    let i = mapped_row(h, table, key);
     if i < 0 { return Value.Empty; }
     let v = slot(h, node(h, table.id()).start + i * entry_stride(collection::Map) + 1);
     return if truthy(h, v) { v } else { Value.Empty };
@@ -692,7 +708,7 @@ fn same_template(h: const Heap&, a: Value, b: Value) -> bool {
 fn cached_mapping(h: Heap&, table: Value, key: Value) -> Value {
     if !is_collection(h, table, collection::Map) || key.is_hole() ||
         !builtin_slot(h, data_slot(h, table, h.intrinsic_keys.get), Builtin.MapPrototypeGet) { return Value.Empty; }
-    let k = canonical_key(key); let row = find_entry(h, table.id(), k, entry_hash(h, k));
+    let k = canonical_key(key); let row = mapped_row(h, table, k);
     return if row < 0 { Value.Empty } else { slot(h, node(h, table.id()).start + row * entry_stride(collection::Map) + 1) };
 }
 fn record_field(h: Heap&, method: Value, obj: Value, key: Value, arity: i64) -> Value {
