@@ -29,7 +29,7 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // Value.Empty is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
     walk:        WalkKeys       = WalkKeys {},
     folds:       FoldKeys       = FoldKeys {},
@@ -151,6 +151,8 @@ fn install_intrinsics(h: Heap&, table: Value) {
     bind_intrinsic(h, table, "hashOrderedColl", Intrinsic.HashOrdered);
     bind_intrinsic(h, table, "hashPath", Intrinsic.HashPath);
     bind_intrinsic(h, table, "count", Intrinsic.DirectCount);
+    bind_intrinsic(h, table, "conj", Intrinsic.AppendOne);
+    bind_intrinsic(h, table, "conj2", Intrinsic.AppendOne);
     bind_intrinsic(h, table, "vectorConj", Intrinsic.VectorConj);
     bind_intrinsic(h, table, "meta", Intrinsic.Meta);
     bind_intrinsic(h, table, "metaSlot", Intrinsic.MetaSlot);
@@ -620,6 +622,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         FoldRange => fold_range(job, args),
         PushTail => push_tail(job, args),
         EditIntegerMap => edit_integer_map(job, args),
+        AppendOne => if args.len == 2 { append_one(job, v, args[1]) } else { Value.Empty },
         VectorConj => append_vector(job, args),
         Meta, MetaSlot, MetaOf, PreservedMeta => collection_meta(job, op, v),
         ResetAtom => simple_reset(job, args),

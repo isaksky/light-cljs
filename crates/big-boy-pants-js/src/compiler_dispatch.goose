@@ -120,6 +120,26 @@ fn forward_dispatch(job: Job&, op: Intrinsic, callee: Value, first: i64, base: i
     return true;
 }
 
+// Two arguments take conj2, conjOf and then conjPath. Resolve every
+// live method before constructing the tail. An accessor or extension
+// will run in the JS path, preserving its position relative to metadata.
+fn append_one(job: Job&, v: Value, item: Value) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.dispatch; let p .= k.vectors;
+    if !v.is_object() || node(h, v.id()).kind != node_kind::Object ||
+        data_slot(h, v, k.kind) != number(runtime_class::Vector) ||
+        data_slot(h, k.slot_first, k.on) != boolean(false) ||
+        runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) ||
+        data_slot(h, k.sequences.hooks, p.builtin) != p.builtin_fn ||
+        !plain_spread(h, false) || lexical_entry(job, k.registry.array).found ||
+        data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) ||
+        !builtin_slot(h, data_slot(h, object(array_constructor_row()), d.from), Builtin.ArrayFrom) ||
+        !p.conj_method.is_object() || known_method(job, Intrinsic.Builtin, [v, d.conj, number(2)]) != p.conj_method ||
+        !builtin_slot(h, data_slot(h, p.conj_method, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+    let meta = collection_meta(job, Intrinsic.PreservedMeta, v);
+    if meta.is_hole() || h.fault != Fault.None { return Value.Empty; }
+    return append_vector(job, [v, item, meta]);
+}
+
 // builtin's negative lookup. Both the external method table and the
 // dispatcher's public type slots can change after any evaluation. Never
 // memoize this result or skip the first dispatchCell(key) installation.
