@@ -34,11 +34,15 @@ fn await_result(o: Output&, it: Iterator) {
 fn step(o: Output&, it: Iterator, read_value: bool = true) -> i64 {
     emit(o, opcode::GetLocal, it.object); emit(o, opcode::GetLocal, it.next); emit(o, opcode::CallMethod);
     await_result(o, it);
-    emit(o, opcode::RequireObject); emit(o, opcode::Dup); emit(o, opcode::SetLocal, it.result);
-    named(o, opcode::GetField, "done"); emit(o, opcode::Not);
-    let finish = emit(o, opcode::JumpIfFalse);
-    if read_value { emit(o, opcode::GetLocal, it.result); named(o, opcode::GetField, "value"); }
-    else { emit(o, opcode::Undefined); }
+    // Consume the result where it is returned. Neither branch keeps an
+    // iterator result alive in a temporary while the loop body runs.
+    emit(o, opcode::RequireObject); emit(o, opcode::Dup); named(o, opcode::GetField, "done");
+    let more = emit(o, opcode::JumpIfFalse);
+    emit(o, opcode::Pop);
+    let finish = emit(o, opcode::Jump);
+    patch(o, more);
+    if read_value { named(o, opcode::GetField, "value"); }
+    else { emit(o, opcode::Pop); emit(o, opcode::Undefined); }
     return finish;
 }
 // GetMethod is observable at the point of exit. A nullish return method

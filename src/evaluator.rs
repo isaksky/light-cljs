@@ -1173,6 +1173,79 @@ mod engine_tests {
     }
 
     #[test]
+    fn array_steps_observe_live_elements_and_iterator_close() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const out = [], a = [1, 2, 3], iter = a.values();
+                for (const n of iter) {
+                    out.push(n);
+                    if (n === 1) a[1] += 7;
+                    if (n === 9) a.push(5);
+                }
+                a.push(6);
+                out.push(iter.next().done, [...a.keys()].length, [...a.entries()][2][1]);
+                const b = [7, , 12];
+                const p = Object.create(Array.prototype);
+                Object.defineProperty(p, "1", {get() { out.push("get"); return 8; }});
+                Object.setPrototypeOf(b, p);
+                out.push(...b);
+                const c = [10, 20, 30], cur = c.values();
+                cur.return = () => { out.push("close"); return {}; };
+                for (const n of cur) {
+                    out.push(n);
+                    cur.next = () => { throw Error("next re-read"); };
+                    if (n === 20) break;
+                }
+                const one = { [Symbol.iterator]() { return this; }, next() {
+                    return {get done() { out.push("done"); return false; },
+                            get value() { out.push("value"); return 4; }};
+                }};
+                const [, v] = one;
+                out.push(v);
+                return out.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "1,9,3,5,true,5,3,get,7,8,12,10,20,close,done,done,value,4"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn array_loops_read_the_current_iterator_and_next_method() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const a = [1, 2], out = [];
+                const proto = Object.getPrototypeOf(a.values());
+                const desc = Object.getOwnPropertyDescriptor(proto, "next");
+                let calls = 0;
+                try {
+                    Object.defineProperty(proto, "next", {configurable: true, get() {
+                        out.push("get");
+                        return function () { ++calls; return desc.value.call(this); };
+                    }});
+                    for (const v of a) out.push(v);
+                    Object.defineProperty(proto, "next", {configurable: true, value: function () { return {done: true}; }});
+                    out.push([...a].length);
+                } finally { Object.defineProperty(proto, "next", desc); }
+                Object.defineProperty(a, Symbol.iterator, { get() { out.push("symbol"); return function () { return [42].values(); }; }});
+                for (const v of a) out.push(v);
+                out.push(calls);
+                return out.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "get,1,2,0,symbol,42,3");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn large_literal_maps_preserve_promoted_branches_and_array_hooks() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator
