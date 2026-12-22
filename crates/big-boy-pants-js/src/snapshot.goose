@@ -27,7 +27,8 @@ struct Binding { id: i64, generation: i64, value: source::Value }
 // Version 15 saves the source and next element of a suspended TypedArray.set.
 // Older transfers used Array.from and cannot resume from that state.
 // Version 16 adds the async generator phase waiting for an inherited then getter.
-let VERSION: i64 = 16;
+// Version 17 adds Promise[@@species], method phases and capability reactions.
+let VERSION: i64 = 17;
 struct Header {
     version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
     ends:    i64[28] = [0; 28], buffer_end: i64 = 0, limits: source::Limits = source::Limits {},
@@ -350,10 +351,54 @@ fn cont_run<T>(s: const T&, first: u32, capacity: u32, kind: i64) -> bool {
 fn callable_kind(kind: i64) -> bool { return kind == node_kind::Closure || kind == node_kind::Builtin || kind == node_kind::Proxy || kind == node_kind::BoundFunction; }
 // Whether v is an object of node kind `kind` (-1: any kind).
 fn object_of<T>(s: const T&, v: source::Value, kind: i64) -> bool { return v.is_object() && v.id() < s.nodes.len && (kind == node_kind::None || s.nodes[v.id()].kind == kind); }
+// Nodes have already been checked. Proxy and bound targets point to
+// earlier rows. Charge each hop, including repeated use by many reactions.
+fn promise_callback<T>(s: const T&, v: source::Value, c: Control&) -> bool {
+    if !object_of(s, v, node_kind::None) { return false; }
+    var row = v.id();
+    loop {
+        let n = s.nodes[row];
+        if n.kind != node_kind::Proxy && n.kind != node_kind::BoundFunction { return n.kind == node_kind::Closure || n.kind == node_kind::Builtin; }
+        if !poll(c) { return false; }
+        row = n.value.id();
+    }
+}
+// A custom species reaction keeps the captured resolving functions in
+// the private object's two traced fields. During construction they have
+// not yet been checked and can still be arbitrary JavaScript values.
+fn capability_valid<T>(s: const T&, box: source::Value, c: Control&) -> bool {
+    if !object_of(s, box, node_kind::Object) { return false; }
+    let pair = s.nodes[box.id()];
+    return promise_callback(s, pair.value, c) && promise_callback(s, pair.namespace_value, c);
+}
+fn promise_frame_valid<T>(s: const T&, f: source::SavedFrame, b: source::Builtin, c: Control&) -> bool {
+    if f.pc >= promise_pc::ThenProperty {
+        if b == source::Builtin.PromiseCatch {
+            return (f.pc == promise_pc::ThenProperty || f.pc == promise_pc::CatchResult) && f.receiver.tag() > value_tag::Null && f.output.is_undefined();
+        }
+        let then = b == source::Builtin.PromiseThen;
+        if then {
+            if !object_of(s, f.receiver, node_kind::Promise) { return false; }
+        } else if (b != source::Builtin.PromiseResolve && b != source::Builtin.PromiseReject) || !object_of(s, f.receiver, node_kind::None) { return false; }
+        return match f.pc {
+            promise_pc::Constructor => f.output.is_undefined() && (then || b == source::Builtin.PromiseResolve && object_of(s, f.input, node_kind::Promise)),
+            promise_pc::Species => then && f.output.is_undefined(),
+            promise_pc::Constructed => object_of(s, f.output, node_kind::Object),
+            promise_pc::StaticResult => !then && object_of(s, f.output, node_kind::None),
+            _ => false,
+        };
+    }
+    if b == source::Builtin.PromiseThen && f.pc <= promise_pc::Thrown && capability_valid(s, f.output, c) { return true; }
+    if !object_of(s, f.output, node_kind::Promise) { return false; }
+    if b == source::Builtin.PromiseAll || b == source::Builtin.PromiseRace || b == source::Builtin.PromiseAny || b == source::Builtin.PromiseAllSettled {
+        return f.pc >= promise_pc::Thrown && f.pc <= promise_pc::Begin && object_of(s, f.receiver, node_kind::Object);
+    }
+    return f.pc <= promise_pc::Thrown && (b == source::Builtin.Promise || b == source::Builtin.PromiseTry || b == source::Builtin.PromiseThen || b == source::Builtin.PromiseFinally || b == source::Builtin.PromiseResolve);
+}
 // A native frame's state that its steps read by row: a Resume frame's
 // generator, a MapSeq frame's deferred map, a Force frame's delay, a Swap
 // frame's function and a CopyData frame's key list or proxy source.
-fn native_valid<T>(s: const T&, f: source::SavedFrame) -> bool {
+fn native_valid<T>(s: const T&, f: source::SavedFrame, control: Control&) -> bool {
     return match f.native {
         Resume r => object_of(s, f.input, node_kind::Generator) && r.kind <= resume_kind::Throw &&
             (if f.index == 1 { f.pc <= async_resume_pc::AfterGetter && object_of(s, s.nodes[f.input.id()].value, node_kind::Array)
@@ -462,7 +507,7 @@ fn native_valid<T>(s: const T&, f: source::SavedFrame) -> bool {
         // A Date frame (light-cljs-940, date.goose) awaits a date_pc:: phase.
         Date d => date_frame_valid(s, f, d.which),
         Binary x => binary_frame_valid(s, f, x.which),
-        Promise p => source::promise_builtin(p.which) && f.pc >= 0 && f.pc <= promise_pc::Begin && object_of(s, f.output, node_kind::Promise) && (f.pc < promise_pc::Iterator || object_of(s, f.receiver, node_kind::Object)),
+        Promise p => promise_frame_valid(s, f, p.which, control),
         Json j => source::json_builtin(j.which) && f.pc <= json_pc::Revived && f.index >= 0 && f.index <= f.argument_count && f.argument_count <= 9007199254740991,
         CollectionForEach x => source::collection_for_each(x.which) && (f.pc == for_each_pc::Next || f.pc == for_each_pc::Call)
             && object_of(s, f.input, node_kind::Collection) && s.nodes[f.input.id()].length == (if x.which == source::Builtin.MapPrototypeForEach { collection::Map } else { collection::Set })
@@ -908,12 +953,23 @@ fn activation_valid<T>(s: const T&, a: source::Activation, c: Control&) -> bool 
         let span = end - f.local_base;
         let native = match f.native { None => false, _ => true };
         if f.function == source::no_row() {
-            if !native || f.argument_count < 0 || !native_valid(s, f) { return reject(c, Error.Link); }
+            if !native || f.argument_count < 0 || !native_valid(s, f, c) { return reject(c, Error.Link); }
             // Every phase of padding and split pops or indexes exactly one
             // operand when it runs, so a top frame must own exactly one (a
             // lower one gets its operand from the frame above it). Split's
             // scanner owns its numeric cursor and cannot have a child frame.
             match f.native {
+                Promise => {
+                    if f.pc >= promise_pc::ThenProperty {
+                        if i + 1 == count {
+                            if operands - f.operand_base != 1 { return reject(c, Error.Link); }
+                            if f.pc == promise_pc::Constructed && !s.values[a.values + locals + f.operand_base].is_object() { return reject(c, Error.Link); }
+                        } else {
+                            let child = match s.conts[a.frames + i + 1] { Frame y => y.f, _ => source::SavedFrame {} };
+                            if child.operand_base != f.operand_base { return reject(c, Error.Link); }
+                        }
+                    }
+                },
                 Resume => {
                     if f.pc == async_resume_pc::AfterGetter {
                         if i + 1 == count {
@@ -921,7 +977,7 @@ fn activation_valid<T>(s: const T&, a: source::Activation, c: Control&) -> bool 
                         } else {
                             let child = match s.conts[a.frames + i + 1] { Frame y => y.f, _ => source::SavedFrame {} };
                             if child.operand_base != f.operand_base || !child.receiver.is_undefined() ||
-                                !(match child.native { Promise p => p.which == source::Builtin.PromiseResolve, _ => false }) { return reject(c, Error.Link); }
+                                !(match child.native { Promise p => p.which == source::Builtin.PromiseResolve && child.pc <= promise_pc::Thrown, _ => false }) { return reject(c, Error.Link); }
                         }
                     }
                 },
@@ -992,14 +1048,26 @@ fn conts_valid<T>(s: const T&, c: Control&) -> bool {
                 var at = p.first; var tail = source::no_row(); var steps: i64 = 0;
                 while at != source::no_row() {
                     if !poll(c) { return false; }
-                    steps += 1; if steps > s.conts.len { return reject(c, Error.Link); }
-                    tail = at; at = match s.conts[at] { Reaction y => y.r.next, _ => source::no_row() };
+                    // A later reaction row may not have been validated yet.
+                    steps += 1; if steps > s.conts.len || at >= s.conts.len { return reject(c, Error.Link); }
+                    tail = at;
+                    match s.conts[at] { Reaction y => { at = y.r.next; }, _ => { return reject(c, Error.Link); } }
                 }
                 if tail != p.last { return reject(c, Error.Link); }
             },
             Reaction x => {
                 let r = x.r;
-                if r.target >= s.nodes.len || s.nodes[r.target].kind != node_kind::Promise || !link_or_none(s, r.next, 3) || !value(s, r.success) || !value(s, r.failure) || r.mode > reaction_mode::Any || r.mode < reaction_mode::PreserveValue && !accessor_half(s, r.success) || r.mode < reaction_mode::All && !accessor_half(s, r.failure) || r.mode >= reaction_mode::All && (!object_of(s, r.success, node_kind::Object) || !r.failure.is_number() || !(r.failure.num() >= 0 && r.failure.num() < 4294967295) || r.failure.num() != r.failure.num() as u32) { return reject(c, Error.Link); }
+                if r.target >= s.nodes.len { return reject(c, Error.Link); }
+                if r.mode == reaction_mode::Capability {
+                    if r.resume || !capability_valid(s, source::object(r.target), c) { return reject(c, Error.Link); }
+                } else if s.nodes[r.target].kind != node_kind::Promise { return reject(c, Error.Link); }
+                if !link_or_none(s, r.next, 3) || !value(s, r.success) || !value(s, r.failure) || r.mode > reaction_mode::Any { return reject(c, Error.Link); }
+                if r.mode >= reaction_mode::All {
+                    if !object_of(s, r.success, node_kind::Object) || !r.failure.is_number() || !(r.failure.num() >= 0 && r.failure.num() < 4294967295) || r.failure.num() != r.failure.num() as u32 { return reject(c, Error.Link); }
+                } else {
+                    if r.mode < reaction_mode::PreserveValue && !r.success.is_undefined() && !promise_callback(s, r.success, c) { return reject(c, Error.Link); }
+                    if !r.failure.is_undefined() && !promise_callback(s, r.failure, c) { return reject(c, Error.Link); }
+                }
             },
         }
     }

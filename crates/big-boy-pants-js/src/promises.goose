@@ -19,11 +19,17 @@ let promise_pc::Done = 4;
 let promise_pc::Item = 5;
 let promise_pc::Resolved = 6;
 let promise_pc::Begin = 7;
+let promise_pc::ThenProperty = 8;
+let promise_pc::CatchResult = 9;
+let promise_pc::Constructor = 10;
+let promise_pc::Species = 11;
+let promise_pc::Constructed = 12;
+let promise_pc::StaticResult = 13;
 
 fn promise_builtin(b: Builtin) -> bool {
     return match b {
         Promise, PromiseResolve, PromiseReject, PromiseThen, PromiseCatch,
-        PromiseFinally, ResolveCapability, RejectCapability, PromiseAll, PromiseRace,
+        PromiseFinally, CaptureCapability, ResolveCapability, RejectCapability, PromiseAll, PromiseRace,
         PromiseAllSettled, PromiseAny, PromiseWithResolvers, PromiseTry => true,
         _ => false,
     };
@@ -33,11 +39,14 @@ fn promise_builtin(b: Builtin) -> bool {
 // its target *before* inspecting the thenable, even if adoption stays pending.
 fn resolver(heap: Heap&, box: Value, reject: bool) -> Value {
     let b = if reject { Builtin.RejectCapability } else { Builtin.ResolveCapability };
+    return capability_function(heap, box, b);
+}
+fn capability_function(heap: Heap&, box: Value, b: Builtin) -> Value {
     let target = allocate(heap, Node { kind: node_kind::Builtin, function: code(b) });
     if heap.fault != Fault.None { return js_undefined(); }
     let fun = allocate(heap, Node { kind: node_kind::BoundFunction, value: target, namespace_value: box });
     if heap.fault != Fault.None { return js_undefined(); }
-    if !realm_value(heap, fun.id(), "length", number(1), attr_configurable()) ||
+    if !realm_value(heap, fun.id(), "length", number(if b == Builtin.CaptureCapability { 2 } else { 1 }), attr_configurable()) ||
         !realm_value(heap, fun.id(), "name", key_named(heap, ""), attr_configurable()) {
         if heap.fault == Fault.None { memory(heap); }
         return js_undefined();
@@ -57,10 +66,14 @@ fn use_capability(job: Job&, box: Value) -> Value {
     node_mut(heap, box.id()).value = js_undefined();
     return p;
 }
-fn promise_frame(job: Job&, frame: Frame) -> bool {
+fn promise_method_frame(job: Job&, frame: Frame) -> bool {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return false; }
     job.operands.resize(frame.operand_base);
     job.frames.push(frame);
+    return true;
+}
+fn promise_frame(job: Job&, frame: Frame) -> bool {
+    if !promise_method_frame(job, frame) { return false; }
     push_handler(job, job.frames.len - 1, HandlerKind.Catch, promise_pc::Thrown);
     return job.heap.fault == Fault.None;
 }
@@ -101,9 +114,9 @@ fn resolve_then(job: Job&, p: Value, v: Value, then: Value) {
         if heap.fault == Fault.None { settle_promise(job, p.id(), e, true); }
     } else if !is_callable(heap, then) {
         settle_promise(job, p.id(), v, false);
-    } else if is_promise(heap, v) && is_builtin(heap, then, Builtin.PromiseThen) {
-        queue_task(job, Task { target: p.id(), thenable: v.id() });
     } else {
+        // Even intrinsic then must wait for the job. Its species lookup can
+        // observe changes since resolution and can throw.
         queue_task(job, Task { target: p.id(), thenable: v.id(), callback: then });
     }
 }
@@ -125,6 +138,129 @@ fn finish_resolution(job: Job&, p: Value, value: Value, base: i64, result: Value
     if job.heap.fault != Fault.None { return; }
     if get.is_object() { promise_getter(job, p, value, get, base, result); return; }
     job.operands.resize(base); deliver(job, result);
+}
+
+// These calls can throw to the caller. Unlike an executor or a reaction,
+// the method itself has no rejection handler. Enter intrinsic then
+// directly after Get. Keep a frame for other calls so a recursive
+// then = catch reaches the frame limit.
+fn catch_then(job: Job&, frame: Frame, then: Value) {
+    if is_builtin(job.heap, then, Builtin.PromiseThen) {
+        promise_method(job, Builtin.PromiseThen, frame.receiver, js_undefined(), frame.input, frame.operand_base);
+        return;
+    }
+    if !is_callable(job.heap, then) { type_error(job, "then is not a function"); return; }
+    var f = frame; f.pc = promise_pc::CatchResult;
+    if promise_method_frame(job, f) { start_bound(job, then, f.receiver, [js_undefined(), f.input], f.operand_base); }
+}
+
+// NewPromiseCapability. The executor may escape and may run more than
+// once. Its private box holds both values exactly as passed, even when
+// they are not functions. Check callability only after Construct returns.
+fn capture_capability(job: Job&, box: Value, yes: Value, no: Value) {
+    let heap .= job.heap;
+    if !box.is_object() || node(heap, box.id()).kind != node_kind::Object { heap.fault = Fault.InvalidState; return; }
+    let pair = node(heap, box.id());
+    if !pair.value.is_undefined() || !pair.namespace_value.is_undefined() { type_error(job, "promise capability already initialized"); return; }
+    if !writable(job, box.id()) { image_write(job, js_undefined(), "a promise capability"); return; }
+    node_mut(heap, box.id()).value = yes;
+    node_mut(heap, box.id()).namespace_value = no;
+}
+fn call_capability(job: Job&, box: Value, rejected: bool, value: Value, base: i64) {
+    let pair = node(job.heap, box.id());
+    let fn_value = if rejected { pair.namespace_value } else { pair.value };
+    if !is_callable(job.heap, fn_value) { job.heap.fault = Fault.InvalidState; return; }
+    start_bound(job, fn_value, js_undefined(), [value], base);
+}
+fn register_then(job: Job&, frame: Frame, target: Value, mode: u8) {
+    let yes = if is_callable(job.heap, frame.input) { frame.input } else { js_undefined() };
+    let no = if is_callable(job.heap, frame.callee) { frame.callee } else { js_undefined() };
+    add_reaction(job, frame.receiver.id(), target.id(), false, yes, no, mode);
+}
+fn create_capability(job: Job&, frame: Frame, b: Builtin, ctor: Value) {
+    let heap .= job.heap;
+    if ctor == object(promise_row()) {
+        let p = new_promise(heap);
+        if heap.fault != Fault.None { return; }
+        if b == Builtin.PromiseResolve { finish_resolution(job, p, frame.input, frame.operand_base, p); return; }
+        if b == Builtin.PromiseReject { settle_promise(job, p.id(), frame.input, true); }
+        else { register_then(job, frame, p, reaction_mode::Then); }
+        if heap.fault == Fault.None { job.operands.resize(frame.operand_base); deliver(job, p); }
+        return;
+    }
+    if !is_constructor(heap, ctor) { type_error(job, "promise constructor expected"); return; }
+    let box = allocate(heap, Node { kind: node_kind::Object, namespace_value: js_undefined() });
+    if heap.fault != Fault.None { return; }
+    let executor = capability_function(heap, box, Builtin.CaptureCapability);
+    if heap.fault != Fault.None { return; }
+    var f = frame; f.pc = promise_pc::Constructed; f.output = box;
+    if promise_method_frame(job, f) { start_bound(job, ctor, ctor, [executor], f.operand_base, true); }
+}
+fn after_constructor(job: Job&, frame: Frame, b: Builtin, ctor: Value) {
+    let heap .= job.heap;
+    if b == Builtin.PromiseResolve {
+        if ctor == frame.receiver { job.operands.resize(frame.operand_base); deliver(job, frame.input); }
+        else { create_capability(job, frame, b, frame.receiver); }
+        return;
+    }
+    if ctor.is_undefined() { create_capability(job, frame, b, object(promise_row())); return; }
+    if !ctor.is_object() { type_error(job, "promise constructor is not an object"); return; }
+    let species, get = lookup(heap, ctor, symbol_value(well_known::Species));
+    if heap.fault != Fault.None { return; }
+    if is_builtin(heap, get, Builtin.PromiseSpecies) {
+        create_capability(job, frame, b, ctor);
+    } else if get.is_object() {
+        var f = frame; f.pc = promise_pc::Species;
+        if promise_method_frame(job, f) { call_accessor(job, get, ctor, []); }
+    } else {
+        create_capability(job, frame, b, if species.is_null() || species.is_undefined() { object(promise_row()) } else { species });
+    }
+}
+fn promise_method(job: Job&, b: Builtin, receiver: Value, first: Value, second: Value, base: i64) {
+    let heap .= job.heap;
+    let f = Frame { function: -1, pc: promise_pc::Constructor, local_base: job.locals.len, operand_base: base,
+        callee: if b == Builtin.PromiseThen { second } else { js_undefined() }, receiver: receiver, input: first, native: Native.Promise { which: b } };
+    if b == Builtin.PromiseThen {
+        if !is_promise(heap, receiver) { type_error(job, "Promise.then called on incompatible receiver"); return; }
+    } else {
+        // PromiseResolve checks IsConstructor only after the identity test.
+        if !receiver.is_object() { type_error(job, "Promise method requires an object"); return; }
+        if b == Builtin.PromiseReject || !is_promise(heap, first) { create_capability(job, f, b, receiver); return; }
+    }
+    let source = if b == Builtin.PromiseThen { receiver } else { first };
+    let key = key_named(heap, "constructor");
+    if heap.fault != Fault.None { return; }
+    let ctor, get = lookup(heap, source, key);
+    if heap.fault != Fault.None { return; }
+    if get.is_object() {
+        if promise_method_frame(job, f) { call_accessor(job, get, source, []); }
+    } else { after_constructor(job, f, b, ctor); }
+}
+fn promise_method_step(job: Job&, frame: Frame, b: Builtin, value: Value) {
+    let heap .= job.heap;
+    job.frames.pop();
+    match frame.pc {
+        promise_pc::ThenProperty => { catch_then(job, frame, value); },
+        promise_pc::CatchResult => { deliver(job, value); },
+        promise_pc::Constructor => { after_constructor(job, frame, b, value); },
+        promise_pc::Species => { create_capability(job, frame, b, if value.is_null() || value.is_undefined() { object(promise_row()) } else { value }); },
+        promise_pc::Constructed => {
+            let box = frame.output;
+            let pair = node(heap, box.id());
+            if !value.is_object() || !is_callable(heap, pair.value) || !is_callable(heap, pair.namespace_value) {
+                type_error(job, "invalid promise capability"); return;
+            }
+            if b == Builtin.PromiseThen {
+                register_then(job, frame, box, reaction_mode::Capability);
+                if heap.fault == Fault.None { deliver(job, value); }
+            } else {
+                var f = frame; f.pc = promise_pc::StaticResult; f.output = value;
+                if promise_method_frame(job, f) { call_capability(job, box, b == Builtin.PromiseReject, frame.input, frame.operand_base); }
+            }
+        },
+        promise_pc::StaticResult => { deliver(job, frame.output); },
+        _ => { heap.fault = Fault.InvalidState; },
+    }
 }
 
 fn start_promise(job: Job&, b: Builtin, receiver: Value, args: const Value[:], base: i64) {
@@ -163,41 +299,66 @@ fn start_promise(job: Job&, b: Builtin, receiver: Value, args: const Value[:], b
                 return;
             } else { start_combinator(job, b, p, first, base); return; }
         },
-        PromiseResolve, PromiseReject => {
-            if !is_builtin(heap, receiver, Builtin.Promise) { type_error(job, "Promise method requires its constructor"); return; }
-            if b == Builtin.PromiseResolve && is_promise(heap, first) {
-                answer = first;
-            } else {
-                answer = new_promise(heap);
-                if heap.fault != Fault.None { return; }
-                if b == Builtin.PromiseResolve { finish_resolution(job, answer, first, base, answer); return; }
-                settle_promise(job, answer.id(), first, true);
-            }
+        CaptureCapability => { capture_capability(job, receiver, first, arg(args, 1)); },
+        PromiseCatch => {
+            let key = key_named(heap, "then");
+            if heap.fault != Fault.None { return; }
+            let then, get = read(heap, receiver, key);
+            if heap.fault != Fault.None { return; }
+            let f = Frame { function: -1, pc: promise_pc::ThenProperty, local_base: job.locals.len, operand_base: base,
+                callee: js_undefined(), receiver: receiver, input: first, native: Native.Promise { which: b } };
+            if get.is_object() {
+                if promise_method_frame(job, f) { call_accessor(job, get, receiver, []); }
+            } else { catch_then(job, f, then); }
+            return;
         },
-        PromiseThen, PromiseCatch, PromiseFinally => {
+        PromiseResolve, PromiseReject, PromiseThen => {
+            promise_method(job, b, receiver, first, arg(args, 1), base);
+            return;
+        },
+        PromiseFinally => {
             if !is_promise(heap, receiver) { type_error(job, "Promise method called on incompatible receiver"); return; }
             answer = new_promise(heap);
             if heap.fault != Fault.None { return; }
             let handler = if is_callable(heap, first) { first } else { js_undefined() };
-            if b == Builtin.PromiseFinally {
-                add_reaction(job, receiver.id(), answer.id(), false, handler, handler, reaction_mode::Finally);
-            } else if b == Builtin.PromiseCatch {
-                add_reaction(job, receiver.id(), answer.id(), false, js_undefined(), handler);
-            } else {
-                let second = arg(args, 1);
-                add_reaction(job, receiver.id(), answer.id(), false, handler, if is_callable(heap, second) { second } else { js_undefined() });
-            }
+            add_reaction(job, receiver.id(), answer.id(), false, handler, handler, reaction_mode::Finally);
         },
         _ => { heap.fault = Fault.InvalidState; return; },
     }
     if heap.fault == Fault.None { job.operands.resize(base); deliver(job, answer); }
 }
 
+// Check at job execution, after the caller could have changed either
+// property. With both intrinsic descriptors the discarded result promise
+// and the resolving functions cannot escape. Register the adoption directly.
+// Inspect only ordinary own properties so a miss leaves proxy hits and
+// user getters entirely to the general call path.
+fn intrinsic_adoption(heap: Heap&, source: Value, then: Value) -> bool {
+    if !is_promise(heap, source) || !is_builtin(heap, then, Builtin.PromiseThen) ||
+        prototype(heap, source.id()) != object(promise_prototype_row()) { return false; }
+    let key = key_named(heap, "constructor");
+    if heap.fault != Fault.None { return false; }
+    if find_own(heap, source.id(), key).found || heap.fault != Fault.None { return false; }
+    let ctor = find_own(heap, promise_prototype_row(), key);
+    if heap.fault != Fault.None || ctor.value != object(promise_row()) { return false; }
+    let species = find_own(heap, promise_row(), symbol_value(well_known::Species));
+    return heap.fault == Fault.None && is_builtin(heap, pair(heap, species.value).get, Builtin.PromiseSpecies);
+}
+
 fn start_promise_job(job: Job&, task: Task) {
     if task.mode >= reaction_mode::All { accept_combined(job, task); return; }
     let p = object(task.target);
     let base = job.operands.len;
-    if task.thenable != no_row() { promise_executor(job, task.callback, object(task.thenable), p, base); return; }
+    if task.mode == reaction_mode::Capability && !task.callback.is_object() {
+        call_capability(job, p, task.rejected, task.value, base);
+        return;
+    }
+    if task.thenable != no_row() {
+        let source = object(task.thenable);
+        if intrinsic_adoption(job.heap, source, task.callback) { add_reaction(job, task.thenable, task.target, false); }
+        else if job.heap.fault == Fault.None { promise_executor(job, task.callback, source, p, base); }
+        return;
+    }
     let b = if task.mode == reaction_mode::Finally { Builtin.PromiseFinally } else { Builtin.PromiseThen };
     if !promise_frame(job, Frame { function: -1, pc: promise_pc::Returned, local_base: job.locals.len, operand_base: base,
           callee: task.callback, receiver: js_undefined(), input: task.value, output: p, index: if task.rejected { 1 } else { 0 }, native: Native.Promise { which: b } }) { return; }
@@ -207,18 +368,30 @@ fn start_promise_job(job: Job&, task: Task) {
 fn promise_step(job: Job&, frame: Frame, b: Builtin) {
     let heap .= job.heap;
     let p = frame.output;
+    if frame.pc >= promise_pc::ThenProperty {
+        if job.operands.len != frame.operand_base + 1 { heap.fault = Fault.InvalidState; return; }
+        let result = job.operands.pop();
+        promise_method_step(job, frame, b, result);
+        return;
+    }
     if frame.pc == promise_pc::Begin {
         job.frames[job.frames.len - 1].pc = promise_pc::Iterator;
         get_iterator(job, frame.input);
         return;
     }
-    if job.operands.len != frame.operand_base + 1 || !is_promise(heap, p) { heap.fault = Fault.InvalidState; return; }
+    let custom = b == Builtin.PromiseThen && p.is_object() && node(heap, p.id()).kind == node_kind::Object;
+    if job.operands.len != frame.operand_base + 1 || !custom && !is_promise(heap, p) { heap.fault = Fault.InvalidState; return; }
     let value = job.operands.pop();
     if frame.pc >= promise_pc::Iterator { combinator_step(job, frame, b, value); return; }
     let threw = frame.pc == promise_pc::Thrown;
     if !threw {
         if !own(job, job.frames.len - 1, HandlerKind.Catch) { heap.fault = Fault.InvalidState; return; }
         job.handlers.pop();
+    }
+    if custom {
+        job.frames.pop();
+        call_capability(job, p, threw, value, frame.operand_base);
+        return;
     }
     if threw {
         if b != Builtin.Promise || use_capability(job, frame.input).is_object() {

@@ -129,17 +129,18 @@ struct PromiseState { state: u8 = promise_status::Pending, result: Value = js_un
 // adoption); next is the promise's next reaction.
 let reaction_mode::Then = 0;
 let reaction_mode::Finally = 1;
-let reaction_mode::PreserveValue = 2;
-let reaction_mode::PreserveError = 3;
-let reaction_mode::All = 4;
-let reaction_mode::AllSettled = 5;
-let reaction_mode::Any = 6;
+// A custom species has a private pair of callbacks instead of a promise target.
+let reaction_mode::Capability = 2;
+let reaction_mode::PreserveValue = 3;
+let reaction_mode::PreserveError = 4;
+let reaction_mode::All = 5;
+let reaction_mode::AllSettled = 6;
+let reaction_mode::Any = 7;
 struct Reaction { target: u32, resume: bool, next: u32 = 4294967295, success: Value = js_undefined(), failure: Value = js_undefined(), mode: u8 = reaction_mode::Then }
 // A row of the continuation table heap.conts (decision 2's `conts`).
 enum Cont { Activation { a: Activation }, Saved { h: SavedHandler }, Promise { p: PromiseState }, Reaction { r: Reaction }, Frame { f: SavedFrame } }
 // A promise job (Job.queue): reaction `target`/`resume` with the settled
-// value, or, with `thenable` a promise row, the registration of target's
-// adoption of that promise.
+// value, or a call of the captured then method on the thenable row.
 struct Task { target: u32, resume: bool = false, value: Value = js_undefined(), rejected: bool = false, thenable: u32 = 4294967295, callback: Value = js_undefined(), mode: u8 = reaction_mode::Then, position: u32 = 0 }
 
 // Exact bytes of rows with enum fields, for the differential tests'
@@ -546,8 +547,7 @@ fn drain_step(job: Job&) {
     if job.queue_head >= job.queue.len { finish_jobs(job); return; }
     let t = job.queue[job.queue_head]; job.queue_head += 1;
     if job.queue_head == job.queue.len { job.queue.clear(); job.queue_head = 0; }
-    if t.callback.is_object() { start_promise_job(job, t); }
-    else if t.thenable != no_row() { add_reaction(job, t.thenable, t.target, false); }
+    if t.callback.is_object() || t.mode == reaction_mode::Capability { start_promise_job(job, t); }
     else if !t.resume { if t.rejected { settle_promise(job, t.target, t.value, true); } else { finish_resolution(job, object(t.target), t.value, job.operands.len, js_undefined()); } }
     else if attach(job, promise_state(heap, t.target).activation) {
         if t.rejected { raise(job, t.value, job.frames[job.frames.len - 1]); } else { job.operands.push(t.value); }
