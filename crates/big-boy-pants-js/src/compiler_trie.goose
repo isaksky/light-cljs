@@ -1,6 +1,7 @@
 import std;
 import .source_vm;
 import .compiler_intrinsics;
+import .compiler_dispatch;
 import .realm;
 import .array_callbacks;
 import .regexp_object;
@@ -96,10 +97,77 @@ fn ordinary_routing_slots(h: Heap&, a: Value) -> bool {
         builtin_slot(h, data_slot(h, a, k.imports.slice), Builtin.ArrayPrototypeSlice);
 }
 
+// Only the fresh accumulator in hashMapTraversal qualifies. A custom
+// iterator, accessor, collision or large tree leaves the entire walk to JS.
+// Collect leaves before writing any of them, in ArrayIterator index order.
+struct TrieWalk { slots: Value, at: i64 = 0, length: i64 }
+fn descend(h: Heap&, walk: TrieWalk[..7]&, current: Value) -> bool {
+    let k .= h.intrinsic_keys;
+    if !current.is_object() || walk.len >= 7 { return false; }
+    let n .= node(h, current.id());
+    if n.kind != node_kind::Object || n.initialized || n.shape != k.routing_shape { return false; }
+    let kind = slot_value(h, current.id(), 0); let slots = slot_value(h, current.id(), 1);
+    if !kind.is_string() || !(same_text(h, kind, k.trie.bitmap) || same_text(h, kind, k.trie.array)) || !slots.is_object() { return false; }
+    let a .= node(h, slots.id());
+    if a.kind != node_kind::Array || a.initialized || a.length > 32 || !a.proto().is_hole() ||
+        a.function & array_flag::Attributed != 0 || find_own(h, slots.id(), Value.Symbol { s: well_known::Iterator }).found { return false; }
+    walk.push(TrieWalk { slots: slots, length: a.length });
+    return true;
+}
+fn visit_trie(job: Job&, root: Value, ordered: Value) -> bool {
+    let h .= job.heap; let k .= h.intrinsic_keys;
+    if k.routing_shape == 0 || !dense_access(job, ordered) || !writable(job, ordered.id()) ||
+        !plain_spread(h, true) || !builtin_slot(h, data_slot(h, ordered, k.descriptors.push), Builtin.ArrayPrototypePush) { return false; }
+    let n = node(h, ordered.id()).length as i64;
+    if n > 1 { return false; }
+    var walk: TrieWalk[..7] = []; var leaves: Value[..128] = [];
+    if !descend(h, walk, root) { return false; }
+    var visited: i64 = 0;
+    while walk.len > 0 {
+        let top .= walk[walk.len - 1];
+        if top.at == top.length { walk.pop(); continue; }
+        visited += 1; if visited > 2048 { return false; }
+        let slot = dense_slot(h, top.slots, top.at); top.at += 1;
+        if slot.is_hole() || slot.is_undefined() || slot.is_null() { continue; }
+        if !slot.is_object() { return false; }
+        let kind = data_slot(h, slot, k.hashing.entry_kind);
+        if kind.is_undefined() {
+            if leaves.len >= 128 { return false; }
+            leaves.push(slot);
+        } else if !kind.is_string() || !descend(h, walk, slot) { return false; }
+    }
+    if h.fault != Fault.None || !values_fit(h, n + leaves.len) { return false; }
+    if leaves.len == 0 { return true; }
+    if !element_room(h, ordered.id(), n + leaves.len - 1) { return false; }
+    let start = node(h, ordered.id()).start + n;
+    for leaf, i in leaves { set_slot(h, start + i, leaf); }
+    node_mut(h, ordered.id()).length = (n + leaves.len) as u32;
+    return true;
+}
+
+// The transient owns this bitmap. The writable shape proves the two
+// metadata stores, and the array checks rule out setters and proxies.
+// Updating an existing entry or expanding a full bitmap can call JS.
+fn owned_insert(job: Job&, current: Value, slots: Value, index: i64, entry: Value) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys;
+    let row .= node(h, current.id());
+    if row.kind != node_kind::Object || row.initialized || row.shape != k.routing_shape ||
+        !writable(job, current.id()) || !dense(job, slots) || !writable(job, slots.id()) { return Value.Empty; }
+    let slot = dense_slot(h, slots, index);
+    if !slot.is_hole() && !slot.is_null() && !slot.is_undefined() { return Value.Empty; }
+    let capacity = number_index(slot_value(h, current.id(), 3));
+    let count = number_index(slot_value(h, current.id(), 4));
+    if capacity < 0 || capacity > 64 || count < 0 || count >= 32 || count >= 16 && count >= capacity ||
+        h.fault != Fault.None || !values_fit(h, 32) { return Value.Empty; }
+    if !set_element(h, slots, index, entry) { return Value.Undefined; }
+    if count >= capacity { write_own(h, current.id(), 3, number(count + 4)); }
+    write_own(h, current.id(), 4, number(count + 1));
+    return current;
+}
+
 // Plan the complete copy before publishing anything to result or entry.
 // Shared nodes can be copied once in either a persistent or transient
-// update. A node already owned by the transient has different aliasing
-// rules and stays on the original path.
+// update. In-place insertion is limited to a directly owned root.
 fn trie_assoc(job: Job&, args: const Value[:]) -> Value {
     if args.len < 6 || args.len > 7 || args.len == 7 && !args[6].is_undefined() && args[6] != boolean(true) ||
        !args[2].is_number() || !args[3].is_object() { return Value.Empty; }
@@ -130,7 +198,11 @@ fn trie_assoc(job: Job&, args: const Value[:]) -> Value {
         if !ordinary_routing_slots(h, slots) { return Value.Empty; }
         if mutable {
             let owner = data_slot(h, current, t.edit);
-            if owner.is_hole() || owner == edit { return Value.Empty; }
+            if owner.is_hole() { return Value.Empty; }
+            if owner == edit {
+                if levels.len != 0 || array { return Value.Empty; }
+                return owned_insert(job, current, slots, index, entry);
+            }
         }
         let n = number_index(data_slot(h, current, t.count));
         if n < 0 || n > 32 { return Value.Empty; }

@@ -13,6 +13,7 @@
   function bbpNotStructural() { return false; }
   function bbpDefaultAtom() { return false; }
   function bbpDecode() { return false; }
+  function bbpVisitTrie() { return false; }
   function bbpEncode() { return undefined; }
   function bbpEncodePairs() { return undefined; }
   function bbpReadyRoot() { return undefined; }
@@ -43,7 +44,7 @@
     sumStep: fixedFn2(add), differenceStep: fixedFn2(subtract),
     productStep: fixedFn2(multiply), quotientStep: fixedFn2(divide),
     ListCell, EmptyListCell, SymbolCell, VectorCell, vectorConj, generatedNames,
-    bbpEncode, bbpEncodePairs, bbpDecode, entryPrototype: ArrayMapEntry.prototype, ifnValues, equivKey: methodKeys[18],
+    bbpEncode, bbpEncodePairs, bbpDecode, bbpVisitTrie, entryPrototype: ArrayMapEntry.prototype, ifnValues, equivKey: methodKeys[18],
     stamp, stamped, witness, stampBrand, add: stampBrand.add, has: stampBrand.has,
     parent: Object.getPrototypeOf(stampBrand), instancePrototype: stampBrand.prototype,
     get, noBranch, slotFirst, operationPaths, getPath, methodNames: null,
