@@ -3,10 +3,13 @@ import .source_vm;
 import .realm;
 import .compiler_intrinsics;
 import .compiler_chunks;
+import .construct_cache;
+import .export_schema;
 
 namespace source;
 
 struct AtomKeys {
+    ctor:          Value    = Value.Empty,
     array_map:     Value    = Value.Empty, map_proto: Value = Value.Empty, empty_map: Value = Value.Empty,
     loadable:      Value    = Value.Empty, hooks: Value = Value.Empty, is_loadable: Value = Value.Empty,
     atom_proto:    Value    = Value.Empty, key: Value = Value.Empty, method: Value = Value.Empty,
@@ -15,7 +18,7 @@ struct AtomKeys {
     update:        Value[3] = [Value.Empty; 3],
 }
 fn atom_keys(h: Heap&, t: Value) -> AtomKeys {
-    return AtomKeys {
+    return AtomKeys { ctor: binding(h, t, "Atom"),
         array_map:     binding(h, t, "ArrayMapCell"), map_proto: binding(h, t, "arrayMapClass"),
         empty_map:     binding(h, t, "emptyArrayMap"), loadable: binding(h, t, "Loadable"),
         hooks:         binding(h, t, "kindHooks"), is_loadable: binding(h, t, "isLoadable"),
@@ -43,6 +46,19 @@ fn default_atom(job: Job&) -> bool {
         if !key.is_object() || !direct_lookup(job, [a.empty_map, key]).is_null() { return false; }
     }
     return true;
+}
+
+fn new_atom(job: Job&, args: const Value[:]) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys; let callee = k.atoms.ctor;
+    if args.len > 1 || h.initializers.len == 0 || !callee.is_object() || node(h, callee.id()).kind != node_kind::Closure { return Value.Empty; }
+    let id = node(h, callee.id()).function;
+    let code .= h.code; let f .= code.functions[id];
+    if f.kind != constructor::BaseClass || !f.strict || f.count > 44 || (id < code.cold.len && code.cold[id] != 0) { return Value.Empty; }
+    let p = find_own(h, callee.id(), k.prototype_name);
+    if !p.found || p.value != k.atoms.atom_proto || !p.value.is_object() { return Value.Empty; }
+    let site .= h.initializers[id & (initializer_sites - 1)];
+    if !ready_initializer(h, site, id, p.value) || site.stamp < 0 || !default_atom(job) { return Value.Empty; }
+    return construct_fields(job, site, callee, p.value, [arg(args, 0), Value.Null, Value.Null, Value.Null]);
 }
 
 // The first operation of derefProtocol is an instanceof test. It can run

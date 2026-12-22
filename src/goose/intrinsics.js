@@ -11,7 +11,6 @@
   // conversion-limit, metadata, getter and cycle checks.
   function bbpSameItems() { return false; }
   function bbpNotStructural() { return false; }
-  function bbpDefaultAtom() { return false; }
   function bbpDecode() { return false; }
   function bbpVisitTrie() { return false; }
   function bbpBuildTrie() { return undefined; }
@@ -62,7 +61,7 @@
     lookupKey: methodKeys[30], exampleType, record2: recordSlots[0][2], record3: recordSlots[1][2],
     arrayMap2: PersistentArrayMapValue.prototype.cljs$core$ILookup$_lookup$arity$2$LKEY,
     arrayMap3: PersistentArrayMapValue.prototype.cljs$core$ILookup$_lookup$arity$3$LKEY,
-    bbpDefaultAtom, deref, derefProtocol, swap, Loadable, kindHooks, isLoadable: kindHooks.isLoadable,
+    Atom, atom, deref, derefProtocol, swap, Loadable, kindHooks, isLoadable: kindHooks.isLoadable,
     // Enter only after validating the atom, .call and spread in Goose.
     // The callback may change validation or watches before resetAtom.
     swap0: (v, fn) => resetAtom(v, fn.call(null, v.state), false),

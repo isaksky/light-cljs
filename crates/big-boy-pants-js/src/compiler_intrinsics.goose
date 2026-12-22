@@ -142,7 +142,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     bind_intrinsic(h, table, "hashNodeFind", Intrinsic.HashNodeFind);
     bind_intrinsic(h, table, "implementsHook", Intrinsic.Implements);
     bind_intrinsic(h, table, "satisfiesHook", Intrinsic.Satisfies);
-    bind_intrinsic(h, table, "bbpDefaultAtom", Intrinsic.DefaultAtom);
+    bind_intrinsic(h, table, "atom", Intrinsic.DefaultAtom);
     bind_intrinsic(h, table, "derefProtocol", Intrinsic.Deref);
     bind_intrinsic(h, table, "deref", Intrinsic.AtomRead);
     bind_intrinsic(h, table, "swap", Intrinsic.SwapAtom);
@@ -610,7 +610,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         HashNodeFind => find_hash_entry(job, args),
         DirectCount => stored_count(job, v),
         Implements, Satisfies => protocol_test(job, op, args),
-        DefaultAtom => boolean(default_atom(job)),
+        DefaultAtom => new_atom(job, args),
         Deref => deref_atom(job, v),
         AtomRead => if !data_slot(h, h.intrinsic_keys.slot_first, h.intrinsic_keys.on).is_hole() { deref_atom(job, v) } else { Value.Empty },
         SameItems => boolean(same_vector_items(job, v, arg(args, 1))),
