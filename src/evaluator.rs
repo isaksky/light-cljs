@@ -1134,6 +1134,59 @@ mod engine_tests {
     }
 
     #[test]
+    fn large_literal_maps_preserve_promoted_branches_and_array_hooks() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+            rt.setDeclarationDemand(() => {}, new Set());
+            const c = rt.core, out = [], pairs = [];
+            const make = () => rt.mapFromArray(pairs, "hash-map");
+            for (let i = 0; i < 256; i++) {
+                pairs.push(rt.keyword(null, "key-" + i), i);
+                if (![15, 24, 255].includes(i)) continue;
+                const m = make(), root = m.root$LKEY, lit = m.lit$LKEY;
+                let sum = 0;
+                function visit(node) {
+                    if (node.edit !== root.edit) throw new Error("edit token");
+                    let n = 0;
+                    for (const x of node.slots) {
+                        if (!x) continue;
+                        n++;
+                        if (x.kind) visit(x);
+                        else {
+                            if (node.kind === "array" || lit[x.value] !== x || c.get(m, x.key) !== x.value)
+                                throw new Error("entry");
+                            sum += x.value;
+                        }
+                    }
+                    if (n !== node.count) throw new Error("count");
+                    if (node.capacity !== (n > 16 ? 0 : Math.ceil(n / 4) * 4))
+                        throw new Error("capacity");
+                }
+                visit(root);
+                out.push(c.count(m), sum, root.kind);
+            }
+            const slice = Array.prototype.slice;
+            let called = 0;
+            Array.prototype.slice = function() { called++; return slice.apply(this, arguments); };
+            try { make(); } finally { Array.prototype.slice = slice; }
+            out.push(called);
+            pairs.push(pairs[300], -1);
+            const latest = make();
+            out.push(c.count(latest), c.get(latest, pairs[300]));
+            return out.join(",");
+        }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "16,120,bitmap,25,300,array,256,32640,array,1,256,-1"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn runtime_hash_maps_keep_entry_identity_and_observable_hash_order() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator
