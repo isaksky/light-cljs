@@ -295,7 +295,7 @@ thread_fn regex_literals() {
     var ok = snapshot::Control {}; assert(snapshot::validate(image, ok));
     let row = image.nodes[a.id()];
     for mutation in 4 {
-        if mutation == 0 { image.nodes[a.id()].slots[0] = source::number(1); }
+        if mutation == 0 { image.nodes[a.id()].namespace_value = source::number(1); }
         else if mutation == 1 { image.nodes[a.id()].non_extensible = false; }
         else if mutation == 2 { image.nodes[a.id()].function = programs[global] as u32; }
         else { image.nodes[a.id()].key_count = 2; }

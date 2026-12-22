@@ -83,7 +83,7 @@ fn copied_level(h: Heap&, p: const TrieLevel&, shape: u32, edit: Value, item: Va
     if h.fault != Fault.None { return Value.Undefined; }
     let start = add_values(h, [edit, p.capacity, p.count]);
     if start < 0 { return Value.Undefined; }
-    return allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 5, key_capacity: 3, shape: shape, slots: [p.kind, slots] });
+    return allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 5, key_capacity: 3, value: p.kind, namespace_value: slots, shape: shape });
 }
 
 // The plain Array#slice in hashNodeAssoc must have its ordinary constructor
@@ -217,7 +217,7 @@ fn edit_integer_map(job: Job&, args: const Value[:]) -> Value {
         let start = add_values(h, [number(signed32(bits))]);
         if start < 0 { return Value.Undefined; }
         let entry = allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 3, key_capacity: 1,
-            shape: shape, slots: [args[1], args[2]] });
+            value: args[1], namespace_value: args[2], shape: shape });
         if h.fault != Fault.None || !set_element(h, slots, index, entry) { return Value.Undefined; }
         write_own(h, current.id(), cap, number(count + 1));
         write_own(h, current.id(), used, number(count + 1));

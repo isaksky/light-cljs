@@ -126,7 +126,7 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
             30 => { var at: i64 = -1; for r, i in bad.strings { if r.wide && r.len > 0 { at = i; } } assert(at >= 0); let r = bad.strings[at]; for i in r.start..(r.start + r.len) { bad.units[i] = 97; } },
             31 => { var at: i64 = -1; for r, i in bad.strings { if !r.wide && r.len > 0 { at = i; } } assert(at >= 0); bad.strings[at].start = bad.latin1.len as u32; },
             // An inline slot past key_count must be cleared (light-cljs-800).
-            32 => { var at: i64 = -1; for n, i in bad.nodes { if n.key_count < 2 { at = i; } } assert(at >= 0); bad.nodes[at].slots[1] = source::number(1); },
+            32 => { var at: i64 = -1; for n, i in bad.nodes { if n.key_count == 1 && n.kind == node_kind::Object && !n.initialized { at = i; } } assert(at >= 0); bad.nodes[at].namespace_value = source::number(1); },
             // Shapes extend an earlier parent; the key index holds each key at
             // its hash's probe sequence; prototype chains end (light-cljs-787).
             33 => { assert(bad.shapes.len > 2); bad.shapes[1].parent = 2; },
@@ -662,9 +662,9 @@ thread_fn prototype_boundaries() {
     }
     // The realm's `__proto__` pair.
     heap.fault = source::Fault.None;
-    assert(source::realm_valid(heap.nodes, heap.accessors, heap.global, heap.call_method) && heap.accessors[source::proto_pair()].set == setter);
+    assert(source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method) && heap.accessors[source::proto_pair()].set == setter);
     heap.accessors[source::proto_pair()].set = source::Value.Undefined;
-    assert(!source::realm_valid(heap.nodes, heap.accessors, heap.global, heap.call_method));
+    assert(!source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method));
     print("prototype boundaries: protected, owned and foreign rows fault NativeBoundary unchanged unless the prototype is the same; Object.prototype immutable; Empty kept; proxies and forms fail by name; the __proto__ pair validated passed");
 }
 // The fault contracts (decision 3, light-cljs-891, forms): a row the job
@@ -1780,7 +1780,7 @@ thread_fn classes_wait(bytes: u8[], save: bool) {
     var class_row: i64 = -1;
     for n, row in image.nodes { if n.kind == node_kind::Closure && image.functions[n.function].kind == constructor::BaseClass { class_row = row; } }
     assert(class_row >= 0 && image.nodes[class_row].key_count == 5);
-    var bad = copy(image); bad.nodes[class_row].key_count = 0; bad.nodes[class_row].shape = 0; bad.nodes[class_row].keys = 0; bad.nodes[class_row].key_capacity = 0; bad.nodes[class_row].slots = [source::Value.Undefined; 2];
+    var bad = copy(image); bad.nodes[class_row].key_count = 0; bad.nodes[class_row].shape = 0; bad.nodes[class_row].keys = 0; bad.nodes[class_row].key_capacity = 0;
     var check = snapshot::Control {}; assert(!snapshot::validate(bad, check) && check.error == snapshot::Error.Link);
     assert(qput(true));
     assert(qput(Waiting { image: copy(image), stack: stack as u32, steps: job.steps, kind: job.effect_kind, count: job.effect_count, frame: job.effect_frame, args: job.effect_args }));

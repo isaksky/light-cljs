@@ -229,7 +229,6 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
     // A mapped cell's arguments object is a weak link (mark_cells).
     if n.kind == node_kind::MappedBinding && o >= e.floor.nodes { e.cells.push(o); } else { mark(e, heap, n.value); }
     mark(e, heap, n.namespace_value); mark(e, heap, n.metadata); mark(e, heap, n.proto);
-    for v in n.slots { mark(e, heap, v); }
     if n.kind == node_kind::Collection && weak_flavor(n.length) && weak_owner(e, o) { trace_weak(e, heap, o); }
     else if snapshot::has_values(n.kind) { mark_values(e, heap, n.start, n.count); }
     if e.weak_heads.len != 0 { mark_waiting(e, heap, o); }
@@ -409,7 +408,6 @@ fn relink_weak(e: const Evacuation&, v: Value&) {
 fn relink(e: const Evacuation&, n: Node&) -> bool {
     var changed = relink(e, n.value);
     changed = relink(e, n.namespace_value) || changed; changed = relink(e, n.metadata) || changed; changed = relink(e, n.proto) || changed;
-    for i in n.slots.len { changed = relink(e, n.slots[i]) || changed; }
     if snapshot::has_values(n.kind) { changed = reseat(n.start, moved_row(e.values[..], e.floor.values, n.start)) || changed; }
     if snapshot::shaped(n) { changed = reseat(n.keys, moved_row(e.values[..], e.floor.values, n.keys)) || changed; } else if snapshot::record_run(n) { changed = reseat(n.keys, moved_row(e.properties[..], e.floor.properties, n.keys)) || changed; }
     if n.kind == node_kind::Generator || n.kind == node_kind::Promise { changed = reseat(n.function, cont_link(e, n.function)) || changed; }

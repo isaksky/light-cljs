@@ -1295,7 +1295,7 @@ fn error_prototype(heap: const Heap&, o: i64) -> bool {
 // REALM_FUNCTIONS entry, the pending pair at accessor row 0, the global at
 // row 0 and Function.prototype.call as the call method. Their properties are
 // validated with every other row's.
-fn realm_valid(nodes: const Node[:], accessors: const Pair[:], global: Value, call: Value) -> bool {
+fn realm_valid(nodes: const Node[:], values: const Value[:], accessors: const Pair[:], global: Value, call: Value) -> bool {
     if nodes.len < realm_nodes() || accessors.len <= proto_pair() || !accessors[0].get.is_undefined() || !accessors[0].set.is_undefined() || !global.is_object() || global.id() != global_row() { return false; }
     let kinds: i64[] = [node_kind::Object, node_kind::Object, node_kind::Builtin, node_kind::Array];
     for k, o in kinds { if nodes[o].kind != k { return false; } }
@@ -1322,7 +1322,7 @@ fn realm_valid(nodes: const Node[:], accessors: const Pair[:], global: Value, ca
     // template is shape-mode with `lastIndex` 0 alone, no elements and no
     // prototype, since every RegExp takes its shape (new_regexp).
     let rp .= nodes[regexp_prototype_row()]; let rt .= nodes[regexp_template_row()];
-    if rp.kind != node_kind::Object || !rp.proto.is_object() || rp.proto.id() != object_prototype_row() || rt.kind != node_kind::Object || rt.initialized || rt.shape == 0 || rt.key_count != 1 || rt.count != 0 || !rt.proto.is_null() || !same_bits(rt.slots[0], number(0)) { return false; }
+    if rp.kind != node_kind::Object || !rp.proto.is_object() || rp.proto.id() != object_prototype_row() || rt.kind != node_kind::Object || rt.initialized || rt.shape == 0 || rt.key_count != 1 || rt.count != 0 || !rt.proto.is_null() || !same_bits(rt.value, number(0)) { return false; }
     // %Map.prototype% and %Set.prototype% (light-cljs-943), and
     // %WeakMap.prototype% and %WeakSet.prototype% (light-cljs-945), and
     // %Date.prototype% (light-cljs-940), are ordinary objects.
@@ -1336,7 +1336,7 @@ fn realm_valid(nodes: const Node[:], accessors: const Pair[:], global: Value, ca
     // no elements, `length` 0 and @@iterator %Array.prototype.values%.
     for mapped in [false, true] {
         let t .= nodes[arguments_template_row(mapped)];
-        if t.kind != node_kind::Arguments || t.initialized || t.shape == 0 || t.key_count != 3 || t.count != 0 || !t.proto.is_hole() || !same_bits(t.slots[0], number(0)) || !t.slots[1].is_object() || t.slots[1].id() != realm_function_row(Builtin.ArrayPrototypeValues) { return false; }
+        if t.kind != node_kind::Arguments || t.initialized || t.shape == 0 || t.key_count != 3 || t.count != 0 || !t.proto.is_hole() || !same_bits(t.value, number(0)) || t.key_capacity < 2 || t.keys + 2 > values.len || !values[t.keys].is_object() || values[t.keys].id() != realm_function_row(Builtin.ArrayPrototypeValues) { return false; }
     }
     // Array.prototype[@@unscopables] (light-cljs-855): an ordinary object.
     // Its prototype and properties are JavaScript's to change (an unprotected
@@ -1650,7 +1650,7 @@ fn compact_realm_slots(heap: Heap&) -> bool {
         assert(n.count == 0);
         if n.initialized || n.key_capacity == 0 { continue; }
         let start = live.len;
-        let kept: i64 = if row == global_row() { n.key_capacity } else { max(n.key_count - inline_slots(), 0) };
+        let kept: i64 = if row == global_row() { n.key_capacity } else { overflow(n) };
         live.append(heap.values[n.keys..(n.keys + kept)]);
         node_mut(heap, row).keys = start as u32; node_mut(heap, row).key_capacity = kept as u32;
     }

@@ -627,7 +627,6 @@ fn publish_cells(heap: Heap&, root: Value, floor: i64, thunks: bool&, initial: I
         var edges: Value[>..] = [n.value, n.namespace_value, n.metadata, n.proto];
         if snapshot::has_values(n.kind) { for i in n.count { edges.push(slot(heap, n.start + i)); } }
         if snapshot::shaped(n) {
-            for v, i in n.slots { if i < n.key_count { edges.push(v); } }
             for row in n.keys..(n.keys + overflow(n)) { edges.push(slot(heap, row)); }
         } else if snapshot::record_run(n) { for p in n.keys..(n.keys + n.key_count) { edges.push(property_row(heap, p).value); } }
         var accessors: Value[>..] = [];

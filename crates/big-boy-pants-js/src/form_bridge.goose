@@ -561,7 +561,7 @@ fn import_graph(heap: source::Heap&, g: const Graph&, roots: source::Value[>..]&
             let p = g.nodes[g.children[n.start]]; let payload = g.units[p.start..(p.start + p.count)];
             let shared = !source::stateful_pattern(heap.code.patterns[programs[i]]);
             node.kind = node_kind::RegExp; node.function = programs[i] as u32; node.key_count = 1; node.value = source::import_text(heap, payload[payload_split(payload)..]);
-            node.shape = source::node(heap, source::regexp_template_row()).shape; node.proto = source::object(source::regexp_prototype_row()); node.slots = [source::number(0), source::Value.Undefined];
+            node.shape = source::node(heap, source::regexp_template_row()).shape; node.proto = source::object(source::regexp_prototype_row()); node.namespace_value = source::number(0);
             node.immutable = shared; node.non_extensible = shared;
         }
         else if named(n.tag) {

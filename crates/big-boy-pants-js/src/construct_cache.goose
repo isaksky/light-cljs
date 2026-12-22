@@ -171,5 +171,5 @@ fn initialized_object(h: Heap&, site: const Initializer&, proto: Value, args: co
     var start: i64 = 0;
     if tail > 0 { start = add_values(h, items[inline_slots()..count]); if start < 0 { return Value.Empty; } }
     return allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: count as u32, key_capacity: tail as u32,
-         metadata: brand, shape: site.shape, proto: proto, slots: [items[0], items[1]] });
+         value: items[0], namespace_value: items[1], metadata: brand, shape: site.shape, proto: proto });
 }

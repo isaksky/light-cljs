@@ -1730,7 +1730,7 @@ thread_fn regexp_work_limit(bytes: u8[], mode: i64, last: f64) {
     assert(source::start(job, source::closure(heap, 0, []), [source::number(m)]));
     assert(source::run(job, -1) == tiny::Outcome.Failed && job.fault == source::Fault.WorkLimit && !job.thrown);
     var found: i64 = 0;
-    for n in heap.nodes { if n.kind == node_kind::RegExp { found += 1; assert(n.slots[0].is_number() && n.slots[0].num() == last); } }
+    for n in heap.nodes { if n.kind == node_kind::RegExp { found += 1; assert(n.namespace_value.is_number() && n.namespace_value.num() == last); } }
     assert(found == 1 && source::retire(job));
 }
 fn regexp_member(heap: source::Heap&, o: source::Value, name: const u8[:]) -> source::Value {
@@ -2264,7 +2264,7 @@ thread_fn realm_model(bytes: u8[]) {
     defer { heap_program::finish(); }
     var code = source::Code {}; decode(code, bytes);
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
-    assert(heap.nodes.len == source::realm_nodes() && source::realm_valid(heap.nodes, heap.accessors, heap.global, heap.call_method));
+    assert(heap.nodes.len == source::realm_nodes() && source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method));
     // Symbol's pending names are its own, not its neighbour's (light-cljs-806).
     let object_fn = source::get(heap, source::object(source::global_row()), source::text(heap, "Object"));
     let symbol_fn = source::get(heap, source::object(source::global_row()), source::text(heap, "Symbol"));
@@ -2421,16 +2421,16 @@ thread_fn property_model() {
     // Deletion moves a shaped object to dictionary mode; later records move
     // down and new ones append, in creation order.
     let d = source::allocate(heap, source::Node { kind: node_kind::Object });
-    for name in ["a", "b", "c"] { assert(source::put(heap, d, source::text(heap, name), source::number(1))); }
+    for ch in "abc" { assert(source::put(heap, d, source::text(heap, [ch]), source::number(1))); }
     assert(source::delete_property(heap, d, key(heap, "b")) && source::node(heap, d.id()).initialized && source::node(heap, d.id()).key_count == 2);
     assert(source::delete_property(heap, d, key(heap, "missing")) && source::put(heap, d, source::text(heap, "e"), source::number(2)));
     var order: source::Value[>..] = []; assert(source::own_keys(heap, d, order) && order.len == 3 && source::key_is(heap, order[0], "a") && source::key_is(heap, order[1], "c") && source::key_is(heap, order[2], "e"));
     // Own-key order: array indices ascending, then strings in creation
     // order, then symbols in creation order.
     let mixed = source::allocate(heap, source::Node { kind: node_kind::Object }); let iterator: source::Value = source::Value.Symbol { s: 0 };
-    for name in ["b", "10", "a"] { assert(source::put(heap, mixed, source::text(heap, name), source::number(1))); }
+    for name in [source::text(heap, "b"), source::text(heap, "10"), source::text(heap, "a")] { assert(source::put(heap, mixed, name, source::number(1))); }
     assert(source::define_own(heap, mixed.id(), iterator, source::number(1), source::attrs_data()) && source::define_own(heap, mixed.id(), source::Value.Symbol { s: 2 }, source::number(2), source::attrs_data()));
-    for name in ["2", "4294967295", "c", "01"] { assert(source::put(heap, mixed, source::text(heap, name), source::number(1))); }
+    for name in [source::text(heap, "2"), source::text(heap, "4294967295"), source::text(heap, "c"), source::text(heap, "01")] { assert(source::put(heap, mixed, name, source::number(1))); }
     var all: source::Value[>..] = []; assert(source::own_keys(heap, mixed, all) && all.len == 9);
     let expected = ["2", "10", "b", "a", "4294967295", "c", "01"];
     for name, i in expected { assert(source::key_is(heap, all[i], name)); }
@@ -2523,7 +2523,7 @@ thread_fn named_model() {
     // Its names are JavaScript's to change: the realm stays valid after a
     // delete and an addition (snapshot validation).
     assert(source::delete_property(heap, unscopables, key(heap, "values")) && source::put(heap, unscopables, source::text(heap, "extra"), source::number(1)) && heap.fault == source::Fault.None);
-    assert(source::realm_valid(heap.nodes, heap.accessors, heap.global, heap.call_method));
+    assert(source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method));
     assert(source::get(heap, b, source::Value.Symbol { s: well_known::Iterator }) == source::get(heap, b, source::text(heap, "values")) && heap.fault == source::Fault.None);
     assert(source::get(heap, b, source::text(heap, "other")).is_undefined() && heap.fault == source::Fault.None);
     // A closure (light-cljs-806): `length` and `name` come from its code row
@@ -2649,7 +2649,7 @@ thread_fn for_in_rechecks() {
     assert(source::put(heap, p, source::text(heap, "x"), source::number(1)) && source::put(heap, p, source::text(heap, "y"), source::number(1)));
     let hidden = source::attr_writable() | source::attr_configurable();
     assert(source::define_own(heap, o.id(), key(heap, "x"), source::number(2), hidden));
-    for name in ["a", "b", "c"] { assert(source::put(heap, o, source::text(heap, name), source::number(1))); }
+    for ch in "abc" { assert(source::put(heap, o, source::text(heap, [ch]), source::number(1))); }
     var job = source::Job { heap: heap };
     job.operands.push(o); source::for_in_start(job); assert(heap.fault == source::Fault.None); let it = job.operands.pop();
     assert(source::key_is(heap, next_key(job, it), "a"));
