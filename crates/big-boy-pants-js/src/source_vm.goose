@@ -3668,9 +3668,17 @@ inline fn enter_closure(owner: Job&, callee: Value, receiver: Value, arguments: 
     if job.frames.len >= heap.limits.frames || f.locals + arguments.len > heap.limits.stack - job.locals.len - operands { heap.fault = Fault.StackLimit; return false; }
     if !charge(heap, f.locals + arguments.len) { return false; }
     if checked { for v in arguments { if !valid(heap, v) { return false; } } }
-    let base = job.locals.len; job.locals.resize(base + f.locals, Value.Undefined);
-    for value, i in arguments { if i < f.params { job.locals[base + i] = value; } }
-    job.locals.append(arguments);
+    let base = job.locals.len;
+    // The image validator guarantees params <= locals. Copy the supplied
+    // prefix once into the mutable parameter slots. Only missing parameters
+    // and other locals need clearing. Rest and arguments retain their own
+    // complete view after the locals, including surplus arguments.
+    let supplied = min(arguments.len, f.params);
+    if supplied == 1 { job.locals.push(arguments[0]); }
+    else if supplied > 1 { job.locals.append(arguments[..supplied]); }
+    if f.locals > supplied { job.locals.resize(base + f.locals, Value.Undefined); }
+    if arguments.len == 1 { job.locals.push(arguments[0]); }
+    else if arguments.len > 1 { job.locals.append(arguments); }
     job.frames.push(Frame { function: id, pc: f.start, local_base: base, operand_base: operands, callee: callee, receiver: receiver, argument_count: arguments.len, input: new_target });
     return true;
 }
