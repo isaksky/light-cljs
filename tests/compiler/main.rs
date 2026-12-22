@@ -52,7 +52,7 @@ mod node;
 mod research;
 
 // Embedded execution of standalone JavaScript fixture scripts.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 mod embedded_js;
 
 // Canonical JSON of engine observations, computed in the embedded engine or Node.

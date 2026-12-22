@@ -1,5 +1,5 @@
 //! Engine-independent services used by compiler macro sessions.
-#[cfg(not(light_v8))]
+#[cfg(not(any(light_v8, light_bbp)))]
 use crate::evaluator::Evaluator;
 use crate::evaluator::{EvalError, MacroEvaluator, ValueId};
 use std::rc::Rc;
@@ -33,7 +33,7 @@ pub(crate) trait CompilerEvaluator: MacroEvaluator {
         ))?;
         self.release(value)
     }
-    #[cfg(all(test, light_v8))]
+    #[cfg(all(test, light_native))]
     fn number(&self, id: ValueId) -> Result<f64, EvalError>;
     #[cfg(all(test, light_v8))]
     fn v8_heap_limit(&self) -> usize {
@@ -55,7 +55,7 @@ pub(crate) trait CompilerEvaluator: MacroEvaluator {
         Ok(0)
     }
 }
-#[cfg(not(light_v8))]
+#[cfg(not(any(light_v8, light_bbp)))]
 impl CompilerEvaluator for Evaluator {
     fn evaluate_js(&self, _: &str) -> Result<ValueId, EvalError> {
         match *self {}

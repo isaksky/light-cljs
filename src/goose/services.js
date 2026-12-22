@@ -1,0 +1,100 @@
+// light-cljs service adapter for the persistent BBP heap. The transport
+// supplies data only. Hold the sole host function in this closure, so
+// evaluated units can call only the services the compiler installed.
+((api, host) => {
+  delete globalThis.__lightSessionHost;
+  const apply = Reflect.apply;
+  const ready = Promise.resolve();
+  const then = Promise.prototype.then;
+  const failedJobs = [];
+  Object.defineProperty(globalThis, "queueMicrotask", {configurable: true, writable: true, value: function queueMicrotask(callback) {
+    if (typeof callback !== "function") throw new TypeError("queueMicrotask requires a function");
+    apply(then, ready, [() => {
+      try { apply(callback, undefined, []); }
+      catch (error) { failedJobs.push(error); }
+    }]);
+  }});
+  function request(message) {
+    let reply = host(message);
+    // A callback can run more compiler units before returning. Process
+    // these on the suspended call's own stack, preserving exception order.
+    while (reply[0] === "call") {
+      let response;
+      try { response = ["return", dispatch(reply)]; }
+      catch (e) { response = ["throw", String(e)]; }
+      reply = host(response);
+    }
+    if (reply[0] === "error") throw new Error(reply[1]);
+    return reply[1];
+  }
+  function dispatch(message, reason, handled) {
+    if (arguments.length === 3) return api.trackRejection(message, reason, handled);
+    const value = execute(message[1], message[2]);
+    api.checkBridge(message[3]);
+    return value;
+  }
+  function execute(name, args) {
+    if (name === "coreBindings") {
+      const snapshots = [], settings = args[2];
+      for (let i = 0; i < settings.length; i++) {
+        const id = api.importForm(settings[i][1]);
+        try {
+          snapshots.push(api.exportForm(id, args[0], args[1]));
+          api.coreBinding(settings[i][0], id);
+        } finally { api.release(id); }
+      }
+      return snapshots;
+    }
+    if (name === "collect" || name === "objectBytes") return host([name]);
+    if (name === "installGC") {
+      Object.defineProperty(globalThis, args[0], {value: () => { host(["collect"]); }, configurable: true, writable: true});
+      return null;
+    }
+    if (name === "installExpansion") {
+      api.formServices(form => request(["expand", 0, form]), form => request(["expand", 1, form]), args[0], args[1]);
+      return null;
+    }
+    if (name === "installCallback") {
+      const index = args[1];
+      const callback = value => {
+        if (typeof value !== "string") throw new TypeError("Expected a string");
+        for (let i = 0; i < value.length; ++i) {
+          const c = value.charCodeAt(i);
+          if (c < 0xd800 || c > 0xdfff) continue;
+          const next = value.charCodeAt(++i);
+          if (c >= 0xdc00 || !(next >= 0xdc00 && next <= 0xdfff)) throw new TypeError("Invalid Unicode in callback argument");
+        }
+        return request(["callback", index, value]);
+      };
+      Object.defineProperty(globalThis, args[0], {value: callback, configurable: true, writable: true});
+      return null;
+    }
+    if (name === "runJobs") {
+      api.holdError();
+      for (const error of failedJobs) api.jobError(error);
+      failedJobs.length = 0;
+      api.releaseError(args[0]);
+      return null;
+    }
+    if (name === "install") {
+      const key = args[0], index = args[1], strings = args[2];
+      const fn = value => {
+        if (strings ? typeof value !== "string" : !Number.isSafeInteger(value) || value < 0)
+          throw new TypeError("Invalid light-cljs service argument");
+        return request([strings ? "string" : "unit", index, String(value)]);
+      };
+      Object.defineProperty(globalThis, key, {value: fn, configurable: true, writable: true});
+      return null;
+    }
+    if (name === "hostFunction") {
+      const index = args[0];
+      return api.save(api.hostFunction(ids => request(["host", index, ids])));
+    }
+    if (name === "inputProvider") {
+      const index = args[1];
+      return api.inputProvider(args[0], () => request(["input", index]));
+    }
+    return apply(api[name], api, args);
+  }
+  return [dispatch, host.intrinsics];
+})(__lightEvaluator, globalThis.__lightSessionHost)

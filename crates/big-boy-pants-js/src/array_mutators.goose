@@ -361,7 +361,7 @@ fn micro_to_number(job: Job&, m: Micro&, b: Builtin, v: Value) -> f64 {
 }
 // A relative index against len: from the end when negative, clamped to
 // [0, len].
-inline fn relative_index(n: f64, len: i64) -> i64 { return (if n < 0 { max(len + n, 0.0) } else { min(n, len as f64) }) as i64; }
+inline fn relative_index(n: f64, len: i64) -> i64 { return (if n < 0 { max(len + n, 0.0) } else { min(n, len) }) as i64; }
 // The frame's result: it pops, and the step ends.
 fn micro_finish(job: Job&, m: Micro&, result: Value) { finish_native(job, job.frames[m.at], result); m.stop = true; }
 // One element moved: HasProperty(from), then Get(from) and Set(to), or
@@ -683,7 +683,7 @@ fn splice_range(job: Job&, m: Micro&, b: Builtin) -> bool, i64, i64 {
     else if count > 1 {
         let n = micro_number(job, m, b, job.operands[m.base + mutate_slot::Args + 1]);
         if m.stop { return false, 0, 0; }
-        removed = min(max(n, 0.0), (len - start) as f64) as i64;
+        removed = min(max(n, 0.0), len - start) as i64;
     }
     return true, start, removed;
 }

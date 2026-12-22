@@ -1,13 +1,13 @@
 //! Public sequence conversion, traversal and deferred contracts in both phases.
 use light_cljs::evaluator::RUNTIME_SOURCE;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
 
 fn both(source: &str, expected: &str) {
     let p = analyze_with_macros(source, &parse(source).unwrap(), &mut MacroHost::new())
         .unwrap_or_else(|e| panic!("{source}: {e}"));
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(

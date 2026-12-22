@@ -2378,7 +2378,7 @@ mod tests {
             compile_half: false,
         });
         target.root = ExprId(target.exprs.len() - 1);
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         {
             let evaluator = crate::evaluator::Evaluator::new(Default::default()).unwrap();
             let value = evaluator.evaluate_js(&crate::emit_js(&target)).unwrap();
@@ -2629,7 +2629,7 @@ mod tests {
         original.root = old_metadata;
         let mut copied = snapshot.clone();
         copied.root = new_metadata;
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         {
             let evaluator = crate::evaluator::Evaluator::new(Default::default()).unwrap();
             let snapshot = |program| {
@@ -2712,7 +2712,7 @@ mod tests {
     /// A unit's references to snapshot metadata resolve to the metadata the
     /// target already holds, and its own code and literals are appended.
     #[test]
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn deferred_definitions_share_snapshot_metadata() {
         let program = analyze(
             "(def ^{:doc \"kept\"} x 1) (def k (case 1 1 2 3)) (def y (str (:doc (meta (var x))) \"-\" k)) y",

@@ -52,7 +52,31 @@ pub(crate) fn native(name: &str) -> bool {
             | "caching-hash"
             | "for"
             | "doseq"
-    )
+    ) || cfg!(light_bbp)
+        && matches!(
+            name,
+            "as->"
+                | "doto"
+                | "js-fn?"
+                | "while"
+                | "dotimes"
+                | "memfn"
+                | "amap"
+                | "areduce"
+                | ".."
+                | "lazy-cat"
+                | "comment"
+                | "with-in-str"
+                | "js-debugger"
+                | "js-comment"
+                | "locking"
+                | "time"
+                | "unchecked-max"
+                | "unchecked-min"
+                | "hash-map"
+                | "selector"
+                | "simple-benchmark"
+        )
 }
 
 /// Allocates names with the compile-time runtime's `gensym`, one per
@@ -178,10 +202,13 @@ fn primitive(datum: &Datum) -> Option<Primitive> {
 /// datum, which the expansion may return unchanged.
 struct Arguments {
     primitives: std::collections::HashMap<Primitive, Datum>,
-    identities: std::collections::HashSet<usize>,
+    identities: std::collections::HashSet<
+        usize,
+        std::hash::BuildHasherDefault<crate::compiler_data::ProvenanceIdentityHasher>,
+    >,
 }
 impl Arguments {
-    fn new(arguments: &[Datum]) -> Self {
+    fn new(arguments: &[Datum], count: usize) -> Self {
         fn record(datum: &Datum, arguments: &mut Arguments) {
             match datum.kind() {
                 DatumKind::Collection { children, .. } => {
@@ -206,6 +233,7 @@ impl Arguments {
             primitives: Default::default(),
             identities: Default::default(),
         };
+        result.identities.reserve(count.min(8192));
         for argument in arguments {
             record(argument, &mut result);
         }
@@ -256,6 +284,133 @@ pub(crate) fn expand(
     };
     Ok(match name {
         "and" | "or" => Some(short_circuit(args, name == "or", gensym)?),
+        "js-fn?" => match args {
+            [value] => Some(list(vec![
+                symbol("js*"),
+                C.string(
+                    "typeof ~{} === 'function'"
+                        .encode_utf16()
+                        .collect::<Vec<_>>(),
+                ),
+                value.clone(),
+            ])),
+            _ => None,
+        },
+        "comment" => Some(C.nil()),
+        "locking" => Some(list(
+            std::iter::once(symbol("do"))
+                .chain(args.iter().skip(1).cloned())
+                .collect(),
+        )),
+        "with-in-str" => args.split_first().map(|(text, body)| {
+            list(vec![
+                core("compiler-reader-with-input"),
+                text.clone(),
+                list([vec![symbol("fn*"), vector(vec![])], body.to_vec()].concat()),
+            ])
+        }),
+        "js-debugger" => Some(list(vec![
+            symbol("do"),
+            list(vec![
+                symbol("js*"),
+                C.string("debugger".encode_utf16().collect::<Vec<_>>()),
+            ]),
+            C.nil(),
+        ])),
+        "js-comment" => args.first().and_then(js_comment),
+        "lazy-cat" => Some(list(
+            std::iter::once(core("concat"))
+                .chain(
+                    args.iter()
+                        .map(|coll| list(vec![core("lazy-seq"), coll.clone()])),
+                )
+                .collect(),
+        )),
+        ".." => match args {
+            [value, form, more @ ..] => {
+                let step = list(vec![symbol("."), value.clone(), form.clone()]);
+                Some(if more.is_empty() {
+                    step
+                } else {
+                    list([vec![core(".."), step], more.to_vec()].concat())
+                })
+            }
+            _ => None,
+        },
+        "memfn" => match args.split_first() {
+            Some((method, args)) => {
+                let target = gensym(&["target"])?.remove(0);
+                Some(list(vec![
+                    core("fn"),
+                    vector([vec![target.clone()], args.to_vec()].concat()),
+                    list(vec![
+                        symbol("."),
+                        target,
+                        list([vec![method.clone()], args.to_vec()].concat()),
+                    ]),
+                ]))
+            }
+            None => None,
+        },
+        "while" => args.split_first().map(|(test, body)| {
+            let mut body = [vec![symbol("do")], body.to_vec()].concat();
+            body.push(list(vec![symbol("recur")]));
+            list(vec![
+                symbol("loop*"),
+                vector(vec![]),
+                list(vec![symbol("if"), test.clone(), list(body), C.nil()]),
+            ])
+        }),
+        "dotimes" => match args.split_first() {
+            Some((bindings, body)) if is_vector(bindings) && children(bindings).len() == 2 => Some(
+                dotimes(&children(bindings)[0], &children(bindings)[1], body, gensym)?,
+            ),
+            _ => None,
+        },
+        "amap" => match args {
+            [array, index, result, expr, ..] => {
+                Some(array_iteration(array, index, result, None, expr, gensym)?)
+            }
+            _ => None,
+        },
+        "areduce" => match args {
+            [array, index, result, init, expr, ..] => Some(array_iteration(
+                array,
+                index,
+                result,
+                Some(init),
+                expr,
+                gensym,
+            )?),
+            _ => None,
+        },
+        "unchecked-max" | "unchecked-min" => match args {
+            [value] => Some(value.clone()),
+            [x, y, more @ ..] => Some(unchecked_extreme(
+                x,
+                y,
+                more,
+                name == "unchecked-max",
+                gensym,
+            )?),
+            _ => None,
+        },
+        "hash-map" => Some(hash_map(args)),
+        // Its definition, of one fixed arity, ignores further arguments.
+        "selector" => match args {
+            [map, ..] => selector(map, gensym)?,
+            _ => None,
+        },
+        "simple-benchmark" => match args {
+            [bindings, expr, iterations, options @ ..] => {
+                simple_benchmark(bindings, expr, iterations, options, gensym)?
+            }
+            _ => None,
+        },
+        "time" => match args.first() {
+            Some(expr) => Some(timed(expr, gensym)?),
+            None => None,
+        },
         "when" => args.split_first().map(|(test, body)| {
             list(vec![
                 symbol("if"),
@@ -314,6 +469,49 @@ pub(crate) fn expand(
                 thread_step(value, form, name == "->>")
             })
         }),
+        "as->" => match args {
+            [value, name, forms @ ..] => {
+                let mut bindings = vec![name.clone(), value.clone()];
+                for form in forms.iter().take(forms.len().saturating_sub(1)) {
+                    bindings.extend([name.clone(), form.clone()]);
+                }
+                Some(list(vec![
+                    core("let"),
+                    vector(bindings),
+                    forms.last().unwrap_or(name).clone(),
+                ]))
+            }
+            _ => None,
+        },
+        "doto" => match args.split_first() {
+            Some((value, forms)) => {
+                let target = gensym(&["target"])?.remove(0);
+                let mut result = vec![core("let"), vector(vec![target.clone(), value.clone()])];
+                for form in forms {
+                    // Unlike ->, doto does not copy the step's metadata.
+                    let mut step = if is_seq(form) {
+                        let forms = children(form);
+                        vec![
+                            forms.first().cloned().unwrap_or_else(|| C.nil()),
+                            target.clone(),
+                        ]
+                    } else {
+                        vec![form.clone(), target.clone()]
+                    };
+                    step.extend(
+                        children(form)
+                            .iter()
+                            .skip(1)
+                            .filter(|_| is_seq(form))
+                            .cloned(),
+                    );
+                    result.push(list(step));
+                }
+                result.push(target);
+                Some(list(result))
+            }
+            None => None,
+        },
         "cond->" | "cond->>" | "some->" | "some->>" => match args.split_first() {
             Some((value, clauses)) => conditional_thread(
                 value,
@@ -360,7 +558,9 @@ pub(crate) fn expand(
             _ => None,
         },
         "defmulti" => match args.split_first() {
-            Some((name, declarations)) => defmulti(name, declarations, namespace)?,
+            Some((name, declarations)) => {
+                defmulti::<{ cfg!(light_bbp) }>(name, declarations, namespace)?
+            }
             None => None,
         },
         "for" => match args {
@@ -371,19 +571,6 @@ pub(crate) fn expand(
         "doseq" => match args.split_first() {
             Some((bindings, body)) => sequence_doseq(bindings, body, gensym)?,
             None => None,
-        },
-        "vswap!" => match args {
-            [volatile, f, rest @ ..] => Some(list(vec![
-                core("-vreset!"),
-                volatile.clone(),
-                list(
-                    [f.clone(), list(vec![core("-deref"), volatile.clone()])]
-                        .into_iter()
-                        .chain(rest.iter().cloned())
-                        .collect(),
-                ),
-            ])),
-            _ => None,
         },
         "caching-hash" => match args {
             [coll, hash_fn, cache] if matches!(cache.kind(), DatumKind::Symbol(_)) => {
@@ -409,6 +596,19 @@ pub(crate) fn expand(
                     ]),
                 ]))
             }
+            _ => None,
+        },
+        "vswap!" => match args {
+            [volatile, f, rest @ ..] => Some(list(vec![
+                core("-vreset!"),
+                volatile.clone(),
+                list(
+                    [f.clone(), list(vec![core("-deref"), volatile.clone()])]
+                        .into_iter()
+                        .chain(rest.iter().cloned())
+                        .collect(),
+                ),
+            ])),
             _ => None,
         },
         _ => None,
@@ -503,6 +703,420 @@ fn conditional_thread(
         };
     }
     Ok(Some(list(vec![symbol("let*"), vector(bindings), result])))
+}
+
+/// `macro-conditional-binding`: `if-let`, `if-some`, `when-let`,
+/// `when-some` and `when-first`.
+fn dotimes(
+    name: &Datum,
+    limit: &Datum,
+    body: &[Datum],
+    gensym: Gensym<'_>,
+) -> Result<Datum, String> {
+    let bound = gensym(&["limit"])?.remove(0);
+    let mut body = [vec![symbol("do")], body.to_vec()].concat();
+    body.push(list(vec![
+        symbol("recur"),
+        list(vec![core("inc"), name.clone()]),
+    ]));
+    Ok(list(vec![
+        symbol("let*"),
+        vector(vec![bound.clone(), limit.clone()]),
+        list(vec![
+            core("loop"),
+            vector(vec![name.clone(), number(0.0)]),
+            list(vec![
+                symbol("if"),
+                list(vec![core("<"), name.clone(), bound]),
+                list(body),
+                C.nil(),
+            ]),
+        ]),
+    ]))
+}
+
+/// `macro-amap` and `macro-areduce`: bind the input and its length once.
+fn array_iteration(
+    array: &Datum,
+    index: &Datum,
+    result: &Datum,
+    init: Option<&Datum>,
+    expr: &Datum,
+    gensym: Gensym<'_>,
+) -> Result<Datum, String> {
+    let names = gensym(&["array", "length"])?;
+    let (arr, len) = (names[0].clone(), names[1].clone());
+    let mut bindings = vec![
+        arr.clone(),
+        array.clone(),
+        len.clone(),
+        list(vec![core("alength"), arr.clone()]),
+    ];
+    let mut loop_bindings = vec![index.clone(), number(0.0)];
+    let next = list(vec![core("inc"), index.clone()]);
+    let body = if let Some(init) = init {
+        loop_bindings.extend([result.clone(), init.clone()]);
+        list(vec![symbol("recur"), next, expr.clone()])
+    } else {
+        bindings.extend([result.clone(), list(vec![core("aclone"), arr])]);
+        list(vec![
+            symbol("do"),
+            list(vec![
+                core("aset"),
+                result.clone(),
+                index.clone(),
+                expr.clone(),
+            ]),
+            list(vec![symbol("recur"), next]),
+        ])
+    };
+    Ok(list(vec![
+        core("let"),
+        vector(bindings),
+        list(vec![
+            core("loop"),
+            vector(loop_bindings),
+            list(vec![
+                symbol("if"),
+                list(vec![core("<"), index.clone(), len]),
+                body,
+                result.clone(),
+            ]),
+        ]),
+    ]))
+}
+
+/// `macro-unchecked-extreme`: the n-ary form nests ordinary max/min calls.
+fn unchecked_extreme(
+    x: &Datum,
+    y: &Datum,
+    more: &[Datum],
+    max: bool,
+    gensym: Gensym<'_>,
+) -> Result<Datum, String> {
+    let extreme = core(if max { "max" } else { "min" });
+    if !more.is_empty() {
+        return Ok(list(
+            [
+                vec![extreme.clone(), list(vec![extreme, x.clone(), y.clone()])],
+                more.to_vec(),
+            ]
+            .concat(),
+        ));
+    }
+    let names = gensym(&["x", "y"])?;
+    let (a, b) = (names[0].clone(), names[1].clone());
+    Ok(list(vec![
+        symbol("let*"),
+        vector(vec![a.clone(), x.clone(), b.clone(), y.clone()]),
+        list(vec![
+            symbol("if"),
+            list(vec![
+                core(if max { ">" } else { "<" }),
+                a.clone(),
+                b.clone(),
+            ]),
+            a,
+            b,
+        ]),
+    ]))
+}
+
+/// `macro-hash-map`, including its operand grouping and missing-value marker.
+fn hash_map(args: &[Datum]) -> Datum {
+    if args.is_empty() {
+        return list(vec![symbol(".-EMPTY"), core("PersistentHashMap")]);
+    }
+    let mut keys = vec![core("array")];
+    let mut values = vec![core("array")];
+    let mut complete = true;
+    for pair in args.chunks(2) {
+        let pair: Vec<_> = pair.iter().filter(|d| {
+            !matches!(d.kind(), DatumKind::Keyword(n) if *n == Name::new(Some("cljs.core"), "missing"))
+        }).cloned().collect();
+        keys.push(pair.first().cloned().unwrap_or_else(|| C.nil()));
+        complete &= pair.len() == 2;
+        if complete {
+            values.push(pair[1].clone());
+        }
+    }
+    list(vec![
+        core("PersistentHashMap.fromArrays"),
+        list(keys),
+        list(values),
+    ])
+    .with_metadata(
+        C.map(&[(C.keyword(Name::new(None, "tag")), core("PersistentHashMap"))])
+            .unwrap(),
+    )
+}
+
+/// `macro-js-comment`: split and trim UTF-16 directly, preserving lone surrogates.
+fn js_comment(comment: &Datum) -> Option<Datum> {
+    let DatumKind::String(text) = comment.kind() else {
+        return None;
+    };
+    let mut lines: Vec<_> = text.split(|c| *c == 10).collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let mut template: Vec<_> = "\n/**\n * ".encode_utf16().collect();
+    template.extend(lines.first().copied().unwrap_or_default());
+    template.push(10);
+    for line in lines.iter().skip(1) {
+        template.extend(" * ".encode_utf16());
+        template.extend(line.strip_prefix(&[32, 32, 32]).unwrap_or(line));
+        template.push(10);
+    }
+    template.extend(" */\n".encode_utf16());
+    Some(list(vec![
+        symbol("do"),
+        list(vec![symbol("js*"), C.string(template)]),
+        C.nil(),
+    ]))
+}
+
+/// The most entries a map the engine decodes, or `merge` grows, keeps in
+/// the order it was given: past it the map is a hash map, whose order is
+/// the engine's hashes'.
+const ARRAY_MAP_ENTRIES: usize = 8;
+
+/// `macro-selector`: a function destructuring its argument with `map`,
+/// each of the directives `:select`, `:excess`, `:missing` and `:all` it
+/// holds bound to a name of its own. A map larger than an array map is
+/// declined, as is every call the definition rejects.
+fn selector(map: &Datum, gensym: Gensym<'_>) -> Result<Option<Datum>, String> {
+    let Ok(entries) = map.entries() else {
+        return Ok(None);
+    };
+    let truthy =
+        |value: &Datum| !matches!(value.kind(), DatumKind::Nil | DatumKind::Boolean(false));
+    let directives = ["select", "excess", "missing", "all"]
+        .into_iter()
+        .filter(|directive| {
+            entries
+                .iter()
+                .find(|(key, _)| is_keyword(key, directive))
+                .is_some_and(|(_, value)| truthy(value))
+        })
+        .collect::<Vec<_>>();
+    let added = directives
+        .iter()
+        .filter(|directive| !entries.iter().any(|(key, _)| is_keyword(key, directive)))
+        .count();
+    if directives.is_empty() || entries.len() + added > ARRAY_MAP_ENTRIES {
+        return Ok(None);
+    }
+    let mut prefixes = vec!["G__"; directives.len()];
+    prefixes.extend(["map", "selector"]);
+    let mut names = gensym(&prefixes)?;
+    let (function, argument) = (names.pop().unwrap(), names.pop().unwrap());
+    let directives = directives
+        .iter()
+        .map(|directive| C.keyword(Name::new(None, directive)))
+        .zip(names)
+        .collect::<Vec<_>>();
+    let mut merged = map.clone();
+    for (directive, name) in &directives {
+        merged = C.assoc(&merged, directive, name)?;
+    }
+    let body = match directives.as_slice() {
+        [(_, name)] => name.clone(),
+        _ => list(vec![core("some-vals"), C.map(&directives)?]),
+    };
+    Ok(Some(list(vec![
+        core("fn"),
+        function,
+        vector(vec![argument.clone()]),
+        list(vec![core("let"), vector(vec![merged, argument]), body]),
+    ])))
+}
+
+/// `macro-simple-benchmark`: time `iterations` runs of `expr` under
+/// `bindings` and print them with `:print-fn`, `println` by default. The
+/// call's forms are printed as `pr-str` prints them in the engine; one this
+/// module cannot print so ([`printed`]) is declined, as is an odd option
+/// count, which the definition rejects.
+fn simple_benchmark(
+    bindings: &Datum,
+    expr: &Datum,
+    iterations: &Datum,
+    options: &[Datum],
+    gensym: Gensym<'_>,
+) -> Result<Option<Datum>, String> {
+    if options.len() % 2 == 1 {
+        return Ok(None);
+    }
+    // `(get (apply hash-map options) :print-fn 'println)`: the last value
+    // of the key wins.
+    let print = options
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .rev()
+        .find(|[key, _]| is_keyword(key, "print-fn"))
+        .map_or_else(|| symbol("println"), |[_, value]| value.clone());
+    let (Some(bindings_text), Some(expr_text)) = (printed(bindings), printed(expr)) else {
+        return Ok(None);
+    };
+    let names = gensym(&["start", "end", "elapsed", "ret", "_"])?;
+    let [start, end, elapsed, ret, ignored] = <[Datum; 5]>::try_from(names)
+        .map_err(|_| "simple-benchmark needs five names".to_owned())?;
+    let text = |text: &str| C.string(text.encode_utf16().collect::<Vec<_>>());
+    let time = || {
+        list(vec![
+            symbol(".getTime"),
+            list(vec![symbol("new"), C.symbol(Name::new(Some("js"), "Date"))]),
+        ])
+    };
+    Ok(Some(list(vec![
+        core("let"),
+        bindings.clone(),
+        list(vec![
+            core("let"),
+            vector(vec![
+                start.clone(),
+                time(),
+                ret,
+                list(vec![
+                    core("dotimes"),
+                    vector(vec![ignored, iterations.clone()]),
+                    expr.clone(),
+                ]),
+                end.clone(),
+                time(),
+                elapsed.clone(),
+                list(vec![core("-"), end, start]),
+            ]),
+            list(vec![
+                print,
+                list(vec![
+                    core("str"),
+                    C.string(bindings_text),
+                    text(", "),
+                    C.string(expr_text),
+                    text(", "),
+                    iterations.clone(),
+                    text(" runs, "),
+                    elapsed,
+                    text(" msecs"),
+                ]),
+            ]),
+        ]),
+    ])))
+}
+
+/// What the engine's `pr-str` prints for `datum`, as UTF-16, for the forms
+/// whose printing does not depend on the engine's number formatting or
+/// hashes: nil, booleans, integers it holds exactly, numbers it prints
+/// without an exponent, strings and characters (strings there), symbols,
+/// keywords, lists, vectors and maps of at most [`ARRAY_MAP_ENTRIES`]
+/// entries; `None` for any other.
+fn printed(datum: &Datum) -> Option<Vec<u16>> {
+    fn name(name: &Name, out: &mut Vec<u16>) {
+        if let Some(namespace) = name.namespace() {
+            out.extend_from_slice(namespace);
+            out.push(b'/' as u16);
+        }
+        out.extend_from_slice(name.name());
+    }
+    fn print(datum: &Datum, out: &mut Vec<u16>) -> Option<()> {
+        let ascii = |text: &str, out: &mut Vec<u16>| out.extend(text.encode_utf16());
+        match datum.kind() {
+            DatumKind::Nil => ascii("nil", out),
+            DatumKind::Boolean(value) => ascii(if *value { "true" } else { "false" }, out),
+            DatumKind::Integer(value) if value.unsigned_abs() <= 1 << 53 => {
+                ascii(&value.to_string(), out)
+            }
+            // JavaScript's number printing, in the range where it uses
+            // neither an exponent nor more digits than Rust's shortest.
+            DatumKind::Double(value) if *value == 0.0 => ascii("0", out),
+            DatumKind::Double(value) if (1e-6..1e21).contains(&value.abs()) => {
+                ascii(&value.to_string(), out)
+            }
+            // The engine's characters are strings of one unit.
+            DatumKind::String(_) | DatumKind::Character(_) => {
+                let units = match datum.kind() {
+                    DatumKind::Character(unit) => vec![*unit],
+                    DatumKind::String(text) => text.to_vec(),
+                    _ => unreachable!(),
+                };
+                out.push(b'"' as u16);
+                for unit in units {
+                    match char::from_u32(u32::from(unit)) {
+                        Some('"') => ascii("\\\"", out),
+                        Some('\\') => ascii("\\\\", out),
+                        Some('\u{8}') => ascii("\\b", out),
+                        Some('\u{c}') => ascii("\\f", out),
+                        Some('\n') => ascii("\\n", out),
+                        Some('\r') => ascii("\\r", out),
+                        Some('\t') => ascii("\\t", out),
+                        _ => out.push(unit),
+                    }
+                }
+                out.push(b'"' as u16);
+            }
+            DatumKind::Symbol(n) => name(n, out),
+            DatumKind::Keyword(n) => {
+                out.push(b':' as u16);
+                name(n, out);
+            }
+            DatumKind::Collection { kind, children } => {
+                let (open, close, separator) = match kind {
+                    CollectionKind::List => ("(", ")", " "),
+                    CollectionKind::Vector => ("[", "]", " "),
+                    CollectionKind::Map if children.len() <= 2 * ARRAY_MAP_ENTRIES => {
+                        ("{", "}", ", ")
+                    }
+                    _ => return None,
+                };
+                ascii(open, out);
+                let step = if *kind == CollectionKind::Map { 2 } else { 1 };
+                for (index, group) in children.chunks(step).enumerate() {
+                    if index > 0 {
+                        ascii(separator, out);
+                    }
+                    for (position, child) in group.iter().enumerate() {
+                        if position > 0 {
+                            ascii(" ", out);
+                        }
+                        print(child, out)?;
+                    }
+                }
+                ascii(close, out);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let mut out = Vec::new();
+    print(datum, &mut out)?;
+    Some(out)
+}
+
+/// `macro-time`: retain the expression's result after printing elapsed time.
+fn timed(expr: &Datum, gensym: Gensym<'_>) -> Result<Datum, String> {
+    let names = gensym(&["start", "ret"])?;
+    let (start, ret) = (names[0].clone(), names[1].clone());
+    let clock = || list(vec![core("system-time")]);
+    Ok(list(vec![
+        core("let"),
+        vector(vec![start.clone(), clock(), ret.clone(), expr.clone()]),
+        list(vec![
+            core("prn"),
+            list(vec![
+                core("str"),
+                C.string("Elapsed time: ".encode_utf16().collect::<Vec<_>>()),
+                list(vec![
+                    symbol(".toFixed"),
+                    list(vec![core("-"), clock(), start]),
+                    number(6.0),
+                ]),
+                C.string(" msecs".encode_utf16().collect::<Vec<_>>()),
+            ]),
+        ]),
+        ret,
+    ]))
 }
 
 /// `macro-conditional-binding`: `if-let`, `if-some`, `when-let`,
@@ -795,7 +1409,7 @@ fn js_obj(entries: &[Datum], gensym: Gensym<'_>) -> Result<Option<Datum>, String
 }
 
 /// `macro-defmulti`, whose `&env` it reads for the namespace's name only.
-fn defmulti(
+fn defmulti<const MERGE_METADATA: bool>(
     name: &Datum,
     declarations: &[Datum],
     namespace: &str,
@@ -846,18 +1460,24 @@ fn defmulti(
     }
     // `(merge (meta name) attributes (if doc {:doc doc} {}))`: the name's
     // own metadata where nothing is added to it, else a map of keyword keys
-    // within an array map's eight entries.
+    // within an array map's eight entries. Only the native backend adds the
+    // original metadata to that merge; legacy engines retain their fallback.
     let attributes = attributes
         .map(|a| a.entries())
         .transpose()?
         .unwrap_or_default();
     let metadata = match meta(name) {
         Some(metadata) if attributes.is_empty() && doc.is_none() => metadata,
-        Some(_) => return Ok(None),
-        None => {
+        Some(_) if !MERGE_METADATA => return Ok(None),
+        original => {
+            let map_metadata = original.as_ref().and_then(meta);
             let mut metadata: Vec<(Datum, Datum)> = Vec::new();
             let doc = doc.map(|doc| (C.keyword(Name::new(None, "doc")), doc));
-            for (key, value) in attributes.into_iter().chain(doc) {
+            let original = original
+                .map(|m| m.entries())
+                .transpose()?
+                .unwrap_or_default();
+            for (key, value) in original.into_iter().chain(attributes).chain(doc) {
                 if !matches!(key.kind(), DatumKind::Keyword(_)) {
                     return Ok(None);
                 }
@@ -874,10 +1494,17 @@ fn defmulti(
                     }
                 }
             }
-            C.map(&metadata)?
+            with_meta(C.map(&metadata)?, map_metadata)
         }
     };
     let qualified = match symbol_name.namespace() {
+        // `(str name)`, which only the Pants build, with no definition to
+        // leave the call to, spells here.
+        Some(qualifier) if MERGE_METADATA => format!(
+            "{}/{}",
+            String::from_utf16_lossy(qualifier),
+            String::from_utf16_lossy(symbol_name.name())
+        ),
         Some(_) => return Ok(None),
         None => format!(
             "{namespace}/{}",
@@ -1393,22 +2020,29 @@ fn big_integer(datum: &Datum) -> bool {
 /// The nodes the engine's conversion of `datum` takes, as the bridges count
 /// them, or `None` if it nests deeper than `room` levels.
 fn within(datum: &Datum, room: usize) -> Option<usize> {
+    conversion_size(datum, room, &mut false)
+}
+
+// A BigInteger counts as a scalar for the JS bridge. Work accounting also
+// counts its compiler payload. Only such calls need a separate work walk.
+fn conversion_size(datum: &Datum, room: usize, has_big_integer: &mut bool) -> Option<usize> {
     if room == 0 {
         return None;
     }
     let mut nodes = 1usize;
     if let Some(metadata) = datum.metadata() {
-        nodes = nodes.saturating_add(within(&metadata, room - 1)?);
+        nodes = nodes.saturating_add(conversion_size(&metadata, room - 1, has_big_integer)?);
     }
     match datum.kind() {
         DatumKind::Collection { children, .. } => {
             for child in children {
-                nodes = nodes.saturating_add(within(child, room - 1)?);
+                nodes = nodes.saturating_add(conversion_size(child, room - 1, has_big_integer)?);
             }
         }
         DatumKind::CompilerLiteral { payload, .. } if !big_integer(datum) => {
-            nodes = nodes.saturating_add(within(payload, room - 1)?);
+            nodes = nodes.saturating_add(conversion_size(payload, room - 1, has_big_integer)?);
         }
+        DatumKind::CompilerLiteral { .. } => *has_big_integer = true,
         _ => {}
     }
     Some(nodes)
@@ -1482,31 +2116,40 @@ impl crate::MacroHost {
         // A call the engine's conversion refuses, too deep or larger than the
         // conversion node limit (which each conversion may take whole), is left to it,
         // which fails as it does; so is never one it converts.
-        if within(&call, DEPTH).is_none_or(|nodes| nodes > self.conversion_node_limit()) {
+        let mut has_big_integer = false;
+        let Some(inputs) = conversion_size(&call, DEPTH, &mut has_big_integer)
+            .filter(|nodes| *nodes <= self.conversion_node_limit())
+        else {
             return Ok(None);
-        }
+        };
         // The room the engine's conversion of the call needs, as it notes
         // it ([`crate::macro_host::MacroHost::expand_javascript`]), so a
         // namespace's accounting admits it where this expands it. Its
         // environment is never converted here.
         if !exempt && self.measures_work() {
-            self.note_node_room(crate::macro_host::WorkMarks::nodes(&call));
+            self.note_node_room(if has_big_integer {
+                crate::macro_host::WorkMarks::nodes(&call)
+            } else {
+                inputs
+            });
         }
         let Some(expanded) = expand(name, &call, namespace, &mut scope_gensyms)? else {
             return Ok(None);
         };
         // Its names are allocated: the engine allocates others before it
         // fails to convert the expansion back.
-        if within(&expanded, DEPTH).is_none() {
+        let Some(outputs) = within(&expanded, DEPTH) else {
             return Ok(None);
-        }
-        let mut arguments = Arguments::new(&children(&call)[1..]);
+        };
+        let mut arguments = Arguments::new(&children(&call)[1..], inputs);
         arguments.identities.insert(call.identity());
         let expanded = arguments.returned(&expanded);
-        let expanded = crate::compiler_data::Form::from_expansion(
+        let expanded = crate::compiler_data::Form::from_sized_expansion(
             expanded,
             form,
             Name::new(Some("cljs.core"), name),
+            inputs,
+            outputs,
         );
         let nodes = expanded.nodes().len();
         let (operator, span) = site;
@@ -1663,7 +2306,7 @@ mod tests {
         }
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn logical_macros_expand_as_their_definitions() {
         compare_all(&[
@@ -1681,7 +2324,7 @@ mod tests {
         ]);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn conditionals_expand_as_their_definitions() {
         compare_all(&[
@@ -1708,7 +2351,7 @@ mod tests {
         ]);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn condp_expands_as_its_definition() {
         compare_all(&[
@@ -1724,7 +2367,7 @@ mod tests {
         ]);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn threading_macros_expand_as_their_definitions() {
         compare_all(&[
@@ -1751,7 +2394,7 @@ mod tests {
         ]);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn bootstrap_macros_expand_as_their_definitions() {
         compare_all(&[
@@ -1762,7 +2405,7 @@ mod tests {
         ]);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn case_expands_as_its_definition() {
         compare_all(&[
@@ -1779,7 +2422,7 @@ mod tests {
         ]);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn conditional_bindings_expand_as_their_definitions() {
         compare_all(&[
@@ -1827,7 +2470,7 @@ mod tests {
         ]);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn multimethod_macros_expand_as_their_definitions() {
         compare_all(&[
@@ -1887,7 +2530,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn expansions_outside_every_scope_are_left_to_the_engine() {
         // There `gensym` skips the names the engine decoded from the call.
         let mut host = MacroHost::new();
@@ -1967,7 +2610,7 @@ mod tests {
         ]);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn vswap_expands_as_its_definition() {
         compare_all(&[
@@ -1978,7 +2621,7 @@ mod tests {
         ]);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn caching_hash_expands_as_its_definition() {
         compare_all(&[

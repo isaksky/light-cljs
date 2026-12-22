@@ -15,8 +15,8 @@ namespace source;
 //
 // A private name (`#x`) is a symbol row (light-cljs-885, node_kind::JsSymbol):
 // NewPrivateName makes a fresh unregistered one whose description is the
-// name's source text, each time a class body is evaluated, and the Rust
-// lowering keeps it in an ordinary const binding, which methods, arrows and
+// name's source text, each time a class body is evaluated. The frontend
+// keeps it in an ordinary const binding, which methods, arrows and
 // direct eval code capture like any other (so eval code resolves `#x`
 // through light-cljs-858's eval sites). JavaScript never holds the symbol as
 // a value: only the private instructions below take it.
@@ -59,9 +59,33 @@ fn private_row(heap: const Heap&, v: Value) -> i64 {
     if !m.is_object() || !private_holder(node(heap, v.id()).kind) { return -1; }
     return if node(heap, m.id()).kind == node_kind::PrivateElements { m.id() } else { -1 };
 }
+// An application session never exports the live job as a snapshot. Keep
+// a lone undefined field (the common private brand) as its Symbol in the
+// holder. The collector already moves Symbols here. Promote on the first
+// write of a value or the definition of any other private element.
+fn has_private(heap: const Heap&, v: Value) -> bool {
+    return v.is_object() && (node(heap, v.id()).metadata.is_symbol() || private_row(heap, v) >= 0);
+}
+fn private_storage(heap: Heap&, v: Value) -> i64 {
+    let index = private_row(heap, v);
+    if index >= 0 { return index; }
+    let name = node(heap, v.id()).metadata;
+    let row = allocate(heap, Node { kind: node_kind::PrivateElements });
+    if !row.is_object() { return -1; }
+    if name.is_symbol() && !dict_append(heap, row.id(), Property { key: name, value: Value.Undefined, attrs: attr_writable() }) { return -1; }
+    node_mut(heap, v.id()).metadata = row;
+    return row.id();
+}
 // The record of private name `name` among v's private elements: its index
 // and the record, or -1. One work unit a record visited.
 fn private_find(heap: Heap&, v: Value, name: Value) -> i64, Property {
+    if v.is_object() {
+        let inline_name = node(heap, v.id()).metadata;
+        if inline_name.is_symbol() {
+            if charge(heap) && inline_name == name { return 0, Property { key: name, value: Value.Undefined, attrs: attr_writable() }; }
+            return -1, Property {};
+        }
+    }
     let r = private_row(heap, v);
     if r < 0 { return -1, Property {}; }
     let w = key_word(name);
@@ -121,7 +145,11 @@ fn put_private(job: Job&) {
     }
     if p.attrs & attr_writable() == 0 { private_error(job); return; }
     if !writable(job, object.id()) { image_write(job, Value.Undefined, "a private field"); return; }
-    var q = p; q.value = value; set_dict_at(heap, private_row(heap, object), i, q);
+    if !value.is_undefined() || !node(heap, object.id()).metadata.is_symbol() {
+        let row = private_storage(heap, object);
+        if row < 0 { return; }
+        var q = p; q.value = value; set_dict_at(heap, row, i, q);
+    }
     job.operands.push(value);
 }
 // PrivateIn (190): name receiver → whether the receiver has the private
@@ -171,11 +199,10 @@ fn define_private(job: Job&, op: i64) {
         if a < 0 { return; }
         record.value = Value.Accessor { a: a as u32 };
     }
-    var r = private_row(heap, object);
-    if r < 0 {
-        let row = allocate(heap, Node { kind: node_kind::PrivateElements });
-        if !row.is_object() { return; }
-        r = row.id(); node_mut(heap, object.id()).metadata = row;
+    if job.inline_calls && op == opcode::DefinePrivateField && value.is_undefined() && node(heap, object.id()).metadata.is_undefined() {
+        node_mut(heap, object.id()).metadata = name;
+        return;
     }
-    dict_append(heap, r, record);
+    let r = private_storage(heap, object);
+    if r >= 0 { dict_append(heap, r, record); }
 }

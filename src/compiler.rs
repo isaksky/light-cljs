@@ -3672,6 +3672,10 @@ fn merge_namespace(
     Ok(Some(point))
 }
 
+#[cfg(light_bbp)]
+#[path = "bbp_forms.rs"]
+mod bbp_forms;
+
 #[path = "parallel_top_level.rs"]
 mod parallel_top_level;
 
@@ -3905,15 +3909,33 @@ fn analyze_entry_with_loader(
     let memory_limit = macros.evaluator_options.memory_limit;
     let isolates =
         crate::compilation_session::pool_isolate_count(memory_limit, analysis.unit_slots);
-    let can_pool_engines = cfg!(light_v8)
+    #[cfg(light_bbp)]
+    let isolates = if !macros.tables.interactive
+        && macros.engine.script_host.is_none()
+        && macros.data_reader_count() == 0
+        && install.is_none()
+        && macros.use_form_graphs(|| bbp_forms::eligible(&loader.ordered))
+        && let Some(session) = macros.session_handle()
+    {
+        session
+            .shared()
+            .set_goose_workers(analysis.unit_slots.get());
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.select_compiler(macros);
+        }
+        analysis.unit_slots.get()
+    } else {
+        isolates
+    };
+    let can_pool_engines = cfg!(any(light_v8, light_bbp))
         && isolates > 1
         && macros.engine.script_host.is_none()
         && !macros.tables.interactive;
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     if can_pool_engines && let Some(session) = macros.session_handle() {
         // An engine can start before the first miss decides whether to start
         // the pool, so its memory budget must already include worker shares.
-        session.plan_v8_pool(isolates);
+        session.plan_engine_pool(isolates);
     }
     let mut initial_environment = (analysis.unit_slots.get() > 1).then(|| macros.environment());
     let mut pool_started = false;
@@ -3955,7 +3977,7 @@ fn analyze_entry_with_loader(
                     } else {
                         PoolEngines::None
                     };
-                    if engines != PoolEngines::None {
+                    if !cfg!(light_bbp) && engines != PoolEngines::None {
                         // Every isolate installs the bootstrap units: they are compiled
                         // before the build's deadline starts (light-cljs-378).
                         crate::compiler_bootstrap::prepare(macros)
@@ -4723,12 +4745,12 @@ fn analyze_entry_with_loader(
     // counts stop at ([`CompilationSession::failed_unit_counts`]).
     let stopped = looped.is_err();
     let program = looped.and_then(|()| {
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         if !pool_started
             && can_pool_engines
             && let Some(session) = macros.session_handle()
         {
-            session.elide_v8_pool();
+            session.elide_engine_pool();
         }
         let _traced = crate::compile_trace::enter(crate::compile_trace::Stage::Finish, 0, None);
         analysis

@@ -13,12 +13,6 @@
 (def repository (fs/path directory "../../.."))
 (def check? (= ["--check"] (vec *command-line-args*)))
 (assert (or check? (empty? *command-line-args*)) "Usage: bb regenerate.bb [--check]")
-(defn run! [& args]
-  (println "+" (str/join " " args)) (flush)
-  (apply p/shell {:dir (str repository)
-                  :env (cond-> (assoc (dissoc (into {} (System/getenv)) "GOOSE_REGENERATE")
-                                     "CARGO_BUILD_JOBS" "3" "LIGHT_CLJS_V8_CACHE" "require")
-                         (not check?) (assoc "GOOSE_REGENERATE" "1"))} args))
 (defn id! [id n] (assert (and (integer? id) (<= 0 id) (< id n) (<= id 4294967295)) (str "Invalid ID " id " / " n)))
 (defn range! [[start len] n]
   (assert (and (integer? start) (integer? len) (<= 0 start n) (<= 0 len (- n start))) "Invalid payload range"))
@@ -104,11 +98,8 @@
     (assert (<= 0 helper-factories 16))
     (assert (every? #{:compiler-gensym} declared-effects))))
 
-(run! "cargo" "test" "--locked" "--features" "bbp-macros" "--lib"
-      "compiler_bootstrap::goose_capture::" "--" "--test-threads=1")
-(run! "cargo" "test" "--locked" "-p" "big-boy-pants-js" "--lib" "frontend::goose::" "--" "--test-threads=3")
-;; The String methods' Unicode 17 tables (light-cljs-905), src/unicode_data.goose.
-(apply run! "bb" (str (fs/path directory "unicode-data.bb")) (when check? ["--check"]))
+;; The historical corpus contains checked-in input and expected data.
+;; It is never reconstructed from a new engine's own output.
 (doseq [path (sort (fs/glob (fs/path root "corpus") "*.jobs.edn"))]
   (let [input (edn/read-string (slurp (str path)))]
     (jobs! input)
@@ -123,18 +114,13 @@
 (let [paths (sort-by str (remove #(= "manifest.edn" (str (fs/file-name %)))
                                (fs/glob (fs/path root "corpus") "**" {:hidden true})))
       sha (fn [path] (format "%064x" (BigInteger. 1 (.digest (MessageDigest/getInstance "SHA-256") (fs/read-all-bytes path)))))
-      inputs ["src/compiler_bootstrap.rs" "src/emitter.rs" "src/macro_host.rs" "src/js_runtime.js" "src/bbp_runtime.js" "src/bbp_reader.js"
-              "crates/big-boy-pants-js/rust/src/frontend.rs" "crates/big-boy-pants-js/rust/src/frontend/lower.rs"
-              "crates/big-boy-pants-js/rust/src/vm/instr.rs"
-              "crates/big-boy-pants-js/rust/src/frontend/goose.rs"
-              "src/goose/capture.rs"
-              "crates/big-boy-pants-js/scripts/regenerate.bb"]
-      manifest (array-map :version 2 :compiler-base-revision "49b178ecbf739b276eb93a9d350facad09e50505"
+      inputs (mapv #(str "crates/big-boy-pants-js/src/" % ".goose")
+                   ["export_schema" "js_identifiers" "regexp_folds" "regexp_properties" "unicode_data"])
+      manifest (array-map :version 3 :compiler-base-revision "49b178ecbf739b276eb93a9d350facad09e50505"
                           :historical-synthetic-revision "7ba4bd6fd5b08d37bc7c51d980632f004697ff6d" :regenerate "bb crates/big-boy-pants-js/scripts/regenerate.bb"
                           :source-sha256 (into (sorted-map) (for [path inputs] [path (sha (fs/path repository path))]))
                           :artifact-sha256 (into (sorted-map) (for [path paths :when (fs/regular-file? path)]
                                                               [(str (fs/relativize root path)) (sha path)])))
       text (with-out-str (pp/pprint manifest)) path (fs/path root "corpus/manifest.edn")]
   (if check? (assert (= text (slurp (str path))) "Corpus manifest differs; regenerate it") (spit (str path) text)))
-(run! "bb" (str (fs/path directory "smoke.bb")))
-(println "Source-derived corpus, independent V8/Pants references, flat metadata, hashes, and Goose decode verified")
+(println "Verified companion graphs, source tables and corpus hashes")

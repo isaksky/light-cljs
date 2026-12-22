@@ -1,10 +1,7 @@
 #!/usr/bin/env bb
-;; Goose JavaScript conformance harness (docs/javascript-coverage.md,
-;; decision 7). Runs every inventoried case on the Goose VM, the Pants engine
-;; (bbp's Rust implementation, through its command line) and QuickJS (`qjs`),
-;; writes target/conformance/ledger.edn and prints counts per area and per
-;; origin. The Pants engine and QuickJS are oracles only: Goose executes the
-;; case or fails by name; nothing falls back.
+;; Run the Goose frontend and VM against QuickJS and Node's V8. Each
+;; engine runs in a separate process. Never route a failure to another engine.
+;; Case IDs under pants/ refer to preserved corpus fixtures.
 ;;
 ;;   bb crates/big-boy-pants-js/scripts/conformance.bb [options]
 ;;     --area NAME        only cases of this area (e.g. operators-values)
@@ -23,7 +20,7 @@
 ;;     --list             print the inventory and exit
 ;;
 ;; Case sources and labels (conformance/areas.edn holds each case's area):
-;;   pants/NAME              rust/tests/fixtures/js/NAME.js, whole file; origin
+;;   pants/NAME              corpus/fixtures/js/NAME.js, whole file; origin
 ;;                           from areas.edn, read off the file's header
 ;;   pants/quickjs_modules/NAME  a module fixture from that directory
 ;;   quickjs/FILE/FUNCTION   ~/src/quickjs/tests/FILE: "unmodified text,
@@ -41,23 +38,13 @@
 ;; (other outcome, VM limit, timeout or infrastructure failure, with its
 ;; reason) or :unsupported (a named exporter refusal or VM fault). Cases the
 ;; oracles do not agree on are :disagreement and are not scored, except a
-;; case whose areas.edn entry has a :pants-gap reason: a feature the Pants
-;; engine does not implement (its VM is not extended for Goose), scored
-;; against QuickJS alone, with the Pants outcome still recorded. Returned
+;; named :v8-gap in areas.edn. That case uses QuickJS and records both
+;; reference outcomes so an engine-specific difference is visible. Returned
 ;; values compare exactly (numbers by bits, strings by UTF-16 code units,
 ;; objects by kind only); thrown values compare by error name when both
 ;; sides name one, and by status otherwise.
 ;;
-;; Engines. Goose: rust/examples/goose_export.rs writes the image, then
-;; src/conformance.goose runs it. The Pants engine: its command line
-;; (rust/src/main.rs) with --host-bindings (its QuickJS-style std.gc and os
-;; timers, the counterpart of qjs --std), plus --sloppy or --module by case.
-;; QuickJS: `qjs --std --experimental` (std/os globals, as QuickJS's Makefile
-;; runs test_builtin.js, and Intl, as it runs test_intl.js) with a driver that
-;; evaluates the case as a global script; strict cases get a leading
-;; `"use strict"; void 0;` there. QuickJS runs with TZ=UTC (light-cljs-940):
-;; local time is UTC time on Goose and in the Pants engine (their only and
-;; default zone), and QuickJS takes its zone from the environment.
+;; Use UTC for each engine's local time zone.
 (require '[babashka.fs :as fs] '[babashka.process :as p]
          '[clojure.edn :as edn] '[clojure.string :as str] '[clojure.pprint :as pprint])
 (import '[java.util.concurrent Executors TimeUnit])
@@ -65,17 +52,12 @@
 (def directory (fs/parent (fs/canonicalize *file*)))
 (def root (fs/parent directory))
 (def repository (fs/canonicalize (fs/path root "../..")))
-(def rust (fs/path root "rust"))
 (def conformance (fs/path root "conformance"))
 (def target (fs/path (or (System/getenv "CARGO_TARGET_DIR") (str (fs/path repository "target")))))
 (def out-dir (fs/path target "conformance"))
 (def quickjs-dir (fs/path (or (System/getenv "QUICKJS_DIR") (str (fs/path (System/getProperty "user.home") "src/quickjs")))))
 (def qjs (str (fs/path quickjs-dir "qjs")))
-(def pants (str (fs/path target "release/big-boy-pants-js")))
-(def exporter (str (fs/path target "release/examples/goose_export")))
-;; The run-time compiler the Goose runner loads on its first eval
-;; (light-cljs-856; src/runtime_compiler.h).
-(def frontend-library (str (fs/path target "release/examples" (if (str/includes? (str/lower-case (System/getProperty "os.name")) "mac") "libgoose_frontend.dylib" "libgoose_frontend.so"))))
+(def exporter (str (fs/path out-dir "js-export")))
 (def goose (or (System/getenv "GOOSE") "goose"))
 
 (defn fail! [& message]
@@ -129,7 +111,7 @@
       (for [[function line] calls] {:function function :text (entry line)}))))
 
 (defn inventory []
-  (let [fixtures (fs/path rust "tests/fixtures/js")
+  (let [fixtures (fs/path root "corpus/fixtures/js")
         pants-cases (for [f (sort (fs/glob fixtures "*.js"))]
                       {:id (str "pants/" (stem f)) :path (str f)})
         module-cases (for [f (sort (concat (fs/glob (fs/path fixtures "quickjs_modules") "*.js")
@@ -166,8 +148,8 @@
              mapped (do (when-not (area-names (:area mapped)) (fail! (:id c) " has unknown area " (:area mapped)))
                         (let [origin (or (:origin mapped) (:origin c))]
                           (when-not origin (fail! (:id c) " needs an :origin in areas.edn"))
-                          (when (and (contains? mapped :pants-gap) (str/blank? (:pants-gap mapped))) (fail! (:id c) " has a :pants-gap without a reason"))
-                          (merge c (select-keys mapped [:note :pants-gap]) {:area (:area mapped) :origin origin
+                          (when (and (contains? mapped :v8-gap) (str/blank? (:v8-gap mapped))) (fail! (:id c) " has a :v8-gap without a reason"))
+                          (merge c (select-keys mapped [:note :v8-gap]) {:area (:area mapped) :origin origin
                                     :mode (or (:mode mapped) (:mode c)
                                               (if (#{:pants-authored :bbp-authored} origin) :strict :sloppy))})))
              :else (fail! "unmapped case " (:id c) ": add it to conformance/areas.edn"))))))
@@ -176,7 +158,7 @@
 (defn run-process
   "Run a command with a deadline; returns {:exit :out :err} or {:timeout true}."
   [command & {:keys [dir env]}]
-  (let [proc (p/process command (cond-> {:out :string :err :string :extra-env (merge {"BBP_FRONTEND_LIBRARY" frontend-library} env)} dir (assoc :dir (str dir))))
+  (let [proc (apply p/process (cond-> {:out :string :err :string :extra-env (merge {"TZ" "UTC"} env)} dir (assoc :dir (str dir))) command)
         result (deref proc (* 1000 (:timeout options)) ::timeout)]
     (if (= result ::timeout)
       (do (p/destroy-tree proc) (deref proc 5000 nil) {:timeout true})
@@ -203,27 +185,6 @@
         (or (str/starts-with? v "identity:") (str/starts-with? v "object:")) [:object]
         (= v "symbol") [:symbol]
         :else [:unknown v]))
-(defn rust-debug-string
-  "Unescape a Rust `Debug` string literal into UTF-16 code units."
-  [s]
-  (let [body (subs s 1 (dec (count s)))]
-    (loop [i 0 out []]
-      (if (>= i (count body)) out
-          (let [c (.charAt body i)]
-            (if (not= c \\) (recur (inc i) (conj out (int c)))
-                (let [e (.charAt body (inc i))]
-                  (case e
-                    \u (let [close (str/index-of body "}" i)
-                             cp (Long/parseLong (subs body (+ i 3) close) 16)]
-                         (recur (inc close) (into out (if (> cp 0xFFFF) (utf16 (String. (Character/toChars cp))) [cp]))))
-                    (recur (+ i 2) (conj out (int (case e \n \newline \r \return \t \tab \0 (char 0) e))))))))))))
-(defn pants-value [text]
-  (cond (str/starts-with? text "\"") [:string (rust-debug-string text)]
-        (= text "Undefined") [:undefined] (= text "Null") [:null]
-        (= text "Bool(true)") [:boolean true] (= text "Bool(false)") [:boolean false]
-        (= text "Object") [:object] (= text "Symbol") [:symbol] (= text "a string") [:string :opaque]
-        (re-matches #"-?\d+n" text) [:bigint (subs text 0 (dec (count text)))]
-        :else (try (number-value text) (catch Exception _ [:unknown text]))))
 (defn error-name
   "A thrown value from an engine's diagnostic text: an error name, an object,
   or a primitive's display text (:text)."
@@ -275,7 +236,7 @@
 })();
 ")
 
-;; QuickJS's local time zone: UTC, the Goose and Pants engines' (see Engines).
+;; QuickJS's local time zone: UTC, the Goose and V8 engines' (see Engines).
 (def quickjs-env {"TZ" "UTC"})
 (defn run-quickjs [{:keys [mode source]}]
   (if (= mode :module)
@@ -295,32 +256,19 @@
                   (not (zero? (:exit r))) {:status :thrown :value (error-name (first-line (:err r))) :detail (str "after " line ": " (first-line (:err r)))}
                   :else {:status (:status outcome) :value (canonical-value (:value outcome))}))))))
 
-(defn run-pants [{:keys [mode source]}]
-  (let [r (run-process (cond-> [pants "--host-bindings"] (= mode :sloppy) (conj "--sloppy")
-                         (= mode :module) (conj "--module") true (conj source)))]
+(defn run-v8 [{:keys [mode source]}]
+  (let [r (run-process ["node" "--expose-gc" (str (fs/path directory "v8-reference.cjs")) source (name mode)])
+        line (last (filter #(str/starts-with? % "{:status") (str/split-lines (or (:out r) ""))))
+        outcome (some-> line edn/read-string)]
     (cond (:timeout r) {:status :timeout}
-          (= 2 (:exit r)) {:status :error :detail (str "compile: " (first-line (:err r)))}
-          (str/includes? (:err r) "Possibly unhandled promise rejection")
-          {:status :rejected :detail (first-line (:err r))}
-          (= 1 (:exit r))
-          (let [message (first (str/split-lines (:err r)))
-                [_ body] (re-find #"^.*?: (.*)$" message)
-                body (or body message)
-                thrown (if-let [[_ v] (re-find #"^Thrown: uncaught exception: (.*?) \(in " body)] v body)]
-            {:status :thrown :value (error-name thrown) :detail (first-line message)})
-          (zero? (:exit r))
-          (if-let [[_ v] (some #(re-find #" completed with (.*)$" %) (reverse (str/split-lines (:out r))))]
-            {:status :returned :value (pants-value v)}
-            {:status :error :detail "no completion line"})
-          :else {:status :error :detail (str "exit " (:exit r) ": " (first-line (:err r)))})))
+          (or (not (zero? (:exit r))) (nil? outcome)) {:status :error :detail (first-line (:err r))}
+          :else {:status (:status outcome) :value (canonical-value (:value outcome))})))
 
-;; Opcode number -> the registry's `Opcode::name()`, the name the exporter's
-;; refusals use, read from rust/src/vm/instr.rs.
 (def opcode-names
-  (let [text (slurp (str (fs/path rust "src/vm/instr.rs")))
-        names (into {} (map (comp vec rest) (re-seq #"(?m)^\s+([A-Z]\w*) => \"([a-z_0-9]+)\"," text)))]
-    (into {} (for [[_ n hex] (re-seq #"(?m)^\s+([A-Z]\w*) = 0x([0-9A-Fa-f]+)," text)]
-               [(Long/parseLong hex 16) (names n n)]))))
+  (let [text (slurp (str (fs/path root "src/export_schema.goose")))
+        names (into {} (map (comp vec rest) (re-seq #"opcode::(\w+) => \"([a-z_0-9]+)\"" text)))]
+    (into {} (for [[_ n value] (re-seq #"let opcode::(\w+) = (\d+);" text)]
+               [(parse-long value) (names n n)]))))
 
 (defn run-goose [{:keys [id mode source]} runner]
   (let [image (str (fs/path out-dir "images" (str (str/replace id "/" "__") ".gsp")))
@@ -363,7 +311,7 @@
 (defn thrown-values-agree?
   "Thrown values are equal canonical values, except that an error object one
   side names matches an object the other cannot name (Goose's canonical form
-  gives objects no name), and a primitive the Pants engine shows only as text
+  gives objects no name), and a primitive a reference shows only as text
   matches a string with that text. A value nobody could read never agrees."
   [a b]
   (let [named-object? (fn [x y] (and (= :error (first x)) (= [:object] y)))
@@ -380,13 +328,13 @@
 (defn show [o] (str (name (:status o)) (when-let [v (:value o)] (str " " (pr-str v))) (when-let [d (:detail o)] (str " (" d ")"))))
 
 (defn score [c g pa qj]
-  (let [timeouts (keep (fn [[engine o]] (when (= :timeout (:status o)) engine)) [["goose" g] ["pants" pa] ["quickjs" qj]])]
+  (let [timeouts (keep (fn [[engine o]] (when (= :timeout (:status o)) engine)) [["goose" g] ["v8" pa] ["quickjs" qj]])]
     (cond
       (seq timeouts) {:result :fail :reason (str "timeout after " (:timeout options) " s on " (str/join ", " timeouts))}
-      (and (not (:pants-gap c)) (not (outcomes-agree? pa qj)))
-      {:result :disagreement :reason (str "pants " (show pa) "; quickjs " (show qj))}
+      (and (not (:v8-gap c)) (not (outcomes-agree? pa qj)))
+      {:result :disagreement :reason (str "v8 " (show pa) "; quickjs " (show qj))}
       (= :unsupported (:status g)) {:result :unsupported :reason (str (name (:stage g)) ": " (:fault g))}
-      ;; QuickJS's value is canonical; the Pants engine's agrees with it.
+      ;; QuickJS's value is canonical; V8 agrees unless recorded otherwise.
       (outcomes-agree? qj g) {:result :pass}
       :else {:result :fail :reason (str "expected " (show qj) "; goose " (show g) (when (:fault g) (str " " (:fault g))))})))
 
@@ -406,8 +354,8 @@
   (assert (= :fail (:result (score nil (ret [:undefined]) {:status :timeout} {:status :timeout}))))
   (assert (= :fail (:result (score nil (thr (n "9")) (thr (n "7")) (thr (n "7"))))))
   (assert (= :disagreement (:result (score nil (ret (n "1")) (ret (n "1")) (ret (n "2"))))))
-  (assert (= :pass (:result (score {:pants-gap "r"} (ret (n "2")) (thr [:error "TypeError"]) (ret (n "2"))))))
-  (assert (= :fail (:result (score {:pants-gap "r"} (ret (n "1")) (ret (n "1")) (ret (n "2"))))))
+  (assert (= :pass (:result (score {:v8-gap "r"} (ret (n "2")) (thr [:error "TypeError"]) (ret (n "2"))))))
+  (assert (= :fail (:result (score {:v8-gap "r"} (ret (n "1")) (ret (n "1")) (ret (n "2"))))))
   (assert (= :pass (:result (score nil (ret (n "27.5")) (ret (n "27.5")) (ret (n "27.5")))))))
 
 (defn run-case [c runner]
@@ -415,11 +363,11 @@
                  (let [f (fs/path out-dir "cases" (str (str/replace (:id c) "/" "__") ".js"))] (spit (str f) (:text c)) (str f))
                  (:path c))
         c (assoc c :source source)
-        g (run-goose c runner) pa (run-pants c) qj (run-quickjs c)]
+        g (run-goose c runner) pa (run-v8 c) qj (run-quickjs c)]
     (merge {:case (:id c) :area (:area c) :origin (:origin c) :mode (:mode c)
-            :goose (dissoc g :stack-stats :heap) :pants pa :quickjs qj}
+            :goose (dissoc g :stack-stats :heap) :v8 pa :quickjs qj}
            (when (:label c) {:label (:label c)})
-           (when (:pants-gap c) {:pants-gap (:pants-gap c)})
+           (when (:v8-gap c) {:v8-gap (:v8-gap c)})
            (when (:stack-stats g) {:stack-stats (:stack-stats g)})
            (when (:heap g) {:heap (:heap g)})
            (score c g pa qj))))
@@ -452,14 +400,14 @@
 (fs/create-dirs (fs/path out-dir "images")) (fs/create-dirs (fs/path out-dir "cases"))
 (spit (str (fs/path out-dir "quickjs-driver.js")) quickjs-driver)
 (when-not (:no-build options)
-  (shell! "cargo" "build" "--locked" "--release" "-p" "big-boy-pants-js" "--bin" "big-boy-pants-js" "--example" "goose_export" "--example" "goose_frontend")
+  (shell! goose "build" (str (fs/path root "src/js_export.goose")) "-o" exporter)
   (let [program (str (fs/path root "src/conformance.goose"))]
     (shell! goose "format" "--check" program)
     (apply shell! goose "build" program (concat (when (:stack-stats options) ["-DGS_STACK_STATS=1"]) ["-o" runner])))
   (when-not (fs/exists? qjs)
     (println "+ make qjs in" (str quickjs-dir)) (flush)
     (p/shell {:dir (str quickjs-dir)} "make" "qjs")))
-(doseq [tool [qjs pants exporter runner frontend-library]] (when-not (fs/exists? tool) (fail! "missing tool " tool " (run without --no-build)")))
+(doseq [tool [qjs exporter runner]] (when-not (fs/exists? tool) (fail! "missing tool " tool " (run without --no-build)")))
 
 (def rows
   (let [pool (Executors/newFixedThreadPool (:jobs options))
@@ -478,7 +426,7 @@
 (fs/create-dirs out-dir)
 (spit (str (fs/path out-dir "ledger.edn"))
       (with-out-str (println ";; Generated by crates/big-boy-pants-js/scripts/conformance.bb; one row per case.")
-        (pprint/pprint (mapv #(select-keys % [:case :area :origin :mode :label :pants-gap :result :reason :goose :pants :quickjs :stack-stats :heap]) rows))))
+        (pprint/pprint (mapv #(select-keys % [:case :area :origin :mode :label :v8-gap :result :reason :goose :v8 :quickjs :stack-stats :heap]) rows))))
 
 (def columns [:pass :fail :unsupported :disagreement :excluded])
 (defn table [title key-fn]

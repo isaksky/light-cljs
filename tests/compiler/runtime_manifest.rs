@@ -289,6 +289,7 @@ fn units_concatenate_back_to_the_annotated_file_and_the_embedded_runtime() {
             "readerViews",
             "environmentExtensions",
             "interpreterDispatch",
+            "compilerChunks", "compilerFolds", "environmentRows", "bridgeValue",
             "namespaceLog",
         ]
         .iter()
@@ -302,6 +303,7 @@ fn units_concatenate_back_to_the_annotated_file_and_the_embedded_runtime() {
         "readerViews",
         "environmentExtensions",
         "interpreterDispatch",
+        "compilerChunks", "compilerFolds", "environmentRows", "bridgeValue",
         "namespaceLog",
     ] {
         assert!(
@@ -336,6 +338,8 @@ fn units_concatenate_back_to_the_annotated_file_and_the_embedded_runtime() {
         .split_inclusive('\n')
         .filter(|line| !hook(line))
         .collect::<String>()
+        .replace(" compiledCall, compiledFold, compiledNumeric, compiledRange, compiledMapStep, compiledZipmap,", "")
+        .replace("(bridgeBrand || stamped(v))", "stamped(v)")
         .replace("stamp(this);", "/*@brand*/")
         .replace(STAMPED_TEST, STAMPED_MARKER)
         .replace(EXCEPTION_MESSAGE_RECORD, EXCEPTION_MESSAGE_MARKER)

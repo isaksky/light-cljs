@@ -805,7 +805,7 @@ impl EvalSession {
         self.engine.bind("loadFile", value, true)?;
         self.engine.release(value)?;
         let print = self.options.print.clone();
-        for (name, kind) in [
+        let settings = [
             ("printReadably", DatumKind::Boolean(print.readably)),
             ("printNewline", DatumKind::Boolean(print.newline)),
             ("printMeta", DatumKind::Boolean(print.meta)),
@@ -827,10 +827,11 @@ impl EvalSession {
                     .level
                     .map_or(DatumKind::Nil, |n| DatumKind::Double(n as f64)),
             ),
-        ] {
-            let value = self.value(&Datum::new(kind))?;
-            self.engine.bind(name, value, true)?;
-            self.release(value)?;
+        ]
+        .map(|(name, kind)| (name, Datum::new(kind)));
+        {
+            let _operation = self.begin()?;
+            self.engine.bind_core_data(&settings)?;
         }
 
         let mut sinks = [None, None];

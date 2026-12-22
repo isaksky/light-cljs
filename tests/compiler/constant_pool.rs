@@ -15,7 +15,7 @@ use light_cljs::{
     ApplicationOptions, ConstantPool, OptimizationLevel, Program, analyze, parse,
     prepare_application,
 };
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::{EvalOptions, EvalSession};
 
 fn program(source: &str) -> Program {
@@ -181,7 +181,7 @@ fn empty_literals_read_the_runtime_singletons_at_every_level() {
             .all(|line| !line.contains("EMPTY"))
     );
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let mut session = EvalSession::new(EvalOptions::default()).unwrap();
         let value = session

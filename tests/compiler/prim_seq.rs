@@ -1,5 +1,5 @@
 //! Public prim-seq fixed arities execute in both isolated compiler phases.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{
     MacroHost, analyze_with_macros, emitter::emit_js_unit, evaluator::RUNTIME_SOURCE, parse,
@@ -12,7 +12,7 @@ use std::{
 fn both(host: &mut MacroHost, source: &str, expected: &str) {
     let program = analyze_with_macros(source, &parse(source).unwrap(), host)
         .unwrap_or_else(|error| panic!("{source}: {error}"));
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(

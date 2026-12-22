@@ -1,5 +1,5 @@
 //! Scoped real goog delegation and exact upstream Error->map source providers.
-#![cfg(light_v8)]
+#![cfg(light_native)]
 
 use light_cljs::MacroHost;
 use std::io::Write;

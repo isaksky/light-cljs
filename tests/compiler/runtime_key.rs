@@ -514,7 +514,7 @@ fn compile_time_runtime_loads_keep_their_own_brands() {
     let expected = format!(
         r#"[{{"kind":"vector","items":[1,2]}},null,{{"kind":"vector","items":[1,2]}},null,"encoded vector","{rejected}","encoded vector","{rejected}",2,2,"[1 2]"]"#
     );
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 

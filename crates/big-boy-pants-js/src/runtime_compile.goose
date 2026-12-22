@@ -1,43 +1,14 @@
 import std;
 import .program;
+import .js_lower;
+import .regexp_compile;
 import .source_vm;
 import .realm;
 
 namespace source;
 
-// Run-time compilation (light-cljs-856; docs/javascript-coverage.md,
-// decision 1, "Run-time compilation"). JavaScript a job hands the VM as a
-// string, an indirect eval's script here and later the Function
-// constructor's source (light-cljs-857) and a direct eval's (light-cljs-858),
-// goes through bbp's Rust frontend and Goose exporter, the same compiler
-// that made the job's image: runtime_compiler.h opens it in this process on
-// the first call and compiles on a helper thread with the frontend's 2 MiB
-// stack. What comes back is bytes: a GSP image this module validates
-// (program::install) and decodes (load) before any of it runs, exactly as a
-// loaded program, then appends to the job's code (append_code) as job rows
-// above the image's functions. The worker's reset cuts them away with every
-// other row the job added (snapshot::truncate, decision 3); a saved
-// continuation and a captured snapshot carry them, since a snapshot holds the
-// whole code tables (snapshot::capture), and so does a callable publication's
-// code suffix (callable.goose).
-//
-// compile_runtime's statuses (runtime_compiler.h): runtime_status::Image,
-// the image in `out`; SyntaxError, the frontend's message in `out` (UTF-8);
-// Refused, the frontend refused the request (`out` says why); Unavailable,
-// the library could not be loaded (`out` says why).
-extern fn compile_runtime(out: u8[>..]&, units: const u16&, count: i64, mode: i32, strict: bool, parameter_units: i64, site: const u8&, site_len: i64, line: i64&, column: i64&) -> i32 = "goose_runtime_compile";
-let runtime_mode::IndirectEval: i32 = 0;
-let runtime_mode::DynamicFunction: i32 = 1;
-let runtime_mode::DirectEval: i32 = 2;
-// A regular expression (light-cljs-932, compile_pattern): the units are
-// the flags', `parameter_units` of them, then the pattern's; the answer is
-// a regular-expression section of one program (program::PatternLayout).
-let runtime_mode::Pattern: i32 = 3;
-let runtime_status::Image: i32 = 0;
-let runtime_status::SyntaxError: i32 = 1;
-let runtime_status::Refused: i32 = 2;
-let runtime_status::Unavailable: i32 = 3;
-
+// The frontend runs inside the job. All scratch storage belongs to the
+// call and only a validated immutable image joins the job's code tables.
 // A run-time compilation the VM cannot complete fails UnsupportedOperand by
 // name: what was compiled, then why.
 fn runtime_unsupported(job: Job&, what: const u8[:], why: const u8[:]) -> i64 {
@@ -48,37 +19,30 @@ fn runtime_unsupported(job: Job&, what: const u8[:], why: const u8[:]) -> i64 {
     if job.heap.fault == Fault.None { job.heap.fault = Fault.UnsupportedOperand; }
     return -1;
 }
-// Compile the UTF-16 source `units` in `mode` (runtime_mode::) and append
+// Compile the UTF-16 source `units` in `mode` (js::Mode.) and append
 // its functions to the job's code: the new root function's ID, or -1 with
 // the heap's fault set. A compile error is a catchable SyntaxError with the
 // frontend's message. The rows count against Limits.code (a MemoryLimit),
 // and the source and the instructions against the work budget. `what` names
 // the operation in a failure (`eval`). `site` is a direct eval's opaque site
-// record (runtime_mode::DirectEval; Code.sites), empty for the other modes.
-fn compile_code(job: Job&, what: const u8[:], units: const u16[:], mode: i32, strict: bool, parameter_units: i64, site: const u8[:] = []) -> i64 {
+// record (js::Mode.DirectEval; Code.sites), empty for the other modes.
+fn compile_code(job: Job&, what: const u8[:], units: const u16[:], mode: js::Mode, strict: bool, parameter_units: i64, site: const u8[:] = []) -> i64 {
     let heap .= job.heap;
     let code = job.writable_code;
     if code == null { return runtime_unsupported(job, what, "the job's code is not writable here"); }
     if !charge(heap, units.len + 1) { return -1; }
-    // The boundary takes a reference to the first unit: an empty source
-    // passes a placeholder and a count of 0.
-    var padded: u16[>..] = []; padded.append(units); if padded.len == 0 { padded.push(0); }
-    var record: u8[>..]  = []; record.append(site); if record.len == 0 { record.push(0); }
-    var out:    u8[>..]  = []; var line: i64 = 0; var column: i64 = 0;
-    let status = compile_runtime(out, padded[0], units.len, mode, strict, parameter_units, record[0], site.len, line, column);
-    if status == runtime_status::SyntaxError {
+    var out: u8[>..] = [];
+    let compiled, refused = js::compile_runtime(out, units, mode, strict, parameter_units, site);
+    if refused { return runtime_unsupported(job, what, out); }
+    if !compiled {
         job.detail.clear();
         if !append_utf8(job.detail, out) { for c in "invalid source" { job.detail.push(c); } }
         heap.fault = Fault.SyntaxError; return -1;
     }
-    if status != runtime_status::Image { return runtime_unsupported(job, what, out); }
     // Never run unvalidated bytes: the image passes program::validate and
     // load's flow checks, as a loaded program does, before it joins the code.
-    var image = program::Image {};
-    let failure = program::install(image, out);
-    if failure != program::Error.None { var why: u8[>..] = []; format(why, "the run-time compiler's image fails validation (", failure, ")"); return runtime_unsupported(job, what, why); }
     var part = Code {};
-    if !load(part, image) { var why: u8[>..] = []; format(why, "the run-time compiler's image fails its flow check (", part.error, ")"); return runtime_unsupported(job, what, why); }
+    if !load_bytes(part, out) { var why: u8[>..] = []; format(why, "the run-time compiler's image fails its flow check (", part.error, ")"); return runtime_unsupported(job, what, why); }
     // Its regular-expression programs' rows count as its instructions do
     // (light-cljs-932).
     let rows = part.ops.len + part.pattern_ops.len;
@@ -101,14 +65,13 @@ fn compile_code(job: Job&, what: const u8[:], units: const u16[:], mode: i32, st
     let first = code.constants.len;
     let root = append_code(code, part);
     for c in code.constants[first..] {
-        var value = c;
-        if c.is_string() { value = string(heap, code_chars(code, c)); }
+        let value = install_constant(heap, code, c);
         if heap.fault != Fault.None { return -1; }
         add_constants(heap, [value]);
     }
     // Eval code's var and function declarations make configurable global
     // properties (global_op): the root knows it is eval code.
-    code.functions[root].eval = mode != runtime_mode::DynamicFunction;
+    code.functions[root].eval = mode != js::Mode.DynamicFunction;
     job.compiled_ops += rows;
     return root;
 }
@@ -116,7 +79,7 @@ fn compile_code(job: Job&, what: const u8[:], units: const u16[:], mode: i32, st
 // regexp_object.goose), both strings, and append its program to the job's
 // code: its row in Code.patterns, or -1 with the heap's fault set. The run-time
 // compiler parses the flags and the pattern and compiles the matcher
-// program (runtime_mode::Pattern); its section is validated
+// program (js::Mode.Pattern); its section is validated
 // (program::validate_patterns) before any row joins the code. A failure is
 // the program's (regexp_object.goose pattern_failure): invalid flags or
 // pattern a SyntaxError with the parser's message. The program's op rows
@@ -131,6 +94,26 @@ fn compile_pattern(job: Job&, pattern: Value, flags: Value) -> i64 {
     let flag_units = units.len; append_utf16(job.heap, pattern, units);
     return compile_units(job, units, flag_units);
 }
+// Reuse only the immutable matcher. Each constructor still allocates an
+// independent RegExp, with its own lastIndex, prototype and source. Keep
+// keys outside movable JS storage. Bounds on key length, probes and total
+// text keep a series of distinct dynamic patterns from growing the index
+// without limit. A miss compiles and validates exactly as usual.
+fn pattern_slot(heap: Heap&, units: const u16[:], flags: i64) -> i64 {
+    if units.len > 16384 { return -1; }
+    if heap.pattern_cache.len == 0 { heap.pattern_cache.resize(2048, PatternSite {}); }
+    var h: u32 = 2166136261 ^ (flags as u32);
+    for u in units { h = (h ^ u) * 16777619; }
+    var at: i64 = h & (heap.pattern_cache.len - 1);
+    for _ in 16 {
+        let key = heap.pattern_cache[at];
+        if key.row == 0 { return if heap.pattern_chars.len + units.len <= 262144 { at } else { -1 }; }
+        if key.flags == flags && key.length == units.len &&
+           heap.pattern_chars[key.offset..(key.offset + key.length)] == units { return at; }
+        at = (at + 1) & (heap.pattern_cache.len - 1);
+    }
+    return -1;
+}
 // compile_pattern of the flags' units and the pattern's, the first
 // `flag_units` of `units` the flags' (a compiler regex literal's,
 // form_bridge.goose compile_literals, light-cljs-935).
@@ -139,11 +122,12 @@ fn compile_units(job: Job&, units: u16[>..]&, flag_units: i64) -> i64 {
     let code = job.writable_code;
     if code == null { return runtime_unsupported(job, "RegExp", "the job's code is not writable here"); }
     if !charge(heap, units.len + 1) { return -1; }
-    let count = units.len; if units.len == 0 { units.push(0); }
-    var record: u8[>..] = [0];
-    var out:    u8[>..] = []; var line: i64 = 0; var column: i64 = 0;
-    let status = compile_runtime(out, units[0], count, runtime_mode::Pattern, false, flag_units, record[0], 0, line, column);
-    if status != runtime_status::Image { return runtime_unsupported(job, "RegExp", out); }
+    let cache = if job.inline_calls { pattern_slot(heap, units, flag_units) } else { -1 };
+    if cache >= 0 && heap.pattern_cache[cache].row != 0 {
+        return heap.pattern_cache[cache].row - 1;
+    }
+    var out: u8[>..] = [];
+    regexp::compile_runtime(out, units[flag_units..], units[..flag_units]);
     let pl = program::pattern_layout(out, 0);
     let failure = program::validate_patterns(out, pl, 0, false);
     if failure != program::Error.None { var why: u8[>..] = []; format(why, "the run-time compiler's pattern fails validation (", failure, ")"); return runtime_unsupported(job, "RegExp", why); }
@@ -163,6 +147,11 @@ fn compile_units(job: Job&, units: u16[>..]&, flag_units: i64) -> i64 {
     for i in p.unit_count { code.units.push(program::unit(out, pl.units, i) as u16); }
     p.op = code.ops.len as u32; p.literal = false; p.start = start as u32; p.units = text as u32;
     code.patterns.push(p);
+    if cache >= 0 {
+        heap.pattern_cache[cache] = PatternSite { row: code.patterns.len as u32, flags: flag_units as u32,
+            offset: heap.pattern_chars.len as u32, length: units.len as u32 };
+        heap.pattern_chars.append(units);
+    }
     job.compiled_ops += rows;
     return code.patterns.len - 1;
 }
@@ -180,7 +169,7 @@ fn start_indirect_eval(job: Job&, args: const Value[:], base: i64) {
     let x = arg(args, 0);
     if !x.is_string() { job.operands.resize(base); job.operands.push(x); return; }
     let units = utf16(heap, x);
-    let root = compile_code(job, "eval", units, runtime_mode::IndirectEval, false, 0);
+    let root = compile_code(job, "eval", units, js::Mode.IndirectEval, false, 0);
     if root < 0 { return; }
     let entry = closure(heap, root, []);
     if heap.fault != Fault.None { return; }
@@ -200,8 +189,7 @@ fn start_indirect_eval(job: Job&, args: const Value[:], base: i64) {
 // whose captures are the site's sources read from this frame now, in its
 // capture order: a local or the closure's capture (a binding cell is the
 // cell itself, so eval code shares the caller's variable), the running
-// function, the frame's receiver (eval code checks a sloppy caller's with
-// SloppyThis), the global object, new.target. Sloppy eval code declares its
+// function, the frame's bound receiver, the global object, new.target. Sloppy eval code declares its
 // `var` and function bindings through the caller's variable environment, a
 // binding cell among those captures (light-cljs-855), or as configurable
 // globals at script level (global_op with Function.eval). The closure runs
@@ -233,8 +221,8 @@ fn start_direct_eval(job: Job&, top: i64, at: i64, argc: i64, method: bool) {
             // frame, as This boxes it (OrdinaryCallBindThis), so eval code
             // and the caller read the one wrapper.
             var receiver = frame.receiver;
-            if !heap.code.functions[frame.function].strict && !receiver.is_object() && !receiver.is_undefined() && !receiver.is_null() {
-                receiver = to_object(job, receiver);
+            if !heap.code.functions[frame.function].strict && !receiver.is_object() {
+                receiver = if receiver.is_null() || receiver.is_undefined() { heap.global } else { to_object(job, receiver) };
                 if heap.fault != Fault.None { return; }
                 job.frames[top].receiver = receiver;
             }
@@ -245,7 +233,7 @@ fn start_direct_eval(job: Job&, top: i64, at: i64, argc: i64, method: bool) {
     }
     var record: u8[>..] = []; record.append(heap.code.site_records[site.record..(site.record + site.length)]);
     let units = utf16(heap, x);
-    let root = compile_code(job, "eval", units, runtime_mode::DirectEval, false, 0, record);
+    let root = compile_code(job, "eval", units, js::Mode.DirectEval, false, 0, record);
     if root < 0 { return; }
     if heap.code.functions[root].captures != captures.len { runtime_unsupported(job, "eval", "the compiled eval code's captures differ from its site's sources"); return; }
     let entry = closure(heap, root, captures);
@@ -332,7 +320,7 @@ fn dynamic_function_step(job: Job&, frame: Frame) {
     for c in " {\n" { units.push(c); }
     if n > 0 { append_utf16(heap, job.operands[base + n - 1], units); }
     for c in "\n}" { units.push(c); }
-    let root = compile_code(job, "Function", units, runtime_mode::DynamicFunction, false, parameter_units);
+    let root = compile_code(job, "Function", units, js::Mode.DynamicFunction, false, parameter_units);
     if root < 0 { return; }
     let f = closure(heap, root, []);
     if heap.fault != Fault.None { return; }

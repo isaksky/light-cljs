@@ -173,7 +173,13 @@ let plan::StringPosition: u8 = 13;
 let plan::StringRange: u8 = 14;
 let plan::StringConcat: u8 = 15;
 let plan::StringAttribute: u8 = 16;
-let PLANS: Plan[17] = [
+let plan::BigInt: u8 = 17;
+let plan::BigWidth: u8 = 18;
+let plan::BigRadix: u8 = 19;
+let plan::BinaryView: u8 = 20;
+let plan::TypedSet: u8 = 21;
+let plan::BinaryBig: u8 = 22;
+let PLANS: Plan[23] = [
     Plan { this_step: ThisStep.None, steps: [Step.None, Step.None, Step.None, Step.None], rest: Step.None, construct: false },
     Plan { this_step: ThisStep.None, steps: [Step.Numeric, Step.None, Step.None, Step.None], rest: Step.None, construct: true },
     Plan { this_step: ThisStep.None, steps: [Step.String, Step.None, Step.None, Step.None], rest: Step.None, construct: true },
@@ -191,6 +197,12 @@ let PLANS: Plan[17] = [
     Plan { this_step: ThisStep.String, steps: [Step.Integer, Step.Integer, Step.None, Step.None], rest: Step.None, construct: false },
     Plan { this_step: ThisStep.String, steps: [Step.String, Step.String, Step.String, Step.String], rest: Step.String, construct: false },
     Plan { this_step: ThisStep.String, steps: [Step.String, Step.None, Step.None, Step.None], rest: Step.None, construct: false },
+    Plan { this_step: ThisStep.None, steps: [Step.Numeric, Step.None, Step.None, Step.None], rest: Step.None, construct: false },
+    Plan { this_step: ThisStep.None, steps: [Step.Number, Step.Numeric, Step.None, Step.None], rest: Step.None, construct: false },
+    Plan { this_step: ThisStep.None, steps: [Step.Integer, Step.None, Step.None, Step.None], rest: Step.None, construct: false },
+    Plan { this_step: ThisStep.None, steps: [Step.None, Step.Number, Step.Number, Step.None], rest: Step.None, construct: true },
+    Plan { this_step: ThisStep.None, steps: [Step.None, Step.Number, Step.None, Step.None], rest: Step.None, construct: false },
+    Plan { this_step: ThisStep.None, steps: [Step.Number, Step.Numeric, Step.None, Step.None], rest: Step.None, construct: false },
 ];
 inline fn step_at(p: const Plan&, i: i64) -> Step { return if i < p.steps.len { p.steps[i] } else { p.rest }; }
 // The plan row of built-in function object f.
@@ -202,7 +214,9 @@ fn coerces(heap: const Heap&, f: Value, receiver: Value, args: const Value[:], c
     if !f.is_object() || f.id() >= heap.nodes.len || node(heap, f.id()).kind != node_kind::Builtin { return false; }
     let p = plan_of(heap, f);
     if p == plan::None { return false; }
+    if p == plan::BinaryView && (!constructing || args.len == 0 || !args[0].is_object() || node(heap, args[0].id()).kind != node_kind::ArrayBuffer) { return false; }
     let plan .= PLANS[p];
+    if p == plan::BigRadix && !receiver.is_bigint() && !(receiver.is_object() && node(heap, receiver.id()).kind == node_kind::Wrapper && node(heap, receiver.id()).value.is_bigint()) { return false; }
     if constructing && !plan.construct { return false; }
     if plan.this_step == ThisStep.String && convertible(heap, receiver) { return true; }
     for v, i in args { if step_at(plan, i) != Step.None && convertible(heap, v) { return true; } }
@@ -222,7 +236,7 @@ fn start_coerce(job: Job&, f: Value, receiver: Value, args: const Value[:], base
 }
 // Whether the conversion of planned primitive v under `step` throws (the
 // body then throws it): a symbol's ToNumber or ToString, a BigInt's.
-inline fn conversion_throws(step: Step, v: Value) -> bool { return step != Step.Numeric && (v.is_symbol() || v.is_bigint()); }
+inline fn conversion_throws(step: Step, v: Value) -> bool { return step != Step.Numeric && (v.is_symbol() || step != Step.String && v.is_bigint()); }
 // One step of the Coerce frame at the top (see above).
 fn coerce_step(job: Job&, frame: Frame, b: Builtin, constructing: bool) {
     let heap .= job.heap; let at = job.frames.len - 1;
@@ -236,10 +250,18 @@ fn coerce_step(job: Job&, frame: Frame, b: Builtin, constructing: bool) {
         if i == 0 {
             if plan.this_step == ThisStep.Number && wrapper_type(if v.is_object() && node(heap, v.id()).kind == node_kind::Wrapper { node(heap, v.id()).value } else { v }) != 0 { break; }
             if plan.this_step == ThisStep.String {
-                if v.tag() <= value_tag::Null || v.is_symbol() || v.is_bigint() { break; }
+                if v.tag() <= value_tag::Null || v.is_symbol() { break; }
                 if convertible(heap, v) { job.frames[at].index = i; start_convert(job, Hint.String, true, 1, job.operands.len - slot); return; }
             }
         } else {
+            // ToIndex of the width precedes ToBigInt of the second
+            // argument, even if the latter has observable conversion hooks.
+            if i == 2 && (b == Builtin.BigIntAsIntN || b == Builtin.BigIntAsUintN) {
+                let width = primitive_number(job, b, job.operands[base + 1]);
+                if heap.fault != Fault.None { return; }
+                if trunc(width) < 0 || trunc(width) > 9007199254740991.0 { break; }
+                job.operands[base + 1] = number(width);
+            }
             let step = step_at(plan, i - 1);
             if step != Step.None {
                 if convertible(heap, v) { job.frames[at].index = i; start_convert(job, if step == Step.String { Hint.String } else { Hint.Number }, step != Step.Numeric, 1, job.operands.len - slot); return; }

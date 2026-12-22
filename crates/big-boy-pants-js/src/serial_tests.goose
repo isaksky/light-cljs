@@ -2328,7 +2328,7 @@ thread_fn to_object_opcode(which: i64) {
     defer { heap_program::finish(); }
     var synthetic = source::Code {};
     synthetic.functions.push(source::Function { start: 0, count: 3, constants: 0, children: 0, params: 1, locals: 1, captures: 0, strict: true });
-    for op, i in [opcode::GetLocal, opcode::ToObject, opcode::Return] { synthetic.ops.push(source::Op { code: op, arg: 0, offset: [0, 3, 4][i], start: 0, end: 0, depth: [0, 1, 1][i] }); }
+    for op, i in [opcode::GetLocal, opcode::ToObject, opcode::Return] { synthetic.ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); }
     synthetic.valid = true;
     var code = source::Code {}; let f = source::append_code(code, synthetic);
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
@@ -2357,7 +2357,7 @@ thread_fn environment_opcodes(cell: bool, which: i64) {
     var synthetic = source::Code {};
     synthetic.functions.push(source::Function { start: 0, count: 3, constants: 0, children: 0, params: 1, locals: 1, captures: 0, strict: true });
     let test = if cell { opcode::IsCell } else { opcode::IsObject };
-    for op, i in [opcode::GetLocal, test, opcode::Return] { synthetic.ops.push(source::Op { code: op, arg: 0, offset: [0, 3, 4][i], start: 0, end: 0, depth: [0, 1, 1][i] }); }
+    for op, i in [opcode::GetLocal, test, opcode::Return] { synthetic.ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); }
     synthetic.valid = true;
     var code = source::Code {}; let f = source::append_code(code, synthetic);
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
@@ -3041,7 +3041,7 @@ fn direct_eval_decode(bytes: const u8[:]) {
     assert(marked == 1);
     for n in [opcode::Call, opcode::CallMethod, opcode::CallSpread, opcode::CallMethodSpread] {
         for flag in [false, true] {
-            let ins = source::instruction(source::Op { code: n, arg: 0, offset: 0, start: 0, end: 0, direct_eval: flag });
+            let ins = source::instruction(source::Op { code: n as u8, direct_eval: flag, arg: 0, offset: 0, start: 0, end: 0 });
             let ok = match ins {
                 DirectEval d => flag && d.method == (n == opcode::CallMethod || n == opcode::CallMethodSpread) && d.spread == (n == opcode::CallSpread || n == opcode::CallMethodSpread),
                 Call => !flag && n == opcode::Call, CallMethod => !flag && n == opcode::CallMethod, CallSpread s => !flag && (n == opcode::CallSpread || n == opcode::CallMethodSpread) && s.method == (n == opcode::CallMethodSpread),

@@ -990,6 +990,8 @@ pub fn prepare_owned_application_with_slots(
             slots,
         );
         let inference = Inference::new_with_slots(&prepared.program, facts, &closed, slots);
+        // The following passes allocate their own per-expression tables.
+        drop(closed);
         prepared.stats.typed_parameters = inference.typed_parameters();
         // Rapid type analysis (Phase 2 step 4) drops the methods no instance
         // can run, the types nothing instantiates and the definitions only those
@@ -1013,6 +1015,7 @@ pub fn prepare_owned_application_with_slots(
         prepared.lean_multi = analysis.lean_multimethods();
         prepared.keeps_full_filter = analysis.keeps_full_filter();
         prepared.keeps_full_remove = analysis.keeps_full_remove();
+        drop(analysis);
         prepared.stats.removed_definitions += rewrite.removed_definitions;
         prepared.stats.uninstantiated_types = rewrite.uninstantiated_types;
         prepared.stats.dropped_methods = rewrite.dropped_methods;

@@ -2731,7 +2731,7 @@ fn cache_lookup_respects_two_cpu_slots() {
     }
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn batched_cache_decode_cancellation_stops_the_build() {
     use light_cljs::analyzer::AnalysisOptions;

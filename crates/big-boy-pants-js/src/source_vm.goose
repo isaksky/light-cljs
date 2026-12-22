@@ -11,7 +11,17 @@ import .iterators;
 import .proxy;
 import .cells;
 import .continuations;
+import .promises;
 import .number_text;
+import .bigint;
+import .buffers;
+import .numeric_loop;
+import .recursive_calls;
+import .service_code;
+import .numeric_calls;
+import .property_cache;
+import .construct_cache;
+import .compiler_intrinsics;
 import .reclaim;
 import .function_calls;
 import .runtime_compile;
@@ -29,6 +39,7 @@ import .regexp_object;
 import .collections;
 import .string_methods;
 import .date;
+import .json;
 
 namespace source;
 
@@ -44,9 +55,9 @@ var next_identity: i64 = 1;
 // the only thing its links count from, so a copied image needs no
 // relocation. Symbol keeps a well-known symbol index below symbol_floor()
 // or, at and above it, a symbol row (node_kind::JsSymbol, light-cljs-885);
-// BigInt keeps no payload (constants only: `Const` fails Unsupported on
-// it). Empty marks an array
-// hole; it never leaves an array run (`valid` refuses it elsewhere). As an
+// BigInt names an immutable sign and magnitude run (bigint.goose).
+// Empty marks a hole or a deferred arguments local. It never leaves
+// internal storage as a JavaScript value. As an
 // object header's prototype, Empty stands for the realm's %Object.prototype%,
 // which does not exist yet (light-cljs-787; see Node). Accessor is internal
 // too: an accessor property's slot, naming its row of `heap.accessors`; it
@@ -137,10 +148,15 @@ inline fn object(row: i64) -> Value { return Value.Object { o: row as u32 }; }
 // past this one's end, fails here with the table's name. The explicit check
 // is what Goose's bounds check would do, so the read itself keeps none.
 // Readers take a const heap; *_mut and set_* write.
-checkfree inline fn node(heap: const Heap&, o: i64) -> const Node& { if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } return heap.nodes[o]; }
+// Pass a single descriptor through the hottest VM paths. A returned
+// root reference keeps its address. Otherwise Goose can expand a heap
+// or job into dozens of C arguments at each non-inlined call site.
+inline fn heap_view(h: const Heap&) -> const Heap& { return h; }
+inline fn owner_ref<T>(owner: T&) -> T& { return owner; }
+checkfree inline fn node(h: const Heap&, o: i64) -> const Node& { let heap .= heap_view(h); if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } return heap.nodes[o]; }
 inline fn node_mut(heap: Heap&, o: i64) -> Node& { if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } return heap.nodes[o]; }
 fn set_node(heap: Heap&, o: i64, n: Node) { if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } heap.nodes[o] = n; }
-checkfree inline fn slot(heap: const Heap&, row: i64) -> Value { if row < 0 || row >= heap.values.len { abort("row is not in table values"); } return heap.values[row]; }
+checkfree inline fn slot(h: const Heap&, row: i64) -> Value { let heap .= heap_view(h); if row < 0 || row >= heap.values.len { abort("row is not in table values"); } return heap.values[row]; }
 inline fn set_slot(heap: Heap&, row: i64, v: Value) { if row < 0 || row >= heap.values.len { abort("row is not in table values"); } heap.values[row] = v; }
 fn run(heap: const Heap&, start: i64, count: i64) -> const Value[:] { if start < 0 || count < 0 || start > heap.values.len || count > heap.values.len - start { abort("run is not in table values"); } return heap.values[start..(start + count)]; }
 checkfree fn property_row(heap: const Heap&, row: i64) -> const Property& { if row < 0 || row >= heap.properties.len { abort("row is not in table properties"); } return heap.properties[row]; }
@@ -203,7 +219,10 @@ fn plain_bytes(n: Node, out: u8[>..]&) {
 }
 let native_code_base::CollectionForEach = -15001;
 let native_code_base::Date = -16001;
-fn native_code(n: Native) -> i64 { return match n { None => 0, Mapv => 1, MapSeq => 2, Setter => 4, CopyData => 5, Convert c => 3 + (match c.hint { Default => 0, Number => 1, String => 2 }) * 8 + (if c.finish { 4 } else { 0 }) + (c.count as i64) * 32 + (c.method as i64) * 1024, ArrayCallbacks a => -1 - (code(a.which) as i64), Swap s => -1001 - (code(s.which) as i64), Force x => -2001 - (code(x.which) as i64), Resume r => 3001 + (r.kind as i64), HasInstance => 6, ArrayMethod m => -3001 - (code(m.which) as i64), GetIterator => 7, BuiltinIterator m => -4001 - (code(m.which) as i64), ForIn => 8, Proxy p => 5001 + (p.method as i64), Forward w => 6001 + (if w.construct { 1 } else { 0 }), Bind => 7001, FunctionText => 8001, DynamicFunction => 9001, ErrorConstruct e => -5001 - (code(e.which) as i64), ErrorText => -6001, Descriptor d => -7001 - (code(d.which) as i64), Statics s => -8001 - (code(s.which) as i64), Construct => 10001, Coerce c => -9001 - (code(c.which) as i64) * 2 - (if c.construct { 1 } else { 0 }), SumPrecise => 11001, RegExp r => -12001 - (code(r.which) as i64), Collection c => -13001 - (code(c.which) as i64), StringMethod s => -14001 - (code(s.which) as i64), CollectionForEach c => native_code_base::CollectionForEach - (code(c.which) as i64), Date d => native_code_base::Date - (code(d.which) as i64) }; }
+let native_code_base::Json = -17001;
+let native_code_base::Promise = -18001;
+let native_code_base::Binary = -19001;
+fn native_code(n: Native) -> i64 { return match n { None => 0, Mapv => 1, MapSeq => 2, Setter => 4, CopyData => 5, Convert c => 3 + (match c.hint { Default => 0, Number => 1, String => 2 }) * 8 + (if c.finish { 4 } else { 0 }) + (c.count as i64) * 32 + (c.method as i64) * 1024, ArrayCallbacks a => -1 - (code(a.which) as i64), Swap s => -1001 - (code(s.which) as i64), Force x => -2001 - (code(x.which) as i64), Resume r => 3001 + (r.kind as i64), HasInstance => 6, ArrayMethod m => -3001 - (code(m.which) as i64), GetIterator => 7, BuiltinIterator m => -4001 - (code(m.which) as i64), ForIn => 8, Proxy p => 5001 + (p.method as i64), Forward w => 6001 + (if w.construct { 1 } else { 0 }), Bind => 7001, FunctionText => 8001, DynamicFunction => 9001, ErrorConstruct e => -5001 - (code(e.which) as i64), ErrorText => -6001, Descriptor d => -7001 - (code(d.which) as i64), Statics s => -8001 - (code(s.which) as i64), Construct => 10001, Coerce c => -9001 - (code(c.which) as i64) * 2 - (if c.construct { 1 } else { 0 }), SumPrecise => 11001, RegExp r => -12001 - (code(r.which) as i64), Collection c => -13001 - (code(c.which) as i64), StringMethod s => -14001 - (code(s.which) as i64), CollectionForEach c => native_code_base::CollectionForEach - (code(c.which) as i64), Date d => native_code_base::Date - (code(d.which) as i64), Json j => native_code_base::Json - (code(j.which) as i64), Binary x => native_code_base::Binary - (code(x.which) as i64), Promise p => native_code_base::Promise - (code(p.which) as i64) }; }
 fn plain_bytes(f: Frame, out: u8[>..]&) {
     out.append(bytes_of([f.function, f.pc, f.local_base, f.operand_base, f.argument_count, f.index, native_code(f.native)]));
     plain_bytes(f.callee, out); plain_bytes(f.receiver, out); plain_bytes(f.input, out); plain_bytes(f.output, out);
@@ -235,7 +254,9 @@ fn plain_rows<T>(rows: const T[:]) -> u8[>..] { var out: u8[>..] = []; for r in 
 struct Function { start: u32, count: u32, constants: u32, children: u32, params: u32, locals: u32, captures: u32, strict: bool, kind: i64 = 0, generator: bool = false, asynchronous: bool = false, name_start: u32 = 0, name_len: u32 = 0, length: u32 = 0, has_text: bool = false, text_start: u32 = 0, text_end: u32 = 0, simple: bool = false, eval: bool = false }
 // direct_eval: the image marks the row as the call of a direct-eval site
 // (descriptor bit 24, light-cljs-823); only the four call opcodes carry it.
-struct Op { code: i64, arg: i64, offset: i64, start: i64, end: i64, depth: i64 = -1, direct_eval: bool = false }
+// The wire fields are 32 bits. Depth is checked in i64 before storing
+// (-1 for unreachable code, at most 65536 otherwise).
+struct Op { code: u8, direct_eval: bool = false, arg: u32, offset: u32, start: u32, end: u32, depth: i32 = -1 }
 // A direct-eval site (light-cljs-858; GSP version 6, program::Layout): the
 // row of its marked call in Code.ops, its capture sources
 // Code.site_sources[sources..sources + count] in the eval closure's capture
@@ -254,8 +275,10 @@ struct SiteSource { kind: u8, role: u8, cell: bool, index: u32 }
 // instruction indices. `Op` rows remain the validation and provenance record
 // (source spans, byte offsets, the opcode a fault names). An opcode this VM
 // does not implement decodes to `Unsupported` and fails by name when it runs.
+enum ShortCircuit { Plain, And, Or, Present, Nullish }
 enum Ins {
-    Const { k: u32 }, Undefined, Load { slot: u32 }, Store { slot: u32 }, Pop, Dup, Dup2, Dup3, Binary { op: u8 }, Not,
+    Const { k: u32, test: ShortCircuit = ShortCircuit.Plain }, Undefined, Load { slot: u32 }, Store { slot: u32 }, Pop,
+    Dup { to: u32 = 0, test: ShortCircuit = ShortCircuit.Plain }, Dup2, Dup3, Binary { op: u8 }, Not { to: u32 = 0, branch: bool = false },
     Jump { to: u32 }, JumpUnless { to: u32 }, Return, NewObject { bare: bool }, NewArray, Try { to: u32 }, Throw, EndTry,
     Unary { op: u8 }, Numeric2, Closure { child: u32, home: bool }, Call { argc: u32 }, CallMethod { argc: u32 },
     Arguments, MappedArguments, Rest { skip: u32 }, Callee, Capture { slot: u32 }, NewCell { immutable: bool, sealable: bool },
@@ -298,7 +321,7 @@ enum Ins {
     // Generators and async functions (light-cljs-790, continuations.goose):
     // GeneratorStart only marks code; GeneratorInitialYield, GeneratorYield,
     // AsyncStart and Await detach and settle activations.
-    // GeneratorYieldStar and AsyncGeneratorStart stay Unsupported.
+    // GeneratorYieldStar hands the delegate result directly to Resume.
     GeneratorStart, GeneratorInitialYield, GeneratorYield, AsyncStart, Await,
     // The Call, CallMethod, CallSpread or CallMethodSpread of a direct-eval
     // site (light-cljs-823): when its callee is the realm's %eval% it is a
@@ -364,15 +387,18 @@ enum Ins {
     // flags-NUL-pattern constant.
     RegExpLiteral { k: u32 },
 }
-// The row's stack effect from the generated registry table, resolved once at
-// decode (-1 marks a row the table refuses; load never admits one).
+// Only the validator needs a table of stack effects. Keep it in scratch
+// storage so every executable program can release it after validation.
 struct Effect { pop: i32, push: i32 }
 root struct Code {
     source_bytes: u8[>..]         = [],
     functions:    Function[>..]   = [], constants: Value[>..] = [], children: u32[>..] = [],
     ops:          Op[>..]         = [], units: u16[>..] = [], strings: Str[>..] = [], valid: bool = false,
     error:        tiny::LoadError = tiny::LoadError.None, error_pc: i64 = -1,
-    ins:          Ins[>..]        = [], effects: Effect[>..] = [], decoded: i64 = 0,
+    ins:          Ins[>..]        = [], decoded: i64 = 0,
+    // Only the CLI has a link-time service image. A nonzero entry points
+    // into immutable image bytes until the function first gets a frame.
+    image: u8[>..] = [], cold: u32[>..] = [],
     // Each decoded function's deepest operand height, from the validated
     // depths: a frame with that much stack room skips the per-instruction
     // stack checks (light-cljs-801).
@@ -395,7 +421,7 @@ root struct Code {
 // continuations.goose): a promise was rejected with no reaction, the
 // result its thrown value; or the entry returned a promise that can never
 // settle, since nothing is left to run.
-enum Fault { None, InvalidState, StaleID, MemoryLimit, WorkLimit, InstructionLimit, StackLimit, TypeError, ReferenceError, ConstAssignment, UnsupportedOperand, NativeBoundary, DependencyNeed, EffectContract, HostEffect, Unsupported, Cancelled, RangeError, UnhandledRejection, Unsettled, SyntaxError }
+enum Fault { None, InvalidState, StaleID, MemoryLimit, WorkLimit, InstructionLimit, StackLimit, TypeError, ReferenceError, ConstAssignment, UnsupportedOperand, NativeBoundary, DependencyNeed, EffectContract, HostEffect, Unsupported, Cancelled, RangeError, UnhandledRejection, Unsettled, SyntaxError, URIError }
 // Table limits count the rows a heap added above its image (Heap.image),
 // not table lengths (light-cljs-792 constraint 4); each table checks its limit
 // in its one allocation function. The call limits are the Pants engine's
@@ -409,7 +435,7 @@ enum Fault { None, InvalidState, StaleID, MemoryLimit, WorkLimit, InstructionLim
 // `conts` the continuation table's rows (light-cljs-790); `code` the
 // instruction rows run-time compilation adds in one job (light-cljs-856,
 // Job.compiled_ops).
-struct Limits { nodes: i64 = 100000, values: i64 = 1048576, units: i64 = 1048576, properties: i64 = 1048576, work: i64 = 10000000, steps: i64 = 1000000, frames: i64 = 10000, stack: i64 = 1048576, shapes: i64 = 1048576, conts: i64 = 1048576, code: i64 = 1048576 }
+struct Limits { nodes: i64 = 100000, values: i64 = 1048576, units: i64 = 1048576, properties: i64 = 1048576, work: i64 = 10000000, steps: i64 = 1000000, frames: i64 = 10000, stack: i64 = 1048576, shapes: i64 = 1048576, conts: i64 = 1048576, code: i64 = 1048576, buffer_bytes: i64 = 67108864 }
 // All heap tables append until session teardown; IDs are never recycled.
 // kind: a node_kind:: name below (Goose-private; light-cljs-838). The
 // numbers are stored in snapshots and artifacts, so a new kind takes the
@@ -546,6 +572,11 @@ let node_kind::Collection = 35;
 // accepts, never -0). It keeps its own properties in a shape or records, as
 // a collection does, and no element run.
 let node_kind::Date = 36;
+// ArrayBuffer rows own disjoint runs of bytes in allocation order.
+// A view holds the backing buffer in value, a relative start and a byte
+// length. A nonzero function selects a typed element format.
+let node_kind::ArrayBuffer = 37;
+let node_kind::BinaryView = 38;
 // A struct type's flavor, its node's `length` (light-cljs-920): a deftype
 // whose instances are immutable, a record, or a deftype made with
 // mutableStructType, whose instances' fields are written in place.
@@ -702,6 +733,22 @@ struct Property { key: Value = Value.Undefined, value: Value = Value.Undefined, 
 // share shapes. A job adds children to image shapes, so the reset restores
 // the image's shape rows (snapshot::truncate, Heap.image_written).
 struct Shape { parent: u32 = 0, key: Value = Value.Undefined, attrs: u8 = 0, count: u32 = 0, child: u32 = 4294967295, sibling: u32 = 4294967295 }
+// Program rows in the application heap's immutable pattern table. A
+// nonempty cache entry stores row + 1 and an exact UTF-16 key.
+struct PatternSite { row: u32 = 0, flags: u32 = 0, offset: u32 = 0, length: u32 = 0 }
+fn clear_indexes(heap: Heap&) {
+    heap.shape_sites_cache.clear(); heap.dictionary_sites.clear(); heap.initializers.clear(); heap.transition_cache.clear();
+    heap.pattern_cache.clear(); heap.pattern_chars.clear();
+}
+// Derived lookup state for long-lived unmetered applications only. The
+// shape parent chain is immutable. Entries cache row numbers, never values.
+// Compaction and worker resets invalidate them before any row can move.
+struct ShapeSite { key: i64 = -1, shape: u32 = 0, row: u32 = 0 }
+let shape_sites = 8192;
+inline fn shape_index(s: i64, w: i64) -> i64 {
+    let mix = s * 1619 + w * 997;
+    return (mix ^ (mix >> 11)) & (shape_sites - 1);
+}
 // An accessor property's getter and setter (Undefined when absent).
 struct Pair { get: Value = Value.Undefined, set: Value = Value.Undefined }
 // A slot of the interned-key index (light-cljs-787, intern): an open-addressed
@@ -711,8 +758,21 @@ struct KeySlot { row: u32 = 4294967295, hash: u32 = 0 }
 // by initialize. Allocation limits count rows above these tops.
 struct Tops { nodes: i64 = 0, values: i64 = 0, properties: i64 = 0, units: i64 = 0, strings: i64 = 0, latin1: i64 = 0, shapes: i64 = 0, accessors: i64 = 0, conts: i64 = 0 }
 root struct Heap {
-    code:  const Code&, identity: i64 = 0, limits: Limits = Limits {},
-    nodes: Node[>..]                  = [], values: Value[>..] = [], properties: Property[>..] = [],
+    // Shape proved to contain no indexed keys on Object.prototype.
+    clean_object_shape: u32              = 0,
+    shape_sites_cache:  ShapeSite[>..]   = [], dictionary_sites: u32[>..] = [],
+    transition_cache:   u32[>..]         = [],
+    initializers:       Initializer[>..] = [], dictionary_revision: i64 = 0,
+    pattern_cache:      PatternSite[>..] = [], pattern_chars: u16[>..] = [],
+    // Weak references to private compiler tokens. A live JS descriptor,
+    // primitive provenance table or WeakMap entry keeps its own token alive.
+    tokens:     u32[>..]       = [], released: u32[>..] = [],
+    intrinsics: Intrinsic[>..] = [], intrinsic_keys: IntrinsicKeys = IntrinsicKeys {},
+    // Logical ArrayBuffer bytes are charged immediately. The unwritten
+    // suffix reads as zero and needs no physical storage.
+    buffer_end: i64                        = 0, buffer_data: u8[>..] = [],
+    code:       const Code&, identity: i64 = 0, limits: Limits = Limits {},
+    nodes:      Node[>..]                  = [], values: Value[>..] = [], properties: Property[>..] = [],
     // light-cljs-787: shapes, accessor pairs and the interned-key index, with
     // its occupied slot count. image_written: this job added a transition to
     // an image shape or a key to the index, so the reset restores both.
@@ -921,7 +981,7 @@ enum Hint { Default, Number, String }
 let convert_pc::Method = 0;
 let convert_pc::Result = 1;
 let convert_pc::Getter = 2;
-enum Native { None, Mapv, MapSeq, Setter, CopyData, Convert { hint: Hint, finish: bool, count: u8, method: u8 }, ArrayCallbacks { which: Builtin }, Swap { which: Builtin }, Force { which: Builtin }, Resume { kind: u8 }, HasInstance, ArrayMethod { which: Builtin }, GetIterator, BuiltinIterator { which: Builtin }, ForIn, Proxy { method: u8 }, Forward { construct: bool }, Bind, FunctionText, DynamicFunction, ErrorConstruct { which: Builtin }, ErrorText, Descriptor { which: Builtin }, Statics { which: Builtin }, Construct, Coerce { which: Builtin, construct: bool }, SumPrecise, RegExp { which: Builtin }, Collection { which: Builtin }, StringMethod { which: Builtin }, CollectionForEach { which: Builtin }, Date { which: Builtin } }
+enum Native { None, Mapv, MapSeq, Setter, CopyData, Convert { hint: Hint, finish: bool, count: u8, method: u8 }, ArrayCallbacks { which: Builtin }, Swap { which: Builtin }, Force { which: Builtin }, Resume { kind: u8 }, HasInstance, ArrayMethod { which: Builtin }, GetIterator, BuiltinIterator { which: Builtin }, ForIn, Proxy { method: u8 }, Forward { construct: bool }, Bind, FunctionText, DynamicFunction, ErrorConstruct { which: Builtin }, ErrorText, Descriptor { which: Builtin }, Statics { which: Builtin }, Construct, Coerce { which: Builtin, construct: bool }, SumPrecise, RegExp { which: Builtin }, Collection { which: Builtin }, StringMethod { which: Builtin }, CollectionForEach { which: Builtin }, Date { which: Builtin }, Json { which: Builtin }, Promise { which: Builtin }, Binary { which: Builtin } }
 // Actual arguments occupy bounded job-local scratch after declared locals.
 // Copies live across yields/helper suspension and disappear on frame unwind.
 // A bytecode frame's `input` is its new.target (light-cljs-831): undefined
@@ -972,6 +1032,9 @@ root struct Job {
     // The compiler generated-name scope gensym numbers in (light-cljs-798):
     // the scope prefix and the next number of its count, 0 outside a scope.
     gensym_prefix: u8[>..] = [], gensym_next: i64 = 0,
+    // Framed UTF-16 names. The compiler drains these at each suspension
+    // or completion, independent of whether a result still mentions one.
+    gensym_log: u8[>..] = [],
     // Set by cancel(): the job is running its finally blocks for its
     // consumer's cancellation and then fails with Fault.Cancelled.
     cancelling: bool = false,
@@ -1002,7 +1065,7 @@ root struct Job {
     // finished with `entry`, its value; and the promises rejected while no
     // reaction was registered on them. All of it is the job's, saved with
     // its continuation and cleared by reset.
-    queue: Task[>..] = [], queue_head: i64 = 0, draining: bool = false, entry: Value = Value.Undefined, rejections: u32[>..] = [],
+    queue: Task[>..] = [], queue_head: i64 = 0, draining: bool = false, entry: Value = Value.Undefined, rejections: u32[>..] = [], rejection_head: i64 = 0, rejection_observer: Value = Value.Undefined, inline_calls: bool = false,
     // The tables' lengths when the job started or resumed (light-cljs-847,
     // reclaim.goose): a collection inside the job moves only rows above
     // them. reclaimable: start or resume_stack armed the job's margins.
@@ -1058,15 +1121,15 @@ fn target(code: const Code&, f: Function, offset: i64) -> i64 {
     return lo;
 }
 fn instruction(op: Op) -> Ins {
-    let a = op.arg as u32;
+    let a = op.arg;
     return match op.code {
         opcode::Const => Ins.Const { k: a }, opcode::Undefined => Ins.Undefined, opcode::GetLocal => Ins.Load { slot: a }, opcode::SetLocal => Ins.Store { slot: a },
-        opcode::Pop => Ins.Pop, opcode::Dup => Ins.Dup, opcode::Dup2 => Ins.Dup2, opcode::Dup3 => Ins.Dup3,
-        opcode::Add, opcode::Sub, opcode::Mul, opcode::Lt, opcode::StrictEq, opcode::Div, opcode::Rem, opcode::Gt, opcode::Le, opcode::Ge, opcode::LooseEq, opcode::Plus, opcode::CompareLt, opcode::CompareGt, opcode::CompareLe, opcode::CompareGe => Ins.Binary { op: op.code as u8 },
-        opcode::BitAnd, opcode::BitOr, opcode::BitXor, opcode::Shl, opcode::Sar, opcode::UShr, opcode::Pow => Ins.Binary { op: op.code as u8 },
-        opcode::Not => Ins.Not, opcode::Jump => Ins.Jump { to: a }, opcode::JumpIfFalse => Ins.JumpUnless { to: a }, opcode::Return => Ins.Return,
+        opcode::Pop => Ins.Pop, opcode::Dup => Ins.Dup {}, opcode::Dup2 => Ins.Dup2, opcode::Dup3 => Ins.Dup3,
+        opcode::Add, opcode::Sub, opcode::Mul, opcode::Lt, opcode::StrictEq, opcode::Div, opcode::Rem, opcode::Gt, opcode::Le, opcode::Ge, opcode::LooseEq, opcode::Plus, opcode::CompareLt, opcode::CompareGt, opcode::CompareLe, opcode::CompareGe => Ins.Binary { op: op.code },
+        opcode::BitAnd, opcode::BitOr, opcode::BitXor, opcode::Shl, opcode::Sar, opcode::UShr, opcode::Pow => Ins.Binary { op: op.code },
+        opcode::Not => Ins.Not {}, opcode::Jump => Ins.Jump { to: a }, opcode::JumpIfFalse => Ins.JumpUnless { to: a }, opcode::Return => Ins.Return,
         opcode::NewObject => Ins.NewObject { bare: true }, opcode::NewObjectLiteral => Ins.NewObject { bare: false }, opcode::NewArray => Ins.NewArray, opcode::PushCatch => Ins.Try { to: a }, opcode::Throw => Ins.Throw, opcode::PopCatch => Ins.EndTry,
-        opcode::Neg, opcode::ToNumber, opcode::ToNumeric, opcode::Inc, opcode::Dec, opcode::BitNot => Ins.Unary { op: op.code as u8 }, opcode::ToNumberPair => Ins.Numeric2,
+        opcode::Neg, opcode::ToNumber, opcode::ToNumeric, opcode::Inc, opcode::Dec, opcode::BitNot => Ins.Unary { op: op.code }, opcode::ToNumberPair => Ins.Numeric2,
         // Method, an object literal's or a class's method, getter or
         // setter: obj c1..cn → obj f, a closure like Function's whose home
         // object (light-cljs-888) is obj, the operand below the captures.
@@ -1085,19 +1148,19 @@ fn instruction(op: Op) -> Ins {
         opcode::SetProto => Ins.SetProto, opcode::Delete => Ins.Delete { strict: false }, opcode::DeleteStrict => Ins.Delete { strict: true }, opcode::In => Ins.In,
         opcode::ResolveThis => Ins.ResolveThis, opcode::GetThis => Ins.This { sloppy: true }, opcode::GetRawThis => Ins.This { sloppy: false }, opcode::GetGlobalObject => Ins.Global,
         opcode::GetGlobal => Ins.GetGlobal { k: a, throws: true }, opcode::GetGlobalOrUndefined => Ins.GetGlobal { k: a, throws: false },
-        opcode::PutGlobal, opcode::DeclareGlobalVar, opcode::DeclareGlobalFunction, opcode::DeclareGlobalLet, opcode::DeclareGlobalConst, opcode::InitGlobalLexical, opcode::CheckGlobalVar, opcode::CheckGlobalFunction, opcode::DeleteGlobal, opcode::DeclareGlobalConstValue, opcode::CheckGlobalLexicalConflict, opcode::PutGlobalStrict => Ins.GlobalOp { op: op.code as u8, k: a },
-        opcode::ThrowError => Ins.ThrowError { kind: if op.arg >= 0 && op.arg < export_selector_count(opcode::ThrowError) { op.arg as u8 } else { 255 } },
+        opcode::PutGlobal, opcode::DeclareGlobalVar, opcode::DeclareGlobalFunction, opcode::DeclareGlobalLet, opcode::DeclareGlobalConst, opcode::InitGlobalLexical, opcode::CheckGlobalVar, opcode::CheckGlobalFunction, opcode::DeleteGlobal, opcode::DeclareGlobalConstValue, opcode::CheckGlobalLexicalConflict, opcode::PutGlobalStrict => Ins.GlobalOp { op: op.code, k: a },
+        opcode::ThrowError => Ins.ThrowError { kind: if op.arg < export_selector_count(opcode::ThrowError) { op.arg as u8 } else { 255 } },
         opcode::NewFormList => Ins.Literal { kind: node_kind::List, count: a }, opcode::NewFormVector => Ins.Literal { kind: node_kind::Vector, count: a },
         opcode::NewFormMap => Ins.Literal { kind: node_kind::Map, count: a * 2 }, opcode::NewFormSet => Ins.Literal { kind: node_kind::Set, count: a },
         // structNew(type, v1, …) (light-cljs-920): its operands are the type and the values.
         opcode::NewStruct => Ins.Literal { kind: node_kind::Struct, count: a },
         opcode::FormOp => Ins.Form { op: a },
         opcode::PushFinally => Ins.PushFinally { to: a }, opcode::PopFinally => Ins.PopFinally, opcode::EndFinally => Ins.EndFinally, opcode::CallFinally => Ins.CallFinally, opcode::DropCompletion => Ins.DropCompletion,
-        opcode::PendingThrow, opcode::PendingException, opcode::PendingCancel => Ins.Pending { what: op.code as u8 },
+        opcode::PendingThrow, opcode::PendingException, opcode::PendingCancel => Ins.Pending { what: op.code },
         opcode::Typeof => Ins.TypeOf, opcode::ToString => Ins.ToString, opcode::ForInStart => Ins.ForInStart, opcode::ForInNext => Ins.ForInNext, opcode::OwnKeys => Ins.OwnKeys, opcode::IsEnumerable => Ins.IsEnumerable, opcode::CopyDataProperties => Ins.CopyData, opcode::ToPropertyKey => Ins.ToPropertyKey, opcode::RequireCoercible => Ins.RequireCoercible,
-        opcode::GeneratorStart => Ins.GeneratorStart, opcode::GeneratorInitialYield => Ins.GeneratorInitialYield, opcode::GeneratorYield => Ins.GeneratorYield, opcode::AsyncStart => Ins.AsyncStart, opcode::Await => Ins.Await,
+        opcode::GeneratorStart, opcode::AsyncGeneratorStart => Ins.GeneratorStart, opcode::GeneratorInitialYield => Ins.GeneratorInitialYield, opcode::GeneratorYield, opcode::GeneratorYieldStar => Ins.GeneratorYield, opcode::AsyncStart => Ins.AsyncStart, opcode::Await => Ins.Await,
         opcode::GetNewTarget => Ins.NewTarget, opcode::ToObject => Ins.ToObject, opcode::Instanceof => Ins.Instanceof,
-        opcode::GetIterator => Ins.GetIterator, opcode::RequireObject => Ins.RequireObject, opcode::AppendHole => Ins.AppendHole,
+        opcode::GetIterator, opcode::GetAsyncIterator => Ins.GetIterator, opcode::RequireObject => Ins.RequireObject, opcode::AppendHole => Ins.AppendHole,
         opcode::IsCell => Ins.IsCell, opcode::IsObject => Ins.IsObject, opcode::CheckSloppyThis => Ins.SloppyThis, opcode::SetComputedName => Ins.ComputedName { k: a },
         opcode::TemplateObject => Ins.TemplateObject { count: a }, opcode::RegExpLiteral => Ins.RegExpLiteral { k: a },
         opcode::DefineClassMethod => Ins.DefineClass { half: 0 }, opcode::DefineClassGetter => Ins.DefineClass { half: 1 }, opcode::DefineClassSetter => Ins.DefineClass { half: 2 },
@@ -1107,9 +1170,35 @@ fn instruction(op: Op) -> Ins {
         opcode::GetSuperBase => Ins.SuperBase, opcode::GetSuperElem => Ins.GetSuper, opcode::ToSuperKey => Ins.SuperKey,
         opcode::PutSuperElem => Ins.SetSuper { strict: false }, opcode::PutSuperElemStrict => Ins.SetSuper { strict: true },
         opcode::NewPrivateName => Ins.NewPrivate { k: a }, opcode::GetPrivate => Ins.GetPrivate, opcode::PutPrivate => Ins.PutPrivate, opcode::PrivateIn => Ins.PrivateIn,
-        opcode::DefinePrivateField, opcode::DefinePrivateMethod, opcode::DefinePrivateGetter, opcode::DefinePrivateSetter => Ins.DefinePrivate { op: op.code as u8 },
-        _ => Ins.Unsupported { opcode: op.code as u8 },
+        opcode::DefinePrivateField, opcode::DefinePrivateMethod, opcode::DefinePrivateGetter, opcode::DefinePrivateSetter => Ins.DefinePrivate { op: op.code },
+        _ => Ins.Unsupported { opcode: op.code },
     };
+}
+// Record a conditional on the instruction that begins it. Keep every
+// interior dispatch row: other branches and budget boundaries can enter
+// there. Targets have already been relocated. No extra executable bytes
+// or stack effects enter validated images.
+fn record_branch(c: Code&, start: i64, constants: i64, pc: i64) {
+    if pc <= start { return; }
+    let target = c.ops[pc].arg;
+    let inverted = c.ops[pc - 1].code == opcode::Not;
+    var at = pc - 1;
+    if inverted {
+        c.ins[at] = Ins.Not { to: target, branch: true };
+        at -= 1;
+    }
+    if at < start { return; }
+    var test = if inverted { ShortCircuit.Or } else { ShortCircuit.And };
+    if at > start && c.ops[at].code == opcode::LooseEq && c.ops[at - 1].code == opcode::Const {
+        let k = c.ops[at - 1].arg;
+        if constants + k >= c.constants.len || !c.constants[constants + k].is_null() { return; }
+        test = if inverted { ShortCircuit.Nullish } else { ShortCircuit.Present };
+        c.ins[at - 1] = Ins.Const { k: k, test: test };
+        at -= 2;
+    }
+    if at >= start && c.ops[at].code == opcode::Dup {
+        c.ins[at] = Ins.Dup { to: target, test: test };
+    }
 }
 // Decode every function appended since the last call; earlier rows are
 // immutable, so this is idempotent. Every Code owner calls it after it appends
@@ -1118,13 +1207,14 @@ fn decode(code: Code&) {
     // heights[i] is function i's: a Code reset (snapshot::reset) clears it
     // with the functions it describes.
     assert(code.heights.len == code.decoded);
-    while code.ins.len < code.ops.len { code.ins.push(Ins.Pop); code.effects.push(Effect { pop: -1, push: -1 }); }
+    while code.ins.len < code.ops.len { code.ins.push(Ins.Pop); }
     for i in code.decoded..code.functions.len {
         let f = code.functions[i]; var height: i64 = 0;
         for pc in f.start..(f.start + f.count) {
             let op = code.ops[pc]; let pop, push = stack_effect(code, f, op);
-            code.ins[pc] = instruction(op); code.effects[pc] = Effect { pop: pop as i32, push: push as i32 };
-            if op.depth >= 0 { height = max(height, max(op.depth, op.depth - pop + push)); }
+            code.ins[pc] = instruction(op);
+            if op.code == opcode::JumpIfFalse { record_branch(code, f.start, f.constants, pc); }
+            if op.depth >= 0 { height = max(height, max(op.depth as i64, op.depth - pop + push)); }
         }
         code.heights.push(height as u32);
     }
@@ -1134,8 +1224,15 @@ fn decode(code: Code&) {
 // every function, including unreachable child functions. No source fallback.
 fn load(code: Code&, image: const program::Image&) -> bool {
     assert(code.functions.len == 0 && !code.valid);
-    if !image.valid || program::validate(image.bytes) != program::Error.None { return reject(code, tiny::LoadError.Empty, -1); }
-    let bytes = image.bytes[..]; let l = program::layout(bytes);
+    if !image.valid { return reject(code, tiny::LoadError.Empty, -1); }
+    return load_bytes(code, image.bytes);
+}
+// Validate the borrowed input once and materialize the decoded tables
+// directly. The owner is free to release the wire bytes after this call.
+fn load_bytes(code: Code&, bytes: const u8[:]) -> bool {
+    assert(code.functions.len == 0 && !code.valid);
+    if program::validate(bytes) != program::Error.None { return reject(code, tiny::LoadError.Empty, -1); }
+    let l = program::layout(bytes);
     code.source_bytes.append(bytes[l.source..l.functions]);
     for i in program::word(bytes, 12) {
         let at = l.functions + i * function_row::Bytes; let flags = program::word(bytes, at + 48);
@@ -1144,13 +1241,14 @@ fn load(code: Code&, image: const program::Image&) -> bool {
     for i in program::word(bytes, 16) {
         let at = l.constants + i * 12; let tag = program::word(bytes, at);
         var value: Value = Value.Undefined;
-        // Symbol keeps its well-known index. No BigInt operation is
-        // implemented, so its validated digits stay in the image; `Const`
-        // fails Unsupported before either value reaches a JavaScript value.
+        // Symbols keep well-known indices. BigInts use validated digit runs.
         match tag {
             constant::Number => { let n, ok = binary::read_f64le(bytes, at + 4); assert(ok); value = number(n); },
             constant::Symbol => { value = Value.Symbol { s: program::word(bytes, at + 4) as u32 }; },
-            constant::BigInt => { value = Value.BigInt { b: 0 }; },
+            constant::BigInt => {
+                code.strings.push(Str { start: program::word(bytes, at + 4) as u32, len: program::word(bytes, at + 8) as u32 });
+                value = Value.BigInt { b: (code.strings.len - 1) as u32 };
+            },
             constant::Null => { value = Value.Null; },
             constant::Bool => { value = boolean(program::word(bytes, at + 4) != 0); },
             constant::String => { code.strings.push(Str { start: program::word(bytes, at + 4) as u32, len: program::word(bytes, at + 8) as u32 }); value = Value.String { s: (code.strings.len - 1) as u32 }; },
@@ -1161,7 +1259,7 @@ fn load(code: Code&, image: const program::Image&) -> bool {
     for i in program::word(bytes, 20) { code.children.push(program::word(bytes, l.children + i * 4) as u32); }
     for i in program::word(bytes, 24) {
         let at = l.instructions + i * 20;
-        code.ops.push(Op { code: program::word(bytes, at) & 255, arg: program::word(bytes, at + 4), offset: program::word(bytes, at + 16), start: program::word(bytes, at + 8), end: program::word(bytes, at + 12), direct_eval: (program::word(bytes, at) >> 24) == 1 });
+        code.ops.push(Op { code: (program::word(bytes, at) & 255) as u8, direct_eval: (program::word(bytes, at) >> 24) == 1, arg: program::word(bytes, at + 4) as u32, offset: program::word(bytes, at + 16) as u32, start: program::word(bytes, at + 8) as u32, end: program::word(bytes, at + 12) as u32 });
     }
     for i in program::word(bytes, 28) { let at = l.units + i * 2; code.units.push(bytes[at] | ((bytes[at + 1] as u16) << 8)); }
     for i in program::word(bytes, l.tail) {
@@ -1179,18 +1277,29 @@ fn load(code: Code&, image: const program::Image&) -> bool {
     for i in program::word(bytes, pl.counts + 4) { code.pattern_ops.push(program::pattern_op(bytes, pl, i)); }
     for r in program::word(bytes, pl.counts) { var p = program::pattern_at(bytes, pl, r); p.units += text as u32; code.patterns.push(p); }
     for i in program::word(bytes, pl.counts + 8) { code.units.push(program::unit(bytes, pl.units, i) as u16); }
+    // Store the stack effect and dispatch row while verifying the
+    // operands. The control-flow pass can reuse those effects directly.
+    var effects: Effect[>..<] = [];
+    effects.resize(code.ops.len, Effect { pop: -1, push: -1 });
+    code.ins.resize(code.ops.len, Ins.Pop);
+    var work: i64[>..<] = [];
     for f in code.functions {
+        var height: i64 = 0;
         for i in f.start..(f.start + f.count) {
             let op = code.ops[i]; let pop, push = stack_effect(code, f, op);
             if pop < 0 || push < 0 { return reject(code, tiny::LoadError.Unknown, i); }
-            if branches(op.code) { code.ops[i].arg = target(code, f, op.arg); }
+            if branches(op.code) { code.ops[i].arg = target(code, f, op.arg) as u32; }
+            effects[i] = Effect { pop: pop as i32, push: push as i32 };
+            code.ins[i] = instruction(code.ops[i]);
+            if op.code == opcode::JumpIfFalse { record_branch(code, f.start, f.constants, i); }
         }
-        var work: i64[>..<] = [f.start]; code.ops[f.start].depth = 0;
+        work.push(f.start); code.ops[f.start].depth = 0;
         while work.len > 0 {
-            let pc = work.pop(); let op = code.ops[pc]; let pop, push = stack_effect(code, f, op);
+            let pc = work.pop(); let op = code.ops[pc]; let effect = effects[pc]; let pop: i64 = effect.pop; let push: i64 = effect.push;
             if op.depth < pop { return reject(code, tiny::LoadError.Underflow, pc); }
             let after = op.depth - pop + push;
             if after > 65536 { return reject(code, tiny::LoadError.Limits, pc); }
+            height = max(height, max(op.depth as i64, after));
             let next_flow = flow(op.code);
             if next_flow == flow::End { continue; }
             for edge in (if next_flow == flow::Branch || next_flow == flow::Catch { 2 } else { 1 }) {
@@ -1199,13 +1308,15 @@ fn load(code: Code&, image: const program::Image&) -> bool {
                 if next < f.start || next >= f.start + f.count { return reject(code, tiny::LoadError.Fallthrough, pc); }
                 let depth = code.ops[next].depth;
                 if depth >= 0 && depth != expected { return reject(code, tiny::LoadError.Join, next); }
-                if depth < 0 { code.ops[next].depth = expected; work.push(next); }
+                if depth < 0 { code.ops[next].depth = expected as i32; work.push(next); }
             }
         }
+        code.heights.push(height as u32);
     }
-    decode(code); code.valid = true; return true;
+    code.decoded = code.functions.len; code.valid = true; return true;
 }
-checkfree fn charge(heap: Heap&, count: i64 = 1) -> bool {
+checkfree fn charge(h: Heap&, count: i64 = 1) -> bool {
+    let heap .= owner_ref(h);
     if heap.fault != Fault.None { return false; }
     if count < 0 || count > heap.limits.work - heap.work { heap.fault = Fault.WorkLimit; return false; }
     heap.work += count; return true;
@@ -1218,10 +1329,10 @@ fn append_code(out: Code&, other: const Code&) -> i64 {
     let functions = out.functions.len; let ops = out.ops.len; let constants = out.constants.len;
     let children = out.children.len; let units = out.units.len; let bytes = out.source_bytes.len;
     for f in other.functions { var n = f; n.start += ops as u32; n.constants += constants as u32; n.children += children as u32; n.name_start += units as u32; if n.has_text { n.text_start += bytes as u32; n.text_end += bytes as u32; } out.functions.push(n); }
-    for op in other.ops { var n = op; n.start += bytes; n.end += bytes; if branches(n.code) { n.arg += ops; } out.ops.push(n); }
+    for op in other.ops { var n = op; n.start += bytes as u32; n.end += bytes as u32; if branches(n.code) { n.arg += ops as u32; } out.ops.push(n); }
     let strings = out.strings.len;
     for s in other.strings { out.strings.push(Str { start: s.start + units as u32, len: s.len }); }
-    for v in other.constants { out.constants.push(if v.is_string() { Value.String { s: (v.sid() + strings) as u32 } } else { v }); }
+    for v in other.constants { out.constants.push(shift_text(v, strings)); }
     for id in other.children { out.children.push((functions + id) as u32); }
     // Sites stay in ascending op order: the appended ops are above.
     let sources = out.site_sources.len; let records = out.site_records.len;
@@ -1250,7 +1361,8 @@ fn valid(heap: Heap&, v: Value) -> bool {
     return match v {
         // A well-known symbol (the realm's Symbol properties) or a symbol row.
         Symbol x => if symbol_payload(heap.nodes, x.s) { true } else { heap.fault = if x.s - symbol_floor() >= heap.nodes.len { Fault.StaleID } else { Fault.InvalidState }; false },
-        Empty, BigInt, Accessor => { heap.fault = Fault.InvalidState; false },
+        Empty, Accessor => { heap.fault = Fault.InvalidState; false },
+        BigInt b => if b.b < heap.strings.len && heap.strings[b.b].len > 0 { true } else { heap.fault = Fault.StaleID; false },
         Object o => if o.o < heap.nodes.len { true } else { heap.fault = Fault.StaleID; false },
         String s => if s.s < heap.strings.len { true } else { heap.fault = Fault.StaleID; false },
         _ => true,
@@ -1420,12 +1532,13 @@ fn reserve_identity() -> i64 {
     let result = next_identity; next_identity += 1; return result;
 }
 // Strings are truthy unless empty; truthy reads the header.
-inline fn truthy(heap: const Heap&, v: Value) -> bool { return match v { Undefined, Null, Empty => false, Bool b => b.v, Number n => n.v != 0 && n.v == n.v, String s => heap.strings[s.s].len != 0, _ => true }; }
+inline fn truthy(heap: const Heap&, v: Value) -> bool { return match v { Undefined, Null, Empty => false, Bool b => b.v, Number n => n.v != 0 && n.v == n.v, String s => heap.strings[s.s].len != 0, BigInt b => heap.strings[b.b].len > 1, _ => true }; }
 fn equal(heap: Heap&, a: Value, b: Value) -> bool {
     if !valid(heap, a) || !valid(heap, b) || a.tag() != b.tag() { return false; }
     return match a {
         Undefined, Null => true, Bool => a.flag() == b.flag(), Number => a.num() == b.num(),
         String => { if !charge(heap, str_len(heap, a) + str_len(heap, b)) { return false; } same_text(heap, a, b) },
+        BigInt => { if !charge(heap, header(heap, big_id(a)).len + header(heap, big_id(b)).len) { return false; } same_text(heap, big_raw(a), big_raw(b)) },
         Object => a == b || same_keyword(heap, a.id(), b.id()),
         _ => a == b,
     };
@@ -1464,7 +1577,7 @@ fn numeric(heap: Heap&, v: Value) -> f64 {
     let x = form_value(heap, v);
     return match x {
         Undefined => 0.0 / 0.0, Null => 0.0, Bool => if x.flag() { 1.0 } else { 0.0 }, Number => x.num(), String => string_to_number(heap, x),
-        Symbol => { heap.fault = Fault.TypeError; 0.0 }, BigInt => { heap.fault = Fault.Unsupported; 0.0 }, _ => { heap.fault = Fault.UnsupportedOperand; 0.0 },
+        Symbol => { heap.fault = Fault.TypeError; 0.0 }, BigInt => { heap.fault = Fault.TypeError; 0.0 }, _ => { heap.fault = Fault.UnsupportedOperand; 0.0 },
     };
 }
 // StrWhiteSpaceChar (ECMAScript 7.1.4.1.1; the Pants engine's
@@ -1522,7 +1635,11 @@ fn primitive_text(heap: Heap&, v: Value, out: u8[>..]&) -> bool {
         Bool b => { out.append(if b.v { "true" } else { "false" }); },
         Number n => { number::append_decimal(out, n.v); },
         Symbol => { heap.fault = Fault.TypeError; return false; },
-        BigInt => { heap.fault = Fault.Unsupported; return false; },
+        BigInt b => {
+            let n = header(heap, b.b).len as i64;
+            if !charge(heap, n * n) { return false; }
+            big_format(heap, v, 10, out);
+        },
         Object => { heap.fault = Fault.UnsupportedOperand; return false; },
         _ => { heap.fault = Fault.InvalidState; return false; },
     }
@@ -1778,7 +1895,7 @@ fn shape_limit() -> i64 { return 64; }
 checkfree inline fn inline_slots() -> i64 { return 2; }
 // Values a shape-mode object keeps in its overflow run.
 fn overflow(n: const Node&) -> i64 { return max(0, n.key_count - inline_slots()); }
-checkfree inline fn shape_row(heap: const Heap&, s: i64) -> const Shape& { if s < 0 || s >= heap.shapes.len { abort("row is not in table shapes"); } return heap.shapes[s]; }
+checkfree inline fn shape_row(h: const Heap&, s: i64) -> const Shape& { let heap .= heap_view(h); if s < 0 || s >= heap.shapes.len { abort("row is not in table shapes"); } return heap.shapes[s]; }
 inline fn shape_mut(heap: Heap&, s: i64) -> Shape& { if s < 0 || s >= heap.shapes.len { abort("row is not in table shapes"); } return heap.shapes[s]; }
 fn accessor_row(heap: const Heap&, a: i64) -> Pair { if a < 0 || a >= heap.accessors.len { abort("row is not in table accessors"); } return heap.accessors[a]; }
 // The accessor pair an Accessor slot names.
@@ -1818,10 +1935,22 @@ checkfree inline fn key_word(k: Value) -> i64 { return match k { String x => x.s
 fn transition(heap: Heap&, s: i64, k: Value, attrs: u8) -> i64 {
     let w = key_word(k);
     var c: i64 = if s < heap.shapes.len { shape_row(heap, s).child } else { no_row() };
+    let cache = heap.transition_cache.len != 0;
+    let index = shape_index(s, w);
+    if cache && heap.fault == Fault.None {
+        let id = heap.transition_cache[index];
+        if id != 0 {
+            let found .= shape_row(heap, id);
+            if found.parent == s && key_word(found.key) == w && found.attrs == attrs { return id; }
+        }
+    }
     while c != no_row() {
         if !charge(heap) { return -1; }
         let e .= shape_row(heap, c);
-        if key_word(e.key) == w && e.attrs == attrs { return c; }
+        if key_word(e.key) == w && e.attrs == attrs {
+            if cache { heap.transition_cache[index] = c as u32; }
+            return c;
+        }
         c = e.sibling;
     }
     let count: i64 = if s == 0 { 1 } else { shape_row(heap, s).count + 1 };
@@ -1829,13 +1958,29 @@ fn transition(heap: Heap&, s: i64, k: Value, attrs: u8) -> i64 {
     let at = add_shape(heap, Shape { parent: s as u32, key: k, attrs: attrs, count: count as u32, sibling: older });
     if at < 0 { return -1; }
     shape_mut(heap, s).child = at as u32;
+    if cache { heap.transition_cache[index] = at as u32; }
     if s < heap.image.shapes { heap.image_written = true; }
     return at;
 }
 // The property of shape s whose key is k, newest first: its position and
 // attributes, or -1. One work unit an entry visited.
 checkfree fn shape_find(heap: Heap&, s: i64, k: Value) -> i64, u8 {
+    if s == 0 { return -1, 0; }
     let w = key_word(k); var at = s;
+    let index = shape_index(s, w);
+    if index >= 0 && index < heap.shape_sites_cache.len && heap.fault == Fault.None {
+        let hit = heap.shape_sites_cache[index];
+        if hit.shape == s && hit.key == w {
+            if hit.row == 0 { return -1, 0; }
+            let e .= shape_row(heap, hit.row);
+            return e.count - 1, e.attrs;
+        }
+        while at != 0 && key_word(shape_row(heap, at).key) != w { at = shape_row(heap, at).parent; }
+        heap.shape_sites_cache[index] = ShapeSite { key: w, shape: s as u32, row: at as u32 };
+        if at == 0 { return -1, 0; }
+        let e .= shape_row(heap, at);
+        return e.count - 1, e.attrs;
+    }
     while at != 0 {
         if !charge(heap) { return -1, 0; }
         let e .= shape_row(heap, at);
@@ -1865,6 +2010,26 @@ struct Own { found: bool = false, index: i64 = -1, value: Value = Value.Undefine
 checkfree fn find_own(heap: Heap&, o: i64, k: Value) -> Own {
     if node(heap, o).initialized {
         let w = key_word(k); var i: i64 = node(heap, o).key_count;
+        // Look up a position hint, never a value. Insertions, deletes,
+        // redefinitions and compaction may all change the dictionary.
+        // Recheck the actual key in the live run before trusting any hint.
+        if heap.dictionary_sites.len == shape_sites && heap.fault == Fault.None {
+            let index = shape_index(o, w);
+            let hint = heap.dictionary_sites[index];
+            if hint < i {
+                let p = dict_at(heap, o, hint);
+                if key_word(p.key) == w { return Own { found: true, index: hint, value: p.value, attrs: p.attrs }; }
+            }
+            while i > 0 {
+                i -= 1;
+                let p = dict_at(heap, o, i);
+                if key_word(p.key) == w {
+                    heap.dictionary_sites[index] = i as u32;
+                    return Own { found: true, index: i, value: p.value, attrs: p.attrs };
+                }
+            }
+            return Own {};
+        }
         while i > 0 {
             i -= 1;
             if !charge(heap) { return Own {}; }
@@ -1905,9 +2070,12 @@ fn dict_append(heap: Heap&, o: i64, p: Property) -> bool {
 fn add_own(heap: Heap&, o: i64, k: Value, v: Value, attrs: u8) -> bool {
     if !node(heap, o).initialized && node(heap, o).key_count >= shape_limit() && !to_dictionary(heap, o) { return false; }
     if node(heap, o).initialized { return dict_append(heap, o, Property { key: k, value: v, attrs: attrs }); }
-    let count: i64 = node(heap, o).key_count;
     let s = transition(heap, node(heap, o).shape, k, attrs);
     if s < 0 { return false; }
+    return append_field(heap, o, s, v);
+}
+fn append_field(heap: Heap&, o: i64, s: i64, v: Value) -> bool {
+    let count: i64 = node(heap, o).key_count;
     let spilled = count - inline_slots();
     if spilled >= 0 && spilled == node(heap, o).key_capacity {
         let start = node(heap, o).keys; let capacity = max(4, spilled * 2);
@@ -1978,6 +2146,7 @@ fn dictionary_at(heap: Heap&, o: i64, i: i64) -> i64 {
 fn same_value(heap: Heap&, a: Value, b: Value) -> bool {
     if a.is_number() && b.is_number() && a.num() != a.num() && b.num() != b.num() { return true; }
     if a.is_string() && b.is_string() { return same_text(heap, a, b); }
+    if a.is_bigint() && b.is_bigint() { return same_text(heap, big_raw(a), big_raw(b)); }
     return same_bits(a, b) || a.is_object() && b.is_object() && a.id() < heap.nodes.len && b.id() < heap.nodes.len && same_keyword(heap, a.id(), b.id());
 }
 // [[DefineOwnProperty]] of an ordinary object (OrdinaryDefineOwnProperty,
@@ -2056,6 +2225,7 @@ fn delete_own(heap: Heap&, o: i64, k: Value) -> bool {
     if at < 0 { return false; }
     let count: i64 = node(heap, o).key_count;
     if !charge(heap, count - at) { return false; }
+    if heap.initializers.len != 0 { heap.dictionary_revision += 1; }
     for i in (at + 1)..count { set_dict_at(heap, o, i - 1, dict_at(heap, o, i)); }
     set_dict_at(heap, o, count - 1, Property {}); node_mut(heap, o).key_count = (count - 1) as u32;
     return true;
@@ -2095,12 +2265,9 @@ fn lazy_function(heap: const Heap&, o: i64) -> bool {
     return n.kind == node_kind::Closure && n.key_count == 0 && !n.initialized;
 }
 // Whether closure o's code gives it an own `prototype`: an ordinary
-// function's, a class constructor's or a (synchronous) generator's.
-fn has_prototype(heap: const Heap&, o: i64) -> bool { let f .= heap.code.functions[node(heap, o).function]; return f.kind != constructor::None || f.generator && !f.asynchronous; }
+// function's, a class constructor's or a generator's.
+fn has_prototype(heap: const Heap&, o: i64) -> bool { let f .= heap.code.functions[node(heap, o).function]; return f.kind != constructor::None || f.generator; }
 fn lazy_prototype(heap: const Heap&, o: i64) -> bool { return lazy_function(heap, o) && has_prototype(heap, o); }
-// Whether closure o's `prototype` is one this VM does not make (an async
-// generator's).
-fn unsupported_prototype(heap: const Heap&, o: i64) -> bool { let f .= heap.code.functions[node(heap, o).function]; return f.generator && f.asynchronous; }
 // Closure o's `length` and `name` from its code row.
 fn function_length(heap: const Heap&, o: i64) -> Value { return number(heap.code.functions[node(heap, o).function].length); }
 fn function_name(heap: Heap&, o: i64) -> Value {
@@ -2113,7 +2280,7 @@ fn function_name(heap: Heap&, o: i64) -> Value {
 fn function_key(heap: Heap&, o: i64, k: Value) -> bool {
     if heap.fault != Fault.None { return false; }
     if !k.is_string() { return true; }
-    if key_is(heap, k, "prototype") && (unsupported_prototype(heap, o) || lazy_prototype(heap, o)) {
+    if key_is(heap, k, "prototype") && lazy_prototype(heap, o) {
         if heap.fault == Fault.None { heap.fault = Fault.UnsupportedOperand; }
     }
     return heap.fault == Fault.None;
@@ -2175,7 +2342,7 @@ fn materialize_named(heap: Heap&, o: i64, n: Value) -> bool {
     if heap.fault != Fault.None { return false; }
     // An ordinary function's or a class's; otherwise a generator's.
     let kind = constructor_kind(heap, o); let ordinary = kind != constructor::None;
-    let p = allocate(heap, if ordinary { Node { kind: node_kind::Object } } else { Node { kind: node_kind::Object, proto: object(generator_prototype_row()) } });
+    let p = allocate(heap, if ordinary { Node { kind: node_kind::Object } } else { Node { kind: node_kind::Object, proto: object(if heap.code.functions[node(heap, o).function].asynchronous { async_generator_row() } else { generator_prototype_row() }) } });
     if heap.fault != Fault.None || ordinary && !add_own(heap, p.id(), constructor, object(o), attr_writable() | attr_configurable()) { return false; }
     return add_own(heap, o, prototype, p, if kind >= constructor::BaseClass { 0 } else { attr_writable() });
 }
@@ -2217,7 +2384,18 @@ fn own_entry(heap: Heap&, object: Value, k: Value) -> Own {
         },
         // A Map's or Set's run is its entries and index, no element run
         // (light-cljs-943): its index keys are shape keys or records.
-        node_kind::Collection, node_kind::Date => { return find_own(heap, o, k); },
+        node_kind::Collection, node_kind::Date, node_kind::ArrayBuffer => { return find_own(heap, o, k); },
+        node_kind::BinaryView => {
+            let n = node(heap, o);
+            if typed(n) {
+                let i = view_index(heap, k); if heap.fault != Fault.None { return Own {}; }
+                if i != view_key::Ordinary {
+                    if i < 0 || i >= view_count(n) { return Own {}; }
+                    return Own { found: true, index: i, value: view_load(heap, n, i), attrs: attrs_data() };
+                }
+            }
+            return find_own(heap, o, k);
+        },
         node_kind::Object, node_kind::Arguments, node_kind::Error, node_kind::Generator, node_kind::Promise, node_kind::Iterator, node_kind::RegExp => {
             if node(heap, o).count > 0 {
                 let i = element_key(heap, k);
@@ -2271,6 +2449,7 @@ fn lookup(heap: Heap&, object: Value, k: Value) -> Value, Value {
             if is_accessor(p.value) { heap.proxy_at = Value.Undefined; return Value.Undefined, pair(heap, p.value).get; }
             return p.value, Value.Undefined;
         }
+        if numeric_view_key(heap, at, k) { return Value.Undefined, Value.Undefined; }
         let proto = prototype(heap, at.id());
         if !proto.is_object() { return Value.Undefined, Value.Undefined; }
         if !charge(heap) { return Value.Undefined, Value.Undefined; }
@@ -2295,6 +2474,7 @@ fn has_property(heap: Heap&, object: Value, k: Value) -> bool {
         let p = own_entry(heap, at, k);
         if heap.fault != Fault.None { proxy_relabel(heap, at, proxy_method::HasProperty, k); return false; }
         if p.found { return true; }
+        if numeric_view_key(heap, at, k) { return false; }
         let proto = prototype(heap, at.id());
         if !proto.is_object() { return false; }
         if !charge(heap) { return false; }
@@ -2315,7 +2495,13 @@ fn has_property(heap: Heap&, object: Value, k: Value) -> bool {
 fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
     let o: i64 = object.id(); let kind = node(heap, o).kind;
     match kind {
-        node_kind::Object, node_kind::Arguments, node_kind::Builtin, node_kind::BoundFunction, node_kind::Error, node_kind::Generator, node_kind::Promise, node_kind::Iterator, node_kind::Collection, node_kind::Date => {},
+        node_kind::Object, node_kind::Arguments, node_kind::Builtin, node_kind::BoundFunction, node_kind::Error, node_kind::Generator, node_kind::Promise, node_kind::Iterator, node_kind::Collection, node_kind::Date, node_kind::ArrayBuffer => {},
+        node_kind::BinaryView => {
+            if typed(node(heap, o)) {
+                let i = view_index(heap, k); if heap.fault != Fault.None { return Value.Undefined, false; }
+                if i != view_key::Ordinary { return Value.Undefined, view_store(heap, node(heap, o), i, value); }
+            }
+        },
         // A shareable regex value's `lastIndex` stays 0 (light-cljs-935;
         // regexp_object.goose shared_last_index); it has no other own
         // property and is not extensible, so the rest refuses any other key.
@@ -2327,7 +2513,7 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
             if key_is(heap, k, "length") { return Value.Undefined, !read_only_length(heap, o) && array_length(heap, object, value); }
             let i = index(heap, k);
             if heap.fault != Fault.None { return Value.Undefined, false; }
-            if i >= 0 && node(heap, o).function == 0 && !node(heap, o).non_extensible && node(heap, o).proto.is_hole() { return Value.Undefined, set_element(heap, object, i, value); }
+            if i >= 0 && node(heap, o).function == 0 && !node(heap, o).non_extensible && !node(heap, o).initialized && node(heap, o).proto.is_hole() && clean_indices(heap) { return Value.Undefined, set_element(heap, object, i, value); }
             // An array a definition or an integrity level changed
             // (array_flag) or made non-extensible (light-cljs-882): its
             // element record or flags decide as an own property does, a
@@ -2349,7 +2535,7 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
                         write_own(heap, o, own.index, value); return Value.Undefined, true;
                     }
                 }
-                if !node(heap, o).proto.is_hole() {
+                if !node(heap, o).proto.is_hole() || !clean_indices(heap) {
                     let decided, f, ok = inherited_assign(heap, o, k);
                     if decided { return f, ok; }
                 }
@@ -2422,6 +2608,12 @@ inline fn inherited_assign(heap: Heap&, o: i64, k: Value) -> bool, Value, bool {
 // keys function_key refuses fail UnsupportedOperand.
 fn define_property(heap: Heap&, object: Value, k: Value, value: Value, attrs: u8, half: i64 = 0) -> bool {
     let o: i64 = object.id(); let kind = node(heap, o).kind;
+    if typed(node(heap, o)) {
+        let i = view_index(heap, k); if heap.fault != Fault.None { return false; }
+        if i != view_key::Ordinary {
+            return i >= 0 && i < view_count(node(heap, o)) && attrs == attrs_data() && half == 0 && !is_accessor(value) && view_store(heap, node(heap, o), i, value);
+        }
+    }
     // A non-extensible object (light-cljs-882) takes no new property.
     if node(heap, o).non_extensible { let own = own_entry(heap, object, k); if heap.fault != Fault.None || !own.found { return false; } }
     // A mapped index (light-cljs-860, ECMAScript 10.4.4.2): the definition
@@ -2439,7 +2631,7 @@ fn define_property(heap: Heap&, object: Value, k: Value, value: Value, attrs: u8
             return true;
         }
     }
-    if kind == node_kind::Object || kind == node_kind::Arguments || kind == node_kind::Builtin || kind == node_kind::BoundFunction || kind == node_kind::Error || kind == node_kind::Generator || kind == node_kind::Promise || kind == node_kind::Iterator || kind == node_kind::RegExp || kind == node_kind::Collection || kind == node_kind::Date { return define_own(heap, o, k, value, attrs, half); }
+    if kind == node_kind::Object || kind == node_kind::Arguments || kind == node_kind::Builtin || kind == node_kind::BoundFunction || kind == node_kind::Error || kind == node_kind::Generator || kind == node_kind::Promise || kind == node_kind::Iterator || kind == node_kind::RegExp || kind == node_kind::Collection || kind == node_kind::Date || kind == node_kind::BinaryView || kind == node_kind::ArrayBuffer { return define_own(heap, o, k, value, attrs, half); }
     if kind == node_kind::Array {
         if key_is(heap, k, "length") {
             if half != half::Complete || !value.is_number() { if heap.fault == Fault.None { heap.fault = Fault.InvalidState; } return false; }
@@ -2509,7 +2701,14 @@ fn delete_property(heap: Heap&, object: Value, k: Value) -> bool {
     let o: i64 = object.id();
     match node(heap, o).kind {
         // A Map or Set keeps no element run either (light-cljs-943; own_entry).
-        node_kind::Builtin, node_kind::BoundFunction, node_kind::Collection, node_kind::Date => { return delete_own(heap, o, k); },
+        node_kind::Builtin, node_kind::BoundFunction, node_kind::Collection, node_kind::Date, node_kind::ArrayBuffer => { return delete_own(heap, o, k); },
+        node_kind::BinaryView => {
+            if typed(node(heap, o)) {
+                let i = view_index(heap, k);
+                if i != view_key::Ordinary { return i < 0 || i >= view_count(node(heap, o)); }
+            }
+            return delete_own(heap, o, k);
+        },
         node_kind::Object, node_kind::Arguments, node_kind::Error, node_kind::Generator, node_kind::Promise, node_kind::Iterator, node_kind::RegExp => {
             let i = element_key(heap, k);
             if heap.fault != Fault.None { return false; }
@@ -2567,7 +2766,7 @@ fn own_property_keys(heap: Heap&, object: Value, out: OwnKey[>..]&) -> bool {
     let o: i64 = object.id(); let kind = node(heap, o).kind;
     // A struct's member names (light-cljs-920; form_ops.goose struct_keys).
     if kind == node_kind::Struct { return struct_keys(heap, o, out); }
-    if kind != node_kind::Object && kind != node_kind::Array && kind != node_kind::Closure && kind != node_kind::Builtin && kind != node_kind::BoundFunction && kind != node_kind::Error && kind != node_kind::Generator && kind != node_kind::Promise && kind != node_kind::Wrapper && kind != node_kind::Iterator && kind != node_kind::RegExp && kind != node_kind::Collection && kind != node_kind::Date && kind != node_kind::Arguments || kind == node_kind::Closure && unsupported_prototype(heap, o) {
+    if kind != node_kind::Object && kind != node_kind::Array && kind != node_kind::Closure && kind != node_kind::Builtin && kind != node_kind::BoundFunction && kind != node_kind::Error && kind != node_kind::Generator && kind != node_kind::Promise && kind != node_kind::Wrapper && kind != node_kind::Iterator && kind != node_kind::RegExp && kind != node_kind::Collection && kind != node_kind::Date && kind != node_kind::BinaryView && kind != node_kind::ArrayBuffer && kind != node_kind::Arguments {
         // A proxy's runs in a native frame (proxy.goose), not here.
         if kind == node_kind::Proxy { proxy_fault(heap, proxy_method::OwnPropertyKeys); } else { heap.fault = Fault.UnsupportedOperand; }
         return false;
@@ -2584,6 +2783,15 @@ fn own_property_keys(heap: Heap&, object: Value, out: OwnKey[>..]&) -> bool {
         return charge(heap, 3);
     }
     var keys: OwnKey[>..] = [];
+    if typed(node(heap, o)) {
+        let len = view_count(node(heap, o));
+        if !charge(heap, len) { return false; }
+        if len > heap.limits.values { memory(heap); return false; }
+        for i in len {
+            let k = index_key(heap, i); if heap.fault != Fault.None { return false; }
+            keys.push(OwnKey { key: k, attrs: attrs_data(), index: i });
+        }
+    }
     // An element run's scan costs a work unit a slot, holes included.
     if (element_kind(kind) || !node(heap, o).initialized) && !charge(heap, if element_kind(kind) { node(heap, o).count as i64 } else { min(node(heap, o).length, node(heap, o).count) as i64 }) { return false; }
     if kind == node_kind::Array && !node(heap, o).initialized {
@@ -2652,10 +2860,10 @@ fn set_prototype(job: Job&, object: Value, proto: Value) -> bool {
     if !integrity_kind(kind) { if heap.fault == Fault.None { heap.fault = Fault.UnsupportedOperand; } return false; }
     if same_bits(prototype(heap, o), proto) { return true; }
     if prototype_refusal(heap, o, proto) != refusal::None || heap.fault != Fault.None { return false; }
-    // A realm row never changes its prototype, even in a job that may write
-    // realm rows (the conformance and execute runners): dense relies on the
-    // realm's prototype chains (decision 3).
-    if !writable(job, o) || heap.global.is_object() && realm_row(o) { image_write(job, Value.Undefined, "a prototype"); return false; }
+    // Compiler images keep their realm chains fixed. An interactive job
+    // owns its realm, and clean_indices guards reads or writes of holes
+    // after Array.prototype's chain changes.
+    if !writable(job, o) || !job.inline_calls && heap.global.is_object() && realm_row(o) { image_write(job, Value.Undefined, "a prototype"); return false; }
     store_prototype(heap, o, proto); return true;
 }
 // OrdinarySetPrototypeOf of node o for Goose callers (tests, which own
@@ -2886,12 +3094,12 @@ fn unwind_natives(job: Job&, keep: i64) {
 // own `message`, whose `function` is error_code of the catchable fault it was
 // raised for, or 0 for one JavaScript made (Error(...)). Uncaught, a fault's
 // error reports that fault again; JavaScript's is a thrown value.
-fn error_code(fault: Fault) -> u32 { return match fault { TypeError => 1, ReferenceError => 2, HostEffect => 3, StackLimit => 4, RangeError => 5, SyntaxError => 6, _ => 0 }; }
-fn error_fault(code: i64) -> Fault { return match code { 1 => Fault.TypeError, 2 => Fault.ReferenceError, 3 => Fault.HostEffect, 4 => Fault.StackLimit, 5 => Fault.RangeError, 6 => Fault.SyntaxError, _ => Fault.InvalidState }; }
+fn error_code(fault: Fault) -> u32 { return match fault { TypeError => 1, ReferenceError => 2, HostEffect => 3, StackLimit => 4, RangeError => 5, SyntaxError => 6, URIError => 7, _ => 0 }; }
+fn error_fault(code: i64) -> Fault { return match code { 1 => Fault.TypeError, 2 => Fault.ReferenceError, 3 => Fault.HostEffect, 4 => Fault.StackLimit, 5 => Fault.RangeError, 6 => Fault.SyntaxError, 7 => Fault.URIError, _ => Fault.InvalidState }; }
 // The JavaScript error name of a catchable fault, as the Pants engine and
 // QuickJS name it (a call-depth or value-stack overflow is QuickJS's
 // InternalError "stack overflow").
-fn error_name(fault: Fault) -> const u8[:] { return match fault { TypeError => "TypeError", ReferenceError => "ReferenceError", RangeError => "RangeError", SyntaxError => "SyntaxError", StackLimit => "InternalError", _ => "Error" }; }
+fn error_name(fault: Fault) -> const u8[:] { return match fault { TypeError => "TypeError", ReferenceError => "ReferenceError", RangeError => "RangeError", SyntaxError => "SyntaxError", URIError => "URIError", StackLimit => "InternalError", _ => "Error" }; }
 fn catchable(fault: Fault) -> bool { return error_code(fault) != 0; }
 // Whether an exception raised now would reach a catch or finally block.
 fn catches(job: const Job&) -> bool {
@@ -2916,7 +3124,8 @@ fn terminate(job: Job&, reason: Fault, frame: Frame) {
 // is raised as an error object of its type with its message (Job.detail, or
 // fault_message's wording); every other fault ends the job, keeping
 // Job.detail for its report (the built-in step it did not implement).
-fn fail(job: Job&, fault: Fault, frame: Frame) {
+fn fail(owner: Job&, fault: Fault, frame: Frame) {
+    let job .= owner_ref(owner);
     job.heap.fault = Fault.None;
     if fault == Fault.UnsupportedOperand && job.detail.len == 0 && !job.heap.pending.is_undefined() { pending_detail(job); }
     if fault == Fault.UnsupportedOperand && job.detail.len == 0 && job.heap.proxy_method >= 0 { proxy_detail(job); }
@@ -3135,7 +3344,7 @@ fn primitive_text(heap: const Heap&, v: Value, out: u16[>..]&) {
         Number n => { number::append_decimal(bytes, n.v); },
         String => { append_utf16(heap, v, out); return; },
         Symbol => { append_descriptive(heap, v, out); return; },
-        BigInt => { bytes.append("a BigInt"); },
+        BigInt => { big_format(heap, v, 10, bytes); },
         _ => { bytes.append("an object"); },
     }
     for c in bytes { out.push(c); }
@@ -3343,8 +3552,8 @@ fn enter(job: Job&, callee: Value, receiver: Value, arguments: const Value[:]) -
 // call limits (Limits) count the frame and the values it adds above that.
 // `new_target` is the frame's new.target: the constructor in a
 // [[Construct]] (construct), undefined in a call.
-fn push_frame(job: Job&, callee: Value, receiver: Value, arguments: const Value[:], checked: bool, operands: i64, new_target: Value = Value.Undefined) -> bool {
-    let heap .= job.heap;
+fn push_frame(owner: Job&, callee: Value, receiver: Value, arguments: const Value[:], checked: bool, operands: i64, new_target: Value = Value.Undefined) -> bool {
+    let job .= owner_ref(owner); let heap .= job.heap;
     if !callee.is_object() || node(heap, callee.id()).kind != node_kind::Closure {
         // A proxy's [[Call]] runs as its Proxy frame (proxy.goose
         // proxy_call), whose result arrives at `operands` as a callee
@@ -3355,7 +3564,20 @@ fn push_frame(job: Job&, callee: Value, receiver: Value, arguments: const Value[
         }
         heap.fault = Fault.TypeError; return false;
     }
-    let id = node(heap, callee.id()).function; let f .= heap.code.functions[id];
+    return enter_closure(job, callee, receiver, arguments, checked, operands, new_target);
+}
+
+// Invoke already tested the tag. Inline the ordinary entry to keep the
+// frame and operand pointers local to the interpreter dispatch loop. The
+// validation, resource checks and exact arguments layout stay shared.
+inline fn enter_closure(owner: Job&, callee: Value, receiver: Value, arguments: const Value[:], checked: bool, operands: i64, new_target: Value = Value.Undefined) -> bool {
+    let job .= owner_ref(owner); let heap .= job.heap;
+    let id = node(heap, callee.id()).function;
+    if id < heap.code.cold.len && heap.code.cold[id] != 0 {
+        let code = job.writable_code;
+        if code == null || !thaw(code, id) { heap.fault = Fault.InvalidState; return false; }
+    }
+    let f .= heap.code.functions[id];
     // A class constructor has no [[Call]]: calling it throws TypeError; only
     // construct enters it, with its new.target (light-cljs-886).
     if f.kind >= constructor::BaseClass && !new_target.is_object() { type_error(job, "class constructors must be invoked with 'new'"); return false; }
@@ -3396,9 +3618,9 @@ fn reset(job: Job&) -> bool {
     job.frames.clear(); job.locals.clear(); job.operands.clear(); job.writes.clear(); job.handlers.clear();
     job.status = tiny::Status.Ready; job.result = Value.Undefined; job.fault = Fault.None; job.fault_pc = -1; job.fault_function = -1; job.thrown = false;
     job.steps = 0; job.effects_enabled = false; job.helpers_enabled = false; job.effect_pending = false; job.effect_kind = -1; job.cancelling = false;
-    job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear(); job.root_receiver = Value.Undefined; job.gensym_prefix.clear(); job.gensym_next = 0; job.effect_args = [Value.Undefined; 8]; job.effect_count = 0; job.detail.clear(); job.heap.proxy_method = -1; job.heap.proxy_at = Value.Undefined; job.heap.proxy_key = Value.Undefined;
+    job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear(); job.root_receiver = Value.Undefined; job.gensym_prefix.clear(); job.gensym_next = 0; job.gensym_log.clear(); job.effect_args = [Value.Undefined; 8]; job.effect_count = 0; job.detail.clear(); job.heap.proxy_method = -1; job.heap.proxy_at = Value.Undefined; job.heap.proxy_key = Value.Undefined;
     job.effect_frame = Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: Value.Undefined, receiver: Value.Undefined };
-    job.queue.clear(); job.queue_head = 0; job.draining = false; job.entry = Value.Undefined; job.rejections.clear();
+    job.queue.clear(); job.queue_head = 0; job.draining = false; job.entry = Value.Undefined; job.rejections.clear(); job.rejection_head = 0;
     job.lexicals = Value.Undefined; job.compiled_ops = 0; job.floor = Tops {}; job.reclaimable = false; job.logged_values = false; job.templates.clear();
     return true;
 }
@@ -3407,11 +3629,17 @@ fn reset(job: Job&) -> bool {
 // needs no log (decision 3), so element stores and cell writes, which no
 // reader looks at, are not logged (light-cljs-801).
 fn record(job: Job&, object: Value, k: Value, value: Value) {
+    // Interactive sessions retain the heap itself. Only compiler snapshots
+    // and inspection runners export the sequence of writes.
+    if job.inline_calls { return; }
     if job.writes.len >= job.heap.limits.properties { memory(job.heap); return; }
     job.writes.push(Write { object: object, key: k, value: value });
 }
 fn binary_value(heap: Heap&, op: i64, a: Value, b: Value) -> Value {
     if op == opcode::StrictEq { return boolean(equal(heap, a, b)); }
+    if (a.is_bigint() || b.is_bigint()) && !(op == opcode::Plus && (a.is_string() || b.is_string())) {
+        return big_binary(heap, op, a, b);
+    }
     // IsLooselyEqual of primitives (light-cljs-827; the Pants engine's
     // vm/dispatch.rs loose_equals): null and undefined equal each other only;
     // one type compares strictly; numbers, strings and booleans of different
@@ -4440,7 +4668,7 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         form_op::Equals => { return boolean(form_equal(heap, a, args[1])); },
         // A JavaScript object's `metadata` is its private elements
         // (light-cljs-889), not metadata.
-        form_op::Meta, form_op::CljMeta => { return if a.is_object() && !node(heap, a.id()).metadata.is_undefined() && private_row(heap, a) < 0 { node(heap, a.id()).metadata } else { nil() }; },
+        form_op::Meta, form_op::CljMeta => { return if a.is_object() && !node(heap, a.id()).metadata.is_undefined() && !has_private(heap, a) { node(heap, a.id()).metadata } else { nil() }; },
         form_op::WithMeta, form_op::CljWithMeta => {
             if record_value(heap, a) { return record_with_meta(heap, form_value(heap, a), args[1]); }
             let kind = form_kind(heap, a); let meta = form_value(heap, args[1]); if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || (meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map) { heap.fault = Fault.TypeError; return Value.Undefined; } var n = node(heap, a.id()); n.metadata = if meta.tag() <= value_tag::Null { Value.Undefined } else { args[1] }; if n.kind == node_kind::Map || n.kind == node_kind::Set { n.value = kept_routes(heap, n); if heap.fault != Fault.None { return Value.Undefined; } } n.origin = -1; if n.kind == node_kind::Vector { n.length = vector_flavor::Plain; } return allocate(heap, n); },
@@ -4700,7 +4928,11 @@ fn gensym(job: Job&, args: const Value[:]) -> Value {
     for u in units { if u == 47 { builtin_boundary(job, code(Builtin.Gensym), "a name with a slash"); return Value.Undefined; } }
     if !charge(heap, units.len) { return Value.Undefined; }
     let name = allocate(heap, Node { kind: node_kind::Symbol, value: string(heap, units), namespace_value: nil() });
-    if heap.fault == Fault.None { job.gensym_next += 1; }
+    if heap.fault == Fault.None {
+        job.gensym_next += 1;
+        for i in 4 { job.gensym_log.push(((units.len >> (8 * i)) & 255) as u8); }
+        for u in units { job.gensym_log.push((u & 255) as u8); job.gensym_log.push((u >> 8) as u8); }
+    }
     return name;
 }
 // Save the request at the call continuation. No host runs under the claim.
@@ -4791,6 +5023,9 @@ fn native_step(job: Job&) {
         RegExp r => { regexp_step(job, frame, r.which); },
         Collection c => { collection_step(job, frame, c.which); },
         Date d => { date_step(job, frame, d.which); },
+        Json j => { json_step(job, frame, j.which); },
+        Binary x => { binary_step(job, frame, x.which); },
+        Promise p => { promise_step(job, frame, p.which); },
         CollectionForEach => { collection_for_each_step(job, frame); },
         None => {},
     }
@@ -4854,7 +5089,7 @@ fn converted_length(job: Job&) -> Value {
 // ArraySetLength's OrdinaryDefineOwnProperty accepts an unchanged value
 // (a conversion may have made the length read-only).
 fn length_kept(heap: Heap&, object: Value, n: Value) -> bool {
-    return read_only_length(heap, object.id()) && (node(heap, object.id()).length as f64) == n.num();
+    return read_only_length(heap, object.id()) && node(heap, object.id()).length == n.num();
 }
 // The converted length arrived: [[Set]] it as set_property does, then
 // deliver the assignment's result. The conversion may have changed the
@@ -4942,7 +5177,7 @@ fn finish_native(job: Job&, frame: Frame, result: Value) {
 fn convertible(heap: const Heap&, v: Value) -> bool {
     if !v.is_object() { return false; }
     let kind = node(heap, v.id()).kind;
-    return kind == node_kind::Object || kind == node_kind::Array || kind == node_kind::Closure || kind == node_kind::Builtin || kind == node_kind::BoundFunction || kind == node_kind::Error || kind == node_kind::Generator || kind == node_kind::Promise || kind == node_kind::Wrapper || kind == node_kind::Iterator || kind == node_kind::RegExp || kind == node_kind::Collection || kind == node_kind::Date || kind == node_kind::Proxy || kind == node_kind::Arguments;
+    return kind == node_kind::Object || kind == node_kind::Array || kind == node_kind::Closure || kind == node_kind::Builtin || kind == node_kind::BoundFunction || kind == node_kind::Error || kind == node_kind::Generator || kind == node_kind::Promise || kind == node_kind::Wrapper || kind == node_kind::Iterator || kind == node_kind::RegExp || kind == node_kind::Collection || kind == node_kind::Date || kind == node_kind::ArrayBuffer || kind == node_kind::BinaryView || kind == node_kind::Proxy || kind == node_kind::Arguments;
 }
 // Start the resumable ToPrimitive with `hint` of the `count` operands whose
 // first lies `depth` below the operand top (Native.Convert): a native frame
@@ -5109,6 +5344,12 @@ fn conversion_call(job: Job&, at: i64, m: Value, v: Value, args: const Value[:])
 // operand (with `finish`, as its ToString under hint string and otherwise
 // its ToNumber, a symbol's TypeError named here, since this frame names no
 // instruction) and the next operand converts.
+fn numeric_operand(job: const Job&, at: i64) -> bool {
+    if at == 0 { return false; }
+    let frame = job.frames[at - 1];
+    if frame.function < 0 || frame.pc < 0 || frame.pc >= job.heap.code.ins.len { return false; }
+    return match job.heap.code.ins[frame.pc] { Numeric2 => true, Unary u => u.op != opcode::ToNumber, _ => false };
+}
 fn converted(job: Job&, at: i64, slot: i64, p: Value, hint: Hint, finish: bool, count: u8) {
     let heap .= job.heap;
     if finish && hint == Hint.String && !p.is_string() {
@@ -5116,7 +5357,7 @@ fn converted(job: Job&, at: i64, slot: i64, p: Value, hint: Hint, finish: bool, 
         if heap.fault == Fault.TypeError && job.detail.len == 0 { for ch in "Cannot convert a Symbol value to a string" { job.detail.push(ch); } }
         if heap.fault != Fault.None { return; }
         job.operands[slot] = s;
-    } else if finish && hint != Hint.String && !p.is_number() {
+    } else if finish && hint != Hint.String && !p.is_number() && !(p.is_bigint() && numeric_operand(job, at)) {
         // A formatting plan's argument can return a string from valueOf,
         // toString or @@toPrimitive. Enforce its bound before ToNumber
         // loses that string's length; unrelated conversions have no cap.
@@ -5171,7 +5412,8 @@ inline fn frame_at(job: const Job&, top: i64, at: i64) -> Frame { var frame = jo
 // After a helper ran for the instruction at `at` (its pc already written
 // back): report its fault, and whether the frame at `top` is still active and
 // running, so the loop may continue in place.
-inline fn in_place(job: Job&, top: i64, at: i64) -> bool {
+inline fn in_place(owner: Job&, top: i64, at: i64) -> bool {
+    let job .= owner_ref(owner);
     if job.heap.fault != Fault.None { fail(job, job.heap.fault, frame_at(job, top, at)); return false; }
     return job.frames.len == top + 1 && job.status == tiny::Status.Ready && !job.effect_pending;
 }
@@ -5218,8 +5460,9 @@ inline fn arithmetic(op: i64, x: f64, y: f64) -> Value {
 // native one, or `allowance` instructions ran (-1: no budget). Returns the
 // budget units used: one an instruction dispatched, including a faulting one
 // and one that only started a demand.
-fn execute(job: Job&, allowance: i64) -> i64 {
+fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
     let heap .= job.heap; let code .= heap.code;
+    var memo = CallMemo {};
     var used: i64 = 0;
     while job.status == tiny::Status.Ready && !job.effect_pending && job.frames.len > 0 && job.frames[job.frames.len - 1].function >= 0 && (allowance < 0 || used < allowance) {
         // Instructions only grow while a job runs: a function loaded from a
@@ -5235,6 +5478,13 @@ fn execute(job: Job&, allowance: i64) -> i64 {
         // frame entered at any other height takes the per-instruction checks.
         let checked = job.operands.len - ob != code.ops[pc].depth || job.locals.len + ob + code.heights[fid] > heap.limits.stack;
         var ran: i64 = 0; var left = fuel(job, allowance, used); var at = pc;
+        if job.inline_calls && pc == f.start && !checked && left > 0 && job.operands.len == ob &&
+            (memo.active || top > 0 && job.frames[top - 1].function == fid) {
+            let cached = reuse_call(memo, job, top, f);
+            if !cached.is_hole() {
+                ran = 1; settle(job, ran, used); return_value(job, top, cached, pc); continue;
+            }
+        }
         // Each pass of this loop dispatches one instruction; it breaks when
         // the frame stops being the active one or a fault stops it.
         loop {
@@ -5248,11 +5498,15 @@ fn execute(job: Job&, allowance: i64) -> i64 {
             at = pc; ran += 1;
             if checked {
                 // As before: the work unit and budget unit are spent, the step is not.
-                let e = code.effects[at];
-                let bad = if job.operands.len - ob < e.pop { Fault.InvalidState } else if e.push - e.pop > heap.limits.stack - job.locals.len - job.operands.len { Fault.StackLimit } else { Fault.None };
+                let pop, push = stack_effect(code, f, code.ops[at]);
+                let bad = if job.operands.len - ob < pop { Fault.InvalidState } else if push - pop > heap.limits.stack - job.locals.len - job.operands.len { Fault.StackLimit } else { Fault.None };
                 if bad != Fault.None { settle(job, ran, used); job.steps -= 1; job.frames[top].pc = at; fail(job, bad, frame_at(job, top, at)); break; }
             }
             pc = at + 1;
+            if memo.active && !read_only_step(job, program[at], f, at) {
+                memo.blocked = node(heap, memo.target.id()).function;
+                memo.active = false;
+            }
             // An arm that runs a helper first settles the counts and writes
             // its continuation back, and afterwards continues in place only if
             // the frame is still the active one; an arm that may fault on its
@@ -5260,18 +5514,91 @@ fn execute(job: Job&, allowance: i64) -> i64 {
             match program[at] {
                 Const c => {
                     let v = heap.constants[f.constants + c.k];
+                    if c.test != ShortCircuit.Plain && !checked && !memo.active && left - ran >= 3 {
+                        let x = job.operands[job.operands.len - 1];
+                        if !x.is_bigint() {
+                            let inverted = c.test == ShortCircuit.Nullish;
+                            let skip = if inverted { 3 } else { 2 };
+                            job.operands.pop(); ran += skip; pc += skip;
+                            if (x.is_null() || x.is_undefined()) == inverted { pc = code.ops[pc - 1].arg; }
+                            continue;
+                        }
+                    }
                     // A Symbol constant is a well-known symbol, the value
                     // Symbol's properties hold (an @@unscopables read in a
-                    // `with` body, light-cljs-855); a BigInt constant has no
-                    // VM value yet.
-                    if v.is_bigint() { heap.fault = Fault.Unsupported; break; }
+                    // `with` body, light-cljs-855).
                     job.operands.push(v);
                 },
                 Undefined => { job.operands.push(Value.Undefined); },
-                Load l => { job.operands.push(job.locals[lb + l.slot]); },
-                Store s => { job.locals[lb + s.slot] = job.operands.pop(); },
+                Load l => {
+                    let v = job.locals[lb + l.slot];
+                    if !v.is_hole() {
+                        if job.inline_calls && !checked && !memo.active && left - ran >= 3 && pc < f.start + f.count {
+                            match program[pc] {
+                                GetNamed g => {
+                                    let value = read_field(heap, loops.fields, pc, v, heap.constants[f.constants + g.k]);
+                                    if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
+                                    if !value.is_hole() {
+                                        pc += 1; ran += 1;
+                                        if pc < f.start + f.count && code.ops[pc].code == opcode::SetLocal && loops.entries[(pc + 1) & (loops.entries.len - 1)] != pc + 1 {
+                                            job.locals[lb + code.ops[pc].arg] = value; pc += 1; ran += 1;
+                                        } else { job.operands.push(value); }
+                                        continue;
+                                    }
+                                },
+                                JumpUnless j => { ran += 1; pc = if truthy(heap, v) { pc + 1 } else { j.to }; continue; },
+                                Load l2 => { let y = job.locals[lb + l2.slot]; if !y.is_hole() { job.operands.push(v); job.operands.push(y); pc += 1; ran += 1; continue; } },
+                                Const c => { if c.test == ShortCircuit.Plain { job.operands.push(v); job.operands.push(heap.constants[f.constants + c.k]); pc += 1; ran += 1; continue; } },
+                                _ => {},
+                            }
+                        }
+                        job.operands.push(v);
+                    }
+                    else {
+                        let advance = read_arguments(job, top, lb + l.slot, f, pc, if checked { 0 } else { left - ran });
+                        if heap.fault != Fault.None { break; }
+                        pc += advance; ran += advance;
+                    }
+                },
+                Store s => {
+                    job.locals[lb + s.slot] = job.operands.pop();
+                    if loops.entries[pc & (loops.entries.len - 1)] == pc && !checked && job.operands.len == ob &&
+                        left - ran >= 256 && start_inline(loops, job, lb, f, pc) {
+                        settle(job, ran, used); job.frames[top].pc = pc; return used;
+                    }
+                },
                 Pop => { job.operands.pop(); },
-                Dup => { let v = job.operands[job.operands.len - 1]; job.operands.push(v); },
+                Dup d => {
+                    let v = job.operands[job.operands.len - 1];
+                    if job.inline_calls && !checked && !memo.active && ran < left && pc < f.start + f.count {
+                        match program[pc] {
+                            GetNamed g => {
+                                let value = read_field(heap, loops.fields, pc, v, heap.constants[f.constants + g.k]);
+                                if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
+                                if !value.is_hole() { job.operands.push(value); pc += 1; ran += 1; continue; }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if d.test != ShortCircuit.Plain && !checked && !memo.active && left - ran >= 5 {
+                        let nil = d.test == ShortCircuit.Present || d.test == ShortCircuit.Nullish;
+                        if !nil || !v.is_bigint() {
+                            let inverse = d.test == ShortCircuit.Or || d.test == ShortCircuit.Nullish;
+                            let skip = (if nil { 3 } else { 1 }) + (if inverse { 1 } else { 0 });
+                            let condition = if nil { v.is_null() || v.is_undefined() } else { truthy(heap, v) };
+                            ran += skip;
+                            if condition == inverse { pc = d.to; }
+                            else {
+                                pc += skip;
+                                if pc < f.start + f.count && code.ops[pc].code == opcode::Pop {
+                                    job.operands.pop(); pc += 1; ran += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    job.operands.push(v);
+                },
                 // a b → a b a b: a computed reference read before it is written.
                 Dup2 => { let n = job.operands.len; let a = job.operands[n - 2]; let b = job.operands[n - 1]; job.operands.push(a); job.operands.push(b); },
                 // a b c → a b c a b c: a super reference (receiver base key) read before it is written.
@@ -5279,6 +5606,16 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                 Binary b => {
                     let y = job.operands.pop(); let x = job.operands.pop();
                     if x.is_number() && y.is_number() { job.operands.push(arithmetic(b.op, x.num(), y.num())); }
+                    // A comparison with null or undefined cannot coerce the
+                    // other operand, even for loose equality. Keep validation
+                    // and any required faults of the general operation.
+                    else if (b.op == opcode::StrictEq || b.op == opcode::LooseEq) &&
+                        (x.is_null() || x.is_undefined() || y.is_null() || y.is_undefined()) &&
+                        !x.is_bigint() && !y.is_bigint() {
+                        if b.op == opcode::StrictEq && (!valid(heap, x) || !valid(heap, y)) { break; }
+                        job.operands.push(boolean(if b.op == opcode::StrictEq { x.tag() == y.tag() }
+                            else { (x.is_null() || x.is_undefined()) && (y.is_null() || y.is_undefined()) }));
+                    }
                     else if (x.is_object() || y.is_object()) && binary_converts(heap, b.op, x, y) {
                         // An object operand: the operands go back and a
                         // Convert frame replaces them with primitives, then
@@ -5293,12 +5630,33 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                         left = fuel(job, allowance, used);
                     }
                 },
-                Not => { let v = job.operands.pop(); job.operands.push(boolean(!truthy(heap, v))); },
-                Jump j => { pc = j.to; },
+                Not n => {
+                    let v = job.operands.pop();
+                    if n.branch && !checked && !memo.active && ran < left {
+                        pc = if truthy(heap, v) { n.to } else { pc + 1 }; ran += 1;
+                    } else { job.operands.push(boolean(!truthy(heap, v))); }
+                },
+                Jump j => {
+                    pc = j.to;
+                    if pc < at && !checked && job.operands.len == ob && left - ran >= 256 {
+                        let advanced, charged = loop_backedge(loops, job, lb, f, pc, left - ran, heap.limits.work - heap.work - ran);
+                        if loops.inline_ready { settle(job, ran, used); job.frames[top].pc = pc; return used; }
+                        ran += advanced; heap.work += charged;
+                        left = min(left, heap.limits.work - heap.work);
+                    }
+                },
                 JumpUnless j => { let v = job.operands.pop(); if !truthy(heap, v) { pc = j.to; } },
                 Return => {
                     settle(job, ran, used);
-                    let v = job.operands.pop(); return_value(job, top, v, at);
+                    let v = job.operands.pop();
+                    if memo.active { remember_result(memo, job, top, f, v); }
+                    // The common bytecode return has no cleanup or constructor
+                    // result conversion. Deliver it directly into the caller.
+                    if top > 0 && !job.frames[top].input.is_object() &&
+                        (job.handlers.len == 0 || job.handlers[job.handlers.len - 1].frame < top) {
+                        job.frames.pop(); job.locals.resize(lb); job.operands.resize(ob);
+                        job.operands.push(v);
+                    } else { return_value(job, top, v, at); }
                     break;
                 },
                 // NewObject (16) makes a null-prototype object, the private
@@ -5333,6 +5691,14 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                 Unary u => {
                     let v = job.operands.pop();
                     if v.is_number() { let n = v.num(); job.operands.push(number(unary_number(u.op, n))); }
+                    else if v.is_bigint() {
+                        settle(job, ran, used); job.frames[top].pc = pc;
+                        let value = big_unary(heap, u.op, v);
+                        if heap.fault == Fault.TypeError { type_error(job, "Cannot convert a BigInt value to a number"); }
+                        job.operands.push(value);
+                        if !in_place(job, top, at) { break; }
+                        left = fuel(job, allowance, used);
+                    }
                     else if convertible(heap, v) {
                         // ToPrimitive with hint number, then ToNumber, in a
                         // Convert frame; this instruction runs again.
@@ -5347,9 +5713,10 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                     }
                 },
                 Numeric2 => {
+                    let n = job.operands.len;
+                    if job.operands[n - 1].is_number() && job.operands[n - 2].is_number() { continue; }
                     let b = job.operands.pop(); let a = job.operands.pop();
-                    if a.is_number() && b.is_number() { job.operands.push(a); job.operands.push(b); }
-                    else if convertible(heap, a) || convertible(heap, b) {
+                    if convertible(heap, a) || convertible(heap, b) {
                         // The left operand's ToPrimitive and ToNumber finish
                         // before the right's start (a Convert frame with
                         // `numeric`); this instruction runs again on numbers.
@@ -5357,8 +5724,9 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                         settle(job, ran, used); job.frames[top].pc = at; start_convert(job, Hint.Number, true, 2, 2); in_place(job, top, at); break;
                     } else {
                         settle(job, ran, used); job.frames[top].pc = pc;
-                        let x = numeric(heap, a); let y = numeric(heap, b);
-                        job.operands.push(number(x)); job.operands.push(number(y));
+                        let x = if a.is_bigint() { a } else { number(numeric(heap, a)) };
+                        let y = if b.is_bigint() { b } else { number(numeric(heap, b)) };
+                        job.operands.push(x); job.operands.push(y);
                         if !in_place(job, top, at) { break; }
                         left = fuel(job, allowance, used);
                     }
@@ -5381,6 +5749,16 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                     left = fuel(job, allowance, used);
                 },
                 Arguments => {
+                    // Only the unmetered application can elide this allocation.
+                    // The sentinel exists exclusively in an ordinary frame
+                    // local. It is never exposed on the JS operand stack.
+                    if job.inline_calls && at == f.start && f.strict && !f.generator && !f.asynchronous &&
+                        !checked && ran < left && pc < f.start + f.count {
+                        match program[pc] {
+                            Store s => { job.locals[lb + s.slot] = Value.Empty; ran += 1; pc += 1; continue; },
+                            _ => {},
+                        }
+                    }
                     settle(job, ran, used); job.frames[top].pc = pc; let here = job.frames[top]; arguments(job, here, f, false, 0);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
@@ -5391,29 +5769,72 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                     left = fuel(job, allowance, used);
                 },
                 Rest r => {
+                    // A default derived constructor forwards its actual
+                    // arguments directly. Nothing can observe the packed
+                    // array used between these adjacent instructions.
+                    let argc = job.frames[top].argument_count;
+                    if job.inline_calls && !checked && !memo.active && ran < left && pc < f.start + f.count &&
+                        code.ops[at].code == opcode::ForwardArguments && code.ops[pc].code == opcode::ConstructSuperSpread &&
+                        argc <= heap.limits.stack - job.locals.len - job.operands.len {
+                        let start = lb + f.locals;
+                        job.operands.append(job.locals[start..(start + argc)]);
+                        at = pc; pc += 1; ran += 1;
+                        settle(job, ran, used);
+                        if !construct_super(job, top, at, argc) { break; }
+                        left = fuel(job, allowance, used);
+                        continue;
+                    }
                     settle(job, ran, used); job.frames[top].pc = pc; let here = job.frames[top]; arguments(job, here, f, true, r.skip);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
                 Callee => { job.operands.push(job.frames[top].callee); },
-                Capture c => { let row .= node(heap, job.frames[top].callee.id()); job.operands.push(slot(heap, row.start + c.slot)); },
+                Capture c => {
+                    let row .= node(heap, job.frames[top].callee.id());
+                    let v = slot(heap, row.start + c.slot);
+                    // Fold an initialized binding read into the capture. A
+                    // pending exception, mapped binding, step boundary or
+                    // stack check must still run at the CellGet itself.
+                    if !checked && ran < left && pc < f.start + f.count &&
+                        code.ops[pc].code == opcode::CellGet && v.is_object() && v.id() < heap.nodes.len {
+                        let binding .= node(heap, v.id());
+                        if binding.kind == node_kind::Binding && binding.initialized {
+                            job.operands.push(binding.value); pc += 1; ran += 1; continue;
+                        }
+                    }
+                    job.operands.push(v);
+                },
                 NewCell c => {
                     settle(job, ran, used); job.frames[top].pc = pc; let v = allocate(heap, Node { kind: node_kind::Binding, immutable: c.immutable, length: if c.sealable { binding_mode::Sealable } else { binding_mode::Ordinary } }); job.operands.push(v);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
-                InitCell => { cell(job, 48); if heap.fault != Fault.None { break; } },
-                ReadCell => { cell(job, 49); if heap.fault != Fault.None { break; } },
-                WriteCell => { cell(job, 50); if heap.fault != Fault.None { break; } },
+                InitCell => { cell(job, opcode::CellInit); if heap.fault != Fault.None { break; } },
+                ReadCell => { cell(job, opcode::CellGet); if heap.fault != Fault.None { break; } },
+                WriteCell => { cell(job, opcode::CellSet); if heap.fault != Fault.None { break; } },
                 GetNamed g => {
-                    settle(job, ran, used); job.frames[top].pc = pc; get_property(job, heap.constants[f.constants + g.k], true);
+                    let name = heap.constants[f.constants + g.k];
+                    if job.inline_calls {
+                        let last = job.operands.len - 1;
+                        let value = read_field(heap, loops.fields, at, job.operands[last], name);
+                        if heap.fault != Fault.None { break; }
+                        if !value.is_hole() { job.operands[last] = value; continue; }
+                    }
+                    settle(job, ran, used); job.frames[top].pc = pc; get_property(job, name, true);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
                 GetIndexed => {
-                    let v = job.operands[job.operands.len - 1]; let object = job.operands[job.operands.len - 2]; let i = number_index(v);
+                    let last = job.operands.len - 1;
+                    let v = job.operands[last]; let object = job.operands[last - 1];
+                    if job.inline_calls && v.is_string() {
+                        let result = read_field(heap, loops.fields, at, object, v, true);
+                        if heap.fault != Fault.None { break; }
+                        if !result.is_hole() { job.operands.pop(); job.operands[last - 1] = result; continue; }
+                    }
+                    let i = number_index(v);
                     // A dense run read neither charges nor faults.
-                    if i >= 0 && dense(job, object) && !node(heap, object.id()).initialized { job.operands.pop(); job.operands.pop(); let e, found = own_element(heap, object, i); job.operands.push(e); }
+                    if i >= 0 && dense_access(job, object) { job.operands.pop(); job.operands.pop(); let e, found = own_element(heap, object, i); job.operands.push(e); }
                     else if object_hit(job, object, i) { job.operands.pop(); job.operands.pop(); job.operands.push(slot(heap, node(heap, object.id()).start + i)); }
                     // An object key: ToPropertyKey (ToPrimitive with hint
                     // string) in a Convert frame, then this instruction runs
@@ -5421,8 +5842,7 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                     else if key_converts(heap, object, v) { settle(job, ran, used); job.frames[top].pc = at; start_convert(job, Hint.String, false, 1, 1); in_place(job, top, at); break; }
                     else {
                         settle(job, ran, used); job.frames[top].pc = pc; job.operands.pop();
-                        if i >= 0 && dense(job, object) { job.operands.pop(); let e, found = own_element(heap, object, i); job.operands.push(e); }
-                        else if object.tag() <= value_tag::Null { job.operands.pop(); base_error(job, object, Value.Undefined, false, false); job.operands.push(Value.Undefined); }
+                        if object.tag() <= value_tag::Null { job.operands.pop(); base_error(job, object, Value.Undefined, false, false); job.operands.push(Value.Undefined); }
                         else { let k = key(heap, v); get_property(job, k, false); }
                         if !in_place(job, top, at) { break; }
                         left = fuel(job, allowance, used);
@@ -5434,7 +5854,9 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                     left = fuel(job, allowance, used);
                 },
                 DefineNamed d => {
-                    settle(job, ran, used); job.frames[top].pc = pc; let value = job.operands.pop(); define_field(job, heap.constants[f.constants + d.k], value, d.half);
+                    settle(job, ran, used); job.frames[top].pc = pc; let value = job.operands.pop(); let k = heap.constants[f.constants + d.k];
+                    if job.inline_calls && d.half == 0 { literal_field(job, loops.fields, at, k, value); }
+                    else { define_field(job, k, value, d.half); }
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
@@ -5442,7 +5864,7 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                     if key_converts(heap, job.operands[job.operands.len - 3], job.operands[job.operands.len - 2]) { settle(job, ran, used); job.frames[top].pc = at; start_convert(job, Hint.String, false, 1, 2); in_place(job, top, at); break; }
                     settle(job, ran, used); job.frames[top].pc = pc;
                     let value = job.operands.pop(); let v = job.operands.pop(); let object = job.operands[job.operands.len - 1]; let i = number_index(v);
-                    if i >= 0 && dense(job, object) && writable(job, object.id()) { job.operands.pop(); if valid(heap, value) { set_element(heap, object, i, value); } job.operands.push(value); }
+                    if i >= 0 && dense_access(job, object) && writable(job, object.id()) { job.operands.pop(); if valid(heap, value) { set_element(heap, object, i, value); } job.operands.push(value); }
                     else if object_hit(job, object, i) && writable(job, object.id()) { job.operands.pop(); if valid(heap, value) { set_slot(heap, node(heap, object.id()).start + i, value); } job.operands.push(value); }
                     else { let k = key(heap, v); set_property(job, value, k, false, s.strict || f.strict); }
                     if !in_place(job, top, at) { break; }
@@ -5493,7 +5915,7 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                 // A getter or the @@iterator method runs above a GetIterator
                 // native frame, which delivers the record.
                 GetIterator => {
-                    settle(job, ran, used); job.frames[top].pc = pc; get_iterator_op(job);
+                    settle(job, ran, used); job.frames[top].pc = pc; get_iterator_op(job, code.ops[at].code == opcode::GetAsyncIterator);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
@@ -5560,8 +5982,13 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                 },
                 Global => { job.operands.push(heap.global); },
                 GetGlobal g => {
-                    settle(job, ran, used); job.frames[top].pc = pc;
                     let k = heap.constants[f.constants + g.k];
+                    if job.inline_calls {
+                        let value = read_global(job, loops.fields, at, k);
+                        if heap.fault != Fault.None { break; }
+                        if !value.is_hole() { job.operands.push(value); continue; }
+                    }
+                    settle(job, ran, used); job.frames[top].pc = pc;
                     // A compiler job's global names are the V8 build's; one
                     // the image lacks is a boundary, never a ReferenceError.
                     // Its scripts declare no bindings (global_op). Any other
@@ -5609,7 +6036,7 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                     let op = x.op; let base = job.operands.len - export_form_arity(op);
                     if op == form_op::Count || op == form_op::CljCount || op == form_op::CljConcat || op == form_op::CljConcatAll {
                         // A demand starts before the step counts (see invoke).
-                        let demanded = demand_maps(job, job.operands[(job.operands.len - code.effects[at].pop)..], op == form_op::CljConcatAll);
+                        let demanded = demand_maps(job, job.operands[base..], op == form_op::CljConcatAll);
                         if demanded || heap.fault != Fault.None { job.steps -= 1; job.frames[top].pc = at; if !demanded { fail(job, heap.fault, frame_at(job, top, at)); } break; }
                     }
                     job.frames[top].pc = pc;
@@ -5680,7 +6107,7 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                 GeneratorStart => {},
                 AsyncStart => { settle(job, ran, used); job.frames[top].pc = pc; async_start(job, top); if heap.fault != Fault.None { break; } left = fuel(job, allowance, used); },
                 GeneratorInitialYield => { settle(job, ran, used); job.frames[top].pc = pc; initial_yield(job, top, at); break; },
-                GeneratorYield => { settle(job, ran, used); job.frames[top].pc = pc; generator_yield(job, top, at); break; },
+                GeneratorYield => { settle(job, ran, used); job.frames[top].pc = pc; generator_yield(job, top, at, code.ops[at].code == opcode::GeneratorYieldStar); break; },
                 Await => { settle(job, ran, used); job.frames[top].pc = pc; await_value(job, top, at); break; },
                 Unsupported => { heap.fault = Fault.Unsupported; break; },
                 GlobalOp x => {
@@ -5848,6 +6275,7 @@ fn execute(job: Job&, allowance: i64) -> i64 {
                 },
             }
         }
+        if heap.fault != Fault.None || memo.active && job.frames.len < memo.floor { memo.active = false; }
         // A fault an arm raised on its own counts its instruction, as before:
         // step, work and budget, with the frame's pc past it.
         if heap.fault != Fault.None { settle(job, ran, used); job.frames[top].pc = pc; fail(job, heap.fault, frame_at(job, top, at)); }
@@ -6036,6 +6464,8 @@ fn construct_builtin(job: Job&, b: Builtin, f: Value, nt: Value, base: i64, prot
     let heap .= job.heap;
     var value = Value.Undefined;
     match b {
+        ArrayBuffer, DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array => { construct_binary(job, b, base, proto); return; },
+        Promise => { construct_promise(job, arg(job.operands[(base + 1)..], 0), base, proto); return; },
         // new Proxy(target, handler) (light-cljs-845; proxy.goose).
         Proxy => { value = construct_proxy(job, job.operands[(base + 1)..]); },
         // OrdinaryCreateFromConstructor(newTarget, %Object.prototype%): a
@@ -6099,6 +6529,29 @@ fn closure_prototype(job: Job&, nt: Value) -> Value, Value {
 // arguments are the operands from `base`.
 fn enter_constructor(job: Job&, f: Value, nt: Value, proto: Value, base: i64) {
     let heap .= job.heap;
+    // The constructor's prototype (including a getter) has been read.
+    // An ordinary body returning an object parameter immediately cannot
+    // observe the temporary receiver, its arguments array, or new.target.
+    if job.inline_calls {
+        let code .= heap.code;
+        let id = node(heap, f.id()).function; let body .= code.functions[id];
+        let argc = job.operands.len - base - 1;
+        if body.strict && (body.kind == constructor::Ordinary || body.kind == constructor::BaseClass) &&
+            !body.generator && !body.asynchronous && body.count >= 6 && body.count <= 39 &&
+            (id >= code.cold.len || code.cold[id] == 0) && job.frames.len < heap.limits.frames &&
+            body.locals + argc + code.heights[id] <= heap.limits.stack - job.locals.len - base {
+            if initialize_fields(job, f, proto, base, id) || heap.fault != Fault.None { return; }
+        }
+        if body.kind == constructor::Ordinary && !body.generator && !body.asynchronous && body.count >= 2 &&
+            (id >= code.cold.len || code.cold[id] == 0) && job.frames.len < heap.limits.frames &&
+            body.locals + argc + code.heights[id] <= heap.limits.stack - job.locals.len - base &&
+            code.ops[body.start].code == opcode::GetLocal && code.ops[body.start + 1].code == opcode::Return {
+            let i = code.ops[body.start].arg;
+            if i < body.params && i < argc && job.operands[base + 1 + i].is_object() {
+                job.operands[base] = job.operands[base + 1 + i]; job.operands.resize(base + 1); return;
+            }
+        }
+    }
     let o = allocate(heap, Node { kind: node_kind::Object, proto: proto });
     if heap.fault != Fault.None { return; }
     if push_frame(job, f, o, job.operands[(base + 1)..], false, base, nt) { job.operands.resize(base); }
@@ -6221,14 +6674,71 @@ inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool 
     if callee.is_object() && node(job.heap, callee.id()).kind == node_kind::Closure {
         job.frames[top].pc = at + 1;
         let receiver = if method { job.operands[base] } else { Value.Undefined };
-        if push_frame(job, callee, receiver, job.operands[(job.operands.len - argc)..], false, base) { job.operands.resize(base); }
+        if try_intrinsic(job, callee, job.operands.len - argc, base) { return true; }
+        if enter_closure(job, callee, receiver, job.operands[(job.operands.len - argc)..], false, base) { job.operands.resize(base); }
         return in_place(job, top, at);
+    }
+    // Function.prototype.call with a bytecode target can enter the
+    // target directly, exactly as the general call path forwards it.
+    if method && callee.is_object() && node(job.heap, callee.id()).kind == node_kind::Builtin &&
+        builtin_code_is(node(job.heap, callee.id()).function, Builtin.FunctionPrototypeCall) {
+        let target = job.operands[base];
+        if target.is_object() && node(job.heap, target.id()).kind == node_kind::Closure {
+            job.frames[top].pc = at + 1;
+            let this = if argc > 0 { job.operands[base + 2] } else { Value.Undefined };
+            let first = min(base + 3, job.operands.len);
+            if try_intrinsic(job, target, first, base) { return true; }
+            if enter_closure(job, target, this, job.operands[first..], false, base) { job.operands.resize(base); }
+            return in_place(job, top, at);
+        }
+    }
+    if job.inline_calls && callee.is_object() && node(job.heap, callee.id()).kind == node_kind::Builtin {
+        let id = node(job.heap, callee.id()).function;
+        let first = job.operands.len - argc;
+        let v = if method && id < BUILTINS.len { quick_method(job, BUILTINS[id].which, job.operands[base], job.operands[first..]) } else { Value.Empty };
+        if !v.is_hole() || job.heap.fault != Fault.None {
+            job.frames[top].pc = at + 1;
+            job.operands.resize(base); job.operands.push(v);
+            return in_place(job, top, at);
+        }
+        let scalar = scalar_call(job.heap, id, job.operands[first..]);
+        if !scalar.is_hole() {
+            job.frames[top].pc = at + 1; job.operands.resize(base); job.operands.push(scalar);
+            return true;
+        }
     }
     let demanded = demand_call(job, argc, method);
     if demanded || job.heap.fault != Fault.None { job.steps -= 1; job.frames[top].pc = at; if !demanded { fail(job, job.heap.fault, frame_at(job, top, at)); } return false; }
     job.frames[top].pc = at + 1;
     call(job, top, at, argc, method);
     return in_place(job, top, at);
+}
+// A resolved builtin still has the original receiver and arguments.
+// These collection methods never coerce their arguments or run JS. Only
+// writable, ordinary arrays can complete here, before a native frame.
+fn quick_method(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) -> Value {
+    let h .= job.heap;
+    if !receiver.is_object() { return Value.Empty; }
+    let kind = node(h, receiver.id()).kind;
+    if kind == node_kind::Collection && collection_method(b) {
+        return collection_builtin(job, b, receiver, args);
+    }
+    if kind != node_kind::Array || job.frames.len + 2 >= h.limits.frames ||
+        job.locals.len + job.operands.len + 32 >= h.limits.stack { return Value.Empty; }
+    if b == Builtin.ArrayPrototypePush {
+        let n = push_fast(job, receiver, args);
+        return if n >= 0 { number(n) } else if n == -1 { Value.Empty } else { Value.Undefined };
+    }
+    if b == Builtin.ArrayPrototypePop && dense_access(job, receiver) && writable(job, receiver.id()) {
+        let n: i64 = node(h, receiver.id()).length;
+        if n == 0 { return Value.Undefined; }
+        let v, found = own_element(h, receiver, n - 1);
+        if found {
+            if array_length(h, receiver, number(n - 1)) { return v; }
+            return Value.Undefined;
+        }
+    }
+    return Value.Empty;
 }
 // A call's map demand (mapv/vec/into over a deferred map) runs before the
 // call consumes its operands; see demand_map.
@@ -6331,6 +6841,41 @@ fn new_arguments(heap: Heap&, args: const Value[:], callee: Value, mapped: bool)
     let offset = add_values(heap, args, extra, if mapped { callee } else { slot(heap, node(heap, t).keys) });
     if offset < 0 { return Value.Undefined; }
     return allocate(heap, Node { kind: node_kind::Arguments, start: offset as u32, count: argc as u32, keys: (offset + argc) as u32, key_count: (extra + inline_slots()) as u32, key_capacity: extra as u32, shape: shape, slots: [number(argc), iterator] });
+}
+// Strict, unmapped arguments have their own data properties for length
+// and each supplied argument. Nothing can have changed those properties
+// until the first read that lets the object escape. The original arguments
+// remain rooted in the frame, independently of subsequent parameter stores.
+// A read outside that range can observe a prototype getter, so it too must
+// materialize the object and use ordinary GetIndexed.
+fn read_arguments(job: Job&, top: i64, local: i64, f: const Function&, pc: i64, remaining: i64) -> i64 {
+    let frame = job.frames[top];
+    let h .= job.heap;
+    let input = frame.local_base + f.locals;
+    let ops = h.code.ins[..];
+    if remaining > 0 && pc < f.start + f.count {
+        match ops[pc] {
+            GetNamed g => {
+                if key_is(h, h.constants[f.constants + g.k], "length") {
+                    job.operands.push(number(frame.argument_count)); return 1;
+                }
+            },
+            _ => {},
+        }
+        if remaining >= 2 && pc + 1 < f.start + f.count && (match ops[pc + 1] { GetIndexed => true, _ => false }) {
+            let index = match ops[pc] {
+                Load l => number_index(job.locals[frame.local_base + l.slot]),
+                Const c => number_index(h.constants[f.constants + c.k]),
+                _ => -1,
+            };
+            if index >= 0 && index < frame.argument_count {
+                job.operands.push(job.locals[input + index]); return 2;
+            }
+        }
+    }
+    let value = new_arguments(h, job.locals[input..(input + frame.argument_count)], frame.callee, false);
+    job.locals[local] = value; job.operands.push(value);
+    return 0;
 }
 // `arguments` (new_arguments) or a rest array after `skip` parameters.
 fn arguments(job: Job&, frame: Frame, f: const Function&, rest: bool, skip_count: i64) {
@@ -6911,7 +7456,7 @@ fn throw_error(job: Job&, kind: u8, at: i64) {
     var name: u16[>..] = []; var named = false;
     if at >= 0 && at < code.ops.len {
         let op = code.ops[at];
-        named = op.start >= 0 && op.start <= op.end && op.end <= code.source_bytes.len && append_utf8(name, code.source_bytes[op.start..op.end]);
+        named = op.start <= op.end && op.end <= code.source_bytes.len && append_utf8(name, code.source_bytes[op.start..op.end]);
     }
     job.detail.clear();
     let words: const u8[:] = match kind {
@@ -6982,13 +7527,40 @@ fn prepare_function(job: Job&, object: Value, k: Value, adding: bool) {
 fn install_foreign(job: Job&, start: i64) {
     let end = job.heap.nodes.len; if end > start { job.foreign.push(start as u32); job.foreign.push(end as u32); }
 }
+// An interactive job can install an element or an accessor on either
+// prototype. A hole (including a write past length) then needs a real
+// prototype walk. Array.prototype's length covers all its indexed
+// properties. Object.prototype can also have index keys in its shape.
+fn clean_indices(h: Heap&) -> bool {
+    if !h.global.is_object() { return true; }
+    let arrays .= node(h, array_prototype_row());
+    if arrays.length != 0 || arrays.proto != object(object_prototype_row()) { return false; }
+    let obj .= node(h, object_prototype_row());
+    if obj.count != 0 || obj.initialized || !obj.proto.is_null() { return false; }
+    if obj.shape != h.clean_object_shape {
+        var i = obj.shape;
+        while i != 0 {
+            let field .= shape_row(h, i);
+            if field.key.is_string() {
+                let s = header(h, field.key.sid());
+                if !s.wide && s.len > 0 {
+                    let c = narrow_run(h, s)[0];
+                    if c >= '0' && c <= '9' { return false; }
+                }
+            }
+            i = field.parent;
+        }
+        h.clean_object_shape = obj.shape;
+    }
+    return true;
+}
+fn dense_access(job: Job&, value: Value) -> bool {
+    return dense(job, value) && !node(job.heap, value.id()).initialized && clean_indices(job.heap);
+}
 // An unprotected array other than the compiler roots object: element opcodes
-// read and write its run directly, without building key strings. Its
-// prototype is the realm's (Empty), whose chain the realm builds without
-// elements and keeps (a compiler job cannot write realm rows, and no job
-// changes a realm row's prototype); another prototype may hold elements a
-// hole would inherit (light-cljs-883), so such an array takes the general
-// path.
+// read and write its run directly, without building key strings.
+// A direct indexed read or assignment needs dense_access as well.
+// Defining an own array literal element never consults the prototype.
 fn dense(job: Job&, object: Value) -> bool {
     let heap .= job.heap;
     if !object.is_object() || !valid(heap, object) || object.id() < job.protected_nodes || node(heap, object.id()).kind != node_kind::Array || node(heap, object.id()).non_extensible || node(heap, object.id()).function != 0 || !node(heap, object.id()).proto.is_hole() { return false; }
@@ -7026,6 +7598,10 @@ fn set_property(job: Job&, value: Value, k: Value, chain: bool, strict: bool) {
     // OrdinarySet reads an inherited `prototype` too: a lazy one on the
     // chain (an object made by Object.create(F), light-cljs-883) is made first.
     prepare_function(job, object, k, false);
+    if heap.fault == Fault.None && numeric_view_key(heap, object, k) {
+        if !writable(job, node(heap, object.id()).value.id()) { image_write(job, k); return; }
+        if convertible(heap, value) { start_view_write(job, object, k, value, result); return; }
+    }
     if heap.fault == Fault.None && length_converts(heap, object, k, value) { start_length(job, object, k, value, result, strict); return; }
     let setter, ok = write(heap, object, k, value);
     // A proxy, the object or on its chain: its [[Set]] (proxy.goose).
@@ -7252,7 +7828,6 @@ fn ordinary_has_instance(job: Job&, at: i64, bound: Value, o: Value) {
     }
     if !o.is_object() { has_instance_done(job, at, false); return; }
     if node(heap, c.id()).kind == node_kind::Closure {
-        if unsupported_prototype(heap, c.id()) { unsupported_detail(job, "instanceof: an async generator's prototype"); return; }
         if lazy_prototype(heap, c.id()) { has_instance_done(job, at, false); return; }
     }
     let k = key_named(heap, "prototype");
@@ -7446,15 +8021,35 @@ fn start_is_instance(job: Job&, c: Value, x: Value, base: i64) {
 // Failing by name (decision 1): a BigInt iterable (the BigInt area's), a
 // light-cljs runtime value as the iterable or the iterator, a built-in
 // getter, and a host-effect or map built-in as the method.
-fn get_iterator_op(job: Job&) {
+fn get_iterator_op(job: Job&, asynchronous: bool) {
     let heap .= job.heap;
     let v = job.operands.pop();
     if !valid(heap, v) { return; }
-    get_iterator(job, v);
+    if !asynchronous { get_iterator(job, v); return; }
+    let iterable = form_value(heap, v);
+    if heap.fault != Fault.None { return; }
+    let key = Value.Symbol { s: well_known::AsyncIterator };
+    if iterable.tag() <= value_tag::Null { base_error(job, iterable, key, true, false); return; }
+    if !iteration_object(job, iterable, "the async iterable") { return; }
+    let method, getter = read(heap, iterable, key);
+    if heap.fault != Fault.None { return; }
+    let at = get_iterator_frame(job, -1, 4, iterable, Value.Undefined);
+    if at < 0 { return; }
+    if getter.is_object() { get_iterator_await(job, at, 4, iterable, Value.Undefined, getter, iterable); return; }
+    async_iterator_method(job, at, iterable, method);
+}
+// @@asyncIterator wins. A nullish method falls back to GetIterator(sync).
+// Retain that choice on the internal iterator record for each later step.
+fn async_iterator_method(job: Job&, at: i64, v: Value, method: Value) {
+    if method.is_null() || method.is_undefined() {
+        job.frames[at].index = 2; get_iterator(job, v, at);
+    } else {
+        job.frames[at].index = 1; get_iterator_method(job, at, v, method);
+    }
 }
 // GetIterator(v, sync) for the frame at the top: the record goes on the
 // operands, or a GetIterator frame above it delivers the record there.
-fn get_iterator(job: Job&, iterable: Value) {
+fn get_iterator(job: Job&, iterable: Value, at: i64 = -1) {
     let heap .= job.heap;
     // A scalar form (a primitive with its provenance) is its primitive.
     let v = form_value(heap, iterable);
@@ -7466,8 +8061,8 @@ fn get_iterator(job: Job&, iterable: Value) {
     let m, getter = read(heap, v, Value.Symbol { s: well_known::Iterator });
     if heap.fault == Fault.UnsupportedOperand { primitive_gap(job, v); }
     if heap.fault != Fault.None { return; }
-    if getter.is_object() { get_iterator_await(job, -1, 1, v, Value.Undefined, getter, v); return; }
-    get_iterator_method(job, -1, v, m);
+    if getter.is_object() { get_iterator_await(job, at, 1, v, Value.Undefined, getter, v); return; }
+    get_iterator_method(job, at, v, m);
 }
 // GetIteratorFromMethod(v, method) with an already-read method, for native
 // consumers (the Pants engine's with_method); the record arrives as
@@ -7550,7 +8145,10 @@ fn get_iterator_done(job: Job&, at: i64, it: Value, next: Value) {
     let heap .= job.heap;
     let record = allocate(heap, Node { kind: node_kind::Object });
     if heap.fault != Fault.None || !realm_value(heap, record.id(), "iterator", it, attrs_data()) || !realm_value(heap, record.id(), "next", next, attrs_data()) { return; }
-    if at >= 0 { finish_native(job, job.frames[at], record); return; }
+    if at >= 0 {
+        if job.frames[at].index != 0 && !realm_value(heap, record.id(), "sync", boolean(job.frames[at].index == 2), attrs_data()) { return; }
+        finish_native(job, job.frames[at], record); return;
+    }
     if job.operands.len >= heap.limits.stack - job.locals.len { heap.fault = Fault.StackLimit; return; }
     job.operands.push(record);
 }
@@ -7586,6 +8184,7 @@ fn get_iterator_step(job: Job&, frame: Frame) {
         1 => { get_iterator_method(job, at, frame.receiver, r); },
         2 => { get_iterator_next(job, at, r); },
         3 => { get_iterator_done(job, at, frame.input, r); },
+        4 => { async_iterator_method(job, at, frame.receiver, r); },
         _ => { heap.fault = Fault.InvalidState; },
     }
 }
@@ -7940,6 +8539,22 @@ fn to_property_key(job: Job&) {
 }
 fn claim(job: Job&) -> bool { if job.claimed || job.effect_pending || job.status != tiny::Status.Ready { return false; } job.claimed = true; return true; }
 fn run_claimed(job: Job&, budget: i64) -> tiny::Outcome {
+    var loops = LoopCache {};
+    return run_slice(job, budget, loops);
+}
+// The interactive caller owns this cache for exactly one VM job. Nothing
+// can modify that job between consecutive slices except a host effect.
+fn invalidate(loops: LoopCache&) {
+    loops.header = -1; loops.inline_ready = false;
+    loops.active = false; loops.scratch.clear(); loops.fields.clear();
+}
+fn run_application(job: Job&, budget: i64, loops: LoopCache&) -> tiny::Outcome {
+    if !claim(job) { return tiny::Outcome.Busy; }
+    let state = run_slice(job, budget, loops);
+    if job.effect_pending { invalidate(loops); }
+    return state;
+}
+fn run_slice(job: Job&, budget: i64, loops: LoopCache&) -> tiny::Outcome {
     if !job.claimed { return tiny::Outcome.Busy; }
     defer { job.claimed = false; }
     var used: i64 = 0;
@@ -7947,12 +8562,18 @@ fn run_claimed(job: Job&, budget: i64) -> tiny::Outcome {
         // The safe point of reclamation inside a job (reclaim.goose): every
         // value the job holds is in its state or its rows here. Bytecode runs
         // in slices of at most reclaim_interval() instructions to reach it.
-        if job.heap.reclaim { reclaim(job); }
+        if job.heap.reclaim { invalidate(loops); reclaim(job); }
+        if loops.inline_ready {
+            let n = resume_inline(job, loops, if budget < 0 { reclaim_interval() } else { budget - used });
+            if n < 0 { break; }
+            used += n;
+            if loops.inline_ready { continue; }
+        }
         // No frame left once the entry finished: the next promise job runs
         // (continuations.goose).
         if job.frames.len == 0 && job.draining { drain_step(job); used += 1; }
         else if job.frames.len == 0 || job.frames[job.frames.len - 1].function < 0 { native_step(job); used += 1; }
-        else { used += execute(job, if budget < 0 { reclaim_interval() } else { min(budget - used, reclaim_interval()) }); }
+        else { used += execute(job, if budget < 0 { reclaim_interval() } else { min(budget - used, reclaim_interval()) }, loops); }
     }
     return match job.status { Ready => tiny::Outcome.Yielded, Complete => tiny::Outcome.Complete, Failed => tiny::Outcome.Failed };
 }
@@ -7971,6 +8592,7 @@ fn canonical(heap: Heap&, v: Value, out: u8[>..]&) {
         Number => { if v.num() != v.num() { out.append("number:NaN"); } else if v.num() == 0 && 1.0 / v.num() < 0 { out.append("number:-0"); } else { format(out, "number:", v.num()); } },
         String => { out.append("utf16:["); for i in str_len(heap, v) { if i > 0 { out.push(','); } format(out, unit(heap, v, i)); } out.push(']'); },
         Object => { format(out, "identity:", heap.identity, ":", v.id(), ":", node(heap, v.id()).kind); },
+        BigInt => { out.append("bigint:"); big_format(heap, v, 10, out); },
         Symbol => { out.append("symbol"); },
         _ => { out.append("invalid:tag"); },
     }

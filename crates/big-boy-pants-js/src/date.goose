@@ -4,6 +4,7 @@ import os;
 import .source_vm;
 import .realm;
 import .array_methods;
+import .date_strings;
 import .array_callbacks;
 import .array_copy;
 import .function_calls;
@@ -53,8 +54,8 @@ namespace source;
 //
 // Built-ins (decision 5). Plain functions, no user code: Date.now, getTime,
 // valueOf, the getters, getTimezoneOffset, toISOString, Annex B getYear and
-// Date called as a function (the clock, then its string: the string formats
-// are light-cljs-941's, a named step). Date native frames (Native.Date, its
+// Date called as a function (the clock, then its string). The converter
+// handles Date.parse's ToString. Date native frames (Native.Date, its
 // Builtin the payload), since a conversion runs user code:
 //   - new Date(...): the one-argument form's ToPrimitive (no hint) of an
 //     object, a Date's own time value taken without one; two to seven
@@ -288,7 +289,12 @@ fn date_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) ->
         // Called as a function: ToDateString of the clock's time.
         let ok, t = clock_time(job);
         if !ok { return Value.Undefined; }
-        return unsupported_step(job, b, "the current time's string (Date.prototype.toString, light-cljs-941)");
+        return date_text(job, Builtin.DatePrototypeToString, t);
+    }
+    if b == Builtin.DateParse {
+        let s = primitive_string(job, b, arg(args, 0));
+        if heap.fault != Fault.None { return Value.Undefined; }
+        return number(parse_date(heap, s));
     }
     if b == Builtin.DateNow { let ok, t = clock_time(job); return if ok { number(t) } else { Value.Undefined }; }
     let ok, t = this_time_value(job, receiver);
@@ -296,6 +302,7 @@ fn date_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) ->
     if b == Builtin.DatePrototypeGetTime || b == Builtin.DatePrototypeValueOf { return number(t); }
     if b == Builtin.DatePrototypeGetTimezoneOffset { return number(if t != t { t } else { 0.0 }); }
     if b == Builtin.DatePrototypeToISOString { return iso_string(job, t); }
+    if b == Builtin.DatePrototypeToString || b == Builtin.DatePrototypeToUTCString || b == Builtin.DatePrototypeToDateString || b == Builtin.DatePrototypeToTimeString { return date_text(job, b, t); }
     let field = getter_field(b);
     if field < 0 { heap.fault = Fault.InvalidState; return Value.Undefined; }
     let valid, f = date_fields(t);
@@ -497,10 +504,9 @@ fn start_date_construct(job: Job&, f: Value, nt: Value, arguments: const Value[:
     if ok { date_prototype_step(job, -1, base, callee, t); }
 }
 // The time value of new Date(p) for primitive p: a string is Date.parse's
-// (light-cljs-941, a named step until then), anything else its ToNumber,
-// TimeClipped.
+// result, anything else its ToNumber, TimeClipped.
 fn date_primitive_time(job: Job&, p: Value) -> bool, f64 {
-    if p.is_string() { unsupported_step(job, Builtin.Date, "a string argument (Date.parse, light-cljs-941)"); return false, 0; }
+    if p.is_string() { let t = parse_date(job.heap, p); return job.heap.fault == Fault.None, t; }
     let n = primitive_number(job, Builtin.Date, p);
     if job.heap.fault != Fault.None { return false, 0; }
     return true, time_clip(n);

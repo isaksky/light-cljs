@@ -32,7 +32,7 @@ fn original(session: &mut EvalSession) {
         "[:clojure.string/name \"1-2\"]"
     );
 }
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn unchanged_complete_nsstar_source_executes_in_fresh_and_reused_sessions() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compiler-nsstar");
@@ -47,7 +47,7 @@ fn unchanged_complete_nsstar_source_executes_in_fresh_and_reused_sessions() {
     original(&mut reused);
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn malformed_nsstar_is_located_and_failed_imports_do_not_publish_aliases() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compiler-nsstar");
@@ -139,7 +139,7 @@ fn source_macros_referrals_imports_and_ordered_effects_keep_the_declared_owner()
         "(ns syntax.library) (defmacro snapshot [] false)",
     )
     .unwrap();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     let reused = EvalSession::new(EvalOptions {
         source_provider: Some(Rc::new(FileSourceProvider::new(vec![root.to_path_buf()]))),
         file_provider: Some(Rc::new(|_| {
@@ -168,7 +168,7 @@ fn source_macros_referrals_imports_and_ordered_effects_keep_the_declared_owner()
     std::fs::write(root.join("syntax/owner.cljs"), source).unwrap();
     let javascript =
         light_cljs::compile_namespace("syntax.owner", std::slice::from_ref(root.path())).unwrap();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let engine = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
         let value = engine.evaluate_js(&javascript).unwrap();
@@ -188,7 +188,7 @@ fn source_macros_referrals_imports_and_ordered_effects_keep_the_declared_owner()
         String::from_utf8(output.stdout).unwrap(),
         "[true [:before :after] true true true]\n"
     );
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     for mut current in [reused.fresh_session().unwrap(), reused] {
         assert_eq!(
             printed(&mut current, source),

@@ -1,6 +1,6 @@
 //! Namespace identity is resolved before lexical dotted property access.
 use crate::temp_dir::TempDir;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, compile_namespace_with_macros};
 use std::path::Path;
@@ -25,7 +25,7 @@ impl Sources {
     }
 }
 fn both(js: &str, expected: &str) {
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(

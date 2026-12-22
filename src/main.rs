@@ -22,6 +22,9 @@ use light_cljs::{
     TokenKind, Tokenizer, parse, prepare_owned_application_with_slots,
 };
 
+#[cfg(light_bbp_linked)]
+#[path = "goose/child.rs"]
+mod bbp_child;
 mod config_cli;
 mod deps_cli;
 mod dev_watch;
@@ -49,7 +52,7 @@ const USAGE: &str = "Usage:
     light-cljs watch --entry NAMESPACE --source-paths DIR [...] --out-dir DIR [WATCH_FLAGS]
     light-cljs cljs-repl [ID] --connect HOST:PORT [--print-length N] [--print-level N]
 
-  Running code (embedded V8 engine):
+  Running code (embedded JavaScript engine):
     light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]
     light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]
     light-cljs [OPTIONS] FILE [ARG ...]
@@ -73,7 +76,7 @@ With --source-map PATH after debug compile, compile --entry (without --out-dir),
 With --stats after compile, release, or watch, also print to stderr what the build did: a light-cljs-stats 1 line, then one key value line per counter (the milliseconds of source resolution and parsing, analysis with macro expansion, deferred units, application preparation, emission and writing; the namespaces compiled, the macro calls executed, the peak of generated form nodes and the deferred units registered, analyzed, prepared and executed), then the trace.* lines of the exclusive-stage trace, then the memory.* lines (peak resident set, parsed trees and queued unit IR, and memory.live.* counting what the process still holds once the build is done: artifacts, engines, engine handles and bridge payloads), then [macro-calls-by-namespace] and the 20 namespaces with the most macro calls, one NAMESPACE COUNT line each. With --stats-file PATH (which implies --stats, not on watch) also write that trace to PATH as tab-separated rows: a light-cljs-trace 2 line, then stage, namespace, unit, execute and read rows (times in microseconds), each kind described by a # header row, for benchmarks/concurrency/dag.bb.
 With --config KEY=EDN after debug compile, compile, release, or watch, give light.build/config the value EDN for the keyword KEY, written without its colon: --config app/flavor=:dev --config app/n=3. EDN is keywords, numbers, strings, booleans, nil and collections of them; a malformed value or a key given twice is an error, and an unset key reads as nil.
 With compile, release, and watch (whose session starts from it), keep a persistent compiler cache in .light-cljs/cache under the current directory, or in DIR with --cache-dir DIR, created when missing: a namespace whose source, resolution, dependencies' keys, light.build inputs, options, configuration and compiler are unchanged is installed from its artifact instead of analyzed, so its macro calls do not run again, and every other namespace is analyzed and stored; a build whose every namespace has an artifact stores its output too, and a build of the same artifacts and emission options, chunked or one file without a source map or --size-report, writes that output instead of preparing and emitting the application. Output matches an uncached build for macros that follow the cache contract in docs/compiler-cache.md; with --no-cache nothing reads or writes a cache, a fresh uncached build. The directory is disposable and bounded (three artifacts per namespace and three outputs, or N of each with --cache-retention N, a positive integer, and 1 GiB of artifacts), and not for version control; --stats adds cache.* lines (cache.output.* saying whether the output was reused or stored) and a [cache-misses-and-bypasses] table. With --cache-blocker NS (repeatable), NS and every namespace whose compilation depends on it neither read nor write the cache, as do namespaces marked ^:light-cljs/no-cache (that namespace only) or ^:dev/always (with its compilation consumers).
-With --jobs N after debug compile, compile, or release (experimental), allow the compilation N CPU work slots, the calling thread's included, so at most N-1 worker threads; the default is 1, since the speedup measured on a large program did not meet the design's gate (docs/compiler-concurrency.md). Sources are read and parsed on that pool, and deferred units are analyzed on it, by workers in V8 isolates of their own whose compile-time state the others do not see, as far as --macro-memory-limit allows, and by workers without an engine, which take only units that expand no JavaScript macro. With --stats the report adds pool.* lines on what the pool did: its workers, those with an engine and the units the others analyzed, time and utilization, jobs, claims, steals, parks, peak queue depth and lock contention. Warnings and errors do not depend on N: a failed build reports the first failing unit's error in source order, cancels the workers' other work and writes nothing. --macro-memory-limit is one budget for all the isolates together: the calling thread's keeps what one job has at the default limit (67108864, or the whole limit when it is lower), so a build that fits the default at one job fits it at every N, and a worker gets an isolate for each 64 MiB beyond that, none at the default; an isolate that cannot take what it needs from what the others left fails the build. A memory failure depends on scheduling, so its message may differ between job counts. Output does not depend on N but for a macro effect in one namespace's definitions observed from another; declare its provider with --cache-blocker NS (repeatable, with or without --cache-dir), and NS and every namespace requiring it, transitively, or naming it in a symbol analyze their definitions on the calling thread's isolate in source order, as with one job. ^:light-cljs/no-cache gives no such affinity, and an undeclared provider is treated as pure. Every other phase still runs on the calling thread (docs/compiler-concurrency.md).
+With --jobs N after debug compile, compile, or release (experimental), allow the compilation N CPU work slots, the calling thread's included, so at most N-1 worker threads; the default is 1, since the speedup measured on a large program did not meet the design's gate (docs/compiler-concurrency.md). Sources are read and parsed on that pool, and deferred units are analyzed on it, by workers in isolated JavaScript heaps whose compile-time state the others do not see, as far as --macro-memory-limit allows, and by workers without an engine, which take only units that expand no JavaScript macro. With --stats the report adds pool.* lines on what the pool did: its workers, those with an engine and the units the others analyzed, time and utilization, jobs, claims, steals, parks, peak queue depth and lock contention. Warnings and errors do not depend on N: a failed build reports the first failing unit's error in source order, cancels the workers' other work and writes nothing. --macro-memory-limit is one budget for all the isolates together: the calling thread's keeps what one job has at the default limit (67108864, or the whole limit when it is lower), so a build that fits the default at one job fits it at every N, and a worker gets an isolate for each 64 MiB beyond that, none at the default; an isolate that cannot take what it needs from what the others left fails the build. A memory failure depends on scheduling, so its message may differ between job counts. Output does not depend on N but for a macro effect in one namespace's definitions observed from another; declare its provider with --cache-blocker NS (repeatable, with or without --cache-dir), and NS and every namespace requiring it, transitively, or naming it in a symbol analyze their definitions on the calling thread's isolate in source order, as with one job. ^:light-cljs/no-cache gives no such affinity, and an undeclared provider is treated as pure. Every other phase still runs on the calling thread (docs/compiler-concurrency.md).
 With --size-report after debug compile, compile --entry (without --out-dir), or release, also print to stderr which runtime units the output embeds, with their bytes and the source expression that first demanded each.
 With --pseudo-names after debug compile, compile --entry (without --out-dir), or release, keep advanced output readable for debugging: the compiler's own names, the keyed protocol and field names whole, the runtime with its comments and the emitter's layout, instead of short names and no whitespace.
 With --runtime-key KEY after debug compile, compile --entry (without --out-dir), or release, a nonempty string, derive the output's runtime key from KEY as well as from its text and level, so that two builds of one program keep their values apart on one page and two different outputs whose keys collide can be loaded side by side (docs/value-layout.md, section 1); a dev build refuses it.
@@ -857,7 +860,7 @@ fn build_namespace_into(
         }
         print_warnings(&warnings);
     }
-    let (mut program, files) = match program {
+    let (mut program, mut files) = match program {
         Ok(program) => program,
         Err(error) => {
             // The counters up to the failure, then the failure itself.
@@ -942,6 +945,11 @@ fn build_namespace_into(
             }
             return report_stats(stats, begun, flags.stats_file.as_deref());
         }
+    }
+    // Once the dev and cache paths are done, only a source map can use
+    // the input texts. Release them before allocating analysis tables.
+    if flags.source_map.is_none() && !flags.source_map_inline {
+        files.clear();
     }
     let started = timer(&stats);
     let prepared = prepare_owned_application_with_slots(program, application, flags.jobs);
@@ -1284,6 +1292,14 @@ fn report_stats(
         // Available counters still reach the user when the trace is absent
         // (an early compilation failure) or its destination cannot be written.
         io::stderr().lock().write_all(stats.report().as_bytes())?;
+        #[cfg(light_bbp)]
+        if let Some(bytes) = light_cljs::compile_stats::peak_child_rss() {
+            eprintln!("memory.child-peak-rss-bytes {bytes}");
+            eprintln!(
+                "memory.peak-children {}",
+                light_cljs::compile_stats::peak_children()
+            );
+        }
         light_cljs::wait_timeline::finish()?;
         if let Some(path) = file {
             let trace = stats
@@ -1689,6 +1705,10 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(light_bbp_linked)]
+    if let Some(status) = bbp_child::enter() {
+        return status;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         // A command's errors name the command themselves.

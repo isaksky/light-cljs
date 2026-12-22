@@ -212,7 +212,6 @@ fn start_string_iterator(job: Job&, receiver: Value) {
 }
 // A cursor over ToString(v), v a primitive.
 fn string_cursor(job: Job&, b: Builtin, v: Value) -> Value {
-    if v.is_bigint() { return unsupported_step(job, b, "a BigInt receiver"); }
     let s = primitive_string(job, b, v);
     if job.heap.fault != Fault.None { return Value.Undefined; }
     return new_cursor(job, s, iteration::CodePoints);

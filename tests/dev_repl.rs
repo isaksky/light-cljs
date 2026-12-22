@@ -8,7 +8,7 @@
 
 // Some helpers and imports are used only by tests that require V8.
 #![cfg_attr(
-    not(light_v8),
+    not(light_native),
     allow(unused_imports, unused_variables, unused_mut, unused_macros, dead_code)
 )]
 
@@ -315,7 +315,7 @@ impl Repl {
     }
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// `(+ 1 2)` goes from the terminal to the server, which compiles it, to the
 /// runtime, which runs and prints it, and back; the runtime keeps `*1`,
 /// `*2`, `*3` and the application's state; a value that is not finite data
@@ -407,7 +407,7 @@ fn a_form_round_trips_through_a_node_runtime() {
     assert_eq!(short.value("*2"), "nil");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// A watch started warm from `--cache-dir` compiles REPL forms in an
 /// installed namespace as a cold one does: with the aliases, refers and
 /// records the namespace's `ns` form and definitions gave it, the macro it
@@ -458,7 +458,7 @@ fn repl_forms_compile_in_installed_namespaces() {
     assert_eq!(printed[0], printed[1]);
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// A cached namespace whose file adds requires after its `ns` form, with
 /// `ns*` and a top-level `require`, keeps their aliases in a warm-started
 /// watch's session, as a cold one has them.
@@ -499,7 +499,7 @@ fn repl_forms_keep_the_later_directives_of_installed_namespaces() {
     assert_eq!(printed[0], printed[1]);
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// A definition made at the REPL is seen by a namespace a save reloads, and
 /// a definition the reload makes is seen at the REPL: they share the
 /// watch's program and the runtime's registry.
@@ -530,7 +530,7 @@ fn definitions_cross_between_the_repl_and_reloads() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// An error thrown in the runtime comes back with its stack mapped to the
 /// sources, of the REPL form and of a reloaded namespace, and is `*e` there;
 /// an analysis error comes from the server, located, and runs nothing.
@@ -591,7 +591,7 @@ fn errors_come_back_located() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// Forms go to the most recently connected runtime unless
 /// `light.dev/select!` chose another; a save's load and what a REPL form
 /// loads reach every runtime; each REPL connection has its own namespace.
@@ -681,7 +681,7 @@ fn two_runtimes_and_selection() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// A session that closes takes its history out of the runtimes, and a
 /// session belongs to one server: after a restart, a client of the old
 /// server opens a new session rather than take another's, and a new session
@@ -721,7 +721,7 @@ fn sessions_belong_to_one_server() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// A page cannot use the REPL endpoint: a request with an `Origin`, or
 /// without a JSON content type, which a page could send to another site, is
 /// refused.
@@ -821,7 +821,7 @@ fn watch_features_binds_its_sessions_with_light_dev_repl() {
     assert_eq!(repl.value("(str *ns*)"), "\"app.main\"");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// A flag-only `watch` runs one unnamed build: `(light.dev/repl ...)` is
 /// an exact error saying so, and `light.dev/runtimes` names no build.
 #[test]
@@ -856,7 +856,7 @@ const MULTI: &str = concat!(
     "/tests/fixtures/build-configuration/multi"
 );
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// `light-cljs watch app worker` on a temporary copy of the multi fixture:
 /// a `cljs-repl app --connect` session evaluates in the app's runtime, then after
 /// `(light.dev/repl :worker)` in the worker's, in its entry namespace, then
@@ -938,7 +938,7 @@ fn run_in(
     )
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// `light-cljs cljs-repl worker` (docs/build-configuration.md, "Commands")
 /// against a running `watch app worker` of a temporary copy of the multi
 /// fixture: it finds the watch by `.light-cljs/http.port`, and its session
@@ -1079,7 +1079,7 @@ fn cljs_repl_reads_the_cache_root_and_takes_the_print_flags() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// A `cljs-repl` session the server forgot, because the watch was started
 /// again on its port, is opened again bound to the same build: the next
 /// form runs in the new watch's worker.
@@ -1207,7 +1207,7 @@ fn cljs_repl_errors() {
     }
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// In a watch's REPL, a `clojure.X` require that no source provides loads
 /// `cljs.X`, a source root's or a bundled library's, which both qualifiers
 /// name, as `compile --entry` resolves it.
@@ -1244,7 +1244,7 @@ fn repl_requires_fall_back_from_clojure_to_cljs_namespaces() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// In a watch's REPL, `clojure.test` and `cljs.test` both load the bundled
 /// library, whose assertions and tests run in the connected runtime.
 #[test]
@@ -1274,7 +1274,7 @@ fn repl_defines_and_runs_cljs_tests() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// In a watch's REPL, `clojure.pprint` and `cljs.pprint` both load the bundled
 /// library, `cl-format` runs in the connected runtime, and `(pp)` pretty-prints
 /// `*1`.
@@ -1303,7 +1303,7 @@ fn repl_requires_cljs_pprint_and_pp_prints_star_1() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// A flag-defined `watch` started on a port (no `light-cljs.edn`) can be
 /// reached with `cljs-repl --connect 127.0.0.1:PORT` and evaluates forms in
 /// its runtime, accepting `--print-length` and `--print-level`. Passing a
@@ -1384,7 +1384,7 @@ fn cljs_repl_connect_reaches_flag_defined_watch() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// Against a watch running several builds, `cljs-repl --connect HOST:PORT`
 /// without a build id refuses and lists the builds the watch runs; with a
 /// build id (before or after `--connect`, with or without its colon) it binds
@@ -1560,7 +1560,7 @@ fn cljs_repl_connect_address_and_flag_errors() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// A REPL command form (`light.dev/*`) containing an unreachable `:lcljs`
 /// reader branch reports its `unreachable-reader-branch` warning on that
 /// command's response (for both valid and invalid command forms) and does not
@@ -1594,7 +1594,7 @@ fn repl_command_form_reports_unreachable_reader_branch_without_leaking() {
     assert_eq!(repl.eval("(+ 3 4)"), ["7"]);
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// In a watch's connected REPL, requiring `clojure.core.protocols`,
 /// `clojure.datafy`, `clojure.data`, `clojure.zip`, `cljs.math`, and
 /// `clojure.math` after startup loads each bundled namespace and runs its
@@ -1646,7 +1646,7 @@ fn repl_requires_and_calls_bundled_standard_namespaces_after_startup() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// Connected REPL with `.lcljs` and two-file namespaces (warm-cached startup):
 /// - `(in-ns 'app.two)` sees definitions, macros, and aliases from BOTH halves;
 /// - Var `:file` metadata names the right half;
@@ -1786,7 +1786,7 @@ fn repl_in_ns_require_reload_stacks_and_errors_for_two_file_namespaces() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// Requiring and `:reload`ing a two-file namespace in the connected REPL with
 /// `--warnings` reports each `unreachable-reader-branch` (in `ns` or either
 /// half's body) and each `undeclared-var` from `.cljc` exactly once.
@@ -1885,7 +1885,7 @@ fn repl_reload_two_file_namespace_reports_each_warning_once() {
     assert_eq!(repl.value("[(w/half-c) (w/half-r)]"), "[\"cc2\" \"rr\"]");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// Connected REPL `:reload` and `watch` reload unbind Vars deleted or renamed
 /// in one-file and two-file namespaces, fail callers as on a fresh start,
 /// emit `undeclared-var` again, and keep Vars defined only at the REPL.

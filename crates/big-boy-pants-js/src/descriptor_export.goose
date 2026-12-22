@@ -1,0 +1,256 @@
+import std;
+import .source_vm;
+import .compiler_intrinsics;
+import .realm;
+import .export_schema;
+import .collections;
+import .private;
+import .regexp_object;
+
+namespace source;
+
+// Fast path for the compiler's private, versioned form descriptors. An
+// expansion that can run user code goes to compilerFormBridge.encode, which
+// owns all diagnostics, lazy realization, conversion budgets and snapshots.
+// During the read-only walk no JS allocations or observable writes occur.
+// Each edge gets its own output, including repeated occurrences of a value.
+struct DescriptorKeys {
+    nil:        Value = Value.Empty, boolean_tag: Value = Value.Empty, number_tag: Value = Value.Empty,
+    string_tag: Value = Value.Empty, vector: Value = Value.Empty, list: Value = Value.Empty,
+    cons:       Value = Value.Empty, map: Value = Value.Empty,
+    tail:       Value = Value.Empty, first: Value = Value.Empty, rest: Value = Value.Empty,
+    length:     Value = Value.Empty, push: Value = Value.Empty, remove: Value = Value.Empty,
+    next:       Value = Value.Empty, object_ctor: Value = Value.Empty, same: Value = Value.Empty,
+    weak_set:   Value = Value.Empty, entry: Value = Value.Empty, item: Value = Value.Empty, hash: Value = Value.Empty,
+}
+fn descriptor_keys(h: Heap&, t: Value) -> DescriptorKeys {
+    return DescriptorKeys {
+        nil:        key_named(h, "nil"), boolean_tag: key_named(h, "bool"), number_tag: key_named(h, "number"),
+        string_tag: key_named(h, "string"), vector: key_named(h, "vector"), list: key_named(h, "list"),
+        cons:       key_named(h, "cons"), map: key_named(h, "map"),
+        tail:       key_named(h, "tail$LKEY"), first: key_named(h, "first$LKEY"), rest: key_named(h, "rest$LKEY"),
+        length:     key_named(h, "count$LKEY"), push: key_named(h, "push"), remove: key_named(h, "delete"),
+        next:       key_named(h, "next"), object_ctor: key_named(h, "Object"), same: key_named(h, "is"),
+        weak_set:   key_named(h, "WeakSet"), entry: binding(h, t, "entryPrototype"), item: key_named(h, "value"), hash: key_named(h, "h"),
+    };
+}
+
+struct ExportItem {
+    value: Value, depth: i64,
+    tag:   Value = Value.Empty, token: Value = Value.Null, a: Value = Value.Undefined, b: Value = Value.Undefined,
+    start: i64   = 0, count: i64 = -1, metadata: i64 = -1, output: Value = Value.Empty,
+}
+struct ExportPlan {
+    cost:    i64             = 0, arrays: i64 = 0,
+    numbers: bool            = false, pairs: bool = false, lists: bool = false,
+    items:   ExportItem[>..] = [],
+}
+let export_bound = 2048;
+fn add_item(plan: ExportPlan&, v: Value, depth: i64) -> bool {
+    if plan.cost >= export_bound || depth > 48 || v.is_hole() { return false; }
+    plan.items.push(ExportItem { value: v, depth: depth });
+    plan.cost += 1;
+    return true;
+}
+
+fn mapped_token(h: const Heap&, table: Value, key: Value) -> Value {
+    let p = find_entry(h, table.id(), key, entry_hash(h, key));
+    if p < 0 { return Value.Null; }
+    let map .= node(h, table.id());
+    let token = slot(h, map.start + p * entry_stride(map.length) + 1);
+    return if token.is_undefined() { Value.Null } else { token };
+}
+
+fn clean_entries(h: Heap&) -> bool {
+    let k .= h.intrinsic_keys; let d .= k.descriptors;
+    let entries = d.entry;
+    let array = object(array_prototype_row());
+    let iterator = find_own(h, array.id(), Value.Symbol { s: well_known::Iterator });
+    if !iterator.found || !builtin_slot(h, iterator.value, Builtin.ArrayPrototypeValues) ||
+       !builtin_slot(h, data_slot(h, object(array_iterator_prototype_row()), d.next), Builtin.ArrayIteratorPrototypeNext) { return false; }
+    // A fresh ArrayMapEntry must not consult an inherited setter.
+    if !entries.is_object() || node(h, entries.id()).kind != node_kind::Object ||
+        prototype(h, entries.id()) != object(object_prototype_row()) { return false; }
+    for key in [k.key, d.item, d.hash] {
+        if find_own(h, entries.id(), key).found || find_own(h, object_prototype_row(), key).found { return false; }
+    }
+    return true;
+}
+fn export_ready(job: Job&, args: const Value[:]) -> bool {
+    let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.descriptors;
+    let unseen = args[3]; let borrowed = args[4]; let primitives = args[5]; let active = args[7];
+    if !k.brand_id.is_symbol() || data_slot(h, k.brand, k.has) != k.brand_has ||
+        !is_collection(h, active, collection::WeakSet) || collection_size(node(h, active.id())) != 0 ||
+        !builtin_slot(h, data_slot(h, active, k.add), Builtin.WeakSetPrototypeAdd) ||
+        !builtin_slot(h, data_slot(h, active, k.has), Builtin.WeakSetPrototypeHas) ||
+        !builtin_slot(h, data_slot(h, active, d.remove), Builtin.WeakSetPrototypeDelete) ||
+        !is_collection(h, borrowed, collection::WeakMap) || !builtin_slot(h, data_slot(h, borrowed, k.get), Builtin.WeakMapPrototypeGet) ||
+        !is_collection(h, primitives, collection::Map) || !builtin_slot(h, data_slot(h, primitives, k.get), Builtin.MapPrototypeGet) ||
+        !is_collection(h, k.callable_values, collection::WeakMap) ||
+        !builtin_slot(h, data_slot(h, k.callable_values, k.has), Builtin.WeakMapPrototypeHas) { return false; }
+    if !unseen.is_null() && (!is_collection(h, unseen, collection::Set) || !writable(job, unseen.id()) ||
+        !builtin_slot(h, data_slot(h, unseen, d.remove), Builtin.SetPrototypeDelete)) { return false; }
+    return clean_indices(h) && builtin_slot(h, data_slot(h, object(array_prototype_row()), d.push), Builtin.ArrayPrototypePush);
+}
+
+// Many forms are vectors with just a tail, array maps, or small lists.
+// Inspect only live dense elements. Holes and array-like values may run JS.
+fn plan_array(h: Heap&, p: ExportItem&, plan: ExportPlan&, kind: i64) -> bool {
+    let k .= h.intrinsic_keys; let d .= k.descriptors;
+    let vector = kind == runtime_class::Vector;
+    let a = data_slot(h, p.value, if vector { d.tail } else { k.array });
+    if !a.is_object() || node(h, a.id()).kind != node_kind::Array || node(h, a.id()).initialized { return false; }
+    let length: i64 = node(h, a.id()).length;
+    if vector {
+        let count = data_slot(h, p.value, k.count);
+        if !count.is_number() || count.num() != length || length > 32 { return false; }
+        p.tag = d.vector;
+    } else {
+        if length > 64 || (length & 1) != 0 { return false; }
+        if !plan.pairs && !clean_entries(h) { return false; }
+        plan.pairs = true; p.tag = d.map;
+    }
+    p.start = plan.items.len; p.count = length;
+    for i in length { if !add_item(plan, dense_slot(h, a, i), p.depth + 1) { return false; } }
+    plan.arrays += 1;
+    return true;
+}
+
+// Account for every sequence step, including the final null or empty
+// list. The cap also bounds work on cyclic tails, which the JS path names.
+fn export_object(h: Heap&, v: Value) -> bool {
+    if !v.is_object() || node(h, v.id()).kind != node_kind::Object { return false; }
+    let brand = h.intrinsic_keys.brand_id;
+    if node(h, v.id()).metadata == brand { return true; }
+    // Singleton values such as the empty list are already stamped in the
+    // boot image. Their private names live in a private-field dictionary.
+    let at, _ = private_find(h, v, brand);
+    return at >= 0;
+}
+fn plan_list(job: Job&, p: ExportItem&, plan: ExportPlan&, literals: Value) -> bool {
+    let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.descriptors;
+    if !plan.lists {
+        if lexical_entry(job, d.weak_set).found || !builtin_slot(h, data_slot(h, h.global, d.weak_set), Builtin.WeakSet) ||
+            !is_collection(h, literals, collection::WeakMap) || !builtin_slot(h, data_slot(h, literals, k.has), Builtin.WeakMapPrototypeHas) { return false; }
+        plan.lists = true;
+    }
+    if find_entry(h, literals.id(), p.value, entry_hash(h, p.value)) >= 0 { return false; }
+    var current = p.value;
+    p.tag = d.list; p.start = plan.items.len;
+    loop {
+        plan.cost += 1;
+        if plan.cost > export_bound { return false; }
+        if current.is_null() || current.is_undefined() { break; }
+        if !export_object(h, current) { return false; }
+        let kind = class_index(data_slot(h, current, k.kind));
+        if kind < runtime_class::List || kind > runtime_class::Cons { return false; }
+        let cell = data_slot(h, current, k.cell);
+        if cell.is_string() && same_text(h, cell, d.list) {
+            let n = data_slot(h, current, d.length);
+            if n.is_hole() { return false; }
+            if n.is_number() && n.num() == 0 { break; }
+        } else if !cell.is_string() || !same_text(h, cell, d.cons) { return false; }
+        if !add_item(plan, data_slot(h, current, d.first), p.depth + 1) { return false; }
+        current = data_slot(h, current, d.rest);
+    }
+    p.count = plan.items.len - p.start;
+    plan.arrays += 1;
+    return true;
+}
+
+fn plan_item(job: Job&, plan: ExportPlan&, p: ExportItem&, args: const Value[:]) -> bool {
+    let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.descriptors;
+    let v = p.value;
+    var key = v; var table = args[5];
+    if v.is_string() { p.tag = d.string_tag; p.a = v; }
+    else if v.is_null() { p.tag = d.nil; }
+    else if v.is_bool() { p.tag = d.boolean_tag; p.a = v; }
+    else if v.is_number() {
+        if !plan.numbers {
+            if lexical_entry(job, d.object_ctor).found { return false; }
+            let ctor = data_slot(h, h.global, d.object_ctor);
+            if !builtin_slot(h, ctor, Builtin.Object) || !builtin_slot(h, data_slot(h, ctor, d.same), Builtin.ObjectIs) { return false; }
+            plan.numbers = true;
+        }
+        p.tag = d.number_tag; p.a = v;
+        if v.num() == 0 && 1.0 / v.num() < 0 { key = args[6]; }
+    } else if export_object(h, v) {
+        let kind = class_index(data_slot(h, v, k.kind));
+        if find_entry(h, k.callable_values.id(), v, entry_hash(h, v)) >= 0 { return false; }
+        if kind != runtime_class::Keyword { table = args[4]; }
+        if kind == runtime_class::Keyword || kind == runtime_class::Symbol {
+            let keyword = kind == runtime_class::Keyword;
+            p.tag = if keyword { k.keyword } else { k.symbol };
+            let text = data_slot(h, v, if keyword { k.fqn } else { k.spelling });
+            p.a = data_slot(h, v, k.identifier); p.b = data_slot(h, v, k.name);
+            if !text.is_string() || (!p.a.is_string() && !p.a.is_null()) || !p.b.is_string() { return false; }
+        } else if kind == runtime_class::Vector || kind == runtime_class::ArrayMap {
+            if !plan_array(h, p, plan, kind) { return false; }
+        } else if kind >= runtime_class::List && kind <= runtime_class::Cons {
+            if !plan_list(job, p, plan, args[8]) { return false; }
+        } else { return false; }
+        let meta = data_slot(h, v, k.meta);
+        if meta.is_hole() { return false; }
+        if meta.is_undefined() {
+            if !absent_or_null(h, v, k.meta) { return false; }
+        } else if !meta.is_null() {
+            p.metadata = plan.items.len;
+            if !add_item(plan, meta, p.depth + 1) { return false; }
+        }
+        if meta.is_null() || meta.is_undefined() {
+            let cell = data_slot(h, v, k.cell);
+            if !cell.is_undefined() && (!cell.is_string() || !same_text(h, cell, d.list) && !same_text(h, cell, d.cons)) { return false; }
+        }
+    } else { return false; }
+    p.token = mapped_token(h, table, key);
+    return true;
+}
+
+// Publish only after every edge and guard succeeded. Children have higher
+// indices, so reverse order constructs arrays without JS recursion. There
+// is no need to deduplicate objects or expose aliases to the descriptor user.
+fn emit_descriptors(h: Heap&, plan: ExportPlan&, unseen: Value) -> Value {
+    var i = plan.items.len;
+    var items: Value[>..] = [];
+    while i > 0 {
+        i -= 1;
+        let row .= plan.items[i];
+        let metadata = if row.metadata < 0 { Value.Null } else { plan.items[row.metadata].output };
+        var a = row.a;
+        if row.count >= 0 {
+            items.clear();
+            for j in row.count { items.push(plan.items[row.start + j].output); }
+            a = new_array(h, items);
+            if h.fault != Fault.None { return Value.Undefined; }
+        }
+        row.output = new_array(h, [row.tag, row.token, metadata, a, row.b]);
+        if h.fault != Fault.None { return Value.Undefined; }
+    }
+    let result = new_array(h, [plan.items[0].output, number(plan.cost)]);
+    if h.fault == Fault.None && unseen.is_object() {
+        for row in plan.items {
+            let v = row.value;
+            if !v.is_object() { continue; }
+            let p = find_entry(h, unseen.id(), v, entry_hash(h, v));
+            if p >= 0 { remove_entry(h, unseen.id(), p); }
+        }
+    }
+    return result;
+}
+fn encode_descriptors(job: Job&, args: const Value[:]) -> Value {
+    if args.len != 9 || !args[0].is_object() || !args[1].is_number() || !args[2].is_number() || !export_ready(job, args) { return Value.Undefined; }
+    let h .= job.heap;
+    var plan = ExportPlan {};
+    if !add_item(plan, args[0], 0) { return Value.Undefined; }
+    var i: i64 = 0;
+    while i < plan.items.len {
+        var p = plan.items[i];
+        if p.depth > args[2].num() || !plan_item(job, plan, p, args) || plan.cost > args[1].num() ||
+            job.frames.len + 4 * p.depth + 16 >= h.limits.frames ||
+            job.locals.len + job.operands.len + 128 * p.depth + 1024 >= h.limits.stack { return Value.Undefined; }
+        plan.items[i] = p;
+        i += 1;
+    }
+    if h.fault != Fault.None || !nodes_fit(h, plan.items.len + plan.arrays + 1) || !values_fit(h, 6 * plan.items.len + 2) { return Value.Undefined; }
+    return emit_descriptors(h, plan, args[3]);
+}

@@ -61,13 +61,13 @@ pub fn canonical(value: &str) -> String {
 }
 
 fn evaluate(expression: &str) -> String {
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         crate::embedded_js::EmbeddedJs::new()
             .string(expression)
             .unwrap()
     }
-    #[cfg(not(light_v8))]
+    #[cfg(not(light_native))]
     {
         node(expression)
     }

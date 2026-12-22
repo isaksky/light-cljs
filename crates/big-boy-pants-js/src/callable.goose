@@ -42,7 +42,7 @@ fn code_prefix(p: const Publication&, bytes: const u8[:], functions: const sourc
     // otherwise change meaning when the consumer already has macro/helper code.
     for f in s.functions[e[1]..] { if !snapshot::poll(c) { return false; } if f.start < e[4] || f.constants < e[2] || f.children < e[3] || f.name_len > 0 && f.name_start < e[5] || f.has_text && f.text_start < e[0] { return fail(c, snapshot::Error.Code); } }
     for op in s.ops[e[4]..] { if !snapshot::poll(c) { return false; } if op.start < e[0] { return fail(c, snapshot::Error.Code); } }
-    for v in s.code_constants[e[2]..] { if !snapshot::poll(c) { return false; } if v.is_string() && v.sid() < e[14] { return fail(c, snapshot::Error.Code); } }
+    for v in s.code_constants[e[2]..] { if !snapshot::poll(c) { return false; } if (v.is_string() || v.is_bigint()) && source::text_id(v) < e[14] { return fail(c, snapshot::Error.Code); } }
     for r in s.code_strings[e[14]..] { if !snapshot::poll(c) { return false; } if r.start < e[5] { return fail(c, snapshot::Error.Code); } }
     return true;
 }
@@ -228,7 +228,7 @@ fn encode_cell(heap: const source::Heap&, base: snapshot::Header, root: source::
 // appended after the consumer's.
 // Base headers (below `base`) are shared and were checked equal in graph().
 fn relocated(v: source::Value, ids: const i64[:], base: i64, strings: i64) -> source::Value {
-    return match v { Object o => source::object(ids[o.o]), String x => if x.s < base { v } else { source::Value.String { s: (x.s + strings) as u32 } }, _ => v };
+    return match v { Object o => source::object(ids[o.o]), String, BigInt => if source::text_id(v) < base { v } else { source::shift_text(v, strings) }, _ => v };
 }
 fn shifted(n: i64, base: i64, delta: i64) -> i64 { return if n < base { n } else { n + delta }; }
 // `live`: as encode_cell, a running job loads a function from a cell; its
@@ -253,10 +253,10 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
     let sources = heap.source_ranges.len;
     // Commit only after complete code/graph/context validation and all budgets.
     for f in s.functions[e[1]..] { var n = f; n.start += delta[4] as u32; n.constants += delta[2] as u32; n.children += delta[3] as u32; n.name_start += delta[5] as u32; if n.has_text { n.text_start += delta[0] as u32; n.text_end += delta[0] as u32; } code.functions.push(n); }
-    for op in s.ops[e[4]..] { var n = op; n.start += delta[0]; n.end += delta[0]; if source::branches(n.code) { n.arg += delta[4]; } code.ops.push(n); }
+    for op in s.ops[e[4]..] { var n = op; n.start += delta[0] as u32; n.end += delta[0] as u32; if source::branches(n.code) { n.arg += delta[4] as u32; } code.ops.push(n); }
     let code_strings = code.strings.len - e[14];
     for r in s.code_strings[e[14]..] { code.strings.push(source::Str { start: r.start + delta[5] as u32, len: r.len }); }
-    for v in s.code_constants[e[2]..] { code.constants.push(if v.is_string() { source::Value.String { s: (v.sid() + code_strings) as u32 } } else { v }); }
+    for v in s.code_constants[e[2]..] { code.constants.push(source::shift_text(v, code_strings)); }
     for id in s.children[e[3]..] { code.children.push(shifted(id, e[1], delta[1]) as u32); }
     let site_sources = code.site_sources.len - e[22]; let site_records = code.site_records.len - e[23];
     for x in s.sites[e[21]..] { var n = x; n.op += delta[4] as u32; n.sources += site_sources as u32; n.record += site_records as u32; code.sites.push(n); }

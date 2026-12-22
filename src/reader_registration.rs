@@ -66,6 +66,23 @@ impl ReaderTables {
     }
 }
 
+/// An ordered registration. Script hosts can send the reader contexts as
+/// data instead of compiling the same tables as JavaScript on every view.
+pub struct Registration<'t> {
+    pub(crate) tables: &'t ReaderTables,
+    pub(crate) plan: &'t [Planned<'t>],
+}
+
+impl Registration<'_> {
+    pub(crate) fn evaluate(
+        &self,
+        engine: &(impl MacroEvaluator + ?Sized),
+    ) -> Result<(), EvalError> {
+        let registration = crate::emitter::emit_reader_registration(self.tables, self.plan);
+        engine.evaluate_registration(&registration.source, &registration.chunks)
+    }
+}
+
 /// One namespace of a registration, in its program's namespace order.
 pub(crate) struct Planned<'t> {
     pub namespace: &'t str,
@@ -353,7 +370,7 @@ pub(crate) fn register(
         let registration = emit_every_namespace(tables);
         return engine.evaluate_registration(&registration.source, &registration.chunks);
     };
-    let registration = {
+    let plan = {
         let mut counts = RegistrationCounts::default();
         let plan = registered.borrow_mut().plan(tables, &mut counts);
         crate::compile_trace::registered(|total| {
@@ -366,9 +383,12 @@ pub(crate) fn register(
         if plan.is_empty() {
             return Ok(());
         }
-        crate::emitter::emit_reader_registration(tables, &plan)
+        plan
     };
-    let result = engine.evaluate_registration(&registration.source, &registration.chunks);
+    let result = engine.register_readers(Registration {
+        tables,
+        plan: &plan,
+    });
     if result.is_err() {
         registered.borrow_mut().forget();
     }

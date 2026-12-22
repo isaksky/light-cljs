@@ -1272,3 +1272,62 @@ fn late_and_nested_units_keep_their_reader_contexts() {
         "[[(quote cljs.core/inc) 1 (quote cljs.core/inc)] (quote cljs.user/inc)]"
     );
 }
+
+#[test]
+fn direct_reductions_preserve_function_names_and_current_core_definitions() {
+    let mut s = EvalSession::new(EvalOptions::default()).unwrap();
+    assert_eq!(printed(&mut s, r#"
+      (defn shift-twice [x] (inc (inc x)))
+      (let [calls (atom 0)
+            f (fn [x] (+ x 1))
+            n (reduce + (filter odd? (map f (range 130 0 -2))))
+            a (with-redefs [inc (fn [x] (swap! calls + 1) (+ x 2))]
+                (reduce + (map shift-twice (range 74))))
+            b (reduce (fn [a i] (if (>= a 30) (reduced a) (+ a i)))
+                      0 (map f (range 300)))]
+        [(pos? (count (.-name f))) (.-length f) n a @calls b
+         (reduce + (filter neg? (range 120)))
+         (reduce + 77 (map f (range 0)))
+         (reduce + (map f (range 0 10 0.5)))])
+    "#), "[true 1 4355 2997 148 36 0 77 115]");
+}
+
+#[test]
+fn map_builders_preserve_previous_versions_and_dispatch() {
+    let mut s = EvalSession::new(EvalOptions::default()).unwrap();
+    assert_eq!(printed(&mut s, r#"
+      (let [saved (atom [])
+            m (loop [i 0 m {}]
+                (if (< i 41)
+                  (recur (do (swap! saved conj m) (inc i)) (assoc m i i))
+                  m))
+            x (with-redefs [assoc (fn [m k v] (conj m [k (+ v 1)]))]
+                (loop [i -3 m {}] (if (< i 48) (recur (inc i) (assoc m i i)) (get m 21))))
+            y (with-redefs [zipmap (fn [k v] [(first k) (first v)])]
+                (zipmap (range 100) (range 30 1 -1)))]
+        [(count m) (= (map count @saved) (range 41)) x y])
+    "#), "[41 true 22 [0 30]]");
+}
+
+#[test]
+fn integer_map_construction_preserves_traversal_hash_and_subsequent_updates() {
+    let mut s = EvalSession::new(EvalOptions::default()).unwrap();
+    assert_eq!(printed(&mut s, r#"
+      (let [a (loop [i -181 m {}]
+                (if (< i 285) (recur (inc i) (assoc m (* i 1024) (* i i))) m))
+            b (loop [i 0 m {}]
+                (if (< i 1355) (recur (inc i) (assoc m (mod i 87) (* i 3))) m))
+            c (loop [i 0 m {}]
+                (if (< i 39) (recur (inc i) (assoc m (+ i 2147483631) i)) m))
+            d (zipmap (range 300 -401 -3) (range -17 400))
+            e (zipmap (range -80 1000 2) (range 500 1 -1))
+            expected (fn [ks vs] (into {} (map vector ks vs)))
+            same? (fn [x y] (and (= x y) (= (hash x) (hash y)) (= (seq x) (seq y))))
+            h (assoc a 3 794)
+            g (dissoc a (* -160 1024))]
+        [(mapv count [a b c d e h g])
+         (same? d (expected (range 300 -401 -3) (range -17 400)))
+         (same? e (expected (range -80 1000 2) (range 500 1 -1)))
+         (get b 1) (get a 3) (get h 3) (get g (* -160 1024)) (get a (* -160 1024))])
+    "#), "[[466 87 39 234 499 467 465] true true 3918 nil 794 nil 25600]");
+}

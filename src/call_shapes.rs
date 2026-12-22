@@ -823,12 +823,12 @@ pub fn closed_functions_with_slots(
         functions: vec![false; count],
         slots: vec![u32::MAX; count],
         calls: Vec::new(),
-        callback_slots: vec![u32::MAX; count],
+        callback_slots: Vec::new(),
         callbacks: Vec::new(),
         implementations: Vec::new(),
         dispatches: Vec::new(),
         inherits: false,
-        atom_slots: vec![u32::MAX; count],
+        atom_slots: Vec::new(),
         atoms: 0,
     };
 
@@ -1055,6 +1055,9 @@ pub fn closed_functions_with_slots(
     closed
         .callbacks
         .sort_unstable_by_key(|&(call, index, _)| (call.0, index));
+    if let Some(&(last, ..)) = closed.callbacks.last() {
+        closed.callback_slots.resize(last.0 + 1, u32::MAX);
+    }
     for (slot, &(call, ..)) in closed.callbacks.iter().enumerate().rev() {
         closed.callback_slots[call.0] = u32::try_from(slot).expect("fewer than 2^32 calls");
     }
@@ -1146,7 +1149,7 @@ fn finish_closed_atoms(
 
     // A program that names a prototype may change what the runtime's atom
     // operations do.
-    if prototypes {
+    if prototypes || atom_calls.is_empty() {
         return;
     }
     for global in exports {
@@ -1182,6 +1185,9 @@ fn finish_closed_atoms(
         };
         let atom = u32::try_from(closed.atoms).expect("fewer than 2^32 atoms");
         *holder = atom;
+        if closed.atoms == 0 {
+            closed.atom_slots.resize(program.exprs.len(), u32::MAX);
+        }
         closed.atom_slots[id.0] = atom;
         closed.atoms += 1;
     }

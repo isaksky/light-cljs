@@ -1,11 +1,11 @@
 //! Canonical ECMAScript regex execution and finite macro-form transfer.
 use crate::temp_dir::TempDir;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::eval_session::{EvalOptions, EvalSession};
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, compile_namespace, compile_with_macros};
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use std::time::Duration;
 use std::{
     fs,
@@ -51,7 +51,7 @@ fn node(script: &str) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 fn both(javascript: &str, expected: &str) {
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = e.evaluate_js(javascript).unwrap();
@@ -106,7 +106,7 @@ fn regex_macro_results_preserve_flags_tags_and_diagnose_host_values() {
         "true",
     );
 }
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn regex_failures_reuse_sessions_and_reset_clears_state_and_bounds() {
     let mut session = EvalSession::new(EvalOptions {
@@ -149,7 +149,7 @@ fn regex_failures_reuse_sessions_and_reset_clears_state_and_bounds() {
     assert!(session.eval_string("re").is_err());
 }
 // Cancellation of the embedded evaluator is the subject.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn built_in_backtracking_observes_cancellation() {
     // The input causes pathological backtracking inside native RegExp. The

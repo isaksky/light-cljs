@@ -119,7 +119,7 @@ struct ControlState {
     /// ([`ExecutionControl::cancel_after_checks`]).
     checks_left: AtomicU64,
     link: Option<ControlLink>,
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     reader_memory_cap: Option<usize>,
 }
 
@@ -127,7 +127,7 @@ enum ControlLink {
     /// Inherit the build's cancellation and deadline.
     Build(ExecutionControl),
     /// End at the current session operation's deadline.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     Session(ExecutionControl),
 }
 /// Clones share sticky cancellation and the deadline across nested Rust work.
@@ -146,7 +146,7 @@ impl ExecutionControl {
             ),
             checks_left: AtomicU64::new(u64::MAX),
             link: None,
-            #[cfg(light_v8)]
+            #[cfg(light_native)]
             reader_memory_cap: None,
         })))
     }
@@ -165,7 +165,7 @@ impl ExecutionControl {
     }
     /// Keep reader failures local. Interactive readers persist between
     /// operations, so they poll the session's current deadline.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     pub(crate) fn for_data_reader(
         options: &EvaluatorOptions,
         parent: Option<&Self>,
@@ -226,6 +226,12 @@ impl ExecutionControl {
     /// a build with several isolates does such work before its deadline
     /// starts ([`crate::compiler_bootstrap::prepare`]).
     pub(crate) fn exempt<T>(&self, work: impl FnOnce() -> T) -> T {
+        // BBP compiles the core units lazily. A late request in a parallel
+        // build must keep the other workers' shared deadline running.
+        #[cfg(light_bbp)]
+        if self.0.link.is_some() {
+            return work();
+        }
         debug_assert!(
             self.0.link.is_none(),
             "exempt work in a linked isolate would still spend its parent's deadline"
@@ -251,7 +257,7 @@ impl ExecutionControl {
         self.0.checks_left.store(checks, Ordering::Relaxed);
     }
     pub fn poll(&self) -> Result<(), EvalError> {
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         if let Some(ControlLink::Session(session)) = &self.0.link
             && !self.0.cancelled.load(Ordering::Relaxed)
         {
@@ -297,7 +303,7 @@ impl ExecutionControl {
                 .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
         }
         self.status()?;
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         if let Some(ControlLink::Session(session)) = &self.0.link {
             return session.check();
         }
@@ -309,7 +315,7 @@ impl ExecutionControl {
             1 => Err(EvalError("JavaScript session cancelled".into())),
             2 => Err(EvalError("JavaScript session deadline exceeded".into())),
             5 => {
-                #[cfg(light_v8)]
+                #[cfg(light_native)]
                 if let Some(cap) = self.0.reader_memory_cap {
                     const MIB: usize = 1 << 20;
                     let cap = cap as f64 / MIB as f64;
@@ -336,7 +342,7 @@ impl ExecutionControl {
             .terminal
             .compare_exchange(0, 4, Ordering::Relaxed, Ordering::Relaxed);
     }
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     pub(crate) fn memory_exhausted(&self) {
         let _ = self
             .0
@@ -356,7 +362,7 @@ pub(crate) struct MemoryPool {
     main: usize,
     keep: usize,
     headroom: AtomicUsize,
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     reserved_workers: AtomicUsize,
 }
 
@@ -394,12 +400,12 @@ impl MemoryPool {
             } else {
                 limit - main
             }),
-            #[cfg(light_v8)]
+            #[cfg(light_native)]
             reserved_workers: AtomicUsize::new(if reserve_workers { workers } else { 0 }),
         })
     }
     /// The build was fully cached, so no worker will use these reservations.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     pub(crate) fn release_unused_worker_shares(&self) {
         self.give(self.reserved_workers.swap(0, Ordering::Relaxed));
     }
@@ -481,15 +487,17 @@ pub struct ValueId {
     pub(crate) index: u64,
 }
 
+#[cfg(light_bbp)]
+pub use crate::host_evaluator::HostEvaluator as Evaluator;
 #[cfg(light_v8)]
 pub use crate::v8_evaluator::V8Evaluator as Evaluator;
 
 /// A build without an embedded engine cannot create this evaluator. Compiler
 /// macros can use a [`crate::host_evaluator::ScriptHost`]. Every constructor
 /// reports the unavailable engine.
-#[cfg(not(light_v8))]
+#[cfg(not(any(light_v8, light_bbp)))]
 pub enum Evaluator {}
-#[cfg(not(light_v8))]
+#[cfg(not(any(light_v8, light_bbp)))]
 fn no_embedded_engine() -> EvalError {
     EvalError(
         "this light-cljs build embeds no JavaScript engine; use a V8 build or supply a ScriptHost for compiler macros".into(),
@@ -499,7 +507,7 @@ fn no_embedded_engine() -> EvalError {
 fn no_interactive_engine() -> EvalError {
     EvalError("interactive sessions require a V8 build of light-cljs".into())
 }
-#[cfg(not(light_v8))]
+#[cfg(not(any(light_v8, light_bbp)))]
 impl Evaluator {
     pub fn new(_: EvaluatorOptions) -> Result<Self, EvalError> {
         Err(no_embedded_engine())
@@ -538,7 +546,7 @@ impl Evaluator {
         match *self {}
     }
 }
-#[cfg(not(light_v8))]
+#[cfg(not(any(light_v8, light_bbp)))]
 impl MacroEvaluator for Evaluator {
     fn control(&self) -> ExecutionControl {
         match *self {}
@@ -616,6 +624,14 @@ pub enum EnvironmentExtensions {
 pub type EnvironmentTracking = std::rc::Rc<std::cell::Cell<EnvironmentExtensions>>;
 /// Common macro operations at either an outer boundary or an active callback.
 pub trait MacroEvaluator {
+    #[cfg(light_bbp)]
+    fn goose(&self) -> Option<&crate::goose_evaluator::GooseEvaluator> {
+        None
+    }
+    /// Prepare a macro using the same identity in every worker that needs it.
+    fn source_macro_function(&self, _identity: usize, source: &str) -> Result<ValueId, EvalError> {
+        self.evaluate_unit(source)
+    }
     fn control(&self) -> ExecutionControl;
     fn evaluate_unit(&self, source: &str) -> Result<ValueId, EvalError>;
     fn register_compiler_root(
@@ -731,6 +747,14 @@ pub trait MacroEvaluator {
     ) -> Result<(), EvalError> {
         Ok(())
     }
+    /// Apply an ordered reader view. Script hosts receive the same data as
+    /// the JavaScript statements, without repeatedly compiling literals.
+    fn register_readers(
+        &self,
+        registration: crate::reader_registration::Registration<'_>,
+    ) -> Result<(), EvalError> {
+        registration.evaluate(self)
+    }
     /// Execute all namespace registrations in order. Engines may cache the
     /// compiled chunks, but must execute every registration on every call.
     fn evaluate_registration(
@@ -833,6 +857,14 @@ pub trait MacroEvaluator {
     ) -> Result<ValueId, EvalError> {
         self.import_data(data, limits)
     }
+    fn import_environment_view(
+        &self,
+        view: &Datum,
+        _whole: &Datum,
+        limits: ConversionLimits,
+    ) -> Result<ValueId, EvalError> {
+        self.import_environment(view, limits)
+    }
     fn export_form(
         &self,
         id: ValueId,
@@ -842,7 +874,7 @@ pub trait MacroEvaluator {
     ) -> Result<Form, EvalError>;
     fn release(&self, id: ValueId) -> Result<(), EvalError>;
 }
-#[cfg(all(test, light_v8))]
+#[cfg(all(test, light_native))]
 mod engine_tests {
     use super::*;
     use crate::{
@@ -1715,24 +1747,38 @@ impl<'a> HostCall<'a, '_> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EvalEngine {
     /// A V8 isolate.
-    #[default]
+    #[cfg_attr(not(light_bbp), default)]
     V8,
+    /// A persistent Big Boy Pants JavaScript session, running in Goose.
+    #[cfg(light_bbp)]
+    #[default]
+    Bbp,
 }
 impl EvalEngine {
     /// Parse the engine name for this build.
     pub fn parse(name: &str) -> Result<Self, String> {
         match name {
+            #[cfg(light_bbp)]
+            "bbp" | "big-boy-pants-js" => Ok(Self::Bbp),
+            #[cfg(light_bbp)]
+            "v8" | "quickjs" => Err("this light-cljs build uses --engine bbp".into()),
+            #[cfg(not(light_bbp))]
             "quickjs" => Err("QuickJS was removed; use a V8 build with --engine v8".into()),
             #[cfg(light_v8)]
             "v8" => Ok(Self::V8),
-            #[cfg(not(light_v8))]
+            #[cfg(not(any(light_v8, light_bbp)))]
             "v8" => Err(no_interactive_engine().0),
-            _ => Err(format!("unknown engine {name}; use v8")),
+            _ => Err(format!(
+                "unknown engine {name}; use {}",
+                Self::default().name()
+            )),
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             Self::V8 => "v8",
+            #[cfg(light_bbp)]
+            Self::Bbp => "bbp",
         }
     }
 }
@@ -1759,6 +1805,17 @@ pub(crate) trait SessionEvaluator {
     fn validate(&self, id: ValueId) -> Result<(), EvalError>;
     /// Bind an application root, or with `core` a runtime core field.
     fn bind(&self, name: &str, id: ValueId, core: bool) -> Result<(), EvalError>;
+    /// Install a group of compiler settings in order. A process-backed
+    /// engine can do the import, bind and release in a single exchange.
+    fn bind_core_data(&self, settings: &[(&str, Datum)]) -> Result<(), EvalError> {
+        for (name, data) in settings {
+            let id = self.import_data(data, ConversionLimits::default())?;
+            let result = self.bind(name, id, true);
+            self.release(id)?;
+            result?;
+        }
+        Ok(())
+    }
     fn lookup(&self, name: &str, core: bool) -> Result<ValueId, EvalError>;
     /// The `ex-data` of the last exception, unless nil.
     fn error_data(&self) -> Option<Datum>;
@@ -1789,6 +1846,8 @@ pub(crate) fn session_evaluator(
     options: EvaluatorOptions,
 ) -> Result<Box<dyn SessionEvaluator>, EvalError> {
     match engine {
+        #[cfg(light_bbp)]
+        EvalEngine::Bbp => Ok(Box::new(Evaluator::interactive(options)?)),
         #[cfg(light_v8)]
         EvalEngine::V8 => Ok(Box::new(crate::v8_evaluator::V8Evaluator::interactive(
             options,
@@ -1803,7 +1862,7 @@ pub(crate) fn session_evaluator(
 // Interrupted bridge imports must release every engine value exactly once.
 // Regression coverage for the double free in the engine's `Array.prototype.find`
 // cleanup that corrupted the heap during an interrupted form import.
-#[cfg(all(test, light_v8))]
+#[cfg(all(test, light_native))]
 mod bridge_interrupt_tests {
     use super::*;
     use crate::{MacroHost, compiler_data::Source};

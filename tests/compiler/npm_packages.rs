@@ -2,9 +2,9 @@
 //! and diagnostics. Contract rows live in tests/fixtures/contracts.
 use crate::json::Json;
 use crate::temp_dir::TempDir;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::EvalOptions;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::EvalSession;
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::compiler::{
@@ -571,7 +571,7 @@ fn package_diagnostics_match_contract_probes() {
     }
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 fn printed(s: &mut EvalSession, source: &str) -> String {
     let value = s.eval_string(source).unwrap().value;
     let text = s.print(value).unwrap();
@@ -579,12 +579,12 @@ fn printed(s: &mut EvalSession, source: &str) -> String {
     text
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 const PRELUDE: &str = r#"(set! js/lightCljsPackages
   (js-obj "react" (js-obj "createElement" (fn [tag] (str "el:" tag)) "default" :react-default)
           "@scope/pkg" (js-obj "default" (fn [x] (str "scoped:" x)))))"#;
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn repl_requires_bind_packages_and_resolve_them_at_each_use() {
     let mut s = EvalSession::new(EvalOptions::default()).unwrap();
@@ -637,7 +637,7 @@ fn repl_requires_bind_packages_and_resolve_them_at_each_use() {
     assert_eq!(printed(&mut s, "(r/upper-case \"x\")"), "\"X\"");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn name_policy_checks_package_lookups_as_the_registry_global() {
     use light_cljs::compiler_data::Name;

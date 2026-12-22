@@ -66,7 +66,28 @@ struct UnitRequest {
     var: VarId,
     generation: usize,
 }
+// Local overlay IDs start at LOCAL_UNIT_BASE on every worker. A helper
+// needs one identity for both its overlay and its later published form.
+// The session-wide producer table must never confuse two workers' slots.
+#[cfg(light_bbp)]
+#[derive(Clone)]
+pub(crate) struct GooseUnit {
+    key: usize,
+    names: Option<Arc<str>>,
+}
+#[cfg(light_bbp)]
+impl GooseUnit {
+    fn new(names: Option<Arc<str>>) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Self {
+            key: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            names,
+        }
+    }
+}
 struct Unit {
+    #[cfg(light_bbp)]
+    goose: GooseUnit,
     request: UnitRequest,
     name: String,
     /// The source index of the namespace that defined it, on which
@@ -359,7 +380,7 @@ pub(crate) fn reaches_environment_data(extensions: &[(String, Option<String>, St
 }
 impl BundleRecord {
     /// The unit that registers the bundle in the compile-time session.
-    #[cfg(all(test, light_v8))]
+    #[cfg(all(test, light_native))]
     fn source(&self) -> String {
         fn quoted(s: &str) -> String {
             let mut out = String::from("\"");
@@ -410,7 +431,7 @@ struct Catalog {
     /// of replaying the full registration journal (light-cljs-1090).
     roots: RootIndex,
     /// How many direct root reads [`SharedCatalog::resolve_root`] answered.
-    #[cfg(all(test, light_v8))]
+    #[cfg(all(test, light_native))]
     root_resolutions: usize,
     /// By the slot each view joined with ([`SharedCatalog::join`]).
     threads: Vec<AnalysisThread>,
@@ -704,7 +725,7 @@ impl RootIndex {
     }
     /// The unit of the root `name` names to the journal's registrations
     /// before `position`, matching `__lightRegisterUnit` / `__lightRegisterBundle`.
-    #[cfg_attr(not(all(test, light_v8)), allow(dead_code))]
+    #[cfg_attr(not(all(test, light_native)), allow(dead_code))]
     pub(crate) fn resolve(&self, name: &str, position: usize) -> Result<usize, String> {
         let slot = self.slots.get(name).and_then(|history| {
             let visible = history.partition_point(|&(at, _)| at < position);
@@ -887,6 +908,12 @@ struct AnalysisThread {
 /// analysis, engine entry or large destructor runs under it.
 #[derive(Default)]
 pub(crate) struct SharedCatalog {
+    #[cfg(light_bbp)]
+    goose: std::sync::OnceLock<
+        Result<Arc<crate::goose_evaluator::GooseSession>, crate::evaluator::EvalError>,
+    >,
+    #[cfg(light_bbp)]
+    goose_workers: std::sync::OnceLock<usize>,
     catalog: Mutex<Catalog>,
     /// Notified when a unit stops being analyzed.
     settled: Condvar,
@@ -989,6 +1016,51 @@ const DEPTH_LIMIT: &str = "compiler macro expansion depth limit exceeded in defe
 /// Why a wait for a pooled unit after a failed one ends ([`SharedCatalog::claim`]).
 const SKIPPED_AFTER_FAILURE: &str = "an earlier unit in unit order failed";
 impl SharedCatalog {
+    #[cfg(all(test, light_bbp))]
+    pub(crate) fn attach_bbp_fixture(&self, fixture: Arc<crate::goose_evaluator::GooseSession>) {
+        self.set_goose_workers(1);
+        assert!(self.goose.set(Ok(fixture)).is_ok());
+    }
+    #[cfg(light_bbp)]
+    pub(crate) fn form_graphs(&self) -> bool {
+        self.goose_workers.get().is_some()
+    }
+    fn prepare_unit(&self, program: &Program) -> Arc<crate::emitter::DeferredUnit> {
+        #[cfg(light_bbp)]
+        let forms = self.form_graphs();
+        #[cfg(not(light_bbp))]
+        let forms = false;
+        Arc::new(crate::emitter::DeferredUnit::prepare_for(program, forms))
+    }
+    #[cfg(light_bbp)]
+    pub(crate) fn set_goose_workers(&self, workers: usize) {
+        let _ = self.goose_workers.set(workers.clamp(1, 8));
+    }
+    #[cfg(light_bbp)]
+    pub(crate) fn goose_evaluator(
+        &self,
+        options: &crate::evaluator::EvaluatorOptions,
+        worker: bool,
+    ) -> Result<crate::goose_evaluator::GooseEvaluator, crate::evaluator::EvalError> {
+        let session = self
+            .goose
+            .get_or_init(|| {
+                crate::goose_evaluator::GooseSession::compiler(
+                    *self.goose_workers.get().unwrap_or(&1),
+                    options,
+                )
+            })
+            .clone()?;
+        if let Some(build) = self.resources() {
+            let control = if worker {
+                &build.workers
+            } else {
+                &build.control
+            };
+            return crate::goose_evaluator::GooseEvaluator::with_control(session, control.clone());
+        }
+        crate::goose_evaluator::GooseEvaluator::new(session, options)
+    }
     fn lock(&self) -> MutexGuard<'_, Catalog> {
         match self.catalog.try_lock() {
             Ok(catalog) => catalog,
@@ -1442,12 +1514,58 @@ impl SharedCatalog {
     }
     /// The unit of the root `name` names, resolved in [`Catalog::roots`]
     /// against registrations before `visible` (or the whole journal).
-    #[cfg(all(test, light_v8))]
+    #[cfg(any(all(test, light_native), light_bbp))]
     pub(crate) fn resolve_root(&self, name: &str, visible: Option<usize>) -> Result<usize, String> {
-        let mut c = self.lock();
-        c.root_resolutions += 1;
+        let c = self.lock();
+        #[cfg(all(test, light_native))]
+        let c = {
+            let mut c = c;
+            c.root_resolutions += 1;
+            c
+        };
         let position = visible.unwrap_or(c.journal.registrations.len());
         c.roots.resolve(name, position)
+    }
+    #[cfg(light_bbp)]
+    fn goose_root(
+        &self,
+        name: &str,
+        visible: Option<usize>,
+        overlay: Option<&NamespaceOverlay>,
+    ) -> Result<(usize, GooseUnit), String> {
+        let c = self.lock();
+        let prefix = overlay
+            .map(|o| o.prefix_cursor)
+            .or(visible)
+            .unwrap_or(c.journal.registrations.len());
+        let unit = if let Some(o) = overlay
+            && let Some(positions) = o.roots.name_positions.get(name)
+        {
+            // Replay just this name on top of the visible prefix, so a
+            // declaration or defonce cannot hide an existing definition.
+            let mut combined = RootIndex::default();
+            if let Some(history) = c.roots.slots.get(name) {
+                let before = history.partition_point(|&(pos, _)| pos < prefix);
+                if before > 0 {
+                    combined.set(name, 0, history[before - 1].1);
+                }
+            }
+            for (index, &pos) in positions.iter().enumerate() {
+                combined.record(index, &o.registrations[pos]);
+            }
+            combined.resolve(name, positions.len())?
+        } else {
+            c.roots.resolve(name, prefix)?
+        };
+        let data = if unit >= LOCAL_UNIT_BASE {
+            &overlay
+                .and_then(|o| o.units.get(unit - LOCAL_UNIT_BASE))
+                .ok_or("missing local compiler unit")?
+                .goose
+        } else {
+            &c.units[unit].goose
+        };
+        Ok((unit, data.clone()))
     }
     /// Answer a `__lightRootService` query from `src/compiler_roots.js` against
     /// registrations strictly before `visible` (or the whole shared journal).
@@ -1796,10 +1914,10 @@ pub(crate) struct CompilationSession {
     pool: RefCell<Option<UnitPool>>,
     /// Number of macro isolates planned for the pool, including the
     /// coordinator, whose isolate may start before the pool does.
-    #[cfg(light_v8)]
-    v8_pool_isolates: Cell<usize>,
-    #[cfg(light_v8)]
-    v8_pool_elided: Cell<bool>,
+    #[cfg(light_native)]
+    engine_pool_isolates: Cell<usize>,
+    #[cfg(light_native)]
+    engine_pool_elided: Cell<bool>,
     /// The last unit, in unit order, a drain point took
     /// ([`Self::analyze_drained`] or [`Self::note_drained`]); a failed build's
     /// counts stop there ([`Self::failed_unit_counts`]).
@@ -1830,6 +1948,8 @@ pub(crate) struct PoolPolicy {
 /// A deferred unit registered inside a parallel namespace worker's private
 /// overlay before being relocated to a canonical `SharedCatalog` unit ID.
 pub(crate) struct LocalUnit {
+    #[cfg(light_bbp)]
+    goose: GooseUnit,
     raw_name: RegistrationName,
     source: u32,
     inputs: Option<Box<UnitInputs>>,
@@ -2000,10 +2120,10 @@ impl Default for CompilationSession {
             namespaces_absorbed: Default::default(),
             namespaces_seen: Default::default(),
             pool: Default::default(),
-            #[cfg(light_v8)]
-            v8_pool_isolates: Default::default(),
-            #[cfg(light_v8)]
-            v8_pool_elided: Default::default(),
+            #[cfg(light_native)]
+            engine_pool_isolates: Default::default(),
+            #[cfg(light_native)]
+            engine_pool_elided: Default::default(),
             drained_through: Default::default(),
             local_overlay: RefCell::new(None),
             deferred_engine_namespaces: Default::default(),
@@ -2351,6 +2471,8 @@ impl CompilationSession {
                                 capture.units.push(UnitCapture::default());
                             }
                             c.units.push(Unit {
+                                #[cfg(light_bbp)]
+                                goose: GooseUnit::new(None),
                                 request,
                                 name: name.clone(),
                                 source,
@@ -2640,12 +2762,22 @@ impl CompilationSession {
     /// isolate without decoding the returned vector (`build.rs` keeps
     /// `gensymLog = true` permanently once `takeGensyms()` runs).
     pub(crate) fn enable_gensym_log(engine: &dyn MacroEvaluator) -> Result<(), String> {
+        #[cfg(light_bbp)]
+        if engine.goose().is_some() {
+            return Ok(());
+        }
         let value = engine
             .evaluate_unit("rt => { rt.compilerForms.takeGensyms(); return null; }")
             .map_err(|e| e.to_string())?;
         engine.release(value).map_err(|e| e.to_string())
     }
     fn take_gensyms_from(engine: &dyn MacroEvaluator) -> Result<(u64, Vec<Vec<u16>>), String> {
+        // Scoped BBP jobs report each name through the compiler's log.
+        // They never allocate from a JavaScript global counter.
+        #[cfg(light_bbp)]
+        if engine.goose().is_some() {
+            return Ok((0, Vec::new()));
+        }
         let value = engine
             .evaluate_unit("rt => rt.compilerForms.takeGensyms()")
             .map_err(|e| e.to_string())?;
@@ -2875,6 +3007,10 @@ impl CompilationSession {
         pooled: bool,
         cached: &std::cell::Cell<Option<crate::evaluator::ValueId>>,
     ) -> Result<Vec<crate::namespace_artifact::RegistryEntry>, String> {
+        #[cfg(light_bbp)]
+        if engine.goose().is_some() {
+            return Ok(Vec::new());
+        }
         let function = match cached.get() {
             Some(function) => function,
             None => {
@@ -2894,6 +3030,11 @@ impl CompilationSession {
         engine: &dyn MacroEvaluator,
         pooled: bool,
     ) -> Result<Vec<crate::namespace_artifact::RegistryEntry>, String> {
+        // Isolated form jobs cannot extend the runtime namespace registry.
+        #[cfg(light_bbp)]
+        if engine.goose().is_some() {
+            return Ok(Vec::new());
+        }
         let value = engine
             .evaluate_unit(match pooled {
                 true => "rt => rt.compilerForms.takeNamespaces?.(true) ?? null",
@@ -2993,10 +3134,10 @@ impl CompilationSession {
             namespaces_absorbed: Default::default(),
             namespaces_seen: Default::default(),
             pool: Default::default(),
-            #[cfg(light_v8)]
-            v8_pool_isolates: Default::default(),
-            #[cfg(light_v8)]
-            v8_pool_elided: Default::default(),
+            #[cfg(light_native)]
+            engine_pool_isolates: Default::default(),
+            #[cfg(light_native)]
+            engine_pool_elided: Default::default(),
             drained_through: Default::default(),
             deferred_engine_namespaces: Default::default(),
             local_overlay: RefCell::new(Some(NamespaceOverlay {
@@ -3415,7 +3556,7 @@ impl CompilationSession {
                 format!("{}:{}:{}: {name}: {e}", loc.source, loc.line, loc.column)
             });
         let prepared = match &result {
-            Ok((p, _)) => Some(Arc::new(crate::emitter::DeferredUnit::prepare(p))),
+            Ok((p, _)) => Some(self.shared.prepare_unit(p)),
             Err(_) => None,
         };
         let mut overlay_ref = self.local_overlay.borrow_mut();
@@ -3461,7 +3602,7 @@ impl CompilationSession {
                 return Ok(prepared.code().to_owned());
             }
             let (program, _) = self.analyze_local(id, Some(active), worker_frame)?;
-            let code = crate::emitter::emit_deferred_unit(&program);
+            let code = crate::emitter::emit_macro_for(&program, active);
             self.local_overlay.borrow_mut().as_mut().unwrap().units[local_idx].emitted = true;
             register(&crate::reader_registration::ReaderTables::of(&program))?;
             Ok(code)
@@ -3525,6 +3666,8 @@ impl CompilationSession {
                     });
                 }
                 c.units.push(Unit {
+                    #[cfg(light_bbp)]
+                    goose: local.goose,
                     request,
                     name,
                     source: local.source,
@@ -3709,6 +3852,11 @@ impl CompilationSession {
         let evaluator = &bootstrap.evaluator;
         let view: std::rc::Weak<dyn CatalogView> = Rc::downgrade(self) as std::rc::Weak<Self>;
         prepare_engine(evaluator, view, &host.engine)?;
+        #[cfg(light_bbp)]
+        if evaluator.goose().is_some() {
+            self.engine.borrow_mut().bootstrap = Some(bootstrap.clone());
+            return Ok(());
+        }
         // What installed namespaces reserved before the session started, and
         // the log capture reads.
         let pending = std::mem::take(&mut *self.gensyms_pending.borrow_mut());
@@ -3899,7 +4047,7 @@ impl CompilationSession {
             let local_idx = unit - LOCAL_UNIT_BASE;
             if let Some(mut program) = analyzed {
                 program.shrink_to_fit();
-                let prepared = Arc::new(crate::emitter::DeferredUnit::prepare(&program));
+                let prepared = self.shared.prepare_unit(&program);
                 let mut overlay_ref = self.local_overlay.borrow_mut();
                 let entry = &mut overlay_ref.as_mut().unwrap().units[local_idx];
                 entry.state = AnalysisState::Prepared(std::sync::Weak::new(), Vec::new(), prepared);
@@ -4070,6 +4218,8 @@ impl CompilationSession {
                     .saturating_sub(overlay.prefix_bundles);
                 let source = snapshot.source_index as u32;
                 overlay.units.push(LocalUnit {
+                    #[cfg(light_bbp)]
+                    goose: GooseUnit::new(snapshot.names.clone()),
                     raw_name: name.clone(),
                     source,
                     inputs: Some(Box::new(UnitInputs {
@@ -4125,6 +4275,8 @@ impl CompilationSession {
                     });
                 }
                 c.units.push(Unit {
+                    #[cfg(light_bbp)]
+                    goose: GooseUnit::new(snapshot.names.clone()),
                     request,
                     name: name.clone(),
                     source: snapshot.source_index as u32,
@@ -4331,24 +4483,24 @@ impl CompilationSession {
     pub(crate) fn set_recording(&self, recording: crate::macro_host::UnitRecording) {
         let _ = self.shared.recording.set(recording);
     }
-    #[cfg(light_v8)]
-    pub(crate) fn plan_v8_pool(&self, isolates: usize) {
-        self.v8_pool_isolates.set(isolates);
+    #[cfg(light_native)]
+    pub(crate) fn plan_engine_pool(&self, isolates: usize) {
+        self.engine_pool_isolates.set(isolates);
     }
-    #[cfg(light_v8)]
-    pub(crate) fn v8_isolate_count(&self) -> usize {
-        self.v8_pool_isolates.get().max(1)
+    #[cfg(light_native)]
+    pub(crate) fn engine_isolate_count(&self) -> usize {
+        self.engine_pool_isolates.get().max(1)
     }
-    #[cfg(light_v8)]
-    pub(crate) fn reserves_v8_worker_shares(&self) -> bool {
-        !self.v8_pool_elided.get()
+    #[cfg(light_native)]
+    pub(crate) fn reserves_worker_shares(&self) -> bool {
+        !self.engine_pool_elided.get()
     }
     /// The build installed every artifact without starting the pool.
     /// Let the coordinator use its worker shares from here on.
-    #[cfg(light_v8)]
-    pub(crate) fn elide_v8_pool(&self) {
+    #[cfg(light_native)]
+    pub(crate) fn elide_engine_pool(&self) {
         debug_assert!(self.pool.borrow().is_none());
-        if !self.v8_pool_elided.replace(true)
+        if !self.engine_pool_elided.replace(true)
             && let Some(resources) = self.shared.resources()
         {
             resources.memory.release_unused_worker_shares();
@@ -4365,8 +4517,8 @@ impl CompilationSession {
         environment: MacroEnvironment,
         recording: crate::macro_host::UnitRecording,
     ) -> Result<(), String> {
-        #[cfg(light_v8)]
-        if !self.reserves_v8_worker_shares() {
+        #[cfg(light_native)]
+        if !self.reserves_worker_shares() {
             return Err("cannot start the compiler unit pool after releasing its shares".into());
         }
         if engines != PoolEngines::None {
@@ -4606,7 +4758,7 @@ impl SharedCatalog {
         };
         // Prepared outside the lock; the analyzed program is dropped by its
         // last holder, outside it too.
-        let prepared = Arc::new(crate::emitter::DeferredUnit::prepare(&program));
+        let prepared = self.prepare_unit(&program);
         let previous = {
             let mut c = self.lock();
             let state = &mut c.units[id].state;
@@ -5395,7 +5547,7 @@ fn analyze_unit(
     // Prepare compile-time JS on the pool worker outside the catalog lock so
     // coordinator drain/release avoids serial DeferredUnit::prepare work.
     let prepared = if on_worker && let Ok((p, _)) = &result {
-        Some(Arc::new(crate::emitter::DeferredUnit::prepare(p)))
+        Some(shared.prepare_unit(p))
     } else {
         None
     };
@@ -5410,11 +5562,11 @@ fn analyze_unit(
 /// an engine at once, in blocks aligned to the catalog: an engine catching
 /// up, such as a pool worker's, then installs a full block with the same
 /// text as every other engine ([`MacroEvaluator::register_compiler_roots`]).
-#[cfg(all(test, light_v8))]
+#[cfg(all(test, light_native))]
 const ROOT_BLOCK: usize = 64;
 /// Install `registrations`, the catalog's from position `first`, in
 /// `engine` in order; `before_last` runs in it before the last of them.
-#[cfg(all(test, light_v8))]
+#[cfg(all(test, light_native))]
 fn install_registrations(
     engine: &dyn MacroEvaluator,
     first: usize,
@@ -5471,6 +5623,19 @@ fn prepare_engine(
     view: std::rc::Weak<dyn CatalogView>,
     binding: &EngineBinding,
 ) -> Result<(), String> {
+    #[cfg(light_bbp)]
+    if let Some(engine) = evaluator.goose() {
+        engine.track_environment_extensions();
+        engine.install_helper(crate::goose_evaluator::helper_owner(), || {
+            Rc::new(move |active, name| {
+                let view = view.upgrade().ok_or("compiler session expired")?;
+                let (unit, identity) = view.goose_root(name)?;
+                let code = view.compile_unit(active, unit)?;
+                Ok((identity.key, code, identity.names.map(|s| format!("{s}_i"))))
+            })
+        });
+        return Ok(());
+    }
     let roots_view = view.clone();
     install_catalog_services(
         evaluator,
@@ -5542,6 +5707,10 @@ fn prepare_engine(
 /// [`WorkerView`] of the shared catalog (docs/compiler-concurrency.md, "As
 /// built (light-cljs-334)" and "As built (light-cljs-335)").
 pub(crate) trait CatalogView {
+    #[cfg(light_bbp)]
+    fn goose_root(&self, _name: &str) -> Result<(usize, GooseUnit), String> {
+        Err("This catalog cannot supply JavaScript roots".to_owned())
+    }
     /// `__lightCompileUnit`: unit `id`'s initializer, analyzed first if it
     /// is not yet, with the registration it needs evaluated in `active`.
     fn compile_unit(&self, active: &dyn MacroEvaluator, id: usize) -> Result<String, String>;
@@ -5601,7 +5770,7 @@ fn compile_unit_in(
         }
         match analyze() {
             Ok((program, _)) => {
-                let code = { crate::emitter::emit_deferred_unit(&program) };
+                let code = crate::emitter::emit_macro_for(&program, active);
                 mark_emitted();
                 register(&crate::reader_registration::ReaderTables::of(&program))?;
                 Ok(code)
@@ -5620,6 +5789,11 @@ fn compile_unit_in(
     })
 }
 impl CatalogView for CompilationSession {
+    #[cfg(light_bbp)]
+    fn goose_root(&self, name: &str) -> Result<(usize, GooseUnit), String> {
+        self.shared
+            .goose_root(name, None, self.local_overlay.borrow().as_ref())
+    }
     fn compile_unit(&self, active: &dyn MacroEvaluator, id: usize) -> Result<String, String> {
         self.sync_catalog(Some(active))?;
         let code = compile_unit_in(&self.shared, active, id, || self.analyze(id, Some(active)))?;
@@ -5695,7 +5869,7 @@ pub(crate) struct NamespaceWorkerContext<'a> {
 }
 #[cfg_attr(not(test), allow(dead_code))]
 impl WorkerView {
-    #[cfg(all(test, light_v8))]
+    #[cfg(any(all(test, light_native), light_bbp))]
     fn resolve_root(&self, name: &str) -> Result<usize, String> {
         self.shared.resolve_root(name, Some(self.installed.get()))
     }
@@ -6392,21 +6566,25 @@ fn worker_view(
         PoolEngines::None => None,
         // A persistent slot borrows a task context another slot parked, if
         // one is idle (`WorkerView::park_context`).
-        #[cfg(light_v8)]
+        #[cfg(light_bbp)]
+        PoolEngines::Persistent | PoolEngines::Fresh if shared.form_graphs() => Some(Rc::new(
+            shared
+                .goose_evaluator(environment.evaluator_options(), true)
+                .map_err(|e| e.to_string())?,
+        )),
+        #[cfg(light_native)]
         PoolEngines::Persistent | PoolEngines::Fresh => Some(Rc::new(
             match shared.resources() {
-                Some(resources) => crate::v8_evaluator::V8Evaluator::new_for_build(
+                Some(resources) => crate::evaluator::Evaluator::new_for_build(
                     environment.evaluator_options().clone(),
                     resources,
                     false,
                 ),
-                None => {
-                    crate::v8_evaluator::V8Evaluator::new(environment.evaluator_options().clone())
-                }
+                None => crate::evaluator::Evaluator::new(environment.evaluator_options().clone()),
             }
             .map_err(|e| e.to_string())?,
         )),
-        #[cfg(not(light_v8))]
+        #[cfg(not(light_native))]
         PoolEngines::Persistent | PoolEngines::Fresh => {
             return Err("compiler workers need an embedded engine".into());
         }
@@ -6662,6 +6840,14 @@ fn serve_pool(
     }
 }
 impl CatalogView for WorkerView {
+    #[cfg(light_bbp)]
+    fn goose_root(&self, name: &str) -> Result<(usize, GooseUnit), String> {
+        if let Some((ns, _)) = self.active_namespace.borrow().as_ref() {
+            return ns.goose_root(name);
+        }
+        self.shared
+            .goose_root(name, Some(self.installed.get()), None)
+    }
     fn compile_unit(&self, active: &dyn MacroEvaluator, id: usize) -> Result<String, String> {
         let active_ns = self.active_namespace.borrow().clone();
         if let Some((ns_session, _)) = active_ns {
@@ -6924,7 +7110,7 @@ mod environment_bundle_tests {
     }
 
     /// What the compile-time engine noted of extensions its code installed.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn noted(source: &str) -> crate::evaluator::EnvironmentExtensions {
         let mut host = MacroHost::new();
         crate::compile_with_macros(source, &mut host).unwrap();
@@ -6937,7 +7123,7 @@ mod environment_bundle_tests {
     /// native, core or unknown type or on any instance, whose type is not
     /// asked for, but not of a source protocol or on a user type
     /// (light-cljs-433).
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn compile_time_extensions_that_environment_data_could_reach_are_noted() {
         use crate::evaluator::EnvironmentExtensions;
@@ -7056,7 +7242,7 @@ mod worker_tests {
     }
 
     /// A fresh compile-time engine made on this thread.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn engine(
         environment: &MacroEnvironment,
     ) -> Rc<dyn crate::compiler_evaluator::CompilerEvaluator> {
@@ -7065,7 +7251,7 @@ mod worker_tests {
     }
 
     /// The unit's prepared JavaScript as the main thread's session has it.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn main_code(session: &CompilationSession, id: usize) -> String {
         let prepare = |program: &Program| {
             crate::emitter::DeferredUnit::prepare(program)
@@ -7084,7 +7270,7 @@ mod worker_tests {
         }
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_worker_binds_a_sent_environment_and_analyzes_units_as_the_main_thread() {
         RETAINED.set(Some(Vec::new()));
@@ -7157,9 +7343,9 @@ mod worker_tests {
     }
 
     /// A catalog view whose every unit initializes to 42.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     struct Answers(Cell<Option<usize>>);
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     impl CatalogView for Answers {
         fn compile_unit(&self, _: &dyn MacroEvaluator, id: usize) -> Result<String, String> {
             self.0.set(Some(id));
@@ -7173,7 +7359,7 @@ mod worker_tests {
         }
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_bound_engine_reaches_the_catalog_view_its_thread_gives_it() {
         let environment = MacroHost::new().environment();
@@ -7210,7 +7396,7 @@ mod worker_tests {
         .unwrap();
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_worker_runs_the_data_readers_its_environment_was_taken_with() {
         fn number(form: &Form) -> f64 {
@@ -7255,9 +7441,9 @@ mod worker_tests {
     }
 
     /// A catalog view that records what `light.build` asked of it.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     struct Sources(RefCell<Vec<usize>>, Cell<bool>);
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     impl CatalogView for Sources {
         fn compile_unit(&self, _: &dyn MacroEvaluator, _: usize) -> Result<String, String> {
             Err("no units".into())
@@ -7272,7 +7458,7 @@ mod worker_tests {
         }
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_bound_engine_asks_its_own_catalog_view_whom_build_requests_come_from() {
         let environment = MacroHost::new().environment();
@@ -7549,7 +7735,7 @@ mod worker_tests {
         assert_eq!(c.waiting, 0);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_worker_engine_installs_the_registrations_and_evaluates_what_the_catalog_prepared() {
         let mut host = MacroHost::new();
@@ -7586,7 +7772,7 @@ mod worker_tests {
         assert_eq!(shared.lock().units[id].analyses, analyses);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn roots_initialize_once_per_isolate() {
         // `counted`'s initializer counts its runs in its engine's globals.
@@ -7824,7 +8010,7 @@ mod worker_tests {
     }
 }
 
-#[cfg(all(test, light_v8))]
+#[cfg(all(test, light_native))]
 mod root_index_tests {
     //! The catalog's [`RootIndex`] against the V8 registry (`compiler_roots.js`):
     //! both direct resolution (`resolve_root`) and lazy `__lightRootService`
@@ -7886,7 +8072,7 @@ mod root_index_tests {
 
     fn v8_reads(registrations: &[Registration], names: &[&str]) -> Vec<Read> {
         let evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator> =
-            Rc::new(crate::v8_evaluator::V8Evaluator::new(Default::default()).unwrap());
+            Rc::new(crate::evaluator::Evaluator::new(Default::default()).unwrap());
         let bundles = registrations
             .iter()
             .filter_map(|registration| match registration {
@@ -7992,7 +8178,7 @@ mod root_index_tests {
         names: &[&str],
     ) -> Vec<Read> {
         let evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator> =
-            Rc::new(crate::v8_evaluator::V8Evaluator::new(Default::default()).unwrap());
+            Rc::new(crate::evaluator::Evaluator::new(Default::default()).unwrap());
         let bundles = registrations
             .iter()
             .filter_map(|registration| match registration {

@@ -1,3 +1,4 @@
+;; Historical allocation and queue reports only. Current --instrument uses the compiler CLI statistics.
 #!/usr/bin/env bb
 (require '[babashka.fs :as fs] '[babashka.process :as p] '[clojure.edn :as edn] '[clojure.string :as str])
 (def directory (fs/parent (fs/canonicalize *file*)))

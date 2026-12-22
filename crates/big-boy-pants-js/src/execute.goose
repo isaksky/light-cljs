@@ -1,6 +1,7 @@
 import std;
 import os;
 import .program;
+import .js_lower;
 import .source_vm;
 import .vm;
 
@@ -25,13 +26,18 @@ fn typed_outcome(heap: source::Heap&, job: source::Job&) {
 }
 fn main() {
     let arguments = args();
-    if arguments.len < 2 || arguments.len > 3 { print("usage: execute PROGRAM.gsp [REPETITIONS=1, max=10000]"); error(); return; }
+    if arguments.len < 2 || arguments.len > 3 { print("usage: execute PROGRAM.js|PROGRAM.gsp [REPETITIONS=1, max=10000]"); error(); return; }
     var repetitions: i64 = 1;
     let typed = arguments.len == 3 && arguments[2] == "--outcome";
     if arguments.len == 3 && !typed { let count, ok = parse_int(arguments[2]); if !ok || count < 1 || count > 10000 { print("error: invalid repetition limit"); error(); return; } repetitions = count; }
     let beginning = clock_ns();
     var bytes: u8[>..] = [];
     if !read_file(arguments[1], bytes) { print("error: cannot read program"); error(); return; }
+    if bytes.len < 4 || bytes[..4] != "GSP\0" {
+        var tree = js::Tree { inherited_strict: true }; var out: u8[>..] = [];
+        if !js::compile(tree, bytes, out) { print(if tree.refused { "unsupported:" } else { "syntax:" }, tree.error_at, ": ", tree.message); error(); return; }
+        bytes.clear(); bytes.append(out);
+    }
     var image = program::Image {};
     let failure = program::install(image, bytes);
     if failure != program::Error.None { print("load:", failure); error(); return; }

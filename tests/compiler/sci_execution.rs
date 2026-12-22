@@ -83,7 +83,7 @@ fn retained_sci_sources_execute_in_node_and_embedded() {
                 String::from_utf8_lossy(&result.stderr).replace(['\n', '\t'], " ")
             )
         };
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         {
             let context = crate::embedded_js::EmbeddedJs::new();
             let embedded = match context.string(&script) {
@@ -92,7 +92,7 @@ fn retained_sci_sources_execute_in_node_and_embedded() {
             };
             writeln!(observations, "{id}\texecuted\t{node}\t{embedded}").unwrap();
         }
-        #[cfg(not(light_v8))]
+        #[cfg(not(light_native))]
         writeln!(observations, "{id}\texecuted\t{node}").unwrap();
         count += 1;
         if count % 100 == 0 {

@@ -1,5 +1,5 @@
 //! Execute the report's complete source observation in a fresh embedded heap.
-#![cfg(light_v8)]
+#![cfg(light_native)]
 
 #[test]
 #[ignore = "explicit namespace report audit; Python checks the complete raw outcome"]

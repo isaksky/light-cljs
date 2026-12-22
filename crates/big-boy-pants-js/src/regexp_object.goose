@@ -614,7 +614,6 @@ fn builtin_exec(job: Job&, b: Builtin, r: Value, s: Value, last: f64) -> Value {
     let ops = heap.code.pattern_ops[first..(first + count)];
     let status = if h.wide { search(m, ops, p, wide_run(heap, h), from) } else { search(m, ops, p, narrow_run(heap, h), from) };
     if status == match_status::Limit { step_limit(job, m, m.allowance); return Value.Undefined; }
-    if status == match_status::IgnoreCase { return unsupported_step(job, b, "case-insensitive matching"); }
     if status == match_status::Invalid { heap.fault = Fault.InvalidState; return Value.Undefined; }
     if !charge(heap, m.used) { return Value.Undefined; }
     if status == match_status::None {
