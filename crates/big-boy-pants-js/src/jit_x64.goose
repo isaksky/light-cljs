@@ -238,6 +238,21 @@ fn word_op(out: u8[>..]&, exits: i64[..256]&, op: jit::Operation) -> bool {
             word_register(out, 0x83, dst, if op.op == source::LoopOp.Inc { 0 } else { 5 });
             out.push(1);
         },
+        Element, Index => {
+            if op.masked {
+                word_register(out, 0x89, rcx, a, false);
+                out.append([0x81, 0xe1]); binary::write_u32le(out, (op.selector - 1) as u32);
+            } else {
+                word_register(out, 0x81, a, 7); // cmp r64, bound
+                binary::write_u32le(out, op.selector as u32);
+                exits.push(branch(out, above_equal));
+                word_copy(out, rcx, a);
+            }
+            // cvttsd2si r64, [rdi + rcx*8 + displacement]
+            out.push(scalar); out.push(if dst >= 8 { 0x4c } else { 0x48 });
+            out.append([0x0f, cvttsd2si, (0x84 | ((dst & 7) << 3)) as u8, 0xcf]);
+            binary::write_u32le(out, (op.offset * 8) as u32);
+        },
         Add, Sub, Bitwise => {
             let bits = op.op == source::LoopOp.Bitwise;
             let shift: i64 = if !bits { 0 } else {
@@ -292,6 +307,9 @@ fn encode(body: const jit::Body&, out: u8[>..]&, words: bool = false) -> bool {
         if words { if !word_op(out, exits, op) { return false; } }
         else if !body_op(out, exits, retries, op, body.counter) { return false; }
     }
+    // XMM1..15 are volatile and unused by the integer leaf. Snapshot
+    // write-only locals after the last guard and before parallel copies.
+    for output, i in body.outputs { register(out, packed, 0x6e, i + 1, gp(output.reg), true); } // movq xmm, r64
     for move in body.moves {
         if words { word_copy(out, gp(move.dst), gp(move.src)); }
         else { copy(out, xmm(move.dst), xmm(move.src)); }
@@ -312,6 +330,11 @@ fn encode(body: const jit::Body&, out: u8[>..]&, words: bool = false) -> bool {
             register(out, scalar, cvtsi2sd, 0, gp(save.reg), true);
             access(out, store, 0, save.slot);
         } else { access(out, store, xmm(save.reg), save.slot); }
+    }
+    for output, i in body.outputs {
+        register(out, packed, 0x7e, i + 1, rdx, true); // movq r64, xmm
+        register(out, scalar, cvtsi2sd, 0, rdx, true);
+        access(out, store, 0, output.slot);
     }
     out.push(ret);
     return out.len <= jit::max_code_bytes;

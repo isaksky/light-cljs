@@ -22,12 +22,12 @@ extern fn drop_page(address: u64, capacity: i64) = "bbp_jit_drop";
 
 struct Page { address: u64, start: i64, size: i64 }
 root struct Cache {
-    word_inputs: i64[..128] = [], integer_plans: i64 = 0,
-    page_size:   i64        = 0, arm: bool = false, enabled: bool = false,
-    bank:        f64[>..]   = [], pages: Page[..8] = [],
-    keys:        u8[>..]    = [], buffer: u8[>..] = [],
-    verify:      bool       = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
-    iterations:  i64        = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
+    word_inputs: WordInput[..128] = [], integer_plans: i64 = 0,
+    page_size:   i64              = 0, arm: bool = false, enabled: bool = false,
+    bank:        f64[>..]         = [], pages: Page[..8] = [],
+    keys:        u8[>..]          = [], buffer: u8[>..] = [],
+    verify:      bool             = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
+    iterations:  i64              = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
 }
 fn open(c: Cache&) {
     var mode: u8[>..] = [];
@@ -83,24 +83,34 @@ fn fill_bank(c: Cache&, h: const source::Heap&, t: const source::NumericTrace&, 
     }
     return true;
 }
+fn integer_tables(c: const Cache&) -> bool {
+    for n in c.bank[table_base..] { if !fits_integer(n, entry_bound) { return false; } }
+    return true;
+}
 // Compare entire code sequences. Slots are offsets in the current bank,
 // never embedded JS values, program counters, shapes or heap addresses.
 // Every new path has already been recorded against the current realm.
-fn compile(c: Cache&, h: const source::Heap&, t: const source::NumericTrace&, spare: i64) -> i64 {
+fn compile(c: Cache&, h: const source::Heap&, t: const source::NumericTrace&, spare: i64, floating: bool) -> i64 {
     var body = Body {};
     c.word_inputs.clear();
-    let words = word_plan(t, if c.arm { arm64::word_registers } else { x64::word_registers }, body, c.word_inputs);
-    if !words {
-        body = Body {}; c.word_inputs.clear();
-        if !plan(t, if c.arm { arm64::available } else { x64::available }, body) { return -1; }
-    }
     c.buffer.clear();
+    var words = !floating && word_plan(t, if c.arm { arm64::word_registers } else { x64::word_registers }, body, c.word_inputs, !c.arm);
+    loop {
+        if !words {
+            body = Body {}; c.word_inputs.clear();
+            if !plan(t, if c.arm { arm64::available } else { x64::available }, body) { return -1; }
+        }
+        let needed = memory(c) - bytes_of(c.bank).len + body.width * 8;
+        if needed > spare { discard(c); }
+        if body.width * 8 > spare { trim_cache(c); return -1; }
+        if !fill_bank(c, h, t, body) { c.bank.resize(table_base); return -1; }
+        if !words || integer_tables(c) { break; }
+        words = false;
+    }
     let ok = if c.arm { arm64::encode(body, c.buffer, words) } else { x64::encode(body, c.buffer, words) };
     if !ok || c.buffer.len == 0 || c.buffer.len > c.page_size { return -1; }
-    let needed = memory(c) - bytes_of(c.bank).len + body.width * 8;
-    if needed > spare { discard(c); }
-    if body.width * 8 + c.buffer.len > spare { trim_cache(c); return -1; }
-    if !fill_bank(c, h, t, body) { c.bank.resize(table_base); return -1; }
+    if memory(c) > spare { discard(c); }
+    if memory(c) > spare { trim_cache(c); return -1; }
     if words { c.integer_plans += 1; }
     for page, i in c.pages {
         if c.buffer.len == page.size && c.buffer[..] == c.keys[page.start..(page.start + page.size)] {
@@ -120,8 +130,6 @@ fn equal_value(actual: f64, expected: f64) -> bool {
     return (actual != actual && expected != expected) || number::bits(actual) == number::bits(expected);
 }
 fn invoke(c: Cache&, page: i64, job: source::Job&, t: source::NumericTrace&, limit: i64) -> i64, bool {
-    // Check the actual bank inputs at each batch, including a cache hit.
-    if c.word_inputs.len > 0 && !integer_inputs(t, c.word_inputs) { return 0, true; }
     let bank = c.bank[..];
     for n, i in t.regs { bank[i] = n; }
     let result = enter(c.pages[page].address, bank[0], limit);
@@ -170,9 +178,14 @@ fn advance(c: Cache&, loops: source::LoopCache&, job: source::Job&, spare: i64) 
     if limit <= 0 || !source::claim(job) { return false; }
     defer { job.claimed = false; }
     if !source::load_loop(t, job) { return false; }
-    if !loops.native_attempted {
+    // A large running total can outgrow an integer plan between
+    // batches. Switch this activation to the floating-point leaf once,
+    // with the same loop header and remaining instruction budget.
+    let widen = loops.native_attempted && c.word_inputs.len > 0 && !integer_inputs(t, c.word_inputs);
+    if !loops.native_attempted || widen {
+        if widen { c.retries += 1; }
         loops.native_attempted = true;
-        loops.native_page = compile(c, job.heap, t, spare);
+        loops.native_page = compile(c, job.heap, t, spare, widen);
         if loops.native_page < 0 { c.skipped += 1; loops.native_enabled = c.enabled; return false; }
     }
     let runs, retry = invoke(c, loops.native_page, job, t, limit);

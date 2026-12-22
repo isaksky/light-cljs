@@ -35,6 +35,26 @@
    [:large-map-lookup "(let [a (zipmap (range 5000) (range 5000))] (reduce + (map #(get a %) (range 5000))))" 12497500]
    [:large-fib "(defn f [n] (if (< n 2) n (+ (f (- n 1)) (f (- n 2))))) (f 22)" 17711]])
 
+;; Exercise the code emitted by light-cljs, including its loop argument
+;; shuffles and numeric runtime helpers. Keep a fractional case to cover
+;; floating-point execution alongside the integer specializations.
+(def jit-expressions
+  [[:jit-sum
+    "(loop [i 0 a 0] (if (< i 10000000) (recur (inc i) (+ a i)) a))"
+    49999995000000]
+   [:jit-indexed
+    "(let [xs #js [1 2 3 4 5 6 7 8]] (loop [i 0 s 0] (if (< i 10000000) (recur (inc i) (+ s (aget xs (bit-and i 7)))) s)))"
+    45000000]
+   [:jit-bits
+    "(loop [i 0 s 0] (if (< i 10000000) (recur (inc i) (bit-or (+ (- (bit-shift-left s 5) s) (bit-and i 255)) 0)) s))"
+    1307953984]
+   [:jit-fraction
+    "(loop [i 0 a 0] (if (< i 10000000) (recur (inc i) (+ a (* i 0.25))) a))"
+    12499998750000]
+   [:jit-descending
+    "(let [a #js [0 1 2 3 4 5 6 7]] (loop [i 10000000 s 0] (if (> i 0) (recur (dec i) (+ s (aget a (bit-and i 7)))) s)))"
+    35000000]])
+
 (defn eval-once [dir bin engine [label form answer] stats? legacy?]
   ;; Older V8 binaries lack --stats for -e. They have no engine child.
   (let [time? (and stats? legacy? (= engine :v8))
@@ -81,13 +101,18 @@
         rounds (parse-long count-arg)
         options (set flags)
         legacy? (contains? options "--legacy-v8")
-        group (cond (options "--all") :all (options "--large") :large :else :standard)
-        cases (case group :all (into expressions large-expressions) :large large-expressions expressions)]
+        groups (filter options ["--all" "--large" "--jit"])
+        group (case (first groups) "--all" :all "--large" :large "--jit" :jit :standard)
+        cases (case group
+                :all (into expressions (concat large-expressions jit-expressions))
+                :large large-expressions
+                :jit jit-expressions
+                expressions)]
     (when (or (not output) (not (pos-int? rounds))
               (not= (count flags) (count options))
-              (not-every? #{"--legacy-v8" "--all" "--large"} flags)
-              (and (options "--all") (options "--large")))
-      (throw (ex-info "Usage: bb compare-eval.bb V8-BINARY BBP-BINARY OUT.edn [PAIRS=10] [--large|--all] [--legacy-v8]" {})))
+              (not-every? #{"--legacy-v8" "--all" "--large" "--jit"} flags)
+              (> (count groups) 1))
+      (throw (ex-info "Usage: bb compare-eval.bb V8-BINARY BBP-BINARY OUT.edn [PAIRS=10] [--large|--jit|--all] [--legacy-v8]" {})))
     (let [bins (update-vals {:v8 v8 :bbp bbp} #(str (fs/absolutize %)))]
       (fs/with-temp-dir [tmp {:prefix "bbp-eval-"}]
         (let [report {:binary-sha256 (update-vals bins pair/sha256)

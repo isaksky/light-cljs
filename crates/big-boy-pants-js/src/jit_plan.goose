@@ -33,6 +33,7 @@ struct Body {
     tables:  Table[..16]      = [], width: i64 = table_base,
     loads:   Access[..21]     = [], saves: Access[..21] = [],
     reloads: Reload[..128]    = [],
+    outputs: Access[..15]     = [],
     ops:     Operation[..128] = [], moves: Copy[..42] = [],
 }
 struct Allocation {
@@ -111,7 +112,7 @@ fn parallel_copies(body: Body&, copies: Copy[..21]&) {
         }
     }
 }
-fn pin(a: Allocation&, body: Body&, initial: i64, n: i64) -> bool {
+fn pin(a: Allocation&, body: Body&, initial: i64, n: i64, output: i64) -> bool {
     let reg = take(a);
     if reg < 0 { return false; }
     if initial >= 0 {
@@ -119,7 +120,7 @@ fn pin(a: Allocation&, body: Body&, initial: i64, n: i64) -> bool {
         a.regs[initial] = reg;
         body.loads.push(Access { reg: reg, slot: initial });
     }
-    let target = Access { reg: reg, slot: output_base + body.saves.len };
+    let target = Access { reg: reg, slot: output_base + output };
     if initial < 0 { body.loads.push(target); }
     body.saves.push(target); return true;
 }
@@ -153,6 +154,16 @@ fn masked_read(t: const source::NumericTrace&, a: const Allocation&, at: i64) ->
     for cycle in t.cycles { if cycle.reg == ins.b { return false; } }
     for member in t.members { if member.initial == ins.b { return false; } }
     return true;
+}
+// Light-cljs often emits a negation before a branch. The comparison
+// produces a Boolean, so a single-use Not simply inverts the branch.
+fn guard_length(t: const source::NumericTrace&, a: const Allocation&, next: i64, output: i64) -> i64 {
+    if next >= t.code.len || a.last[output] != next || t.code[next].a != output { return 0; }
+    let inst = t.code[next];
+    if is_guard(inst.op) { return 1; }
+    if inst.op == source::LoopOp.Not && next + 1 < t.code.len && a.last[inst.out] == next + 1 &&
+        t.code[next + 1].a == inst.out && is_guard(t.code[next + 1].op) { return 2; }
+    return 0;
 }
 fn select_ops(t: const source::NumericTrace&, a: Allocation&, body: Body&) -> bool {
     var i: i64 = 0;
@@ -189,10 +200,11 @@ fn select_ops(t: const source::NumericTrace&, a: Allocation&, body: Body&) -> bo
         }
         // A comparison used only by the immediately following guard can
         // branch on flags, without constructing a JS Boolean.
-        if comparison(ins.op) && i < t.code.len && a.last[ins.out] == i &&
-            is_guard(t.code[i].op) && t.code[i].a == ins.out {
-            op.use = if t.code[i].op == source::LoopOp.GuardTrue { Use.Require } else { Use.Reject };
-            i += 1;
+        let consumed = if comparison(ins.op) { guard_length(t, a, i, ins.out) } else { 0 };
+        if consumed > 0 {
+            i += consumed;
+            let positive = t.code[i - 1].op == source::LoopOp.GuardTrue;
+            op.use = if positive == (consumed == 1) { Use.Require } else { Use.Reject };
         } else {
             op.result = take(a); if op.result < 0 { return false; }
             a.regs[ins.out] = op.result;
@@ -227,15 +239,21 @@ fn index_counter(t: const source::NumericTrace&, a: const Allocation&, body: Bod
         }
     }
 }
-fn allocate(t: const source::NumericTrace&, count: i64, body: Body&, delayed: bool) -> bool {
+fn allocate(t: const source::NumericTrace&, count: i64, body: Body&, delayed: bool, separate: bool) -> bool {
     var a = Allocation { available: (1 << count) - 1 };
     if !lifetimes(t, a) { return false; }
-    for w in t.writes {
+    for w, i in t.writes {
         var initial: i64 = -1;
         for cycle in t.cycles { if cycle.slot == w.slot { initial = cycle.reg; break; } }
-        if !pin(a, body, initial, t.regs.len) { return false; }
+        // A write-only temporary must survive a guard exit but never
+        // supplies an input to the next iteration. On a target with a
+        // second register file we can save it there at the backedge.
+        if initial < 0 && separate {
+            if body.outputs.len == 15 { return false; }
+            body.outputs.push(Access { reg: w.reg, slot: output_base + i });
+        } else if !pin(a, body, initial, t.regs.len, i) { return false; }
     }
-    for m in t.members { if !pin(a, body, m.initial, t.regs.len) { return false; } }
+    for m, i in t.members { if !pin(a, body, m.initial, t.regs.len, t.writes.len + i) { return false; } }
     for i in t.regs.len {
         if a.last[i] < 0 || a.defined[i] || a.regs[i] >= 0 { continue; }
         if delayed && a.last[i] < t.code.len { continue; }
@@ -244,7 +262,13 @@ fn allocate(t: const source::NumericTrace&, count: i64, body: Body&, delayed: bo
     }
     if !select_ops(t, a, body) { return false; }
     var copies: Copy[..21] = [];
-    for dest, i in body.saves {
+    for i in body.outputs.len {
+        let reg = a.regs[body.outputs[i].reg];
+        if reg < 0 { return false; }
+        body.outputs[i].reg = reg;
+    }
+    for dest in body.saves {
+        let i = dest.slot - output_base;
         let value = if i < t.writes.len { t.writes[i].reg } else { t.members[i - t.writes.len].reg };
         let src = a.regs[value]; if src < 0 { return false; }
         if src != dest.reg { copies.push(Copy { src: src, dst: dest.reg }); }
@@ -255,14 +279,14 @@ fn allocate(t: const source::NumericTrace&, count: i64, body: Body&, delayed: bo
 }
 // Prefer to hoist all loads. Retry the bounded linear scan with shorter
 // invariant lifetimes before leaving an overfull trace to the interpreter.
-fn plan(t: const source::NumericTrace&, count: i64, body: Body&) -> bool {
-    if count < 1 || count > scratch || t.writes.len + t.members.len > count { return false; }
-    if allocate(t, count, body, false) { return true; }
+fn plan(t: const source::NumericTrace&, count: i64, body: Body&, separate: bool = false) -> bool {
+    if count < 1 || count > scratch || t.writes.len + t.members.len > scratch { return false; }
+    if allocate(t, count, body, false, separate) { return true; }
     body = Body {};
-    return allocate(t, count, body, true);
+    return allocate(t, count, body, true, separate);
 }
 
-// Bitwise-heavy loops can stay in general-purpose registers. The leaf
+// Integer loops can stay in general-purpose registers. The leaf
 // computes additions and comparisons at full width and narrows to 32 bits
 // only at a JS bitwise operation. No negative zero can arise from these
 // operations on integer inputs other than negative zero itself.
@@ -270,38 +294,73 @@ let batch_steps: i64 = 131072;
 let entry_bound: i64 = 1 << 32;
 let loop_bound:  i64 = 1 << 33;
 
-fn integer_inputs(t: const source::NumericTrace&, inputs: const i64[:]) -> bool {
-    for slot in inputs {
-        let n = t.regs[slot];
-        if !(n >= -entry_bound && n <= entry_bound) || n != trunc(n) ||
-            n == 0 && 1.0 / n < 0 { return false; }
+let sum_entry: i64 = 1 << 49;
+let sum_bound: i64 = sum_entry + batch_steps * loop_bound;
+struct WordInput { slot: i64, limit: i64 = entry_bound }
+fn fits_integer(n: f64, limit: i64) -> bool {
+    return n >= -limit && n <= limit && n == trunc(n) && (n != 0 || 1.0 / n > 0);
+}
+fn integer_inputs(t: const source::NumericTrace&, inputs: const WordInput[:]) -> bool {
+    for input in inputs {
+        if !fits_integer(t.regs[input.slot], input.limit) { return false; }
     }
     return true;
 }
 fn word_path(t: const source::NumericTrace&) -> bool {
-    var bitwise = false;
+    var candidate = false;
     for ins in t.code {
         match ins.op {
-            Bitwise => { bitwise = true; },
-            Add, Sub, Inc, Dec, Eq, Lt, Le, Gt, Ge, GuardTrue, GuardFalse => {},
+            Bitwise, Add, Sub, Element, Index => { candidate = true; },
+            Inc, Dec, Not, Eq, Lt, Le, Gt, Ge, GuardTrue, GuardFalse => {},
             _ => { return false; },
         }
     }
-    return bitwise;
+    return candidate;
+}
+fn feeds_back(t: const source::NumericTrace&, before: i64, after: i64) -> bool {
+    for m in t.members { if m.initial == before && m.reg == after { return true; } }
+    for cycle in t.cycles {
+        if cycle.reg != before { continue; }
+        for w in t.writes { if w.slot == cycle.slot && w.reg == after { return true; } }
+    }
+    return false;
 }
 // Propagate absolute upper bounds over one iteration. Each backedge
-// assignment must reproduce the assumed bound, or increment/decrement
-// its own input by one. In the latter case the entire batch fits in the
-// distance between the entry and loop bounds. Intermediate sums must be
-// exactly representable by both a JS Number and a signed 64-bit register.
-fn word_ranges(t: const source::NumericTrace&) -> bool {
+// assignment must reproduce the assumed bound or advance its own
+// input by a bounded amount. Counters advance by one. Accumulators
+// may add or subtract any narrow value per iteration. Separate their
+// bounds before propagation so a growing sum cannot feed another sum.
+// Intermediate results must be exact as both JS Numbers and integers.
+fn word_ranges(t: const source::NumericTrace&, inputs: WordInput[..128]&) -> bool {
     var bound: i64[128] = [loop_bound; 128];
     var step:  i64[128] = [-1; 128];
+    // An inlined inc/dec call uses ordinary addition or subtraction
+    // with an invariant one. Guard that operand on each batch too.
+    for i in inputs.len {
+        let slot = inputs[i].slot;
+        if !fits_integer(t.regs[slot], 1) { continue; }
+        var fixed = true;
+        for cycle in t.cycles { if cycle.reg == slot { fixed = false; } }
+        for member in t.members { if member.initial == slot { fixed = false; } }
+        if fixed { bound[slot] = 1; inputs[i].limit = 1; }
+    }
+    for ins in t.code {
+        if ins.op != source::LoopOp.Add && ins.op != source::LoopOp.Sub { continue; }
+        if bound[ins.b] > 1 && feeds_back(t, ins.a, ins.out) { bound[ins.a] = sum_bound; }
+        if bound[ins.a] > 1 && feeds_back(t, ins.b, ins.out) { bound[ins.b] = sum_bound; }
+    }
+    for i in inputs.len {
+        if bound[inputs[i].slot] == sum_bound { inputs[i].limit = sum_entry; }
+    }
     for ins in t.code {
         if is_guard(ins.op) { continue; }
         match ins.op {
-            Bitwise => { bound[ins.out] = entry_bound; },
-            Add, Sub => { bound[ins.out] = bound[ins.a] + bound[ins.b]; },
+            Bitwise, Element, Index => { bound[ins.out] = entry_bound; },
+            Add, Sub => {
+                bound[ins.out] = bound[ins.a] + bound[ins.b];
+                if bound[ins.b] <= 1 || bound[ins.a] == sum_bound && bound[ins.b] <= loop_bound { step[ins.out] = ins.a; }
+                if bound[ins.a] <= 1 || bound[ins.b] == sum_bound && bound[ins.a] <= loop_bound { step[ins.out] = ins.b; }
+            },
             Inc, Dec => {
                 bound[ins.out] = bound[ins.a] + 1;
                 step[ins.out] = ins.a;
@@ -320,12 +379,18 @@ fn word_ranges(t: const source::NumericTrace&) -> bool {
     }
     return true;
 }
-fn word_plan(t: const source::NumericTrace&, count: i64, body: Body&, inputs: i64[..128]&) -> bool {
-    if !word_path(t) || !plan(t, count, body) || !word_ranges(t) { return false; }
-    for op in body.ops {
-        if is_guard(op.op) || comparison(op.op) && op.use == Use.Value { return false; }
+fn word_plan(t: const source::NumericTrace&, count: i64, body: Body&, inputs: WordInput[..128]&, spare_outputs: bool) -> bool {
+    if !word_path(t) { return false; }
+    if !plan(t, count, body) {
+        if !spare_outputs { return false; }
+        body = Body {};
+        if !plan(t, count, body, true) { return false; }
     }
-    for load in body.loads { if load.slot < output_base { inputs.push(load.slot); } }
-    for load in body.reloads { inputs.push(load.slot); }
-    return inputs.len > 0 && integer_inputs(t, inputs);
+    for op in body.ops {
+        if is_guard(op.op) || op.op == source::LoopOp.Not || comparison(op.op) && op.use == Use.Value { return false; }
+    }
+    for load in body.loads { if load.slot < output_base { inputs.push(WordInput { slot: load.slot }); } }
+    for load in body.reloads { inputs.push(WordInput { slot: load.slot }); }
+    body.counter = -1; // Integer indices already live in general registers.
+    return inputs.len > 0 && word_ranges(t, inputs) && integer_inputs(t, inputs);
 }

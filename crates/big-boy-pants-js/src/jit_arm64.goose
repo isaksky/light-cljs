@@ -197,6 +197,23 @@ fn word_op(out: u8[>..]&, exits: Fixup[..385]&, op: jit::Operation) -> bool {
         Sub => { operation(out, 0xcb000000, dst, a, b); },
         Inc => { operation(out, 0x91000400, dst, a); },
         Dec => { operation(out, 0xd1000400, dst, a); },
+        Element, Index => {
+            // x16 and x17 are volatile temporaries in this leaf. Check
+            // the full-width index before narrowing it to an array offset.
+            if op.masked {
+                let width = ctz(op.selector as u64);
+                operation(out, 0x12000000 | ((width - 1) << 10), 16, a);
+            } else {
+                emit(out, 0x52800011 | (op.selector << 5)); // mov w17, bound
+                operation(out, 0xeb000000, 31, a, 17);
+                exits.push(Fixup { at: out.len, condition: hs }); emit(out, branch);
+                operation(out, 0xaa0003e0, 16, 0, a);
+            }
+            emit(out, 0x52800011 | (op.offset << 5)); // mov w17, offset
+            emit(out, 0x0b110210); // add w16, w16, w17
+            emit(out, 0xfc705800); // ldr d0, [x0, w16, uxtw #3]
+            operation(out, fcvtzs_x, dst, 0);
+        },
         Bitwise => {
             let bits = logical_bits(op.selector);
             if bits == 0 { return false; }
