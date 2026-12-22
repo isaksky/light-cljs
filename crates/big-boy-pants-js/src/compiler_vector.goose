@@ -2,6 +2,8 @@ import std;
 import .source_vm;
 import .compiler_intrinsics;
 import .compiler_hash;
+import .array_callbacks;
+import .compiler_trie;
 import .descriptor_export;
 import .realm;
 import .construct_cache;
@@ -194,4 +196,24 @@ fn vector_view(h: Heap&, v: Value, method: Value) -> Value {
     let indexed = data_slot(h, v, c.indexed);
     if indexed.is_hole() { return Value.Empty; }
     return stamped_cell(h, c.indexed_seq, [arr, number(i + 1), indexed, kind]);
+}
+
+// vectorFromArray copies the input before creating the short vector.
+// A custom slice, species, hole or accessor belongs to JavaScript.
+fn vector_from_items(job: Job&, items: Value, hash: Value) -> Value {
+    let h .= job.heap; let k .= h.intrinsic_keys;
+    if !ordinary_routing_slots(h, items) || !intrinsic_species(h) ||
+       lexical_entry(job, k.registry.array).found || data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) ||
+       !builtin_slot(h, data_slot(h, object(array_constructor_row()), k.registry.is_array), Builtin.ArrayIsArray) { return Value.Empty; }
+    let n: i64 = node(h, items.id()).length;
+    if !nodes_fit(h, 3) || !values_fit(h, n + 4) { return Value.Empty; }
+    var elements: Value[..32] = [];
+    for i in n {
+        let v = dense_slot(h, items, i);
+        if v.is_hole() { return Value.Empty; }
+        elements.push(v);
+    }
+    let tail = new_array(h, elements);
+    let root = new_array(h, []);
+    return stamped_cell(h, k.imports.vector, [Value.Null, number(n), number(5), root, tail, if hash.is_undefined() { Value.Null } else { hash }]);
 }
