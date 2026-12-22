@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .compiler_fields;
 import .realm;
 import .collections;
 import .compiler_intrinsics;
@@ -116,7 +117,7 @@ fn completed_demand(h: Heap&, entries: Value, protocol: Value, native: Value, ty
     if !protocol.is_string() || !native.is_string() || type_name.is_hole() { return false; }
     let types = cached_mapping(h, cached_mapping(h, entries, protocol), native);
     return is_collection(h, types, collection::Set) &&
-        builtin_slot(h, data_slot(h, types, h.intrinsic_keys.has), Builtin.SetPrototypeHas) &&
+        ordinary_set_has(h, types) &&
         find_entry(h, types.id(), type_name, entry_hash(h, type_name)) >= 0;
 }
 

@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .compiler_fields;
 import .compiler_intrinsics;
 import .compiler_hash;
 import .array_callbacks;
@@ -56,13 +57,13 @@ fn vector_keys(h: Heap&, t: Value) -> VectorKeys {
 fn seq_method(job: Job&, v: Value, key: Value, expected: Value) -> bool {
     let h .= job.heap; let k .= h.intrinsic_keys;
     return expected.is_object() && known_method(job, Intrinsic.Extended, [v, key, number(1)]) == expected &&
-        builtin_slot(h, data_slot(h, expected, k.call_key), Builtin.FunctionPrototypeCall);
+        ordinary_call(h, expected);
 }
 
 fn vector_walk(job: Job&) -> bool {
     let h .= job.heap; let k .= h.intrinsic_keys; let s .= k.sequences;
     let proto = k.cells.indexed_class;
-    return data_slot(h, k.slot_first, k.on) == boolean(false) && data_slot(h, s.hooks, s.program_method) == s.extended &&
+    return field_value(h, k.slot_first, h.intrinsic_keys.fields.on) == boolean(false) && field_value(h, s.hooks, h.intrinsic_keys.fields.program) == s.extended &&
         ordinary_views(h) && seq_method(job, proto, s.first_key, s.view_first) && seq_method(job, proto, s.next_key, k.vectors.view_next);
 }
 
@@ -87,7 +88,7 @@ fn scalar_hash(job: Job&, value: Value) -> Value {
         if !(value.num() >= -9007199254740991.0 && value.num() <= 9007199254740991.0) || value.num() != trunc(value.num()) { return js_hole(); }
     } else if value.is_string() && str_len(h, value) > 1024 { return js_hole(); }
     if !primitive_lacks(h, value, k.kind) { return js_hole(); }
-    let info = data_slot(h, p.hash_test, k.info);
+    let info = field_value(h, p.hash_test, h.intrinsic_keys.fields.info);
     let mask = data_slot(h, info, k.mask);
     if data_slot(h, info, b.native) != p.native_hash || !data_slot(h, info, b.kinds).is_null() ||
         !dense_slot(h, mask, 1).is_number() || !primitive_lacks(h, value, protocol_key(h, dense_slot(h, mask, 0))) ||
@@ -115,7 +116,7 @@ fn direct_hash(job: Job&, value: Value, path: bool) -> Value {
 fn plan_hash(job: Job&, value: Value, path: bool, store: i64&) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
     if !path {
-        if data_slot(h, k.slot_first, k.on) != boolean(false) { return immediate_hash(job, value); }
+        if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) { return immediate_hash(job, value); }
         if runtime_value(h, Intrinsic.SlotWrites, value).is_hole() ||
             data_slot(h, k.op_paths, p.hash) != p.hash_path { return js_hole(); }
     }
@@ -139,7 +140,7 @@ fn immediate_hash(job: Job&, value: Value) -> Value {
     if !value.is_number() || !(value.num() >= -9007199254740991.0 && value.num() <= 9007199254740991.0) ||
         value.num() != trunc(value.num()) { return js_hole(); }
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
-    if data_slot(h, k.slot_first, k.on) != boolean(true) || !data_slot(h, k.op_paths, p.hash).is_undefined() ||
+    if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(true) || !data_slot(h, k.op_paths, p.hash).is_undefined() ||
         !primitive_lacks(h, value, k.kind) || !primitive_lacks(h, value, p.mask_name) ||
         !primitive_lacks(h, value, p.marker_name) { return js_hole(); }
     return integer_hash(job, value);
@@ -174,14 +175,14 @@ fn known_hash(job: Job&, value: Value, store: i64&, vector: bool&) -> Value {
     if value.is_null() || value.is_undefined() { return number(0); }
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
     let hooks = k.sequences.hooks;
-    if data_slot(h, k.slot_first, k.on) != boolean(false) || data_slot(h, hooks, p.implements_key) != p.impl { return js_hole(); }
+    if field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) || data_slot(h, hooks, p.implements_key) != p.impl { return js_hole(); }
     if value.is_number() || value.is_string() || value.is_bool() { return scalar_hash(job, value); }
     if !value.is_object() || node(h, value.id()).kind != node_kind::Object { return js_hole(); }
     let cached = data_slot(h, value, p.stored);
     if (!cached.is_number() && !cached.is_null()) || data_slot(h, hooks, p.builtin) != p.builtin_fn ||
         protocol_test(job, Intrinsic.Implements, [p.hash_test, value]) != boolean(true) { return js_hole(); }
     let method = known_method(job, Intrinsic.Builtin, [value, p.hash_method, number(1)]);
-    if !method.is_object() || !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+    if !method.is_object() || !ordinary_call(h, method) { return js_hole(); }
     if cached.is_null() {
         vector = method == p.vector_hash;
         return if method == p.named_hash { named_cache(job, value, store) } else { js_hole() };
@@ -297,7 +298,7 @@ fn reduce_vector(job: Job&, args: const Value[:]) -> Value {
     let store = args[0]; let rf = args[1];
     var i = number_index(args[3]); let n = number_index(data_slot(h, store, k.count));
     if i < 0 || i >= n || n > 2147483647 || n - i > 1048576 || !data_slot(h, store, p.sub).is_undefined() ||
-        node(h, rf.id()).kind != node_kind::Closure || !builtin_slot(h, data_slot(h, rf, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+        node(h, rf.id()).kind != node_kind::Closure || !ordinary_call(h, rf) { return js_hole(); }
     let step = data_slot(h, rf, p.arity_two);
     if !step.is_object() || (step != c.sum && step != c.difference && step != c.product && step != c.quotient) { return js_hole(); }
     var first = args[4] == number(2);

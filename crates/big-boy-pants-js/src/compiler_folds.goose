@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .compiler_fields;
 import .compiler_intrinsics;
 import .numeric_loop;
 import .realm;
@@ -37,7 +38,7 @@ fn fold_step(h: Heap&, stage: Value) -> FoldStep {
     let op = data_slot(h, dense_slot(h, stage, 0), f.fn_name);
     let fn_value = dense_slot(h, stage, 1);
     if !op.is_object() || !fn_value.is_object() ||
-        !builtin_slot(h, data_slot(h, fn_value, h.intrinsic_keys.call_key), Builtin.FunctionPrototypeCall) { return FoldStep.Unknown; }
+        !ordinary_call(h, fn_value) { return FoldStep.Unknown; }
     if op == f.mapper {
         if fn_value == f.inc { return FoldStep.Inc; }
         if fn_value == f.dec { return FoldStep.Dec; }

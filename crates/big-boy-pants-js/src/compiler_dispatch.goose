@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .compiler_fields;
 import .realm;
 import .compiler_intrinsics;
 import .compiler_values;
@@ -98,7 +99,7 @@ fn forward_dispatch(job: Job&, op: Intrinsic, callee: Value, first: i64, base: i
     var key = js_hole();
     let direct = op == Intrinsic.NthPath || op == Intrinsic.CountPath;
     if direct {
-        if data_slot(h, k.sequences.hooks, k.sequences.program_method) != k.sequences.extended { return false; }
+        if field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.program) != k.sequences.extended { return false; }
         if op == Intrinsic.NthPath {
             if (argc != 2 && argc != 3) || !job.operands[first + 1].is_number() || !plain_spread(h, false) { return false; }
             key = d.nth;
@@ -107,7 +108,7 @@ fn forward_dispatch(job: Job&, op: Intrinsic, callee: Value, first: i64, base: i
             key = d.count;
         }
     } else {
-        if data_slot(h, k.sequences.hooks, k.vectors.builtin) != k.vectors.builtin_fn { return false; }
+        if field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.builtin) != k.vectors.builtin_fn { return false; }
         if op == Intrinsic.ConjPath {
             if argc != 2 || !plain_spread(h, false) || lexical_entry(job, k.registry.array).found ||
                 data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) ||
@@ -132,7 +133,7 @@ fn forward_dispatch(job: Job&, op: Intrinsic, callee: Value, first: i64, base: i
         }
     }
     if !method.is_object() || method.id() >= h.intrinsics.len || node(h, method.id()).kind != node_kind::Closure ||
-        !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) || h.fault != Fault.None { return false; }
+        !ordinary_call(h, method) || h.fault != Fault.None { return false; }
     if enter_closure(job, method, receiver, job.operands[first..], false, base) { job.operands.resize(base); }
     return true;
 }
@@ -144,14 +145,14 @@ fn append_one(job: Job&, v: Value, item: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.dispatch; let p .= k.vectors;
     if !v.is_object() || node(h, v.id()).kind != node_kind::Object ||
         data_slot(h, v, k.kind) != number(runtime_class::Vector) ||
-        data_slot(h, k.slot_first, k.on) != boolean(false) ||
+        field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) ||
         data_slot(h, k.sequences.hooks, p.builtin) != p.builtin_fn ||
         !plain_spread(h, false) || lexical_entry(job, k.registry.array).found ||
         data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) ||
         !builtin_slot(h, data_slot(h, object(array_constructor_row()), d.from), Builtin.ArrayFrom) ||
         !p.conj_method.is_object() || known_method(job, Intrinsic.Builtin, [v, d.conj, number(2)]) != p.conj_method ||
-        !builtin_slot(h, data_slot(h, p.conj_method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+        !ordinary_call(h, p.conj_method) { return js_hole(); }
     let meta = collection_meta(job, Intrinsic.PreservedMeta, v);
     if meta.is_hole() || h.fault != Fault.None { return js_hole(); }
     return append_vector(job, [v, item, meta]);

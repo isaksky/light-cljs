@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .compiler_fields;
 import .realm;
 import .compiler_intrinsics;
 import .compiler_chunks;
@@ -80,7 +81,7 @@ fn deref_atom(job: Job&, v: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let a .= k.atoms;
     if !ordinary_atom(h, v) || !a.method.is_object() || data_slot(h, k.sequences.hooks, a.builtin) != a.builtin_fn ||
         known_method(job, Intrinsic.Builtin, [v, a.key, number(1)]) != a.method ||
-        !builtin_slot(h, data_slot(h, a.method, k.call_key), Builtin.FunctionPrototypeCall) ||
+        !ordinary_call(h, a.method) ||
         lexical_entry(job, k.descriptors.object_ctor).found ||
         !builtin_slot(h, data_slot(h, h.global, k.descriptors.object_ctor), Builtin.Object) ||
         !data_slot(h, object(object_prototype_row()), a.slot).is_undefined() { return js_hole(); }
@@ -99,7 +100,7 @@ fn forward_swap(job: Job&, first: i64, base: i64) -> bool {
     let v = job.operands[first]; let f = job.operands[first + 1];
     if !target.is_object() || node(h, target.id()).kind != node_kind::Closure ||
         runtime_value(h, Intrinsic.IsAtomCell, v) != boolean(true) ||
-        !builtin_slot(h, data_slot(h, f, h.intrinsic_keys.call_key), Builtin.FunctionPrototypeCall) ||
+        !ordinary_call(h, f) ||
         !plain_spread(h, true) || h.fault != Fault.None { return false; }
     if argc == 3 && f.is_object() && f.id() < h.intrinsics.len && h.intrinsics[f.id()] == Intrinsic.AppendOne {
         let k .= h.intrinsic_keys;

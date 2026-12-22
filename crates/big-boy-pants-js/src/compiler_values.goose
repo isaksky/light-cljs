@@ -1,6 +1,7 @@
 import std;
 import math;
 import .source_vm;
+import .compiler_fields;
 import .compiler_intrinsics;
 import .realm;
 
@@ -26,10 +27,10 @@ fn collection_meta(job: Job&, op: Intrinsic, v: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.paths;
     if !v.is_object() || node(h, v.id()).kind != node_kind::Object { return js_hole(); }
     if op != Intrinsic.MetaSlot {
-        if op != Intrinsic.MetaOf && data_slot(h, k.slot_first, k.on) != boolean(false) { return js_hole(); }
-        if !p.meta_slot.is_object() || data_slot(h, k.sequences.hooks, k.sequences.program_method) != k.sequences.extended ||
+        if op != Intrinsic.MetaOf && field_value(h, k.slot_first, h.intrinsic_keys.fields.on) != boolean(false) { return js_hole(); }
+        if !p.meta_slot.is_object() || field_value(h, k.sequences.hooks, h.intrinsic_keys.fields.program) != k.sequences.extended ||
            known_method(job, Intrinsic.Extended, [v, p.meta_key, number(1)]) != p.meta_slot ||
-           !builtin_slot(h, data_slot(h, p.meta_slot, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+           !ordinary_call(h, p.meta_slot) { return js_hole(); }
     }
     let extensions = data_slot(h, p.extension, k.on);
     if !extensions.is_bool() { return js_hole(); }
