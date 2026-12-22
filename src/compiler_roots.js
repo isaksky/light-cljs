@@ -23,7 +23,7 @@
   let overlaySavedFrontier = null;
   const overlayNameSynced = new Map(), overlayExtSynced = new Map(), overlayAddedProtocols = [];
   let demandInstalled = false;
-  let frontier = Infinity, declarationFrontier = Infinity;
+  let frontier = Infinity;
   // light.build records a read on every deferred unit whose initializer is
   // running: pairs of a unit and the compile depth it started at. When the
   // last one started at the current depth, its initializer is the innermost
@@ -38,7 +38,7 @@
   // may run in a unit's frame, so the caller's notes wait for its own check.
   let readService = null;
   // Both lookup paths observe the same cursor, overlay and read tracking.
-  const view = {catalogCursor: 0, overlayMode: false, reads: null, readEpoch: 0};
+  const view = {catalogCursor: 0, overlayMode: false, reads: null, readEpoch: 0, declarationFrontier: Infinity};
   const readMarks = [], readFrames = [];
   // This state belongs to one registry. Only the statically linked BBP
   // service supplies an accelerator. Positions are checked at every read.
@@ -386,7 +386,7 @@
   function declarationSlot(name) {
     ensureName(name);
     let slot = slots.get(name);
-    while (slot?.bundle && !slot.bundle.group && slot.bundle.order > declarationFrontier) slot = slot.bundle.previous.get(name);
+    while (slot?.bundle && !slot.bundle.group && slot.bundle.order > view.declarationFrontier) slot = slot.bundle.previous.get(name);
     return slot;
   }
   function force(name) {
@@ -437,8 +437,8 @@
       if (slot.code === undefined) globalThis.__lightCompileUnit(slot.unit);
       throw new Error('root initialization cycle: ' + [...path, name].join(' -> '));
     }
-    const previousDeclarationFrontier = declarationFrontier;
-    declarationFrontier = slot.declarationFrontier;
+    const previousDeclarationFrontier = view.declarationFrontier;
+    view.declarationFrontier = slot.declarationFrontier;
     slot.state = 'initializing'; path.push(name);
     try {
       const source = globalThis.__lightCompileUnit(slot.unit);
@@ -452,7 +452,7 @@
       // Ready roots retain their value, failed roots their exception. Neither
       // runs its initializer again; keeping it also keeps its source/catalog.
       slot.code = undefined;
-      declarationFrontier = previousDeclarationFrontier; path.pop();
+      view.declarationFrontier = previousDeclarationFrontier; path.pop();
     }
   }
   // A conditional owner can finish without installing its advertised product.
