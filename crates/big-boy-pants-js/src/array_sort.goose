@@ -60,7 +60,7 @@ inline fn sort_value(heap: Heap&, a: Value, i: i64) -> Value { let v, _ = own_el
 fn sort_unit(job: Job&, m: Micro&, b: Builtin) {
     let heap .= job.heap; let copying = b == Builtin.ArrayPrototypeToSorted;
     let o = job.frames[m.at].input; let len = job.frames[m.at].argument_count;
-    let compare = if job.frames[m.at].index > 0 { job.operands[m.base + mutate_slot::Args] } else { Value.Undefined };
+    let compare = if job.frames[m.at].index > 0 { job.operands[m.base + mutate_slot::Args] } else { js_undefined() };
     let stage = mutate_number(job, m.base, mutate_slot::Stage);
     if stage == mutate_stage::Setup {
         let work = allocate(heap, Node { kind: node_kind::Array });
@@ -141,7 +141,7 @@ fn sort_unit(job: Job&, m: Micro&, b: Builtin) {
         var right = false;
         if !compare.is_undefined() {
             let pair: Value[2] = [x, y];
-            let v = micro_call(job, m, compare, Value.Undefined, pair[..]);
+            let v = micro_call(job, m, compare, js_undefined(), pair[..]);
             if m.stop { return; }
             let c = micro_to_number(job, m, b, v);
             if m.stop { return; }
@@ -173,7 +173,7 @@ fn sort_unit(job: Job&, m: Micro&, b: Builtin) {
         if j >= len { micro_finish(job, m, a); return; }
         let end = min(j + sort_batch(), len);
         if !charge(heap, end - j) { m.stop = true; return; }
-        for i in j..end { if !set_element(heap, a, i, if i < n { sort_value(heap, work, i) } else { Value.Undefined }) { m.stop = true; return; } }
+        for i in j..end { if !set_element(heap, a, i, if i < n { sort_value(heap, work, i) } else { js_undefined() }) { m.stop = true; return; } }
         mutate_put(job, m.base, mutate_slot::P, end);
         m.stop = true;
         return;
@@ -182,14 +182,14 @@ fn sort_unit(job: Job&, m: Micro&, b: Builtin) {
         let fast = mutator_dense(job, o, len);
         if heap.fault != Fault.None { m.stop = true; return; }
         if fast {
-            for i in len { if !set_element(heap, o, i, if i < n { sort_value(heap, work, i) } else { Value.Undefined }) { m.stop = true; return; } }
+            for i in len { if !set_element(heap, o, i, if i < n { sort_value(heap, work, i) } else { js_undefined() }) { m.stop = true; return; } }
             micro_finish(job, m, o);
             return;
         }
     }
     if j >= len { micro_finish(job, m, o); return; }
     if j < n { micro_set_index(job, m, b, o, j, sort_value(heap, work, j)); }
-    else if j < present { micro_set_index(job, m, b, o, j, Value.Undefined); }
+    else if j < present { micro_set_index(job, m, b, o, j, js_undefined()); }
     else { micro_delete(job, m, b, o, j); }
     if m.stop { return; }
     mutate_put(job, m.base, mutate_slot::P, j + 1);

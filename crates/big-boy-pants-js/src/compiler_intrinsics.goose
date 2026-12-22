@@ -27,7 +27,7 @@ namespace source;
 // (including Function.name) or a function index shared by different
 // activations. The application installs these bindings once, before its GC
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
-// Value.Empty is a miss. A probe never calls JS, writes an object or observes
+// js_hole() is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
 enum Intrinsic { None, AppendOne, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, VisitTrie, BuildTrie, Nth, CallOne, CallTwo, FixedOne, FixedTwo, IsReduced, ReducePath, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
@@ -46,23 +46,23 @@ struct IntrinsicKeys {
     imports:     ImportKeys     = ImportKeys {},
     descriptors: DescriptorKeys = DescriptorKeys {},
     sequences:   SequenceKeys   = SequenceKeys {},
-    equiv_key:   Value          = Value.Empty, callable_values: Value = Value.Empty, identifier: Value = Value.Empty, name: Value = Value.Empty,
-    keyword:     Value          = Value.Empty, symbol: Value = Value.Empty, meta: Value = Value.Empty,
-    brand:       Value          = Value.Empty, brand_has: Value = Value.Empty, brand_add: Value = Value.Empty, brand_id: Value = Value.Empty,
-    parent:      Value          = Value.Empty, instance_proto: Value = Value.Empty,
-    add:         Value          = Value.Empty, prototype_name: Value = Value.Empty,
-    lookup_key:  Value          = Value.Empty, example2: Value = Value.Empty, example3: Value = Value.Empty,
-    type_slot:   i64            = -1, name_slot: i64 = -1, array2: Value = Value.Empty, array3: Value = Value.Empty,
-    slot_first:  Value          = Value.Empty, op_paths: Value = Value.Empty, get_path: Value = Value.Empty,
-    no_branch:   Value          = Value.Empty, method_names: Value = Value.Empty,
-    field_index: Value          = Value.Empty, members: Value = Value.Empty, call_key: Value = Value.Empty,
-    on:          Value          = Value.Empty, key: Value = Value.Empty, bit: Value = Value.Empty,
-    table:       Value          = Value.Empty, keywords: Value = Value.Empty, owned: Value = Value.Empty,
-    kind:        Value          = Value.Empty, fqn: Value = Value.Empty, spelling: Value = Value.Empty,
-    count:       Value          = Value.Empty, array: Value = Value.Empty, cell: Value = Value.Empty,
-    get:         Value          = Value.Empty, has: Value = Value.Empty, extended: Value = Value.Empty,
-    info:        Value          = Value.Empty, mask: Value = Value.Empty, demand: Value = Value.Empty,
-    slots:       Value          = Value.Empty, iequiv: Value = Value.Empty, equiv: Value = Value.Empty, keyword_equiv: Value = Value.Empty, symbol_equiv: Value = Value.Empty,
+    equiv_key:   Value          = js_hole(), callable_values: Value = js_hole(), identifier: Value = js_hole(), name: Value = js_hole(),
+    keyword:     Value          = js_hole(), symbol: Value = js_hole(), meta: Value = js_hole(),
+    brand:       Value          = js_hole(), brand_has: Value = js_hole(), brand_add: Value = js_hole(), brand_id: Value = js_hole(),
+    parent:      Value          = js_hole(), instance_proto: Value = js_hole(),
+    add:         Value          = js_hole(), prototype_name: Value = js_hole(),
+    lookup_key:  Value          = js_hole(), example2: Value = js_hole(), example3: Value = js_hole(),
+    type_slot:   i64            = -1, name_slot: i64 = -1, array2: Value = js_hole(), array3: Value = js_hole(),
+    slot_first:  Value          = js_hole(), op_paths: Value = js_hole(), get_path: Value = js_hole(),
+    no_branch:   Value          = js_hole(), method_names: Value = js_hole(),
+    field_index: Value          = js_hole(), members: Value = js_hole(), call_key: Value = js_hole(),
+    on:          Value          = js_hole(), key: Value = js_hole(), bit: Value = js_hole(),
+    table:       Value          = js_hole(), keywords: Value = js_hole(), owned: Value = js_hole(),
+    kind:        Value          = js_hole(), fqn: Value = js_hole(), spelling: Value = js_hole(),
+    count:       Value          = js_hole(), array: Value = js_hole(), cell: Value = js_hole(),
+    get:         Value          = js_hole(), has: Value = js_hole(), extended: Value = js_hole(),
+    info:        Value          = js_hole(), mask: Value = js_hole(), demand: Value = js_hole(),
+    slots:       Value          = js_hole(), iequiv: Value = js_hole(), equiv: Value = js_hole(), keyword_equiv: Value = js_hole(), symbol_equiv: Value = js_hole(),
 }
 // Class layout IDs from js_runtime.js (kinds). They are not VM node tags.
 let runtime_class::Vector = 1;
@@ -94,7 +94,7 @@ let runtime_class::Record = 65;
 
 fn binding(h: Heap&, table: Value, name: const u8[:]) -> Value {
     let value, found = own_property(h, table, key_named(h, name));
-    return if found { value } else { Value.Empty };
+    return if found { value } else { js_hole() };
 }
 fn bind_intrinsic(h: Heap&, table: Value, name: const u8[:], op: Intrinsic) {
     let value = binding(h, table, name);
@@ -198,7 +198,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     let two = binding(h, table, "record2"); let three = binding(h, table, "record3");
     let witness = binding(h, table, "witness"); let storage = private_row(h, witness);
     let identity = if storage >= 0 && node(h, storage).key_count == 1 { dict_at(h, storage, 0).key }
-        else if witness.is_object() { node(h, witness.id()).metadata() } else { Value.Empty };
+        else if witness.is_object() { node(h, witness.id()).metadata() } else { js_hole() };
     h.intrinsic_keys = IntrinsicKeys {
         folds:       fold_keys(h, table),
         comparison:  comparison_keys(h, table),
@@ -219,7 +219,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
         parent:      binding(h, table, "parent"), instance_proto: binding(h, table, "instancePrototype"),
         add:         key_named(h, "add"), prototype_name: key_named(h, "prototype"),
         lookup_key:  binding(h, table, "lookupKey"), example2: two, example3: three,
-        type_slot:   capture_slot(h, three, binding(h, table, "exampleType"), false), name_slot: capture_slot(h, two, Value.Empty, true),
+        type_slot:   capture_slot(h, three, binding(h, table, "exampleType"), false), name_slot: capture_slot(h, two, js_hole(), true),
         array2:      binding(h, table, "arrayMap2"), array3: binding(h, table, "arrayMap3"),
         slot_first:  binding(h, table, "slotFirst"), op_paths: binding(h, table, "operationPaths"), get_path: binding(h, table, "getPath"),
         no_branch:   binding(h, table, "noBranch"), method_names: key_named(h, "methodNames"), field_index: key_named(h, "fieldIndex"),
@@ -238,12 +238,12 @@ fn install_intrinsics(h: Heap&, table: Value) {
 // Only non-indexed public names used by the compiler. No proxy, exotic
 // element, primitive boxing, lazy function property or accessor can pass.
 checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
-    if !key.is_string() || !receiver.is_object() { return Value.Empty; }
+    if !key.is_string() || !receiver.is_object() { return js_hole(); }
     var v = receiver;
     for _ in 4 {
         let o = v.id(); let n .= node(h, o); let kind = n.kind;
         if kind != node_kind::Object && kind != node_kind::Array && kind != node_kind::Collection &&
-            kind != node_kind::Closure && kind != node_kind::Builtin { return Value.Empty; }
+            kind != node_kind::Closure && kind != node_kind::Builtin { return js_hole(); }
         // A data read needs just the current field value. Only the
         // unmetered application cache can bypass a full descriptor lookup.
         if !n.initialized && h.shape_sites_cache.len == shape_sites && h.fault == Fault.None {
@@ -255,22 +255,22 @@ checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
                 else { let row, _ = shape_find(h, n.shape, key); position = row; }
                 if position >= 0 {
                     let value = shaped_value(h, n, position);
-                    return if value.is_accessor() { Value.Empty } else { value };
+                    return if value.is_accessor() { js_hole() } else { value };
                 }
             }
         } else {
             let p = find_own(h, o, key);
-            if p.found { return if p.value.is_accessor() { Value.Empty } else { p.value }; }
+            if p.found { return if p.value.is_accessor() { js_hole() } else { p.value }; }
         }
         v = if n.proto().is_hole() { kind_prototype(h, o) } else { n.proto() };
-        if !v.is_object() { return if v.is_null() { Value.Undefined } else { Value.Empty }; }
+        if !v.is_object() { return if v.is_null() { js_undefined() } else { js_hole() }; }
     }
-    return Value.Empty;
+    return js_hole();
 }
 inline fn dense_slot(h: const Heap&, a: Value, i: i64) -> Value {
-    if !a.is_object() || i < 0 { return Value.Empty; }
+    if !a.is_object() || i < 0 { return js_hole(); }
     let n .= node(h, a.id());
-    if n.kind != node_kind::Array || n.initialized || i >= n.count || i >= n.length { return Value.Empty; }
+    if n.kind != node_kind::Array || n.initialized || i >= n.count || i >= n.length { return js_hole(); }
     return slot(h, n.start + i);
 }
 inline fn builtin_slot(h: const Heap&, v: Value, b: Builtin) -> bool {
@@ -293,9 +293,9 @@ fn mapped_row(h: Heap&, table: Value, key: Value) -> i64 {
     return pos;
 }
 fn existing_keyword(h: Heap&, ns: Value, name: Value) -> Value {
-    if (!ns.is_null() && !ns.is_undefined() && !ns.is_string()) || !name.is_string() || str_len(h, name) == 0 { return Value.Empty; }
+    if (!ns.is_null() && !ns.is_undefined() && !ns.is_string()) || !name.is_string() || str_len(h, name) == 0 { return js_hole(); }
     let table = h.intrinsic_keys.keywords;
-    if !is_collection(h, table, collection::Map) || !builtin_slot(h, data_slot(h, table, h.intrinsic_keys.get), Builtin.MapPrototypeGet) { return Value.Empty; }
+    if !is_collection(h, table, collection::Map) || !builtin_slot(h, data_slot(h, table, h.intrinsic_keys.get), Builtin.MapPrototypeGet) { return js_hole(); }
     // Match keyword()'s disjoint keys, measured in UTF-16 code units.
     var key = name;
     if ns.is_string() || unit(h, name, 0) == '/' {
@@ -309,14 +309,14 @@ fn existing_keyword(h: Heap&, ns: Value, name: Value) -> Value {
             append_utf16(h, ns, spelling);
         }
         append_utf16(h, name, spelling);
-        if !units_fit(h, spelling.len) { return Value.Empty; }
+        if !units_fit(h, spelling.len) { return js_hole(); }
         key = string(h, spelling);
-        if !key.is_string() { return Value.Empty; }
+        if !key.is_string() { return js_hole(); }
     }
     let i = mapped_row(h, table, key);
-    if i < 0 { return Value.Empty; }
+    if i < 0 { return js_hole(); }
     let v = slot(h, node(h, table.id()).start + i * entry_stride(collection::Map) + 1);
-    return if truthy(h, v) { v } else { Value.Empty };
+    return if truthy(h, v) { v } else { js_hole() };
 }
 fn class_index(v: Value) -> i64 {
     if !v.is_number() || !(v.num() >= 0 && v.num() < 128) { return -1; }
@@ -324,19 +324,19 @@ fn class_index(v: Value) -> i64 {
 }
 fn kind_bits(args: const Value[:]) -> Value {
     let k = arg(args, 0);
-    if !k.is_number() { return Value.Empty; }
+    if !k.is_number() { return js_hole(); }
     let i = class_index(k);
     if i < 0 || i >= 96 { return boolean(false); }
     let bits = arg(args, 1 + i / 32);
-    if !bits.is_number() { return Value.Empty; }
+    if !bits.is_number() { return js_hole(); }
     return boolean(((to_uint32(bits.num()) >> (i & 31)) & 1) != 0);
 }
 struct CellKeys {
-    indexed_seq: Value = Value.Empty, indexed_class: Value = Value.Empty, lazy_fn: Value = Value.Empty,
-    sequence:    Value = Value.Empty, chunk: Value = Value.Empty, state: Value = Value.Empty,
-    atom_state:  Value = Value.Empty, record: Value = Value.Empty, view: Value = Value.Empty,
-    indexed:     Value = Value.Empty, cell: Value = Value.Empty, i: Value = Value.Empty,
-    vec:         Value = Value.Empty, base: Value = Value.Empty, chunked: Value = Value.Empty,
+    indexed_seq: Value = js_hole(), indexed_class: Value = js_hole(), lazy_fn: Value = js_hole(),
+    sequence:    Value = js_hole(), chunk: Value = js_hole(), state: Value = js_hole(),
+    atom_state:  Value = js_hole(), record: Value = js_hole(), view: Value = js_hole(),
+    indexed:     Value = js_hole(), cell: Value = js_hole(), i: Value = js_hole(),
+    vec:         Value = js_hole(), base: Value = js_hole(), chunked: Value = js_hole(),
 }
 fn cell_keys(h: Heap&, t: Value) -> CellKeys {
     return CellKeys {
@@ -361,18 +361,18 @@ fn primitive_lacks(h: Heap&, value: Value, key: Value) -> bool {
 }
 fn runtime_value(h: Heap&, op: Intrinsic, v: Value) -> Value {
     let keys .= h.intrinsic_keys;
-    let kind = if v.is_null() || v.is_undefined() || (!v.is_object() && primitive_lacks(h, v, keys.kind)) { Value.Undefined } else { data_slot(h, v, keys.kind) };
-    if kind.is_hole() { return Value.Empty; }
+    let kind = if v.is_null() || v.is_undefined() || (!v.is_object() && primitive_lacks(h, v, keys.kind)) { js_undefined() } else { data_slot(h, v, keys.kind) };
+    if kind.is_hole() { return js_hole(); }
     let k = class_index(kind);
     if op == Intrinsic.SlotWrites || op == Intrinsic.RuntimeKind {
-        if k < 0 && !kind.is_undefined() { return Value.Empty; }
+        if k < 0 && !kind.is_undefined() { return js_hole(); }
         let owned = k >= 0 && k < runtime_class::Program && dense_slot(h, keys.owned, k) == boolean(true);
         if op == Intrinsic.RuntimeKind { return if owned { kind } else { number(0) }; }
         if k < 0 || k >= runtime_class::Program { return boolean(false); }
-        return if owned && k > 0 { boolean(true) } else { Value.Empty };
+        return if owned && k > 0 { boolean(true) } else { js_hole() };
     }
-    var result = Value.Undefined;
-    var key = Value.Empty;
+    var result = js_undefined();
+    var key = js_hole();
     match op {
         KeywordOf => { if k == runtime_class::Keyword { key = keys.fqn; } },
         SymbolOf => { if k == runtime_class::Symbol { key = keys.spelling; } },
@@ -381,7 +381,7 @@ fn runtime_value(h: Heap&, op: Intrinsic, v: Value) -> Value {
         MapOf => { if k == runtime_class::ArrayMap { key = keys.array; } else if k == runtime_class::HashMap || k == runtime_class::TreeMap { key = keys.count; } },
         IsCell, CellOf => { if !kind.is_undefined() { key = keys.cell; } },
         IsView, ViewOf => {
-            if k < 0 && !kind.is_undefined() { return Value.Empty; }
+            if k < 0 && !kind.is_undefined() { return js_hole(); }
             if k >= runtime_class::IndexedSeq && k <= runtime_class::LastView { key = keys.array; }
         },
         IsLazy, LazyOf => { if k == runtime_class::Lazy { key = keys.cells.lazy_fn; } },
@@ -397,19 +397,19 @@ fn runtime_value(h: Heap&, op: Intrinsic, v: Value) -> Value {
         },
         IsAtomCell => { if k == runtime_class::Atom { key = keys.cells.atom_state; } },
         QueueHas => { if k == runtime_class::Queue { key = keys.count; } },
-        RecordTypeOf => { return if k == runtime_class::Record { data_slot(h, v, keys.cells.record) } else { Value.Undefined }; },
+        RecordTypeOf => { return if k == runtime_class::Record { data_slot(h, v, keys.cells.record) } else { js_undefined() }; },
         IsTypeValue => {
             if kind.is_undefined() { return boolean(false); }
-            return if kind.is_number() { boolean(kind.num() >= runtime_class::Program) } else { Value.Empty };
+            return if kind.is_number() { boolean(kind.num() >= runtime_class::Program) } else { js_hole() };
         },
-        _ => { return Value.Empty; },
+        _ => { return js_hole(); },
     }
     if !key.is_hole() {
         let field = data_slot(h, v, key);
         // Some tests use `in`, so undefined is ambiguous.
-        if field.is_hole() { return Value.Empty; }
+        if field.is_hole() { return js_hole(); }
         if !field.is_undefined() { result = v; }
-        else if op != Intrinsic.IsCell && op != Intrinsic.CellOf && !(op == Intrinsic.MapOf && k == runtime_class::ArrayMap) { return Value.Empty; }
+        else if op != Intrinsic.IsCell && op != Intrinsic.CellOf && !(op == Intrinsic.MapOf && k == runtime_class::ArrayMap) { return js_hole(); }
     }
     return match op {
         HoldsVector, IsEntry, IsCell, IsView, IsLazy, IsChunkedCons, IsTransientCell, IsMapTransient, IsTransient, IsAtomCell, QueueHas => boolean(result.is_object()),
@@ -438,16 +438,16 @@ fn no_demand(job: Job&, name: Value, receiver: Value) -> bool {
     return true;
 }
 fn protocol_key(h: Heap&, k: Value) -> Value {
-    if !k.is_string() { return Value.Empty; }
+    if !k.is_string() { return js_hole(); }
     // Only successful resolutions. A missing name can be installed by JS.
     // Text and interned header rows are immutable until compaction or reset.
     let cached = h.name_sites.len > 0;
     let index = k.sid() & (h.name_sites.len - 1);
-    if cached && h.name_sites[index].text == k.sid() { return Value.String { s: h.name_sites[index].row }; }
-    if str_len(h, k) < 5 || unit(h, k, 0) != 'c' { return Value.Empty; }
+    if cached && h.name_sites[index].text == k.sid() { return string_value(h.name_sites[index].row); }
+    if str_len(h, k) < 5 || unit(h, k, 0) != 'c' { return js_hole(); }
     // All compiler slots start with cljs$. In particular these cannot be
     // length, name, prototype, or a numeric element.
-    if unit(h, k, 1) != 'l' || unit(h, k, 2) != 'j' || unit(h, k, 3) != 's' || unit(h, k, 4) != '$' { return Value.Empty; }
+    if unit(h, k, 1) != 'l' || unit(h, k, 2) != 'j' || unit(h, k, 3) != 's' || unit(h, k, 4) != '$' { return js_hole(); }
     let name = trace_key(h, k);
     if cached && name.is_string() { h.name_sites[index] = NameSite { text: k.sid(), row: name.sid() }; }
     return name;
@@ -458,26 +458,26 @@ fn protocol_key(h: Heap&, k: Value) -> Value {
 fn known_method(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     let h .= job.heap;
     let receiver = arg(args, 0); let key = arg(args, 1); let arity = number_index(arg(args, 2));
-    if arity < 1 || !key.is_object() || op == Intrinsic.Extended && !receiver.is_object() { return Value.Empty; }
+    if arity < 1 || !key.is_object() || op == Intrinsic.Extended && !receiver.is_object() { return js_hole(); }
     let keys .= h.intrinsic_keys;
     if op == Intrinsic.Extended {
         let info = data_slot(h, key, keys.info);
         let mask = data_slot(h, info, keys.mask);
         let name = protocol_key(h, dense_slot(h, mask, 0)); let bit = dense_slot(h, mask, 1);
         let bits = data_slot(h, receiver, name);
-        if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return Value.Empty; }
+        if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return js_hole(); }
     }
-    if !no_demand(job, data_slot(h, key, keys.demand), receiver) { return Value.Empty; }
+    if !no_demand(job, data_slot(h, key, keys.demand), receiver) { return js_hole(); }
     let slots = data_slot(h, key, keys.slots);
-    if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return Value.Empty; }
+    if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return js_hole(); }
     let name = protocol_key(h, object_element(h, slots.id(), arity));
     let method = if receiver.is_object() { data_slot(h, receiver, name) }
-        else if receiver.is_null() || receiver.is_undefined() || primitive_lacks(h, receiver, name) { Value.Undefined }
-        else { Value.Empty };
+        else if receiver.is_null() || receiver.is_undefined() || primitive_lacks(h, receiver, name) { js_undefined() }
+        else { js_hole() };
     if method.is_object() || op == Intrinsic.KeyMethod { return method; }
     if op == Intrinsic.Builtin && (method.is_null() || method.is_undefined()) &&
-        no_external_method(job, key, receiver) { return Value.Undefined; }
-    return Value.Empty;
+        no_external_method(job, key, receiver) { return js_undefined(); }
+    return js_hole();
 }
 
 // An array map compares an interned keyword by identity first and fqn
@@ -488,9 +488,9 @@ fn keyword_index(job: Job&, args: const Value[:]) -> Value {
     let arr = arg(args, 0); let key = arg(args, 1); let from = arg(args, 2);
     let i = if from.is_undefined() { 0 } else { number_index(from) };
     if i < 0 || !arr.is_object() || node(h, arr.id()).kind != node_kind::Array ||
-        node(h, arr.id()).initialized || !key.is_object() { return Value.Empty; }
+        node(h, arr.id()).initialized || !key.is_object() { return js_hole(); }
     let length: i64 = node(h, arr.id()).length;
-    if length > 128 || length > node(h, arr.id()).count { return Value.Empty; }
+    if length > 128 || length > node(h, arr.id()).count { return js_hole(); }
     return named_position(job, run(h, node(h, arr.id()).start, length), key, i);
 }
 
@@ -501,7 +501,7 @@ fn named_position(job: Job&, items: const Value[:], key: Value, start: i64) -> V
     let h .= job.heap; let k .= h.intrinsic_keys;
     if data_slot(h, key, k.kind) != number(runtime_class::Symbol) { return keyword_position(job, items, key, start); }
     let spelling = data_slot(h, key, k.spelling);
-    if !spelling.is_string() { return Value.Empty; }
+    if !spelling.is_string() { return js_hole(); }
     var checked = false;
     var i = start;
     while i < items.len {
@@ -512,12 +512,12 @@ fn named_position(job: Job&, items: const Value[:], key: Value, start: i64) -> V
                 runtime_value(h, Intrinsic.SlotWrites, key) != boolean(true) ||
                 data_slot(h, k.sequences.hooks, k.vectors.builtin) != k.vectors.builtin_fn ||
                 !k.symbol_equiv.is_object() || known_method(job, Intrinsic.Builtin, [key, k.equiv_key, number(2)]) != k.symbol_equiv ||
-                !builtin_slot(h, data_slot(h, k.symbol_equiv, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+                !builtin_slot(h, data_slot(h, k.symbol_equiv, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
             checked = true;
         }
-        if data_slot(h, other, k.kind) != number(runtime_class::Symbol) { return Value.Empty; }
+        if data_slot(h, other, k.kind) != number(runtime_class::Symbol) { return js_hole(); }
         let text = data_slot(h, other, k.spelling);
-        if !text.is_string() { return Value.Empty; }
+        if !text.is_string() { return js_hole(); }
         if same_text(h, text, spelling) { return number(i); }
         i += 2;
     }
@@ -526,28 +526,28 @@ fn named_position(job: Job&, items: const Value[:], key: Value, start: i64) -> V
 
 fn keyword_position(job: Job&, items: const Value[:], key: Value, start: i64) -> Value {
     let h .= job.heap;
-    if runtime_value(h, Intrinsic.KeywordOf, key) != key { return Value.Empty; }
+    if runtime_value(h, Intrinsic.KeywordOf, key) != key { return js_hole(); }
     let keys .= h.intrinsic_keys; let fqn = data_slot(h, key, keys.fqn);
-    if !fqn.is_string() { return Value.Empty; }
+    if !fqn.is_string() { return js_hole(); }
     var checked = false;
     var i = start;
     while i < items.len {
         let other = items[i];
-        if other.is_hole() { return Value.Empty; }
+        if other.is_hole() { return js_hole(); }
         if other == key { return number(i); }
         if !checked {
             let slots = data_slot(h, keys.equiv_key, keys.slots);
             if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object ||
                 protocol_key(h, object_element(h, slots.id(), 2)) != keys.equiv ||
-                data_slot(h, key, keys.equiv) != keys.keyword_equiv || !no_demand(job, keys.iequiv, key) { return Value.Empty; }
+                data_slot(h, key, keys.equiv) != keys.keyword_equiv || !no_demand(job, keys.iequiv, key) { return js_hole(); }
             checked = true;
         }
         if !other.is_undefined() && !other.is_null() {
             let spelling = data_slot(h, other, keys.fqn);
-            if !spelling.is_string() { return Value.Empty; }
+            if !spelling.is_string() { return js_hole(); }
             if same_text(h, spelling, fqn) {
                 let test = runtime_value(h, Intrinsic.KeywordOf, other);
-                if test.is_hole() { return Value.Empty; }
+                if test.is_hole() { return js_hole(); }
                 if !test.is_undefined() { return number(i); }
             }
         }
@@ -567,32 +567,32 @@ fn can_stamp(h: Heap&) -> bool {
 }
 fn stamp_value(job: Job&, v: Value, test: bool) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys;
-    if !k.brand_id.is_symbol() || !k.brand.is_object() { return Value.Empty; }
+    if !k.brand_id.is_symbol() || !k.brand.is_object() { return js_hole(); }
     if test {
-        if data_slot(h, k.brand, k.has) != k.brand_has { return Value.Empty; }
+        if data_slot(h, k.brand, k.has) != k.brand_has { return js_hole(); }
         if !v.is_object() { return boolean(false); }
         let i, _ = private_find(h, v, k.brand_id);
         return boolean(i >= 0);
     }
     if !v.is_object() || node(h, v.id()).kind != node_kind::Object || !node(h, v.id()).metadata().is_undefined() ||
-        !writable(job, v.id()) || !can_stamp(h) { return Value.Empty; }
+        !writable(job, v.id()) || !can_stamp(h) { return js_hole(); }
     node_mut(h, v.id()).meta_link = compact_link(k.brand_id);
-    return Value.Undefined;
+    return js_undefined();
 }
 // Reader templates are private to the transport. Their only leaves are
 // immutable strings. Keep the nested arrays in the registration unshared
 // even when the runtime's registration method has been replaced.
 recursive fn copy_reader_row(h: Heap&, v: Value, depth: i64) -> Value {
     if v.is_string() { return v; }
-    if depth == 0 || !v.is_object() { return Value.Empty; }
+    if depth == 0 || !v.is_object() { return js_hole(); }
     let n = node(h, v.id());
-    if n.kind != node_kind::Array || n.initialized || n.length != n.count { return Value.Empty; }
+    if n.kind != node_kind::Array || n.initialized || n.length != n.count { return js_hole(); }
     let start = add_values(h, [], n.length);
-    if start < 0 { return Value.Undefined; }
+    if start < 0 { return js_undefined(); }
     for i in n.length {
         let item = slot(h, n.start + i);
         let copied = if item.is_string() { item } else { copy_reader_row(h, item, depth - 1) };
-        if copied.is_hole() || h.fault != Fault.None { return Value.Empty; }
+        if copied.is_hole() || h.fault != Fault.None { return js_hole(); }
         set_slot(h, start + i, copied);
     }
     return allocate(h, Node { kind: node_kind::Array, start: start as u32, count: n.length, length: n.length });
@@ -603,7 +603,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     return match op {
         ReaderCopy => copy_reader_row(h, v, 3),
         Decode => boolean(decode_descriptors(job, args)),
-        LazySequence => stamped_cell(h, h.intrinsic_keys.sequences.lazy_cell, [v, Value.Null, Value.Null]),
+        LazySequence => stamped_cell(h, h.intrinsic_keys.sequences.lazy_cell, [v, js_null(), js_null()]),
         List => stamped_list(h, args),
         Cons => cons_cell(job, args),
         Str => string_parts(job, args),
@@ -614,7 +614,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         Implements, Satisfies => protocol_test(job, op, args),
         DefaultAtom => new_atom(job, args),
         Deref => deref_atom(job, v),
-        AtomRead => if !data_slot(h, h.intrinsic_keys.slot_first, h.intrinsic_keys.on).is_hole() { deref_atom(job, v) } else { Value.Empty },
+        AtomRead => if !data_slot(h, h.intrinsic_keys.slot_first, h.intrinsic_keys.on).is_hole() { deref_atom(job, v) } else { js_hole() },
         SameItems => boolean(same_vector_items(job, v, arg(args, 1))),
         NotStructural => boolean(not_structural(h, v, arg(args, 1))),
         HashOrdered => vector_items_hash(job, v),
@@ -624,7 +624,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         FoldRange => fold_range(job, args),
         PushTail => push_tail(job, args),
         EditIntegerMap => edit_integer_map(job, args),
-        AppendOne => if args.len == 2 { append_one(job, v, args[1]) } else { Value.Empty },
+        AppendOne => if args.len == 2 { append_one(job, v, args[1]) } else { js_hole() },
         VectorConj => append_vector(job, args),
         Meta, MetaSlot, MetaOf, PreservedMeta => collection_meta(job, op, v),
         ResetAtom => simple_reset(job, args),
@@ -637,7 +637,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         Nth => indexed_item(job, args),
         FixedOne, FixedTwo => fixed_callback(h, v, if op == Intrinsic.FixedOne { 0 } else { 1 }),
         IsReduced => reduced_test(h, v),
-        CallOne, CallTwo, ReducePath => Value.Empty,
+        CallOne, CallTwo, ReducePath => js_hole(),
         ReadyRoot => ready_root(h, args),
         Demanded => boolean(args.len == 4 && completed_demand(h, args[0], args[1], args[2], args[3])),
         ReduceChunk => reduce_chunk(h, args),
@@ -645,14 +645,14 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         Encode, EncodePairs => encode_descriptors(job, args, op == Intrinsic.EncodePairs),
         Stamp, Stamped => stamp_value(job, v, op == Intrinsic.Stamped),
         Get => direct_lookup(job, args),
-        Seq, First, Rest, Next => Value.Empty,
+        Seq, First, Rest, Next => js_hole(),
         Keyword => existing_keyword(h, v, arg(args, 1)),
         KeywordOf, SymbolOf, VectorStore, HoldsVector, IsEntry, MapOf, CellOf, IsCell, RuntimeKind, SlotWrites => runtime_value(h, op, v),
-        OwnedKind => if v.is_number() { if class_index(v) < 0 { boolean(false) } else { dense_slot(h, h.intrinsic_keys.owned, class_index(v)) } } else { Value.Empty },
+        OwnedKind => if v.is_number() { if class_index(v) < 0 { boolean(false) } else { dense_slot(h, h.intrinsic_keys.owned, class_index(v)) } } else { js_hole() },
         KindIn => kind_bits(args),
         Extended, Builtin, KeyMethod => known_method(job, op, args),
         ArrayIndex => keyword_index(job, args),
-        MapCall, VectorCall, Lookup, SwapAtom, CoreMethod, NthPath, CountPath, ConjPath, None => Value.Empty,
+        MapCall, VectorCall, Lookup, SwapAtom, CoreMethod, NthPath, CountPath, ConjPath, None => js_hole(),
     };
 }
 inline fn try_intrinsic(job: Job&, callee: Value, receiver: Value, first: i64, base: i64) -> bool {
@@ -685,9 +685,9 @@ inline fn try_intrinsic(job: Job&, callee: Value, receiver: Value, first: i64, b
 // captures from representative closures created by the same compiler.
 // Never assume a source order or capture number, even across builds.
 fn bound_value(h: const Heap&, fn_value: Value, i: i64) -> Value {
-    if !fn_value.is_object() || i < 0 { return Value.Empty; }
+    if !fn_value.is_object() || i < 0 { return js_hole(); }
     let n .= node(h, fn_value.id());
-    if n.kind != node_kind::Closure || i >= n.count { return Value.Empty; }
+    if n.kind != node_kind::Closure || i >= n.count { return js_hole(); }
     let v = slot(h, n.start + i);
     return if v.is_object() && node(h, v.id()).kind == node_kind::Binding { trace_cell(h, v) } else { v };
 }
@@ -712,59 +712,59 @@ fn same_template(h: const Heap&, a: Value, b: Value) -> bool {
 // in the source function before any read that could be observable.
 fn cached_mapping(h: Heap&, table: Value, key: Value) -> Value {
     if !is_collection(h, table, collection::Map) || key.is_hole() ||
-        !builtin_slot(h, data_slot(h, table, h.intrinsic_keys.get), Builtin.MapPrototypeGet) { return Value.Empty; }
+        !builtin_slot(h, data_slot(h, table, h.intrinsic_keys.get), Builtin.MapPrototypeGet) { return js_hole(); }
     let k = canonical_key(key); let row = mapped_row(h, table, k);
-    return if row < 0 { Value.Empty } else { slot(h, node(h, table.id()).start + row * entry_stride(collection::Map) + 1) };
+    return if row < 0 { js_hole() } else { slot(h, node(h, table.id()).start + row * entry_stride(collection::Map) + 1) };
 }
 fn record_field(h: Heap&, method: Value, obj: Value, key: Value, arity: i64) -> Value {
     let k .= h.intrinsic_keys;
     var f = method;
     if arity == 2 {
-        if !same_template(h, f, k.example2) { return Value.Empty; }
+        if !same_template(h, f, k.example2) { return js_hole(); }
         let name = protocol_key(h, bound_value(h, f, k.name_slot));
         f = data_slot(h, obj, name);
     }
-    if !same_template(h, f, k.example3) { return Value.Empty; }
+    if !same_template(h, f, k.example3) { return js_hole(); }
     let owner = bound_value(h, f, k.type_slot);
     let pos = cached_mapping(h, data_slot(h, owner, k.field_index), key);
     let i = number_index(pos);
-    if i < 0 { return Value.Empty; }
+    if i < 0 { return js_hole(); }
     let members = data_slot(h, owner, k.members);
     let field = trace_key(h, dense_slot(h, members, i));
-    if !field.is_string() || index(h, field) >= 0 { return Value.Empty; }
+    if !field.is_string() || index(h, field) >= 0 { return js_hole(); }
     let own = find_own(h, obj.id(), field);
-    return if own.found && !own.value.is_accessor() { own.value } else { Value.Empty };
+    return if own.found && !own.value.is_accessor() { own.value } else { js_hole() };
 }
 // Only the two successful, already-initialized lookup paths are folded.
 // Retain the dynamic method, protocol, method.call, element and descriptor
 // checks. In particular a non-built-in Map.get or Set.has is observable.
 fn direct_lookup(job: Job&, args: const Value[:]) -> Value {
     let h .= job.heap;
-    if args.len != 2 && args.len != 3 { return Value.Empty; }
+    if args.len != 2 && args.len != 3 { return js_hole(); }
     let obj = args[0]; let key = args[1];
-    if !obj.is_object() || node(h, obj.id()).kind != node_kind::Object { return Value.Empty; }
+    if !obj.is_object() || node(h, obj.id()).kind != node_kind::Object { return js_hole(); }
     let k .= h.intrinsic_keys; let resolved = k.lookup_key;
     let kind = class_index(data_slot(h, obj, k.kind));
-    if kind != runtime_class::ArrayMap && kind != runtime_class::Record { return Value.Empty; }
-    if data_slot(h, k.slot_first, k.on) != boolean(false) || data_slot(h, k.op_paths, k.get) != k.get_path { return Value.Empty; }
+    if kind != runtime_class::ArrayMap && kind != runtime_class::Record { return js_hole(); }
+    if data_slot(h, k.slot_first, k.on) != boolean(false) || data_slot(h, k.op_paths, k.get) != k.get_path { return js_hole(); }
     let bits = data_slot(h, obj, protocol_key(h, data_slot(h, resolved, k.mask)));
     let bit = data_slot(h, resolved, k.bit);
-    if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return Value.Empty; }
+    if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return js_hole(); }
     let protocol = cached_mapping(h, data_slot(h, k.table, k.method_names), data_slot(h, resolved, k.key));
-    if !no_demand(job, protocol, obj) { return Value.Empty; }
+    if !no_demand(job, protocol, obj) { return js_hole(); }
     let slots = data_slot(h, resolved, k.slots);
-    if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return Value.Empty; }
+    if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return js_hole(); }
     let name = protocol_key(h, object_element(h, slots.id(), args.len));
     let method = data_slot(h, obj, name);
-    if !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
-    var result = Value.Empty;
+    if !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
+    var result = js_hole();
     if kind == runtime_class::ArrayMap {
-        if method != (if args.len == 2 { k.array2 } else { k.array3 }) { return Value.Empty; }
+        if method != (if args.len == 2 { k.array2 } else { k.array3 }) { return js_hole(); }
         let a = data_slot(h, obj, k.array); let pos = keyword_index(job, [a, key]);
-        if !pos.is_number() { return Value.Empty; }
-        result = if pos.num() >= 0 { dense_slot(h, a, pos.num() as i64 + 1) } else if args.len == 2 { Value.Null } else { args[2] };
+        if !pos.is_number() { return js_hole(); }
+        result = if pos.num() >= 0 { dense_slot(h, a, pos.num() as i64 + 1) } else if args.len == 2 { js_null() } else { args[2] };
     } else { result = record_field(h, method, obj, key, args.len); }
-    return if result == k.no_branch { Value.Empty } else { result };
+    return if result == k.no_branch { js_hole() } else { result };
 }
 
 // The bridge has already tested the private stamp, the cycle set and the
@@ -786,14 +786,14 @@ fn absent_or_null(h: Heap&, obj: Value, key: Value) -> bool {
 // Forward data-field reads only for the actual implementations held in
 // this realm, after checking the same mask, demand gate and call method.
 struct SequenceKeys {
-    lazy_cell:  Value = Value.Empty, cons_cell: Value = Value.Empty, seq_protocol: Value = Value.Empty,
-    seq_key:    Value = Value.Empty, first_key: Value = Value.Empty, rest_key: Value = Value.Empty, next_key: Value = Value.Empty,
-    hooks:      Value = Value.Empty, program_method: Value = Value.Empty, extended: Value = Value.Empty,
-    index:      Value = Value.Empty, empty: Value = Value.Empty, self_seq: Value = Value.Empty,
-    cell_seq:   Value = Value.Empty, empty_seq: Value = Value.Empty, view_seq: Value = Value.Empty,
-    cell_first: Value = Value.Empty, empty_first: Value = Value.Empty, view_first: Value = Value.Empty,
-    list_rest:  Value = Value.Empty, cell_rest: Value = Value.Empty, empty_rest: Value = Value.Empty,
-    list_next:  Value = Value.Empty, empty_next: Value = Value.Empty,
+    lazy_cell:  Value = js_hole(), cons_cell: Value = js_hole(), seq_protocol: Value = js_hole(),
+    seq_key:    Value = js_hole(), first_key: Value = js_hole(), rest_key: Value = js_hole(), next_key: Value = js_hole(),
+    hooks:      Value = js_hole(), program_method: Value = js_hole(), extended: Value = js_hole(),
+    index:      Value = js_hole(), empty: Value = js_hole(), self_seq: Value = js_hole(),
+    cell_seq:   Value = js_hole(), empty_seq: Value = js_hole(), view_seq: Value = js_hole(),
+    cell_first: Value = js_hole(), empty_first: Value = js_hole(), view_first: Value = js_hole(),
+    list_rest:  Value = js_hole(), cell_rest: Value = js_hole(), empty_rest: Value = js_hole(),
+    list_next:  Value = js_hole(), empty_next: Value = js_hole(),
 }
 fn sequence_keys(h: Heap&, table: Value) -> SequenceKeys {
     return SequenceKeys {
@@ -813,7 +813,7 @@ fn sequence_keys(h: Heap&, table: Value) -> SequenceKeys {
 // still owns realization, nested dispatch and any observable effects.
 fn invoke_sequence(job: Job&, op: Intrinsic, first: i64, base: i64) -> bool {
     let v = arg(job.operands[first..], 0);
-    var method = Value.Empty;
+    var method = js_hole();
     let result = sequence_result(job, op, v, method);
     if job.heap.fault != Fault.None { return false; }
     if !result.is_hole() {
@@ -828,27 +828,27 @@ fn invoke_sequence(job: Job&, op: Intrinsic, first: i64, base: i64) -> bool {
 }
 // Non-calling probes used to recognize canonical runtime methods.
 fn sequence_result(job: Job&, op: Intrinsic, v: Value) -> Value {
-    var method = Value.Empty;
+    var method = js_hole();
     return sequence_result(job, op, v, method);
 }
 fn sequence_result(job: Job&, op: Intrinsic, v: Value, resolved: Value&) -> Value {
     let h .= job.heap;
     let k .= h.intrinsic_keys; let s .= k.sequences;
-    if v.is_null() || v.is_undefined() { return if op == Intrinsic.Rest { s.empty } else { Value.Null }; }
+    if v.is_null() || v.is_undefined() { return if op == Intrinsic.Rest { s.empty } else { js_null() }; }
     if !v.is_object() || node(h, v.id()).kind != node_kind::Object || data_slot(h, k.slot_first, k.on) != boolean(false) ||
-        runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) || data_slot(h, s.hooks, s.program_method) != s.extended { return Value.Empty; }
+        runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) || data_slot(h, s.hooks, s.program_method) != s.extended { return js_hole(); }
     let key = match op { Seq => s.seq_key, First => s.first_key, Rest => s.rest_key, _ => s.next_key };
     let method = known_method(job, Intrinsic.Extended, [v, key, number(1)]);
-    if !method.is_object() || !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+    if !method.is_object() || !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
     resolved = method;
-    if method == s.empty_seq || method == s.empty_first || method == s.empty_next { return Value.Null; }
+    if method == s.empty_seq || method == s.empty_first || method == s.empty_next { return js_null(); }
     if method == s.empty_rest { return s.empty; }
     if method == s.cell_seq || method == s.self_seq { return v; }
     if method == s.cell_first { return data_slot(h, v, k.descriptors.first); }
     if method == s.list_next || method == s.list_rest {
         let n = data_slot(h, v, k.descriptors.length);
-        if n.is_hole() { return Value.Empty; }
-        if n.is_number() && n.num() == 1 { return if method == s.list_next { Value.Null } else { s.empty }; }
+        if n.is_hole() { return js_hole(); }
+        if n.is_number() && n.num() == 1 { return if method == s.list_next { js_null() } else { s.empty }; }
         return data_slot(h, v, k.descriptors.rest);
     }
     if method == s.cell_rest {
@@ -860,11 +860,11 @@ fn sequence_result(job: Job&, op: Intrinsic, v: Value, resolved: Value&) -> Valu
     }
     if method == s.view_seq || method == s.view_first {
         let a = data_slot(h, v, k.array); let i = number_index(data_slot(h, v, s.index));
-        if i < 0 || !a.is_object() || node(h, a.id()).kind != node_kind::Array { return Value.Empty; }
-        if i >= node(h, a.id()).length { return Value.Null; }
+        if i < 0 || !a.is_object() || node(h, a.id()).kind != node_kind::Array { return js_hole(); }
+        if i >= node(h, a.id()).length { return js_null(); }
         return if method == s.view_seq { v } else { dense_slot(h, a, i) };
     }
-    return Value.Empty;
+    return js_hole();
 }
 
 // Only the ordinary Cons branch can skip conversion of the tail. A
@@ -875,7 +875,7 @@ fn cons_cell(job: Job&, args: const Value[:]) -> Value {
     if !tail.is_object() || !kind.is_undefined() && (!kind.is_string() || !key_is(h, kind, "cons")) ||
         data_slot(h, k.slot_first, k.on) != boolean(false) ||
         !k.vectors.impl.is_object() || data_slot(h, s.hooks, k.vectors.implements_key) != k.vectors.impl ||
-        protocol_test(job, Intrinsic.Implements, [s.seq_protocol, tail, boolean(false)]) != boolean(true) { return Value.Empty; }
+        protocol_test(job, Intrinsic.Implements, [s.seq_protocol, tail, boolean(false)]) != boolean(true) { return js_hole(); }
     return stamped_cell(h, s.cons_cell, [arg(args, 0), tail]);
 }
 
@@ -885,18 +885,18 @@ fn string_part(h: Heap&, v: Value) -> Value {
     if v.is_string() { return v; }
     if v.is_number() { return to_string(h, v); }
     if v.is_null() || v.is_undefined() { return key_named(h, ""); }
-    return Value.Empty;
+    return js_hole();
 }
 fn string_parts(job: Job&, args: const Value[:]) -> Value {
     if args.len == 1 { return string_part(job.heap, args[0]); }
-    if args.len > 9 { return Value.Empty; }
+    if args.len > 9 { return js_hole(); }
     for v in args {
-        if !v.is_string() && !v.is_number() && !v.is_null() && !v.is_undefined() { return Value.Empty; }
+        if !v.is_string() && !v.is_number() && !v.is_null() && !v.is_undefined() { return js_hole(); }
     }
     var pieces: Value[..9] = [];
     for v in args {
         let s = string_part(job.heap, v);
-        if !s.is_string() { return Value.Empty; }
+        if !s.is_string() { return js_hole(); }
         pieces.push(s);
     }
     return concat_pieces(job, pieces);

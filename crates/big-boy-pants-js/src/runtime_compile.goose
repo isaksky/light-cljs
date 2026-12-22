@@ -200,7 +200,7 @@ fn start_indirect_eval(job: Job&, args: const Value[:], base: i64) {
 fn start_direct_eval(job: Job&, top: i64, at: i64, argc: i64, method: bool) {
     let heap .= job.heap;
     let base = job.operands.len - argc - (if method { 2 } else { 1 });
-    let x = if argc > 0 { job.operands[job.operands.len - argc] } else { Value.Undefined };
+    let x = if argc > 0 { job.operands[job.operands.len - argc] } else { js_undefined() };
     if !x.is_string() { job.operands.resize(base); job.operands.push(x); return; }
     let row = site_at(heap.code, at);
     if row < 0 { runtime_unsupported(job, "eval", "the direct-eval call has no site record"); return; }
@@ -238,7 +238,7 @@ fn start_direct_eval(job: Job&, top: i64, at: i64, argc: i64, method: bool) {
     if heap.code.functions[root].captures != captures.len { runtime_unsupported(job, "eval", "the compiled eval code's captures differ from its site's sources"); return; }
     let entry = closure(heap, root, captures);
     if heap.fault != Fault.None { return; }
-    if push_frame(job, entry, Value.Undefined, [], false, base) { job.operands.resize(base); }
+    if push_frame(job, entry, js_undefined(), [], false, base) { job.operands.resize(base); }
 }
 // The Function constructor (light-cljs-857; ECMAScript
 // CreateDynamicFunction with kind normal, QuickJS js_function_constructor,
@@ -275,7 +275,7 @@ fn start_dynamic_function(job: Job&, args: const Value[:], base: i64, new_target
     var copied: Value[>..] = []; copied.append(args);
     job.operands.resize(base);
     if job.frames.len >= heap.limits.frames || copied.len > heap.limits.stack - job.locals.len - job.operands.len { heap.fault = Fault.StackLimit; return; }
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: new_target, argument_count: copied.len, native: Native.DynamicFunction });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: new_target, argument_count: copied.len, native: Native.DynamicFunction });
     for v in copied { job.operands.push(v); }
     dynamic_function_step(job, job.frames[job.frames.len - 1]);
 }

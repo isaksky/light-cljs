@@ -132,7 +132,7 @@ fn final_sigma(heap: Heap&, points: const u32[:], at: i64) -> bool {
 // canonical encoding (Undefined with a fault).
 fn string_case(job: Job&, s: Value, lower: bool, rules: i64) -> Value {
     let heap .= job.heap; let len = str_len(heap, s);
-    if !charge(heap, len) { return Value.Undefined; }
+    if !charge(heap, len) { return js_undefined(); }
     var units:  u16[>..] = []; append_utf16(heap, s, units);
     var points: u32[>..] = []; code_points(units, points);
     let n = points.len;
@@ -146,7 +146,7 @@ fn string_case(job: Job&, s: Value, lower: bool, rules: i64) -> Value {
         if at < through { put_point(out, c); continue; }
         if lower && c == 0x3a3 {
             let last = final_sigma(heap, points, at);
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             put_point(out, if last { 0x3c2 } else { 0x3c3 });
         } else if lower && (rules == case_rules::Turkic && c == 0x49 || rules == case_rules::Lithuanian && (c == 0x49 || c == 0x4a || c == 0x12e)) || !lower && rules == case_rules::Lithuanian && unicode_soft_dotted(c) {
             // Look past the Case_Ignorable code points that follow: a
@@ -155,7 +155,7 @@ fn string_case(job: Job&, s: Value, lower: bool, rules: i64) -> Value {
             // Lithuanian lowercasing keeps the dot.
             var look = at + 1; var blocked = false; var dot = false;
             while look < n && unicode_case_ignorable(points[look]) {
-                if !charge(heap) { return Value.Undefined; }
+                if !charge(heap) { return js_undefined(); }
                 let d: i64 = points[look];
                 if d == 0x307 && (rules == case_rules::Turkic || !lower) { if !blocked { skip = look; } break; }
                 if unicode_class(d) == 230 {
@@ -173,7 +173,7 @@ fn string_case(job: Job&, s: Value, lower: bool, rules: i64) -> Value {
             put_point(out, 0x69); put_point(out, 0x307); put_point(out, if c == 0xcc { 0x300 } else if c == 0xcd { 0x301 } else { 0x303 });
         } else { case_default(out, lower, c); }
     }
-    if !string_result_room(job, out.len) { return Value.Undefined; }
+    if !string_result_room(job, out.len) { return js_undefined(); }
     return import_text(heap, out);
 }
 
@@ -204,7 +204,7 @@ fn string_case_room(job: Job&, units: i64) -> bool {
 }
 fn string_normalize(job: Job&, s: Value, form: i64) -> Value {
     let heap .= job.heap; let len = str_len(heap, s);
-    if !charge(heap, len) { return Value.Undefined; }
+    if !charge(heap, len) { return js_undefined(); }
     var units: u16[>..] = []; append_utf16(heap, s, units);
     // Below U+0300 every code point is NFC (no combining class, no
     // composition takes one as its second), below U+00C0 NFD, below U+00A0
@@ -228,7 +228,7 @@ fn string_normalize(job: Job&, s: Value, form: i64) -> Value {
             if x % 28 != 0 { push_classed(points, 0x11a7 + x % 28); }
         } else if !mapped { push_classed(points, c); }
         for k in before..points.len { size += if point_of(points[k]) > 0xffff { 2 } else { 1 }; }
-        if !charge(heap, points.len - before) || !string_case_room(job, size) { return Value.Undefined; }
+        if !charge(heap, points.len - before) || !string_case_room(job, size) { return js_undefined(); }
     }
     // Canonical ordering: a stable sort of each run of non-starters by class.
     var at: i64 = 0;
@@ -237,7 +237,7 @@ fn string_normalize(job: Job&, s: Value, form: i64) -> Value {
         var end = at + 1;
         while end < points.len && class_of(points[end]) != 0 { end += 1; }
         if end - at > 1 {
-            if !charge(heap, end - at) { return Value.Undefined; }
+            if !charge(heap, end - at) { return js_undefined(); }
             stable_sort(points[at..end]) { a, b => class_of(a) < class_of(b) };
         }
         at = end;
@@ -253,12 +253,12 @@ fn string_normalize(job: Job&, s: Value, form: i64) -> Value {
             if cc == 0 { starter = kept; }
             points[kept] = p; kept += 1; last = cc;
         }
-        if !charge(heap, points.len) { return Value.Undefined; }
+        if !charge(heap, points.len) { return js_undefined(); }
         points.resize(kept);
     }
     var out: u16[>..] = [];
     for p in points { put_point(out, point_of(p)); }
-    if !string_result_room(job, out.len) { return Value.Undefined; }
+    if !string_result_room(job, out.len) { return js_undefined(); }
     return import_text(heap, out);
 }
 // normalize's form named by string f ("NFC", "NFD", "NFKC", "NFKD"), or -1.
@@ -278,14 +278,14 @@ fn normal_form_named(heap: const Heap&, f: Value) -> i64 {
 fn string_case_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let s = string_receiver(job, b, receiver);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if b != Builtin.StringPrototypeNormalize { return string_case(job, s, string_lowers(b), case_rules::Root); }
     let f = form_value(heap, arg(args, 0));
     if f.is_undefined() { return string_normalize(job, s, normal_form::Nfc); }
     let text = primitive_string(job, b, f);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let form = normal_form_named(heap, text);
-    if form < 0 { range_error(job, "invalid normalization form"); return Value.Undefined; }
+    if form < 0 { range_error(job, "invalid normalization form"); return js_undefined(); }
     return string_normalize(job, s, form);
 }
 
@@ -328,7 +328,7 @@ fn start_locale_case(job: Job&, b: Builtin, receiver: Value, args: const Value[:
         return;
     }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
-    job.frames.push(Frame { function: -1, pc: string_pc::LocaleLength, local_base: job.locals.len, operand_base: base, receiver: s, input: locales, callee: Value.Undefined, output: Value.Undefined, native: Native.StringMethod { which: b } });
+    job.frames.push(Frame { function: -1, pc: string_pc::LocaleLength, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: s, input: locales, output: js_undefined(), native: Native.StringMethod { which: b } });
     get_named(job, b, locales, "length");
 }
 // One step of a locale list's frame: ToLength of `length`, then for each

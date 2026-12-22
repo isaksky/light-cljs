@@ -12,14 +12,14 @@ namespace source;
 // These are closure capture positions, discovered from one actual coreMethod
 // wrapper at bootstrap. A local function with the same name cannot qualify.
 struct DispatchKeys {
-    get_key:      Value = Value.Empty, get_val: Value = Value.Empty,
-    maps:         Value = Value.Empty, sets: Value = Value.Empty, maps_has: Value = Value.Empty, sets_get: Value = Value.Empty,
-    array_lookup: Value = Value.Empty, hash_lookup: Value = Value.Empty,
-    array_key:    Value = Value.Empty, hash_key: Value = Value.Empty,
-    arities:      i64   = -1, resolved: i64 = -1, nth: Value = Value.Empty, count: Value = Value.Empty, conj: Value = Value.Empty,
-    from:         Value = Value.Empty, native: Value = Value.Empty, external: Value = Value.Empty, external_key: Value = Value.Empty,
-    cell:         Value = Value.Empty, dispatcher: Value = Value.Empty, size: Value = Value.Empty, default_name: Value = Value.Empty,
-    null_name:    Value = Value.Empty, bool_name: Value = Value.Empty, array_name: Value = Value.Empty,
+    get_key:      Value = js_hole(), get_val: Value = js_hole(),
+    maps:         Value = js_hole(), sets: Value = js_hole(), maps_has: Value = js_hole(), sets_get: Value = js_hole(),
+    array_lookup: Value = js_hole(), hash_lookup: Value = js_hole(),
+    array_key:    Value = js_hole(), hash_key: Value = js_hole(),
+    arities:      i64   = -1, resolved: i64 = -1, nth: Value = js_hole(), count: Value = js_hole(), conj: Value = js_hole(),
+    from:         Value = js_hole(), native: Value = js_hole(), external: Value = js_hole(), external_key: Value = js_hole(),
+    cell:         Value = js_hole(), dispatcher: Value = js_hole(), size: Value = js_hole(), default_name: Value = js_hole(),
+    null_name:    Value = js_hole(), bool_name: Value = js_hole(), array_name: Value = js_hole(),
 }
 fn install_dispatch(h: Heap&, t: Value) -> DispatchKeys {
     var result = DispatchKeys {
@@ -62,7 +62,7 @@ fn install_dispatch(h: Heap&, t: Value) -> DispatchKeys {
 // @@iterator and IteratorPrototype.next. A program can replace either.
 fn plain_spread(h: Heap&, array: bool) -> bool {
     if array {
-        let iter = find_own(h, array_prototype_row(), Value.Symbol { s: well_known::Iterator });
+        let iter = find_own(h, array_prototype_row(), symbol_value(well_known::Iterator));
         if !iter.found || !builtin_slot(h, iter.value, Builtin.ArrayPrototypeValues) { return false; }
     }
     let next = find_own(h, array_iterator_prototype_row(), h.intrinsic_keys.descriptors.next);
@@ -71,17 +71,17 @@ fn plain_spread(h: Heap&, array: bool) -> bool {
 fn dispatch_key(job: Job&, wrapper: Value, argc: i64) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.dispatch;
     let arities = bound_value(h, wrapper, d.arities);
-    if !dense_access(job, arities) || !plain_spread(h, true) { return Value.Empty; }
+    if !dense_access(job, arities) || !plain_spread(h, true) { return js_hole(); }
     let length = node(h, arities.id()).length;
     if length == 1 {
         let p = object(array_prototype_row());
         if dense_slot(h, arities, 0) != number(argc) || !builtin_slot(h, data_slot(h, p, k.imports.slice), Builtin.ArrayPrototypeSlice) ||
-           data_slot(h, p, k.registry.ctor) != object(array_constructor_row()) || !intrinsic_species(h) { return Value.Empty; }
+           data_slot(h, p, k.registry.ctor) != object(array_constructor_row()) || !intrinsic_species(h) { return js_hole(); }
     } else {
-        if length < 2 || length > 8 || !builtin_slot(h, data_slot(h, arities, k.vectors.includes), Builtin.ArrayPrototypeIncludes) { return Value.Empty; }
+        if length < 2 || length > 8 || !builtin_slot(h, data_slot(h, arities, k.vectors.includes), Builtin.ArrayPrototypeIncludes) { return js_hole(); }
         var found = false;
         for i in length { if dense_slot(h, arities, i) == number(argc) { found = true; break; } }
-        if !found { return Value.Empty; }
+        if !found { return js_hole(); }
     }
     return bound_value(h, wrapper, d.resolved);
 }
@@ -95,7 +95,7 @@ fn forward_dispatch(job: Job&, op: Intrinsic, callee: Value, first: i64, base: i
     if argc == 0 { return false; }
     let receiver = job.operands[first];
     if !receiver.is_object() { return false; }
-    var key = Value.Empty;
+    var key = js_hole();
     let direct = op == Intrinsic.NthPath || op == Intrinsic.CountPath;
     if direct {
         if data_slot(h, k.sequences.hooks, k.sequences.program_method) != k.sequences.extended { return false; }
@@ -151,9 +151,9 @@ fn append_one(job: Job&, v: Value, item: Value) -> Value {
         data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) ||
         !builtin_slot(h, data_slot(h, object(array_constructor_row()), d.from), Builtin.ArrayFrom) ||
         !p.conj_method.is_object() || known_method(job, Intrinsic.Builtin, [v, d.conj, number(2)]) != p.conj_method ||
-        !builtin_slot(h, data_slot(h, p.conj_method, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+        !builtin_slot(h, data_slot(h, p.conj_method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
     let meta = collection_meta(job, Intrinsic.PreservedMeta, v);
-    if meta.is_hole() || h.fault != Fault.None { return Value.Empty; }
+    if meta.is_hole() || h.fault != Fault.None { return js_hole(); }
     return append_vector(job, [v, item, meta]);
 }
 
@@ -220,7 +220,7 @@ fn callable_lookup(job: Job&, op: Intrinsic, receiver: Value, first: i64, base: 
     let method = if array { d.array_lookup } else { d.hash_lookup };
     if !method.is_object() || node(h, method.id()).kind != node_kind::Closure ||
         data_slot(h, hook, if array { d.array_key } else { d.hash_key }) != method || h.fault != Fault.None { return false; }
-    let missing = if !plain && args.len == 2 { Value.Null } else { arg(args, 2) };
+    let missing = if !plain && args.len == 2 { js_null() } else { arg(args, 2) };
     if enter_closure(job, method, hook, [value, key, missing], false, base) { job.operands.resize(base); }
     return true;
 }

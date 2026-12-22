@@ -99,9 +99,9 @@ fn prevent_extensions(job: Job&, b: Builtin, object: Value) -> bool {
     let heap .= job.heap; let o: i64 = object.id();
     if !integrity_target(job, b, object, proxy_method::PreventExtensions) { return false; }
     if node(heap, o).non_extensible { return true; }
-    if !writable(job, o) { image_write(job, Value.Undefined, "extensibility"); return false; }
+    if !writable(job, o) { image_write(job, js_undefined(), "extensibility"); return false; }
     // A lazy closure's properties come first (the Pants engine's function.rs).
-    prepare_function(job, object, Value.Undefined, true);
+    prepare_function(job, object, js_undefined(), true);
     if heap.fault != Fault.None { return false; }
     node_mut(heap, o).non_extensible = true;
     return true;
@@ -130,7 +130,7 @@ fn set_integrity(job: Job&, b: Builtin, object: Value, frozen: bool) -> bool {
     // A row the job may not write changes nothing if it is at that level already.
     if !writable(job, o) {
         if test_integrity(job, b, object, frozen) || heap.fault != Fault.None { return heap.fault == Fault.None; }
-        image_write(job, Value.Undefined, "integrity level"); return false;
+        image_write(job, js_undefined(), "integrity level"); return false;
     }
     if !prevent_extensions(job, b, object) { return false; }
     let kind = node(heap, o).kind;
@@ -195,7 +195,7 @@ fn integrity_builtin(job: Job&, b: Builtin, target: Value) -> Value {
             _ => target,
         };
     }
-    if !valid(heap, target) { return Value.Undefined; }
+    if !valid(heap, target) { return js_undefined(); }
     var ok = false;
     match b {
         ObjectIsExtensible, ReflectIsExtensible => { if integrity_target(job, b, target, proxy_method::IsExtensible) { ok = !node(heap, target.id()).non_extensible; } },
@@ -206,7 +206,7 @@ fn integrity_builtin(job: Job&, b: Builtin, target: Value) -> Value {
         ObjectIsFrozen => { ok = test_integrity(job, b, target, true); },
         _ => { heap.fault = Fault.InvalidState; },
     }
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     return match b { ObjectPreventExtensions, ObjectSeal, ObjectFreeze => target, _ => boolean(ok) };
 }
 
@@ -246,8 +246,8 @@ fn start_integrity(job: Job&, b: Builtin, args: const Value[:], base: i64) {
     let heap .= job.heap; let o = arg(args, 0);
     if !is_proxy(heap, o) { let r = integrity_builtin(job, b, o); statics_plain(job, base, r); return; }
     let tests = integrity_tests(b);
-    statics_frame(job, b, base, if tests { statics_pc::Extensible } else { statics_pc::Prevented }, o, Value.Undefined);
-    proxy_push(job, if tests { proxy_method::IsExtensible } else { proxy_method::PreventExtensions }, o, Value.Undefined, Value.Undefined, Value.Undefined, answer::Boolean, job.operands.len);
+    statics_frame(job, b, base, if tests { statics_pc::Extensible } else { statics_pc::Prevented }, o, js_undefined());
+    proxy_push(job, if tests { proxy_method::IsExtensible } else { proxy_method::PreventExtensions }, o, js_undefined(), js_undefined(), js_undefined(), answer::Boolean, job.operands.len);
 }
 // One step of an integrity built-in's Statics frame (statics_step).
 fn integrity_step(job: Job&, frame: Frame, b: Builtin) {
@@ -279,7 +279,7 @@ fn integrity_step(job: Job&, frame: Frame, b: Builtin) {
 // The proxy's [[OwnPropertyKeys]], its list arriving at pc List.
 fn integrity_keys(job: Job&, at: i64) {
     job.frames[at].pc = statics_pc::List;
-    push_proxy(job, proxy_method::OwnPropertyKeys, job.frames[at].input, Value.Undefined);
+    push_proxy(job, proxy_method::OwnPropertyKeys, job.frames[at].input, js_undefined());
 }
 // The key the frame is at (index - 1).
 fn integrity_key(heap: const Heap&, frame: Frame) -> Value { return property_row(heap, node(heap, frame.callee.id()).keys + frame.index - 1).key; }
@@ -321,5 +321,5 @@ fn integrity_define(job: Job&, at: i64, k: Value, read_only: bool) {
     if heap.fault != Fault.None || !set_field(heap, d, field::Configurable, boolean(false)) { return; }
     if read_only && !set_field(heap, d, field::Writable, boolean(false)) { return; }
     job.frames[at].pc = statics_pc::Defined;
-    proxy_push(job, proxy_method::DefineOwnProperty, job.frames[at].input, k, Value.Undefined, d, answer::Boolean, job.operands.len);
+    proxy_push(job, proxy_method::DefineOwnProperty, job.frames[at].input, k, js_undefined(), d, answer::Boolean, job.operands.len);
 }

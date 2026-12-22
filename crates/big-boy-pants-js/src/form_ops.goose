@@ -75,13 +75,13 @@ fn host_keys(heap: Heap&, n: Node) -> bool {
 // name): a string, or a namespace's null; a TypeError for another value.
 fn form_name(heap: Heap&, v: Value, qualifier: bool) -> Value {
     let x = form_value(heap, v); let kind = form_kind(heap, x);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     // A struct type's qualified name, as one unqualified name (form.rs name).
     if kind == node_kind::StructType { return if qualifier { nil() } else { node(heap, x.id()).value }; }
     // A shareable regex value (light-cljs-935), the Pants engine's regex
     // compiler literal: its tag, unqualified.
     if kind == node_kind::RegExp && shared_regexp(heap, x.id()) { return if qualifier { nil() } else { text(heap, "regex") }; }
-    if kind != node_kind::Keyword && kind != node_kind::Symbol { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if kind != node_kind::Keyword && kind != node_kind::Symbol { heap.fault = Fault.TypeError; return js_undefined(); }
     let n = node(heap, x.id());
     return if qualifier { n.namespace_value } else { n.value };
 }
@@ -91,9 +91,9 @@ fn form_name(heap: Heap&, v: Value, qualifier: bool) -> Value {
 // keyword is cljs.core/keyword's, fresh (`initialized`; same_keyword):
 // identical only to itself, as the V8 build's keywordCore makes it.
 fn new_named(heap: Heap&, kind: i64, ns: Value, name: Value) -> Value {
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !named_supported(heap, ns, name) { if heap.fault == Fault.None { heap.fault = Fault.NativeBoundary; } return Value.Undefined; }
-    return allocate(heap, Node { kind: kind as i8, value: name, namespace_value: if ns.is_string() { ns } else { nil() }, initialized: kind == node_kind::Keyword });
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !named_supported(heap, ns, name) { if heap.fault == Fault.None { heap.fault = Fault.NativeBoundary; } return js_undefined(); }
+    return allocate(heap, Node { kind: kind as i8, initialized: kind == node_kind::Keyword, value: name, namespace_value: if ns.is_string() { ns } else { nil() } });
 }
 // The errors of the keyword and symbol constructors (the V8 build's
 // keywordCore and symbolCore): `(keyword ns name)` takes nil or a string
@@ -121,17 +121,17 @@ fn keyword_part(heap: Heap&, v: Value) -> Value {
 // anything else.
 fn clj_keyword(heap: Heap&, v: Value) -> Value {
     let x = form_value(heap, v); let kind = form_kind(heap, x);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if kind == node_kind::Keyword { return v; }
     if kind == node_kind::Symbol { let n = node(heap, x.id()); return new_named(heap, node_kind::Keyword, n.namespace_value, n.value); }
     if !x.is_string() { return nil(); }
     let units = utf16(heap, x);
-    if !charge(heap, units.len) { return Value.Undefined; }
+    if !charge(heap, units.len) { return js_undefined(); }
     var slashes: i64 = 0; var at: i64 = -1;
     for c, i in units { if c == 47 { slashes += 1; if at < 0 { at = i; } } }
     if slashes != 1 || units.len == 1 { return new_named(heap, node_kind::Keyword, nil(), x); }
     let ns = string(heap, units[0..at]);
-    let name = if heap.fault == Fault.None { string(heap, units[(at + 1)..]) } else { Value.Undefined };
+    let name = if heap.fault == Fault.None { string(heap, units[(at + 1)..]) } else { js_undefined() };
     return new_named(heap, node_kind::Keyword, ns, name);
 }
 // `(symbol x)` of a symbol, keyword or string (name_error) (clj.rs
@@ -139,7 +139,7 @@ fn clj_keyword(heap: Heap&, v: Value) -> Value {
 // split at its first `/` unless that leads it.
 fn clj_symbol(heap: Heap&, v: Value) -> Value {
     let x = form_value(heap, v); let kind = form_kind(heap, x);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if kind == node_kind::Symbol { return v; }
     var units: u16[>..] = [];
     if kind == node_kind::Keyword {
@@ -147,12 +147,12 @@ fn clj_symbol(heap: Heap&, v: Value) -> Value {
         if n.namespace_value.is_string() { append_utf16(heap, n.namespace_value, units); units.push(47); }
         append_utf16(heap, n.value, units);
     } else { append_utf16(heap, x, units); }
-    if !charge(heap, units.len) { return Value.Undefined; }
+    if !charge(heap, units.len) { return js_undefined(); }
     var at: i64 = -1;
     for c, i in units { if c == 47 { at = i; break; } }
     if at < 1 { return new_named(heap, node_kind::Symbol, nil(), if kind == node_kind::Keyword { string(heap, units) } else { x }); }
     let ns = string(heap, units[0..at]);
-    let name = if heap.fault == Fault.None { string(heap, units[(at + 1)..]) } else { Value.Undefined };
+    let name = if heap.fault == Fault.None { string(heap, units[(at + 1)..]) } else { js_undefined() };
     return new_named(heap, node_kind::Symbol, ns, name);
 }
 
@@ -196,11 +196,11 @@ fn seq_items(heap: Heap&, v: Value, out: Value[>..]&) -> bool {
 }
 // A new sequence (node_kind::Concat) of `items`, values of this heap.
 fn new_sequence(heap: Heap&, items: const Value[:]) -> Value {
-    if !values_fit(heap, items.len) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
-    if !charge(heap, items.len) { return Value.Undefined; }
+    if !values_fit(heap, items.len) || !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
+    if !charge(heap, items.len) { return js_undefined(); }
     let start = heap.values.len;
     let result = allocate(heap, Node { kind: node_kind::Concat, start: start as u32, count: items.len as u32 });
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     add_values(heap, items);
     return result;
 }
@@ -208,7 +208,7 @@ fn new_sequence(heap: Heap&, items: const Value[:]) -> Value {
 // of x and coll's seq.
 fn clj_cons(heap: Heap&, x: Value, coll: Value) -> Value {
     let c = form_value(heap, coll); let kind = form_kind(heap, c);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     var items: Value[>..] = [];
     items.push(x);
     // Onto nil, a list (the V8 build's List, a stack); onto a list or a
@@ -216,14 +216,14 @@ fn clj_cons(heap: Heap&, x: Value, coll: Value) -> Value {
     // whose rest is its seq (list_flavor::Cons).
     if c.tag() <= value_tag::Null { return form_collection(heap, node_kind::List, items); }
     let tail = if kind == node_kind::List || kind == node_kind::Concat { coll } else { form_sequence(heap, c, 0, true) };
-    if !seq_items(heap, tail, items) { return Value.Undefined; }
+    if !seq_items(heap, tail, items) { return js_undefined(); }
     return form_collection(heap, node_kind::List, items, Node { kind: node_kind::List, length: list_flavor::Cons, value: tail });
 }
 // `cljList`: every item of a seqable v's seq as a new list (clj.rs
 // to_list), `()` for none.
 fn seq_list(heap: Heap&, v: Value) -> Value {
     var items: Value[>..] = [];
-    if !seq_items(heap, v, items) { return Value.Undefined; }
+    if !seq_items(heap, v, items) { return js_undefined(); }
     return form_collection(heap, node_kind::List, items);
 }
 // `cljDrop` (form.rs drop_shared): `(drop n v)`, n at least 1, of a vector
@@ -232,8 +232,8 @@ fn seq_list(heap: Heap&, v: Value) -> Value {
 // keeps its flavor there). A count below 1 or no number is a TypeError.
 fn clj_drop(heap: Heap&, v: Value, count: Value) -> Value {
     let k = form_value(heap, count); let x = form_value(heap, v);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !k.is_number() || !(k.num() >= 1) { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !k.is_number() || !(k.num() >= 1) { heap.fault = Fault.TypeError; return js_undefined(); }
     let kind = form_kind(heap, x);
     if kind != node_kind::Vector && kind != node_kind::Concat { return nil(); }
     let n = node(heap, x.id());
@@ -292,35 +292,35 @@ fn removal_error(heap: Heap&, op: i64, v: Value) -> CoreError {
 // TypeError (the clj forms raise removal_error's error first).
 fn form_remove(heap: Heap&, v: Value, k: Value, set: bool) -> Value {
     let x = form_value(heap, v); let kind = form_kind(heap, x);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if x.tag() <= value_tag::Null { return nil(); }
-    if kind != (if set { node_kind::Set } else { node_kind::Map }) { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if kind != (if set { node_kind::Set } else { node_kind::Map }) { heap.fault = Fault.TypeError; return js_undefined(); }
     let n = node(heap, x.id()); let stride: i64 = if set { 1 } else { 2 };
     // The routes it keeps: n's, or an imported one's (imported_routes).
     var routes: Value[>..] = [];
     if hash_ordered(n) {
         let at = route_start(heap, n);
         var words: u32[>..] = []; var hashed: bool[>..] = [];
-        if at >= 0 { routes.append(run(heap, at, n.count / stride)); } else if !imported_routes(heap, n, routes, words, hashed) { return Value.Undefined; }
+        if at >= 0 { routes.append(run(heap, at, n.count / stride)); } else if !imported_routes(heap, n, routes, words, hashed) { return js_undefined(); }
     }
     var kept: Value[>..] = []; var kept_routes: Value[>..] = []; var routed = false;
     for i in (n.count / stride) {
         let key = slot(heap, n.start + i * stride);
         let equal = form_equal(heap, key, k);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         if equal { continue; }
-        if !valid(heap, key) { return Value.Undefined; } kept.push(key);
-        if !set { let value = slot(heap, n.start + i * 2 + 1); if !valid(heap, value) { return Value.Undefined; } kept.push(value); }
+        if !valid(heap, key) { return js_undefined(); } kept.push(key);
+        if !set { let value = slot(heap, n.start + i * 2 + 1); if !valid(heap, value) { return js_undefined(); } kept.push(value); }
         if routes.len > 0 { let r = routes[i]; routed = routed || r.is_number(); kept_routes.push(r); }
     }
     if kept.len == n.count { return v; }
     let route_rows = if routed { kept_routes.len } else { 0 };
-    if !values_fit(heap, kept.len + route_rows) || !nodes_fit(heap, if routed { 2 } else { 1 }) { memory(heap); return Value.Undefined; }
-    if !charge(heap, kept.len) { return Value.Undefined; }
-    var made = n; made.set_form_origin(-1); made.value = Value.Undefined;
-    if routed { made.value = form_collection(heap, node_kind::Vector, kept_routes); if heap.fault != Fault.None { return Value.Undefined; } }
+    if !values_fit(heap, kept.len + route_rows) || !nodes_fit(heap, if routed { 2 } else { 1 }) { memory(heap); return js_undefined(); }
+    if !charge(heap, kept.len) { return js_undefined(); }
+    var made = n; made.set_form_origin(-1); made.value = js_undefined();
+    if routed { made.value = form_collection(heap, node_kind::Vector, kept_routes); if heap.fault != Fault.None { return js_undefined(); } }
     made.start = heap.values.len as u32; made.count = kept.len as u32;
-    let result = allocate(heap, made); if heap.fault != Fault.None { return Value.Undefined; }
+    let result = allocate(heap, made); if heap.fault != Fault.None { return js_undefined(); }
     add_values(heap, kept);
     return result;
 }
@@ -328,28 +328,28 @@ fn form_remove(heap: Heap&, v: Value, k: Value, set: bool) -> Value {
 // order and metadata (no routes); a TypeError for another value.
 fn form_empty(heap: Heap&, v: Value) -> Value {
     let x = form_value(heap, v); let kind = form_kind(heap, x);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if kind != node_kind::Map && kind != node_kind::Set { heap.fault = Fault.TypeError; return Value.Undefined; }
-    var made = node(heap, x.id()); made.set_form_origin(-1); made.value = Value.Undefined; made.start = heap.values.len as u32; made.count = 0;
+    if heap.fault != Fault.None { return js_undefined(); }
+    if kind != node_kind::Map && kind != node_kind::Set { heap.fault = Fault.TypeError; return js_undefined(); }
+    var made = node(heap, x.id()); made.set_form_origin(-1); made.value = js_undefined(); made.start = heap.values.len as u32; made.count = 0;
     return allocate(heap, made);
 }
 // `formKeys` (form.rs entries): a new vector of a map's keys or a set's
 // members, in traversal order; a TypeError for another value.
 fn form_keys(heap: Heap&, v: Value) -> Value {
     let x = form_value(heap, v); let kind = form_kind(heap, x);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     // A record's keys: its field keywords, then its extension keys.
     if record_value(heap, x) {
         var pairs: Value[>..] = [];
-        if !record_pairs(heap, x, pairs) { return Value.Undefined; }
+        if !record_pairs(heap, x, pairs) { return js_undefined(); }
         var keys: Value[>..] = [];
         for i in (pairs.len / 2) { keys.push(pairs[i * 2]); }
         return form_collection(heap, node_kind::Vector, keys);
     }
-    if kind != node_kind::Map && kind != node_kind::Set { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if kind != node_kind::Map && kind != node_kind::Set { heap.fault = Fault.TypeError; return js_undefined(); }
     let n = node(heap, x.id()); let stride: i64 = if kind == node_kind::Map { 2 } else { 1 };
     var order: i64[>..] = [];
-    if !traversal_order(heap, n, order) { if heap.fault == Fault.None { heap.fault = Fault.NativeBoundary; } return Value.Undefined; }
+    if !traversal_order(heap, n, order) { if heap.fault == Fault.None { heap.fault = Fault.NativeBoundary; } return js_undefined(); }
     var keys: Value[>..] = [];
     for i in order { keys.push(slot(heap, n.start + i * stride)); }
     return form_collection(heap, node_kind::Vector, keys);
@@ -363,18 +363,18 @@ fn form_keys(heap: Heap&, v: Value) -> Value {
 // TypeError.
 fn exported_meta(heap: Heap&, v: Value, m: Value) -> Value {
     let x = form_value(heap, v); let kind = form_kind(heap, x); let meta = form_value(heap, m);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if kind == node_kind::Closure || kind == node_kind::Builtin || kind == node_kind::BoundFunction { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if kind == node_kind::Closure || kind == node_kind::Builtin || kind == node_kind::BoundFunction { heap.fault = Fault.NativeBoundary; return js_undefined(); }
     // A record's copy with that metadata (light-cljs-920).
     if record_value(heap, x) { return record_with_meta(heap, x, m); }
-    if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map { heap.fault = Fault.TypeError; return js_undefined(); }
     let n = node(heap, x.id());
     let none = meta.tag() <= value_tag::Null;
     let entry = kind == node_kind::Vector && n.length == vector_flavor::MapEntry;
     let same = if none { n.metadata().tag() <= value_tag::Null } else { n.metadata().is_object() && n.metadata().id() == meta.id() };
     if same && kind != node_kind::Symbol && !entry { return v; }
-    var made = n; made.meta_link = compact_link(if none { Value.Undefined } else { m });
-    if kind == node_kind::Map || kind == node_kind::Set { made.value = kept_routes(heap, n); if heap.fault != Fault.None { return Value.Undefined; } }
+    var made = n; made.meta_link = compact_link(if none { js_undefined() } else { m });
+    if kind == node_kind::Map || kind == node_kind::Set { made.value = kept_routes(heap, n); if heap.fault != Fault.None { return js_undefined(); } }
     made.set_form_origin(-1);
     if kind == node_kind::Vector { made.length = vector_flavor::Plain; }
     return allocate(heap, made);
@@ -384,8 +384,8 @@ fn exported_meta(heap: Heap&, v: Value, m: Value) -> Value {
 // V8 build's; a value form_hash cannot hash here fails by name.
 fn hash_value(heap: Heap&, v: Value) -> Value {
     let h, ok = form_hash(heap, v);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !ok { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !ok { heap.fault = Fault.NativeBoundary; return js_undefined(); }
     return number(signed_word(h));
 }
 inline fn signed_word(h: u32) -> f64 { let w: i64 = h; let s: i64 = if w >= 2147483648 { w - 4294967296 } else { w }; return s; }
@@ -397,7 +397,7 @@ inline fn signed_word(h: u32) -> f64 { let w: i64 = h; let s: i64 = if w >= 2147
 fn identity_hash(heap: Heap&, v: Value) -> Value {
     if !v.is_object() { return number(0); }
     let row: i64 = v.id();
-    if row >= heap.image.nodes { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+    if row >= heap.image.nodes { heap.fault = Fault.NativeBoundary; return js_undefined(); }
     return number(signed_word(hash_int(((row + 1) & 4294967295) as u32)));
 }
 
@@ -410,7 +410,7 @@ fn identity_hash(heap: Heap&, v: Value) -> Value {
 // name.
 // The operands compare rejected, nested ones as the V8 build's recursive
 // compareKeys throws for them.
-struct Rejected { a: Value = Value.Undefined, b: Value = Value.Undefined }
+struct Rejected { a: Value = js_undefined(), b: Value = js_undefined() }
 recursive fn compare_values(heap: Heap&, a: Value, b: Value, r: Rejected&, depth: i64 = 0) -> i64, CoreError {
     if !charge(heap) { return 0, CoreError.None; }
     if depth >= 128 { heap.fault = Fault.StackLimit; return 0, CoreError.None; }
@@ -542,9 +542,9 @@ fn job_form_op(job: Job&, op: i64, args: const Value[:]) -> Value {
     if op == form_op::Seal { return seal_value(job, v); }
     if op == form_op::SealBindings || op == form_op::SealReachable {
         let n = seal_reachable(job, v, op == form_op::SealReachable);
-        return if job.heap.fault == Fault.None { number(n) } else { Value.Undefined };
+        return if job.heap.fault == Fault.None { number(n) } else { js_undefined() };
     }
-    job.heap.fault = Fault.InvalidState; return Value.Undefined;
+    job.heap.fault = Fault.InvalidState; return js_undefined();
 }
 // Whether node row o is a realm intrinsic (realm.goose realm_intrinsic: not
 // the global object, which seals like any object, as the Pants engine's
@@ -597,12 +597,12 @@ fn seal_value(job: Job&, v: Value) -> Value {
     if !v.is_object() || !valid(heap, v) { return v; }
     var at = v;
     for step in 3 {
-        if !seal_one(job, at) { return Value.Undefined; }
+        if !seal_one(job, at) { return js_undefined(); }
         let n = node(heap, at.id());
         if n.kind != node_kind::Closure || !n.value.is_object() { return v; }
         at = n.value;
     }
-    heap.fault = Fault.InvalidState; return Value.Undefined;
+    heap.fault = Fault.InvalidState; return js_undefined();
 }
 // Whether object p is closure f's untouched default prototype for
 // sealReachable: an ordinary object the job allocated, not frozen, with no
@@ -625,9 +625,9 @@ fn untouched_prototype(job: Job&, p: Value, f: i64) -> bool {
 // row is made, and a key never interned names no property).
 fn own_prototype(heap: Heap&, f: i64) -> Value {
     let k = find_key(heap, "prototype");
-    if k.is_undefined() { return Value.Undefined; }
+    if k.is_undefined() { return js_undefined(); }
     let e = own_entry(heap, object(f), k);
-    return if heap.fault == Fault.None && e.found && !is_accessor(e.value) { e.value } else { Value.Undefined };
+    return if heap.fault == Fault.None && e.found && !is_accessor(e.value) { e.value } else { js_undefined() };
 }
 // __rt.sealBindings(v) and, `functions`, __rt.sealReachable(v): the number
 // sealed (see above), with heap.fault set on a failure.
@@ -743,25 +743,25 @@ fn struct_names(heap: Heap&, v: Value, out: Value[>..]&) -> bool {
 // engine's unsupported operation; it fails by name.
 fn struct_type(heap: Heap&, args: const Value[:], mutable: bool) -> Value {
     let name = form_value(heap, args[0]); let record = form_value(heap, args[2]); let members = form_value(heap, args[3]);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if mutable && record.is_bool() && record.flag() { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
-    if !name.is_string() { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if mutable && record.is_bool() && record.flag() { heap.fault = Fault.NativeBoundary; return js_undefined(); }
+    if !name.is_string() { heap.fault = Fault.TypeError; return js_undefined(); }
     var names: Value[>..] = [];
-    if !struct_names(heap, args[1], names) { return Value.Undefined; }
+    if !struct_names(heap, args[1], names) { return js_undefined(); }
     let fields = names.len;
     if members.tag() <= value_tag::Null { for i in fields { names.push(names[i]); } }
-    else if !struct_names(heap, members, names) { return Value.Undefined; }
-    if names.len != fields * 2 { heap.fault = Fault.TypeError; return Value.Undefined; }
+    else if !struct_names(heap, members, names) { return js_undefined(); }
+    if names.len != fields * 2 { heap.fault = Fault.TypeError; return js_undefined(); }
     var key: i64 = 0;
     if record.is_number() {
         let k = record.num();
-        if mutable || !(k >= 0 && k < fields && k == trunc(k)) { heap.fault = Fault.TypeError; return Value.Undefined; }
+        if mutable || !(k >= 0 && k < fields && k == trunc(k)) { heap.fault = Fault.TypeError; return js_undefined(); }
         key = (k as i64) + 1;
     }
     let flavor = if mutable { type_flavor::Mutable } else if record.is_bool() && record.flag() { type_flavor::Record } else { type_flavor::Deftype };
-    if !values_fit(heap, names.len) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
+    if !values_fit(heap, names.len) || !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
     let t = allocate(heap, Node { kind: node_kind::StructType, function: key as u32, start: heap.values.len as u32, count: names.len as u32, length: flavor as u32, immutable: true, value: name });
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     add_values(heap, names);
     return t;
 }
@@ -769,8 +769,8 @@ fn struct_type(heap: Heap&, args: const Value[:], mutable: bool) -> Value {
 // the map for a form map, a TypeError otherwise.
 fn record_map(heap: Heap&, v: Value) -> Value {
     let x = form_value(heap, v);
-    if heap.fault != Fault.None || x.tag() <= value_tag::Null { return Value.Undefined; }
-    if form_kind(heap, x) != node_kind::Map { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if heap.fault != Fault.None || x.tag() <= value_tag::Null { return js_undefined(); }
+    if form_kind(heap, x) != node_kind::Map { heap.fault = Fault.TypeError; return js_undefined(); }
     return x;
 }
 // A struct of type `ty` (a StructType value) with the field values
@@ -779,12 +779,12 @@ fn record_map(heap: Heap&, v: Value) -> Value {
 fn make_struct(heap: Heap&, ty: Value, fields: const Value[:], meta: Value, ext: Value) -> Value {
     let t = node(heap, ty.id());
     let extension = if ext.is_object() && form_count(heap, ext) > 0 { ext } else { nil() };
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !values_fit(heap, fields.len) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
-    if !charge(heap, fields.len) { return Value.Undefined; }
-    for v in fields { if !valid(heap, v) { return Value.Undefined; } }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !values_fit(heap, fields.len) || !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
+    if !charge(heap, fields.len) { return js_undefined(); }
+    for v in fields { if !valid(heap, v) { return js_undefined(); } }
     let s = allocate(heap, Node { kind: node_kind::Struct, start: heap.values.len as u32, count: fields.len as u32, immutable: t.length != type_flavor::Mutable, value: ty, namespace_value: extension, meta_link: compact_link(meta) });
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     add_values(heap, fields);
     return s;
 }
@@ -795,20 +795,20 @@ fn make_struct(heap: Heap&, ty: Value, fields: const Value[:], meta: Value, ext:
 // later field's member overwrites is undefined, as the constructor leaves
 // it.
 fn new_struct(heap: Heap&, args: const Value[:]) -> Value {
-    if args.len == 0 { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if args.len == 0 { heap.fault = Fault.TypeError; return js_undefined(); }
     let ty = form_value(heap, args[0]);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if form_kind(heap, ty) != node_kind::StructType { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if form_kind(heap, ty) != node_kind::StructType { heap.fault = Fault.TypeError; return js_undefined(); }
     let t = node(heap, ty.id()); let n = type_fields(t);
-    if !charge(heap, n) { return Value.Undefined; }
+    if !charge(heap, n) { return js_undefined(); }
     var fields: Value[>..] = [];
-    for i in n { fields.push(if i + 1 < args.len { args[i + 1] } else { Value.Undefined }); }
-    if t.length == type_flavor::Mutable { for i in n { if last_member(heap, t, i) != i { fields[i] = Value.Undefined; } } }
-    var meta = Value.Undefined; var ext = nil();
+    for i in n { fields.push(if i + 1 < args.len { args[i + 1] } else { js_undefined() }); }
+    if t.length == type_flavor::Mutable { for i in n { if last_member(heap, t, i) != i { fields[i] = js_undefined(); } } }
+    var meta = js_undefined(); var ext = nil();
     if t.length == type_flavor::Record {
         if n + 1 < args.len { meta = record_map(heap, args[n + 1]); }
         if n + 2 < args.len { let m = record_map(heap, args[n + 2]); if m.is_object() { ext = m; } }
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
     }
     return make_struct(heap, ty, fields, meta, ext);
 }
@@ -824,11 +824,11 @@ fn field_named(heap: Heap&, t: Node, name: Value) -> i64 {
 // a name that is no string or no field's.
 fn struct_field(heap: Heap&, s: Value, name: Value) -> Value {
     let x = form_value(heap, s); let k = form_value(heap, name);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !struct_value(heap, x) || !k.is_string() { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !struct_value(heap, x) || !k.is_string() { heap.fault = Fault.TypeError; return js_undefined(); }
     let t = struct_type_node(heap, x); let i = field_named(heap, t, k);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if i < 0 { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if i < 0 { heap.fault = Fault.TypeError; return js_undefined(); }
     let at = if t.length == type_flavor::Mutable { last_member(heap, t, i) } else { i };
     return slot(heap, node(heap, x.id()).start + at);
 }
@@ -845,12 +845,12 @@ fn struct_state(heap: Heap&, v: Value) -> Value {
 fn struct_set(job: Job&, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let x = form_value(heap, args[0]); let k = form_value(heap, args[1]);
-    if heap.fault != Fault.None || !valid(heap, args[2]) { return Value.Undefined; }
-    if !struct_value(heap, x) || node(heap, x.id()).immutable || !k.is_string() { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if heap.fault != Fault.None || !valid(heap, args[2]) { return js_undefined(); }
+    if !struct_value(heap, x) || node(heap, x.id()).immutable || !k.is_string() { heap.fault = Fault.TypeError; return js_undefined(); }
     let t = struct_type_node(heap, x); let i = field_named(heap, t, k);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if i < 0 { heap.fault = Fault.TypeError; return Value.Undefined; }
-    if !writable(job, x.id()) { boundary(job, "a write of a struct field the job did not make"); return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if i < 0 { heap.fault = Fault.TypeError; return js_undefined(); }
+    if !writable(job, x.id()) { boundary(job, "a write of a struct field the job did not make"); return js_undefined(); }
     set_slot(heap, node(heap, x.id()).start + last_member(heap, t, i), args[2]);
     return args[2];
 }
@@ -871,22 +871,22 @@ fn record_field(heap: Heap&, t: Node, k: Value) -> i64 {
 // map, a record (its entries) or nil.
 fn record_from_map(heap: Heap&, ty: Value, m: Value) -> Value {
     let t = form_value(heap, ty); let x = form_value(heap, m);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if form_kind(heap, t) != node_kind::StructType || node(heap, t.id()).length != type_flavor::Record { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if form_kind(heap, t) != node_kind::StructType || node(heap, t.id()).length != type_flavor::Record { heap.fault = Fault.TypeError; return js_undefined(); }
     var source = x;
     if x.tag() <= value_tag::Null { source = empty_literal(heap, node_kind::Map); }
     else if record_value(heap, x) { source = record_as_map(heap, x); }
-    else if form_kind(heap, x) != node_kind::Map { heap.fault = Fault.TypeError; return Value.Undefined; }
-    if heap.fault != Fault.None { return Value.Undefined; }
+    else if form_kind(heap, x) != node_kind::Map { heap.fault = Fault.TypeError; return js_undefined(); }
+    if heap.fault != Fault.None { return js_undefined(); }
     let tn = node(heap, t.id()); var fields: Value[>..] = []; var ext = source;
     for i in type_fields(tn) {
         let key = field_keyword(heap, slot(heap, tn.start + i));
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         fields.push(form_get(heap, source, key, nil()));
         ext = form_remove(heap, ext, key, false);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
     }
-    return make_struct(heap, t, fields, Value.Undefined, ext);
+    return make_struct(heap, t, fields, js_undefined(), ext);
 }
 // A record's entries: its fields under their keywords, then its extension
 // map's entries in traversal order, appended to `out` as key-value pairs.
@@ -921,9 +921,9 @@ fn record_entries(heap: Heap&, x: Value, out: Value[>..]&) -> bool {
 // array map up to 8 entries, then a hash map), without its metadata.
 fn record_as_map(heap: Heap&, x: Value) -> Value {
     var pairs: Value[>..] = [];
-    if !record_pairs(heap, x, pairs) { return Value.Undefined; }
+    if !record_pairs(heap, x, pairs) { return js_undefined(); }
     var out = empty_literal(heap, node_kind::Map);
-    for i in (pairs.len / 2) { out = form_assoc(heap, out, pairs[i * 2], pairs[i * 2 + 1]); if heap.fault != Fault.None { return Value.Undefined; } }
+    for i in (pairs.len / 2) { out = form_assoc(heap, out, pairs[i * 2], pairs[i * 2 + 1]); if heap.fault != Fault.None { return js_undefined(); } }
     return out;
 }
 // A record's count: its fields and its extension entries.
@@ -934,7 +934,7 @@ fn record_count(heap: Heap&, x: Value) -> i64 {
 // `(get r k fallback)`: a field by its keyword, else an extension entry.
 fn record_get(heap: Heap&, x: Value, k: Value, fallback: Value) -> Value {
     let n = node(heap, x.id()); let i = record_field(heap, struct_type_node(heap, x), k);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if i >= 0 { return slot(heap, n.start + i); }
     let at = ext_index(heap, n.namespace_value, k);
     return if at >= 0 { slot(heap, node(heap, n.namespace_value.id()).start + at * 2 + 1) } else { fallback };
@@ -966,7 +966,7 @@ fn copy_type(heap: Heap&, ty: Value) -> Value {
     let current, found = own_property(heap, roots, node(heap, ty.id()).value);
     if heap.fault != Fault.None || !found { return ty; }
     let c = form_value(heap, current);
-    if form_kind(heap, c) != node_kind::StructType { if heap.fault == Fault.None { heap.fault = Fault.TypeError; } return Value.Undefined; }
+    if form_kind(heap, c) != node_kind::StructType { if heap.fault == Fault.None { heap.fault = Fault.TypeError; } return js_undefined(); }
     return c;
 }
 // A copy of record x with field values `fields`, metadata `meta` and
@@ -975,7 +975,7 @@ fn copy_type(heap: Heap&, ty: Value) -> Value {
 // fields, meta, ext)` does (new_struct).
 fn record_copy(heap: Heap&, x: Value, fields: const Value[:], meta: Value, ext: Value) -> Value {
     let own = node(heap, x.id()).value; let ty = copy_type(heap, own);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if ty == own { return make_struct(heap, ty, fields, meta, ext); }
     var args: Value[>..] = [ty]; args.append(fields); args.push(if meta.is_object() { meta } else { nil() }); args.push(ext);
     return new_struct(heap, args);
@@ -992,43 +992,43 @@ fn record_like(heap: Heap&, x: Value, i: i64, v: Value, ext: Value) -> Value {
 // that field, or with that extension entry.
 fn record_assoc(heap: Heap&, x: Value, k: Value, v: Value) -> Value {
     let n = node(heap, x.id()); let i = record_field(heap, struct_type_node(heap, x), k);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if i >= 0 { return record_like(heap, x, i, v, n.namespace_value); }
     let ext = if n.namespace_value.is_object() { form_assoc(heap, n.namespace_value, k, v) } else { form_collection(heap, node_kind::Map, [k, v]) };
-    if heap.fault != Fault.None { return Value.Undefined; }
-    return record_like(heap, x, -1, Value.Undefined, ext);
+    if heap.fault != Fault.None { return js_undefined(); }
+    return record_like(heap, x, -1, js_undefined(), ext);
 }
 // `(dissoc r k)` (IMap/-dissoc): of a field, a map of the record's other
 // entries with its metadata; of another key, a new record without that
 // extension entry.
 fn record_dissoc(heap: Heap&, x: Value, k: Value) -> Value {
     let n = node(heap, x.id()); let i = record_field(heap, struct_type_node(heap, x), k);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if i >= 0 {
         var m = record_as_map(heap, x);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         if n.metadata().is_object() { var made = node(heap, m.id()); made.meta_link = n.meta_link; made.set_form_origin(-1); m = allocate(heap, made); }
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         return form_remove(heap, m, k, false);
     }
     let ext = if n.namespace_value.is_object() { form_remove(heap, n.namespace_value, k, false) } else { nil() };
-    if heap.fault != Fault.None { return Value.Undefined; }
-    return record_like(heap, x, -1, Value.Undefined, ext);
+    if heap.fault != Fault.None { return js_undefined(); }
+    return record_like(heap, x, -1, js_undefined(), ext);
 }
 // `(conj r item)` (ICollection/-conj) of an item record_conj_error
 // admitted: a vector's first two items assoc'd, a map's entries in turn,
 // nil none.
 fn record_conj(heap: Heap&, x: Value, item: Value) -> Value {
     let y = form_value(heap, item); let kind = form_kind(heap, y);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if kind == node_kind::Vector { let e = node(heap, y.id()); return record_assoc(heap, x, slot(heap, e.start), slot(heap, e.start + 1)); }
     if y.tag() <= value_tag::Null { return x; }
     var out = x; var items: Value[>..] = [];
-    if !seq_items(heap, y, items) { return Value.Undefined; }
+    if !seq_items(heap, y, items) { return js_undefined(); }
     for entry in items {
         let e = node(heap, form_value(heap, entry).id());
         out = record_assoc(heap, out, slot(heap, e.start), slot(heap, e.start + 1));
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
     }
     return out;
 }
@@ -1042,7 +1042,7 @@ fn record_conj_error(heap: Heap&, item: Value) -> CoreError {
 // `(with-meta r m)`: a copy with metadata m (nil: none).
 fn record_with_meta(heap: Heap&, x: Value, m: Value) -> Value {
     let meta = record_map(heap, m);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let n = node(heap, x.id());
     var fields: Value[>..] = []; fields.append(run(heap, n.start, n.count));
     return record_copy(heap, x, fields, meta, n.namespace_value);
@@ -1144,24 +1144,24 @@ fn type_print_name(heap: Heap&, t: Node, out: u16[>..]&) {
 fn initializer_slot(job: Job&, op: i64, args: const Value[:]) -> Value {
     let heap .= job.heap;
     if op == form_op::InitializerSlot {
-        if !valid(heap, args[0]) || !valid(heap, args[1]) { return Value.Undefined; }
-        if !values_fit(heap, 1) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
+        if !valid(heap, args[0]) || !valid(heap, args[1]) { return js_undefined(); }
+        if !values_fit(heap, 1) || !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
         let made = allocate(heap, Node { kind: node_kind::InitializerSlot, start: heap.values.len as u32, count: 1, value: args[0], namespace_value: args[1] });
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         add_values(heap, [nil()]);
         return made;
     }
     let s = args[0]; let f = args[1];
-    if !valid(heap, s) || !valid(heap, f) { return Value.Undefined; }
-    if !s.is_object() || node(heap, s.id()).kind != node_kind::InitializerSlot || !f.is_number() || f.num() != trunc(f.num()) || f.num() < 0 || f.num() > 4 { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if !valid(heap, s) || !valid(heap, f) { return js_undefined(); }
+    if !s.is_object() || node(heap, s.id()).kind != node_kind::InitializerSlot || !f.is_number() || f.num() != trunc(f.num()) || f.num() < 0 || f.num() > 4 { heap.fault = Fault.TypeError; return js_undefined(); }
     let field = f.num() as i64; let n = node(heap, s.id());
     if op == form_op::InitializerSlotGet {
         return match field { 0 => n.value, 1 => n.namespace_value, 2 => number(n.length), 3 => slot(heap, n.start), _ => boolean(n.initialized) };
     }
     let v = args[2];
-    if !valid(heap, v) { return Value.Undefined; }
-    if field < 2 || field == 2 && !(v.is_number() && v.num() >= 0 && v.num() <= 3 && v.num() == trunc(v.num())) || field == 4 && !v.is_bool() { heap.fault = Fault.TypeError; return Value.Undefined; }
-    if !writable(job, s.id()) { boundary(job, "a write of an initializer slot the job did not make"); return Value.Undefined; }
+    if !valid(heap, v) { return js_undefined(); }
+    if field < 2 || field == 2 && !(v.is_number() && v.num() >= 0 && v.num() <= 3 && v.num() == trunc(v.num())) || field == 4 && !v.is_bool() { heap.fault = Fault.TypeError; return js_undefined(); }
+    if !writable(job, s.id()) { boundary(job, "a write of an initializer slot the job did not make"); return js_undefined(); }
     if field == 3 { set_slot(heap, n.start, v); return v; }
     let slot .= node_mut(heap, s.id());
     if field == 2 { slot.length = v.num() as u32; } else { slot.initialized = v.flag(); }
@@ -1183,7 +1183,7 @@ fn initializer_slot(job: Job&, op: i64, args: const Value[:]) -> Value {
 fn native_type(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let specs = arg(args, 1); let ty = arg(args, 6);
-    if !valid(heap, specs) || !valid(heap, ty) { return Value.Undefined; }
+    if !valid(heap, specs) || !valid(heap, ty) { return js_undefined(); }
     if !specs.is_object() || node(heap, specs.id()).kind != node_kind::Array || form_kind(heap, ty) != node_kind::StructType { return unsupported_step(job, b, "operands the emitter does not make"); }
     if node(heap, specs.id()).length != 0 { return unsupported_step(job, b, "a type with protocol or Object methods (protocol tables, light-cljs-922)"); }
     if truthy(heap, arg(args, 5)) { return unsupported_step(job, b, "a type whose instances are JavaScript objects (a record with mutable fields or a raw body)"); }

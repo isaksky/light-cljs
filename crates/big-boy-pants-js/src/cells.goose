@@ -80,7 +80,7 @@ fn cell_fail(job: Job&, b: Builtin, what: const u8[:]) -> Value {
     for c in ": " { job.detail.push(c); }
     for c in what { job.detail.push(c); }
     if job.heap.fault == Fault.None { job.heap.fault = Fault.NativeBoundary; }
-    return Value.Undefined;
+    return js_undefined();
 }
 // cljs.core's Error for a reference operation on a value that does not
 // support it (light-cljs-873), in the V8 build's runtime's words: a
@@ -277,13 +277,13 @@ fn make_cells(heap: Heap&, rows: CellRow[>..]&, atoms: const i64[:], failure: i6
     var states: Value[>..] = []; var made: i64[>..] = []; var realized: bool[>..] = [];
     for o in atoms {
         let n = node(heap, o);
-        if n.kind != node_kind::Atom && n.kind != node_kind::Delay { states.push(Value.Undefined); made.push(-1); realized.push(false); continue; }
+        if n.kind != node_kind::Atom && n.kind != node_kind::Delay { states.push(js_undefined()); made.push(-1); realized.push(false); continue; }
         let delay = n.kind == node_kind::Delay; let done = delay && !truthy(heap, n.value);
         let a = cells::exchange(cells::Request { op: cell_op::New, flavor: if delay { cell_flavor::Delay } else { n.length } });
         if !a.ok { failure = a.error; return false; }
         states.push(if delay { n.namespace_value } else { n.value }); made.push(a.cell); realized.push(done);
-        var r = n; r.kind = node_kind::Cell; r.function = a.cell as u32; r.namespace_value = Value.Null;
-        if delay { r.length = cell_flavor::Delay; r.value = if done { Value.Undefined } else { n.value }; } else { r.value = Value.Undefined; }
+        var r = n; r.kind = node_kind::Cell; r.function = a.cell as u32; r.namespace_value = js_null();
+        if delay { r.length = cell_flavor::Delay; r.value = if done { js_undefined() } else { n.value }; } else { r.value = js_undefined(); }
         set_node(heap, o, r);
         remember(rows, o, a.cell, 0);
     }
@@ -321,7 +321,7 @@ fn encode(heap: Heap&, rows: const CellRow[:], v: Value, failure: i64&, stored: 
     // an object it did not hand out. The export leaves out the job's source
     // text and spans (light-cljs-809), so it costs what the value reaches.
     var graph = bridge::Graph {}; var c = bridge::Control { cells: true, spans: false }; var bytes: u8[>..] = [];
-    if !v.is_object() || !bridge::export_rows(heap, [v], graph, c, Value.Undefined, stored) { failure = cell_error::Encode; return cells::Flat {}, false; }
+    if !v.is_object() || !bridge::export_rows(heap, [v], graph, c, js_undefined(), stored) { failure = cell_error::Encode; return cells::Flat {}, false; }
     for n, i in graph.nodes { graph.nodes[i].origin = -1; }
     if !bridge::encode(graph, bytes, c) { failure = cell_error::Encode; return cells::Flat {}, false; }
     // Each object's identity, 0 for one the owner numbers; a primitive has
@@ -382,7 +382,7 @@ fn decode_callable(job: Job&, b: Builtin, f: const cells::Flat&) -> Value {
     let root = callable::decode_install(f.data, cell_base, code, heap, c, true);
     if c.error != snapshot::Error.None || !root.is_object() || heap.nodes.len - start != f.nodes.len {
         if heap.fault == Fault.None { return cell_fail(job, b, "a cell value does not import"); }
-        return Value.Undefined;
+        return js_undefined();
     }
     var prior: i64[>..] = []; var any = false;
     for i in f.nodes.len {
@@ -449,14 +449,14 @@ fn units_of(data: const u8[:]) -> u16[>..] {
 fn decode(job: Job&, b: Builtin, f: const cells::Flat&) -> Value {
     let heap .= job.heap;
     match f.kind {
-        flat_kind::Undefined => { return Value.Undefined; }, flat_kind::Null => { return Value.Null; }, flat_kind::Bool => { return boolean(f.number != 0); }, flat_kind::Number => { return number(f.number); },
+        flat_kind::Undefined => { return js_undefined(); }, flat_kind::Null => { return js_null(); }, flat_kind::Bool => { return boolean(f.number != 0); }, flat_kind::Number => { return number(f.number); },
         flat_kind::String => { return string(heap, units_of(f.data)); },
         flat_kind::Keyword => {
             let units = units_of(f.data); let split = f.number as i64;
             if f.data.len % 2 != 0 || f.number != split || split < -1 || split > units.len { return cell_fail(job, b, "a cell value does not import"); }
             let ns = if split < 0 { nil() } else { string(heap, units[..split]) };
             let name = string(heap, units[(max(split, 0))..]);
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             return form_op(heap, form_op::Keyword, [ns, name]);
         },
         flat_kind::Thrown => {
@@ -468,8 +468,8 @@ fn decode(job: Job&, b: Builtin, f: const cells::Flat&) -> Value {
             let word = f.number as i64; let low = word % 16; let split = if word >= 16 { word / 16 - 1 } else { f.data.len };
             let t = low % 8; let bare = low >= 8;
             if f.number < 0 || f.number != word || split > f.data.len || split % 2 != 0 || word >= 16 && f.root == 0 || f.root < 0 || f.root > 5 { return cell_fail(job, b, "a cell value does not import"); }
-            let message = if bare { Value.Undefined } else { string(heap, units_of(f.data[..split])) };
-            if heap.fault != Fault.None { return Value.Undefined; }
+            let message = if bare { js_undefined() } else { string(heap, units_of(f.data[..split])) };
+            if heap.fault != Fault.None { return js_undefined(); }
             let e = error_object(heap, t, f.root as u32, message);
             if heap.fault == Fault.None && word >= 16 { let original = string(heap, units_of(f.data[split..])); if heap.fault == Fault.None { node_mut(heap, e.id()).value = original; } }
             if heap.fault == Fault.None && f.identity > 0 { job.cell_rows.push(CellRow { row: e.id(), identity: f.identity }); }
@@ -489,10 +489,10 @@ fn decode(job: Job&, b: Builtin, f: const cells::Flat&) -> Value {
     var graph = bridge::Graph {}; var c = bridge::Control { cells: true }; var roots: Value[>..] = [];
     if !bridge::decode(graph, f.data, c) || !import_known(heap, job.cell_rows, graph, roots, c, f.nodes) || roots.len != 1 {
         if heap.fault == Fault.None { return cell_fail(job, b, "a cell value does not import"); }
-        return Value.Undefined;
+        return js_undefined();
     }
     for v in roots { if f.nodes.len == 0 && f.identity > 0 { remember(job.cell_rows, v.id(), -1, f.identity); } return v; }
-    return Value.Undefined;
+    return js_undefined();
 }
 // Rows that came in with an import map to the rows the job held before:
 // `prior[i]` is the held row for imported row base + i, or -1.
@@ -563,7 +563,7 @@ fn install_publication(heap: Heap&, rows: CellRow[>..]&, start: i64, count: i64,
 fn import_publication(heap: Heap&, rows: CellRow[>..]&, g: const bridge::Graph&, roots: Value[>..]&, c: bridge::Control&, publication: i64) -> bool {
     let start = heap.nodes.len; let values = heap.values.len; let constants = heap.constants.len; let first = roots.len;
     if !bridge::import_graph(heap, g, roots, c) { return false; }
-    let root = if roots.len > first { roots[first] } else { Value.Undefined };
+    let root = if roots.len > first { roots[first] } else { js_undefined() };
     let installed = install_publication(heap, rows, start, heap.nodes.len - start, values, constants, publication, root);
     if roots.len > first { roots[first] = installed; }
     for k in (first + 1)..roots.len { roots[k] = installed; }
@@ -689,7 +689,7 @@ fn cell_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
         },
         AddWatch, RemoveWatch, SetValidator => {
             let a = arg(args, 0); let flavor = reference_flavor(heap, a);
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             // set-validator! derefs only for a validator; with nil it writes
             // the target's property, which fails by name below.
             if b == Builtin.SetValidator && flavor < 0 && !is_delay(heap, a) && form_value(heap, arg(args, 1)).tag() > value_tag::Null { return not_derefable(job); }
@@ -700,24 +700,24 @@ fn cell_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
             let a = arg(args, 0);
             if is_delay(heap, a) { return delay_now(job, b, a); }
             let flavor = reference_flavor(heap, a);
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             if flavor < 0 { return not_derefable(job); }
             return load(job, b, a);
         },
         Reset, Vreset, ResetVals => {
             let a = arg(args, 0); let v = arg(args, 1); let flavor = reference_flavor(heap, a);
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             if flavor != (if b == Builtin.Vreset { cell_flavor::Volatile } else { cell_flavor::Atom }) {
                 if b == Builtin.ResetVals { return derefs_first(job, b, a, no_reset()); }
                 return reference_error(job, if b == Builtin.Vreset { "No protocol method IVolatile/-vreset! defined for this value" } else { no_reset() });
             }
             if node(heap, a.id()).kind == node_kind::Atom {
-                if !writable(job, a.id()) { image_write(job, Value.Undefined, "an atom's state"); return Value.Undefined; }
+                if !writable(job, a.id()) { image_write(job, js_undefined(), "an atom's state"); return js_undefined(); }
                 let old = node(heap, a.id()).value; node_mut(heap, a.id()).value = v;
                 return if b == Builtin.ResetVals { form_collection(heap, node_kind::Vector, [old, v]) } else { v };
             }
             var stored: i64[>..] = [];
-            let f, ok = store_value(job, b, v, stored); if !ok { return Value.Undefined; }
+            let f, ok = store_value(job, b, v, stored); if !ok { return js_undefined(); }
             let cell: i64 = node(heap, a.id()).function;
             if b != Builtin.ResetVals {
                 let r = cells::exchange(cells::Request { op: cell_op::Store, cell: cell, value: copy(f) });
@@ -729,20 +729,20 @@ fn cell_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
             loop {
                 let current = cells::exchange(cells::Request { op: cell_op::Load, cell: cell });
                 if !current.ok { return owner_fail(job, b, current.error); }
-                let old = decode(job, b, current.value); if heap.fault != Fault.None { return Value.Undefined; }
+                let old = decode(job, b, current.value); if heap.fault != Fault.None { return js_undefined(); }
                 let r = cells::exchange(cells::Request { op: cell_op::CompareAndSet, cell: cell, expected: expected(job, old), value: copy(f) });
                 if r.ok { remember_stored(job.cell_rows, stored, r.value.nodes); return form_collection(heap, node_kind::Vector, [old, v]); }
                 if r.error != 0 { return owner_fail(job, b, r.error); }
             }
-            return Value.Undefined;
+            return js_undefined();
         },
         CompareAndSet => {
             let a = arg(args, 0); let old = arg(args, 1); let v = arg(args, 2);
-            if reference_flavor(heap, a) != cell_flavor::Atom { if heap.fault == Fault.None { derefs_first(job, b, a, no_reset()); } return Value.Undefined; }
+            if reference_flavor(heap, a) != cell_flavor::Atom { if heap.fault == Fault.None { derefs_first(job, b, a, no_reset()); } return js_undefined(); }
             if node(heap, a.id()).kind == node_kind::Atom {
-                let same = form_equal(heap, node(heap, a.id()).value, old); if heap.fault != Fault.None { return Value.Undefined; }
+                let same = form_equal(heap, node(heap, a.id()).value, old); if heap.fault != Fault.None { return js_undefined(); }
                 if !same { return boolean(false); }
-                if !writable(job, a.id()) { image_write(job, Value.Undefined, "an atom's state"); return Value.Undefined; }
+                if !writable(job, a.id()) { image_write(job, js_undefined(), "an atom's state"); return js_undefined(); }
                 node_mut(heap, a.id()).value = v; return boolean(true);
             }
             // Compare first, as cljs.core does: a miss neither checks nor
@@ -750,23 +750,23 @@ fn cell_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
             let cell: i64 = node(heap, a.id()).function;
             let current = cells::exchange(cells::Request { op: cell_op::Load, cell: cell });
             if !current.ok { return owner_fail(job, b, current.error); }
-            var held = decode(job, b, current.value); if heap.fault != Fault.None { return Value.Undefined; }
-            let same = form_equal(heap, held, old); if heap.fault != Fault.None { return Value.Undefined; }
+            var held = decode(job, b, current.value); if heap.fault != Fault.None { return js_undefined(); }
+            let same = form_equal(heap, held, old); if heap.fault != Fault.None { return js_undefined(); }
             if !same { return boolean(false); }
             var stored: i64[>..] = [];
-            let f, ok = store_value(job, b, v, stored); if !ok { return Value.Undefined; }
+            let f, ok = store_value(job, b, v, stored); if !ok { return js_undefined(); }
             loop {
                 let r = cells::exchange(cells::Request { op: cell_op::CompareAndSet, cell: cell, expected: expected(job, held), value: copy(f) });
                 if r.ok { remember_stored(job.cell_rows, stored, r.value.nodes); return boolean(true); }
                 if r.error != 0 { return owner_fail(job, b, r.error); }
                 // Another write came first: compare again with what it stored.
-                held = decode(job, b, r.value); if heap.fault != Fault.None { return Value.Undefined; }
-                let still = form_equal(heap, held, old); if heap.fault != Fault.None { return Value.Undefined; }
+                held = decode(job, b, r.value); if heap.fault != Fault.None { return js_undefined(); }
+                let still = form_equal(heap, held, old); if heap.fault != Fault.None { return js_undefined(); }
                 if !still { return boolean(false); }
             }
-            return Value.Undefined;
+            return js_undefined();
         },
-        _ => { heap.fault = Fault.InvalidState; return Value.Undefined; },
+        _ => { heap.fault = Fault.InvalidState; return js_undefined(); },
     }
 }
 // deref of an atom, volatile or cell.
@@ -801,11 +801,11 @@ fn start_swap(job: Job&, b: Builtin, args: const Value[:], base: i64) {
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     var extra: Value[>..] = []; if args.len > 2 { extra.append(args[2..]); }
     job.operands.resize(base); job.operands.append(extra);
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: f, receiver: Value.Undefined, input: a, argument_count: extra.len, native: Native.Swap { which: b } });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: f, receiver: js_undefined(), input: a, argument_count: extra.len, native: Native.Swap { which: b } });
 }
 fn swap_step(job: Job&, frame: Frame, b: Builtin) {
     let heap .= job.heap; let at = job.frames.len - 1;
-    var r = Value.Undefined;
+    var r = js_undefined();
     if frame.pc == 0 {
         let old = load(job, b, frame.input); if heap.fault != Fault.None { return; }
         job.frames[at].output = old;
@@ -828,16 +828,16 @@ fn swap_call(job: Job&, at: i64, b: Builtin) -> Value, bool {
         let cb = builtin_of(heap, frame.callee.id());
         if cb == Builtin.Gensym && job.gensym_next > 0 { return gensym(job, args), true; }
         // A built-in that converts its arguments runs in a Coerce frame (light-cljs-900).
-        if coerces(heap, frame.callee, Value.Null, args) { job.frames[at].pc = 1; start_coerce(job, frame.callee, Value.Null, args, job.operands.len); return Value.Undefined, false; }
-        if forces(heap, cb, args) { job.frames[at].pc = 1; start_force(job, cb, args[0], job.operands.len); return Value.Undefined, false; }
-        if native_builtin(cb) { job.frames[at].pc = 1; native_start(job, cb, Value.Null, args, job.operands.len); return Value.Undefined, false; }
-        if effect_builtin(cb) || cb == Builtin.Mapv || cb == Builtin.MapSeq { unsupported_step(job, b, "a host-effect or mapv built-in function"); return Value.Undefined, false; }
-        return call_plain(job, frame.callee, Value.Null, args), true;
+        if coerces(heap, frame.callee, js_null(), args) { job.frames[at].pc = 1; start_coerce(job, frame.callee, js_null(), args, job.operands.len); return js_undefined(), false; }
+        if forces(heap, cb, args) { job.frames[at].pc = 1; start_force(job, cb, args[0], job.operands.len); return js_undefined(), false; }
+        if native_builtin(cb) { job.frames[at].pc = 1; native_start(job, cb, js_null(), args, job.operands.len); return js_undefined(), false; }
+        if effect_builtin(cb) || cb == Builtin.Mapv || cb == Builtin.MapSeq { unsupported_step(job, b, "a host-effect or mapv built-in function"); return js_undefined(), false; }
+        return call_plain(job, frame.callee, js_null(), args), true;
     }
     job.frames[at].pc = 1;
-    if is_bound(heap, frame.callee) { start_bound(job, frame.callee, Value.Null, args, job.operands.len); return Value.Undefined, false; }
-    push_frame(job, frame.callee, Value.Null, args, false, job.operands.len);
-    return Value.Undefined, false;
+    if is_bound(heap, frame.callee) { start_bound(job, frame.callee, js_null(), args, job.operands.len); return js_undefined(), false; }
+    push_frame(job, frame.callee, js_null(), args, false, job.operands.len);
+    return js_undefined(), false;
 }
 // Store result r: true when the frame finished (or failed), false when the
 // cell held another value, which the frame now holds as the value read.
@@ -846,7 +846,7 @@ fn swap_commit(job: Job&, at: i64, b: Builtin, r: Value) -> bool {
     if node(heap, a.id()).kind == node_kind::Atom {
         // The V8 build's swap-vals! pairs the state replaced at the store,
         // which the function itself may have reset.
-        if !writable(job, a.id()) { image_write(job, Value.Undefined, "an atom's state"); return true; }
+        if !writable(job, a.id()) { image_write(job, js_undefined(), "an atom's state"); return true; }
         old = node(heap, a.id()).value; node_mut(heap, a.id()).value = r;
     } else {
         var stored: i64[>..] = [];
@@ -881,17 +881,17 @@ fn delay_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
             if !a.ok { return owner_fail(job, b, a.error); }
             return boolean(a.state == delay_state::Realized || a.state == delay_state::Failed);
         },
-        _ => { heap.fault = Fault.InvalidState; return Value.Undefined; },
+        _ => { heap.fault = Fault.InvalidState; return js_undefined(); },
     }
 }
 // realized? of a delay as the form instruction cljRealized asks it; any
 // other value is a boundary there.
 fn delay_realized(heap: Heap&, d: Value) -> Value {
-    if !is_delay(heap, d) { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+    if !is_delay(heap, d) { heap.fault = Fault.NativeBoundary; return js_undefined(); }
     let n = node(heap, d.id());
     if n.kind == node_kind::Delay { return boolean(!truthy(heap, n.value)); }
     let a = cells::exchange(cells::Request { op: cell_op::Load, cell: n.function });
-    if !a.ok { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+    if !a.ok { heap.fault = Fault.NativeBoundary; return js_undefined(); }
     return boolean(a.state == delay_state::Realized || a.state == delay_state::Failed);
 }
 // A delay forced where no frame can run its thunk (a built-in calling a
@@ -932,7 +932,7 @@ fn start_force(job: Job&, b: Builtin, d: Value, base: i64) {
     let heap .= job.heap;
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: Value.Undefined, input: d, native: Native.Force { which: b } });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: js_undefined(), input: d, native: Native.Force { which: b } });
 }
 fn force_step(job: Job&, frame: Frame, b: Builtin) {
     let heap .= job.heap; let at = job.frames.len - 1; let d = frame.input; let n = node(heap, d.id());
@@ -940,8 +940,8 @@ fn force_step(job: Job&, frame: Frame, b: Builtin) {
     if frame.pc == 1 {
         let r = job.operands.pop();
         if n.kind == node_kind::Delay {
-            if !writable(job, d.id()) { image_write(job, Value.Undefined, "a delay's state"); return; }
-            node_mut(heap, d.id()).value = Value.Null; node_mut(heap, d.id()).namespace_value = r;
+            if !writable(job, d.id()) { image_write(job, js_undefined(), "a delay's state"); return; }
+            node_mut(heap, d.id()).value = js_null(); node_mut(heap, d.id()).namespace_value = r;
             finish_native(job, frame, r); return;
         }
         let h = job.handlers.len - 1;
@@ -998,12 +998,12 @@ fn force_call(job: Job&, at: i64, b: Builtin, f: Value) {
     if node(heap, f.id()).kind == node_kind::Builtin {
         let cb = builtin_of(heap, f.id());
         if native_builtin(cb) || effect_builtin(cb) || cb == Builtin.Mapv || cb == Builtin.MapSeq || cb == Builtin.Gensym { unsupported_step(job, b, "a host-effect or native-frame built-in as a delay's function"); return; }
-        let v = call_plain(job, f, Value.Null, []);
+        let v = call_plain(job, f, js_null(), []);
         if heap.fault == Fault.None { job.operands.push(v); }
         return;
     }
-    if is_bound(heap, f) { start_bound(job, f, Value.Null, [], job.operands.len); return; }
-    push_frame(job, f, Value.Null, [], false, job.operands.len);
+    if is_bound(heap, f) { start_bound(job, f, js_null(), [], job.operands.len); return; }
+    push_frame(job, f, js_null(), [], false, job.operands.len);
 }
 // What a claim settles with: an error of the realm by its type and
 // message, any other value as a cell stores it.

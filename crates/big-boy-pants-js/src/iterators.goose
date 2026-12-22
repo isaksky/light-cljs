@@ -98,10 +98,10 @@ fn new_cursor(job: Job&, source: Value, iteration: i64) -> Value {
 fn array_iterator(job: Job&, b: Builtin, receiver: Value) -> Value {
     let heap .= job.heap;
     let v = form_value(heap, receiver);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let o = to_object(job, v);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if job.root_receiver.is_object() && o == job.root_receiver { builtin_boundary(job, code(b), "the compiler roots object as the receiver"); return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if job.root_receiver.is_object() && o == job.root_receiver { builtin_boundary(job, code(b), "the compiler roots object as the receiver"); return js_undefined(); }
     if !convertible(heap, o) { return unsupported_step(job, b, "a light-cljs runtime value as the receiver"); }
     let iteration = if b == Builtin.ArrayPrototypeKeys { iteration::Keys } else if b == Builtin.ArrayPrototypeEntries { iteration::Entries } else { iteration::Values };
     return new_cursor(job, o, iteration);
@@ -117,7 +117,7 @@ fn start_iterator(job: Job&, b: Builtin, receiver: Value, base: i64) {
 }
 fn push_iterator_frame(job: Job&, b: Builtin, cursor: Value, source: Value) -> i64 {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return -1; }
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: job.operands.len, callee: Value.Undefined, receiver: source, input: cursor, native: Native.BuiltinIterator { which: b } });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: job.operands.len, callee: js_undefined(), receiver: source, input: cursor, native: Native.BuiltinIterator { which: b } });
     return job.frames.len - 1;
 }
 // One step of the frame at the top (see above), dispatched on its built-in.
@@ -167,7 +167,7 @@ fn array_iteration_step(job: Job&, at: i64, constants: i64) -> ArrayStep {
     let i: i64 = node(h, cursor.id()).length;
     if !a.is_undefined() && (!a.is_object() || node(h, a.id()).kind != node_kind::Array) { return ArrayStep.Miss; }
     if a.is_undefined() || i >= node(h, a.id()).length {
-        node_mut(h, cursor.id()).value = Value.Undefined;
+        node_mut(h, cursor.id()).value = js_undefined();
         job.operands.resize(base);
         return ArrayStep.Done;
     }
@@ -198,7 +198,7 @@ fn array_iteration_record(job: Job&, at: i64, constants: i64, base: i64) -> bool
         ops[at + 5].code != opcode::SetLocal { return false; }
     let key = h.constants[constants + ops[at + 2].arg];
     if !step_name(h, key, "next") || !step_name(h, h.constants[constants + ops[at + 4].arg], "iterator") { return false; }
-    let symbol = find_own(h, array_prototype_row(), Value.Symbol { s: well_known::Iterator });
+    let symbol = find_own(h, array_prototype_row(), symbol_value(well_known::Iterator));
     if !symbol.found || !symbol.value.is_object() || node(h, symbol.value.id()).kind != node_kind::Builtin ||
         !builtin_code_is(node(h, symbol.value.id()).function, Builtin.ArrayPrototypeValues) { return false; }
     let next = find_own(h, array_iterator_prototype_row(), key);
@@ -217,8 +217,8 @@ fn array_next(job: Job&, receiver: Value) {
     let heap .= job.heap; let b = Builtin.ArrayIteratorPrototypeNext;
     if !is_cursor(heap, receiver, false) { type_error(job, "not an Array Iterator"); return; }
     let source = node(heap, receiver.id()).value;
-    if source.is_undefined() { next_result(job, -1, Value.Undefined, true); return; }
-    if !writable(job, receiver.id()) { image_write(job, Value.Undefined, "an iterator's position"); return; }
+    if source.is_undefined() { next_result(job, -1, js_undefined(), true); return; }
+    if !writable(job, receiver.id()) { image_write(job, js_undefined(), "an iterator's position"); return; }
     let i: i64 = node(heap, receiver.id()).length;
     // An array's `length` is its own data property.
     if node(heap, source.id()).kind == node_kind::Array { let len: f64 = node(heap, source.id()).length; array_next_at(job, -1, receiver, source, i, len); return; }
@@ -232,7 +232,7 @@ fn array_next(job: Job&, receiver: Value) {
 // runs without one).
 fn array_next_at(job: Job&, at: i64, cursor: Value, source: Value, i: i64, len: f64) {
     let heap .= job.heap; let b = Builtin.ArrayIteratorPrototypeNext; let c = cursor.id();
-    if i >= len { node_mut(heap, c).value = Value.Undefined; next_result(job, at, Value.Undefined, true); return; }
+    if i >= len { node_mut(heap, c).value = js_undefined(); next_result(job, at, js_undefined(), true); return; }
     if i + 1 >= 4294967295 { unsupported_step(job, b, "an index past 2^32 - 2"); return; }
     node_mut(heap, c).length = (i + 1) as u32;
     if node(heap, c).function == iteration::Keys { next_result(job, at, number(i), false); return; }
@@ -278,7 +278,7 @@ fn start_string_iterator(job: Job&, receiver: Value) {
     if v.tag() <= value_tag::Null { type_error(job, "String.prototype[Symbol.iterator] called on null or undefined"); return; }
     if v.is_object() {
         if !convertible(heap, v) { unsupported_step(job, b, "ToString of a light-cljs runtime value"); return; }
-        if push_iterator_frame(job, b, Value.Undefined, Value.Undefined) >= 0 && push_operand(job, v) { start_convert(job, Hint.String, true, 1, 1); }
+        if push_iterator_frame(job, b, js_undefined(), js_undefined()) >= 0 && push_operand(job, v) { start_convert(job, Hint.String, true, 1, 1); }
         return;
     }
     let s = string_cursor(job, b, v);
@@ -287,7 +287,7 @@ fn start_string_iterator(job: Job&, receiver: Value) {
 // A cursor over ToString(v), v a primitive.
 fn string_cursor(job: Job&, b: Builtin, v: Value) -> Value {
     let s = primitive_string(job, b, v);
-    if job.heap.fault != Fault.None { return Value.Undefined; }
+    if job.heap.fault != Fault.None { return js_undefined(); }
     return new_cursor(job, s, iteration::CodePoints);
 }
 // The next code point as a string: a surrogate pair is one string of two
@@ -296,14 +296,14 @@ fn string_iterator_next(job: Job&, receiver: Value) -> Value {
     let heap .= job.heap;
     if !is_cursor(heap, receiver, true) { return type_error(job, "not a String Iterator"); }
     let c = receiver.id(); let s = node(heap, c).value;
-    if s.is_undefined() { return iter_result(job, Value.Undefined, true); }
-    if !writable(job, c) { image_write(job, Value.Undefined, "an iterator's position"); return Value.Undefined; }
+    if s.is_undefined() { return iter_result(job, js_undefined(), true); }
+    if !writable(job, c) { image_write(job, js_undefined(), "an iterator's position"); return js_undefined(); }
     let i: i64 = node(heap, c).length; let n = str_len(heap, s);
-    if i >= n { node_mut(heap, c).value = Value.Undefined; return iter_result(job, Value.Undefined, true); }
+    if i >= n { node_mut(heap, c).value = js_undefined(); return iter_result(job, js_undefined(), true); }
     let u = unit(heap, s, i);
     let pair = u >= 0xD800 && u <= 0xDBFF && i + 1 < n && unit(heap, s, i + 1) >= 0xDC00 && unit(heap, s, i + 1) <= 0xDFFF;
     let piece = if pair { string(heap, [u, unit(heap, s, i + 1)]) } else { string(heap, [u]) };
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     node_mut(heap, c).length = (i + (if pair { 2 } else { 1 })) as u32;
     return iter_result(job, piece, false);
 }

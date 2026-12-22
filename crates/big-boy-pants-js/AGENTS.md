@@ -47,10 +47,10 @@ See [README.md](README.md) for the layout.
   `form_op::CljCount`, `throw_kind::Uninitialized`, `constructor::Ordinary`,
   `well_known::ToPrimitive`, `operand::Target`, `count::Captures`,
   `flow::Branch`, and `constant::Symbol` for a GSP constant record's tag. Keep the frontend and loader in sync via that
-  registry and check the fixtures with `bb scripts/regenerate.bb --check`. Test a VM value's variant with the predicates
-  in `src/source_vm.goose` (`v.is_object()`, `v.is_string()`, `v.is_hole()`)
-  or a `match`; only ordered tests use `v.tag()`, against `value_tag::Null`
-  and its siblings, never a number. A form-graph (GFB2) node's tag is a
+  registry and check the fixtures with `bb scripts/regenerate.bb --check`.
+  Test a VM value's variant with the predicates in `src/value.goose`
+  (`v.is_object()`, `v.is_string()`, `v.is_hole()`) or `match v.parts()`.
+  Only ordered tests use `v.tag()`, against `value_tag::Null` and its siblings. A form-graph (GFB2) node's tag is a
   `form_tag::` name from `src/form_bridge.goose` (`form_tag::Keyword`,
   `form_tag::Cell`), which the compiler's encoder in
   `src/goose/compiler_bridge.rs` mirrors as `form_tag::KEYWORD` and a Rust

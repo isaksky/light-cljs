@@ -13,7 +13,7 @@ struct Key { arena: i64, slot: i64 }
 // Both formats store raw Node rows and must agree on their layout.
 struct Artifact {
     schema: i64             = snapshot::VERSION, base: i64 = 0, definition: i64 = 0, version: i64 = 1,
-    root:   source::Value   = source::Value.Undefined, keys: Key[] = [], nodes: source::Node[] = [],
+    root:   source::Value   = source::js_undefined(), keys: Key[] = [], nodes: source::Node[] = [],
     values: source::Value[] = [], units: u16[] = [], strings: source::Str[] = [], bytes: u8[] = [], sources: source::SourceRange[] = [], locations: source::Location[] = [],
 }
 struct Entry { key: Key, target: i64, start: i64, count: i64 }
@@ -53,7 +53,8 @@ fn edge<T>(a: const T&, n: source::Node, i: i64) -> source::Value {
     return match i { 0 => n.value, 1 => n.namespace_value, 2 => n.metadata(), _ => a.values[n.start + i - 3] };
 }
 fn valid_value(a: const Artifact&, v: source::Value) -> bool {
-    return match v { Empty, Symbol, BigInt, Accessor => false, String x => snapshot::range(x.s, 1, a.strings.len) && snapshot::range(a.strings[x.s].start, a.strings[x.s].len, a.units.len), Object o => snapshot::range(o.o, 1, a.nodes.len), _ => true };
+    if !v.valid_encoding() { return false; }
+    return match v.parts() { Empty, Symbol, BigInt, Accessor => false, String x => snapshot::range(x.s, 1, a.strings.len) && snapshot::range(a.strings[x.s].start, a.strings[x.s].len, a.units.len), Object o => snapshot::range(o.o, 1, a.nodes.len), _ => true };
 }
 fn shape(a: const Artifact&, n: source::Node, base: const snapshot::Snapshot&, c: Control&) -> bool {
     // A closure with own properties (light-cljs-805) is mutable like an
@@ -151,15 +152,15 @@ fn validate(a: const Artifact&, base: const snapshot::Snapshot&, c: Control&) ->
     if c.nodes - nodes_before != a.nodes.len { return reject(c, Error.Link); } return true;
 }
 fn export_value(heap: const source::Heap&, v: source::Value, ids: i64[>..]&, slots: i64[>..]&, units: u16[>..]&, strings: source::Str[>..]&, c: Control&) -> source::Value {
-    if v.tag() < value_tag::Undefined || v.tag() > value_tag::Object { reject(c, Error.Link); return source::Value.Undefined; }
+    if v.tag() < value_tag::Undefined || v.tag() > value_tag::Object { reject(c, Error.Link); return source::js_undefined(); }
     if v.is_object() {
         let id = v.id();
-        if !snapshot::range(id, 1, heap.nodes.len) { reject(c, Error.Link); return source::Value.Undefined; }
+        if !snapshot::range(id, 1, heap.nodes.len) { reject(c, Error.Link); return source::js_undefined(); }
         if ids[id] < 0 { ids[id] = slots.len; slots.push(id); } return source::object(ids[id]);
     } else if v.is_string() {
-        if !snapshot::range(v.sid(), 1, heap.strings.len) || !poll(c, source::str_len(heap, v)) { reject(c, Error.Link); return source::Value.Undefined; }
+        if !snapshot::range(v.sid(), 1, heap.strings.len) || !poll(c, source::str_len(heap, v)) { reject(c, Error.Link); return source::js_undefined(); }
         strings.push(source::Str { start: units.len as u32, len: source::str_len(heap, v) as u32 }); source::append_utf16(heap, v, units);
-        return source::Value.String { s: (strings.len - 1) as u32 };
+        return source::string_value((strings.len - 1) as u32);
     }
     return v;
 }
@@ -254,7 +255,7 @@ fn source_signature(bytes: const u8[:], r: source::SourceRange, out: u8[>..]&, c
     return signature_bytes([0], out, c) && signature_bytes(bytes[r.start..(r.start + r.count)], out, c);
 }
 fn relocated(v: source::Value, mapping: const i64[:], string_start: i64) -> source::Value {
-    return match v { Object o => source::object(mapping[o.o]), String x => source::Value.String { s: (x.s + string_start) as u32 }, _ => v };
+    return match v.parts() { Object o => source::object(mapping[o.o]), String x => source::string_value((x.s + string_start) as u32), _ => v };
 }
 // The base map is implicit and checked against both the frozen snapshot and
 // the destination. This examines one record's edges, never rewalks its DAG.
@@ -286,31 +287,31 @@ fn base_signature<T>(s: const T&, slot: i64, checkpoint: i64, out: u8[>..]&, c: 
 }
 fn import_graph(a: const Artifact&, base: const snapshot::Snapshot&, heap: source::Heap&, imports: Imports&, c: Control&) -> source::Value {
     let started = clock_ns(); defer { c.import_ns += clock_ns() - started; }
-    if !context(heap, base, imports, c) || !validate(a, base, c) { return source::Value.Undefined; }
+    if !context(heap, base, imports, c) || !validate(a, base, c) { return source::js_undefined(); }
     var delivery: u8[>..] = []; to_bytes([a], delivery);
     c.staged_bytes += footprint(a) + delivery.len;
-    if delivery.len > c.bytes || !poll(c, delivery.len) { reject(c, Error.Bytes); return source::Value.Undefined; }
+    if delivery.len > c.bytes || !poll(c, delivery.len) { reject(c, Error.Bytes); return source::js_undefined(); }
     for d in imports.definitions {
-        if !poll(c) { return source::Value.Undefined; }
+        if !poll(c) { return source::js_undefined(); }
         if d.id == a.definition {
-            if d.version != a.version || delivery != imports.deliveries[d.start..(d.start + d.count)] { reject(c, Error.Conflict); return source::Value.Undefined; } return d.root;
+            if d.version != a.version || delivery != imports.deliveries[d.start..(d.start + d.count)] { reject(c, Error.Conflict); return source::js_undefined(); } return d.root;
         }
     }
     var mapping: i64[>..] = []; var added: Entry[>..] = []; var signatures: u8[>..] = [];
     let empty: snapshot::Binding[] = []; let destination = snapshot::borrow(heap, empty, base.header.checkpoint);
     var new_nodes: i64 = 0;
     for k, i in a.keys {
-        if !poll(c) { return source::Value.Undefined; }
-        let start = signatures.len; if !signature(a, i, signatures, c) { return source::Value.Undefined; } var target: i64 = -1;
+        if !poll(c) { return source::js_undefined(); }
+        let start = signatures.len; if !signature(a, i, signatures, c) { return source::js_undefined(); } var target: i64 = -1;
         if k.arena == a.base {
             var expected_bytes: u8[>..] = []; var actual_bytes: u8[>..] = [];
-            if !base_signature(base, k.slot, a.base, expected_bytes, c) || !base_signature(destination, k.slot, a.base, actual_bytes, c) { return source::Value.Undefined; }
-            if expected_bytes != signatures[start..] || actual_bytes != expected_bytes { reject(c, Error.Conflict); return source::Value.Undefined; } target = k.slot;
+            if !base_signature(base, k.slot, a.base, expected_bytes, c) || !base_signature(destination, k.slot, a.base, actual_bytes, c) { return source::js_undefined(); }
+            if expected_bytes != signatures[start..] || actual_bytes != expected_bytes { reject(c, Error.Conflict); return source::js_undefined(); } target = k.slot;
         } else {
             for e in imports.entries {
-                if !poll(c) { return source::Value.Undefined; }
+                if !poll(c) { return source::js_undefined(); }
                 if e.key.arena == k.arena && e.key.slot == k.slot {
-                    if signatures[start..] != imports.signatures[e.start..(e.start + e.count)] { reject(c, Error.Conflict); return source::Value.Undefined; } target = e.target; break;
+                    if signatures[start..] != imports.signatures[e.start..(e.start + e.count)] { reject(c, Error.Conflict); return source::js_undefined(); } target = e.target; break;
                 }
             }
         }
@@ -319,10 +320,10 @@ fn import_graph(a: const Artifact&, base: const snapshot::Snapshot&, heap: sourc
     }
     // Each string takes its own canonical run (Latin-1 or UTF-16).
     var text: i64 = 0; for r in a.strings { text += r.len; }
-    if !source::nodes_fit(heap, new_nodes) || !source::values_fit(heap, a.values.len) || !source::units_fit(heap, text) || a.strings.len > heap.limits.units - (heap.strings.len - heap.image.strings) || a.bytes.len > 8388608 - heap.source_bytes.len || a.sources.len > 1048576 - heap.source_ranges.len || a.locations.len > 8388608 - heap.locations.len { reject(c, Error.Bytes); return source::Value.Undefined; }
-    if imports.entries.len + added.len > 100000 || imports.definitions.len >= 100000 || delivery.len > c.bytes - imports.deliveries.len || signatures.len > c.bytes - imports.signatures.len { reject(c, Error.Bytes); return source::Value.Undefined; }
+    if !source::nodes_fit(heap, new_nodes) || !source::values_fit(heap, a.values.len) || !source::units_fit(heap, text) || a.strings.len > heap.limits.units - (heap.strings.len - heap.image.strings) || a.bytes.len > 8388608 - heap.source_bytes.len || a.sources.len > 1048576 - heap.source_ranges.len || a.locations.len > 8388608 - heap.locations.len { reject(c, Error.Bytes); return source::js_undefined(); }
+    if imports.entries.len + added.len > 100000 || imports.definitions.len >= 100000 || delivery.len > c.bytes - imports.deliveries.len || signatures.len > c.bytes - imports.signatures.len { reject(c, Error.Bytes); return source::js_undefined(); }
     // Every string header copies its own run, shared units included.
-    if !poll(c, a.values.len + max(a.units.len, text) + a.bytes.len + a.sources.len + a.locations.len + a.nodes.len) { return source::Value.Undefined; }
+    if !poll(c, a.values.len + max(a.units.len, text) + a.bytes.len + a.sources.len + a.locations.len + a.nodes.len) { return source::js_undefined(); }
     let string_start = heap.strings.len; let value_start = heap.values.len; let source_start = heap.source_ranges.len; let location_start = heap.locations.len;
     // Commit: all validation, comparison, budgets and link resolution finished;
     // the preflight above reserved every row, so no allocation below fails.

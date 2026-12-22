@@ -72,7 +72,7 @@ fn private_storage(heap: Heap&, v: Value) -> i64 {
     let name = node(heap, v.id()).metadata();
     let row = allocate(heap, Node { kind: node_kind::PrivateElements });
     if !row.is_object() { return -1; }
-    if name.is_symbol() && !dict_append(heap, row.id(), Property { key: name, value: Value.Undefined, attrs: attr_writable() }) { return -1; }
+    if name.is_symbol() && !dict_append(heap, row.id(), Property { key: name, value: js_undefined(), attrs: attr_writable() }) { return -1; }
     node_mut(heap, v.id()).meta_link = compact_link(row);
     return row.id();
 }
@@ -82,7 +82,7 @@ fn private_find(heap: Heap&, v: Value, name: Value) -> i64, Property {
     if v.is_object() {
         let inline_name = node(heap, v.id()).metadata();
         if inline_name.is_symbol() {
-            if charge(heap) && inline_name == name { return 0, Property { key: name, value: Value.Undefined, attrs: attr_writable() }; }
+            if charge(heap) && inline_name == name { return 0, Property { key: name, value: js_undefined(), attrs: attr_writable() }; }
             return -1, Property {};
         }
     }
@@ -144,7 +144,7 @@ fn put_private(job: Job&) {
         return;
     }
     if p.attrs & attr_writable() == 0 { private_error(job); return; }
-    if !writable(job, object.id()) { image_write(job, Value.Undefined, "a private field"); return; }
+    if !writable(job, object.id()) { image_write(job, js_undefined(), "a private field"); return; }
     if !value.is_undefined() || !node(heap, object.id()).metadata().is_symbol() {
         let row = private_storage(heap, object);
         if row < 0 { return; }
@@ -176,7 +176,7 @@ fn define_private(job: Job&, op: i64) {
     let value = job.operands.pop(); let name = job.operands.pop(); let object = job.operands[job.operands.len - 1];
     if !private_name(job, name) || !valid(heap, object) || !valid(heap, value) { return; }
     if !object.is_object() || !private_holder(node(heap, object.id()).kind) { private_error(job); return; }
-    if !writable(job, object.id()) { image_write(job, Value.Undefined, "a private field"); return; }
+    if !writable(job, object.id()) { image_write(job, js_undefined(), "a private field"); return; }
     let getter = op == opcode::DefinePrivateGetter; let setter = op == opcode::DefinePrivateSetter;
     let i, p = private_find(heap, object, name);
     if heap.fault != Fault.None { return; }
@@ -187,7 +187,7 @@ fn define_private(job: Job&, op: i64) {
         if is_accessor(p.value) && (getter && old.get.is_undefined() || setter && old.set.is_undefined()) {
             let a = add_accessor(heap, if getter { Pair { get: value, set: old.set } } else { Pair { get: old.get, set: value } });
             if a < 0 { return; }
-            var q = p; q.value = Value.Accessor { a: a as u32 }; set_dict_at(heap, private_row(heap, object), i, q);
+            var q = p; q.value = accessor_value(a as u32); set_dict_at(heap, private_row(heap, object), i, q);
             return;
         }
         type_error(job, "private member already initialized");
@@ -197,7 +197,7 @@ fn define_private(job: Job&, op: i64) {
     if getter || setter {
         let a = add_accessor(heap, if getter { Pair { get: value } } else { Pair { set: value } });
         if a < 0 { return; }
-        record.value = Value.Accessor { a: a as u32 };
+        record.value = accessor_value(a as u32);
     }
     if job.inline_calls && op == opcode::DefinePrivateField && value.is_undefined() && node(heap, object.id()).metadata().is_undefined() {
         node_mut(heap, object.id()).meta_link = compact_link(name);

@@ -161,7 +161,7 @@ fn symbols_native(b: Builtin) -> bool {
 // String method b's well-known symbol and the realm's method under it.
 fn dispatch_symbol(b: Builtin) -> Value {
     let s = if b == Builtin.StringPrototypeMatch { well_known::Match } else if b == Builtin.StringPrototypeMatchAll { well_known::MatchAll } else { well_known::Search };
-    return Value.Symbol { s: s as u32 };
+    return symbol_value(s as u32);
 }
 fn dispatch_method(b: Builtin) -> Builtin { return if b == Builtin.StringPrototypeMatch { Builtin.RegExpPrototypeMatch } else if b == Builtin.StringPrototypeMatchAll { Builtin.RegExpPrototypeMatchAll } else { Builtin.RegExpPrototypeSearch }; }
 // Whether v is a RegExp String Iterator.
@@ -196,7 +196,7 @@ fn start_dispatch(job: Job&, b: Builtin, o: Value, regexp: Value, base: i64) {
     if o.tag() <= value_tag::Null { type_error(job, if b == Builtin.StringPrototypeMatch { "String.prototype.match called on null or undefined" } else if b == Builtin.StringPrototypeMatchAll { "String.prototype.matchAll called on null or undefined" } else { "String.prototype.search called on null or undefined" }); return; }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: dispatch_pc::Method, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: o, input: regexp, native: Native.RegExp { which: b } });
+    job.frames.push(Frame { function: -1, pc: dispatch_pc::Method, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: o, input: regexp, native: Native.RegExp { which: b } });
     let at = job.frames.len - 1;
     if regexp.tag() <= value_tag::Null { job.frames[at].pc = dispatch_pc::Text; push_operand(job, o); }
     else if b == Builtin.StringPrototypeMatchAll && regexp.is_object() { job.frames[at].pc = dispatch_pc::Match; start_is_regexp(job, b, regexp); }
@@ -227,7 +227,7 @@ fn dispatch_phase(job: Job&, at: i64, b: Builtin) -> bool {
             let m = form_value(heap, job.operands.pop());
             if m.tag() <= value_tag::Null { job.frames[at].pc = dispatch_pc::Text; push_operand(job, f.receiver); return false; }
             if !is_callable(heap, m) { dispatch_not_callable(job, b); return true; }
-            if f.input.is_object() && builtin_is(heap, m, dispatch_method(b)) { symbol_takeover(job, at, dispatch_method(b), f.input, f.receiver, Value.Undefined); return true; }
+            if f.input.is_object() && builtin_is(heap, m, dispatch_method(b)) { symbol_takeover(job, at, dispatch_method(b), f.input, f.receiver, js_undefined()); return true; }
             job.frames[at].pc = dispatch_pc::Delegate;
             call_accessor(job, m, f.input, [f.receiver]);
         },
@@ -236,7 +236,7 @@ fn dispatch_phase(job: Job&, at: i64, b: Builtin) -> bool {
             let ready, s = regexp_text(job, b);
             if !ready || heap.fault != Fault.None { return true; }
             job.frames[at].receiver = s; job.frames[at].pc = dispatch_pc::Created;
-            let flags = if b == Builtin.StringPrototypeMatchAll { key_named(heap, "g") } else { Value.Undefined };
+            let flags = if b == Builtin.StringPrototypeMatchAll { key_named(heap, "g") } else { js_undefined() };
             if heap.fault != Fault.None || !push_operand(job, object(regexp_row())) || !push_operand(job, f.input) || !push_operand(job, flags) { return true; }
             construct(job, 2);
         },
@@ -251,7 +251,7 @@ fn dispatch_phase(job: Job&, at: i64, b: Builtin) -> bool {
             let m = form_value(heap, job.operands.pop());
             if !f.callee.is_object() || !f.receiver.is_string() { heap.fault = Fault.InvalidState; return true; }
             if !is_callable(heap, m) { dispatch_not_callable(job, b); return true; }
-            if builtin_is(heap, m, dispatch_method(b)) { symbol_takeover(job, at, dispatch_method(b), f.callee, f.receiver, Value.Undefined); return true; }
+            if builtin_is(heap, m, dispatch_method(b)) { symbol_takeover(job, at, dispatch_method(b), f.callee, f.receiver, js_undefined()); return true; }
             job.frames[at].pc = dispatch_pc::Delegate;
             call_accessor(job, m, f.callee, [f.receiver]);
         },
@@ -288,7 +288,7 @@ fn symbol_frame(job: Job&, b: Builtin, rx: Value, input: Value, callee: Value, b
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return -1; }
     job.operands.resize(base);
     job.frames.push(Frame { function: -1, pc: sym_pc::Input, local_base: job.locals.len, operand_base: base, callee: callee, receiver: rx, input: input, output: number(0), native: Native.RegExp { which: b } });
-    for r in sym_registers() { if !push_operand(job, if r >= sym_reg::P { number(0) } else { Value.Undefined }) { return -1; } }
+    for r in sym_registers() { if !push_operand(job, if r >= sym_reg::P { number(0) } else { js_undefined() }) { return -1; } }
     return job.frames.len - 1;
 }
 // Register r of the frame at `at`, a value.
@@ -348,7 +348,7 @@ fn symbol_phase(job: Job&, at: i64, b: Builtin) -> bool {
             if c.is_undefined() { sym_put(job, at, sym_reg::Out, object(regexp_row())); sym_ask_flags(job, at, b); return false; }
             if !c.is_object() { type_error(job, "RegExp constructor is not an object"); return true; }
             job.frames[at].pc = sym_pc::Species;
-            get_key(job, b, c, Value.Symbol { s: well_known::Species });
+            get_key(job, b, c, symbol_value(well_known::Species));
         },
         sym_pc::Species => {
             let c = form_value(heap, job.operands.pop());
@@ -381,7 +381,7 @@ fn symbol_phase(job: Job&, at: i64, b: Builtin) -> bool {
                 given = concat_pieces(job, [flags, y]);
                 if heap.fault != Fault.None { return true; }
             }
-            sym_put(job, at, sym_reg::Out, Value.Undefined);
+            sym_put(job, at, sym_reg::Out, js_undefined());
             job.frames[at].pc = sym_pc::Created;
             if !push_operand(job, c) || !push_operand(job, rx) || !push_operand(job, given) { return true; }
             construct(job, 2);
@@ -531,7 +531,7 @@ fn exec_result(job: Job&, at: i64, b: Builtin, r: Value) -> bool {
     let global = f.index & symbol_flag::Global != 0;
     match b {
         RegExpPrototypeMatch => {
-            if r.is_null() { sym_answer(job, at, if global && f.argument_count > 0 { sym_get(job, at, sym_reg::Out) } else { Value.Null }); return true; }
+            if r.is_null() { sym_answer(job, at, if global && f.argument_count > 0 { sym_get(job, at, sym_reg::Out) } else { js_null() }); return true; }
             if !global { sym_answer(job, at, r); return true; }
             sym_ask_text(job, at, b, r);
         },
@@ -559,7 +559,7 @@ fn exec_result(job: Job&, at: i64, b: Builtin, r: Value) -> bool {
             ask_last_index(job, b, f.receiver);
         },
         RegExpStringIteratorPrototypeNext => {
-            if r.is_null() { next_answer(job, at, Value.Undefined, true); return true; }
+            if r.is_null() { next_answer(job, at, js_undefined(), true); return true; }
             if !global { next_answer(job, at, r, false); return true; }
             sym_put(job, at, sym_reg::Result, r);
             sym_ask_text(job, at, b, r);
@@ -635,11 +635,11 @@ fn start_next(job: Job&, c: Value, base: i64) {
     if !regexp_string_cursor(heap, c) { type_error(job, "next requires a RegExp String Iterator"); return; }
     let n = node(heap, c.id());
     if n.value.is_undefined() {
-        let r = iter_result(job, Value.Undefined, true);
+        let r = iter_result(job, js_undefined(), true);
         if heap.fault == Fault.None { job.operands.resize(base); deliver(job, r); }
         return;
     }
-    if !writable(job, c.id()) { image_write(job, Value.Undefined, "an iterator's position"); return; }
+    if !writable(job, c.id()) { image_write(job, js_undefined(), "an iterator's position"); return; }
     if !n.value.is_object() || !n.namespace_value.is_string() || n.length > (symbol_flag::Global | symbol_flag::Unicode) { heap.fault = Fault.InvalidState; return; }
     let at = symbol_frame(job, b, n.value, n.namespace_value, c, base);
     if at < 0 { return; }
@@ -652,8 +652,8 @@ fn next_answer(job: Job&, at: i64, v: Value, done: bool) {
     let heap .= job.heap; let f = job.frames[at];
     if !regexp_string_cursor(heap, f.callee) { heap.fault = Fault.InvalidState; return; }
     if done || f.index & symbol_flag::Global == 0 {
-        if !writable(job, f.callee.id()) { image_write(job, Value.Undefined, "an iterator's position"); return; }
-        node_mut(heap, f.callee.id()).value = Value.Undefined; node_mut(heap, f.callee.id()).namespace_value = Value.Null;
+        if !writable(job, f.callee.id()) { image_write(job, js_undefined(), "an iterator's position"); return; }
+        node_mut(heap, f.callee.id()).value = js_undefined(); node_mut(heap, f.callee.id()).namespace_value = js_null();
     }
     let r = iter_result(job, v, done);
     sym_answer(job, at, r);

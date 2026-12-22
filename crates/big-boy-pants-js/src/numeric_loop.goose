@@ -42,7 +42,7 @@ root struct LoopCache {
     // bindings and shapes before interpreting a warm-up iteration.
     entries: i64[64] = [-1; 64],
 }
-struct LoopReg { kind: LoopType, object: Value = Value.Undefined }
+struct LoopReg { kind: LoopType, object: Value = js_undefined() }
 struct Recorder {
     slots: i64[..128]     = [], initial: i64[..128] = [], stack: i64[..128] = [],
     types: LoopReg[..128] = [], arrays: i64[..8] = [],
@@ -64,7 +64,7 @@ fn prepare_loop(cache: LoopCache&) {
     r.slots.clear(); r.initial.clear(); r.stack.clear(); r.types.clear(); r.arrays.clear();
 }
 
-fn loop_reg(t: NumericTrace&, r: Recorder&, n: f64, kind: LoopType = LoopType.Number, object: Value = Value.Undefined) -> i64 {
+fn loop_reg(t: NumericTrace&, r: Recorder&, n: f64, kind: LoopType = LoopType.Number, object: Value = js_undefined()) -> i64 {
     let i = t.regs.len;
     r.types.push(LoopReg { kind: kind, object: object });
     t.regs.push(n);

@@ -17,7 +17,7 @@ struct ScalarResult {
     args: Value[..4] = [], value: Value, depth: i64, stack: i64,
 }
 root struct CallMemo {
-    active: bool = false, target: Value = Value.Undefined,
+    active: bool = false, target: Value = js_undefined(),
     floor:  i64  = 0, blocked: i64 = -1, rows: ScalarResult[>..] = [],
 }
 
@@ -83,15 +83,15 @@ fn reuse_call(m: CallMemo&, job: const Job&, top: i64, f: const Function&) -> Va
     if !m.active {
         if top == 0 || frame.function == m.blocked || job.frames[top - 1].callee != frame.callee ||
           job.heap.limits.steps != 0x7fffffffffffffff || job.heap.limits.work != 0x7fffffffffffffff ||
-          job.protected_nodes != 0 || frame.argument_count > 4 { return Value.Empty; }
+          job.protected_nodes != 0 || frame.argument_count > 4 { return js_hole(); }
         let args = frame.local_base + f.locals;
-        for i in frame.argument_count { if !scalar_input(job.locals[args + i]) { return Value.Empty; } }
+        for i in frame.argument_count { if !scalar_input(job.locals[args + i]) { return js_hole(); } }
         m.active = true; m.floor = top; m.target = frame.callee; m.rows.clear();
     }
     if f.generator || f.asynchronous || !frame.input.is_undefined() {
-        m.active = false; return Value.Empty;
+        m.active = false; return js_hole();
     }
-    if frame.callee != m.target || frame.argument_count > 4 { return Value.Empty; }
+    if frame.callee != m.target || frame.argument_count > 4 { return js_hole(); }
     let args = frame.local_base + f.locals;
     let space = job.locals.len + job.operands.len;
     var i = m.rows.len;
@@ -102,7 +102,7 @@ fn reuse_call(m: CallMemo&, job: const Job&, top: i64, f: const Function&) -> Va
         for a, j in hit.args { if !same_bits(job.locals[args + j], a) { equal = false; break; } }
         if equal { return hit.value; }
     }
-    return Value.Empty;
+    return js_hole();
 }
 fn remember_result(m: CallMemo&, job: const Job&, top: i64, f: const Function&, result: Value) {
     if top < m.floor { m.active = false; return; }

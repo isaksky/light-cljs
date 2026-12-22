@@ -295,14 +295,19 @@ opcodes, so its path does not change.
 
 ## Decision 2: values and objects
 
-**Decision.** A JavaScript value is a fixed-mode enum of 9 bytes:
+**Current representation.** A JavaScript value occupies one 64-bit word.
+[The value module](../src/value.goose) stores a number's IEEE bits directly.
+It reserves high words above the encoding of negative infinity for
+non-numeric variants. For example, an object stores a tag in the upper
+32 bits and its heap row in the lower 32. If a numeric NaN has a reserved
+prefix, the number constructor substitutes a quiet NaN. Reading such a
+number through a typed array leaves the underlying bytes intact.
 
-```goose
-type ObjId = u32;   // a plain row ID (light-cljs-797); and StrId, SymId ...
-enum Value { Undefined, Null, Bool { v: bool }, Number { v: f64 },
-             String { s: StrId }, Symbol { s: SymId }, BigInt { b: BigId },
-             Object { o: ObjId }, Empty }   // Empty: holes and TDZ, never escapes
-```
+Use the predicates for single-variant checks and `match v.parts()` for
+destructuring. Word equality distinguishes signed zeros and can equate
+NaNs. Use the appropriate JavaScript comparison for observable behavior.
+Snapshot version 14 and the artifact reader validate the encoding before
+following row links. The original proposal below used a nine-byte enum.
 
 The heap is a set of flat tables in the thread program that runs the job,
 linked only by plain `u32` row IDs (amended below):
@@ -335,7 +340,7 @@ linked only by plain `u32` row IDs (amended below):
 A closure is data: a function object whose kind payload is the function ID
 and its environment (rule 4). Object identity is the `ObjId`.
 
-**How it follows the rules.** Values are a compact fixed-mode enum (rule 3);
+**How the proposal follows the rules.** Values have a fixed size (rule 3),
 links are validated index types, position independent because they count
 from their table's start (rule 2); every table is flat, so the image crosses
 workers by copy (rule 6). Object kinds dispatch by `match` on the kind enum
@@ -858,8 +863,8 @@ drops the run. *Why one run of values and no index table:* the index is
 table rows, as decision 3 asks, but a table of its own would add a table to
 the heap, its tops, limits, margins, snapshot ends and version, truncation,
 extension, publication checks and reclamation slide; slots in the value
-table get all of that from the run's owner (`has_values`), at 9 bytes a
-slot rather than 4. Snapshot validation (`collection_holes`) checks the
+table get all of that from the run's owner (`has_values`), at 8 bytes per
+slot (a separate table would use 4). Snapshot validation (`collection_holes`) checks the
 layout, tombstones and canonical keys, that every index slot names a used
 entry at most once and every live entry is indexed, and that each live
 entry's probe from its key's hash reaches it with no equal key before it
@@ -1107,7 +1112,7 @@ before it), not a table of its own, so the node table's limit, truncation,
 snapshot copy and reclamation cover it. A `Value.Symbol` payload below
 `symbol_floor()` (64) is still a well-known symbol's index, the same in
 every program and taking no row; one at or above it is the floor plus the
-symbol's node row. Values stay the 9-byte enum; `===`, `Object.is`,
+symbol's node row. `===`, `Object.is`,
 SameValueZero and property keys (shapes and records compare key words)
 compare the payload, so a symbol is its own identity and no comparison
 path changed. The Symbol.for registry is a chain through the registered
@@ -1275,10 +1280,10 @@ or a lazy closure whose `metadata` edge reaches a node kind no image
 accepts), and a method using a private name captures a symbol row
 (`symbol-unshareable`).
 
-**Evidence.** Probe P4 measures the value enum at 9 bytes (three values, 27
-bytes); today's `source::Value` is 40. The probe interpreter (P7) runs the
+**Original evidence.** Probe P4 measured the proposed value enum at 9 bytes
+(three values, 27 bytes). The VM at the time used 40 bytes per value. The probe interpreter (P7) runs the
 real exported bytecode with this model; its map benchmark result is in
-decision 5. Today's VM needs 1,073 nanoseconds an element on the same
+decision 5. That VM needed 1,073 nanoseconds an element on the same
 benchmark at 100 elements, because every element access builds a decimal key
 string and walks the object's property list (38,419 string units and 10,101
 property records for one 100 by 100 run).
@@ -1289,9 +1294,9 @@ straight-line code but rejected by the checker in interpreter-shaped code
 (fact 2), and a fixed-mode value cannot hold them. *Plain `u32` or `i64`
 indices into job-local root structs*: truncatable, but unchecked by the type
 system, the raw-ID heap the user ruled out. *Plain 8-byte references*: not
-position independent, so snapshots would need relocation. *NaN-boxing or a
-separate small-integer tag*: the enum is 9 bytes whatever the number payload,
-and Goose has no unions to box into.
+position independent, so snapshots would need relocation. *Small-integer tag*. The proposed enum took 9 bytes
+whatever the number payload. The current implementation uses a `u64` and
+bit conversions for NaN boxing without a union.
 
 ## Decision 3: memory
 

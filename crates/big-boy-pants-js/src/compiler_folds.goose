@@ -7,12 +7,12 @@ import .realm;
 namespace source;
 
 struct FoldKeys {
-    mapper:      Value = Value.Empty, filter: Value = Value.Empty, inc: Value = Value.Empty,
-    dec:         Value = Value.Empty, identity: Value = Value.Empty, odd: Value = Value.Empty,
-    even:        Value = Value.Empty, zero: Value = Value.Empty, positive: Value = Value.Empty,
-    negative:    Value = Value.Empty, integer: Value = Value.Empty, numeric: Value = Value.Empty,
-    fn_name:     Value = Value.Empty, nan: Value = Value.Empty, parse_int: Value = Value.Empty,
-    parse_float: Value = Value.Empty,
+    mapper:      Value = js_hole(), filter: Value = js_hole(), inc: Value = js_hole(),
+    dec:         Value = js_hole(), identity: Value = js_hole(), odd: Value = js_hole(),
+    even:        Value = js_hole(), zero: Value = js_hole(), positive: Value = js_hole(),
+    negative:    Value = js_hole(), integer: Value = js_hole(), numeric: Value = js_hole(),
+    fn_name:     Value = js_hole(), nan: Value = js_hole(), parse_int: Value = js_hole(),
+    parse_float: Value = js_hole(),
 }
 fn fold_keys(h: Heap&, t: Value) -> FoldKeys {
     return FoldKeys {
@@ -59,23 +59,23 @@ fn fold_step(h: Heap&, stage: Value) -> FoldStep {
 // A late guard miss has no observable effects. Unbounded loops, empty
 // reductions and calls to the reducer's zero arity stay in the VM.
 fn fold_range(job: Job&, args: const Value[:]) -> Value {
-    if args.len != 7 || !args[1].is_object() || !args[5].is_number() || !args[6].is_number() { return Value.Empty; }
+    if args.len != 7 || !args[1].is_object() || !args[5].is_number() || !args[6].is_number() { return js_hole(); }
     let h .= job.heap; let k .= h.intrinsic_keys; let c .= k.chunks; let f .= k.folds;
     let stages = args[1]; let a .= node(h, stages.id()); let depth: i64 = a.length;
     var count = number_index(args[4]);
     if a.kind != node_kind::Array || a.initialized || depth < 1 || depth > 32 || count < 1 || count * depth > 4194304 ||
-        !builtin_slot(h, data_slot(h, args[0], k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+        !builtin_slot(h, data_slot(h, args[0], k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
     let rf = data_slot(h, args[0], k.vectors.arity_two);
     if !rf.is_object() || (rf != c.sum && rf != c.difference && rf != c.product && rf != c.quotient) ||
-        lexical_entry(job, f.nan).found || lexical_entry(job, f.parse_int).found || lexical_entry(job, f.parse_float).found { return Value.Empty; }
+        lexical_entry(job, f.nan).found || lexical_entry(job, f.parse_int).found || lexical_entry(job, f.parse_float).found { return js_hole(); }
     var steps: FoldStep[32] = [FoldStep.Unknown; 32];
     for i in depth {
         let op = fold_step(h, dense_slot(h, stages, depth - 1 - i));
-        if op == FoldStep.Unknown { return Value.Empty; }
+        if op == FoldStep.Unknown { return js_hole(); }
         steps[i] = op;
     }
     var have = args[3] == boolean(true);
-    if have && !args[2].is_number() { return Value.Empty; }
+    if have && !args[2].is_number() { return js_hole(); }
     var result = if have { args[2].num() } else { 0.0 };
     var start = args[5].num(); let stride = args[6].num();
     while count > 0 {
@@ -84,7 +84,7 @@ fn fold_range(job: Job&, args: const Value[:]) -> Value {
             var x = start + i * stride;
             var keep = true;
             for step in steps[0..depth] {
-                if !safe_integer(x) { return Value.Empty; }
+                if !safe_integer(x) { return js_hole(); }
                 match step {
                     Keep => {},
                     Inc => { x += 1.0; },
@@ -94,7 +94,7 @@ fn fold_range(job: Job&, args: const Value[:]) -> Value {
                     Positive => { keep = x > 0; },
                     Negative => { keep = x < 0; },
                     Zero => { keep = x == 0; },
-                    Unknown => { return Value.Empty; },
+                    Unknown => { return js_hole(); },
                 }
                 if !keep { break; }
             }
@@ -107,5 +107,5 @@ fn fold_range(job: Job&, args: const Value[:]) -> Value {
         }
         start += size * stride; count -= size;
     }
-    return if have { number(result) } else { Value.Empty };
+    return if have { number(result) } else { js_hole() };
 }

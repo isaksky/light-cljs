@@ -50,7 +50,7 @@ thread_fn join_order(base: snapshot::Snapshot, a: artifact::Artifact, b: artifac
     {
         var code = source::Code {}; var heap = source::Heap { code: code }; var roots: snapshot::Binding[>..] = []; restored(base, code, heap, roots);
         var imports = artifact::Imports { base: base.header.checkpoint, session: heap.identity };
-        var ca = artifact::Control {}; var cb = artifact::Control {}; var left = source::Value.Undefined; var right = source::Value.Undefined;
+        var ca = artifact::Control {}; var cb = artifact::Control {}; var left = source::js_undefined(); var right = source::js_undefined();
         if reverse == 0 { left = artifact::import_graph(a, base, heap, imports, ca); right = artifact::import_graph(b, base, heap, imports, cb); }
         else { right = artifact::import_graph(b, base, heap, imports, cb); left = artifact::import_graph(a, base, heap, imports, ca); }
         assert(ca.error == artifact::Error.None && cb.error == artifact::Error.None && left.id() != right.id());
@@ -105,7 +105,7 @@ thread_fn diamond_order(base: snapshot::Snapshot, a: artifact::Artifact, left: a
     {
         var code = source::Code {}; var heap = source::Heap { code: code }; var roots: snapshot::Binding[>..] = []; restored(base, code, heap, roots);
         var imports = artifact::Imports { base: base.header.checkpoint, session: heap.identity };
-        var lc = artifact::Control {}; var rc = artifact::Control {}; var l = source::Value.Undefined; var r = source::Value.Undefined;
+        var lc = artifact::Control {}; var rc = artifact::Control {}; var l = source::js_undefined(); var r = source::js_undefined();
         if reverse == 0 { l = artifact::import_graph(left, base, heap, imports, lc); r = artifact::import_graph(right, base, heap, imports, rc); }
         else { r = artifact::import_graph(right, base, heap, imports, rc); l = artifact::import_graph(left, base, heap, imports, lc); }
         assert(lc.error == artifact::Error.None && rc.error == artifact::Error.None && l.id() != r.id());
@@ -190,7 +190,7 @@ thread_fn invalid(base: snapshot::Snapshot, a: artifact::Artifact) {
     {
         let target = source::closure(heap, roots[4].value.num() as i64, [source::number(1)]);
         let at = source::add_values(heap, [source::number(2)]); assert(at >= 0);
-        let bound = source::allocate(heap, source::Node { kind: node_kind::BoundFunction, start: at as u32, count: 1, value: target, namespace_value: source::Value.Undefined });
+        let bound = source::allocate(heap, source::Node { kind: node_kind::BoundFunction, start: at as u32, count: 1, value: target, namespace_value: source::js_undefined() });
         assert(source::add_own(heap, bound.id(), source::key_named(heap, "length"), source::number(0), source::attr_configurable()));
         assert(source::add_own(heap, bound.id(), source::key_named(heap, "name"), source::text(heap, "bound "), source::attr_configurable()));
         let definitions = imports.definitions.len; let before = state(heap, imports);
@@ -202,7 +202,7 @@ thread_fn invalid(base: snapshot::Snapshot, a: artifact::Artifact) {
     }
     // An arguments object (light-cljs-854), directly and inside a vector.
     {
-        let args = source::new_arguments(heap, [source::number(1)], source::Value.Undefined, false);
+        let args = source::new_arguments(heap, [source::number(1)], source::js_undefined(), false);
         let definitions = imports.definitions.len; let before = state(heap, imports);
         var direct = artifact::Control {}; let none = artifact::export_graph(heap, base, imports, args, 38, 1, direct);
         assert(direct.error == artifact::Error.Mutable && direct.path.len == 1 && none.nodes.len == 0 && imports.definitions.len == definitions && state(heap, imports) == before);
@@ -302,7 +302,7 @@ thread_fn scalars(base: snapshot::Snapshot) {
     defer { heap_program::finish(); }
     var code = source::Code {}; var heap = source::Heap { code: code }; var roots: snapshot::Binding[>..] = []; restored(base, code, heap, roots);
     var imports = artifact::Imports { base: base.header.checkpoint, session: heap.identity };
-    let values: source::Value[] = [source::Value.Undefined, source::nil(), source::boolean(true), source::number(-0.0), source::number(0.0 / 0.0), source::text(heap, "unicode 😀")];
+    let values: source::Value[] = [source::js_undefined(), source::nil(), source::boolean(true), source::number(-0.0), source::number(0.0 / 0.0), source::text(heap, "unicode 😀")];
     for v, i in values {
         var ec = artifact::Control {}; let a = artifact::export_graph(heap, base, imports, v, 100 + i, 1, ec); assert(ec.error == artifact::Error.None && a.nodes.len == 0);
         var ic = artifact::Control {}; let got = artifact::import_graph(a, base, heap, imports, ic); assert(ic.error == artifact::Error.None && ic.copied_nodes == 0);
@@ -369,7 +369,7 @@ thread_fn signature_budgets(base: snapshot::Snapshot) {
     // Compact input shares one UTF16 range across every vector element.
     // Its exact signature expands that range each time, beyond payload size.
     var units:  u16[>..]           = []; units.resize(256, 'x');
-    var values: source::Value[>..] = []; values.resize(16, source::Value.String { s: 0 });
+    var values: source::Value[>..] = []; values.resize(16, source::string_value(0));
     let strings: source::Str[]         = [source::Str { start: 0, len: units.len as u32 }];
     let nodes:   source::Node[]        = [source::sourced(source::Node { kind: node_kind::Vector, count: values.len as u32 }, -1, 0)];
     let keys:    artifact::Key[]       = [artifact::Key { arena: source::reserve_identity(), slot: 0 }];

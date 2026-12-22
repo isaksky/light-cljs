@@ -213,7 +213,7 @@ thread_fn number_bits() {
     var heap = source::Heap { code: code }; assert(source::initialize(heap)); var roots: source::Value[>..] = []; var c = bridge::Control {}; assert(bridge::import_graph(heap, g, roots, c));
     var out = bridge::Graph {}; assert(bridge::export_graph(heap, roots, out, c)); var bytes: u8[>..] = []; assert(bridge::encode(out, bytes, c)); var restored = bridge::Graph {}; assert(bridge::decode(restored, bytes, c));
     for i in 4 { assert(to_bytes([g.nodes[i].number]) == to_bytes([restored.nodes[restored.roots[i]].number])); }
-    assert(source::form_equal(heap, source::nil(), source::Value.Undefined));
+    assert(source::form_equal(heap, source::nil(), source::js_undefined()));
     assert(source::form_equal(heap, source::number(-0.0), source::number(0.0)));
     assert(!source::form_equal(heap, source::number(0.0 / 0.0), source::number(0.0 / 0.0)));
     assert(source::form_equal(heap, roots[1], roots[1]));
@@ -1161,7 +1161,7 @@ thread_fn seal_operations() {
     let o = source::allocate(heap, source::Node { kind: node_kind::Object });
     let vector = source::form_collection(heap, node_kind::Vector, [source::number(1)]);
     let error = source::allocate(heap, source::Node { kind: node_kind::Error });
-    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, value: source::number(1), length: binding_mode::Sealable });
+    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, length: binding_mode::Sealable, initialized: true, value: source::number(1) });
     let intrinsic = source::object(source::array_prototype_row());
     assert(heap.fault == source::Fault.None);
     assert(source::job_form_op(job, form_op::Seal, o).id() == o.id() && source::node(heap, o.id()).non_extensible && heap.fault == source::Fault.None);
@@ -1185,7 +1185,7 @@ thread_fn struct_hash_budget() {
     let name = source::text(heap, long[..]); let field = source::text(heap, long[..]);
     let fields = source::form_collection(heap, node_kind::Vector, [field]);
     let t = source::struct_type(heap, [name, fields, source::boolean(true), source::nil()], false);
-    let r = source::make_struct(heap, t, [source::number(1)], source::Value.Undefined, source::nil());
+    let r = source::make_struct(heap, t, [source::number(1)], source::js_undefined(), source::nil());
     assert(heap.fault == source::Fault.None);
     let start = heap.work;
     let h, ok = source::form_hash(heap, r);

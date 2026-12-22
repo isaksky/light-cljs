@@ -33,13 +33,13 @@ fn start_async_resume(job: Job&, b: Builtin, g: Value, value: Value, base: i64) 
         if h.fault == Fault.None { settle_promise(job, p.id(), e, true); deliver(job, p); }
         return;
     }
-    if !writable(job, g.id()) { image_write(job, Value.Undefined, "an async generator's queue"); return; }
+    if !writable(job, g.id()) { image_write(job, js_undefined(), "an async generator's queue"); return; }
     let queue = node(h, g.id()).value;
     if !request_array(h, queue, 2) || !writable(job, queue.id()) { h.fault = Fault.InvalidState; return; }
     let links = node(h, queue.id()).start;
     let tail = slot(h, links + requests::Tail);
     let kind: u8 = if b == Builtin.AsyncGeneratorNext { resume_kind::Next } else if b == Builtin.AsyncGeneratorThrow { resume_kind::Throw } else { resume_kind::Return };
-    let item = new_array(h, [p, value, number(kind), Value.Undefined]);
+    let item = new_array(h, [p, value, number(kind), js_undefined()]);
     if h.fault != Fault.None { return; }
     if tail.is_object() {
         if !request_array(h, tail, 4) || !writable(job, tail.id()) { h.fault = Fault.InvalidState; return; }
@@ -72,7 +72,7 @@ fn complete_request(job: Job&, frame: Frame, value: Value, rejected: bool, done:
     let next = slot(h, row + request::Next);
     set_slot(h, links + requests::Head, next);
     if next.is_undefined() {
-        set_slot(h, links + requests::Tail, Value.Undefined);
+        set_slot(h, links + requests::Tail, js_undefined());
         finish_native(job, frame, frame.receiver);
         return;
     }
@@ -104,7 +104,7 @@ fn async_resume_step(job: Job&, frame: Frame, kind: i64) {
                 await_request(job, at, frame.callee, frame.receiver, 4);
                 return;
             }
-            complete_request(job, frame, if kind == resume_kind::Throw { frame.output } else { Value.Undefined }, kind == resume_kind::Throw, true);
+            complete_request(job, frame, if kind == resume_kind::Throw { frame.output } else { js_undefined() }, kind == resume_kind::Throw, true);
             return;
         }
         if state == generator_state::Executing || !writable(job, g) { h.fault = Fault.InvalidState; return; }

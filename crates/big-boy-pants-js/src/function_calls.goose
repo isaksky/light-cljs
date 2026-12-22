@@ -139,7 +139,7 @@ fn bound_hop(job: Job&, at: i64, constructs: bool) -> bool {
         // A work unit for each argument moved up and each bound one copied.
         let top = job.operands.len;
         if !charge(heap, top - base + count) { return false; }
-        job.operands.resize(top + count, Value.Undefined);
+        job.operands.resize(top + count, js_undefined());
         var i = top - 1;
         while i >= base { job.operands[i + count] = job.operands[i]; i -= 1; }
         for k in count { job.operands[base + k] = slot(heap, start + k); }
@@ -195,9 +195,9 @@ fn forward_run(job: Job&, at: i64, constructs: bool) {
         if hops > heap.limits.frames - job.frames.len { heap.fault = Fault.StackLimit; return; }
         job.frames[at].output = number(hops);
         let count = job.operands.len - base;
-        let a0 = if count > 0 { job.operands[base] } else { Value.Undefined };
-        let a1 = if count > 1 { job.operands[base + 1] } else { Value.Undefined };
-        let a2 = if count > 2 { job.operands[base + 2] } else { Value.Undefined };
+        let a0 = if count > 0 { job.operands[base] } else { js_undefined() };
+        let a1 = if count > 1 { job.operands[base + 1] } else { js_undefined() };
+        let a2 = if count > 2 { job.operands[base + 2] } else { js_undefined() };
         let this_value = job.frames[at].receiver;
         if b == Builtin.FunctionPrototypeCall {
             // call(thisArg, ...args): IsCallable(this), then the call.
@@ -237,8 +237,8 @@ fn forward_run(job: Job&, at: i64, constructs: bool) {
         job.frames.pop();
         // new Number(o), new String(o): a Coerce frame converts the
         // arguments, then constructs (light-cljs-900).
-        if coerces(heap, f, Value.Undefined, job.operands[base..], true) { start_coerce(job, f, Value.Undefined, job.operands[base..], base, true, receiver); return; }
-        job.operands.push(Value.Undefined);
+        if coerces(heap, f, js_undefined(), job.operands[base..], true) { start_coerce(job, f, js_undefined(), job.operands[base..], base, true, receiver); return; }
+        job.operands.push(js_undefined());
         var i = job.operands.len - 1;
         while i > base { job.operands[i] = job.operands[i - 1]; i -= 1; }
         job.operands[base] = f;
@@ -363,7 +363,7 @@ fn bind_step(job: Job&, frame: Frame) {
             let own = own_entry(heap, frame.callee, k);
             if heap.fault != Fault.None { return; }
             job.frames[at].pc = 1;
-            if !own.found { push_operand(job, Value.Undefined); return; }
+            if !own.found { push_operand(job, js_undefined()); return; }
             let v, getter = lookup(heap, frame.callee, k);
             if heap.fault != Fault.None { return; }
             if getter.is_object() { run_getter(job, b, getter, frame.callee); return; }
@@ -439,7 +439,7 @@ fn throw_type_error(job: Job&, receiver: Value, argc: i64) -> Value {
     let heap .= job.heap;
     if argc == 0 && receiver.is_object() && node(heap, receiver.id()).kind == node_kind::Closure {
         let f .= heap.code.functions[node(heap, receiver.id()).function];
-        if !f.strict && f.kind == constructor::Ordinary { return Value.Undefined; }
+        if !f.strict && f.kind == constructor::Ordinary { return js_undefined(); }
     }
     return type_error(job, "invalid property access");
 }
@@ -448,7 +448,7 @@ fn throw_type_error(job: Job&, receiver: Value, argc: i64) -> Value {
 // true and its result (or a fault); false for any other function, which
 // the caller runs as a frame or fails by name.
 fn accessor_builtin(job: Job&, f: Value, receiver: Value, argc: i64) -> bool, Value {
-    if !is_throw_type_error(job.heap, f) { return false, Value.Undefined; }
+    if !is_throw_type_error(job.heap, f) { return false, js_undefined(); }
     return true, throw_type_error(job, receiver, argc);
 }
 // Call accessor half f (a getter with no arguments, a setter with its
@@ -476,15 +476,15 @@ fn call_accessor(job: Job&, f: Value, o: Value, args: const Value[:]) {
 // The source text of closure f, if it has one: true and the string.
 fn source_text(job: Job&, f: Value) -> bool, Value {
     let heap .= job.heap;
-    if node(heap, f.id()).kind != node_kind::Closure { return false, Value.Undefined; }
+    if node(heap, f.id()).kind != node_kind::Closure { return false, js_undefined(); }
     let code .= heap.code.functions[node(heap, f.id()).function];
-    if !code.has_text { return false, Value.Undefined; }
-    if !charge(heap, code.text_end - code.text_start) { return true, Value.Undefined; }
+    if !code.has_text { return false, js_undefined(); }
+    if !charge(heap, code.text_end - code.text_start) { return true, js_undefined(); }
     // The loader and snapshot validation checked the range and the source's
     // encoding (program::source_text): a lone surrogate of run-time source
     // decodes to its exact unit (light-cljs-864).
     var units: u16[>..] = [];
-    if !append_utf8(units, heap.code.source_bytes[code.text_start..code.text_end]) { heap.fault = Fault.InvalidState; return true, Value.Undefined; }
+    if !append_utf8(units, heap.code.source_bytes[code.text_start..code.text_end]) { heap.fault = Fault.InvalidState; return true, js_undefined(); }
     return true, string(heap, units);
 }
 // The native form's prefix for function f: QuickJS's by function kind for
@@ -506,7 +506,7 @@ fn native_text(job: Job&, f: Value, name: Value) -> Value {
         var bytes: u8[>..] = [];
         if !primitive_text(heap, name, bytes) {
             if heap.fault == Fault.TypeError && job.detail.len == 0 { for c in "Cannot convert a Symbol value to a string" { job.detail.push(c); } }
-            return Value.Undefined;
+            return js_undefined();
         }
         for c in bytes { units.push(c); }
     }
@@ -524,9 +524,9 @@ fn function_text(job: Job&, receiver: Value) -> Value {
     let has, text = source_text(job, receiver);
     if has { return text; }
     let k = key_named(heap, "name");
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let name, getter = lookup(heap, receiver, k);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if getter.is_object() || name.is_object() { return unsupported_step(job, b, "a name getter or object name outside a native frame"); }
     return native_text(job, receiver, name);
 }
@@ -546,7 +546,7 @@ fn start_function_text(job: Job&, receiver: Value, base: i64) {
     if has { job.operands.resize(base); deliver(job, text); return; }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: receiver, receiver: Value.Undefined, native: Native.FunctionText });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: receiver, receiver: js_undefined(), native: Native.FunctionText });
     get_named(job, Builtin.FunctionPrototypeToString, receiver, "name");
 }
 // One step of the FunctionText frame at the top (see above).

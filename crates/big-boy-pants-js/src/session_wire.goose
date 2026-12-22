@@ -16,7 +16,7 @@ fn word(s: const u8[:], at: i64&, w: const u8[:]) -> bool {
     at += w.len; return true;
 }
 recursive fn read_value(heap: source::Heap&, s: const u8[:], at: i64&, elements: source::Value[>..]&, level: i64) -> source::Value, bool {
-    let bad = source::Value.Undefined;
+    let bad = source::js_undefined();
     if at >= s.len || level > max_depth || heap.fault != source::Fault.None { return bad, false; }
     if s[at] == '[' {
         at += 1; let start = elements.len;
@@ -50,7 +50,7 @@ recursive fn read_value(heap: source::Heap&, s: const u8[:], at: i64&, elements:
         if !valid { return bad, false; }
         let v = source::string(heap, units); return v, heap.fault == source::Fault.None;
     }
-    if word(s, at, "null") { return source::Value.Null, true; }
+    if word(s, at, "null") { return source::js_null(), true; }
     if word(s, at, "false") { return source::boolean(false), true; }
     if word(s, at, "true") { return source::boolean(true), true; }
     if word(s, at, "{\"$p\":") {
@@ -60,7 +60,7 @@ recursive fn read_value(heap: source::Heap&, s: const u8[:], at: i64&, elements:
         while at < s.len && s[at] >= '0' && s[at] <= '9' { at += 1; }
         let id, valid = parse_int(s[first..at]);
         if !valid || id <= 0 || id > 4294967295 || !word(s, at, "}") { return bad, false; }
-        let token = source::allocate(heap, source::Node { kind: node_kind::JsSymbol, function: id as u32, namespace_value: source::Value.Null });
+        let token = source::allocate(heap, source::Node { kind: node_kind::JsSymbol, function: id as u32, namespace_value: source::js_null() });
         if !token.is_object() { return bad, false; }
         heap.tokens.push(token.id());
         return source::symbol_at(token.id()), true;
@@ -106,7 +106,7 @@ fn quoted(heap: const source::Heap&, value: source::Value, out: u8[>..]&) -> boo
 }
 recursive fn encode(heap: source::Heap&, v: source::Value, out: u8[>..]&, level: i64 = 0) -> bool {
     if out.len >= max_bytes || level > max_depth || heap.fault != source::Fault.None { return false; }
-    match v {
+    match v.parts() {
         Undefined, Null => { out.append("null"); },
         Bool => { out.append(if v.flag() { "true" } else { "false" }); },
         String => { return quoted(heap, v, out); },

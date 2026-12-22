@@ -15,7 +15,7 @@ namespace scheduler;
 // separate work; this protocol initially accepts at most eight scalar args.
 struct Spec {
     id:           i64, key: dependency::Key, entry: i64, runtime_binding: i64 = -1, call_result: bool = false,
-    arguments:    source::Value[8]                                            = [source::Value.Undefined; 8], argument_count: i64 = 0,
+    arguments:    source::Value[8]                                            = [source::js_undefined(); 8], argument_count: i64 = 0,
     ordered:      bool                                                        = false,
     mid_job_need: bool                                                        = false, delay_ms: i64 = 0,
 }
@@ -79,7 +79,7 @@ fn perform(base: const snapshot::Snapshot&, work: const Work&, options: Options,
     let spec = work.spec; var sequence: i64 = 0;
     var value = execute(authority, spec.id, sequence, options.quantum, heap, source::closure(heap, spec.entry, []), [], result.terminal, result.fault, result.fault_function, result.fault_pc);
     if result.terminal.outcome == dependency::Outcome.Success && spec.runtime_binding >= 0 {
-        var rt = source::Value.Undefined; for binding in bindings { if binding.id == spec.runtime_binding { rt = binding.value; } }
+        var rt = source::js_undefined(); for binding in bindings { if binding.id == spec.runtime_binding { rt = binding.value; } }
         value = execute(authority, spec.id, sequence, options.quantum, heap, value, [rt], result.terminal, result.fault, result.fault_function, result.fault_pc);
     }
     if result.terminal.outcome == dependency::Outcome.Success && spec.call_result { value = execute(authority, spec.id, sequence, options.quantum, heap, value, spec.arguments[..spec.argument_count], result.terminal, result.fault, result.fault_function, result.fault_pc); }

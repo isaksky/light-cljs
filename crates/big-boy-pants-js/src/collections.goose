@@ -160,7 +160,7 @@ fn same_named_key(heap: const Heap&, a: i64, b: i64) -> bool {
 // SameValueZero of a stored key and a key, without running JavaScript or
 // charging work (the operation charged it). A tombstone (Empty) is no key.
 fn same_entry_key(heap: const Heap&, a: Value, b: Value) -> bool {
-    return match a {
+    return match a.parts() {
         Number x => b.is_number() && (x.v == b.num() || x.v != x.v && b.num() != b.num()),
         String => b.is_string() && same_text(heap, a, b),
         BigInt => b.is_bigint() && same_text(heap, big_raw(a), big_raw(b)),
@@ -195,7 +195,7 @@ fn number_entry_hash(x: f64) -> u32 {
 // validation hashes over a snapshot's tables with the same pieces
 // (snapshot.goose collection_key_hash).
 fn entry_hash(heap: const Heap&, v: Value) -> u32 {
-    return match v {
+    return match v.parts() {
         String x => string_entry_hash(key_hash(heap, header(heap, x.s))),
         BigInt x => string_entry_hash(key_hash(heap, header(heap, x.b))),
         Object x => {
@@ -210,7 +210,7 @@ fn entry_hash(heap: const Heap&, v: Value) -> u32 {
 // The hash of a key that reads no table: undefined, null, a boolean, a
 // number, a symbol, or an object (not a keyword form) by its row.
 fn plain_entry_hash(v: Value) -> u32 {
-    return match v {
+    return match v.parts() {
         Undefined => mix_hash(1), Null => mix_hash(2),
         Bool x => mix_hash(if x.v { 4 } else { 3 }),
         Number x => number_entry_hash(x.v),
@@ -275,18 +275,18 @@ fn rebuild_run(heap: Heap&, o: i64) -> bool {
             let k = slot(heap, old + i * stride);
             if k.is_hole() { continue; }
             if p != i {
-                for j in stride { set_slot(heap, old + p * stride + j, slot(heap, old + i * stride + j)); set_slot(heap, old + i * stride + j, Value.Empty); }
+                for j in stride { set_slot(heap, old + p * stride + j, slot(heap, old + i * stride + j)); set_slot(heap, old + i * stride + j, js_hole()); }
             }
             p += 1;
         }
         // Deleted entries kept positions for binary search. Once the live
         // prefix is compacted, unused entries must be entirely Empty.
-        for j in (p * stride)..(used * stride) { set_slot(heap, old + j, Value.Empty); }
+        for j in (p * stride)..(used * stride) { set_slot(heap, old + j, js_hole()); }
         node_mut(heap, o).function = p as u32;
         reindex_run(heap, o);
         return true;
     }
-    let at = add_values(heap, [], total, Value.Empty);
+    let at = add_values(heap, [], total, js_hole());
     if at < 0 { return false; }
     var p: i64 = 0;
     for i in used {
@@ -311,7 +311,7 @@ fn reindex_run(heap: Heap&, o: i64) {
     if n.count == 0 { return; }
     let flavor: i64 = n.length; let stride = entry_stride(flavor); let capacity = entry_capacity(n);
     let start:  i64 = n.start; let index = start + capacity * stride; let used: i64 = n.function;
-    for j in 2 * capacity { set_slot(heap, index + j, Value.Empty); }
+    for j in 2 * capacity { set_slot(heap, index + j, js_hole()); }
     for p in used {
         let k = slot(heap, start + p * stride);
         if !k.is_hole() { index_entry(heap, index, 2 * capacity, entry_hash(heap, k), p); }
@@ -352,13 +352,13 @@ fn put_entry(heap: Heap&, o: i64, k: Value, v: Value) -> bool {
 fn remove_entry(heap: Heap&, o: i64, p: i64) {
     let n = node(heap, o);
     let flavor: i64 = n.length; let stride = entry_stride(flavor); let start: i64 = n.start;
-    set_slot(heap, start + p * stride, Value.Empty);
-    if valued_flavor(flavor) { set_slot(heap, start + p * stride + 1, Value.Empty); }
+    set_slot(heap, start + p * stride, js_hole());
+    if valued_flavor(flavor) { set_slot(heap, start + p * stride + 1, js_hole()); }
     let size: f64 = collection_size(n) - 1;
     node_mut(heap, o).value = number(size);
 }
 // Clear a run no node owns any longer to undefined (element_room's rule).
-fn drop_run(heap: Heap&, start: i64, count: i64) { for at in start..(start + count) { set_slot(heap, at, Value.Undefined); } }
+fn drop_run(heap: Heap&, start: i64, count: i64) { for at in start..(start + count) { set_slot(heap, at, js_undefined()); } }
 // Clear collection o: it drops its run, charged.
 fn clear_entries(heap: Heap&, o: i64) -> bool {
     let start: i64 = node(heap, o).start; let count: i64 = node(heap, o).count;
@@ -375,7 +375,7 @@ fn new_collection(heap: Heap&, flavor: i64, proto: Value) -> Value {
 fn collection_writable(job: Job&, o: i64) -> bool {
     if writable(job, o) { return true; }
     let flavor: i64 = node(job.heap, o).length;
-    image_write(job, Value.Undefined, if flavor == collection::Map { "a Map entry" } else if flavor == collection::Set { "a Set entry" } else if flavor == collection::WeakMap { "a WeakMap entry" } else { "a WeakSet entry" });
+    image_write(job, js_undefined(), if flavor == collection::Map { "a Map entry" } else if flavor == collection::Set { "a Set entry" } else if flavor == collection::WeakMap { "a WeakMap entry" } else { "a WeakSet entry" });
     return false;
 }
 // WeakMap.prototype.set's and WeakSet.prototype.add's TypeError for a key
@@ -402,9 +402,9 @@ fn collection_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[
     let o: i64 = receiver.id();
     if b == Builtin.MapPrototypeSize || b == Builtin.SetPrototypeSize { let size: f64 = collection_size(node(heap, o)); return number(size); }
     if b == Builtin.MapPrototypeClear || b == Builtin.SetPrototypeClear {
-        if node(heap, o).count == 0 { return Value.Undefined; }
-        if !charge(heap) || !collection_writable(job, o) { return Value.Undefined; }
-        clear_entries(heap, o); return Value.Undefined;
+        if node(heap, o).count == 0 { return js_undefined(); }
+        if !charge(heap) || !collection_writable(job, o) { return js_undefined(); }
+        clear_entries(heap, o); return js_undefined();
     }
     let k = arg(args, 0);
     let adds = b == Builtin.MapPrototypeSet || b == Builtin.SetPrototypeAdd || b == Builtin.WeakMapPrototypeSet || b == Builtin.WeakSetPrototypeAdd;
@@ -412,26 +412,26 @@ fn collection_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[
     // delete find nothing (ECMAScript 24.3.3.2 to 24.3.3.5, 24.4.3.1 to
     // 24.4.3.4).
     if weak_flavor(flavor) && !held_weakly(heap, k) {
-        if !charge(heap) { return Value.Undefined; }
+        if !charge(heap) { return js_undefined(); }
         if adds { return weak_key_error(job, flavor); }
-        return if b == Builtin.WeakMapPrototypeGet { Value.Undefined } else { boolean(false) };
+        return if b == Builtin.WeakMapPrototypeGet { js_undefined() } else { boolean(false) };
     }
 
-    if !valid(heap, k) || !charge(heap, key_work(heap, k)) { return Value.Undefined; }
+    if !valid(heap, k) || !charge(heap, key_work(heap, k)) { return js_undefined(); }
     if adds {
-        if !collection_writable(job, o) || !put_entry(heap, o, k, arg(args, 1)) { return Value.Undefined; }
+        if !collection_writable(job, o) || !put_entry(heap, o, k, arg(args, 1)) { return js_undefined(); }
         return receiver;
     }
     let key = canonical_key(k);
     let p = find_entry(heap, o, key, entry_hash(heap, key));
-    if b == Builtin.MapPrototypeGet || b == Builtin.WeakMapPrototypeGet { return if p < 0 { Value.Undefined } else { slot(heap, node(heap, o).start + p * entry_stride(flavor) + 1) }; }
+    if b == Builtin.MapPrototypeGet || b == Builtin.WeakMapPrototypeGet { return if p < 0 { js_undefined() } else { slot(heap, node(heap, o).start + p * entry_stride(flavor) + 1) }; }
     if b == Builtin.MapPrototypeHas || b == Builtin.SetPrototypeHas || b == Builtin.WeakMapPrototypeHas || b == Builtin.WeakSetPrototypeHas { return boolean(p >= 0); }
     if b == Builtin.MapPrototypeDelete || b == Builtin.SetPrototypeDelete || b == Builtin.WeakMapPrototypeDelete || b == Builtin.WeakSetPrototypeDelete {
         if p < 0 { return boolean(false); }
-        if !collection_writable(job, o) { return Value.Undefined; }
+        if !collection_writable(job, o) { return js_undefined(); }
         remove_entry(heap, o, p); return boolean(true);
     }
-    heap.fault = Fault.InvalidState; return Value.Undefined;
+    heap.fault = Fault.InvalidState; return js_undefined();
 }
 
 // ---- Live traversal (light-cljs-944)
@@ -463,13 +463,13 @@ fn collection_next(job: Job&, b: Builtin, receiver: Value) -> Value {
     let heap .= job.heap; let map = b == Builtin.MapIteratorPrototypeNext;
     if !receiver.is_object() || receiver.id() >= heap.nodes.len || node(heap, receiver.id()).kind != node_kind::Iterator || (if map { !map_iteration(node(heap, receiver.id()).function) } else { !set_iteration(node(heap, receiver.id()).function) }) { return type_error(job, if map { "not a Map Iterator" } else { "not a Set Iterator" }); }
     let c = receiver.id(); let source = node(heap, c).value;
-    if source.is_undefined() { return iter_result(job, Value.Undefined, true); }
-    if !writable(job, c) { image_write(job, Value.Undefined, "an iterator's position"); return Value.Undefined; }
+    if source.is_undefined() { return iter_result(job, js_undefined(), true); }
+    if !writable(job, c) { image_write(job, js_undefined(), "an iterator's position"); return js_undefined(); }
     let n = node(heap, source.id()); let flavor: i64 = n.length; let stride = entry_stride(flavor); let start: i64 = n.start;
     var p = seek_entry(heap, source.id(), node(heap, c).namespace_value.num() as i64);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     while p >= 0 && p < n.function {
-        if !charge(heap) { return Value.Undefined; }
+        if !charge(heap) { return js_undefined(); }
         let at = start + p * stride; let k = slot(heap, at);
         if !k.is_hole() {
             node_mut(heap, c).namespace_value = number(slot(heap, at + stride - 1).num() + 1);
@@ -478,14 +478,14 @@ fn collection_next(job: Job&, b: Builtin, receiver: Value) -> Value {
             var result = if kind == iteration::MapKeys { k } else { v };
             if kind == iteration::MapEntries || kind == iteration::SetEntries {
                 result = allocate(heap, Node { kind: node_kind::Array });
-                if heap.fault != Fault.None || !set_element(heap, result, 0, k) || !set_element(heap, result, 1, v) { return Value.Undefined; }
+                if heap.fault != Fault.None || !set_element(heap, result, 0, k) || !set_element(heap, result, 1, v) { return js_undefined(); }
             }
             return iter_result(job, result, false);
         }
         p += 1;
     }
-    node_mut(heap, c).value = Value.Undefined;
-    return iter_result(job, Value.Undefined, true);
+    node_mut(heap, c).value = js_undefined();
+    return iter_result(job, js_undefined(), true);
 }
 
 // Native.CollectionForEach holds input the collection, callee the callback,
@@ -509,7 +509,7 @@ fn collection_for_each_step(job: Job&, frame: Frame) {
     if frame.pc != for_each_pc::Next { heap.fault = Fault.InvalidState; return; }
     let o = frame.input.id(); let p = seek_entry(heap, o, frame.index);
     if heap.fault != Fault.None { return; }
-    if p < 0 { finish_native(job, frame, Value.Undefined); return; }
+    if p < 0 { finish_native(job, frame, js_undefined()); return; }
     let n = node(heap, o); let flavor: i64 = n.length; let stride = entry_stride(flavor); let entry: i64 = n.start + p * stride;
     job.frames[at].index = (slot(heap, entry + stride - 1).num() as i64) + 1;
     let k = slot(heap, entry);
@@ -618,7 +618,7 @@ fn fast_source(heap: Heap&, v: Value) -> bool {
     if !v.is_object() || v.id() >= heap.nodes.len { return false; }
     let n .= node(heap, v.id());
     if n.kind != node_kind::Array || n.initialized || !n.proto().is_hole() || n.key_count != 0 { return false; }
-    let values = own_entry(heap, object(array_prototype_row()), Value.Symbol { s: well_known::Iterator });
+    let values = own_entry(heap, object(array_prototype_row()), symbol_value(well_known::Iterator));
     if heap.fault != Fault.None || !values.found || !builtin_is(heap, values.value, Builtin.ArrayPrototypeValues) { return false; }
     let k = key_named(heap, "next");
     if heap.fault != Fault.None { return false; }
@@ -687,7 +687,7 @@ fn next_entry(job: Job&, at: i64, b: Builtin) {
     let next = record_field(job, record, "next");
     if heap.fault != Fault.None { return; }
     if !is_callable(heap, next) { type_error(job, "iterator next is not a function"); return; }
-    job.frames[at].pc = collection_pc::Step; job.frames[at].input = Value.Undefined;
+    job.frames[at].pc = collection_pc::Step; job.frames[at].input = js_undefined();
     call_accessor(job, next, it, []);
 }
 // `next`'s result r: an object, whose `done` is read (a getter above).
@@ -709,9 +709,9 @@ fn entry_done(job: Job&, at: i64, b: Builtin, done: bool) {
 // "0" is read.
 fn take_entry(job: Job&, at: i64, b: Builtin, v: Value) {
     let heap .= job.heap;
-    job.frames[at].input = Value.Undefined;
+    job.frames[at].input = js_undefined();
     close_guard(job, at, collection_pc::Close);
-    if !entry_pairs(b) { add_entry(job, at, b, v, Value.Undefined); return; }
+    if !entry_pairs(b) { add_entry(job, at, b, v, js_undefined()); return; }
     let e = form_value(heap, v);
     if heap.fault != Fault.None { return; }
     if !e.is_object() { type_error(job, "iterator value is not an entry object"); return; }
@@ -744,7 +744,7 @@ fn add_entry(job: Job&, at: i64, b: Builtin, k: Value, v: Value) {
         close_unguard(job, at, collection_pc::Close);
         next_entry(job, at, b); return;
     }
-    job.frames[at].pc = collection_pc::Added; job.frames[at].input = Value.Undefined;
+    job.frames[at].pc = collection_pc::Added; job.frames[at].input = js_undefined();
     if entry_pairs(b) { call_accessor(job, adder, c, [k, v]); } else { call_accessor(job, adder, c, [k]); }
 }
 // IteratorClose after an abrupt completion: the exception e arrived at the
@@ -784,9 +784,9 @@ fn fast_step(job: Job&, at: i64, b: Builtin) {
     if !fast_array(heap, a) { leave_fast(job, at, b); return; }
     let n = node(heap, a.id());
     if i >= n.length { finish_native(job, frame, frame.receiver); return; }
-    let item = if i < n.count { slot(heap, n.start + i) } else { Value.Empty };
+    let item = if i < n.count { slot(heap, n.start + i) } else { js_hole() };
     if item.is_hole() || entry_pairs(b) && !fast_pair(heap, item) { leave_fast(job, at, b); return; }
-    var k = item; var v = Value.Undefined;
+    var k = item; var v = js_undefined();
     if entry_pairs(b) { let e = node(heap, item.id()); k = slot(heap, e.start); v = slot(heap, e.start + 1); }
     // A key a weak flavor cannot hold throws, which closes the iterator:
     // the protocol, from this element, reads its `return`.

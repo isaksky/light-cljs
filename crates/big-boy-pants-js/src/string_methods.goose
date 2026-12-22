@@ -68,13 +68,13 @@ fn string_receiver(job: Job&, b: Builtin, v: Value) -> Value {
 fn string_access_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let s = string_receiver(job, b, receiver);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     var p = to_integer_or_infinity(primitive_number(job, b, arg(args, 0)));
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let len = str_len(heap, s);
     if b == Builtin.StringPrototypeAt && p < 0 { p += len; }
     if !(p >= 0 && p < len) {
-        return if b == Builtin.StringPrototypeCharAt { key_named(heap, "") } else if b == Builtin.StringPrototypeCharCodeAt { number(0.0 / 0.0) } else { Value.Undefined };
+        return if b == Builtin.StringPrototypeCharAt { key_named(heap, "") } else if b == Builtin.StringPrototypeCharCodeAt { number(0.0 / 0.0) } else { js_undefined() };
     }
     let i = p as i64;
     if b == Builtin.StringPrototypeCharAt || b == Builtin.StringPrototypeAt { return unit_string(heap, s, i); }
@@ -106,10 +106,10 @@ fn start_string_method(job: Job&, b: Builtin, receiver: Value, args: const Value
     if string_points(b) || b == Builtin.StringRaw {
         if args.len > heap.limits.stack - job.locals.len - base { heap.fault = Fault.StackLimit; return; }
         var copied: Value[>..] = []; copied.append(args);
-        let o = if b == Builtin.StringRaw { to_object(job, arg(copied, 0)) } else { Value.Undefined };
+        let o = if b == Builtin.StringRaw { to_object(job, arg(copied, 0)) } else { js_undefined() };
         if heap.fault != Fault.None { return; }
         job.operands.resize(base); job.operands.append(copied);
-        job.frames.push(Frame { function: -1, pc: if b == Builtin.StringRaw { string_pc::Raw } else { string_pc::Points }, local_base: job.locals.len, operand_base: base, receiver: o, callee: Value.Undefined, argument_count: copied.len, native: Native.StringMethod { which: b } });
+        job.frames.push(Frame { function: -1, pc: if b == Builtin.StringRaw { string_pc::Raw } else { string_pc::Points }, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: o, argument_count: copied.len, native: Native.StringMethod { which: b } });
         if b == Builtin.StringRaw { get_named(job, b, o, "raw"); }
         return;
     }
@@ -319,33 +319,33 @@ fn string_extract(job: Job&, b: Builtin, s: Value, args: const Value[:]) -> Valu
     let first = to_integer_or_infinity(primitive_number(job, b, arg(args, 0)));
     let end_arg = form_value(heap, arg(args, 1));
     let second = if end_arg.is_undefined() { len as f64 } else { to_integer_or_infinity(primitive_number(job, b, end_arg)) };
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     var start = if b == Builtin.StringPrototypeSubstring { min(max(first, 0.0), len) as i64 } else { string_relative(first, len) };
     var end = if b == Builtin.StringPrototypeSubstring { min(max(second, 0.0), len) as i64 }
         else if b == Builtin.StringPrototypeSubstr { start + min(max(second, 0.0), len - start) as i64 }
         else { string_relative(second, len) };
     if b == Builtin.StringPrototypeSubstring && start > end { let swap = start; start = end; end = swap; }
     end = max(start, end);
-    if !charge(heap, end - start) { return Value.Undefined; }
+    if !charge(heap, end - start) { return js_undefined(); }
     return substring(heap, s, start, end);
 }
 fn string_repeat(job: Job&, b: Builtin, s: Value, count: Value) -> Value {
     let heap .= job.heap;
     let n = to_integer_or_infinity(primitive_number(job, b, count));
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if n < 0 || n == 1.0 / 0.0 { range_error(job, "invalid repeat count"); return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if n < 0 || n == 1.0 / 0.0 { range_error(job, "invalid repeat count"); return js_undefined(); }
     let len = str_len(heap, s);
     if n == 0 || len == 0 { return key_named(heap, ""); }
-    if n > max_string_length() / (len as f64) { range_error(job, "string too long"); return Value.Undefined; }
+    if n > max_string_length() / (len as f64) { range_error(job, "string too long"); return js_undefined(); }
     let total = (n * len) as i64;
-    if !string_result_room(job, total) { return Value.Undefined; }
+    if !string_result_room(job, total) { return js_undefined(); }
     var units: u16[>..] = [];
     for i in n as i64 { append_utf16(heap, s, units); }
     return import_text(heap, units);
 }
 fn string_trim(job: Job&, b: Builtin, s: Value) -> Value {
     let heap .= job.heap; let len = str_len(heap, s);
-    if !charge(heap, len) { return Value.Undefined; }
+    if !charge(heap, len) { return js_undefined(); }
     var start: i64 = 0; var end = len;
     if b != Builtin.StringPrototypeTrimEnd { while start < end && str_white_space(unit(heap, s, start)) { start += 1; } }
     if b != Builtin.StringPrototypeTrimStart { while end > start && str_white_space(unit(heap, s, end - 1)) { end -= 1; } }
@@ -355,13 +355,13 @@ fn string_concat(job: Job&, b: Builtin, s: Value, args: const Value[:]) -> Value
     let heap .= job.heap; var pieces: Value[>..] = [s]; var total = str_len(heap, s);
     for a in args {
         let piece = primitive_string(job, b, a);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         let n = str_len(heap, piece);
-        if n > max_string_length() - total { range_error(job, "string too long"); return Value.Undefined; }
-        if !charge(heap, n) { return Value.Undefined; }
+        if n > max_string_length() - total { range_error(job, "string too long"); return js_undefined(); }
+        if !charge(heap, n) { return js_undefined(); }
         total += n; pieces.push(piece);
     }
-    if !charge(heap, str_len(heap, s)) { return Value.Undefined; }
+    if !charge(heap, str_len(heap, s)) { return js_undefined(); }
     return concat_pieces(job, pieces);
 }
 struct HtmlMethod { which: Builtin, tag: u8[..6], attribute: u8[..5] = "" }
@@ -378,16 +378,16 @@ fn string_html(job: Job&, b: Builtin, s: Value, args: const Value[:]) -> Value {
     let heap .= job.heap;
     for m in HTML_METHODS {
         if m.which != b { continue; }
-        let a = if m.attribute.len > 0 { primitive_string(job, b, arg(args, 0)) } else { Value.Undefined };
-        if heap.fault != Fault.None { return Value.Undefined; }
+        let a = if m.attribute.len > 0 { primitive_string(job, b, arg(args, 0)) } else { js_undefined() };
+        if heap.fault != Fault.None { return js_undefined(); }
         var size = 5 + 2 * m.tag.len + str_len(heap, s);
         if m.attribute.len > 0 {
             let len = str_len(heap, a);
-            if !charge(heap, len) { return Value.Undefined; }
+            if !charge(heap, len) { return js_undefined(); }
             size += m.attribute.len + 4 + len;
             for i in len { if unit(heap, a, i) == '"' { size += 5; } }
         }
-        if !string_result_room(job, size) { return Value.Undefined; }
+        if !string_result_room(job, size) { return js_undefined(); }
         var out: u16[>..] = []; out.push('<'); for c in m.tag { out.push(c); }
         if m.attribute.len > 0 {
             out.push(' '); for c in m.attribute { out.push(c); } out.push('='); out.push('"');
@@ -397,11 +397,11 @@ fn string_html(job: Job&, b: Builtin, s: Value, args: const Value[:]) -> Value {
         out.push('>'); append_utf16(heap, s, out); out.push('<'); out.push('/'); for c in m.tag { out.push(c); } out.push('>');
         return import_text(heap, out);
     }
-    heap.fault = Fault.InvalidState; return Value.Undefined;
+    heap.fault = Fault.InvalidState; return js_undefined();
 }
 fn string_transform_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) -> Value {
     let s = string_receiver(job, b, receiver);
-    if job.heap.fault != Fault.None { return Value.Undefined; }
+    if job.heap.fault != Fault.None { return js_undefined(); }
     match b {
         StringPrototypeSubstring, StringPrototypeSubstr, StringPrototypeSlice => { return string_extract(job, b, s, args); },
         StringPrototypeConcat => { return string_concat(job, b, s, args); },
@@ -435,19 +435,19 @@ fn start_string_transform(job: Job&, b: Builtin, receiver: Value, args: const Va
         if heap.fault != Fault.None { return; }
         if len <= str_len(heap, s) { job.operands.resize(base); deliver(job, s); return; }
         job.operands.resize(base);
-        job.frames.push(Frame { function: -1, pc: string_pc::PadFill, local_base: job.locals.len, operand_base: base, receiver: s, callee: number(len), native: Native.StringMethod { which: b } });
+        job.frames.push(Frame { function: -1, pc: string_pc::PadFill, local_base: job.locals.len, operand_base: base, callee: number(len), receiver: s, native: Native.StringMethod { which: b } });
         push_operand(job, if second.is_undefined() { key_named(heap, " ") } else { second });
         return;
     }
     job.operands.resize(base);
     job.frames.push(Frame { function: -1, pc: if first.is_undefined() || first.is_null() { string_pc::SplitText } else { string_pc::SplitMethod }, local_base: job.locals.len, operand_base: base, receiver: o, input: first, callee: second, native: Native.StringMethod { which: b } });
     if first.is_undefined() || first.is_null() { push_operand(job, o); }
-    else { get_any(job, b, first, Value.Symbol { s: well_known::Split }); }
+    else { get_any(job, b, first, symbol_value(well_known::Split)); }
 }
 fn string_pad_result(job: Job&, b: Builtin, s: Value, filler: Value, target: f64) -> Value {
     let heap .= job.heap; let len = str_len(heap, s); let fill = str_len(heap, filler);
     if fill == 0 { return s; }
-    if !string_result_room(job, target) { return Value.Undefined; }
+    if !string_result_room(job, target) { return js_undefined(); }
     let extra = (target as i64) - len;
     var out: u16[>..] = [];
     if b == Builtin.StringPrototypePadEnd { append_utf16(heap, s, out); }

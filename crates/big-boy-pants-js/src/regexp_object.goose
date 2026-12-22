@@ -143,7 +143,7 @@ fn flags_text(heap: Heap&, bits: i64) -> Value {
 fn escape_pattern(heap: Heap&, pattern: Value) -> Value {
     if str_len(heap, pattern) == 0 { return key_named(heap, "(?:)"); }
     var out: u16[>..] = [];
-    if !escape_units(heap, pattern, out) { return Value.Undefined; }
+    if !escape_units(heap, pattern, out) { return js_undefined(); }
     return string(heap, out);
 }
 // escape_pattern's units appended to `out`; false past the work limit.
@@ -182,10 +182,10 @@ fn regexp_string(job: Job&, b: Builtin, o: Value) -> Value {
     let heap .= job.heap;
     if !intrinsic_reads(heap, o) { return unsupported_step(job, b, "ToString of a RegExp with properties of its own"); }
     var units: u16[>..] = [47];
-    if !escape_units(heap, node(heap, o.id()).value, units) { return Value.Undefined; }
+    if !escape_units(heap, node(heap, o.id()).value, units) { return js_undefined(); }
     units.push(47);
     let f = flags_text(heap, regexp_program(heap, o.id()).flags);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     append_utf16(heap, f, units);
     return string(heap, units);
 }
@@ -217,10 +217,10 @@ fn regexp_builtin(job: Job&, b: Builtin, receiver: Value) -> Value {
     for g, i in FLAG_GETTERS {
         if g != b { continue; }
         if own { return boolean(regexp_program(heap, receiver.id()).flags & (1 << i) != 0); }
-        if prototype { return Value.Undefined; }
+        if prototype { return js_undefined(); }
         return type_error(job, "RegExp flag getter called on a non-RegExp");
     }
-    heap.fault = Fault.InvalidState; return Value.Undefined;
+    heap.fault = Fault.InvalidState; return js_undefined();
 }
 // The operand top as a string for built-in b's frame: ToString of a
 // primitive (a symbol's TypeError), or an object's conversion started in a
@@ -229,9 +229,9 @@ fn regexp_text(job: Job&, b: Builtin) -> bool, Value {
     let heap .= job.heap;
     let v = form_value(heap, job.operands.pop());
     if v.is_object() {
-        if !convertible(heap, v) { unsupported_step(job, b, "ToString of a light-cljs runtime value"); return false, Value.Undefined; }
+        if !convertible(heap, v) { unsupported_step(job, b, "ToString of a light-cljs runtime value"); return false, js_undefined(); }
         job.operands.push(v); start_convert(job, Hint.String, true, 1, 1);
-        return false, Value.Undefined;
+        return false, js_undefined();
     }
     return true, primitive_string(job, b, v);
 }
@@ -250,7 +250,7 @@ fn get_key(job: Job&, b: Builtin, o: Value, k: Value) {
 // operands (true), a getter running above it, and is_regexp_answer reads it.
 fn start_is_regexp(job: Job&, b: Builtin, v: Value) -> bool {
     if !v.is_object() { return false; }
-    get_key(job, b, v, Value.Symbol { s: well_known::Match });
+    get_key(job, b, v, symbol_value(well_known::Match));
     return true;
 }
 // IsRegExp's answer from `matcher`, Get(v, @@match): its ToBoolean, or when
@@ -260,7 +260,7 @@ fn is_regexp_answer(heap: const Heap&, v: Value, matcher: Value) -> bool { retur
 // Start RegExp built-in b (regexp_native) called with `receiver` and
 // `args`, its operand base `base` (native_start).
 fn start_regexp_native(job: Job&, b: Builtin, receiver: Value, args: const Value[:], base: i64) {
-    if b == Builtin.RegExp { start_regexp(job, args, base, Value.Undefined); return; }
+    if b == Builtin.RegExp { start_regexp(job, args, base, js_undefined()); return; }
     if regexp_matching(b) { start_exec(job, b, receiver, arg(args, 0), base); return; }
     if replace_native(b) { start_replace(job, b, receiver, args, base); return; }
     if symbols_native(b) { start_symbols(job, b, receiver, args, base); return; }
@@ -268,7 +268,7 @@ fn start_regexp_native(job: Job&, b: Builtin, receiver: Value, args: const Value
     if !receiver.is_object() { type_error(job, if b == Builtin.RegExpPrototypeFlags { "RegExp.prototype.flags getter called on a non-object" } else { "RegExp.prototype.toString called on a non-object" }); return; }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: receiver, native: Native.RegExp { which: b } });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: receiver, native: Native.RegExp { which: b } });
     get_named(job, b, receiver, if b == Builtin.RegExpPrototypeFlags { FLAG_NAMES[0].name } else { "source" });
 }
 // RegExp(pattern, flags) called (`nt` undefined) or constructed with
@@ -288,7 +288,7 @@ fn start_regexp(job: Job&, args: const Value[:], base: i64, nt: Value) {
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     job.operands.resize(base);
     job.frames.push(Frame { function: -1, pc: regexp_pc::Match, local_base: job.locals.len, operand_base: base, callee: nt, receiver: pattern, input: p, output: f, index: state, native: Native.RegExp { which: Builtin.RegExp } });
-    if !start_is_regexp(job, Builtin.RegExp, pattern) { push_operand(job, Value.Undefined); }
+    if !start_is_regexp(job, Builtin.RegExp, pattern) { push_operand(job, js_undefined()); }
 }
 // Ask the constructor frame at `at` for its next value, phase `pc`.
 fn regexp_read(job: Job&, at: i64, pc: i64) {
@@ -302,10 +302,10 @@ fn regexp_read(job: Job&, at: i64, pc: i64) {
         // GetPrototypeFromConstructor(newTarget) (light-cljs-887's
         // closure_prototype: a closure's lazy `prototype` is made first).
         regexp_pc::Prototype => {
-            if !f.callee.is_object() { push_operand(job, Value.Undefined); return; }
+            if !f.callee.is_object() { push_operand(job, js_undefined()); return; }
             let proto, getter = closure_prototype(job, f.callee);
             if heap.fault != Fault.None { return; }
-            if getter.is_object() { run_getter(job, b, getter, f.callee); } else { push_operand(job, if proto.is_object() { proto } else { Value.Undefined }); }
+            if getter.is_object() { run_getter(job, b, getter, f.callee); } else { push_operand(job, if proto.is_object() { proto } else { js_undefined() }); }
         },
         // RegExpInitialize: an undefined pattern or flags is "".
         regexp_pc::PatternText => { push_operand(job, if f.input.is_undefined() { key_named(heap, "") } else { f.input }); },
@@ -454,7 +454,7 @@ fn start_exec(job: Job&, b: Builtin, r: Value, input: Value, base: i64) {
     } else if !is_regexp_object(heap, r) { type_error(job, "RegExp.prototype.exec called on an object that is not a RegExp"); return; }
     let v = form_value(heap, input);
     if v.is_object() {
-        let at = exec_frame(job, -1, b, r, Value.Undefined, base, exec_pc::Input);
+        let at = exec_frame(job, -1, b, r, js_undefined(), base, exec_pc::Input);
         if at < 0 || !push_operand(job, v) { return; }
         let ready, s = regexp_text(job, b);
         return;
@@ -470,7 +470,7 @@ fn exec_frame(job: Job&, at: i64, b: Builtin, r: Value, s: Value, base: i64, pc:
     if at >= 0 { job.frames[at].pc = pc; job.frames[at].input = s; return at; }
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return -1; }
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: pc, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: r, input: s, native: Native.RegExp { which: b } });
+    job.frames.push(Frame { function: -1, pc: pc, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: r, input: s, native: Native.RegExp { which: b } });
     return job.frames.len - 1;
 }
 // The answer of exec or test: the frame at `at` finishes with it, or with
@@ -514,7 +514,7 @@ fn exec_method(job: Job&, at: i64, b: Builtin, r: Value, s: Value, f: Value, bas
 // any property is.
 fn exec_last_index(job: Job&, at: i64, b: Builtin, r: Value, s: Value, base: i64) {
     let heap .= job.heap;
-    var v = Value.Undefined; var getter = Value.Undefined;
+    var v = js_undefined(); var getter = js_undefined();
     if template_layout(heap, r) { v = node(heap, r.id()).namespace_value; }
     else {
         v, getter = lookup(heap, r, last_index_key(heap));
@@ -603,8 +603,8 @@ fn builtin_exec(job: Job&, b: Builtin, r: Value, s: Value, last: f64) -> Value {
     var from: i64 = 0;
     if stateful {
         if last > len {
-            if !set_last_index(job, b, r, 0) { return Value.Undefined; }
-            return if test { boolean(false) } else { Value.Null };
+            if !set_last_index(job, b, r, 0) { return js_undefined(); }
+            return if test { boolean(false) } else { js_null() };
         }
         from = last as i64;
     }
@@ -613,20 +613,20 @@ fn builtin_exec(job: Job&, b: Builtin, r: Value, s: Value, last: f64) -> Value {
     let first: i64 = p.start; let count: i64 = p.instructions + p.members;
     let ops = heap.code.pattern_ops[first..(first + count)];
     let status = if h.wide { search(m, ops, p, wide_run(heap, h), from) } else { search(m, ops, p, narrow_run(heap, h), from) };
-    if status == match_status::Limit { step_limit(job, m, m.allowance); return Value.Undefined; }
-    if status == match_status::Invalid { heap.fault = Fault.InvalidState; return Value.Undefined; }
-    if !charge(heap, m.used) { return Value.Undefined; }
+    if status == match_status::Limit { step_limit(job, m, m.allowance); return js_undefined(); }
+    if status == match_status::Invalid { heap.fault = Fault.InvalidState; return js_undefined(); }
+    if !charge(heap, m.used) { return js_undefined(); }
     if status == match_status::None {
-        if stateful && !set_last_index(job, b, r, 0) { return Value.Undefined; }
-        return if test { boolean(false) } else { Value.Null };
+        if stateful && !set_last_index(job, b, r, 0) { return js_undefined(); }
+        return if test { boolean(false) } else { js_null() };
     }
-    if stateful && !set_last_index(job, b, r, m.caps[1]) { return Value.Undefined; }
+    if stateful && !set_last_index(job, b, r, m.caps[1]) { return js_undefined(); }
     // The groups' code units, charged after lastIndex's write (as the
     // Pants engine does) and before anything is made.
     var units: i64 = 0;
     for g in p.captures { let i: i64 = g; if m.caps[2 * i] >= 0 { units += m.caps[2 * i + 1] - m.caps[2 * i]; } }
-    if units > m.allowance - m.used { step_limit(job, m, m.allowance - m.used); return Value.Undefined; }
-    if !charge(heap, units) { return Value.Undefined; }
+    if units > m.allowance - m.used { step_limit(job, m, m.allowance - m.used); return js_undefined(); }
+    if !charge(heap, units) { return js_undefined(); }
     if test { return boolean(true); }
     return match_array(job, s, p, m.caps);
 }
@@ -644,12 +644,12 @@ fn substring(heap: Heap&, s: Value, start: i64, end: i64) -> Value {
 fn name_key(heap: Heap&, units: const u16[:]) -> Value {
     if fits_latin1(units) { var bytes: u8[>..] = []; for u in units { bytes.push(u as u8); } return key_named(heap, bytes); }
     let t = string(heap, units);
-    return if heap.fault == Fault.None { intern(heap, t) } else { Value.Undefined };
+    return if heap.fault == Fault.None { intern(heap, t) } else { js_undefined() };
 }
 // A new array of `values`.
 fn new_array(heap: Heap&, values: const Value[:]) -> Value {
     let start = add_values(heap, values);
-    if start < 0 { if heap.fault == Fault.None { memory(heap); } return Value.Undefined; }
+    if start < 0 { if heap.fault == Fault.None { memory(heap); } return js_undefined(); }
     return allocate(heap, Node { kind: node_kind::Array, start: start as u32, count: values.len as u32, length: values.len as u32 });
 }
 // CreateDataProperty of a new key on a new object.
@@ -663,20 +663,20 @@ fn match_array(job: Job&, s: Value, p: program::Pattern, caps: const i64[:]) -> 
     let groups: i64 = p.captures;
     var values: Value[>..] = [];
     for g in groups {
-        values.push(if caps[2 * g] < 0 { Value.Undefined } else { substring(heap, s, caps[2 * g], caps[2 * g + 1]) });
-        if heap.fault != Fault.None { return Value.Undefined; }
+        values.push(if caps[2 * g] < 0 { js_undefined() } else { substring(heap, s, caps[2 * g], caps[2 * g + 1]) });
+        if heap.fault != Fault.None { return js_undefined(); }
     }
     let a = new_array(heap, values);
-    if heap.fault != Fault.None || !result_property(heap, a, "index", number(caps[0])) || !result_property(heap, a, "input", s) { return Value.Undefined; }
+    if heap.fault != Fault.None || !result_property(heap, a, "index", number(caps[0])) || !result_property(heap, a, "input", s) { return js_undefined(); }
     // The pairs of `d`: [start, end] arrays, undefined for unmatched groups.
     let indices = p.flags & regexp_flag::HasIndices != 0;
     var pairs: Value[>..] = [];
     if indices {
         for g in groups {
-            if caps[2 * g] < 0 { pairs.push(Value.Undefined); continue; }
+            if caps[2 * g] < 0 { pairs.push(js_undefined()); continue; }
             let start = caps[2 * g] as f64; let end = caps[2 * g + 1] as f64;
             pairs.push(new_array(heap, [number(start), number(end)]));
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
         }
     }
     // Named groups: one key per name in first-declaration order, the value
@@ -688,12 +688,12 @@ fn match_array(job: Job&, s: Value, p: program::Pattern, caps: const i64[:]) -> 
     var group_keys: Value[>..] = []; var order: i64[>..] = [];
     let names: i64 = p.start + p.instructions + p.members;
     for g in groups {
-        group_keys.push(Value.Undefined);
+        group_keys.push(js_undefined());
         if g == 0 || heap.code.pattern_ops[names + g - 1].c == 0 { continue; }
         let row = heap.code.pattern_ops[names + g - 1];
         let at: i64 = p.units + row.a; let n: i64 = row.b;
         let k = name_key(heap, heap.code.units[at..(at + n)]);
-        if heap.fault != Fault.None || !charge(heap) { return Value.Undefined; }
+        if heap.fault != Fault.None || !charge(heap) { return js_undefined(); }
         group_keys[g] = k; let sid: i64 = k.sid();
         order.push(sid * 4294967296 + g);
     }
@@ -703,27 +703,27 @@ fn match_array(job: Job&, s: Value, p: program::Pattern, caps: const i64[:]) -> 
     for x, i in order { let g = x % 4294967296; first[g] = if i > 0 && order[i - 1] / 4294967296 == x / 4294967296 { first[order[i - 1] % 4294967296] } else { g }; }
     for g in 1..groups {
         if first[g] < 0 { continue; }
-        if first[g] == g { slot[g] = keys.len; keys.push(group_keys[g]); named.push(values[g]); named_pairs.push(if indices { pairs[g] } else { Value.Undefined }); continue; }
+        if first[g] == g { slot[g] = keys.len; keys.push(group_keys[g]); named.push(values[g]); named_pairs.push(if indices { pairs[g] } else { js_undefined() }); continue; }
         let j = slot[first[g]];
         if !values[g].is_undefined() { named[j] = values[g]; if indices { named_pairs[j] = pairs[g]; } }
     }
-    var group_object = Value.Undefined; var pair_groups = Value.Undefined;
+    var group_object = js_undefined(); var pair_groups = js_undefined();
     let has_names = keys.len > 0;
     if has_names {
         group_object = allocate(heap, Node { kind: node_kind::Object, parent_link: NodeLink.Null });
-        if heap.fault != Fault.None { return Value.Undefined; }
-        for k, j in keys { if !add_own(heap, group_object.id(), k, named[j], attrs_data()) { return Value.Undefined; } }
+        if heap.fault != Fault.None { return js_undefined(); }
+        for k, j in keys { if !add_own(heap, group_object.id(), k, named[j], attrs_data()) { return js_undefined(); } }
     }
-    if !result_property(heap, a, "groups", group_object) { return Value.Undefined; }
+    if !result_property(heap, a, "groups", group_object) { return js_undefined(); }
     if indices {
         let pa = new_array(heap, pairs);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         if has_names {
             pair_groups = allocate(heap, Node { kind: node_kind::Object, parent_link: NodeLink.Null });
-            if heap.fault != Fault.None { return Value.Undefined; }
-            for k, j in keys { if !add_own(heap, pair_groups.id(), k, named_pairs[j], attrs_data()) { return Value.Undefined; } }
+            if heap.fault != Fault.None { return js_undefined(); }
+            for k, j in keys { if !add_own(heap, pair_groups.id(), k, named_pairs[j], attrs_data()) { return js_undefined(); } }
         }
-        if !result_property(heap, pa, "groups", pair_groups) || !result_property(heap, a, "indices", pa) { return Value.Undefined; }
+        if !result_property(heap, pa, "groups", pair_groups) || !result_property(heap, a, "indices", pa) { return js_undefined(); }
     }
     return a;
 }
@@ -809,10 +809,10 @@ fn form_regex(job: Job&, source: Value, flags: Value) -> Value {
     if !source.is_string() || !flags.is_string() { return type_error(job, "formRegex expects regex source and flags strings"); }
     let r = compile_pattern(job, source, flags);
     if r < 0 {
-        if heap.fault != Fault.SyntaxError { return Value.Undefined; }
+        if heap.fault != Fault.SyntaxError { return js_undefined(); }
         var message: u16[>..] = []; for c in "formRegex expects valid regex source and flags: " { message.push(c); }
         message.append(job.detail[..]); job.detail.clear(); job.detail.append(message[..]);
-        heap.fault = Fault.TypeError; return Value.Undefined;
+        heap.fault = Fault.TypeError; return js_undefined();
     }
     if stateful_pattern(heap.code.patterns[r]) { return type_error(job, "formRegex expects regex flags without g or y"); }
     return new_shared_regexp(heap, r, source);

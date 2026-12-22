@@ -54,7 +54,7 @@ fn message(job: source::Job&, out: u8[>..]&) {
     }
 }
 fn receive(heap: source::Heap&, bytes: u8[>..]&) -> source::Value, bool {
-    if !input(bytes) { return source::Value.Undefined, false; }
+    if !input(bytes) { return source::js_undefined(), false; }
     var elements: source::Value[>..] = []; var at: i64 = 0;
     let v, ok = session_wire::read_value(heap, bytes, at, elements, 0);
     return v, ok && at == bytes.len;
@@ -65,8 +65,8 @@ fn receive(heap: source::Heap&, bytes: u8[>..]&) -> source::Value, bool {
 // through the suspended JS service and never reaches this queue.
 struct Export {
     requested: bool          = false,
-    id:        source::Value = source::Value.Undefined, frame: source::Value = source::Value.Undefined,
-    nodes:     source::Value = source::Value.Undefined, depth: source::Value = source::Value.Undefined,
+    id:        source::Value = source::js_undefined(), frame: source::Value = source::js_undefined(),
+    nodes:     source::Value = source::js_undefined(), depth: source::Value = source::js_undefined(),
 }
 fn export_after(h: source::Heap&, request: source::Value) -> Export {
     let args = source::dense_slot(h, request, 2);
@@ -77,7 +77,7 @@ fn export_after(h: source::Heap&, request: source::Value) -> Export {
     let frame = source::dense_slot(h, request, 3);
     if !name.is_string() || !source::key_is(h, name, "call") || !nodes.is_number() ||
         (!frame.is_hole() && !frame.is_number()) { return Export {}; }
-    return Export { requested: true, nodes: nodes, depth: depth, frame: if frame.is_hole() { source::Value.Undefined } else { frame } };
+    return Export { requested: true, frame: if frame.is_hole() { source::js_undefined() } else { frame }, nodes: nodes, depth: depth };
 }
 fn next_request(h: source::Heap&, bytes: u8[>..]&, pending: Export&) -> source::Value, bool {
     if pending.requested {
@@ -105,7 +105,7 @@ fn exchange(job: source::Job&, bytes: u8[>..]&) -> bool {
         return source::deliver_effect(job, source::number(size));
     }
     if bytes == "[\"collect\"]" {
-        source::reclaim(job); return source::deliver_effect(job, source::Value.Null);
+        source::reclaim(job); return source::deliver_effect(job, source::js_null());
     }
     send("HOST", bytes);
     let response, ok = receive(job.heap, bytes);

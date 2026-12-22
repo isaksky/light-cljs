@@ -62,13 +62,13 @@ fn binary_kind(b: Builtin) -> i64 {
 }
 fn link_buffers(h: Heap&) -> bool {
     if !link_constructor(h, buffer_row(), buffer_prototype_row()) ||
-       !add_own(h, buffer_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(h, "ArrayBuffer"), attr_configurable()) { return false; }
+       !add_own(h, buffer_prototype_row(), symbol_value(well_known::ToStringTag), key_named(h, "ArrayBuffer"), attr_configurable()) { return false; }
     for t in element_type::Count {
         let row = buffer_row() + 1 + t;
         let info .= BUILTINS[node(h, row).function];
         assert(binary_kind(info.which) == t);
         let proto = view_prototype_row(t);
-        if !link_constructor(h, row, proto) || !add_own(h, proto, Value.Symbol { s: well_known::ToStringTag }, key_named(h, info.name), attr_configurable()) { return false; }
+        if !link_constructor(h, row, proto) || !add_own(h, proto, symbol_value(well_known::ToStringTag), key_named(h, info.name), attr_configurable()) { return false; }
         if t != element_type::Data {
             for o in [row, proto] { if !realm_value(h, o, "BYTES_PER_ELEMENT", number(view_width(t)), 0) { return false; } }
         }
@@ -84,7 +84,7 @@ fn link_buffers(h: Heap&) -> bool {
               Builtin.ArrayPrototypeFind, Builtin.ArrayPrototypeFindIndex, Builtin.ArrayPrototypeFindLast, Builtin.ArrayPrototypeFindLastIndex] {
         let f = object(realm_function_row(b));
         if !realm_value(h, typed_prototype_row(), BUILTINS[code(b)].name, f, attr_writable() | attr_configurable()) { return false; }
-        if b == Builtin.ArrayPrototypeValues && !add_own(h, typed_prototype_row(), Value.Symbol { s: well_known::Iterator }, f, attr_writable() | attr_configurable()) { return false; }
+        if b == Builtin.ArrayPrototypeValues && !add_own(h, typed_prototype_row(), symbol_value(well_known::Iterator), f, attr_writable() | attr_configurable()) { return false; }
     }
     return true;
 }
@@ -92,17 +92,17 @@ fn link_buffers(h: Heap&) -> bool {
 // Unwritten suffixes are implicitly zero. Charge the full logical size
 // even if no element is ever written (e.g. a macro reads byteLength).
 fn new_buffer(h: Heap&, length: i64) -> Value {
-    if length < 0 || length > 4294967295 { h.fault = Fault.RangeError; return Value.Undefined; }
-    if length > min(4294967295, h.limits.buffer_bytes) - h.buffer_end { memory(h); return Value.Undefined; }
+    if length < 0 || length > 4294967295 { h.fault = Fault.RangeError; return js_undefined(); }
+    if length > min(4294967295, h.limits.buffer_bytes) - h.buffer_end { memory(h); return js_undefined(); }
     let v = allocate(h, Node { kind: node_kind::ArrayBuffer, start: h.buffer_end as u32, length: length as u32, parent_link: object_link(buffer_prototype_row()) });
     if h.fault == Fault.None { h.buffer_end += length; }
     return v;
 }
 fn new_view(h: Heap&, t: i64, buf: Value, offset: i64, size: i64) -> Value {
-    if h.fault != Fault.None { return Value.Undefined; }
+    if h.fault != Fault.None { return js_undefined(); }
     let width = view_width(t);
     if offset < 0 || size < 0 || offset % width != 0 || size % width != 0 || size + offset > node(h, buf.id()).length {
-        h.fault = Fault.RangeError; return Value.Undefined;
+        h.fault = Fault.RangeError; return js_undefined();
     }
     return allocate(h, Node { kind: node_kind::BinaryView, function: t as u32, start: offset as u32, length: size as u32, value: buf, parent_link: object_link(view_prototype_row(t)) });
 }
@@ -232,7 +232,7 @@ fn is_view(h: const Heap&, v: Value) -> bool { return v.is_object() && node(h, v
 fn construct_binary(job: Job&, b: Builtin, base: i64, proto: Value) {
     let h .= job.heap;
     let args = job.operands[(base + 1)..]; let a = arg(args, 0); let t = binary_kind(b);
-    var result = Value.Undefined;
+    var result = js_undefined();
     if b == Builtin.ArrayBuffer {
         let len = binary_index(job, a);
         if h.fault == Fault.None { result = new_buffer(h, len); }
@@ -274,7 +274,7 @@ fn binary_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) 
         if !is_buffer(h, receiver) { return type_error(job, "Incompatible ArrayBuffer receiver"); }
         let n = node(h, receiver.id());
         if b == Builtin.BufferByteLength { return number(n.length); }
-        let first, len = binary_span(job, args, n.length); if h.fault != Fault.None { return Value.Undefined; }
+        let first, len = binary_span(job, args, n.length); if h.fault != Fault.None { return js_undefined(); }
         let out = new_buffer(h, len);
         if h.fault == Fault.None { copy_bytes(h, node(h, out.id()).start, n.start + first, len); }
         return out;
@@ -289,7 +289,7 @@ fn binary_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) 
         DataByteLength, TypedByteLength => { return number(n.length); },
         TypedLength => { return number(view_count(n)); },
         TypedSlice, TypedSubarray => {
-            let first, len = binary_span(job, args, view_count(n)); if h.fault != Fault.None { return Value.Undefined; }
+            let first, len = binary_span(job, args, view_count(n)); if h.fault != Fault.None { return js_undefined(); }
             let width = view_width(n.function); let size = len * width;
             if b == Builtin.TypedSubarray { return new_view(h, n.function, n.value, n.start + first * width, size); }
             let out = new_buffer(h, size);
@@ -299,18 +299,18 @@ fn binary_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) 
         _ => {},
     }
     let t = binary_kind(b);
-    if t < 0 { h.fault = Fault.InvalidState; return Value.Undefined; }
-    let offset = binary_index(job, arg(args, 0)); if h.fault != Fault.None { return Value.Undefined; }
+    if t < 0 { h.fault = Fault.InvalidState; return js_undefined(); }
+    let offset = binary_index(job, arg(args, 0)); if h.fault != Fault.None { return js_undefined(); }
     let store = match b { DataSetInt8, DataSetUint8, DataSetInt16, DataSetUint16, DataSetInt32, DataSetUint32, DataSetFloat32, DataSetFloat64, DataSetBigInt64, DataSetBigUint64 => true, _ => false };
     let bits: u64 = if store { binary_bits(h, t, arg(args, 1)) } else { 0 };
-    if h.fault != Fault.None { return Value.Undefined; }
+    if h.fault != Fault.None { return js_undefined(); }
     let width = view_width(t);
-    if offset + width > n.length { range_error(job, "Offset is outside the bounds of the DataView"); return Value.Undefined; }
+    if offset + width > n.length { range_error(job, "Offset is outside the bounds of the DataView"); return js_undefined(); }
     let little = truthy(h, arg(args, if store { 2 } else { 1 }));
     let at = view_at(h, n, offset);
     if !store { return binary_read(h, t, at, little); }
-    if !writable(job, n.value.id()) { image_write(job, key_named(h, "buffer")); return Value.Undefined; }
-    write_bytes(h, at, width, little, bits); return Value.Undefined;
+    if !writable(job, n.value.id()) { image_write(job, key_named(h, "buffer")); return js_undefined(); }
+    write_bytes(h, at, width, little, bits); return js_undefined();
 }
 
 // Convert a single assigned object in a frame. Assignment evaluates to the
@@ -322,7 +322,7 @@ let view_pc::Converted = 4;
 fn start_view_write(job: Job&, object: Value, key: Value, value: Value, result: Value) {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return; }
     job.frames.push(Frame { function: -1, pc: view_pc::Write, local_base: job.locals.len, operand_base: job.operands.len,
-           callee: Value.Undefined, receiver: object, input: key, output: result, native: Native.Binary { which: Builtin.TypedSet } });
+           callee: js_undefined(), receiver: object, input: key, output: result, native: Native.Binary { which: Builtin.TypedSet } });
     job.operands.push(value); start_convert(job, Hint.Number, false, 1, 1);
 }
 // Array.from supplies the iterator and ordinary array-like cases, including
@@ -351,13 +351,13 @@ fn start_view_copy(job: Job&, b: Builtin, receiver: Value, args: const Value[:],
             }
             copy_bytes(h, view_at(h, node(h, out.id()), offset * view_width(t)), view_at(h, from, 0), from.length);
             if h.fault != Fault.None { return; }
-            job.operands.resize(base); job.operands.push(if store { Value.Undefined } else { out }); return;
+            job.operands.resize(base); job.operands.push(if store { js_undefined() } else { out }); return;
         }
     }
     if job.frames.len >= h.limits.frames { h.fault = Fault.StackLimit; return; }
     job.frames.push(Frame { function: -1, pc: view_pc::Copy, local_base: job.locals.len, operand_base: base,
-         callee: Value.Undefined, receiver: receiver, argument_count: offset, native: Native.Binary { which: b } });
-    start_array_static(job, Builtin.ArrayFrom, Value.Undefined, [src], base);
+         callee: js_undefined(), receiver: receiver, argument_count: offset, native: Native.Binary { which: b } });
+    start_array_static(job, Builtin.ArrayFrom, js_undefined(), [src], base);
 }
 fn binary_step(job: Job&, f: Frame, b: Builtin) {
     let h .= job.heap; let at = job.frames.len - 1;
@@ -380,8 +380,8 @@ fn binary_step(job: Job&, f: Frame, b: Builtin) {
         job.frames[at].input = src; job.frames[at].output = out; job.frames[at].pc = view_pc::Element;
         return;
     }
-    if f.index >= node(h, f.input.id()).length { finish_native(job, f, if store { Value.Undefined } else { f.output }); return; }
-    var v = Value.Undefined;
+    if f.index >= node(h, f.input.id()).length { finish_native(job, f, if store { js_undefined() } else { f.output }); return; }
+    var v = js_undefined();
     if f.pc == view_pc::Converted { v = job.operands.pop(); }
     else {
         let x, ok = own_element(h, f.input, f.index); if h.fault != Fault.None { return; }

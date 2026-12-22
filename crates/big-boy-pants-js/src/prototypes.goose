@@ -59,9 +59,9 @@ fn prototype_of_value(job: Job&, b: Builtin, v: Value, message: const u8[:]) -> 
 // where they can), as does a form's.
 fn prototype_of_object(job: Job&, b: Builtin, o: Value) -> Value {
     let heap .= job.heap;
-    if !valid(heap, o) { return Value.Undefined; }
+    if !valid(heap, o) { return js_undefined(); }
     let kind = node(heap, o.id()).kind;
-    if kind == node_kind::Proxy { proxy_fault(heap, proxy_method::GetPrototypeOf); return Value.Undefined; }
+    if kind == node_kind::Proxy { proxy_fault(heap, proxy_method::GetPrototypeOf); return js_undefined(); }
     if !integrity_kind(kind) { return unsupported_step(job, b, "a runtime form"); }
     return prototype(heap, o.id());
 }
@@ -97,14 +97,14 @@ fn prototype_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:
             if !o.is_object() { return o; }
             if set_prototype_of(job, b, o, proto) { return o; }
             if heap.fault == Fault.None { prototype_type_error(job, o.id(), proto); }
-            return Value.Undefined;
+            return js_undefined();
         },
         ReflectSetPrototypeOf => {
             let target = arg(args, 0); let proto = arg(args, 1);
             if !target.is_object() { return type_error(job, "Reflect.setPrototypeOf: the target is not an object"); }
             if !prototype_value(proto) { return type_error(job, "Object prototype may only be an Object or null"); }
             let ok = set_prototype_of(job, b, target, proto);
-            return if heap.fault == Fault.None { boolean(ok) } else { Value.Undefined };
+            return if heap.fault == Fault.None { boolean(ok) } else { js_undefined() };
         },
         // A value that is not an object has no prototype to look for, even
         // with an undefined this (step 1 before ToObject). A primitive this
@@ -116,16 +116,16 @@ fn prototype_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:
             var v = arg(args, 0);
             if !v.is_object() { return boolean(false); }
             if receiver.tag() <= value_tag::Null { return type_error(job, "cannot convert to object"); }
-            if !valid(heap, v) || !valid(heap, receiver) { return Value.Undefined; }
+            if !valid(heap, v) || !valid(heap, receiver) { return js_undefined(); }
             let target: i64 = if receiver.is_object() { receiver.id() } else { -1 };
             loop {
                 v = prototype_of_object(job, b, v);
-                if heap.fault != Fault.None { return Value.Undefined; }
+                if heap.fault != Fault.None { return js_undefined(); }
                 if !v.is_object() { return boolean(false); }
                 if v.id() == target { return boolean(true); }
-                if !charge(heap) { return Value.Undefined; }
+                if !charge(heap) { return js_undefined(); }
             }
-            return Value.Undefined;
+            return js_undefined();
         },
         // get __proto__: [[GetPrototypeOf]] of ToObject(this).
         ObjectPrototypeProtoGetter => { return prototype_of_value(job, b, receiver, "cannot convert to object"); },
@@ -135,11 +135,11 @@ fn prototype_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:
         ObjectPrototypeProtoSetter => {
             let proto = arg(args, 0);
             if receiver.tag() <= value_tag::Null { return type_error(job, "not an object"); }
-            if !prototype_value(proto) || !receiver.is_object() { return Value.Undefined; }
+            if !prototype_value(proto) || !receiver.is_object() { return js_undefined(); }
             if !set_prototype_of(job, b, receiver, proto) && heap.fault == Fault.None { prototype_type_error(job, receiver.id(), proto); }
-            return Value.Undefined;
+            return js_undefined();
         },
-        _ => { heap.fault = Fault.InvalidState; return Value.Undefined; },
+        _ => { heap.fault = Fault.InvalidState; return js_undefined(); },
     }
 }
 
@@ -158,7 +158,7 @@ fn start_prototype(job: Job&, b: Builtin, receiver: Value, args: const Value[:],
     if is_proxy(heap, v) {
         if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
         job.operands.resize(base);
-        job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: Value.Undefined, input: v, output: Value.Undefined, native: Native.Proxy { method: proxy_method::GetPrototypeOf } });
+        job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: js_undefined(), input: v, output: js_undefined(), native: Native.Proxy { method: proxy_method::GetPrototypeOf } });
         return;
     }
     let r = prototype_builtin(job, b, receiver, args);
@@ -176,7 +176,7 @@ fn start_create(job: Job&, args: const Value[:], base: i64) {
     if !valid(heap, proto) || !valid(heap, properties) { return; }
     // Object.prototype is an ordinary object's Empty (prototype).
     let default = heap.global.is_object() && proto.is_object() && proto.id() == object_prototype_row();
-    let o = allocate(heap, Node { kind: node_kind::Object, parent_link: compact_link(if default { Value.Empty } else { proto }) });
+    let o = allocate(heap, Node { kind: node_kind::Object, parent_link: compact_link(if default { js_hole() } else { proto }) });
     if heap.fault != Fault.None { return; }
     if properties.is_undefined() { job.operands.resize(base); job.operands.push(o); return; }
     let forwarded: Value[2] = [o, properties];

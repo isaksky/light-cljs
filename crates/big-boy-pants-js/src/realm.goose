@@ -1233,8 +1233,8 @@ fn builtin_of(heap: const Heap&, o: i64) -> Builtin {
 // The leaves the compiler answers as host effects (request_effect), by code.
 fn effect_builtin(b: Builtin) -> bool { return b == Builtin.Gensym || b == Builtin.SharedIncrement || b == Builtin.SharedRead || b == Builtin.External; }
 // The pending property's slot: an accessor naming the realm's pending pair.
-inline fn pending() -> Value { return Value.Accessor { a: 0 }; }
-inline fn is_pending(v: Value) -> bool { return match v { Accessor x => x.a == 0, _ => false }; }
+inline fn pending() -> Value { return accessor_value(0); }
+inline fn is_pending(v: Value) -> bool { return v.is_accessor() && (v.payload()) == 0; }
 // Object.prototype's `__proto__` accessor (light-cljs-883): accessor row 2,
 // after the pending pair and %ThrowTypeError%'s.
 inline fn proto_pair() -> i64 { return 2; }
@@ -1261,22 +1261,22 @@ fn prototype(heap: const Heap&, o: i64) -> Value {
 }
 // What Empty means as node o's [[Prototype]] (prototype).
 fn kind_prototype(heap: const Heap&, o: i64) -> Value {
-    if !heap.global.is_object() { return Value.Null; }
+    if !heap.global.is_object() { return js_null(); }
     return match node(heap, o).kind {
         node_kind::Object, node_kind::Arguments, node_kind::Struct => object(object_prototype_row()), node_kind::Array => object(array_prototype_row()), node_kind::Builtin, node_kind::BoundFunction => object(function_prototype_row()), node_kind::Error => object(error_prototype_row(0)),
         node_kind::Closure => { let k = function_kind_of(heap, o); object(if k < 0 { function_prototype_row() } else { function_kind_prototype_row(k) }) },
         node_kind::Wrapper => primitive_prototype(node(heap, o).value),
-        _ => Value.Null,
+        _ => js_null(),
     };
 }
 // The wrapper type (WRAPPER_NAMES) of primitive v, -1 for one without a
 // wrapper type here: undefined and null have none, a Symbol wrapper
 // (light-cljs-885) has its own checks (symbols.goose this_symbol), and
 // BigInt wrappers belong to their area (light-cljs-771).
-fn wrapper_type(v: Value) -> i64 { return match v { Number => 0, String => 1, Bool => 2, _ => -1 }; }
+fn wrapper_type(v: Value) -> i64 { return if v.is_number() { 0 } else if v.is_string() { 1 } else if v.is_bool() { 2 } else { -1 }; }
 // The realm's prototype for primitive v's wrapper (ToObject's), Null for a
 // primitive without one: a symbol's is %Symbol.prototype% (light-cljs-885).
-fn primitive_prototype(v: Value) -> Value { if v.is_symbol() { return object(symbol_prototype_row()); } if v.is_bigint() { return object(bigint_prototype_row()); } let t = wrapper_type(v); return if t < 0 { Value.Null } else { object(wrapper_prototype_row(t)) }; }
+fn primitive_prototype(v: Value) -> Value { if v.is_symbol() { return object(symbol_prototype_row()); } if v.is_bigint() { return object(bigint_prototype_row()); } let t = wrapper_type(v); return if t < 0 { js_null() } else { object(wrapper_prototype_row(t)) }; }
 // Whether node o is a realm row: the image owner made it in initialize.
 inline fn realm_row(o: i64) -> bool { return o >= 0 && o < realm_nodes(); }
 // Whether a compiler job reads node o through its prototype chain although
@@ -1428,15 +1428,15 @@ fn build_realm(heap: Heap&) -> bool {
         let p = error_prototype_row(t);
         if !link_constructor(heap, error_constructor_row(t), p) || !realm_value(heap, p, "name", key_named(heap, ERROR_NAMES[t].text), attr_writable() | attr_configurable()) || !realm_value(heap, p, "message", key_named(heap, ""), attr_writable() | attr_configurable()) { return false; }
     }
-    var thrower_pair = Value.Undefined;
+    var thrower_pair = js_undefined();
     for m, j in REALM_FUNCTIONS {
         if m.which == Builtin.AsyncIteratorIdentity {
-            if !add_own(heap, m.holder, Value.Symbol { s: well_known::AsyncIterator }, object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; }
+            if !add_own(heap, m.holder, symbol_value(well_known::AsyncIterator), object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; }
             continue;
         }
-        if m.which == Builtin.IteratorPrototypeIterator || m.which == Builtin.StringPrototypeIterator { if !add_own(heap, m.holder, Value.Symbol { s: well_known::Iterator }, object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; } continue; }
+        if m.which == Builtin.IteratorPrototypeIterator || m.which == Builtin.StringPrototypeIterator { if !add_own(heap, m.holder, symbol_value(well_known::Iterator), object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; } continue; }
         // Non-writable, non-enumerable, non-configurable (ECMAScript 20.2.3.6).
-        if m.which == Builtin.FunctionPrototypeHasInstance { if !add_own(heap, m.holder, Value.Symbol { s: well_known::HasInstance }, object(fixed_rows() + j), 0) { return false; } continue; }
+        if m.which == Builtin.FunctionPrototypeHasInstance { if !add_own(heap, m.holder, symbol_value(well_known::HasInstance), object(fixed_rows() + j), 0) { return false; } continue; }
         // Function.prototype.caller and .arguments: one accessor pair with
         // %ThrowTypeError% as getter and setter, configurable, not
         // enumerable (QuickJS's JS_AddIntrinsicBaseObjects).
@@ -1444,9 +1444,9 @@ fn build_realm(heap: Heap&) -> bool {
             let thrower = object(fixed_rows() + j);
             let a = add_accessor(heap, Pair { get: thrower, set: thrower });
             if a < 0 { if heap.fault == Fault.None { memory(heap); } return false; }
-            thrower_pair = Value.Accessor { a: a as u32 };
+            thrower_pair = accessor_value(a as u32);
             let names: Name[2] = [Name { text: "caller" }, Name { text: "arguments" }];
-            for n in names { let k = key_named(heap, n.text); if heap.fault != Fault.None || !add_own(heap, m.holder, k, Value.Accessor { a: a as u32 }, attr_configurable()) { return false; } }
+            for n in names { let k = key_named(heap, n.text); if heap.fault != Fault.None || !add_own(heap, m.holder, k, accessor_value(a as u32), attr_configurable()) { return false; } }
             continue;
         }
         // Object.prototype.__proto__ (light-cljs-883; ECMAScript 20.1.3.10):
@@ -1458,23 +1458,23 @@ fn build_realm(heap: Heap&) -> bool {
         // with no setter, configurable (light-cljs-885).
         // Date.prototype[@@toPrimitive] (ECMAScript 21.4.4.45), configurable
         // only (light-cljs-940).
-        if m.which == Builtin.SymbolPrototypeToPrimitive || m.which == Builtin.DatePrototypeToPrimitive { if !add_own(heap, m.holder, Value.Symbol { s: well_known::ToPrimitive }, object(fixed_rows() + j), attr_configurable()) { return false; } continue; }
+        if m.which == Builtin.SymbolPrototypeToPrimitive || m.which == Builtin.DatePrototypeToPrimitive { if !add_own(heap, m.holder, symbol_value(well_known::ToPrimitive), object(fixed_rows() + j), attr_configurable()) { return false; } continue; }
         // RegExp.prototype[@@match] (light-cljs-932), writable and configurable.
-        if m.which == Builtin.RegExpPrototypeMatch { if !add_own(heap, m.holder, Value.Symbol { s: well_known::Match }, object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; } continue; }
+        if m.which == Builtin.RegExpPrototypeMatch { if !add_own(heap, m.holder, symbol_value(well_known::Match), object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; } continue; }
         // RegExp.prototype[@@replace] (light-cljs-934), writable and configurable.
-        if m.which == Builtin.RegExpPrototypeReplace { if !add_own(heap, m.holder, Value.Symbol { s: well_known::Replace }, object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; } continue; }
+        if m.which == Builtin.RegExpPrototypeReplace { if !add_own(heap, m.holder, symbol_value(well_known::Replace), object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; } continue; }
         // RegExp.prototype[@@matchAll], [@@search] and [@@split]
         // (light-cljs-937), writable and configurable.
         if m.which == Builtin.RegExpPrototypeMatchAll || m.which == Builtin.RegExpPrototypeSearch || m.which == Builtin.RegExpPrototypeSplit {
             let s = if m.which == Builtin.RegExpPrototypeMatchAll { well_known::MatchAll } else if m.which == Builtin.RegExpPrototypeSearch { well_known::Search } else { well_known::Split };
-            if !add_own(heap, m.holder, Value.Symbol { s: s as u32 }, object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; }
+            if !add_own(heap, m.holder, symbol_value(s as u32), object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; }
             continue;
         }
         if m.which == Builtin.SymbolPrototypeDescription {
             let a = add_accessor(heap, Pair { get: object(fixed_rows() + j) });
             if a < 0 { if heap.fault == Fault.None { memory(heap); } return false; }
             let k = key_named(heap, "description");
-            if heap.fault != Fault.None || !add_own(heap, m.holder, k, Value.Accessor { a: a as u32 }, attr_configurable()) { return false; }
+            if heap.fault != Fault.None || !add_own(heap, m.holder, k, accessor_value(a as u32), attr_configurable()) { return false; }
             continue;
         }
         // %RegExp.prototype%'s getters and RegExp[@@species] (light-cljs-932;
@@ -1483,8 +1483,8 @@ fn build_realm(heap: Heap&) -> bool {
         if regexp_accessor(m.which) || binary_accessor(m.which) {
             let a = add_accessor(heap, Pair { get: object(fixed_rows() + j) });
             if a < 0 { if heap.fault == Fault.None { memory(heap); } return false; }
-            let k: Value = if m.which == Builtin.RegExpSpecies { Value.Symbol { s: well_known::Species } } else { key_named(heap, BUILTINS[code(m.which)].name[4..]) };
-            if heap.fault != Fault.None || !add_own(heap, m.holder, k, Value.Accessor { a: a as u32 }, attr_configurable()) { return false; }
+            let k: Value = if m.which == Builtin.RegExpSpecies { symbol_value(well_known::Species) } else { key_named(heap, BUILTINS[code(m.which)].name[4..]) };
+            if heap.fault != Fault.None || !add_own(heap, m.holder, k, accessor_value(a as u32), attr_configurable()) { return false; }
             continue;
         }
         // The size getters and Map[@@species] and Set[@@species]
@@ -1495,14 +1495,14 @@ fn build_realm(heap: Heap&) -> bool {
         if m.which == Builtin.ArraySpecies {
             let a = add_accessor(heap, Pair { get: object(fixed_rows() + j) });
             if a < 0 { if heap.fault == Fault.None { memory(heap); } return false; }
-            if !add_own(heap, m.holder, Value.Symbol { s: well_known::Species }, Value.Accessor { a: a as u32 }, attr_configurable()) { return false; }
+            if !add_own(heap, m.holder, symbol_value(well_known::Species), accessor_value(a as u32), attr_configurable()) { return false; }
             continue;
         }
         if collection_accessor(m.which) {
             let a = add_accessor(heap, Pair { get: object(fixed_rows() + j) });
             if a < 0 { if heap.fault == Fault.None { memory(heap); } return false; }
-            let k: Value = if m.which == Builtin.MapSpecies || m.which == Builtin.SetSpecies { Value.Symbol { s: well_known::Species } } else { key_named(heap, "size") };
-            if heap.fault != Fault.None || !add_own(heap, m.holder, k, Value.Accessor { a: a as u32 }, attr_configurable()) { return false; }
+            let k: Value = if m.which == Builtin.MapSpecies || m.which == Builtin.SetSpecies { symbol_value(well_known::Species) } else { key_named(heap, "size") };
+            if heap.fault != Fault.None || !add_own(heap, m.holder, k, accessor_value(a as u32), attr_configurable()) { return false; }
             continue;
         }
         if m.which == Builtin.ObjectPrototypeProtoGetter {
@@ -1510,13 +1510,13 @@ fn build_realm(heap: Heap&) -> bool {
             if a < 0 { if heap.fault == Fault.None { memory(heap); } return false; }
             if a != proto_pair() { heap.fault = Fault.InvalidState; return false; }
             let k = key_named(heap, "__proto__");
-            if heap.fault != Fault.None || !add_own(heap, m.holder, k, Value.Accessor { a: a as u32 }, attr_configurable()) { return false; }
+            if heap.fault != Fault.None || !add_own(heap, m.holder, k, accessor_value(a as u32), attr_configurable()) { return false; }
             continue;
         }
         if !realm_value(heap, m.holder, BUILTINS[code(m.which)].name, object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; }
         if m.which == Builtin.FunctionPrototypeCall { heap.call_method = object(fixed_rows() + j); }
         // Array.prototype[@@iterator] is the `values` function object (ECMAScript 23.1.3.40).
-        if m.which == Builtin.ArrayPrototypeValues && !add_own(heap, m.holder, Value.Symbol { s: well_known::Iterator }, object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; }
+        if m.which == Builtin.ArrayPrototypeValues && !add_own(heap, m.holder, symbol_value(well_known::Iterator), object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; }
         // Number.parseInt and Number.parseFloat are the global functions
         // (ECMAScript 21.1.2.12 and 21.1.2.13), writable and configurable.
         if (m.which == Builtin.ParseInt || m.which == Builtin.ParseFloat) && !realm_value(heap, wrapper_constructor_row(0), BUILTINS[code(m.which)].name, object(fixed_rows() + j), attr_writable() | attr_configurable()) { return false; }
@@ -1532,56 +1532,56 @@ fn build_realm(heap: Heap&) -> bool {
     if heap.fault != Fault.None || !is_accessor(thrower_pair) { if heap.fault == Fault.None { heap.fault = Fault.InvalidState; } return false; }
     for mapped in [false, true] {
         let t = arguments_template_row(mapped);
-        if !add_own(heap, t, length, number(0), attr_writable() | attr_configurable()) || !add_own(heap, t, Value.Symbol { s: well_known::Iterator }, object(realm_function_row(Builtin.ArrayPrototypeValues)), attr_writable() | attr_configurable()) { return false; }
-        if !add_own(heap, t, callee, if mapped { Value.Undefined } else { thrower_pair }, if mapped { attr_writable() | attr_configurable() } else { 0 }) { return false; }
+        if !add_own(heap, t, length, number(0), attr_writable() | attr_configurable()) || !add_own(heap, t, symbol_value(well_known::Iterator), object(realm_function_row(Builtin.ArrayPrototypeValues)), attr_writable() | attr_configurable()) { return false; }
+        if !add_own(heap, t, callee, if mapped { js_undefined() } else { thrower_pair }, if mapped { attr_writable() | attr_configurable() } else { 0 }) { return false; }
     }
     // Array.prototype[@@unscopables]: each name a writable, enumerable,
     // configurable `true` (CreateDataPropertyOrThrow); the property itself
     // configurable only (ECMAScript 23.1.3.41).
     for n in UNSCOPABLE_NAMES { if !realm_value(heap, array_unscopables_row(), n.text, boolean(true), attr_writable() | attr_enumerable() | attr_configurable()) { return false; } }
-    if !add_own(heap, array_prototype_row(), Value.Symbol { s: well_known::Unscopables }, object(array_unscopables_row()), attr_configurable()) { return false; }
+    if !add_own(heap, array_prototype_row(), symbol_value(well_known::Unscopables), object(array_unscopables_row()), attr_configurable()) { return false; }
     // Annex B toGMTString is the same function, including its name.
     if !realm_value(heap, date_prototype_row(), "toGMTString", object(realm_function_row(Builtin.DatePrototypeToUTCString)), attr_writable() | attr_configurable()) { return false; }
     // Annex B trim aliases share their function objects and canonical names.
     if !realm_value(heap, wrapper_prototype_row(1), "trimLeft", object(realm_function_row(Builtin.StringPrototypeTrimStart)), attr_writable() | attr_configurable())
         || !realm_value(heap, wrapper_prototype_row(1), "trimRight", object(realm_function_row(Builtin.StringPrototypeTrimEnd)), attr_writable() | attr_configurable()) { return false; }
     // Collection aliases are the same function objects, including their names.
-    if !add_own(heap, map_prototype_row(), Value.Symbol { s: well_known::Iterator }, object(realm_function_row(Builtin.MapPrototypeEntries)), attr_writable() | attr_configurable())
-        || !add_own(heap, set_prototype_row(), Value.Symbol { s: well_known::Iterator }, object(realm_function_row(Builtin.SetPrototypeValues)), attr_writable() | attr_configurable())
+    if !add_own(heap, map_prototype_row(), symbol_value(well_known::Iterator), object(realm_function_row(Builtin.MapPrototypeEntries)), attr_writable() | attr_configurable())
+        || !add_own(heap, set_prototype_row(), symbol_value(well_known::Iterator), object(realm_function_row(Builtin.SetPrototypeValues)), attr_writable() | attr_configurable())
         || !add_own(heap, set_prototype_row(), key_named(heap, "keys"), object(realm_function_row(Builtin.SetPrototypeValues)), attr_writable() | attr_configurable())
-        || !add_own(heap, map_iterator_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Map Iterator"), attr_configurable())
-        || !add_own(heap, set_iterator_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Set Iterator"), attr_configurable()) { return false; }
+        || !add_own(heap, map_iterator_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "Map Iterator"), attr_configurable())
+        || !add_own(heap, set_iterator_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "Set Iterator"), attr_configurable()) { return false; }
     // %RegExpStringIteratorPrototype%[@@toStringTag] (ECMAScript 22.2.9.2.2,
     // light-cljs-937), configurable only.
-    if !add_own(heap, regexp_string_iterator_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "RegExp String Iterator"), attr_configurable()) { return false; }
+    if !add_own(heap, regexp_string_iterator_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "RegExp String Iterator"), attr_configurable()) { return false; }
     // %ArrayIteratorPrototype%[@@toStringTag] and %StringIteratorPrototype%[@@toStringTag].
-    if !add_own(heap, array_iterator_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Array Iterator"), attr_configurable()) || !add_own(heap, string_iterator_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "String Iterator"), attr_configurable()) { return false; }
+    if !add_own(heap, array_iterator_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "Array Iterator"), attr_configurable()) || !add_own(heap, string_iterator_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "String Iterator"), attr_configurable()) { return false; }
     // %GeneratorPrototype%[@@toStringTag] and %Promise.prototype%[@@toStringTag].
-    if !add_own(heap, generator_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Generator"), attr_configurable()) || !add_own(heap, promise_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Promise"), attr_configurable()) { return false; }
+    if !add_own(heap, generator_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "Generator"), attr_configurable()) || !add_own(heap, promise_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "Promise"), attr_configurable()) { return false; }
     // %GeneratorFunction.prototype% and its siblings: @@toStringTag
     // (ECMAScript 27.3.3.3 and its siblings), and for generators `prototype`
     // = %GeneratorPrototype% (27.3.3.2), configurable only.
-    for t, k in FUNCTION_KIND_TAGS { if !add_own(heap, function_kind_prototype_row(k), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, t.text), attr_configurable()) { return false; } }
+    for t, k in FUNCTION_KIND_TAGS { if !add_own(heap, function_kind_prototype_row(k), symbol_value(well_known::ToStringTag), key_named(heap, t.text), attr_configurable()) { return false; } }
     if !realm_value(heap, function_kind_prototype_row(function_kind::Generator), "prototype", object(generator_prototype_row()), attr_configurable()) { return false; }
     let async_fn = function_kind_prototype_row(function_kind::AsyncGenerator);
     if !realm_value(heap, async_fn, "prototype", object(async_generator_row()), attr_configurable()) ||
        !realm_value(heap, async_generator_row(), "constructor", object(async_fn), attr_configurable()) ||
-       !add_own(heap, async_generator_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "AsyncGenerator"), attr_configurable()) { return false; }
+       !add_own(heap, async_generator_row(), symbol_value(well_known::ToStringTag), key_named(heap, "AsyncGenerator"), attr_configurable()) { return false; }
     // Reflect[@@toStringTag] (ECMAScript 28.1.14).
-    if !add_own(heap, reflect_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Reflect"), attr_configurable()) { return false; }
+    if !add_own(heap, reflect_row(), symbol_value(well_known::ToStringTag), key_named(heap, "Reflect"), attr_configurable()) { return false; }
     // Math[@@toStringTag] (ECMAScript 21.3.1.9), configurable only, after
     // its functions, then its value properties (21.3.1.1 to 21.3.1.8),
     // neither writable, enumerable nor configurable, in QuickJS's order
     // (light-cljs-901).
-    if !add_own(heap, math_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Math"), attr_configurable()) { return false; }
-    if !add_own(heap, json_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "JSON"), attr_configurable()) { return false; }
+    if !add_own(heap, math_row(), symbol_value(well_known::ToStringTag), key_named(heap, "Math"), attr_configurable()) { return false; }
+    if !add_own(heap, json_row(), symbol_value(well_known::ToStringTag), key_named(heap, "JSON"), attr_configurable()) { return false; }
     for c in MATH_CONSTANTS { if !realm_value(heap, math_row(), c.name.text, number(c.value), 0) { return false; } }
     // Symbol.prototype and its `constructor`, and its @@toStringTag (ECMAScript
     // 20.4.3.6), configurable only (light-cljs-885).
     if !link_buffers(heap) { return false; }
     assert(REALM_FUNCTIONS[bigint_row() - fixed_rows()].which == Builtin.BigIntFunction);
-    if !link_constructor(heap, bigint_row(), bigint_prototype_row()) || !add_own(heap, bigint_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "BigInt"), attr_configurable()) { return false; }
-    if !link_constructor(heap, symbol_row(), symbol_prototype_row()) || !add_own(heap, symbol_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Symbol"), attr_configurable()) { return false; }
+    if !link_constructor(heap, bigint_row(), bigint_prototype_row()) || !add_own(heap, bigint_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "BigInt"), attr_configurable()) { return false; }
+    if !link_constructor(heap, symbol_row(), symbol_prototype_row()) || !add_own(heap, symbol_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "Symbol"), attr_configurable()) { return false; }
     // The well-known symbols, Symbol's non-writable, non-enumerable,
     // non-configurable data properties; their values are the exporter's
     // fixed indices (decision 2), so they take no rows.
@@ -1596,20 +1596,20 @@ fn build_realm(heap: Heap&) -> bool {
     // configurable only.
     assert(REALM_FUNCTIONS[map_row() - fixed_rows()].which == Builtin.Map && REALM_FUNCTIONS[set_row() - fixed_rows()].which == Builtin.Set);
     if !link_constructor(heap, map_row(), map_prototype_row()) || !link_constructor(heap, set_row(), set_prototype_row()) { return false; }
-    if !add_own(heap, map_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Map"), attr_configurable()) || !add_own(heap, set_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "Set"), attr_configurable()) { return false; }
+    if !add_own(heap, map_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "Map"), attr_configurable()) || !add_own(heap, set_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "Set"), attr_configurable()) { return false; }
     // WeakMap and WeakSet (light-cljs-945): `prototype` and `constructor`,
     // and the prototypes' @@toStringTag (ECMAScript 24.3.3.6, 24.4.3.5),
     // configurable only.
     assert(REALM_FUNCTIONS[weak_map_row() - fixed_rows()].which == Builtin.WeakMap && REALM_FUNCTIONS[weak_set_row() - fixed_rows()].which == Builtin.WeakSet);
     if !link_constructor(heap, weak_map_row(), weak_map_prototype_row()) || !link_constructor(heap, weak_set_row(), weak_set_prototype_row()) { return false; }
-    if !add_own(heap, weak_map_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "WeakMap"), attr_configurable()) || !add_own(heap, weak_set_prototype_row(), Value.Symbol { s: well_known::ToStringTag }, key_named(heap, "WeakSet"), attr_configurable()) { return false; }
+    if !add_own(heap, weak_map_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "WeakMap"), attr_configurable()) || !add_own(heap, weak_set_prototype_row(), symbol_value(well_known::ToStringTag), key_named(heap, "WeakSet"), attr_configurable()) { return false; }
     // Date and Date.prototype (light-cljs-940): `prototype` and `constructor`.
     assert(REALM_FUNCTIONS[promise_row() - fixed_rows()].which == Builtin.Promise);
     if !link_constructor(heap, promise_row(), promise_prototype_row()) { return false; }
     assert(REALM_FUNCTIONS[date_row() - fixed_rows()].which == Builtin.Date);
     if !link_constructor(heap, date_row(), date_prototype_row()) { return false; }
     var s: i64 = 0;
-    while export_well_known_symbol(s).len > 0 { if !realm_value(heap, symbol_row(), export_well_known_symbol(s), Value.Symbol { s: s as u32 }, 0) { return false; } s += 1; }
+    while export_well_known_symbol(s).len > 0 { if !realm_value(heap, symbol_row(), export_well_known_symbol(s), symbol_value(s as u32), 0) { return false; } s += 1; }
     // The global object's own properties.
     if !realm_value(heap, global_row(), "globalThis", heap.global, attr_writable() | attr_configurable()) { return false; }
     let globals: i64[] = [object_constructor_row(), function_constructor_row(), array_constructor_row(), wrapper_constructor_row(0), wrapper_constructor_row(1), wrapper_constructor_row(2)];
@@ -1617,9 +1617,9 @@ fn build_realm(heap: Heap&) -> bool {
     if !realm_value(heap, global_row(), "JSON", object(json_row()), attr_writable() | attr_configurable()) { return false; }
     if !realm_value(heap, global_row(), "Reflect", object(reflect_row()), attr_writable() | attr_configurable()) || !realm_value(heap, global_row(), "Math", object(math_row()), attr_writable() | attr_configurable()) { return false; }
     for t in ERROR_NAMES.len { if !realm_value(heap, global_row(), ERROR_NAMES[t].text, object(error_constructor_row(t)), attr_writable() | attr_configurable()) { return false; } }
-    if !realm_value(heap, global_row(), "NaN", number(0.0 / 0.0), 0) || !realm_value(heap, global_row(), "Infinity", number(1.0 / 0.0), 0) || !realm_value(heap, global_row(), "undefined", Value.Undefined, 0) { return false; }
+    if !realm_value(heap, global_row(), "NaN", number(0.0 / 0.0), 0) || !realm_value(heap, global_row(), "Infinity", number(1.0 / 0.0), 0) || !realm_value(heap, global_row(), "undefined", js_undefined(), 0) { return false; }
     for p in PENDING {
-        let k: Value = if p.symbol >= 0 { Value.Symbol { s: p.symbol as u32 } } else { key_named(heap, p.key) };
+        let k: Value = if p.symbol >= 0 { symbol_value(p.symbol as u32) } else { key_named(heap, p.key) };
         if heap.fault != Fault.None || !add_own(heap, p.holder, k, pending(), attr_configurable()) { return false; }
     }
     // The ExceptionInfo function's `prototype` (an ordinary function's:
@@ -1679,7 +1679,7 @@ fn link_constructor(heap: Heap&, c: i64, p: i64) -> bool {
 // The light-cljs runtime (`rt`, global __lightNativeRuntime) and its
 // leaves (RUNTIME_LEAVES): built once, in the image owner, after the realm.
 fn boot_runtime(heap: Heap&) -> Value {
-    if heap.boot_count != 0 { heap.fault = Fault.InvalidState; return Value.Undefined; }
+    if heap.boot_count != 0 { heap.fault = Fault.InvalidState; return js_undefined(); }
     // rt ("core" and its leaves) and core get overflow runs sized for the
     // fields installed below, so the image keeps no runs that doubling growth
     // abandoned (light-cljs-904, as compact_realm_slots for the realm).
@@ -1693,13 +1693,13 @@ fn boot_runtime(heap: Heap&) -> Value {
         // V8 build's runtime has `intrinsicRegExp = RegExp` (light-cljs-935).
         if leaf.which == Builtin.IntrinsicRegExp { install_field(heap, rt, leaf.key, object(regexp_row())); continue; }
         let f = allocate(heap, Node { kind: node_kind::Builtin, function: code(leaf.which) });
-        if !f.is_object() || !builtin_metadata(heap, f.id()) { return Value.Undefined; }
+        if !f.is_object() || !builtin_metadata(heap, f.id()) { return js_undefined(); }
         install_field(heap, if leaf.core { core } else { rt }, leaf.key, f);
     }
     // Where a declaration a macro runs directly writes its products
     // (light-cljs-920; product_target).
     let target = allocate(heap, Node { kind: node_kind::Builtin, function: code(Builtin.ProductTarget) });
-    if !target.is_object() || !builtin_metadata(heap, target.id()) { return Value.Undefined; }
+    if !target.is_object() || !builtin_metadata(heap, target.id()) { return js_undefined(); }
     install_field(heap, heap.global, "__lightCompilerProductTarget", target);
     if heap.fault == Fault.None { heap.boot_count += 1; }
     return rt;
@@ -1708,7 +1708,7 @@ fn boot_runtime(heap: Heap&) -> Value {
 fn sized_object(heap: Heap&, fields: i64) -> Value {
     let spilled = max(fields - inline_slots(), 0);
     let at = add_values(heap, [], spilled);
-    if at < 0 { return Value.Undefined; }
+    if at < 0 { return js_undefined(); }
     return allocate(heap, Node { kind: node_kind::Object, keys: at as u32, key_capacity: spilled as u32 });
 }
 
@@ -1720,9 +1720,9 @@ fn fault_type(fault: Fault) -> i64 { return match fault { TypeError => 5, Refere
 // JavaScript's reach, for the report if it is rethrown uncaught
 // (source_vm.goose uncaught).
 fn error_object(heap: Heap&, t: i64, code: u32, message: Value) -> Value {
-    let e = allocate(heap, Node { kind: node_kind::Error, function: code, value: if code != 0 && message.is_string() { message } else { Value.Undefined }, parent_link: object_link(error_prototype_row(t)) });
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if message.is_string() && !add_own(heap, e.id(), key_named(heap, "message"), message, attr_writable() | attr_configurable()) { return Value.Undefined; }
+    let e = allocate(heap, Node { kind: node_kind::Error, function: code, value: if code != 0 && message.is_string() { message } else { js_undefined() }, parent_link: object_link(error_prototype_row(t)) });
+    if heap.fault != Fault.None { return js_undefined(); }
+    if message.is_string() && !add_own(heap, e.id(), key_named(heap, "message"), message, attr_writable() | attr_configurable()) { return js_undefined(); }
     return e;
 }
 // The message of a VM fault's error: Job.detail when the operation named
@@ -1774,13 +1774,13 @@ fn unsupported_step(job: Job&, b: Builtin, what: const u8[:]) -> Value {
     for c in BUILTINS[code(b)].name { job.detail.push(c); }
     if what.len > 0 { job.detail.push(58); job.detail.push(32); for c in what { job.detail.push(c); } }
     if job.heap.fault == Fault.None { job.heap.fault = Fault.UnsupportedOperand; }
-    return Value.Undefined;
+    return js_undefined();
 }
 // A TypeError a built-in throws, with its message.
 fn type_error(job: Job&, message: const u8[:]) -> Value {
     job.detail.clear(); for c in message { job.detail.push(c); }
     if job.heap.fault == Fault.None { job.heap.fault = Fault.TypeError; }
-    return Value.Undefined;
+    return js_undefined();
 }
 // QuickJS's JS_ThrowTypeErrorNotAConstructor and get_prop_string: quote a
 // callable's string data `name`, own or on its immediate prototype. This
@@ -1793,7 +1793,7 @@ fn type_error(job: Job&, message: const u8[:]) -> Value {
 fn not_constructor(job: Job&, callee: Value) {
     let heap .= job.heap;
     if !callee.is_object() { type_error(job, "not a function"); return; }
-    var name = Value.Undefined;
+    var name = js_undefined();
     if callable(heap, callee) {
         var at = callee;
         for level in 2 {
@@ -1829,7 +1829,7 @@ fn not_constructor(job: Job&, callee: Value) {
     for c in " is not a constructor" { if bytes == message_bytes { break; } job.detail.push(c); bytes += 1; }
     heap.fault = Fault.TypeError;
 }
-inline fn arg(args: const Value[:], i: i64) -> Value { return if i < args.len { args[i] } else { Value.Undefined }; }
+inline fn arg(args: const Value[:], i: i64) -> Value { return if i < args.len { args[i] } else { js_undefined() }; }
 
 // Primitive wrappers (light-cljs-832; the Pants engine's realm.rs and
 // vm/builtin.rs, QuickJS's js_number_constructor, js_string_constructor,
@@ -1886,12 +1886,12 @@ fn wrapper_value(job: Job&, b: Builtin, t: i64, args: const Value[:], construct:
         if args.len == 0 { return number(0); }
         if v.is_bigint() { return number(big_number(heap, v)); }
         let n = primitive_number(job, b, v);
-        return if heap.fault == Fault.None { number(n) } else { Value.Undefined };
+        return if heap.fault == Fault.None { number(n) } else { js_undefined() };
     }
     if args.len == 0 { return key_named(heap, ""); }
     if v.is_symbol() && !construct {
         var units: u16[>..] = []; append_descriptive(heap, v, units);
-        if !units_fit(heap, units.len) { memory(heap); return Value.Undefined; }
+        if !units_fit(heap, units.len) { memory(heap); return js_undefined(); }
         return string(heap, units);
     }
     if v.is_object() { return unsupported_step(job, b, if convertible(heap, v) { "ToString of an object outside a call instruction" } else { "ToString of a light-cljs runtime value" }); }
@@ -1904,7 +1904,7 @@ fn wrapper_value(job: Job&, b: Builtin, t: i64, args: const Value[:], construct:
 fn construct_wrapper(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     let t = wrapper_index(b);
     let v = wrapper_value(job, b, t, args, true);
-    if job.heap.fault != Fault.None { return Value.Undefined; }
+    if job.heap.fault != Fault.None { return js_undefined(); }
     return wrap(job, v, object(wrapper_prototype_row(t)));
 }
 fn wrapper_index(b: Builtin) -> i64 { var t: i64 = 0; for w, i in WRAPPER_BUILTINS { if w == b { t = i; } } return t; }
@@ -1937,12 +1937,12 @@ fn number_digit_conversion_allowed(job: Job&, b: Builtin, v: Value) -> bool {
 fn number_to_string(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let x = this_primitive(job, b, 0, receiver);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let r = form_value(heap, arg(args, 0));
     if r.is_undefined() && (b == Builtin.NumberPrototypeToString || b == Builtin.NumberPrototypeToPrecision) { return to_string(heap, x); }
-    if !number_digit_conversion_allowed(job, b, r) { return Value.Undefined; }
+    if !number_digit_conversion_allowed(job, b, r) { return js_undefined(); }
     let n = primitive_number(job, b, r);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let count = to_integer_or_infinity(n); let value = x.num();
     let finite = value == value && value <= 1.7976931348623157e308 && value >= -1.7976931348623157e308;
     if !finite && (b == Builtin.NumberPrototypeToExponential || b == Builtin.NumberPrototypeToPrecision) { return to_string(heap, x); }
@@ -1951,7 +1951,7 @@ fn number_to_string(job: Job&, b: Builtin, receiver: Value, args: const Value[:]
     if count < minimum || count > maximum {
         job.detail.clear();
         let message = if b == Builtin.NumberPrototypeToString { "radix must be between 2 and 36" } else { "number of digits out of range" };
-        for c in message { job.detail.push(c); } heap.fault = Fault.RangeError; return Value.Undefined;
+        for c in message { job.detail.push(c); } heap.fault = Fault.RangeError; return js_undefined();
     }
     var text: u8[>..] = []; var work: i64 = 0;
     match b {
@@ -1959,9 +1959,9 @@ fn number_to_string(job: Job&, b: Builtin, receiver: Value, args: const Value[:]
         NumberPrototypeToFixed => { work = number::append_fixed(text, value, count as i64); },
         NumberPrototypeToExponential => { work = number::append_significant(text, value, if r.is_undefined() { 0 } else { (count as i64) + 1 }, true); },
         NumberPrototypeToPrecision => { work = number::append_significant(text, value, count as i64, false); },
-        _ => { heap.fault = Fault.InvalidState; return Value.Undefined; },
+        _ => { heap.fault = Fault.InvalidState; return js_undefined(); },
     }
-    if !charge(heap, work) { return Value.Undefined; }
+    if !charge(heap, work) { return js_undefined(); }
     return source::text(heap, text);
 }
 // The global number functions and Number's predicates (light-cljs-900;
@@ -1975,11 +1975,11 @@ fn number_to_string(job: Job&, b: Builtin, receiver: Value, args: const Value[:]
 fn number_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let v = form_value(heap, arg(args, 0));
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     match b {
         IsNaN, IsFinite => {
             let n = primitive_number(job, b, v);
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             return boolean(if b == Builtin.IsNaN { n != n } else { n - n == 0 });
         },
         NumberIsNaN => { return boolean(v.is_number() && v.num() != v.num()); },
@@ -1992,11 +1992,11 @@ fn number_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
         },
         ParseInt, ParseFloat => {
             let s = primitive_string(job, b, v);
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             var radix: i64 = 0;
             if b == Builtin.ParseInt {
                 let r = primitive_number(job, b, form_value(heap, arg(args, 1)));
-                if heap.fault != Fault.None { return Value.Undefined; }
+                if heap.fault != Fault.None { return js_undefined(); }
                 radix = to_int32(r);
             }
             // Leading StrWhiteSpace, then the numeric prefix, read in place
@@ -2008,10 +2008,10 @@ fn number_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
             var value: f64 = 0; var read: i64 = 0;
             if h.wide { let t = wide_run(heap, h)[start..]; if b == Builtin.ParseInt { value, read = number::parse_int(t, radix); } else { value, read = number::parse_float(t); } }
             else { let t = narrow_run(heap, h)[start..]; if b == Builtin.ParseInt { value, read = number::parse_int(t, radix); } else { value, read = number::parse_float(t); } }
-            if !charge(heap, start + read) { return Value.Undefined; }
+            if !charge(heap, start + read) { return js_undefined(); }
             return number(value);
         },
-        _ => { heap.fault = Fault.InvalidState; return Value.Undefined; },
+        _ => { heap.fault = Fault.InvalidState; return js_undefined(); },
     }
 }
 // ToString without user code: a primitive's (source_vm.goose to_string,
@@ -2025,7 +2025,7 @@ fn primitive_string(job: Job&, b: Builtin, v: Value) -> Value {
 // ToPropertyKey without user code (an object's ToPrimitive is not run here).
 fn property_key(job: Job&, b: Builtin, v: Value) -> Value {
     let k = if v.is_object() { primitive_string(job, b, v) } else { key(job.heap, v) };
-    return if job.heap.fault == Fault.None { intern(job.heap, k) } else { Value.Undefined };
+    return if job.heap.fault == Fault.None { intern(job.heap, k) } else { js_undefined() };
 }
 // Whether ToObject(o) has own property k (interned): strings their indices
 // and length, numbers and booleans nothing, objects by kind.
@@ -2048,25 +2048,25 @@ fn own_descriptor(job: Job&, b: Builtin, value: Value, kv: Value) -> Value {
     let heap .= job.heap;
     if value.tag() <= value_tag::Null { return type_error(job, "cannot convert to object"); }
     let k = property_key(job, b, kv);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let o = to_object(job, value);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if lazy_prototype(heap, o.id()) && key_is(heap, k, "prototype") { prepare_function(job, o, k, false); }
     let p = own_entry(heap, o, k);
-    if heap.fault != Fault.None || !p.found { return Value.Undefined; }
-    if is_pending(p.value) { pending_fault(heap, k); return Value.Undefined; }
+    if heap.fault != Fault.None || !p.found { return js_undefined(); }
+    if is_pending(p.value) { pending_fault(heap, k); return js_undefined(); }
     return descriptor_object(heap, p);
 }
 // FromPropertyDescriptor of own property p (found, not pending): a new
 // ordinary object, a job row.
 fn descriptor_object(heap: Heap&, p: Own) -> Value {
     let d = allocate(heap, Node { kind: node_kind::Object });
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if is_accessor(p.value) {
         let fns = pair(heap, p.value);
-        if !realm_value(heap, d.id(), "get", fns.get, attrs_data()) || !realm_value(heap, d.id(), "set", fns.set, attrs_data()) { return Value.Undefined; }
-    } else if !realm_value(heap, d.id(), "value", p.value, attrs_data()) || !realm_value(heap, d.id(), "writable", boolean(p.attrs & attr_writable() != 0), attrs_data()) { return Value.Undefined; }
-    if !realm_value(heap, d.id(), "enumerable", boolean(p.attrs & attr_enumerable() != 0), attrs_data()) || !realm_value(heap, d.id(), "configurable", boolean(p.attrs & attr_configurable() != 0), attrs_data()) { return Value.Undefined; }
+        if !realm_value(heap, d.id(), "get", fns.get, attrs_data()) || !realm_value(heap, d.id(), "set", fns.set, attrs_data()) { return js_undefined(); }
+    } else if !realm_value(heap, d.id(), "value", p.value, attrs_data()) || !realm_value(heap, d.id(), "writable", boolean(p.attrs & attr_writable() != 0), attrs_data()) { return js_undefined(); }
+    if !realm_value(heap, d.id(), "enumerable", boolean(p.attrs & attr_enumerable() != 0), attrs_data()) || !realm_value(heap, d.id(), "configurable", boolean(p.attrs & attr_configurable() != 0), attrs_data()) { return js_undefined(); }
     return d;
 }
 // rt.nativeCoreBinding(name) (light-cljs-807): the V8 build's
@@ -2078,18 +2078,18 @@ fn descriptor_object(heap: Heap&, p: Own) -> Value {
 fn core_binding(job: Job&, b: Builtin, name: Value) -> Value {
     let heap .= job.heap;
     let rt = data_get(job, b, heap.global, "__lightNativeRuntime");
-    if heap.fault != Fault.None { return Value.Undefined; }
-    let core = if rt.is_object() { data_get(job, b, rt, "core") } else { Value.Undefined };
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !core.is_object() { heap.fault = Fault.InvalidState; return Value.Undefined; }
-    let d = if name.is_string() { own_descriptor(job, b, core, name) } else { Value.Undefined };
+    if heap.fault != Fault.None { return js_undefined(); }
+    let core = if rt.is_object() { data_get(job, b, rt, "core") } else { js_undefined() };
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !core.is_object() { heap.fault = Fault.InvalidState; return js_undefined(); }
+    let d = if name.is_string() { own_descriptor(job, b, core, name) } else { js_undefined() };
     if heap.fault != Fault.None || d.is_object() { return d; }
     job.detail.clear();
     for c in BUILTINS[code(b)].name { job.detail.push(c); }
     for c in ": no core leaf " { job.detail.push(c); }
     if name.is_string() { append_utf16(heap, name, job.detail); }
     heap.fault = Fault.NativeBoundary;
-    return Value.Undefined;
+    return js_undefined();
 }
 // The runtime leaves for interop and errors (light-cljs-872), as the V8
 // build's native macro runtime (src/bbp_runtime.js) defines them. An Error
@@ -2098,7 +2098,7 @@ fn core_binding(job: Job&, b: Builtin, name: Value) -> Value {
 fn runtime_error(job: Job&, before: const u8[:], after: const u16[:]) -> Value {
     job.detail.clear(); for c in before { job.detail.push(c); } job.detail.append(after);
     if job.heap.fault == Fault.None { job.heap.fault = Fault.HostEffect; }
-    return Value.Undefined;
+    return js_undefined();
 }
 // `Invalid arity: n`, the runtime's `arity(n)`.
 fn arity_error(job: Job&, n: i64) -> Value {
@@ -2131,9 +2131,9 @@ fn inherits(job: Job&, x: Value, p: Value) -> bool {
 fn ex_field(job: Job&, b: Builtin, v: Value) -> Value {
     let heap .= job.heap;
     let x = form_value(heap, v);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let p = object(if b == Builtin.ExMessage { error_prototype_row(0) } else { exception_info_prototype_row() });
-    if !inherits(job, x, p) { return if heap.fault == Fault.None { nil() } else { Value.Undefined }; }
+    if !inherits(job, x, p) { return if heap.fault == Fault.None { nil() } else { js_undefined() }; }
     return data_get(job, b, x, if b == Builtin.ExData { "data" } else if b == Builtin.ExCause { "cause" } else { "message" });
 }
 // The fields the V8 build's ExceptionInfo copies from `new Error(message)`
@@ -2160,16 +2160,16 @@ fn ex_info(job: Job&, b: Builtin, args: const Value[:]) -> Value {
 fn exception_info(job: Job&, b: Builtin, fields: const Value[:], receiver: Value) -> Value {
     let heap .= job.heap;
     let m = form_value(heap, fields[0]);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !m.is_undefined() { primitive_string(job, b, m); if heap.fault != Fault.None { return Value.Undefined; } }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !m.is_undefined() { primitive_string(job, b, m); if heap.fault != Fault.None { return js_undefined(); } }
     let e = if receiver.tag() <= value_tag::Null { heap.global } else { to_object(job, receiver) };
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !writable(job, e.id()) { image_write(job, Value.Undefined, "an ExceptionInfo's fields"); return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !writable(job, e.id()) { image_write(job, js_undefined(), "an ExceptionInfo's fields"); return js_undefined(); }
     let names: Name[3] = [Name { text: "message" }, Name { text: "data" }, Name { text: "cause" }];
-    for v, i in fields { if !exception_info_field(job, b, e, names[i].text, v) { return Value.Undefined; } }
+    for v, i in fields { if !exception_info_field(job, b, e, names[i].text, v) { return js_undefined(); } }
     for f in COPIED_ERROR_FIELDS {
         let v = data_get(job, b, object(error_prototype_row(0)), f.text);
-        if heap.fault != Fault.None || !exception_info_field(job, b, e, f.text, v) { return Value.Undefined; }
+        if heap.fault != Fault.None || !exception_info_field(job, b, e, f.text, v) { return js_undefined(); }
     }
     return e;
 }
@@ -2179,11 +2179,11 @@ fn exception_info(job: Job&, b: Builtin, fields: const Value[:], receiver: Value
 // when that is not an object (GetPrototypeFromConstructor), is `this` of
 // the steps. With `resolved` the caller read it: `prototype` (Empty when
 // it is not an object; construct, light-cljs-887).
-fn construct_exception_info(job: Job&, nt: Value, args: const Value[:], resolved: bool = false, prototype: Value = Value.Empty) -> Value {
+fn construct_exception_info(job: Job&, nt: Value, args: const Value[:], resolved: bool = false, prototype: Value = js_hole()) -> Value {
     let proto = if resolved { prototype } else { construct_prototype(job, nt) };
-    if job.heap.fault != Fault.None { return Value.Undefined; }
+    if job.heap.fault != Fault.None { return js_undefined(); }
     let o = allocate(job.heap, Node { kind: node_kind::Object, parent_link: compact_link(if proto.is_object() { proto } else { object(object_prototype_row()) }) });
-    if job.heap.fault != Fault.None { return Value.Undefined; }
+    if job.heap.fault != Fault.None { return js_undefined(); }
     let fields: Value[3] = [arg(args, 0), arg(args, 1), arg(args, 2)];
     return exception_info(job, Builtin.ExceptionInfo, fields, o);
 }
@@ -2209,21 +2209,21 @@ fn get_in(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     let heap .= job.heap;
     if args.len != 2 && args.len != 3 { return arity_error(job, args.len); }
     let path = form_value(heap, args[1]);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if path.tag() <= value_tag::Null { return args[0]; }
     let kind = form_kind(heap, path);
     if kind != node_kind::List && kind != node_kind::Vector && kind != node_kind::Concat {
         // A path that is not seqable is cljs.core's error (light-cljs-873).
-        if seq_error(heap, path) == CoreError.NotSeqable { not_seqable(job, path); return Value.Undefined; }
+        if seq_error(heap, path) == CoreError.NotSeqable { not_seqable(job, path); return js_undefined(); }
         return unsupported_step(job, b, "a path that is not a list or vector");
     }
     let start: i64 = node(heap, path.id()).start; let count: i64 = node(heap, path.id()).count;
     var value = args[0];
     for i in count {
-        if !charge(heap) { return Value.Undefined; }
-        // Value.Empty, which no form holds, marks a miss.
-        value = form_get(heap, value, slot(heap, start + i), if args.len == 3 { Value.Empty } else { nil() });
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if !charge(heap) { return js_undefined(); }
+        // js_hole(), which no form holds, marks a miss.
+        value = form_get(heap, value, slot(heap, start + i), if args.len == 3 { js_hole() } else { nil() });
+        if heap.fault != Fault.None { return js_undefined(); }
         if value.is_hole() { return args[2]; }
     }
     return value;
@@ -2239,36 +2239,36 @@ fn into(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     let heap .= job.heap;
     if args.len != 2 { return native_value(heap, code(b), args); }
     let to = args[0]; let given = form_value(heap, args[1]);
-    if !seq_source(job, given) { return Value.Undefined; }
+    if !seq_source(job, given) { return js_undefined(); }
     let count = form_count(heap, given); let source = form_kind(heap, given);
     if count == 0 { return to; }
     // A map's, set's or record's (light-cljs-920) seq.
     let from = if source == node_kind::Map || source == node_kind::Set || record_value(heap, given) { form_sequence(heap, given, 0, true) } else { given };
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let target = form_kind(heap, to);
     if form_value(heap, to).tag() > value_tag::Null && !(target >= node_kind::List && target <= node_kind::Set || target == node_kind::Concat || record_value(heap, to)) {
         let none: u16[0] = []; return runtime_error(job, "No protocol method ICollection/-conj defined for this value", none);
     }
     var out = to;
     for i in count {
-        if !charge(heap) { return Value.Undefined; }
+        if !charge(heap) { return js_undefined(); }
         let item = form_nth(heap, from, i);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         if form_kind(heap, out) == node_kind::Map {
             let e, culprit = conj_error(heap, out, item);
-            if heap.fault != Fault.None { return Value.Undefined; }
-            if e == CoreError.NotSeqable { not_seqable(job, culprit); return Value.Undefined; }
-            if e == CoreError.Boundary { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
+            if e == CoreError.NotSeqable { not_seqable(job, culprit); return js_undefined(); }
+            if e == CoreError.Boundary { heap.fault = Fault.NativeBoundary; return js_undefined(); }
             if e != CoreError.None { return core_raise(job, e); }
             out = map_conj(heap, out, item);
         } else if record_value(heap, out) {
             // A record takes entries as its conj does (light-cljs-920).
             let e = record_conj_error(heap, item);
-            if e == CoreError.Boundary { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+            if e == CoreError.Boundary { heap.fault = Fault.NativeBoundary; return js_undefined(); }
             if e != CoreError.None { return core_raise(job, e); }
             out = record_conj(heap, form_value(heap, out), item);
         } else { out = form_conj(heap, out, item); }
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
     }
     return out;
 }
@@ -2296,7 +2296,7 @@ fn core_range(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     var bounds: f64[3] = [0, 0, 1];
     for v, i in args {
         let x = form_value(heap, v);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         if !x.is_number() { return unsupported_step(job, b, "a range of a value that is no number"); }
         bounds[if args.len == 1 { 1 } else { i }] = x.num();
     }
@@ -2306,14 +2306,14 @@ fn core_range(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     var values: Value[>..] = [];
     var x = first;
     loop {
-        if !values_fit(heap, values.len + 1) { memory(heap); return Value.Undefined; }
-        if !charge(heap) { return Value.Undefined; }
+        if !values_fit(heap, values.len + 1) { memory(heap); return js_undefined(); }
+        if !charge(heap) { return js_undefined(); }
         values.push(number(x));
         let next = x + step;
         if !(if step > 0 { next < end } else { next > end }) { break; }
         x = next;
     }
-    if !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
+    if !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
     let start = add_values(heap, values);
     let flavor = if range_integer(first) && range_integer(end) && range_integer(step) { seq_flavor::IntegerRange } else { seq_flavor::Sequence };
     return allocate(heap, Node { kind: node_kind::Concat, start: start as u32, count: values.len as u32, length: flavor as u32 });
@@ -2326,7 +2326,7 @@ fn object_tag(job: Job&, receiver: Value) -> Value {
     // A primitive's ToObject is its wrapper, whose @@toStringTag is its
     // prototype's: the lookup starts there and no wrapper is made.
     let tag, getter = tag_lookup(job, receiver);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     // A caller that can start a native frame runs the getter there
     // (conditional_native, object_statics.goose start_tag).
     if getter.is_object() { return unsupported_step(job, Builtin.ObjectPrototypeToString, "a @@toStringTag getter"); }
@@ -2336,13 +2336,13 @@ fn object_tag(job: Job&, receiver: Value) -> Value {
 // receiver other than undefined and null: the value, or the getter to run.
 fn tag_lookup(job: Job&, receiver: Value) -> Value, Value {
     let heap .= job.heap;
-    if receiver.tag() <= value_tag::Null { return Value.Undefined, Value.Undefined; }
+    if receiver.tag() <= value_tag::Null { return js_undefined(), js_undefined(); }
     // A proxy's builtinTag comes first (light-cljs-891): IsArray of a
     // revoked one is a TypeError before @@toStringTag is read.
-    if is_proxy(heap, receiver) { is_array_value(job, receiver); if heap.fault != Fault.None { return Value.Undefined, Value.Undefined; } }
+    if is_proxy(heap, receiver) { is_array_value(job, receiver); if heap.fault != Fault.None { return js_undefined(), js_undefined(); } }
     let holder = if receiver.is_object() { receiver } else { primitive_prototype(receiver) };
-    if !holder.is_object() { unsupported_step(job, Builtin.ObjectPrototypeToString, "a Symbol or BigInt receiver"); return Value.Undefined, Value.Undefined; }
-    return lookup(heap, holder, Value.Symbol { s: well_known::ToStringTag });
+    if !holder.is_object() { unsupported_step(job, Builtin.ObjectPrototypeToString, "a Symbol or BigInt receiver"); return js_undefined(), js_undefined(); }
+    return lookup(heap, holder, symbol_value(well_known::ToStringTag));
 }
 // "[object tag]" for `receiver` (not undefined or null) and its
 // @@toStringTag value: a string tag, or the builtinTag of its kind.
@@ -2352,7 +2352,7 @@ fn object_tag_text(job: Job&, receiver: Value, tag: Value) -> Value {
     for c in "[object " { units.push(c); }
     if tag.is_string() { append_utf16(heap, tag, units); }
     else {
-        let wrapped = if receiver.is_object() { if node(heap, receiver.id()).kind == node_kind::Wrapper { node(heap, receiver.id()).value } else { Value.Undefined } } else { receiver };
+        let wrapped = if receiver.is_object() { if node(heap, receiver.id()).kind == node_kind::Wrapper { node(heap, receiver.id()).value } else { js_undefined() } } else { receiver };
         // A symbol or its wrapper without a string @@toStringTag is "Object"
         // (light-cljs-885), as any kind without a builtinTag.
         // A proxy's builtinTag (light-cljs-891): "Array" when IsArray,
@@ -2364,7 +2364,7 @@ fn object_tag_text(job: Job&, receiver: Value, tag: Value) -> Value {
         for c in name { units.push(c); }
     }
     units.push(93);
-    if !charge(heap, units.len) { return Value.Undefined; }
+    if !charge(heap, units.len) { return js_undefined(); }
     return string(heap, units);
 }
 // A data property's value for a built-in that reads one (Get without
@@ -2372,7 +2372,7 @@ fn object_tag_text(job: Job&, receiver: Value, tag: Value) -> Value {
 fn data_get(job: Job&, b: Builtin, o: Value, name: const u8[:]) -> Value {
     let heap .= job.heap;
     let k = key_named(heap, name);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let v, getter = lookup(heap, o, k);
     if getter.is_object() && heap.fault == Fault.None { return unsupported_step(job, b, "a getter"); }
     return v;
@@ -2443,7 +2443,7 @@ fn start_conditional_native(job: Job&, b: Builtin, receiver: Value, args: const 
     if b == Builtin.ErrorPrototypeToString { start_error_text(job, receiver, base); return; }
     if b == Builtin.ReflectDeleteProperty { start_reflect_delete(job, b, args, base); return; }
     if own_descriptor_reads(b) { start_own_descriptor(job, b, args, base); return; }
-    start_error(job, b, args, base, Value.Empty);
+    start_error(job, b, args, base, js_hole());
 }
 // "name: message" from the converted strings (step 9 and on).
 fn error_text(job: Job&, name: Value, message: Value) -> Value {
@@ -2451,7 +2451,7 @@ fn error_text(job: Job&, name: Value, message: Value) -> Value {
     if str_len(heap, message) == 0 { return name; }
     if str_len(heap, name) == 0 { return message; }
     var units: u16[>..] = []; append_utf16(heap, name, units); units.push(58); units.push(32); append_utf16(heap, message, units);
-    if !charge(heap, units.len) { return Value.Undefined; }
+    if !charge(heap, units.len) { return js_undefined(); }
     return string(heap, units);
 }
 // Error.prototype.toString run to completion (no getter, no object-valued
@@ -2459,10 +2459,10 @@ fn error_text(job: Job&, name: Value, message: Value) -> Value {
 fn error_to_string(job: Job&, receiver: Value) -> Value {
     let heap .= job.heap; let b = Builtin.ErrorPrototypeToString;
     if !receiver.is_object() { return type_error(job, "not an object"); }
-    let n = data_get(job, b, receiver, "name"); if heap.fault != Fault.None { return Value.Undefined; }
-    let name = if n.is_undefined() { key_named(heap, "Error") } else { primitive_string(job, b, n) }; if heap.fault != Fault.None { return Value.Undefined; }
-    let m = data_get(job, b, receiver, "message"); if heap.fault != Fault.None { return Value.Undefined; }
-    let message = if m.is_undefined() { key_named(heap, "") } else { primitive_string(job, b, m) }; if heap.fault != Fault.None { return Value.Undefined; }
+    let n = data_get(job, b, receiver, "name"); if heap.fault != Fault.None { return js_undefined(); }
+    let name = if n.is_undefined() { key_named(heap, "Error") } else { primitive_string(job, b, n) }; if heap.fault != Fault.None { return js_undefined(); }
+    let m = data_get(job, b, receiver, "message"); if heap.fault != Fault.None { return js_undefined(); }
+    let message = if m.is_undefined() { key_named(heap, "") } else { primitive_string(job, b, m) }; if heap.fault != Fault.None { return js_undefined(); }
     return error_text(job, name, message);
 }
 // Whether Get(o, name) runs JavaScript or yields an object to convert (a
@@ -2470,7 +2470,7 @@ fn error_to_string(job: Job&, receiver: Value) -> Value {
 // The data value read, when there is no getter.
 fn read_runs_code(heap: Heap&, o: Value, name: const u8[:]) -> bool, Value {
     let k = key_named(heap, name);
-    if heap.fault != Fault.None { return false, Value.Undefined; }
+    if heap.fault != Fault.None { return false, js_undefined(); }
     let v, getter = lookup(heap, o, k);
     return heap.fault == Fault.None && (getter.is_object() || v.is_object()), v;
 }
@@ -2492,7 +2492,7 @@ fn start_error_text(job: Job&, receiver: Value, base: i64) {
     }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: receiver, native: Native.ErrorText });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: receiver, native: Native.ErrorText });
     get_named(job, b, receiver, "name");
 }
 // The operand top, a read's value for error built-in b's frame: an object
@@ -2504,9 +2504,9 @@ fn error_operand(job: Job&, b: Builtin) -> bool, Value {
     // returns one) is its primitive.
     let v = form_value(heap, job.operands.pop());
     if !v.is_object() { return true, v; }
-    if !convertible(heap, v) { unsupported_step(job, b, "ToString of a light-cljs runtime value"); return false, Value.Undefined; }
+    if !convertible(heap, v) { unsupported_step(job, b, "ToString of a light-cljs runtime value"); return false, js_undefined(); }
     job.operands.push(v); start_convert(job, Hint.String, true, 1, 1);
-    return false, Value.Undefined;
+    return false, js_undefined();
 }
 // One step of the ErrorText frame at the top (see above).
 fn error_text_step(job: Job&, frame: Frame) {
@@ -2539,7 +2539,7 @@ fn cause_runs_code(heap: Heap&, options: Value) -> bool {
     if is_hit(heap, getter) { take_proxy(heap); }
     return heap.fault == Fault.None && getter.is_object();
 }
-// NativeError b called (Value.Empty proto) or constructed with `args`,
+// NativeError b called (js_hole() proto) or constructed with `args`,
 // operand base `base`: the plain path, or the ErrorConstruct frame (see
 // above). `proto`, when an object, is newTarget's `prototype`.
 fn start_error(job: Job&, b: Builtin, args: const Value[:], base: i64, proto: Value) {
@@ -2560,11 +2560,11 @@ fn start_error(job: Job&, b: Builtin, args: const Value[:], base: i64, proto: Va
         return;
     }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
-    let e = error_object(heap, t, 0, Value.Undefined);
+    let e = error_object(heap, t, 0, js_undefined());
     if heap.fault != Fault.None { return; }
     if proto.is_object() { node_mut(heap, e.id()).parent_link = compact_link(proto); }
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: options, output: e, native: Native.ErrorConstruct { which: b } });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: options, output: e, native: Native.ErrorConstruct { which: b } });
     if push_operand(job, m) { error_construct_step(job, job.frames[job.frames.len - 1], b); }
 }
 // Install own property `name` = v on error object e (writable,
@@ -2628,8 +2628,8 @@ fn error_cause(job: Job&, at: i64, b: Builtin, e: Value, options: Value) {
 fn construct_error(job: Job&, b: Builtin, t: i64, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let m = arg(args, 0);
-    let message = if m.is_undefined() { Value.Undefined } else { primitive_string(job, b, m) };
-    if heap.fault != Fault.None { return Value.Undefined; }
+    let message = if m.is_undefined() { js_undefined() } else { primitive_string(job, b, m) };
+    if heap.fault != Fault.None { return js_undefined(); }
     let e = error_object(heap, t, 0, message);
     let options = arg(args, 1);
     if heap.fault == Fault.None && options.is_object() {
@@ -2639,7 +2639,7 @@ fn construct_error(job: Job&, b: Builtin, t: i64, args: const Value[:]) -> Value
             if heap.fault == Fault.None { add_own(heap, e.id(), k, cause, attr_writable() | attr_configurable()); }
         }
     }
-    return if heap.fault == Fault.None { e } else { Value.Undefined };
+    return if heap.fault == Fault.None { e } else { js_undefined() };
 }
 // Array(...args) called as a function: one number argument is a length
 // (a RangeError unless it is a uint32), otherwise the arguments are the
@@ -2647,13 +2647,13 @@ fn construct_error(job: Job&, b: Builtin, t: i64, args: const Value[:]) -> Value
 fn construct_array(job: Job&, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let a = allocate(heap, Node { kind: node_kind::Array });
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if args.len == 1 && args[0].is_number() {
         let n = args[0].num();
-        if !(n >= 0 && n <= 4294967295.0) || n != trunc(n) { job.detail.clear(); for c in "invalid array length" { job.detail.push(c); } heap.fault = Fault.RangeError; return Value.Undefined; }
+        if !(n >= 0 && n <= 4294967295.0) || n != trunc(n) { job.detail.clear(); for c in "invalid array length" { job.detail.push(c); } heap.fault = Fault.RangeError; return js_undefined(); }
         array_length(heap, a, args[0]);
     } else { for v, i in args { if !set_element(heap, a, i, v) { break; } } }
-    return if heap.fault == Fault.None { a } else { Value.Undefined };
+    return if heap.fault == Fault.None { a } else { js_undefined() };
 }
 // Call built-in b with `receiver` as this (decision 5): the plain built-ins,
 // which run no JavaScript, run to completion here. The runtime leaves
@@ -2679,10 +2679,10 @@ fn unnamed_boundary(job: Job&, id: i64, args: const Value[:]) {
 }
 fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> Value {
     let heap .= job.heap;
-    if id < 0 || id >= BUILTINS.len { heap.fault = Fault.InvalidState; return Value.Undefined; }
+    if id < 0 || id >= BUILTINS.len { heap.fault = Fault.InvalidState; return js_undefined(); }
     let b = BUILTINS[id].which;
     match b {
-        FunctionPrototype => { return Value.Undefined; },
+        FunctionPrototype => { return js_undefined(); },
         Object => {
             let v = arg(args, 0);
             if v.tag() <= value_tag::Null { return allocate(heap, Node { kind: node_kind::Object }); }
@@ -2709,10 +2709,10 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
             // Object.hasOwn converts its object first, hasOwnProperty its key.
             if own && o.tag() <= value_tag::Null { return type_error(job, "cannot convert to object"); }
             let k = property_key(job, b, arg(args, if own { 1 } else { 0 }));
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             if o.tag() <= value_tag::Null { return type_error(job, "cannot convert to object"); }
             let found = has_own(job, b, o, k);
-            return if heap.fault == Fault.None { boolean(found) } else { Value.Undefined };
+            return if heap.fault == Fault.None { boolean(found) } else { js_undefined() };
         },
         ObjectPrototypeValueOf => {
             return to_object(job, receiver);
@@ -2721,7 +2721,7 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
         ObjectGetOwnPropertyDescriptor => { return own_descriptor(job, b, arg(args, 0), arg(args, 1)); },
         // IsArray: a proxy is its final target's (light-cljs-845), a
         // revoked one a TypeError (light-cljs-891).
-        ArrayIsArray => { let r = is_array_value(job, arg(args, 0)); return if heap.fault == Fault.None { boolean(r) } else { Value.Undefined }; },
+        ArrayIsArray => { let r = is_array_value(job, arg(args, 0)); return if heap.fault == Fault.None { boolean(r) } else { js_undefined() }; },
         // Proxy called without `new` (light-cljs-845; construct makes one).
         Proxy => { return type_error(job, "Proxy: constructor requires 'new'"); },
         // Proxy.revocable (light-cljs-891; proxy.goose). A revoke function
@@ -2790,7 +2790,7 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
         BooleanPrototypeValueOf => { return this_primitive(job, b, 2, receiver); },
         BooleanPrototypeToString => {
             let x = this_primitive(job, b, 2, receiver);
-            return if heap.fault == Fault.None { key_named(heap, if x.flag() { "true" } else { "false" }) } else { Value.Undefined };
+            return if heap.fault == Fault.None { key_named(heap, if x.flag() { "true" } else { "false" }) } else { js_undefined() };
         },
         // The interop and error leaves (light-cljs-872). rt.nativeInterop
         // unwraps compiled interop's receiver or operand; in the V8 build no
@@ -2807,7 +2807,7 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
         // ExceptionInfo called, not constructed (light-cljs-875).
         ExceptionInfo => {
             let fields: Value[3] = [arg(args, 0), arg(args, 1), arg(args, 2)];
-            return exception_info(job, b, fields, if receiver.is_hole() { Value.Undefined } else { receiver });
+            return exception_info(job, b, fields, if receiver.is_hole() { js_undefined() } else { receiver });
         },
         ExData, ExMessage, ExCause => { return ex_field(job, b, arg(args, 0)); },
         GetIn => { return get_in(job, b, args); },
@@ -2818,7 +2818,7 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
         Identical => { return core_identical(job, args); },
         ExceptionInfoPrototypeToString => { return exception_info_to_string(job, b, receiver); },
         // A non-seqable source is cljs.core's error (light-cljs-873).
-        Vec, Sequence => { if args.len == 1 && !seq_source(job, args[0]) { return Value.Undefined; } return native_value(heap, id, args); },
+        Vec, Sequence => { if args.len == 1 && !seq_source(job, args[0]) { return js_undefined(); } return native_value(heap, id, args); },
         Into => { return into(job, b, args); },
         Range => { return core_range(job, b, args); },
         // Property descriptors (light-cljs-881; descriptors.goose). The
@@ -2885,6 +2885,6 @@ fn builtin_value(job: Job&, id: i64, receiver: Value, args: const Value[:]) -> V
 // functions, bound functions and proxies of callable targets are "function", every other
 // object "object".
 fn type_name(heap: Heap&, v: Value) -> Value {
-    let t: i64 = match v { Undefined => 0, Null => 1, Bool => 2, Number => 3, String => 4, Symbol => 5, BigInt => 6, Object x => if node(heap, x.o).kind == node_kind::Closure || node(heap, x.o).kind == node_kind::Builtin || node(heap, x.o).kind == node_kind::BoundFunction || node(heap, x.o).kind == node_kind::Proxy && proxy_callable(heap, v) { 7 } else { 1 }, _ => 1 };
+    let t: i64 = match v.parts() { Undefined => 0, Null => 1, Bool => 2, Number => 3, String => 4, Symbol => 5, BigInt => 6, Object x => if node(heap, x.o).kind == node_kind::Closure || node(heap, x.o).kind == node_kind::Builtin || node(heap, x.o).kind == node_kind::BoundFunction || node(heap, x.o).kind == node_kind::Proxy && proxy_callable(heap, v) { 7 } else { 1 }, _ => 1 };
     return key_named(heap, TYPE_NAMES[t].text);
 }

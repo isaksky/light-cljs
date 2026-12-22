@@ -194,7 +194,7 @@ root struct Evacuation {
 // An object, symbol row (light-cljs-885) or string link (an accessor
 // pair's halves hold no accessor).
 inline fn mark_link(e: Evacuation&, heap: const Heap&, v: Value) {
-    match v {
+    match v.parts() {
         Object x => { mark_object(e, x.o); },
         Symbol => { let r = symbol_node(v); if r >= 0 { mark_object(e, r); } },
         String x => { mark_string(e, heap, x.s); },
@@ -203,7 +203,7 @@ inline fn mark_link(e: Evacuation&, heap: const Heap&, v: Value) {
     }
 }
 inline fn mark(e: Evacuation&, heap: const Heap&, v: Value) {
-    match v {
+    match v.parts() {
         Accessor x => {
             let i = x.a - e.floor.accessors;
             if i >= 0 && e.accessors[i] == 0 { e.accessors[i] = 1; let p = accessor_row(heap, x.a); mark_link(e, heap, p.get); mark_link(e, heap, p.set); }
@@ -353,7 +353,7 @@ fn cell_value(heap: const Heap&, c: i64) -> Value {
     let v = object_element(heap, o, i);
     if !v.is_hole() { return v; }
     let k = node(heap, c).namespace_value;
-    var found = Value.Undefined; var hit = false;
+    var found = js_undefined(); var hit = false;
     if k.is_string() {
         let w = key_word(k);
         if node(heap, o).initialized {
@@ -372,7 +372,7 @@ fn mark_cells(e: Evacuation&, heap: const Heap&, resolved: i64) -> i64 {
     var at = resolved;
     while at < e.cells.len {
         let c = e.cells[at]; at += 1;
-        var v = Value.Undefined;
+        var v = js_undefined();
         if !marked_node(e, node(heap, c).value.id()) { v = cell_value(heap, c); mark(e, heap, v); }
         e.kept_values.push(v);
     }
@@ -436,20 +436,20 @@ fn reseat(x: u32&, to: i64) -> bool {
     x = to as u32; return true;
 }
 fn relink(e: const Evacuation&, v: Value&) -> bool {
-    match v {
-        Object x => { if x.o >= e.floor.nodes { let r = node_link(e, x.o); if r != x.o { v = Value.Object { o: r }; return true; } } },
+    match v.parts() {
+        Object x => { if x.o >= e.floor.nodes { let r = node_link(e, x.o); if r != x.o { v = object(r); return true; } } },
         Symbol => { let o = symbol_node(v); if o >= e.floor.nodes { let r = node_link(e, o as u32); if r != o { v = symbol_at(r); return true; } } },
-        BigInt x => { if x.b >= e.floor.strings { let r = link(e.strings[..], e.floor.strings, x.b); if r != x.b { v = Value.BigInt { b: r as u32 }; return true; } } },
-        String x => { if x.s >= e.floor.strings { let r = link(e.strings[..], e.floor.strings, x.s); if r != x.s { v = Value.String { s: r as u32 }; return true; } } },
-        Accessor x => { if x.a >= e.floor.accessors { let r = link(e.accessors[..], e.floor.accessors, x.a); if r != x.a { v = Value.Accessor { a: r as u32 }; return true; } } },
+        BigInt x => { if x.b >= e.floor.strings { let r = link(e.strings[..], e.floor.strings, x.b); if r != x.b { v = bigint_value(r as u32); return true; } } },
+        String x => { if x.s >= e.floor.strings { let r = link(e.strings[..], e.floor.strings, x.s); if r != x.s { v = string_value(r as u32); return true; } } },
+        Accessor x => { if x.a >= e.floor.accessors { let r = link(e.accessors[..], e.floor.accessors, x.a); if r != x.a { v = accessor_value(r as u32); return true; } } },
         _ => {},
     }
     return false;
 }
 // A weak link: undefined when only it named the row.
 fn relink_weak(e: const Evacuation&, v: Value&) {
-    let dead = match v { Object x => !kept(e.nodes[..], e.floor.nodes, x.o), Symbol => symbol_node(v) >= 0 && !kept(e.nodes[..], e.floor.nodes, symbol_node(v)), String x => !kept(e.strings[..], e.floor.strings, x.s), BigInt x => !kept(e.strings[..], e.floor.strings, x.b), _ => false };
-    if dead { v = Value.Undefined; } else { relink(e, v); }
+    let dead = match v.parts() { Object x => !kept(e.nodes[..], e.floor.nodes, x.o), Symbol => symbol_node(v) >= 0 && !kept(e.nodes[..], e.floor.nodes, symbol_node(v)), String x => !kept(e.strings[..], e.floor.strings, x.s), BigInt x => !kept(e.strings[..], e.floor.strings, x.b), _ => false };
+    if dead { v = js_undefined(); } else { relink(e, v); }
 }
 fn relink(e: const Evacuation&, n: Node&) -> bool {
     var changed = relink(e, n.value);
@@ -590,7 +590,7 @@ fn rehash_collections(e: const Evacuation&, heap: Heap&, owned: i64) {
         var stale = false; var p: i64 = 0;
         while !stale && p < used {
             let k = slot(heap, start + p * stride);
-            match k { Object x => { stale = x.o >= moved && !keyword_key(heap, x.o); }, Symbol => { stale = symbol_node(k) >= moved; }, _ => {} }
+            match k.parts() { Object x => { stale = x.o >= moved && !keyword_key(heap, x.o); }, Symbol => { stale = symbol_node(k) >= moved; }, _ => {} }
             p += 1;
         }
         if stale { reindex_run(heap, o); heap.rehashes += 1; }

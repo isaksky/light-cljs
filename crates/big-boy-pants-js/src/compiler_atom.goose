@@ -9,13 +9,13 @@ import .export_schema;
 namespace source;
 
 struct AtomKeys {
-    ctor:          Value    = Value.Empty,
-    array_map:     Value    = Value.Empty, map_proto: Value = Value.Empty, empty_map: Value = Value.Empty,
-    loadable:      Value    = Value.Empty, hooks: Value = Value.Empty, is_loadable: Value = Value.Empty,
-    atom_proto:    Value    = Value.Empty, key: Value = Value.Empty, method: Value = Value.Empty,
-    builtin_fn:    Value    = Value.Empty, meta: Value = Value.Empty, validator: Value = Value.Empty,
-    instance_test: Value    = Value.Empty, builtin: Value = Value.Empty, slot: Value = Value.Empty,
-    update:        Value[3] = [Value.Empty; 3],
+    ctor:          Value    = js_hole(),
+    array_map:     Value    = js_hole(), map_proto: Value = js_hole(), empty_map: Value = js_hole(),
+    loadable:      Value    = js_hole(), hooks: Value = js_hole(), is_loadable: Value = js_hole(),
+    atom_proto:    Value    = js_hole(), key: Value = js_hole(), method: Value = js_hole(),
+    builtin_fn:    Value    = js_hole(), meta: Value = js_hole(), validator: Value = js_hole(),
+    instance_test: Value    = js_hole(), builtin: Value = js_hole(), slot: Value = js_hole(),
+    update:        Value[3] = [js_hole(); 3],
 }
 fn atom_keys(h: Heap&, t: Value) -> AtomKeys {
     return AtomKeys { ctor: binding(h, t, "Atom"),
@@ -42,7 +42,7 @@ fn default_atom(job: Job&) -> bool {
     let empty = k.sequences.empty;
     if !sequence_result(job, Intrinsic.Next, empty).is_null() || !sequence_result(job, Intrinsic.Seq, empty).is_null() { return false; }
     for name in [a.meta, a.validator] {
-        let key = existing_keyword(h, Value.Null, name);
+        let key = existing_keyword(h, js_null(), name);
         if !key.is_object() || !direct_lookup(job, [a.empty_map, key]).is_null() { return false; }
     }
     return true;
@@ -50,15 +50,15 @@ fn default_atom(job: Job&) -> bool {
 
 fn new_atom(job: Job&, args: const Value[:]) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let callee = k.atoms.ctor;
-    if args.len > 1 || h.initializers.len == 0 || !callee.is_object() || node(h, callee.id()).kind != node_kind::Closure { return Value.Empty; }
+    if args.len > 1 || h.initializers.len == 0 || !callee.is_object() || node(h, callee.id()).kind != node_kind::Closure { return js_hole(); }
     let id = node(h, callee.id()).function;
     let code .= h.code; let f .= code.functions[id];
-    if f.kind != constructor::BaseClass || !f.strict || f.count > 44 || (id < code.cold.len && code.cold[id] != 0) { return Value.Empty; }
+    if f.kind != constructor::BaseClass || !f.strict || f.count > 44 || (id < code.cold.len && code.cold[id] != 0) { return js_hole(); }
     let p = find_own(h, callee.id(), k.prototype_name);
-    if !p.found || p.value != k.atoms.atom_proto || !p.value.is_object() { return Value.Empty; }
+    if !p.found || p.value != k.atoms.atom_proto || !p.value.is_object() { return js_hole(); }
     let site .= h.initializers[id & (initializer_sites - 1)];
-    if !ready_initializer(h, site, id, p.value) || site.stamp < 0 || !default_atom(job) { return Value.Empty; }
-    return construct_fields(job, site, callee, p.value, [arg(args, 0), Value.Null, Value.Null, Value.Null]);
+    if !ready_initializer(h, site, id, p.value) || site.stamp < 0 || !default_atom(job) { return js_hole(); }
+    return construct_fields(job, site, callee, p.value, [arg(args, 0), js_null(), js_null(), js_null()]);
 }
 
 // The first operation of derefProtocol is an instanceof test. It can run
@@ -70,7 +70,7 @@ fn ordinary_atom(h: Heap&, value: Value) -> bool {
         prototype(h, a.atom_proto.id()) != object(object_prototype_row()) || !prototype(h, object_prototype_row()).is_null() ||
         !a.loadable.is_object() || prototype(h, a.loadable.id()) != object(function_prototype_row()) ||
         !a.is_loadable.is_object() || data_slot(h, a.hooks, a.instance_test) != a.is_loadable { return false; }
-    let key = Value.Symbol { s: well_known::HasInstance };
+    let key = symbol_value(well_known::HasInstance);
     let method = find_own(h, function_prototype_row(), key);
     let proto = data_slot(h, a.loadable, k.prototype_name);
     return !find_own(h, a.loadable.id(), key).found && method.found && builtin_slot(h, method.value, Builtin.FunctionPrototypeHasInstance) &&
@@ -83,9 +83,9 @@ fn deref_atom(job: Job&, v: Value) -> Value {
         !builtin_slot(h, data_slot(h, a.method, k.call_key), Builtin.FunctionPrototypeCall) ||
         lexical_entry(job, k.descriptors.object_ctor).found ||
         !builtin_slot(h, data_slot(h, h.global, k.descriptors.object_ctor), Builtin.Object) ||
-        !data_slot(h, object(object_prototype_row()), a.slot).is_undefined() { return Value.Empty; }
+        !data_slot(h, object(object_prototype_row()), a.slot).is_undefined() { return js_hole(); }
     let state = find_own(h, v.id(), k.cells.atom_state);
-    return if state.found && !state.value.is_accessor() { state.value } else { Value.Empty };
+    return if state.found && !state.value.is_accessor() { state.value } else { js_hole() };
 }
 
 // The fixed arities of swap allocate a rest array just to spread it.
@@ -113,6 +113,6 @@ fn forward_swap(job: Job&, first: i64, base: i64) -> bool {
             }
         }
     }
-    if enter_closure(job, target, Value.Undefined, job.operands[first..], false, base) { job.operands.resize(base); }
+    if enter_closure(job, target, js_undefined(), job.operands[first..], false, base) { job.operands.resize(base); }
     return true;
 }

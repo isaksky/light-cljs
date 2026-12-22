@@ -4,6 +4,7 @@ import math;
 import .program;
 import .vm;
 import .export_schema;
+import .value;
 import .realm;
 import .array_callbacks;
 import .array_methods;
@@ -46,27 +47,7 @@ namespace source;
 // Serial admission authority; it is never part of a worker heap snapshot.
 var next_identity: i64 = 1;
 
-// A JavaScript value: a 9-byte fixed-mode enum (light-cljs-785, decision 2
-// of docs/javascript-coverage.md), never a Goose pointer. Object links a row
-// of `heap.nodes`; String links a header in `heap.strings`, whose code
-// units live in `heap.latin1`, one byte a unit, when every unit fits
-// (Latin-1), and otherwise in `heap.units` as UTF-16 (light-cljs-800). The
-// choice is canonical, so equal strings share an encoding. No value carries a session: a heap's rows are
-// the only thing its links count from, so a copied image needs no
-// relocation. Symbol keeps a well-known symbol index below symbol_floor()
-// or, at and above it, a symbol row (node_kind::JsSymbol, light-cljs-885);
-// BigInt names an immutable sign and magnitude run (bigint.goose).
-// Empty marks a hole or a deferred arguments local. It never leaves
-// internal storage as a JavaScript value. As an
-// object header's prototype, Empty stands for the realm's %Object.prototype%,
-// which does not exist yet (light-cljs-787; see Node). Accessor is internal
-// too: an accessor property's slot, naming its row of `heap.accessors`; it
-// never leaves a property slot or record.
-// Test a value's variant with the is_* predicates below. tag() orders the
-// variants for range tests (`v.tag() <= value_tag::Null` is undefined, null
-// or internal); it reuses the GSP constant tags (constant::) and adds the
-// Goose-private Object, Empty and Accessor.
-enum Value { Undefined, Null, Bool { v: bool }, Number { v: f64 }, String { s: u32 }, Symbol { s: u32 }, BigInt { b: u32 }, Object { o: u32 }, Empty, Accessor { a: u32 } }
+// Value and its typed accessors live in value.goose.
 // A string header. `wide` runs are UTF-16 units; a heap header that is not
 // wide is a Latin-1 run in heap.latin1, and a heap string is wide only when
 // some unit is above 255. Code and wire strings (Code, bridge graphs,
@@ -74,41 +55,7 @@ enum Value { Undefined, Null, Bool { v: bool }, Number { v: f64 }, String { s: u
 // text (light-cljs-787, intern): it is set only on a header row interning
 // created, never on an existing row, so image rows never change.
 struct Str { start: u32, len: u32, wide: bool = true, key: bool = false }
-let value_tag::Accessor = -2;
-let value_tag::Empty = -1;
-let value_tag::Undefined = constant::Undefined;
-let value_tag::Null = constant::Null;
-let value_tag::Bool = constant::Bool;
-let value_tag::Number = constant::Number;
-let value_tag::String = constant::String;
-let value_tag::Object = 5;
-let value_tag::Symbol = constant::Symbol;
-let value_tag::BigInt = constant::BigInt;
-inline fn tag(v: Value) -> i64 { return match v { Undefined => value_tag::Undefined, Null => value_tag::Null, Bool => value_tag::Bool, Number => value_tag::Number, String => value_tag::String, Object => value_tag::Object, Symbol => value_tag::Symbol, BigInt => value_tag::BigInt, Empty => value_tag::Empty, Accessor => value_tag::Accessor }; }
-inline fn is_undefined(v: Value) -> bool { return match v { Undefined => true, _ => false }; }
-inline fn is_null(v: Value) -> bool { return match v { Null => true, _ => false }; }
-inline fn is_bool(v: Value) -> bool { return match v { Bool => true, _ => false }; }
-inline fn is_number(v: Value) -> bool { return match v { Number => true, _ => false }; }
-inline fn is_string(v: Value) -> bool { return match v { String => true, _ => false }; }
-inline fn is_object(v: Value) -> bool { return match v { Object => true, _ => false }; }
-inline fn is_symbol(v: Value) -> bool { return match v { Symbol => true, _ => false }; }
-inline fn is_bigint(v: Value) -> bool { return match v { BigInt => true, _ => false }; }
-// An array hole (Empty).
-inline fn is_hole(v: Value) -> bool { return match v { Empty => true, _ => false }; }
-inline fn is_accessor(v: Value) -> bool { return match v { Accessor => true, _ => false }; }
-// Every link between VM tables is a plain u32 row ID (light-cljs-800,
-// decision 2), never a Goose index type: rows cross threads in every
-// snapshot, saved continuation and message. no_row() marks an absent link;
-// no table reaches it (snapshot::validate caps every table far below).
-inline fn no_row() -> u32 { return 4294967295; }
-// The object row, or no_row() for a non-object.
-inline fn id(v: Value) -> u32 { return match v { Object x => x.o, _ => no_row() }; }
-// The string header, or no_row() for a non-string.
-inline fn sid(v: Value) -> u32 { return match v { String x => x.s, _ => no_row() }; }
-inline fn num(v: Value) -> f64 { return match v { Number x => x.v, _ => 0 }; }
-inline fn flag(v: Value) -> bool { return match v { Bool x => x.v, _ => false }; }
-// A Symbol constant's well-known index.
-fn symbol_index(v: Value) -> i64 { return match v { Symbol x => x.s, _ => -1 }; }
+
 // Symbol values (light-cljs-885; docs/javascript-coverage.md, decision 2):
 // a Symbol payload below symbol_floor() is a well-known symbol's index
 // (export_well_known_symbol, the realm's Symbol properties, the same in
@@ -119,9 +66,9 @@ fn symbol_index(v: Value) -> i64 { return match v { Symbol x => x.s, _ => -1 }; 
 // and carried by saved continuations, which keep every row they reach.
 inline fn symbol_floor() -> i64 { return 64; }
 // The symbol row of v, or -1 (not a symbol, or a well-known one).
-inline fn symbol_node(v: Value) -> i64 { return match v { Symbol x => if x.s >= symbol_floor() { x.s - symbol_floor() } else { -1 }, _ => -1 }; }
+inline fn symbol_node(v: Value) -> i64 { let x = symbol_index(v); return if x >= symbol_floor() { x - symbol_floor() } else { -1 }; }
 // The symbol whose row is `row`.
-inline fn symbol_at(row: i64) -> Value { return Value.Symbol { s: (row + symbol_floor()) as u32 }; }
+inline fn symbol_at(row: i64) -> Value { return symbol_value((row + symbol_floor()) as u32); }
 // Whether Symbol payload s names a symbol in `nodes`: a well-known index,
 // or a symbol row.
 fn symbol_payload(nodes: const Node[:], s: i64) -> bool {
@@ -143,7 +90,6 @@ fn append_description(heap: const Heap&, v: Value, out: u16[>..]&) -> bool {
 }
 // SymbolDescriptiveString(v): "Symbol(" description ")".
 fn append_descriptive(heap: const Heap&, v: Value, out: u16[>..]&) { for c in "Symbol(" { out.push(c); } append_description(heap, v, out); out.push(41); }
-inline fn object(row: i64) -> Value { return Value.Object { o: row as u32 }; }
 // Row access names its table (light-cljs-800): a row of another table, or
 // past this one's end, fails here with the table's name. The explicit check
 // is what Goose's bounds check would do, so the read itself keeps none.
@@ -195,15 +141,11 @@ fn same_text(heap: const Heap&, a: Value, b: Value) -> bool {
     return if x.wide { wide_run(heap, x) == wide_run(heap, y) } else { narrow_run(heap, x) == narrow_run(heap, y) };
 }
 fn fits_latin1(units: const u16[:]) -> bool { for u in units { if u > 255 { return false; } } return true; }
-// A string value over units already in the table (a view or a copied image
-// range); only the 16-byte header is new.
-// Plain twins: a value's or row's fully written fields, for byte-exact
-// comparison. An enum's unused payload bytes are not part of its value (an
-// overwritten slot keeps the old payload), so VM rows are never compared or
-// hashed with bytes_of directly. NaN payloads and signed zeros keep their bits.
+// Keep the logical digest stable across storage layouts. Frames and nodes
+// also contain enums whose unused payload bytes may be uninitialized.
 struct Plain { tag: i64, number: f64 = 0, payload: i64 = 0 }
 fn plain(v: Value) -> Plain {
-    return match v {
+    return match v.parts() {
         Number n => Plain { tag: value_tag::Number, number: n.v }, Bool b => Plain { tag: value_tag::Bool, payload: if b.v { 1 } else { 0 } },
         String s => Plain { tag: value_tag::String, payload: s.s }, Object o => Plain { tag: value_tag::Object, payload: o.o },
         Symbol s => Plain { tag: value_tag::Symbol, payload: s.s }, BigInt b => Plain { tag: value_tag::BigInt, payload: b.b }, Accessor a => Plain { tag: value_tag::Accessor, payload: a.a }, _ => Plain { tag: v.tag() },
@@ -211,7 +153,7 @@ fn plain(v: Value) -> Plain {
 }
 fn plain_bytes(v: Value, out: u8[>..]&) { out.append(bytes_of([plain(v)])); }
 // Bit-exact value identity: NaN equals itself, -0 differs from +0.
-fn same_bits(a: Value, b: Value) -> bool { return bytes_of([plain(a)]) == bytes_of([plain(b)]); }
+inline fn same_bits(a: Value, b: Value) -> bool { return a.word == b.word; }
 fn plain_bytes(node: Node, out: u8[>..]&) {
     // Keep the canonical fields independent of their in-memory representation.
     let n = sourced(node, -1);
@@ -694,7 +636,7 @@ inline fn hash_ordered(n: Node) -> bool { return (n.kind == node_kind::Map || n.
 // more than shape_limit() keys; also a sparse array's elements): shape is 0
 // and the properties are Property records heap.properties[keys + i], in
 // insertion order, in a run of key_capacity rows, and slots are cleared. An
-// accessor property's value is Value.Accessor naming its getter/setter row.
+// accessor property's value is an Accessor naming its getter/setter row.
 // In either mode its elements, the index-keyed data properties, are
 // heap.values[start..start + count], holes where absent (light-cljs-804;
 // element_key). `proto` is the [[Prototype]]: Null, an object, or Empty, the realm's
@@ -713,7 +655,7 @@ inline fn hash_ordered(n: Node) -> bool { return (n.kind == node_kind::Map || n.
 enum NodeLink { Empty, Undefined, Null, Object { row: u32 }, Symbol { row: u32 } }
 inline fn object_link(row: i64) -> NodeLink { return NodeLink.Object { row: row as u32 }; }
 inline fn compact_link(v: Value) -> NodeLink {
-    return match v {
+    return match v.parts() {
         Empty => NodeLink.Empty, Undefined => NodeLink.Undefined, Null => NodeLink.Null,
         Object x => NodeLink.Object { row: x.o }, Symbol x => NodeLink.Symbol { row: x.s },
         _ => { abort("invalid node link"); return NodeLink.Empty; },
@@ -721,14 +663,14 @@ inline fn compact_link(v: Value) -> NodeLink {
 }
 checkfree inline fn unpack_link(link: NodeLink) -> Value {
     return match link {
-        Empty => Value.Empty, Undefined => Value.Undefined, Null => Value.Null,
-        Object x => Value.Object { o: x.row }, Symbol x => Value.Symbol { s: x.row },
+        Empty => js_hole(), Undefined => js_undefined(), Null => js_null(),
+        Object x => object(x.row), Symbol x => symbol_value(x.row),
     };
 }
 checkfree inline fn proto(n: const Node&) -> Value { return unpack_link(n.parent_link); }
 checkfree inline fn metadata(n: const Node&) -> Value { return unpack_link(n.meta_link); }
 
-struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, meta_link: NodeLink = NodeLink.Undefined, shape: u32 = 0, parent_link: NodeLink = NodeLink.Empty }
+struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = js_undefined(), namespace_value: Value = js_null(), meta_link: NodeLink = NodeLink.Undefined, shape: u32 = 0, parent_link: NodeLink = NodeLink.Empty }
 // The form graph's identity and location are independent. A derived form
 // can forget its token while keeping its source span. Both links are
 // optional and stored one-based, so new nodes need no special setup.
@@ -801,7 +743,7 @@ fn source_row_ok(r: SourceRange, bytes: i64) -> bool {
 fn shifted_source(r: SourceRange, bytes: i64) -> SourceRange { return if has_text(r) { SourceRange { start: (bytes + r.start) as u32, count: r.count } } else { r }; }
 // A dictionary-mode property record (see Node): an interned key, the value
 // (Accessor for an accessor property) and its attribute bits (attr_*).
-struct Property { key: Value = Value.Undefined, value: Value = Value.Undefined, attrs: u8 = 0 }
+struct Property { key: Value = js_undefined(), value: Value = js_undefined(), attrs: u8 = 0 }
 // A shape (light-cljs-787): an immutable layout record. Row 0 is the empty
 // shape; every other row adds `key` (interned) with `attrs` to its parent,
 // as property `count - 1` of objects in that shape. Transitions: `child` is
@@ -809,7 +751,7 @@ struct Property { key: Value = Value.Undefined, value: Value = Value.Undefined, 
 // the same parent (no_row() ends either list), so objects built the same way
 // share shapes. A job adds children to image shapes, so the reset restores
 // the image's shape rows (snapshot::truncate, Heap.image_written).
-struct Shape { parent: u32 = 0, key: Value = Value.Undefined, attrs: u8 = 0, count: u32 = 0, child: u32 = 4294967295, sibling: u32 = 4294967295 }
+struct Shape { parent: u32 = 0, key: Value = js_undefined(), attrs: u8 = 0, count: u32 = 0, child: u32 = 4294967295, sibling: u32 = 4294967295 }
 // Program rows in the application heap's immutable pattern table. A
 // nonempty cache entry stores row + 1 and an exact UTF-16 key.
 struct PatternSite { row: u32 = 0, flags: u32 = 0, offset: u32 = 0, length: u32 = 0 }
@@ -833,7 +775,7 @@ inline fn shape_index(s: i64, w: i64) -> i64 {
     return (mix ^ (mix >> 11)) & (shape_sites - 1);
 }
 // An accessor property's getter and setter (Undefined when absent).
-struct Pair { get: Value = Value.Undefined, set: Value = Value.Undefined }
+struct Pair { get: Value = js_undefined(), set: Value = js_undefined() }
 // A slot of the interned-key index (light-cljs-787, intern): an open-addressed
 // table, a power of two long, of key header rows and their text hashes.
 struct KeySlot { row: u32 = 4294967295, hash: u32 = 0 }
@@ -870,7 +812,7 @@ root struct Heap {
     conts: Cont[>..] = [],
     // pending: the key of the pending property (realm.goose) an
     // UnsupportedOperand reached, for its report; fail() takes and clears it.
-    pending: Value = Value.Undefined,
+    pending: Value = js_undefined(),
     // proxy_method: the proxy internal method (proxy.goose, proxy_method::)
     // an UnsupportedOperand reached, for its report; fail() takes and
     // clears it (-1: none).
@@ -879,8 +821,8 @@ root struct Heap {
     // (proxy.goose: lookup's proxy hit, or the method proxy_method names),
     // for the caller that runs its trap; between the operation and its
     // caller only, cleared by fail() and the job reset (light-cljs-890).
-    proxy_at:  Value = Value.Undefined, proxy_key: Value = Value.Undefined,
-    fault:     Fault = Fault.None, global: Value = Value.Undefined, call_method: Value = Value.Undefined, boot_count: i64 = 0, initializer_count: i64 = 0, producer_count: i64 = 0,
+    proxy_at:  Value = js_undefined(), proxy_key: Value = js_undefined(),
+    fault:     Fault = Fault.None, global: Value = js_undefined(), call_method: Value = js_undefined(), boot_count: i64 = 0, initializer_count: i64 = 0, producer_count: i64 = 0,
     live_jobs: i64   = 0,
     // Reclamation inside a job (light-cljs-847, reclaim.goose): each table's
     // margin below its limit while a job runs; a collection asked for at the
@@ -900,7 +842,7 @@ root struct Heap {
     // and snapshots restore it (snapshot::Header) and reclamation keeps
     // and moves the symbols it reaches; there is no lookup structure
     // outside the rows.
-    registry: Value = Value.Null,
+    registry: Value = js_null(),
     // The Math.random stream (light-cljs-901; math_object.goose): the
     // Pants engine's splitmix64 state, zero in an image the realm was just
     // built in. A state field, so the worker reset restores the image's
@@ -1074,7 +1016,7 @@ enum Native { None, Mapv, MapSeq, Setter, CopyData, Convert { hint: Hint, finish
 // object that replaces a non-object return value (return_value). Being frame
 // data, the pending substitution survives budget cuts, helper waits and
 // saved continuations with the frame.
-struct Frame { function: i64, pc: i64, local_base: i64, operand_base: i64, callee: Value, receiver: Value, argument_count: i64 = 0, input: Value = Value.Undefined, output: Value = Value.Undefined, index: i64 = 0, native: Native = Native.None }
+struct Frame { function: i64, pc: i64, local_base: i64, operand_base: i64, callee: Value, receiver: Value, argument_count: i64 = 0, input: Value = js_undefined(), output: Value = js_undefined(), index: i64 = 0, native: Native = Native.None }
 struct Write { object: Value, key: Value, value: Value }
 // The handler stack (light-cljs-786; the Pants engine's vm/exception.rs):
 // every entry belongs to one frame and records the operand and local heights
@@ -1090,10 +1032,10 @@ struct Write { object: Value, key: Value, value: Value }
 // detached activation, a generator's frame or a suspended job's whole
 // stack, saves its frames' handlers (Cont.Saved).
 enum HandlerKind { Catch, Finally, Normal, Return, Throw, Cancel, Jump, Async }
-struct Handler { frame: i64, pc: i64, operands: i64, locals: i64, kind: HandlerKind = HandlerKind.Catch, value: Value = Value.Undefined }
+struct Handler { frame: i64, pc: i64, operands: i64, locals: i64, kind: HandlerKind = HandlerKind.Catch, value: Value = js_undefined() }
 root struct Job {
     heap:     Heap&, frames: Frame[>..<] = [], locals: Value[>..<] = [], operands: Value[>..<] = [],
-    writes:   Write[>..]                 = [], status: tiny::Status = tiny::Status.Ready, result: Value = Value.Undefined,
+    writes:   Write[>..]                 = [], status: tiny::Status = tiny::Status.Ready, result: Value = js_undefined(),
     handlers: Handler[>..<]              = [],
     fault:    Fault                      = Fault.None, fault_pc: i64 = -1, fault_function: i64 = -1, fault_opcode: i64 = -1, thrown: bool = false,
     // The script's global lexical record (light-cljs-824): a dictionary-mode
@@ -1102,7 +1044,7 @@ root struct Job {
     // `class` binding, its value the binding's cell and its attributes
     // writable for `let` (global_op); Undefined while the job has none.
     // JavaScript never sees the node. The reset drops it with the rows.
-    lexicals:        Value = Value.Undefined,
+    lexicals:        Value = js_undefined(),
     steps:           i64   = 0, claimed: bool = false, registered: bool = false,
     effects_enabled: bool  = false, effect_pending: bool = false, effect_kind: i64 = -1,
     helpers_enabled: bool  = false,
@@ -1113,7 +1055,7 @@ root struct Job {
     // allocate. A JavaScript-visible write into one faults NativeBoundary
     // before it mutates; nothing is undone silently by the worker's reset.
     owned_nodes:   i64   = 0, foreign: u32[>..] = [],
-    root_receiver: Value = Value.Undefined,
+    root_receiver: Value = js_undefined(),
     // The compiler generated-name scope gensym numbers in (light-cljs-798):
     // the scope prefix and the next number of its count, 0 outside a scope.
     gensym_prefix: u8[>..] = [], gensym_next: i64 = 0,
@@ -1127,7 +1069,7 @@ root struct Job {
     // names one (a built-in's TypeError), or the built-in step an
     // UnsupportedOperand did not implement (realm.goose); cleared by fail.
     detail:      u16[>..] = [],
-    effect_args: Value[8] = [Value.Undefined; 8], effect_count: i64 = 0, effect_frame: Frame = Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: Value.Undefined, receiver: Value.Undefined },
+    effect_args: Value[8] = [js_undefined(); 8], effect_count: i64 = 0, effect_frame: Frame = Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: js_undefined(), receiver: js_undefined() },
     // The cell and identity of every row the job loaded from or stored into
     // a cell (cells.goose), so it imports each once; saved with its
     // continuation.
@@ -1150,7 +1092,7 @@ root struct Job {
     // finished with `entry`, its value; and the promises rejected while no
     // reaction was registered on them. All of it is the job's, saved with
     // its continuation and cleared by reset.
-    queue: Task[>..] = [], queue_head: i64 = 0, draining: bool = false, entry: Value = Value.Undefined, rejections: u32[>..] = [], rejection_head: i64 = 0, rejection_observer: Value = Value.Undefined, inline_calls: bool = false,
+    queue: Task[>..] = [], queue_head: i64 = 0, draining: bool = false, entry: Value = js_undefined(), rejections: u32[>..] = [], rejection_head: i64 = 0, rejection_observer: Value = js_undefined(), inline_calls: bool = false,
     // The tables' lengths when the job started or resumed (light-cljs-847,
     // reclaim.goose): a collection inside the job moves only rows above
     // them. reclaimable: start or resume_stack armed the job's margins.
@@ -1168,8 +1110,6 @@ root struct Job {
 // a node of a publication it installed). count > 1: the rows row..row +
 // count, a publication's, whose identities are identity..identity + count.
 struct CellRow { row: i64, cell: i64 = -1, identity: i64 = 0, count: i64 = 1 }
-inline fn number(n: f64) -> Value { return Value.Number { v: n }; }
-inline fn boolean(b: bool) -> Value { return Value.Bool { v: b }; }
 // Whether v is a JavaScript object: an object row of any kind JavaScript
 // can hold (functions, arrays, proxies, wrappers, forms ...), not a binding
 // cell or a key list, which only compiled code and native frames see.
@@ -1325,18 +1265,18 @@ fn load_bytes(code: Code&, bytes: const u8[:]) -> bool {
     }
     for i in program::word(bytes, 16) {
         let at = l.constants + i * 12; let tag = program::word(bytes, at);
-        var value: Value = Value.Undefined;
+        var value: Value = js_undefined();
         // Symbols keep well-known indices. BigInts use validated digit runs.
         match tag {
             constant::Number => { let n, ok = binary::read_f64le(bytes, at + 4); assert(ok); value = number(n); },
-            constant::Symbol => { value = Value.Symbol { s: program::word(bytes, at + 4) as u32 }; },
+            constant::Symbol => { value = symbol_value(program::word(bytes, at + 4) as u32); },
             constant::BigInt => {
                 code.strings.push(Str { start: program::word(bytes, at + 4) as u32, len: program::word(bytes, at + 8) as u32 });
-                value = Value.BigInt { b: (code.strings.len - 1) as u32 };
+                value = bigint_value((code.strings.len - 1) as u32);
             },
-            constant::Null => { value = Value.Null; },
+            constant::Null => { value = js_null(); },
             constant::Bool => { value = boolean(program::word(bytes, at + 4) != 0); },
-            constant::String => { code.strings.push(Str { start: program::word(bytes, at + 4) as u32, len: program::word(bytes, at + 8) as u32 }); value = Value.String { s: (code.strings.len - 1) as u32 }; },
+            constant::String => { code.strings.push(Str { start: program::word(bytes, at + 4) as u32, len: program::word(bytes, at + 8) as u32 }); value = string_value((code.strings.len - 1) as u32); },
             _ => {},
         }
         code.constants.push(value);
@@ -1443,7 +1383,7 @@ fn tops(heap: const Heap&) -> Tops { return Tops { nodes: heap.nodes.len, values
 inline fn latin1_len(heap: const Heap&) -> i64 { return heap.latin1.len - heap.latin1_spare; }
 fn valid(heap: Heap&, v: Value) -> bool {
     if heap.fault != Fault.None { return false; }
-    return match v {
+    return match v.parts() {
         // A well-known symbol (the realm's Symbol properties) or a symbol row.
         Symbol x => if symbol_payload(heap.nodes, x.s) { true } else { heap.fault = if x.s - symbol_floor() >= heap.nodes.len { Fault.StaleID } else { Fault.InvalidState }; false },
         Empty, Accessor => { heap.fault = Fault.InvalidState; false },
@@ -1473,13 +1413,13 @@ fn add_nodes(heap: Heap&, nodes: const Node[:], extra: i64 = 0, fill: Node = Nod
     return at;
 }
 fn allocate(heap: Heap&, node: Node) -> Value {
-    if !charge(heap) { return Value.Undefined; }
+    if !charge(heap) { return js_undefined(); }
     let at = add_nodes(heap, [node]);
-    return if at < 0 { Value.Undefined } else { object(at) };
+    return if at < 0 { js_undefined() } else { object(at) };
 }
 // `values` then `extra` copies of `fill` (array spare capacity is holes);
 // returns the first row, or -1.
-fn add_values(heap: Heap&, values: const Value[:], extra: i64 = 0, fill: Value = Value.Undefined) -> i64 {
+fn add_values(heap: Heap&, values: const Value[:], extra: i64 = 0, fill: Value = js_undefined()) -> i64 {
     if extra < 0 || !room(heap, heap.values.len, heap.image.values, heap.limits.values, heap.slack.values, values.len + extra) { return -1; }
     let at = heap.values.len; heap.values.append(values); for i in extra { heap.values.push(fill); }
     return at;
@@ -1517,14 +1457,14 @@ fn add_latin1(heap: Heap&, bytes: const u8[:]) -> i64 {
 // Header rows share the unit limit: an empty string still takes one.
 fn string_ref(heap: Heap&, start: i64, len: i64, wide: bool) -> Value {
     let length = if wide { heap.units.len } else { latin1_len(heap) };
-    if start < 0 || len < 0 || start > length || len > length - start { heap.fault = Fault.InvalidState; return Value.Undefined; }
-    if !room(heap, heap.strings.len, heap.image.strings, heap.limits.units, heap.slack.strings, 1) { return Value.Undefined; }
-    heap.strings.push(Str { start: start as u32, len: len as u32, wide: wide }); return Value.String { s: (heap.strings.len - 1) as u32 };
+    if start < 0 || len < 0 || start > length || len > length - start { heap.fault = Fault.InvalidState; return js_undefined(); }
+    if !room(heap, heap.strings.len, heap.image.strings, heap.limits.units, heap.slack.strings, 1) { return js_undefined(); }
+    heap.strings.push(Str { start: start as u32, len: len as u32, wide: wide }); return string_value((heap.strings.len - 1) as u32);
 }
 // A new string of these UTF-16 units in its canonical encoding, without a
 // work charge (callers charge or preflight); Undefined with MemoryLimit.
 fn import_text(heap: Heap&, units: const u16[:]) -> Value {
-    if !units_fit(heap, units.len) || heap.strings.len - heap.image.strings >= heap.limits.units { memory(heap); return Value.Undefined; }
+    if !units_fit(heap, units.len) || heap.strings.len - heap.image.strings >= heap.limits.units { memory(heap); return js_undefined(); }
     if !fits_latin1(units) { return string_ref(heap, add_units(heap, units), units.len, true); }
     var bytes: u8[>..] = []; for u in units { bytes.push(u as u8); }
     return string_ref(heap, add_latin1(heap, bytes), bytes.len, false);
@@ -1539,13 +1479,13 @@ fn add_constants(heap: Heap&, values: const Value[:]) -> i64 {
 fn add_source_bytes(heap: Heap&, bytes: const u8[:]) -> i64 { let at = heap.source_bytes.len; heap.source_bytes.append(bytes); return at; }
 fn add_source_range(heap: Heap&, r: SourceRange) -> i64 { heap.source_ranges.push(r); return heap.source_ranges.len - 1; }
 fn string(heap: Heap&, units: const u16[:]) -> Value {
-    if !charge(heap, units.len) { return Value.Undefined; }
+    if !charge(heap, units.len) { return js_undefined(); }
     return import_text(heap, units);
 }
 // Bytes as units, one a byte: always Latin-1.
 fn text(heap: Heap&, bytes: const u8[:]) -> Value {
-    if !charge(heap, bytes.len) { return Value.Undefined; }
-    if !units_fit(heap, bytes.len) || heap.strings.len - heap.image.strings >= heap.limits.units { memory(heap); return Value.Undefined; }
+    if !charge(heap, bytes.len) { return js_undefined(); }
+    if !units_fit(heap, bytes.len) || heap.strings.len - heap.image.strings >= heap.limits.units { memory(heap); return js_undefined(); }
     return string_ref(heap, add_latin1(heap, bytes), bytes.len, false);
 }
 // One unit of an existing string as a new string, in the same encoding.
@@ -1570,25 +1510,25 @@ fn index_slot(keys: KeySlot[>..]&, row: u32, hash: u32) {
 }
 fn intern(heap: Heap&, k: Value) -> Value {
     if k.is_symbol() { return k; }
-    if !k.is_string() { if heap.fault == Fault.None { heap.fault = Fault.InvalidState; } return Value.Undefined; }
+    if !k.is_string() { if heap.fault == Fault.None { heap.fault = Fault.InvalidState; } return js_undefined(); }
     let s = header(heap, k.sid());
     if s.key { return k; }
-    if !charge(heap, s.len + 1) { return Value.Undefined; }
+    if !charge(heap, s.len + 1) { return js_undefined(); }
     let h = key_hash(heap, s);
     if heap.keys.len > 0 {
         let mask = heap.keys.len - 1; var i = h & mask;
         while heap.keys[i].row != no_row() {
             let e = heap.keys[i];
-            if e.hash == h && same_text(heap, Value.String { s: e.row }, k) { return Value.String { s: e.row }; }
+            if e.hash == h && same_text(heap, string_value(e.row), k) { return string_value(e.row); }
             i = (i + 1) & mask;
         }
     }
     let c = string_ref(heap, s.start, s.len, s.wide);
-    if !c.is_string() { return Value.Undefined; }
+    if !c.is_string() { return js_undefined(); }
     heap.strings[c.sid()].key = true;
     if 2 * (heap.interned + 1) > heap.keys.len {
         let capacity = max(64, heap.keys.len * 2);
-        if !charge(heap, capacity) { return Value.Undefined; }
+        if !charge(heap, capacity) { return js_undefined(); }
         var old: KeySlot[>..] = []; for e in heap.keys { if e.row != no_row() { old.push(e); } }
         heap.keys.clear(); heap.keys.resize(capacity, KeySlot {});
         for e in old { index_slot(heap.keys, e.row, e.hash); }
@@ -1617,10 +1557,10 @@ fn reserve_identity() -> i64 {
     let result = next_identity; next_identity += 1; return result;
 }
 // Strings are truthy unless empty; truthy reads the header.
-inline fn truthy(heap: const Heap&, v: Value) -> bool { return match v { Undefined, Null, Empty => false, Bool b => b.v, Number n => n.v != 0 && n.v == n.v, String s => heap.strings[s.s].len != 0, BigInt b => heap.strings[b.b].len > 1, _ => true }; }
+inline fn truthy(heap: const Heap&, v: Value) -> bool { return match v.parts() { Undefined, Null, Empty => false, Bool b => b.v, Number n => n.v != 0 && n.v == n.v, String s => heap.strings[s.s].len != 0, BigInt b => heap.strings[b.b].len > 1, _ => true }; }
 fn equal(heap: Heap&, a: Value, b: Value) -> bool {
     if !valid(heap, a) || !valid(heap, b) || a.tag() != b.tag() { return false; }
-    return match a {
+    return match a.parts() {
         Undefined, Null => true, Bool => a.flag() == b.flag(), Number => a.num() == b.num(),
         String => { if !charge(heap, str_len(heap, a) + str_len(heap, b)) { return false; } same_text(heap, a, b) },
         BigInt => { if !charge(heap, header(heap, big_id(a)).len + header(heap, big_id(b)).len) { return false; } same_text(heap, big_raw(a), big_raw(b)) },
@@ -1660,7 +1600,7 @@ fn same_keyword(heap: Heap&, a: i64, b: i64) -> bool {
 fn numeric(heap: Heap&, v: Value) -> f64 {
     if !valid(heap, v) { return 0; }
     let x = form_value(heap, v);
-    return match x {
+    return match x.parts() {
         Undefined => 0.0 / 0.0, Null => 0.0, Bool => if x.flag() { 1.0 } else { 0.0 }, Number => x.num(), String => string_to_number(heap, x),
         Symbol => { heap.fault = Fault.TypeError; 0.0 }, BigInt => { heap.fault = Fault.TypeError; 0.0 }, _ => { heap.fault = Fault.UnsupportedOperand; 0.0 },
     };
@@ -1700,10 +1640,10 @@ inline fn key_valid(heap: Heap&, k: Value) -> bool { return valid(heap, k); }
 // object key converts before this, in the dispatch loop's Convert frame
 // (light-cljs-828); one that reaches it fails UnsupportedOperand.
 fn key(heap: Heap&, value: Value) -> Value {
-    if !key_valid(heap, value) { return Value.Undefined; }
+    if !key_valid(heap, value) { return js_undefined(); }
     if value.is_string() || value.is_symbol() { return value; }
     if value.is_number() && value.num() >= 0 && value.num() < 4294967295.0 && value.num() == trunc(value.num()) { let bytes = str(value.num() as i64); return text(heap, bytes); }
-    if value.is_object() { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
+    if value.is_object() { heap.fault = Fault.UnsupportedOperand; return js_undefined(); }
     return to_string(heap, value);
 }
 // ECMAScript ToString of a primitive other than a string, as the Latin-1
@@ -1714,7 +1654,7 @@ fn key(heap: Heap&, value: Value) -> Value {
 // BigInt area, light-cljs-771) and an object UnsupportedOperand (its
 // ToPrimitive runs before this, in the callers that have one).
 fn primitive_text(heap: Heap&, v: Value, out: u8[>..]&) -> bool {
-    match v {
+    match v.parts() {
         Undefined => { out.append("undefined"); },
         Null => { out.append("null"); },
         Bool b => { out.append(if b.v { "true" } else { "false" }); },
@@ -1733,22 +1673,22 @@ fn primitive_text(heap: Heap&, v: Value, out: u8[>..]&) -> bool {
 // ToString of a primitive as a string value: a string itself, otherwise a
 // new Latin-1 string of primitive_text's bytes, charged to the unit limit.
 fn to_string(heap: Heap&, v: Value) -> Value {
-    if !valid(heap, v) { return Value.Undefined; }
+    if !valid(heap, v) { return js_undefined(); }
     if v.is_string() { return v; }
     var bytes: u8[>..] = [];
-    if !primitive_text(heap, v, bytes) { return Value.Undefined; }
+    if !primitive_text(heap, v, bytes) { return js_undefined(); }
     return text(heap, bytes);
 }
 // `+` with a string operand: the ToString of both operands, concatenated.
 // A string side keeps its units; any other primitive converts to ASCII
 // (primitive_text). The result is Latin-1 unless a string side is wide.
 fn concat_mixed(heap: Heap&, a: Value, b: Value) -> Value {
-    if !valid(heap, a) || !valid(heap, b) { return Value.Undefined; }
+    if !valid(heap, a) || !valid(heap, b) { return js_undefined(); }
     var left: u8[>..] = []; var right: u8[>..] = [];
-    if !a.is_string() && !primitive_text(heap, a, left) { return Value.Undefined; }
-    if !b.is_string() && !primitive_text(heap, b, right) { return Value.Undefined; }
+    if !a.is_string() && !primitive_text(heap, a, left) { return js_undefined(); }
+    if !b.is_string() && !primitive_text(heap, b, right) { return js_undefined(); }
     let n = (if a.is_string() { str_len(heap, a) } else { left.len }) + (if b.is_string() { str_len(heap, b) } else { right.len });
-    if !units_fit(heap, n) { memory(heap); return Value.Undefined; }
+    if !units_fit(heap, n) { memory(heap); return js_undefined(); }
     if a.is_string() && header(heap, a.sid()).wide || b.is_string() && header(heap, b.sid()).wide {
         var units: u16[>..] = [];
         if a.is_string() { append_utf16(heap, a, units); } else { for c in left { units.push(c); } }
@@ -1791,28 +1731,28 @@ fn index(heap: Heap&, k: Value) -> i64 {
 // (`initialized` set, no run) whose elements are index-keyed property
 // records, as every array's were before, so a sparse array costs a record an
 // element, not a slot an index.
-fn hole() -> Value { return Value.Empty; }
+fn hole() -> Value { return js_hole(); }
 // The canonical array index of a number key (what key() then index() would
 // give), or -1.
 fn number_index(v: Value) -> i64 {
     return if v.is_number() && v.num() >= 0 && v.num() < 4294967295.0 && v.num() == trunc(v.num()) { v.num() as i64 } else { -1 };
 }
 // The interned key of array index i.
-fn index_key(heap: Heap&, i: i64) -> Value { let k = key(heap, number(i)); return if heap.fault == Fault.None { intern(heap, k) } else { Value.Undefined }; }
+fn index_key(heap: Heap&, i: i64) -> Value { let k = key(heap, number(i)); return if heap.fault == Fault.None { intern(heap, k) } else { js_undefined() }; }
 fn own_element(heap: Heap&, array: Value, i: i64) -> Value, bool {
     if node(heap, array.id()).initialized {
         let k = index_key(heap, i);
-        if heap.fault != Fault.None { return Value.Undefined, false; }
+        if heap.fault != Fault.None { return js_undefined(), false; }
         let p = find_own(heap, array.id(), k);
         // An accessor element (light-cljs-881) has no value here: the
         // callers' general steps read it through [[Get]].
-        if p.found && is_accessor(p.value) { return Value.Undefined, false; }
+        if p.found && is_accessor(p.value) { return js_undefined(), false; }
         return p.value, p.found;
     }
     // Field reads: a whole Node copy would dominate an element access.
-    if i >= node(heap, array.id()).length || i >= node(heap, array.id()).count { return Value.Undefined, false; }
+    if i >= node(heap, array.id()).length || i >= node(heap, array.id()).count { return js_undefined(), false; }
     let v = slot(heap, node(heap, array.id()).start + i);
-    if v.is_hole() { return Value.Undefined, false; }
+    if v.is_hole() { return js_undefined(), false; }
     return v, true;
 }
 // More than doubling the run would leave most of its slots holes.
@@ -1867,7 +1807,7 @@ fn element_room(heap: Heap&, o: i64, i: i64) -> bool {
     if !charge(heap, capacity + count) { return false; }
     let start = add_values(heap, run(heap, old, count), capacity - count, hole());
     // No node owns the old run now: holes may live only in element runs.
-    for at in old..(old + count) { set_slot(heap, at, Value.Undefined); }
+    for at in old..(old + count) { set_slot(heap, at, js_undefined()); }
     node_mut(heap, o).start = start as u32; node_mut(heap, o).count = capacity as u32;
     return true;
 }
@@ -1902,7 +1842,7 @@ checkfree inline fn element_kind(kind: i64) -> bool { return kind == node_kind::
 // Element i of ordinary object o, or a hole.
 checkfree fn object_element(heap: const Heap&, o: i64, i: i64) -> Value {
     let n .= node(heap, o);
-    return if i >= 0 && i < n.count { slot(heap, n.start + i) } else { Value.Empty };
+    return if i >= 0 && i < n.count { slot(heap, n.start + i) } else { js_hole() };
 }
 // Add or replace element i of ordinary object o. A rejection changes nothing.
 fn put_element(heap: Heap&, o: i64, i: i64, value: Value) -> bool {
@@ -1941,8 +1881,8 @@ fn array_to_dictionary(heap: Heap&, array: Value) -> bool {
     var s: i64 = node(heap, o).shape;
     while s != 0 { let e = shape_row(heap, s); built[base + e.count - 1] = Property { key: e.key, value: slot_value(heap, o, e.count - 1), attrs: e.attrs }; s = e.parent; }
     if !charge(heap, count + named) { return false; }
-    for row in start..(start + count) { set_slot(heap, row, Value.Undefined); }
-    for i in named { set_slot_value(heap, o, i, Value.Undefined); }
+    for row in start..(start + count) { set_slot(heap, row, js_undefined()); }
+    for i in named { set_slot_value(heap, o, i, js_undefined()); }
     node_mut(heap, o).keys = run as u32; node_mut(heap, o).key_count = built.len as u32; node_mut(heap, o).key_capacity = capacity as u32; node_mut(heap, o).initialized = true; node_mut(heap, o).count = 0; node_mut(heap, o).shape = 0;
     if integrity != 0 { node_mut(heap, o).function = (node(heap, o).function & ~integrity) | array_flag::Attributed; }
     for p, i in built { set_dict_at(heap, o, i, p); }
@@ -2006,7 +1946,7 @@ checkfree inline fn shape_row(h: const Heap&, s: i64) -> const Shape& { let heap
 inline fn shape_mut(heap: Heap&, s: i64) -> Shape& { if s < 0 || s >= heap.shapes.len { abort("row is not in table shapes"); } return heap.shapes[s]; }
 fn accessor_row(heap: const Heap&, a: i64) -> Pair { if a < 0 || a >= heap.accessors.len { abort("row is not in table accessors"); } return heap.accessors[a]; }
 // The accessor pair an Accessor slot names.
-fn pair(heap: const Heap&, v: Value) -> Pair { return match v { Accessor x => accessor_row(heap, x.a), _ => Pair {} }; }
+fn pair(heap: const Heap&, v: Value) -> Pair { return match v.parts() { Accessor x => accessor_row(heap, x.a), _ => Pair {} }; }
 // Shape and accessor rows count together against limits.shapes (Limits).
 fn shape_room(heap: Heap&, count: i64) -> bool {
     return room(heap, heap.shapes.len + heap.accessors.len, heap.image.shapes + heap.image.accessors, heap.limits.shapes, heap.slack.shapes, count);
@@ -2036,7 +1976,7 @@ fn add_accessor(heap: Heap&, p: Pair) -> i64 {
 }
 // An interned key's identity: its header row, or a symbol's index above
 // every row; -1 for anything else.
-checkfree inline fn key_word(k: Value) -> i64 { return match k { String x => x.s, Symbol x => 4294967296 + (x.s as i64), _ => -1 }; }
+checkfree inline fn key_word(k: Value) -> i64 { return if k.is_string() { k.sid() } else if k.is_symbol() { 4294967296 + symbol_index(k) } else { -1 }; }
 // The child of shape s that adds key k with attrs, made if s has none. A job
 // that links a child to an image shape marks the image written (Heap).
 fn transition(heap: Heap&, s: i64, k: Value, attrs: u8) -> i64 {
@@ -2119,7 +2059,7 @@ fn set_dict_at(heap: Heap&, o: i64, i: i64, p: Property) { set_property_row(heap
 // An own property found by find_own or own_entry: its position, its value
 // (Accessor for an accessor property) and its attributes. `element`: an
 // ordinary object's element, whose position is its index (own_entry).
-struct Own { found: bool = false, index: i64 = -1, value: Value = Value.Undefined, attrs: u8 = 0, element: bool = false }
+struct Own { found: bool = false, index: i64 = -1, value: Value = js_undefined(), attrs: u8 = 0, element: bool = false }
 // The own property with interned key k of an ordinary object or a dictionary
 // array, without the exotic cases (own_entry): newest first, one work unit
 // an entry visited.
@@ -2206,7 +2146,7 @@ fn append_field(heap: Heap&, o: i64, s: i64, v: Value) -> bool {
             if !values_fit(heap, capacity) { return memory(heap); }
             let at = add_values(heap, run(heap, start, spilled), capacity - spilled);
             if at < 0 { return false; }
-            for r in start..(start + spilled) { set_slot(heap, r, Value.Undefined); }
+            for r in start..(start + spilled) { set_slot(heap, r, js_undefined()); }
             node_mut(heap, o).keys = at as u32; node_mut(heap, o).key_capacity = capacity as u32;
         }
     }
@@ -2226,7 +2166,7 @@ fn to_dictionary(heap: Heap&, o: i64) -> bool {
     if at < 0 { return false; }
     var s: i64 = node(heap, o).shape;
     while s != 0 { let e = shape_row(heap, s); set_property_row(heap, at + e.count - 1, Property { key: e.key, value: slot_value(heap, o, e.count - 1), attrs: e.attrs }); s = e.parent; }
-    for i in count { set_slot_value(heap, o, i, Value.Undefined); }
+    for i in count { set_slot_value(heap, o, i, js_undefined()); }
     node_mut(heap, o).initialized = true; node_mut(heap, o).shape = 0; node_mut(heap, o).keys = at as u32; node_mut(heap, o).key_capacity = capacity as u32;
     return true;
 }
@@ -2302,7 +2242,7 @@ fn define_own(heap: Heap&, o: i64, k: Value, value: Value, attrs: u8, half: i64 
         if merge {
             let a = add_accessor(heap, if half == half::Getter { Pair { get: value } } else { Pair { set: value } });
             if a < 0 { return false; }
-            v = Value.Accessor { a: a as u32 };
+            v = accessor_value(a as u32);
         }
         if !add_own(heap, o, k, v, attrs) { return false; }
         set_slot(heap, node(heap, o).start + i, hole()); return true;
@@ -2322,7 +2262,7 @@ fn define_own(heap: Heap&, o: i64, k: Value, value: Value, attrs: u8, half: i64 
         }
         let a = add_accessor(heap, fns);
         if a < 0 { return false; }
-        v = Value.Accessor { a: a as u32 };
+        v = accessor_value(a as u32);
     }
     if !p.found { return add_own(heap, o, k, v, attrs); }
     if half != half::Complete && p.attrs & attr_configurable() == 0 {
@@ -2568,16 +2508,16 @@ fn lookup(heap: Heap&, object: Value, k: Value) -> Value, Value {
         let p = own_entry(heap, at, k);
         // A proxy (own_entry's fault) is a proxy hit: the getter path
         // runs its [[Get]] (proxy.goose).
-        if heap.fault != Fault.None { if proxy_hit(heap, at, k) { return Value.Undefined, at; } return Value.Undefined, Value.Undefined; }
+        if heap.fault != Fault.None { if proxy_hit(heap, at, k) { return js_undefined(), at; } return js_undefined(), js_undefined(); }
         if p.found {
-            if is_pending(p.value) { pending_fault(heap, k); return Value.Undefined, Value.Undefined; }
-            if is_accessor(p.value) { heap.proxy_at = Value.Undefined; return Value.Undefined, pair(heap, p.value).get; }
-            return p.value, Value.Undefined;
+            if is_pending(p.value) { pending_fault(heap, k); return js_undefined(), js_undefined(); }
+            if is_accessor(p.value) { heap.proxy_at = js_undefined(); return js_undefined(), pair(heap, p.value).get; }
+            return p.value, js_undefined();
         }
-        if numeric_view_key(heap, at, k) { return Value.Undefined, Value.Undefined; }
+        if numeric_view_key(heap, at, k) { return js_undefined(), js_undefined(); }
         let proto = prototype(heap, at.id());
-        if !proto.is_object() { return Value.Undefined, Value.Undefined; }
-        if !charge(heap) { return Value.Undefined, Value.Undefined; }
+        if !proto.is_object() { return js_undefined(), js_undefined(); }
+        if !charge(heap) { return js_undefined(), js_undefined(); }
         at = proto;
     }
 }
@@ -2623,22 +2563,22 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
         node_kind::Object, node_kind::Arguments, node_kind::Builtin, node_kind::BoundFunction, node_kind::Error, node_kind::Generator, node_kind::Promise, node_kind::Iterator, node_kind::Collection, node_kind::Date, node_kind::ArrayBuffer => {},
         node_kind::BinaryView => {
             if typed(node(heap, o)) {
-                let i = view_index(heap, k); if heap.fault != Fault.None { return Value.Undefined, false; }
-                if i != view_key::Ordinary { return Value.Undefined, view_store(heap, node(heap, o), i, value); }
+                let i = view_index(heap, k); if heap.fault != Fault.None { return js_undefined(), false; }
+                if i != view_key::Ordinary { return js_undefined(), view_store(heap, node(heap, o), i, value); }
             }
         },
         // A shareable regex value's `lastIndex` stays 0 (light-cljs-935;
         // regexp_object.goose shared_last_index); it has no other own
         // property and is not extensible, so the rest refuses any other key.
-        node_kind::RegExp => { if node(heap, o).immutable && same_bits(k, last_index_key(heap)) { return Value.Undefined, shared_last_index(heap, value); } },
+        node_kind::RegExp => { if node(heap, o).immutable && same_bits(k, last_index_key(heap)) { return js_undefined(), shared_last_index(heap, value); } },
         node_kind::Array => {
             // A non-writable `length` (light-cljs-881) refuses the write; a
             // name goes on below, where its own non-writable property or
             // the array's non-extensibility refuses it.
-            if key_is(heap, k, "length") { return Value.Undefined, !read_only_length(heap, o) && array_length(heap, object, value); }
+            if key_is(heap, k, "length") { return js_undefined(), !read_only_length(heap, o) && array_length(heap, object, value); }
             let i = index(heap, k);
-            if heap.fault != Fault.None { return Value.Undefined, false; }
-            if i >= 0 && node(heap, o).function == 0 && !node(heap, o).non_extensible && !node(heap, o).initialized && node(heap, o).proto().is_hole() && clean_indices(heap) { return Value.Undefined, set_element(heap, object, i, value); }
+            if heap.fault != Fault.None { return js_undefined(), false; }
+            if i >= 0 && node(heap, o).function == 0 && !node(heap, o).non_extensible && !node(heap, o).initialized && node(heap, o).proto().is_hole() && clean_indices(heap) { return js_undefined(), set_element(heap, object, i, value); }
             // An array a definition or an integrity level changed
             // (array_flag) or made non-extensible (light-cljs-882): its
             // element record or flags decide as an own property does, a
@@ -2649,56 +2589,56 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
             if i >= 0 {
                 if !node(heap, o).initialized {
                     let v, found = own_element(heap, object, i);
-                    if heap.fault != Fault.None { return Value.Undefined, false; }
-                    if found { return Value.Undefined, !frozen_array(heap, o) && set_element(heap, object, i, value); }
+                    if heap.fault != Fault.None { return js_undefined(), false; }
+                    if found { return js_undefined(), !frozen_array(heap, o) && set_element(heap, object, i, value); }
                 } else {
                     let own = find_own(heap, o, k);
-                    if heap.fault != Fault.None { return Value.Undefined, false; }
+                    if heap.fault != Fault.None { return js_undefined(), false; }
                     if own.found {
                         if is_accessor(own.value) { let f = pair(heap, own.value).set; return f, f.is_object(); }
-                        if own.attrs & attr_writable() == 0 { return Value.Undefined, false; }
-                        write_own(heap, o, own.index, value); return Value.Undefined, true;
+                        if own.attrs & attr_writable() == 0 { return js_undefined(), false; }
+                        write_own(heap, o, own.index, value); return js_undefined(), true;
                     }
                 }
                 if !node(heap, o).proto().is_hole() || !clean_indices(heap) {
                     let decided, f, ok = inherited_assign(heap, o, k);
                     if decided { return f, ok; }
                 }
-                if node(heap, o).non_extensible { return Value.Undefined, false; }
-                if read_only_length(heap, o) && i >= node(heap, o).length { return Value.Undefined, false; }
-                return Value.Undefined, set_element(heap, object, i, value);
+                if node(heap, o).non_extensible { return js_undefined(), false; }
+                if read_only_length(heap, o) && i >= node(heap, o).length { return js_undefined(), false; }
+                return js_undefined(), set_element(heap, object, i, value);
             }
         },
         node_kind::Closure => {
-            if !function_key(heap, o, k) || lazy_change(heap, o) { return Value.Undefined, false; }
+            if !function_key(heap, o, k) || lazy_change(heap, o) { return js_undefined(), false; }
         },
         // A String object's `length` and indices are not writable.
         node_kind::Wrapper => {
             let exotic, i = string_key(heap, o, k);
-            if heap.fault != Fault.None || exotic { return Value.Undefined, false; }
+            if heap.fault != Fault.None || exotic { return js_undefined(), false; }
         },
-        node_kind::Proxy => { proxy_reach(heap, object, proxy_method::Set, k); return Value.Undefined, false; },
-        _ => { heap.fault = Fault.UnsupportedOperand; return Value.Undefined, false; },
+        node_kind::Proxy => { proxy_reach(heap, object, proxy_method::Set, k); return js_undefined(), false; },
+        _ => { heap.fault = Fault.UnsupportedOperand; return js_undefined(), false; },
     }
     // An element is a writable data property (light-cljs-804); only an
     // ordinary object (or arguments object) keeps index keys outside its
     // shape or records here.
     let i = if element_kind(kind) { element_key(heap, k) } else { -1 };
-    if heap.fault != Fault.None { return Value.Undefined, false; }
-    if !object_element(heap, o, i).is_hole() { set_slot(heap, node(heap, o).start + i, value); return Value.Undefined, true; }
+    if heap.fault != Fault.None { return js_undefined(), false; }
+    if !object_element(heap, o, i).is_hole() { set_slot(heap, node(heap, o).start + i, value); return js_undefined(), true; }
     let own = find_own(heap, o, k);
-    if heap.fault != Fault.None { return Value.Undefined, false; }
+    if heap.fault != Fault.None { return js_undefined(), false; }
     if own.found {
-        if is_pending(own.value) { pending_fault(heap, k); return Value.Undefined, false; }
+        if is_pending(own.value) { pending_fault(heap, k); return js_undefined(), false; }
         if is_accessor(own.value) { let f = pair(heap, own.value).set; return f, f.is_object(); }
-        if own.attrs & attr_writable() == 0 { return Value.Undefined, false; }
-        write_own(heap, o, own.index, value); return Value.Undefined, true;
+        if own.attrs & attr_writable() == 0 { return js_undefined(), false; }
+        write_own(heap, o, own.index, value); return js_undefined(), true;
     }
     let decided, f, ok = inherited_assign(heap, o, k);
     if decided { return f, ok; }
     // A non-extensible object (light-cljs-882) refuses a new property.
-    if node(heap, o).non_extensible { return Value.Undefined, false; }
-    return Value.Undefined, if as_element(heap, o, i) { put_element(heap, o, i, value) } else { add_own(heap, o, k, value, attrs_data()) };
+    if node(heap, o).non_extensible { return js_undefined(), false; }
+    return js_undefined(), if as_element(heap, o, i) { put_element(heap, o, i, value) } else { add_own(heap, o, k, value, attrs_data()) };
 }
 // assign's walk of node o's prototype chain for key k, which o lacks: true
 // and assign's answer when an inherited property decides (its setter, or a
@@ -2708,18 +2648,18 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
 inline fn inherited_assign(heap: Heap&, o: i64, k: Value) -> bool, Value, bool {
     var proto = prototype(heap, o);
     while proto.is_object() {
-        if !charge(heap) { return true, Value.Undefined, false; }
+        if !charge(heap) { return true, js_undefined(), false; }
         let p = own_entry(heap, proto, k);
-        if heap.fault != Fault.None { proxy_relabel(heap, proto, proxy_method::Set, k); return true, Value.Undefined, false; }
+        if heap.fault != Fault.None { proxy_relabel(heap, proto, proxy_method::Set, k); return true, js_undefined(), false; }
         if p.found {
-            if is_pending(p.value) { pending_fault(heap, k); return true, Value.Undefined, false; }
+            if is_pending(p.value) { pending_fault(heap, k); return true, js_undefined(), false; }
             if is_accessor(p.value) { let f = pair(heap, p.value).set; return true, f, f.is_object(); }
-            if p.attrs & attr_writable() == 0 { return true, Value.Undefined, false; }
-            return false, Value.Undefined, true;
+            if p.attrs & attr_writable() == 0 { return true, js_undefined(), false; }
+            return false, js_undefined(), true;
         }
         proto = prototype(heap, proto.id());
     }
-    return false, Value.Undefined, true;
+    return false, js_undefined(), true;
 }
 // [[DefineOwnProperty]] by object kind: ordinary objects (define_own), an
 // array's elements and named properties, its `length` (ArraySetLength,
@@ -2840,7 +2780,7 @@ fn delete_property(heap: Heap&, object: Value, k: Value) -> bool {
             // A deleted mapped index is unmapped (light-cljs-860, ECMAScript
             // 10.4.4.5); its parameter keeps the value.
             let c = mapped_cell_of(heap, o, i);
-            let before = if c >= 0 { mapped_value(heap, o, i, c) } else { Value.Undefined };
+            let before = if c >= 0 { mapped_value(heap, o, i, c) } else { js_undefined() };
             if heap.fault != Fault.None { return false; }
             var deleted = false;
             if !object_element(heap, o, i).is_hole() { if !charge(heap) { return false; } set_slot(heap, node(heap, o).start + i, hole()); deleted = true; }
@@ -2931,7 +2871,7 @@ fn own_property_keys(heap: Heap&, object: Value, out: OwnKey[>..]&) -> bool {
     if node(heap, o).initialized {
         for i in node(heap, o).key_count { let p = dict_at(heap, o, i); keys.push(OwnKey { key: p.key, attrs: p.attrs, index: -2 }); }
     } else {
-        let base = keys.len; keys.resize(base + node(heap, o).key_count, OwnKey { key: Value.Undefined, index: -2 });
+        let base = keys.len; keys.resize(base + node(heap, o).key_count, OwnKey { key: js_undefined(), index: -2 });
         var s: i64 = node(heap, o).shape;
         while s != 0 { let e .= shape_row(heap, s); keys[base + e.count - 1].key = e.key; keys[base + e.count - 1].attrs = e.attrs; s = e.parent; }
     }
@@ -2944,7 +2884,7 @@ fn own_property_keys(heap: Heap&, object: Value, out: OwnKey[>..]&) -> bool {
     stable_sort(indices) { a, b => a.index < b.index };
     // A String object's indices come before its other index keys, and its
     // `length` before its other names (StringExoticObject [[OwnPropertyKeys]]).
-    let wrapped = if kind == node_kind::Wrapper { node(heap, o).value } else { Value.Undefined };
+    let wrapped = if kind == node_kind::Wrapper { node(heap, o).value } else { js_undefined() };
     if wrapped.is_string() {
         let n = str_len(heap, wrapped);
         if !charge(heap, n) { return false; }
@@ -2988,7 +2928,7 @@ fn set_prototype(job: Job&, object: Value, proto: Value) -> bool {
     // Compiler images keep their realm chains fixed. An interactive job
     // owns its realm, and clean_indices guards reads or writes of holes
     // after Array.prototype's chain changes.
-    if !writable(job, o) || !job.inline_calls && heap.global.is_object() && realm_row(o) { image_write(job, Value.Undefined, "a prototype"); return false; }
+    if !writable(job, o) || !job.inline_calls && heap.global.is_object() && realm_row(o) { image_write(job, js_undefined(), "a prototype"); return false; }
     store_prototype(heap, o, proto); return true;
 }
 // OrdinarySetPrototypeOf of node o for Goose callers (tests, which own
@@ -3000,7 +2940,7 @@ fn set_prototype(heap: Heap&, o: i64, proto: Value) -> bool {
     store_prototype(heap, o, proto); return true;
 }
 inline fn store_prototype(heap: Heap&, o: i64, proto: Value) {
-    node_mut(heap, o).parent_link = compact_link(if heap.global.is_object() && same_bits(kind_prototype(heap, o), proto) { Value.Empty } else { proto });
+    node_mut(heap, o).parent_link = compact_link(if heap.global.is_object() && same_bits(kind_prototype(heap, o), proto) { js_hole() } else { proto });
 }
 // Why [[SetPrototypeOf]] of node o to another prototype is refused, or
 // refusal::None (also on a fault: the walk charges a work unit a link).
@@ -3029,9 +2969,9 @@ fn prototype_type_error(job: Job&, o: i64, proto: Value) -> Value {
 // the dispatch loop.
 fn own_property(heap: Heap&, object: Value, k: Value) -> Value, bool {
     let key = intern(heap, k);
-    if heap.fault != Fault.None { return Value.Undefined, false; }
+    if heap.fault != Fault.None { return js_undefined(), false; }
     let p = own_entry(heap, object, key);
-    if p.found && is_accessor(p.value) { heap.fault = Fault.UnsupportedOperand; return Value.Undefined, false; }
+    if p.found && is_accessor(p.value) { heap.fault = Fault.UnsupportedOperand; return js_undefined(), false; }
     return p.value, p.found;
 }
 // [[Get]] of a string key on any value, without running JavaScript: the
@@ -3046,22 +2986,22 @@ fn own_property(heap: Heap&, object: Value, k: Value) -> Value, bool {
 // BigInt base has no prototype here yet (UnsupportedOperand, which
 // get_property names).
 fn read(heap: Heap&, object: Value, k: Value) -> Value, Value {
-    if !valid(heap, object) || !key_valid(heap, k) { return Value.Undefined, Value.Undefined; }
-    if !k.is_string() && !k.is_symbol() { heap.fault = Fault.InvalidState; return Value.Undefined, Value.Undefined; }
+    if !valid(heap, object) || !key_valid(heap, k) { return js_undefined(), js_undefined(); }
+    if !k.is_string() && !k.is_symbol() { heap.fault = Fault.InvalidState; return js_undefined(), js_undefined(); }
     if object.is_object() {
         let key = intern(heap, k);
-        if heap.fault != Fault.None { return Value.Undefined, Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(), js_undefined(); }
         return lookup(heap, object, key);
     }
     if object.is_string() {
-        if key_is(heap, k, "length") { return number(str_len(heap, object)), Value.Undefined; }
-        let i = index(heap, k); if i >= 0 && i < str_len(heap, object) { return unit_string(heap, object, i), Value.Undefined; }
-        if heap.fault != Fault.None { return Value.Undefined, Value.Undefined; }
+        if key_is(heap, k, "length") { return number(str_len(heap, object)), js_undefined(); }
+        let i = index(heap, k); if i >= 0 && i < str_len(heap, object) { return unit_string(heap, object, i), js_undefined(); }
+        if heap.fault != Fault.None { return js_undefined(), js_undefined(); }
     }
     let proto = primitive_prototype(object);
-    if !proto.is_object() { heap.fault = if object.tag() <= value_tag::Null { Fault.TypeError } else { Fault.UnsupportedOperand }; return Value.Undefined, Value.Undefined; }
+    if !proto.is_object() { heap.fault = if object.tag() <= value_tag::Null { Fault.TypeError } else { Fault.UnsupportedOperand }; return js_undefined(), js_undefined(); }
     let key = intern(heap, k);
-    if heap.fault != Fault.None { return Value.Undefined, Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(), js_undefined(); }
     return lookup(heap, proto, key);
 }
 // [[Get]] for Goose callers: an accessor's getter fails UnsupportedOperand,
@@ -3081,19 +3021,19 @@ fn get(heap: Heap&, object: Value, k: Value) -> Value {
 // A symbol base is the same (light-cljs-885); a BigInt base fails
 // UnsupportedOperand (set_property names it).
 fn write(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
-    if !valid(heap, object) || !key_valid(heap, k) || !valid(heap, value) { return Value.Undefined, false; }
-    if !k.is_string() && !k.is_symbol() { heap.fault = if object.tag() <= value_tag::Null { Fault.TypeError } else { Fault.UnsupportedOperand }; return Value.Undefined, false; }
+    if !valid(heap, object) || !key_valid(heap, k) || !valid(heap, value) { return js_undefined(), false; }
+    if !k.is_string() && !k.is_symbol() { heap.fault = if object.tag() <= value_tag::Null { Fault.TypeError } else { Fault.UnsupportedOperand }; return js_undefined(), false; }
     if object.is_object() {
         let key = intern(heap, k);
-        if heap.fault != Fault.None { return Value.Undefined, false; }
+        if heap.fault != Fault.None { return js_undefined(), false; }
         return assign(heap, object, key, value);
     }
     let proto = primitive_prototype(object);
-    if !proto.is_object() { heap.fault = if object.tag() <= value_tag::Null { Fault.TypeError } else { Fault.UnsupportedOperand }; return Value.Undefined, false; }
+    if !proto.is_object() { heap.fault = if object.tag() <= value_tag::Null { Fault.TypeError } else { Fault.UnsupportedOperand }; return js_undefined(), false; }
     if object.is_string() {
-        if key_is(heap, k, "length") { return Value.Undefined, false; }
+        if key_is(heap, k, "length") { return js_undefined(), false; }
         let i = index(heap, k);
-        if heap.fault != Fault.None || i >= 0 && i < str_len(heap, object) { return Value.Undefined, false; }
+        if heap.fault != Fault.None || i >= 0 && i < str_len(heap, object) { return js_undefined(), false; }
     }
     let key = intern(heap, k);
     var at = proto;
@@ -3108,7 +3048,7 @@ fn write(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
         if !charge(heap) { break; }
         at = prototype(heap, at.id());
     }
-    return Value.Undefined, false;
+    return js_undefined(), false;
 }
 // [[Set]] for Goose callers: a setter fails UnsupportedOperand and a refused
 // assignment is a TypeError.
@@ -3185,11 +3125,11 @@ fn dictionary_length(heap: Heap&, object: Value, length: i64) -> bool {
 // continuations and snapshot validation carry it with no rule of their
 // own. A class constructor's home object is its `prototype`, made with it.
 // GetSuperBase reads it; nothing else does.
-fn closure(heap: Heap&, function: i64, captures: const Value[:], home: Value = Value.Undefined) -> Value {
-    if function < 0 || function >= heap.code.functions.len || captures.len != heap.code.functions[function].captures { heap.fault = Fault.InvalidState; return Value.Undefined; }
-    if !values_fit(heap, captures.len) || !charge(heap, captures.len) { if heap.fault == Fault.None { memory(heap); } return Value.Undefined; }
-    for v in captures { if !valid(heap, v) { return Value.Undefined; } }
-    if !valid(heap, home) || !home.is_undefined() && !home.is_object() { if heap.fault == Fault.None { heap.fault = Fault.InvalidState; } return Value.Undefined; }
+fn closure(heap: Heap&, function: i64, captures: const Value[:], home: Value = js_undefined()) -> Value {
+    if function < 0 || function >= heap.code.functions.len || captures.len != heap.code.functions[function].captures { heap.fault = Fault.InvalidState; return js_undefined(); }
+    if !values_fit(heap, captures.len) || !charge(heap, captures.len) { if heap.fault == Fault.None { memory(heap); } return js_undefined(); }
+    for v in captures { if !valid(heap, v) { return js_undefined(); } }
+    if !valid(heap, home) || !home.is_undefined() && !home.is_object() { if heap.fault == Fault.None { heap.fault = Fault.InvalidState; } return js_undefined(); }
     let start = add_values(heap, captures);
     let f = allocate(heap, Node { kind: node_kind::Closure, function: function as u32, start: start as u32, count: captures.len as u32, value: home });
     // A class constructor's `length`, `name` and `prototype` are made with
@@ -3239,7 +3179,7 @@ fn catches(job: const Job&) -> bool {
 fn terminate(job: Job&, reason: Fault, frame: Frame) {
     unwind_natives(job, 0);
     let fault = if job.cancelling { Fault.Cancelled } else { reason };
-    if job.cancelling { job.thrown = false; job.result = Value.Undefined; }
+    if job.cancelling { job.thrown = false; job.result = js_undefined(); }
     if fault == Fault.NativeBoundary && job.detail.len == 0 { boundary_detail(job, frame); }
     job.status = tiny::Status.Failed; job.fault = fault; job.fault_function = frame.function; job.fault_pc = frame.pc;
     let code .= job.heap.code;
@@ -3254,11 +3194,11 @@ fn fail(owner: Job&, fault: Fault, frame: Frame) {
     job.heap.fault = Fault.None;
     if fault == Fault.UnsupportedOperand && job.detail.len == 0 && !job.heap.pending.is_undefined() { pending_detail(job); }
     if fault == Fault.UnsupportedOperand && job.detail.len == 0 && job.heap.proxy_method >= 0 { proxy_detail(job); }
-    job.heap.pending = Value.Undefined; job.heap.proxy_method = -1; job.heap.proxy_at = Value.Undefined; job.heap.proxy_key = Value.Undefined;
+    job.heap.pending = js_undefined(); job.heap.proxy_method = -1; job.heap.proxy_at = js_undefined(); job.heap.proxy_key = js_undefined();
     var reported = fault;
     if catchable(fault) && catches(job) {
         let message = fault_message(job, fault, frame);
-        let error = if job.heap.fault == Fault.None { error_object(job.heap, fault_type(fault), error_code(fault), message) } else { Value.Undefined };
+        let error = if job.heap.fault == Fault.None { error_object(job.heap, fault_type(fault), error_code(fault), message) } else { js_undefined() };
         job.detail.clear();
         if job.heap.fault == Fault.None { raise(job, error, frame); return; }
         reported = job.heap.fault; job.heap.fault = Fault.None;
@@ -3324,7 +3264,7 @@ fn image_write(job: Job&, k: Value, what: const u8[:] = "") {
 fn missing_member(job: Job&, object: Value, k: Value) {
     let heap .= job.heap;
     let rt = image_member(heap, heap.global, "__lightNativeRuntime");
-    let core = if rt.is_object() { image_member(heap, rt, "core") } else { Value.Undefined };
+    let core = if rt.is_object() { image_member(heap, rt, "core") } else { js_undefined() };
     job.detail.clear();
     for c in (if core.is_object() && object == core { "no core leaf " } else if rt.is_object() && object == rt { "no rt member " } else if object == heap.global { "no global " } else { "no image member " }) { job.detail.push(c); }
     append_key(heap, k, job.detail);
@@ -3332,9 +3272,9 @@ fn missing_member(job: Job&, object: Value, k: Value) {
 }
 fn image_member(heap: Heap&, object: Value, name: const u8[:]) -> Value {
     let k = find_key(heap, name);
-    if k.is_undefined() || !object.is_object() { return Value.Undefined; }
+    if k.is_undefined() || !object.is_object() { return js_undefined(); }
     let p = own_entry(heap, object, k);
-    return if p.found && heap.fault == Fault.None { p.value } else { Value.Undefined };
+    return if p.found && heap.fault == Fault.None { p.value } else { js_undefined() };
 }
 // Unwind `h`, a handler of a live frame: the frames above its frame are
 // popped (their native frames released) and its heights restored.
@@ -3462,7 +3402,7 @@ fn describe_value(heap: Heap&, v: Value, out: u16[>..]&) {
 // Symbol(Symbol.iterator); a BigInt has no digits here yet.
 fn primitive_text(heap: const Heap&, v: Value, out: u16[>..]&) {
     var bytes: u8[>..] = [];
-    match v {
+    match v.parts() {
         Undefined => { bytes.append("undefined"); },
         Null => { bytes.append("null"); },
         Bool b => { bytes.append(if b.v { "true" } else { "false" }); },
@@ -3630,7 +3570,7 @@ fn pending_value(job: const Job&, top: i64, what: i64) -> Value {
     if what == opcode::PendingCancel { return boolean(own(job, top, HandlerKind.Cancel)); }
     let thrown = own(job, top, HandlerKind.Throw);
     if what == opcode::PendingThrow { return boolean(thrown); }
-    return if thrown { job.handlers[job.handlers.len - 1].value } else { Value.Undefined };
+    return if thrown { job.handlers[job.handlers.len - 1].value } else { js_undefined() };
 }
 // Cancellation (light-cljs-786; the Pants engine's PendingCancel contract,
 // rust/src/task.rs "Cancellation and finally blocks"). The consumer delivers
@@ -3647,7 +3587,7 @@ fn cancel(job: Job&) -> bool {
     if job.claimed || job.status != tiny::Status.Ready || !job.registered { return false; }
     if job.cancelling { return true; }
     job.cancelling = true; job.effect_pending = false; job.effect_count = 0;
-    let frame = if job.frames.len > 0 { job.frames[job.frames.len - 1] } else { Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: Value.Undefined, receiver: Value.Undefined } };
+    let frame = if job.frames.len > 0 { job.frames[job.frames.len - 1] } else { Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: js_undefined(), receiver: js_undefined() } };
     unwind_cancel(job, frame); return true;
 }
 // Unwind the cancellation to the innermost finally handler of any frame,
@@ -3677,7 +3617,7 @@ fn enter(job: Job&, callee: Value, receiver: Value, arguments: const Value[:]) -
 // call limits (Limits) count the frame and the values it adds above that.
 // `new_target` is the frame's new.target: the constructor in a
 // [[Construct]] (construct), undefined in a call.
-fn push_frame(owner: Job&, callee: Value, receiver: Value, arguments: const Value[:], checked: bool, operands: i64, new_target: Value = Value.Undefined) -> bool {
+fn push_frame(owner: Job&, callee: Value, receiver: Value, arguments: const Value[:], checked: bool, operands: i64, new_target: Value = js_undefined()) -> bool {
     let job .= owner_ref(owner); let heap .= job.heap;
     if !callee.is_object() || node(heap, callee.id()).kind != node_kind::Closure {
         // A proxy's [[Call]] runs as its Proxy frame (proxy.goose
@@ -3695,7 +3635,7 @@ fn push_frame(owner: Job&, callee: Value, receiver: Value, arguments: const Valu
 // Invoke already tested the tag. Inline the ordinary entry to keep the
 // frame and operand pointers local to the interpreter dispatch loop. The
 // validation, resource checks and exact arguments layout stay shared.
-inline fn enter_closure(owner: Job&, callee: Value, receiver: Value, arguments: const Value[:], checked: bool, operands: i64, new_target: Value = Value.Undefined) -> bool {
+inline fn enter_closure(owner: Job&, callee: Value, receiver: Value, arguments: const Value[:], checked: bool, operands: i64, new_target: Value = js_undefined()) -> bool {
     let job .= owner_ref(owner); let heap .= job.heap;
     let id = node(heap, callee.id()).function;
     if id < heap.code.cold.len && heap.code.cold[id] != 0 {
@@ -3717,13 +3657,13 @@ inline fn enter_closure(owner: Job&, callee: Value, receiver: Value, arguments: 
     let supplied = min(arguments.len, f.params);
     if supplied == 1 { job.locals.push(arguments[0]); }
     else if supplied > 1 { job.locals.append(arguments[..supplied]); }
-    if f.locals > supplied { job.locals.resize(base + f.locals, Value.Undefined); }
+    if f.locals > supplied { job.locals.resize(base + f.locals, js_undefined()); }
     if arguments.len == 1 { job.locals.push(arguments[0]); }
     else if arguments.len > 1 { job.locals.append(arguments); }
     job.frames.push(Frame { function: id, pc: f.start, local_base: base, operand_base: operands, callee: callee, receiver: receiver, argument_count: arguments.len, input: new_target });
     return true;
 }
-fn start(job: Job&, callee: Value, arguments: const Value[:], receiver: Value = Value.Undefined) -> bool {
+fn start(job: Job&, callee: Value, arguments: const Value[:], receiver: Value = js_undefined()) -> bool {
     if job.registered || job.status != tiny::Status.Ready { return false; }
     assert(job.frames.len == 0 && job.locals.len == 0 && job.operands.len == 0 && job.steps == 0);
     arm(job);
@@ -3749,12 +3689,12 @@ fn retire(job: Job&, suspending: bool = false) -> bool {
 fn reset(job: Job&) -> bool {
     if job.claimed || job.registered || job.heap.live_jobs != 0 { return false; }
     job.frames.clear(); job.locals.clear(); job.operands.clear(); job.writes.clear(); job.handlers.clear();
-    job.status = tiny::Status.Ready; job.result = Value.Undefined; job.fault = Fault.None; job.fault_pc = -1; job.fault_function = -1; job.thrown = false;
+    job.status = tiny::Status.Ready; job.result = js_undefined(); job.fault = Fault.None; job.fault_pc = -1; job.fault_function = -1; job.thrown = false;
     job.steps = 0; job.effects_enabled = false; job.helpers_enabled = false; job.effect_pending = false; job.effect_kind = -1; job.cancelling = false;
-    job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear(); job.root_receiver = Value.Undefined; job.gensym_prefix.clear(); job.gensym_next = 0; job.gensym_log.clear(); job.effect_args = [Value.Undefined; 8]; job.effect_count = 0; job.detail.clear(); job.heap.proxy_method = -1; job.heap.proxy_at = Value.Undefined; job.heap.proxy_key = Value.Undefined;
-    job.effect_frame = Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: Value.Undefined, receiver: Value.Undefined };
-    job.queue.clear(); job.queue_head = 0; job.draining = false; job.entry = Value.Undefined; job.rejections.clear(); job.rejection_head = 0;
-    job.lexicals = Value.Undefined; job.compiled_ops = 0; job.floor = Tops {}; job.reclaimable = false; job.logged_values = false; job.templates.clear();
+    job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear(); job.root_receiver = js_undefined(); job.gensym_prefix.clear(); job.gensym_next = 0; job.gensym_log.clear(); job.effect_args = [js_undefined(); 8]; job.effect_count = 0; job.detail.clear(); job.heap.proxy_method = -1; job.heap.proxy_at = js_undefined(); job.heap.proxy_key = js_undefined();
+    job.effect_frame = Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: js_undefined(), receiver: js_undefined() };
+    job.queue.clear(); job.queue_head = 0; job.draining = false; job.entry = js_undefined(); job.rejections.clear(); job.rejection_head = 0;
+    job.lexicals = js_undefined(); job.compiled_ops = 0; job.floor = Tops {}; job.reclaimable = false; job.logged_values = false; job.templates.clear();
     return true;
 }
 // The write log holds named property writes only: the typed outcome's
@@ -3785,19 +3725,19 @@ fn binary_value(heap: Heap&, op: i64, a: Value, b: Value) -> Value {
         if (a.is_undefined() || a.is_null()) && (b.is_undefined() || b.is_null()) { return boolean(true); }
         if a.tag() == b.tag() { return boolean(equal(heap, a, b)); }
         if a.tag() <= value_tag::Null || b.tag() <= value_tag::Null { return boolean(false); }
-        if a.tag() <= value_tag::String && b.tag() <= value_tag::String { let x = numeric(heap, a); let y = numeric(heap, b); return if heap.fault == Fault.None { boolean(x == y) } else { Value.Undefined }; }
-        if a.is_object() || b.is_object() { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
-        if a.is_symbol() || b.is_symbol() { return if valid(heap, a) && valid(heap, b) { boolean(false) } else { Value.Undefined }; }
-        heap.fault = Fault.UnsupportedOperand; return Value.Undefined;
+        if a.tag() <= value_tag::String && b.tag() <= value_tag::String { let x = numeric(heap, a); let y = numeric(heap, b); return if heap.fault == Fault.None { boolean(x == y) } else { js_undefined() }; }
+        if a.is_object() || b.is_object() { heap.fault = Fault.UnsupportedOperand; return js_undefined(); }
+        if a.is_symbol() || b.is_symbol() { return if valid(heap, a) && valid(heap, b) { boolean(false) } else { js_undefined() }; }
+        heap.fault = Fault.UnsupportedOperand; return js_undefined();
     }
     if op == opcode::Plus && a.is_string() && b.is_string() {
-        if !valid(heap, a) || !valid(heap, b) { return Value.Undefined; }
-        if !units_fit(heap, str_len(heap, a) + str_len(heap, b)) { memory(heap); return Value.Undefined; }
+        if !valid(heap, a) || !valid(heap, b) { return js_undefined(); }
+        if !units_fit(heap, str_len(heap, a) + str_len(heap, b)) { memory(heap); return js_undefined(); }
         let x = header(heap, a.sid()); let y = header(heap, b.sid());
         if !x.wide && !y.wide {
-            if !charge(heap, x.len + y.len) { return Value.Undefined; }
+            if !charge(heap, x.len + y.len) { return js_undefined(); }
             var bytes: u8[>..] = []; bytes.append(narrow_run(heap, x)); bytes.append(narrow_run(heap, y));
-            if !units_fit(heap, bytes.len) || heap.strings.len - heap.image.strings >= heap.limits.units { memory(heap); return Value.Undefined; }
+            if !units_fit(heap, bytes.len) || heap.strings.len - heap.image.strings >= heap.limits.units { memory(heap); return js_undefined(); }
             return string_ref(heap, add_latin1(heap, bytes), bytes.len, false);
         }
         var units: u16[>..] = []; append_utf16(heap, a, units); append_utf16(heap, b, units); return string(heap, units);
@@ -3816,25 +3756,25 @@ fn binary_value(heap: Heap&, op: i64, a: Value, b: Value) -> Value {
     if op == opcode::CompareLt || op == opcode::CompareGt || op == opcode::CompareLe || op == opcode::CompareGe {
         let s = form_value(heap, a); let t = form_value(heap, b);
         if s.is_string() && t.is_string() {
-            if !charge(heap, str_len(heap, s) + str_len(heap, t)) { return Value.Undefined; }
+            if !charge(heap, str_len(heap, s) + str_len(heap, t)) { return js_undefined(); }
             let p = str_len(heap, s); let q = str_len(heap, t);
             var c: i64 = 0; for i in min(p, q) { let x = unit(heap, s, i); let y = unit(heap, t, i); if x != y { c = if x < y { -1 } else { 1 }; break; } } if c == 0 { c = if p < q { -1 } else if p > q { 1 } else { 0 }; }
             return boolean(if op == opcode::CompareLt { c < 0 } else if op == opcode::CompareGt { c > 0 } else if op == opcode::CompareLe { c <= 0 } else { c >= 0 });
         }
     }
     let x = numeric(heap, a); let y = numeric(heap, b);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if op == opcode::BitAnd || op == opcode::BitOr || op == opcode::BitXor || op == opcode::Shl || op == opcode::Sar || op == opcode::UShr || op == opcode::Pow { return arithmetic(op, x, y); }
     return match tiny::number_binary(op, x, y) {
-        Number n => number(n.value), Bool b => boolean(b.value), _ => { heap.fault = Fault.InvalidState; Value.Undefined },
+        Number n => number(n.value), Bool b => boolean(b.value), _ => { heap.fault = Fault.InvalidState; js_undefined() },
     };
 }
 
 // Bounded persistent flat ranges. Updates copy only the changed container's
 // child IDs; input occurrences and untouched subtrees retain exact identity.
-fn nil() -> Value { return Value.Null; }
+fn nil() -> Value { return js_null(); }
 fn form_value(heap: Heap&, v: Value) -> Value {
-    if !valid(heap, v) { return Value.Undefined; }
+    if !valid(heap, v) { return js_undefined(); }
     return if v.is_object() && node(heap, v.id()).kind == node_kind::Scalar { node(heap, v.id()).value } else { v };
 }
 fn form_kind(heap: Heap&, v: Value) -> i64 {
@@ -3842,10 +3782,10 @@ fn form_kind(heap: Heap&, v: Value) -> i64 {
     return if x.is_object() { node(heap, x.id()).kind } else { node_kind::None };
 }
 fn form_collection(heap: Heap&, kind: i64, children: const Value[:], template: Node = Node { kind: node_kind::Object }) -> Value {
-    if kind < node_kind::List || kind > node_kind::Set || (kind == node_kind::Map && children.len % 2 != 0) { heap.fault = Fault.TypeError; return Value.Undefined; }
-    if !values_fit(heap, children.len) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
-    if !charge(heap, children.len) { return Value.Undefined; }
-    for child in children { if !valid(heap, child) { return Value.Undefined; } }
+    if kind < node_kind::List || kind > node_kind::Set || (kind == node_kind::Map && children.len % 2 != 0) { heap.fault = Fault.TypeError; return js_undefined(); }
+    if !values_fit(heap, children.len) || !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
+    if !charge(heap, children.len) { return js_undefined(); }
+    for child in children { if !valid(heap, child) { return js_undefined(); } }
     var made = template; made.kind = kind as i8; made.start = heap.values.len as u32; made.count = children.len as u32;
     add_values(heap, children); return allocate(heap, made);
 }
@@ -3854,13 +3794,13 @@ fn form_collection(heap: Heap&, kind: i64, children: const Value[:], template: N
 fn form_construct(heap: Heap&, kind: i64, children: const Value[:], template: Node = Node { kind: node_kind::Object }) -> Value {
     if kind != node_kind::Map && kind != node_kind::Set { return form_collection(heap, kind, children, template); }
     let stride: i64 = if kind == node_kind::Map { 2 } else { 1 };
-    if children.len % stride != 0 { heap.fault = Fault.TypeError; return Value.Undefined; }
-    if !charge(heap, children.len) { return Value.Undefined; }
+    if children.len % stride != 0 { heap.fault = Fault.TypeError; return js_undefined(); }
+    if !charge(heap, children.len) { return js_undefined(); }
     var normalized: Value[>..] = [];
     for i in (children.len / stride) {
         let key = children[i * stride]; var found: i64 = -1;
         for j in (normalized.len / stride) { if form_equal(heap, normalized[j * stride], key) { found = j * stride; break; } }
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         if found >= 0 { if kind == node_kind::Map { normalized[found + 1] = children[i * stride + 1]; } }
         else { normalized.push(key); if kind == node_kind::Map { normalized.push(children[i * stride + 1]); } }
     }
@@ -3962,7 +3902,7 @@ recursive fn form_hash(heap: Heap&, v: Value, depth: i64 = 0, imported: bool = f
     if depth >= 128 { heap.fault = Fault.StackLimit; return 0, false; }
     let x = form_value(heap, v);
     if heap.fault != Fault.None { return 0, false; }
-    match x {
+    match x.parts() {
         Undefined, Null => { return 0, true; },
         Bool => { return if x.flag() { 1231 } else { 1237 }, true; },
         Number => { return number_hash(x.num()), true; },
@@ -4135,21 +4075,21 @@ fn with_routes(heap: Heap&, v: Value) -> Value {
     var changeable: bool[>..] = []; var any = false;
     for i in entry_count(n) {
         let c = hash_may_change(heap, slot(heap, n.start + i * stride));
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         changeable.push(c); any = any || c;
     }
     if !any { return v; }
     var words: u32[>..] = []; var hashed: bool[>..] = []; let none: Value[0] = [];
-    if !entry_words(heap, n, none[..], false, words, hashed) { return Value.Undefined; }
+    if !entry_words(heap, n, none[..], false, words, hashed) { return js_undefined(); }
     var routes: Value[>..] = []; var routed = false;
     for i in entry_count(n) {
-        if !changeable[i] || !hashed[i] { routes.push(Value.Undefined); continue; }
+        if !changeable[i] || !hashed[i] { routes.push(js_undefined()); continue; }
         routes.push(route_of(words[i], least_depth(heap, words[i], words[..], hashed[..], i))); routed = true;
     }
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if !routed { return v; }
     let made = form_collection(heap, node_kind::Vector, routes);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     node_mut(heap, v.id()).value = made; return v;
 }
 // The entries of map or set n.
@@ -4179,7 +4119,7 @@ fn imported_routes(heap: Heap&, n: Node, routes: Value[>..]&, words: u32[>..]&, 
     if !any { return true; }
     let none: Value[0] = [];
     if !entry_words(heap, n, none[..], true, words, hashed) { return false; }
-    routes.resize(entry_count(n), Value.Undefined); var routed = false;
+    routes.resize(entry_count(n), js_undefined()); var routed = false;
     for i in entry_count(n) { if changeable[i] && hashed[i] { routes[i] = route_of(words[i], least_depth(heap, words[i], words[..], hashed[..], i)); routed = true; } }
     if heap.fault != Fault.None { return false; }
     if !routed { routes.clear(); }
@@ -4191,7 +4131,7 @@ fn imported_routes(heap: Heap&, n: Node, routes: Value[>..]&, words: u32[>..]&, 
 // fault.
 fn kept_routes(heap: Heap&, n: Node) -> Value {
     var routes: Value[>..] = []; var words: u32[>..] = []; var hashed: bool[>..] = [];
-    if !imported_routes(heap, n, routes, words, hashed) { return Value.Undefined; }
+    if !imported_routes(heap, n, routes, words, hashed) { return js_undefined(); }
     return if routes.len == 0 { n.value } else { form_collection(heap, node_kind::Vector, routes) };
 }
 // The routes of hash-ordered map or set n once it takes key k after its
@@ -4208,7 +4148,7 @@ fn added_routes(heap: Heap&, n: Node, k: Value, out: Value[>..]&) -> bool {
     // Every entry's word, for a changeable key's least depth.
     var routes: Value[>..] = []; var words: u32[>..] = []; var hashed: bool[>..] = [];
     if at >= 0 { routes.append(run(heap, at, entries)); } else if !imported_routes(heap, n, routes, words, hashed) { return false; }
-    if routes.len == 0 { if !fresh { return true; } routes.resize(entries, Value.Undefined); }
+    if routes.len == 0 { if !fresh { return true; } routes.resize(entries, js_undefined()); }
     // A key without a route was taken unchanged or imported.
     if fresh && words.len == 0 && !entry_words(heap, n, routes[..], true, words, hashed) { return false; }
     // nil goes beside the V8 build's trie, so it splits no leaf.
@@ -4238,7 +4178,7 @@ fn added_routes(heap: Heap&, n: Node, k: Value, out: Value[>..]&) -> bool {
             if words.len > i { words[i] = moved; }
         }
     }
-    var r = Value.Undefined;
+    var r = js_undefined();
     if fresh && ok && !beside { r = route_of(h, least_depth(heap, h, words[..], hashed[..], -1)); }
     if heap.fault != Fault.None { return false; }
     routes.push(r);
@@ -4261,7 +4201,7 @@ fn traversal_order(heap: Heap&, n: Node, order: i64[>..]&) -> bool {
     var keys: OrderKey[>..] = [];
     for i in entries {
         let k = slot(heap, start + i * stride);
-        let r = if routes >= 0 { slot(heap, routes + i) } else { Value.Undefined };
+        let r = if routes >= 0 { slot(heap, routes + i) } else { js_undefined() };
         var h: u32 = 0;
         if r.is_number() { h = route_word(r); } else {
             let now, ok = form_hash(heap, k, 0, true);
@@ -4283,12 +4223,12 @@ fn form_count(heap: Heap&, v: Value) -> i64 {
     if record_value(heap, x) { return record_count(heap, x); }
     heap.fault = Fault.TypeError; return 0;
 }
-fn form_nth(heap: Heap&, v: Value, i: i64, fallback: Value = Value.Null) -> Value {
+fn form_nth(heap: Heap&, v: Value, i: i64, fallback: Value = js_null()) -> Value {
     let x = form_value(heap, v);
     if x.tag() <= value_tag::Null { return fallback; }
     if x.is_string() { return if i >= 0 && i < str_len(heap, x) { unit_string(heap, x, i) } else { fallback }; }
     if x.is_object() { let n = node(heap, x.id()); if n.kind == node_kind::List || n.kind == node_kind::Vector || n.kind == node_kind::Concat { return if i >= 0 && i < n.count { slot(heap, n.start + i) } else { fallback }; } }
-    heap.fault = Fault.TypeError; return Value.Undefined;
+    heap.fault = Fault.TypeError; return js_undefined();
 }
 recursive fn form_equal(heap: Heap&, a: Value, b: Value, depth: i64 = 0) -> bool {
     if !charge(heap) { return false; }
@@ -4343,16 +4283,16 @@ recursive fn form_equal(heap: Heap&, a: Value, b: Value, depth: i64 = 0) -> bool
 }
 fn form_assoc(heap: Heap&, v: Value, k: Value, value: Value) -> Value {
     let x = form_value(heap, v); let kind = form_kind(heap, x);
-    if kind != node_kind::Vector && kind != node_kind::Map { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if kind != node_kind::Vector && kind != node_kind::Map { heap.fault = Fault.TypeError; return js_undefined(); }
     let n = node(heap, x.id()); var at: i64 = -1;
     if kind == node_kind::Vector {
         let i = form_value(heap, k);
-        if !i.is_number() || !(i.num() >= 0 && i.num() <= n.count) { heap.fault = Fault.TypeError; return Value.Undefined; }
+        if !i.is_number() || !(i.num() >= 0 && i.num() <= n.count) { heap.fault = Fault.TypeError; return js_undefined(); }
         at = trunc(i.num()) as i64;
     } else {
         for i in (n.count / 2) { if form_equal(heap, slot(heap, n.start + i * 2), k) { at = i * 2 + 1; break; } }
     }
-    if !charge(heap, n.count + 2) { return Value.Undefined; }
+    if !charge(heap, n.count + 2) { return js_undefined(); }
     let replacing = at >= 0 && at < n.count;
     // A ninth entry promotes an insertion-ordered map to hash order, its
     // entries rebuilt as the V8 build's hash map takes them (the Pants
@@ -4360,41 +4300,41 @@ fn form_assoc(heap: Heap&, v: Value, k: Value, value: Value) -> Value {
     // keep the first key and the last value. Metadata stays; its keys
     // take their routes now (Routes).
     if kind == node_kind::Map && !replacing && n.count / 2 >= 8 && n.length == map_order::Insertion {
-        if !values_fit(heap, n.count + 2) { memory(heap); return Value.Undefined; }
+        if !values_fit(heap, n.count + 2) { memory(heap); return js_undefined(); }
         var pairs: Value[>..] = [];
         pairs.append(run(heap, n.start, n.count)); pairs.push(k); pairs.push(value);
-        var promoted = n; promoted.set_form_origin(-1); promoted.length = map_order::Hash; promoted.value = Value.Undefined;
+        var promoted = n; promoted.set_form_origin(-1); promoted.length = map_order::Hash; promoted.value = js_undefined();
         let made = form_construct(heap, node_kind::Map, pairs, promoted);
-        return if heap.fault != Fault.None { Value.Undefined } else { with_routes(heap, made) };
+        return if heap.fault != Fault.None { js_undefined() } else { with_routes(heap, made) };
     }
     let count = n.count + (if replacing { 0 } else if kind == node_kind::Map { 2 } else { 1 });
     // A new key of a hash-ordered map takes its route (Routes); a replaced
     // value's key keeps its own.
     var routes: Value[>..] = [];
-    if kind == node_kind::Map && !replacing && hash_ordered(n) && !added_routes(heap, n, k, routes) { return Value.Undefined; }
+    if kind == node_kind::Map && !replacing && hash_ordered(n) && !added_routes(heap, n, k, routes) { return js_undefined(); }
     var words: u32[>..] = []; var hashed: bool[>..] = [];
-    if kind == node_kind::Map && replacing && !imported_routes(heap, n, routes, words, hashed) { return Value.Undefined; }
+    if kind == node_kind::Map && replacing && !imported_routes(heap, n, routes, words, hashed) { return js_undefined(); }
     let route_rows = routes.len;
-    if !values_fit(heap, count + route_rows) || !nodes_fit(heap, if route_rows > 0 { 2 } else { 1 }) { memory(heap); return Value.Undefined; }
-    if !charge(heap, count) { return Value.Undefined; }
+    if !values_fit(heap, count + route_rows) || !nodes_fit(heap, if route_rows > 0 { 2 } else { 1 }) { memory(heap); return js_undefined(); }
+    if !charge(heap, count) { return js_undefined(); }
     // Validate exactly the resulting children, including only retained old
     // slots. A replaced stale value is absent from the new range.
     if replacing {
-        for child in run(heap, n.start, at) { if !valid(heap, child) { return Value.Undefined; } }
-        if !valid(heap, value) { return Value.Undefined; }
-        for child in run(heap, n.start + at + 1, n.count - at - 1) { if !valid(heap, child) { return Value.Undefined; } }
+        for child in run(heap, n.start, at) { if !valid(heap, child) { return js_undefined(); } }
+        if !valid(heap, value) { return js_undefined(); }
+        for child in run(heap, n.start + at + 1, n.count - at - 1) { if !valid(heap, child) { return js_undefined(); } }
     } else {
-        for child in run(heap, n.start, n.count) { if !valid(heap, child) { return Value.Undefined; } }
-        if kind == node_kind::Map && !valid(heap, k) { return Value.Undefined; } if !valid(heap, value) { return Value.Undefined; }
+        for child in run(heap, n.start, n.count) { if !valid(heap, child) { return js_undefined(); } }
+        if kind == node_kind::Map && !valid(heap, k) { return js_undefined(); } if !valid(heap, value) { return js_undefined(); }
     }
     var made = n; made.kind = kind as i8; made.set_form_origin(-1);
-    if route_rows > 0 { made.value = form_collection(heap, node_kind::Vector, routes); if heap.fault != Fault.None { return Value.Undefined; } }
+    if route_rows > 0 { made.value = form_collection(heap, node_kind::Vector, routes); if heap.fault != Fault.None { return js_undefined(); } }
     made.start = heap.values.len as u32; made.count = count;
     if kind == node_kind::Vector { made.length = vector_flavor::Plain; }
     // allocate charges the final work unit before any child append. Nothing
     // below can fail (the preflight reserved the rows); old ranges and
     // occurrence/metadata handles stay intact.
-    let result = allocate(heap, made); if heap.fault != Fault.None { return Value.Undefined; }
+    let result = allocate(heap, made); if heap.fault != Fault.None { return js_undefined(); }
     if replacing {
         add_values(heap, run(heap, n.start, at)); add_values(heap, [value]);
         add_values(heap, run(heap, n.start + at + 1, n.count - at - 1));
@@ -4410,40 +4350,40 @@ fn form_assoc(heap: Heap&, v: Value, k: Value, value: Value) -> Value {
 fn form_conj(heap: Heap&, v: Value, value: Value) -> Value {
     let x = form_value(heap, v); let found = if x.tag() <= value_tag::Null { node_kind::List } else { form_kind(heap, x) };
     let kind = if found == node_kind::Concat { node_kind::List } else { found };
-    if kind != node_kind::List && kind != node_kind::Vector && kind != node_kind::Set { heap.fault = Fault.TypeError; return Value.Undefined; }
+    if kind != node_kind::List && kind != node_kind::Vector && kind != node_kind::Set { heap.fault = Fault.TypeError; return js_undefined(); }
     let n = if x.tag() <= value_tag::Null { Node { kind: node_kind::List } } else { node(heap, x.id()) };
     if kind == node_kind::Set {
-        for i in n.count { if !charge(heap) { return Value.Undefined; } if form_equal(heap, slot(heap, n.start + i), value) { return v; } if heap.fault != Fault.None { return Value.Undefined; } }
+        for i in n.count { if !charge(heap) { return js_undefined(); } if form_equal(heap, slot(heap, n.start + i), value) { return v; } if heap.fault != Fault.None { return js_undefined(); } }
         // A ninth member promotes an insertion-ordered set to hash order,
         // its members rebuilt as the V8 build's hash set takes them (the
         // Pants engine's set_add): of equal members the first stays.
         if n.count >= 8 && n.length == map_order::Insertion {
-            if !values_fit(heap, n.count + 1) { memory(heap); return Value.Undefined; }
+            if !values_fit(heap, n.count + 1) { memory(heap); return js_undefined(); }
             var members: Value[>..] = [];
             members.append(run(heap, n.start, n.count)); members.push(value);
-            var promoted = n; promoted.set_form_origin(-1); promoted.length = map_order::Hash; promoted.value = Value.Undefined;
+            var promoted = n; promoted.set_form_origin(-1); promoted.length = map_order::Hash; promoted.value = js_undefined();
             let made = form_construct(heap, node_kind::Set, members, promoted);
-            return if heap.fault != Fault.None { Value.Undefined } else { with_routes(heap, made) };
+            return if heap.fault != Fault.None { js_undefined() } else { with_routes(heap, made) };
         }
     }
-    if !charge(heap, n.count + 1) { return Value.Undefined; }
+    if !charge(heap, n.count + 1) { return js_undefined(); }
     let count = n.count + 1;
     // A new member of a hash-ordered set takes its route (Routes).
     var routes: Value[>..] = [];
-    if kind == node_kind::Set && hash_ordered(n) && !added_routes(heap, n, value, routes) { return Value.Undefined; }
+    if kind == node_kind::Set && hash_ordered(n) && !added_routes(heap, n, value, routes) { return js_undefined(); }
     let route_rows = routes.len;
-    if !values_fit(heap, count + route_rows) || !nodes_fit(heap, if route_rows > 0 { 2 } else { 1 }) { memory(heap); return Value.Undefined; }
-    if !charge(heap, count) { return Value.Undefined; }
-    if kind == node_kind::List && !valid(heap, value) { return Value.Undefined; }
-    for child in run(heap, n.start, n.count) { if !valid(heap, child) { return Value.Undefined; } }
-    if kind != node_kind::List && !valid(heap, value) { return Value.Undefined; }
+    if !values_fit(heap, count + route_rows) || !nodes_fit(heap, if route_rows > 0 { 2 } else { 1 }) { memory(heap); return js_undefined(); }
+    if !charge(heap, count) { return js_undefined(); }
+    if kind == node_kind::List && !valid(heap, value) { return js_undefined(); }
+    for child in run(heap, n.start, n.count) { if !valid(heap, child) { return js_undefined(); } }
+    if kind != node_kind::List && !valid(heap, value) { return js_undefined(); }
     // A sequence's conj is a new list, without the sequence's metadata.
     var made = if found == node_kind::Concat { Node { kind: node_kind::List } } else { n }; made.kind = kind as i8; made.set_form_origin(-1);
-    if route_rows > 0 { made.value = form_collection(heap, node_kind::Vector, routes); if heap.fault != Fault.None { return Value.Undefined; } }
+    if route_rows > 0 { made.value = form_collection(heap, node_kind::Vector, routes); if heap.fault != Fault.None { return js_undefined(); } }
     made.start = heap.values.len as u32; made.count = count;
     if kind == node_kind::Vector { made.length = vector_flavor::Plain; }
     if kind == node_kind::List && made.length == list_flavor::Cons { made.value = x; }
-    let result = allocate(heap, made); if heap.fault != Fault.None { return Value.Undefined; }
+    let result = allocate(heap, made); if heap.fault != Fault.None { return js_undefined(); }
     if kind == node_kind::List { add_values(heap, [value]); }
     add_values(heap, run(heap, n.start, n.count));
     if kind != node_kind::List { add_values(heap, [value]); }
@@ -4469,11 +4409,11 @@ fn form_get(heap: Heap&, v: Value, k: Value, fallback: Value) -> Value {
     // As the V8 build's cljGet (the Pants engine's clj::get): a set's
     // stored member, and `fallback` for a value that is no map, set, vector
     // or string (light-cljs-872). A lazy sequence stays a boundary (form_op).
-    if kind == node_kind::LazySeq { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+    if kind == node_kind::LazySeq { heap.fault = Fault.NativeBoundary; return js_undefined(); }
     if record_value(heap, x) { return record_get(heap, x, k, fallback); }
     if kind == node_kind::Set {
         let s = node(heap, x.id());
-        for i in s.count { let v = slot(heap, s.start + i); if form_equal(heap, v, k) { return v; } if heap.fault != Fault.None { return Value.Undefined; } }
+        for i in s.count { let v = slot(heap, s.start + i); if form_equal(heap, v, k) { return v; } if heap.fault != Fault.None { return js_undefined(); } }
         return fallback;
     }
     if kind != node_kind::Map { return fallback; }
@@ -4504,20 +4444,20 @@ fn form_contains(heap: Heap&, v: Value, k: Value) -> bool {
 fn form_concat(heap: Heap&, colls: const Value[:]) -> Value {
     var count: i64 = 0;
     for coll in colls {
-        if !charge(heap, 2) { return Value.Undefined; }
-        let x = form_value(heap, coll); if heap.fault != Fault.None { return Value.Undefined; }
+        if !charge(heap, 2) { return js_undefined(); }
+        let x = form_value(heap, coll); if heap.fault != Fault.None { return js_undefined(); }
         if x.tag() <= value_tag::Null { continue; }
         let kind = form_kind(heap, x);
-        if kind != node_kind::List && kind != node_kind::Vector && kind != node_kind::Concat { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
+        if kind != node_kind::List && kind != node_kind::Vector && kind != node_kind::Concat { heap.fault = Fault.UnsupportedOperand; return js_undefined(); }
         let n = node(heap, x.id());
-        if !values_fit(heap, count + n.count) { memory(heap); return Value.Undefined; }
-        if !charge(heap, n.count * 2) { return Value.Undefined; }
-        for child in run(heap, n.start, n.count) { if !valid(heap, child) { return Value.Undefined; } }
+        if !values_fit(heap, count + n.count) { memory(heap); return js_undefined(); }
+        if !charge(heap, n.count * 2) { return js_undefined(); }
+        for child in run(heap, n.start, n.count) { if !valid(heap, child) { return js_undefined(); } }
         count += n.count;
     }
     let start = heap.values.len;
     let result = allocate(heap, Node { kind: node_kind::Concat, start: start as u32, count: count as u32 });
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     // Preflight above accounted both validation and copying. Append only
     // after every failure point; the inputs are immutable stable ranges.
     for coll in colls {
@@ -4528,7 +4468,7 @@ fn form_concat(heap: Heap&, colls: const Value[:]) -> Value {
 }
 fn form_sequence(heap: Heap&, v: Value, skip: i64, empty_nil: bool) -> Value {
     let x = form_value(heap, v); let count = form_count(heap, x);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if count <= skip { return if empty_nil { nil() } else { form_collection(heap, node_kind::List, []) }; }
     let kind = form_kind(heap, x);
     // A nonempty list is its own seq and its rest a list over its run, as
@@ -4542,10 +4482,10 @@ fn form_sequence(heap: Heap&, v: Value, skip: i64, empty_nil: bool) -> Value {
     }
     if kind == node_kind::Map || kind == node_kind::Set || x.is_string() || kind == node_kind::Struct {
         var items: Value[>..] = [];
-        if !seq_items(heap, x, items) { return Value.Undefined; }
+        if !seq_items(heap, x, items) { return js_undefined(); }
         return new_sequence(heap, items[skip..]);
     }
-    if kind != node_kind::List && kind != node_kind::Vector && kind != node_kind::Concat { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+    if kind != node_kind::List && kind != node_kind::Vector && kind != node_kind::Concat { heap.fault = Fault.NativeBoundary; return js_undefined(); }
     // An integer range's seq is itself and its rest an integer range, as
     // the V8 build's are.
     let n = node(heap, x.id());
@@ -4614,30 +4554,30 @@ fn assoc_error(heap: Heap&, coll: Value, k: Value) -> CoreError {
 // such vectors.
 fn conj_error(heap: Heap&, coll: Value, item: Value) -> CoreError, Value {
     let x = form_value(heap, coll); let kind = form_kind(heap, x);
-    if x.tag() <= value_tag::Null || kind >= node_kind::List && kind <= node_kind::Vector || kind == node_kind::Set || kind == node_kind::Concat { return CoreError.None, Value.Undefined; }
-    if record_value(heap, x) { return record_conj_error(heap, item), Value.Undefined; }
-    if kind != node_kind::Map { return CoreError.ConjType, Value.Undefined; }
+    if x.tag() <= value_tag::Null || kind >= node_kind::List && kind <= node_kind::Vector || kind == node_kind::Set || kind == node_kind::Concat { return CoreError.None, js_undefined(); }
+    if record_value(heap, x) { return record_conj_error(heap, item), js_undefined(); }
+    if kind != node_kind::Map { return CoreError.ConjType, js_undefined(); }
     let y = form_value(heap, item); let entries = form_kind(heap, y);
     // A hash-ordered map's entries go in the runtime's own iteration order
     // (the Pants engine's trie order, not the printed one), which this VM
     // does not model: into an insertion-ordered map, where it decides the
     // result's order, two or more of them are a boundary.
-    if entries == node_kind::Map && hash_ordered(node(heap, y.id())) && node(heap, y.id()).count > 2 && !hash_ordered(node(heap, x.id())) { return CoreError.Boundary, Value.Undefined; }
-    if y.tag() <= value_tag::Null || entries == node_kind::Map { return CoreError.None, Value.Undefined; }
-    if entries == node_kind::Vector { return if node(heap, y.id()).count < 2 { CoreError.OutOfBounds } else { CoreError.None }, Value.Undefined; }
-    if y.is_string() { return if str_len(heap, y) == 0 { CoreError.None } else { CoreError.MapEntry }, Value.Undefined; }
+    if entries == node_kind::Map && hash_ordered(node(heap, y.id())) && node(heap, y.id()).count > 2 && !hash_ordered(node(heap, x.id())) { return CoreError.Boundary, js_undefined(); }
+    if y.tag() <= value_tag::Null || entries == node_kind::Map { return CoreError.None, js_undefined(); }
+    if entries == node_kind::Vector { return if node(heap, y.id()).count < 2 { CoreError.OutOfBounds } else { CoreError.None }, js_undefined(); }
+    if y.is_string() { return if str_len(heap, y) == 0 { CoreError.None } else { CoreError.MapEntry }, js_undefined(); }
     let e = seq_error(heap, y); if e != CoreError.None { return e, y; }
     // A lazy sequence's entries are not demanded here, and a set's are in
     // the runtime's iteration order (which entry fails first, which of two
     // equal keys wins), which this one does not model.
-    if entries == node_kind::LazySeq || entries == node_kind::Set && node(heap, y.id()).count > 0 { return CoreError.Boundary, Value.Undefined; }
+    if entries == node_kind::LazySeq || entries == node_kind::Set && node(heap, y.id()).count > 0 { return CoreError.Boundary, js_undefined(); }
     let n = node(heap, y.id());
     for i in n.count {
         let entry = form_value(heap, slot(heap, n.start + i));
-        if form_kind(heap, entry) != node_kind::Vector { return CoreError.MapEntry, Value.Undefined; }
-        if node(heap, entry.id()).count < 2 { return CoreError.OutOfBounds, Value.Undefined; }
+        if form_kind(heap, entry) != node_kind::Vector { return CoreError.MapEntry, js_undefined(); }
+        if node(heap, entry.id()).count < 2 { return CoreError.OutOfBounds, js_undefined(); }
     }
-    return CoreError.None, Value.Undefined;
+    return CoreError.None, js_undefined();
 }
 // A vector's call: a number index, found as nth finds it.
 // A map entry's call (light-cljs-918) takes one or two arguments, any
@@ -4660,12 +4600,12 @@ fn map_conj(heap: Heap&, m: Value, item: Value) -> Value {
     if kind == node_kind::Vector { return form_assoc(heap, m, slot(heap, n.start), slot(heap, n.start + 1)); }
     var out = m;
     if kind == node_kind::Map {
-        for i in (n.count / 2) { out = form_assoc(heap, out, slot(heap, n.start + i * 2), slot(heap, n.start + i * 2 + 1)); if heap.fault != Fault.None { return Value.Undefined; } }
+        for i in (n.count / 2) { out = form_assoc(heap, out, slot(heap, n.start + i * 2), slot(heap, n.start + i * 2 + 1)); if heap.fault != Fault.None { return js_undefined(); } }
         return out;
     }
     for i in n.count {
         let entry = node(heap, form_value(heap, slot(heap, n.start + i)).id());
-        out = form_assoc(heap, out, slot(heap, entry.start), slot(heap, entry.start + 1)); if heap.fault != Fault.None { return Value.Undefined; }
+        out = form_assoc(heap, out, slot(heap, entry.start), slot(heap, entry.start + 1)); if heap.fault != Fault.None { return js_undefined(); }
     }
     return out;
 }
@@ -4701,7 +4641,7 @@ fn seq_source(job: Job&, v: Value) -> bool {
 fn core_error(job: Job&, op: i64, base: i64) {
     let heap .= job.heap; let args = job.operands[base..];
     heap.fault = Fault.None;
-    var e = CoreError.None; var culprit = args[0]; var second = Value.Undefined;
+    var e = CoreError.None; var culprit = args[0]; var second = js_undefined();
     match op {
         form_op::CljNth, form_op::CljNthOr => { e = nth_error(heap, args[0], args[1], op == form_op::CljNthOr); },
         form_op::CljCount => { e = count_error(heap, args[0]); },
@@ -4737,10 +4677,10 @@ fn core_raise(job: Job&, e: CoreError) -> Value {
         _ => "",
     };
     // Only a raised CoreError reaches here.
-    if words.len == 0 { job.heap.fault = Fault.InvalidState; return Value.Undefined; }
+    if words.len == 0 { job.heap.fault = Fault.InvalidState; return js_undefined(); }
     job.detail.clear(); for c in words { job.detail.push(c); }
     job.heap.fault = Fault.HostEffect;
-    return Value.Undefined;
+    return js_undefined();
 }
 fn named_supported(heap: Heap&, ns: Value, name: Value) -> bool {
     let n = utf16(heap, name);
@@ -4754,7 +4694,7 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
     // realizing it.
     match op {
         form_op::CljIsAtom, form_op::CljIsColl, form_op::CljIsEditable, form_op::CljIsFalse, form_op::CljIsList, form_op::CljIsMapEntry, form_op::CljIsSeq, form_op::CljIsSequential, form_op::CljIsVector, form_op::CljIsZero, form_op::CljIsReduced, form_op::IsArrayMap, form_op::HasHostKeys => {
-            return if valid(heap, args[0]) { boolean(form_predicate(heap, op, args[0])) } else { Value.Undefined };
+            return if valid(heap, args[0]) { boolean(form_predicate(heap, op, args[0])) } else { js_undefined() };
         },
         _ => {},
     }
@@ -4762,24 +4702,24 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
     // it or refuse it (light-cljs-918), never realizing it.
     let opaque = match op { form_op::CljReduced, form_op::CljUnreduced, form_op::CljKeyword, form_op::CljKeywordNs, form_op::CljSymbol, form_op::CljSymbolNs, form_op::Name, form_op::Namespace, form_op::IdentityHash => true, _ => false };
     for v in args {
-        if !valid(heap, v) { return Value.Undefined; }
+        if !valid(heap, v) { return js_undefined(); }
         // Partial/lazy protocol operations are outside this full-demand
         // target slice. Never inspect an uninitialized memo as a form.
-        if !opaque && v.is_object() && node(heap, v.id()).kind == node_kind::LazySeq { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+        if !opaque && v.is_object() && node(heap, v.id()).kind == node_kind::LazySeq { heap.fault = Fault.NativeBoundary; return js_undefined(); }
     }
     let a = args[0];
     match op {
         form_op::Keyword, form_op::Symbol => {
-            if (a.tag() > value_tag::Null && !a.is_string()) || !args[1].is_string() { heap.fault = Fault.TypeError; return Value.Undefined; }
-            if !named_supported(heap, a, args[1]) { if heap.fault == Fault.None { heap.fault = Fault.NativeBoundary; } return Value.Undefined; }
+            if (a.tag() > value_tag::Null && !a.is_string()) || !args[1].is_string() { heap.fault = Fault.TypeError; return js_undefined(); }
+            if !named_supported(heap, a, args[1]) { if heap.fault == Fault.None { heap.fault = Fault.NativeBoundary; } return js_undefined(); }
             return allocate(heap, Node { kind: if op == form_op::Keyword { node_kind::Keyword } else { node_kind::Symbol }, value: args[1], namespace_value: if a.tag() <= value_tag::Null { nil() } else { a } });
         },
         form_op::Kind => { let kind = form_kind(heap, a); return match kind { node_kind::List, node_kind::Concat => text(heap, "list"), node_kind::Vector => text(heap, "vector"), node_kind::Map => text(heap, "map"), node_kind::Set => text(heap, "set"), node_kind::Symbol => text(heap, "symbol"), node_kind::Keyword => text(heap, "keyword"), node_kind::Reduced => text(heap, "reduced"), node_kind::StructType => text(heap, "type"), node_kind::Struct => text(heap, if record_value(heap, a) { "record" } else { "struct" }), node_kind::RegExp => if shared_regexp(heap, form_value(heap, a).id()) { text(heap, "compiler-literal") } else { nil() }, _ => nil() }; },
         form_op::Count => { return number(form_count(heap, a)); },
-        form_op::Nth => { let i = form_value(heap, args[1]); if !i.is_number() || !(i.num() >= -2147483648.0 && i.num() <= 2147483647.0) || i.num() != trunc(i.num()) || i.num() < 0 || i.num() >= form_count(heap, a) { heap.fault = Fault.TypeError; return Value.Undefined; } return form_nth(heap, a, i.num() as i64); },
-        form_op::CljCount => { if core_failed(heap, count_error(heap, a)) { return Value.Undefined; } return number(form_count(heap, a)); },
+        form_op::Nth => { let i = form_value(heap, args[1]); if !i.is_number() || !(i.num() >= -2147483648.0 && i.num() <= 2147483647.0) || i.num() != trunc(i.num()) || i.num() < 0 || i.num() >= form_count(heap, a) { heap.fault = Fault.TypeError; return js_undefined(); } return form_nth(heap, a, i.num() as i64); },
+        form_op::CljCount => { if core_failed(heap, count_error(heap, a)) { return js_undefined(); } return number(form_count(heap, a)); },
         form_op::CljNth, form_op::CljNthOr => {
-            if core_failed(heap, nth_error(heap, a, args[1], op == form_op::CljNthOr)) { return Value.Undefined; }
+            if core_failed(heap, nth_error(heap, a, args[1], op == form_op::CljNthOr)) { return js_undefined(); }
             let x = form_value(heap, a); let i = form_value(heap, args[1]).num();
             let fallback = if op == form_op::CljNthOr { args[2] } else { nil() };
             if x.tag() <= value_tag::Null || !nth_found(heap, x, i) { return fallback; }
@@ -4792,12 +4732,12 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         form_op::CljConcatAll => {
             let x = form_value(heap, a); if x.tag() <= value_tag::Null { return form_concat(heap, []); }
             let kind = form_kind(heap, x);
-            if kind != node_kind::List && kind != node_kind::Vector && kind != node_kind::Concat { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
+            if kind != node_kind::List && kind != node_kind::Vector && kind != node_kind::Concat { heap.fault = Fault.UnsupportedOperand; return js_undefined(); }
             let n = node(heap, x.id()); return form_concat(heap, run(heap, n.start, n.count));
         },
         form_op::Assoc => { if record_value(heap, a) { return record_assoc(heap, form_value(heap, a), args[1], args[2]); } return form_assoc(heap, a, args[1], args[2]); },
         form_op::CljAssoc => {
-            if core_failed(heap, assoc_error(heap, a, args[1])) { return Value.Undefined; }
+            if core_failed(heap, assoc_error(heap, a, args[1])) { return js_undefined(); }
             // assoc of nil is a one-entry map, as cljs.core's.
             if form_value(heap, a).tag() <= value_tag::Null { return form_collection(heap, node_kind::Map, [args[1], args[2]]); }
             if record_value(heap, a) { return record_assoc(heap, form_value(heap, a), args[1], args[2]); }
@@ -4806,7 +4746,7 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         form_op::Conj => { return form_conj(heap, a, args[1]); },
         form_op::CljConj => {
             let e, culprit = conj_error(heap, a, args[1]);
-            if core_failed(heap, e) { return Value.Undefined; }
+            if core_failed(heap, e) { return js_undefined(); }
             if form_kind(heap, a) == node_kind::Map { return map_conj(heap, a, args[1]); }
             if record_value(heap, a) { return record_conj(heap, form_value(heap, a), args[1]); }
             return form_conj(heap, a, args[1]);
@@ -4817,22 +4757,22 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         form_op::Meta, form_op::CljMeta => { return if a.is_object() && !node(heap, a.id()).metadata().is_undefined() && !has_private(heap, a) { node(heap, a.id()).metadata() } else { nil() }; },
         form_op::WithMeta, form_op::CljWithMeta => {
             if record_value(heap, a) { return record_with_meta(heap, form_value(heap, a), args[1]); }
-            let kind = form_kind(heap, a); let meta = form_value(heap, args[1]); if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || (meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map) { heap.fault = Fault.TypeError; return Value.Undefined; } var n = node(heap, a.id()); n.meta_link = compact_link(if meta.tag() <= value_tag::Null { Value.Undefined } else { args[1] }); if n.kind == node_kind::Map || n.kind == node_kind::Set { n.value = kept_routes(heap, n); if heap.fault != Fault.None { return Value.Undefined; } } n.set_form_origin(-1); if n.kind == node_kind::Vector { n.length = vector_flavor::Plain; } return allocate(heap, n); },
+            let kind = form_kind(heap, a); let meta = form_value(heap, args[1]); if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || (meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map) { heap.fault = Fault.TypeError; return js_undefined(); } var n = node(heap, a.id()); n.meta_link = compact_link(if meta.tag() <= value_tag::Null { js_undefined() } else { args[1] }); if n.kind == node_kind::Map || n.kind == node_kind::Set { n.value = kept_routes(heap, n); if heap.fault != Fault.None { return js_undefined(); } } n.set_form_origin(-1); if n.kind == node_kind::Vector { n.length = vector_flavor::Plain; } return allocate(heap, n); },
         form_op::Value => { return form_value(heap, a); },
         form_op::CljTruth => { let v = form_value(heap, a); return boolean(v.tag() > value_tag::Null && !(v.is_bool() && !v.flag())); },
         form_op::CljSeq, form_op::CljRest, form_op::CljNext => {
-            if core_failed(heap, seq_error(heap, a)) { return Value.Undefined; }
+            if core_failed(heap, seq_error(heap, a)) { return js_undefined(); }
             return form_sequence(heap, a, if op == form_op::CljSeq { 0 } else { 1 }, op != form_op::CljRest);
         },
         form_op::CljFirst => {
-            if core_failed(heap, seq_error(heap, a)) { return Value.Undefined; }
+            if core_failed(heap, seq_error(heap, a)) { return js_undefined(); }
             // A map's first entry and a set's first member, in traversal
             // order (form_ops.goose seq_items).
             let kind = form_kind(heap, a);
             if kind == node_kind::Map || kind == node_kind::Set || kind == node_kind::Struct {
                 if form_count(heap, a) == 0 { return nil(); }
                 var items: Value[>..] = [];
-                if !seq_items(heap, a, items) { return Value.Undefined; }
+                if !seq_items(heap, a, items) { return js_undefined(); }
                 return items[0];
             }
             return form_nth(heap, a, 0);
@@ -4841,30 +4781,30 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         form_op::Name, form_op::Namespace => { return form_name(heap, a, op == form_op::Namespace); },
         form_op::CljKeyword => { return clj_keyword(heap, a); },
         form_op::CljKeywordNs, form_op::CljSymbolNs => {
-            if core_failed(heap, name_error(heap, op, args)) { return Value.Undefined; }
+            if core_failed(heap, name_error(heap, op, args)) { return js_undefined(); }
             let keyword = op == form_op::CljKeywordNs;
             return new_named(heap, if keyword { node_kind::Keyword } else { node_kind::Symbol }, if keyword { keyword_part(heap, a) } else { form_value(heap, a) }, if keyword { keyword_part(heap, args[1]) } else { form_value(heap, args[1]) });
         },
-        form_op::CljSymbol => { if core_failed(heap, name_error(heap, op, args)) { return Value.Undefined; } return clj_symbol(heap, a); },
-        form_op::CljCons => { if core_failed(heap, seq_error(heap, args[1])) { return Value.Undefined; } return clj_cons(heap, a, args[1]); },
-        form_op::CljList => { if core_failed(heap, seq_error(heap, a)) { return Value.Undefined; } return seq_list(heap, a); },
+        form_op::CljSymbol => { if core_failed(heap, name_error(heap, op, args)) { return js_undefined(); } return clj_symbol(heap, a); },
+        form_op::CljCons => { if core_failed(heap, seq_error(heap, args[1])) { return js_undefined(); } return clj_cons(heap, a, args[1]); },
+        form_op::CljList => { if core_failed(heap, seq_error(heap, a)) { return js_undefined(); } return seq_list(heap, a); },
         form_op::CljDrop => { return clj_drop(heap, a, args[1]); },
-        form_op::CljPeek => { if core_failed(heap, stack_error(heap, op, a)) { return Value.Undefined; } return clj_peek(heap, a); },
-        form_op::CljPop => { if core_failed(heap, stack_error(heap, op, a)) { return Value.Undefined; } return clj_pop(heap, a); },
-        form_op::CljDissoc, form_op::CljDisj => { if core_failed(heap, removal_error(heap, op, a)) { return Value.Undefined; } if op == form_op::CljDissoc && record_value(heap, a) { return record_dissoc(heap, form_value(heap, a), args[1]); } return form_remove(heap, a, args[1], op == form_op::CljDisj); },
+        form_op::CljPeek => { if core_failed(heap, stack_error(heap, op, a)) { return js_undefined(); } return clj_peek(heap, a); },
+        form_op::CljPop => { if core_failed(heap, stack_error(heap, op, a)) { return js_undefined(); } return clj_pop(heap, a); },
+        form_op::CljDissoc, form_op::CljDisj => { if core_failed(heap, removal_error(heap, op, a)) { return js_undefined(); } if op == form_op::CljDissoc && record_value(heap, a) { return record_dissoc(heap, form_value(heap, a), args[1]); } return form_remove(heap, a, args[1], op == form_op::CljDisj); },
         form_op::Dissoc, form_op::Disj => {
-            if form_value(heap, a).tag() <= value_tag::Null { heap.fault = Fault.TypeError; return Value.Undefined; }
+            if form_value(heap, a).tag() <= value_tag::Null { heap.fault = Fault.TypeError; return js_undefined(); }
             return form_remove(heap, a, args[1], op == form_op::Disj);
         },
         form_op::Empty => { return form_empty(heap, a); },
         form_op::Keys => { return form_keys(heap, a); },
         // A set literal of a list's or vector's members, positional as
         // LiteralMap's map.
-        form_op::LiteralSet => { let v = form_value(heap, a); let kind = form_kind(heap, v); if kind != node_kind::List && kind != node_kind::Vector { heap.fault = Fault.TypeError; return Value.Undefined; } let n = node(heap, v.id()); if n.count == 0 { return empty_literal(heap, node_kind::Set); } return form_collection(heap, node_kind::Set, run(heap, n.start, n.count)); },
+        form_op::LiteralSet => { let v = form_value(heap, a); let kind = form_kind(heap, v); if kind != node_kind::List && kind != node_kind::Vector { heap.fault = Fault.TypeError; return js_undefined(); } let n = node(heap, v.id()); if n.count == 0 { return empty_literal(heap, node_kind::Set); } return form_collection(heap, node_kind::Set, run(heap, n.start, n.count)); },
         form_op::CljWithExportedMeta => { return exported_meta(heap, a, args[1]); },
         form_op::Hash => { return hash_value(heap, a); },
         form_op::IdentityHash => { return identity_hash(heap, a); },
-        form_op::Compare => { var r = Rejected {}; let c, e = compare_values(heap, a, args[1], r); if core_failed(heap, e) { return Value.Undefined; } return number(c); },
+        form_op::Compare => { var r = Rejected {}; let c, e = compare_values(heap, a, args[1], r); if core_failed(heap, e) { return js_undefined(); } return number(c); },
         // Struct types (light-cljs-920; form_ops.goose, "Struct types").
         form_op::StructType, form_op::MutableStructType => { return struct_type(heap, args, op == form_op::MutableStructType); },
         form_op::StructField => { return struct_field(heap, a, args[1]); },
@@ -4873,11 +4813,11 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         form_op::RecordFromMap => { return record_from_map(heap, a, args[1]); },
         form_op::CljReduced => { return allocate(heap, Node { kind: node_kind::Reduced, value: a }); },
         form_op::CljUnreduced => { return if a.is_object() && node(heap, a.id()).kind == node_kind::Reduced { node(heap, a.id()).value } else { a }; },
-        form_op::LiteralMap => { let v = form_value(heap, a); let kind = form_kind(heap, v); if kind != node_kind::List && kind != node_kind::Vector { heap.fault = Fault.TypeError; return Value.Undefined; } let n = node(heap, v.id()); if n.count == 0 { return empty_literal(heap, node_kind::Map); } return form_collection(heap, node_kind::Map, run(heap, n.start, n.count)); },
+        form_op::LiteralMap => { let v = form_value(heap, a); let kind = form_kind(heap, v); if kind != node_kind::List && kind != node_kind::Vector { heap.fault = Fault.TypeError; return js_undefined(); } let n = node(heap, v.id()); if n.count == 0 { return empty_literal(heap, node_kind::Map); } return form_collection(heap, node_kind::Map, run(heap, n.start, n.count)); },
         // A map literal with entries in a native macro unit (light-cljs-872):
         // insertion-ordered, equal keys keeping the first key and the last
         // value (the Pants engine's array_map_from_sequence).
-        form_op::ArrayMap => { let v = form_value(heap, a); let kind = form_kind(heap, v); if kind != node_kind::List && kind != node_kind::Vector { heap.fault = Fault.TypeError; return Value.Undefined; } let n = node(heap, v.id()); return form_construct(heap, node_kind::Map, run(heap, n.start, n.count)); },
+        form_op::ArrayMap => { let v = form_value(heap, a); let kind = form_kind(heap, v); if kind != node_kind::List && kind != node_kind::Vector { heap.fault = Fault.TypeError; return js_undefined(); } let n = node(heap, v.id()); return form_construct(heap, node_kind::Map, run(heap, n.start, n.count)); },
         // A hash-map literal (light-cljs-877): its keys, then its values, as
         // two lists, made a map as the Pants engine's clj::zip_map makes it
         // (new_map: equal keys keep the first key and the last value, hash
@@ -4885,44 +4825,44 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         form_op::CljZipMap => {
             let ks = form_value(heap, a); let vs = form_value(heap, args[1]);
             let kk = form_kind(heap, ks); let vk = form_kind(heap, vs);
-            if kk != node_kind::List && kk != node_kind::Vector || vk != node_kind::List && vk != node_kind::Vector { heap.fault = Fault.TypeError; return Value.Undefined; }
+            if kk != node_kind::List && kk != node_kind::Vector || vk != node_kind::List && vk != node_kind::Vector { heap.fault = Fault.TypeError; return js_undefined(); }
             let kn = node(heap, ks.id()); let vn = node(heap, vs.id());
-            if kn.count != vn.count { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
-            if !charge(heap, kn.count * 2) { return Value.Undefined; }
+            if kn.count != vn.count { heap.fault = Fault.UnsupportedOperand; return js_undefined(); }
+            if !charge(heap, kn.count * 2) { return js_undefined(); }
             var pairs: Value[>..] = [];
             for i in kn.count { pairs.push(slot(heap, kn.start + i)); pairs.push(slot(heap, vn.start + i)); }
             return form_ordered(heap, node_kind::Map, pairs, true);
         },
-        form_op::ReaderCollection => { if form_kind(heap, a) != node_kind::Map && form_kind(heap, a) != node_kind::Set { heap.fault = Fault.TypeError; return Value.Undefined; } return a; },
+        form_op::ReaderCollection => { if form_kind(heap, a) != node_kind::Map && form_kind(heap, a) != node_kind::Set { heap.fault = Fault.TypeError; return js_undefined(); } return a; },
         form_op::CljCallable => { let kind = form_kind(heap, a); return boolean(kind == node_kind::Vector || kind == node_kind::Map || kind == node_kind::Set || kind == node_kind::Symbol || kind == node_kind::Keyword); },
         form_op::CljCallMember => {
             let value = form_value(heap, a);
             if value.is_object() && (node(heap, value.id()).kind == node_kind::Closure || node(heap, value.id()).kind == node_kind::Builtin || node(heap, value.id()).kind == node_kind::BoundFunction) { return heap.call_method; }
-            heap.fault = Fault.NativeBoundary; return Value.Undefined;
+            heap.fault = Fault.NativeBoundary; return js_undefined();
         },
         form_op::CljInvoke => {
             let arity = args[3]; let kind = form_kind(heap, a);
             // A vector's call takes one index and ignores any other
             // argument, as the runtime's (light-cljs-873).
             if kind == node_kind::Vector {
-                if core_failed(heap, invoke_error(heap, a, args[1], arity)) { return Value.Undefined; }
+                if core_failed(heap, invoke_error(heap, a, args[1], arity)) { return js_undefined(); }
                 let i = form_value(heap, args[1]);
                 if entry_value(heap, a) && !(i.is_number() && nth_found(heap, form_value(heap, a), i.num())) { return args[2]; }
                 return form_nth(heap, a, trunc(form_value(heap, args[1]).num()) as i64);
             }
-            if !arity.is_number() || (arity.num() != 1 && arity.num() != 2) { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
+            if !arity.is_number() || (arity.num() != 1 && arity.num() != 2) { heap.fault = Fault.UnsupportedOperand; return js_undefined(); }
             if kind == node_kind::Symbol || kind == node_kind::Keyword { return form_get(heap, args[1], a, args[2]); }
             if kind == node_kind::Map { return form_get(heap, a, args[1], args[2]); }
             if kind == node_kind::Set {
                 let n = node(heap, a.id());
-                for i in n.count { if !charge(heap) { return Value.Undefined; } let v = slot(heap, n.start + i); if form_equal(heap, v, args[1]) { return v; } if heap.fault != Fault.None { return Value.Undefined; } }
+                for i in n.count { if !charge(heap) { return js_undefined(); } let v = slot(heap, n.start + i); if form_equal(heap, v, args[1]) { return v; } if heap.fault != Fault.None { return js_undefined(); } }
                 return args[2];
             }
-            heap.fault = Fault.NativeBoundary; return Value.Undefined;
+            heap.fault = Fault.NativeBoundary; return js_undefined();
         },
         form_op::CljReadRoot => {
-            if !a.is_object() || node(heap, a.id()).kind != node_kind::Object || args[1].tag() > value_tag::Null { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
-            if !args[2].is_string() { heap.fault = Fault.TypeError; return Value.Undefined; }
+            if !a.is_object() || node(heap, a.id()).kind != node_kind::Object || args[1].tag() > value_tag::Null { heap.fault = Fault.NativeBoundary; return js_undefined(); }
+            if !args[2].is_string() { heap.fault = Fault.TypeError; return js_undefined(); }
             let value, found = own_property(heap, a, args[2]);
             // A compiler root read is a dependency request, even if the JS
             // value would otherwise be undefined. No live-job parking/replay
@@ -4930,7 +4870,7 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
             if !found && heap.fault == Fault.None { heap.fault = Fault.DependencyNeed; } return value;
         },
         form_op::FnApplyNull => {
-            if !a.is_object() || node(heap, a.id()).kind != node_kind::Closure { heap.fault = Fault.TypeError; return Value.Undefined; }
+            if !a.is_object() || node(heap, a.id()).kind != node_kind::Closure { heap.fault = Fault.TypeError; return js_undefined(); }
             var row = node(heap, a.id()); row.immutable = true;
             return allocate(heap, row);
         },
@@ -4938,7 +4878,7 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         // cljRealized of a delay (light-cljs-808; a lazy sequence stays a
         // boundary here).
         form_op::CljRealized => { return delay_realized(heap, a); },
-        _ => { heap.fault = Fault.NativeBoundary; return Value.Undefined; },
+        _ => { heap.fault = Fault.NativeBoundary; return js_undefined(); },
     }
 }
 // A bare built-in function object of code `id` (realm.goose BUILTINS), for
@@ -4958,24 +4898,24 @@ fn native_value(heap: Heap&, id: i64, args: const Value[:]) -> Value {
         // time as a list's, as the V8 build's unchunked map and set seqs).
         let source = args[1]; let found = form_kind(heap, source);
         let input = if found == node_kind::Map || found == node_kind::Set { form_sequence(heap, source, 0, true) } else { source };
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         let kind = form_kind(heap, input);
-        if input.tag() > value_tag::Null && kind != node_kind::List && kind != node_kind::Concat { heap.fault = Fault.NativeBoundary; return Value.Undefined; }
+        if input.tag() > value_tag::Null && kind != node_kind::List && kind != node_kind::Concat { heap.fault = Fault.NativeBoundary; return js_undefined(); }
         let count = form_count(heap, input);
-        if heap.fault != Fault.None { return Value.Undefined; }
-        if !values_fit(heap, count) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
-        if !charge(heap, count) { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
+        if !values_fit(heap, count) || !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
+        if !charge(heap, count) { return js_undefined(); }
         let start = add_values(heap, [], count);
         return allocate(heap, Node { kind: node_kind::LazySeq, start: start as u32, count: count as u32, value: args[0], namespace_value: input });
     }
     if id == 16 && args.len == 1 {
-        let kind = form_kind(heap, args[0]); if heap.fault != Fault.None { return Value.Undefined; }
+        let kind = form_kind(heap, args[0]); if heap.fault != Fault.None { return js_undefined(); }
         if kind == node_kind::List || kind == node_kind::Concat || kind == node_kind::LazySeq { return args[0]; }
         return form_sequence(heap, args[0], 0, false);
     }
     if id == 15 && args.len == 2 {
         let object = args[0]; let skip = args[1];
-        if !valid(heap, object) || !object.is_object() || node(heap, object.id()).kind != node_kind::Arguments || !skip.is_number() || !(skip.num() >= 0 && skip.num() <= 65535) || skip.num() != trunc(skip.num()) { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
+        if !valid(heap, object) || !object.is_object() || node(heap, object.id()).kind != node_kind::Arguments || !skip.is_number() || !(skip.num() >= 0 && skip.num() <= 65535) || skip.num() != trunc(skip.num()) { heap.fault = Fault.UnsupportedOperand; return js_undefined(); }
         // An arguments object as NewArguments made it (its template's shape,
         // `length` its argument count) is read from its run; any other
         // through its `length` and elements (light-cljs-854).
@@ -4987,35 +4927,35 @@ fn native_value(heap: Heap&, id: i64, args: const Value[:]) -> Value {
             if whole { return form_collection(heap, node_kind::List, run(heap, n.start + offset, count - offset)); }
         }
         let k = key_named(heap, "length");
-        let len = if heap.fault == Fault.None { get(heap, object, k) } else { Value.Undefined };
-        if heap.fault != Fault.None { return Value.Undefined; }
+        let len = if heap.fault == Fault.None { get(heap, object, k) } else { js_undefined() };
+        if heap.fault != Fault.None { return js_undefined(); }
         // ToLength, as Array.prototype.slice.call(args, start) gives it; an
         // object length (ToPrimitive, a frame) fails by name, a symbol is a
         // TypeError.
-        if len.is_object() || len.is_bigint() { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
-        if len.is_symbol() { heap.fault = Fault.TypeError; return Value.Undefined; }
+        if len.is_object() || len.is_bigint() { heap.fault = Fault.UnsupportedOperand; return js_undefined(); }
+        if len.is_symbol() { heap.fault = Fault.TypeError; return js_undefined(); }
         let n = numeric(heap, len);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         let end: i64 = if !(n > 0) { 0 } else { min(trunc(n), max_safe_integer()) as i64 };
         let first = min(end, skip.num() as i64);
-        if !values_fit(heap, end - first) { memory(heap); return Value.Undefined; }
+        if !values_fit(heap, end - first) { memory(heap); return js_undefined(); }
         var values: Value[>..] = [];
         for i in first..end {
             let e = object_element(heap, o, i);
             if !e.is_hole() { values.push(e); continue; }
             let ik = index_key(heap, i);
-            let v = if heap.fault == Fault.None { get(heap, object, ik) } else { Value.Undefined };
-            if heap.fault != Fault.None { return Value.Undefined; }
+            let v = if heap.fault == Fault.None { get(heap, object, ik) } else { js_undefined() };
+            if heap.fault != Fault.None { return js_undefined(); }
             values.push(v);
         }
         return form_collection(heap, node_kind::List, values);
     }
     if id >= 10 && id <= 13 && args.len == 1 {
         let array = args[0];
-        if !valid(heap, array) || !array.is_object() || node(heap, array.id()).kind != node_kind::Array { heap.fault = Fault.TypeError; return Value.Undefined; }
+        if !valid(heap, array) || !array.is_object() || node(heap, array.id()).kind != node_kind::Array { heap.fault = Fault.TypeError; return js_undefined(); }
         let count = node(heap, array.id()).length;
-        if !values_fit(heap, count) { memory(heap); return Value.Undefined; }
-        if !charge(heap, count) { return Value.Undefined; }
+        if !values_fit(heap, count) { memory(heap); return js_undefined(); }
+        if !charge(heap, count) { return js_undefined(); }
         var values: Value[>..] = [];
         for i in count { let v, found = own_element(heap, array, i); values.push(v); }
         return form_ordered(heap, if id == 10 { node_kind::Vector } else if id == 11 { node_kind::List } else if id == 12 { node_kind::Map } else { node_kind::Set }, values, id == 12 && values.len > 16);
@@ -5034,7 +4974,7 @@ fn native_value(heap: Heap&, id: i64, args: const Value[:]) -> Value {
         // A record's entries too (light-cljs-920).
         if kind == node_kind::Map || kind == node_kind::Set || form_value(heap, args[0]).is_string() || record_value(heap, args[0]) {
             var items: Value[>..] = [];
-            if !seq_items(heap, args[0], items) { return Value.Undefined; }
+            if !seq_items(heap, args[0], items) { return js_undefined(); }
             return form_collection(heap, node_kind::Vector, items);
         }
     }
@@ -5043,7 +4983,7 @@ fn native_value(heap: Heap&, id: i64, args: const Value[:]) -> Value {
         for i in count { out = form_conj(heap, out, form_nth(heap, args[1], i)); if heap.fault != Fault.None { break; } }
         return out;
     }
-    heap.fault = Fault.NativeBoundary; return Value.Undefined;
+    heap.fault = Fault.NativeBoundary; return js_undefined();
 }
 
 // cljs.core/gensym in the compiler generated-name scope of the work the job
@@ -5054,25 +4994,25 @@ fn native_value(heap: Heap&, id: i64, args: const Value[:]) -> Value {
 // here, gensym stays an explicit NativeBoundary fault.
 fn gensym(job: Job&, args: const Value[:]) -> Value {
     let heap .= job.heap;
-    if job.gensym_next <= 0 || job.gensym_next >= 9007199254740991 { builtin_boundary(job, code(Builtin.Gensym), "outside a generated-name scope or past its count"); return Value.Undefined; }
-    if args.len > 1 { builtin_boundary(job, code(Builtin.Gensym), "more than one argument"); return Value.Undefined; }
+    if job.gensym_next <= 0 || job.gensym_next >= 9007199254740991 { builtin_boundary(job, code(Builtin.Gensym), "outside a generated-name scope or past its count"); return js_undefined(); }
+    if args.len > 1 { builtin_boundary(job, code(Builtin.Gensym), "more than one argument"); return js_undefined(); }
     var units: u16[>..] = [];
     if args.len == 0 { units.append([71, 95, 95]); } else {
         // A prefix read from a form arrives as its scalar occurrence.
-        let a = form_value(heap, args[0]); if !valid(heap, a) { return Value.Undefined; }
+        let a = form_value(heap, args[0]); if !valid(heap, a) { return js_undefined(); }
         let kind = if a.is_object() { node(heap, a.id()).kind } else { node_kind::None };
         if a.is_string() { append_utf16(heap, a, units); }
         else if kind == node_kind::Symbol || kind == node_kind::Keyword {
             let n = node(heap, a.id()); if kind == node_kind::Keyword { units.push(58); }
             if n.namespace_value.is_string() { append_utf16(heap, n.namespace_value, units); units.push(47); }
             append_utf16(heap, n.value, units);
-        } else { builtin_boundary(job, code(Builtin.Gensym), "a prefix other than a string, symbol or keyword"); return Value.Undefined; }
+        } else { builtin_boundary(job, code(Builtin.Gensym), "a prefix other than a string, symbol or keyword"); return js_undefined(); }
     }
     for b in job.gensym_prefix { units.push(b); }
     for b in str(job.gensym_next) { units.push(b); }
     // V8 reads a name with a slash as a namespace and a name; not supported here.
-    for u in units { if u == 47 { builtin_boundary(job, code(Builtin.Gensym), "a name with a slash"); return Value.Undefined; } }
-    if !charge(heap, units.len) { return Value.Undefined; }
+    for u in units { if u == 47 { builtin_boundary(job, code(Builtin.Gensym), "a name with a slash"); return js_undefined(); } }
+    if !charge(heap, units.len) { return js_undefined(); }
     let name = allocate(heap, Node { kind: node_kind::Symbol, value: string(heap, units), namespace_value: nil() });
     if heap.fault == Fault.None {
         job.gensym_next += 1;
@@ -5130,7 +5070,7 @@ fn demand_maps(job: Job&, values: const Value[:], nested: bool = false) -> bool 
 // step. A frame of no operation fails InvalidState.
 fn native_step(job: Job&) {
     let heap .= job.heap;
-    if job.frames.len == 0 { fail(job, Fault.InvalidState, Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: Value.Undefined, receiver: Value.Undefined }); return; }
+    if job.frames.len == 0 { fail(job, Fault.InvalidState, Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: js_undefined(), receiver: js_undefined() }); return; }
     let frame = job.frames[job.frames.len - 1];
     match frame.native { None => { fail(job, Fault.InvalidState, frame); return; }, _ => {} }
     if !charge(heap) { fail(job, heap.fault, frame); return; }
@@ -5216,7 +5156,7 @@ fn length_converts(heap: Heap&, object: Value, k: Value, value: Value) -> bool {
 // (steps 3 and 4), as QuickJS does. length_step compares and writes.
 fn start_length(job: Job&, object: Value, k: Value, value: Value, result: Value, strict: bool) {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return; }
-    job.frames.push(Frame { function: -1, pc: setter_pc::Length, local_base: job.locals.len, operand_base: job.operands.len, callee: Value.Undefined, receiver: object, input: k, output: result, index: if strict { 1 } else { 0 }, native: Native.Setter });
+    job.frames.push(Frame { function: -1, pc: setter_pc::Length, local_base: job.locals.len, operand_base: job.operands.len, callee: js_undefined(), receiver: object, input: k, output: result, index: if strict { 1 } else { 0 }, native: Native.Setter });
     job.operands.push(value); job.operands.push(value);
     start_convert(job, Hint.Number, true, 2, 2);
 }
@@ -5226,9 +5166,9 @@ fn start_length(job: Job&, object: Value, k: Value, value: Value, result: Value,
 // length's writability (light-cljs-893).
 fn converted_length(job: Job&) -> Value {
     let second = job.operands.pop(); let first = job.operands.pop();
-    if !first.is_number() || !second.is_number() { job.heap.fault = Fault.InvalidState; return Value.Undefined; }
+    if !first.is_number() || !second.is_number() { job.heap.fault = Fault.InvalidState; return js_undefined(); }
     let u = to_uint32(first.num()) as f64;
-    if u != second.num() { job.detail.clear(); for c in "invalid array length" { job.detail.push(c); } job.heap.fault = Fault.RangeError; return Value.Undefined; }
+    if u != second.num() { job.detail.clear(); for c in "invalid array length" { job.detail.push(c); } job.heap.fault = Fault.RangeError; return js_undefined(); }
     return number(u);
 }
 // Whether a converted length n leaves `object`'s read-only length as it is:
@@ -5265,7 +5205,7 @@ fn map_seq_step(job: Job&, frame: Frame) {
         // replacing their identity; all aliases see the same memo range.
         node_mut(heap, frame.input.id()).kind = node_kind::Concat;
         node_mut(heap, frame.input.id()).initialized = false;
-        node_mut(heap, frame.input.id()).value = Value.Undefined; node_mut(heap, frame.input.id()).namespace_value = nil();
+        node_mut(heap, frame.input.id()).value = js_undefined(); node_mut(heap, frame.input.id()).namespace_value = nil();
         job.frames.pop();
     } else {
         if job.operands.len >= heap.limits.stack - job.locals.len { heap.fault = Fault.StackLimit; return; }
@@ -5290,9 +5230,9 @@ fn mapv_step(job: Job&, frame: Frame) {
         if !frame.callee.is_object() { type_error(job, "not a function"); return; }
         let arg = form_nth(heap, frame.input, frame.index);
         job.frames[job.frames.len - 1].index += 1; job.frames[job.frames.len - 1].pc = 1;
-        if frame.callee.is_object() && node(heap, frame.callee.id()).kind == node_kind::Builtin { builtin_callback(job, frame.callee, Value.Undefined, arg, frame); }
-        else if is_bound(heap, frame.callee) { start_bound(job, frame.callee, Value.Undefined, [arg], job.operands.len); }
-        else { enter(job, frame.callee, Value.Undefined, [arg]); }
+        if frame.callee.is_object() && node(heap, frame.callee.id()).kind == node_kind::Builtin { builtin_callback(job, frame.callee, js_undefined(), arg, frame); }
+        else if is_bound(heap, frame.callee) { start_bound(job, frame.callee, js_undefined(), [arg], job.operands.len); }
+        else { enter(job, frame.callee, js_undefined(), [arg]); }
     }
 }
 // A native frame's callback that is a built-in function: gensym in a scope,
@@ -5334,7 +5274,7 @@ fn convertible(heap: const Heap&, v: Value) -> bool {
 // under hint string ToString (String(o) and new String(o), light-cljs-832).
 fn start_convert(job: Job&, hint: Hint, finish: bool, count: i64, depth: i64) {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return; }
-    job.frames.push(Frame { function: -1, pc: convert_pc::Method, local_base: job.locals.len, operand_base: job.operands.len, callee: Value.Undefined, receiver: Value.Undefined, argument_count: depth, native: Native.Convert { hint: hint, finish: finish, count: count as u8, method: 0 } });
+    job.frames.push(Frame { function: -1, pc: convert_pc::Method, local_base: job.locals.len, operand_base: job.operands.len, callee: js_undefined(), receiver: js_undefined(), argument_count: depth, native: Native.Convert { hint: hint, finish: finish, count: count as u8, method: 0 } });
 }
 // Whether a binary operator's operands convert first: `+` and the
 // relational operators convert both, in source order (binary_hint);
@@ -5358,11 +5298,11 @@ inline fn key_converts(heap: const Heap&, base: Value, k: Value) -> bool { retur
 // text is a Latin-1 header (the encoding is canonical), so this compares the
 // bytes without building a string.
 fn key_named(heap: Heap&, name: const u8[:]) -> Value {
-    if !charge(heap, name.len + 1) { return Value.Undefined; }
+    if !charge(heap, name.len + 1) { return js_undefined(); }
     let found = find_key(heap, name);
     if !found.is_undefined() { return found; }
     let k = text(heap, name);
-    return if heap.fault == Fault.None { intern(heap, k) } else { Value.Undefined };
+    return if heap.fault == Fault.None { intern(heap, k) } else { js_undefined() };
 }
 // The interned key spelled `name`, or Undefined when there is none: a
 // lookup that charges no work and makes nothing (describe_uncaught).
@@ -5372,11 +5312,11 @@ fn find_key(heap: const Heap&, name: const u8[:]) -> Value {
         let mask = heap.keys.len - 1; var i = h & mask;
         while heap.keys[i].row != no_row() {
             let e = heap.keys[i]; let s = header(heap, e.row);
-            if e.hash == h && !s.wide && s.len == name.len && narrow_run(heap, s) == name { return Value.String { s: e.row }; }
+            if e.hash == h && !s.wide && s.len == name.len && narrow_run(heap, s) == name { return string_value(e.row); }
             i = (i + 1) & mask;
         }
     }
-    return Value.Undefined;
+    return js_undefined();
 }
 // After binary_value of operator op on a and b failed with a TypeError, a
 // symbol's conversion, its message in Job.detail: ToString when op is `+`
@@ -5433,10 +5373,10 @@ fn convert_step(job: Job&, frame: Frame, hint: Hint, finish: bool, count: u8, me
     let v = job.operands[slot];
     if !convertible(heap, v) { converted(job, at, slot, v, hint, finish, count); return; }
     if method >= 3 { type_error(job, "cannot convert object to primitive value"); return; }
-    var m = Value.Undefined;
+    var m = js_undefined();
     if frame.pc == convert_pc::Getter { m = job.operands.pop(); job.frames[at].pc = convert_pc::Method; }
     else {
-        let k: Value = if method == 0 { Value.Symbol { s: well_known::ToPrimitive } } else { key_named(heap, if (method == 1) == (hint == Hint.String) { "toString" } else { "valueOf" }) };
+        let k: Value = if method == 0 { symbol_value(well_known::ToPrimitive) } else { key_named(heap, if (method == 1) == (hint == Hint.String) { "toString" } else { "valueOf" }) };
         if heap.fault != Fault.None { return; }
         let value, getter = lookup(heap, v, k);
         if heap.fault != Fault.None { return; }
@@ -5676,7 +5616,7 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                     // `with` body, light-cljs-855).
                     job.operands.push(v);
                 },
-                Undefined => { job.operands.push(Value.Undefined); },
+                Undefined => { job.operands.push(js_undefined()); },
                 Load l => {
                     let v = job.locals[lb + l.slot];
                     if !v.is_hole() {
@@ -5916,7 +5856,7 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                 Closure c => {
                     settle(job, ran, used); job.frames[top].pc = pc;
                     let child = code.children[f.children + c.child]; let count = code.functions[child].captures; let base = job.operands.len - count;
-                    let v = closure(heap, child, job.operands[base..], if c.home { job.operands[base - 1] } else { Value.Undefined }); job.operands.resize(base); job.operands.push(v);
+                    let v = closure(heap, child, job.operands[base..], if c.home { job.operands[base - 1] } else { js_undefined() }); job.operands.resize(base); job.operands.push(v);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
@@ -5946,7 +5886,7 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                     if job.inline_calls && at == f.start && f.strict && !f.generator && !f.asynchronous &&
                         !checked && ran < left && pc < f.start + f.count {
                         match program[pc] {
-                            Store s => { job.locals[lb + s.slot] = Value.Empty; ran += 1; pc += 1; continue; },
+                            Store s => { job.locals[lb + s.slot] = js_hole(); ran += 1; pc += 1; continue; },
                             _ => {},
                         }
                     }
@@ -6062,7 +6002,7 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                     else if i >= 0 && direct_number_view(job, object) {
                         let view .= node(heap, object.id());
                         job.operands.pop();
-                        job.operands[last - 1] = if i < view_count(view) { number(view_number(heap, view, i)) } else { Value.Undefined };
+                        job.operands[last - 1] = if i < view_count(view) { number(view_number(heap, view, i)) } else { js_undefined() };
                     }
                     // An object key: ToPropertyKey (ToPrimitive with hint
                     // string) in a Convert frame, then this instruction runs
@@ -6070,7 +6010,7 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                     else if key_converts(heap, object, v) { settle(job, ran, used); job.frames[top].pc = at; start_convert(job, Hint.String, false, 1, 1); in_place(job, top, at); break; }
                     else {
                         settle(job, ran, used); job.frames[top].pc = pc; job.operands.pop();
-                        if object.tag() <= value_tag::Null { job.operands.pop(); base_error(job, object, Value.Undefined, false, false); job.operands.push(Value.Undefined); }
+                        if object.tag() <= value_tag::Null { job.operands.pop(); base_error(job, object, js_undefined(), false, false); job.operands.push(js_undefined()); }
                         else { let k = key(heap, v); get_property(job, k, false); }
                         if !in_place(job, top, at) { break; }
                         left = fuel(job, allowance, used);
@@ -6177,7 +6117,7 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                 AppendHole => {
                     let object = job.operands[job.operands.len - 1];
                     if !dense(job, object) { heap.fault = Fault.TypeError; break; }
-                    if !writable(job, object.id()) { image_write(job, Value.Undefined, "an array's elements"); break; }
+                    if !writable(job, object.id()) { image_write(job, js_undefined(), "an array's elements"); break; }
                     if !array_length(heap, object, number((node(heap, object.id()).length as f64) + 1)) { break; }
                 },
                 Append => {
@@ -6185,7 +6125,7 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                     let value = job.operands.pop(); let object = job.operands[job.operands.len - 1];
                     if dense(job, object) && writable(job, object.id()) { let end = node(heap, object.id()).length; if valid(heap, value) { set_element(heap, object, end, value); } }
                     else {
-                        let k = if valid(heap, object) && object.is_object() && node(heap, object.id()).kind == node_kind::Array { key(heap, number(node(heap, object.id()).length)) } else { heap.fault = Fault.TypeError; Value.Undefined };
+                        let k = if valid(heap, object) && object.is_object() && node(heap, object.id()).kind == node_kind::Array { key(heap, number(node(heap, object.id()).length)) } else { heap.fault = Fault.TypeError; js_undefined() };
                         set_property(job, value, k, true, true);
                     }
                     if !in_place(job, top, at) { break; }
@@ -6532,7 +6472,7 @@ inline fn construct_at(job: Job&, top: i64, at: i64, argc: i64) -> bool {
     // first and then constructs (light-cljs-832, light-cljs-900).
     job.frames[top].pc = at + 1;
     let first = job.operands.len - argc;
-    if coerces(heap, callee, Value.Undefined, job.operands[first..], true) { start_coerce(job, callee, Value.Undefined, job.operands[first..], first - 1, true, callee); return in_place(job, top, at); }
+    if coerces(heap, callee, js_undefined(), job.operands[first..], true) { start_coerce(job, callee, js_undefined(), job.operands[first..], first - 1, true, callee); return in_place(job, top, at); }
     construct(job, argc);
     return in_place(job, top, at);
 }
@@ -6562,7 +6502,7 @@ fn spread_unpack(job: Job&, top: i64, at: i64, method: bool, constructs: bool, p
     // Function.prototype.call forwards its receiver as callee (call).
     var skip: i64 = 0;
     if !constructs && callee.is_object() && node(heap, callee.id()).kind == node_kind::Builtin && builtin_of(heap, callee.id()) == Builtin.FunctionPrototypeCall {
-        callee = if method { job.operands[base] } else { Value.Undefined }; skip = 1;
+        callee = if method { job.operands[base] } else { js_undefined() }; skip = 1;
     }
     let count = node(heap, array.id()).length as i64;
     // The limit comes first, as in the Pants engine: no conversion or
@@ -6612,7 +6552,7 @@ fn spread_unpack(job: Job&, top: i64, at: i64, method: bool, constructs: bool, p
 // realm's other built-ins (Symbol's [[Construct]] throws). Failing by name
 // (decision 1): the light-cljs runtime's leaves other than Delay, which the V8 build
 // constructs as ordinary JavaScript functions.
-fn construct(job: Job&, argc: i64, new_target: Value = Value.Empty) {
+fn construct(job: Job&, argc: i64, new_target: Value = js_hole()) {
     let heap .= job.heap;
     let base = job.operands.len - argc - 1;
     let f = job.operands[base];
@@ -6645,7 +6585,7 @@ fn construct(job: Job&, argc: i64, new_target: Value = Value.Empty) {
         if heap.fault != Fault.None { return; }
         if getter.is_object() {
             if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
-            job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: f, receiver: Value.Undefined, input: nt, native: Native.Construct });
+            job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: f, receiver: js_undefined(), input: nt, native: Native.Construct });
             call_accessor(job, getter, nt, []);
             return;
         }
@@ -6686,14 +6626,14 @@ fn construct(job: Job&, argc: i64, new_target: Value = Value.Empty) {
         if heap.fault != Fault.None { return; }
         if getter.is_object() {
             if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
-            job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: f, receiver: Value.Undefined, input: nt, native: Native.Construct });
+            job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: f, receiver: js_undefined(), input: nt, native: Native.Construct });
             call_accessor(job, getter, nt, []);
             return;
         }
         construct_builtin(job, b, f, nt, base, proto);
         return;
     }
-    construct_builtin(job, b, f, nt, base, Value.Empty);
+    construct_builtin(job, b, f, nt, base, js_hole());
 }
 // The [[Construct]] of constructor built-in b (function object f) with
 // newTarget nt, f and its arguments the operands from `base`, its object's
@@ -6701,7 +6641,7 @@ fn construct(job: Job&, argc: i64, new_target: Value = Value.Empty) {
 // `prototype` is not an object).
 fn construct_builtin(job: Job&, b: Builtin, f: Value, nt: Value, base: i64, proto: Value) {
     let heap .= job.heap;
-    var value = Value.Undefined;
+    var value = js_undefined();
     match b {
         ArrayBuffer, DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array => { construct_binary(job, b, base, proto); return; },
         Promise => { construct_promise(job, arg(job.operands[(base + 1)..], 0), base, proto); return; },
@@ -6711,13 +6651,13 @@ fn construct_builtin(job: Job&, b: Builtin, f: Value, nt: Value, base: i64, prot
         // newTarget other than Object makes an ordinary object, whatever
         // the argument.
         Object => {
-            if same_value(heap, nt, f) { value = call_builtin(job, node(heap, f.id()).function, Value.Undefined, job.operands[(base + 1)..]); }
+            if same_value(heap, nt, f) { value = call_builtin(job, node(heap, f.id()).function, js_undefined(), job.operands[(base + 1)..]); }
             else { value = allocate(heap, Node { kind: node_kind::Object, parent_link: compact_link(proto) }); }
         },
         // The Function constructor's DynamicFunction frame (light-cljs-857;
         // runtime_compile.goose) delivers the function at `base` and applies
         // a newTarget other than Function.
-        Function => { start_dynamic_function(job, job.operands[(base + 1)..], base, if same_value(heap, nt, f) { Value.Undefined } else { nt }); return; },
+        Function => { start_dynamic_function(job, job.operands[(base + 1)..], base, if same_value(heap, nt, f) { js_undefined() } else { nt }); return; },
         // The error constructors (light-cljs-870; realm.goose start_error)
         // take newTarget's `prototype` first, then run their steps, as an
         // ErrorConstruct frame when one runs JavaScript; the error goes at `base`.
@@ -6726,7 +6666,7 @@ fn construct_builtin(job: Job&, b: Builtin, f: Value, nt: Value, base: i64, prot
             return;
         },
         // An array keeps its exotic `length` with another prototype.
-        Array => { value = call_builtin(job, node(heap, f.id()).function, Value.Undefined, job.operands[(base + 1)..]); },
+        Array => { value = call_builtin(job, node(heap, f.id()).function, js_undefined(), job.operands[(base + 1)..]); },
         Number, String, Boolean => { value = construct_wrapper(job, b, job.operands[(base + 1)..]); },
         // new ExceptionInfo(...) (light-cljs-875; realm.goose
         // construct_exception_info) with newTarget's `prototype`.
@@ -6754,14 +6694,14 @@ fn construct_builtin(job: Job&, b: Builtin, f: Value, nt: Value, base: i64, prot
 // built-ins, light-cljs-887).
 fn closure_prototype(job: Job&, nt: Value) -> Value, Value {
     let heap .= job.heap;
-    if node(heap, nt.id()).kind == node_kind::Closure && lazy_prototype(heap, nt.id()) && !writable(job, nt.id()) { unsupported_detail(job, "construct: a function whose lazy prototype is in a row this job did not allocate"); return Value.Undefined, Value.Undefined; }
+    if node(heap, nt.id()).kind == node_kind::Closure && lazy_prototype(heap, nt.id()) && !writable(job, nt.id()) { unsupported_detail(job, "construct: a function whose lazy prototype is in a row this job did not allocate"); return js_undefined(), js_undefined(); }
     let k = key_named(heap, "prototype");
-    if heap.fault != Fault.None { return Value.Undefined, Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(), js_undefined(); }
     prepare_function(job, nt, k, false);
-    if heap.fault != Fault.None { return Value.Undefined, Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(), js_undefined(); }
     let v, getter = lookup(heap, nt, k);
-    if heap.fault != Fault.None { return Value.Undefined, Value.Undefined; }
-    return if v.is_object() { v } else { Value.Empty }, getter;
+    if heap.fault != Fault.None { return js_undefined(), js_undefined(); }
+    return if v.is_object() { v } else { js_hole() }, getter;
 }
 // OrdinaryCreateFromConstructor's object with prototype `proto`, then
 // constructor f's frame with it as `this` and nt as new.target; f and its
@@ -6805,7 +6745,7 @@ fn construct_step(job: Job&, frame: Frame) {
     let p = job.operands.pop();
     if !valid(heap, p) { return; }
     job.frames.pop();
-    let proto = if p.is_object() { p } else { Value.Empty };
+    let proto = if p.is_object() { p } else { js_hole() };
     if node(heap, frame.callee.id()).kind == node_kind::Builtin { construct_builtin(job, builtin_of(heap, frame.callee.id()), frame.callee, frame.input, frame.operand_base, proto); return; }
     enter_constructor(job, frame.callee, frame.input, proto, frame.operand_base);
 }
@@ -6824,7 +6764,7 @@ fn construct_super(job: Job&, top: i64, at: i64, argc: i64) -> bool {
     let target = job.operands[first - 1];
     // new Number(o) and new String(o) as the parent: a Coerce frame converts
     // the arguments, then constructs (light-cljs-900).
-    if coerces(heap, parent, Value.Undefined, job.operands[first..], true) { job.frames[top].pc = at + 1; start_coerce(job, parent, Value.Undefined, job.operands[first..], first - 2, true, target); return in_place(job, top, at); }
+    if coerces(heap, parent, js_undefined(), job.operands[first..], true) { job.frames[top].pc = at + 1; start_coerce(job, parent, js_undefined(), job.operands[first..], first - 2, true, target); return in_place(job, top, at); }
     for i in (first - 1)..(job.operands.len - 1) { job.operands[i] = job.operands[i + 1]; }
     job.operands.pop();
     job.frames[top].pc = at + 1; construct(job, argc, target);
@@ -6837,7 +6777,7 @@ fn bind_this(job: Job&) -> bool {
     let heap .= job.heap;
     let value = job.operands.pop(); let cell = job.operands.pop();
     if !cell.is_object() || node(heap, cell.id()).kind != node_kind::Binding { heap.fault = Fault.InvalidState; return false; }
-    if !writable(job, cell.id()) { image_write(job, Value.Undefined, "a this binding"); return false; }
+    if !writable(job, cell.id()) { image_write(job, js_undefined(), "a this binding"); return false; }
     let row .= node_mut(heap, cell.id());
     if row.initialized { reference_fault(job, "this can be initialized only once"); return false; }
     row.value = value; row.initialized = true;
@@ -6874,15 +6814,15 @@ fn init_heritage(job: Job&) {
     if heap.fault != Fault.None { return; }
     if !own.found || !own.value.is_object() || !writable(job, class.id()) || !writable(job, own.value.id()) { heap.fault = Fault.InvalidState; return; }
     if parent.is_object() { node_mut(heap, class.id()).parent_link = compact_link(parent); }
-    node_mut(heap, own.value.id()).parent_link = compact_link(if proto.is_object() { proto } else { Value.Null });
+    node_mut(heap, own.value.id()).parent_link = compact_link(if proto.is_object() { proto } else { js_null() });
 }
 // GetPrototypeFromConstructor(newTarget) for construct, Empty (the kind's
 // realm default) when it is not an object. Making a closure's lazy
 // `prototype` writes its row (decision 3).
 fn construct_prototype(job: Job&, nt: Value) -> Value {
     let heap .= job.heap;
-    if node(heap, nt.id()).kind == node_kind::Closure && lazy_prototype(heap, nt.id()) && !writable(job, nt.id()) { unsupported_detail(job, "construct: a function whose lazy prototype is in a row this job did not allocate"); return Value.Undefined; }
-    return prototype_from_constructor(job, nt, Value.Empty, "a constructor's prototype getter");
+    if node(heap, nt.id()).kind == node_kind::Closure && lazy_prototype(heap, nt.id()) && !writable(job, nt.id()) { unsupported_detail(job, "construct: a function whose lazy prototype is in a row this job did not allocate"); return js_undefined(); }
+    return prototype_from_constructor(job, nt, js_hole(), "a constructor's prototype getter");
 }
 // GetPrototypeFromConstructor(F) for a new object of F's (light-cljs-831,
 // light-cljs-790): F's own `prototype` (an ordinary or generator function's,
@@ -6893,12 +6833,12 @@ fn construct_prototype(job: Job&, nt: Value) -> Value {
 fn prototype_from_constructor(job: Job&, callee: Value, fallback: Value, what: const u8[:]) -> Value {
     let heap .= job.heap;
     let k = key_named(heap, "prototype");
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     prepare_function(job, callee, k, false);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let v, getter = lookup(heap, callee, k);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if getter.is_object() { unsupported_detail(job, what); return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if getter.is_object() { unsupported_detail(job, what); return js_undefined(); }
     return if v.is_object() { v } else { fallback };
 }
 // Call and CallMethod at `at`, with the instruction's counts settled. A map
@@ -6912,7 +6852,7 @@ inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool 
     let callee = job.operands[base + (if method { 1 } else { 0 })];
     if callee.is_object() && node(job.heap, callee.id()).kind == node_kind::Closure {
         job.frames[top].pc = at + 1;
-        let receiver = if method { job.operands[base] } else { Value.Undefined };
+        let receiver = if method { job.operands[base] } else { js_undefined() };
         if try_intrinsic(job, callee, receiver, job.operands.len - argc, base) { return in_place(job, top, at); }
         if enter_closure(job, callee, receiver, job.operands[(job.operands.len - argc)..], false, base) { job.operands.resize(base); }
         return in_place(job, top, at);
@@ -6924,7 +6864,7 @@ inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool 
         let target = job.operands[base];
         if target.is_object() && node(job.heap, target.id()).kind == node_kind::Closure {
             job.frames[top].pc = at + 1;
-            let this = if argc > 0 { job.operands[base + 2] } else { Value.Undefined };
+            let this = if argc > 0 { job.operands[base + 2] } else { js_undefined() };
             let first = min(base + 3, job.operands.len);
             if try_intrinsic(job, target, this, first, base) { return in_place(job, top, at); }
             if enter_closure(job, target, this, job.operands[first..], false, base) { job.operands.resize(base); }
@@ -6934,7 +6874,7 @@ inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool 
     if job.inline_calls && callee.is_object() && node(job.heap, callee.id()).kind == node_kind::Builtin {
         let id = node(job.heap, callee.id()).function;
         let first = job.operands.len - argc;
-        let v = if method && id < BUILTINS.len { quick_method(job, BUILTINS[id].which, job.operands[base], job.operands[first..]) } else { Value.Empty };
+        let v = if method && id < BUILTINS.len { quick_method(job, BUILTINS[id].which, job.operands[base], job.operands[first..]) } else { js_hole() };
         if !v.is_hole() || job.heap.fault != Fault.None {
             job.frames[top].pc = at + 1;
             job.operands.resize(base); job.operands.push(v);
@@ -6957,27 +6897,27 @@ inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool 
 // writable, ordinary arrays can complete here, before a native frame.
 fn quick_method(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) -> Value {
     let h .= job.heap;
-    if !receiver.is_object() { return Value.Empty; }
+    if !receiver.is_object() { return js_hole(); }
     let kind = node(h, receiver.id()).kind;
     if kind == node_kind::Collection && collection_method(b) {
         return collection_builtin(job, b, receiver, args);
     }
     if kind != node_kind::Array || job.frames.len + 2 >= h.limits.frames ||
-        job.locals.len + job.operands.len + 32 >= h.limits.stack { return Value.Empty; }
+        job.locals.len + job.operands.len + 32 >= h.limits.stack { return js_hole(); }
     if b == Builtin.ArrayPrototypePush {
         let n = push_fast(job, receiver, args);
-        return if n >= 0 { number(n) } else if n == -1 { Value.Empty } else { Value.Undefined };
+        return if n >= 0 { number(n) } else if n == -1 { js_hole() } else { js_undefined() };
     }
     if b == Builtin.ArrayPrototypePop && dense_access(job, receiver) && writable(job, receiver.id()) {
         let n: i64 = node(h, receiver.id()).length;
-        if n == 0 { return Value.Undefined; }
+        if n == 0 { return js_undefined(); }
         let v, found = own_element(h, receiver, n - 1);
         if found {
             if array_length(h, receiver, number(n - 1)) { return v; }
-            return Value.Undefined;
+            return js_undefined();
         }
     }
-    return Value.Empty;
+    return js_hole();
 }
 // A call's map demand (mapv/vec/into over a deferred map) runs before the
 // call consumes its operands; see demand_map.
@@ -7000,13 +6940,13 @@ fn call(job: Job&, top: i64, at: i64, argc: i64, method: bool) {
     let heap .= job.heap;
     let base = job.operands.len - argc - (if method { 2 } else { 1 });
     var callee = job.operands[base + (if method { 1 } else { 0 })];
-    var receiver = if method { job.operands[base] } else { Value.Undefined };
+    var receiver = if method { job.operands[base] } else { js_undefined() };
     var first = job.operands.len - argc;
     // Function.prototype.call forwards its method receiver as callee.
     // Detached calls fail; missing thisArg is exactly undefined.
     var kind: i64 = if valid(heap, callee) && callee.is_object() { node(heap, callee.id()).kind } else { node_kind::None };
     if kind == node_kind::Builtin && node(heap, callee.id()).function == 14 {
-        callee = receiver; receiver = if first < job.operands.len { job.operands[first] } else { Value.Undefined };
+        callee = receiver; receiver = if first < job.operands.len { job.operands[first] } else { js_undefined() };
         if first < job.operands.len { first += 1; }
         kind = if valid(heap, callee) && callee.is_object() { node(heap, callee.id()).kind } else { node_kind::None };
     }
@@ -7030,7 +6970,7 @@ fn call(job: Job&, top: i64, at: i64, argc: i64, method: bool) {
             else {
                 let input = args[1]; let callback = args[0]; let out = form_collection(heap, node_kind::Vector, []);
                 form_count(heap, input);
-                job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: callback, receiver: Value.Undefined, input: input, output: out, native: Native.Mapv });
+                job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: callback, receiver: js_undefined(), input: input, output: out, native: Native.Mapv });
                 job.operands.resize(base);
             }
         } else if forces(heap, BUILTINS[id].which, args) { let d = args[0]; start_force(job, BUILTINS[id].which, d, base);
@@ -7063,23 +7003,23 @@ fn call(job: Job&, top: i64, at: i64, argc: i64, method: bool) {
 fn new_arguments(heap: Heap&, args: const Value[:], callee: Value, mapped: bool) -> Value {
     let argc = args.len;
     let required = argc + (if heap.global.is_object() { 2 } else { 1 });
-    if !values_fit(heap, required) || !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
-    if !charge(heap, required) { return Value.Undefined; }
+    if !values_fit(heap, required) || !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
+    if !charge(heap, required) { return js_undefined(); }
     if !heap.global.is_object() {
         let offset = add_values(heap, args);
-        if offset < 0 { return Value.Undefined; }
+        if offset < 0 { return js_undefined(); }
         let o = allocate(heap, Node { kind: node_kind::Arguments, start: offset as u32, count: argc as u32 });
-        if !o.is_object() { return Value.Undefined; }
+        if !o.is_object() { return js_undefined(); }
         let length = key_named(heap, "length");
-        if heap.fault != Fault.None || !add_own(heap, o.id(), length, number(argc), attr_writable() | attr_configurable()) { return Value.Undefined; }
-        if mapped { let k = key_named(heap, "callee"); if heap.fault != Fault.None || !add_own(heap, o.id(), k, callee, attr_writable() | attr_configurable()) { return Value.Undefined; } }
+        if heap.fault != Fault.None || !add_own(heap, o.id(), length, number(argc), attr_writable() | attr_configurable()) { return js_undefined(); }
+        if mapped { let k = key_named(heap, "callee"); if heap.fault != Fault.None || !add_own(heap, o.id(), k, callee, attr_writable() | attr_configurable()) { return js_undefined(); } }
         return o;
     }
     let t = arguments_template_row(mapped);
     let shape = node(heap, t).shape; let iterator = slot_value(heap, t, 1);
     let target = if mapped { callee } else { slot_value(heap, t, 2) };
     let offset = add_values(heap, args, 2, target);
-    if offset < 0 { return Value.Undefined; }
+    if offset < 0 { return js_undefined(); }
     set_slot(heap, offset + argc, iterator);
     return allocate(heap, Node { kind: node_kind::Arguments, start: offset as u32, count: argc as u32, keys: (offset + argc) as u32, key_count: 3, key_capacity: 2, value: number(argc), shape: shape });
 }
@@ -7136,10 +7076,10 @@ fn arguments(job: Job&, frame: Frame, f: const Function&, rest: bool, skip_count
 // Cell opcodes: CellInit initializes, CellGet reads, CellSet writes.
 fn cell(job: Job&, op: i64) {
     let heap .= job.heap;
-    let value = if op == opcode::CellGet { Value.Undefined } else { job.operands.pop() }; let cell = job.operands.pop();
+    let value = if op == opcode::CellGet { js_undefined() } else { job.operands.pop() }; let cell = job.operands.pop();
     if valid(heap, cell) && cell.is_object() && node(heap, cell.id()).kind == node_kind::Binding {
         // A closure environment the job did not allocate is read-only.
-        if op != opcode::CellGet && !writable(job, cell.id()) { image_write(job, Value.Undefined, "a closure variable"); return; }
+        if op != opcode::CellGet && !writable(job, cell.id()) { image_write(job, js_undefined(), "a closure variable"); return; }
         // The write log keeps no cell writes (light-cljs-801): nothing reads them.
         let row .= node_mut(heap, cell.id());
         // A sealed binding (binding_mode::Sealed, light-cljs-919) refuses an
@@ -7198,16 +7138,16 @@ fn new_mapped_arguments(heap: Heap&, args: const Value[:], callee: Value, params
     let argc = args.len; let mapped = min(argc, params.len);
     // One node and argc + 1 values for the object, one node and `mapped`
     // values for its map, a node a parameter: checked before any changes.
-    if !nodes_fit(heap, params.len + 2) || !values_fit(heap, argc + 1 + mapped) { memory(heap); return Value.Undefined; }
+    if !nodes_fit(heap, params.len + 2) || !values_fit(heap, argc + 1 + mapped) { memory(heap); return js_undefined(); }
     let o = new_arguments(heap, args, callee, true);
-    if heap.fault != Fault.None || !charge(heap, mapped) { return Value.Undefined; }
+    if heap.fault != Fault.None || !charge(heap, mapped) { return js_undefined(); }
     let run = add_values(heap, [], mapped);
-    if run < 0 { return Value.Undefined; }
+    if run < 0 { return js_undefined(); }
     let m = allocate(heap, Node { kind: node_kind::ArgumentMap, start: run as u32, count: mapped as u32, value: o });
-    if !m.is_object() { return Value.Undefined; }
+    if !m.is_object() { return js_undefined(); }
     for i in params.len {
         let c = if i < argc { allocate(heap, Node { kind: node_kind::MappedBinding, length: i as u32, initialized: true, value: o }) } else { allocate(heap, Node { kind: node_kind::Binding, initialized: true, value: params[i] }) };
-        if !c.is_object() { return Value.Undefined; }
+        if !c.is_object() { return js_undefined(); }
         if i < argc { set_slot(heap, run + i, c); }
         params[i] = c;
     }
@@ -7220,7 +7160,7 @@ fn new_mapped_arguments(heap: Heap&, args: const Value[:], callee: Value, params
 fn mapped_cell(job: Job&, op: i64, c: i64, value: Value) {
     let heap .= job.heap;
     let o: i64 = node(heap, c).value.id(); let i: i64 = node(heap, c).length;
-    if op != opcode::CellGet && (!writable(job, c) || !writable(job, o)) { image_write(job, Value.Undefined, "a mapped argument"); return; }
+    if op != opcode::CellGet && (!writable(job, c) || !writable(job, o)) { image_write(job, js_undefined(), "a mapped argument"); return; }
     if op == opcode::CellGet { let v = mapped_value(heap, o, i, c); if heap.fault == Fault.None { job.operands.push(v); } return; }
     mapped_write(heap, o, i, c, value);
 }
@@ -7245,10 +7185,10 @@ fn mapped_value(heap: Heap&, o: i64, i: i64, c: i64) -> Value {
     let v = object_element(heap, o, i);
     if !v.is_hole() { return v; }
     let k = node(heap, c).namespace_value;
-    if !k.is_string() { heap.fault = Fault.InvalidState; return Value.Undefined; }
+    if !k.is_string() { heap.fault = Fault.InvalidState; return js_undefined(); }
     let own = find_own(heap, o, k);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !own.found || is_accessor(own.value) { heap.fault = Fault.InvalidState; return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !own.found || is_accessor(own.value) { heap.fault = Fault.InvalidState; return js_undefined(); }
     return own.value;
 }
 // The cell aliasing index i of arguments object o, or -1 when i is not
@@ -7264,19 +7204,19 @@ fn mapped_cell_of(heap: const Heap&, o: i64, i: i64) -> i64 {
 // Unmap index i of arguments object o, whose cell is c: the cell becomes an
 // ordinary binding holding `value`.
 fn unmap(heap: Heap&, o: i64, i: i64, c: i64, value: Value) {
-    set_slot(heap, node(heap, node(heap, o).namespace_value.id()).start + i, Value.Undefined);
+    set_slot(heap, node(heap, node(heap, o).namespace_value.id()).start + i, js_undefined());
     detach_cell(heap, c, value);
 }
 // Mapped cell c becomes an ordinary binding holding `value`; its object's
 // map is the caller's (unmap clears its entry; in-job reclamation detaches
 // the cells of an object it discards, reclaim.goose).
 fn detach_cell(heap: Heap&, c: i64, value: Value) {
-    let cell .= node_mut(heap, c); cell.kind = node_kind::Binding; cell.value = value; cell.length = binding_mode::Ordinary; cell.namespace_value = Value.Null;
+    let cell .= node_mut(heap, c); cell.kind = node_kind::Binding; cell.value = value; cell.length = binding_mode::Ordinary; cell.namespace_value = js_null();
 }
 // [[Get]] of key k on the object popped (GetNamed, GetIndexed), a getter
 // running with it as receiver, or with `receiver` when that is not Empty
 // (super_get, light-cljs-888).
-fn get_property(job: Job&, k: Value, named: bool, receiver: Value = Value.Empty) {
+fn get_property(job: Job&, k: Value, named: bool, receiver: Value = js_hole()) {
     let heap .= job.heap;
     let object = job.operands.pop();
     if job.root_receiver.is_object() && object == job.root_receiver {
@@ -7370,55 +7310,55 @@ fn super_set(job: Job&, strict: bool) {
 // stays on assign's path; this one is only for a separate receiver.
 fn receiver_set(job: Job&, base: Value, k: Value, value: Value, receiver: Value) -> Value, bool {
     let heap .= job.heap;
-    if !valid(heap, base) || !key_valid(heap, k) || !valid(heap, value) || !valid(heap, receiver) { return Value.Undefined, false; }
-    if !base.is_object() || !k.is_string() && !k.is_symbol() { heap.fault = Fault.InvalidState; return Value.Undefined, false; }
+    if !valid(heap, base) || !key_valid(heap, k) || !valid(heap, value) || !valid(heap, receiver) { return js_undefined(), false; }
+    if !base.is_object() || !k.is_string() && !k.is_symbol() { heap.fault = Fault.InvalidState; return js_undefined(), false; }
     // OrdinarySet reads an inherited `prototype`: a lazy one is made first.
     prepare_function(job, base, k, false);
     let key = intern(heap, k);
-    if heap.fault != Fault.None { return Value.Undefined, false; }
+    if heap.fault != Fault.None { return js_undefined(), false; }
     var at = base;
     while at.is_object() {
         let p = own_entry(heap, at, key);
-        if heap.fault != Fault.None { proxy_relabel(heap, at, proxy_method::Set, key); return Value.Undefined, false; }
+        if heap.fault != Fault.None { proxy_relabel(heap, at, proxy_method::Set, key); return js_undefined(), false; }
         if p.found {
-            if is_pending(p.value) { pending_fault(heap, key); return Value.Undefined, false; }
+            if is_pending(p.value) { pending_fault(heap, key); return js_undefined(), false; }
             if is_accessor(p.value) { let f = pair(heap, p.value).set; return f, f.is_object(); }
-            if p.attrs & attr_writable() == 0 { return Value.Undefined, false; }
+            if p.attrs & attr_writable() == 0 { return js_undefined(), false; }
             break;
         }
-        if !charge(heap) { return Value.Undefined, false; }
+        if !charge(heap) { return js_undefined(), false; }
         at = prototype(heap, at.id());
     }
-    if !receiver.is_object() { return Value.Undefined, false; }
-    if !writable(job, receiver.id()) && !shared_regexp(heap, receiver.id()) { image_write(job, k); return Value.Undefined, false; }
+    if !receiver.is_object() { return js_undefined(), false; }
+    if !writable(job, receiver.id()) && !shared_regexp(heap, receiver.id()) { image_write(job, k); return js_undefined(), false; }
     prepare_function(job, receiver, key, true);
-    if heap.fault != Fault.None { return Value.Undefined, false; }
+    if heap.fault != Fault.None { return js_undefined(), false; }
     // A proxy receiver is defined on by its [[DefineOwnProperty]]: the
     // proxy and key are recorded for the caller, which runs it
     // (light-cljs-891; proxy.goose proxy_receiver_define).
-    if node(heap, receiver.id()).kind == node_kind::Proxy { proxy_reach(heap, receiver, proxy_method::DefineOwnProperty, key); return Value.Undefined, false; }
+    if node(heap, receiver.id()).kind == node_kind::Proxy { proxy_reach(heap, receiver, proxy_method::DefineOwnProperty, key); return js_undefined(), false; }
     let own = own_entry(heap, receiver, key);
-    if heap.fault != Fault.None { return Value.Undefined, false; }
+    if heap.fault != Fault.None { return js_undefined(), false; }
     var ok = false;
     if own.found {
-        if is_pending(own.value) { pending_fault(heap, key); return Value.Undefined, false; }
-        if is_accessor(own.value) || own.attrs & attr_writable() == 0 { return Value.Undefined, false; }
+        if is_pending(own.value) { pending_fault(heap, key); return js_undefined(), false; }
+        if is_accessor(own.value) || own.attrs & attr_writable() == 0 { return js_undefined(), false; }
         // An array receiver's `length` set to an object converts first
         // (ArraySetLength, length_converts): Empty asks the caller to run
         // the conversion and then write the number to the receiver.
-        if length_converts(heap, receiver, key, value) { return Value.Empty, false; }
+        if length_converts(heap, receiver, key, value) { return js_hole(), false; }
         let setter, written = assign(heap, receiver, key, value);
-        if heap.fault != Fault.None || setter.is_object() { if heap.fault == Fault.None { heap.fault = Fault.InvalidState; } return Value.Undefined, false; }
+        if heap.fault != Fault.None || setter.is_object() { if heap.fault == Fault.None { heap.fault = Fault.InvalidState; } return js_undefined(), false; }
         ok = written;
     } else if shared_regexp(heap, receiver.id()) {
         // A shareable regex value takes no new property (light-cljs-935).
         ok = false;
     } else {
         ok = define_property(heap, receiver, key, value, attrs_data());
-        if heap.fault != Fault.None { return Value.Undefined, false; }
+        if heap.fault != Fault.None { return js_undefined(), false; }
     }
     if ok { record(job, receiver, key, value); }
-    return Value.Undefined, ok;
+    return js_undefined(), ok;
 }
 // The message of a fault of [[Get]] or [[Set]] of key k on `base` (only
 // on the fault path): an undefined or null base's TypeError (base_error),
@@ -7530,7 +7470,7 @@ fn get_global(job: Job&, k: Value, throws: bool) {
     if !own.found && !has_property(heap, heap.global, key) {
         if heap.fault != Fault.None { return; }
         if throws { not_defined(job, key); return; }
-        job.operands.push(Value.Undefined); return;
+        job.operands.push(js_undefined()); return;
     }
     job.operands.push(heap.global); get_property(job, key, true);
 }
@@ -7607,7 +7547,7 @@ fn global_op(job: Job&, op: u8, k: Value, strict: bool, eval: bool) {
             // A non-extensible global object takes no new var (CheckGlobalVar
             // refused it first, light-cljs-882).
             if heap.fault == Fault.None && !own.found && node(heap, g.id()).non_extensible { named_error(job, if eval { Fault.TypeError } else { Fault.SyntaxError }, "cannot declare global '", key, "'"); return; }
-            if heap.fault == Fault.None && !own.found && !add_own(heap, g.id(), key, Value.Undefined, attrs) && heap.fault == Fault.None { memory(heap); }
+            if heap.fault == Fault.None && !own.found && !add_own(heap, g.id(), key, js_undefined(), attrs) && heap.fault == Fault.None { memory(heap); }
         },
         // DeclareGlobalFunction: the property the function's value is put
         // into (PutGlobal follows): a new or configurable one becomes a
@@ -7623,7 +7563,7 @@ fn global_op(job: Job&, op: u8, k: Value, strict: bool, eval: bool) {
             if own.found && own.attrs & attr_configurable() == 0 { return; }
             if !own.found && node(heap, g.id()).non_extensible { named_error(job, refused, "cannot declare global '", key, "'"); return; }
             let attrs = attr_writable() | attr_enumerable() | (if eval { attr_configurable() } else { 0 });
-            let ok = if own.found { define_own(heap, g.id(), key, Value.Undefined, attrs) } else { add_own(heap, g.id(), key, Value.Undefined, attrs) };
+            let ok = if own.found { define_own(heap, g.id(), key, js_undefined(), attrs) } else { add_own(heap, g.id(), key, js_undefined(), attrs) };
             if !ok && heap.fault == Fault.None { named_error(job, refused, "cannot declare global '", key, "'"); }
         },
         // DeclareGlobalLet, DeclareGlobalConst: cell → cell, the script's
@@ -7940,7 +7880,7 @@ fn delete_op(job: Job&, strict: bool) {
         if key.is_string() && (key_is(heap, key, "length") || key_is(heap, key, "name")) { prepare_function(job, object, key, true); }
         ok = delete_property(heap, object, key);
         // A proxy's [[Delete]] runs its trap (proxy.goose).
-        if proxy_pending(heap, proxy_method::Delete) { proxy_take(job, proxy_method::Delete, Value.Undefined, Value.Undefined, strict); return; }
+        if proxy_pending(heap, proxy_method::Delete) { proxy_take(job, proxy_method::Delete, js_undefined(), js_undefined(), strict); return; }
     }
     if heap.fault != Fault.None { return; }
     if !ok && strict { type_error(job, "could not delete property"); return; }
@@ -7998,7 +7938,7 @@ fn instanceof_op(job: Job&) {
     if !valid(heap, target) || heap.fault != Fault.None { return; }
     if !target.is_object() { type_error(job, "invalid 'instanceof' right operand"); return; }
     if !convertible(heap, target) { unsupported_detail(job, "instanceof: a light-cljs runtime value as the right operand"); return; }
-    let m, getter = lookup(heap, target, Value.Symbol { s: well_known::HasInstance });
+    let m, getter = lookup(heap, target, symbol_value(well_known::HasInstance));
     if heap.fault != Fault.None { return; }
     if getter.is_object() { has_instance_await(job, -1, 1, target, v, getter, target, []); return; }
     has_instance_method(job, -1, target, v, m);
@@ -8029,7 +7969,7 @@ fn has_instance_call(job: Job&, at: i64, c: Value, v: Value, m: Value) {
     let kind = node(heap, m.id()).kind;
     if kind == node_kind::Closure { has_instance_await(job, at, 2, c, v, m, c, [v]); return; }
     if kind == node_kind::BoundFunction {
-        if has_instance_frame(job, at, 2, c, v, Value.Undefined) < 0 { return; }
+        if has_instance_frame(job, at, 2, c, v, js_undefined()) < 0 { return; }
         start_bound(job, m, c, [v], job.operands.len);
         return;
     }
@@ -8065,11 +8005,11 @@ fn ordinary_has_instance(job: Job&, at: i64, bound: Value, o: Value) {
     var c = bound;
     while is_bound(heap, c) {
         let target = node(heap, c.id()).value;
-        let m, getter = lookup(heap, target, Value.Symbol { s: well_known::HasInstance });
+        let m, getter = lookup(heap, target, symbol_value(well_known::HasInstance));
         if heap.fault != Fault.None { return; }
         if getter.is_object() { has_instance_await(job, at, 1, target, o, getter, target, []); return; }
         if m.tag() > value_tag::Null && !function_has_instance(heap, m) {
-            if has_instance_frame(job, at, 1, target, o, Value.Undefined) >= 0 { push_operand(job, m); }
+            if has_instance_frame(job, at, 1, target, o, js_undefined()) >= 0 { push_operand(job, m); }
             return;
         }
         if !charge(heap) { return; }
@@ -8113,9 +8053,9 @@ fn prototype_walk(job: Job&, at: i64, x0: Value, p: Value) {
     var x = x0;
     loop {
         if node(heap, x.id()).kind == node_kind::Proxy {
-            let a = has_instance_frame(job, at, 5, Value.Undefined, x0, p);
+            let a = has_instance_frame(job, at, 5, js_undefined(), x0, p);
             if a < 0 { return; }
-            proxy_start(job, proxy_method::GetPrototypeOf, x, Value.Undefined);
+            proxy_start(job, proxy_method::GetPrototypeOf, x, js_undefined());
             return;
         }
         let q = prototype(heap, x.id());
@@ -8144,7 +8084,7 @@ fn start_is_prototype_of(job: Job&, receiver: Value, v: Value, base: i64) {
     if !valid(heap, v) || !valid(heap, receiver) { return; }
     if !instance_kind(heap, v) { unsupported_step(job, Builtin.ObjectPrototypeIsPrototypeOf, "a runtime form"); return; }
     job.operands.resize(base);
-    prototype_walk(job, -1, v, if receiver.is_object() { receiver } else { Value.Undefined });
+    prototype_walk(job, -1, v, if receiver.is_object() { receiver } else { js_undefined() });
 }
 // Run f (a user method or getter) with `receiver` and `args` above the
 // HasInstance frame, pushed first when the instruction has none; its result
@@ -8153,7 +8093,7 @@ fn start_is_prototype_of(job: Job&, receiver: Value, v: Value, base: i64) {
 fn has_instance_await(job: Job&, at: i64, phase: i64, c: Value, v: Value, f: Value, receiver: Value, args: const Value[:]) {
     let heap .= job.heap;
     let fresh = at < 0;
-    if has_instance_frame(job, at, phase, c, v, Value.Undefined) < 0 { return; }
+    if has_instance_frame(job, at, phase, c, v, js_undefined()) < 0 { return; }
     if node(heap, f.id()).kind != node_kind::Closure {
         var copied: Value[>..] = []; copied.append(args);
         call_accessor(job, f, receiver, copied[..]);
@@ -8219,7 +8159,7 @@ fn start_is_instance(job: Job&, c: Value, x: Value, base: i64) {
     job.operands.resize(base);
     if is_builtin(heap, c, Builtin.Delay) {
         let args: Value[1] = [x];
-        let r = call_builtin(job, code(Builtin.IsDelay), Value.Undefined, args[..]);
+        let r = call_builtin(job, code(Builtin.IsDelay), js_undefined(), args[..]);
         if heap.fault == Fault.None { job.operands.push(r); }
         return;
     }
@@ -8228,10 +8168,10 @@ fn start_is_instance(job: Job&, c: Value, x: Value, base: i64) {
     if !c.is_object() { type_error(job, "invalid 'instanceof' right operand"); return; }
     if node(heap, c.id()).kind == node_kind::StructType { job.operands.push(boolean(struct_type_of(heap, v) == c)); return; }
     if !convertible(heap, c) { unsupported_detail(job, "instanceof: a light-cljs runtime value as the right operand"); return; }
-    let m, getter = lookup(heap, c, Value.Symbol { s: well_known::HasInstance });
+    let m, getter = lookup(heap, c, symbol_value(well_known::HasInstance));
     if heap.fault != Fault.None { return; }
     if getter.is_object() { has_instance_await(job, -1, 1, c, v, getter, c, []); return; }
-    if has_instance_frame(job, -1, 1, c, v, Value.Undefined) >= 0 { push_operand(job, m); }
+    if has_instance_frame(job, -1, 1, c, v, js_undefined()) >= 0 { push_operand(job, m); }
 }
 
 // ---- The iteration protocol (light-cljs-843; ECMAScript 7.4.3
@@ -8277,14 +8217,14 @@ fn get_iterator_op(job: Job&, asynchronous: bool) {
     if !asynchronous { get_iterator(job, v); return; }
     let iterable = form_value(heap, v);
     if heap.fault != Fault.None { return; }
-    let key = Value.Symbol { s: well_known::AsyncIterator };
+    let key = symbol_value(well_known::AsyncIterator);
     if iterable.tag() <= value_tag::Null { base_error(job, iterable, key, true, false); return; }
     if !iteration_object(job, iterable, "the async iterable") { return; }
     let method, getter = read(heap, iterable, key);
     if heap.fault != Fault.None { return; }
-    let at = get_iterator_frame(job, -1, 4, iterable, Value.Undefined);
+    let at = get_iterator_frame(job, -1, 4, iterable, js_undefined());
     if at < 0 { return; }
-    if getter.is_object() { get_iterator_await(job, at, 4, iterable, Value.Undefined, getter, iterable); return; }
+    if getter.is_object() { get_iterator_await(job, at, 4, iterable, js_undefined(), getter, iterable); return; }
     async_iterator_method(job, at, iterable, method);
 }
 // @@asyncIterator wins. A nullish method falls back to GetIterator(sync).
@@ -8305,12 +8245,12 @@ fn get_iterator(job: Job&, iterable: Value, at: i64 = -1) {
     if heap.fault != Fault.None { return; }
     // GetMethod(v, @@iterator) of undefined or null is a property read's
     // TypeError, as QuickJS's JS_GetIterator words it.
-    if v.tag() <= value_tag::Null { base_error(job, v, Value.Symbol { s: well_known::Iterator }, true, false); return; }
+    if v.tag() <= value_tag::Null { base_error(job, v, symbol_value(well_known::Iterator), true, false); return; }
     if !iteration_object(job, v, "the iterable") { return; }
-    let m, getter = read(heap, v, Value.Symbol { s: well_known::Iterator });
+    let m, getter = read(heap, v, symbol_value(well_known::Iterator));
     if heap.fault == Fault.UnsupportedOperand { primitive_gap(job, v); }
     if heap.fault != Fault.None { return; }
-    if getter.is_object() { get_iterator_await(job, at, 1, v, Value.Undefined, getter, v); return; }
+    if getter.is_object() { get_iterator_await(job, at, 1, v, js_undefined(), getter, v); return; }
     get_iterator_method(job, at, v, m);
 }
 // GetIteratorFromMethod(v, method) with an already-read method, for native
@@ -8344,15 +8284,15 @@ fn get_iterator_method(job: Job&, at: i64, v: Value, method: Value) {
     // loop's call does; a second forward then finds no callee.
     var receiver = v;
     loop {
-        if node(heap, f.id()).kind == node_kind::Closure { get_iterator_await(job, at, 2, v, Value.Undefined, f, receiver); return; }
+        if node(heap, f.id()).kind == node_kind::Closure { get_iterator_await(job, at, 2, v, js_undefined(), f, receiver); return; }
         // A bound function runs in a Forward frame above (light-cljs-852).
         if is_bound(heap, f) {
-            let row = get_iterator_frame(job, at, 2, v, Value.Undefined);
+            let row = get_iterator_frame(job, at, 2, v, js_undefined());
             if row >= 0 { start_bound(job, f, receiver, [], job.operands.len); }
             return;
         }
         if builtin_of(heap, f.id()) != Builtin.FunctionPrototypeCall { break; }
-        f = receiver; receiver = Value.Undefined;
+        f = receiver; receiver = js_undefined();
         if !callable(heap, f) { type_error(job, "not a function"); return; }
     }
     let b = builtin_of(heap, f.id());
@@ -8365,7 +8305,7 @@ fn get_iterator_method(job: Job&, at: i64, v: Value, method: Value) {
     // Coerce frame, a native-frame built-in in its own (pc 2).
     let converts = coerces(heap, f, receiver, []);
     if converts || native_builtin(b) {
-        let row = get_iterator_frame(job, at, 2, v, Value.Undefined);
+        let row = get_iterator_frame(job, at, 2, v, js_undefined());
         if row >= 0 { if converts { start_coerce(job, f, receiver, [], job.operands.len); } else { native_start(job, b, receiver, [], job.operands.len); } }
         return;
     }
@@ -8385,7 +8325,7 @@ fn get_iterator_next(job: Job&, at: i64, iterator: Value) {
     if heap.fault != Fault.None { return; }
     let next, getter = lookup(heap, it, k);
     if heap.fault != Fault.None { return; }
-    if getter.is_object() { get_iterator_await(job, at, 3, Value.Undefined, it, getter, it); return; }
+    if getter.is_object() { get_iterator_await(job, at, 3, js_undefined(), it, getter, it); return; }
     get_iterator_done(job, at, it, next);
 }
 // The iterator record {iterator, next}: pushed by the operation, or
@@ -8422,7 +8362,7 @@ fn get_iterator_await(job: Job&, at: i64, phase: i64, v: Value, it: Value, f: Va
 fn get_iterator_frame(job: Job&, at: i64, phase: i64, v: Value, it: Value) -> i64 {
     if at >= 0 { job.frames[at].pc = phase; job.frames[at].input = it; return at; }
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return -1; }
-    job.frames.push(Frame { function: -1, pc: phase, local_base: job.locals.len, operand_base: job.operands.len, callee: Value.Undefined, receiver: v, input: it, native: Native.GetIterator });
+    job.frames.push(Frame { function: -1, pc: phase, local_base: job.locals.len, operand_base: job.operands.len, callee: js_undefined(), receiver: v, input: it, native: Native.GetIterator });
     return job.frames.len - 1;
 }
 // One step of a GetIterator frame (see Native): the awaited value arrived.
@@ -8488,7 +8428,7 @@ fn list_append(heap: Heap&, o: i64, keys: const OwnKey[:], symbols: bool) -> boo
 }
 fn key_list(heap: Heap&, object: Value, keys: const OwnKey[:], symbols: bool) -> Value {
     let list = allocate(heap, Node { kind: node_kind::KeyList, value: object });
-    if !list.is_object() || !list_append(heap, list.id(), keys, symbols) { return Value.Undefined; }
+    if !list.is_object() || !list_append(heap, list.id(), keys, symbols) { return js_undefined(); }
     return list;
 }
 // ForInStart: v → it, a key list of v's own string keys, enumerable or
@@ -8500,7 +8440,7 @@ fn for_in_start(job: Job&) {
     let heap .= job.heap;
     let v = job.operands.pop();
     if !valid(heap, v) { return; }
-    var keys: OwnKey[>..] = []; var walked = Value.Undefined;
+    var keys: OwnKey[>..] = []; var walked = js_undefined();
     let proxy = v.is_object() && node(heap, v.id()).kind == node_kind::Proxy;
     if v.is_object() { if !listable(job, v) || !proxy && !own_property_keys(heap, v, keys) { return; } walked = v; }
     else if v.is_string() && !string_keys(heap, v, false, keys) { return; }
@@ -8542,7 +8482,7 @@ fn for_in_next(job: Job&) {
     let it = job.operands.pop();
     if !valid(heap, it) { return; }
     if !it.is_object() || node(heap, it.id()).kind != node_kind::KeyList { heap.fault = Fault.InvalidState; return; }
-    if !writable(job, it.id()) { image_write(job, Value.Undefined, "a for-in iterator"); return; }
+    if !writable(job, it.id()) { image_write(job, js_undefined(), "a for-in iterator"); return; }
     for_in_walk(job, -1, it.id());
 }
 // The walk of key list o from its position, for the ForIn frame at `at`
@@ -8552,7 +8492,7 @@ fn for_in_walk(job: Job&, at: i64, o: i64) {
     loop {
         if !charge(heap) { return; }
         let walked = node(heap, o).value;
-        if node(heap, o).function == key_list::Pending { for_in_proxy(job, at, o, 1, proxy_method::OwnPropertyKeys, walked, Value.Undefined); return; }
+        if node(heap, o).function == key_list::Pending { for_in_proxy(job, at, o, 1, proxy_method::OwnPropertyKeys, walked, js_undefined()); return; }
         let next: i64 = node(heap, o).length;
         if next < node(heap, o).key_count {
             let r = property_row(heap, node(heap, o).keys + next);
@@ -8566,8 +8506,8 @@ fn for_in_walk(job: Job&, at: i64, o: i64) {
             }
             for_in_yield(job, at, r.key, true); return;
         }
-        if walked.is_object() && node(heap, walked.id()).kind == node_kind::Proxy { for_in_proxy(job, at, o, 3, proxy_method::GetPrototypeOf, walked, Value.Undefined); return; }
-        let proto = if walked.is_object() { prototype(heap, walked.id()) } else { Value.Undefined };
+        if walked.is_object() && node(heap, walked.id()).kind == node_kind::Proxy { for_in_proxy(job, at, o, 3, proxy_method::GetPrototypeOf, walked, js_undefined()); return; }
+        let proto = if walked.is_object() { prototype(heap, walked.id()) } else { js_undefined() };
         if !for_in_enter(job, at, o, proto) { return; }
     }
 }
@@ -8577,8 +8517,8 @@ fn for_in_walk(job: Job&, at: i64, o: i64) {
 fn for_in_enter(job: Job&, at: i64, o: i64, proto: Value) -> bool {
     let heap .= job.heap;
     if !proto.is_object() {
-        node_mut(heap, o).value = Value.Undefined;
-        for_in_yield(job, at, Value.Undefined, false); return false;
+        node_mut(heap, o).value = js_undefined();
+        for_in_yield(job, at, js_undefined(), false); return false;
     }
     if !listable(job, proto) { return false; }
     let used: i64 = node(heap, o).key_count;
@@ -8610,7 +8550,7 @@ fn own_keys_op(job: Job&) {
     var keys: OwnKey[>..] = [];
     if source.is_object() {
         if !listable(job, source) { return; }
-        if node(heap, source.id()).kind == node_kind::Proxy { copy_proxy(job, copy_pc::RestKeys, source, Value.Undefined, job.operands.len, proxy_method::OwnPropertyKeys); return; }
+        if node(heap, source.id()).kind == node_kind::Proxy { copy_proxy(job, copy_pc::RestKeys, source, js_undefined(), job.operands.len, proxy_method::OwnPropertyKeys); return; }
         if !own_property_keys(heap, source, keys) { return; }
     }
     else if source.is_string() && !string_keys(heap, source, true, keys) { return; }
@@ -8665,9 +8605,9 @@ let copy_pc::RestEnumerable = 5;
 // A CopyData frame at `pc` for proxy source p (key k, target `target`), its
 // result arriving at operand base `base`, with a Proxy frame running
 // p's internal method `method` above it.
-fn copy_proxy(job: Job&, pc: i64, p: Value, k: Value, base: i64, method: i64, target: Value = Value.Undefined) {
+fn copy_proxy(job: Job&, pc: i64, p: Value, k: Value, base: i64, method: i64, target: Value = js_undefined()) {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return; }
-    job.frames.push(Frame { function: -1, pc: pc, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: Value.Undefined, input: p, output: if pc == copy_pc::RestEnumerable { k } else { target }, native: Native.CopyData });
+    job.frames.push(Frame { function: -1, pc: pc, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: js_undefined(), input: p, output: if pc == copy_pc::RestEnumerable { k } else { target }, native: Native.CopyData });
     proxy_start(job, method, p, k);
 }
 // CopyDataProperties: target source → target, an object spread. An
@@ -8683,11 +8623,11 @@ fn copy_data(job: Job&) {
     let source = job.operands.pop(); let target = job.operands[job.operands.len - 1];
     if !valid(heap, source) || !valid(heap, target) || source.tag() <= value_tag::Null { return; }
     if !target.is_object() || node(heap, target.id()).kind != node_kind::Object { heap.fault = Fault.UnsupportedOperand; return; }
-    if !writable(job, target.id()) { image_write(job, Value.Undefined, "copied properties"); return; }
-    var keys: OwnKey[>..] = []; var walked = Value.Undefined;
+    if !writable(job, target.id()) { image_write(job, js_undefined(), "copied properties"); return; }
+    var keys: OwnKey[>..] = []; var walked = js_undefined();
     if source.is_object() {
         if !listable(job, source) { return; }
-        if node(heap, source.id()).kind == node_kind::Proxy { copy_proxy(job, copy_pc::Keys, source, Value.Undefined, job.operands.len - 1, proxy_method::OwnPropertyKeys, target); return; }
+        if node(heap, source.id()).kind == node_kind::Proxy { copy_proxy(job, copy_pc::Keys, source, js_undefined(), job.operands.len - 1, proxy_method::OwnPropertyKeys, target); return; }
         if !own_property_keys(heap, source, keys) { return; }
         walked = source;
     }
@@ -8696,7 +8636,7 @@ fn copy_data(job: Job&) {
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     let list = key_list(heap, walked, keys, true);
     if heap.fault != Fault.None { return; }
-    job.frames.push(Frame { function: -1, pc: copy_pc::Next, local_base: job.locals.len, operand_base: job.operands.len - 1, callee: list, receiver: Value.Undefined, input: source, output: target, native: Native.CopyData });
+    job.frames.push(Frame { function: -1, pc: copy_pc::Next, local_base: job.locals.len, operand_base: job.operands.len - 1, callee: list, receiver: js_undefined(), input: source, output: target, native: Native.CopyData });
 }
 // Define a copied key on the spread's target; a refusal is a TypeError
 // (CreateDataPropertyOrThrow). Data definitions enter the write log as
@@ -8724,7 +8664,7 @@ fn copy_step(job: Job&, frame: Frame) {
     if heap.fault != Fault.None || !e.found || e.attrs & attr_enumerable() == 0 { return; }
     if !is_accessor(e.value) { copy_define(job, frame.output, k, e.value); return; }
     let getter = pair(heap, e.value).get;
-    if !getter.is_object() { copy_define(job, frame.output, k, Value.Undefined); return; }
+    if !getter.is_object() { copy_define(job, frame.output, k, js_undefined()); return; }
     job.frames[at].pc = copy_pc::Value;
     // A getter that is no closure runs on the general call path (light-cljs-881).
     if node(heap, getter.id()).kind == node_kind::Closure { enter(job, getter, frame.input, []); } else { call_accessor(job, getter, frame.input, []); }
@@ -8761,13 +8701,13 @@ fn copy_proxy_step(job: Job&, frame: Frame) {
 // other key as itself (own_keys_op).
 fn rest_keys(heap: Heap&, list: Value) -> Value {
     let n: i64 = node(heap, list.id()).key_count;
-    if !charge(heap, n) { return Value.Undefined; }
+    if !charge(heap, n) { return js_undefined(); }
     let array = allocate(heap, Node { kind: node_kind::Array });
-    if !array.is_object() { return Value.Undefined; }
+    if !array.is_object() { return js_undefined(); }
     for i in n {
         let k = property_row(heap, node(heap, list.id()).keys + i).key;
         let x = index(heap, k);
-        if heap.fault != Fault.None || !set_element(heap, array, i, if x >= 0 { number(x) } else { k }) { return Value.Undefined; }
+        if heap.fault != Fault.None || !set_element(heap, array, i, if x >= 0 { number(x) } else { k }) { return js_undefined(); }
     }
     return array;
 }
@@ -8836,7 +8776,7 @@ fn run(job: Job&, budget: i64) -> tiny::Outcome {
 // Canonical scalar/identity output, never a lossy JS print/read bridge.
 fn canonical(heap: Heap&, v: Value, out: u8[>..]&) {
     if !valid(heap, v) { format(out, "invalid:", heap.fault); return; }
-    match v {
+    match v.parts() {
         Undefined => { out.append("undefined"); }, Null => { out.append("null"); }, Bool => { out.append(if v.flag() { "boolean:true" } else { "boolean:false" }); },
         Number => { if v.num() != v.num() { out.append("number:NaN"); } else if v.num() == 0 && 1.0 / v.num() < 0 { out.append("number:-0"); } else { format(out, "number:", v.num()); } },
         String => { out.append("utf16:["); for i in str_len(heap, v) { if i > 0 { out.push(','); } format(out, unit(heap, v, i)); } out.push(']'); },

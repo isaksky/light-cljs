@@ -94,7 +94,7 @@ fn start_array_method(job: Job&, b: Builtin, receiver: Value, args: const Value[
     // `args` views the operands, which are cut to the base below.
     var items: Value[>..] = [];
     if b == Builtin.ArrayPrototypePush { items.append(args); }
-    let separator = if b == Builtin.ArrayPrototypeJoin { arg(args, 0) } else { Value.Undefined };
+    let separator = if b == Builtin.ArrayPrototypeJoin { arg(args, 0) } else { js_undefined() };
     job.operands.resize(base); job.operands.append(items);
     if !push_method_frame(job, b, o, separator, base) { return -1; }
     // toString's frame starts at pc 1 with Get(O, "join").
@@ -107,7 +107,7 @@ fn start_array_method(job: Job&, b: Builtin, receiver: Value, args: const Value[
 }
 fn push_method_frame(job: Job&, b: Builtin, o: Value, receiver: Value, base: i64) -> bool {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return false; }
-    job.frames.push(Frame { function: -1, pc: 1, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: receiver, input: o, native: Native.ArrayMethod { which: b } });
+    job.frames.push(Frame { function: -1, pc: 1, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: receiver, input: o, native: Native.ArrayMethod { which: b } });
     return true;
 }
 // Get(o, name) for the frame at the top: the value goes on the operands for
@@ -273,7 +273,7 @@ fn join_visit(job: Job&, at: i64) {
 fn join_element(job: Job&, at: i64, value: Value) {
     let heap .= job.heap; let b = Builtin.ArrayPrototypeJoin;
     let v = form_value(heap, value);
-    var s = Value.Undefined;
+    var s = js_undefined();
     if v.tag() <= value_tag::Null {}
     else if v.is_object() {
         if !convertible(heap, v) { unsupported_step(job, b, "ToString of a light-cljs runtime value"); return; }
@@ -304,7 +304,7 @@ fn join_piece(job: Job&, at: i64, s: Value) -> bool {
 fn join_finish(job: Job&, at: i64) {
     let heap .= job.heap; let frame = job.frames[at];
     let count = job.operands.len - frame.operand_base;
-    var r = Value.Undefined;
+    var r = js_undefined();
     if count == 0 { r = key_named(heap, ""); }
     else if count == 1 { r = job.operands[frame.operand_base]; }
     else {

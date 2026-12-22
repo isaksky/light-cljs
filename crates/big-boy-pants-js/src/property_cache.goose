@@ -26,28 +26,28 @@ inline fn field_index(pc: i64, shape: u32) -> i64 {
 
 fn resolve_field(h: Heap&, site: FieldSite&, pc: i64, receiver: i64, name: Value) -> Value {
     let key = intern(h, name);
-    if !key.is_string() || h.fault != Fault.None { return Value.Empty; }
+    if !key.is_string() || h.fault != Fault.None { return js_hole(); }
     let shape = node(h, receiver).shape;
     var owner = receiver;
     var found = find_own(h, owner, key);
     if !found.found {
         // An absent key on a dictionary cannot be guarded by a shape.
-        if node(h, receiver).initialized { return Value.Empty; }
+        if node(h, receiver).initialized { return js_hole(); }
         let parent = prototype(h, receiver);
-        if !parent.is_object() { return Value.Empty; }
+        if !parent.is_object() { return js_hole(); }
         owner = parent.id();
         let p .= node(h, owner);
-        if (p.kind != node_kind::Object && p.kind != node_kind::Builtin && p.kind != node_kind::Array) || p.count != 0 { return Value.Empty; }
+        if (p.kind != node_kind::Object && p.kind != node_kind::Builtin && p.kind != node_kind::Array) || p.count != 0 { return js_hole(); }
         found = find_own(h, owner, key);
         if !found.found {
             // Absence is stable only up to a checked end of the chain.
             // A shape excludes insertions. A dictionary does not.
-            if p.kind != node_kind::Object || p.initialized || !p.proto().is_null() { return Value.Empty; }
+            if p.kind != node_kind::Object || p.initialized || !p.proto().is_null() { return js_hole(); }
             site = FieldSite { site: pc, shape: shape, requested: name.sid(), inherited: true, owner_shape: p.shape, absent: true };
-            return Value.Undefined;
+            return js_undefined();
         }
     }
-    if found.value.is_accessor() { return Value.Empty; }
+    if found.value.is_accessor() { return js_hole(); }
     site = FieldSite { site: pc, shape: shape, requested: name.sid(), inherited: owner != receiver,
         dictionary: node(h, owner).initialized, owner_shape: node(h, owner).shape,
         slot: found.index as u32, key: key.sid() };
@@ -55,19 +55,19 @@ fn resolve_field(h: Heap&, site: FieldSite&, pc: i64, receiver: i64, name: Value
 }
 
 inline fn read_field(h: Heap&, sites: FieldSite[>..]&, pc: i64, value: Value, name: Value, computed: bool = false) -> Value {
-    if !name.is_string() { return Value.Empty; }
+    if !name.is_string() { return js_hole(); }
     // Numeric and boolean primitives have no virtual own properties.
     // An accessor miss still uses the original primitive as its receiver.
     var target = value;
     if (value.is_number() || value.is_bool()) && h.global.is_object() { target = primitive_prototype(value); }
-    if !target.is_object() { return Value.Empty; }
+    if !target.is_object() { return js_hole(); }
     let o = target.id();
     let receiver .= node(h, o);
     if receiver.kind == node_kind::Array {
         if key_is(h, name, "length") { return number(receiver.length); }
         // The array's element run is independent of its method slots.
         // Keep numbered keys and the exotic length property on their own paths.
-        if receiver.initialized || index(h, name) >= 0 { return Value.Empty; }
+        if receiver.initialized || index(h, name) >= 0 { return js_hole(); }
     } else if receiver.kind == node_kind::Collection || receiver.kind == node_kind::Date ||
         receiver.kind == node_kind::ArrayBuffer {
         // own_entry uses ordinary shape/dictionary lookup for every key.
@@ -75,8 +75,8 @@ inline fn read_field(h: Heap&, sites: FieldSite[>..]&, pc: i64, value: Value, na
     } else if receiver.kind == node_kind::Closure || receiver.kind == node_kind::Builtin {
         // A lazy closure supplies these from its code, without shape slots.
         // Builtins always store their names and methods as ordinary fields.
-        if lazy_function(h, o) && (key_is(h, name, "length") || key_is(h, name, "name") || key_is(h, name, "prototype")) { return Value.Empty; }
-    } else if (receiver.kind != node_kind::Object && target == value) || receiver.count != 0 { return Value.Empty; }
+        if lazy_function(h, o) && (key_is(h, name, "length") || key_is(h, name, "name") || key_is(h, name, "prototype")) { return js_hole(); }
+    } else if (receiver.kind != node_kind::Object && target == value) || receiver.count != 0 { return js_hole(); }
     if sites.len == 0 { sites.resize(field_sites, FieldSite {}); h.field_cache_bytes = bytes_of(sites).len; }
     // A computed read may see a different key at the very same PC.
     // The input string is immutable and sites are discarded before GC.
@@ -87,25 +87,25 @@ inline fn read_field(h: Heap&, sites: FieldSite[>..]&, pc: i64, value: Value, na
         if cache.inherited {
             if receiver.initialized { return resolve_field(h, cache, pc, o, name); }
             let p = prototype(h, o);
-            if !p.is_object() { return Value.Empty; }
+            if !p.is_object() { return js_hole(); }
             owner = p.id();
             let parent .= node(h, owner);
-            if (parent.kind != node_kind::Object && parent.kind != node_kind::Builtin && parent.kind != node_kind::Array) || parent.count != 0 { return Value.Empty; }
+            if (parent.kind != node_kind::Object && parent.kind != node_kind::Builtin && parent.kind != node_kind::Array) || parent.count != 0 { return js_hole(); }
             if cache.absent {
                 if parent.kind == node_kind::Object && !parent.initialized && parent.proto().is_null() &&
-                    parent.shape == cache.owner_shape { return Value.Undefined; }
+                    parent.shape == cache.owner_shape { return js_undefined(); }
                 return resolve_field(h, cache, pc, o, name);
             }
         }
         let row .= node(h, owner);
-        var v = Value.Empty;
+        var v = js_hole();
         if !cache.dictionary && !row.initialized && row.shape == cache.owner_shape {
             v = slot_value(h, owner, cache.slot);
         } else if cache.dictionary && row.initialized && cache.slot < row.key_count {
             let entry = dict_at(h, owner, cache.slot);
             if entry.key.is_string() && entry.key.sid() == cache.key { v = entry.value; }
         }
-        if !v.is_hole() { return if v.is_accessor() { Value.Empty } else { v }; }
+        if !v.is_hole() { return if v.is_accessor() { js_hole() } else { v }; }
     }
     return resolve_field(h, cache, pc, o, name);
 }
@@ -116,18 +116,18 @@ inline fn read_field(h: Heap&, sites: FieldSite[>..]&, pc: i64, value: Value, na
 // The public global object's entries can move, so recheck the actual key.
 inline fn read_global(job: Job&, sites: FieldSite[>..]&, pc: i64, key: Value) -> Value {
     let h .= job.heap;
-    if !h.global.is_object() || !key.is_string() { return Value.Empty; }
+    if !h.global.is_object() || !key.is_string() { return js_hole(); }
     let count = if job.lexicals.is_object() { node(h, job.lexicals.id()).key_count } else { 0 as u32 };
     if sites.len == 0 { sites.resize(field_sites, FieldSite {}); h.field_cache_bytes = bytes_of(sites).len; }
     let index = field_index(pc, node(h, h.global.id()).shape);
     let site .= sites[index];
     if count != 0 && (site.site != pc || site.lexical_count != count) {
         let canonical = intern(h, key);
-        if h.fault != Fault.None || find_own(h, job.lexicals.id(), canonical).found || h.fault != Fault.None { return Value.Empty; }
+        if h.fault != Fault.None || find_own(h, job.lexicals.id(), canonical).found || h.fault != Fault.None { return js_hole(); }
     }
     let value = read_field(h, sites, pc, h.global, key);
     let hit .= sites[index];
-    if hit.site != pc || hit.absent { return Value.Empty; }
+    if hit.site != pc || hit.absent { return js_hole(); }
     hit.lexical_count = count;
     return value;
 }

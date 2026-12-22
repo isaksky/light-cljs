@@ -84,7 +84,7 @@ fn native_start(job: Job&, b: Builtin, receiver: Value, args: const Value[:], ba
     // The global eval called indirectly (light-cljs-856; runtime_compile.goose).
     if b == Builtin.Eval { start_indirect_eval(job, args, base); return; }
     // The Function constructor called (light-cljs-857; runtime_compile.goose).
-    if b == Builtin.Function { start_dynamic_function(job, args, base, Value.Undefined); return; }
+    if b == Builtin.Function { start_dynamic_function(job, args, base, js_undefined()); return; }
     // A generator's next, return and throw (continuations.goose).
     if generator_method(b) { start_resume(job, b, receiver, arg(args, 0), base); return; }
     // Function.prototype[@@hasInstance] (light-cljs-834; source_vm.goose).
@@ -123,7 +123,7 @@ fn native_start(job: Job&, b: Builtin, receiver: Value, args: const Value[:], ba
     if r >= 0 { job.operands.resize(base); job.operands.push(number(r)); }
 }
 fn start_mutator_or_slice(job: Job&, b: Builtin, receiver: Value, args: const Value[:], base: i64) {
-    let value = if b == Builtin.ArrayPrototypeSlice && job.inline_calls { plain_slice(job, receiver, args) } else { Value.Empty };
+    let value = if b == Builtin.ArrayPrototypeSlice && job.inline_calls { plain_slice(job, receiver, args) } else { js_hole() };
     if value.is_hole() { start_array_mutator(job, b, receiver, args, base); }
     else if job.heap.fault == Fault.None { job.operands.resize(base); job.operands.push(value); }
 }
@@ -218,9 +218,9 @@ fn start_array_callbacks(job: Job&, b: Builtin, receiver: Value, args: const Val
     // reduce and reduceRight take an initial value where the others take
     // thisArg; their callback's `this` is undefined.
     let reduces = callbacks_reducer(b);
-    job.frames.push(Frame { function: -1, pc: callbacks_pc::Length, local_base: job.locals.len, operand_base: base, callee: callback, receiver: if reduces { Value.Undefined } else { second }, input: o, output: if reduces && seeded { second } else { Value.Undefined }, native: Native.ArrayCallbacks { which: b } });
+    job.frames.push(Frame { function: -1, pc: callbacks_pc::Length, local_base: job.locals.len, operand_base: base, callee: callback, receiver: if reduces { js_undefined() } else { second }, input: o, output: if reduces && seeded { second } else { js_undefined() }, native: Native.ArrayCallbacks { which: b } });
     if reduces { job.operands.push(boolean(seeded)); }
-    else { for i in callbacks_scratch(b) { job.operands.push(if i == callbacks_slot::Kept { Value.Undefined } else { number(0) }); } }
+    else { for i in callbacks_scratch(b) { job.operands.push(if i == callbacks_slot::Kept { js_undefined() } else { number(0) }); } }
     if getter.is_object() { run_getter(job, b, getter, o); } else { job.operands.push(v); }
 }
 // Run getter `g` with receiver o on the general call path (call_accessor,
@@ -342,7 +342,7 @@ fn species_constructor(job: Job&, at: i64, b: Builtin, c: Value) -> bool {
     let heap .= job.heap;
     if c.is_undefined() || c.is_object() && c.id() == array_constructor_row() && intrinsic_species(heap) { return species_plain(job, at, b); }
     if !c.is_object() { type_error(job, "array constructor is not an object"); return false; }
-    let s, getter = lookup(heap, c, Value.Symbol { s: well_known::Species });
+    let s, getter = lookup(heap, c, symbol_value(well_known::Species));
     if heap.fault != Fault.None { return false; }
     if getter.is_object() { job.frames[at].pc = callbacks_pc::Species; run_getter(job, b, getter, c); return false; }
     return species_value(job, at, b, s);
@@ -350,7 +350,7 @@ fn species_constructor(job: Job&, at: i64, b: Builtin, c: Value) -> bool {
 // Whether the realm's Array still has its own @@species getter (a job that
 // owns the realm's rows, as the standalone runner's does, may redefine it).
 fn intrinsic_species(heap: Heap&) -> bool {
-    let p = find_own(heap, array_constructor_row(), Value.Symbol { s: well_known::Species });
+    let p = find_own(heap, array_constructor_row(), symbol_value(well_known::Species));
     if !p.found || !is_accessor(p.value) { return false; }
     let g = pair(heap, p.value).get;
     return g.is_object() && node(heap, g.id()).kind == node_kind::Builtin && builtin_of(heap, g.id()) == Builtin.ArraySpecies;
@@ -384,13 +384,13 @@ fn species_plain(job: Job&, at: i64, b: Builtin) -> bool {
 // ArrayCreate(len), the plain result of ArraySpeciesCreate(O, len).
 fn array_species_create(job: Job&, b: Builtin, o: Value, len: f64) -> Value {
     let heap .= job.heap;
-    if len > 4294967295.0 { job.detail.clear(); for c in "invalid array length" { job.detail.push(c); } heap.fault = Fault.RangeError; return Value.Undefined; }
+    if len > 4294967295.0 { job.detail.clear(); for c in "invalid array length" { job.detail.push(c); } heap.fault = Fault.RangeError; return js_undefined(); }
     let a = allocate(heap, Node { kind: node_kind::Array });
-    if heap.fault != Fault.None || !array_length(heap, a, number(len)) { return Value.Undefined; }
+    if heap.fault != Fault.None || !array_length(heap, a, number(len)) { return js_undefined(); }
     // A dense receiver whose element run holds len slots gets a result run of
     // len holes at once, so map's stores never copy a growing run. Any other
     // length (a generic array-like may claim 2^32 - 1) grows as stores come.
-    if len > 0 && node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized && len <= node(heap, o.id()).count && !element_room(heap, a.id(), (len as i64) - 1) { return Value.Undefined; }
+    if len > 0 && node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized && len <= node(heap, o.id()).count && !element_room(heap, a.id(), (len as i64) - 1) { return js_undefined(); }
     return a;
 }
 // CreateDataPropertyOrThrow(a, i, v) for the frame at `at`: true when
@@ -408,7 +408,7 @@ fn array_store(job: Job&, at: i64, a: Value, i: i64, v: Value, wait: i64) -> boo
         let d = new_descriptor(heap);
         if heap.fault != Fault.None || !(set_field(heap, d, field::Value, v) && set_field(heap, d, field::Writable, boolean(true)) && set_field(heap, d, field::Enumerable, boolean(true)) && set_field(heap, d, field::Configurable, boolean(true))) { return false; }
         job.frames[at].pc = wait;
-        proxy_push(job, proxy_method::DefineOwnProperty, a, k, Value.Undefined, d, answer::Throws, job.operands.len);
+        proxy_push(job, proxy_method::DefineOwnProperty, a, k, js_undefined(), d, answer::Throws, job.operands.len);
         return false;
     }
     return define_entry(job, a, k, PropertyDescriptor { value: v, has_value: true, writable: true, has_writable: true, enumerable: true, has_enumerable: true, configurable: true, has_configurable: true });
@@ -448,7 +448,7 @@ fn array_finish(job: Job&, at: i64, b: Builtin) {
         ArrayPrototypeSome => boolean(false),
         ArrayPrototypeEvery => boolean(true),
         ArrayPrototypeFindIndex, ArrayPrototypeFindLastIndex => number(-1),
-        _ => Value.Undefined,
+        _ => js_undefined(),
     };
     finish_native(job, frame, r);
 }
@@ -552,7 +552,7 @@ fn flatten_visit(job: Job&, at: i64) {
     let heap .= job.heap; let b = Builtin.ArrayPrototypeFlatMap; let base = job.frames[at].operand_base;
     let e = job.operands[base + callbacks_slot::Inner]; let j = job.operands[base + callbacks_slot::InnerIndex].num() as i64;
     if j >= job.operands[base + callbacks_slot::InnerLength].num() as i64 {
-        job.operands[base + callbacks_slot::Inner] = Value.Undefined; job.frames[at].pc = callbacks_pc::Visit;
+        job.operands[base + callbacks_slot::Inner] = js_undefined(); job.frames[at].pc = callbacks_pc::Visit;
         callbacks_advance(job, at, b);
         return;
     }

@@ -69,8 +69,13 @@ thread_fn isolation_parent() {
     print("snapshot serial isolation/code/form ownership/codec cuts passed: bytes=", c.snapshot_bytes, " capture-ns=", c.capture_ns);
 }
 fn malformed() {
+    let words = [source::js_undefined(), source::number(-0.0), source::object(42)];
+    assert(bytes_of(words).len == 8 * words.len);
+    let collision = source::number(source::bits_f64(words[2].word));
+    assert(collision.is_number() && collision.num() != collision.num());
+    assert(!source::same_bits(words[1], source::number(0.0)));
     heap_program::join(thread_spawn(malformed_parent)); let saved = qget<Saved>(); let original .= saved.image;
-    for mode in 47 { heap_program::join(thread_spawn(malformed_target, copy(original), mode)); }
+    for mode in 50 { heap_program::join(thread_spawn(malformed_target, copy(original), mode)); }
     for mode in 2 { heap_program::join(thread_spawn(malformed_budget, copy(original), mode)); }
     key_run_budgets(original);
     for identity in [0, original.header.base, original.header.checkpoint, 2147483648] { heap_program::join(thread_spawn(malformed_identity, copy(original), identity)); }
@@ -103,7 +108,7 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
             14 => { bad.ops[0].depth = 1; }, 15 => { bad.nodes[0].kind = node_kind::Error; }, 16 => { bad.header.ends[13] += 1; },
             17 => { bad.header.base = 2147483648; },
             18 => { bad.code_bytes[0] = 255; }, 19 => { bad.nodes[bad.bindings[7].value.id()].set_site_row(bad.locations.len as u32); },
-            20 => { bad.ops[0].arg = 4294967295; }, 21 => { bad.values[0] = source::Value.Symbol { s: 99 }; }, 22 => { bad.header.checkpoint = 0; },
+            20 => { bad.ops[0].arg = 4294967295; }, 21 => { bad.values[0] = source::symbol_value(99); }, 22 => { bad.header.checkpoint = 0; },
             23 => { bad.header.limits.nodes = -1; }, 24 => { bad.nodes[0].meta_link = source::compact_link(bad.bindings[5].value); }, 25 => { bad.nodes[bad.header.global.id()].keys = 4294967295; },
             26 => { bad.header.call_method = source::object(bad.nodes.len); }, 27 => { bad.header.call_method = bad.header.global; },
             // Key runs are exclusive over their whole capacity: another node
@@ -148,8 +153,12 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
             44 => { let l = list_row(bad); bad.properties[bad.nodes[l].keys].key = source::number(1); },
             // A primitive wrapper (light-cljs-832) holds a number, string or
             // boolean and no element run.
-            45 => { let w = source::wrapper_prototype_row(1); assert(bad.nodes[w].kind == node_kind::Wrapper); bad.nodes[w].value = source::Value.Null; },
+            45 => { let w = source::wrapper_prototype_row(1); assert(bad.nodes[w].kind == node_kind::Wrapper); bad.nodes[w].value = source::js_null(); },
             46 => { let w = source::wrapper_prototype_row(0); assert(bad.nodes[w].kind == node_kind::Wrapper); bad.nodes[w].count = 1; },
+            // Reject noncanonical value words before interpreting any payload as a link.
+            47 => { bad.bindings[0].value = source::Value { word: source::js_undefined().word | 1 }; },
+            48 => { bad.bindings[0].value = source::Value { word: source::boolean(false).word | 2 }; },
+            49 => { bad.bindings[0].value = source::Value { word: (high_word::Unused as u64) << 32 }; },
             _ => { abort("unexpected mode"); },
         }
         var dest = source::Code {}; var target = source::Heap { code: dest }; var roots: snapshot::Binding[>..] = []; var check = snapshot::Control {};
@@ -237,9 +246,9 @@ fn stale_classification() {
 thread_fn stale_old() {
     defer { heap_program::finish(); }
     var code = source::Code {}; snapshot_test::append(code, embed_file("../corpus/serial/calls.gsp"));
-    var stale = source::Value.Undefined; var stale_text = source::Value.Undefined;
-    var old_binding = snapshot::Binding { id: 1, generation: 3, value: source::Value.Undefined };
-    var past = source::Value.Undefined; var past_text = source::Value.Undefined;
+    var stale = source::js_undefined(); var stale_text = source::js_undefined();
+    var old_binding = snapshot::Binding { id: 1, generation: 3, value: source::js_undefined() };
+    var past = source::js_undefined(); var past_text = source::js_undefined();
     {
         var old = source::Heap { code: code }; assert(source::initialize(old));
         stale = source::allocate(old, source::Node { kind: node_kind::Binding, initialized: true, immutable: true, value: source::number(1) });
@@ -277,7 +286,7 @@ thread_fn dormant_capture() {
     for v, i in code.constants { if v.is_bigint() { bigints += 1; if symbol < 0 { symbol = i; } } }
     assert(bigints >= 5 && symbol >= 0);
     // One dormant BigInt becomes a well-known Symbol (exported only by sloppy `with`).
-    code.constants[symbol] = source::Value.Symbol { s: well_known::Unscopables };
+    code.constants[symbol] = source::symbol_value(well_known::Unscopables);
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
     var first = snapshot::Control {}; let saved = snapshot::capture(heap, [], first); assert(first.error == snapshot::Error.None);
     assert(qput(Dormant { image: copy(saved), constants: copy(code.constants), entry: entry }));
@@ -306,7 +315,7 @@ thread_fn reused_parent() {
 thread_fn reused_target(saved: snapshot::Snapshot) {
     defer { heap_program::finish(); }
     var code = source::Code {}; var heap = source::Heap { code: code }; var roots: snapshot::Binding[>..] = []; var job = source::Job { heap: heap };
-    var stale = source::Value.Undefined;
+    var stale = source::js_undefined();
     for n in [3, 20, 1, 50, 3, 20] {
         var restore = snapshot::Control {}; assert(snapshot::restore(saved, code, heap, roots, source::reserve_identity(), restore));
         // One decoded height a function: a reset leaves none of the last restore's.
@@ -539,7 +548,7 @@ thread_fn bound_parent() {
     let zero: f64 = 0; let is_length: f64 = 2; let is = source::object(source::realm_function_row(source::Builtin.ObjectIs));
     let a = make_bound(heap, closure, object, first[..], "bound ", zero);
     let b = make_bound(heap, a, source::number(9), second[..], "bound bound ", zero);
-    let c = make_bound(heap, is, source::Value.Undefined, none[..], "bound is", is_length);
+    let c = make_bound(heap, is, source::js_undefined(), none[..], "bound is", is_length);
     for v, i in [a, b, c, b] { bindings.push(snapshot::Binding { id: 20 + i, generation: 1, value: v }); }
     var k = snapshot::Control {}; let saved = snapshot::capture(heap, bindings, k); assert(k.error == snapshot::Error.None);
     var encoded: u8[>..] = []; var enc = snapshot::Control {}; assert(snapshot::encode(saved, encoded, enc));
@@ -608,7 +617,7 @@ thread_fn prototype_boundaries() {
         job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear();
         if limit == 0 { job.protected_nodes = heap.nodes.len; } else if limit == 1 { job.owned_nodes = heap.nodes.len; } else { job.foreign.push(o.id()); job.foreign.push(o.id() + 1); }
         heap.fault = source::Fault.None;
-        source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::Value.Undefined, [o, p]);
+        source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [o, p]);
         assert(heap.fault == source::Fault.NativeBoundary && source::plain_rows(heap.nodes[o.id()..(o.id() + 1)]) == before);
         heap.fault = source::Fault.None;
         source::prototype_builtin(job, source::Builtin.ObjectPrototypeProtoSetter, o, [p]);
@@ -616,39 +625,39 @@ thread_fn prototype_boundaries() {
         // The prototype it has already: nothing would change, so nothing faults.
         heap.fault = source::Fault.None;
         let proto = source::object(source::object_prototype_row());
-        assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::Value.Undefined, [o, proto]) == o && source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::Value.Undefined, [o, proto]) == source::boolean(true) && heap.fault == source::Fault.None);
+        assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [o, proto]) == o && source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::js_undefined(), [o, proto]) == source::boolean(true) && heap.fault == source::Fault.None);
     }
     job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear();
     // A realm row keeps its prototype even where the job may write it.
     let ap = source::array_prototype_row(); let realm_before = source::plain_rows(heap.nodes[ap..(ap + 1)]);
     heap.fault = source::Fault.None;
-    source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::Value.Undefined, [source::object(ap), p]);
+    source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::js_undefined(), [source::object(ap), p]);
     assert(heap.fault == source::Fault.NativeBoundary && source::plain_rows(heap.nodes[ap..(ap + 1)]) == realm_before);
     // %Object.prototype% is immutable even where its row may be written.
     heap.fault = source::Fault.None;
-    assert(source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::Value.Undefined, [source::object(source::object_prototype_row()), p]) == source::boolean(false) && heap.fault == source::Fault.None);
-    source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::Value.Undefined, [source::object(source::object_prototype_row()), p]);
+    assert(source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::js_undefined(), [source::object(source::object_prototype_row()), p]) == source::boolean(false) && heap.fault == source::Fault.None);
+    source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [source::object(source::object_prototype_row()), p]);
     assert(heap.fault == source::Fault.TypeError && source::node(heap, source::object_prototype_row()).proto().is_null());
     // Another prototype is a link; the realm's again is Empty; a cycle is refused.
     heap.fault = source::Fault.None;
-    assert(source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::Value.Undefined, [o, p]) == source::boolean(true) && source::node(heap, o.id()).proto() == p);
-    assert(source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::Value.Undefined, [p, o]) == source::boolean(false) && heap.fault == source::Fault.None);
-    assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::Value.Undefined, [o, source::object(source::object_prototype_row())]) == o && source::node(heap, o.id()).proto().is_hole());
+    assert(source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::js_undefined(), [o, p]) == source::boolean(true) && source::node(heap, o.id()).proto() == p);
+    assert(source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::js_undefined(), [p, o]) == source::boolean(false) && heap.fault == source::Fault.None);
+    assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [o, source::object(source::object_prototype_row())]) == o && source::node(heap, o.id()).proto().is_hole());
     let a = source::allocate(heap, source::Node { kind: node_kind::Array });
-    assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::Value.Undefined, [a, p]) == a && source::node(heap, a.id()).kind == node_kind::Array && !source::dense(job, a));
-    assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::Value.Undefined, [a, source::object(source::array_prototype_row())]) == a && source::node(heap, a.id()).proto().is_hole() && source::dense(job, a));
+    assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [a, p]) == a && source::node(heap, a.id()).kind == node_kind::Array && !source::dense(job, a));
+    assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [a, source::object(source::array_prototype_row())]) == a && source::node(heap, a.id()).proto().is_hole() && source::dense(job, a));
     // A proxy and a form fail by name, uncatchable.
     let x = source::allocate(heap, source::Node { kind: node_kind::Proxy, value: o, namespace_value: p, parent_link: source::NodeLink.Null });
     heap.fault = source::Fault.None; heap.proxy_method = -1;
-    source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::Value.Undefined, [x, p]);
+    source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [x, p]);
     assert(heap.fault == source::Fault.UnsupportedOperand && !source::catchable(heap.fault) && heap.proxy_method == proxy_method::SetPrototypeOf);
     heap.fault = source::Fault.None; heap.proxy_method = -1;
-    source::prototype_builtin(job, source::Builtin.ReflectGetPrototypeOf, source::Value.Undefined, [x]);
+    source::prototype_builtin(job, source::Builtin.ReflectGetPrototypeOf, source::js_undefined(), [x]);
     assert(heap.fault == source::Fault.UnsupportedOperand && heap.proxy_method == proxy_method::GetPrototypeOf);
     heap.fault = source::Fault.None; let form = source::allocate(heap, source::Node { kind: node_kind::Vector });
     for b in [source::Builtin.ObjectSetPrototypeOf, source::Builtin.ReflectGetPrototypeOf] {
         heap.fault = source::Fault.None; job.detail.clear();
-        source::prototype_builtin(job, b, source::Value.Undefined, [form, p]);
+        source::prototype_builtin(job, b, source::js_undefined(), [form, p]);
         assert(heap.fault == source::Fault.UnsupportedOperand && !source::catchable(heap.fault) && job.detail.len > 0 && source::node(heap, form.id()).proto().is_hole());
     }
     // isPrototypeOf fails by name on a form argument, on a chain that
@@ -663,7 +672,7 @@ thread_fn prototype_boundaries() {
     // The realm's `__proto__` pair.
     heap.fault = source::Fault.None;
     assert(source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method) && heap.accessors[source::proto_pair()].set == setter);
-    heap.accessors[source::proto_pair()].set = source::Value.Undefined;
+    heap.accessors[source::proto_pair()].set = source::js_undefined();
     assert(!source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method));
     print("prototype boundaries: protected, owned and foreign rows fault NativeBoundary unchanged unless the prototype is the same; Object.prototype immutable; Empty kept; proxies and forms fail by name; the __proto__ pair validated passed");
 }
@@ -700,13 +709,13 @@ thread_fn integrity_boundaries() {
         // nothing changed.
         let kx = source::key_named(heap, "x"); let ky = source::key_named(heap, "y");
         let sealing = source::PropertyDescriptor { has_configurable: true }; let freezing = source::PropertyDescriptor { has_configurable: true, has_writable: true };
-        let same = source::PropertyDescriptor { has_value: true, value: source::number(2) }; let open = source::PropertyDescriptor { has_configurable: true, configurable: true, has_enumerable: true, enumerable: true, has_writable: true, writable: true };
+        let same = source::PropertyDescriptor { value: source::number(2), has_value: true }; let open = source::PropertyDescriptor { has_configurable: true, configurable: true, has_enumerable: true, enumerable: true, has_writable: true, writable: true };
         let fixed = source::plain_rows(heap.nodes[frozen.id()..(frozen.id() + 1)]);
         if limit > 0 {
             heap.fault = source::Fault.None;
             assert(source::define_descriptor(job, frozen, ky, sealing) && source::define_descriptor(job, frozen, ky, freezing) && source::define_descriptor(job, frozen, ky, same) && source::define_descriptor(job, o, kx, open) && heap.fault == source::Fault.None);
         }
-        for d, i in [source::PropertyDescriptor { has_value: true, value: source::number(3) }, open, sealing, sealing] {
+        for d, i in [source::PropertyDescriptor { value: source::number(3), has_value: true }, open, sealing, sealing] {
             heap.fault = source::Fault.None;
             let target = if i < 2 { frozen } else { o };
             let k = if i < 2 { ky } else if i == 2 { kx } else { source::key_named(heap, "z") };
@@ -915,9 +924,9 @@ fn main() {
 // and the next job cannot reach it.
 struct Waiting {
     image: snapshot::Snapshot = snapshot::Snapshot {}, stack: u32 = 4294967295,
-    queue: source::Task[]     = [], queue_head: i64 = 0, draining: bool = false, entry: source::Value = source::Value.Undefined, rejections: u32[] = [],
-    steps: i64                = 0, kind: i64 = 0, count: i64 = 0, frame: source::Frame = source::Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: source::Value.Undefined, receiver: source::Value.Undefined },
-    args:  source::Value[8]   = [source::Value.Undefined; 8],
+    queue: source::Task[]     = [], queue_head: i64 = 0, draining: bool = false, entry: source::Value = source::js_undefined(), rejections: u32[] = [],
+    steps: i64                = 0, kind: i64 = 0, count: i64 = 0, frame: source::Frame = source::Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: source::js_undefined(), receiver: source::js_undefined() },
+    args:  source::Value[8]   = [source::js_undefined(); 8],
     // The wait a saved stack stopped at, for tests that check its frame.
     wait: i64 = 0,
 }
@@ -1392,7 +1401,7 @@ thread_fn function_prototype_wait(bytes: u8[], save: bool) {
         match image.conts[r] {
             Frame x => {
                 var f = x.f;
-                match f.native { DynamicFunction => { f.output = source::Value.Undefined; changed = true; }, _ => {} }
+                match f.native { DynamicFunction => { f.output = source::js_undefined(); changed = true; }, _ => {} }
                 bad.conts[r] = source::Cont.Frame { f: f };
             },
             _ => {},
@@ -1505,7 +1514,7 @@ fn iterator_frame_refusals(job: source::Job&, heap: source::Heap&) {
                     var f = x.f;
                     match f.native {
                         BuiltinIterator => {
-                            if mode == 0 { bad.nodes[f.input.id()].function = iteration::CodePoints; bad.nodes[f.input.id()].value = source::Value.Undefined; } else { f.receiver = source::Value.Undefined; }
+                            if mode == 0 { bad.nodes[f.input.id()].function = iteration::CodePoints; bad.nodes[f.input.id()].value = source::js_undefined(); } else { f.receiver = source::js_undefined(); }
                             changed = true;
                         },
                         _ => {},
@@ -1572,8 +1581,8 @@ fn proxy_frame_refusals(job: source::Job&, heap: source::Heap&) {
                             if mode == 3 { bad.nodes[f.input.id()].value = f.input; changed = true; }
                         },
                         ForIn => {
-                            if mode == 1 { f.input = source::Value.Undefined; changed = true; }
-                            if mode == 2 { bad.nodes[f.input.id()].value = source::Value.Undefined; changed = true; }
+                            if mode == 1 { f.input = source::js_undefined(); changed = true; }
+                            if mode == 2 { bad.nodes[f.input.id()].value = source::js_undefined(); changed = true; }
                         },
                         _ => {},
                     }
@@ -1649,7 +1658,7 @@ fn descriptor_frame_refusals(job: source::Job&, heap: source::Heap&) {
                     var f = x.f;
                     match f.native {
                         Descriptor => {
-                            if mode == 0 { f.input = source::Value.Undefined; }
+                            if mode == 0 { f.input = source::js_undefined(); }
                             if mode == 1 { f.output = f.input; }
                             if mode == 2 { f.argument_count = 9; }
                             changed = true;
@@ -1727,7 +1736,7 @@ fn statics_frame_refusals(job: source::Job&, heap: source::Heap&) {
                     var f = x.f;
                     match f.native {
                         Statics => {
-                            if mode == 0 { f.input = source::Value.Undefined; }
+                            if mode == 0 { f.input = source::js_undefined(); }
                             if mode == 1 { f.callee = f.output; }
                             if mode == 2 { f.index = 99; }
                             changed = true;
@@ -1790,7 +1799,7 @@ thread_fn symbols_wait(bytes: u8[], save: bool) {
     var named = copy(image); named.header.registry = source::symbol_at(source::object_prototype_row());
     check = snapshot::Control {}; assert(!snapshot::validate(named, check) && check.error == snapshot::Error.Link);
     // Every registered symbol is on the chain: a Null head disconnects one.
-    var cut = copy(image); cut.header.registry = source::Value.Null;
+    var cut = copy(image); cut.header.registry = source::js_null();
     check = snapshot::Control {}; assert(!snapshot::validate(cut, check) && check.error == snapshot::Error.Link);
     assert(qput(true));
     assert(qput(Waiting { image: copy(image), stack: stack as u32, steps: job.steps, kind: job.effect_kind, count: job.effect_count, frame: job.effect_frame, args: job.effect_args }));
@@ -1907,7 +1916,7 @@ fn super_reflect_save(job: source::Job&, heap: source::Heap&) {
         match image.conts[r] {
             Frame x => {
                 var f = x.f;
-                match f.native { Statics s => { if source::statics_receiver(s.which) { f.input = source::Value.Undefined; reflecting = true; } }, _ => {} }
+                match f.native { Statics s => { if source::statics_receiver(s.which) { f.input = source::js_undefined(); reflecting = true; } }, _ => {} }
                 targetless.conts[r] = source::Cont.Frame { f: f };
             },
             _ => {},
@@ -1999,7 +2008,7 @@ fn proxy_traps_save(job: source::Job&, heap: source::Heap&) {
         match image.conts[r] {
             Frame x => {
                 var f = x.f;
-                match f.native { Proxy p => { if p.method == proxy_method::Call || p.method == proxy_method::Construct { f.output = source::Value.Undefined; calling = true; } }, _ => {} }
+                match f.native { Proxy p => { if p.method == proxy_method::Call || p.method == proxy_method::Construct { f.output = source::js_undefined(); calling = true; } }, _ => {} }
                 listless.conts[r] = source::Cont.Frame { f: f };
             },
             _ => {},
@@ -2096,8 +2105,8 @@ fn proxy_integrity_save(job: source::Job&, heap: source::Heap&) {
             Frame x => {
                 var f = x.f;
                 match f.native {
-                    Statics s => { if source::integrity_walks(s.which) && f.callee.is_object() { f.callee = source::Value.Undefined; broken = true; } },
-                    Proxy p => { if p.method == proxy_method::OwnPropertyKeys && f.pc >= proxy_pc::TargetExtensible { f.callee = source::Value.Undefined; broken = true; } },
+                    Statics s => { if source::integrity_walks(s.which) && f.callee.is_object() { f.callee = source::js_undefined(); broken = true; } },
+                    Proxy p => { if p.method == proxy_method::OwnPropertyKeys && f.pc >= proxy_pc::TargetExtensible { f.callee = source::js_undefined(); broken = true; } },
                     _ => {},
                 }
                 bad.conts[r] = source::Cont.Frame { f: f };
@@ -2191,7 +2200,7 @@ fn proxy_copy_save(job: source::Job&, heap: source::Heap&) {
                 match f.native {
                     CopyData => { if f.pc >= copy_pc::Keys { f.input = source::object(plain); broken = true; } },
                     Descriptor => { if f.pc == 6 { f.input = source::object(plain); broken = true; } },
-                    Proxy p => { if p.method == proxy_method::GetOwnProperty && f.pc == proxy_pc::TargetExtensible && f.receiver.is_object() { f.callee = source::Value.Undefined; broken = true; } },
+                    Proxy p => { if p.method == proxy_method::GetOwnProperty && f.pc == proxy_pc::TargetExtensible && f.receiver.is_object() { f.callee = source::js_undefined(); broken = true; } },
                     _ => {},
                 }
                 bad.conts[r] = source::Cont.Frame { f: f };
@@ -2494,7 +2503,7 @@ fn private_save(job: source::Job&, heap: source::Heap&) {
     var check = snapshot::Control {}; assert(!snapshot::validate(orphaned, check) && check.error == snapshot::Error.Link);
     var shared = copy(image); shared.nodes[other].meta_link = image.nodes[owner].meta_link;
     var check2 = snapshot::Control {}; assert(!snapshot::validate(shared, check2) && check2.error == snapshot::Error.Link);
-    var public = copy(image); public.properties[image.nodes[elements].keys].key = source::Value.Symbol { s: well_known::Iterator as u32 };
+    var public = copy(image); public.properties[image.nodes[elements].keys].key = source::symbol_value(well_known::Iterator as u32);
     var check3 = snapshot::Control {}; assert(!snapshot::validate(public, check3) && check3.error == snapshot::Error.Link);
     // The owner bitmap (one byte a node row) obeys its byte and work cuts
     // at their exact boundaries.
@@ -2534,7 +2543,7 @@ thread_fn symbols_reused(bytes: u8[]) {
     let identity = source::reserve_identity(); let rows: i64[0] = [];
     var code = source::Code {}; var heap = source::Heap { code: code }; var bindings: snapshot::Binding[>..] = []; var r = snapshot::Control {};
     assert(snapshot::restore(base, code, heap, bindings, identity, r));
-    var first = source::Value.Null;
+    var first = source::js_null();
     for round in 2 {
         var job = source::Job { heap: heap, effects_enabled: true }; assert(source::start(job, source::closure(heap, 0, []), [source::builtin(heap, 8)]));
         assert(source::run(job, -1) == tiny::Outcome.Yielded && source::deliver_effect(job, source::text(heap, "D")) && source::run(job, -1) == tiny::Outcome.Complete && source::key_is(heap, job.result, "D:true"));
@@ -2600,7 +2609,7 @@ thread_fn sum_precise_wait(bytes: u8[], save: bool) {
                         SumPrecise => {
                             if mode == 0 { f.output = f.callee; }
                             if mode == 1 { bad.values[image.nodes[f.output.id()].start + 3] = source::number(0.5); }
-                            if mode == 2 { f.callee = source::Value.Undefined; }
+                            if mode == 2 { f.callee = source::js_undefined(); }
                             changed = true;
                         },
                         _ => {},
@@ -2656,8 +2665,8 @@ fn iteration_saved(job: source::Job&) -> Waiting {
                     var f = x.f;
                     match f.native {
                         CollectionForEach => {
-                            if mode == 0 { f.input = source::Value.Undefined; changed = true; }
-                            if mode == 1 { f.callee = source::Value.Undefined; changed = true; }
+                            if mode == 0 { f.input = source::js_undefined(); changed = true; }
+                            if mode == 1 { f.callee = source::js_undefined(); changed = true; }
                             if mode == 2 { f.index = (image.nodes[f.input.id()].namespace_value.num() as i64) + 1; changed = true; }
                             if mode == 3 { f.pc = for_each_pc::Call + 1; changed = true; }
                         },
@@ -2740,17 +2749,17 @@ thread_fn collection_wait(bytes: u8[], save: bool, flavor: i64) {
     var c = snapshot::Control {}; let image = snapshot::capture(heap, [], c); assert(c.error == snapshot::Error.None);
     // The registered symbol (the registry's newest) and an unregistered
     // symbol row the job made.
-    let registered = image.header.registry; var plain = source::Value.Undefined;
+    let registered = image.header.registry; var plain = source::js_undefined();
     for x, row in image.nodes { if x.kind == node_kind::JsSymbol && !x.initialized { plain = source::symbol_at(row); } }
     assert(!weak || source::symbol_node(registered) >= 0 && plain.is_symbol());
     for mode in (if weak { 10 } else { 5 }) {
         var bad = copy(image); var changed = false;
         let n = image.nodes[map]; let capacity = source::entry_capacity(n); let start: i64 = n.start; let stride = source::entry_stride(flavor); let index: i64 = start + capacity * stride; let mask = 2 * capacity - 1;
         if mode >= 5 {
-            let known: source::Value = source::Value.Symbol { s: well_known::Iterator };
+            let known: source::Value = source::symbol_value(well_known::Iterator);
             let key = if mode == 5 { source::object(source::object_prototype_row()) } else if mode == 6 { source::number(7) } else if mode == 7 { registered } else if mode == 8 { plain } else { known };
             bad.values[start] = key;
-            for j in 2 * capacity { bad.values[index + j] = source::Value.Empty; }
+            for j in 2 * capacity { bad.values[index + j] = source::js_hole(); }
             let at: i64 = source::plain_entry_hash(key) & mask;
             bad.values[index + at] = source::number(0); changed = true;
         }
@@ -2760,7 +2769,7 @@ thread_fn collection_wait(bytes: u8[], save: bool, flavor: i64) {
         // entry 3 (mode 2), moves past an Empty slot its key's probe stops
         // at (3), or a second entry with the same key is indexed behind it (4).
         if mode == 2 { bad.values[index + home] = source::number(3); changed = true; }
-        if mode == 3 { bad.values[index + ((home + 1) & mask)] = image.values[index + home]; bad.values[index + home] = source::Value.Empty; changed = true; }
+        if mode == 3 { bad.values[index + ((home + 1) & mask)] = image.values[index + home]; bad.values[index + home] = source::js_hole(); changed = true; }
         if mode == 4 {
             bad.values[start + stride] = image.values[start]; bad.values[start + stride + stride - 1] = source::number(1); bad.values[index + ((home + 1) & mask)] = source::number(1);
             if source::valued_flavor(flavor) { bad.values[start + stride + 1] = source::number(5); }
@@ -2775,7 +2784,7 @@ thread_fn collection_wait(bytes: u8[], save: bool, flavor: i64) {
                     match f.native {
                         Collection => {
                             if mode == 0 { f.receiver = f.callee; changed = true; }
-                            if mode == 1 { f.output = source::Value.Undefined; changed = true; }
+                            if mode == 1 { f.output = source::js_undefined(); changed = true; }
                         },
                         _ => {},
                     }
@@ -2824,8 +2833,8 @@ thread_fn array_callbacks_wait(bytes: u8[], save: bool) {
                     var f = x.f;
                     match f.native {
                         ArrayCallbacks => {
-                            if mode == 0 { f.input = source::Value.Undefined; changed = true; }
-                            if mode == 1 { f.output = source::Value.Undefined; changed = true; }
+                            if mode == 0 { f.input = source::js_undefined(); changed = true; }
+                            if mode == 1 { f.output = source::js_undefined(); changed = true; }
                             if mode == 2 { f.pc = callbacks_pc::InnerVisit; changed = true; }
                         },
                         _ => {},
@@ -2873,7 +2882,7 @@ thread_fn array_mutators_wait(bytes: u8[], save: bool) {
                     var f = x.f;
                     match f.native {
                         ArrayMethod => {
-                            if mode == 0 { f.input = source::Value.Undefined; changed = true; }
+                            if mode == 0 { f.input = source::js_undefined(); changed = true; }
                             if mode == 1 { f.pc = callbacks_pc::Created; changed = true; }
                             if mode == 2 { f.index = -1; changed = true; }
                         },
@@ -3027,7 +3036,7 @@ thread_fn stack_wait(bytes: u8[]) {
                     if mode == 0 && f.function == source::no_row() && !changed { f.native = source::Native.None; changed = true; }
                     if mode == 1 && f.function != source::no_row() && !changed { f.pc = 4000000000; changed = true; }
                     if mode == 2 && i == a.frame_count - 1 { f.local_base = 0; changed = true; }
-                    if mode == 4 { match f.native { Resume => { f.input = source::Value.Undefined; changed = true; }, _ => {} } }
+                    if mode == 4 { match f.native { Resume => { f.input = source::js_undefined(); changed = true; }, _ => {} } }
                     bad.conts[r] = source::Cont.Frame { f: f };
                 },
                 _ => {},
@@ -3058,7 +3067,7 @@ thread_fn stack_limits(bytes: u8[]) {
         assert(heap.conts.len == rows && heap.values.len == values && source::plain_rows(job.frames) == frames && source::plain_rows(job.locals) == locals && source::plain_rows(job.operands) == operands && job.handlers.len == handlers);
         heap.fault = source::Fault.None; heap.limits = limits;
     }
-    assert(source::deliver_effect(job, source::Value.Undefined, source::Fault.MemoryLimit));
+    assert(source::deliver_effect(job, source::js_undefined(), source::Fault.MemoryLimit));
     assert(source::run(job, -1) == tiny::Outcome.Failed && job.fault == source::Fault.MemoryLimit);
     assert(source::retire(job));
 }
@@ -3216,7 +3225,7 @@ thread_fn runtime_eval_producer(base: snapshot::Snapshot) {
     // The worker's reset cuts the eval code and the closure away.
     assert(snapshot::truncate(base, rows, identity, code, heap, bindings) && snapshot::pristine(base, identity, code, heap, bindings));
     assert(code.functions.len == base.functions.len && code.ops.len == base.ops.len && heap.nodes.len == base.nodes.len);
-    assert(qput(Published { wire: copy(wire), entry: f, runtime: bindings[0].value, rt_cell: source::Value.Undefined, two: source::Value.Undefined, forms: source::Value.Undefined, cell: source::Value.Undefined, function: plus }));
+    assert(qput(Published { wire: copy(wire), entry: f, runtime: bindings[0].value, rt_cell: source::js_undefined(), two: source::js_undefined(), forms: source::js_undefined(), cell: source::js_undefined(), function: plus }));
 }
 thread_fn runtime_eval_consumer(base: snapshot::Snapshot, wire: u8[]) {
     defer { heap_program::finish(); }
@@ -3459,7 +3468,7 @@ fn regexp_wait_save(job: source::Job&, heap: source::Heap&, bindings: const snap
                     match image.conts[row] {
                         Frame x => {
                             var f = x.f;
-                            match f.native { RegExp r => { if source::replace_native(r.which) || source::symbols_native(r.which) && !source::string_symbol(r.which) { f.output = source::Value.Undefined; changed = true; } }, _ => {} }
+                            match f.native { RegExp r => { if source::replace_native(r.which) || source::symbols_native(r.which) && !source::string_symbol(r.which) { f.output = source::js_undefined(); changed = true; } }, _ => {} }
                             bad.conts[row] = source::Cont.Frame { f: f };
                         },
                         _ => {},
@@ -3554,7 +3563,7 @@ thread_fn regexp_transport_producer(base: snapshot::Snapshot) {
     var encoding = snapshot::Control {}; var wire: u8[>..] = []; assert(callable::encode(heap, base, probe, wire, encoding, source::reserve_identity()));
     assert(encoding.error == snapshot::Error.None);
     assert(snapshot::truncate(base, rows, identity, code, heap, bindings) && snapshot::pristine(base, identity, code, heap, bindings));
-    assert(qput(Published { wire: copy(wire), entry: root, runtime: bindings[0].value, rt_cell: source::Value.Undefined, two: source::Value.Undefined, forms: source::Value.Undefined, cell: source::Value.Undefined, function: probe }));
+    assert(qput(Published { wire: copy(wire), entry: root, runtime: bindings[0].value, rt_cell: source::js_undefined(), two: source::js_undefined(), forms: source::js_undefined(), cell: source::js_undefined(), function: probe }));
 }
 thread_fn regexp_transport_consumer(base: snapshot::Snapshot, wire: u8[]) {
     defer { heap_program::finish(); }
@@ -3862,8 +3871,8 @@ thread_fn binding_modes() {
     defer { heap_program::finish(); }
     var code = source::Code {}; snapshot_test::append(code, embed_file("../corpus/serial/arguments.gsp"));
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
-    let sealable = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, value: source::number(1), length: binding_mode::Sealable });
-    let sealed = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, immutable: true, value: source::number(2), length: binding_mode::Sealed });
+    let sealable = source::allocate(heap, source::Node { kind: node_kind::Binding, length: binding_mode::Sealable, initialized: true, value: source::number(1) });
+    let sealed = source::allocate(heap, source::Node { kind: node_kind::Binding, length: binding_mode::Sealed, initialized: true, immutable: true, value: source::number(2) });
     assert(heap.fault == source::Fault.None);
     var c = snapshot::Control {}; let saved = snapshot::capture(heap, [snapshot::Binding { id: 0, generation: 1, value: sealable }, snapshot::Binding { id: 1, generation: 1, value: sealed }], c); assert(c.error == snapshot::Error.None);
     {
@@ -4180,7 +4189,7 @@ thread_fn array_run_parent() {
     let after = source::closure(heap, 0, [source::number(42)]);
     let form = source::form_collection(heap, node_kind::Vector, [source::number(7)]);
     // Retired runs can leave unowned values, but never unowned holes.
-    source::add_values(heap, [source::Value.Undefined]);
+    source::add_values(heap, [source::js_undefined()]);
     source::node_mut(heap, empty.id()).start = heap.values.len as u32;
     var roots: snapshot::Binding[>..] = [];
     for v, i in [a, b, truncated, empty, before, after, form] { roots.push(snapshot::Binding { id: i, generation: 1, value: v }); }
@@ -4228,9 +4237,9 @@ thread_fn array_run_malformed(saved: snapshot::Snapshot, mode: i64) {
         // Spare capacity is owned too, even when a closure only sees a hole.
         11 => { bad.nodes[after].start = bad.nodes[truncated].start + 3; },
         // Holes in captures, form children and unowned storage are refused.
-        12 => { bad.values[bad.nodes[before].start] = source::Value.Empty; },
-        13 => { bad.values[bad.nodes[form].start] = source::Value.Empty; },
-        14 => { bad.values[bad.values.len - 1] = source::Value.Empty; },
+        12 => { bad.values[bad.nodes[before].start] = source::js_hole(); },
+        13 => { bad.values[bad.nodes[form].start] = source::js_hole(); },
+        14 => { bad.values[bad.values.len - 1] = source::js_hole(); },
         15 => { bad.values[bad.nodes[truncated].start + 3] = source::number(1); },
         16 => { bad.nodes[a].length = 3; },
         _ => { abort("unexpected array run mode"); },
