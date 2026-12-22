@@ -247,9 +247,9 @@ fn append_range(heap: const Heap&, s: Value, start: i64, end: i64, out: u16[>..]
 // single non-empty piece itself.
 fn concat_pieces(job: Job&, pieces: const Value[:]) -> Value {
     let heap .= job.heap;
-    var total: i64 = 0; var count: i64 = 0; var wide = false; var only = Value.Undefined;
+    var total: i64 = 0; var count: i64 = 0; var wide = false; var only = js_undefined();
     for p in pieces {
-        if !p.is_string() { heap.fault = Fault.InvalidState; return Value.Undefined; }
+        if !p.is_string() { heap.fault = Fault.InvalidState; return js_undefined(); }
         let h = header(heap, p.sid());
         if h.len == 0 { continue; }
         total += h.len; count += 1; only = p;
@@ -257,7 +257,7 @@ fn concat_pieces(job: Job&, pieces: const Value[:]) -> Value {
     }
     if count == 0 { return key_named(heap, ""); }
     if count == 1 { return only; }
-    if !units_fit(heap, total) || heap.strings.len - heap.image.strings >= heap.limits.units { memory(heap); return Value.Undefined; }
+    if !units_fit(heap, total) || heap.strings.len - heap.image.strings >= heap.limits.units { memory(heap); return js_undefined(); }
     if wide {
         var out: u16[>..] = [];
         for p in pieces { append_utf16(heap, p, out); }
@@ -361,17 +361,17 @@ fn token_work(heap: const Heap&, token: Token, s: Value, position: i64, matched:
 // but the `charged` units the `$<name>` reads spent already.
 fn replacement_text(job: Job&, at: i64, t: Value, s: Value, position: i64, matched: Value, captures: const Value[:], named: bool, values: const Value[:], charged: i64) -> Value {
     let heap .= job.heap;
-    if !t.is_string() || !s.is_string() || !matched.is_string() || position < 0 || position > str_len(heap, s) || charged < 0 { heap.fault = Fault.InvalidState; return Value.Undefined; }
+    if !t.is_string() || !s.is_string() || !matched.is_string() || position < 0 || position > str_len(heap, s) || charged < 0 { heap.fault = Fault.InvalidState; return js_undefined(); }
     // A template without "$" is its own replacement: its units spent as
     // substitute would (a token and a unit each), and no copy made.
     if !has_unit(heap, t, 36) {
-        if !replace_spend(job, at, 2 * str_len(heap, t)) { return Value.Undefined; }
+        if !replace_spend(job, at, 2 * str_len(heap, t)) { return js_undefined(); }
         return t;
     }
     var out: u16[>..] = [];
     let work = substitute(heap, t, s, position, matched, captures, named, values, out, replace_budget(job, at) + charged);
-    if work < charged { heap.fault = Fault.InvalidState; return Value.Undefined; }
-    if !replace_spend(job, at, work - charged) { return Value.Undefined; }
+    if work < charged { heap.fault = Fault.InvalidState; return js_undefined(); }
+    if !replace_spend(job, at, work - charged) { return js_undefined(); }
     return import_text(heap, out);
 }
 
@@ -419,7 +419,7 @@ fn index_of(heap: Heap&, s: Value, t: Value, from: i64) -> i64, i64 {
 }
 fn replace_ask_method(job: Job&, at: i64, b: Builtin, search: Value) {
     job.frames[at].pc = replace_pc::Method;
-    get_any(job, b, search, Value.Symbol { s: well_known::Replace });
+    get_any(job, b, search, symbol_value(well_known::Replace));
 }
 fn replace_ask_text(job: Job&, at: i64) {
     job.frames[at].pc = replace_pc::Text;
@@ -503,7 +503,7 @@ fn replace_scan(job: Job&, at: i64, b: Builtin) -> bool {
     if is_callable(heap, f.callee) {
         if !replace_spend(job, at, str_len(heap, t)) { return true; }
         job.frames[at].index = p; job.frames[at].pc = replace_pc::Callback;
-        call_accessor(job, f.callee, Value.Undefined, [t, number(p), s]);
+        call_accessor(job, f.callee, js_undefined(), [t, number(p), s]);
         return true;
     }
     let r = replacement_text(job, at, f.callee, s, p, t, [], false, [], 0);
@@ -772,7 +772,7 @@ fn symbol_render_phase(job: Job&, at: i64) -> bool {
         symbol_pc::Capture => {
             let m = register(job, at, symbol_reg::Captures);
             if heap.fault != Fault.None || held < 1 || held > m { heap.fault = Fault.InvalidState; return true; }
-            if form_value(heap, job.operands[job.operands.len - 1]).is_undefined() { job.operands[job.operands.len - 1] = Value.Undefined; }
+            if form_value(heap, job.operands[job.operands.len - 1]).is_undefined() { job.operands[job.operands.len - 1] = js_undefined(); }
             else {
                 let ready, s = regexp_text(job, b);
                 if !ready || heap.fault != Fault.None || !replace_spend(job, at, str_len(heap, s)) || !push_operand(job, s) { return true; }
@@ -792,7 +792,7 @@ fn symbol_render_phase(job: Job&, at: i64) -> bool {
                 args.push(number(p)); args.push(f.input);
                 if !g.is_undefined() { args.push(g); }
                 job.frames[at].pc = symbol_pc::Callback;
-                call_accessor(job, f.callee, Value.Undefined, args);
+                call_accessor(job, f.callee, js_undefined(), args);
                 return false;
             }
             if !f.callee.is_string() { heap.fault = Fault.InvalidState; return true; }
@@ -809,7 +809,7 @@ fn symbol_render_phase(job: Job&, at: i64) -> bool {
         symbol_pc::Named => {
             let m = register(job, at, symbol_reg::Captures); let charged = register(job, at, symbol_reg::Charged);
             if heap.fault != Fault.None || held < m + 2 || charged < 0 { heap.fault = Fault.InvalidState; return true; }
-            if form_value(heap, job.operands[job.operands.len - 1]).is_undefined() { job.operands[job.operands.len - 1] = Value.Undefined; }
+            if form_value(heap, job.operands[job.operands.len - 1]).is_undefined() { job.operands[job.operands.len - 1] = js_undefined(); }
             else {
                 let ready, s = regexp_text(job, b);
                 if !ready || heap.fault != Fault.None || !replace_spend(job, at, str_len(heap, s)) || !push_operand(job, s) { return true; }

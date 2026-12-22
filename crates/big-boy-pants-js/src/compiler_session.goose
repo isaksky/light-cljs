@@ -39,7 +39,7 @@ struct Saved {
     image_rows: i64[4]             = [0; 4], image_bytes: i64 = 0,
     heap:       snapshot::Snapshot = snapshot::Snapshot {}, writes: source::Write[] = [],
     // compiled_ops: the job's run-time compiled instructions (Limits.code, light-cljs-856).
-    steps:   i64             = 0, compiled_ops: i64 = 0, args: source::Value[8] = [source::Value.Undefined; 8], frame: source::Frame = source::Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: source::Value.Undefined, receiver: source::Value.Undefined },
+    steps:   i64             = 0, compiled_ops: i64 = 0, args: source::Value[8] = [source::js_undefined(); 8], frame: source::Frame = source::Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: source::js_undefined(), receiver: source::js_undefined() },
     bridge:  bridge::Control = bridge::Control {}, sequence: i64 = 0, costs: i64[2] = [0; 2], protected: i64 = 0,
     storage: bool            = false, base: snapshot::Header = snapshot::Header {},
     // The job's generated-name scope (light-cljs-798): its prefix and the next
@@ -59,11 +59,11 @@ struct Saved {
     stack: u32 = 4294967295,
     // The job's promise jobs (light-cljs-790; source::Job.queue and the rest):
     // its suspended activations are rows of `heap`.
-    queue: source::Task[] = [], queue_head: i64 = 0, draining: bool = false, entry: source::Value = source::Value.Undefined, rejections: u32[] = [],
+    queue: source::Task[] = [], queue_head: i64 = 0, draining: bool = false, entry: source::Value = source::js_undefined(), rejections: u32[] = [],
     // The job's global lexical record (source::Job.lexicals, light-cljs-824),
     // a row of `heap`. A compiler job's scripts declare no bindings (their
     // global object is protected), so it is Undefined there today.
-    lexicals: source::Value = source::Value.Undefined,
+    lexicals: source::Value = source::js_undefined(),
     // The job's template objects by site (source::Job.templates,
     // light-cljs-862), rows of `heap`.
     templates: source::TemplateSite[] = [],
@@ -296,7 +296,7 @@ fn initialize(id: i64, code: source::Code&, heap: source::Heap&, callee: source:
         var fault: u8[>..] = []; source::describe_fault(fault, heap.code, job);
         format(report, "ERROR ", id, " preparation-", fault, " function=", job.fault_function, " pc=", pc, " emitted-span=", start, ":", end);
         var described: u8[>..] = []; if source::describe_uncaught(described, job) { format(report, " uncaught=", described); }
-        return source::Value.Undefined, false;
+        return source::js_undefined(), false;
     }
     return job.result, true;
 }
@@ -394,7 +394,7 @@ fn append(code: source::Code&, heap: source::Heap&, path: const u8[:], reason: u
 // carries as part of its code suffix and the worker's reset cuts away.
 fn leaf(id: i64, code: source::Code&, heap: source::Heap&, callee: source::Value, args: const source::Value[:], protected: i64, prefix: const u8[:], next: i64&, address: i64 = 0, timing: i64[4] = [0; 4]) -> source::Value, bool {
     let roots = source::get(heap, heap.global, source::text(heap, "__lightCompilerRoots")); var job = source::Job { heap: heap, protected_nodes: protected, root_receiver: roots, writable_code: code }; defer { source::retire(job); } scope(job, prefix, next); defer { next = job.gensym_next; }
-    source::start(job, callee, args); if source::run(job, -1) != tiny::Outcome.Complete { fail(id, heap, job, address, timing); return source::Value.Undefined, false; } drain_names(id, job, worker_serial < 0); return job.result, true;
+    source::start(job, callee, args); if source::run(job, -1) != tiny::Outcome.Complete { fail(id, heap, job, address, timing); return source::js_undefined(), false; } drain_names(id, job, worker_serial < 0); return job.result, true;
 }
 // The job's continuation, its stack detached into activation row `reuse`
 // (-1 for a new one): false, with heap.fault set and the job unchanged, when
@@ -617,7 +617,7 @@ fn execute(work: const Work&, directory: const u8[:], started: i64, setup: const
     // Rows below this are the image's and the definition's (a continuation
     // keeps its job's boundary).
     let owned = if mode == 1 || mode == 3 || mode == 4 || mode == 5 { saved.owned } else { heap.nodes.len };
-    var costs = saved.costs; var control = saved.bridge; var call = source::Value.Undefined; var function = source::Value.Undefined; var next = saved.gensym_next;
+    var costs = saved.costs; var control = saved.bridge; var call = source::js_undefined(); var function = source::js_undefined(); var next = saved.gensym_next;
     if mode == 0 { function = bindings[1].value; let importing = clock_ns();
         // A regex literal's program compiles into the job's code first
         // (light-cljs-935); one that does not compile refuses the call.
@@ -643,7 +643,7 @@ fn execute(work: const Work&, directory: const u8[:], started: i64, setup: const
             let closure = is_closure || thunks;
             control.cells = true;
             var placed: i64[>..] = [];
-            let ok = if closure { callable::encode(heap, base, function, bytes, publication, checkpoint, placed) } else { bridge::export_rows(heap, [function], graph, control, source::Value.Undefined, placed) && bridge::encode(graph, bytes, control) };
+            let ok = if closure { callable::encode(heap, base, function, bytes, publication, checkpoint, placed) } else { bridge::export_rows(heap, [function], graph, control, source::js_undefined(), placed) && bridge::encode(graph, bytes, control) };
             // The cells' states, whose objects of the publication have the
             // identities of their places in it (light-cljs-808).
             if ok && initial.len > 0 {
@@ -661,8 +661,8 @@ fn execute(work: const Work&, directory: const u8[:], started: i64, setup: const
     // The rows the job knows as cells or by identity: its continuation's, or
     // a start's definition, a publication (light-cljs-808).
     for r in saved.cell_rows { job.cell_rows.push(r); } job.claims = saved.claims;
-    if mode == 0 { source::install_publication(heap, job.cell_rows, base.nodes.len, owned - base.nodes.len, heap.values.len, heap.constants.len, source::definition_publication(work.definition), source::Value.Undefined); }
-    var imported = source::Value.Undefined; var import_ok = false; let installing = heap.nodes.len;
+    if mode == 0 { source::install_publication(heap, job.cell_rows, base.nodes.len, owned - base.nodes.len, heap.values.len, heap.constants.len, source::definition_publication(work.definition), source::js_undefined()); }
+    var imported = source::js_undefined(); var import_ok = false; let installing = heap.nodes.len;
     if mode == 1 && work.callable {
         let importing = clock_ns(); let value, ok = published(work.helper, saved.base, key, code, heap, job.cell_rows); imported = value; import_ok = ok; costs[1] += clock_ns() - importing;
     }
@@ -680,8 +680,8 @@ fn execute(work: const Work&, directory: const u8[:], started: i64, setup: const
         // Its finally blocks run under its limits; nothing is published.
         if mode == 4 || cancelled() { publish(Event { id: id, kind: 3, name: clean_up(job), address: address, timing: timing(work, started, sc) }); return; }
         if mode == 1 && !work.callable { let start = heap.nodes.len; let installing = clock_ns(); defer { worker_installs[1] += clock_ns() - installing; worker_installs[2] += 1; } control.cells = true; import_ok = bridge::decode(graph, work.helper, control) && source::import_publication(heap, job.cell_rows, graph, args, control, source::helper_publication(key)) && args.len == 1; if import_ok { imported = args[0]; } source::install_foreign(job, start); }
-        if mode == 5 { assert(source::deliver_effect(job, source::Value.Undefined)); }
-        else if !import_ok { source::deliver_effect(job, source::Value.Undefined, source::Fault.HostEffect); } else { source::put(heap, job.effect_args[0], job.effect_args[2], imported); assert(source::deliver_effect(job, imported)); }
+        if mode == 5 { assert(source::deliver_effect(job, source::js_undefined())); }
+        else if !import_ok { source::deliver_effect(job, source::js_undefined(), source::Fault.HostEffect); } else { source::put(heap, job.effect_args[0], job.effect_args[2], imported); assert(source::deliver_effect(job, imported)); }
     }
     // A delay wait (mode 5) took no helper, so its root reads go on at the same sequence.
     let execution_started = clock_ns(); var sequence = if mode == 0 { 0 } else if mode == 5 { saved.sequence } else { saved.sequence + 1 };
@@ -698,9 +698,9 @@ fn execute(work: const Work&, directory: const u8[:], started: i64, setup: const
         var delay: i64 = -1; var epoch: i64 = 0; var name: u8[>..] = [];
         if job.effect_kind == 10 && job.effect_count == 2 { delay = job.effect_args[0].num() as i64; epoch = job.effect_args[1].num() as i64; }
         else {
-            if job.effect_kind != 9 || job.effect_count != 3 { source::deliver_effect(job, source::Value.Undefined, source::Fault.NativeBoundary); continue; }
-            let v = job.effect_args[2]; if !v.is_string() { source::deliver_effect(job, source::Value.Undefined, source::Fault.TypeError); continue; }
-            for u in source::utf16(heap, v) { if u <= 32 || u > 127 { source::deliver_effect(job, source::Value.Undefined, source::Fault.NativeBoundary); break; } name.push(u as u8); } if !job.effect_pending { continue; }
+            if job.effect_kind != 9 || job.effect_count != 3 { source::deliver_effect(job, source::js_undefined(), source::Fault.NativeBoundary); continue; }
+            let v = job.effect_args[2]; if !v.is_string() { source::deliver_effect(job, source::js_undefined(), source::Fault.TypeError); continue; }
+            for u in source::utf16(heap, v) { if u <= 32 || u > 127 { source::deliver_effect(job, source::js_undefined(), source::Fault.NativeBoundary); break; } name.push(u as u8); } if !job.effect_pending { continue; }
         }
         if work.blocking {
             // Wait in place: the job's state stays in this thread program.
@@ -718,10 +718,10 @@ fn execute(work: const Work&, directory: const u8[:], started: i64, setup: const
             if !present { publish(Event { id: id, kind: 3, name: clean_up(job), address: address, timing: timing(work, started, sc) }); return; }
             barrier = answer.checkpoint;
             if answer.mode == -1 { return; }
-            if answer.mode == 5 { assert(source::deliver_effect(job, source::Value.Undefined)); continue; }
+            if answer.mode == 5 { assert(source::deliver_effect(job, source::js_undefined())); continue; }
             if answer.mode != 0 {
                 // A helper produced for this wait numbered in its own scope.
-                let importing = clock_ns(); var value = source::Value.Undefined; var ok = false; let start = heap.nodes.len;
+                let importing = clock_ns(); var value = source::js_undefined(); var ok = false; let start = heap.nodes.len;
                 if answer.mode == 1 && answer.callable {
                     // Installing a publication requires no live job. The
                     // suspended job holds only values into the append-only
@@ -734,7 +734,7 @@ fn execute(work: const Work&, directory: const u8[:], started: i64, setup: const
                     control.cells = true; ok = bridge::decode(graph, answer.helper, control) && source::import_publication(heap, job.cell_rows, graph, helper, control, source::helper_publication(answer.key)) && helper.len == 1; if ok { for h in helper { value = h; } }
                 }
                 costs[1] += clock_ns() - importing; source::install_foreign(job, start);
-                if !ok { source::deliver_effect(job, source::Value.Undefined, source::Fault.HostEffect); } else { source::put(heap, job.effect_args[0], job.effect_args[2], value); assert(source::deliver_effect(job, value)); }
+                if !ok { source::deliver_effect(job, source::js_undefined(), source::Fault.HostEffect); } else { source::put(heap, job.effect_args[0], job.effect_args[2], value); assert(source::deliver_effect(job, value)); }
                 sequence += 1; continue;
             }
             // Over the retention budget: save the continuation and end the job.
@@ -742,7 +742,7 @@ fn execute(work: const Work&, directory: const u8[:], started: i64, setup: const
         let counted = rows(work, heap, job, bindings, call);
         // A continuation's rows past the job's limits end it as any fault does.
         let state, saved_ok = save(job, rt, call, control, sequence, costs, checkpoint, source::reuse_row(saved.stack));
-        if !saved_ok { let fault = heap.fault; heap.fault = source::Fault.None; source::deliver_effect(job, source::Value.Undefined, fault); continue; }
+        if !saved_ok { let fault = heap.fault; heap.fault = source::Fault.None; source::deliver_effect(job, source::js_undefined(), fault); continue; }
         state.storage = saved.storage; state.base = saved.base; publish(Event { id: id, kind: 1, saved: copy(state), name: copy(name), steps: job.steps, metrics: str(sc.restore_ns, " ", clock_ns() - execution_started, " ", clock_ns() - worker_started, " ", storage(saved, heap, sc, 0), " ", mode), address: address, census: counted, timing: timing(work, started, sc), delay: delay, epoch: epoch }); return;
     }
     let exporting = clock_ns(); let execution_ns = exporting - execution_started; let result = job.result; let steps = job.steps; assert(source::retire(job)); reset(graph); bytes.clear();
@@ -800,8 +800,8 @@ fn serial_call(directory: const u8[:], id: i64, code: source::Code&, heap: sourc
         // The compiler answers before it sends anything else.
         let answer, unused = read_command(false); assert(answer.answer && answer.id == id && answer.sequence == sequence);
         let key = answer.key; let scoped = answer.prefix[..];
-        if key == -1 { assert(source::deliver_effect(job, source::Value.Undefined, source::Fault.HostEffect)); sequence += 1; continue; }
-        var reason: u8[>..] = []; let entry = append(code, heap, str(directory, "/definition-", answer.definition, ".js"), reason); if entry < 0 { print("ERROR ", id, " ", reason); flush_stdout(); return source::Value.Undefined; }
+        if key == -1 { assert(source::deliver_effect(job, source::js_undefined(), source::Fault.HostEffect)); sequence += 1; continue; }
+        var reason: u8[>..] = []; let entry = append(code, heap, str(directory, "/definition-", answer.definition, ".js"), reason); if entry < 0 { print("ERROR ", id, " ", reason); flush_stdout(); return source::js_undefined(); }
         var produced = helper_next(scoped); let factory, loaded = leaf(id, code, heap, source::closure(heap, entry, []), [], 0, scoped, produced); assert(loaded);
         let value, done = leaf(id, code, heap, factory, [rt], 0, scoped, produced); assert(done);
         source::put(heap, job.effect_args[0], job.effect_args[2], value); assert(source::deliver_effect(job, value));
@@ -822,7 +822,7 @@ fn serial(directory: const u8[:], code: source::Code&, heap: source::Heap&, rt: 
     loop {
         let command, call = read_command(false);
         if !command.call { if command.answer || command.id != 0 { print("FAULT 0 ", if command.answer { "input-uncorrelated" } else { command.fault[..] }); flush_stdout(); } break; }
-        let id = call.id; let started = clock_ns(); let key = call.key; let prefix = call.prefix[..]; var next = call.next; var function = source::Value.Undefined; var found = false;
+        let id = call.id; let started = clock_ns(); let key = call.key; let prefix = call.prefix[..]; var next = call.next; var function = source::js_undefined(); var found = false;
         for d in definitions { if d.key == key { function = d.function; found = true; break; } }
         if !found { var reason: u8[>..] = []; let entry = append(code, heap, str(directory, "/definition-", key, ".js"), reason); if entry < 0 { print("ERROR ", id, " ", reason); flush_stdout(); continue; }
             let factory, a = initialize(id, code, heap, source::closure(heap, entry, []), [], 0, prefix, next); if !a { continue; } let value, b = initialize(id, code, heap, factory, [rt], 0, prefix, next); if !b { continue; } function = value; definitions.push(SerialDefinition { key: key, function: function }); print("PREPARED ", id, " ", key); flush_stdout(); }

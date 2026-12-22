@@ -84,7 +84,7 @@ fn install(heap: source::Heap&, setup: i64) {
         // `hooked`: an object whose Symbol.toPrimitive is an accessor with
         // hookGet as its getter (to-primitive-getter.js).
         let hooked = source::allocate(heap, source::Node { kind: node_kind::Object }); let attrs = source::attr_configurable();
-        assert(source::define_own(heap, hooked.id(), source::Value.Symbol { s: well_known::ToPrimitive }, source::closure(heap, named_function(heap.code, "hookGet"), []), attrs, 1));
+        assert(source::define_own(heap, hooked.id(), source::symbol_value(well_known::ToPrimitive), source::closure(heap, named_function(heap.code, "hookGet"), []), attrs, 1));
         assert(source::define_own(heap, global, source::key_named(heap, "hooked"), hooked, source::attr_writable() | source::attr_configurable()));
     } else if setup == 5 {
         // `probe` on Number.prototype and String.prototype: an accessor of
@@ -103,7 +103,7 @@ fn install(heap: source::Heap&, setup: i64) {
         let attrs = source::attr_configurable();
         assert(source::define_own(heap, source::function_prototype_row(), source::key_named(heap, "prototype"), source::closure(heap, named_function(heap.code, "protoGet"), []), attrs, 1));
         let hooked = source::allocate(heap, source::Node { kind: node_kind::Object });
-        assert(source::define_own(heap, hooked.id(), source::Value.Symbol { s: well_known::HasInstance }, source::closure(heap, named_function(heap.code, "hookGet"), []), attrs, 1));
+        assert(source::define_own(heap, hooked.id(), source::symbol_value(well_known::HasInstance), source::closure(heap, named_function(heap.code, "hookGet"), []), attrs, 1));
         assert(source::define_own(heap, global, source::key_named(heap, "hooked"), hooked, source::attr_writable() | source::attr_configurable()));
     } else if setup == 8 {
         // bind's metadata targets (bound-metadata.js, light-cljs-852):
@@ -137,7 +137,7 @@ fn install(heap: source::Heap&, setup: i64) {
         // an ordinary object whose Symbol.iterator is an accessor with
         // hookGet as its getter.
         let hooked = source::allocate(heap, source::Node { kind: node_kind::Object });
-        assert(source::define_own(heap, hooked.id(), source::Value.Symbol { s: well_known::Iterator }, source::closure(heap, named_function(heap.code, "hookGet"), []), source::attr_configurable(), 1));
+        assert(source::define_own(heap, hooked.id(), source::symbol_value(well_known::Iterator), source::closure(heap, named_function(heap.code, "hookGet"), []), source::attr_configurable(), 1));
         assert(source::define_own(heap, global, source::key_named(heap, "hooked"), hooked, source::attr_writable() | source::attr_configurable()));
     } else {
         let k = source::key_named(heap, "reserved");
@@ -292,7 +292,7 @@ var sampled:     bool = false;
 var sweep_lanes: i64  = 1;
 fn renew(code: source::Code&, heap: source::Heap&, bindings: snapshot::Binding[>..]&, bytes: const u8[:], setup: i64) {
     assert(snapshot::reset(code, heap, bindings));
-    heap.pending = source::Value.Undefined; heap.proxy_method = -1; heap.proxy_at = source::Value.Undefined; heap.proxy_key = source::Value.Undefined;
+    heap.pending = source::js_undefined(); heap.proxy_method = -1; heap.proxy_at = source::js_undefined(); heap.proxy_key = source::js_undefined();
     heap.slack = source::Slack {}; heap.reclaim = false; heap.reclaims = 0;
     decode(code, bytes); assert(source::initialize(heap)); install(heap, setup);
 }
@@ -562,8 +562,8 @@ thread_fn wrong_row(probe: WrongRow) {
         6 => { assert(heap.constants.len < big); source::constant(heap, f, heap.constants.len - f.constants); },
         7 => { assert(heap.source_ranges.len < heap.nodes.len); source::source_range(heap, heap.source_ranges.len); },
         // A header whose run is past its unit table (only a corrupted row can say so).
-        8 => { heap.strings.push(source::Str { start: big as u32, len: 1, wide: true }); source::utf16(heap, source::Value.String { s: (heap.strings.len - 1) as u32 }); },
-        _ => { heap.strings.push(source::Str { start: heap.latin1.len as u32, len: 1, wide: false }); source::unit(heap, source::Value.String { s: (heap.strings.len - 1) as u32 }, 0); },
+        8 => { heap.strings.push(source::Str { start: big as u32, len: 1, wide: true }); source::utf16(heap, source::string_value((heap.strings.len - 1) as u32)); },
+        _ => { heap.strings.push(source::Str { start: heap.latin1.len as u32, len: 1, wide: false }); source::unit(heap, source::string_value((heap.strings.len - 1) as u32), 0); },
     }
 }
 // Strings are Latin-1 (one byte a unit) when every unit fits, else UTF-16,
@@ -622,7 +622,7 @@ thread_fn primitive_to_string_limits() {
     // TypeError that adds nothing.
     assert(source::binary_value(heap, opcode::Plus, source::boolean(true), source::nil()).num() == 1);
     strings = heap.strings.len;
-    assert(source::binary_value(heap, opcode::Plus, narrow, source::Value.Symbol { s: 0 }).is_undefined() && heap.fault == source::Fault.TypeError && heap.strings.len == strings);
+    assert(source::binary_value(heap, opcode::Plus, narrow, source::symbol_value(0)).is_undefined() && heap.fault == source::Fault.TypeError && heap.strings.len == strings);
     heap.fault = source::Fault.None;
     print("serial source VM: primitive ToString and mixed + take exactly their units; Latin-1 unless a string side is wide");
 }
@@ -643,7 +643,7 @@ thread_fn string_to_number_budget() {
     }
     heap.limits.work = heap.work + 1000;
     let x = source::numeric(heap, source::string(heap, [49 as u16, 0x0661])); assert(x != x && heap.fault == source::Fault.None);
-    let symbol = source::Value.Symbol { s: 0 };
+    let symbol = source::symbol_value(0);
     source::numeric(heap, symbol); assert(heap.fault == source::Fault.TypeError); heap.fault = source::Fault.None;
     assert(!source::binary_value(heap, opcode::LooseEq, symbol, source::number(1)).flag() && heap.fault == source::Fault.None);
     assert(source::binary_value(heap, opcode::LooseEq, narrow, source::number(31)).flag() && source::binary_value(heap, opcode::CompareGt, narrow, source::boolean(true)).flag());
@@ -662,20 +662,20 @@ thread_fn arguments_objects(bytes: u8[]) {
     var code = source::Code {}; decode(code, bytes);
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
     let length = source::key_named(heap, "length"); let callee = source::key_named(heap, "callee");
-    let fresh = source::new_arguments(heap, [source::number(7), source::number(8), source::number(9)], source::Value.Undefined, false);
+    let fresh = source::new_arguments(heap, [source::number(7), source::number(8), source::number(9)], source::js_undefined(), false);
     let rest = source::native_value(heap, 15, [fresh, source::number(1)]);
     assert(heap.fault == source::Fault.None && source::form_count(heap, rest) == 2 && source::form_nth(heap, rest, 0).num() == 8);
     // ToLength of a numeric string, NaN, a negative number, a fraction and
     // no `length` at all; a hole reads through the prototype as undefined.
-    let lengths: source::Value[5] = [source::text(heap, "1"), source::number(0.0 / 0.0), source::number(-3), source::number(2.5), source::Value.Undefined];
+    let lengths: source::Value[5] = [source::text(heap, "1"), source::number(0.0 / 0.0), source::number(-3), source::number(2.5), source::js_undefined()];
     let counts:  i64[5]           = [1, 0, 0, 2, 0];
     for v, i in lengths {
-        let a = source::new_arguments(heap, [source::number(7), source::number(8), source::number(9)], source::Value.Undefined, false);
+        let a = source::new_arguments(heap, [source::number(7), source::number(8), source::number(9)], source::js_undefined(), false);
         if v.is_undefined() { assert(source::delete_property(heap, a, length)); } else { assert(source::put(heap, a, length, v)); }
         let r = source::native_value(heap, 15, [a, source::number(0)]);
         assert(heap.fault == source::Fault.None && source::form_count(heap, r) == counts[i]);
     }
-    let holed = source::new_arguments(heap, [source::number(1), source::number(2)], source::Value.Undefined, false);
+    let holed = source::new_arguments(heap, [source::number(1), source::number(2)], source::js_undefined(), false);
     assert(source::delete_property(heap, holed, source::index_key(heap, 0)) && source::put(heap, holed, length, source::number(3)));
     // Only the suffix needs rows: one row left, a one-element suffix fits.
     let saved = heap.limits.values;
@@ -688,7 +688,7 @@ thread_fn arguments_objects(bytes: u8[]) {
     // Redefinitions: a non-writable element leaves the run, refuses writes
     // and keeps its value; `length` becomes non-enumerable-only; the unmapped
     // `callee` accessor is non-configurable.
-    let d = source::new_arguments(heap, [source::number(4), source::number(5)], source::Value.Undefined, false);
+    let d = source::new_arguments(heap, [source::number(4), source::number(5)], source::js_undefined(), false);
     let zero = source::index_key(heap, 0);
     assert(source::define_property(heap, d, zero, source::number(6), source::attr_enumerable() | source::attr_configurable()));
     assert(source::object_element(heap, d.id(), 0).is_hole() && source::get(heap, d, zero).num() == 6);
@@ -715,7 +715,7 @@ thread_fn arguments_objects(bytes: u8[]) {
 // snapshot validation of the links.
 fn mapped_arguments_links(heap: source::Heap&) {
     let zero = source::index_key(heap, 0); let one = source::index_key(heap, 1); let two = source::index_key(heap, 2); let length = source::key_named(heap, "length");
-    var params: source::Value[3] = [source::number(1), source::number(2), source::Value.Undefined];
+    var params: source::Value[3] = [source::number(1), source::number(2), source::js_undefined()];
     // Two arguments, three parameters: indices 0 and 1 are mapped, the third
     // parameter's cell is ordinary and holds its value.
     let a = source::new_mapped_arguments(heap, [source::number(1), source::number(2)], source::number(5), params[..]);
@@ -743,7 +743,7 @@ fn mapped_arguments_links(heap: source::Heap&) {
     // Snapshots refuse a moved cell whose key is not its index's text, and
     // one that keeps no key while its element is gone.
     let moved = source::node(heap, params[0].id()).namespace_value;
-    for wrong in [length, one, source::Value.Null] {
+    for wrong in [length, one, source::js_null()] {
         source::node_mut(heap, params[0].id()).namespace_value = wrong;
         assert(!image_valid_quiet(heap));
     }
@@ -763,7 +763,7 @@ fn mapped_arguments_links(heap: source::Heap&) {
     // A delete unmaps with the value it had; a non-configurable index is
     // not deleted and stays mapped.
     var q: source::Value[2] = [source::number(4), source::number(5)];
-    let b = source::new_mapped_arguments(heap, [source::number(4), source::number(5)], source::Value.Undefined, q[..]);
+    let b = source::new_mapped_arguments(heap, [source::number(4), source::number(5)], source::js_undefined(), q[..]);
     assert(source::put(heap, b, zero, source::number(9)) && source::delete_property(heap, b, zero) && source::mapped_cell_of(heap, b.id(), 0) == -1);
     assert(source::node(heap, q[0].id()).kind == node_kind::Binding && source::node(heap, q[0].id()).value.num() == 9 && source::get(heap, b, zero).is_undefined());
     assert(source::define_property(heap, b, one, source::number(5), source::attr_writable() | source::attr_enumerable()) && !source::delete_property(heap, b, one) && source::mapped_cell_of(heap, b.id(), 1) == q[1].id());
@@ -772,7 +772,7 @@ fn mapped_arguments_links(heap: source::Heap&) {
     // names another index.
     let map = source::node(heap, b.id()).namespace_value.id();
     let entry = source::slot(heap, source::node(heap, map).start + 1);
-    source::set_slot(heap, source::node(heap, map).start + 1, source::Value.Undefined);
+    source::set_slot(heap, source::node(heap, map).start + 1, source::js_undefined());
     assert(!image_valid_quiet(heap));
     source::set_slot(heap, source::node(heap, map).start + 1, entry);
     source::node_mut(heap, q[1].id()).length = 0;
@@ -781,10 +781,10 @@ fn mapped_arguments_links(heap: source::Heap&) {
     assert(image_valid(heap));
     // A map belongs to one arguments object: a second one naming it is
     // refused, so validation scans each map once.
-    let other = source::new_arguments(heap, [], source::Value.Undefined, true);
+    let other = source::new_arguments(heap, [], source::js_undefined(), true);
     source::node_mut(heap, other.id()).namespace_value = source::node(heap, b.id()).namespace_value;
     assert(!image_valid_quiet(heap));
-    source::node_mut(heap, other.id()).namespace_value = source::Value.Null;
+    source::node_mut(heap, other.id()).namespace_value = source::js_null();
     assert(image_valid(heap));
 }
 fn image_valid_quiet(heap: const source::Heap&) -> bool {
@@ -1220,7 +1220,7 @@ thread_fn reclaim_observed(bytes: u8[], logged: bool) {
     let entry = source::closure(heap, 0, []);
     var job = source::Job { heap: heap, logged_values: logged }; assert(source::start(job, entry, []));
     assert(source::run(job, -1) == tiny::Outcome.Complete && heap.reclaims >= 1);
-    var first = source::Value.Null;
+    var first = source::js_null();
     for w in job.writes { if first.is_null() && source::key_is(heap, w.key, "observed") { first = w.value; } }
     var text: u8[>..] = []; source::canonical(heap, first, text);
     assert(text[..] == (if logged { "utf16:[118,49]" } else { "undefined" }));
@@ -1242,7 +1242,7 @@ thread_fn mapped_reclaim_work_limit(bytes: u8[], dictionary: bool) {
     for i in 8 { assert(source::allocate(heap, source::Node { kind: node_kind::Object }).is_object()); }
     let kept = source::text(heap, "kept");
     var params: source::Value[2] = [source::number(1), source::number(2)];
-    let a = source::new_mapped_arguments(heap, [source::number(1), source::number(2)], source::Value.Undefined, params[..]);
+    let a = source::new_mapped_arguments(heap, [source::number(1), source::number(2)], source::js_undefined(), params[..]);
     let zero = source::index_key(heap, 0);
     assert(source::define_property(heap, a, zero, kept, source::attr_writable() | source::attr_configurable()) && source::object_element(heap, a.id(), 0).is_hole());
     if dictionary { assert(source::delete_property(heap, a, source::key_named(heap, "length")) && source::node(heap, a.id()).initialized); }
@@ -1554,7 +1554,7 @@ thread_fn join_limit(bytes: u8[], wide: i64, mode: i64) {
     var separator_units: u16[>..] = []; for i in 50 { separator_units.push(if wide == 1 && i == 0 { 8364 } else { 45 }); }
     let narrow = source::text(heap, narrow_units); let other = source::string(heap, wide_units); let separator = source::string(heap, separator_units);
     let a = source::allocate(heap, source::Node { kind: node_kind::Array });
-    let elements: source::Value[5] = [narrow, other, narrow, source::Value.Null, narrow];
+    let elements: source::Value[5] = [narrow, other, narrow, source::js_null(), narrow];
     for v, i in elements { assert(source::set_element(heap, a, i, v)); }
     // The joined units, as the join builds them.
     var expected: u16[>..] = [];
@@ -1937,9 +1937,9 @@ fn date_form_values() {
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
     var job = source::Job { heap: heap };
     let nan: f64 = 0.0 / 0.0;
-    let a = source::new_date(job, 1506098258091.0, source::Value.Undefined); let b = source::new_date(job, 1506098258091.0, source::Value.Undefined);
-    let c = source::new_date(job, 0.0, source::Value.Undefined); let n = source::new_date(job, nan, source::Value.Undefined); let m = source::new_date(job, nan, source::Value.Undefined);
-    let early = source::new_date(job, -62198755200000.0, source::Value.Undefined);
+    let a = source::new_date(job, 1506098258091.0, source::js_undefined()); let b = source::new_date(job, 1506098258091.0, source::js_undefined());
+    let c = source::new_date(job, 0.0, source::js_undefined()); let n = source::new_date(job, nan, source::js_undefined()); let m = source::new_date(job, nan, source::js_undefined());
+    let early = source::new_date(job, -62198755200000.0, source::js_undefined());
     assert(heap.fault == source::Fault.None);
     assert(source::form_equal(heap, a, b) && !source::form_equal(heap, a, c) && source::form_equal(heap, n, n) && !source::form_equal(heap, n, m));
     assert(!source::form_equal(heap, a, source::number(1506098258091.0)) && !source::form_equal(heap, source::number(1506098258091.0), a));
@@ -2285,11 +2285,11 @@ thread_fn realm_model(bytes: u8[]) {
     assert(source::key_is(heap, source::get(heap, inc, source::text(heap, "name")), "inc") && source::key_is(heap, source::get(heap, heap.call_method, source::text(heap, "name")), "call"));
     let symbol = source::get(heap, heap.global, source::text(heap, "Symbol"));
     let iterator = source::get(heap, symbol, source::text(heap, "iterator"));
-    assert(heap.fault == source::Fault.None && iterator.is_symbol() && source::valid(heap, iterator) && source::equal(heap, iterator, source::Value.Symbol { s: 0 }));
+    assert(heap.fault == source::Fault.None && iterator.is_symbol() && source::valid(heap, iterator) && source::equal(heap, iterator, source::symbol_value(0)));
     var text: u8[>..] = []; source::canonical(heap, iterator, text); assert(text[..] == "symbol");
     // A pending name (`filter` was one until light-cljs-908).
     source::get(heap, a, source::text(heap, "toLocaleString")); assert(heap.fault == source::Fault.UnsupportedOperand);
-    heap.fault = source::Fault.None; assert(source::key_is(heap, heap.pending, "toLocaleString")); heap.pending = source::Value.Undefined;
+    heap.fault = source::Fault.None; assert(source::key_is(heap, heap.pending, "toLocaleString")); heap.pending = source::js_undefined();
     assert(source::has_property(heap, a, key(heap, "toLocaleString")) && source::has_property(heap, a, key(heap, "filter")) && !source::has_property(heap, o, key(heap, "filter")));
     // map and forEach are real built-ins (light-cljs-789), with length 1.
     let map = source::get(heap, a, source::text(heap, "map")); let for_each = source::get(heap, a, source::text(heap, "forEach"));
@@ -2332,7 +2332,7 @@ thread_fn to_object_opcode(which: i64) {
     synthetic.valid = true;
     var code = source::Code {}; let f = source::append_code(code, synthetic);
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
-    let input = match which { 0 => source::text(heap, "ab"), 1 => source::number(5), 2 => source::object(source::global_row()), _ => source::Value.Null };
+    let input = match which { 0 => source::text(heap, "ab"), 1 => source::number(5), 2 => source::object(source::global_row()), _ => source::js_null() };
     var job = source::Job { heap: heap }; assert(source::start(job, source::closure(heap, f, []), [input]));
     let outcome = source::run(job, -1);
     if which == 3 {
@@ -2364,7 +2364,7 @@ thread_fn environment_opcodes(cell: bool, which: i64) {
     let input: source::Value = match which {
         0 => source::allocate(heap, source::Node { kind: node_kind::Binding }), 1 => source::object(source::global_row()), 2 => source::object(source::array_prototype_row()),
         3 => source::object(source::function_prototype_row()), 4 => source::object(source::wrapper_prototype_row(1)), 5 => source::text(heap, "ab"), 6 => source::number(5),
-        7 => source::Value.Null, _ => source::Value.Symbol { s: well_known::Unscopables },
+        7 => source::js_null(), _ => source::symbol_value(well_known::Unscopables),
     };
     var job = source::Job { heap: heap }; assert(source::start(job, source::closure(heap, f, []), [input]));
     assert(source::run(job, -1) == tiny::Outcome.Complete);
@@ -2427,9 +2427,9 @@ thread_fn property_model() {
     var order: source::Value[>..] = []; assert(source::own_keys(heap, d, order) && order.len == 3 && source::key_is(heap, order[0], "a") && source::key_is(heap, order[1], "c") && source::key_is(heap, order[2], "e"));
     // Own-key order: array indices ascending, then strings in creation
     // order, then symbols in creation order.
-    let mixed = source::allocate(heap, source::Node { kind: node_kind::Object }); let iterator: source::Value = source::Value.Symbol { s: 0 };
+    let mixed = source::allocate(heap, source::Node { kind: node_kind::Object }); let iterator: source::Value = source::symbol_value(0);
     for name in [source::text(heap, "b"), source::text(heap, "10"), source::text(heap, "a")] { assert(source::put(heap, mixed, name, source::number(1))); }
-    assert(source::define_own(heap, mixed.id(), iterator, source::number(1), source::attrs_data()) && source::define_own(heap, mixed.id(), source::Value.Symbol { s: 2 }, source::number(2), source::attrs_data()));
+    assert(source::define_own(heap, mixed.id(), iterator, source::number(1), source::attrs_data()) && source::define_own(heap, mixed.id(), source::symbol_value(2), source::number(2), source::attrs_data()));
     for name in [source::text(heap, "2"), source::text(heap, "4294967295"), source::text(heap, "c"), source::text(heap, "01")] { assert(source::put(heap, mixed, name, source::number(1))); }
     var all: source::Value[>..] = []; assert(source::own_keys(heap, mixed, all) && all.len == 9);
     let expected = ["2", "10", "b", "a", "4294967295", "c", "01"];
@@ -2515,16 +2515,16 @@ thread_fn named_model() {
     // names are absent; its @@iterator is `values` (light-cljs-844) and its
     // @@unscopables the realm's null-prototype object (light-cljs-855).
     source::get(heap, b, source::text(heap, "toLocaleString")); assert(heap.fault == source::Fault.UnsupportedOperand); heap.fault = source::Fault.None;
-    let unscopables = source::get(heap, b, source::Value.Symbol { s: well_known::Unscopables });
+    let unscopables = source::get(heap, b, source::symbol_value(well_known::Unscopables));
     assert(heap.fault == source::Fault.None && unscopables == source::object(source::array_unscopables_row()) && source::prototype(heap, unscopables.id()).is_null());
     assert(source::get(heap, unscopables, source::text(heap, "flatMap")) == source::boolean(true) && source::get(heap, unscopables, source::text(heap, "push")).is_undefined());
-    let u = source::own_entry(heap, source::object(source::array_prototype_row()), source::Value.Symbol { s: well_known::Unscopables });
+    let u = source::own_entry(heap, source::object(source::array_prototype_row()), source::symbol_value(well_known::Unscopables));
     assert(u.found && u.attrs == source::attr_configurable());
     // Its names are JavaScript's to change: the realm stays valid after a
     // delete and an addition (snapshot validation).
     assert(source::delete_property(heap, unscopables, key(heap, "values")) && source::put(heap, unscopables, source::text(heap, "extra"), source::number(1)) && heap.fault == source::Fault.None);
     assert(source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method));
-    assert(source::get(heap, b, source::Value.Symbol { s: well_known::Iterator }) == source::get(heap, b, source::text(heap, "values")) && heap.fault == source::Fault.None);
+    assert(source::get(heap, b, source::symbol_value(well_known::Iterator)) == source::get(heap, b, source::text(heap, "values")) && heap.fault == source::Fault.None);
     assert(source::get(heap, b, source::text(heap, "other")).is_undefined() && heap.fault == source::Fault.None);
     // A closure (light-cljs-806): `length` and `name` come from its code row
     // and are configurable only; while lazy, reads, `in` and key listing
@@ -3106,7 +3106,7 @@ thread_fn runtime_boundary(bytes: u8[]) {
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
     let entry = source::closure(heap, 0, []); var factory_job = source::Job { heap: heap }; assert(source::start(factory_job, entry, []));
     assert(source::run(factory_job, -1) == tiny::Outcome.Complete);
-    var job = source::Job { heap: heap }; assert(source::start(job, factory_job.result, [source::Value.Undefined]));
+    var job = source::Job { heap: heap }; assert(source::start(job, factory_job.result, [source::js_undefined()]));
     assert(source::run(job, -1) == tiny::Outcome.Complete);
     assert(source::form_kind(heap, job.result) == node_kind::Vector && source::form_count(heap, job.result) == 2);
     assert(source::form_nth(heap, job.result, 0).num() == 2 && source::form_nth(heap, job.result, 1).num() == 3);
@@ -3198,7 +3198,7 @@ thread_fn string_large(bytes: u8[]) {
     var arguments: source::Value[>..] = [];
     for i in 65536 { arguments.push(source::number(i)); }
     var job = source::Job { heap: heap, registered: true }; heap.live_jobs += 1;
-    source::native_start(job, source::Builtin.StringFromCharCode, source::Value.Undefined, arguments, 0);
+    source::native_start(job, source::Builtin.StringFromCharCode, source::js_undefined(), arguments, 0);
     assert(source::run(job, -1) == tiny::Outcome.Complete && source::str_len(heap, job.result) == 65536);
     for i in 65536 { assert(source::unit(heap, job.result, i) == i); }
     assert(source::retire(job));
@@ -3255,7 +3255,7 @@ thread_fn string_saving(bytes: u8[], locale_lists: bool) {
                     StringMethod m => {
                         if m.which == source::Builtin.StringPrototypeSplit && x.f.pc == string_pc::SplitScan {
                             var broken = copy(image);
-                            broken.values[a.values + a.locals + x.f.operand_base] = source::Value.Undefined;
+                            broken.values[a.values + a.locals + x.f.operand_base] = source::js_undefined();
                             var why = snapshot::Control {}; assert(!snapshot::validate(broken, why) && why.error == snapshot::Error.Link);
                         }
                         if (m.which == source::Builtin.StringPrototypeSplit || source::string_pad(m.which) || source::string_locale_case(m.which)) && i + 1 == a.frame_count {

@@ -10,16 +10,16 @@ namespace source;
 // The array and all protocol methods remain mutable. Re-read them at each
 // entry, before folding a chunk or fetching an item after a callback.
 struct ChunkKeys {
-    chunk_type: Value = Value.Empty, cons_type: Value = Value.Empty, chunk_class: Value = Value.Empty,
-    cons_class: Value = Value.Empty, comparisons: Value = Value.Empty, count: Value = Value.Empty,
-    nth:        Value = Value.Empty, drop: Value = Value.Empty, first: Value = Value.Empty,
-    rest:       Value = Value.Empty, next: Value = Value.Empty, sum: Value = Value.Empty,
-    difference: Value = Value.Empty, product: Value = Value.Empty, quotient: Value = Value.Empty,
-    off:        Value = Value.Empty, end: Value = Value.Empty, step: Value = Value.Empty,
-    hash:       Value = Value.Empty, chunk: Value = Value.Empty, more: Value = Value.Empty,
-    seq_key:    Value = Value.Empty, next_key: Value = Value.Empty, first_key: Value = Value.Empty,
-    rest_key:   Value = Value.Empty, nth_key: Value = Value.Empty, count_key: Value = Value.Empty,
-    drop_key:   Value = Value.Empty,
+    chunk_type: Value = js_hole(), cons_type: Value = js_hole(), chunk_class: Value = js_hole(),
+    cons_class: Value = js_hole(), comparisons: Value = js_hole(), count: Value = js_hole(),
+    nth:        Value = js_hole(), drop: Value = js_hole(), first: Value = js_hole(),
+    rest:       Value = js_hole(), next: Value = js_hole(), sum: Value = js_hole(),
+    difference: Value = js_hole(), product: Value = js_hole(), quotient: Value = js_hole(),
+    off:        Value = js_hole(), end: Value = js_hole(), step: Value = js_hole(),
+    hash:       Value = js_hole(), chunk: Value = js_hole(), more: Value = js_hole(),
+    seq_key:    Value = js_hole(), next_key: Value = js_hole(), first_key: Value = js_hole(),
+    rest_key:   Value = js_hole(), nth_key: Value = js_hole(), count_key: Value = js_hole(),
+    drop_key:   Value = js_hole(),
 }
 fn chunk_keys(h: Heap&, t: Value) -> ChunkKeys {
     return ChunkKeys {
@@ -48,17 +48,17 @@ fn chunk_method(h: Heap&, obj: Value, key: Value, method: Value) -> bool {
 fn chunk_item(h: Heap&, args: const Value[:]) -> Value {
     let k .= h.intrinsic_keys; let c .= k.chunks;
     if args.len != 3 || !args[1].is_undefined() || !args[0].is_object() ||
-        data_slot(h, k.slot_first, k.on) != boolean(true) || data_slot(h, c.comparisons, k.on) != boolean(true) { return Value.Empty; }
+        data_slot(h, k.slot_first, k.on) != boolean(true) || data_slot(h, c.comparisons, k.on) != boolean(true) { return js_hole(); }
     let v = args[0]; let i = number_index(args[2]);
     if i < 0 || !export_object(h, v) || data_slot(h, v, k.kind) != number(runtime_class::Chunk) ||
-        !chunk_method(h, v, c.nth_key, c.nth) { return Value.Empty; }
+        !chunk_method(h, v, c.nth_key, c.nth) { return js_hole(); }
     let start = number_index(data_slot(h, v, c.off)); let end = number_index(data_slot(h, v, c.end));
     let step = data_slot(h, v, c.step);
     let items = data_slot(h, v, k.array);
-    if start < 0 || start + i >= end || (items.is_hole() || items.is_undefined()) { return Value.Empty; }
+    if start < 0 || start + i >= end || (items.is_hole() || items.is_undefined()) { return js_hole(); }
     if step.is_null() { return dense_slot(h, items, start + i); }
     let first = data_slot(h, v, k.descriptors.first);
-    if !first.is_number() || !step.is_number() { return Value.Empty; }
+    if !first.is_number() || !step.is_number() { return js_hole(); }
     return number(first.num() + args[2].num() * step.num());
 }
 
@@ -84,19 +84,19 @@ fn chunk_prototype(h: Heap&, ctor: Value, proto: Value, fields: const Value[:]) 
 // invoked on a miss, even one discovered at the last element.
 fn reduce_chunk(h: Heap&, args: const Value[:]) -> Value {
     let k .= h.intrinsic_keys; let c .= k.chunks;
-    if args.len != 3 || !args[1].is_object() || !args[2].is_number() { return Value.Empty; }
+    if args.len != 3 || !args[1].is_object() || !args[2].is_number() { return js_hole(); }
     let current = args[0]; let step = args[1];
     if (step != c.sum && step != c.difference && step != c.product && step != c.quotient) ||
         !export_object(h, current) || prototype(h, current.id()) != c.cons_class ||
         data_slot(h, current, k.kind) != number(runtime_class::ChunkedCons) ||
-        data_slot(h, k.slot_first, k.on) != boolean(true) || data_slot(h, c.comparisons, k.on) != boolean(true) { return Value.Empty; }
+        data_slot(h, k.slot_first, k.on) != boolean(true) || data_slot(h, c.comparisons, k.on) != boolean(true) { return js_hole(); }
     let chunk = data_slot(h, current, c.chunk);
     if !export_object(h, chunk) || prototype(h, chunk.id()) != c.chunk_class ||
-        data_slot(h, chunk, k.kind) != number(runtime_class::Chunk) || !data_slot(h, chunk, c.step).is_null() { return Value.Empty; }
+        data_slot(h, chunk, k.kind) != number(runtime_class::Chunk) || !data_slot(h, chunk, c.step).is_null() { return js_hole(); }
     let items = data_slot(h, chunk, k.array);
     let start = number_index(data_slot(h, chunk, c.off)); let end = number_index(data_slot(h, chunk, c.end));
     if start < 0 || end <= start + 1 || end - start > 64 || !items.is_object() ||
-        data_slot(h, chunk, k.descriptors.first).is_hole() || data_slot(h, current, c.more).is_hole() { return Value.Empty; }
+        data_slot(h, chunk, k.descriptors.first).is_hole() || data_slot(h, current, c.more).is_hole() { return js_hole(); }
     if !chunk_method(h, current, c.next_key, c.next) || data_slot(h, current, c.rest_key) != c.rest ||
         data_slot(h, chunk, c.count_key) != c.count || data_slot(h, chunk, c.drop_key) != c.drop ||
         !chunk_method(h, c.cons_class, c.first_key, c.first) || !chunk_method(h, c.cons_class, c.next_key, c.next) ||
@@ -106,11 +106,11 @@ fn reduce_chunk(h: Heap&, args: const Value[:]) -> Value {
         data_slot(h, c.chunk_class, c.nth_key) != c.nth || data_slot(h, c.chunk_class, c.count_key) != c.count ||
         data_slot(h, c.chunk_class, c.drop_key) != c.drop || !can_stamp(h) ||
         !chunk_prototype(h, c.chunk_type, c.chunk_class, [k.array, c.off, c.end, k.descriptors.first, c.step]) ||
-        !chunk_prototype(h, c.cons_type, c.cons_class, [c.chunk, c.more, c.hash]) { return Value.Empty; }
+        !chunk_prototype(h, c.cons_type, c.cons_class, [c.chunk, c.more, c.hash]) { return js_hole(); }
     var result = args[2].num();
     for i in (start + 1)..end {
         let item = dense_slot(h, items, i);
-        if !item.is_number() { return Value.Empty; }
+        if !item.is_number() { return js_hole(); }
         if step == c.sum { result += item.num(); }
         else if step == c.difference { result -= item.num(); }
         else if step == c.product { result *= item.num(); }

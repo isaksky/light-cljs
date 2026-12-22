@@ -146,7 +146,7 @@ fn start_statics(job: Job&, b: Builtin, receiver: Value, args: const Value[:], b
 // above it count): its row.
 fn statics_frame(job: Job&, b: Builtin, base: i64, pc: i64, input: Value, output: Value) -> i64 {
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: pc, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: Value.Undefined, input: input, output: output, native: Native.Statics { which: b } });
+    job.frames.push(Frame { function: -1, pc: pc, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: js_undefined(), input: input, output: output, native: Native.Statics { which: b } });
     return job.frames.len - 1;
 }
 // Deliver result r of a built-in that started no frame.
@@ -155,15 +155,15 @@ fn statics_plain(job: Job&, base: i64, r: Value) { if job.heap.fault == Fault.No
 // [[GetOwnProperty]]); its result arrives at the frame below.
 fn push_proxy(job: Job&, method: i64, p: Value, k: Value) {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return; }
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: job.operands.len, callee: Value.Undefined, receiver: Value.Undefined, input: p, output: k, native: Native.Proxy { method: method as u8 } });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: job.operands.len, callee: js_undefined(), receiver: js_undefined(), input: p, output: k, native: Native.Proxy { method: method as u8 } });
 }
 // A key list of object o's own keys (symbols included), or Undefined with a
 // fault. A proxy's are not listed here.
 fn own_key_list(job: Job&, o: Value) -> Value {
     let heap .= job.heap;
-    if !listable(job, o) { return Value.Undefined; }
+    if !listable(job, o) { return js_undefined(); }
     var keys: OwnKey[>..] = [];
-    if !own_property_keys(heap, o, keys) { return Value.Undefined; }
+    if !own_property_keys(heap, o, keys) { return js_undefined(); }
     return key_list(heap, o, keys, true);
 }
 // Append v to array a (a job row the frame built).
@@ -180,7 +180,7 @@ fn start_keys(job: Job&, b: Builtin, v: Value, base: i64) {
     if heap.fault != Fault.None { return; }
     if is_proxy(heap, o) {
         let at = statics_frame(job, b, base, statics_pc::List, o, result);
-        push_proxy(job, proxy_method::OwnPropertyKeys, o, Value.Undefined);
+        push_proxy(job, proxy_method::OwnPropertyKeys, o, js_undefined());
         return;
     }
     let list = own_key_list(job, o);
@@ -196,9 +196,9 @@ fn names_of(job: Job&, b: Builtin, list: Value, a: Value) -> Value {
     for i in node(heap, l).key_count {
         let k = property_row(heap, node(heap, l).keys + i).key;
         if b == Builtin.ObjectGetOwnPropertyNames && !k.is_string() || b == Builtin.ObjectGetOwnPropertySymbols && !k.is_symbol() { continue; }
-        if !push_element(heap, a, k) { return Value.Undefined; }
+        if !push_element(heap, a, k) { return js_undefined(); }
     }
-    return if heap.fault == Fault.None { a } else { Value.Undefined };
+    return if heap.fault == Fault.None { a } else { js_undefined() };
 }
 // The walk of the frame at `at` from its next key: each key's
 // [[GetOwnProperty]], then the built-in's use of it. Returns when the frame
@@ -307,12 +307,12 @@ fn proxy_descriptor(job: Job&, at: i64, b: Builtin, d: Value) {
 // [[GetOwnProperty]] result): its fields in the specification's order.
 fn descriptor_fields_object(heap: Heap&, d: Value) -> Value {
     let o = allocate(heap, Node { kind: node_kind::Object });
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let order: i64[6] = [field::Value, field::Writable, field::Get, field::Set, field::Enumerable, field::Configurable];
     for f in order {
         let v, has = field_of(heap, d, f);
-        if heap.fault != Fault.None { return Value.Undefined; }
-        if has && !realm_value(heap, o.id(), FIELD_NAMES[f].text, v, attrs_data()) { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
+        if has && !realm_value(heap, o.id(), FIELD_NAMES[f].text, v, attrs_data()) { return js_undefined(); }
     }
     return o;
 }
@@ -326,7 +326,7 @@ fn start_assign(job: Job&, args: const Value[:], base: i64) {
     let sources = allocate(heap, Node { kind: node_kind::Array });
     if heap.fault != Fault.None { return; }
     for v, i in args[1..] { if !set_element(heap, sources, i, v) { return; } }
-    let at = statics_frame(job, Builtin.ObjectAssign, base, statics_pc::Walk, Value.Undefined, target);
+    let at = statics_frame(job, Builtin.ObjectAssign, base, statics_pc::Walk, js_undefined(), target);
     job.frames[at].receiver = sources;
     if next_source(job, at) { walk_keys(job, at, Builtin.ObjectAssign); }
 }
@@ -345,7 +345,7 @@ fn next_source(job: Job&, at: i64) -> bool {
         let from = to_object(job, v);
         if heap.fault != Fault.None || !listable(job, from) { return false; }
         job.frames[at].input = from; job.frames[at].index = 0;
-        if is_proxy(heap, from) { job.frames[at].callee = Value.Undefined; job.frames[at].pc = statics_pc::List; push_proxy(job, proxy_method::OwnPropertyKeys, from, Value.Undefined); return false; }
+        if is_proxy(heap, from) { job.frames[at].callee = js_undefined(); job.frames[at].pc = statics_pc::List; push_proxy(job, proxy_method::OwnPropertyKeys, from, js_undefined()); return false; }
         let list = own_key_list(job, from);
         if heap.fault != Fault.None { return false; }
         job.frames[at].callee = list;
@@ -363,7 +363,7 @@ fn start_iteration(job: Job&, b: Builtin, args: const Value[:], base: i64) {
     let result = allocate(heap, if b == Builtin.ObjectGroupBy { Node { kind: node_kind::Object, parent_link: NodeLink.Null } } else { Node { kind: node_kind::Object } });
     if heap.fault != Fault.None { return; }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
-    let at = statics_frame(job, b, base, statics_pc::Iterable, Value.Undefined, result);
+    let at = statics_frame(job, b, base, statics_pc::Iterable, js_undefined(), result);
     if b == Builtin.ObjectGroupBy { job.frames[at].receiver = callback; }
     // GetIterator runs from the frame's first step (pc Iterable), which
     // takes the iterable from its operands.
@@ -379,7 +379,7 @@ fn begin_iteration(job: Job&, at: i64, items: Value) {
 fn record_field(job: Job&, record: Value, name: const u8[:]) -> Value {
     let heap .= job.heap;
     let k = key_named(heap, name);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let v, found = own_property(heap, record, k);
     if !found && heap.fault == Fault.None { heap.fault = Fault.InvalidState; }
     return v;
@@ -392,7 +392,7 @@ fn iterate(job: Job&, at: i64) {
     if heap.fault != Fault.None { return; }
     // IteratorNext's Call: a `next` that is not callable is a TypeError.
     if !is_callable(heap, next) { type_error(job, "iterator next is not a function"); return; }
-    job.frames[at].pc = statics_pc::Step; job.frames[at].input = Value.Undefined;
+    job.frames[at].pc = statics_pc::Step; job.frames[at].input = js_undefined();
     call_accessor(job, next, it, []);
 }
 // Read field `name` of object o for the frame at `at`: a getter runs above
@@ -400,10 +400,10 @@ fn iterate(job: Job&, at: i64) {
 fn read_field(job: Job&, at: i64, b: Builtin, o: Value, name: const u8[:], pc: i64) -> bool, Value {
     let heap .= job.heap;
     let k = key_named(heap, name);
-    if heap.fault != Fault.None { return false, Value.Undefined; }
+    if heap.fault != Fault.None { return false, js_undefined(); }
     let v, getter = read(heap, o, k);
-    if heap.fault != Fault.None { return false, Value.Undefined; }
-    if getter.is_object() { job.frames[at].pc = pc; run_getter(job, b, getter, o); return false, Value.Undefined; }
+    if heap.fault != Fault.None { return false, js_undefined(); }
+    if getter.is_object() { job.frames[at].pc = pc; run_getter(job, b, getter, o); return false, js_undefined(); }
     return true, v;
 }
 // `next`'s result r arrived: it must be an object; then its `done`.
@@ -439,7 +439,7 @@ fn take_item(job: Job&, at: i64, b: Builtin, v: Value) {
         let k = job.frames[at].index;
         job.frames[at].pc = statics_pc::Group;
         let f64k: f64 = k;
-        call_accessor(job, job.frames[at].receiver, Value.Undefined, [v, number(f64k)]);
+        call_accessor(job, job.frames[at].receiver, js_undefined(), [v, number(f64k)]);
         return;
     }
     if !v.is_object() { type_error(job, "iterator value is not an entry object"); return; }
@@ -456,7 +456,7 @@ fn take_first(job: Job&, at: i64, b: Builtin, k: Value) {
 fn take_second(job: Job&, at: i64, b: Builtin, v: Value) {
     let heap .= job.heap;
     let k = job.frames[at].receiver;
-    job.frames[at].input = v; job.frames[at].receiver = Value.Undefined;
+    job.frames[at].input = v; job.frames[at].receiver = js_undefined();
     if convertible(heap, k) { job.frames[at].pc = statics_pc::Key; push_operand(job, k); start_convert(job, Hint.String, false, 1, 1); return; }
     take_key(job, at, b, k);
 }
@@ -525,7 +525,7 @@ fn start_keyed(job: Job&, b: Builtin, receiver: Value, args: const Value[:], bas
     if b == Builtin.ReflectHas && !o.is_object() { type_error(job, "Reflect.has: the target is not an object"); return; }
     if b == Builtin.ObjectHasOwn && o.tag() <= value_tag::Null { type_error(job, "cannot convert to object"); return; }
     if convertible(heap, kv) {
-        let at = statics_frame(job, b, base, statics_pc::Key, o, Value.Undefined);
+        let at = statics_frame(job, b, base, statics_pc::Key, o, js_undefined());
         push_operand(job, kv); start_convert(job, Hint.String, false, 1, 1);
         return;
     }
@@ -538,7 +538,7 @@ fn start_keyed(job: Job&, b: Builtin, receiver: Value, args: const Value[:], bas
         let found = has_own(job, b, o, k);
         statics_plain(job, base, boolean(found)); return;
     }
-    let at = statics_frame(job, b, base, statics_pc::Key, o, Value.Undefined);
+    let at = statics_frame(job, b, base, statics_pc::Key, o, js_undefined());
     keyed(job, at, b, k);
 }
 // The keyed built-in's answer for interned key k.
@@ -584,7 +584,7 @@ fn start_reflect(job: Job&, b: Builtin, args: const Value[:], base: i64) {
     if !o.is_object() { type_error(job, if set { "Reflect.set: the target is not an object" } else { "Reflect.get: the target is not an object" }); return; }
     let given: i64 = if set { 3 } else { 2 };
     let receiver = if args.len > given { args[given] } else { o };
-    let at = statics_frame(job, b, base, statics_pc::Key, o, if set { arg(args, 2) } else { Value.Undefined });
+    let at = statics_frame(job, b, base, statics_pc::Key, o, if set { arg(args, 2) } else { js_undefined() });
     job.frames[at].receiver = receiver;
     if convertible(heap, kv) { push_operand(job, kv); start_convert(job, Hint.String, false, 1, 1); return; }
     let k = property_key(job, b, kv);
@@ -609,7 +609,7 @@ fn reflect_access(job: Job&, at: i64, b: Builtin, k: Value) {
         return;
     }
     let value = frame.output;
-    var setter = Value.Undefined; var ok = false;
+    var setter = js_undefined(); var ok = false;
     if receiver == o {
         if !writable(job, o.id()) && !shared_regexp(heap, o.id()) { image_write(job, k); return; }
         prepare_function(job, o, k, true);
@@ -670,14 +670,14 @@ fn start_tag(job: Job&, receiver: Value, base: i64) {
     // The getter's this is ToObject(this).
     let o = to_object(job, receiver);
     if heap.fault != Fault.None { return; }
-    let at = statics_frame(job, Builtin.ObjectPrototypeToString, base, statics_pc::Tag, receiver, Value.Undefined);
+    let at = statics_frame(job, Builtin.ObjectPrototypeToString, base, statics_pc::Tag, receiver, js_undefined());
     run_getter(job, Builtin.ObjectPrototypeToString, getter, o);
 }
 // Object.prototype.toLocaleString: Invoke(this, "toString").
 fn start_locale(job: Job&, receiver: Value, base: i64) {
     let heap .= job.heap; let b = Builtin.ObjectPrototypeToLocaleString;
     if receiver.tag() <= value_tag::Null { type_error(job, "cannot convert to object"); return; }
-    let at = statics_frame(job, b, base, statics_pc::Method, receiver, Value.Undefined);
+    let at = statics_frame(job, b, base, statics_pc::Method, receiver, js_undefined());
     let ready, m = read_field(job, at, b, receiver, "toString", statics_pc::Method);
     if ready { locale_call(job, at, m); }
 }

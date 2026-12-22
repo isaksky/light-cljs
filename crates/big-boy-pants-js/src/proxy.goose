@@ -262,7 +262,7 @@ fn proxy_pending(heap: const Heap&, method: i64) -> bool { return heap.fault == 
 fn take_proxy(heap: Heap&) -> Value, Value {
     let p = heap.proxy_at; let k = heap.proxy_key;
     if heap.fault == Fault.UnsupportedOperand && heap.proxy_method >= 0 { heap.fault = Fault.None; heap.proxy_method = -1; }
-    heap.proxy_at = Value.Undefined; heap.proxy_key = Value.Undefined;
+    heap.proxy_at = js_undefined(); heap.proxy_key = js_undefined();
     return p, k;
 }
 fn proxy_detail(job: Job&) {
@@ -287,16 +287,16 @@ fn construct_proxy(job: Job&, args: const Value[:]) -> Value {
 // A new, empty descriptor with room for every field.
 fn new_descriptor(heap: Heap&) -> Value {
     let at = add_properties(heap, FIELD_NAMES.len);
-    if at < 0 { return Value.Undefined; }
+    if at < 0 { return js_undefined(); }
     return allocate(heap, Node { kind: node_kind::KeyList, keys: at as u32, key_capacity: FIELD_NAMES.len as u32 });
 }
 // Field f of descriptor d, and whether d has it.
 fn field_of(heap: Heap&, d: Value, f: i64) -> Value, bool {
     let k = key_named(heap, FIELD_NAMES[f].text);
-    if heap.fault != Fault.None { return Value.Undefined, false; }
+    if heap.fault != Fault.None { return js_undefined(), false; }
     let n .= node(heap, d.id());
     for i in n.key_count { let r .= property_row(heap, n.keys + i); if key_word(r.key) == key_word(k) { return r.value, true; } }
-    return Value.Undefined, false;
+    return js_undefined(), false;
 }
 fn has_field(heap: Heap&, d: Value, f: i64) -> bool { let v, found = field_of(heap, d, f); return found; }
 fn flag_field(heap: Heap&, d: Value, f: i64) -> bool { let v, found = field_of(heap, d, f); return found && v.flag(); }
@@ -317,17 +317,17 @@ fn set_field(heap: Heap&, d: Value, f: i64, v: Value) -> bool {
 fn target_descriptor(job: Job&, target: Value, k: Value) -> Value {
     let heap .= job.heap;
     if lazy_prototype(heap, target.id()) && key_is(heap, k, "prototype") { prepare_function(job, target, k, false); }
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let e = own_entry(heap, target, k);
-    if heap.fault != Fault.None || !e.found { return Value.Undefined; }
-    if is_pending(e.value) { pending_fault(heap, k); return Value.Undefined; }
+    if heap.fault != Fault.None || !e.found { return js_undefined(); }
+    if is_pending(e.value) { pending_fault(heap, k); return js_undefined(); }
     let d = new_descriptor(heap);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if is_accessor(e.value) {
         let fns = pair(heap, e.value);
-        if !set_field(heap, d, field::Get, fns.get) || !set_field(heap, d, field::Set, fns.set) { return Value.Undefined; }
-    } else if !set_field(heap, d, field::Value, e.value) || !set_field(heap, d, field::Writable, boolean(e.attrs & attr_writable() != 0)) { return Value.Undefined; }
-    if !set_field(heap, d, field::Enumerable, boolean(e.attrs & attr_enumerable() != 0)) || !set_field(heap, d, field::Configurable, boolean(e.attrs & attr_configurable() != 0)) { return Value.Undefined; }
+        if !set_field(heap, d, field::Get, fns.get) || !set_field(heap, d, field::Set, fns.set) { return js_undefined(); }
+    } else if !set_field(heap, d, field::Value, e.value) || !set_field(heap, d, field::Writable, boolean(e.attrs & attr_writable() != 0)) { return js_undefined(); }
+    if !set_field(heap, d, field::Enumerable, boolean(e.attrs & attr_enumerable() != 0)) || !set_field(heap, d, field::Configurable, boolean(e.attrs & attr_configurable() != 0)) { return js_undefined(); }
     return d;
 }
 // IsCompatiblePropertyDescriptor(extensible, d, current): d complete or
@@ -360,7 +360,7 @@ fn compatible(heap: Heap&, extensible: bool, d: Value, current: Value) -> bool {
 // frame above the top one; its result arrives on the operands. The frame
 // reads its trap at its first step (pc 0), so a getter path that starts it
 // (call_accessor) does not re-enter one.
-fn proxy_start(job: Job&, method: i64, p: Value, k: Value, receiver: Value = Value.Undefined, value: Value = Value.Undefined, throws: bool = false) {
+fn proxy_start(job: Job&, method: i64, p: Value, k: Value, receiver: Value = js_undefined(), value: Value = js_undefined(), throws: bool = false) {
     proxy_push(job, method, p, k, receiver, value, if throws { answer::Throws } else { answer::Boolean }, job.operands.len);
 }
 // proxy_start with the frame's answer mode (answer::) and operand base.
@@ -387,7 +387,7 @@ fn proxy_call(job: Job&, p: Value, receiver: Value, args: const Value[:], base: 
     let list = allocate(heap, Node { kind: node_kind::Array });
     if heap.fault != Fault.None { return false; }
     for v, i in args { if !set_element(heap, list, i, v) { return false; } }
-    return proxy_push(job, if constructs { proxy_method::Construct } else { proxy_method::Call }, p, list, receiver, Value.Undefined, answer::Boolean, base);
+    return proxy_push(job, if constructs { proxy_method::Construct } else { proxy_method::Call }, p, list, receiver, js_undefined(), answer::Boolean, base);
 }
 // [[Get]] of the proxy hit p (lookup's) for `receiver`: its recorded key.
 fn proxy_get(job: Job&, p: Value, receiver: Value) {
@@ -401,7 +401,7 @@ fn proxy_get(job: Job&, p: Value, receiver: Value) {
 }
 // [[Set]], [[HasProperty]] or [[Delete]] of the recorded proxy
 // (proxy_pending): its frame, the fault cleared.
-fn proxy_take(job: Job&, method: i64, receiver: Value = Value.Undefined, value: Value = Value.Undefined, throws: bool = false) {
+fn proxy_take(job: Job&, method: i64, receiver: Value = js_undefined(), value: Value = js_undefined(), throws: bool = false) {
     let p, k = take_proxy(job.heap);
     proxy_start(job, method, p, k, receiver, value, throws);
 }
@@ -412,7 +412,7 @@ fn proxy_take(job: Job&, method: i64, receiver: Value = Value.Undefined, value: 
 fn proxy_assign(job: Job&, receiver: Value, value: Value, result: Value, strict: bool) {
     let p, k = take_proxy(job.heap);
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return; }
-    job.frames.push(Frame { function: -1, pc: setter_pc::Setter, local_base: job.locals.len, operand_base: job.operands.len, callee: Value.Undefined, receiver: receiver, output: result, native: Native.Setter });
+    job.frames.push(Frame { function: -1, pc: setter_pc::Setter, local_base: job.locals.len, operand_base: job.operands.len, callee: js_undefined(), receiver: receiver, output: result, native: Native.Setter });
     proxy_start(job, proxy_method::Set, p, k, receiver, value, strict);
 }
 // A super assignment whose receiver_set reached its proxy receiver
@@ -421,7 +421,7 @@ fn proxy_assign(job: Job&, receiver: Value, value: Value, result: Value, strict:
 // phases (proxy_set_receiver).
 fn proxy_assign_receiver(job: Job&, k: Value, value: Value, strict: bool) {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return; }
-    job.frames.push(Frame { function: -1, pc: setter_pc::Setter, local_base: job.locals.len, operand_base: job.operands.len, callee: Value.Undefined, receiver: job.heap.proxy_at, output: value, native: Native.Setter });
+    job.frames.push(Frame { function: -1, pc: setter_pc::Setter, local_base: job.locals.len, operand_base: job.operands.len, callee: js_undefined(), receiver: job.heap.proxy_at, output: value, native: Native.Setter });
     proxy_set_receiver(job, k, value, strict);
 }
 // GetMethod(handler, trap name) of the frame's proxy.
@@ -472,7 +472,7 @@ fn proxy_with_trap(job: Job&, at: i64, method: i64, trap: Value) {
         if is_bound(heap, f) { start_bound(job, f, this_value, all[first..count], job.operands.len); return; }
         if builtin_of(heap, f.id()) != Builtin.FunctionPrototypeCall { break; }
         if !charge(heap) { return; }
-        let next_this = if first < count { all[first] } else { Value.Undefined };
+        let next_this = if first < count { all[first] } else { js_undefined() };
         if first < count { first += 1; }
         f = this_value; this_value = next_this;
     }
@@ -515,7 +515,7 @@ fn proxy_forward(job: Job&, at: i64, method: i64) {
     if method == proxy_method::OwnPropertyKeys {
         var keys: OwnKey[>..] = [];
         if !own_property_keys(heap, target, keys) { return; }
-        let list = key_list(heap, Value.Undefined, keys, true);
+        let list = key_list(heap, js_undefined(), keys, true);
         if heap.fault == Fault.None { finish_native(job, frame, list); }
         return;
     }
@@ -596,7 +596,7 @@ fn proxy_step(job: Job&, frame: Frame, method: i64) {
 fn own_keys_result(job: Job&, at: i64, r: Value) {
     let heap .= job.heap;
     if !r.is_object() { type_error(job, "Proxy: ownKeys trap result is not an object"); return; }
-    let list = key_list(heap, Value.Undefined, [], true);
+    let list = key_list(heap, js_undefined(), [], true);
     if heap.fault != Fault.None { return; }
     job.frames[at].receiver = r; job.frames[at].callee = list; job.frames[at].index = 0; job.frames[at].pc = 3;
     get_named(job, Builtin.Proxy, r, "length");
@@ -647,7 +647,7 @@ fn own_keys_done(job: Job&, at: i64) {
     for i in 1..words.len { if words[i] == words[i - 1] { type_error(job, "Proxy: duplicate key in the ownKeys trap result"); return; } }
     let target = node(heap, job.frames[at].input.id()).value;
     // The trap's result array is read whole.
-    if is_proxy(heap, target) { job.frames[at].receiver = Value.Undefined; }
+    if is_proxy(heap, target) { job.frames[at].receiver = js_undefined(); }
     let ready, ext = target_extensible(job, at);
     if !ready { return; }
     var keys: OwnKey[>..] = [];
@@ -668,7 +668,7 @@ fn own_keys_target(job: Job&, at: i64, ext: bool) {
     let heap .= job.heap; let target = node(heap, job.frames[at].input.id()).value;
     if !is_proxy(heap, target) { heap.fault = Fault.InvalidState; return; }
     job.frames[at].argument_count = if ext { 1 } else { 0 }; job.frames[at].pc = proxy_pc::TargetKeys;
-    proxy_start(job, proxy_method::OwnPropertyKeys, target, Value.Undefined);
+    proxy_start(job, proxy_method::OwnPropertyKeys, target, js_undefined());
 }
 // A proxy target's key list arrived (pc TargetKeys), kept as the frame's
 // receiver; or (pc TargetKey) descriptor d of its key `index`: a key
@@ -759,15 +759,15 @@ fn descriptor_target(job: Job&, at: i64, td: Value) {
     let heap .= job.heap; let r = job.frames[at].receiver;
     if !td.is_undefined() && (!td.is_object() || node(heap, td.id()).kind != node_kind::KeyList) { heap.fault = Fault.InvalidState; return; }
     if r.is_undefined() {
-        if td.is_undefined() { finish_native(job, job.frames[at], Value.Undefined); return; }
+        if td.is_undefined() { finish_native(job, job.frames[at], js_undefined()); return; }
         let fixed = !flag_field(heap, td, field::Configurable);
         if heap.fault != Fault.None { return; }
         if fixed { type_error(job, "Proxy: a non-configurable property of the target is reported missing"); return; }
-        job.frames[at].callee = Value.Undefined;
+        job.frames[at].callee = js_undefined();
     } else {
         let d = new_descriptor(heap);
         if heap.fault != Fault.None { return; }
-        node_mut(heap, d.id()).namespace_value = if td.is_object() { td } else { Value.Null };
+        node_mut(heap, d.id()).namespace_value = if td.is_object() { td } else { js_null() };
         job.frames[at].callee = d;
     }
     let ready, ext = target_extensible(job, at);
@@ -779,7 +779,7 @@ fn descriptor_target(job: Job&, at: i64, td: Value) {
 fn descriptor_known(job: Job&, at: i64, ext: bool) {
     if job.frames[at].receiver.is_undefined() {
         if !ext { type_error(job, "Proxy: a property of a non-extensible target is reported missing"); return; }
-        finish_native(job, job.frames[at], Value.Undefined);
+        finish_native(job, job.frames[at], js_undefined());
         return;
     }
     let d = job.frames[at].callee;
@@ -861,7 +861,7 @@ fn descriptor_done(job: Job&, at: i64) {
     for f in FIELD_NAMES.len {
         let other = if accessor { f == field::Value || f == field::Writable } else { f == field::Get || f == field::Set };
         if other || has_field(heap, d, f) { continue; }
-        if !set_field(heap, d, f, if f == field::Value || f == field::Get || f == field::Set { Value.Undefined } else { boolean(false) }) { return; }
+        if !set_field(heap, d, f, if f == field::Value || f == field::Get || f == field::Set { js_undefined() } else { boolean(false) }) { return; }
     }
     let td = node(heap, d.id()).namespace_value;
     if !compatible(heap, frame.argument_count != 0, d, td) { if heap.fault == Fault.None { type_error(job, "Proxy: the getOwnPropertyDescriptor trap result is incompatible with the target's property"); } return; }
@@ -870,7 +870,7 @@ fn descriptor_done(job: Job&, at: i64) {
         if !accessor && !flag_field(heap, d, field::Writable) && flag_field(heap, td, field::Writable) { type_error(job, "Proxy: a property reported non-configurable and non-writable is writable on the target"); return; }
     }
     if heap.fault != Fault.None { return; }
-    node_mut(heap, d.id()).namespace_value = Value.Null;
+    node_mut(heap, d.id()).namespace_value = js_null();
     finish_native(job, frame, d);
 }
 
@@ -895,7 +895,7 @@ fn prototype_known(job: Job&, at: i64, ext: bool) {
 // (target_extensible_known), and false comes back.
 fn target_extensible(job: Job&, at: i64) -> bool, bool {
     let heap .= job.heap; let target = node(heap, job.frames[at].input.id()).value;
-    if is_proxy(heap, target) { job.frames[at].pc = proxy_pc::TargetExtensible; proxy_start(job, proxy_method::IsExtensible, target, Value.Undefined); return false, false; }
+    if is_proxy(heap, target) { job.frames[at].pc = proxy_pc::TargetExtensible; proxy_start(job, proxy_method::IsExtensible, target, js_undefined()); return false, false; }
     let ext = extensible(heap, target);
     return heap.fault == Fault.None, ext;
 }
@@ -914,7 +914,7 @@ fn target_extensible_known(job: Job&, at: i64, method: i64, ext: bool) {
 // Proxy frame above this one, its answer arriving at pc TargetPrototype.
 fn target_prototype(job: Job&, at: i64) {
     let heap .= job.heap; let target = node(heap, job.frames[at].input.id()).value;
-    if is_proxy(heap, target) { job.frames[at].pc = proxy_pc::TargetPrototype; proxy_start(job, proxy_method::GetPrototypeOf, target, Value.Undefined); return; }
+    if is_proxy(heap, target) { job.frames[at].pc = proxy_pc::TargetPrototype; proxy_start(job, proxy_method::GetPrototypeOf, target, js_undefined()); return; }
     prototype_compare(job, at, prototype(heap, target.id()));
 }
 // The non-extensible target's prototype q must be [[GetPrototypeOf]]'s
@@ -1028,7 +1028,7 @@ fn proxy_answer(job: Job&, at: i64, method: i64, ok: bool, trap: bool) {
         return;
     }
     let frame = job.frames[at];
-    finish_native(job, frame, if mode == answer::Object { frame.receiver } else if mode == answer::Nothing { Value.Undefined } else { boolean(ok) });
+    finish_native(job, frame, if mode == answer::Object { frame.receiver } else if mode == answer::Nothing { js_undefined() } else { boolean(ok) });
 }
 // The trap's result r: [[Get]]'s value, the others' ToBoolean. A false
 // [[Set]] or [[Delete]] and a true [[HasProperty]] answer now; otherwise
@@ -1132,14 +1132,14 @@ let FROM_ORDER: i64[6] = [field::Value, field::Writable, field::Get, field::Set,
 fn from_descriptor(job: Job&, d: Value) -> Value {
     let heap .= job.heap;
     let o = allocate(heap, Node { kind: node_kind::Object });
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     for f in FROM_ORDER {
         let v, found = field_of(heap, d, f);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         if !found { continue; }
         let k = key_named(heap, FIELD_NAMES[f].text);
-        if heap.fault != Fault.None { return Value.Undefined; }
-        if !add_own(heap, o.id(), k, v, attrs_data()) { if heap.fault == Fault.None { memory(heap); } return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
+        if !add_own(heap, o.id(), k, v, attrs_data()) { if heap.fault == Fault.None { memory(heap); } return js_undefined(); }
     }
     return o;
 }
@@ -1167,7 +1167,7 @@ fn receiver_descriptor(job: Job&, at: i64, d: Value) {
     if heap.fault != Fault.None || !set_field(heap, desc, field::Value, frame.callee) { return; }
     if !d.is_object() && !(set_field(heap, desc, field::Writable, boolean(true)) && set_field(heap, desc, field::Enumerable, boolean(true)) && set_field(heap, desc, field::Configurable, boolean(true))) { return; }
     job.frames[at].pc = proxy_pc::ReceiverDefine;
-    proxy_push(job, proxy_method::DefineOwnProperty, frame.receiver, frame.output, Value.Undefined, desc, answer::Boolean, job.operands.len);
+    proxy_push(job, proxy_method::DefineOwnProperty, frame.receiver, frame.output, js_undefined(), desc, answer::Boolean, job.operands.len);
 }
 // A built-in's or super assignment's [[Set]] whose receiver_set reached a
 // proxy receiver (proxy_pending DefineOwnProperty): a [[Set]] frame on that
@@ -1249,7 +1249,7 @@ fn start_proxy_conditional(job: Job&, b: Builtin, receiver: Value, args: const V
     let setter = b == Builtin.ObjectPrototypeProtoSetter;
     let target = if setter { receiver } else { arg(args, 0) };
     let value = if setter { arg(args, 0) } else { arg(args, 1) };
-    var r = Value.Undefined;
+    var r = js_undefined();
     if !is_proxy(heap, target) { r = call_builtin(job, code(b), receiver, args); }
     if heap.fault != Fault.None { return; }
     if !is_proxy(heap, target) { job.operands.resize(base); deliver(job, r); return; }
@@ -1259,14 +1259,14 @@ fn start_proxy_conditional(job: Job&, b: Builtin, receiver: Value, args: const V
         if b == Builtin.ObjectPreventExtensions { mode = answer::Object; }
     } else if b == Builtin.ObjectSetPrototypeOf || b == Builtin.ReflectSetPrototypeOf || setter {
         if !prototype_value(value) {
-            if setter { job.operands.resize(base); deliver(job, Value.Undefined); return; }
+            if setter { job.operands.resize(base); deliver(job, js_undefined()); return; }
             type_error(job, "Object prototype may only be an Object or null"); return;
         }
         method = proxy_method::SetPrototypeOf;
         mode = if setter { answer::Nothing } else if b == Builtin.ObjectSetPrototypeOf { answer::Object } else { answer::Boolean };
     }
     job.operands.resize(base);
-    proxy_push(job, method, target, Value.Undefined, target, value, mode, base);
+    proxy_push(job, method, target, js_undefined(), target, value, mode, base);
 }
 
 // ---- Proxy.revocable (28.2.2.1)
@@ -1276,13 +1276,13 @@ fn start_proxy_conditional(job: Job&, b: Builtin, receiver: Value, args: const V
 fn proxy_revocable(job: Job&, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let p = construct_proxy(job, args);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let revoke = allocate(heap, Node { kind: node_kind::Builtin, function: code(Builtin.ProxyRevoke), value: p });
     let o = allocate(heap, Node { kind: node_kind::Object });
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let kp = key_named(heap, "proxy"); let kr = key_named(heap, "revoke");
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !add_own(heap, o.id(), kp, p, attrs_data()) || !add_own(heap, o.id(), kr, revoke, attrs_data()) { if heap.fault == Fault.None { memory(heap); } return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !add_own(heap, o.id(), kp, p, attrs_data()) || !add_own(heap, o.id(), kr, revoke, attrs_data()) { if heap.fault == Fault.None { memory(heap); } return js_undefined(); }
     return o;
 }
 // A revoke function f called: its proxy is marked revoked (its node's
@@ -1294,14 +1294,14 @@ fn proxy_revocable(job: Job&, args: const Value[:]) -> Value {
 // handler. A second call does nothing.
 fn proxy_revoke(job: Job&, f: Value) -> Value {
     let heap .= job.heap;
-    if !f.is_object() || node(heap, f.id()).kind != node_kind::Builtin { heap.fault = Fault.InvalidState; return Value.Undefined; }
+    if !f.is_object() || node(heap, f.id()).kind != node_kind::Builtin { heap.fault = Fault.InvalidState; return js_undefined(); }
     let p = node(heap, f.id()).value;
-    if !p.is_object() { return Value.Undefined; }
-    if !is_proxy(heap, p) { heap.fault = Fault.InvalidState; return Value.Undefined; }
-    if !writable(job, f.id()) || !writable(job, p.id()) { image_write(job, Value.Undefined, "a proxy's revocation"); return Value.Undefined; }
+    if !p.is_object() { return js_undefined(); }
+    if !is_proxy(heap, p) { heap.fault = Fault.InvalidState; return js_undefined(); }
+    if !writable(job, f.id()) || !writable(job, p.id()) { image_write(job, js_undefined(), "a proxy's revocation"); return js_undefined(); }
     node_mut(heap, p.id()).initialized = true;
-    node_mut(heap, f.id()).value = Value.Null;
-    return Value.Undefined;
+    node_mut(heap, f.id()).value = js_null();
+    return js_undefined();
 }
 // Call plain built-in function f (a Builtin row) with `receiver` and
 // `args` to completion: call_builtin, except that a revoke function reads
@@ -1331,7 +1331,7 @@ fn for_in_proxy(job: Job&, at: i64, o: i64, phase: i64, method: i64, p: Value, k
     if at >= 0 { job.frames[at].pc = phase; }
     else {
         if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return; }
-        job.frames.push(Frame { function: -1, pc: phase, local_base: job.locals.len, operand_base: job.operands.len, callee: Value.Undefined, receiver: Value.Undefined, input: object(o), native: Native.ForIn });
+        job.frames.push(Frame { function: -1, pc: phase, local_base: job.locals.len, operand_base: job.operands.len, callee: js_undefined(), receiver: js_undefined(), input: object(o), native: Native.ForIn });
     }
     proxy_start(job, method, p, k);
 }
@@ -1360,7 +1360,7 @@ fn for_in_step(job: Job&, frame: Frame) {
         },
         2 => {
             let row: i64 = node(heap, o).keys + node(heap, o).length - 1;
-            if v.is_undefined() { property_mut(heap, row).value = Value.Null; }
+            if v.is_undefined() { property_mut(heap, row).value = js_null(); }
             else if flag_field(heap, v, field::Enumerable) { for_in_yield(job, at, property_row(heap, row).key, true); return; }
             if heap.fault != Fault.None { return; }
         },

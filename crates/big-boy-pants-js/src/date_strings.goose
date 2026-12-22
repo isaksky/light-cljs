@@ -33,7 +33,7 @@ fn date_text(job: Job&, b: Builtin, time: f64) -> Value {
         out.append(" GMT");
         if !utc { out.append("+0000 (Coordinated Universal Time)"); }
     }
-    if !charge(job.heap, out.len) { return Value.Undefined; }
+    if !charge(job.heap, out.len) { return js_undefined(); }
     return text(job.heap, out);
 }
 

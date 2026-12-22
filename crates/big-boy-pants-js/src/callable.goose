@@ -90,7 +90,7 @@ fn base_node<H>(p: const Publication&, heap: const H&, id: i64, c: snapshot::Con
 }
 // An accessor property's pair is the same row with the same functions.
 fn same_pair<H>(s: const snapshot::Snapshot&, heap: const H&, v: source::Value) -> bool {
-    return match v { Accessor x => x.a < heap.accessors.len && same(s.accessors[x.a].get, heap.accessors[x.a].get) && same(s.accessors[x.a].set, heap.accessors[x.a].set), _ => true };
+    return match v.parts() { Accessor x => x.a < heap.accessors.len && same(s.accessors[x.a].get, heap.accessors[x.a].get) && same(s.accessors[x.a].set, heap.accessors[x.a].set), _ => true };
 }
 fn edge_count(s: const snapshot::Snapshot&, n: source::Node, c: snapshot::Control&) -> i64 {
     var count = 4 + (if snapshot::has_values(n.kind) { n.count } else { 0 });
@@ -103,7 +103,7 @@ fn edge(s: const snapshot::Snapshot&, n: source::Node, i: i64, c: snapshot::Cont
     // Each own property: its value, or an accessor's getter and setter.
     let k = rest / 2;
     let v = if snapshot::dictionary(n) { s.properties[n.keys + k].value } else if k < source::inline_slots(n.kind) { source::inline_field(n, k) } else { s.values[n.keys + k - source::inline_slots(n.kind)] };
-    return match v { Accessor x => if rest % 2 == 0 { s.accessors[x.a].get } else { s.accessors[x.a].set }, _ => if rest % 2 == 0 { v } else { source::Value.Undefined } };
+    return match v.parts() { Accessor x => if rest % 2 == 0 { s.accessors[x.a].get } else { s.accessors[x.a].set }, _ => if rest % 2 == 0 { v } else { source::js_undefined() } };
 }
 fn graph<H>(p: const Publication&, expected: snapshot::Header, heap: const H&, ids: i64[>..]&, slots: i64[>..]&, c: snapshot::Control&) -> bool {
     if p.version != 1 || bytes_of([p.base]) != bytes_of([expected]) { return fail(c, snapshot::Error.Version); }
@@ -228,28 +228,28 @@ fn encode_cell(heap: const source::Heap&, base: snapshot::Header, root: source::
 // appended after the consumer's.
 // Base headers (below `base`) are shared and were checked equal in graph().
 fn relocated(v: source::Value, ids: const i64[:], base: i64, strings: i64) -> source::Value {
-    return match v { Object o => source::object(ids[o.o]), String, BigInt => if source::text_id(v) < base { v } else { source::shift_text(v, strings) }, _ => v };
+    return match v.parts() { Object o => source::object(ids[o.o]), String, BigInt => if source::text_id(v) < base { v } else { source::shift_text(v, strings) }, _ => v };
 }
 fn shifted(n: i64, base: i64, delta: i64) -> i64 { return if n < base { n } else { n + delta }; }
 // `live`: as encode_cell, a running job loads a function from a cell; its
 // frames hold rows and code indices, which installing only appends to.
 fn install(p: const Publication&, expected: snapshot::Header, code: source::Code&, heap: source::Heap&, c: snapshot::Control&, live: bool = false) -> source::Value {
-    if !(heap.code .== code) || !code.valid || heap.fault != source::Fault.None || heap.live_jobs != 0 && !(live && heap.live_jobs == 1) { fail(c, snapshot::Error.Boundary); return source::Value.Undefined; }
-    if !snapshot::validate(p.image, c) { return source::Value.Undefined; }
+    if !(heap.code .== code) || !code.valid || heap.fault != source::Fault.None || heap.live_jobs != 0 && !(live && heap.live_jobs == 1) { fail(c, snapshot::Error.Boundary); return source::js_undefined(); }
+    if !snapshot::validate(p.image, c) { return source::js_undefined(); }
     var ids: i64[>..] = []; var slots: i64[>..] = [];
-    if !graph(p, expected, heap, ids, slots, c) { return source::Value.Undefined; }
+    if !graph(p, expected, heap, ids, slots, c) { return source::js_undefined(); }
     let s .= p.image; let e = expected.ends;
     let delta:   i64[6] = [code.source_bytes.len - e[0], code.functions.len - e[1], code.constants.len - e[2], code.children.len - e[3], code.ops.len - e[4], code.units.len - e[5]];
     let lengths: i64[6] = [s.code_bytes.len, s.functions.len, s.code_constants.len, s.children.len, s.ops.len, s.code_units.len];
-    for i in 6 { if lengths[i] + delta[i] > 8388608 { fail(c, snapshot::Error.Bytes); return source::Value.Undefined; } }
+    for i in 6 { if lengths[i] + delta[i] > 8388608 { fail(c, snapshot::Error.Bytes); return source::js_undefined(); } }
     // The merged direct-eval site tables stay within a snapshot's lengths too.
-    if s.sites.len - e[21] > 8388608 - code.sites.len || s.site_sources.len - e[22] > 8388608 - code.site_sources.len || s.site_records.len - e[23] > 8388608 - code.site_records.len || s.patterns.len - e[24] > 8388608 - code.patterns.len || s.pattern_ops.len - e[25] > 8388608 - code.pattern_ops.len { fail(c, snapshot::Error.Bytes); return source::Value.Undefined; }
+    if s.sites.len - e[21] > 8388608 - code.sites.len || s.site_sources.len - e[22] > 8388608 - code.site_sources.len || s.site_records.len - e[23] > 8388608 - code.site_records.len || s.patterns.len - e[24] > 8388608 - code.patterns.len || s.pattern_ops.len - e[25] > 8388608 - code.pattern_ops.len { fail(c, snapshot::Error.Bytes); return source::js_undefined(); }
     var count: i64 = 0; for id in slots { if snapshot::has_values(s.nodes[id].kind) { count += s.nodes[id].count; } }
-    if !source::nodes_fit(heap, slots.len) || !source::values_fit(heap, count) || !source::units_fit(heap, s.units.len + s.latin1.len) || s.strings.len > heap.limits.units - (heap.strings.len - heap.image.strings) || s.code_constants.len - e[2] > heap.limits.values - heap.constants.len || s.bytes.len > 8388608 - heap.source_bytes.len || s.sources.len > 1048576 - heap.source_ranges.len || s.locations.len > 8388608 - heap.locations.len || s.functions.len + delta[1] > 65536 || s.code_bytes.len + delta[0] > 8388608 { fail(c, snapshot::Error.Bytes); return source::Value.Undefined; }
+    if !source::nodes_fit(heap, slots.len) || !source::values_fit(heap, count) || !source::units_fit(heap, s.units.len + s.latin1.len) || s.strings.len > heap.limits.units - (heap.strings.len - heap.image.strings) || s.code_constants.len - e[2] > heap.limits.values - heap.constants.len || s.bytes.len > 8388608 - heap.source_bytes.len || s.sources.len > 1048576 - heap.source_ranges.len || s.locations.len > 8388608 - heap.locations.len || s.functions.len + delta[1] > 65536 || s.code_bytes.len + delta[0] > 8388608 { fail(c, snapshot::Error.Bytes); return source::js_undefined(); }
     // Cover existing destination + full decoded image + staging/mapping work.
     let empty: snapshot::Binding[] = []; let view = snapshot::borrow(heap, empty, expected.checkpoint);
     let cost = snapshot::footprint(view) + 2 * snapshot::footprint(s) + bytes_of(ids).len + bytes_of(slots).len;
-    if cost > c.bytes || !snapshot::poll(c, snapshot::payload_bytes(s) + count + slots.len) { fail(c, snapshot::Error.Bytes); return source::Value.Undefined; }
+    if cost > c.bytes || !snapshot::poll(c, snapshot::payload_bytes(s) + count + slots.len) { fail(c, snapshot::Error.Bytes); return source::js_undefined(); }
     let sources = heap.source_ranges.len; let locations = heap.locations.len;
     // Commit only after complete code/graph/context validation and all budgets.
     for f in s.functions[e[1]..] { var n = f; n.start += delta[4] as u32; n.constants += delta[2] as u32; n.children += delta[3] as u32; n.name_start += delta[5] as u32; if n.has_text { n.text_start += delta[0] as u32; n.text_end += delta[0] as u32; } code.functions.push(n); }
@@ -285,9 +285,9 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
     c.copied_bytes += snapshot::payload_bytes(s); return relocated(s.bindings[0].value, ids, expected.ends[15], strings);
 }
 fn decode_install(bytes: const u8[:], base: snapshot::Header, code: source::Code&, heap: source::Heap&, c: snapshot::Control&, live: bool = false) -> source::Value {
-    if bytes.len > c.bytes || !snapshot::poll(c, bytes.len) { fail(c, snapshot::Error.Bytes); return source::Value.Undefined; }
+    if bytes.len > c.bytes || !snapshot::poll(c, bytes.len) { fail(c, snapshot::Error.Bytes); return source::js_undefined(); }
     let records, ok = from_bytes<Publication[>..]>(bytes);
-    if !ok || records.len != 1 { fail(c, snapshot::Error.Length); return source::Value.Undefined; }
+    if !ok || records.len != 1 { fail(c, snapshot::Error.Length); return source::js_undefined(); }
     for p in records { return install(p, base, code, heap, c, live); }
-    return source::Value.Undefined;
+    return source::js_undefined();
 }

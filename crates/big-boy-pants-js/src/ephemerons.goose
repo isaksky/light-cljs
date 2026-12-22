@@ -88,7 +88,7 @@ fn sweep_weak(e: Evacuation&, h: Heap&) {
         if start >= e.floor.values { capacity = min(capacity, rebuilt_capacity(live)); }
         let count = capacity * (stride + 2);
         if n.function != live || n.count != count {
-            for j in (live * stride)..(capacity * stride) { set_slot(h, start + j, Value.Empty); }
+            for j in (live * stride)..(capacity * stride) { set_slot(h, start + j, js_hole()); }
             n.function = live as u32;
             n.value = number(live);
             n.count = count as u32;

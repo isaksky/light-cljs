@@ -70,8 +70,6 @@ extern fn inverse_cosh(x: f64) -> f64 = "acosh";
 extern fn inverse_tanh(x: f64) -> f64 = "atanh";
 
 // A binary64's bits and the binary64 of bits.
-fn f64_bits(x: f64) -> u64 { let one: f64[1] = [x]; let b, ok = binary::read_u64le(bytes_of(one), 0); assert(ok); return b; }
-fn bits_f64(b: u64) -> f64 { let one: u64[1] = [b]; let x, ok = binary::read_f64le(bytes_of(one), 0); assert(ok); return x; }
 
 // ---- The plain functions
 // Math's function b of `args` (the planned positions primitives by now).
@@ -83,11 +81,11 @@ fn math_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
         _ => {},
     }
     let x = primitive_number(job, b, arg(args, 0));
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     match b {
         MathAtan2, MathPow, MathImul => {
             let y = primitive_number(job, b, arg(args, 1));
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             if b == Builtin.MathImul { let p = ((to_uint32(x) as u64) * (to_uint32(y) as u64)) & 4294967295; let r: f64 = signed32(p as i64); return number(r); }
             return number(if b == Builtin.MathPow { exponentiate(x, y) } else { atan2(x, y) });
         },
@@ -165,13 +163,13 @@ fn f16round(x: f64) -> f64 {
 // to the work limit (hypot also its scaled sum).
 fn math_variadic(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     let heap .= job.heap;
-    if !charge(heap, if b == Builtin.MathHypot { 2 * args.len } else { args.len }) { return Value.Undefined; }
+    if !charge(heap, if b == Builtin.MathHypot { 2 * args.len } else { args.len }) { return js_undefined(); }
     // min and max: NaN wins; -0 is below +0 (ECMAScript 21.3.2.24 and 25).
     // hypot: the largest magnitude, NaN ignored as Rust's f64::max does.
     var m: f64 = if b == Builtin.MathMin { 1.0 / 0.0 } else if b == Builtin.MathMax { -1.0 / 0.0 } else { 0.0 };
     for v in args {
         let n = primitive_number(job, b, v);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         if b == Builtin.MathHypot { let a = magnitude(n); if a > m { m = a; } continue; }
         let maximum = b == Builtin.MathMax;
         if m != m || n != n { m = 0.0 / 0.0; }
@@ -248,7 +246,7 @@ fn start_sum_precise(job: Job&, items: Value, base: i64) {
     let sum = allocate(heap, Node { kind: node_kind::Array, start: start as u32, count: count as u32, length: count as u32 });
     if heap.fault != Fault.None { return; }
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: sum_pc::Iterable, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: Value.Undefined, output: sum, native: Native.SumPrecise });
+    job.frames.push(Frame { function: -1, pc: sum_pc::Iterable, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: js_undefined(), output: sum, native: Native.SumPrecise });
     push_operand(job, items);
 }
 // One step of the SumPrecise frame at the top: the awaited value arrived.
@@ -279,7 +277,7 @@ fn sum_next(job: Job&, at: i64) {
     let next = record_field(job, record, "next");
     if heap.fault != Fault.None { return; }
     if !is_callable(heap, next) { type_error(job, "iterator next is not a function"); return; }
-    job.frames[at].pc = sum_pc::Step; job.frames[at].input = Value.Undefined;
+    job.frames[at].pc = sum_pc::Step; job.frames[at].input = js_undefined();
     call_accessor(job, next, it, []);
 }
 // `next`'s result r: an object, whose `done` is read (a getter above).
@@ -309,7 +307,7 @@ fn sum_item(job: Job&, at: i64, v: Value) {
     let heap .= job.heap;
     let x = form_value(heap, v);
     if heap.fault != Fault.None { return; }
-    job.frames[at].input = Value.Undefined;
+    job.frames[at].input = js_undefined();
     // The limit is checked before the value's type (the Pants engine's
     // order).
     if job.frames[at].index >= sum_layout::MaxElements {

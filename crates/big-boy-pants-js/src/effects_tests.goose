@@ -15,14 +15,14 @@ import .heap_program;
 // The unchanged compiler-emitted effect.cljs macro is exercised separately.
 fn fixture(code: source::Code&, kinds: const i64[:], fail: bool = false) -> i64 {
     var part = source::Code {}; let names = ["unused", "unused", "unused", "unused", "unused", "gensym", "sharedIncrement", "sharedRead", "external", "missing"];
-    for name in names { let at = part.units.len; for byte in name { part.units.push(byte); } part.strings.push(source::Str { start: at as u32, len: name.len as u32 }); part.constants.push(source::Value.String { s: (part.strings.len - 1) as u32 }); }
+    for name in names { let at = part.units.len; for byte in name { part.units.push(byte); } part.strings.push(source::Str { start: at as u32, len: name.len as u32 }); part.constants.push(source::string_value((part.strings.len - 1) as u32)); }
     let count = kinds.len * 3 + (if fail { 2 } else { 0 });
     part.functions.push(source::Function { start: 0, count: count as u32, constants: 0, children: 0, params: 0, locals: 0, captures: 0, strict: true });
     for kind, i in kinds {
         for op, j in [opcode::GetGlobal, opcode::Call, if i == kinds.len - 1 && !fail { opcode::Return } else { opcode::Pop }] { part.ops.push(source::Op { code: op as u8, arg: if j == 0 { kind as u32 } else { 0 }, offset: part.ops.len as u32, start: 0, end: 0, depth: if j == 0 { 0 } else { 1 } }); }
     }
     if fail { part.ops.push(source::Op { code: opcode::GetGlobal, arg: 9, offset: part.ops.len as u32, start: 0, end: 0, depth: 0 }); part.ops.push(source::Op { code: opcode::Return, arg: 0, offset: part.ops.len as u32, start: 0, end: 0, depth: 1 }); }
-    var offset: i64 = 0; for &op in part.ops { op.offset = offset; offset += 1 + (export_descriptor(op.code) >> 16); }
+    var offset: i64 = 0; for &op in part.ops { op.offset = offset as u32; offset += 1 + (export_descriptor(op.code) >> 16); }
     part.valid = true; return source::append_code(code, part);
 }
 fn prepare(code: source::Code&, heap: source::Heap&, roots: snapshot::Binding[>..]&, entries: i64[>..]&) {
@@ -217,7 +217,7 @@ thread_fn suspended(base: snapshot::Snapshot, entries: i64[], failed: i64, cut: 
                     let nested = snapshot_test::invoke(heap, source::closure(heap, entries[5], []), []); assert(nested.is_bool() && nested.flag() && heap.live_jobs == 1);
                     assert(dependency::install(table, dependency::Completion { key: key(99), producer: request.producer, terminal: dependency::Terminal { outcome: if failed == 1 { dependency::Outcome.Failed } else { dependency::Outcome.Success } } }));
                     assert(table.deliveries.len == 1 && !job.claimed);
-                    if table.deliveries[0].terminal.outcome == dependency::Outcome.Failed { assert(source::deliver_effect(job, source::Value.Undefined, source::Fault.DependencyNeed)); continue; }
+                    if table.deliveries[0].terminal.outcome == dependency::Outcome.Failed { assert(source::deliver_effect(job, source::js_undefined(), source::Fault.DependencyNeed)); continue; }
                 }
                 assert(effects::service(authority, job, 1, sequence));
                 // Duplicate delivery cannot append a second result or mutate

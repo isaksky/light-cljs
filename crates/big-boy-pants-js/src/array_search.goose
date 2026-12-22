@@ -48,14 +48,14 @@ inline fn search_batch() -> i64 { return 1024; }
 // Whether b is one of these built-ins.
 inline fn array_search(b: Builtin) -> bool { return b == Builtin.ArrayPrototypeIndexOf || b == Builtin.ArrayPrototypeLastIndexOf || b == Builtin.ArrayPrototypeIncludes || b == Builtin.ArrayPrototypeAt; }
 // The answer of a search that found nothing.
-inline fn search_miss(b: Builtin) -> Value { return if b == Builtin.ArrayPrototypeIncludes { boolean(false) } else if b == Builtin.ArrayPrototypeAt { Value.Undefined } else { number(-1) }; }
+inline fn search_miss(b: Builtin) -> Value { return if b == Builtin.ArrayPrototypeIncludes { boolean(false) } else if b == Builtin.ArrayPrototypeAt { js_undefined() } else { number(-1) }; }
 
 // Start built-in b (array_search) called with `receiver` and `args`, its
 // operand base `base` (native_start).
 fn start_array_search(job: Job&, b: Builtin, receiver: Value, args: const Value[:], base: i64) {
     let heap .= job.heap;
     let at_index = b == Builtin.ArrayPrototypeAt;
-    let target = if at_index { Value.Undefined } else { arg(args, 0) };
+    let target = if at_index { js_undefined() } else { arg(args, 0) };
     let from = if at_index { arg(args, 0) } else { arg(args, 1) };
     let passed = at_index || args.len > 1;
     let o = to_object(job, receiver);

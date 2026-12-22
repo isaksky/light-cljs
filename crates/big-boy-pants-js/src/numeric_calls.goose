@@ -20,23 +20,23 @@ struct InlineCall {
 
 // Look up an existing key without interning or mutating a property cache.
 fn trace_key(h: const Heap&, key: Value) -> Value {
-    if !key.is_string() || h.keys.len == 0 { return Value.Undefined; }
+    if !key.is_string() || h.keys.len == 0 { return js_undefined(); }
     let s = header(h, key.sid());
     if s.key { return key; }
-    if s.len > 128 { return Value.Undefined; }
+    if s.len > 128 { return js_undefined(); }
     let hash = key_hash(h, s); let mask = h.keys.len - 1;
     var i = hash & mask;
     while h.keys[i].row != no_row() {
         let slot = h.keys[i];
-        if slot.hash == hash && same_text(h, Value.String { s: slot.row }, key) { return Value.String { s: slot.row }; }
+        if slot.hash == hash && same_text(h, string_value(slot.row), key) { return string_value(slot.row); }
         i = (i + 1) & mask;
     }
-    return Value.Undefined;
+    return js_undefined();
 }
 fn trace_field(h: const Heap&, o: i64, k: Value) -> Value {
     let n .= node(h, o);
     if n.initialized {
-        if n.key_count > 4096 { return Value.Empty; }
+        if n.key_count > 4096 { return js_hole(); }
         var i = n.key_count as i64;
         while i > 0 { i -= 1; let p = dict_at(h, o, i); if p.key == k { return p.value; } }
     } else {
@@ -47,7 +47,7 @@ fn trace_field(h: const Heap&, o: i64, k: Value) -> Value {
             s = item.parent;
         }
     }
-    return Value.Empty;
+    return js_hole();
 }
 // A numeric property may turn out to be written later in the trace.
 // Remember every access by its actual owner and slot, independently of
@@ -109,9 +109,9 @@ fn inline_store(t: NumericTrace&, r: Recorder&, job: const Job&, name: Value) ->
     return true;
 }
 fn trace_cell(h: const Heap&, cell: Value) -> Value {
-    if !cell.is_object() { return Value.Empty; }
+    if !cell.is_object() { return js_hole(); }
     let row .= node(h, cell.id());
-    if row.kind != node_kind::Binding || !row.initialized { return Value.Empty; }
+    if row.kind != node_kind::Binding || !row.initialized { return js_hole(); }
     return row.value;
 }
 fn inline_global(t: NumericTrace&, r: Recorder&, job: const Job&, name: Value) -> bool {
@@ -127,7 +127,7 @@ fn inline_global(t: NumericTrace&, r: Recorder&, job: const Job&, name: Value) -
 fn inline_value(t: NumericTrace&, r: Recorder&, v: Value) -> i64 {
     if v.is_number() { return loop_reg(t, r, v.num()); }
     if v.is_bool() { return loop_reg(t, r, if v.flag() { 1 } else { 0 }, LoopType.Bool); }
-    if v.is_object() || v.is_undefined() || v == Value.Null {
+    if v.is_object() || v.is_undefined() || v == js_null() {
         return loop_reg(t, r, 0, LoopType.Constant, v);
     }
     return -1;
@@ -372,7 +372,7 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
         t.steps += 1;
         match ins {
             Const c => { if !inline_push(t, r, h.constants[row.constants + c.k]) { return false; } },
-            Undefined => { if !inline_push(t, r, Value.Undefined) { return false; } },
+            Undefined => { if !inline_push(t, r, js_undefined()) { return false; } },
             Load l => {
                 let index = frame.base + l.slot;
                 if r.slots[index] < 0 {
@@ -445,7 +445,7 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
                 if pc + 2 >= row.start + row.count || r.stack.len <= frame.operands { return false; }
                 let value = r.types[r.stack.pop()];
                 let constant = match h.code.ins[pc + 1] {
-                    Const c => h.constants[row.constants + c.k], _ => Value.Undefined,
+                    Const c => h.constants[row.constants + c.k], _ => js_undefined(),
                 };
                 let eq = match h.code.ins[pc + 2] { Binary b => b.op == opcode::StrictEq, _ => false };
                 if !eq || !constant.is_string() { return false; }
@@ -563,7 +563,7 @@ fn finish_inline(job: Job&, cache: LoopCache&, allowance: i64, n: i64, cost: i64
 // conversion, these calls cannot run JavaScript or schedule a native frame.
 // A replaced method, a proxy or a coercible argument takes normal dispatch.
 fn scalar_call(heap: const Heap&, method: u32, args: const Value[:]) -> Value {
-    if method >= BUILTINS.len || args.len == 0 { return Value.Empty; }
+    if method >= BUILTINS.len || args.len == 0 { return js_hole(); }
     let v = args[0]; let b = BUILTINS[method].which;
     if v.is_object() {
         let kind = node(heap, v.id()).kind;
@@ -571,9 +571,9 @@ fn scalar_call(heap: const Heap&, method: u32, args: const Value[:]) -> Value {
             if b == Builtin.ArrayIsArray { return boolean(kind == node_kind::Array); }
             if b == Builtin.ObjectGetPrototypeOf { return prototype(heap, v.id()); }
         }
-        return Value.Empty;
+        return js_hole();
     }
-    if !v.is_number() { return Value.Empty; }
+    if !v.is_number() { return js_hole(); }
     let x = v.num();
     return match b {
         IsNaN, NumberIsNaN => boolean(x != x),
@@ -582,12 +582,12 @@ fn scalar_call(heap: const Heap&, method: u32, args: const Value[:]) -> Value {
         NumberIsSafeInteger => boolean(safe_integer(x)),
         MathFloor, MathCeil, MathTrunc, MathRound, MathSqrt, MathAbs, MathSign => number(math_unary(b, x)),
         MathMin, MathMax => {
-            if args.len != 2 || !args[1].is_number() { return Value.Empty; }
+            if args.len != 2 || !args[1].is_number() { return js_hole(); }
             let y = args[1].num();
             // The variadic path handles NaNs and the ordering of signed zeros.
-            if x != x || y != y || x == 0 && y == 0 { return Value.Empty; }
+            if x != x || y != y || x == 0 && y == 0 { return js_hole(); }
             number(if b == Builtin.MathMin { min(x, y) } else { max(x, y) })
         },
-        _ => Value.Empty,
+        _ => js_hole(),
     };
 }

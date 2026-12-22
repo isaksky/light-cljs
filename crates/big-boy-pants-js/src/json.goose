@@ -27,7 +27,7 @@ fn json_space(s: const u16[:], pos: i64&) {
 }
 fn json_bad(h: Heap&) -> Value {
     if h.fault == Fault.None { h.fault = Fault.SyntaxError; }
-    return Value.Undefined;
+    return js_undefined();
 }
 fn json_text(h: Heap&, s: const u16[:], pos: i64&) -> Value {
     if json_peek(s, pos) != '"' { return json_bad(h); }
@@ -88,38 +88,38 @@ fn json_number(h: Heap&, s: const u16[:], pos: i64&) -> Value {
 }
 
 recursive fn json_value(h: Heap&, s: const u16[:], pos: i64&, items: Value[>..]&, depth: i64) -> Value {
-    if depth < 0 { h.fault = Fault.StackLimit; return Value.Undefined; }
+    if depth < 0 { h.fault = Fault.StackLimit; return js_undefined(); }
     json_space(s, pos);
     let c = json_peek(s, pos);
     if c == '"' { return json_text(h, s, pos); }
     if c == 't' || c == 'f' || c == 'n' {
         let word: u8[] = if c == 't' { "true" } else if c == 'f' { "false" } else { "null" };
         for u in word { if json_peek(s, pos) != u { return json_bad(h); } pos += 1; }
-        return if c == 'n' { Value.Null } else { boolean(c == 't') };
+        return if c == 'n' { js_null() } else { boolean(c == 't') };
     }
     if c != '[' && c != '{' { return json_number(h, s, pos); }
     let array = c == '[';
     let end = if array { ']' } else { '}' };
     let start = items.len;
-    let obj = if array { Value.Undefined } else { allocate(h, Node { kind: node_kind::Object }) };
-    if h.fault != Fault.None { return Value.Undefined; }
+    let obj = if array { js_undefined() } else { allocate(h, Node { kind: node_kind::Object }) };
+    if h.fault != Fault.None { return js_undefined(); }
     pos += 1; json_space(s, pos);
     if json_peek(s, pos) != end {
         loop {
-            var name = Value.Undefined;
+            var name = js_undefined();
             if !array {
                 name = json_text(h, s, pos);
-                if h.fault != Fault.None { return Value.Undefined; }
+                if h.fault != Fault.None { return js_undefined(); }
                 name = intern(h, name); json_space(s, pos);
                 if h.fault != Fault.None || json_peek(s, pos) != ':' { return json_bad(h); }
                 pos += 1;
             }
             let v = json_value(h, s, pos, items, depth - 1);
-            if h.fault != Fault.None { return Value.Undefined; }
+            if h.fault != Fault.None { return js_undefined(); }
             if array {
-                if items.len >= h.limits.values { memory(h); return Value.Undefined; }
+                if items.len >= h.limits.values { memory(h); return js_undefined(); }
                 items.push(v);
-            } else if !define_own(h, obj.id(), name, v, attrs_data()) { return Value.Undefined; }
+            } else if !define_own(h, obj.id(), name, v, attrs_data()) { return js_undefined(); }
             json_space(s, pos);
             if json_peek(s, pos) != ',' { break; }
             pos += 1; json_space(s, pos);
@@ -133,7 +133,7 @@ recursive fn json_value(h: Heap&, s: const u16[:], pos: i64&, items: Value[>..]&
 fn parse_json(job: Job&, input: Value) -> Value {
     let h .= job.heap;
     let text = to_string(h, form_value(h, input));
-    if h.fault != Fault.None || !charge(h, str_len(h, text)) { return Value.Undefined; }
+    if h.fault != Fault.None || !charge(h, str_len(h, text)) { return js_undefined(); }
     var s:     u16[>..]   = []; append_utf16(h, text, s);
     var items: Value[>..] = []; var pos: i64 = 0;
     let v = json_value(h, s, pos, items, min(1024, h.limits.frames - job.frames.len));
@@ -207,13 +207,13 @@ fn json_gap(h: Heap&, space: Value) -> Value {
         let n = min(space.num(), 10.0) as i64;
         return text(h, "          "[..n]);
     }
-    return Value.Undefined;
+    return js_undefined();
 }
 fn json_wrapper(h: const Heap&, v: Value) -> Value {
     if v.is_object() && node(h, v.id()).kind == node_kind::Wrapper { return node(h, v.id()).value; }
-    return Value.Undefined;
+    return js_undefined();
 }
-fn json_frame(job: Job&, b: Builtin, base: i64, pc: i64, callback: Value, holder: Value, k: Value = Value.Undefined) -> i64 {
+fn json_frame(job: Job&, b: Builtin, base: i64, pc: i64, callback: Value, holder: Value, k: Value = js_undefined()) -> i64 {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return -1; }
     job.frames.push(Frame { function: -1, pc: pc, local_base: job.locals.len, operand_base: base, callee: callback,
         receiver: holder, input: k, native: Native.Json { which: b } });
@@ -227,7 +227,7 @@ fn json_root(job: Job&, at: i64, v: Value, gap: Value) {
     let frame .= job.frames[at];
     job.operands.resize(frame.operand_base);
     if !push_operand(job, gap) || !push_operand(job, number(0)) { return; }
-    frame.receiver = holder; frame.input = empty; frame.output = Value.Undefined;
+    frame.receiver = holder; frame.input = empty; frame.output = js_undefined();
     frame.pc = json_pc::Value; frame.argument_count = 0; frame.index = 0;
     push_operand(job, v);
 }
@@ -243,10 +243,10 @@ fn start_json(job: Job&, b: Builtin, args: const Value[:], base: i64) {
     let h .= job.heap;
     let value = form_value(h, arg(args, 0)); let replacer = arg(args, 1); let space = arg(args, 2);
     if h.fault != Fault.None { return; }
-    let callback = if callable(h, replacer) { replacer } else { Value.Undefined };
+    let callback = if callable(h, replacer) { replacer } else { js_undefined() };
     job.operands.resize(base);
     if b == Builtin.JsonParse {
-        if json_frame(job, b, base, json_pc::Parse, callback, Value.Undefined) < 0 || !push_operand(job, value) { return; }
+        if json_frame(job, b, base, json_pc::Parse, callback, js_undefined()) < 0 || !push_operand(job, value) { return; }
         if convertible(h, value) { start_convert(job, Hint.String, true, 1, 1); }
         return;
     }
@@ -302,7 +302,7 @@ fn json_object(job: Job&, at: i64, b: Builtin, v: Value) {
 fn json_emit(job: Job&, at: i64, v: Value) {
     let h .= job.heap;
     let frame = job.frames[at];
-    var result = Value.Undefined;
+    var result = js_undefined();
     if v.is_object() && !callable(h, v) {
         let x = json_wrapper(h, v);
         if x.is_number() || x.is_string() {
@@ -327,9 +327,9 @@ fn json_emit(job: Job&, at: i64, v: Value) {
 
 fn json_key(h: Heap&, list: Value, i: i64) -> Value {
     if list.is_undefined() { return index_key(h, i); }
-    if !list.is_object() || node(h, list.id()).kind != node_kind::Array { h.fault = Fault.InvalidState; return Value.Undefined; }
+    if !list.is_object() || node(h, list.id()).kind != node_kind::Array { h.fault = Fault.InvalidState; return js_undefined(); }
     let k, ok = own_element(h, list, i);
-    if !ok || !k.is_string() { if h.fault == Fault.None { h.fault = Fault.InvalidState; } return Value.Undefined; }
+    if !ok || !k.is_string() { if h.fault == Fault.None { h.fault = Fault.InvalidState; } return js_undefined(); }
     return k;
 }
 fn json_indent(h: Heap&, gap: Value, depth: i64, out: u16[>..]&) -> bool {
@@ -348,19 +348,19 @@ fn json_join(job: Job&, frame: Frame, gap: Value, depth: i64, list: Value) -> Va
         if !array && value.is_undefined() { continue; }
         if any { out.push(','); }
         any = true;
-        if !json_indent(h, gap, depth + 1, out) { return Value.Undefined; }
+        if !json_indent(h, gap, depth + 1, out) { return js_undefined(); }
         if !array {
             let k = json_key(h, list, i);
-            if h.fault != Fault.None || !json_quote(h, k, out) { return Value.Undefined; }
+            if h.fault != Fault.None || !json_quote(h, k, out) { return js_undefined(); }
             out.push(':');
             if gap.is_string() && str_len(h, gap) > 0 { out.push(' '); }
         }
         if value.is_undefined() { for u in "null" { out.push(u); } }
         else if value.is_string() { append_utf16(h, value, out); }
-        else { h.fault = Fault.InvalidState; return Value.Undefined; }
-        if out.len > h.limits.units { memory(h); return Value.Undefined; }
+        else { h.fault = Fault.InvalidState; return js_undefined(); }
+        if out.len > h.limits.units { memory(h); return js_undefined(); }
     }
-    if any && !json_indent(h, gap, depth, out) { return Value.Undefined; }
+    if any && !json_indent(h, gap, depth, out) { return js_undefined(); }
     out.push(if array { ']' } else { '}' });
     return string(h, out);
 }
@@ -401,14 +401,14 @@ fn json_step(job: Job&, f: Frame, b: Builtin) {
             let v = parse_json(job, input);
             if h.fault != Fault.None { return; }
             if f.callee.is_undefined() { finish_native(job, f, v); }
-            else { json_root(job, at, v, Value.Undefined); }
+            else { json_root(job, at, v, js_undefined()); }
         },
         json_pc::FilterLength, json_pc::Length => {
             let n, ok = length_value(job, b); if !ok { return; }
             frame.argument_count = n as i64;
             if f.pc == json_pc::FilterLength { json_filter(job, at); return; }
             frame.pc = json_pc::Walk;
-            push_operand(job, Value.Undefined);
+            push_operand(job, js_undefined());
         },
         json_pc::FilterItem, json_pc::FilterText => {
             let item = job.operands.pop();

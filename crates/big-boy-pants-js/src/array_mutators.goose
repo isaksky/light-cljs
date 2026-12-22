@@ -135,9 +135,9 @@ fn start_array_mutator(job: Job&, b: Builtin, receiver: Value, args: const Value
     if mutate_slot::Args + args.len + 2 > heap.limits.stack - job.locals.len - base { heap.fault = Fault.StackLimit; return; }
     var copied: Value[>..] = []; copied.append(args);
     job.operands.resize(base);
-    for i in mutate_slot::Args { job.operands.push(if i >= mutate_slot::Memo && i < mutate_slot::Stage || i == mutate_slot::Held { Value.Undefined } else { number(0) }); }
+    for i in mutate_slot::Args { job.operands.push(if i >= mutate_slot::Memo && i < mutate_slot::Stage || i == mutate_slot::Held { js_undefined() } else { number(0) }); }
     job.operands.append(copied);
-    job.frames.push(Frame { function: -1, pc: mutate_pc::Length, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: Value.Undefined, input: o, index: copied.len, native: Native.ArrayMethod { which: b } });
+    job.frames.push(Frame { function: -1, pc: mutate_pc::Length, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: js_undefined(), input: o, index: copied.len, native: Native.ArrayMethod { which: b } });
     get_named(job, b, o, "length");
 }
 // One step of the frame at the top (see above).
@@ -216,7 +216,7 @@ fn micro_replay(job: Job&, m: Micro&) -> bool, Value {
         m.done += 1;
         return true, v;
     }
-    return false, Value.Undefined;
+    return false, js_undefined();
 }
 // Record the result of the primitive that just ran. `yields` ends the
 // step (every primitive that reads or writes the object); a conversion of
@@ -255,10 +255,10 @@ fn micro_get(job: Job&, m: Micro&, b: Builtin, o: Value, k: i64) -> Value {
     let replayed, memo = micro_replay(job, m);
     if replayed { return memo; }
     let key = index_key(heap, k);
-    if heap.fault != Fault.None { m.stop = true; return Value.Undefined; }
+    if heap.fault != Fault.None { m.stop = true; return js_undefined(); }
     let v, getter = lookup(heap, o, key);
-    if heap.fault != Fault.None { m.stop = true; return Value.Undefined; }
-    if getter.is_object() { micro_wait(job, m); run_getter(job, b, getter, o); return Value.Undefined; }
+    if heap.fault != Fault.None { m.stop = true; return js_undefined(); }
+    if getter.is_object() { micro_wait(job, m); run_getter(job, b, getter, o); return js_undefined(); }
     micro_record(job, m, v);
     return v;
 }
@@ -273,7 +273,7 @@ fn micro_set(job: Job&, m: Micro&, b: Builtin, o: Value, key: Value, v: Value) {
     if set_or_throw(job, b, o, key, v) { m.stop = true; return; }
     job.frames[m.at].pc = mutate_pc::Run;
     if heap.fault != Fault.None { m.stop = true; return; }
-    micro_record(job, m, Value.Undefined);
+    micro_record(job, m, js_undefined());
 }
 fn micro_set_index(job: Job&, m: Micro&, b: Builtin, o: Value, k: i64, v: Value) {
     let key = index_key(job.heap, k);
@@ -294,16 +294,16 @@ fn micro_delete(job: Job&, m: Micro&, b: Builtin, o: Value, k: i64) {
     if !writable(job, o.id()) && !shared_regexp(heap, o.id()) { image_write(job, key); m.stop = true; return; }
     let ok = delete_property(heap, o, key);
     // A proxy's [[Delete]], a false answer a TypeError (light-cljs-890).
-    if proxy_pending(heap, proxy_method::Delete) { micro_wait(job, m); proxy_take(job, proxy_method::Delete, Value.Undefined, Value.Undefined, true); return; }
+    if proxy_pending(heap, proxy_method::Delete) { micro_wait(job, m); proxy_take(job, proxy_method::Delete, js_undefined(), js_undefined(), true); return; }
     if heap.fault != Fault.None { m.stop = true; return; }
     if !ok { named_error(job, Fault.TypeError, "cannot delete property '", key, "'"); m.stop = true; return; }
-    micro_record(job, m, Value.Undefined);
+    micro_record(job, m, js_undefined());
 }
 // CreateDataPropertyOrThrow(a, i, v) (array_callbacks.goose's array_store).
 fn micro_create(job: Job&, m: Micro&, a: Value, i: i64, v: Value) {
     let replayed, _ = micro_replay(job, m);
     if replayed { return; }
-    if array_store(job, m.at, a, i, v, mutate_pc::Await) { micro_record(job, m, Value.Undefined); } else { m.stop = true; }
+    if array_store(job, m.at, a, i, v, mutate_pc::Await) { micro_record(job, m, js_undefined()); } else { m.stop = true; }
 }
 // ToIntegerOrInfinity(v).
 fn micro_number(job: Job&, m: Micro&, b: Builtin, v: Value) -> f64 { return to_integer_or_infinity(micro_to_number(job, m, b, v)); }
@@ -314,7 +314,7 @@ fn micro_call(job: Job&, m: Micro&, f: Value, this_value: Value, args: const Val
     if replayed { return memo; }
     micro_wait(job, m);
     call_accessor(job, f, this_value, args);
-    return Value.Undefined;
+    return js_undefined();
 }
 // ToString(v): an object's in a Convert frame above the frame, a
 // primitive's here, without ending the step.
@@ -329,12 +329,12 @@ fn micro_string(job: Job&, m: Micro&, b: Builtin, v: Value) -> Value {
     }
     let f = form_value(heap, v);
     if f.is_object() {
-        if !convertible(heap, f) { unsupported_step(job, b, "ToString of a light-cljs runtime value"); m.stop = true; return Value.Undefined; }
+        if !convertible(heap, f) { unsupported_step(job, b, "ToString of a light-cljs runtime value"); m.stop = true; return js_undefined(); }
         if push_operand(job, f) { micro_wait(job, m); start_convert(job, Hint.String, true, 1, 1); } else { m.stop = true; }
-        return Value.Undefined;
+        return js_undefined();
     }
     let s = primitive_string(job, b, f);
-    if heap.fault != Fault.None { m.stop = true; return Value.Undefined; }
+    if heap.fault != Fault.None { m.stop = true; return js_undefined(); }
     micro_record(job, m, s, false);
     return s;
 }
@@ -433,7 +433,7 @@ fn pop_unit(job: Job&, m: Micro&) {
     if len == 0 {
         micro_set_length(job, m, b, o, 0);
         if m.stop { return; }
-        micro_finish(job, m, Value.Undefined);
+        micro_finish(job, m, js_undefined());
         return;
     }
     if mutate_number(job, m.base, mutate_slot::Done) == 0 && mutator_writable(job, o, len) {
@@ -462,7 +462,7 @@ fn shift_unit(job: Job&, m: Micro&) {
         if len == 0 {
             micro_set_length(job, m, b, o, 0);
             if m.stop { return; }
-            micro_finish(job, m, Value.Undefined);
+            micro_finish(job, m, js_undefined());
             return;
         }
         if mutate_number(job, m.base, mutate_slot::Done) == 0 {
@@ -570,11 +570,11 @@ fn reverse_unit(job: Job&, m: Micro&) {
     let upper = len - lower - 1;
     let lower_exists = micro_has(job, m, o, lower);
     if m.stop { return; }
-    var lower_value = Value.Undefined;
+    var lower_value = js_undefined();
     if lower_exists { lower_value = micro_get(job, m, b, o, lower); if m.stop { return; } }
     let upper_exists = micro_has(job, m, o, upper);
     if m.stop { return; }
-    var upper_value = Value.Undefined;
+    var upper_value = js_undefined();
     if upper_exists { upper_value = micro_get(job, m, b, o, upper); if m.stop { return; } }
     if lower_exists && upper_exists {
         micro_set_index(job, m, b, o, lower, upper_value);
@@ -598,12 +598,12 @@ fn reverse_unit(job: Job&, m: Micro&) {
 fn fill_unit(job: Job&, m: Micro&) {
     let heap .= job.heap; let b = Builtin.ArrayPrototypeFill;
     let o = job.frames[m.at].input; let len = job.frames[m.at].argument_count; let count = job.frames[m.at].index;
-    let value = if count > 0 { job.operands[m.base + mutate_slot::Args] } else { Value.Undefined };
+    let value = if count > 0 { job.operands[m.base + mutate_slot::Args] } else { js_undefined() };
     let stage = mutate_number(job, m.base, mutate_slot::Stage);
     if stage == mutate_stage::Setup {
-        let from = micro_number(job, m, b, if count > 1 { job.operands[m.base + mutate_slot::Args + 1] } else { Value.Undefined });
+        let from = micro_number(job, m, b, if count > 1 { job.operands[m.base + mutate_slot::Args + 1] } else { js_undefined() });
         if m.stop { return; }
-        let end = if count > 2 { job.operands[m.base + mutate_slot::Args + 2] } else { Value.Undefined };
+        let end = if count > 2 { job.operands[m.base + mutate_slot::Args + 2] } else { js_undefined() };
         var to: f64 = len;
         if !end.is_undefined() { to = micro_number(job, m, b, end); if m.stop { return; } }
         let k = relative_index(from, len); let last = relative_index(to, len);
@@ -634,11 +634,11 @@ fn copy_within_unit(job: Job&, m: Micro&) {
     let o = job.frames[m.at].input; let len = job.frames[m.at].argument_count; let count = job.frames[m.at].index;
     let stage = mutate_number(job, m.base, mutate_slot::Stage);
     if stage == mutate_stage::Setup {
-        let target = micro_number(job, m, b, if count > 0 { job.operands[m.base + mutate_slot::Args] } else { Value.Undefined });
+        let target = micro_number(job, m, b, if count > 0 { job.operands[m.base + mutate_slot::Args] } else { js_undefined() });
         if m.stop { return; }
-        let start = micro_number(job, m, b, if count > 1 { job.operands[m.base + mutate_slot::Args + 1] } else { Value.Undefined });
+        let start = micro_number(job, m, b, if count > 1 { job.operands[m.base + mutate_slot::Args + 1] } else { js_undefined() });
         if m.stop { return; }
-        let end = if count > 2 { job.operands[m.base + mutate_slot::Args + 2] } else { Value.Undefined };
+        let end = if count > 2 { job.operands[m.base + mutate_slot::Args + 2] } else { js_undefined() };
         var limit: f64 = len;
         if !end.is_undefined() { limit = micro_number(job, m, b, end); if m.stop { return; } }
         var to = relative_index(target, len); var from = relative_index(start, len); let last = relative_index(limit, len);
@@ -675,7 +675,7 @@ fn copy_within_unit(job: Job&, m: Micro&) {
 // arguments, as their unit's first primitives. False when the step ends.
 fn splice_range(job: Job&, m: Micro&, b: Builtin) -> bool, i64, i64 {
     let len = job.frames[m.at].argument_count; let count = job.frames[m.at].index;
-    let relative = micro_number(job, m, b, if count > 0 { job.operands[m.base + mutate_slot::Args] } else { Value.Undefined });
+    let relative = micro_number(job, m, b, if count > 0 { job.operands[m.base + mutate_slot::Args] } else { js_undefined() });
     if m.stop { return false, 0, 0; }
     let start = relative_index(relative, len);
     var removed: i64 = 0;
@@ -819,7 +819,7 @@ fn to_spliced_unit(job: Job&, m: Micro&) {
         if fast {
             m.stop = true;
             for i in (len + items - skipped) {
-                var v = Value.Undefined;
+                var v = js_undefined();
                 if i < start { let e, _ = own_element(heap, o, i); v = e; }
                 else if i < start + items { v = job.operands[m.base + mutate_slot::Args + 2 + i - start]; }
                 else { let e, _ = own_element(heap, o, i - items + skipped); v = e; }
@@ -833,7 +833,7 @@ fn to_spliced_unit(job: Job&, m: Micro&) {
     let i = mutate_number(job, m.base, mutate_slot::R);
     let a = job.frames[m.at].output;
     if i >= len + items - skipped { micro_finish(job, m, a); return; }
-    var v = Value.Undefined;
+    var v = js_undefined();
     if i >= start && i < start + items { v = job.operands[m.base + mutate_slot::Args + 2 + i - start]; }
     else {
         v = micro_get(job, m, b, o, if i < start { i } else { i - items + skipped });

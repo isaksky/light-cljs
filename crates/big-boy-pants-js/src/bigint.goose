@@ -11,13 +11,12 @@ namespace source;
 // Its header lives with the strings so reclamation, worker snapshots and
 // nested eval can relocate the run without another allocation domain. It
 // is never exposed as a string or interned as a property key.
-inline fn big_id(v: Value) -> u32 { return match v { BigInt b => b.b, _ => no_row() }; }
-inline fn big_raw(v: Value) -> Value { return Value.String { s: big_id(v) }; }
+inline fn big_raw(v: Value) -> Value { return string_value(big_id(v)); }
 inline fn text_id(v: Value) -> u32 { return if v.is_bigint() { big_id(v) } else { v.sid() }; }
 fn shift_text(v: Value, offset: i64) -> Value {
-    return match v {
-        String x => Value.String { s: (x.s + offset) as u32 },
-        BigInt x => Value.BigInt { b: (x.b + offset) as u32 },
+    return match v.parts() {
+        String x => string_value((x.s + offset) as u32),
+        BigInt x => bigint_value((x.b + offset) as u32),
         _ => v,
     };
 }
@@ -25,7 +24,7 @@ fn install_constant(heap: Heap&, code: const Code&, v: Value) -> Value {
     if !v.is_string() && !v.is_bigint() { return v; }
     let s = code.strings[text_id(v)];
     let raw = string(heap, code.units[s.start..(s.start + s.len)]);
-    return if v.is_bigint() && raw.is_string() { Value.BigInt { b: raw.sid() } } else { raw };
+    return if v.is_bigint() && raw.is_string() { bigint_value(raw.sid()) } else { raw };
 }
 fn big_read(heap: const Heap&, v: Value, out: integer::Int&) {
     let raw = big_raw(v);
@@ -34,11 +33,11 @@ fn big_read(heap: const Heap&, v: Value, out: integer::Int&) {
     for i in 1..size { out.d.push(unit(heap, raw, i)); }
 }
 fn big_write(heap: Heap&, value: const integer::Int&) -> Value {
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     var units: u16[>..] = [];
     units.push(if value.negative { 1 } else { 0 }); units.append(value.d);
     let raw = string(heap, units);
-    return if raw.is_string() { Value.BigInt { b: raw.sid() } } else { Value.Undefined };
+    return if raw.is_string() { bigint_value(raw.sid()) } else { js_undefined() };
 }
 fn big_format(heap: const Heap&, v: Value, radix: i64, out: u8[>..]&) {
     var x = integer::Int {}; big_read(heap, v, x); integer::format_digits(x, radix, out);
@@ -51,7 +50,7 @@ fn big_error(job: Job&, fault: Fault, message: const u8[:]) -> Value {
         job.detail.clear(); for c in message { job.detail.push(c); }
         job.heap.fault = fault;
     }
-    return Value.Undefined;
+    return js_undefined();
 }
 fn too_large(job: Job&) -> Value { return big_error(job, Fault.RangeError, "Maximum BigInt size exceeded"); }
 
@@ -107,16 +106,16 @@ fn big_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) -> 
     if b == Builtin.BigIntFunction { return big_coerce(job, arg(args, 0), true); }
     if b == Builtin.BigIntAsIntN || b == Builtin.BigIntAsUintN {
         let bits = primitive_number(job, b, arg(args, 0));
-        if h.fault != Fault.None { return Value.Undefined; }
+        if h.fault != Fault.None { return js_undefined(); }
         let width = if bits != bits { 0.0 } else { trunc(bits) };
         if width < 0 || width > 9007199254740991.0 { return big_error(job, Fault.RangeError, "Invalid BigInt width"); }
         let value = big_coerce(job, arg(args, 1), false);
-        if h.fault != Fault.None { return Value.Undefined; }
+        if h.fault != Fault.None { return js_undefined(); }
         var n = integer::Int {}; big_read(h, value, n);
         let unsigned = b == Builtin.BigIntAsUintN;
         if width > integer::bits(n) && (!unsigned || !n.negative) { return value; }
         if width > big_bit_limit(h) { return too_large(job); }
-        if !charge(h, (width as i64) / 16) { return Value.Undefined; }
+        if !charge(h, (width as i64) / 16) { return js_undefined(); }
         var out = integer::Int {};
         integer::narrow(out, n, width as i64, unsigned);
         return big_write(h, out);
@@ -125,10 +124,10 @@ fn big_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) -> 
     if !value.is_bigint() { return type_error(job, "not a bigint"); }
     if b == Builtin.BigIntValueOf { return value; }
     let base = if b == Builtin.BigIntToLocaleString || arg(args, 0).is_undefined() { 10.0 } else { trunc(primitive_number(job, b, args[0])) };
-    if h.fault != Fault.None { return Value.Undefined; }
+    if h.fault != Fault.None { return js_undefined(); }
     if !(base >= 2 && base <= 36) { return big_error(job, Fault.RangeError, "radix must be between 2 and 36"); }
     let size = header(h, big_id(value)).len as i64;
-    if !charge(h, size * size) { return Value.Undefined; }
+    if !charge(h, size * size) { return js_undefined(); }
     var result: u8[>..] = []; big_format(h, value, base as i64, result); return text(h, result);
 }
 fn big_bit_limit(h: const Heap&) -> i64 { return min(16777216, max(0, h.limits.units - 1)) * 16; }
@@ -180,19 +179,19 @@ fn big_binary(h: Heap&, op: i64, lhs: Value, rhs: Value) -> Value {
             opcode::Gt, opcode::CompareGt => n > 0, opcode::Ge, opcode::CompareGe => n >= 0, _ => n == 0,
         });
     }
-    if !other.is_bigint() || op == opcode::UShr { h.fault = Fault.TypeError; return Value.Undefined; }
+    if !other.is_bigint() || op == opcode::UShr { h.fault = Fault.TypeError; return js_undefined(); }
     var b = integer::Int {}; big_read(h, other, b);
     var out = integer::Int {};
-    if !charge(h, a.d.len + b.d.len) { return Value.Undefined; }
+    if !charge(h, a.d.len + b.d.len) { return js_undefined(); }
     match op {
         opcode::Add, opcode::Plus, opcode::Sub => { integer::add(out, a, b, op == opcode::Sub); },
         opcode::Mul => {
-            if !charge(h, a.d.len * b.d.len) { return Value.Undefined; }
+            if !charge(h, a.d.len * b.d.len) { return js_undefined(); }
             integer::multiply(out, a, b);
         },
         opcode::Rem, opcode::Div => {
-            if b.d.len == 0 { h.fault = Fault.RangeError; return Value.Undefined; }
-            if !charge(h, 16 * a.d.len * b.d.len) { return Value.Undefined; }
+            if b.d.len == 0 { h.fault = Fault.RangeError; return js_undefined(); }
+            if !charge(h, 16 * a.d.len * b.d.len) { return js_undefined(); }
             var remainder = integer::Int {};
             integer::divide(out, remainder, a, b);
             if op == opcode::Rem { return big_write(h, remainder); }
@@ -201,32 +200,32 @@ fn big_binary(h: Heap&, op: i64, lhs: Value, rhs: Value) -> Value {
             let left = (op == opcode::Shl) != b.negative;
             let max_bits = big_bit_limit(h);
             let shift = integer::count(b, max_bits + 1);
-            if a.d.len > 0 && left && shift > max_bits - integer::bits(a) { h.fault = Fault.RangeError; return Value.Undefined; }
-            if left && !charge(h, shift / 16) { return Value.Undefined; }
+            if a.d.len > 0 && left && shift > max_bits - integer::bits(a) { h.fault = Fault.RangeError; return js_undefined(); }
+            if left && !charge(h, shift / 16) { return js_undefined(); }
             integer::shift(out, a, shift, left);
         },
         opcode::Pow => {
-            if b.negative { h.fault = Fault.RangeError; return Value.Undefined; }
+            if b.negative { h.fault = Fault.RangeError; return js_undefined(); }
             let width = integer::bits(a); let max_bits = big_bit_limit(h);
             let power = integer::count(b, max_bits + 1);
             if b.d.len == 0 { out.d.push(1); }
             else if width == 1 { out.d.push(1); out.negative = a.negative && (b.d[0] & 1) != 0; }
             else if width != 0 {
-                if power > max_bits / (width - 1) { h.fault = Fault.RangeError; return Value.Undefined; }
-                if !big_power(h, out, a, power) { return Value.Undefined; }
+                if power > max_bits / (width - 1) { h.fault = Fault.RangeError; return js_undefined(); }
+                if !big_power(h, out, a, power) { return js_undefined(); }
             }
         },
         opcode::BitAnd, opcode::BitOr, opcode::BitXor => { integer::bitwise(out, a, b, op); },
-        _ => { h.fault = Fault.InvalidState; return Value.Undefined; },
+        _ => { h.fault = Fault.InvalidState; return js_undefined(); },
     }
     return big_write(h, out);
 }
 fn big_unary(h: Heap&, op: i64, v: Value) -> Value {
     if op == opcode::ToNumeric { return v; }
-    if op == opcode::ToNumber { h.fault = Fault.TypeError; return Value.Undefined; }
+    if op == opcode::ToNumber { h.fault = Fault.TypeError; return js_undefined(); }
     var a = integer::Int {}; big_read(h, v, a);
     var out = integer::Int {};
-    if !charge(h, a.d.len) { return Value.Undefined; }
+    if !charge(h, a.d.len) { return js_undefined(); }
     if op == opcode::Neg { a.negative = !a.negative && a.d.len != 0; return big_write(h, a); }
     var one = integer::Int {}; one.d.push(1);
     if op == opcode::BitNot { integer::bitwise(out, a, one, op); }

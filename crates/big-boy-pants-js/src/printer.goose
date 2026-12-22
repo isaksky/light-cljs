@@ -121,7 +121,7 @@ fn print_error_fields(job: Job&, b: Builtin, p: Printer&, e: Value) -> bool {
     let d = data_get(job, b, e, "data"); if heap.fault != Fault.None { return false; }
     let c = data_get(job, b, e, "cause"); if heap.fault != Fault.None { return false; }
     emit(p, "#error {:message ");
-    let fields: Value[3] = [m, if clj_truth(heap, d) { d } else { Value.Empty }, if clj_truth(heap, c) { c } else { Value.Empty }];
+    let fields: Value[3] = [m, if clj_truth(heap, d) { d } else { js_hole() }, if clj_truth(heap, c) { c } else { js_hole() }];
     return print_open_scratch(job, p, PrintKind.Fields, PrintClose.Brace, fields[..]);
 }
 // ToString of object o without running JavaScript (str, an ExceptionInfo
@@ -134,7 +134,7 @@ fn print_error_fields(job: Job&, b: Builtin, p: Printer&, e: Value) -> bool {
 // code, or another built-in, fails by name.
 fn emit_object_string(job: Job&, b: Builtin, p: Printer&, o: Value) -> bool {
     let heap .= job.heap;
-    let exotic, getter = lookup(heap, o, Value.Symbol { s: well_known::ToPrimitive });
+    let exotic, getter = lookup(heap, o, symbol_value(well_known::ToPrimitive));
     if heap.fault != Fault.None { return false; }
     if getter.is_object() || exotic.tag() > value_tag::Null { unsupported_step(job, b, "ToString of an object with @@toPrimitive"); return false; }
     let names: Name[2] = [Name { text: "toString" }, Name { text: "valueOf" }];
@@ -178,7 +178,7 @@ fn print_one(job: Job&, b: Builtin, p: Printer&, v: Value) -> bool {
     if !units_fit(heap, p.out.len) { memory(heap); return false; }
     let x = form_value(heap, v);
     if heap.fault != Fault.None { return false; }
-    match x {
+    match x.parts() {
         Undefined, Null => { emit(p, "nil"); return true; },
         Bool => { emit(p, if x.flag() { "true" } else { "false" }); return true; },
         Number => {
@@ -304,7 +304,7 @@ fn print_one(job: Job&, b: Builtin, p: Printer&, v: Value) -> bool {
         // items, so it follows whatever String(x) pushes.
         let c = data_get(job, b, x, "constructor");
         if heap.fault != Fault.None { return false; }
-        var name = Value.Undefined;
+        var name = js_undefined();
         if c.tag() > value_tag::Null {
             if !c.is_object() { unsupported_step(job, b, "printing an error whose constructor is a primitive"); return false; }
             name = form_value(heap, data_get(job, b, c, "name"));
@@ -359,7 +359,7 @@ fn pr_str(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     var p = Printer {};
     for v, i in args {
         if i > 0 { p.out.push(32); }
-        if !print_all(job, b, p, v) { return Value.Undefined; }
+        if !print_all(job, b, p, v) { return js_undefined(); }
     }
     return printed(job, p);
 }
@@ -373,36 +373,36 @@ fn core_str(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     if args.len == 1 { let x = form_value(heap, args[0]); if x.is_string() { return x; } }
     var p = Printer {};
     for v in args {
-        if !charge(heap) { return Value.Undefined; }
+        if !charge(heap) { return js_undefined(); }
         let x = form_value(heap, v);
-        if heap.fault != Fault.None { return Value.Undefined; }
-        match x {
+        if heap.fault != Fault.None { return js_undefined(); }
+        match x.parts() {
             Undefined, Null => { continue; },
-            String => { if !emit_string(job, p, x) { return Value.Undefined; } continue; },
+            String => { if !emit_string(job, p, x) { return js_undefined(); } continue; },
             Bool => { emit(p, if x.flag() { "true" } else { "false" }); continue; },
             Number => { emit_number(p, x.num()); continue; },
             Symbol => {
                 // String(symbol) is its SymbolDescriptiveString, a
                 // well-known symbol's or a job's (light-cljs-885).
                 var units: u16[>..] = []; append_descriptive(heap, x, units);
-                if !room(job, p, units.len) { return Value.Undefined; }
+                if !room(job, p, units.len) { return js_undefined(); }
                 p.out.append(units[..]); continue;
             },
             Object => {},
             _ => { return unsupported_step(job, b, "a BigInt argument"); },
         }
         let kind = node(heap, x.id()).kind;
-        if kind == node_kind::Keyword || kind == node_kind::Symbol { if !emit_named(job, p, x) { return Value.Undefined; } continue; }
+        if kind == node_kind::Keyword || kind == node_kind::Symbol { if !emit_named(job, p, x) { return js_undefined(); } continue; }
         if kind == node_kind::Atom || kind == node_kind::Cell || kind == node_kind::Delay || kind == node_kind::Reduced { emit(p, "[object Object]"); continue; }
         if kind >= node_kind::List && kind <= node_kind::Set || kind == node_kind::Concat || kind == node_kind::LazySeq {
-            if !print_all(job, b, p, x) { return Value.Undefined; }
+            if !print_all(job, b, p, x) { return js_undefined(); }
             continue;
         }
         // A record or deftype instance converts as a JavaScript object
         // (light-cljs-920): Object.prototype's toString unless a field
         // named toString or valueOf answers first.
         if !convertible(heap, x) && kind != node_kind::Struct { return unsupported_step(job, b, "ToString of a light-cljs runtime value"); }
-        if !emit_object_string(job, b, p, x) || !print_rest(job, b, p) { return Value.Undefined; }
+        if !emit_object_string(job, b, p, x) || !print_rest(job, b, p) { return js_undefined(); }
     }
     return printed(job, p);
 }
@@ -414,7 +414,7 @@ fn exception_info_to_string(job: Job&, b: Builtin, receiver: Value) -> Value {
     if receiver.tag() <= value_tag::Null || receiver.is_hole() { return type_error(job, "cannot read property 'message' of undefined"); }
     if !receiver.is_object() { return unsupported_step(job, b, "a primitive this value"); }
     var p = Printer {};
-    if !print_error_fields(job, b, p, receiver) || !print_rest(job, b, p) { return Value.Undefined; }
+    if !print_error_fields(job, b, p, receiver) || !print_rest(job, b, p) { return js_undefined(); }
     return printed(job, p);
 }
 // rt.core.identical(a, b): `val(a) === val(b)`, keyword literals and empty
@@ -423,6 +423,6 @@ fn exception_info_to_string(job: Job&, b: Builtin, receiver: Value) -> Value {
 fn core_identical(job: Job&, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let x = form_value(heap, arg(args, 0)); let y = form_value(heap, arg(args, 1));
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     return boolean(equal(heap, x, y));
 }

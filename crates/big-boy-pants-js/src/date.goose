@@ -236,7 +236,7 @@ fn new_date(job: Job&, tv: f64, proto: Value) -> Value {
 }
 // Set Date o's time value to tv (TimeClipped); false at an image row.
 fn set_date_value(job: Job&, o: Value, tv: f64) -> bool {
-    if !writable(job, o.id()) { image_write(job, Value.Undefined, "a Date's time value"); return false; }
+    if !writable(job, o.id()) { image_write(job, js_undefined(), "a Date's time value"); return false; }
     node_mut(job.heap, o.id()).value = number(tv);
     return true;
 }
@@ -288,23 +288,23 @@ fn date_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) ->
     if b == Builtin.Date {
         // Called as a function: ToDateString of the clock's time.
         let ok, t = clock_time(job);
-        if !ok { return Value.Undefined; }
+        if !ok { return js_undefined(); }
         return date_text(job, Builtin.DatePrototypeToString, t);
     }
     if b == Builtin.DateParse {
         let s = primitive_string(job, b, arg(args, 0));
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         return number(parse_date(heap, s));
     }
-    if b == Builtin.DateNow { let ok, t = clock_time(job); return if ok { number(t) } else { Value.Undefined }; }
+    if b == Builtin.DateNow { let ok, t = clock_time(job); return if ok { number(t) } else { js_undefined() }; }
     let ok, t = this_time_value(job, receiver);
-    if !ok { return Value.Undefined; }
+    if !ok { return js_undefined(); }
     if b == Builtin.DatePrototypeGetTime || b == Builtin.DatePrototypeValueOf { return number(t); }
     if b == Builtin.DatePrototypeGetTimezoneOffset { return number(if t != t { t } else { 0.0 }); }
     if b == Builtin.DatePrototypeToISOString { return iso_string(job, t); }
     if b == Builtin.DatePrototypeToString || b == Builtin.DatePrototypeToUTCString || b == Builtin.DatePrototypeToDateString || b == Builtin.DatePrototypeToTimeString { return date_text(job, b, t); }
     let field = getter_field(b);
-    if field < 0 { heap.fault = Fault.InvalidState; return Value.Undefined; }
+    if field < 0 { heap.fault = Fault.InvalidState; return js_undefined(); }
     let valid, f = date_fields(t);
     if !valid { return number(date_nan()); }
     let n: i64 = match field { 0 => f.year, 1 => f.month, 2 => f.date, 3 => f.hours, 4 => f.minutes, 5 => f.seconds, 6 => f.ms, _ => f.weekday };
@@ -323,14 +323,14 @@ fn append_padded(out: u8[>..]&, n: i64, width: i64) {
 // for NaN.
 fn iso_string(job: Job&, t: f64) -> Value {
     let valid, f = date_fields(t);
-    if !valid { range_error(job, "Invalid time value"); return Value.Undefined; }
+    if !valid { range_error(job, "Invalid time value"); return js_undefined(); }
     var out: u8[>..] = [];
     if f.year >= 0 && f.year <= 9999 { append_padded(out, f.year, 4); }
     else { out.push(if f.year < 0 { 45 } else { 43 }); append_padded(out, if f.year < 0 { -f.year } else { f.year }, 6); }
     out.push(45); append_padded(out, f.month + 1, 2); out.push(45); append_padded(out, f.date, 2);
     out.push(84); append_padded(out, f.hours, 2); out.push(58); append_padded(out, f.minutes, 2); out.push(58); append_padded(out, f.seconds, 2);
     out.push(46); append_padded(out, f.ms, 3); out.push(90);
-    if !charge(job.heap, out.len) { return Value.Undefined; }
+    if !charge(job.heap, out.len) { return js_undefined(); }
     return text(job.heap, out);
 }
 
@@ -348,7 +348,7 @@ fn date_answer(job: Job&, at: i64, base: i64, v: Value) {
 // operands from `base` its `count` values: its row, or -1 at a limit.
 fn date_frame(job: Job&, b: Builtin, base: i64, pc: i64, count: i64, callee: Value, receiver: Value, output: Value) -> i64 {
     if job.frames.len >= job.heap.limits.frames { job.heap.fault = Fault.StackLimit; return -1; }
-    job.frames.push(Frame { function: -1, pc: pc, local_base: job.locals.len, operand_base: base, callee: callee, receiver: receiver, output: output, argument_count: count, native: Native.Date { which: b } });
+    job.frames.push(Frame { function: -1, pc: pc, local_base: job.locals.len, operand_base: base, callee: callee, receiver: receiver, argument_count: count, output: output, native: Native.Date { which: b } });
     return job.frames.len - 1;
 }
 // Place `values` as the operands from `base` (they may lie above it).
@@ -411,12 +411,12 @@ fn start_date(job: Job&, b: Builtin, receiver: Value, args: const Value[:], base
         if heap.fault != Fault.None { return; }
         if !convertible(heap, o) { unsupported_step(job, b, "ToPrimitive of a light-cljs runtime value"); return; }
         if !date_operands(job, base, [o]) { return; }
-        if date_frame(job, b, base, date_pc::JsonPrimitive, 1, Value.Undefined, o, Value.Undefined) < 0 { return; }
+        if date_frame(job, b, base, date_pc::JsonPrimitive, 1, js_undefined(), o, js_undefined()) < 0 { return; }
         start_convert(job, Hint.Number, false, 1, 1);
         return;
     }
     var count: i64 = min(args.len, 7);
-    var output = Value.Undefined;
+    var output = js_undefined();
     if date_setter(b) {
         let ok, t = this_time_value(job, receiver);
         if !ok { return; }
@@ -424,7 +424,7 @@ fn start_date(job: Job&, b: Builtin, receiver: Value, args: const Value[:], base
     } else if count == 0 { date_answer(job, -1, base, number(date_nan())); return; }
     if !date_operands(job, base, args[..count]) { return; }
     var at: i64 = -1;
-    if any_convertible(heap, job.operands[base..]) { at = date_frame(job, b, base, date_pc::Fields, count, Value.Undefined, if b == Builtin.DateUTC { Value.Undefined } else { receiver }, output); if at < 0 { return; } }
+    if any_convertible(heap, job.operands[base..]) { at = date_frame(job, b, base, date_pc::Fields, count, js_undefined(), if b == Builtin.DateUTC { js_undefined() } else { receiver }, output); if at < 0 { return; } }
     if !convert_fields(job, b, at, base, count, 0) { return; }
     date_fields_done(job, b, at, base, count, receiver, output);
 }
@@ -470,7 +470,7 @@ fn date_fields_done(job: Job&, b: Builtin, at: i64, base: i64, count: i64, recei
 // operand base `base` (construct_builtin's contract).
 fn start_date_construct(job: Job&, f: Value, nt: Value, arguments: const Value[:], base: i64) {
     let heap .= job.heap; let b = Builtin.Date;
-    let callee = if same_value(heap, nt, f) { Value.Undefined } else { nt };
+    let callee = if same_value(heap, nt, f) { js_undefined() } else { nt };
     // The arguments may lie on the operands this call cuts: at most seven count.
     var args: Value[>..] = []; args.append(arguments[..min(arguments.len, 7)]); let single = arguments.len == 1;
     if args.len == 0 {
@@ -485,7 +485,7 @@ fn start_date_construct(job: Job&, f: Value, nt: Value, arguments: const Value[:
         if is_date(heap, v) { date_prototype_step(job, -1, base, callee, time_clip(node(heap, v.id()).value.num())); return; }
         if v.is_object() && convertible(heap, v) {
             if !date_operands(job, base, [v]) { return; }
-            if date_frame(job, b, base, date_pc::Primitive, 1, callee, Value.Undefined, Value.Undefined) < 0 { return; }
+            if date_frame(job, b, base, date_pc::Primitive, 1, callee, js_undefined(), js_undefined()) < 0 { return; }
             start_convert(job, Hint.Default, false, 1, 1);
             return;
         }
@@ -496,9 +496,9 @@ fn start_date_construct(job: Job&, f: Value, nt: Value, arguments: const Value[:
     let count: i64 = min(args.len, 7);
     if !date_operands(job, base, args[..count]) { return; }
     var at: i64 = -1;
-    if any_convertible(heap, job.operands[base..]) { at = date_frame(job, b, base, date_pc::Fields, count, callee, Value.Undefined, Value.Undefined); if at < 0 { return; } }
+    if any_convertible(heap, job.operands[base..]) { at = date_frame(job, b, base, date_pc::Fields, count, callee, js_undefined(), js_undefined()); if at < 0 { return; } }
     if !convert_fields(job, b, at, base, count, 0) { return; }
-    if at >= 0 { date_fields_done(job, b, at, base, count, Value.Undefined, Value.Undefined); return; }
+    if at >= 0 { date_fields_done(job, b, at, base, count, js_undefined(), js_undefined()); return; }
     let n = constructor_fields(job, base, count);
     let ok, t = clipped_fields(job, b, n);
     if ok { date_prototype_step(job, -1, base, callee, t); }
@@ -517,12 +517,12 @@ fn date_primitive_time(job: Job&, p: Value) -> bool, f64 {
 // above a Date frame (pushed now if there is none at `at`).
 fn date_prototype_step(job: Job&, at: i64, base: i64, callee: Value, t: f64) {
     let heap .= job.heap; let b = Builtin.Date;
-    if !callee.is_object() { date_finish_construct(job, at, base, Value.Undefined, t); return; }
+    if !callee.is_object() { date_finish_construct(job, at, base, js_undefined(), t); return; }
     let proto, getter = closure_prototype(job, callee);
     if heap.fault != Fault.None { return; }
     if !getter.is_object() { date_finish_construct(job, at, base, proto, t); return; }
     var f = at;
-    if f < 0 { job.operands.resize(base); f = date_frame(job, b, base, date_pc::Prototype, 0, callee, Value.Undefined, number(t)); if f < 0 { return; } }
+    if f < 0 { job.operands.resize(base); f = date_frame(job, b, base, date_pc::Prototype, 0, callee, js_undefined(), number(t)); if f < 0 { return; } }
     else { job.operands.resize(base); job.frames[f].pc = date_pc::Prototype; job.frames[f].output = number(t); job.frames[f].argument_count = 0; job.frames[f].index = 0; }
     run_getter(job, b, getter, callee);
 }
@@ -541,9 +541,9 @@ fn start_date_to_primitive(job: Job&, receiver: Value, hint: Value, base: i64) {
     if heap.fault != Fault.None { return; }
     if !convertible(heap, receiver) { unsupported_step(job, b, "OrdinaryToPrimitive of a light-cljs runtime value"); return; }
     if !date_operands(job, base, [receiver]) { return; }
-    if date_frame(job, b, base, date_pc::Ordinary, 1, Value.Undefined, receiver, Value.Undefined) < 0 { return; }
+    if date_frame(job, b, base, date_pc::Ordinary, 1, js_undefined(), receiver, js_undefined()) < 0 { return; }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
-    job.frames.push(Frame { function: -1, pc: convert_pc::Method, local_base: job.locals.len, operand_base: job.operands.len, callee: Value.Undefined, receiver: Value.Undefined, argument_count: 1, native: Native.Convert { hint: h, finish: false, count: 1, method: 1 } });
+    job.frames.push(Frame { function: -1, pc: convert_pc::Method, local_base: job.locals.len, operand_base: job.operands.len, callee: js_undefined(), receiver: js_undefined(), argument_count: 1, native: Native.Convert { hint: h, finish: false, count: 1, method: 1 } });
 }
 // One step of the Date frame at the top.
 fn date_step(job: Job&, frame: Frame, b: Builtin) {
@@ -565,13 +565,13 @@ fn date_step(job: Job&, frame: Frame, b: Builtin) {
         date_pc::Prototype => {
             if job.operands.len != base + 1 || !frame.output.is_number() { heap.fault = Fault.InvalidState; return; }
             let p = job.operands.pop();
-            date_finish_construct(job, at, base, if p.is_object() { p } else { Value.Undefined }, frame.output.num());
+            date_finish_construct(job, at, base, if p.is_object() { p } else { js_undefined() }, frame.output.num());
         },
         date_pc::JsonPrimitive => {
             if job.operands.len != base + 1 { heap.fault = Fault.InvalidState; return; }
             let tv = form_value(heap, job.operands.pop());
             if heap.fault != Fault.None { return; }
-            if tv.is_number() && !is_finite(tv.num()) { finish_native(job, frame, Value.Null); return; }
+            if tv.is_number() && !is_finite(tv.num()) { finish_native(job, frame, js_null()); return; }
             job.frames[at].pc = date_pc::JsonMethod;
             get_named(job, b, frame.receiver, "toISOString");
         },

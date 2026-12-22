@@ -17,13 +17,13 @@ namespace source;
 // During the read-only walk no JS allocations or observable writes occur.
 // Each edge gets its own output, including repeated occurrences of a value.
 struct DescriptorKeys {
-    nil:        Value = Value.Empty, boolean_tag: Value = Value.Empty, number_tag: Value = Value.Empty,
-    string_tag: Value = Value.Empty, vector: Value = Value.Empty, list: Value = Value.Empty,
-    cons:       Value = Value.Empty, map: Value = Value.Empty,
-    tail:       Value = Value.Empty, first: Value = Value.Empty, rest: Value = Value.Empty,
-    length:     Value = Value.Empty, push: Value = Value.Empty, remove: Value = Value.Empty,
-    next:       Value = Value.Empty, object_ctor: Value = Value.Empty, same: Value = Value.Empty,
-    weak_set:   Value = Value.Empty, entry: Value = Value.Empty, item: Value = Value.Empty, hash: Value = Value.Empty,
+    nil:        Value = js_hole(), boolean_tag: Value = js_hole(), number_tag: Value = js_hole(),
+    string_tag: Value = js_hole(), vector: Value = js_hole(), list: Value = js_hole(),
+    cons:       Value = js_hole(), map: Value = js_hole(),
+    tail:       Value = js_hole(), first: Value = js_hole(), rest: Value = js_hole(),
+    length:     Value = js_hole(), push: Value = js_hole(), remove: Value = js_hole(),
+    next:       Value = js_hole(), object_ctor: Value = js_hole(), same: Value = js_hole(),
+    weak_set:   Value = js_hole(), entry: Value = js_hole(), item: Value = js_hole(), hash: Value = js_hole(),
 }
 fn descriptor_keys(h: Heap&, t: Value) -> DescriptorKeys {
     return DescriptorKeys {
@@ -39,8 +39,8 @@ fn descriptor_keys(h: Heap&, t: Value) -> DescriptorKeys {
 
 struct ExportItem {
     value: Value, depth: i64,
-    tag:   Value = Value.Empty, token: Value = Value.Null, a: Value = Value.Undefined, b: Value = Value.Undefined,
-    start: i64   = 0, count: i64 = -1, metadata: i64 = -1, output: Value = Value.Empty,
+    tag:   Value = js_hole(), token: Value = js_null(), a: Value = js_undefined(), b: Value = js_undefined(),
+    start: i64   = 0, count: i64 = -1, metadata: i64 = -1, output: Value = js_hole(),
 }
 struct ExportPlan {
     cost:    i64             = 0, arrays: i64 = 0, bound: i64 = 2048,
@@ -56,17 +56,17 @@ fn add_item(plan: ExportPlan&, v: Value, depth: i64) -> bool {
 
 fn mapped_token(h: const Heap&, table: Value, key: Value) -> Value {
     let p = find_entry(h, table.id(), key, entry_hash(h, key));
-    if p < 0 { return Value.Null; }
+    if p < 0 { return js_null(); }
     let map .= node(h, table.id());
     let token = slot(h, map.start + p * entry_stride(map.length) + 1);
-    return if token.is_undefined() { Value.Null } else { token };
+    return if token.is_undefined() { js_null() } else { token };
 }
 
 fn clean_entries(h: Heap&) -> bool {
     let k .= h.intrinsic_keys; let d .= k.descriptors;
     let entries = d.entry;
     let array = object(array_prototype_row());
-    let iterator = find_own(h, array.id(), Value.Symbol { s: well_known::Iterator });
+    let iterator = find_own(h, array.id(), symbol_value(well_known::Iterator));
     if !iterator.found || !builtin_slot(h, iterator.value, Builtin.ArrayPrototypeValues) ||
        !builtin_slot(h, data_slot(h, object(array_iterator_prototype_row()), d.next), Builtin.ArrayIteratorPrototypeNext) { return false; }
     // A fresh ArrayMapEntry must not consult an inherited setter.
@@ -254,17 +254,17 @@ fn emit_descriptors(h: Heap&, plan: ExportPlan&, unseen: Value) -> Value {
     while i > 0 {
         i -= 1;
         let row .= plan.items[i];
-        let metadata = if row.metadata < 0 { Value.Null } else { plan.items[row.metadata].output };
+        let metadata = if row.metadata < 0 { js_null() } else { plan.items[row.metadata].output };
         var a = row.a;
         if row.count >= 0 {
             items.clear();
             for j in row.count { items.push(plan.items[row.start + j].output); }
             a = new_array(h, items);
-            if h.fault != Fault.None { return Value.Undefined; }
+            if h.fault != Fault.None { return js_undefined(); }
         }
         // The pair visitor already has a map parent on the JS stack.
         row.output = if i == 0 && row.value.is_hole() { a } else { new_array(h, [row.tag, row.token, metadata, a, row.b]) };
-        if h.fault != Fault.None { return Value.Undefined; }
+        if h.fault != Fault.None { return js_undefined(); }
     }
     let result = new_array(h, [plan.items[0].output, number(plan.cost)]);
     if h.fault == Fault.None && unseen.is_object() {
@@ -285,11 +285,11 @@ fn plan_pairs(h: Heap&, plan: ExportPlan&, entries: Value) -> bool {
     let n .= node(h, entries.id());
     if n.kind != node_kind::Array || n.initialized || !n.proto().is_hole() || n.length == 0 ||
         n.length > n.count || n.length > 4096 ||
-        find_own(h, entries.id(), Value.Symbol { s: well_known::Iterator }).found || !plain_spread(h, true) { return false; }
+        find_own(h, entries.id(), symbol_value(well_known::Iterator)).found || !plain_spread(h, true) { return false; }
     // The synthetic first row carries no visit cost. Each key, value,
     // literal, list step and metadata node pays its usual visit cost.
     plan.bound = 8192;
-    plan.items.push(ExportItem { value: Value.Empty, depth: 0, start: 1, count: 2 * n.length });
+    plan.items.push(ExportItem { value: js_hole(), depth: 0, start: 1, count: 2 * n.length });
     plan.arrays += 1;
     for i in n.length {
         let e = dense_slot(h, entries, i);
@@ -300,22 +300,22 @@ fn plan_pairs(h: Heap&, plan: ExportPlan&, entries: Value) -> bool {
     return true;
 }
 fn encode_descriptors(job: Job&, args: const Value[:], pairs: bool) -> Value {
-    if args.len != 9 || !args[0].is_object() || !args[1].is_number() || !args[2].is_number() || !export_ready(job, args) { return Value.Undefined; }
+    if args.len != 9 || !args[0].is_object() || !args[1].is_number() || !args[2].is_number() || !export_ready(job, args) { return js_undefined(); }
     let h .= job.heap;
     var plan = ExportPlan {};
     var i: i64 = 0;
     if pairs {
-        if !plan_pairs(h, plan, args[0]) { return Value.Undefined; }
+        if !plan_pairs(h, plan, args[0]) { return js_undefined(); }
         i = 1;
-    } else if !add_item(plan, args[0], 0) { return Value.Undefined; }
+    } else if !add_item(plan, args[0], 0) { return js_undefined(); }
     while i < plan.items.len {
         var p = plan.items[i];
         if p.depth > args[2].num() || !plan_item(job, plan, p, args) || plan.cost > args[1].num() ||
             job.frames.len + 4 * p.depth + 16 >= h.limits.frames ||
-            job.locals.len + job.operands.len + 128 * p.depth + 1024 >= h.limits.stack { return Value.Undefined; }
+            job.locals.len + job.operands.len + 128 * p.depth + 1024 >= h.limits.stack { return js_undefined(); }
         plan.items[i] = p;
         i += 1;
     }
-    if h.fault != Fault.None || !nodes_fit(h, plan.items.len + plan.arrays + 1) || !values_fit(h, 6 * plan.items.len + 2) { return Value.Undefined; }
+    if h.fault != Fault.None || !nodes_fit(h, plan.items.len + plan.arrays + 1) || !values_fit(h, 6 * plan.items.len + 2) { return js_undefined(); }
     return emit_descriptors(h, plan, args[3]);
 }

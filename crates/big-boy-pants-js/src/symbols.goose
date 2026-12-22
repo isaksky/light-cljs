@@ -44,8 +44,8 @@ fn this_symbol(job: Job&, receiver: Value) -> Value {
 // A new symbol row with `description` (a string, or undefined when not
 // registered); a registered one joins the registry's chain.
 fn new_symbol(heap: Heap&, description: Value, registered: bool) -> Value {
-    let o = allocate(heap, Node { kind: node_kind::JsSymbol, value: description, initialized: registered, namespace_value: if registered { heap.registry } else { Value.Null } });
-    if !o.is_object() { return Value.Undefined; }
+    let o = allocate(heap, Node { kind: node_kind::JsSymbol, value: description, initialized: registered, namespace_value: if registered { heap.registry } else { js_null() } });
+    if !o.is_object() { return js_undefined(); }
     let s = symbol_at(o.id());
     if registered { heap.registry = s; }
     return s;
@@ -57,7 +57,7 @@ fn symbol_for(heap: Heap&, key: Value) -> Value {
     var at = heap.registry;
     while !at.is_null() {
         let n = node(heap, symbol_node(at));
-        if !charge(heap, 1 + str_len(heap, key)) { return Value.Undefined; }
+        if !charge(heap, 1 + str_len(heap, key)) { return js_undefined(); }
         if same_text(heap, n.value, key) { return at; }
         at = n.namespace_value;
     }
@@ -72,31 +72,31 @@ fn symbol_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) 
         // is its ToString (20.4.1.1).
         SymbolFunction => {
             let d = form_value(heap, arg(args, 0));
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             if d.is_undefined() { return new_symbol(heap, d, false); }
             let text = primitive_string(job, b, d);
-            return if heap.fault == Fault.None { new_symbol(heap, text, false) } else { Value.Undefined };
+            return if heap.fault == Fault.None { new_symbol(heap, text, false) } else { js_undefined() };
         },
         // Symbol.for(key): ToString(key), undefined included (20.4.2.2).
         SymbolFor => {
             let k = form_value(heap, arg(args, 0));
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             let text = primitive_string(job, b, k);
-            return if heap.fault == Fault.None { symbol_for(heap, text) } else { Value.Undefined };
+            return if heap.fault == Fault.None { symbol_for(heap, text) } else { js_undefined() };
         },
         // Symbol.keyFor(sym): a registered symbol's key, otherwise
         // undefined; a well-known symbol is not registered (20.4.2.6).
         SymbolKeyFor => {
             let s = arg(args, 0);
             if !s.is_symbol() { return type_error(job, "not a symbol"); }
-            return if registered_symbol(heap, s) { node(heap, symbol_node(s)).value } else { Value.Undefined };
+            return if registered_symbol(heap, s) { node(heap, symbol_node(s)).value } else { js_undefined() };
         },
         // SymbolDescriptiveString(thisSymbolValue(this)) (20.4.3.3).
         SymbolPrototypeToString => {
             let s = this_symbol(job, receiver);
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             var units: u16[>..] = []; append_descriptive(heap, s, units);
-            if !units_fit(heap, units.len) { memory(heap); return Value.Undefined; }
+            if !units_fit(heap, units.len) { memory(heap); return js_undefined(); }
             return string(heap, units);
         },
         // valueOf and @@toPrimitive: thisSymbolValue(this) (20.4.3.4, 20.4.3.5).
@@ -105,11 +105,11 @@ fn symbol_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[:]) 
         // well-known symbol's "Symbol.name".
         SymbolPrototypeDescription => {
             let s = this_symbol(job, receiver);
-            if heap.fault != Fault.None { return Value.Undefined; }
+            if heap.fault != Fault.None { return js_undefined(); }
             if symbol_node(s) >= 0 { return node(heap, symbol_node(s)).value; }
             var units: u16[>..] = []; append_description(heap, s, units);
             return string(heap, units);
         },
-        _ => { heap.fault = Fault.InvalidState; return Value.Undefined; },
+        _ => { heap.fault = Fault.InvalidState; return js_undefined(); },
     }
 }

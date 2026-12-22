@@ -93,7 +93,7 @@ namespace source;
 // A complete or partial property descriptor (6.2.6): which fields it has
 // and their values; a flag field's value is its ToBoolean.
 struct PropertyDescriptor {
-    value:     Value = Value.Undefined, get: Value = Value.Undefined, set: Value = Value.Undefined,
+    value:     Value = js_undefined(), get: Value = js_undefined(), set: Value = js_undefined(),
     has_value: bool  = false, has_writable: bool = false, has_get: bool = false, has_set: bool = false, has_enumerable: bool = false, has_configurable: bool = false,
     writable:  bool  = false, enumerable: bool = false, configurable: bool = false,
 }
@@ -149,7 +149,7 @@ fn define_descriptor(job: Job&, object: Value, k: Value, d: PropertyDescriptor) 
         if accessor {
             let a = add_accessor(heap, Pair { get: d.get, set: d.set });
             if a < 0 { return false; }
-            return define_property(heap, object, k, Value.Accessor { a: a as u32 }, flag_attrs(false, d.enumerable, d.configurable), half::Complete);
+            return define_property(heap, object, k, accessor_value(a as u32), flag_attrs(false, d.enumerable, d.configurable), half::Complete);
         }
         return define_property(heap, object, k, d.value, flag_attrs(d.writable, d.enumerable, d.configurable), half::Complete);
     }
@@ -171,15 +171,15 @@ fn define_descriptor(job: Job&, object: Value, k: Value, d: PropertyDescriptor) 
     let enumerable = if d.has_enumerable { d.enumerable } else { was_enumerable };
     let configurable = if d.has_configurable { d.configurable } else { current.attrs & attr_configurable() != 0 };
     if accessor || was_accessor && !data_descriptor(d) {
-        let get = if d.has_get { d.get } else if was_accessor { fns.get } else { Value.Undefined };
-        let set = if d.has_set { d.set } else if was_accessor { fns.set } else { Value.Undefined };
+        let get = if d.has_get { d.get } else if was_accessor { fns.get } else { js_undefined() };
+        let set = if d.has_set { d.set } else if was_accessor { fns.set } else { js_undefined() };
         let attrs = flag_attrs(false, enumerable, configurable);
         if was_accessor && attrs == current.attrs && same_bits(get, fns.get) && same_bits(set, fns.set) { return true; }
         let a = add_accessor(heap, Pair { get: get, set: set });
         if a < 0 { return false; }
-        return define_property(heap, object, k, Value.Accessor { a: a as u32 }, attrs, half::Complete);
+        return define_property(heap, object, k, accessor_value(a as u32), attrs, half::Complete);
     }
-    let value = if d.has_value { d.value } else if was_accessor { Value.Undefined } else { current.value };
+    let value = if d.has_value { d.value } else if was_accessor { js_undefined() } else { current.value };
     let w = if d.has_writable { d.writable } else if was_accessor { false } else { was_writable };
     let attrs = flag_attrs(w, enumerable, configurable);
     if !was_accessor && attrs == current.attrs && (!d.has_value || same_value(heap, value, current.value)) { return true; }
@@ -276,7 +276,7 @@ fn start_descriptor(job: Job&, b: Builtin, args: const Value[:], base: i64) {
         let list = key_list(heap, props, keys, true);
         if heap.fault != Fault.None { return; }
         job.operands.resize(base);
-        job.frames.push(Frame { function: -1, pc: 1, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: Value.Undefined, input: target, output: list, native: Native.Descriptor { which: b } });
+        job.frames.push(Frame { function: -1, pc: 1, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: js_undefined(), input: target, output: list, native: Native.Descriptor { which: b } });
         visit_properties(job, job.frames.len - 1, b);
         return;
     }
@@ -284,10 +284,10 @@ fn start_descriptor(job: Job&, b: Builtin, args: const Value[:], base: i64) {
     // An object key's ToPropertyKey (ToPrimitive with hint string) runs in
     // a Convert frame above this one, which leaves the primitive for pc 0.
     let converts = kv.is_object() && convertible(heap, kv);
-    let k = if converts { Value.Undefined } else { property_key(job, b, kv) };
+    let k = if converts { js_undefined() } else { property_key(job, b, kv) };
     if heap.fault != Fault.None { return; }
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: if converts { 0 } else { 2 }, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: attributes, input: target, output: k, native: Native.Descriptor { which: b } });
+    job.frames.push(Frame { function: -1, pc: if converts { 0 } else { 2 }, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: attributes, input: target, output: k, native: Native.Descriptor { which: b } });
     let at = job.frames.len - 1;
     if converts { job.operands.push(kv); start_convert(job, Hint.String, false, 1, 1); return; }
     if begin_descriptor(job, at, b, attributes) { define_one(job, at, b); }
@@ -308,7 +308,7 @@ fn define_one(job: Job&, at: i64, b: Builtin) {
     let heap .= job.heap; let frame = job.frames[at];
     // A proxy's [[DefineOwnProperty]] runs as its Proxy frame (light-cljs-891),
     // its answer arriving at pc 4.
-    if is_proxy(heap, frame.input) { job.frames[at].pc = 4; proxy_push(job, proxy_method::DefineOwnProperty, frame.input, frame.output, Value.Undefined, frame.callee, answer::Boolean, job.operands.len); return; }
+    if is_proxy(heap, frame.input) { job.frames[at].pc = 4; proxy_push(job, proxy_method::DefineOwnProperty, frame.input, frame.output, js_undefined(), frame.callee, answer::Boolean, job.operands.len); return; }
     let d = descriptor_of(heap, frame.callee);
     if heap.fault != Fault.None { return; }
     // An array's object length converts above the frame first (pc 5).
@@ -342,7 +342,7 @@ fn visit_properties(job: Job&, at: i64, b: Builtin) {
         let props = node(heap, list).value; let k = property_row(heap, node(heap, list).keys + i).key;
         let own = enumerable_entry(heap, props, k);
         if heap.fault != Fault.None { return; }
-        if !own.found || own.attrs & attr_enumerable() == 0 { property_mut(heap, node(heap, list).keys + i).value = Value.Null; job.frames[at].argument_count += 1; continue; }
+        if !own.found || own.attrs & attr_enumerable() == 0 { property_mut(heap, node(heap, list).keys + i).value = js_null(); job.frames[at].argument_count += 1; continue; }
         prepare_function(job, props, k, false);
         if heap.fault != Fault.None { return; }
         let v, getter = lookup(heap, props, k);
@@ -356,7 +356,7 @@ fn keep_descriptor(job: Job&, at: i64) -> bool {
     let heap .= job.heap; let list: i64 = job.frames[at].output.id(); let i = job.frames[at].argument_count;
     if i >= node(heap, list).key_count { heap.fault = Fault.InvalidState; return false; }
     property_mut(heap, node(heap, list).keys + i).value = job.frames[at].callee;
-    job.frames[at].argument_count += 1; job.frames[at].callee = Value.Undefined; job.frames[at].receiver = Value.Undefined; job.frames[at].pc = 1;
+    job.frames[at].argument_count += 1; job.frames[at].callee = js_undefined(); job.frames[at].receiver = js_undefined(); job.frames[at].pc = 1;
     return true;
 }
 // Every descriptor read: DefinePropertyOrThrow of each in key order.
@@ -373,7 +373,7 @@ fn define_from(job: Job&, at: i64) {
     for i in frame.index..node(heap, list).key_count {
         let r = property_row(heap, node(heap, list).keys + i);
         if !r.value.is_object() { continue; }
-        if is_proxy(heap, frame.input) { job.frames[at].index = i; job.frames[at].pc = 4; proxy_push(job, proxy_method::DefineOwnProperty, frame.input, r.key, Value.Undefined, r.value, answer::Boolean, job.operands.len); return; }
+        if is_proxy(heap, frame.input) { job.frames[at].index = i; job.frames[at].pc = 4; proxy_push(job, proxy_method::DefineOwnProperty, frame.input, r.key, js_undefined(), r.value, answer::Boolean, job.operands.len); return; }
         let d = descriptor_of(heap, r.value);
         if heap.fault != Fault.None { return; }
         let converts = length_definition(heap, frame.input, r.key, d);
@@ -474,7 +474,7 @@ fn start_own_descriptor(job: Job&, b: Builtin, args: const Value[:], base: i64) 
     let k = property_key(job, b, kv);
     if heap.fault != Fault.None { return; }
     job.operands.resize(base);
-    job.frames.push(Frame { function: -1, pc: 6, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: Value.Undefined, input: target, output: k, native: Native.Descriptor { which: b } });
+    job.frames.push(Frame { function: -1, pc: 6, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: js_undefined(), input: target, output: k, native: Native.Descriptor { which: b } });
     proxy_start(job, proxy_method::GetOwnProperty, target, k);
 }
 // Reflect.deleteProperty(target, key): [[Delete]], false for a
@@ -483,13 +483,13 @@ fn reflect_delete(job: Job&, b: Builtin, target: Value, kv: Value) -> Value {
     let heap .= job.heap;
     if !target.is_object() { return type_error(job, "Reflect.deleteProperty: the target is not an object"); }
     let k = property_key(job, b, kv);
-    if heap.fault != Fault.None { return Value.Undefined; }
-    if !writable(job, target.id()) && !shared_regexp(heap, target.id()) { image_write(job, k); return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
+    if !writable(job, target.id()) && !shared_regexp(heap, target.id()) { image_write(job, k); return js_undefined(); }
     // A lazy closure's `length` or `name` is made before it goes, as `delete` makes it.
     if k.is_string() && (key_is(heap, k, "length") || key_is(heap, k, "name")) { prepare_function(job, target, k, true); }
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let ok = delete_property(heap, target, k);
-    return if heap.fault == Fault.None { boolean(ok) } else { Value.Undefined };
+    return if heap.fault == Fault.None { boolean(ok) } else { js_undefined() };
 }
 // Reflect.deleteProperty called where a frame can start (conditional_native),
 // operand base `base`: a proxy's [[Delete]] (light-cljs-890) runs as its
@@ -504,16 +504,16 @@ fn start_reflect_delete(job: Job&, b: Builtin, args: const Value[:], base: i64) 
 fn define_accessor_half(job: Job&, b: Builtin, receiver: Value, kv: Value, f: Value) -> Value {
     let heap .= job.heap;
     let o = to_object(job, receiver);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if !is_callable(heap, f) { return type_error(job, if b == Builtin.ObjectPrototypeDefineGetter { "invalid getter" } else { "invalid setter" }); }
     let k = property_key(job, b, kv);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     var d = PropertyDescriptor { has_enumerable: true, enumerable: true, has_configurable: true, configurable: true };
     if b == Builtin.ObjectPrototypeDefineGetter { d.has_get = true; d.get = f; } else { d.has_set = true; d.set = f; }
     let ok = define_descriptor(job, o, k, d);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     if !ok { named_error(job, Fault.TypeError, "cannot redefine property '", k, "'"); }
-    return Value.Undefined;
+    return js_undefined();
 }
 // Object.prototype.__lookupGetter__ and __lookupSetter__ (B.2.2.4,
 // B.2.2.5): the first own property of the key on ToObject(this)'s chain,
@@ -521,21 +521,21 @@ fn define_accessor_half(job: Job&, b: Builtin, receiver: Value, kv: Value, f: Va
 fn lookup_accessor_half(job: Job&, b: Builtin, receiver: Value, kv: Value) -> Value {
     let heap .= job.heap;
     var at = to_object(job, receiver);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     let k = property_key(job, b, kv);
-    if heap.fault != Fault.None { return Value.Undefined; }
+    if heap.fault != Fault.None { return js_undefined(); }
     loop {
-        if node(heap, at.id()).kind == node_kind::Proxy { proxy_fault(heap, proxy_method::GetOwnProperty); return Value.Undefined; }
+        if node(heap, at.id()).kind == node_kind::Proxy { proxy_fault(heap, proxy_method::GetOwnProperty); return js_undefined(); }
         let own = enumerable_entry(heap, at, k);
-        if heap.fault != Fault.None { return Value.Undefined; }
+        if heap.fault != Fault.None { return js_undefined(); }
         if own.found {
-            if is_pending(own.value) { pending_fault(heap, k); return Value.Undefined; }
-            if !is_accessor(own.value) { return Value.Undefined; }
+            if is_pending(own.value) { pending_fault(heap, k); return js_undefined(); }
+            if !is_accessor(own.value) { return js_undefined(); }
             let fns = pair(heap, own.value);
             return if b == Builtin.ObjectPrototypeLookupGetter { fns.get } else { fns.set };
         }
         let proto = prototype(heap, at.id());
-        if !proto.is_object() || !charge(heap) { return Value.Undefined; }
+        if !proto.is_object() || !charge(heap) { return js_undefined(); }
         at = proto;
     }
 }

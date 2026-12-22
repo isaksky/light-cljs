@@ -124,21 +124,21 @@ fn construct_fields(job: Job&, site: const Initializer&, callee: Value, proto: V
     let h .= job.heap;
     if site.initializer >= 0 {
         let fn_value = trace_cell(h, slot(h, node(h, callee.id()).start + site.initializer));
-        if !fn_value.is_object() || node(h, fn_value.id()).kind != node_kind::Closure { return Value.Empty; }
+        if !fn_value.is_object() || node(h, fn_value.id()).kind != node_kind::Closure { return js_hole(); }
         let id = node(h, fn_value.id()).function;
         let code .= h.code; let f .= code.functions[id];
         if id < code.cold.len && code.cold[id] != 0 || f.generator || f.asynchronous || f.kind >= constructor::BaseClass ||
             f.count != 2 || code.ops[f.start].code != opcode::Undefined || code.ops[f.start + 1].code != opcode::Return ||
-            job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + f.locals + code.functions[site.function].locals + 8 >= h.limits.stack { return Value.Empty; }
+            job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + f.locals + code.functions[site.function].locals + 8 >= h.limits.stack { return js_hole(); }
     }
-    var brand = Value.Undefined;
+    var brand = js_undefined();
     if site.stamp >= 0 {
         let fn_value = trace_cell(h, slot(h, node(h, callee.id()).start + site.stamp));
         if !fn_value.is_object() || fn_value.id() >= h.intrinsics.len || h.intrinsics[fn_value.id()] != Intrinsic.Stamp ||
-            !can_stamp(h) || job.frames.len + 8 >= h.limits.frames || job.locals.len + job.operands.len + 256 >= h.limits.stack { return Value.Empty; }
+            !can_stamp(h) || job.frames.len + 8 >= h.limits.frames || job.locals.len + job.operands.len + 256 >= h.limits.stack { return js_hole(); }
         brand = h.intrinsic_keys.brand_id;
     }
-    if h.fault != Fault.None { return Value.Empty; }
+    if h.fault != Fault.None { return js_hole(); }
     return initialized_object(h, site, proto, args, brand);
 }
 
@@ -146,25 +146,25 @@ fn construct_fields(job: Job&, site: const Initializer&, callee: Value, proto: V
 // interpreter. Use a checked, materialized constructor plan for both. A
 // cold, edited or effectful prototype falls back to real JS construction.
 fn stamped_cell(h: Heap&, callee: Value, args: const Value[:]) -> Value {
-    if h.initializers.len == 0 || !callee.is_object() || node(h, callee.id()).kind != node_kind::Closure { return Value.Empty; }
+    if h.initializers.len == 0 || !callee.is_object() || node(h, callee.id()).kind != node_kind::Closure { return js_hole(); }
     let id = node(h, callee.id()).function;
     let code .= h.code; let f .= code.functions[id];
     if !f.strict || f.kind != constructor::Ordinary || f.generator || f.asynchronous ||
-        f.count < 6 || f.count > 44 || id < code.cold.len && code.cold[id] != 0 { return Value.Empty; }
+        f.count < 6 || f.count > 44 || id < code.cold.len && code.cold[id] != 0 { return js_hole(); }
     let p = find_own(h, callee.id(), h.intrinsic_keys.prototype_name);
-    if !p.found || !p.value.is_object() { return Value.Empty; }
+    if !p.found || !p.value.is_object() { return js_hole(); }
     let site .= h.initializers[id & (initializer_sites - 1)];
-    if !ready_initializer(h, site, id, p.value) || site.stamp < 0 || site.initializer >= 0 { return Value.Empty; }
+    if !ready_initializer(h, site, id, p.value) || site.stamp < 0 || site.initializer >= 0 { return js_hole(); }
     let stamp = trace_cell(h, slot(h, node(h, callee.id()).start + site.stamp));
     if !stamp.is_object() || stamp.id() >= h.intrinsics.len || h.intrinsics[stamp.id()] != Intrinsic.Stamp ||
-        !can_stamp(h) || h.fault != Fault.None { return Value.Empty; }
+        !can_stamp(h) || h.fault != Fault.None { return js_hole(); }
     return initialized_object(h, site, p.value, args, h.intrinsic_keys.brand_id);
 }
 
 fn initialized_object(h: Heap&, site: const Initializer&, proto: Value, args: const Value[:], brand: Value) -> Value {
     let id = site.function;
     let count = site.fields.len;
-    var items: Value[8] = [Value.Undefined; 8];
+    var items: Value[8] = [js_undefined(); 8];
     for input, i in site.fields {
         items[i] = match input {
             Argument a => arg(args, a.i),
@@ -172,9 +172,9 @@ fn initialized_object(h: Heap&, site: const Initializer&, proto: Value, args: co
         };
     }
     let tail = max(0, count - inline_slots());
-    if !nodes_fit(h, 1) || !values_fit(h, tail) { return Value.Empty; }
+    if !nodes_fit(h, 1) || !values_fit(h, tail) { return js_hole(); }
     var start: i64 = 0;
-    if tail > 0 { start = add_values(h, items[inline_slots()..count]); if start < 0 { return Value.Empty; } }
+    if tail > 0 { start = add_values(h, items[inline_slots()..count]); if start < 0 { return js_hole(); } }
     return allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: count as u32, key_capacity: tail as u32,
          value: items[0], namespace_value: items[1], meta_link: compact_link(brand), shape: site.shape, parent_link: compact_link(proto) });
 }

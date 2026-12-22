@@ -116,15 +116,15 @@ struct Activation { frames: u32, frame_count: u32, frame_capacity: u32, values: 
 // A frame of a detached run (Cont.Frame): source::Frame's fields, its bases
 // relative to the run's; function no_row() for a native frame, whose Native
 // names its operation and whose input, output and index hold its state.
-struct SavedFrame { function: u32 = 4294967295, pc: u32 = 0, local_base: u32 = 0, operand_base: u32 = 0, argument_count: i64 = 0, index: i64 = 0, callee: Value = Value.Undefined, receiver: Value = Value.Undefined, input: Value = Value.Undefined, output: Value = Value.Undefined, native: Native = Native.None }
+struct SavedFrame { function: u32 = 4294967295, pc: u32 = 0, local_base: u32 = 0, operand_base: u32 = 0, argument_count: i64 = 0, index: i64 = 0, callee: Value = js_undefined(), receiver: Value = js_undefined(), input: Value = js_undefined(), output: Value = js_undefined(), native: Native = Native.None }
 // A handler of a detached activation: its frame's index in the run and its
 // heights relative to the run's local and operand bases.
-struct SavedHandler { frame: u32 = 0, pc: i64 = 0, operands: u32 = 0, locals: u32 = 0, kind: HandlerKind = HandlerKind.Catch, value: Value = Value.Undefined }
+struct SavedHandler { frame: u32 = 0, pc: i64 = 0, operands: u32 = 0, locals: u32 = 0, kind: HandlerKind = HandlerKind.Catch, value: Value = js_undefined() }
 // A promise's internal slots (Cont.Promise); first and last name its
 // pending reactions, activation an async function's detached activation
 // (no_row() for none). handled: a reaction was registered
 // ([[PromiseIsHandled]]).
-struct PromiseState { state: u8 = promise_status::Pending, result: Value = Value.Undefined, first: u32 = 4294967295, last: u32 = 4294967295, activation: u32 = 4294967295, handled: bool = false, notified: bool = false }
+struct PromiseState { state: u8 = promise_status::Pending, result: Value = js_undefined(), first: u32 = 4294967295, last: u32 = 4294967295, activation: u32 = 4294967295, handled: bool = false, notified: bool = false }
 // A reaction of a pending promise: resume the activation of async function
 // promise `target` (resume) or settle promise `target` the same way (an
 // adoption); next is the promise's next reaction.
@@ -135,13 +135,13 @@ let reaction_mode::PreserveError = 3;
 let reaction_mode::All = 4;
 let reaction_mode::AllSettled = 5;
 let reaction_mode::Any = 6;
-struct Reaction { target: u32, resume: bool, next: u32 = 4294967295, success: Value = Value.Undefined, failure: Value = Value.Undefined, mode: u8 = reaction_mode::Then }
+struct Reaction { target: u32, resume: bool, next: u32 = 4294967295, success: Value = js_undefined(), failure: Value = js_undefined(), mode: u8 = reaction_mode::Then }
 // A row of the continuation table heap.conts (decision 2's `conts`).
 enum Cont { Activation { a: Activation }, Saved { h: SavedHandler }, Promise { p: PromiseState }, Reaction { r: Reaction }, Frame { f: SavedFrame } }
 // A promise job (Job.queue): reaction `target`/`resume` with the settled
 // value, or, with `thenable` a promise row, the registration of target's
 // adoption of that promise.
-struct Task { target: u32, resume: bool = false, value: Value = Value.Undefined, rejected: bool = false, thenable: u32 = 4294967295, callback: Value = Value.Undefined, mode: u8 = reaction_mode::Then, position: u32 = 0, getter: bool = false }
+struct Task { target: u32, resume: bool = false, value: Value = js_undefined(), rejected: bool = false, thenable: u32 = 4294967295, callback: Value = js_undefined(), mode: u8 = reaction_mode::Then, position: u32 = 0, getter: bool = false }
 
 // Exact bytes of rows with enum fields, for the differential tests'
 // comparisons (as source::plain_bytes for the other rows).
@@ -296,7 +296,7 @@ fn complete_generator(heap: Heap&, g: i64) { if node(heap, g).kind == node_kind:
 fn iter_result(job: Job&, value: Value, done: bool) -> Value {
     let heap .= job.heap;
     let o = allocate(heap, Node { kind: node_kind::Object });
-    if heap.fault != Fault.None || !realm_value(heap, o.id(), "value", value, attrs_data()) || !realm_value(heap, o.id(), "done", boolean(done), attrs_data()) { return Value.Undefined; }
+    if heap.fault != Fault.None || !realm_value(heap, o.id(), "value", value, attrs_data()) || !realm_value(heap, o.id(), "done", boolean(done), attrs_data()) { return js_undefined(); }
     return o;
 }
 // The generator object's [[Prototype]]: Get(F, "prototype") if an object,
@@ -311,7 +311,7 @@ fn initial_yield(job: Job&, top: i64, at: i64) {
     let heap .= job.heap;
     let proto = generator_prototype_of(job, job.frames[top].callee);
     if heap.fault != Fault.None { return; }
-    let queue = if heap.code.functions[job.frames[top].function].asynchronous { new_array(heap, [Value.Undefined, Value.Undefined]) } else { Value.Undefined };
+    let queue = if heap.code.functions[job.frames[top].function].asynchronous { new_array(heap, [js_undefined(), js_undefined()]) } else { js_undefined() };
     if heap.fault != Fault.None { return; }
     let g = allocate(heap, Node { kind: node_kind::Generator, function: no_row(), value: queue, parent_link: compact_link(proto) });
     if heap.fault != Fault.None { return; }
@@ -344,7 +344,7 @@ fn start_resume(job: Job&, b: Builtin, receiver: Value, v: Value, base: i64) {
     if node(heap, receiver.id()).length == generator_state::Executing { type_error(job, "cannot invoke a running generator"); return; }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     let kind: u8 = if b == Builtin.GeneratorPrototypeNext { resume_kind::Next } else if b == Builtin.GeneratorPrototypeReturn { resume_kind::Return } else { resume_kind::Throw };
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: receiver, input: receiver, output: v, native: Native.Resume { kind: kind } });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: receiver, input: receiver, output: v, native: Native.Resume { kind: kind } });
 }
 // The Resume frame's steps: pc 0 starts the resumption, pc 1 takes the
 // value the generator yielded (state 1) or returned (still 2). At pc 2
@@ -356,11 +356,11 @@ fn resume_step(job: Job&, frame: Frame) {
     if frame.pc == 0 {
         var state = node(heap, g).length;
         if state == generator_state::Executing { type_error(job, "cannot invoke a running generator"); return; }
-        if !writable(job, g) { image_write(job, Value.Undefined, "a generator's state"); return; }
+        if !writable(job, g) { image_write(job, js_undefined(), "a generator's state"); return; }
         if state == generator_state::SuspendedStart && kind != resume_kind::Next { complete_generator(heap, g); state = generator_state::Completed; }
         if state == generator_state::Completed {
             if kind == resume_kind::Throw { raise(job, frame.output, frame); return; }
-            let r = iter_result(job, if kind == resume_kind::Return { frame.output } else { Value.Undefined }, true);
+            let r = iter_result(job, if kind == resume_kind::Return { frame.output } else { js_undefined() }, true);
             if heap.fault == Fault.None { finish_native(job, frame, r); }
             return;
         }
@@ -389,9 +389,9 @@ fn resume_step(job: Job&, frame: Frame) {
 
 // A new pending promise, or Undefined with heap.fault set.
 fn new_promise(heap: Heap&) -> Value {
-    if !nodes_fit(heap, 1) { memory(heap); return Value.Undefined; }
+    if !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
     let row = add_conts(heap, Cont.Promise { p: PromiseState {} }, 1);
-    if row < 0 { return Value.Undefined; }
+    if row < 0 { return js_undefined(); }
     return allocate(heap, Node { kind: node_kind::Promise, function: row as u32, parent_link: object_link(promise_prototype_row()) });
 }
 fn queue_task(job: Job&, t: Task) {
@@ -409,18 +409,18 @@ fn offer_reaction(job: Job&, r: Reaction, value: Value, rejected: bool) {
             callback: if rejected { r.failure } else { r.success }, mode: r.mode });
     }
 }
-fn add_reaction(job: Job&, q: i64, target: u32, resume: bool, success: Value = Value.Undefined, failure: Value = Value.Undefined, mode: u8 = reaction_mode::Then) {
+fn add_reaction(job: Job&, q: i64, target: u32, resume: bool, success: Value = js_undefined(), failure: Value = js_undefined(), mode: u8 = reaction_mode::Then) {
     let item = Reaction { target: target, resume: resume, success: success, failure: failure, mode: mode };
     let heap .= job.heap;
     var s = promise_state(heap, q);
     if s.state != promise_status::Pending {
-        if s.state == promise_status::Rejected && !s.handled { if !writable(job, q) { image_write(job, Value.Undefined, "a promise's state"); return; } s.handled = true; set_promise_state(heap, q, s);
+        if s.state == promise_status::Rejected && !s.handled { if !writable(job, q) { image_write(job, js_undefined(), "a promise's state"); return; } s.handled = true; set_promise_state(heap, q, s);
             if s.notified { job.rejections.push(q as u32); }
         }
         offer_reaction(job, item, s.result, s.state == promise_status::Rejected);
         return;
     }
-    if !writable(job, q) { image_write(job, Value.Undefined, "a promise's state"); return; }
+    if !writable(job, q) { image_write(job, js_undefined(), "a promise's state"); return; }
     let row = add_conts(heap, Cont.Reaction { r: item }, 1);
     if row < 0 { return; }
     if s.last != no_row() { var last = reaction(heap, s.last); last.next = row as u32; set_cont(heap, s.last, Cont.Reaction { r: last }); } else { s.first = row as u32; }
@@ -431,7 +431,7 @@ fn settle_promise(job: Job&, p: i64, value: Value, rejected: bool) {
     let heap .= job.heap;
     var s = promise_state(heap, p);
     if s.state != promise_status::Pending { return; }
-    if !writable(job, p) { image_write(job, Value.Undefined, "a promise's state"); return; }
+    if !writable(job, p) { image_write(job, js_undefined(), "a promise's state"); return; }
     var at = s.first;
     while at != no_row() && heap.fault == Fault.None { let x = reaction(heap, at); offer_reaction(job, x, value, rejected); at = x.next; }
     if heap.fault != Fault.None { return; }
@@ -509,7 +509,7 @@ fn await_request(job: Job&, top: i64, p: Value, result: Value, at: i64) {
     // Registering the reaction writes q's state unless q is fulfilled or a
     // handled rejection: a row the job did not allocate fails first.
     let qs = promise_state(heap, q.id());
-    if (qs.state == promise_status::Pending || qs.state == promise_status::Rejected && !qs.handled) && !writable(job, q.id()) { image_write(job, Value.Undefined, "a promise's state"); return; }
+    if (qs.state == promise_status::Pending || qs.state == promise_status::Rejected && !qs.handled) && !writable(job, q.id()) { image_write(job, js_undefined(), "a promise's state"); return; }
     job.operands.pop();
     let row = detach(job, top, reuse_row(promise_state(heap, p.id()).activation));
     if row < 0 { job.operands.push(v); return; }
@@ -533,7 +533,7 @@ fn entry_done(job: Job&, value: Value) {
     if job.queue_head >= job.queue.len && job.rejections.len == 0 && !is_promise(job.heap, value) { job.result = value; job.status = tiny::Status.Complete; return; }
     job.draining = true; job.entry = value;
 }
-fn nowhere() -> Frame { return Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: Value.Undefined, receiver: Value.Undefined }; }
+fn nowhere() -> Frame { return Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: js_undefined(), receiver: js_undefined() }; }
 // One step with no frame left after the entry: the next promise job, or
 // the end of the job.
 fn drain_step(job: Job&) {
@@ -563,7 +563,7 @@ fn finish_jobs(job: Job&) {
             if observed.handled == observed.notified {
                 observed.notified = !observed.handled;
                 set_promise_state(heap, r, observed);
-                start_bound(job, job.rejection_observer, Value.Undefined, [object(r), observed.result, boolean(observed.handled)], job.operands.len);
+                start_bound(job, job.rejection_observer, js_undefined(), [object(r), observed.result, boolean(observed.handled)], job.operands.len);
                 if heap.fault != Fault.None { fail(job, heap.fault, nowhere()); }
                 return;
             }

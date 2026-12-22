@@ -11,8 +11,8 @@ namespace source;
 // walks. The private operation beneath the dispatcher can jump to its
 // selected walk once all of the intermediate probes are known to be pure.
 struct WalkKeys {
-    entry:    Value[2] = [Value.Empty; 2], vector: Value[2] = [Value.Empty; 2], fixed: Value[2] = [Value.Empty; 2], fn_call: Value = Value.Empty,
-    sequence: Value    = Value.Empty, walk: Value = Value.Empty, integer: Value = Value.Empty, reduced: Value = Value.Empty, slots: Value = Value.Empty,
+    entry:    Value[2] = [js_hole(); 2], vector: Value[2] = [js_hole(); 2], fixed: Value[2] = [js_hole(); 2], fn_call: Value = js_hole(),
+    sequence: Value    = js_hole(), walk: Value = js_hole(), integer: Value = js_hole(), reduced: Value = js_hole(), slots: Value = js_hole(),
 }
 fn install_walk(h: Heap&, table: Value) -> WalkKeys {
     bind_intrinsic(h, table, "nth", Intrinsic.Nth);
@@ -36,20 +36,20 @@ fn install_walk(h: Heap&, table: Value) -> WalkKeys {
 // compiler session. Only forward through the live IIndexed slot. A
 // changed method, nonstandard spread or missing dense entry runs in JS.
 fn indexed_item(job: Job&, args: const Value[:]) -> Value {
-    if args.len < 2 || args.len > 3 || !args[0].is_object() || !args[1].is_number() { return Value.Empty; }
+    if args.len < 2 || args.len > 3 || !args[0].is_object() || !args[1].is_number() { return js_hole(); }
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.walk;
     let v = args[0]; let index = args[1]; let slot = args.len - 2;
     if data_slot(h, k.slot_first, k.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) ||
         data_slot(h, k.sequences.hooks, k.sequences.program_method) != k.sequences.extended ||
-        !plain_spread(h, false) { return Value.Empty; }
+        !plain_spread(h, false) { return js_hole(); }
     let method = known_method(job, Intrinsic.Extended, [v, k.dispatch.nth, number(args.len)]);
-    if !method.is_object() || !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+    if !method.is_object() || !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
     if method == d.vector[slot] { return indexed_vector(h, v, index); }
     if method == d.entry[slot] && (index.num() == 0 || index.num() == 1) {
         return dense_slot(h, data_slot(h, v, k.descriptors.tail), index.num() as i64);
     }
-    return Value.Empty;
+    return js_hole();
 }
 
 fn reduced_test(h: Heap&, v: Value) -> Value {
@@ -57,21 +57,21 @@ fn reduced_test(h: Heap&, v: Value) -> Value {
     let kind = node(h, v.id()).kind;
     if kind == node_kind::Closure || kind == node_kind::Builtin { return boolean(false); }
     let tag = data_slot(h, v, h.intrinsic_keys.kind);
-    if tag.is_hole() { return Value.Empty; }
+    if tag.is_hole() { return js_hole(); }
     if tag != number(runtime_class::Reduced) { return boolean(false); }
     let field = data_slot(h, v, h.intrinsic_keys.walk.reduced);
-    return if field.is_hole() || field.is_undefined() { Value.Empty } else { boolean(true) };
+    return if field.is_hole() || field.is_undefined() { js_hole() } else { boolean(true) };
 }
 
 // fixedFn2 is read once by seqReduceFrom and once per item by reduceWalk.
 // Respect both timings, including a method replaced inside a callback.
 fn fixed_callback(h: Heap&, f: Value, slot: i64) -> Value {
-    if !f.is_object() || node(h, f.id()).kind != node_kind::Closure { return Value.Empty; }
+    if !f.is_object() || node(h, f.id()).kind != node_kind::Closure { return js_hole(); }
     let k .= h.intrinsic_keys;
-    if data_slot(h, f, k.call_key) != k.walk.fn_call { return Value.Empty; }
+    if data_slot(h, f, k.call_key) != k.walk.fn_call { return js_hole(); }
     let step = data_slot(h, f, k.walk.fixed[slot]);
-    if step.is_hole() { return Value.Empty; }
-    return if truthy(h, step) { step } else { Value.Null };
+    if step.is_hole() { return js_hole(); }
+    return if truthy(h, step) { step } else { js_null() };
 }
 fn forward_callback(job: Job&, op: Intrinsic, first: i64, base: i64) -> bool {
     let h .= job.heap; let k .= h.intrinsic_keys;
@@ -85,7 +85,7 @@ fn forward_callback(job: Job&, op: Intrinsic, first: i64, base: i64) -> bool {
     if !callee.is_object() || node(h, callee.id()).kind != node_kind::Closure ||
         (!step.is_null() && unary && data_slot(h, step, k.call_key) != k.walk.fn_call) || h.fault != Fault.None { return false; }
     // call1 invokes f.call(fn, a), but call2 invokes f(a, b).
-    let receiver = if step.is_null() { Value.Null } else if unary { f } else { Value.Undefined };
+    let receiver = if step.is_null() { js_null() } else if unary { f } else { js_undefined() };
     if enter_closure(job, callee, receiver, job.operands[(first + 1)..], false, base) { job.operands.resize(base); }
     return true;
 }
@@ -93,27 +93,27 @@ fn forward_callback(job: Job&, op: Intrinsic, first: i64, base: i64) -> bool {
 fn select_walk(job: Job&, v: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.walk;
     if !v.is_object() || node(h, v.id()).kind != node_kind::Object ||
-        !data_slot(h, v, d.slots).is_undefined() { return Value.Empty; }
+        !data_slot(h, v, d.slots).is_undefined() { return js_hole(); }
     let kind = class_index(data_slot(h, v, k.kind));
     let cell = data_slot(h, v, k.cell);
-    if cell.is_hole() { return Value.Empty; }
+    if cell.is_hole() { return js_hole(); }
     if kind == runtime_class::Vector || kind == runtime_class::Entry {
         let count = number_index(data_slot(h, v, k.count));
-        if count < 0 || count > 32 || !cell.is_undefined() || !data_slot(h, v, k.vectors.sub).is_undefined() { return Value.Empty; }
+        if count < 0 || count > 32 || !cell.is_undefined() || !data_slot(h, v, k.vectors.sub).is_undefined() { return js_hole(); }
         return d.walk;
     }
     // All remaining eligible classes pass through maps.has. A record has
     // a distinct kind and can never be a plain ArrayMap or HashMap.
-    if !k.dispatch.maps_has.is_object() || data_slot(h, k.dispatch.maps, k.has) != k.dispatch.maps_has { return Value.Empty; }
+    if !k.dispatch.maps_has.is_object() || data_slot(h, k.dispatch.maps, k.has) != k.dispatch.maps_has { return js_hole(); }
     if kind == runtime_class::ArrayMap || kind == runtime_class::HashMap {
-        if !cell.is_undefined() || runtime_value(h, Intrinsic.MapOf, v) != v { return Value.Empty; }
+        if !cell.is_undefined() || runtime_value(h, Intrinsic.MapOf, v) != v { return js_hole(); }
         return d.walk;
     }
     if kind == runtime_class::Lazy && cell.is_undefined() && runtime_value(h, Intrinsic.IsLazy, v) == boolean(true) { return d.sequence; }
     if kind >= runtime_class::List && kind <= runtime_class::Cons && cell.is_string() &&
         (same_text(h, cell, k.descriptors.list) || same_text(h, cell, k.descriptors.cons)) &&
         data_slot(h, v, d.integer).is_undefined() { return d.sequence; }
-    return Value.Empty;
+    return js_hole();
 }
 fn forward_walk(job: Job&, first: i64, base: i64) -> bool {
     let h .= job.heap;
@@ -122,6 +122,6 @@ fn forward_walk(job: Job&, first: i64, base: i64) -> bool {
     let target = select_walk(job, source);
     if !target.is_object() || node(h, target.id()).kind != node_kind::Closure || h.fault != Fault.None { return false; }
     let args = [source, job.operands[first], job.operands[first + 1], number(3)];
-    if enter_closure(job, target, Value.Undefined, args, false, base) { job.operands.resize(base); }
+    if enter_closure(job, target, js_undefined(), args, false, base) { job.operands.resize(base); }
     return true;
 }

@@ -23,15 +23,16 @@ struct Binding { id: i64, generation: i64, value: source::Value }
 // Version 11 shares ordinary property slots with the node payload.
 // Version 12 uses narrow links for prototypes and metadata.
 // Version 13 stores a form's source links in the node's kind-specific fields.
-let VERSION: i64 = 13;
+// Version 14 stores each JavaScript value in one word.
+let VERSION: i64 = 14;
 struct Header {
     version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
     ends:    i64[28] = [0; 28], buffer_end: i64 = 0, limits: source::Limits = source::Limits {},
-    work:    i64     = 0, global: source::Value = source::Value.Undefined, call_method: source::Value = source::Value.Undefined,
+    work:    i64     = 0, global: source::Value = source::js_undefined(), call_method: source::Value = source::js_undefined(),
     boot:    i64     = 0, initializers: i64 = 0, producers: i64 = 0, property_rows: i64 = 0,
     // The Symbol.for registry's newest symbol (source::Heap.registry,
     // light-cljs-885), or Null.
-    registry: source::Value = source::Value.Null,
+    registry: source::Value = source::js_null(),
     // The Math.random stream's state (source::Heap.random, light-cljs-901):
     // every value is a valid state.
     random: u64 = 0,
@@ -235,7 +236,7 @@ fn record_run(n: const source::Node&) -> bool { return dictionary(n) || n.kind =
 // A property key: an interned string (source::intern) or a symbol, a
 // well-known one or a symbol row (light-cljs-885).
 fn key_value<T>(s: const T&, k: source::Value) -> bool {
-    return match k { String x => range(x.s, 1, s.strings.len) && s.strings[x.s].key, Symbol x => source::symbol_payload(s.nodes, x.s), _ => false };
+    return match k.parts() { String x => range(x.s, 1, s.strings.len) && s.strings[x.s].key, Symbol x => source::symbol_payload(s.nodes, x.s), _ => false };
 }
 // Own properties (light-cljs-787, source::Node). Dictionary runs of records
 // are exclusive (an object writes its run in place), hold keyed records up to
@@ -327,7 +328,7 @@ fn property_model<T>(s: const T&, c: Control&) -> bool {
 }
 fn accessor_half<T>(s: const T&, v: source::Value) -> bool { return v.is_undefined() || v.is_object() && value(s, v); }
 // A property's value: any value, or an accessor naming a pair.
-fn slot_value<T>(s: const T&, v: source::Value) -> bool { return match v { Accessor a => range(a.a, 1, s.accessors.len), _ => value(s, v) }; }
+fn slot_value<T>(s: const T&, v: source::Value) -> bool { return match v.parts() { Accessor a => range(a.a, 1, s.accessors.len), _ => value(s, v) }; }
 // The number of occupied index slots.
 // Continuation rows (light-cljs-790, source::Cont): whether row r of conts
 // is variant `kind` (0 Activation, 1 Saved, 2 Promise, 3 Reaction, 4 Frame).
@@ -545,7 +546,7 @@ fn collection_holes<T>(s: const T&, n: const source::Node&, c: Control&) -> i64 
     let start: i64 = n.start; let run = s.values[start..(start + count)];
     var holes: i64 = 0; var live: i64 = 0; var previous: f64 = -1;
     for i in capacity {
-        let k = run[i * stride]; let v = if source::valued_flavor(flavor) { run[i * stride + 1] } else { source::Value.Empty };
+        let k = run[i * stride]; let v = if source::valued_flavor(flavor) { run[i * stride + 1] } else { source::js_hole() };
         let position = run[i * stride + stride - 1];
         if i >= used { for j in stride { if !run[i * stride + j].is_hole() { return -1; } } holes += stride; continue; }
         if !source::collection_position(position) || position.num() <= previous || position.num() >= n.namespace_value.num() { return -1; }
@@ -597,7 +598,7 @@ fn collection_holes<T>(s: const T&, n: const source::Node&, c: Control&) -> i64 
 // and namespace's, any other key by its value or row. A keyword row whose
 // name is no string, which its own check refuses, hashes by its row.
 fn collection_key_hash<T>(s: const T&, k: source::Value) -> u32 {
-    return match k {
+    return match k.parts() {
         String x => source::string_entry_hash(key_hash(s, s.strings[x.s])),
         BigInt x => source::string_entry_hash(key_hash(s, s.strings[x.b])),
         Object x => {
@@ -623,7 +624,7 @@ fn keyword_row<T>(s: const T&, o: i64) -> bool { let n = s.nodes[o]; return n.ki
 // SameValueZero of two keys of a snapshot's collection (collections.goose
 // same_entry_key).
 fn same_collection_key<T>(s: const T&, a: source::Value, b: source::Value) -> bool {
-    return match a {
+    return match a.parts() {
         Number x => b.is_number() && (x.v == b.num() || x.v != x.v && b.num() != b.num()),
         String => b.is_string() && same_strings(s, a, b),
         BigInt => b.is_bigint() && same_strings(s, source::big_raw(a), source::big_raw(b)),
@@ -1008,7 +1009,8 @@ fn integer_value<T>(s: const T&, id: i64, code: bool) -> bool {
     return sign <= 1 && (if r.len == 1 { sign == 0 } else { high != 0 });
 }
 fn value<T>(s: const T&, v: source::Value, code: bool = false, constant: bool = false) -> bool {
-    return match v {
+    if !v.valid_encoding() { return false; }
+    return match v.parts() {
         // A well-known symbol is also a row value (the realm's Symbol
         // properties, light-cljs-788), and so is a symbol row
         // (light-cljs-885), which code never names.
@@ -1413,7 +1415,7 @@ fn reset(code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&) -> b
     code.source_bytes.clear(); code.functions.clear(); code.constants.clear(); code.children.clear(); code.ops.clear(); code.units.clear(); code.strings.clear(); code.ins.clear(); code.heights.clear(); code.decoded = 0;
     code.sites.clear(); code.site_sources.clear(); code.site_records.clear(); code.patterns.clear(); code.pattern_ops.clear();
     code.valid = false; code.error = tiny::LoadError.None; code.error_pc = -1;
-    heap.identity = 0; heap.limits = source::Limits {}; heap.work = 0; heap.fault = source::Fault.None; heap.global = source::Value.Undefined; heap.call_method = source::Value.Undefined; heap.registry = source::Value.Null; heap.random = 0;
+    heap.identity = 0; heap.limits = source::Limits {}; heap.work = 0; heap.fault = source::Fault.None; heap.global = source::js_undefined(); heap.call_method = source::js_undefined(); heap.registry = source::js_null(); heap.random = 0;
     heap.boot_count = 0; heap.initializer_count = 0; heap.producer_count = 0; heap.property_rows = 0; heap.image = source::Tops {};
     return true;
 }

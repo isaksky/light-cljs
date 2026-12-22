@@ -14,12 +14,12 @@ namespace source;
 // Stop at the exact JS continuation (including pending metadata) before a
 // getter, callback, changed constructor or other observable operation.
 struct ImportKeys {
-    pop:       Value = Value.Empty, set_method: Value = Value.Empty, environment: Value = Value.Empty,
-    character: Value = Value.Empty, set_tag: Value = Value.Empty, regex: Value = Value.Empty,
-    instant:   Value = Value.Empty, uuid: Value = Value.Empty, queue: Value = Value.Empty,
-    js_array:  Value = Value.Empty, js_object: Value = Value.Empty,
-    slash:     Value = Value.Empty, slice: Value = Value.Empty, generated: Value = Value.Empty,
-    symbol:    Value = Value.Empty, vector: Value = Value.Empty, list: Value = Value.Empty, empty: Value = Value.Empty,
+    pop:       Value = js_hole(), set_method: Value = js_hole(), environment: Value = js_hole(),
+    character: Value = js_hole(), set_tag: Value = js_hole(), regex: Value = js_hole(),
+    instant:   Value = js_hole(), uuid: Value = js_hole(), queue: Value = js_hole(),
+    js_array:  Value = js_hole(), js_object: Value = js_hole(),
+    slash:     Value = js_hole(), slice: Value = js_hole(), generated: Value = js_hole(),
+    symbol:    Value = js_hole(), vector: Value = js_hole(), list: Value = js_hole(), empty: Value = js_hole(),
 }
 fn import_keys(h: Heap&, t: Value) -> ImportKeys {
     return ImportKeys {
@@ -54,11 +54,11 @@ fn import_stack(job: Job&, args: const Value[:]) -> bool {
 // array may observe a prototype property past the end. Only omit the read
 // if that chain is clear (clean_indices) and the prototype is unchanged.
 fn import_field(h: Heap&, a: Value, i: i64) -> Value {
-    if !a.is_object() { return Value.Empty; }
+    if !a.is_object() { return js_hole(); }
     let row .= node(h, a.id());
-    if row.kind != node_kind::Array || row.initialized { return Value.Empty; }
+    if row.kind != node_kind::Array || row.initialized { return js_hole(); }
     if i < row.length { return dense_slot(h, a, i); }
-    return if row.proto().is_hole() { Value.Undefined } else { Value.Empty };
+    return if row.proto().is_hole() { js_undefined() } else { js_hole() };
 }
 
 fn expand_descriptor(h: Heap&, stack: i64, top: i64, tag: Value, meta: Value, payload: Value) -> bool {
@@ -116,12 +116,12 @@ fn mapped_items(job: Job&, a: Value, values: Value, vector: bool, out: Value[>..
 fn import_sequence(job: Job&, values: Value, payload: Value, vector: bool) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys;
     var items: Value[>..] = [];
-    if !mapped_items(job, payload, values, vector, items) { return Value.Empty; }
+    if !mapped_items(job, payload, values, vector, items) { return js_hole(); }
     if vector {
-        if !nodes_fit(h, 3) || !values_fit(h, items.len + 4) { return Value.Empty; }
+        if !nodes_fit(h, 3) || !values_fit(h, items.len + 4) { return js_hole(); }
         let root = new_array(h, []);
         let tail = new_array(h, items);
-        return stamped_cell(h, k.imports.vector, [Value.Null, number(items.len), number(5), root, tail, Value.Null]);
+        return stamped_cell(h, k.imports.vector, [js_null(), number(items.len), number(5), root, tail, js_null()]);
     }
     if items.len == 0 { return stamped_cell(h, k.imports.empty, []); }
     return stamped_list(h, items);
@@ -130,12 +130,12 @@ fn import_sequence(job: Job&, values: Value, payload: Value, vector: bool) -> Va
 // form above needs a fresh cell to carry its own provenance and metadata.
 fn stamped_list(h: Heap&, items: const Value[:]) -> Value {
     let k .= h.intrinsic_keys;
-    if !nodes_fit(h, items.len) || !values_fit(h, items.len * 2) { return Value.Empty; }
+    if !nodes_fit(h, items.len) || !values_fit(h, items.len * 2) { return js_hole(); }
     var list = k.sequences.empty;
-    if !list.is_object() { return Value.Empty; }
+    if !list.is_object() { return js_hole(); }
     for i in items.len {
         list = stamped_cell(h, k.imports.list, [items[items.len - 1 - i], list, number(i + 1)]);
-        if list.is_hole() { return Value.Empty; }
+        if list.is_hole() { return js_hole(); }
     }
     return list;
 }
@@ -144,12 +144,12 @@ fn stamped_list(h: Heap&, items: const Value[:]) -> Value {
 // custom IEquiv. All other objects need a full equality call.
 fn import_map(job: Job&, values: Value, payload: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys;
-    if !payload.is_object() || node(h, payload.id()).kind != node_kind::Array { return Value.Empty; }
+    if !payload.is_object() || node(h, payload.id()).kind != node_kind::Array { return js_hole(); }
     let length = node(h, payload.id()).length;
     if length > 16 || length % 2 != 0 ||
-        !builtin_slot(h, data_slot(h, object(array_prototype_row()), k.descriptors.push), Builtin.ArrayPrototypePush) { return Value.Empty; }
+        !builtin_slot(h, data_slot(h, object(array_prototype_row()), k.descriptors.push), Builtin.ArrayPrototypePush) { return js_hole(); }
     var pairs: Value[>..] = [];
-    if !mapped_items(job, payload, values, false, pairs) { return Value.Empty; }
+    if !mapped_items(job, payload, values, false, pairs) { return js_hole(); }
     var used: i64 = 0;
     for i in pairs.len / 2 {
         let key = pairs[i * 2]; let value = pairs[i * 2 + 1];
@@ -161,27 +161,27 @@ fn import_map(job: Job&, values: Value, payload: Value) -> Value {
             }
         } else if key.is_object() {
             let index = named_position(job, pairs[..used], key, 0);
-            if !index.is_number() { return Value.Empty; }
+            if !index.is_number() { return js_hole(); }
             at = index.num() as i64;
-        } else { return Value.Empty; }
+        } else { return js_hole(); }
         if at < 0 { at = used; pairs[at] = key; used += 2; }
         pairs[at + 1] = value;
     }
-    if !nodes_fit(h, 2) || !values_fit(h, used) { return Value.Empty; }
+    if !nodes_fit(h, 2) || !values_fit(h, used) { return js_hole(); }
     let array = new_array(h, pairs[..used]);
     return stamped_cell(h, k.atoms.array_map, [number(used / 2), array]);
 }
 fn import_symbol(job: Job&, ns: Value, name: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys;
-    if !name.is_string() || !ns.is_string() && !ns.is_null() && !ns.is_undefined() { return Value.Empty; }
+    if !name.is_string() || !ns.is_string() && !ns.is_null() && !ns.is_undefined() { return js_hole(); }
     let generated = k.imports.generated;
     if !ns.is_string() && (!is_collection(h, generated, collection::Set) || !writable(job, generated.id()) ||
-        !builtin_slot(h, data_slot(h, generated, k.add), Builtin.SetPrototypeAdd)) { return Value.Empty; }
-    let space = if ns.is_string() { ns } else { Value.Null };
+        !builtin_slot(h, data_slot(h, generated, k.add), Builtin.SetPrototypeAdd)) { return js_hole(); }
+    let space = if ns.is_string() { ns } else { js_null() };
     let spelling = if ns.is_string() { concat_mixed(h, concat_mixed(h, ns, k.imports.slash), name) } else { name };
-    let sym = stamped_cell(h, k.imports.symbol, [space, name, spelling, Value.Null, Value.Null]);
-    if !sym.is_object() { return Value.Empty; }
-    if !ns.is_string() && !put_entry(h, generated.id(), name, Value.Undefined) { return Value.Empty; }
+    let sym = stamped_cell(h, k.imports.symbol, [space, name, spelling, js_null(), js_null()]);
+    if !sym.is_object() { return js_hole(); }
+    if !ns.is_string() && !put_entry(h, generated.id(), name, js_undefined()) { return js_hole(); }
     return sym;
 }
 
@@ -192,7 +192,7 @@ fn import_leaf(job: Job&, args: const Value[:], row: Value, tag: Value, payload:
     let reuse = args[3] == boolean(true);
     let id = import_field(h, row, 1); let b = import_field(h, row, 4);
     if id.is_hole() || b.is_hole() { return false; }
-    var slot_id = Value.Undefined; var update = Value.Undefined;
+    var slot_id = js_undefined(); var update = js_undefined();
     if !reuse {
         slot_id = import_field(h, row, 5);
         if !slot_id.is_null() && !slot_id.is_undefined() &&
@@ -209,9 +209,9 @@ fn import_leaf(job: Job&, args: const Value[:], row: Value, tag: Value, payload:
         }
     }
     let keyword = same_text(h, tag, k.keyword);
-    var value = Value.Empty;
+    var value = js_hole();
     if reuse { value = cached_mapping(h, args[1], row); }
-    else if same_text(h, tag, d.nil) { value = Value.Null; }
+    else if same_text(h, tag, d.nil) { value = js_null(); }
     else if same_text(h, tag, d.boolean_tag) || same_text(h, tag, d.number_tag) || same_text(h, tag, d.string_tag) ||
         same_text(h, tag, k.imports.character) { value = payload; }
     else if keyword { value = existing_keyword(h, payload, b); }

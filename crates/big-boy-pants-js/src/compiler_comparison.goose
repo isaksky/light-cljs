@@ -8,15 +8,15 @@ import .realm;
 namespace source;
 
 struct ComparisonKeys {
-    count_key:    Value = Value.Empty, count_path: Value = Value.Empty, counted: Value = Value.Empty,
-    equiv:        Value = Value.Empty, sequences: Value = Value.Empty, sequential_test: Value = Value.Empty,
-    counted_test: Value = Value.Empty, satisfies_fn: Value = Value.Empty, v_count: Value = Value.Empty,
-    a_count:      Value = Value.Empty, m_count: Value = Value.Empty, seq_key: Value = Value.Empty,
-    satisfies:    Value = Value.Empty,
-    sets_has:     Value = Value.Empty, uuids: Value = Value.Empty, uuids_has: Value = Value.Empty,
-    vars:         Value = Value.Empty, vars_has: Value = Value.Empty, queues: Value = Value.Empty,
-    queues_has:   Value = Value.Empty, compared: Value = Value.Empty, compared_key: Value = Value.Empty,
-    named:        Value = Value.Empty, named_key: Value = Value.Empty,
+    count_key:    Value = js_hole(), count_path: Value = js_hole(), counted: Value = js_hole(),
+    equiv:        Value = js_hole(), sequences: Value = js_hole(), sequential_test: Value = js_hole(),
+    counted_test: Value = js_hole(), satisfies_fn: Value = js_hole(), v_count: Value = js_hole(),
+    a_count:      Value = js_hole(), m_count: Value = js_hole(), seq_key: Value = js_hole(),
+    satisfies:    Value = js_hole(),
+    sets_has:     Value = js_hole(), uuids: Value = js_hole(), uuids_has: Value = js_hole(),
+    vars:         Value = js_hole(), vars_has: Value = js_hole(), queues: Value = js_hole(),
+    queues_has:   Value = js_hole(), compared: Value = js_hole(), compared_key: Value = js_hole(),
+    named:        Value = js_hole(), named_key: Value = js_hole(),
 }
 fn comparison_keys(h: Heap&, t: Value) -> ComparisonKeys {
     return ComparisonKeys {
@@ -66,7 +66,7 @@ fn string_count(job: Job&, v: Value) -> Value {
         !plain_protocol(job, info, v) || !primitive_lacks(h, v, k.walk.slots) ||
         data_slot(h, d.maps, k.has) != d.maps_has || data_slot(h, d.sets, k.has) != c.sets_has ||
         data_slot(h, c.queues, k.has) != c.queues_has || lexical_entry(job, k.registry.array).found ||
-        !builtin_slot(h, data_slot(h, data_slot(h, h.global, k.registry.array), k.registry.is_array), Builtin.ArrayIsArray) { return Value.Empty; }
+        !builtin_slot(h, data_slot(h, data_slot(h, h.global, k.registry.array), k.registry.is_array), Builtin.ArrayIsArray) { return js_hole(); }
     return number(str_len(h, v));
 }
 
@@ -79,10 +79,10 @@ fn stored_count(job: Job&, v: Value) -> Value {
     if !v.is_object() || node(h, v.id()).kind != node_kind::Object ||
         data_slot(h, k.slot_first, k.on) != boolean(false) ||
         runtime_value(h, Intrinsic.SlotWrites, v) != boolean(true) ||
-        data_slot(h, k.sequences.hooks, k.sequences.program_method) != k.sequences.extended { return Value.Empty; }
+        data_slot(h, k.sequences.hooks, k.sequences.program_method) != k.sequences.extended { return js_hole(); }
     let method = known_method(job, Intrinsic.Extended, [v, k.dispatch.count, number(1)]);
     if !method.is_object() || (method != c.v_count && method != c.a_count && method != c.m_count) ||
-        !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
+        !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
     return data_slot(h, v, k.count);
 }
 

@@ -98,7 +98,7 @@ fn decode_uri(h: Heap&, v: Value, legacy: bool, component: bool, out: u16[>..]&)
 }
 fn uri_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     let v = primitive_string(job, b, arg(args, 0)); let h .= job.heap;
-    if h.fault != Fault.None || !charge(h, str_len(h, v)) { return Value.Undefined; }
+    if h.fault != Fault.None || !charge(h, str_len(h, v)) { return js_undefined(); }
     let legacy = b == Builtin.Escape || b == Builtin.Unescape;
     let component = b == Builtin.EncodeURIComponent || b == Builtin.DecodeURIComponent;
     let encode = b == Builtin.EncodeURI || b == Builtin.EncodeURIComponent || b == Builtin.Escape;
@@ -106,9 +106,9 @@ fn uri_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     let ok = if encode { encode_uri(h, v, legacy, component, out) } else { decode_uri(h, v, legacy, component, out) };
     if !ok {
         if h.fault == Fault.None { h.fault = Fault.URIError; }
-        return Value.Undefined;
+        return js_undefined();
     }
-    if !charge(h, out.len) { return Value.Undefined; }
+    if !charge(h, out.len) { return js_undefined(); }
     return string(h, out);
 }
 
@@ -117,10 +117,10 @@ fn uri_builtin(job: Job&, b: Builtin, args: const Value[:]) -> Value {
 fn regexp_escape(job: Job&, value: Value) -> Value {
     if !value.is_string() { return type_error(job, "RegExp.escape requires a string"); }
     let h .= job.heap;
-    let len = str_len(h, value); if !charge(h, len) { return Value.Undefined; }
+    let len = str_len(h, value); if !charge(h, len) { return js_undefined(); }
     var out: u16[>..] = []; var i: i64 = 0;
     while i < len {
-        if !units_fit(h, out.len + 1) { memory(h); return Value.Undefined; }
+        if !units_fit(h, out.len + 1) { memory(h); return js_undefined(); }
         let c = unit(h, value, i); i += 1;
         if c >= 0xd800 && c <= 0xdbff && i < len && unit(h, value, i) >= 0xdc00 && unit(h, value, i) <= 0xdfff {
             out.push(c); out.push(unit(h, value, i)); i += 1; continue;
@@ -136,6 +136,6 @@ fn regexp_escape(job: Job&, value: Value) -> Value {
             for j in digits { out.push(hex_digit((c >> (4 * (digits - j - 1))) & 15)); }
         } else { out.push(c); }
     }
-    if !charge(h, out.len) { return Value.Undefined; }
+    if !charge(h, out.len) { return js_undefined(); }
     return string(h, out);
 }

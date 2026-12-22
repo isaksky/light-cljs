@@ -226,13 +226,13 @@ fn coerces(heap: const Heap&, f: Value, receiver: Value, args: const Value[:], c
 // and `args`, or a construction with newTarget `new_target`, whose operands
 // begin at `base` (native_start's contract: the frame's result goes there).
 // args may lie on the operands above base: they are copied first.
-fn start_coerce(job: Job&, f: Value, receiver: Value, args: const Value[:], base: i64, constructing: bool = false, new_target: Value = Value.Undefined) {
+fn start_coerce(job: Job&, f: Value, receiver: Value, args: const Value[:], base: i64, constructing: bool = false, new_target: Value = js_undefined()) {
     let heap .= job.heap;
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     if args.len + 1 > heap.limits.stack - job.locals.len - base { heap.fault = Fault.StackLimit; return; }
     var copied: Value[>..] = []; copied.append(args);
     job.operands.resize(base); job.operands.push(receiver); job.operands.append(copied);
-    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: f, receiver: Value.Undefined, argument_count: copied.len, input: new_target, native: Native.Coerce { which: builtin_of(heap, f.id()), construct: constructing } });
+    job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: f, receiver: js_undefined(), argument_count: copied.len, input: new_target, native: Native.Coerce { which: builtin_of(heap, f.id()), construct: constructing } });
 }
 // Whether the conversion of planned primitive v under `step` throws (the
 // body then throws it): a symbol's ToNumber or ToString, a BigInt's.

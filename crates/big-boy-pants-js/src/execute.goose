@@ -49,13 +49,13 @@ fn main() {
     let entry = source::closure(heap, 0, []);
     var native = jit::Cache {}; jit::open(native); defer { jit::close(native); }
     let prepared = clock_ns();
-    var result = source::Value.Undefined; var checksum: f64 = 0;
+    var result = source::js_undefined(); var checksum: f64 = 0;
     let warmup: i64 = if repetitions > 1 { 100 } else { 0 };
     var warmed = prepared;
     for i in (repetitions + warmup) {
         if i == warmup { warmed = clock_ns(); }
         // The typed outcome reads the write log's values (light-cljs-847).
-        var job = source::Job { heap: heap, logged_values: typed, writable_code: code };
+        var job = source::Job { heap: heap, writable_code: code, logged_values: typed };
         defer { source::retire(job); }
         if !source::start(job, entry, []) { print("start:", job.fault); error(); return; }
         let outcome = jit::evaluate(native, job);

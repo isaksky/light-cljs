@@ -75,7 +75,7 @@ inline fn copier_static(b: Builtin) -> bool { return b == Builtin.ArrayPrototype
 inline fn copier_species(b: Builtin) -> bool { return b == Builtin.ArrayPrototypeSlice || b == Builtin.ArrayPrototypeConcat || b == Builtin.ArrayPrototypeFlat || b == Builtin.ArrayPrototypeSplice; }
 fn range_error(job: Job&, message: const u8[:]) { job.detail.clear(); for c in message { job.detail.push(c); } job.heap.fault = Fault.RangeError; }
 // Argument i of the frame m walks, undefined when not passed.
-inline fn copier_arg(job: const Job&, m: const Micro&, i: i64) -> Value { return if i < job.frames[m.at].index { job.operands[m.base + mutate_slot::Args + i] } else { Value.Undefined }; }
+inline fn copier_arg(job: const Job&, m: const Micro&, i: i64) -> Value { return if i < job.frames[m.at].index { job.operands[m.base + mutate_slot::Args + i] } else { js_undefined() }; }
 
 // ---- More primitives
 // Get(o, key) for any key; a primitive o reads through its prototype.
@@ -83,10 +83,10 @@ fn micro_get_key(job: Job&, m: Micro&, b: Builtin, o: Value, key: Value) -> Valu
     let heap .= job.heap;
     let replayed, memo = micro_replay(job, m);
     if replayed { return memo; }
-    if heap.fault != Fault.None { m.stop = true; return Value.Undefined; }
+    if heap.fault != Fault.None { m.stop = true; return js_undefined(); }
     let v, getter = read(heap, o, key);
-    if heap.fault != Fault.None { m.stop = true; return Value.Undefined; }
-    if getter.is_object() { micro_wait(job, m); run_getter(job, b, getter, o); return Value.Undefined; }
+    if heap.fault != Fault.None { m.stop = true; return js_undefined(); }
+    if getter.is_object() { micro_wait(job, m); run_getter(job, b, getter, o); return js_undefined(); }
     micro_record(job, m, v);
     return v;
 }
@@ -98,11 +98,11 @@ fn micro_get_named(job: Job&, m: Micro&, b: Builtin, o: Value, name: const u8[:]
 fn micro_construct(job: Job&, m: Micro&, f: Value, args: const Value[:]) -> Value {
     let replayed, memo = micro_replay(job, m);
     if replayed { return memo; }
-    if !push_operand(job, f) { m.stop = true; return Value.Undefined; }
-    for v in args { if !push_operand(job, v) { m.stop = true; return Value.Undefined; } }
+    if !push_operand(job, f) { m.stop = true; return js_undefined(); }
+    for v in args { if !push_operand(job, v) { m.stop = true; return js_undefined(); } }
     micro_wait(job, m);
     construct(job, args.len);
-    return Value.Undefined;
+    return js_undefined();
 }
 // GetIteratorFromMethod(v, method): the iterator record arrives at pc Await.
 fn micro_iterator(job: Job&, m: Micro&, v: Value, method: Value) -> Value {
@@ -110,7 +110,7 @@ fn micro_iterator(job: Job&, m: Micro&, v: Value, method: Value) -> Value {
     if replayed { return memo; }
     micro_wait(job, m);
     get_iterator_from_method(job, v, method);
-    return Value.Undefined;
+    return js_undefined();
 }
 // IsArray(v), remembered: a later primitive of the unit may revoke the
 // proxy it looked through, and the unit runs again after each one.
@@ -165,9 +165,9 @@ fn start_array_static(job: Job&, b: Builtin, receiver: Value, args: const Value[
     if mutate_slot::Args + args.len + 2 > heap.limits.stack - job.locals.len - base { heap.fault = Fault.StackLimit; return; }
     var copied: Value[>..] = []; copied.append(args);
     job.operands.resize(base);
-    for i in mutate_slot::Args { job.operands.push(if i >= mutate_slot::Memo && i < mutate_slot::Stage || i == mutate_slot::Held { Value.Undefined } else { number(0) }); }
+    for i in mutate_slot::Args { job.operands.push(if i >= mutate_slot::Memo && i < mutate_slot::Stage || i == mutate_slot::Held { js_undefined() } else { number(0) }); }
     job.operands.append(copied);
-    job.frames.push(Frame { function: -1, pc: mutate_pc::Run, local_base: job.locals.len, operand_base: base, callee: Value.Undefined, receiver: receiver, input: input, index: copied.len, native: Native.ArrayMethod { which: b } });
+    job.frames.push(Frame { function: -1, pc: mutate_pc::Run, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: receiver, input: input, index: copied.len, native: Native.ArrayMethod { which: b } });
 }
 // One unit of copier b for the frame m walks.
 fn copy_unit(job: Job&, m: Micro&, b: Builtin) {
@@ -267,7 +267,7 @@ fn concat_unit(job: Job&, m: Micro&) {
         var spread = false;
         let item = form_value(heap, e);
         if item.is_object() && convertible(heap, item) {
-            let s = micro_get_key(job, m, b, item, Value.Symbol { s: well_known::IsConcatSpreadable });
+            let s = micro_get_key(job, m, b, item, symbol_value(well_known::IsConcatSpreadable));
             if m.stop { return; }
             if s.is_undefined() {
                 spread = micro_is_array(job, m, item);
@@ -345,7 +345,7 @@ fn flat_unit(job: Job&, m: Micro&) {
     let n = mutate_number(job, m.base, mutate_slot::R); let level = top / 3;
     let present = micro_has(job, m, source, k);
     if m.stop { return; }
-    var deeper = false; var element = Value.Undefined; var inner: i64 = 0;
+    var deeper = false; var element = js_undefined(); var inner: i64 = 0;
     if present {
         element = micro_get(job, m, b, source, k);
         if m.stop { return; }
@@ -402,7 +402,7 @@ fn replace_unit(job: Job&, m: Micro&, b: Builtin) {
     }
     let i = mutate_number(job, m.base, mutate_slot::P); let a = job.frames[m.at].output;
     if i >= len { micro_finish(job, m, a); return; }
-    var v = Value.Undefined;
+    var v = js_undefined();
     if !reversing && i == mutate_number(job, m.base, mutate_slot::Q) { v = copier_arg(job, m, 1); }
     else {
         v = micro_get(job, m, b, o, if reversing { len - 1 - i } else { i });
@@ -419,7 +419,7 @@ fn of_unit(job: Job&, m: Micro&) {
     let c = job.frames[m.at].receiver; let count = job.frames[m.at].index;
     let stage = mutate_number(job, m.base, mutate_slot::Stage);
     if stage == mutate_stage::Setup {
-        var a = Value.Undefined;
+        var a = js_undefined();
         if is_constructor(heap, c) && !(c.is_object() && c.id() == array_constructor_row()) {
             let length: Value[1] = [number(count)];
             a = micro_construct(job, m, c, length[..]);
@@ -459,7 +459,7 @@ fn from_unit(job: Job&, m: Micro&) {
         // read; an undefined or null method makes items an array-like.
         let source = form_value(heap, items);
         if source.tag() <= value_tag::Null { type_error(job, "cannot convert to object"); m.stop = true; return; }
-        let method = micro_get_key(job, m, b, source, Value.Symbol { s: well_known::Iterator });
+        let method = micro_get_key(job, m, b, source, symbol_value(well_known::Iterator));
         if m.stop { return; }
         if method.tag() <= value_tag::Null {
             let like = to_object(job, source);
@@ -470,7 +470,7 @@ fn from_unit(job: Job&, m: Micro&) {
             return;
         }
         if !is_callable(heap, method) { type_error(job, "value is not iterable"); m.stop = true; return; }
-        var a = Value.Undefined;
+        var a = js_undefined();
         if constructs { a = micro_construct(job, m, c, []); if m.stop { return; } }
         let record = micro_iterator(job, m, source, method);
         if m.stop { return; }
@@ -486,7 +486,7 @@ fn from_unit(job: Job&, m: Micro&) {
         let like = job.frames[m.at].input;
         let length = micro_length(job, m, b, like);
         if m.stop { return; }
-        var a = Value.Undefined;
+        var a = js_undefined();
         if constructs {
             let argument: Value[1] = [number(length)];
             a = micro_construct(job, m, c, argument[..]);
@@ -563,7 +563,7 @@ fn from_unit(job: Job&, m: Micro&) {
         if m.stop { return; }
         close_unguard(job, m.at, mutate_pc::Caught);
         micro_unit_done(job, m);
-        job.operands[m.base + mutate_slot::Held] = Value.Undefined;
+        job.operands[m.base + mutate_slot::Held] = js_undefined();
         mutate_put(job, m.base, mutate_slot::P, k + 1); mutate_put(job, m.base, mutate_slot::Stage, mutate_stage::Step);
         return;
     }
@@ -590,26 +590,26 @@ fn plain_slice(job: Job&, receiver: Value, args: const Value[:]) -> Value {
     let h .= job.heap;
     if !receiver.is_object() || job.protected_nodes != 0 ||
         h.limits.work != 0x7fffffffffffffff || h.limits.steps != 0x7fffffffffffffff ||
-        job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + 64 >= h.limits.stack { return Value.Empty; }
+        job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + 64 >= h.limits.stack { return js_hole(); }
     let id = receiver.id();
     let source .= node(h, id);
-    if source.kind != node_kind::Array || source.initialized || !source.proto().is_hole() || !clean_indices(h) { return Value.Empty; }
+    if source.kind != node_kind::Array || source.initialized || !source.proto().is_hole() || !clean_indices(h) { return js_hole(); }
     let from = arg(args, 0); let to = arg(args, 1);
-    if (!from.is_number() && !from.is_undefined()) || (!to.is_number() && !to.is_undefined()) { return Value.Empty; }
+    if (!from.is_number() && !from.is_undefined()) || (!to.is_number() && !to.is_undefined()) { return js_hole(); }
     let len: i64 = source.length;
     let start = if from.is_undefined() { 0 } else { relative_index(to_integer_or_infinity(from.num()), len) };
     let end = if to.is_undefined() { len } else { relative_index(to_integer_or_infinity(to.num()), len) };
     let count = max(0, end - start);
-    if count > mutator_fast_limit() || !values_fit(h, count) || !nodes_fit(h, 1) { return Value.Empty; }
+    if count > mutator_fast_limit() || !values_fit(h, count) || !nodes_fit(h, 1) { return js_hole(); }
     let key = find_key(h, "constructor");
-    if !key.is_string() { return Value.Empty; }
+    if !key.is_string() { return js_hole(); }
     let own = find_own(h, id, key);
     let ctor = if own.found { own } else { find_own(h, array_prototype_row(), key) };
-    if !ctor.found || ctor.value != object(array_constructor_row()) || !intrinsic_species(h) { return Value.Empty; }
+    if !ctor.found || ctor.value != object(array_constructor_row()) || !intrinsic_species(h) { return js_hole(); }
     let stored = min(count, max(0, source.count - start));
     let at = if stored > 0 { source.start + start } else { 0 };
-    if !charge(h, stored) { return Value.Undefined; }
+    if !charge(h, stored) { return js_undefined(); }
     let base = add_values(h, run(h, at, stored));
-    if base < 0 { return Value.Undefined; }
+    if base < 0 { return js_undefined(); }
     return allocate(h, Node { kind: node_kind::Array, start: base as u32, count: stored as u32, length: count as u32 });
 }

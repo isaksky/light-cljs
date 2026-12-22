@@ -1552,6 +1552,35 @@ mod engine_tests {
     }
 
     #[test]
+    fn js_values_keep_numeric_nan_and_signed_zero_distinct_from_links() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const a = new Float64Array(1), d = new DataView(a.buffer);
+                for (const hi of [0xfff00001, 0xfff00003, 0xfff00005, 0xfff00006,
+                                  0xfff00008, 0xfff80000, 0x7ff80003]) {
+                    d.setUint32(0, 42, true);
+                    d.setUint32(4, hi, true);
+                    const n = a[0];
+                    if (typeof n !== 'number' || n === n || n ||
+                        !Number.isNaN(d.getFloat64(0, true)) ||
+                        d.getUint32(4, true) !== hi) throw Error('NaN payload');
+                }
+                const m = new Map([[-0, 'zero'], [NaN, 'nan']]);
+                return [Object.is(-0, 0), 1 / -0, m.get(0), m.get(NaN),
+                        new Set([0, -0, NaN, NaN]).size].join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "false,-Infinity,zero,nan,2"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn runtime_reduction_observes_replaced_steps_and_entry_slots() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator

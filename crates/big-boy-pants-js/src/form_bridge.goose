@@ -134,7 +134,7 @@ struct Retain { value: source::Value, depth: i64, argument: bool = false }
 fn scalar_equal(heap: source::Heap&, a: source::Value, b: source::Value, c: Control&) -> bool {
     if !source::valid(heap, a) || !source::valid(heap, b) { heap.fault = source::Fault.None; reject(c, Error.Heap); return false; }
     if a.tag() != b.tag() { return false; }
-    match a {
+    match a.parts() {
         Undefined, Null => { return true; }, Bool => { return a.flag() == b.flag(); },
         Number => { return a.num() == b.num() && (a.num() != 0 || 1.0 / a.num() == 1.0 / b.num()) || a.num() != a.num() && b.num() != b.num(); },
         String => { if !poll(c, source::str_len(heap, a) + source::str_len(heap, b)) { return false; } return source::same_text(heap, a, b); },
@@ -578,7 +578,7 @@ fn import_graph(heap: source::Heap&, g: const Graph&, roots: source::Value[>..]&
 // Export first discovers reachable heap nodes (including metadata) into a
 // private graph, then validates and commits the complete independently owned
 // result. Session teardown cannot invalidate any byte/child/source in out.
-fn export_graph(heap: source::Heap&, roots: const source::Value[:], out: Graph&, c: Control&, call: source::Value = source::Value.Undefined) -> bool {
+fn export_graph(heap: source::Heap&, roots: const source::Value[:], out: Graph&, c: Control&, call: source::Value = source::js_undefined()) -> bool {
     var rows: i64[>..] = []; return export_rows(heap, roots, out, c, call, rows);
 }
 // export_graph, and the heap row each graph node came from (-1 for a

@@ -10,13 +10,13 @@ namespace source;
 // tables on every read, including after a registration, redefinition,
 // effect, GC or overlay. Never retain a unit, selector or lookup result.
 struct RegistryKeys {
-    names:       Value = Value.Empty, reg: Value = Value.Empty, demand: Value = Value.Empty,
-    ctor:        Value = Value.Empty, array: Value = Value.Empty, is_array: Value = Value.Empty,
-    object_type: Value = Value.Empty, at: Value = Value.Empty, unit: Value = Value.Empty,
-    bundle:      Value = Value.Empty, once: Value = Value.Empty, state: Value = Value.Empty,
-    ready:       Value = Value.Empty, root_proxy: Value = Value.Empty, overlay: Value = Value.Empty,
-    products:    Value = Value.Empty, group: Value = Value.Empty, order: Value = Value.Empty, frontier: Value = Value.Empty,
-    cursor:      Value = Value.Empty, reads: Value = Value.Empty, epoch: Value = Value.Empty, result: Value = Value.Empty,
+    names:       Value = js_hole(), reg: Value = js_hole(), demand: Value = js_hole(),
+    ctor:        Value = js_hole(), array: Value = js_hole(), is_array: Value = js_hole(),
+    object_type: Value = js_hole(), at: Value = js_hole(), unit: Value = js_hole(),
+    bundle:      Value = js_hole(), once: Value = js_hole(), state: Value = js_hole(),
+    ready:       Value = js_hole(), root_proxy: Value = js_hole(), overlay: Value = js_hole(),
+    products:    Value = js_hole(), group: Value = js_hole(), order: Value = js_hole(), frontier: Value = js_hole(),
+    cursor:      Value = js_hole(), reads: Value = js_hole(), epoch: Value = js_hole(), result: Value = js_hole(),
 }
 fn registry_keys(h: Heap&, t: Value) -> RegistryKeys {
     return RegistryKeys {
@@ -35,54 +35,54 @@ fn registry_keys(h: Heap&, t: Value) -> RegistryKeys {
 // If the JS wrapper asked, return its slot. From the registry proxy, an
 // already initialized declaration product or a dynamic binding can also
 // answer directly. A missing product may force a previous definition.
-fn ready_root(h: Heap&, args: const Value[:], view: Value = Value.Empty) -> Value {
+fn ready_root(h: Heap&, args: const Value[:], view: Value = js_hole()) -> Value {
     let k .= h.intrinsic_keys; let r .= k.registry;
-    if args.len != 5 || !args[1].is_string() || !args[2].is_number() { return Value.Empty; }
+    if args.len != 5 || !args[1].is_string() || !args[2].is_number() { return js_hole(); }
     let tables = args[0]; let name = args[1];
     let overlays = dense_slot(h, tables, 1);
     let installing = dense_slot(h, tables, 2);
     if !is_collection(h, overlays, collection::Map) ||
-        !builtin_slot(h, data_slot(h, overlays, k.has), Builtin.MapPrototypeHas) { return Value.Empty; }
+        !builtin_slot(h, data_slot(h, overlays, k.has), Builtin.MapPrototypeHas) { return js_hole(); }
     if find_entry(h, overlays.id(), name, entry_hash(h, name)) >= 0 {
-        return if view.is_object() { cached_mapping(h, overlays, name) } else { Value.Empty };
+        return if view.is_object() { cached_mapping(h, overlays, name) } else { js_hole() };
     }
     if !installing.is_object() || node(h, installing.id()).kind != node_kind::Array || node(h, installing.id()).length != 0 ||
-        !builtin_slot(h, data_slot(h, installing, r.at), Builtin.ArrayPrototypeAt) { return Value.Empty; }
+        !builtin_slot(h, data_slot(h, installing, r.at), Builtin.ArrayPrototypeAt) { return js_hole(); }
     let synced = cached_mapping(h, dense_slot(h, tables, 3), name);
-    if !synced.is_number() || !(synced.num() >= args[2].num()) { return Value.Empty; }
+    if !synced.is_number() || !(synced.num() >= args[2].num()) { return js_hole(); }
     let row = cached_mapping(h, dense_slot(h, tables, 0), name);
-    if !row.is_object() || node(h, row.id()).kind != node_kind::Object { return Value.Empty; }
+    if !row.is_object() || node(h, row.id()).kind != node_kind::Object { return js_hole(); }
     let bundle = data_slot(h, row, r.bundle);
-    if bundle.is_hole() { return Value.Empty; }
+    if bundle.is_hole() { return js_hole(); }
     var owner = row;
     if truthy(h, bundle) {
-        if !view.is_object() || !bundle.is_object() || data_slot(h, row, r.unit) != number(-1) { return Value.Empty; }
+        if !view.is_object() || !bundle.is_object() || data_slot(h, row, r.unit) != number(-1) { return js_hole(); }
         // Group bindings do not wind back across a declaration frontier.
         // For all others the initializer may need an earlier declaration.
         if data_slot(h, bundle, r.group) != boolean(true) {
             let order = data_slot(h, bundle, r.order);
             let frontier = data_slot(h, view, r.frontier);
-            if !order.is_number() || !frontier.is_number() || !(order.num() <= frontier.num()) { return Value.Empty; }
+            if !order.is_number() || !frontier.is_number() || !(order.num() <= frontier.num()) { return js_hole(); }
         }
         owner = bundle;
     } else {
         let previous = data_slot(h, row, r.once);
-        if previous.is_hole() || truthy(h, previous) { return Value.Empty; }
+        if previous.is_hole() || truthy(h, previous) { return js_hole(); }
     }
     let unit = data_slot(h, owner, r.unit);
-    if !unit.is_number() { return Value.Empty; }
+    if !unit.is_number() { return js_hole(); }
     let state = data_slot(h, owner, r.state);
-    if !state.is_string() || !same_text(h, state, r.ready) { return Value.Empty; }
+    if !state.is_string() || !same_text(h, state, r.ready) { return js_hole(); }
     // The first traced read must execute noteRead, including its write.
     if !args[3].is_null() && unit.num() >= 0 {
         let index = number_index(unit);
-        if index < 0 || !args[4].is_number() || dense_slot(h, dense_slot(h, tables, 4), index) != args[4] { return Value.Empty; }
+        if index < 0 || !args[4].is_number() || dense_slot(h, dense_slot(h, tables, 4), index) != args[4] { return js_hole(); }
     }
     if !view.is_object() { return row; }
     if owner == row { return data_slot(h, row, r.result); }
     let products = data_slot(h, bundle, r.products);
     if !is_collection(h, products, collection::Map) ||
-        !builtin_slot(h, data_slot(h, products, k.has), Builtin.MapPrototypeHas) { return Value.Empty; }
+        !builtin_slot(h, data_slot(h, products, k.has), Builtin.MapPrototypeHas) { return js_hole(); }
     return cached_mapping(h, products, name);
 }
 
@@ -93,17 +93,17 @@ fn ready_root(h: Heap&, args: const Value[:], view: Value = Value.Empty) -> Valu
 fn root_proxy_value(job: Job&, proxy: Value, name: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let r .= k.registry;
     if !name.is_string() || !k.table.is_object() || h.fault != Fault.None ||
-        job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack { return Value.Empty; }
+        job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack { return js_hole(); }
     let roots = data_slot(h, k.table, r.root_proxy);
-    if dense_slot(h, roots, 0) != proxy { return Value.Empty; }
+    if dense_slot(h, roots, 0) != proxy { return js_hole(); }
     let target = node(h, proxy.id()).value;
     if !target.is_object() || node(h, target.id()).kind != node_kind::Object ||
-        node(h, target.id()).key_count != 0 { return Value.Empty; }
+        node(h, target.id()).key_count != 0 { return js_hole(); }
     let handler = node(h, proxy.id()).namespace_value;
     if !handler.is_object() || node(h, handler.id()).kind != node_kind::Object ||
-        data_slot(h, handler, k.get) != dense_slot(h, roots, 1) { return Value.Empty; }
+        data_slot(h, handler, k.get) != dense_slot(h, roots, 1) { return js_hole(); }
     let view = dense_slot(h, roots, 3);
-    if data_slot(h, view, r.overlay) != boolean(false) { return Value.Empty; }
+    if data_slot(h, view, r.overlay) != boolean(false) { return js_hole(); }
     let args = [dense_slot(h, roots, 2), name, data_slot(h, view, r.cursor),
         data_slot(h, view, r.reads), data_slot(h, view, r.epoch)];
     return ready_root(h, args, view);
@@ -133,7 +133,7 @@ fn known_selector(job: Job&, protocol: Value, receiver: Value) -> bool {
         !builtin_slot(h, data_slot(h, r.names, k.get), Builtin.WeakMapPrototypeGet) ||
         lexical_entry(job, r.array).found ||
         !builtin_slot(h, data_slot(h, data_slot(h, h.global, r.array), r.is_array), Builtin.ArrayIsArray) { return false; }
-    var ctor = Value.Empty;
+    var ctor = js_hole();
     var tag = r.object_type;
     if receiver.is_object() { ctor = data_slot(h, receiver, r.ctor); }
     else {
@@ -144,6 +144,6 @@ fn known_selector(job: Job&, protocol: Value, receiver: Value) -> bool {
     }
     if !ctor.is_object() { return false; }
     let row = find_entry(h, r.names.id(), ctor, entry_hash(h, ctor));
-    let type_name = if row < 0 { Value.Undefined } else { slot(h, node(h, r.names.id()).start + row * entry_stride(collection::WeakMap) + 1) };
+    let type_name = if row < 0 { js_undefined() } else { slot(h, node(h, r.names.id()).start + row * entry_stride(collection::WeakMap) + 1) };
     return completed_demand(h, dense_slot(h, registry, 1), protocol, tag, type_name);
 }
