@@ -564,7 +564,7 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         NotStructural => boolean(not_structural(h, v, arg(args, 1))),
         HashOrdered => vector_items_hash(job, v),
         HashPath => known_hash(job, v),
-        Hash => immediate_hash(job, v),
+        Hash => direct_hash(job, v),
         ReduceVector => reduce_vector(job, args),
         FoldRange => fold_range(job, args),
         PushTail => push_tail(job, args),
