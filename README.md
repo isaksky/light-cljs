@@ -50,6 +50,9 @@ Skip the first two commands if you already have a compatible `goose` on your
 engine with light-cljs. You can copy the resulting binary or install it with
 `cargo install --locked --path .`. Node.js is used by parts of the test suite.
 
+Release builds can use [profile-guided optimization](crates/big-boy-pants-js/README.md#run-it)
+with Clang and `llvm-profdata`. Set `LIGHT_CLJS_BBP_PGO=off` to skip training.
+
 For a separate V8 binary, run
 `cargo build --locked --release --no-default-features --features v8-macros --target-dir target/v8`.
 That build downloads the prebuilt V8 library. The build selects one engine.
