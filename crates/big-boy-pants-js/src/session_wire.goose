@@ -32,13 +32,20 @@ recursive fn read_value(heap: source::Heap&, s: const u8[:], at: i64&, elements:
         let v = source::new_array(heap, elements[start..]); elements.resize(start); return v, heap.fault == source::Fault.None;
     }
     if s[at] == '"' {
-        at += 1; let first = at;
+        at += 1; let first = at; var simple = true;
         while at < s.len && s[at] != '"' {
             if s[at] < 32 { return bad, false; }
-            if s[at] == '\\' { at += 1; }
+            if s[at] >= 128 { simple = false; }
+            if s[at] == '\\' { simple = false; at += 1; }
             at += 1;
         }
         if at >= s.len { return bad, false; }
+        // Compiler names, paths and most descriptors are unescaped ASCII.
+        // Copy them straight to the VM's Latin-1 store. Escapes and UTF-8
+        // still go through the exact same UTF-16 decoder as source literals.
+        if simple {
+            let v = source::text(heap, s[first..at]); at += 1; return v, heap.fault == source::Fault.None;
+        }
         var units: u16[>..] = []; let valid = js::decode(units, s[first..at]); at += 1;
         if !valid { return bad, false; }
         let v = source::string(heap, units); return v, heap.fault == source::Fault.None;

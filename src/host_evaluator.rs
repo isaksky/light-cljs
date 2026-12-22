@@ -350,73 +350,26 @@ impl HostEvaluator {
     }
 }
 
-// Every row carries fresh arrays, including for repeated full registrations.
-// The service calls the current registerReaderNamespace in program order.
-// Two fields add bindings, three replace without a reader context, five
-// replace with aliases, refers, excludes and the namespace's macro names.
-fn reader_rows(registration: &crate::reader_registration::Registration<'_>) -> String {
-    use crate::source_map::json_string;
-    fn list<T>(
-        out: &mut String,
-        items: impl IntoIterator<Item = T>,
-        mut item: impl FnMut(&mut String, T),
-    ) {
-        out.push('[');
-        for (i, value) in items.into_iter().enumerate() {
-            if i != 0 {
-                out.push(',');
-            }
-            item(out, value);
-        }
-        out.push(']');
-    }
-    let tables = registration.tables;
-    let mut args = String::from("[");
-    list(&mut args, registration.plan, |out, row| {
-        let context = row
-            .full
-            .then(|| tables.reader_contexts.get(row.namespace))
-            .flatten();
-        out.push('[');
-        json_string(out, row.namespace);
-        out.push(',');
-        let names = row.ids.iter().map(|id| tables.globals[id.0].name.as_str());
-        let macros = context
-            .into_iter()
-            .flat_map(|ctx| &ctx.macros)
-            .map(String::as_str);
-        list(out, names.chain(macros), json_string);
-        if let Some(ctx) = context {
-            out.push(',');
-            list(out, &ctx.aliases, |out, (a, b)| {
-                list(out, [a.as_str(), b.as_str()], json_string)
-            });
-            out.push(',');
-            list(out, &ctx.refers, |out, (a, b, c)| {
-                list(out, [a.as_str(), b.as_str(), c.as_str()], json_string)
-            });
-            out.push(',');
-            list(out, ctx.excludes.iter().map(String::as_str), json_string);
-        } else if row.full {
-            out.push_str(",[]");
-        }
-        out.push(']');
-    });
-    args.push(']');
-    args
-}
-
 impl MacroEvaluator for HostEvaluator {
     fn heap(&self) -> usize {
         self.0.generation.try_into().unwrap_or_default()
     }
+    #[cfg(light_bbp)]
     fn register_readers(
         &self,
         registration: crate::reader_registration::Registration<'_>,
     ) -> Result<(), EvalError> {
-        let args = reader_rows(&registration);
-        let result =
-            self.enter_recoverable(|| self.invoke_recoverable("registerReaderRows", &args))?;
+        // External hosts receive the same JavaScript units as V8.
+        if !self.0.application.builtin_registry.get() {
+            return registration.evaluate(self);
+        }
+        let result = self.enter_recoverable(|| {
+            let args = self
+                .0
+                .application
+                .reader_arguments(&registration, self.0.interactive);
+            self.invoke_recoverable("registerReaderRows", &args)
+        })?;
         match result {
             Json::Boolean(true) => Ok(()),
             // Evaluating the original unit is observable if a macro replaced eval.

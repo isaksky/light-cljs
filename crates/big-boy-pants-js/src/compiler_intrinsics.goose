@@ -28,7 +28,7 @@ namespace source;
 // floor. The stand-alone JS VM and metered macro jobs do not install them.
 // Value.Empty is a miss. A probe never calls JS, writes an object or observes
 // a getter, so a miss can enter the original closure with the same arguments.
-enum Intrinsic { None, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
+enum Intrinsic { None, ReaderCopy, NotStructural, FoldRange, ReduceVector, PushTail, EditIntegerMap, Hash, MapCall, VectorCall, Lookup, VectorFromArray, LazySequence, Cons, List, Str, EncodePairs, DirectCount, SwapAtom, AtomRead, HashNodeAssoc, Meta, MetaSlot, MetaOf, PreservedMeta, ResetAtom, LazyRealized, LazyStep, VectorNth, CoreMethod, NthPath, CountPath, ConjPath, VectorConj, SameItems, HashOrdered, HashPath, DefaultAtom, Deref, HashChars, HashNamed, HashInt, MixCollectionHash, HashNodeFind, Implements, Satisfies, ViewOf, IsView, LazyOf, IsLazy, ChunkedConsOf, IsChunkedCons, ChunkOf, IsMapTransient, TransientSetOf, IsTransientCell, IsTransient, IsAtomCell, QueueHas, RecordTypeOf, IsTypeValue, Decode, ReadyRoot, Demanded, ReduceChunk, ChunkItem, Encode, Seq, First, Rest, Next, Stamp, Stamped, Get, Keyword, KeywordOf, SymbolOf, VectorStore, HoldsVector, MapOf, CellOf, IsCell, RuntimeKind, OwnedKind, KindIn, SlotWrites, Extended, Builtin, KeyMethod, ArrayIndex }
 struct IntrinsicKeys {
     folds:       FoldKeys       = FoldKeys {},
     comparison:  ComparisonKeys = ComparisonKeys {},
@@ -108,6 +108,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     bind_intrinsic(h, table, "editIntegerMap", Intrinsic.EditIntegerMap);
     bind_intrinsic(h, table, "hash", Intrinsic.Hash);
     bind_intrinsic(h, table, "bbpDecode", Intrinsic.Decode);
+    bind_intrinsic(h, table, "bbpReaderCopy", Intrinsic.ReaderCopy);
     bind_intrinsic(h, table, "mapCall", Intrinsic.MapCall);
     bind_intrinsic(h, table, "vectorCall", Intrinsic.VectorCall);
     bind_intrinsic(h, table, "lookup", Intrinsic.Lookup);
@@ -522,10 +523,29 @@ fn stamp_value(job: Job&, v: Value, test: bool) -> Value {
     node_mut(h, v.id()).metadata = k.brand_id;
     return Value.Undefined;
 }
+// Reader templates are private to the transport. Their only leaves are
+// immutable strings. Keep the nested arrays in the registration unshared
+// even when the runtime's registration method has been replaced.
+recursive fn copy_reader_row(h: Heap&, v: Value, depth: i64) -> Value {
+    if v.is_string() { return v; }
+    if depth == 0 || !v.is_object() { return Value.Empty; }
+    let n = node(h, v.id());
+    if n.kind != node_kind::Array || n.initialized || n.length != n.count { return Value.Empty; }
+    let start = add_values(h, [], n.length);
+    if start < 0 { return Value.Undefined; }
+    for i in n.length {
+        let item = slot(h, n.start + i);
+        let copied = if item.is_string() { item } else { copy_reader_row(h, item, depth - 1) };
+        if copied.is_hole() || h.fault != Fault.None { return Value.Empty; }
+        set_slot(h, start + i, copied);
+    }
+    return allocate(h, Node { kind: node_kind::Array, start: start as u32, count: n.length, length: n.length });
+}
 fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     let h .= job.heap;
     let v = arg(args, 0);
     return match op {
+        ReaderCopy => copy_reader_row(h, v, 3),
         Decode => boolean(decode_descriptors(job, args)),
         LazySequence => stamped_cell(h, h.intrinsic_keys.sequences.lazy_cell, [v, Value.Null, Value.Null]),
         List => stamped_list(h, args),
