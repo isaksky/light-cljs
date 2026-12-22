@@ -7,13 +7,15 @@ import .buffers;
 import .numeric_loop;
 import .numeric_calls;
 import .jit_plan;
+import .jit_calls;
+import .jit_calls_emit;
 import .jit_arm64;
 import .jit_x64;
 
 namespace jit;
 
-// C supplies the OS mapping and the indirect call. It sees neither VM
-// objects nor JavaScript. The generated leaf takes a bank of doubles and
+// C supplies the OS mapping and the indirect call. Only generated code
+// reads VM data. A numeric loop takes a bank of doubles and
 // a positive iteration limit, and returns the number of completed trips.
 extern fn page_size() -> i64 = "bbp_jit_page_size";
 extern fn is_arm() -> bool = "bbp_jit_arm64";
@@ -22,13 +24,28 @@ extern fn enter(address: u64, data: f64&, limit: i64) -> i64 = "bbp_jit_enter";
 extern fn drop_page(address: u64, capacity: i64) = "bbp_jit_drop";
 
 struct Page { address: u64, start: i64, size: i64 }
+// One call cache per interactive realm. The route is a hint. The
+// function ID and arity must still match before entering a page.
+struct CallPage {
+    address: u64, function: i64, argc: i64, steps: i64, work: i64,
+    nested:  i64, reads: i64, constants: i64,
+    hits:    i64 = 0, misses: i64 = 0,
+}
+let call_pages = 24;
+let call_entries = 256;
+let route_count = 8192;
 root struct Cache {
-    word_inputs: WordInput[..128] = [], integer_plans: i64 = 0,
-    page_size:   i64              = 0, arm: bool = false, enabled: bool = false,
-    bank:        f64[>..]         = [], pages: Page[..8] = [],
-    keys:        u8[>..]          = [], buffer: u8[>..] = [],
-    verify:      bool             = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
-    iterations:  i64              = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
+    calls_enabled: bool             = false, call_spare: i64 = 0,
+    route:         u16[>..]         = [], functions: CallPage[>..] = [], call_pages: Page[..24] = [],
+    call_keys:     u8[>..]          = [], call_reused: i64 = 0, arguments: u64[128] = [0; 128],
+    call_compiled: i64              = 0, call_steps: i64 = 0, call_hits: i64 = 0, call_misses: i64 = 0,
+    call_inlined:  i64              = 0, call_reads: i64 = 0, call_rejected: i64 = 0,
+    word_inputs:   WordInput[..128] = [], integer_plans: i64 = 0,
+    page_size:     i64              = 0, arm: bool = false, enabled: bool = false,
+    bank:          f64[>..]         = [], pages: Page[..8] = [],
+    keys:          u8[>..]          = [], buffer: u8[>..] = [],
+    verify:        bool             = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
+    iterations:    i64              = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
 }
 fn open(c: Cache&) {
     var mode: u8[>..] = [];
@@ -38,12 +55,20 @@ fn open(c: Cache&) {
     }
     c.page_size = page_size(); c.arm = is_arm();
     c.enabled = c.page_size >= max_code_bytes;
+    mode.clear();
+    c.calls_enabled = c.enabled && (!env("BBP_JIT_CALLS", mode) || mode != "off") && calls::layout_ok();
 }
 fn discard(c: Cache&) {
     for page in c.pages { drop_page(page.address, c.page_size); }
     c.pages.clear(); c.keys.clear();
 }
+fn drop_calls(c: Cache&) {
+    for page in c.call_pages { drop_page(page.address, c.page_size); }
+    c.call_pages.clear(); c.call_keys.clear();
+    c.functions.clear(); c.route.clear();
+}
 fn trim_cache(c: Cache&) {
+    drop_calls(c);
     discard(c); c.bank.clear(); c.buffer.clear();
 }
 fn report(c: Cache&, last: bool = false) {
@@ -54,9 +79,15 @@ fn report(c: Cache&, last: bool = false) {
     write_stderr(str("BBP JIT compiled=", c.compiled, " reused=", c.reused, " iterations=", c.iterations,
         " exits=", c.exits, " skipped=", c.skipped, " retries=", c.retries, " integer=", c.integer_plans, "\n"));
 }
-fn close(c: Cache&) { report(c, true); discard(c); }
+fn close(c: Cache&) {
+    if c.report && c.calls_enabled {
+        write_stderr(str("BBP JS compiled=", c.call_compiled, " shared=", c.call_reused, " calls=", c.call_hits, " steps=", c.call_steps,
+            " nested=", c.call_inlined, " fields=", c.call_reads, " misses=", c.call_misses, " rejected=", c.call_rejected, "\n"));
+    }
+    report(c, true); discard(c); drop_calls(c);
+}
 fn memory(c: const Cache&) -> i64 {
-    return c.page_size * c.pages.len + c.keys.len + c.buffer.len + bytes_of(c.bank).len;
+    return c.page_size * (c.pages.len + c.call_pages.len) + bytes_of(c.functions).len + c.call_keys.len + bytes_of(c.route).len + c.keys.len + c.buffer.len + bytes_of(c.bank).len;
 }
 // The trace disallows array writes. No JS, callback, or collection can
 // intervene between slices of one activation. Copy each distinct run just
@@ -219,7 +250,7 @@ fn evaluate(c: Cache&, job: source::Job&) -> tiny::Outcome {
     let allowance = 8192;
     loop {
         if loops.inline_ready && advance(c, loops, job, 0x7fffffffffffffff) { continue; }
-        let result = source::run_application(job, allowance, loops);
+        let result = source::run_application(job, allowance, loops, c);
         if result != tiny::Outcome.Yielded || job.effect_pending { return result; }
     }
 }

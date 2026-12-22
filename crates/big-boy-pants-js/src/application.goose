@@ -246,11 +246,12 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         if heap.buffer_end > grant / 4 { heap.reclaim = true; }
         loops.header = -1; loops.active = false; loops.inline_ready = false;
         loops.scratch.clear();
+        native.call_spare = grant - table_bytes(code, heap) - bytes_of(job.templates).len;
         loop {
             let allowance = 8192;
             let compiled = loops.inline_ready && loops.native_enabled && jit::advance(native, loops, job,
                 grant - table_bytes(code, heap) - bytes_of(job.templates).len);
-            let outcome = if compiled { tiny::Outcome.Yielded } else { source::run_application(job, allowance, loops) };
+            let outcome = if compiled { tiny::Outcome.Yielded } else { source::run_application(job, allowance, loops, native) };
             if table_bytes(code, heap) + bytes_of(job.templates).len + jit::memory(native) > min(grant, next_collection) {
                 source::invalidate(loops);
                 source::reclaim(job);

@@ -44,6 +44,15 @@ static gs_i64 bbp_jit_enter(gs_u64 address, r_f64 data, gs_i64 limit) {
     typedef gs_i64 (*loop_fn)(r_f64, gs_i64);
     return ((loop_fn)(uintptr_t)address)(data, limit);
 }
+/* The generated leaf can write only its scratch bank. The byte views
+   and their bounds live for this call and cannot be retained. */
+static gs_i64 bbp_jit_call(gs_u64 address, r_u64 bank, r_u8 nodes, r_u8 values,
+                           r_u8 constants, gs_i64 node_count, gs_i64 value_count) {
+    typedef gs_i64 (*call_fn)(r_u64, const uint8_t *, const uint8_t *,
+                              const uint8_t *, gs_i64, gs_i64);
+    return ((call_fn)(uintptr_t)address)(bank, nodes, values, constants,
+                                        node_count, value_count);
+}
 static void bbp_jit_drop(gs_u64 address, gs_i64 page_size) {
     munmap((void *)(uintptr_t)address, page_size);
 }

@@ -5547,7 +5547,11 @@ inline fn arithmetic(op: i64, x: f64, y: f64) -> Value {
 // native one, or `allowance` instructions ran (-1: no budget). Returns the
 // budget units used: one an instruction dispatched, including a faulting one
 // and one that only started a demand.
-fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
+// Metered workers run portable bytecode. Interactive callers pass their
+// own backend without putting executable state in a job or a snapshot.
+struct Portable {}
+inline fn prepared_call(backend: Portable&, job: Job&, target: Value, receiver: Value, first: i64, base: i64, left: i64) -> i64 { return 0; }
+fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&) -> i64 {
     let heap .= job.heap; let code .= heap.code;
     var memo = CallMemo {};
     var used: i64 = 0;
@@ -5861,8 +5865,9 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                     left = fuel(job, allowance, used);
                 },
                 Call c => {
+                    let room = if job.inline_calls && !checked && !memo.active { left - ran } else { 0 };
                     settle(job, ran, used);
-                    if !invoke(job, top, at, c.argc, false) { break; }
+                    if !invoke_direct(job, top, at, c.argc, false, backend, room, used) { break; }
                     left = fuel(job, allowance, used);
                 },
                 CallMethod c => {
@@ -5875,8 +5880,9 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                             continue;
                         }
                     }
+                    let room = if job.inline_calls && !checked && !memo.active { left - ran } else { 0 };
                     settle(job, ran, used);
-                    if !invoke(job, top, at, c.argc, true) { break; }
+                    if !invoke_direct(job, top, at, c.argc, true, backend, room, used) { break; }
                     left = fuel(job, allowance, used);
                 },
                 Arguments => {
@@ -6848,12 +6854,20 @@ fn prototype_from_constructor(job: Job&, callee: Value, fallback: Value, what: c
 // demand and takes the direct path. Returns whether the frame continues in
 // place.
 inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool {
+    var backend = Portable {}; var unused: i64 = 0;
+    return invoke_direct(job, top, at, argc, method, backend, 0, unused);
+}
+inline fn invoke_direct<Backend>(job: Job&, top: i64, at: i64, argc: i64, method: bool, backend: Backend&, left: i64, used: i64&) -> bool {
     let base = job.operands.len - argc - (if method { 2 } else { 1 });
     let callee = job.operands[base + (if method { 1 } else { 0 })];
     if callee.is_object() && node(job.heap, callee.id()).kind == node_kind::Closure {
         job.frames[top].pc = at + 1;
         let receiver = if method { job.operands[base] } else { js_undefined() };
         if try_intrinsic(job, callee, receiver, job.operands.len - argc, base) { return in_place(job, top, at); }
+        if left > 0 {
+            var steps = prepared_call(backend, job, callee, receiver, job.operands.len - argc, base, left);
+            if steps > 0 { settle(job, steps, used); return true; }
+        }
         if enter_closure(job, callee, receiver, job.operands[(job.operands.len - argc)..], false, base) { job.operands.resize(base); }
         return in_place(job, top, at);
     }
@@ -6867,6 +6881,10 @@ inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool 
             let this = if argc > 0 { job.operands[base + 2] } else { js_undefined() };
             let first = min(base + 3, job.operands.len);
             if try_intrinsic(job, target, this, first, base) { return in_place(job, top, at); }
+            if left > 0 {
+                var steps = prepared_call(backend, job, target, this, first, base, left);
+                if steps > 0 { settle(job, steps, used); return true; }
+            }
             if enter_closure(job, target, this, job.operands[first..], false, base) { job.operands.resize(base); }
             return in_place(job, top, at);
         }
@@ -8728,8 +8746,8 @@ fn to_property_key(job: Job&) {
 }
 fn claim(job: Job&) -> bool { if job.claimed || job.effect_pending || job.status != tiny::Status.Ready { return false; } job.claimed = true; return true; }
 fn run_claimed(job: Job&, budget: i64) -> tiny::Outcome {
-    var loops = LoopCache {};
-    return run_slice(job, budget, loops);
+    var loops = LoopCache {}; var backend = Portable {};
+    return run_slice(job, budget, loops, backend);
 }
 // The interactive caller owns this cache for exactly one VM job. Nothing
 // can modify that job between consecutive slices except a host effect.
@@ -8737,13 +8755,13 @@ fn invalidate(loops: LoopCache&) {
     loops.header = -1; loops.inline_ready = false;
     loops.active = false; loops.scratch.clear(); loops.fields.clear();
 }
-fn run_application(job: Job&, budget: i64, loops: LoopCache&) -> tiny::Outcome {
+fn run_application<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&) -> tiny::Outcome {
     if !claim(job) { return tiny::Outcome.Busy; }
-    let state = run_slice(job, budget, loops);
+    let state = run_slice(job, budget, loops, backend);
     if job.effect_pending { invalidate(loops); }
     return state;
 }
-fn run_slice(job: Job&, budget: i64, loops: LoopCache&) -> tiny::Outcome {
+fn run_slice<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&) -> tiny::Outcome {
     if !job.claimed { return tiny::Outcome.Busy; }
     defer { job.claimed = false; }
     var used: i64 = 0;
@@ -8762,7 +8780,7 @@ fn run_slice(job: Job&, budget: i64, loops: LoopCache&) -> tiny::Outcome {
         // (continuations.goose).
         if job.frames.len == 0 && job.draining { drain_step(job); used += 1; }
         else if job.frames.len == 0 || job.frames[job.frames.len - 1].function < 0 { native_step(job); used += 1; }
-        else { used += execute(job, if budget < 0 { reclaim_interval() } else { min(budget - used, reclaim_interval()) }, loops); }
+        else { used += execute(job, if budget < 0 { reclaim_interval() } else { min(budget - used, reclaim_interval()) }, loops, backend); }
     }
     return match job.status { Ready => tiny::Outcome.Yielded, Complete => tiny::Outcome.Complete, Failed => tiny::Outcome.Failed };
 }

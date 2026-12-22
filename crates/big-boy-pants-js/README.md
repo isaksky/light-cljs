@@ -47,7 +47,7 @@ target/bbp/execute target/bbp/example.gsp
 Both tools default to strict scripts. `js-export --sloppy` accepts a
 non-strict script. Use `execute FILE --outcome` for a typed result.
 
-## Native loops
+## Native loops and calls
 
 On ARM64 and x86-64 macOS and Linux, BBP can compile a hot numeric loop
 to machine code at run time. It first records a path through the bytecode.
@@ -56,8 +56,8 @@ with branches. If loop inputs exceed the register budget, it retries with
 loads at first use for values that stay constant across iterations. [The ARM64](src/jit_arm64.goose) and [x86-64](src/jit_x64.goose)
 backends emit code in Goose. A [small OS adapter](../../src/goose/jit.h)
 publishes read-only executable pages and calls the compiled function.
-Each session caches up to eight pages. Generated code contains no JS values
-or heap addresses.
+Each session caches up to eight loop pages. The code uses a bank of
+numbers supplied at entry and contains no heap addresses.
 
 [The JIT](src/jit.goose) handles arithmetic, comparisons, conditional
 assignments, bitwise operations and integer remainder. It can keep loop
@@ -80,10 +80,32 @@ resumes at the loop header, including when a number exceeds a native
 conversion's range. Other paths, platforms without a backend and systems
 that deny executable memory keep using the Goose interpreter.
 
-Use `BBP_JIT=stats` for cumulative per-session counts on stderr,
-`BBP_JIT=off` to measure interpreter performance, or `BBP_JIT=verify` to
-compare every compiled slice with the interpreter. The standalone runner
-keeps its instruction and work limits in every mode.
+### Ordinary JavaScript calls
+
+During compilation and `-e` evaluation, BBP also records hot paths through
+[ordinary JavaScript functions](src/jit_calls_plan.goose). After 512
+observations it can compile a complete call, including nested calls, captured
+bindings, branches, numeric expressions, primitive type tests, reads through
+prototypes, and some array reads. This tier specializes one observed path
+at a time. It cannot compile every JavaScript function.
+
+[The emitter](src/jit_calls_emit.goose) generates a read-only path through
+the live heap and writes temporary values to a private scratch array. It
+checks function identity, table bounds, shapes, prototype links and value
+types as required. A changed shape, a getter or a failed check leaves the
+original call intact. The interpreter then executes it with the original
+arguments. No generated path can call user code with uncommitted state.
+
+[The call cache](src/jit_calls.goose) shares identical machine code across
+functions in a single realm, up to 24 pages and 256 entries. A session can
+discard its pages to stay within its memory grant. Code and scratch data
+stay out of snapshots.
+
+Use `BBP_JIT=stats` for per-session counters on stderr. `BBP_JIT=off`
+disables both native tiers. `BBP_JIT_CALLS=off` disables only the call
+tier. `BBP_JIT=verify` compares compiled loop slices with the interpreter
+and checks successful native calls against the Goose path recorder.
+The standalone runner keeps its instruction and work limits in every mode.
 
 ```sh
 echo '(() => { let s=0; for(let i=0;i<10000;i++) s+=i; return s; })()' > target/bbp/loop.js
