@@ -1,7 +1,7 @@
 # big-boy-pants-js (BBP)
 
 BBP is the default JavaScript engine for native light-cljs. The parser,
-bytecode compiler, interpreter, built-ins, heap and snapshot machinery are
+bytecode compiler, interpreter, JIT, built-ins, heap and snapshots are
 written in [Goose](https://github.com/aardappel/goose). The same frontend
 handles scripts, the compiler's runtime, `eval` and `Function`.
 
@@ -33,6 +33,35 @@ target/bbp/execute target/bbp/example.gsp
 
 Both tools default to strict scripts. `js-export --sloppy` accepts a
 non-strict script. Use `execute FILE --outcome` for a typed result.
+
+## Native loops
+
+On ARM64 and x86-64 macOS and Linux, BBP can compile a hot numeric loop
+to machine code at run time. It first records a path through the bytecode.
+[The planner](src/jit_plan.goose) assigns registers and combines comparisons
+with branches. [The ARM64](src/jit_arm64.goose) and [x86-64](src/jit_x64.goose)
+backends emit code in Goose. A [small OS adapter](../../src/goose/jit.h)
+publishes read-only executable pages and calls the compiled function.
+Each session caches up to eight pages. Generated code contains no JS values
+or heap addresses.
+
+[The JIT](src/jit.goose) handles straight-line arithmetic, comparisons and
+conditional assignments. Application sessions can also inline some JS calls
+and numeric property updates. A failed guard leaves the last complete
+iteration intact, then the interpreter resumes at the loop header. Other
+paths, platforms without a backend and systems that deny executable memory
+keep using the Goose interpreter.
+
+Use `BBP_JIT=stats` for cumulative per-session counts on stderr,
+`BBP_JIT=off` to measure interpreter performance, or `BBP_JIT=verify` to
+compare every compiled slice with the interpreter. The standalone runner
+keeps its instruction and work limits in every mode.
+
+```sh
+echo '(() => { let s=0; for(let i=0;i<10000;i++) s+=i; return s; })()' > target/bbp/loop.js
+BBP_JIT=verify target/bbp/execute target/bbp/loop.js
+bb crates/big-boy-pants-js/scripts/jit.bb target/bbp/execute --require-native
+```
 
 ## Compiler integration
 

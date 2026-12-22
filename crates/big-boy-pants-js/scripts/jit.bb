@@ -1,0 +1,44 @@
+#!/usr/bin/env bb
+;; The caller supplies the standalone runner so these probes reuse its build.
+(require '[babashka.fs :as fs] '[babashka.process :as process] '[clojure.string :as str])
+
+(def cases
+  [["sum" "let s = 0; for (let i = 0; i < 10001; i++) s += i; return s;" 50005000]
+   ["parallel assignments"
+    "let x=1, y=2, t, saved, i=0;
+     for (; i<12000; i++) { t=x; x=y; y=t; saved=i+x; if (i>=8050) break; }
+     return x===2 && y===1 && t===1 && saved===8052 && i===8050 ? 1 : 0;" 1]
+   ["unordered equality"
+    "let i=0; while (i<10000) { if (0/(i-7421) === 0) i++; else break; } return i;" 7421]
+   ["unordered less"
+    "let i=0; while (i<10000) { if (0/(i-8333) < 1) i++; else break; } return i;" 8333]
+   ["negative zero"
+    "let x=0; for (let i=10001; i>0; i--) x=-x; return 1/x<0 ? 1 : 0;" 1]
+   ["instruction limit"
+    "let s=0; for (let i=0; i<1000000; i++) s+=i; return s;" :limit]])
+
+(defn run-case [runner file mode]
+  (process/shell {:extra-env {"BBP_JIT" mode} :continue true :out :string :err :string}
+                 runner (str file)))
+
+(let [[runner flag & extra] *command-line-args*]
+  (assert (and runner (nil? extra) (or (nil? flag) (= flag "--require-native")))
+          "Usage: bb jit.bb EXECUTE [--require-native]")
+  (fs/with-temp-dir [dir {}]
+    (let [file (fs/path dir "case.js")
+          iterations
+          (for [[label body answer] cases]
+            (do (spit (str file) (str "(() => {" body "})()"))
+                (let [expected (run-case runner file "off")
+                      checked (run-case runner file "verify")
+                      result (str/trim (:out expected))]
+                  (assert (if (= :limit answer)
+                            (and (= 1 (:exit expected)) (str/starts-with? result "exception:Fault.InstructionLimit:"))
+                            (and (zero? (:exit expected)) (= result (str "number:" answer ".0"))))
+                          (str label " interpreter " result " " (:err expected)))
+                  (assert (= (select-keys checked [:exit :out]) (select-keys expected [:exit :out]))
+                          (str label " " (:out checked) " " (:err checked)))
+                  (or (some-> (re-find #"iterations=(\d+)" (:err checked)) second parse-long) 0))))
+          total (reduce + iterations)]
+      (when flag (assert (pos? total) "This runner executed no native loop iterations"))
+      (println (count cases) "matched cases," total "verified native iterations"))))

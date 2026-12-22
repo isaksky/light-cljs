@@ -1,0 +1,151 @@
+import std;
+import os;
+import .vm;
+import .number_text;
+import .source_vm;
+import .numeric_loop;
+import .numeric_calls;
+import .jit_plan;
+import .jit_arm64;
+import .jit_x64;
+
+namespace jit;
+
+// C supplies the OS mapping and the indirect call. It sees neither VM
+// objects nor JavaScript. The generated leaf takes a bank of doubles and
+// a positive iteration limit, and returns the number of completed trips.
+extern fn page_size() -> i64 = "bbp_jit_page_size";
+extern fn is_arm() -> bool = "bbp_jit_arm64";
+extern fn publish(bytes: const u8&, count: i64, capacity: i64) -> u64 = "bbp_jit_publish";
+extern fn enter(address: u64, data: f64&, limit: i64) -> i64 = "bbp_jit_enter";
+extern fn drop_page(address: u64, capacity: i64) = "bbp_jit_drop";
+
+struct Page { address: u64, start: i64, size: i64 }
+struct Bank { data: f64[274] = [0; 274] }
+root struct Cache {
+    page_size:  i64       = 0, arm: bool = false, enabled: bool = false,
+    bank:       Bank[>..] = [], pages: Page[..8] = [],
+    keys:       u8[>..]   = [], buffer: u8[>..] = [],
+    verify:     bool      = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
+    iterations: i64       = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0,
+}
+fn open(c: Cache&) {
+    var mode: u8[>..] = [];
+    if env("BBP_JIT", mode) {
+        if mode == "off" { return; }
+        c.verify = mode == "verify"; c.report = c.verify || mode == "stats";
+    }
+    c.page_size = page_size(); c.arm = is_arm();
+    c.enabled = c.page_size >= max_code_bytes;
+}
+fn discard(c: Cache&) {
+    for page in c.pages { drop_page(page.address, c.page_size); }
+    c.pages.clear(); c.keys.clear();
+}
+fn trim_cache(c: Cache&) {
+    discard(c); c.bank.clear(); c.buffer.clear();
+}
+fn report(c: Cache&, last: bool = false) {
+    if !c.report { return; }
+    let events = c.compiled + c.reused + c.exits + c.skipped + c.iterations;
+    if events == c.reported && (!last || events != 0) { return; }
+    c.reported = events;
+    write_stderr(str("BBP JIT compiled=", c.compiled, " reused=", c.reused, " iterations=", c.iterations,
+        " exits=", c.exits, " skipped=", c.skipped, "\n"));
+}
+fn close(c: Cache&) { report(c, true); discard(c); }
+fn memory(c: const Cache&) -> i64 {
+    return c.page_size * c.pages.len + c.keys.len + c.buffer.len + bytes_of(c.bank).len;
+}
+// Compare entire code sequences. Slots are offsets in the current bank,
+// never embedded JS values, program counters, shapes or heap addresses.
+// Every new path has already been recorded against the current realm.
+fn compile(c: Cache&, t: const source::NumericTrace&, spare: i64) -> i64 {
+    var body = Body {};
+    if !plan(t, if c.arm { arm64::available } else { x64::available }, body) { return -1; }
+    c.buffer.clear();
+    let ok = if c.arm { arm64::encode(body, c.buffer) } else { x64::encode(body, c.buffer) };
+    if !ok || c.buffer.len == 0 || c.buffer.len > c.page_size { return -1; }
+    for page, i in c.pages {
+        if c.buffer.len == page.size && c.buffer[..] == c.keys[page.start..(page.start + page.size)] {
+            c.reused += 1; return i;
+        }
+    }
+    if c.pages.len == 8 || memory(c) + c.page_size + c.buffer.len > spare { discard(c); }
+    if c.bank.len == 0 {
+        c.bank.push(Bank {}); c.bank[0].data[one_slot] = 1.0; c.bank[0].data[one_slot + 1] = -0.0;
+    }
+    if memory(c) + c.page_size + c.buffer.len > spare { trim_cache(c); return -1; }
+    let address = publish(c.buffer[0], c.buffer.len, c.page_size);
+    if address == 0 { c.enabled = false; return -1; }
+    c.compiled += 1;
+    c.pages.push(Page { address: address, start: c.keys.len, size: c.buffer.len });
+    c.keys.append(c.buffer[..]);
+    return c.pages.len - 1;
+}
+fn equal_value(actual: f64, expected: f64) -> bool {
+    return (actual != actual && expected != expected) || number::bits(actual) == number::bits(expected);
+}
+fn invoke(c: Cache&, page: i64, job: source::Job&, t: source::NumericTrace&, limit: i64) -> i64 {
+    if !source::load_loop(t, job) { return 0; }
+    let bank = c.bank[0].data[..];
+    for n, i in t.regs { bank[i] = n; }
+    let runs = enter(c.pages[page].address, bank[0], limit);
+    assert(runs >= 0 && runs <= limit);
+    // In verification mode the leaf has only touched our scratch bank.
+    // Execute the same slice in Goose and compare every visible write,
+    // including the sign of zero. Keep the interpreter's state.
+    if c.verify {
+        let n, cost = source::run_numeric_loop(t, job, limit * t.steps, limit * (t.steps + t.extra));
+        assert(n == runs * t.steps && cost == runs * t.extra);
+        if runs > 0 {
+            for w, i in t.writes { assert(equal_value(bank[output_base + i], job.locals[w.slot].num())); }
+            for f, i in t.members { assert(equal_value(bank[output_base + t.writes.len + i],
+                source::slot_value(job.heap, f.owner, f.slot).num())); }
+        }
+        return runs;
+    }
+    if runs == 0 { return 0; }
+    for dst, i in t.writes { job.locals[dst.slot] = source::number(bank[output_base + i]); }
+    for field, i in t.members {
+        let value = bank[output_base + t.writes.len + i];
+        source::set_slot_value(job.heap, field.owner, field.slot, source::number(value));
+        t.regs[field.initial] = value;
+    }
+    return runs;
+}
+// A sustained path first completes thousands of bytecodes in the
+// portable trace interpreter.
+// Suspensions, collection, and a failed guard all invalidate that path.
+fn advance(c: Cache&, loops: source::LoopCache&, job: source::Job&, allowance: i64, spare: i64) -> bool {
+    if !c.enabled || !loops.inline_ready || job.heap.reclaim || (loops.native_attempted && loops.native_page < 0) { return false; }
+    let t .= loops.scratch[0].trace;
+    if t.committed < 4096 || t.steps <= 0 || allowance < t.steps { return false; }
+    let fuel = source::fuel(job, allowance, 0);
+    let limit = min(fuel / t.steps, (job.heap.limits.work - job.heap.work) / (t.steps + t.extra));
+    if limit <= 0 || !source::claim(job) { return false; }
+    defer { job.claimed = false; }
+    if !loops.native_attempted {
+        loops.native_attempted = true;
+        loops.native_page = compile(c, t, spare);
+        if loops.native_page < 0 { c.skipped += 1; loops.native_enabled = c.enabled; return false; }
+    }
+    let runs = invoke(c, loops.native_page, job, t, limit);
+    c.iterations += runs;
+    if runs < limit { c.exits += 1; }
+    source::finish_inline(job, loops, allowance, runs * t.steps, runs * t.extra);
+    return true;
+}
+
+// A standalone script keeps the ordinary limits and write log. Numeric
+// backedges can use the tier, but application-only call inlining stays off.
+fn evaluate(c: Cache&, job: source::Job&) -> tiny::Outcome {
+    if !c.enabled { return source::run(job, -1); }
+    var loops = source::LoopCache { native_enabled: true };
+    let allowance = 8192;
+    loop {
+        if loops.inline_ready && advance(c, loops, job, allowance, 0x7fffffffffffffff) { continue; }
+        let result = source::run_application(job, allowance, loops);
+        if result != tiny::Outcome.Yielded || job.effect_pending { return result; }
+    }
+}

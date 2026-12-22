@@ -6,7 +6,9 @@
   (fs/copy file (fs/path instrument-dir (fs/file-name file)) {:replace-existing true}))
 (fs/copy (fs/path root ".." ".." "src" "goose" "telemetry.h")
          (fs/path instrument-dir "measurement.h") {:replace-existing true})
-(spit (str (fs/path instrument-dir "compiler_session.build")) "c_headers = [\"measurement.h\"];\n")
+(fs/copy (fs/path root ".." ".." "src" "goose" "jit.h")
+         (fs/path instrument-dir "jit.h") {:replace-existing true})
+(spit (str (fs/path instrument-dir "compiler_session.build")) "c_headers = [\"measurement.h\", \"jit.h\"];\n")
 (def activity-c "
 /* Separate measurement build: append flat interval/queue records. */
 #include <fcntl.h>

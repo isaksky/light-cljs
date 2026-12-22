@@ -5738,8 +5738,8 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                     pc = j.to;
                     if pc < at && !checked && job.operands.len == ob && left - ran >= 256 {
                         let advanced, charged = loop_backedge(loops, job, lb, f, pc, left - ran, heap.limits.work - heap.work - ran);
-                        if loops.inline_ready { settle(job, ran, used); job.frames[top].pc = pc; return used; }
                         ran += advanced; heap.work += charged;
+                        if loops.inline_ready { settle(job, ran, used); job.frames[top].pc = pc; return used; }
                         left = min(left, heap.limits.work - heap.work);
                     }
                 },

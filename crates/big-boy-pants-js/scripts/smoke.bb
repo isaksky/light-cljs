@@ -22,7 +22,7 @@
              (apply process/shell {:dir (str directory)} arguments))]
   (try
     (run! goose "version")
-    (doseq [source ["vm.goose" "tests.goose" "encoding.goose" "program.goose" "scalar.goose" "export_schema.goose" "inspect.goose" "source_tests.goose" "layout_probe.goose" "source_vm.goose" "realm.goose" "printer.goose" "form_ops.goose" "execute.goose" "serial_tests.goose" "form_bridge.goose" "bridge_tests.goose" "macro_tests.goose" "macro_run.goose" "snapshot.goose" "callable.goose" "snapshot_fixture.goose" "snapshot_tests.goose" "snapshot_workers.goose" "artifact.goose" "artifact_tests.goose" "dependency.goose" "dependency_tests.goose" "scheduler.goose" "scheduler_tests.goose" "effects.goose" "effects_tests.goose" "census.goose" "census_tests.goose" "heap_program.goose" "compiler_session.goose" "application.goose" "session_wire.goose" "js_export.goose" "conformance.goose" "cells.goose" "cell_owner.goose" "continuations.goose" "runtime_compile.goose"]]
+    (doseq [source ["vm.goose" "tests.goose" "encoding.goose" "program.goose" "scalar.goose" "export_schema.goose" "inspect.goose" "source_tests.goose" "layout_probe.goose" "source_vm.goose" "realm.goose" "printer.goose" "form_ops.goose" "execute.goose" "serial_tests.goose" "form_bridge.goose" "bridge_tests.goose" "macro_tests.goose" "macro_run.goose" "snapshot.goose" "callable.goose" "snapshot_fixture.goose" "snapshot_tests.goose" "snapshot_workers.goose" "artifact.goose" "artifact_tests.goose" "dependency.goose" "dependency_tests.goose" "scheduler.goose" "scheduler_tests.goose" "effects.goose" "effects_tests.goose" "census.goose" "census_tests.goose" "heap_program.goose" "compiler_session.goose" "application.goose" "jit.goose" "jit_plan.goose" "jit_arm64.goose" "jit_x64.goose" "session_wire.goose" "js_export.goose" "conformance.goose" "cells.goose" "cell_owner.goose" "continuations.goose" "runtime_compile.goose"]]
       (run! goose "format" "--check" (str (fs/path root "src" source))))
     (let [probe (str (fs/path root "src/layout_probe.goose"))]
       (run! goose "check" probe)
@@ -54,6 +54,7 @@
       (run! goose "check" runner)
       (run! goose "check" (str (fs/path root "src/conformance.goose")))
       (run! goose "build" runner "-o" executable)
+      (run! "bb" (str (fs/path directory "jit.bb")) executable)
       (doseq [name ["serial/calls" "serial/captures" "serial/mutations" "serial/global-undefined" "serial/global-this" "synthetic/control_flow" "synthetic/unicode" "closure-captured.pants"]]
         (run! executable (str (fs/path root "corpus" (str name ".gsp")))))
       (doseq [image (sort (fs/glob (fs/path root "corpus") "*.gsp"))]
