@@ -877,6 +877,18 @@ pub trait MacroEvaluator {
         limits: ConversionLimits,
     ) -> Result<Form, EvalError>;
     fn release(&self, id: ValueId) -> Result<(), EvalError>;
+    /// Run the imported macro and consume its temporary handles. A native
+    /// engine can queue the export in advance, after argument validation.
+    fn invoke_macro(
+        &self,
+        function: ValueId,
+        args: &[ValueId],
+        call: &Form,
+        origin: crate::compiler_data::ExpansionOrigin,
+        limits: ConversionLimits,
+    ) -> Result<Form, EvalError> {
+        export_macro_result(self, self.call(function, args), args, call, origin, limits)
+    }
     /// Drop an expansion's temporary roots, even when the call or export
     /// failed. The result precedes the form, environment and positional
     /// arguments so nested provenance scopes unwind in the usual order.
@@ -886,6 +898,20 @@ pub trait MacroEvaluator {
         }
     }
 }
+pub(crate) fn export_macro_result(
+    evaluator: &(impl MacroEvaluator + ?Sized),
+    value: Result<ValueId, EvalError>,
+    args: &[ValueId],
+    call: &Form,
+    origin: crate::compiler_data::ExpansionOrigin,
+    limits: ConversionLimits,
+) -> Result<Form, EvalError> {
+    let result = value.as_ref().ok().copied();
+    let expanded = value.and_then(|id| evaluator.export_form(id, call, origin, limits));
+    evaluator.release_expansion(result, args);
+    expanded
+}
+
 #[cfg(all(test, light_native))]
 mod engine_tests {
     use super::*;

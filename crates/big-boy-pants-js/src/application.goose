@@ -10,6 +10,7 @@ import .service_image;
 import .reclaim;
 import .compiler_intrinsics;
 import .templates;
+import .regexp_object;
 import .jit;
 
 namespace application;
@@ -57,6 +58,43 @@ fn receive(heap: source::Heap&, bytes: u8[>..]&) -> source::Value, bool {
     var elements: source::Value[>..] = []; var at: i64 = 0;
     let v, ok = session_wire::read_value(heap, bytes, at, elements, 0);
     return v, ok && at == bytes.len;
+}
+// The compiler has already checked the argument snapshots and will
+// export the next successful call's result. Keep only scalar IDs, limits
+// and an optional trace frame across collection. A nested request enters
+// through the suspended JS service and never reaches this queue.
+struct Export {
+    requested: bool          = false,
+    id:        source::Value = source::Value.Undefined, frame: source::Value = source::Value.Undefined,
+    nodes:     source::Value = source::Value.Undefined, depth: source::Value = source::Value.Undefined,
+}
+fn export_after(h: source::Heap&, request: source::Value) -> Export {
+    let args = source::dense_slot(h, request, 2);
+    let depth = source::dense_slot(h, args, 4);
+    if !depth.is_number() { return Export {}; }
+    let name = source::dense_slot(h, request, 1);
+    let nodes = source::dense_slot(h, args, 3);
+    let frame = source::dense_slot(h, request, 3);
+    if !name.is_string() || !source::key_is(h, name, "call") || !nodes.is_number() ||
+        (!frame.is_hole() && !frame.is_number()) { return Export {}; }
+    return Export { requested: true, nodes: nodes, depth: depth, frame: if frame.is_hole() { source::Value.Undefined } else { frame } };
+}
+fn next_request(h: source::Heap&, bytes: u8[>..]&, pending: Export&) -> source::Value, bool {
+    if pending.requested {
+        let args = source::new_array(h, [pending.id, pending.nodes, pending.depth]);
+        let frame = pending.frame;
+        pending = Export {};
+        let call = source::key_named(h, "call"); let name = source::key_named(h, "exportForm");
+        let message = if frame.is_undefined() {
+            source::new_array(h, [call, name, args])
+        } else {
+            source::new_array(h, [call, name, args, frame])
+        };
+        return message, h.fault == source::Fault.None;
+    }
+    let v, ok = receive(h, bytes);
+    if ok { pending = export_after(h, v); }
+    return v, ok;
 }
 fn exchange(job: source::Job&, bytes: u8[>..]&) -> bool {
     if job.effect_kind != source::code(source::Builtin.External) || job.effect_count != 1 { return false; }
@@ -188,6 +226,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
     // A compiler session is one JS realm. A fresh request gets a new
     // execution stack, but a tagged template keeps its per-site identity.
     var templates: source::TemplateSite[>..] = [];
+    var pending = Export {};
     loop {
         heap.work = 0; heap.fault = source::Fault.None; reply.clear();
         var job = source::Job { heap: heap, lexicals: lexicals, effects_enabled: true, writable_code: code };
@@ -195,7 +234,11 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         job.inline_calls = true;
         job.templates.append(templates[..]);
         defer { source::retire(job); }
-        let v, ok = receive(heap, bytes); if !ok { return; }
+        let v, ok = next_request(heap, bytes, pending);
+        if !ok {
+            if heap.fault == source::Fault.MemoryLimit { send("MEMORY", "JavaScript memory limit exceeded"); }
+            return;
+        }
         if !source::start(job, entry, [v]) { message(job, reply); fail(reply); return; }
         job.floor = floor;
         // When a preceding call allocated a large backing store, recover
@@ -240,11 +283,21 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         release_handles(heap, bytes);
         if job.fault == source::Fault.MemoryLimit { send("MEMORY", "JavaScript memory limit exceeded"); return; }
         if job.fault != source::Fault.None {
+            pending = Export {};
             message(job, reply);
             if (!job.thrown && !source::catchable(job.fault)) || job.fault == source::Fault.StackLimit { fail(reply); return; }
             send("ERROR", reply, table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native)); continue;
         }
         if !session_wire::encode(heap, job.result, reply) { fail("Unsupported BBP service result"); return; }
-        send("OK", reply, table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native));
+        let used = table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native);
+        if pending.requested && job.result.is_number() {
+            // Publish this job before the next job can emit callbacks,
+            // provenance releases or an error. The compiler reads in order.
+            pending.id = job.result;
+            send("EXPORT", reply, used);
+        } else {
+            pending = Export {};
+            send("OK", reply, used);
+        }
     }
 }

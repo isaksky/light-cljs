@@ -227,6 +227,9 @@ impl Drop for Share {
     }
 }
 struct Bbp {
+    // The child emits EXPORT only for a completed top-level call.
+    // Nested calls still return through the suspended JS request loop.
+    export_pending: Cell<bool>,
     process: RefCell<Child>,
     _live: crate::compile_stats::LiveChild,
     embedded: bool,
@@ -325,6 +328,7 @@ impl Bbp {
         #[cfg(not(unix))]
         let (tx, replies) = mpsc::sync_channel(1);
         let host = Self {
+            export_pending: Cell::new(false),
             process: RefCell::new(process),
             _live: live,
             embedded,
@@ -417,6 +421,10 @@ impl Bbp {
                 evaluator.0.application.bytes.set(reply.bytes);
             }
             match reply.tag.as_str() {
+                "EXPORT" => {
+                    self.export_pending.set(true);
+                    return Ok(reply.text);
+                }
                 "OK" => return Ok(reply.text),
                 "ERROR" => return Err(reply.text),
                 "GROW" => {
@@ -486,12 +494,21 @@ impl ScriptHost for Bbp {
     fn call(&self, session: u64, name: &str, arguments: &str) -> Result<String, String> {
         // The bridge check runs in the child at the end of this call. A
         // nested compiler entry can change frames before the next request.
-        let frame = match crate::compile_trace::frame() {
-            Some(id) => format!("[\"call\",{},{arguments},{id}]", quoted(name)),
-            None => format!("[\"call\",{},{arguments}]", quoted(name)),
+        let frame = if self.export_pending.replace(false) {
+            if name != "exportForm" {
+                self.control.invalidate();
+                return Err("BBP export continuation out of order".into());
+            }
+            Cow::Borrowed(&[][..])
+        } else {
+            let text = match crate::compile_trace::frame() {
+                Some(id) => format!("[\"call\",{},{arguments},{id}]", quoted(name)),
+                None => format!("[\"call\",{},{arguments}]", quoted(name)),
+            };
+            Cow::Owned(text.into_bytes())
         };
         let traced = crate::compile_trace::engine_enter();
-        let result = self.exchange(session, Cow::Owned(frame.into_bytes()));
+        let result = self.exchange(session, frame);
         crate::compile_trace::engine_exit(traced, name);
         result
     }
