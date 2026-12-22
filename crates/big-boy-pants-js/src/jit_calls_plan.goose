@@ -15,7 +15,7 @@ enum Type { Any, Literal, Number, Boolean, Constant }
 struct Row { value: source::Value, kind: Type = Type.Any }
 enum Action {
     Literal, Constant, CheckNumber, CheckWord, CheckObject, CheckReference, CheckClosure, FunctionParent, FunctionMember, CheckCall,
-    Capture, Cell, Field, Parent, DefaultParent, Absent, Element, Indexed, Length, Identical, Nullish, Invert, Arithmetic, Compare, IsNumber, IsKind,
+    Capture, Cell, Field, Dictionary, Parent, DefaultParent, Absent, Element, Indexed, Length, Identical, Nullish, Invert, Arithmetic, Compare, IsNumber, IsKind,
 }
 struct Step {
     action: Action, out: i64 = -1, left: i64 = -1, right: i64 = -1,
@@ -137,7 +137,7 @@ fn call_member(plan: Plan&, h: const source::Heap&, a: i64, key: source::Value) 
 // Read through at most two prototype links. A negative lookup requires
 // reaching null through verified shapes. Never infer absence from a
 // dictionary length, and never depend on yesterday's property value.
-fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Value) -> i64 {
+fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Value, constant: i64) -> i64 {
     var a = source_row;
     let receiver = plan.rows[a].value;
     if !receiver.is_object() || receiver.id() >= h.nodes.len { return -1; }
@@ -161,7 +161,23 @@ fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Val
         let object = plan.rows[a].value;
         if !object.is_object() || object.id() >= h.nodes.len { return -1; }
         let n .= source::node(h, object.id());
-        if n.kind != node_kind::Object || n.count != 0 || n.initialized { return -1; }
+        if n.kind != node_kind::Object || n.count != 0 { return -1; }
+        if n.initialized {
+            // Only a positive lookup can use a dictionary position. Load
+            // the key from the live constant table after every collection.
+            if constant < 0 || h.constants[constant] != key { return -1; }
+            // A live run can grow past the encodable positions after recording.
+            var pos = min(n.key_count as i64, 4096);
+            while pos > 0 {
+                pos -= 1;
+                let entry = source::dict_at(h, object.id(), pos);
+                if entry.key != key { continue; }
+                if entry.value.is_hole() || entry.value.is_accessor() { return -1; }
+                plan.reads += 1;
+                return emit(plan, entry.value, Type.Any, Action.Dictionary, a, constant, pos);
+            }
+            return -1;
+        }
         var shape = n.shape;
         for _ in 128 {
             if shape == 0 { break; }
@@ -304,7 +320,6 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
             },
             opcode::Undefined => { s.stack.push(s.missing); },
             opcode::GetGlobal, opcode::GetGlobalOrUndefined => {
-                if root { return stop_before(plan, s, root); }
                 // The application realm installs these three global data
                 // properties as non-writable and non-configurable. A global
                 // lexical declaration over any of them is rejected.
@@ -313,7 +328,7 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                 if name == "undefined" { s.stack.push(s.missing); }
                 else if name == "NaN" { s.stack.push(literal(plan, source::number(0.0 / 0.0))); }
                 else if name == "Infinity" { s.stack.push(literal(plan, source::number(1.0 / 0.0))); }
-                else { return false; }
+                else { return stop_before(plan, s, root); }
             },
             opcode::CurrentFunction => { s.stack.push(frame.callee); },
             opcode::GetRawThis => { s.stack.push(frame.receiver); },
@@ -390,7 +405,10 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                     s.stack.push(emit(plan, value, Type.Any, Action.Indexed, object, index));
                     continue;
                 }
-                let id = field(plan, h, object, name);
+                // Only fragments receive the live property table. A computed
+                // key has no guaranteed name constant at this instruction.
+                let constant = if mode != Trace.Whole && ins.code == opcode::GetField { f.constants + a } else { -1 };
+                let id = field(plan, h, object, name, constant);
                 if id < 0 { return false; }
                 s.stack.push(id);
             },

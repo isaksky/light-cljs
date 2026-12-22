@@ -9,7 +9,7 @@ import .export_schema;
 namespace source;
 
 extern fn enter_fragment(address: u64, bank: u64&, nodes: const u8&, values: const u8&, constants: const u8&,
-    node_count: i64, value_count: i64, locals: u64&, operands: u64&) -> i64 = "bbp_jit_fragment";
+    node_count: i64, value_count: i64, locals: u64&, operands: u64&, properties: const u8&, property_count: i64) -> i64 = "bbp_jit_fragment";
 
 let fragment_sites = 16384;
 let fragment_limit = 1280;
@@ -105,8 +105,9 @@ fn run_fragment(c: jit::Cache&, job: Job&, fr: const Frame&, entry: const jit::F
     // may store here, and it cannot address anything past the exit depth.
     let target = base + max(1, entry.end);
     if target > saved { job.operands.resize(target, js_undefined()); }
+    let properties = if h.properties.len == 0 { bytes_of(h.nodes) } else { bytes_of(h.properties) };
     let hit = enter_fragment(entry.address, c.arguments[0], bytes_of(h.nodes)[0], bytes_of(h.values)[0], bytes_of(h.constants)[0],
-        h.nodes.len, h.values.len, job.locals[fr.local_base].word, job.operands[base].word) != 0;
+        h.nodes.len, h.values.len, job.locals[fr.local_base].word, job.operands[base].word, properties[0], h.properties.len) != 0;
     let size = if hit { base + entry.end } else { saved };
     if job.operands.len != size { job.operands.resize(size); }
     return hit;

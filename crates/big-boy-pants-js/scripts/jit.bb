@@ -154,9 +154,21 @@
     const q=arr[i], x=q.a+q.b, t=x-1;
     out[i]=t;
   }
+  // Keep the recorded key at slot zero as the run grows past 4096.
+  function dictionary(o,i) {
+    const a=o.slot,b=i+1,c=a+b,d=c+2;
+    return c+d+(typeof undefined==='undefined'?1:0);
+  }
+  const dict={slot:7,drop:1}; delete dict.drop;
+  let result=0;
+  for(let i=0;i<1400;i++){
+    if(i===1100) for(let j=0;j<4096;j++) dict['k'+j]=j;
+    if(i===1200) globalThis.collectNow();
+    result+=dictionary(dict,i);
+  }
   let acc=0;
   for (let i=0;i<out.length;i++) acc+=out[i]+arr[i].a;
-  return [sum,calls,gets,caught,total,indexed,reads,acc].join();
+  return [sum,calls,gets,caught,total,indexed,reads,acc,result].join();
 }")
 
 (defn fragment-input [image]
@@ -170,7 +182,7 @@
     (java.io.ByteArrayInputStream. (.toByteArray out))))
 
 (defn check-fragments [runner image flag]
-  (let [expected (json/generate-string (json/generate-string "11823689,1200,1391,15,13600,10311523,75,49995000"))]
+  (let [expected (json/generate-string (json/generate-string "11823689,1200,1391,15,13600,10311523,75,49995000,1985200"))]
     (doseq [[mode fragments] [["off" "off"] ["verify" "off"] ["verify" "on"]]]
       (let [{:keys [exit out err]} (process/shell {:extra-env {"BBP_JIT" mode "BBP_JIT_FRAGMENTS" fragments}
                                                    :in (fragment-input image) :continue true

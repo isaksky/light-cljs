@@ -35,6 +35,8 @@ let layout::Function = 1;
 let layout::Start = 5;
 let layout::Count = 9;
 let layout::Keys = 13;
+let layout::KeyCount = 17;
+let layout::PropertySize = 17;
 let layout::Length = 25;
 let layout::Initialized = 29;
 let layout::Value = 32;
@@ -51,7 +53,11 @@ fn u32_at(b: const u8[:], at: i64, expected: u32) -> bool {
 }
 fn layout_ok() -> bool {
     let row = source::Node { kind: node_kind::Binding, function: 11, start: 22, count: 33,
-        keys: 44, length: 144, initialized: true, value: source::object(55), namespace_value: source::string_value(66), shape: 77, parent_link: source::object_link(88) };
+        keys: 44, key_count: 99, length: 144, initialized: true, value: source::object(55), namespace_value: source::string_value(66), shape: 77, parent_link: source::object_link(88) };
+    let property = [source::Property { key: row.namespace_value, value: row.value }];
+    let key, key_ok = binary::read_u64le(bytes_of(property), 0);
+    let data, data_ok = binary::read_u64le(bytes_of(property), 8);
+    if bytes_of(property).len != layout::PropertySize || !key_ok || !data_ok || key != row.namespace_value.word || data != row.value.word { return false; }
     let probe = [row]; let zero = [source::Node { kind: node_kind::Object }];
     let b = bytes_of(probe);
     if b.len != layout::Size || bytes_of([row.value]).len != 8 { return false; }
@@ -61,7 +67,7 @@ fn layout_ok() -> bool {
         b[layout::Kind] == node_kind::Binding && b[layout::Initialized] == 1 && bytes_of(zero)[layout::Initialized] == 0 &&
         u32_at(b, layout::Function, row.function) && u32_at(b, layout::Start, row.start) &&
         u32_at(b, layout::Count, row.count) && u32_at(b, layout::Keys, row.keys) &&
-        u32_at(b, layout::Length, row.length) && u32_at(b, layout::Shape, row.shape) &&
+        u32_at(b, layout::KeyCount, row.key_count) && u32_at(b, layout::Length, row.length) && u32_at(b, layout::Shape, row.shape) &&
         b[layout::Parent] == link_tag(source::object_link(0)) && u32_at(b, layout::ParentRow, 88) &&
         bytes_of(zero)[layout::Parent] == link_tag(source::NodeLink.Empty) && source::inline_slots(node_kind::Object) == 2;
 }
@@ -221,6 +227,37 @@ fn indexed_element(e: Emitter&, index: i64) {
     if e.arm { arm64::emit(e.bytes, 0x8b0b0129); } else { e.bytes.append([0x4c, 0x01, 0xd8]); }
     indexed_value(e, 0);
 }
+// Fragment arguments nine and ten are the current Property table
+// and its row count. Neither the run base nor the key's string row is
+// stable across collection. A deletion can also move a different key
+// into the recorded position without changing the dictionary size.
+fn dictionary_value(e: Emitter&, pos: i64, constant: i64) {
+    node_address(e, node_kind::Object);
+    check_byte(e, layout::Initialized, 1); check_field(e, layout::Count, 0);
+    check_field(e, layout::KeyCount, pos, arm64::ls);
+    load_u32(e, layout::Keys);
+    if e.arm {
+        if pos > 0 { arm64::emit(e.bytes, 0x91000129 | (pos << 10)); }
+        arm64::emit(e.bytes, 0xa9402fea); // ldp x10,x11,[sp]
+        arm64::emit(e.bytes, 0xeb0b013f); // cmp x9,x11
+        exit_if(e, arm64::hs);
+        arm_constant(e.bytes, 11, layout::PropertySize);
+        arm64::emit(e.bytes, 0x9b0b2929); // madd x9,x9,x11,x10
+        arm_constant(e.bytes, 10, constant as u64);
+        arm64::emit(e.bytes, 0xf86a786a); // ldr x10,[x3,x10,lsl #3]
+        arm64::emit(e.bytes, 0xf940012b); // ldr x11,[x9]
+        arm64::emit(e.bytes, 0xeb0b015f); // cmp x10,x11
+    } else {
+        if pos > 0 { e.bytes.append([0x48, 0x05]); binary::write_u32le(e.bytes, pos as u32); }
+        e.bytes.append([0x48, 0x3b, 0x44, 0x24, 32]); // cmp rax,[rsp+32]
+        exit_if(e, arm64::hs);
+        e.bytes.append([0x48, 0x6b, 0xc0, layout::PropertySize, 0x48, 0x03, 0x44, 0x24, 24]); // imul; add rax,[rsp+24]
+        e.bytes.append([0x4c, 0x8b, 0x91]); binary::write_u32le(e.bytes, (constant * 8) as u32);
+        e.bytes.append([0x4c, 0x39, 0x10]); // cmp [rax],r10
+    }
+    exit_if(e, arm64::ne);
+    inline_value(e, 8);
+}
 fn read(e: Emitter&, op: Step) -> bool {
     if e.locals > 0 && op.action == Action.Capture && op.left == 0 {
         if op.index >= 4096 { return false; }
@@ -278,6 +315,10 @@ fn read(e: Emitter&, op: Step) -> bool {
             check_field(e, layout::Count, op.index, arm64::ls);
             check_field(e, layout::Length, op.index, arm64::ls);
             slot_value(e, layout::Start, op.index);
+        },
+        Dictionary => {
+            if e.locals == 0 || op.index >= 4096 || op.right > 0x0fffffff { return false; }
+            dictionary_value(e, op.index, op.right);
         },
         Field, Parent, DefaultParent, Absent => {
             node_address(e, node_kind::Object);
@@ -430,7 +471,7 @@ fn lower(e: Emitter&, p: const Plan&, capacity: i64) -> bool {
             CheckReference => { load(e, op.left); node_address(e, op.index); },
             CheckObject => { load(e, op.left); guard_object(e); },
             CheckNumber => { load(e, op.left); guard_number(e); },
-            FunctionMember, FunctionParent, CheckCall, CheckClosure, Cell, Capture, Field, Parent, DefaultParent, Absent, Length, Element, Indexed => { if !read(e, op) { return false; } },
+            FunctionMember, FunctionParent, CheckCall, CheckClosure, Cell, Capture, Field, Dictionary, Parent, DefaultParent, Absent, Length, Element, Indexed => { if !read(e, op) { return false; } },
             Identical => { load(e, op.left); load(e, op.right, true); compare(e); set_if(e, arm64::eq); save(e, op.out); },
             IsNumber => {
                 load(e, op.left); immediate(e, (high_word::First as u64) << 32, true);

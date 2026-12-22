@@ -109,7 +109,11 @@ instructions before the call.
 
 A fragment can inline nested calls, cross one loop backedge, and read
 a dense array at a variable index. It checks the index and bounds on
-every read. A hole or an accessor sends the read back to the interpreter.
+every read. For a named property in an object's dictionary, it rechecks
+the key at the recorded position in the live table. It can then read
+an updated value even after collection has moved the table. A hole,
+an accessor or a different key makes the path miss.
+
 A frequently missed site can record a second path. Neither path commits
 locals or operands until all its checks pass. If both miss, the interpreter
 resumes at the fragment's first instruction.

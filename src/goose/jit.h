@@ -61,9 +61,11 @@ static void bbp_jit_drop(gs_u64 address, gs_i64 page_size) {
    commits locals and operands after its last guard. */
 static gs_i64 bbp_jit_fragment(gs_u64 address, r_u64 bank, r_u8 nodes, r_u8 values,
                                r_u8 constants, gs_i64 node_count, gs_i64 value_count,
-                               r_u64 locals, r_u64 stack) {
+                               r_u64 locals, r_u64 stack, r_u8 properties, gs_i64 property_count) {
     typedef gs_i64 (*fragment_fn)(r_u64, const uint8_t *, const uint8_t *,
-                                  const uint8_t *, gs_i64, gs_i64, r_u64, r_u64);
+                                  const uint8_t *, gs_i64, gs_i64, r_u64, r_u64,
+                                  const uint8_t *, gs_i64);
     return ((fragment_fn)(uintptr_t)address)(bank, nodes, values, constants,
-                                            node_count, value_count, locals, stack);
+                                            node_count, value_count, locals, stack,
+                                            properties, property_count);
 }
