@@ -129,7 +129,7 @@ function navigation() {
 function benchmark() {
   const figure = find(".live-bench");
   if (!figure) return;
-  const scenarios = [[6.35, 41.54], [5.19, 38.85], [1.26, 41.67]];
+  const scenarios = [[5.73, 55.02], [2.07, 43.39], [0.95, 42.40]];
   const tabs = figure.querySelectorAll("[data-build]");
   const bars = Array.from(figure.querySelectorAll(".plot .row"));
   const control = figure.querySelector("#playback");
@@ -156,11 +156,11 @@ function benchmark() {
     clock.hidden = complete;
     const width = clock.parentElement.clientWidth;
     ticks.forEach((tick, index) => {
-      const distance = Math.abs(elapsed - index * 15) * width / 45;
+      const distance = Math.abs(elapsed - index * 20) * width / 60;
       tick.style.visibility = !complete && distance < 33 ? "hidden" : "";
     });
     if (complete) return;
-    clock.style.left = (elapsed / 45 * 100) + "%";
+    clock.style.left = (elapsed / 60 * 100) + "%";
     const label = (Math.floor(elapsed * 10) / 10).toFixed(1) + "s";
     if (label !== clock.textContent) clock.textContent = label;
   }
@@ -182,7 +182,7 @@ function benchmark() {
     duration = Math.max(...times);
     tabs.forEach((tab, i) => tab.setAttribute("aria-pressed", i === index));
     bars.forEach((row, i) => {
-      row.querySelector("i").style.width = (times[i] / 45 * 100) + "%";
+      row.querySelector("i").style.width = (times[i] / 60 * 100) + "%";
       row.querySelector("b").textContent = times[i].toFixed(2) + " s";
     });
     if (reduced.matches) {
