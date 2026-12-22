@@ -84,10 +84,13 @@ that deny executable memory keep using the Goose interpreter.
 
 During compilation and `-e` evaluation, BBP also records hot paths through
 [ordinary JavaScript functions](src/jit_calls_plan.goose). After 512
-observations it can compile a complete call, including nested calls, captured
-bindings, branches, numeric expressions, primitive type tests, reads through
-prototypes, and some array reads. This tier specializes one observed path
-at a time. It cannot compile every JavaScript function.
+observations it can compile a complete call, including nested calls through
+`Function.prototype.call`, captured bindings, branches, numeric expressions,
+primitive type tests, object identity, reads through prototypes, and some
+array reads. In `f.call(receiver, a)`, it checks for a shadowing property
+on `f` and reads the live method from the prototype before entering `f`.
+This tier specializes one observed path at a time. It cannot compile every
+JavaScript function.
 
 [The emitter](src/jit_calls_emit.goose) generates a read-only path through
 the live heap and writes temporary values to a private scratch array. It
