@@ -23,7 +23,7 @@ fn produce(base: const snapshot::Snapshot&, which: i64, c: artifact::Control&) -
 fn state(heap: const source::Heap&, imports: const artifact::Imports&) -> u8[>..] {
     var out: u8[>..] = []; let empty: snapshot::Binding[] = []; let view = snapshot::borrow(heap, empty, imports.base);
     let header = view.header; to_bytes([header.ends], out); to_bytes([header.limits], out); to_bytes([header.version, header.allocator, header.base, header.checkpoint, header.work, header.boot, header.initializers, header.producers, header.property_rows, heap.identity], out); out.append(source::plain_rows([view.header.global, view.header.call_method]));
-    out.append(source::plain_rows(heap.nodes)); out.append(source::plain_rows(heap.values)); out.append(source::plain_rows(heap.properties)); to_bytes(heap.units, out); to_bytes(heap.latin1, out); to_bytes(heap.strings, out); out.append(source::plain_rows(heap.constants)); to_bytes(heap.source_bytes, out); to_bytes(heap.source_ranges, out);
+    out.append(source::plain_rows(heap.nodes)); out.append(source::plain_rows(heap.values)); out.append(source::plain_rows(heap.properties)); to_bytes(heap.units, out); to_bytes(heap.latin1, out); to_bytes(heap.strings, out); out.append(source::plain_rows(heap.constants)); to_bytes(heap.source_bytes, out); to_bytes(heap.source_ranges, out); to_bytes(heap.locations, out);
     to_bytes([imports.base, imports.session], out); to_bytes(imports.entries, out); to_bytes(imports.definitions, out); to_bytes(imports.signatures, out); to_bytes(imports.deliveries, out); return out;
 }
 fn reject_import(a: const artifact::Artifact&, base: const snapshot::Snapshot&, heap: source::Heap&, imports: artifact::Imports&, error: artifact::Error) {
@@ -132,7 +132,7 @@ thread_fn invalid(base: snapshot::Snapshot, a: artifact::Artifact) {
             5 => { bad.keys[1] = bad.keys[0]; },
             6 => { bad.nodes[0].metadata = source::object(bad.nodes.len); },
             7 => { bad.nodes[0].start = 4294967295; },
-            8 => { bad.nodes[0].source = bad.sources.len as u32; },
+            8 => { bad.nodes[0].location = bad.locations.len as u32; },
             9 => { bad.nodes[0].count = 4294967295; },
             10 => { bad.keys[0].arena = base.header.checkpoint; bad.keys[0].slot = 0; },
             11 => { bad.version = 0; },
@@ -287,8 +287,8 @@ thread_fn provenance_consumer(base: snapshot::Snapshot, a: artifact::Artifact, i
         let v = artifact::import_graph(a, base, heap, imports, c); assert(c.error == artifact::Error.None);
         let x = source::form_nth(heap, v, 0); let y = source::form_nth(heap, v, 1);
         assert(x.id() != y.id() && x.id() == source::form_nth(heap, v, 2).id() && source::form_equal(heap, x, y));
-        assert(source::node(heap, x.id()).origin == 10 && source::node(heap, y.id()).origin == 11 && source::node(heap, y.id()).span_start == 4);
-        assert(source::node(heap, x.id()).source == source::node(heap, y.id()).source);
+        assert(source::node(heap, x.id()).origin == 10 && source::node(heap, y.id()).origin == 11 && source::location(heap.locations, source::node(heap, y.id()).location).start == 4);
+        assert(source::location(heap.locations, source::node(heap, x.id()).location).source == source::location(heap.locations, source::node(heap, y.id()).location).source);
         let text = source::form_value(heap, source::form_nth(heap, v, 3)); assert(source::utf16(heap, text) == [0xD83D as u16, 0xDE00, 0xD800]);
         let name = source::node(heap, source::form_nth(heap, v, 4).id()); assert(source::node(heap, name.metadata.id()).kind == node_kind::Map && source::utf16(heap, name.namespace_value) == ['n' as u16, 's']);
         var bc = bridge::Control {}; assert(bridge::export_graph(heap, [v], result, bc));
@@ -371,12 +371,12 @@ thread_fn signature_budgets(base: snapshot::Snapshot) {
     var units:  u16[>..]           = []; units.resize(256, 'x');
     var values: source::Value[>..] = []; values.resize(16, source::Value.String { s: 0 });
     let strings: source::Str[]         = [source::Str { start: 0, len: units.len as u32 }];
-    let nodes:   source::Node[]        = [source::Node { kind: node_kind::Vector, count: values.len as u32, source: 0, span_end: 3 }];
+    let nodes:   source::Node[]        = [source::Node { kind: node_kind::Vector, count: values.len as u32, location: 0 }];
     let keys:    artifact::Key[]       = [artifact::Key { arena: source::reserve_identity(), slot: 0 }];
     let sources: source::SourceRange[] = [source::SourceRange { start: 0, count: 3 }];
-    let a = artifact::Artifact { base: base.header.checkpoint, definition: 47, root: source::object(0), keys: keys[..], nodes: nodes[..], values: values[..], units: units[..], strings: copy(strings), bytes: "src", sources: sources[..] };
+    let a = artifact::Artifact { base: base.header.checkpoint, definition: 47, root: source::object(0), keys: keys[..], nodes: nodes[..], values: values[..], units: units[..], strings: copy(strings), bytes: "src", sources: sources[..], locations: [source::Location { source: 0, end: 3 }] };
     // The frozen/destination base signature takes the same checked path.
-    let s = snapshot::Snapshot { nodes: nodes[..], values: values[..], units: units[..], strings: copy(strings), bytes: "src", sources: sources[..] };
+    let s = snapshot::Snapshot { nodes: nodes[..], values: values[..], units: units[..], strings: copy(strings), bytes: "src", sources: sources[..], locations: [source::Location { source: 0, end: 3 }] };
     var expected: u8[>..] = []; var success = artifact::Control {};
     assert(artifact::signature(a, 0, expected, success) && expected.len > artifact::payload(a));
     for from_base in 2 {
@@ -478,7 +478,7 @@ thread_fn source_spans(base: snapshot::Snapshot) {
     let saved = artifact::export_graph(heap, base, imports, values[0], 701, 1, c); assert(c.error == artifact::Error.None);
     var committed = artifact::Control {}; let result = artifact::import_graph(saved, base, heap, imports, committed); assert(committed.error == artifact::Error.None);
     for offset in [1, 3, 4, 5] { for end in [false, true] {
-        var bad = copy(saved); for &n in bad.nodes { if n.source != source::no_row() { if end { n.span_end = offset as u32; } else { n.span_start = offset as u32; } } }
+        var bad = copy(saved); for &site in bad.locations { if end { site.end = offset as u32; } else { site.start = offset as u32; } }
         reject_import(bad, base, heap, imports, artifact::Error.Link);
         assert(source::form_value(heap, result).num() == 7);
     } }

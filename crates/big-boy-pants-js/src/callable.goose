@@ -15,7 +15,7 @@ fn same(a: source::Value, b: source::Value) -> bool { return source::same_bits(a
 // Field by field: an enum's unused payload bytes are not part of its value.
 fn same(a: source::Node, b: source::Node) -> bool {
     return a.kind == b.kind && a.function == b.function && a.start == b.start && a.count == b.count && a.keys == b.keys && a.key_count == b.key_count && a.key_capacity == b.key_capacity && a.length == b.length && a.initialized == b.initialized && a.immutable == b.immutable && a.non_extensible == b.non_extensible
-        && same(a.value, b.value) && same(a.namespace_value, b.namespace_value) && same(a.metadata, b.metadata) && a.origin == b.origin && a.source == b.source && a.span_start == b.span_start && a.span_end == b.span_end
+        && same(a.value, b.value) && same(a.namespace_value, b.namespace_value) && same(a.metadata, b.metadata) && a.origin == b.origin && a.location == b.location
         && a.shape == b.shape && same(a.proto, b.proto) && source::plain_rows(a.slots) == source::plain_rows(b.slots);
 }
 fn code_prefix(p: const Publication&, bytes: const u8[:], functions: const source::Function[:], constants: const source::Value[:], children: const u32[:], ops: const source::Op[:], units: const u16[:], strings: const source::Str[:], sites: const source::Site[:], site_sources: const source::SiteSource[:], site_records: const u8[:], patterns: const program::Pattern[:], pattern_ops: const program::PatternOp[:], c: snapshot::Control&) -> bool {
@@ -216,7 +216,7 @@ fn encode_cell(heap: const source::Heap&, base: snapshot::Header, root: source::
     // occurrence another call could take for one of its own.
     for id in slots {
         let k = p.image.nodes[id].kind;
-        if k >= node_kind::List && k <= node_kind::Concat || k == node_kind::RegExp { p.image.nodes[id].origin = -1; p.image.nodes[id].source = source::no_row(); p.image.nodes[id].span_start = 0; p.image.nodes[id].span_end = 0; }
+        if k >= node_kind::List && k <= node_kind::Concat || k == node_kind::RegExp { p.image.nodes[id].origin = -1; p.image.nodes[id].location = source::no_row(); }
     }
     installed.clear(); installed.append(slots);
     var bytes: u8[>..] = []; to_bytes([p], bytes);
@@ -245,12 +245,12 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
     // The merged direct-eval site tables stay within a snapshot's lengths too.
     if s.sites.len - e[21] > 8388608 - code.sites.len || s.site_sources.len - e[22] > 8388608 - code.site_sources.len || s.site_records.len - e[23] > 8388608 - code.site_records.len || s.patterns.len - e[24] > 8388608 - code.patterns.len || s.pattern_ops.len - e[25] > 8388608 - code.pattern_ops.len { fail(c, snapshot::Error.Bytes); return source::Value.Undefined; }
     var count: i64 = 0; for id in slots { if snapshot::has_values(s.nodes[id].kind) { count += s.nodes[id].count; } }
-    if !source::nodes_fit(heap, slots.len) || !source::values_fit(heap, count) || !source::units_fit(heap, s.units.len + s.latin1.len) || s.strings.len > heap.limits.units - (heap.strings.len - heap.image.strings) || s.code_constants.len - e[2] > heap.limits.values - heap.constants.len || s.bytes.len > 8388608 - heap.source_bytes.len || s.sources.len > 1048576 - heap.source_ranges.len || s.functions.len + delta[1] > 65536 || s.code_bytes.len + delta[0] > 8388608 { fail(c, snapshot::Error.Bytes); return source::Value.Undefined; }
+    if !source::nodes_fit(heap, slots.len) || !source::values_fit(heap, count) || !source::units_fit(heap, s.units.len + s.latin1.len) || s.strings.len > heap.limits.units - (heap.strings.len - heap.image.strings) || s.code_constants.len - e[2] > heap.limits.values - heap.constants.len || s.bytes.len > 8388608 - heap.source_bytes.len || s.sources.len > 1048576 - heap.source_ranges.len || s.locations.len > 8388608 - heap.locations.len || s.functions.len + delta[1] > 65536 || s.code_bytes.len + delta[0] > 8388608 { fail(c, snapshot::Error.Bytes); return source::Value.Undefined; }
     // Cover existing destination + full decoded image + staging/mapping work.
     let empty: snapshot::Binding[] = []; let view = snapshot::borrow(heap, empty, expected.checkpoint);
     let cost = snapshot::footprint(view) + 2 * snapshot::footprint(s) + bytes_of(ids).len + bytes_of(slots).len;
     if cost > c.bytes || !snapshot::poll(c, snapshot::payload_bytes(s) + count + slots.len) { fail(c, snapshot::Error.Bytes); return source::Value.Undefined; }
-    let sources = heap.source_ranges.len;
+    let sources = heap.source_ranges.len; let locations = heap.locations.len;
     // Commit only after complete code/graph/context validation and all budgets.
     for f in s.functions[e[1]..] { var n = f; n.start += delta[4] as u32; n.constants += delta[2] as u32; n.children += delta[3] as u32; n.name_start += delta[5] as u32; if n.has_text { n.text_start += delta[0] as u32; n.text_end += delta[0] as u32; } code.functions.push(n); }
     for op in s.ops[e[4]..] { var n = op; n.start += delta[0] as u32; n.end += delta[0] as u32; if source::branches(n.code) { n.arg += delta[4] as u32; } code.ops.push(n); }
@@ -273,13 +273,14 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
     for r in s.strings[expected.ends[15]..] { source::string_ref(heap, r.start + (if r.wide { units } else { latin1 }), r.len, r.wide); }
     for v in s.constants[e[2]..] { source::add_constants(heap, [relocated(v, ids, expected.ends[15], strings)]); }
     for r in s.sources { source::add_source_range(heap, source::shifted_source(r, bytes)); }
+    for site in s.locations { var rebased = site; rebased.source += sources as u32; source::add_location(heap, rebased); }
     for id in slots {
         var n = s.nodes[id]; n.value = relocated(n.value, ids, expected.ends[15], strings); n.namespace_value = relocated(n.namespace_value, ids, expected.ends[15], strings); n.metadata = relocated(n.metadata, ids, expected.ends[15], strings);
         if n.kind == node_kind::Closure { n.function = shifted(n.function, e[1], delta[1]) as u32; }
         // A shareable regex value's program (light-cljs-935), a suffix row.
         if n.kind == node_kind::RegExp { n.function = shifted(n.function, e[24], patterns) as u32; }
         if snapshot::has_values(n.kind) { n.start = heap.values.len as u32; for v in s.values[s.nodes[id].start..(s.nodes[id].start + n.count)] { source::add_values(heap, [relocated(v, ids, expected.ends[15], strings)]); } }
-        if n.source != source::no_row() { n.source += sources as u32; } source::add_nodes(heap, [n]);
+        if n.location != source::no_row() { n.location += locations as u32; } source::add_nodes(heap, [n]);
     }
     c.copied_bytes += snapshot::payload_bytes(s); return relocated(s.bindings[0].value, ids, expected.ends[15], strings);
 }

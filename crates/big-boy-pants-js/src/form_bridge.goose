@@ -535,6 +535,7 @@ fn import_graph(heap: source::Heap&, g: const Graph&, roots: source::Value[>..]&
     source::reserve_rows(heap, o.nodes, o.children, o.units, o.strings); c.reserved += o.nodes;
     // The preflight above reserved every row, so no allocation below fails.
     let sources = heap.source_ranges.len;
+    if g.nodes.len > source::no_row() - heap.locations.len || g.sources.len > source::no_row() - sources { return reject(c); }
     let bytes = source::add_source_bytes(heap, g.bytes);
     // An identity source copies no text: the row names the compiler's source.
     for s in g.sources { source::add_source_range(heap, source::shifted_source(s, bytes)); }
@@ -542,7 +543,10 @@ fn import_graph(heap: source::Heap&, g: const Graph&, roots: source::Value[>..]&
     var links: source::Value[>..] = []; for id in g.children { links.push(imported_link(heap, g, base, id, c)); } for id in m.kids { links.push(imported_link(heap, g, base, id, c)); }
     let children = source::add_values(heap, links);
     for n, i in g.nodes {
-        var node = source::Node { kind: node_kind::Scalar, origin: n.origin as i32, source: if n.source < 0 { source::no_row() } else { (sources + n.source) as u32 }, span_start: n.span_start as u32, span_end: n.span_end as u32 };
+        var node = source::Node { kind: node_kind::Scalar, origin: n.origin as i32 };
+        if n.source >= 0 {
+            node.location = source::add_location(heap, source::Location { source: (sources + n.source) as u32, start: n.span_start as u32, end: n.span_end as u32 });
+        }
         if n.metadata >= 0 { node.metadata = imported_link(heap, g, base, n.metadata, c); }
         if collection(n.tag) { node.kind = heap_kind(n.tag) as i8; node.start = (children + n.start) as u32; node.count = n.count as u32; if m.start.len > 0 && m.start[i] >= 0 { node.start = (children + g.children.len + m.start[i]) as u32; node.count = m.count[i] as u32; } if c.cells && n.number == 1 && n.tag == form_tag::List { node.kind = node_kind::Concat; node.length = seq_flavor::IntegerRange; } else if c.cells && n.number == 1 && n.tag == form_tag::Vector { node.length = vector_flavor::MapEntry; } else if c.cells && n.number == 1 || !c.cells && (decoded_hash_ordered(n) || n.tag == form_tag::Set && node.count > 8) { node.length = map_order::Hash; } }
         else if n.tag == form_tag::Cell { node = source::Node { kind: node_kind::Cell, function: n.number as u32, length: n.count as u32 }; }
@@ -700,9 +704,10 @@ fn export_rows(heap: source::Heap&, roots: const source::Value[:], out: Graph&, 
             n.origin = node.origin;
             if c.spans {
                 // A new form takes the call's span.
-                var span = node;
-                if n.origin == -1 && call.is_object() && source::valid(heap, call) { span = source::node(heap, call.id()); }
-                n.source = graph_source(heap, span.source, g, source_ids, c); n.span_start = span.span_start; n.span_end = span.span_end;
+                let row = if n.origin == -1 && call.is_object() && source::valid(heap, call) { source::node(heap, call.id()).location } else { node.location };
+                if row != source::no_row() && row >= heap.locations.len { return reject(c); }
+                let span = source::location(heap.locations, row);
+                n.source = graph_source(heap, span.source, g, source_ids, c); n.span_start = span.start; n.span_end = span.end;
                 if c.error != Error.None { return false; }
             }
             g.nodes.push(n);
@@ -760,7 +765,9 @@ fn changed_occurrences(heap: source::Heap&, g: Graph&, call: source::Value, rows
     let spanned = c.spans && call.is_object() && source::valid(heap, call);
     var at: i64 = -1; var span_start: i64 = 0; var span_end: i64 = 0;
     if spanned {
-        let s = source::node(heap, call.id()); span_start = s.span_start; span_end = s.span_end;
+        let row = source::node(heap, call.id()).location;
+        if row != source::no_row() && row >= heap.locations.len { return reject(c); }
+        let s = source::location(heap.locations, row); span_start = s.start; span_end = s.end;
         at = graph_source(heap, s.source, g, source_ids, c);
         if c.error != Error.None { return false; }
     }

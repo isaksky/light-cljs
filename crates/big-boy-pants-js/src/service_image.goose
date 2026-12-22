@@ -122,6 +122,7 @@ fn encode(s: const snapshot::Snapshot&, heights: const u32[:], out: u8[>..]&) {
     pack(out, s.patterns);
     pack(out, s.pattern_ops);
     pack(out, s.buffer_data);
+    pack(out, s.locations);
 }
 
 // The only input is the read-only image captured and verified by freeze
@@ -169,6 +170,7 @@ fn install(image: const u8[:], code: source::Code&, heap: source::Heap&, roots: 
     if !read(image, at, n[24], code.patterns) { return false; }
     if !read(image, at, n[25], code.pattern_ops) { return false; }
     if !read(image, at, n[26], heap.buffer_data) || header.buffer_end < heap.buffer_data.len { return false; }
+    if !read(image, at, n[27], heap.locations) { return false; }
     if at != image.len || !indexed_bodies(code, n[4]) { return false; }
     code.decoded = code.functions.len; code.valid = true;
     var id = source::reserve_identity();

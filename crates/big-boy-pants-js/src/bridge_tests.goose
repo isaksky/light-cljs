@@ -556,8 +556,10 @@ thread_fn primitive_fallback() {
     var code = source::Code {}; code_init(code); var heap = source::Heap { code: code }; assert(source::initialize(heap));
     heap.source_bytes.append("one two"); heap.source_ranges.push(source::SourceRange { start: 0, count: 7 });
     let text = source::string(heap, [233, 55357, 56832, 55296]);
-    let argument = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: text, origin: 0, source: 0, span_start: 0, span_end: 3 });
-    let annotation = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: text, origin: 0, source: 0, span_start: 4, span_end: 7 });
+    let first = source::add_location(heap, source::Location { source: 0, start: 0, end: 3 });
+    let second = source::add_location(heap, source::Location { source: 0, start: 4, end: 7 });
+    let argument = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: text, origin: 0, location: first });
+    let annotation = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: text, origin: 0, location: second });
     let metadata = source::form_collection(heap, node_kind::Map, [source::number(1), annotation]);
     let call = source::form_collection(heap, node_kind::List, [source::nil(), argument]); source::node_mut(heap, call.id()).metadata = metadata;
     var c = bridge::Control {}; var out = bridge::Graph {}; assert(bridge::export_graph(heap, [text], out, c, call));
@@ -626,7 +628,7 @@ thread_fn update_boundary(operation: i64, mode: i64, cost: i64) {
             let equal_key = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(7) });
             let metadata = source::form_collection(heap, node_kind::Map, []);
             let old = if operation == 2 || operation == 3 { source::form_collection(heap, node_kind::Map, [key, source::number(1), equal_key, source::number(2)]) } else { source::form_collection(heap, if operation == 4 { node_kind::List } else { node_kind::Vector }, [key, equal_key]) };
-            source::node_mut(heap, old.id()).metadata = metadata; source::node_mut(heap, old.id()).origin = 17; source::node_mut(heap, old.id()).source = 3; source::node_mut(heap, old.id()).span_start = 11; source::node_mut(heap, old.id()).span_end = 22;
+            source::node_mut(heap, old.id()).metadata = metadata; source::node_mut(heap, old.id()).origin = 17; let at = source::add_location(heap, source::Location { source: 3, start: 11, end: 22 }); source::node_mut(heap, old.id()).location = at;
             let n = source::node(heap, old.id()); let nodes = heap.nodes.len; let values = heap.values.len; let work = heap.work;
             let count: i64 = if operation == 0 { 2 } else if operation == 1 { 3 } else if operation == 2 { 4 } else if operation == 3 { 6 } else if operation == 6 { 1 } else { 3 };
             if mode == 1 { heap.limits.work = work + cost; heap.limits.nodes = nodes + 1; heap.limits.values = values + count; }
@@ -644,7 +646,7 @@ thread_fn update_boundary(operation: i64, mode: i64, cost: i64) {
                 assert(heap.fault == source::Fault.None && heap.nodes.len == nodes + 1 && heap.values.len == values + count);
                 if mode == 0 { assert(qput(Cost { work: heap.work - work })); }
                 let updated = source::node(heap, result.id()); assert(updated.start == values && updated.count == count && updated.origin == -1);
-                if operation != 6 { assert(updated.metadata.id() == metadata.id() && updated.source == 3 && updated.span_start == 11 && updated.span_end == 22); }
+                if operation != 6 { assert(updated.metadata.id() == metadata.id() && updated.location == at); }
                 assert(source::node(heap, old.id()).start == n.start && source::node(heap, old.id()).origin == 17 && source::slot(heap, n.start).id() == key.id());
                 if operation == 0 { assert(source::slot(heap, updated.start).id() == key.id() && source::slot(heap, updated.start + 1).id() == equal_key.id()); }
                 if operation == 1 || operation == 5 { assert(source::slot(heap, updated.start + 2).id() == key.id() && source::slot(heap, updated.start + 1).id() == equal_key.id()); }

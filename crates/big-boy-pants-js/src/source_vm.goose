@@ -213,7 +213,7 @@ fn plain_bytes(v: Value, out: u8[>..]&) { out.append(bytes_of([plain(v)])); }
 // Bit-exact value identity: NaN equals itself, -0 differs from +0.
 fn same_bits(a: Value, b: Value) -> bool { return bytes_of([plain(a)]) == bytes_of([plain(b)]); }
 fn plain_bytes(n: Node, out: u8[>..]&) {
-    out.append(bytes_of([n.kind as i64, n.function, n.start, n.count, n.keys, n.key_count, n.key_capacity, n.length, n.origin, n.source, n.span_start, n.span_end, n.shape])); out.append(bytes_of([n.initialized, n.immutable, n.non_extensible]));
+    out.append(bytes_of([n.kind as i64, n.function, n.start, n.count, n.keys, n.key_count, n.key_capacity, n.length, n.origin, n.location, n.shape])); out.append(bytes_of([n.initialized, n.immutable, n.non_extensible]));
     plain_bytes(n.value, out); plain_bytes(n.namespace_value, out); plain_bytes(n.metadata, out); plain_bytes(n.proto, out);
     for v in n.slots { plain_bytes(v, out); }
 }
@@ -679,8 +679,8 @@ inline fn hash_ordered(n: Node) -> bool { return (n.kind == node_kind::Map || n.
 // Metadata/origin belong to the occurrence, independently of value equality.
 // The private kind set fits in a signed byte (including node_kind::None).
 // The GFB2 occurrence is a signed 32-bit word, checked at import.
-// Links (function, start, keys, source) and counts are plain u32 rows;
-// source is no_row() for a node without provenance. origin is the compiler
+// Links (function, start, keys, location) and counts are plain u32 rows;
+// location is no_row() for a node without a compiler span. origin is the compiler
 // occurrence the node came from, not a VM row, and stays -1 when absent.
 //
 // Own properties (light-cljs-787; decision 2 of docs/javascript-coverage.md).
@@ -705,7 +705,20 @@ inline fn hash_ordered(n: Node) -> bool { return (n.kind == node_kind::Map || n.
 // array and a closure in shape mode (their `start` and `count` are the
 // elements or the captures), a dictionary array's names among its index
 // records. Other kinds keep no own properties.
-struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, metadata: Value = Value.Undefined, origin: i32 = -1, source: u32 = 4294967295, span_start: u32 = 0, span_end: u32 = 0, shape: u32 = 0, proto: Value = Value.Empty, slots: Value[2] = [Value.Undefined; 2] }
+struct Node { kind: i8, function: u32 = 0, start: u32 = 0, count: u32 = 0, keys: u32 = 0, key_count: u32 = 0, key_capacity: u32 = 0, length: u32 = 0, initialized: bool = false, immutable: bool = false, non_extensible: bool = false, value: Value = Value.Undefined, namespace_value: Value = Value.Null, metadata: Value = Value.Undefined, origin: i32 = -1, location: u32 = 4294967295, shape: u32 = 0, proto: Value = Value.Empty, slots: Value[2] = [Value.Undefined; 2] }
+// Imported forms alone need source spans. The immutable location table
+// shares the source table's lifetime and moves with its owner at publication.
+// JS objects, closures, bindings and arrays reserve just a row reference.
+struct Location { source: u32 = 4294967295, start: u32 = 0, end: u32 = 0 }
+fn location(rows: const Location[:], row: u32) -> Location {
+    return if row == no_row() { Location {} } else { rows[row] };
+}
+fn add_location(heap: Heap&, site: Location) -> u32 {
+    let row = heap.locations.len;
+    heap.locations.push(site);
+    return row as u32;
+}
+
 // A form source row: its text in the owner's source bytes (`identity` -1),
 // or, from the compiler (GFB2, light-cljs-817), the compiler's identity for
 // the source and its byte length, with no text (`start` 0). Goose never
@@ -781,7 +794,7 @@ root struct Heap {
     // an image shape or a key to the index, so the reset restores both.
     shapes:        Shape[>..] = [], accessors: Pair[>..] = [], keys: KeySlot[>..] = [], interned: i64 = 0, image_written: bool = false,
     units:         u16[>..]   = [], latin1: u8[>..] = [], strings: Str[>..] = [], constants: Value[>..] = [], work: i64 = 0,
-    source_bytes:  u8[>..]    = [], source_ranges: SourceRange[>..] = [],
+    source_bytes:  u8[>..]    = [], source_ranges: SourceRange[>..] = [], locations: Location[>..] = [],
     property_rows: i64        = 0, image: Tops = Tops {},
     // Detached activations, their handlers, promise states and reactions
     // (light-cljs-790; continuations.goose, Cont).
