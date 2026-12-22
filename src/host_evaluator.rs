@@ -441,7 +441,14 @@ impl MacroEvaluator for HostEvaluator {
             }
             let _ = write!(text, "{}", self.check(*argument)?);
         }
-        text.push_str("]]");
+        text.push(']');
+        #[cfg(light_bbp)]
+        if let Some((index, empty)) = self.0.application.namespace_probe.borrow().as_ref()
+            && empty()
+        {
+            write!(text, ",{index}").unwrap();
+        }
+        text.push(']');
         let index = self.enter_recoverable(|| self.invoke_id_recoverable("call", &text))?;
         Ok(self.value(index))
     }
@@ -658,6 +665,23 @@ impl CompilerEvaluator for HostEvaluator {
                 .map_err(EvalError)
         })
     }
+    #[cfg(light_bbp)]
+    fn install_root_service(
+        &self,
+        callback: StringService,
+        empty: crate::compiler_evaluator::NamespaceProbe,
+    ) -> Result<(), EvalError> {
+        let index = self.0.strings.borrow().len();
+        self.install_string_service("__lightRootService", callback)?;
+        if self.0.application.builtin_registry.get() {
+            self.0
+                .application
+                .namespace_probe
+                .replace(Some((index, empty)));
+        }
+        Ok(())
+    }
+
     fn install_string_service(&self, name: &str, callback: StringService) -> Result<(), EvalError> {
         let index = self.0.strings.borrow().len();
         self.0.strings.borrow_mut().push(callback);
@@ -1416,6 +1440,44 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn namespace_hint_expires_at_the_first_host_callback() {
+        let evaluator = HostEvaluator::new(EvaluatorOptions::default()).unwrap();
+        let pending = Rc::new(std::cell::Cell::new(false));
+        let queue = pending.clone();
+        let probe = pending.clone();
+        evaluator
+            .install_root_service(
+                Rc::new(move |request| {
+                    if request == "publish" {
+                        queue.set(true);
+                        "changed".into()
+                    } else if queue.get() {
+                        "pending".into()
+                    } else {
+                        "unexpected callback".into()
+                    }
+                }),
+                Rc::new(move || !probe.get()),
+            )
+            .unwrap();
+        let f = evaluator
+            .evaluate_unit(
+                r#"rt => () => {
+            const root = globalThis.__lightRootService;
+            return [root("c\0a"), root("r\0b"), root("publish"), root("c\0c")].join("|");
+        }"#,
+            )
+            .unwrap();
+        for expected in ["||changed|pending", "pending|pending|changed|pending"] {
+            let result = evaluator.call(f, &[]).unwrap();
+            assert_eq!(evaluator.string(result).unwrap(), expected);
+            evaluator.release(result).unwrap();
+        }
+        evaluator.release(f).unwrap();
+    }
 
     /// A host that records the units it is asked to evaluate.
     #[derive(Default)]

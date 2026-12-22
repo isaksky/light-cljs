@@ -8,6 +8,8 @@ pub(crate) type UnitService = Rc<dyn Fn(&dyn MacroEvaluator, u64) -> Result<Stri
 /// A string-to-string service: its answers, errors included, are ordinary
 /// strings, so only a panic poisons the session.
 pub(crate) type StringService = Rc<dyn Fn(&str) -> String>;
+#[cfg(light_bbp)]
+pub(crate) type NamespaceProbe = Rc<dyn Fn() -> bool>;
 pub(crate) trait CompilerEvaluator: MacroEvaluator {
     /// A data reader exports finite data without a macro call's provenance.
     fn export_data(
@@ -30,6 +32,13 @@ pub(crate) trait CompilerEvaluator: MacroEvaluator {
     ) -> Result<(), EvalError>;
     /// Install the global function `name`, which takes one string.
     fn install_string_service(&self, name: &str, callback: StringService) -> Result<(), EvalError>;
+    fn install_root_service(
+        &self,
+        callback: StringService,
+        #[cfg(light_bbp)] _empty: NamespaceProbe,
+    ) -> Result<(), EvalError> {
+        self.install_string_service("__lightRootService", callback)
+    }
     /// Install the shared build object with this heap's caller description.
     fn install_build_object(&self, caller: &str) -> Result<(), EvalError> {
         let value = self.evaluate_js(&format!(
