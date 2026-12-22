@@ -5885,6 +5885,15 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                     left = fuel(job, allowance, used);
                 },
                 CallMethod c => {
+                    if c.argc == 0 && job.inline_calls && !checked && !memo.active && left - ran >= 6 &&
+                        at + 7 < f.start + f.count && code.ops[pc].code == opcode::RequireObject {
+                        let step = array_iteration_step(job, at, f.constants);
+                        if step != ArrayStep.Miss {
+                            if step == ArrayStep.Item { pc = at + 8; ran += 5; }
+                            else { pc = code.ops[at + 6].arg; ran += 6; }
+                            continue;
+                        }
+                    }
                     settle(job, ran, used);
                     if !invoke(job, top, at, c.argc, true) { break; }
                     left = fuel(job, allowance, used);
@@ -6097,6 +6106,13 @@ fn execute(job: Job&, allowance: i64, loops: LoopCache&) -> i64 {
                 // A getter or the @@iterator method runs above a GetIterator
                 // native frame, which delivers the record.
                 GetIterator => {
+                    if job.inline_calls && !checked && !memo.active && at + 5 < f.start + f.count && left - ran >= 5 &&
+                        code.ops[at].code == opcode::GetIterator && array_iteration_record(job, at, f.constants, lb) {
+                        if heap.fault != Fault.None { break; }
+                        pc += 5; ran += 5;
+                        if heap.reclaim { left = ran; }
+                        continue;
+                    }
                     settle(job, ran, used); job.frames[top].pc = pc; get_iterator_op(job, code.ops[at].code == opcode::GetAsyncIterator);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);

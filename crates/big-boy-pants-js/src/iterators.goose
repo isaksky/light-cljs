@@ -1,5 +1,6 @@
 import std;
 import .source_vm;
+import .export_schema;
 import .realm;
 import .array_callbacks;
 import .array_methods;
@@ -136,6 +137,79 @@ fn iterator_step(job: Job&, frame: Frame, b: Builtin) {
         1 => { array_element(job, at, frame.input, frame.index, job.operands.pop()); },
         _ => { heap.fault = Fault.InvalidState; },
     }
+}
+
+// A call followed immediately by the two branches of IteratorStepValue
+// never exposes the fresh {value, done} object. Validate that exact use
+// even for a loaded image. A custom next, entries, a hole or an indexed
+// accessor takes the ordinary call with the cursor still unmodified.
+enum ArrayStep { Miss, Item, Done }
+fn step_name(h: const Heap&, v: Value, name: const u8[:]) -> bool {
+    if !v.is_string() { return false; }
+    let s = header(h, v.sid());
+    return !s.wide && narrow_run(h, s) == name;
+}
+fn array_iteration_step(job: Job&, at: i64, constants: i64) -> ArrayStep {
+    let h .= job.heap; let ops = h.code.ops[..];
+    let base = job.operands.len - 2;
+    let cursor = job.operands[base]; let next = job.operands[base + 1];
+    if !next.is_object() || node(h, next.id()).kind != node_kind::Builtin ||
+        !builtin_code_is(node(h, next.id()).function, Builtin.ArrayIteratorPrototypeNext) ||
+        !is_cursor(h, cursor, false) || !writable(job, cursor.id()) ||
+        node(h, cursor.id()).function == iteration::Entries { return ArrayStep.Miss; }
+    if ops[at + 2].code != opcode::Dup || ops[at + 3].code != opcode::GetField ||
+        ops[at + 4].code != opcode::JumpIfFalse || ops[at + 4].arg != at + 7 ||
+        ops[at + 5].code != opcode::Pop || ops[at + 6].code != opcode::Jump ||
+        ops[at + 7].code != opcode::GetField ||
+        !step_name(h, h.constants[constants + ops[at + 3].arg], "done") ||
+        !step_name(h, h.constants[constants + ops[at + 7].arg], "value") { return ArrayStep.Miss; }
+    let a = node(h, cursor.id()).value;
+    let i: i64 = node(h, cursor.id()).length;
+    if !a.is_undefined() && (!a.is_object() || node(h, a.id()).kind != node_kind::Array) { return ArrayStep.Miss; }
+    if a.is_undefined() || i >= node(h, a.id()).length {
+        node_mut(h, cursor.id()).value = Value.Undefined;
+        job.operands.resize(base);
+        return ArrayStep.Done;
+    }
+    if i + 1 >= 4294967295 { return ArrayStep.Miss; }
+    var value = number(i);
+    if node(h, cursor.id()).function == iteration::Values {
+        if node(h, a.id()).initialized || i >= node(h, a.id()).count { return ArrayStep.Miss; }
+        value = slot(h, node(h, a.id()).start + i);
+        if value.is_hole() || value.is_accessor() { return ArrayStep.Miss; }
+    }
+    node_mut(h, cursor.id()).length = (i + 1) as u32;
+    job.operands.resize(base + 1); job.operands[base] = value;
+    return ArrayStep.Item;
+}
+
+// GetIterator normally materializes an internal {iterator, next} pair.
+// When both fields go directly into locals, keep only the real cursor.
+// Re-read @@iterator and next for every new loop. A cursor can escape
+// through a return method, so its identity and native state still matter.
+fn array_iteration_record(job: Job&, at: i64, constants: i64, base: i64) -> bool {
+    let h .= job.heap; let ops = h.code.ops[..];
+    let a = job.operands[job.operands.len - 1];
+    if !a.is_object() || node(h, a.id()).kind != node_kind::Array || a == job.root_receiver ||
+        a.id() < job.protected_nodes || node(h, a.id()).key_count != 0 ||
+        prototype(h, a.id()) != object(array_prototype_row()) { return false; }
+    if ops[at + 1].code != opcode::Dup || ops[at + 2].code != opcode::GetField ||
+        ops[at + 3].code != opcode::SetLocal || ops[at + 4].code != opcode::GetField ||
+        ops[at + 5].code != opcode::SetLocal { return false; }
+    let key = h.constants[constants + ops[at + 2].arg];
+    if !step_name(h, key, "next") || !step_name(h, h.constants[constants + ops[at + 4].arg], "iterator") { return false; }
+    let symbol = find_own(h, array_prototype_row(), Value.Symbol { s: well_known::Iterator });
+    if !symbol.found || !symbol.value.is_object() || node(h, symbol.value.id()).kind != node_kind::Builtin ||
+        !builtin_code_is(node(h, symbol.value.id()).function, Builtin.ArrayPrototypeValues) { return false; }
+    let next = find_own(h, array_iterator_prototype_row(), key);
+    if !next.found || next.value.is_accessor() || is_pending(next.value) { return false; }
+    let cursor = new_cursor(job, a, iteration::Values);
+    if h.fault == Fault.None {
+        job.operands.pop();
+        job.locals[base + ops[at + 3].arg] = next.value;
+        job.locals[base + ops[at + 5].arg] = cursor;
+    }
+    return true;
 }
 
 // ---- %ArrayIteratorPrototype%.next
