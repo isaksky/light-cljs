@@ -12,6 +12,7 @@ import .regexp_object;
 namespace source;
 
 struct VectorKeys {
+    hash_seq:       Value = Value.Empty, hash_seq_key: Value = Value.Empty,
     indexed:        Value = Value.Empty, flat_set: Value = Value.Empty, array_map: Value = Value.Empty, hash_map: Value = Value.Empty,
     view_rest:      Value = Value.Empty, sub: Value = Value.Empty, shift: Value = Value.Empty, root: Value = Value.Empty,
     vector_seq:     Value = Value.Empty, view_next: Value = Value.Empty, hash_method: Value = Value.Empty,
@@ -27,6 +28,7 @@ struct VectorKeys {
 }
 fn vector_keys(h: Heap&, t: Value) -> VectorKeys {
     return VectorKeys {
+        hash_seq:     binding(h, t, "hashSequential"), hash_seq_key: key_named(h, "hashSequential"),
         indexed:      key_named(h, "indexed"), flat_set: key_named(h, "set"), array_map: key_named(h, "array-map"), hash_map: key_named(h, "hash-map"),
         view_rest:    binding(h, t, "viewRest"), sub: key_named(h, "sub$LKEY"), shift: key_named(h, "shift$LKEY"), root: key_named(h, "root$LKEY"),
         vector_seq:   binding(h, t, "vectorSeq"), view_next: binding(h, t, "viewNext"),
@@ -117,14 +119,24 @@ fn direct_hash(job: Job&, value: Value, path: bool) -> Value {
     return hash;
 }
 fn plan_hash(job: Job&, value: Value, path: bool, store: i64&) -> Value {
-    if path { return known_hash(job, value, store); }
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
-    if data_slot(h, k.slot_first, k.on) == boolean(false) {
+    if !path {
+        if data_slot(h, k.slot_first, k.on) != boolean(false) { return immediate_hash(job, value); }
         if runtime_value(h, Intrinsic.SlotWrites, value).is_hole() ||
             data_slot(h, k.op_paths, p.hash) != p.hash_path { return Value.Empty; }
-        return known_hash(job, value, store);
     }
-    return immediate_hash(job, value);
+    // Only the outer request can compute a new vector hash. A nested
+    // uncached item must run its own methods and publish in JS order.
+    var vector = false;
+    let result = known_hash(job, value, store, vector);
+    if !vector { return result; }
+    if data_slot(h, k.chunks.comparisons, k.on).is_hole() || !p.hash_seq.is_object() ||
+        data_slot(h, k.atoms.hooks, p.hash_seq_key) != p.hash_seq { return Value.Empty; }
+    let index = trie_field(job, value, p.stored);
+    if index < 0 { return Value.Empty; }
+    let hash = vector_items_hash(job, value);
+    if hash.is_number() { store = index; }
+    return hash;
 }
 
 // The ordinary (non-demand) Number path in hash and hashOf. Check
@@ -164,7 +176,7 @@ fn named_cache(job: Job&, v: Value, store: i64&) -> Value {
     store = index;
     return number(signed32(hash));
 }
-fn known_hash(job: Job&, value: Value, store: i64&) -> Value {
+fn known_hash(job: Job&, value: Value, store: i64&, vector: bool&) -> Value {
     if value.is_null() || value.is_undefined() { return number(0); }
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.vectors;
     let hooks = k.sequences.hooks;
@@ -177,6 +189,7 @@ fn known_hash(job: Job&, value: Value, store: i64&) -> Value {
     let method = known_method(job, Intrinsic.Builtin, [value, p.hash_method, number(1)]);
     if !method.is_object() || !builtin_slot(h, data_slot(h, method, k.call_key), Builtin.FunctionPrototypeCall) { return Value.Empty; }
     if cached.is_null() {
+        vector = method == p.vector_hash;
         return if method == p.named_hash { named_cache(job, value, store) } else { Value.Empty };
     }
     if method == p.vector_hash {
@@ -196,7 +209,8 @@ fn vector_items_hash(job: Job&, value: Value) -> Value {
         let item = dense_slot(h, items, i);
         if item.is_hole() { return Value.Empty; }
         var store: i64 = -1;
-        let result = known_hash(job, item, store);
+        var vector = false;
+        let result = known_hash(job, item, store, vector);
         if store >= 0 || !result.is_number() { return Value.Empty; }
         hash = hash * 31 + (to_uint32(result.num()) as u32);
     }

@@ -78,7 +78,7 @@
     vectorCountMethod: PersistentVectorValue.prototype.cljs$core$ICounted$_count$arity$1$LKEY,
     arrayCountMethod: PersistentArrayMapValue.prototype.cljs$core$ICounted$_count$arity$1$LKEY,
     mapCountMethod: PersistentHashMapValue.prototype.cljs$core$ICounted$_count$arity$1$LKEY,
-    hashOrderedColl, hashPath, hashableValue, hashKey: methodKeys[22], hashTest: methodKeys[23],
+    hashSequential: kindHooks.hashSequential, hashOrderedColl, hashPath, hashableValue, hashKey: methodKeys[22], hashTest: methodKeys[23],
     mapHash, namedHash, vectorHash, setHash, IndexedSeqValue,
     vectorSeq: PersistentVectorValue.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY,
     viewNext: IndexedSeqValue.prototype.cljs$core$INext$_next$arity$1$LKEY,
