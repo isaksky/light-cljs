@@ -168,7 +168,7 @@ root struct Evacuation {
 }
 // An object, symbol row (light-cljs-885) or string link (an accessor
 // pair's halves hold no accessor).
-fn mark_link(e: Evacuation&, heap: const Heap&, v: Value) {
+inline fn mark_link(e: Evacuation&, heap: const Heap&, v: Value) {
     match v {
         Object x => { mark_object(e, x.o); },
         Symbol => { let r = symbol_node(v); if r >= 0 { mark_object(e, r); } },
@@ -177,7 +177,7 @@ fn mark_link(e: Evacuation&, heap: const Heap&, v: Value) {
         _ => {},
     }
 }
-fn mark(e: Evacuation&, heap: const Heap&, v: Value) {
+inline fn mark(e: Evacuation&, heap: const Heap&, v: Value) {
     match v {
         Accessor x => {
             let i = x.a - e.floor.accessors;
@@ -198,7 +198,7 @@ fn mark_string(e: Evacuation&, heap: const Heap&, s: i64) {
     let at = first - floor; let until = (end - floor) as u32;
     if r.wide { e.units[at] = max(e.units[at], until); } else { e.latin1[at] = max(e.latin1[at], until); }
 }
-fn mark_object(e: Evacuation&, row: i64) {
+inline fn mark_object(e: Evacuation&, row: i64) {
     let i = row - e.floor.nodes;
     if i >= 0 && e.nodes[i] == 0 { e.nodes[i] = 1; e.work.push(row); }
 }
