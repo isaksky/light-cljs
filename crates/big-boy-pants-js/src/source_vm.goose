@@ -5564,8 +5564,28 @@ inline fn arithmetic(op: i64, x: f64, y: f64) -> Value {
 struct Portable {}
 inline fn hot_fragment(backend: Portable&, job: Job&, top: i64, pc: i64&, left: i64) -> i64 { return 0; }
 inline fn prepared_call(backend: Portable&, job: Job&, target: Value, receiver: Value, first: i64, base: i64, left: i64) -> i64 { return 0; }
-fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&) -> i64 {
+// A hit has already debited the extra helper work. Its instructions
+// are still pending, so clamp the remaining window before dispatch.
+inline fn enter_fragment_path<Backend>(backend: Backend&, job: Job&, top: i64, pc: i64&, left: i64&, metered: bool) -> i64 {
+    let ran = hot_fragment(backend, job, top, pc, left);
+    if metered && ran > 0 && left > job.heap.limits.work - job.heap.work { left = job.heap.limits.work - job.heap.work; }
+    return ran;
+}
+// Specialize settlement once per slice. Both paths account for helper
+// work. Only a finite budget needs the balance at every fused read.
+inline fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&) -> i64 {
+    const if same<Backend, Portable> {
+        return dispatch(job, allowance, loops, backend) { true };
+    } else {
+        let unlimited = job.heap.limits.work == 0x7fffffffffffffff && job.heap.limits.steps == 0x7fffffffffffffff;
+        prepare_dispatch(backend, job, unlimited);
+        if unlimited { return dispatch(job, allowance, loops, backend) { false }; }
+        return dispatch(job, allowance, loops, backend) { true };
+    }
+}
+fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&) -> i64 {
     let heap .= job.heap; let code .= heap.code;
+    let metered = Metered();
     var memo = CallMemo {};
     var used: i64 = 0;
     while job.status == tiny::Status.Ready && !job.effect_pending && job.frames.len > 0 && job.frames[job.frames.len - 1].function >= 0 && (allowance < 0 || used < allowance) {
@@ -5596,7 +5616,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
         }
         // A fragment enters only at a settled frame boundary. A miss
         // returns zero and leaves pc and the complete frame untouched.
-        if job.inline_calls && !checked && !memo.active { ran = hot_fragment(backend, job, top, pc, left); }
+        if job.inline_calls && !checked && !memo.active { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
         // Each pass of this loop dispatches one instruction; it breaks when
         // the frame stops being the active one or a fault stops it.
         loop {
@@ -5648,6 +5668,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                         if job.inline_calls && !checked && !memo.active && left - ran >= 3 && pc < f.start + f.count {
                             match program[pc] {
                                 GetNamed g => {
+                                    if metered { job.operands.push(v); continue; }
                                     let value = read_field(heap, loops.fields, pc, v, heap.constants[f.constants + g.k]);
                                     if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
                                     if !value.is_hole() {
@@ -5667,15 +5688,23 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                         job.operands.push(v);
                     }
                     else {
-                        let advance = read_arguments(job, top, lb + l.slot, f, pc, if checked { 0 } else { left - ran });
+                        let remaining = if checked { 0 } else { left - ran };
+                        settle(job, ran, used);
+                        let advance = read_arguments(job, top, lb + l.slot, f, pc, remaining);
                         if heap.fault != Fault.None { break; }
-                        pc += advance; ran += advance;
+                        // Only the deferred length read consumes one more
+                        // instruction. Charge its key test at that instruction.
+                        if advance == 1 {
+                            at = pc; pc += 1; ran = 1; settle(job, ran, used);
+                            if !charge(heap, 6) { break; }
+                        } else { pc += advance; ran = advance; }
+                        left = fuel(job, allowance, used);
                     }
                 },
                 Store s => {
                     job.locals[lb + s.slot] = job.operands.pop();
                     if loops.entries[pc & (loops.entries.len - 1)] == pc && !checked && job.operands.len == ob &&
-                        left - ran >= 256 && start_inline(loops, job, lb, f, pc) {
+                        !metered && left - ran >= 256 && start_inline(loops, job, lb, f, pc) {
                         settle(job, ran, used); job.frames[top].pc = pc; return used;
                     }
                 },
@@ -5685,6 +5714,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     if job.inline_calls && !checked && !memo.active && ran < left && pc < f.start + f.count {
                         match program[pc] {
                             GetNamed g => {
+                                if metered { job.operands.push(v); continue; }
                                 let value = read_field(heap, loops.fields, pc, v, heap.constants[f.constants + g.k]);
                                 if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
                                 if !value.is_hole() {
@@ -5735,6 +5765,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     // operand. Keep the normal string and BigInt work charges
                     // and the exact step where a following branch may yield.
                     if job.inline_calls && b.op == opcode::StrictEq {
+                        if metered { left -= ran; settle(job, ran, used); }
                         let yes = equal(heap, x, y);
                         if heap.fault != Fault.None { break; }
                         left = min(left, heap.limits.work - heap.work);
@@ -5793,7 +5824,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                         if advanced == 0 && job.inline_calls {
                             settle(job, ran, used);
                             left = fuel(job, allowance, used);
-                            ran = hot_fragment(backend, job, top, pc, left);
+                            ran = enter_fragment_path(backend, job, top, pc, left, metered);
                         }
                     }
                 },
@@ -5895,7 +5926,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     settle(job, ran, used);
                     if !invoke_direct(job, top, at, c.argc, false, backend, room, used) { break; }
                     left = fuel(job, allowance, used);
-                    if job.inline_calls && !checked && !memo.active { ran = hot_fragment(backend, job, top, pc, left); }
+                    if job.inline_calls && !checked && !memo.active { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
                 },
                 CallMethod c => {
                     if c.argc == 0 && job.inline_calls && !checked && !memo.active && left - ran >= 6 &&
@@ -5911,7 +5942,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     settle(job, ran, used);
                     if !invoke_direct(job, top, at, c.argc, true, backend, room, used) { break; }
                     left = fuel(job, allowance, used);
-                    if job.inline_calls && !checked && !memo.active { ran = hot_fragment(backend, job, top, pc, left); }
+                    if job.inline_calls && !checked && !memo.active { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
                 },
                 Arguments => {
                     // Only the unmetered application can elide this allocation.
@@ -6005,14 +6036,28 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
-                InitCell => { cell(job, opcode::CellInit); if heap.fault != Fault.None { break; } },
-                ReadCell => { cell(job, opcode::CellGet); if heap.fault != Fault.None { break; } },
-                WriteCell => { cell(job, opcode::CellSet); if heap.fault != Fault.None { break; } },
+                InitCell => {
+                    if metered { settle(job, ran, used); }
+                    cell(job, opcode::CellInit); if heap.fault != Fault.None { break; }
+                    if metered { left = fuel(job, allowance, used); }
+                },
+                ReadCell => {
+                    if metered { settle(job, ran, used); }
+                    cell(job, opcode::CellGet); if heap.fault != Fault.None { break; }
+                    if metered { left = fuel(job, allowance, used); }
+                },
+                WriteCell => {
+                    if metered { settle(job, ran, used); }
+                    cell(job, opcode::CellSet); if heap.fault != Fault.None { break; }
+                    if metered { left = fuel(job, allowance, used); }
+                },
                 GetNamed g => {
                     let name = heap.constants[f.constants + g.k];
                     if job.inline_calls {
                         let last = job.operands.len - 1;
+                        if metered { settle(job, ran, used); }
                         let value = read_field(heap, loops.fields, at, job.operands[last], name);
+                        if metered { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
                         if !value.is_hole() { job.operands[last] = value; continue; }
                     }
@@ -6024,7 +6069,9 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     let last = job.operands.len - 1;
                     let v = job.operands[last]; let object = job.operands[last - 1];
                     if job.inline_calls && v.is_string() {
+                        if metered { settle(job, ran, used); }
                         let result = read_field(heap, loops.fields, at, object, v, true);
+                        if metered { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
                         if !result.is_hole() { job.operands.pop(); job.operands[last - 1] = result; continue; }
                     }
@@ -6047,6 +6094,9 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                         else { let k = key(heap, v); get_property(job, k, false); }
                         if !in_place(job, top, at) { break; }
                         left = fuel(job, allowance, used);
+                        // A numeric read that needs a property key ends a
+                        // fragment. Resume only after lookup has completed.
+                        if i >= 0 && job.inline_calls && !checked && !memo.active { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
                     }
                 },
                 SetNamed s => {
@@ -6074,7 +6124,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     else { let k = key(heap, v); set_property(job, value, k, false, s.strict || f.strict); }
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
-                    if job.inline_calls && !checked && !memo.active { ran = hot_fragment(backend, job, top, pc, left); }
+                    if job.inline_calls && !checked && !memo.active { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
                 },
                 DefineIndexed d => {
                     if key_converts(heap, job.operands[job.operands.len - 3], job.operands[job.operands.len - 2]) { settle(job, ran, used); job.frames[top].pc = at; start_convert(job, Hint.String, false, 1, 2); in_place(job, top, at); break; }
@@ -6121,10 +6171,15 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                 // A getter or the @@iterator method runs above a GetIterator
                 // native frame, which delivers the record.
                 GetIterator => {
+                    // Reserve the five following instructions AND allocation
+                    // of the cursor. Uncached prototype walks can also charge.
                     if job.inline_calls && !checked && !memo.active && at + 5 < f.start + f.count && left - ran >= 5 &&
+                        (!metered || heap.shape_sites_cache.len == shape_sites && heap.dictionary_sites.len == shape_sites &&
+                            heap.limits.work - heap.work - ran >= 6) &&
                         code.ops[at].code == opcode::GetIterator && array_iteration_record(job, at, f.constants, lb) {
                         if heap.fault != Fault.None { break; }
                         pc += 5; ran += 5;
+                        if metered { left = min(left, heap.limits.work - heap.work); }
                         if heap.reclaim { left = ran; }
                         continue;
                     }
@@ -6197,7 +6252,9 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                 GetGlobal g => {
                     let k = heap.constants[f.constants + g.k];
                     if job.inline_calls {
+                        if metered { settle(job, ran, used); }
                         let value = read_global(job, loops.fields, at, k);
+                        if metered { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
                         if !value.is_hole() { job.operands.push(value); continue; }
                     }
@@ -7083,9 +7140,11 @@ fn read_arguments(job: Job&, top: i64, local: i64, f: const Function&, pc: i64, 
     if remaining > 0 && pc < f.start + f.count {
         match ops[pc] {
             GetNamed g => {
-                if key_is(h, h.constants[f.constants + g.k], "length") {
+                let name = h.constants[f.constants + g.k];
+                if step_name(h, name, "length") {
                     job.operands.push(number(frame.argument_count)); return 1;
                 }
+                if str_len(h, name) == 6 && !charge(h, 6) { return 0; }
             },
             _ => {},
         }
@@ -8789,7 +8848,12 @@ fn invalidate(loops: LoopCache&) {
 }
 fn run_application<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&) -> tiny::Outcome {
     if !claim(job) { return tiny::Outcome.Busy; }
-    if loops.fields_reclaims != job.heap.reclaims { loops.fields.clear(); loops.fields_reclaims = job.heap.reclaims; }
+    // Identical site and shape numbers can mean different fields in
+    // another realm, even when neither heap has ever been collected.
+    if loops.realm != job.heap.identity || loops.reclaims != job.heap.reclaims {
+        invalidate(loops);
+        loops.realm = job.heap.identity; loops.reclaims = job.heap.reclaims;
+    }
     let state = run_slice(job, budget, loops, backend);
     if job.effect_pending { invalidate_loops(loops); }
     return state;
@@ -8805,9 +8869,15 @@ fn run_slice<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backen
         if job.heap.reclaim { invalidate(loops); reclaim(job); }
         if loops.inline_ready {
             let n = resume_inline(job, loops, if budget < 0 { reclaim_interval() } else { budget - used });
-            if n < 0 { break; }
-            used += n;
-            if loops.inline_ready { continue; }
+            if n < 0 {
+                // Yield a short tail, but a fresh slice smaller than one
+                // trip must still make progress at the loop header.
+                if used > 0 { break; }
+                invalidate_loops(loops);
+            } else {
+                used += n;
+                if loops.inline_ready { continue; }
+            }
         }
         // No frame left once the entry finished: the next promise job runs
         // (continuations.goose).

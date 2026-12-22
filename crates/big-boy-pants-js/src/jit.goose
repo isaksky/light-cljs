@@ -29,7 +29,7 @@ struct Page { address: u64, start: i64, size: i64 }
 // function ID and arity must still match before entering a page.
 struct CallPage {
     address: u64, function: i64, argc: i64, steps: i64, work: i64,
-    nested:  i64, reads: i64, constants: i64,
+    nested:  i64, reads: i64, constants: i64, dense: bool, types: calls::TypeWork,
     hits:    i64 = 0, misses: i64 = 0,
 }
 let call_pages = 24;
@@ -39,10 +39,11 @@ let route_count = 8192;
 // addresses are supplied by the active frame on every entry.
 struct Fragment {
     address: u64 = 0, function: i64, pc: i64, next: i64, steps: i64, work: i64,
-    nested:  i64, constants: i64, locals: i64, depth: i64, end: i64,
+    nested:  i64, constants: i64, locals: i64, depth: i64, end: i64, dense: bool, types: calls::TypeWork,
     hits:    i64 = 0, misses: i64 = 0, alternate: i64 = -1,
 }
 root struct Cache {
+    realm:             i64              = -1, string_floor: i64 = 0, unlimited: bool = false, cached: bool = false,
     fragments_enabled: bool             = false, sites: u16[>..] = [], fragments: Fragment[>..] = [],
     images:            u64[>..]         = [], tail: u8[>..] = [], tail_first: i64 = 0,
     fragment_compiled: i64              = 0, fragment_steps: i64 = 0, fragment_hits: i64 = 0,
@@ -230,7 +231,9 @@ fn advance(c: Cache&, loops: source::LoopCache&, job: source::Job&, spare: i64) 
     // interval. This also bounds the distance walked by an index counter.
     let allowance = batch_steps;
     if !c.enabled || !loops.inline_ready || job.heap.reclaim || (loops.native_attempted && loops.native_page < 0) { return false; }
+    if loops.realm != job.heap.identity || loops.reclaims != job.heap.reclaims { return false; }
     let t .= loops.scratch[0].trace;
+    if t.calls && !source::allow_call_loop(job) { return false; }
     if t.committed < 4096 || t.steps <= 0 || allowance < t.steps { return false; }
     let fuel = source::fuel(job, allowance, 0);
     let limit = min(fuel / t.steps, (job.heap.limits.work - job.heap.work) / (t.steps + t.extra));

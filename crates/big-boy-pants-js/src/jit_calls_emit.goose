@@ -39,6 +39,7 @@ let layout::KeyCount = 17;
 let layout::PropertySize = 17;
 let layout::Length = 25;
 let layout::Initialized = 29;
+let layout::NonExtensible = 31;
 let layout::Value = 32;
 let layout::Namespace = 40;
 let layout::Shape = 53;
@@ -53,7 +54,7 @@ fn u32_at(b: const u8[:], at: i64, expected: u32) -> bool {
 }
 fn layout_ok() -> bool {
     let row = source::Node { kind: node_kind::Binding, function: 11, start: 22, count: 33,
-        keys: 44, key_count: 99, length: 144, initialized: true, value: source::object(55), namespace_value: source::string_value(66), shape: 77, parent_link: source::object_link(88) };
+        keys: 44, key_count: 99, length: 144, initialized: true, non_extensible: true, value: source::object(55), namespace_value: source::string_value(66), shape: 77, parent_link: source::object_link(88) };
     let property = [source::Property { key: row.namespace_value, value: row.value }];
     let key, key_ok = binary::read_u64le(bytes_of(property), 0);
     let data, data_ok = binary::read_u64le(bytes_of(property), 8);
@@ -64,6 +65,7 @@ fn layout_ok() -> bool {
     let value, ok = binary::read_u64le(b, layout::Value);
     let ns, valid = binary::read_u64le(b, layout::Namespace);
     return ok && valid && value == row.value.word && ns == row.namespace_value.word &&
+        b[layout::NonExtensible] == 1 && bytes_of(zero)[layout::NonExtensible] == 0 &&
         b[layout::Kind] == node_kind::Binding && b[layout::Initialized] == 1 && bytes_of(zero)[layout::Initialized] == 0 &&
         u32_at(b, layout::Function, row.function) && u32_at(b, layout::Start, row.start) &&
         u32_at(b, layout::Count, row.count) && u32_at(b, layout::Keys, row.keys) &&
@@ -306,15 +308,17 @@ fn read(e: Emitter&, op: Step) -> bool {
                 arm64::operation(e.bytes, arm64::fmov_to_x, 9, 0);
             } else { e.bytes.append([0xf2, 0x48, 0x0f, 0x2a, 0xc0, 0x66, 0x48, 0x0f, 0x7e, 0xc0]); }
         },
-        Indexed => {
+        Element, Indexed => {
+            // Match dense_access. Other numeric reads may construct and intern a key.
             node_address(e, node_kind::Array); check_byte(e, layout::Initialized, 0);
-            indexed_element(e, op.right);
-        },
-        Element => {
-            node_address(e, node_kind::Array); check_byte(e, layout::Initialized, 0);
-            check_field(e, layout::Count, op.index, arm64::ls);
-            check_field(e, layout::Length, op.index, arm64::ls);
-            slot_value(e, layout::Start, op.index);
+            check_byte(e, layout::NonExtensible, 0); check_field(e, layout::Function, 0);
+            check_byte(e, layout::Parent, link_tag(source::NodeLink.Empty));
+            if op.action == Action.Indexed { indexed_element(e, op.right); }
+            else {
+                check_field(e, layout::Count, op.index, arm64::ls);
+                check_field(e, layout::Length, op.index, arm64::ls);
+                slot_value(e, layout::Start, op.index);
+            }
         },
         Dictionary => {
             if e.locals == 0 || op.index >= 4096 || op.right > 0x0fffffff { return false; }
@@ -481,6 +485,7 @@ fn lower(e: Emitter&, p: const Plan&, capacity: i64) -> bool {
                 load(e, op.left); high(e); immediate(e, op.index as u64);
                 compare(e); set_if(e, arm64::eq); save(e, op.out);
             },
+            CheckKind => { load(e, op.left); high(e); check_u32(e, op.index); },
             Nullish => { load(e, op.left); nullish(e); save(e, op.out); },
             Invert => {
                 load(e, op.left);

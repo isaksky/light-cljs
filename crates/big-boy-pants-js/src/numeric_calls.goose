@@ -75,6 +75,8 @@ fn member_slot(t: NumericTrace&, r: Recorder&, h: const Heap&, o: i64, key: Valu
 fn inline_member(t: NumericTrace&, r: Recorder&, h: const Heap&, value: Value, name: Value) -> bool {
     let key = trace_key(h, name);
     if !key.is_string() { return false; }
+    if h.shape_sites_cache.len != shape_sites || h.dictionary_sites.len != shape_sites { return false; }
+    if value.is_object() && lazy_function(h, value.id()) && key == find_key(h, "call") { t.extra += 4; }
     var obj = value;
     for i in 8 {
         if !obj.is_object() { break; }
@@ -210,6 +212,7 @@ fn inline_enter(t: NumericTrace&, r: Recorder&, h: const Heap&, frames: InlineCa
     let f = h.code.functions[id];
     if f.generator || f.asynchronous || f.kind >= constructor::BaseClass || f.eval ||
         r.slots.len + f.locals > 128 || f.params > r.stack.len - first { return false; }
+    t.extra += f.locals + r.stack.len - first;
     let locals = r.slots.len;
     for i in f.locals { r.slots.push(if i < f.params { r.stack[first + i] } else { -1 }); }
     frames.push(InlineCall { callee: target, function: f, pc: f.start, base: locals, operands: base, argc: r.stack.len - first });
@@ -227,14 +230,15 @@ fn inline_array(r: Recorder&, t: const NumericTrace&, o: i64) -> bool {
     r.arrays.push(o);
     return true;
 }
-fn inline_index(t: NumericTrace&, r: Recorder&, h: const Heap&) -> bool {
+fn inline_index(t: NumericTrace&, r: Recorder&, job: Job&) -> bool {
+    let h .= job.heap;
     if r.stack.len < 2 { return false; }
     let k = r.stack.pop(); let ref = r.types[r.stack.pop()].object;
     if !ref.is_object() || r.types[k].kind != LoopType.Number { return false; }
     let row .= node(h, ref.id());
     // A trace can write only ordinary objects and dense JS arrays.
     // Even overlapping views cannot change while this trace runs.
-    if typed(row) && !big_view(row.function) {
+    if direct_number_view(job, ref) {
         let count = view_count(row); let x = t.regs[k];
         if !(x >= 0 && x < count) || x != trunc(x) { return false; }
         let reg = loop_reg(t, r, view_number(h, row, x as i64));
@@ -242,7 +246,9 @@ fn inline_index(t: NumericTrace&, r: Recorder&, h: const Heap&) -> bool {
         r.stack.push(reg);
         return true;
     }
-    if row.kind != node_kind::Array || row.initialized || !inline_array(r, t, ref.id()) { return false; }
+    // A present slot alone does not rule out key conversion and
+    // interning. Recheck on each new recording after a safe point.
+    if !dense_access(job, ref) || !inline_array(r, t, ref.id()) { return false; }
     let bound = min(row.length, row.count);
     let x = t.regs[k];
     if !(x >= 0 && x < bound) || x != trunc(x) { return false; }
@@ -272,6 +278,7 @@ fn inline_array_member(t: NumericTrace&, r: Recorder&, h: const Heap&, value: Va
     let name = trace_key(h, key);
     if !name.is_string() { return false; }
     if name == find_key(h, "length") {
+        t.extra += 6;
         return inline_array(r, t, value.id()) && inline_push(t, r, number(row.length));
     }
     if name != find_key(h, "push") { return false; }
@@ -349,13 +356,16 @@ fn assignment_branch(h: const Heap&, start: i64, end: i64) -> bool {
     return stored && depth == 0;
 }
 
-// Build and consume a plan in the same dispatcher slice. This is restricted
-// to interactive heaps with no work or instruction meter. In a metered job
-// even a non-escaping arguments allocation must retain its exact charges.
+// Recheck the recorder's policy on resumption too. The caller can
+// change the budgets at a slice boundary without a callback or GC.
+fn allow_call_loop(job: const Job&) -> bool {
+    let limits .= job.heap.limits;
+    return job.inline_calls && limits.steps == 0x7fffffffffffffff && limits.work == 0x7fffffffffffffff &&
+        job.frames.len + 9 < limits.frames && job.locals.len + job.operands.len + 512 < limits.stack && job.protected_nodes == 0;
+}
 fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Function&, header_pc: i64) -> bool {
     let h .= job.heap;
-    if f.locals > 128 || lb + f.locals > job.locals.len || job.frames.len + 9 >= h.limits.frames ||
-        job.locals.len + job.operands.len + 512 >= h.limits.stack || job.protected_nodes > 0 { return false; }
+    if f.locals > 128 || lb + f.locals > job.locals.len || !allow_call_loop(job) { return false; }
     let outer = job.frames[job.frames.len - 1];
     var frames: InlineCall[..8] = [InlineCall { callee: outer.callee, function: f, pc: header_pc, base: 0, operands: 0, argc: outer.argument_count }];
     for i in f.locals { r.slots.push(-1); r.initial.push(-1); }
@@ -383,6 +393,8 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
                     r.slots[index] = reg; r.initial[index] = reg;
                     t.reads.push(LoopRead { slot: lb + index, reg: reg, original: v });
                 }
+                if r.types[r.slots[index]].kind == LoopType.Arguments &&
+                    (pc + 1 >= row.start + row.count || h.code.ops[pc + 1].code != opcode::GetField) { return false; }
                 r.stack.push(r.slots[index]);
             },
             Store s => {
@@ -415,7 +427,11 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
             GetGlobal g => { if !inline_global(t, r, job, h.constants[row.constants + g.k]) { return false; } },
             Global => { if !inline_push(t, r, h.global) { return false; } },
             Arguments => {
-                if top == 0 { return false; }
+                // Only the interpreter's deferred strict slot avoids
+                // materialization. Reserve the checked operand height too.
+                if top == 0 || !row.strict || pc != row.start || row.count < 2 ||
+                    h.code.ops[pc + 1].code != opcode::SetLocal ||
+                    frame.operands + h.code.heights[node(h, frame.callee.id()).function] > 128 { return false; }
                 let reg = loop_reg(t, r, frame.argc, LoopType.Arguments);
                 r.stack.push(reg);
             },
@@ -425,6 +441,7 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
                 if r.types[a].kind == LoopType.Arguments {
                     let length = find_key(h, "length");
                     if !length.is_string() || !same_text(h, key, length) { return false; }
+                    t.extra += 6;
                     let reg = loop_reg(t, r, t.regs[a]); r.stack.push(reg);
                 } else if r.types[a].object.is_object() && node(h, r.types[a].object.id()).kind == node_kind::Array {
                     if !inline_array_member(t, r, h, r.types[a].object, key) { return false; }
@@ -432,7 +449,7 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
                     if !inline_view_length(t, r, h, r.types[a].object, key) { return false; }
                 } else if !inline_member(t, r, h, r.types[a].object, key) { return false; }
             },
-            GetIndexed => { if !inline_index(t, r, h) { return false; } },
+            GetIndexed => { if !inline_index(t, r, job) { return false; } },
             SetIndexed => { if !inline_element_store(t, r, job) { return false; } },
             SetNamed s => { if !inline_store(t, r, job, h.constants[row.constants + s.k]) { return false; } },
             Dup => { let a = r.stack[r.stack.len - 1]; r.stack.push(a); },
@@ -449,14 +466,14 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
                 };
                 let eq = match h.code.ins[pc + 2] { Binary b => b.op == opcode::StrictEq, _ => false };
                 if !eq || !constant.is_string() { return false; }
-                let s = header(h, constant.sid());
-                var hit = false;
-                if value.kind == LoopType.Number { hit = !s.wide && narrow_run(h, s) == "number"; }
-                else if value.kind == LoopType.Bool { hit = !s.wide && narrow_run(h, s) == "boolean"; }
-                else if value.kind == LoopType.Constant && value.object.is_object() &&
-                    node(h, value.object.id()).kind == node_kind::Object { hit = !s.wide && narrow_run(h, s) == "object"; }
-                else { return false; }
-                if !inline_push(t, r, boolean(hit)) { return false; }
+                let actual: const u8[:] = if value.kind == LoopType.Number { "number" }
+                    else if value.kind == LoopType.Bool { "boolean" }
+                    else if value.kind == LoopType.Constant && value.object.is_object() &&
+                        node(h, value.object.id()).kind == node_kind::Object { "object" }
+                    else { return false; };
+                if !find_key(h, actual).is_string() { return false; }
+                t.extra += 2 * actual.len + 1 + str_len(h, constant);
+                if !inline_push(t, r, boolean(step_name(h, constant, actual))) { return false; }
                 frames[top].pc += 2; t.steps += 2;
             },
             Numeric2 => { if r.types[r.stack[r.stack.len - 1]].kind != LoopType.Number || r.types[r.stack[r.stack.len - 2]].kind != LoopType.Number { return false; } },
@@ -538,6 +555,7 @@ fn fold_invariants(t: NumericTrace&) {
 // value or a closure's environment can never survive an observable write.
 fn resume_inline(job: Job&, cache: LoopCache&, allowance: i64) -> i64 {
     let t .= cache.scratch[0].trace;
+    if t.calls && !allow_call_loop(job) { invalidate_loops(cache); return 0; }
     if allowance < t.steps { return -1; }
     let n, cost = run_numeric_loop(t, job, min(allowance, job.heap.limits.steps - job.steps), job.heap.limits.work - job.heap.work);
     finish_inline(job, cache, allowance, n, cost);

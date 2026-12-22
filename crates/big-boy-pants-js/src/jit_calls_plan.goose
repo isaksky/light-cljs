@@ -15,7 +15,7 @@ enum Type { Any, Literal, Number, Boolean, Constant }
 struct Row { value: source::Value, kind: Type = Type.Any }
 enum Action {
     Literal, Constant, CheckNumber, CheckWord, CheckObject, CheckReference, CheckClosure, FunctionParent, FunctionMember, CheckCall,
-    Capture, Cell, Field, Dictionary, Parent, DefaultParent, Absent, Element, Indexed, Length, Identical, Nullish, Invert, Arithmetic, Compare, IsNumber, IsKind,
+    Capture, Cell, Field, Dictionary, Parent, DefaultParent, Absent, Element, Indexed, Length, Identical, Nullish, Invert, Arithmetic, Compare, IsNumber, IsKind, CheckKind,
 }
 struct Step {
     action: Action, out: i64 = -1, left: i64 = -1, right: i64 = -1,
@@ -25,9 +25,13 @@ let max_rows = 128;
 let max_steps = 192;
 let max_args = 6;
 let max_frames = 6;
+// For a primitive predicate, one input can vary freely. Its live
+// spelling determines both the intern probe and comparison work.
+struct TypeWork { input: u8 = 0, count: u8 = 0 }
 struct Plan {
+    types:  TypeWork   = TypeWork {}, variable_work: i64 = 0,
     rows:   Row[..128] = [], code: Step[..192] = [],
-    result: i64        = -1, cost: i64 = 0, work: i64 = 0, calls: i64 = 0, reads: i64 = 0,
+    result: i64        = -1, cost: i64 = 0, work: i64 = 0, calls: i64 = 0, reads: i64 = 0, dense: bool = false, required_strings: i64 = 0,
 }
 struct Activation {
     callee: i64, receiver: i64, row: source::Function,
@@ -78,9 +82,13 @@ inline fn closure(h: const source::Heap&, v: source::Value, nested: bool = false
         // These predicates have ordinary bytecode definitions. A nested
         // call may follow that definition with an identity guard. Never
         // follow a service stub whose implementation is a host operation.
+        // With finite meters the interpreter's intrinsic may complete in
+        // the Call itself, without entering its bytecode body.
         match h.intrinsics[v.id()] {
             None => {},
-            KeywordOf, SymbolOf, MapOf, HoldsVector, VectorStore, IsCell, CellOf, IsLazy, LazyOf, IsView, ViewOf => { if !nested { return -1; } },
+            KeywordOf, SymbolOf, MapOf, HoldsVector, VectorStore, IsCell, CellOf, IsLazy, LazyOf, IsView, ViewOf => {
+                if !nested || h.limits.work != 0x7fffffffffffffff || h.limits.steps != 0x7fffffffffffffff { return -1; }
+            },
             _ => { return -1; },
         }
     }
@@ -91,6 +99,9 @@ fn push_frame(plan: Plan&, s: State&, h: const source::Heap&, callee: i64, recei
     if fid < 0 || fid >= h.code.functions.len || fid < h.code.cold.len && h.code.cold[fid] != 0 || s.frames.len >= max_frames { return false; }
     let row = h.code.functions[fid];
     if row.asynchronous || row.generator || row.kind >= constructor::BaseClass || row.eval || row.locals + s.slots.len > max_rows { return false; }
+    // A checked frame materializes arguments even on a shallow path.
+    // The native stack reservation covers max_rows virtual operands.
+    if depth + h.code.heights[fid] > max_rows && row.count > 0 && h.code.ops[row.start].code == opcode::NewArguments { return false; }
     if s.frames.len > 0 {
         // The same bytecode can belong to many closures. Check the
         // function ID and the identity of any service binding.
@@ -125,6 +136,10 @@ fn call_member(plan: Plan&, h: const source::Heap&, a: i64, key: source::Value) 
             let pos = prop.count - 1;
             let v = source::shaped_value(h, parent, pos);
             if v.is_accessor() || v.is_hole() { return -1; }
+            // read_field tests lazy closures for the virtual property
+            // 'name'. Its four-byte length matches 'call'. The guarded
+            // shape determines key_count on a non-dictionary closure.
+            if source::lazy_function(h, id) { plan.work += 4; }
             let p = emit(plan, fn_proto, Type.Any, Action.FunctionParent, a, n.function, n.shape);
             plan.reads += 1;
             return emit(plan, v, Type.Any, Action.FunctionMember, p, pos, parent.shape);
@@ -132,6 +147,15 @@ fn call_member(plan: Plan&, h: const source::Heap&, a: i64, key: source::Value) 
         shape = prop.parent;
     }
     return -1;
+}
+
+// Stop recording before a charged numeric read. The fragment builder
+// can still compile the prefix. Recheck these facts in machine code
+// because arrays and prototype links can change after recording.
+fn element(h: const source::Heap&, array: source::Value, index: i64) -> source::Value {
+    let n .= source::node(h, array.id());
+    if n.non_extensible || n.function != 0 || !n.proto().is_hole() { return source::js_hole(); }
+    return source::dense_slot(h, array, index);
 }
 
 // Read through at most two prototype links. A negative lookup requires
@@ -143,15 +167,19 @@ fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Val
     if !receiver.is_object() || receiver.id() >= h.nodes.len { return -1; }
     if source::node(h, receiver.id()).kind == node_kind::Array {
         if narrow(h, name) == "length" {
-            plan.reads += 1;
+            plan.reads += 1; plan.work += 6; // key_is(length)
             return emit(plan, source::number(source::node(h, receiver.id()).length), Type.Number, Action.Length, a);
         }
         let offset = source::number_index(name);
         if offset < 0 || offset >= 4096 { return -1; }
-        let v = source::dense_slot(h, receiver, offset);
+        let v = element(h, receiver, offset);
         if v.is_accessor() || v.is_hole() { return -1; }
+        plan.dense = true;
         plan.reads += 1; return emit(plan, v, Type.Any, Action.Element, a, -1, offset);
     }
+    // Without the application lookup caches, a cold shape or
+    // dictionary walk can charge a variable number of entries.
+    if h.shape_sites_cache.len != source::shape_sites || h.dictionary_sites.len != source::shape_sites { return -1; }
     let key = source::trace_key(h, name);
     if !key.is_string() { return -1; }
     if source::node(h, receiver.id()).kind == node_kind::Closure && narrow(h, key) == "call" {
@@ -255,9 +283,11 @@ fn narrow(h: const source::Heap&, v: source::Value) -> const u8[:] {
     }
     return "";
 }
-// Primitive typeof tests need just the number range or a single tag.
-// Callable proxies and ordinary objects stay on the general path.
-fn type_test(plan: Plan&, h: const source::Heap&, x: i64, name: source::Value) -> i64 {
+// key_named charges the actual spelling plus one. Strict equality
+// charges both strings even when their interned rows are identical.
+// A primitive test can still compare the live tag even when its
+// spelling (and therefore its charge) varies across calls.
+fn primitive_test(plan: Plan&, h: const source::Heap&, x: i64, name: source::Value) -> i64 {
     let key = narrow(h, name);
     let v = plan.rows[x].value;
     if key == "number" { return emit(plan, source::boolean(v.is_number()), Type.Boolean, Action.IsNumber, x); }
@@ -269,6 +299,52 @@ fn type_test(plan: Plan&, h: const source::Heap&, x: i64, name: source::Value) -
     else if key == "bigint" { kind = high_word::BigInt; }
     else { return -1; }
     return emit(plan, source::boolean((v.word >> 32) == (kind as u64)), Type.Boolean, Action.IsKind, x, -1, kind);
+}
+
+fn spelling_work(h: const source::Heap&, v: source::Value) -> i64 {
+    if v.is_hole() || v.is_accessor() || v.is_object() && (v.id() >= h.nodes.len || source::node(h, v.id()).kind == node_kind::Proxy) { return -1; }
+    return 2 * source::type_spelling(h, v).len;
+}
+fn type_test(plan: Plan&, h: const source::Heap&, x: i64, name: source::Value, inputs: i64) -> i64 {
+    if !name.is_string() { return -1; }
+    let v = plan.rows[x].value;
+    // Only entry inputs are available for preflight. Computed values
+    // and tests of another input use the guarded, fixed charge below.
+    if x >= 2 && x < inputs && (plan.types.count == 0 || plan.types.input == x) {
+        let extra = spelling_work(h, v);
+        if extra < 0 { return -1; }
+        let result = primitive_test(plan, h, x, name);
+        if result >= 0 {
+            if plan.types.count == 0 {
+                for spelling in source::TYPE_NAMES {
+                    let k = source::find_key(h, spelling.text);
+                    if !k.is_string() { return -1; }
+                    plan.required_strings = max(plan.required_strings, (k.sid() as i64) + 1);
+                }
+                plan.types.input = x as u8;
+            }
+            plan.types.count += 1; plan.variable_work += extra;
+            plan.work += extra + 1 + source::str_len(h, name);
+            return result;
+        }
+    }
+    if v.is_number() { if !numeric(plan, x) { return -1; } }
+    else if v.is_object() {
+        let kind = source::node(h, v.id()).kind;
+        if kind == node_kind::Proxy { return -1; }
+        plan.code.push(Step { action: Action.CheckReference, left: x, index: kind });
+    } else {
+        if v.is_hole() || v.is_accessor() { return -1; }
+        plan.code.push(Step { action: Action.CheckKind, left: x, index: (v.word >> 32) as i64 });
+    }
+    let actual = source::type_spelling(h, v);
+    // The intern table is weak above the realm floor. A later
+    // collection must not turn a charged hit into an allocation.
+    let key = source::find_key(h, actual);
+    if !key.is_string() { return -1; }
+    plan.required_strings = max(plan.required_strings, (key.sid() as i64) + 1);
+    plan.work += 2 * actual.len + 1 + source::str_len(h, name);
+    return literal(plan, source::boolean(actual == narrow(h, name)));
 }
 // No interpreter state changes while recording. Validated operand depths
 // also bound all pops, even across an inlined invocation.
@@ -323,7 +399,8 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                 // The application realm installs these three global data
                 // properties as non-writable and non-configurable. A global
                 // lexical declaration over any of them is rejected.
-                if h.global != source::object(source::global_row()) { return false; }
+                if h.shape_sites_cache.len != source::shape_sites || h.dictionary_sites.len != source::shape_sites ||
+                    h.global != source::object(source::global_row()) { return false; }
                 let name = narrow(h, h.constants[f.constants + a]);
                 if name == "undefined" { s.stack.push(s.missing); }
                 else if name == "NaN" { s.stack.push(literal(plan, source::number(0.0 / 0.0))); }
@@ -350,6 +427,7 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                     if pc + 1 >= f.start + f.count { return false; }
                     let next = h.code.ops[pc + 1];
                     if next.code != opcode::GetField || narrow(h, h.constants[f.constants + next.arg]) != "length" { return false; }
+                    plan.work += 6; // read_arguments tests length
                     s.stack.push(literal(plan, source::number(frame.count)));
                     s.frames[top].pc += 1; plan.cost += 1;
                 } else { s.stack.push(s.slots[frame.base + a]); }
@@ -362,7 +440,7 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                 if pc + 2 >= f.start + f.count { return false; }
                 let next = h.code.ops[pc + 1];
                 if next.code != opcode::Const || h.code.ops[pc + 2].code != opcode::StrictEq { return false; }
-                let n = type_test(plan, h, s.stack.pop(), h.constants[f.constants + next.arg]);
+                let n = type_test(plan, h, s.stack.pop(), h.constants[f.constants + next.arg], s.missing);
                 if n < 0 { return false; }
                 s.stack.push(n); s.frames[top].pc += 2; plan.cost += 2;
             },
@@ -399,9 +477,10 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                     let v = plan.rows[object].value;
                     let offset = source::number_index(name);
                     if !v.is_object() || v.id() >= h.nodes.len || offset < 0 || offset > 2147483647 { return false; }
-                    let value = source::dense_slot(h, v, offset);
+                    let value = element(h, v, offset);
                     if value.is_hole() || value.is_accessor() { return false; }
                     plan.reads += 1;
+                    plan.dense = true;
                     s.stack.push(emit(plan, value, Type.Any, Action.Indexed, object, index));
                     continue;
                 }

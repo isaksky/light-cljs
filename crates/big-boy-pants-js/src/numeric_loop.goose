@@ -25,6 +25,7 @@ struct LoopWrite { slot: i64, reg: i64 }
 struct LoopMember { owner: i64, slot: i64, initial: i64, reg: i64 }
 struct LoopEntry { value: f64, cost: i64 = 0 }
 struct NumericTrace {
+    calls:   bool             = false,
     steps:   i64              = 0, extra: i64 = 0, committed: i64 = 0,
     reads:   LoopRead[..128]  = [], writes: LoopWrite[..128] = [],
     cycles:  LoopWrite[..128] = [], code: LoopIns[..128] = [],
@@ -35,7 +36,7 @@ struct NumericTrace {
 root struct LoopCache {
     header:         i64            = -1, base: i64 = -1, visited: bool = false,
     inline_ready:   bool           = false, active: bool = false, scratch: LoopScratch[>..] = [],
-    fields:         FieldSite[>..] = [], fields_reclaims: i64 = 0,
+    fields:         FieldSite[>..] = [], realm: i64 = -1, reclaims: i64 = 0,
     native_enabled: bool           = false, native_attempted: bool = false, native_page: i64 = -1,
     // A successful trace is a hint about the *code* only. At a later
     // entry, including in another closure, record using the current
@@ -56,7 +57,7 @@ fn prepare_loop(cache: LoopCache&) {
     cache.active = false; cache.native_attempted = false; cache.native_page = -1;
     if cache.scratch.len == 0 { cache.scratch.push(LoopScratch {}); return; }
     let t .= cache.scratch[0].trace;
-    t.steps = 0; t.extra = 0; t.committed = 0;
+    t.calls = false; t.steps = 0; t.extra = 0; t.committed = 0;
     t.reads.clear(); t.writes.clear(); t.cycles.clear(); t.code.clear();
     t.regs.clear(); t.data.clear(); t.members.clear();
     t.output = -1; t.append_reg = 0; t.append_if = -1; t.output_index = -1;
@@ -369,7 +370,7 @@ fn start_inline(cache: LoopCache&, job: Job&, lb: i64, f: const Function&, heade
     prepare_loop(cache);
     let plan .= cache.scratch[0].trace;
     if !record_calls(plan, cache.scratch[0].recorder, job, lb, f, header) { return false; }
-    fold_invariants(plan);
+    plan.calls = true; fold_invariants(plan);
     cache.entries[header & (cache.entries.len - 1)] = header;
     cache.header = header; cache.base = lb; cache.visited = true;
     cache.inline_ready = true;

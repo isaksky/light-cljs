@@ -5,6 +5,7 @@ import .vm;
 import .source_vm;
 import .export_schema;
 import .jit;
+import .js_lower;
 
 // (f, x) => f(x) with x => x + 3 and 8. The caller spends four work
 // units on entry and three instructions reaching the callee. Give the
@@ -60,5 +61,201 @@ fn main() {
     }
     boundaries(code, cache);
     assert(cache.call_hits == (if enabled { 1 } else { 0 }));
+    probes(enabled, cache.fragments_enabled);
     jit::close(cache);
+}
+
+// Feed actual frontend output to the application dispatcher. Warm only
+// the requested tier. An unopened cache runs the same bytecode portably.
+struct Observation {
+    traced: bool, work: i64, steps: i64, fault: source::Fault, function: i64, pc: i64, result: source::Value, hit: bool, hits: i64,
+}
+fn observe(code: source::Code&, native: bool, fragments: bool, limits: source::Limits, slice: i64 = 512, cached: bool = true) -> Observation {
+    var heap = source::Heap { code: code };
+    assert(source::initialize(heap));
+    if cached {
+        heap.shape_sites_cache.resize(source::shape_sites, source::ShapeSite {});
+        heap.dictionary_sites.resize(source::shape_sites, 0);
+    }
+    var job = source::Job { heap: heap, inline_calls: true };
+    assert(source::start(job, source::closure(heap, 0, []), []));
+    heap.work = 0; heap.limits = limits;
+    var loops = source::LoopCache {};
+    var cache = jit::Cache {};
+    if native {
+        jit::open(cache);
+        cache.report = false; cache.call_spare = 1048576;
+        if fragments { cache.sites.resize(source::fragment_sites, source::fragment_warmup); }
+        else { cache.route.resize(jit::route_count, source::hot_call); }
+    }
+    defer { jit::close(cache); }
+    var outcome = tiny::Outcome.Yielded;
+    for _ in 512 {
+        let before = job.steps;
+        outcome = source::run_application(job, slice, loops, cache);
+        assert(job.steps - before <= slice && heap.work <= limits.work && job.steps <= limits.steps);
+        if outcome != tiny::Outcome.Yielded { break; }
+    }
+    assert(outcome == tiny::Outcome.Complete || outcome == tiny::Outcome.Failed);
+    assert(heap.work <= limits.work && job.steps <= limits.steps);
+    let hit = if fragments { cache.fragment_hits != 0 } else { cache.call_hits != 0 };
+    var traced = false;
+    for header in loops.entries { if header >= 0 { traced = true; } }
+    return Observation { traced: traced, work: heap.work, steps: job.steps, fault: job.fault, function: job.fault_function, pc: job.fault_pc, result: job.result, hit: hit, hits: if fragments { cache.fragment_hits } else { cache.call_hits } };
+}
+
+fn parity(code: source::Code&, fragments: bool, limits: source::Limits, fault: source::Fault, slice: i64 = 512, cached: bool = true) -> bool {
+    let a = observe(code, false, fragments, limits, slice, cached);
+    let b = observe(code, true, fragments, limits, slice, cached);
+    assert(a.fault == fault && b.fault == fault && a.function == b.function && a.pc == b.pc);
+    assert(a.work == b.work && a.steps == b.steps && a.result == b.result);
+    return b.hit;
+}
+
+fn example(script: const u8[:], hit: bool, fragments: bool = false, minimum: i64 = 1) {
+    var tree = js::Tree { inherited_strict: true };
+    var data: u8[>..] = [];
+    assert(js::compile(tree, script, data));
+    var code = source::Code {};
+    assert(source::load_bytes(code, data));
+    let full = observe(code, false, fragments, source::Limits {});
+    let exact = parity(code, fragments, source::Limits { work: full.work, steps: full.steps }, source::Fault.None);
+    if hit { assert(exact); }
+    let unlimited = source::Limits { work: 0x7fffffffffffffff, steps: 0x7fffffffffffffff };
+    let hot = parity(code, fragments, unlimited, source::Fault.None);
+    if hit {
+        assert(hot);
+        if minimum > 1 { assert(observe(code, true, fragments, unlimited).hits >= minimum); }
+    }
+    parity(code, fragments, source::Limits {}, source::Fault.None, 3);
+    parity(code, fragments, source::Limits {}, source::Fault.None, 512, false);
+    // Cut inside the property probe or comparison and after native return.
+    for cut in 0..full.work {
+        parity(code, fragments, source::Limits { work: cut }, source::Fault.WorkLimit);
+    }
+    parity(code, fragments, source::Limits { steps: full.steps - 1 }, source::Fault.InstructionLimit);
+}
+// Numeric call recording also runs with an unopened native cache.
+fn loop_probe(script: const u8[:], expected: bool) {
+    var tree = js::Tree { inherited_strict: true };
+    var data: u8[>..] = [];
+    var code = source::Code {};
+    assert(js::compile(tree, script, data) && source::load_bytes(code, data));
+    let a = observe(code, false, false, source::Limits {}, 4096);
+    let b = observe(code, false, false, source::Limits { work: 0x7fffffffffffffff, steps: 0x7fffffffffffffff }, 4096);
+    assert(a.fault == source::Fault.None && b.fault == a.fault && b.result == a.result);
+    if a.traced || b.traced != expected || a.work != b.work || a.steps != b.steps {
+        print(script, " finite=", a.work, "/", a.steps, " trace=", a.traced, " unlimited=", b.work, "/", b.steps, " trace=", b.traced);
+        abort("numeric call-loop metering mismatch");
+    }
+}
+// Reuse both dispatcher caches at the same PC and shape number with
+// different slot order. A stale position would give 33 instead of 44.
+fn realm_read(script: const u8[:], loops: source::LoopCache&, cache: jit::Cache&) -> source::Value {
+    var tree = js::Tree { inherited_strict: true };
+    var data: u8[>..] = [];
+    var code = source::Code {};
+    assert(js::compile(tree, script, data) && source::load_bytes(code, data));
+    var h = source::Heap { code: code };
+    assert(source::initialize(h));
+    h.shape_sites_cache.resize(source::shape_sites, source::ShapeSite {});
+    h.dictionary_sites.resize(source::shape_sites, 0);
+    var job = source::Job { heap: h, inline_calls: true };
+    assert(source::start(job, source::closure(h, 0, []), []));
+    assert(source::run_application(job, 512, loops, cache) == tiny::Outcome.Complete);
+    return job.result;
+}
+fn probes(calls: bool, fragments: bool) {
+    var loops = source::LoopCache {};
+    var cache = jit::Cache {};
+    assert(realm_read("({a:11,b:22}).a", loops, cache) == source::number(11));
+    assert(realm_read("({b:33,a:44}).a", loops, cache) == source::number(44));
+    switch_limits(calls, false);
+    switch_limits(calls, true);
+    switch_limits(calls, false, true);
+    // Reuse the same read site after a guard stops matching.
+    example("((f)=>f([3])+f(Object.seal([4]))+f(Object.setPrototypeOf([5],null)))(a=>a[0])", calls);
+    example("((f)=>{let n=0,a=[4]; f(a); Object.defineProperty(a,0,{get(){return ++n}}); return f(a)+n})(a=>a[0])", calls);
+    example("((f)=>f([1])+f(Object.setPrototypeOf([,],{0:2})))(a=>a[0])", calls);
+    // Keep a profitable prefix before a charged lookup.
+    example("((a,i)=>{let j=i+1;let k=j+1;return a[k]+1})(Object.freeze([1,2,3]),0)", fragments, true);
+    example("((f)=>f(3)+f(true)+f(null)+f(undefined)+f({})+f(f))(x=>typeof x==='string' || typeof x==='number')", fragments, true);
+    example("((f)=>f(3)+f(true)+f(null)+f(undefined)+f({})+f(f))(x=>typeof x==='number')", calls, false, 6);
+    example("((f)=>f([1])+f([true])+f([undefined]))(a=>typeof a[0]==='number')", calls);
+    example("((f)=>f(1)+f(new Proxy(function(){},{})))(x=>typeof x==='number')", calls);
+    loop_probe("(a=>{let i=0,s=0;while(i<12){s+=a[0]+a.length;i++}return s})([3])", true);
+    loop_probe("(a=>{let i=0,s=0;while(i<12){s+=a[0]+a.length;i++}return s})(Object.seal([3]))", false);
+    loop_probe("(f=>{let i=0,s=0;while(i<12){s+=f.call(null,i);i++}return s})(function(x){return arguments.length+x})", true);
+    example("(x => typeof x === 'number')(3)", calls);
+    example("((f) => f(3) === f(undefined))(x => typeof x === 'number')", calls);
+    example("(function(x){ return arguments.length })(4)", calls);
+    example("((f,x) => f.call(null,x))(x => x + 1, 2)", calls);
+    example("((a,i) => a[i] + a.length + 1)([3],0)", calls);
+    example("((a,i) => a[i] + a.length + 1)([3],0)", fragments, true);
+    example("((f,x) => f(x)+f(x)+1)(x => typeof x === 'number',3)", fragments, true);
+    example("((a,i) => a[i])(Object.seal([3]),0)", false);
+    example("((a,i) => a[i] + a.length + 1)(Object.setPrototypeOf([3],null),0)", false, true);
+    // An array iterator's cursor costs one more than the fused steps.
+    example("(()=>{ let v=0; for (let x of [1,2]) v+=x; return v; })()", false);
+    example("((f,x)=>f(x)+f(x))(x=>typeof x === 'string',3)", calls);
+    example("((f,x)=>f(x)+f(x))(x=>x['prop'],{prop:2})", calls);
+    example("((f,x)=>f(x)+f(x))(x=>x['0'],[3])", false);
+    example("((a,i)=>a[i]+a.length+1)(Object.freeze([3]),0)", false, true);
+    example("((f,x)=>{try{return f(x)}catch(e){return 3}})(x=>{throw x},2)", false);
+    // The untaken call makes the frame checked at 305 slots, so the
+    // interpreter must allocate the strict arguments object there.
+    var script: u8[>..] = [];
+    script.append("(function(x){if(x)return arguments.length;return x(");
+    for _ in 350 { script.append("0,"); }
+    script.append("0);})(true)");
+    var tree = js::Tree { inherited_strict: true };
+    var data: u8[>..] = [];
+    var code = source::Code {};
+    assert(js::compile(tree, script, data) && source::load_bytes(code, data));
+    parity(code, false, source::Limits { stack: 305 }, source::Fault.None);
+    parity(code, false, source::Limits { frames: 1 }, source::Fault.StackLimit);
+    parity(code, false, source::Limits { stack: 2 }, source::Fault.StackLimit);
+}
+// A cache can be reused after a host changes the limits between
+// slices, including when a numeric call trace is suspended.
+fn switch_limits(native: bool, steps: bool, single_step: bool = false) {
+    var tree = js::Tree { inherited_strict: true };
+    var data: u8[>..] = [];
+    var code = source::Code {};
+    assert(js::compile(tree, "(f=>{let i=0,s=0;while(i<2000){s+=f.call(null,i);i++}return s})(function(x){return arguments.length+x})", data));
+    assert(source::load_bytes(code, data));
+    var heap = source::Heap { code: code };
+    assert(source::initialize(heap));
+    heap.shape_sites_cache.resize(source::shape_sites, source::ShapeSite {});
+    heap.dictionary_sites.resize(source::shape_sites, 0);
+    var job = source::Job { heap: heap, inline_calls: true };
+    assert(source::start(job, source::closure(heap, 0, []), []));
+    heap.work = 0;
+    heap.limits.steps = 0x7fffffffffffffff; heap.limits.work = 0x7fffffffffffffff;
+    var loops = source::LoopCache { native_enabled: native };
+    var cache = jit::Cache {};
+    if native {
+        jit::open(cache); cache.report = false; cache.call_spare = 1048576;
+        cache.route.resize(jit::route_count, source::hot_call);
+    }
+    defer { jit::close(cache); }
+    assert(source::run_application(job, 8192, loops, cache) == tiny::Outcome.Yielded);
+    assert(loops.inline_ready && loops.scratch[0].trace.calls && loops.scratch[0].trace.committed >= 4096);
+    if native { assert(cache.functions.len > 0); }
+    if single_step {
+        let before = job.steps;
+        assert(source::run_application(job, 1, loops, cache) == tiny::Outcome.Yielded);
+        assert(job.steps == before + 1 && !loops.inline_ready);
+        return;
+    }
+    if steps { heap.limits.steps = job.steps + 513; }
+    else { heap.limits.work = heap.work + 513; }
+    let expected = observe(code, false, false, heap.limits, 8192);
+    assert(!jit::advance(cache, loops, job, 1048576));
+    assert(source::run_application(job, 8192, loops, cache) == tiny::Outcome.Failed);
+    assert(!loops.inline_ready && cache.functions.len == 0);
+    assert(job.fault == (if steps { source::Fault.InstructionLimit } else { source::Fault.WorkLimit }));
+    assert(heap.work <= heap.limits.work && job.steps <= heap.limits.steps);
+    assert(job.fault == expected.fault && job.fault_function == expected.function && job.fault_pc == expected.pc);
+    assert(job.steps == expected.steps && heap.work == expected.work);
 }
