@@ -1,0 +1,178 @@
+import std;
+import .source_vm;
+import .compiler_intrinsics;
+import .realm;
+import .array_callbacks;
+import .regexp_object;
+
+namespace source;
+
+struct TrieKeys {
+    example: Value = Value.Empty, capacity: Value = Value.Empty, count: Value = Value.Empty,
+    bitmap:  Value = Value.Empty, array: Value = Value.Empty, edit: Value = Value.Empty,
+    dead:    Value = Value.Empty, persistent: Value = Value.Empty, old: Value = Value.Empty,
+    entry:   Value = Value.Empty,
+}
+fn trie_keys(h: Heap&, t: Value) -> TrieKeys {
+    return TrieKeys {
+        example: binding(h, t, "bitmapExample"), capacity: key_named(h, "capacity"),
+        count:   key_named(h, "count"), bitmap: key_named(h, "bitmap"),
+        array:   key_named(h, "array"), edit: key_named(h, "edit"),
+        dead:    key_named(h, "dead"), persistent: key_named(h, "persistent"),
+        old:     key_named(h, "old"), entry: key_named(h, "entry"),
+    };
+}
+
+// The hash trie has two routing node kinds. Both use the shape of the
+// exact same bitmapNode literal, captured before the application starts.
+// The shape belongs to the boot image and its field order is checked here.
+fn trie_layout(h: Heap&) -> u32 {
+    let k .= h.intrinsic_keys; let t .= k.trie;
+    if !t.example.is_object() { return 0; }
+    let n .= node(h, t.example.id());
+    if n.kind != node_kind::Object || n.key_count != 5 || n.initialized || n.shape == 0 { return 0; }
+    for key, i in [k.hashing.entry_kind, k.slots, t.edit, t.capacity, t.count] {
+        let p = find_own(h, t.example.id(), key);
+        if !p.found || p.index != i || p.attrs != attrs_data() || p.value.is_accessor() { return 0; }
+    }
+    return n.shape;
+}
+
+struct TrieLevel {
+    kind: Value, slots: Value, index: i64, count: Value, capacity: Value,
+}
+struct ReplaceLeaf {
+    slot: Value = Value.Empty, key: Value = Value.Empty, hash: Value = Value.Empty,
+    old:  i64   = -1, result: i64 = -1, new_key: i64 = -1, new_hash: i64 = -1,
+}
+fn trie_field(job: Job&, obj: Value, key: Value) -> i64 {
+    let h .= job.heap;
+    if !obj.is_object() || node(h, obj.id()).kind != node_kind::Object || !writable(job, obj.id()) { return -1; }
+    let p = find_own(h, obj.id(), key);
+    return if p.found && !p.value.is_accessor() && p.attrs & attr_writable() != 0 { p.index } else { -1 };
+}
+fn matching_leaf(job: Job&, leaf: ReplaceLeaf&, slot: Value, entry: Value, result: Value) -> bool {
+    let h .= job.heap; let k .= h.intrinsic_keys; let t .= k.trie;
+    if slot == entry || slot == result || entry == result { return false; }
+    let incoming = data_slot(h, entry, k.key); let stored = data_slot(h, slot, k.key);
+    // Only hashKeyTest's first comparison. Equality dispatch, collisions
+    // and a split that might rehash keys all stay in JavaScript.
+    if stored.is_hole() || incoming.is_hole() || !equal(h, incoming, stored) { return false; }
+    let hash = data_slot(h, slot, k.vectors.hash);
+    if hash.is_hole() { return false; }
+    leaf.slot = slot; leaf.key = stored; leaf.hash = hash;
+    leaf.old = trie_field(job, result, t.old);
+    leaf.result = trie_field(job, result, t.entry);
+    leaf.new_key = trie_field(job, entry, k.key);
+    leaf.new_hash = trie_field(job, entry, k.vectors.hash);
+    return leaf.old >= 0 && leaf.result >= 0 && leaf.new_key >= 0 && leaf.new_hash >= 0;
+}
+
+fn copied_level(h: Heap&, p: const TrieLevel&, shape: u32, edit: Value, item: Value) -> Value {
+    var items: Value[32] = [Value.Empty; 32];
+    var n = p.index + 1;
+    if p.slots.is_object() {
+        let a .= node(h, p.slots.id());
+        n = max(n, a.length);
+        let live = min(a.length, a.count);
+        for i in live { items[i] = slot(h, a.start + i); }
+    }
+    items[p.index] = item;
+    let slots = new_array(h, items[0..n]);
+    if h.fault != Fault.None { return Value.Undefined; }
+    let start = add_values(h, [edit, p.capacity, p.count]);
+    if start < 0 { return Value.Undefined; }
+    return allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 5, key_capacity: 3, shape: shape, slots: [p.kind, slots] });
+}
+
+// The plain Array#slice in hashNodeAssoc must have its ordinary constructor
+// and species, and preserve holes without running a getter on a prototype.
+fn ordinary_routing_slots(h: Heap&, a: Value) -> bool {
+    if !a.is_object() { return false; }
+    let n .= node(h, a.id()); let k .= h.intrinsic_keys;
+    return n.kind == node_kind::Array && !n.initialized && n.proto.is_hole() && n.length <= 32 &&
+        data_slot(h, a, k.registry.ctor) == object(array_constructor_row()) &&
+        builtin_slot(h, data_slot(h, a, k.imports.slice), Builtin.ArrayPrototypeSlice);
+}
+
+// Plan the complete copy before publishing anything to result or entry.
+// Shared nodes can be copied once in either a persistent or transient
+// update. A node already owned by the transient has different aliasing
+// rules and stays on the original path.
+fn trie_assoc(job: Job&, args: const Value[:]) -> Value {
+    if args.len < 6 || args.len > 7 || args.len == 7 && !args[6].is_undefined() && args[6] != boolean(true) ||
+       !args[2].is_number() || !args[3].is_object() { return Value.Empty; }
+    let h .= job.heap; let k .= h.intrinsic_keys; let t .= k.trie;
+    if k.routing_shape == 0 || !clean_indices(h) { return Value.Empty; }
+    var shift = number_index(args[1]); let hash = to_uint32(args[2].num());
+    let edit = args[4]; let entry = args[3]; let result = args[5];
+    let mutable = edit.is_object();
+    if mutable {
+        if !data_slot(h, edit, t.persistent).is_undefined() { return Value.Empty; }
+    } else if !edit.is_null() && !edit.is_undefined() { return Value.Empty; }
+    var current = args[0];
+    var leaf = ReplaceLeaf {};
+    var levels: TrieLevel[..7] = [];
+    if current.is_object() && !intrinsic_species(h) { return Value.Empty; }
+    loop {
+        if shift < 0 || shift > 30 || levels.len >= 7 { return Value.Empty; }
+        let index = (hash >> shift) & 31;
+        if current.is_null() || current.is_undefined() {
+            if lexical_entry(job, k.registry.array).found || data_slot(h, h.global, k.registry.array) != object(array_constructor_row()) { return Value.Empty; }
+            levels.push(TrieLevel { kind: t.bitmap, slots: Value.Null, index: index, count: number(1), capacity: number(if mutable { 4 } else { 1 }) });
+            break;
+        }
+        let kind = data_slot(h, current, k.hashing.entry_kind);
+        let array = kind.is_string() && same_text(h, kind, t.array);
+        if !array && !(kind.is_string() && same_text(h, kind, t.bitmap)) { return Value.Empty; }
+        let slots = data_slot(h, current, k.slots);
+        if !ordinary_routing_slots(h, slots) { return Value.Empty; }
+        if mutable {
+            let owner = data_slot(h, current, t.edit);
+            if owner.is_hole() || owner == edit { return Value.Empty; }
+        }
+        let n = number_index(data_slot(h, current, t.count));
+        if n < 0 || n > 32 { return Value.Empty; }
+        let slot = dense_slot(h, slots, index);
+        let empty = slot.is_hole() || slot.is_null() || slot.is_undefined();
+        if array {
+            levels.push(TrieLevel { kind: kind, slots: slots, index: index, count: number(if empty { n + 1 } else { n }), capacity: number(0) });
+        } else {
+            let capacity = number_index(data_slot(h, current, t.capacity));
+            if capacity < 0 || capacity > 64 { return Value.Empty; }
+            if empty {
+                if n >= 16 && (!mutable || n >= capacity) { return Value.Empty; }
+                let next = if mutable && n >= capacity { n + 4 } else { n + 1 };
+                levels.push(TrieLevel { kind: kind, slots: slots, index: index, count: number(n + 1), capacity: number(next) });
+                break;
+            }
+            levels.push(TrieLevel { kind: kind, slots: slots, index: index, count: number(n), capacity: number(if mutable { n + 1 } else { capacity }) });
+            let child = data_slot(h, slot, k.hashing.entry_kind);
+            if child.is_undefined() {
+                if mutable {
+                    let dead = data_slot(h, edit, t.dead);
+                    if dead.is_hole() || truthy(h, dead) { return Value.Empty; }
+                }
+                if !matching_leaf(job, leaf, slot, entry, result) { return Value.Empty; }
+                break;
+            }
+            if !child.is_string() { return Value.Empty; }
+        }
+        current = if empty { Value.Null } else { slot };
+        shift += 5;
+    }
+    if h.fault != Fault.None || !nodes_fit(h, 2 * levels.len) || !values_fit(h, 35 * levels.len) { return Value.Empty; }
+    var i = levels.len; var value = entry;
+    while i > 0 {
+        i -= 1;
+        value = copied_level(h, levels[i], k.routing_shape, edit, value);
+        if h.fault != Fault.None { return Value.Undefined; }
+    }
+    if leaf.slot.is_object() {
+        write_own(h, result.id(), leaf.old, leaf.slot);
+        write_own(h, entry.id(), leaf.new_key, leaf.key);
+        write_own(h, entry.id(), leaf.new_hash, leaf.hash);
+        write_own(h, result.id(), leaf.result, entry);
+    }
+    return value;
+}

@@ -681,3 +681,199 @@ fn missing_protocol_checks_reread_dispatch_slots_and_map_size() {
         "visible,1,false,7,ab,107",
     );
 }
+
+#[test]
+fn reset_validates_before_replacing_state_and_notifying_watches() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core,
+            log = [],
+            a = c.atom(1);
+        for (let i = 0; i < 30; i++) c.reset(a, i);
+        const events = [];
+        a.validator = (v) => {
+            events.push("v" + v);
+            return v > 0;
+        };
+        c.addWatch(a, "w", (k, ref, old, v) => events.push(k + old + "-" + v));
+        c.reset(a, 80);
+        try {
+            c.reset(a, -1);
+        } catch (_) {
+            events.push("caught");
+        }
+        c.removeWatch(a, "w");
+        a.validator = null;
+        let state = 30;
+        Object.defineProperty(a, "state", {
+            get() {
+                events.push("read");
+                return state;
+            },
+            set(x) {
+                events.push("write");
+                state = x;
+            },
+        });
+        log.push(c.reset(a, 33), state, events.join("/"));
+        return log.join();
+        "#,
+        "33,33,v80/w29-80/v-1/caught/read/write",
+    );
+}
+
+#[test]
+fn vector_reads_truncate_fractional_indices_and_honor_metadata_methods() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core;
+        rt.setDeclarationDemand(() => {}, new Set());
+        const v = rt.vectorFromArray(Array.from({ length: 70 }, (_, i) => i + 101)),
+            log = [];
+        for (let i = 0; i < 80; i++) c.nth(v, i % 70);
+        log.push(
+            c.nth(v, 1.75),
+            c.nth(v, 31.9),
+            c.nth(v, 32.12),
+            c.nth(v, 69.3),
+            c.nth(v, 70.1, 73),
+        );
+        let n = 0;
+        Object.defineProperty(v, "tail$LKEY", {
+            get() {
+                n++;
+                return [6, 7];
+            },
+        });
+        log.push(c.nth(v, 1), c.nth(v, 65), n);
+        const name = "cljs$core$IMeta$_meta$arity$1$LKEY";
+        Object.defineProperty(v, "meta$LKEY", {
+            get() {
+                n++;
+                return 4;
+            },
+        });
+        log.push(c.meta(v), n);
+        v[name] = function (self) {
+            return this === self ? 88 : 3;
+        };
+        log.push(c.meta(v), n);
+        return log.join();
+        "#,
+        "102,132,133,170,73,102,7,2,4,3,88,3",
+    );
+}
+
+#[test]
+fn hash_routes_preserve_old_maps_and_observe_slot_and_count_getters() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core,
+            log = [],
+            old = [];
+        rt.setDeclarationDemand(() => {}, new Set());
+        let map = rt.mapFromArray([], "hash-map");
+        for (let i = 0; i < 160; i++) {
+            if (!(i % 31)) old.push(map);
+            map = c.assoc(map, i, i + 1);
+        }
+        const initial = map;
+        for (let i = 0; i < 160; i++) map = c.assoc(map, i, -i);
+        log.push(
+            old.map((m) => c.count(m)).join("/"),
+            c.count(map),
+            c.get(initial, 100),
+            c.get(map, 100),
+        );
+        let slices = 0,
+            reads = 0;
+        const r = map.root$LKEY,
+            a = r.slots;
+        Object.defineProperty(a, "slice", {
+            configurable: true,
+            get() {
+                slices++;
+                return Array.prototype.slice;
+            },
+        });
+        const updated = c.assoc(map, 17, 701);
+        log.push(slices, c.get(updated, 17), c.get(map, 17));
+        delete a.slice;
+        const n = r.count;
+        Object.defineProperty(r, "count", {
+            configurable: true,
+            get() {
+                reads++;
+                return n;
+            },
+        });
+        const after = c.assoc(map, "extra", 7);
+        log.push(reads, c.get(after, "extra"), c.get(map, "extra", 8));
+        return log.join();
+        "#,
+        "0/31/62/93/124/155,160,101,-100,1,701,-17,1,7,8",
+    );
+}
+
+#[test]
+fn a_realized_lazy_sequence_rereads_its_result_when_accessed() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        const c = rt.core;
+        let calls = 0;
+        const log = [];
+        const seq = c.mapSeq(
+            (x) => {
+                calls++;
+                return x + 2;
+            },
+            rt.vectorFromArray([3, 4, 5]),
+        );
+        log.push(c.first(seq), c.first(seq), calls);
+        const v = seq.s$LKEY;
+        Object.defineProperty(seq, "s$LKEY", {
+            get() {
+                calls++;
+                return v;
+            },
+        });
+        log.push(c.first(seq), calls);
+        return log.join();
+        "#,
+        "5,5,1,5,2",
+    );
+}
+
+#[test]
+fn unsigned_conversion_truncates_before_reducing_modulo_32_bits() {
+    let evaluator = Evaluator::new(Default::default()).unwrap();
+    check(
+        &evaluator,
+        r#"
+        return [
+            -0.1,
+            -2.9,
+            -4294967297,
+            4294967295,
+            4294967296,
+            2 ** 53 - 1,
+            -(2 ** 53) + 1,
+            2 ** 53,
+            NaN,
+            Infinity,
+            -Infinity,
+        ]
+            .map((x) => x >>> 0)
+            .join();
+        "#,
+        "0,4294967294,4294967295,4294967295,0,4294967295,1,0,0,0,0",
+    );
+}
