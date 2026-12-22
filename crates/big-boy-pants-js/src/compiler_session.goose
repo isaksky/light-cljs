@@ -285,7 +285,7 @@ fn scope(job: source::Job&, prefix: const u8[:], next: i64) { job.gensym_prefix.
 // gensym_next is 1 there, 0 (faulting) without one.
 fn helper_next(prefix: const u8[:]) -> i64 { return if prefix.len > 0 { 1 } else { 0 }; }
 // Preparation runs before admission. One thread holds the immutable base.
-// Each request's private heap lives only until prepare_definition returns. It cannot invoke compiler callbacks: those remain body effects in
+// Each request runs in a pristine realm. Compiler callbacks remain body effects in
 // private resumable jobs. It may compile at run time (light-cljs-863): eval
 // code joins `code` above the image, and the definition snapshot carries
 // it. A failure's ERROR line goes to report.
@@ -304,51 +304,70 @@ fn initialize(id: i64, code: source::Code&, heap: source::Heap&, callee: source:
     var report: u8[>..] = []; let value, ok = initialize(id, code, heap, callee, args, protected, report, prefix, next); if !ok { print(report); flush_stdout(); } return value, ok;
 }
 // The prepared definition snapshot, or the ERROR line that refused it.
-struct Preparation { ok: bool = false, image: snapshot::Snapshot = snapshot::Snapshot {}, report: u8[] = [], gensym_next: i64 = 0 }
+struct Preparation { ok: bool = false, rows: snapshot::Delta = snapshot::Delta {}, image_rows: i64[4] = [0; 4], report: u8[] = [], gensym_next: i64 = 0 }
 struct PrepareRequest { id: i64, key: i64 = 0, identity: i64 = 0, checkpoint: i64 = 0, prefix: u8[] = [], first: i64 = 0 }
-thread_fn preparer(base: snapshot::Snapshot, directory: u8[]) {
+thread_fn preparer(base: snapshot::Snapshot, directory: u8[], services: i64[2], check: bool) {
+    let cap = if realm_share < 0 { worker_table_bytes() } else { min(realm_share, worker_table_bytes()) };
+    while prepare_batch(base, directory, services, check, cap) {}
+}
+// A successful definition has already proved that its image extends this
+// exact base. Restore the service rows, shapes and indexes just as a job
+// worker does. Retire all working storage on a failed or oversized request.
+fn prepare_batch(base: const snapshot::Snapshot&, directory: const u8[:], services: i64[2], check: bool, cap: i64) -> bool {
+    var code = source::Code {}; var heap = source::Heap { code: code }; var bindings: snapshot::Binding[>..] = [];
     loop {
-        let r = qget<PrepareRequest>(); if r.id == 0 { return; }
-        prepare_definition(base, directory, r.id, r.key, r.identity, r.checkpoint, r.prefix, r.first);
+        let r = qget<PrepareRequest>(); if r.id == 0 { return false; }
+        if heap.identity == 0 {
+            var sc = snapshot::Control {};
+            assert(snapshot::restore(base, code, heap, bindings, r.identity, sc));
+        } else {
+            assert(snapshot::truncate(base, services, r.identity, code, heap, bindings));
+        }
+        if check { assert(snapshot::pristine(base, r.identity, code, heap, bindings)); }
+        if !prepare_definition(base, directory, services, r.id, r.key, r.checkpoint, r.prefix, r.first, code, heap, bindings[0].value) || table_bytes(code, heap) > cap { return true; }
     }
 }
-fn prepare_definition(base: const snapshot::Snapshot&, directory: const u8[:], id: i64, key: i64, identity: i64, checkpoint: i64, prefix: const u8[:], first: i64) {
+fn prepare_definition(base: const snapshot::Snapshot&, directory: const u8[:], services: i64[2], id: i64, key: i64, checkpoint: i64, prefix: const u8[:], first: i64, code: source::Code&, heap: source::Heap&, rt: source::Value) -> bool {
     var next = first;
-    var report: u8[>..] = [];
-    var code = source::Code {}; var heap = source::Heap { code: code }; var bindings: snapshot::Binding[>..] = []; var sc = snapshot::Control {};
-    assert(snapshot::restore(base, code, heap, bindings, identity, sc)); let rt = bindings[0].value;
-    var reason: u8[>..] = []; let entry = append(code, heap, str(directory, "/definition-", key, ".js"), reason); if entry < 0 { format(report, "ERROR ", id, " ", reason); assert(qput(Preparation { report: copy(report) })); return; }
-    let factory, loaded = initialize(id, code, heap, source::closure(heap, entry, []), [], base.nodes.len, report, prefix, next); if !loaded { assert(qput(Preparation { report: copy(report) })); return; }
-    let function, ready = initialize(id, code, heap, factory, [rt], base.nodes.len, report, prefix, next); if !ready { assert(qput(Preparation { report: copy(report) })); return; }
-    if !source::valid(heap, function) || !function.is_object() || source::node(heap, function.id()).kind != node_kind::Closure { format(report, "ERROR ", id, " preparation-TypeError function=-1 pc=-1 emitted-span=-1:-1"); assert(qput(Preparation { report: copy(report) })); return; }
+    var report: u8[>..] = []; var sc = snapshot::Control {};
+    var reason: u8[>..] = []; let entry = append(code, heap, str(directory, "/definition-", key, ".js"), reason); if entry < 0 { format(report, "ERROR ", id, " ", reason); assert(qput(Preparation { report: copy(report) })); return false; }
+    let factory, loaded = initialize(id, code, heap, source::closure(heap, entry, []), [], base.nodes.len, report, prefix, next); if !loaded { assert(qput(Preparation { report: copy(report) })); return false; }
+    let function, ready = initialize(id, code, heap, factory, [rt], base.nodes.len, report, prefix, next); if !ready { assert(qput(Preparation { report: copy(report) })); return false; }
+    if !source::valid(heap, function) || !function.is_object() || source::node(heap, function.id()).kind != node_kind::Closure { format(report, "ERROR ", id, " preparation-TypeError function=-1 pc=-1 emitted-span=-1:-1"); assert(qput(Preparation { report: copy(report) })); return false; }
     // Every atom the definition reaches becomes a process-wide cell (light-cljs-799).
     var thunks = false; var initial: source::Initial[>..] = []; let refused = source::publish_cells(heap, function, base.nodes.len, thunks, initial);
-    if refused.len > 0 { format(report, "ERROR ", id, " preparation-", refused, " function=-1 pc=-1 emitted-span=-1:-1"); assert(qput(Preparation { report: copy(report) })); return; }
+    if refused.len > 0 { format(report, "ERROR ", id, " preparation-", refused, " function=-1 pc=-1 emitted-span=-1:-1"); assert(qput(Preparation { report: copy(report) })); return false; }
     // The cells' states, whose objects of the definition have the identities
     // of their rows above the image (light-cljs-808).
     if initial.len > 0 {
         var rows: i64[>..] = []; for r in base.nodes.len..heap.nodes.len { rows.push(r); }
         let stored = source::store_initial(heap, initial, source::places_of(heap, rows), source::definition_publication(key));
-        if stored.len > 0 { format(report, "ERROR ", id, " preparation-", stored, " function=-1 pc=-1 emitted-span=-1:-1"); assert(qput(Preparation { report: copy(report) })); return; }
+        if stored.len > 0 { format(report, "ERROR ", id, " preparation-", stored, " function=-1 pc=-1 emitted-span=-1:-1"); assert(qput(Preparation { report: copy(report) })); return false; }
     }
     var loan: i64 = 0;
     if !fit_tables(code, heap, loan) {
         assert(qput(Preparation { report: str("ERROR ", id, " memory-limit") }));
-        return;
+        return false;
     }
     defer { return_tables(loan); }
     heap.initializer_count += 1;
     let result = snapshot::capture(heap, [snapshot::Binding { id: 0, generation: 1, value: rt }, snapshot::Binding { id: 1, generation: 1, value: function }], sc, checkpoint); assert(sc.error == snapshot::Error.None);
-    assert(qput(Preparation { ok: true, image: copy(result), gensym_next: next }));
+    // Only the validated suffix and changed rows have to cross the queue.
+    let rows, over = snapshot::delta(result, base);
+    if !over || !snapshot::over_image(result, base, services) {
+        assert(qput(Preparation { report: str("ERROR ", id, " definition-image") })); return false;
+    }
+    assert(qput(Preparation { ok: true, rows: copy(rows), image_rows: [result.nodes.len, result.values.len, result.properties.len, result.units.len + result.latin1.len], gensym_next: next }));
+    return true;
 }
 // Preparation is synchronous. Only the coordinator can assign identities,
 // and there is at most one request or reply waiting at any time.
-fn prepare(id: i64, key: i64, prefix: const u8[:], next: i64&) -> snapshot::Snapshot, bool {
+fn prepare(id: i64, key: i64, prefix: const u8[:], next: i64&) -> Preparation {
     let started = clock_ns();
     let identity = source::reserve_identity();
     assert(qput(PrepareRequest { id: id, key: key, identity: identity, checkpoint: source::reserve_identity(), prefix: str(prefix), first: next }));
-    let p = qget<Preparation>(); if !p.ok { print(p.report); flush_stdout(); return snapshot::Snapshot {}, false; } next = p.gensym_next;
-    print("PREPARED ", id, " ", key); print("COST ", id, " ", clock_ns() - started, " 0"); flush_stdout(); return copy(p.image), true;
+    let p = qget<Preparation>(); if !p.ok { print(p.report); flush_stdout(); return Preparation {}; } next = p.gensym_next;
+    print("PREPARED ", id, " ", key); print("COST ", id, " ", clock_ns() - started, " 0"); flush_stdout(); return copy(p);
 }
 thread_fn input(directory: u8[], deterministic: bool) {
     var count: i64 = 0;
@@ -959,7 +978,7 @@ fn main() {
     // References into this append-only owner remain valid until close.
     var by_key = dictionary<i64, Prepared?> {};
     qlimit<PrepareRequest>(1); qlimit<Preparation>(1);
-    let builder = thread_spawn(preparer, copy(base), str(directory));
+    let builder = thread_spawn(preparer, copy(base), str(directory), services, check);
     print("READY 1 ", heap.boot_count, " ", loaded - beginning, " ", booted - loaded, " ", clock_ns() - booted); flush_stdout();
     // The deterministic fixture queues a complete batch before the first turn.
     if deterministic { var bytes: u8[>..] = []; while !read_file(str(directory, "/commands-ready"), bytes) { sleep_ms(1); } }
@@ -1049,7 +1068,7 @@ fn main() {
             progress = true; received += 1; let id = call.id; let key = call.key; let prefix .= call.prefix; var next = call.next;
             // The budget charges a definition the rows it adds to the base
             // image (light-cljs-960); a snapshot not over the base is refused.
-            if !by_key.contains(key) { let checkpoint, ok = prepare(id, key, prefix, next); if !ok { continue; } let rows, over = snapshot::delta(checkpoint, base); if !over || !snapshot::over_image(checkpoint, base, services) { print("ERROR ", id, " definition-image"); flush_stdout(); continue; } let bytes = snapshot::delta_footprint(rows); if realm_share < 0 && prepared.len >= 1024 || bytes > budget - retained || !reserve_tables(bytes) { print("ERROR ", id, " definition-budget"); flush_stdout(); continue; } retained += bytes; let row .= prepared.push(Prepared { key: key, rows: copy(rows), image_rows: [checkpoint.nodes.len, checkpoint.values.len, checkpoint.properties.len, checkpoint.units.len + checkpoint.latin1.len], bytes: bytes }); assert(by_key.insert(key, row)); }
+            if !by_key.contains(key) { let result = prepare(id, key, prefix, next); if !result.ok { continue; } let bytes = snapshot::delta_footprint(result.rows); if realm_share < 0 && prepared.len >= 1024 || bytes > budget - retained || !reserve_tables(bytes) { print("ERROR ", id, " definition-budget"); flush_stdout(); continue; } retained += bytes; let row .= prepared.push(Prepared { key: key, rows: copy(result.rows), image_rows: result.image_rows, bytes: bytes }); assert(by_key.insert(key, row)); }
             let p = by_key.get(key); assert(p); let handing = clock_ns(); let spawning = stats.spawn_ns; let checkpoint = source::reserve_identity(); var work = Work { rows: copy(p.rows), saved: Saved { image_rows: p.image_rows, image_bytes: p.bytes, protected: base.nodes.len, storage: instrumented, base: base.header, gensym_prefix: copy(prefix), gensym_next: next }, id: id, identity: identity(p.rows.above.header), mode: 0, helper: [], key: -1, checkpoint: checkpoint, blocking: retention > 0, definition: key, arguments: copy(call.arguments) }; dispatch(work, base, pool, counts, stats); stats.handoff_ns += clock_ns() - handing - (stats.spawn_ns - spawning); running.push(Running { id: id, address: checkpoint, checkpoint: checkpoint }); since_trim += 1; if tracing { print("START ", id); flush_stdout(); } }
         // Release inactive continuation owners and their budget after dispatch.
         { var inactive: i64 = 0; for w in waiting { if !w.active { inactive += 1; if w.address == 0 { let freed = footprint(w.saved); retained -= freed; return_tables(freed); } } } if inactive == waiting.len { waiting.clear(); } else if inactive > 0 { var active: Waiting[>..] = []; for w in waiting { if w.active { active.push(copy(w)); } } waiting = copy(active); } }
