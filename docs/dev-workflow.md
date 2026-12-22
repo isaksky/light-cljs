@@ -1,9 +1,9 @@
 # Development workflow design
 
-The development workflow uses a V8 macro isolate to compile forms for the
-embedded session or a connected browser or Node runtime. Embedded sessions
-execute those forms in a separate V8 isolate. For current command-line options
-and the embedding API, see the evaluation reference. [Evaluation](evaluation.md)
+The native compiler runs macros in [big-boy-pants-js (BBP) by default](evaluator.md#native-engines).
+An [embedded session](evaluation.md) executes the compiled forms in a
+separate application heap. With a connected REPL, the browser or Node
+executes the forms.
 
 Give light-cljs the edit-save-reload loop and the connected REPL that
 ClojureScript developers expect from shadow-cljs and figwheel: a watch
@@ -177,7 +177,7 @@ code-splitting.md:
 15. **The compiler produces actions; runtimes interpret them.** Compiling a
     form or a file yields a list of actions (invoke this unit, load these
     units, the current namespace is now X, these warnings, this error).
-    An embedded V8 session, a browser tab and a Node process are
+    An embedded session, a browser tab and a Node process are
     interpreters. The compiler never waits on a runtime.
 16. **Recompile, do not cache.** A watch step recompiles the changed
     namespace's forms against the retained program. There is no on-disk
@@ -276,10 +276,10 @@ and return actions:
 | `Warnings` | located warnings | Analysis warnings for the input. |
 | `Error` | located diagnostic | The input did not compile; nothing was emitted for it. |
 
-`EvalSession` interprets `Invoke` and `Load` in its V8 application heap and
+`EvalSession` interprets `Invoke` and `Load` in its application heap and
 applies `Namespace` to `*ns*`. It owns value handles and `*1`/`*2`/`*3`/`*e`.
-In-process callbacks for `require` and `load-file` go through the same
-`DevSession`, which compiles with its own V8 macro isolate.
+Callbacks for `require` and `load-file` go through the same
+`DevSession`, which has its own macro heap.
 
 As built (light-cljs-283; the API is in
 [evaluation.md](evaluation.md#actions)), a unit is one top-level form:
@@ -1115,8 +1115,8 @@ The deliberate differences between a dev build (and the session) and a
   the watch until you stop it.
 - Reflection is always available: namespaces register themselves as below
   `advanced`.
-- Runtime `eval` and `load-file` work in the embedded V8 session, where the
-  compiler is in process. In a browser or Node runtime they throw with a message
+- Runtime `eval` and `load-file` call back into the compiler in an embedded
+  session. In a browser or Node runtime they throw with a message
   naming the REPL as the alternative. `read-string` works everywhere.
 - Output is never terse or sliced; dev builds are larger and slower than
   `prepare`, and the runtime is served as one file.

@@ -109,9 +109,9 @@ test that contradicts one is recorded under a new "Open questions" section.
 - Preserve source resolution, declaration visibility, diagnostics, application
   initialization order, and generated-name hygiene across mixed hits and misses.
 
-The measured Penpot main build takes 21.97 seconds and 0.948 GB peak RSS with the
-native V8 backend. Parsing is a small part of the workload; macro execution and
-form transport remain substantial. The cache must skip that work on a hit, not
+The Penpot main build with V8 took 21.97 seconds and peaked at 0.948 GB RSS.
+Parsing took little time. Macro execution and form transport accounted for
+much of the work. The cache must skip that work on a hit, not
 re-execute macros merely to establish whether their results can be reused.
 These are cold-build measurements, not predictions of warm performance. See the
 [benchmark report](../benchmarks/penpot-investigation.md) and
@@ -593,9 +593,12 @@ changed" or "earlier namespaces changed". The components:
   are there), `build.rs`, `Cargo.toml`, `Cargo.lock` and `vendor/v8-headers`, by path and
   content, with the enabled features, profile, optimization level, target,
   `RUSTFLAGS` and `rustc -vV`. Any edit, even to a comment, is another
-  compiler. The key adds the artifact `SCHEMA_VERSION`, the core operation
-  table and the macro engine. V8 includes its version and a script host
-  provides its engine identifier. A no-engine build uses `no-embedded-engine`.
+  compiler. BBP builds also hash the engine sources and the Goose version
+  or the supplied engine binary. The key adds the artifact `SCHEMA_VERSION`,
+  the core operation table and the macro engine. For BBP the key records
+  whether the compiler uses immutable form graphs. V8 includes its version
+  and a script host provides its engine identifier. A no-engine build uses
+  `no-embedded-engine`.
   Interactive compilations add an `interactive` marker. Clean compilations
   omit it.
   Hashing about 16 MB adds 0.4 s to a debug build-script run (1.1 s to
@@ -1691,9 +1694,10 @@ build is a supported debugging and comparison path.
 
 ## Development sessions and engine boundaries
 
-Clean builds and development sessions use V8 for macros. Their cache keys
-distinguish clean compilation from interactive compilation. Watch startup
-with caching enabled compiles once in the session's macro host and installs
+Native builds and development sessions use BBP for macros by default.
+The cache key identifies the engine and distinguishes clean compilation
+from interactive compilation. With caching enabled, `watch` compiles once
+at startup in the session's macro host and installs
 matching artifacts without re-running their macro expansions. With
 `--no-cache`, watch runs the startup build first and then loads the program
 into the session. Each watch step uses the retained program and macro host.

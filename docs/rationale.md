@@ -29,12 +29,10 @@ Even if an advisory concerns a component the build never uses, the
 frontend team may have to explain why it doesn't apply or roll out
 a JDK update anyway.
 
-V8 has a narrower job in light-cljs. The compiler uses the embedded
-engine to run the JavaScript it generates for macros, scripts, and
-interactive sessions.
-
-The light-cljs maintainers bundle V8 updates with compiler releases.
-Your frontend team gets those updates by upgrading light-cljs.
+The native compiler bundles a JavaScript engine to run macros, scripts,
+and interactive sessions. The [default engine](evaluator.md#native-engines)
+is big-boy-pants-js (BBP). Your frontend team gets engine updates when
+it upgrades light-cljs.
 
 ## One language for macros and application code
 
@@ -58,8 +56,7 @@ In light-cljs, you can put the macro and its caller in the same file.
 This prints `0.5 0.5`. Your macros and application code both run as
 JavaScript, with the same rules for numbers and collections. The
 [two phases](compiler.md#macro-phase-contract) still have separate state.
-A macro that runs in the compiler's embedded V8 engine can't access the
-browser's `document`.
+A macro running in the native compiler can't access the browser's `document`.
 
 In a release build, the compiler expands `half` and evaluates the
 second division at build time. The app logs two constants. It ships
@@ -75,7 +72,7 @@ use than shadow-cljs.
 Compiling the existing compiler ahead of time may cut startup time.
 We also want to reduce the work each build does after startup. For
 example, light-cljs expands common macros such as `when` in Rust without
-a call into V8. On a [repeat build](compiler-cache.md), it can reuse a
+a call into JavaScript. On a [repeat build](compiler-cache.md), it can reuse a
 namespace's analysis and skip macro expansion altogether.
 
 We can also compile the Rust compiler to WebAssembly. The

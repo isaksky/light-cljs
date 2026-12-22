@@ -466,9 +466,10 @@ On Penpot, a warm no-op build takes ~7% of an uncached build's time, and cold ca
 Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnostics to stderr without changing build output (`light-cljs-stats 1`, followed by `key value` lines and tables). `light_cljs::compiler::analyze_namespace_entry_with_stats` exposes the same data as `CompileStats`.
 
 - **Phase & macro counters:** wall times (source resolution/parsing, analysis + macro expansion, deferred units, application preparation, emission, writing, plus session loading in `watch`), namespace/macro/form-node/deferred-unit counts, and a `[macro-calls-by-namespace]` table of the top 20 namespaces.
-- **`trace.*` counters:** exclusive stage times (nested work counted once) covering loading, top-level passes, deferred units, drain bookkeeping, V8 time, macro-host units, and per-namespace drain ready width.
+- **`trace.*` counters:** exclusive stage times (nested work counted once) covering loading, top-level passes, deferred units, drain bookkeeping, JavaScript engine time, macro-host units, and per-namespace drain ready width.
 - **`memory.*` counters:**
   - `memory.peak-rss-bytes` — process peak memory (`getrusage`, macOS/Linux; whole session for `watch`).
+  - `memory.child-peak-rss-bytes` and `memory.peak-children` (BBP) report the largest child RSS and peak number of simultaneous children. The peaks can occur at different times. [Measuring engine memory](evaluator.md#native-engines)
   - `memory.parsed-trees.peak-bytes` / `-files` — estimated peak parsed trees held simultaneously before release after analysis.
   - `memory.queued-ir.peak-bytes` / `-units` — estimated peak analyzed deferred-unit IR queued waiting to merge.
   - `memory.live.artifacts`, `memory.live.engines`, `memory.live.engine-handles`, `memory.live.bridge-payloads` — live counts at report time (all `0` after `compile`/`release` drops its macro host; also readable via `light_cljs::compile_stats::live_counts`). In `watch --stats`, each step prints a `live ... value-roots=N` line after a full GC of session engines.
@@ -484,8 +485,8 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
 
 - **What runs in parallel:** source reading/parsing and analysis of each namespace's deferred definition bodies. All other phases run on the calling thread, which drains results in deterministic source order.
 - **Determinism & stateful macros:** warnings and errors (first failing unit in source order; remaining work cancelled) match `--jobs 1`. Because each worker isolate has its own compile-time state, cross-namespace macro side effects are invisible across isolates unless the provider is declared with `--cache-blocker NS` (which pins `NS` and all namespaces referencing it to the coordinator isolate in source order; `^:light-cljs/no-cache` does not provide this affinity).
-- **Memory budgets (`--macro-memory-limit`):** sets the combined budget for macro isolate heaps and fixed-length buffers. The coordinator reserves at least 64 MiB (or the full limit if smaller), and each macro-capable worker isolate requires at least 64 MiB—so the default 64 MiB limit leaves workers engine-less (handling only macro-free units). Isolates can grow past base shares into unused headroom; fully cached builds release unused worker shares to the coordinator.
-- **Data-reader isolates:** started lazily on first custom tag, each with an independent 16 MiB starting allowance growing up to `min(64 MiB, --macro-memory-limit)` outside the macro budget.
+- **Macro memory** (`--macro-memory-limit`) defaults to 64 MiB. BBP can run macros in parallel within this budget when the build qualifies for [immutable form graphs](../crates/big-boy-pants-js/README.md#compiler-integration). For separate BBP application sessions or V8 isolates, the coordinator reserves the first 64 MiB or the full limit if smaller. Each extra 64 MiB allows another worker engine, up to three. Workers without an engine can still analyze macro-free units.
+- **Compiler data readers** start on the first custom tag. Each reader session has its own allowance up to `--macro-memory-limit` outside the macro budget.
 - **Memory failures:** a memory-limit message may depend on scheduling order.
 
 See [docs/compiler-concurrency.md](compiler-concurrency.md#the-scheduler).

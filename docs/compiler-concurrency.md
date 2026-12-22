@@ -5,21 +5,25 @@
 `--jobs N` sets the number of work slots, including the coordinator. The
 default is one. Workers can read and parse sources and analyze deferred
 definition bodies. The coordinator handles top-level namespace analysis,
-merges results in source order and emits the build. Workers with V8 isolates
-can expand macros. Workers without isolates analyze only bodies that need no
+merges results in source order and emits the build. Workers with a macro
+engine can expand macros. Other workers analyze only bodies that need no
 JavaScript macro expansion. The WebAssembly compiler runs on one thread.
 
-`--macro-memory-limit` covers the macro isolates' heaps and fixed-length buffer
-backing stores. The coordinator gets the first 64 MiB or the full limit if it
-is smaller. Each worker isolate needs another 64 MiB, so with the default
-limit of 64 MiB only the coordinator can run macros. Worker shares stay
-reserved during cache lookup. A fully cached build releases those unused shares.
+The default native engine, BBP, can share a compiler session across workers
+when the build qualifies for [immutable form graphs](../crates/big-boy-pants-js/README.md#compiler-integration).
+With multiple slots, that session can run macro jobs in parallel under the
+default `--macro-memory-limit` of 64 MiB.
 
-The coordinator and workers start separate V8 data-reader isolates on first
-use. Each starts with 16 MiB and can grow to the smaller of 64 MiB and
-`--macro-memory-limit` without drawing from the macro budget.
-Process peak memory also includes engine overhead and the compiler's own data.
-[Command-line usage](cli.md#parallel-compilation)
+For separate BBP application sessions and V8 isolates, the coordinator
+reserves the first 64 MiB or the full limit if smaller. Each additional
+worker engine needs another 64 MiB, up to three worker engines. Worker
+shares stay reserved during cache lookup. A fully cached build releases
+unused worker shares.
+
+The coordinator and workers start separate compiler data reader sessions
+on first use. Each has its own allowance up to `--macro-memory-limit`.
+See [native engines](evaluator.md#native-engines) for what the limit counts.
+See [command-line usage](cli.md#parallel-compilation) for `--jobs` options.
 
 ## Historical research and design
 
