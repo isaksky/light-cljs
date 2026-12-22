@@ -1,4 +1,5 @@
 import std;
+import math;
 import .source_vm;
 import .numeric_loop;
 import .export_schema;
@@ -233,7 +234,7 @@ fn inline_index(t: NumericTrace&, r: Recorder&, h: const Heap&) -> bool {
     if row.kind != node_kind::Array || row.initialized || !inline_array(r, t, ref.id()) { return false; }
     let bound = min(row.length, row.count);
     let x = t.regs[k];
-    if !(x >= 0 && x < bound) || x != (x as i64) { return false; }
+    if !(x >= 0 && x < bound) || x != trunc(x) { return false; }
     let value = slot(h, row.start + (x as i64));
     if !value.is_number() { return false; }
     let reg = loop_reg(t, r, value.num());

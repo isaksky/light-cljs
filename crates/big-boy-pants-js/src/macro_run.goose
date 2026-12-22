@@ -1,4 +1,5 @@
 import std;
+import math;
 import os;
 import .source_vm;
 import .program;
@@ -11,16 +12,20 @@ fn invoke(heap: source::Heap&, callee: source::Value, args: const source::Value[
     if source::run(job, -1) != tiny::Outcome.Complete { var fault: u8[>..] = []; source::describe_fault(fault, heap.code, job); print("exception:", fault, ":function=", job.fault_function, ":pc=", job.fault_pc); exit(1); }
     return job.result, job.steps;
 }
-fn session(arguments: u8[:][>..]&) -> i64 {
+fn session() -> i64 {
+    let arguments = args();
     // OUTPUT-DIRECTORY MACRO-IMAGE... --helpers HELPER-IMAGE... --jobs PACKET...
     guard arguments.len >= 5 else { print("usage: macro_run OUTPUT MACRO... --helpers HELPER... --jobs PACKET..."); exit(1); return 0; }
-    let begin = clock_ns(); var code = source::Code {}; var entries: i64[>..] = []; var helpers: i64[>..] = []; var packets: const u8[:][>..] = [];
-    var mode: i64 = 0; var warming = false; var warmups: bool[>..] = []; var diagnostic = false;
+    let begin = clock_ns(); var code = source::Code {}; var entries: i64[>..] = []; var helpers: i64[>..] = []; var packets: u8[>..] = [];
+    // Do not hold slices of the OS argument buffer across VM calls.
+    var directory: u8[>..]  = []; directory.append(arguments[1]);
+    var ends:      i64[>..] = [0];
+    var mode:      i64      = 0; var warming = false; var warmups: bool[>..] = []; var diagnostic = false;
     for path in arguments[2..] {
         if path == "--diagnostic" { diagnostic = true; continue; }
         if path == "--warmup" { mode = 2; warming = true; continue; }
         if path == "--helpers" { mode = 1; continue; } if path == "--jobs" { mode = 2; warming = false; continue; }
-        if mode == 2 { packets.push(path); warmups.push(warming); continue; }
+        if mode == 2 { packets.append(path); ends.push(packets.len); warmups.push(warming); continue; }
         var data: u8[>..] = []; assert(read_file(path, data)); var image = program::Image {}; if program::install(image, data) != program::Error.None { print("load failed:", path); exit(1); }
         var part = source::Code {}; if !source::load(part, image) { print("decode failed:", part.error); exit(1); }
         let entry = source::append_code(code, part); if mode == 0 { entries.push(entry); } else { helpers.push(entry); }
@@ -35,13 +40,14 @@ fn session(arguments: u8[:][>..]&) -> i64 {
     }
     let booted = clock_ns();
     print("{:phase :boot :load-ns ", loaded - begin, " :boot-ns ", booted - loaded, " :boot-count ", heap.boot_count, " :initializers ", heap.initializer_count, " :producers ", heap.producer_count, "}");
-    for path, index in packets {
+    for index in warmups.len {
+        let path = packets[ends[index]..ends[index + 1]];
         let started = clock_ns(); var input = bridge::Graph {}; var bytes: u8[>..] = []; assert(read_file(path, bytes)); var c = bridge::Control {};
         if !bridge::decode(input, bytes, c) { print("bridge input:", c.error); exit(1); }
         if input.roots.len != 4 { print("bridge input:MalformedRoots"); exit(1); }
         var imported: source::Value[>..] = []; if !bridge::import_graph(heap, input, imported, c) { print("bridge import:", c.error); exit(1); }
         let call = imported[0]; let env = imported[1]; let argv = imported[2]; let which = source::form_value(heap, imported[3]);
-        if !which.is_number() || !(which.num() >= 0 && which.num() < macros.len) || which.num() != (which.num() as i64) || source::form_kind(heap, argv) != node_kind::Vector { print("bridge input:MalformedArguments"); exit(1); }
+        if !which.is_number() || !(which.num() >= 0 && which.num() < macros.len) || which.num() != trunc(which.num()) || source::form_kind(heap, argv) != node_kind::Vector { print("bridge input:MalformedArguments"); exit(1); }
         var params: source::Value[>..] = [call, env]; for i in source::form_count(heap, argv) { params.push(source::form_nth(heap, argv, i)); }
         let ready = clock_ns();
         let nodes_before = heap.nodes.len; let values_before = heap.values.len; let work_before = heap.work;
@@ -50,7 +56,7 @@ fn session(arguments: u8[:][>..]&) -> i64 {
         var output = bridge::Graph {}; var out: u8[>..] = [];
         if !bridge::export_graph(heap, [result], output, c, call) || !bridge::encode(output, out, c) { print("bridge export:", c.error); exit(1); }
         let converted = clock_ns();
-        let target = str(arguments[1], "/", index, ".gfb"); assert(write_file(target, out));
+        let target = str(directory, "/", index, ".gfb"); assert(write_file(target, out));
         let exported = clock_ns();
         print("{:phase :job :id ", index, " :warmup ", warmups[index], " :import-ns ", ready - started, " :invoke-ns ", invoked - ready, " :export-ns ", converted - invoked, " :write-ns ", exported - converted, " :nodes ", output.nodes.len, " :bytes ", out.len, "}");
         if diagnostic { print("{:phase :diagnostic :id ", index, " :steps ", steps, " :invoke-work ", heap.work - work_before, " :new-nodes ", heap.nodes.len - nodes_before, " :new-values ", heap.values.len - values_before, " :retained-nodes ", heap.nodes.len, " :retained-values ", heap.values.len, " :retained-source-bytes ", heap.source_bytes.len, " :export-visits ", c.visits - visits_before, "}"); }
@@ -59,6 +65,6 @@ fn session(arguments: u8[:][>..]&) -> i64 {
 }
 
 fn main() {
-    let arguments = args(); let started = clock_ns(); let before_cleanup = session(arguments); let ended = clock_ns();
+    let started = clock_ns(); let before_cleanup = session(); let ended = clock_ns();
     print("{:phase :session :total-ns ", ended - started, " :cleanup-ns ", ended - before_cleanup, "}");
 }

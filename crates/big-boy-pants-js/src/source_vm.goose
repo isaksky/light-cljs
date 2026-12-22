@@ -1636,7 +1636,7 @@ inline fn key_valid(heap: Heap&, k: Value) -> bool { return valid(heap, k); }
 fn key(heap: Heap&, value: Value) -> Value {
     if !key_valid(heap, value) { return Value.Undefined; }
     if value.is_string() || value.is_symbol() { return value; }
-    if value.is_number() && value.num() >= 0 && value.num() < 4294967295.0 && value.num() == (value.num() as i64) { let bytes = str(value.num() as i64); return text(heap, bytes); }
+    if value.is_number() && value.num() >= 0 && value.num() < 4294967295.0 && value.num() == trunc(value.num()) { let bytes = str(value.num() as i64); return text(heap, bytes); }
     if value.is_object() { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
     return to_string(heap, value);
 }
@@ -1729,7 +1729,7 @@ fn hole() -> Value { return Value.Empty; }
 // The canonical array index of a number key (what key() then index() would
 // give), or -1.
 fn number_index(v: Value) -> i64 {
-    return if v.is_number() && v.num() >= 0 && v.num() < 4294967295.0 && v.num() == (v.num() as i64) { v.num() as i64 } else { -1 };
+    return if v.is_number() && v.num() >= 0 && v.num() < 4294967295.0 && v.num() == trunc(v.num()) { v.num() as i64 } else { -1 };
 }
 // The interned key of array index i.
 fn index_key(heap: Heap&, i: i64) -> Value { let k = key(heap, number(i)); return if heap.fault == Fault.None { intern(heap, k) } else { Value.Undefined }; }
@@ -4235,7 +4235,7 @@ fn form_assoc(heap: Heap&, v: Value, k: Value, value: Value) -> Value {
     if kind == node_kind::Vector {
         let i = form_value(heap, k);
         if !i.is_number() || !(i.num() >= 0 && i.num() <= n.count) { heap.fault = Fault.TypeError; return Value.Undefined; }
-        at = i.num() as i64;
+        at = trunc(i.num()) as i64;
     } else {
         for i in (n.count / 2) { if form_equal(heap, slot(heap, n.start + i * 2), k) { at = i * 2 + 1; break; } }
     }
@@ -4351,7 +4351,7 @@ fn form_get(heap: Heap&, v: Value, k: Value, fallback: Value) -> Value {
     if x.is_string() { return form_nth(heap, x, string_lookup_index(heap, x, k), fallback); }
     if kind == node_kind::Vector {
         let i = form_value(heap, k); if !i.is_number() || !(i.num() >= 0 && i.num() < form_count(heap, x)) { return fallback; }
-        return form_nth(heap, x, i.num() as i64, fallback);
+        return form_nth(heap, x, trunc(i.num()) as i64, fallback);
     }
     // As the V8 build's cljGet (the Pants engine's clj::get): a set's
     // stored member, and `fallback` for a value that is no map, set, vector
@@ -4663,7 +4663,7 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         },
         form_op::Kind => { let kind = form_kind(heap, a); return match kind { node_kind::List, node_kind::Concat => text(heap, "list"), node_kind::Vector => text(heap, "vector"), node_kind::Map => text(heap, "map"), node_kind::Set => text(heap, "set"), node_kind::Symbol => text(heap, "symbol"), node_kind::Keyword => text(heap, "keyword"), node_kind::Reduced => text(heap, "reduced"), node_kind::StructType => text(heap, "type"), node_kind::Struct => text(heap, if record_value(heap, a) { "record" } else { "struct" }), node_kind::RegExp => if shared_regexp(heap, form_value(heap, a).id()) { text(heap, "compiler-literal") } else { nil() }, _ => nil() }; },
         form_op::Count => { return number(form_count(heap, a)); },
-        form_op::Nth => { let i = form_value(heap, args[1]); if !i.is_number() || !(i.num() >= -2147483648.0 && i.num() <= 2147483647.0) || i.num() != (i.num() as i64) || i.num() < 0 || i.num() >= form_count(heap, a) { heap.fault = Fault.TypeError; return Value.Undefined; } return form_nth(heap, a, i.num() as i64); },
+        form_op::Nth => { let i = form_value(heap, args[1]); if !i.is_number() || !(i.num() >= -2147483648.0 && i.num() <= 2147483647.0) || i.num() != trunc(i.num()) || i.num() < 0 || i.num() >= form_count(heap, a) { heap.fault = Fault.TypeError; return Value.Undefined; } return form_nth(heap, a, i.num() as i64); },
         form_op::CljCount => { if core_failed(heap, count_error(heap, a)) { return Value.Undefined; } return number(form_count(heap, a)); },
         form_op::CljNth, form_op::CljNthOr => {
             if core_failed(heap, nth_error(heap, a, args[1], op == form_op::CljNthOr)) { return Value.Undefined; }
@@ -4862,7 +4862,7 @@ fn native_value(heap: Heap&, id: i64, args: const Value[:]) -> Value {
     }
     if id == 15 && args.len == 2 {
         let object = args[0]; let skip = args[1];
-        if !valid(heap, object) || !object.is_object() || node(heap, object.id()).kind != node_kind::Arguments || !skip.is_number() || !(skip.num() >= 0 && skip.num() <= 65535) || skip.num() != (skip.num() as i64) { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
+        if !valid(heap, object) || !object.is_object() || node(heap, object.id()).kind != node_kind::Arguments || !skip.is_number() || !(skip.num() >= 0 && skip.num() <= 65535) || skip.num() != trunc(skip.num()) { heap.fault = Fault.UnsupportedOperand; return Value.Undefined; }
         // An arguments object as NewArguments made it (its template's shape,
         // `length` its argument count) is read from its run; any other
         // through its `length` and elements (light-cljs-854).
@@ -5454,7 +5454,7 @@ inline fn in_place(owner: Job&, top: i64, at: i64) -> bool {
 // infinities are 0, anything else truncates toward zero, modulo 2^32.
 inline fn to_uint32(x: f64) -> i64 {
     // Truncation and the low bits suffice across the exact integer range.
-    if x >= -9007199254740991.0 && x <= 9007199254740991.0 { return (x as i64) & 4294967295; }
+    if x >= -9007199254740991.0 && x <= 9007199254740991.0 { return (trunc(x) as i64) & 4294967295; }
     if !(x - x == 0) { return 0; }
     var m = trunc(x) % 4294967296.0; if m < 0 { m += 4294967296.0; }
     return m as i64;

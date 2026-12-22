@@ -1,4 +1,5 @@
 import std;
+import math;
 import .source_vm;
 import .numeric_calls;
 import .property_cache;
@@ -154,14 +155,14 @@ fn record_index(t: NumericTrace&, r: Recorder&, h: const Heap&, fallback: bool) 
     let m = row.kind == node_kind::Map;
     let count = if m { row.count / 2 } else { row.count };
     let n = t.regs[k];
-    if !(n >= 0 && n < count) || n != (n as i64) || count > 256 - t.data.len { return false; }
+    if !(n >= 0 && n < count) || n != trunc(n) || count > 256 - t.data.len { return false; }
     let start = t.data.len;
     for i in count { t.data.push(LoopEntry { value: 0 }); }
     for i in count {
         var at: i64 = i;
         if m {
             let key = slot(h, row.start + i * 2);
-            if !key.is_number() || !(key.num() >= 0 && key.num() < count) || key.num() != (key.num() as i64) { return false; }
+            if !key.is_number() || !(key.num() >= 0 && key.num() < count) || key.num() != trunc(key.num()) { return false; }
             at = key.num() as i64;
             if t.data[start + at].cost != 0 { return false; }
         }
@@ -306,13 +307,13 @@ fn run_numeric_loop(t: NumericTrace&, job: Job&, fuel: i64, work: i64) -> i64, i
                 GuardTrue => { if x == 0 { return ran, extra; } },
                 GuardFalse => { if x != 0 { return ran, extra; } },
                 Element => {
-                    if !(x >= 0 && x < op.bound) || x != (x as i64) { return ran, extra; }
+                    if !(x >= 0 && x < op.bound) || x != trunc(x) { return ran, extra; }
                     let v = slot(job.heap, op.b + (x as i64));
                     if !v.is_number() { return ran, extra; }
                     regs[op.out] = v.num();
                 },
                 Index => {
-                    if !(x >= 0 && x < op.bound) || x != (x as i64) { return ran, extra; }
+                    if !(x >= 0 && x < op.bound) || x != trunc(x) { return ran, extra; }
                     let cell = data[op.b + (x as i64)];
                     cost += cell.cost; regs[op.out] = cell.value;
                 },
@@ -334,7 +335,7 @@ fn run_numeric_loop(t: NumericTrace&, job: Job&, fuel: i64, work: i64) -> i64, i
             var index = len;
             if t.output_index >= 0 {
                 let x = regs[t.output_index];
-                if !(x >= 0 && x <= len) || x != (x as i64) { break; }
+                if !(x >= 0 && x <= len) || x != trunc(x) { break; }
                 index = x as i64;
             }
             if index >= h.limits.values || index >= 4294967295 ||
