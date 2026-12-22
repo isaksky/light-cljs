@@ -10,12 +10,22 @@ import .export_schema;
 namespace calls;
 
 // A mapping is entered with a fresh bank and three read-only byte slices.
-// Only the bank is writable. For the entire leaf, the first six argument
+// Fragments also receive locals and operands for a final commit.
+// For the entire leaf, the first six argument
 // registers hold bank, nodes, values, constants, node count and value count.
 // A is x9 / rax. B is x10 / r10. The constant scratch is x11 / r11.
 // No stack frame, callbacks, patches to executable pages or saved pointers.
 struct Exit { at: i64, condition: i64 = 0 }
-root struct Emitter { arm: bool, bytes: u8[>..] = [], exits: Exit[>..] = [] }
+// Reserve the final bank word for the current closure's capture base.
+// Fragment input rows start after the callee and the receiver.
+let capture_base = max_rows - 1;
+let frame_start = 2;
+struct FrameWrite { row: i64, index: i64, operand: bool }
+root struct Emitter {
+    arm:    bool, bytes: u8[>..] = [], exits: Exit[>..] = [],
+    locals: i64                  = 0, depth: i64 = 0, writes: FrameWrite[..128] = [],
+    uses:   u16[128]             = [0; 128], last_slot: i64 = -1, last_begin: i64 = -1, last_end: i64 = -1,
+}
 
 // Prove the byte offsets against the current Goose layout before enabling
 // this tier. Read a prototype link's row only after its Object tag matches.
@@ -73,6 +83,13 @@ fn immediate(e: Emitter&, word: u64, second: bool = false) {
 }
 fn load(e: Emitter&, slot: i64, second: bool = false) {
     assert(slot >= 0 && slot < max_rows);
+    // An immediately preceding save still has the value in A. Keep
+    // the store if any other instruction or frame output needs it.
+    if !second && slot == e.last_slot && e.last_end == e.bytes.len {
+        if e.uses[slot] == 1 { e.bytes.resize(e.last_begin); }
+        e.last_slot = -1;
+        return;
+    }
     if e.arm { arm64::emit(e.bytes, 0xf9400000 | (slot << 10) | (if second { 10 } else { 9 })); }
     else {
         if second { e.bytes.append([0x4c, 0x8b, 0x97]); } else { e.bytes.append([0x48, 0x8b, 0x87]); }
@@ -81,8 +98,10 @@ fn load(e: Emitter&, slot: i64, second: bool = false) {
 }
 fn save(e: Emitter&, slot: i64) {
     assert(slot >= 0 && slot < max_rows);
+    e.last_slot = slot; e.last_begin = e.bytes.len;
     if e.arm { arm64::emit(e.bytes, 0xf9000009 | (slot << 10)); }
     else { e.bytes.append([0x48, 0x89, 0x87]); binary::write_u32le(e.bytes, (slot * 8) as u32); }
+    e.last_end = e.bytes.len;
 }
 fn exit_if(e: Emitter&, condition: i64) {
     if e.arm {
@@ -144,13 +163,15 @@ fn inline_value(e: Emitter&, at: i64) {
     else { e.bytes.append([0x48, 0x8b, 0x40, at as u8]); }
 }
 fn slot_value(e: Emitter&, at: i64, offset: i64) {
+    load_u32(e, at);
+    indexed_value(e, offset);
+}
+fn indexed_value(e: Emitter&, offset: i64) {
     assert(offset >= 0 && offset < 4096);
     if e.arm {
-        arm64::emit(e.bytes, 0xb8400129 | (at << 12)); // ldur w9,[x9,#at]
         if offset > 0 { arm64::emit(e.bytes, 0x91000129 | (offset << 10)); }
         arm64::emit(e.bytes, 0xeb05013f);
     } else {
-        e.bytes.append([0x8b, 0x40, at as u8]);
         if offset > 0 { e.bytes.append([0x48, 0x05]); binary::write_u32le(e.bytes, offset as u32); }
         e.bytes.append([0x4c, 0x39, 0xc8]);
     }
@@ -169,6 +190,11 @@ fn load_u32(e: Emitter&, at: i64) {
     else { e.bytes.append([0x8b, 0x40, at as u8]); }
 }
 fn read(e: Emitter&, op: Step) -> bool {
+    if e.locals > 0 && op.action == Action.Capture && op.left == 0 {
+        if op.index >= 4096 { return false; }
+        load(e, capture_base); indexed_value(e, op.index);
+        check_visible(e); save(e, op.out); return true;
+    }
     load(e, op.left);
     match op.action {
         FunctionParent => {
@@ -305,8 +331,25 @@ fn double_step(e: Emitter&, op: Step) {
     // A NaN in the reserved range needs the VM's number constructor.
     guard_number(e);
 }
+// Arguments seven and eight are x6/x7 on ARM64 and [rsp+8]/[rsp+16]
+// under the x86-64 System V ABI. The leaf never adjusts the stack.
+fn frame_move(e: Emitter&, index: i64, operand: bool, store: bool) {
+    assert(index >= 0 && index < max_rows);
+    if e.arm {
+        let base = if operand { 7 } else { 6 };
+        let code = if store { 0xf9000009 } else { 0xf9400009 };
+        arm64::emit(e.bytes, code | (base << 5) | (index << 10));
+    } else {
+        e.bytes.append([0x4c, 0x8b, 0x5c, 0x24]); e.bytes.push(if operand { 16 } else { 8 });
+        e.bytes.append([0x49, if store { 0x89 } else { 0x8b }, 0x83]);
+        binary::write_u32le(e.bytes, (index * 8) as u32);
+    }
+}
 fn finish(e: Emitter&, result: i64) {
-    load(e, result); save(e, 0);
+    // No exits after this point. Read from the bank so parallel writes,
+    // including swaps and duplicated stack entries, cannot clobber inputs.
+    for w in e.writes { load(e, w.row); frame_move(e, w.index, w.operand, true); }
+    if result > 0 { load(e, result); save(e, 0); }
     if e.arm { arm64::emit(e.bytes, 0xd2800020); arm64::emit(e.bytes, arm64::ret); }
     else { e.bytes.append([0xb8, 1, 0, 0, 0, x64::ret]); }
     let miss = e.bytes.len;
@@ -320,20 +363,26 @@ fn finish(e: Emitter&, result: i64) {
     }
 }
 fn lower(e: Emitter&, p: const Plan&, capacity: i64) -> bool {
-    if p.result < 0 { return false; }
-    var used: bool[128] = [false; 128];
-    used[p.result] = true;
+    if e.locals == 0 && p.result < 0 { return false; }
+    if p.result >= 0 { e.uses[p.result] += 1; }
+    for w in e.writes { e.uses[w.row] += 1; }
     for op in p.code {
-        if op.left >= 0 { used[op.left] = true; }
-        if op.action == Action.Identical || op.action == Action.Arithmetic || op.action == Action.Compare { used[op.right] = true; }
+        if op.left >= 0 { e.uses[op.left] += 1; }
+        if op.action == Action.Identical || op.action == Action.Arithmetic || op.action == Action.Compare { e.uses[op.right] += 1; }
     }
     if e.arm { arm64::emit(e.bytes, arm64::bti_c); } else { e.bytes.append(x64::endbr64); }
+    for i in e.locals + e.depth {
+        if e.uses[frame_start + i] > 0 {
+            frame_move(e, if i < e.locals { i } else { i - e.locals }, i >= e.locals, false);
+            save(e, frame_start + i);
+        }
+    }
     for op in p.code {
         if e.bytes.len > capacity { return false; }
         match op.action {
-            Literal => { if used[op.out] { immediate(e, op.word); save(e, op.out); } },
+            Literal => { if e.uses[op.out] > 0 { immediate(e, op.word); save(e, op.out); } },
             Constant => {
-                if !used[op.out] { continue; }
+                if e.uses[op.out] == 0 { continue; }
                 if op.index > 0x0fffffff { return false; }
                 if e.arm {
                     arm_constant(e.bytes, 9, op.index as u64);

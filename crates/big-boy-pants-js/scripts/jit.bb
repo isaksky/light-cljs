@@ -1,6 +1,6 @@
 #!/usr/bin/env bb
-;; The caller supplies the standalone runner so these probes reuse its build.
-(require '[babashka.fs :as fs] '[babashka.process :as process] '[clojure.string :as str])
+;; Reuse the caller's standalone runner or interactive compiler session.
+(require '[cheshire.core :as json] '[babashka.fs :as fs] '[babashka.process :as process] '[clojure.string :as str])
 
 (def cases
   [["sum" "let s = 0; for (let i = 0; i < 10001; i++) s += i; return s;" 50005000]
@@ -66,7 +66,7 @@
   (process/shell {:extra-env {"BBP_JIT" mode} :continue true :out :string :err :string}
                  runner (str file)))
 
-(let [[runner flag & extra] *command-line-args*]
+(defn check-loops [[runner flag & extra]]
   (assert (and runner (nil? extra) (or (nil? flag) (= flag "--require-native")))
           "Usage: bb jit.bb EXECUTE [--require-native]")
   (fs/with-temp-dir [dir {}]
@@ -90,3 +90,80 @@
           total (reduce + iterations)]
       (when flag (assert (pos? total) "This runner executed no native loop iterations"))
       (println (count cases) "matched cases," total "verified native iterations"))))
+
+;; A fragment crosses convert, leaves a live operand at callback, and
+;; resumes after it. Switch the exit from a builtin to inlineable JS,
+;; then to a throwing callback. Move captured values during collection,
+;; and change both the nested function and shape.
+(def fragment-probe
+  "rt => {
+  \"use strict\";
+  let calls=0, gets=0, caught=0, sum=0;
+  function bump(n) { return n+1; }
+  function other(n) { return n-1; }
+  function effect(n) {
+    ++calls;
+    if (calls%79===0) throw n;
+    return n+5;
+  }
+  function make(offset) {
+    return function run(p, n, convert, callback) {
+      let x=p.x+n, y=p.y+x;
+      const saved=x;
+      x=y; y=saved;
+      const value=convert(x)+offset;
+      return y+callback(value)+x+p.x+offset;
+    };
+  }
+  const a=make(2), b=make(11);
+  const p={x:3,y:7};
+  for (let i=0;i<2800;i++) {
+    if (i===850 || i===1830) globalThis.collectNow();
+    if (i===2100) Object.defineProperty(p,'x',{get(){gets++;return 9;}});
+    const run=i%2?a:b;
+    const convert=i===1200?other:bump;
+    const callback=i<1000?Math.abs:i<1600?bump:effect;
+    try { sum+=run(p,i,convert,callback); }
+    catch (e) { caught++; sum+=e; }
+  }
+  // A newly pushed operand can share its row number with a temporary.
+  // Native exits must write that operand as well as moved values.
+  function forward(cb,p,n) { return cb(p.x,n,n,n,n,n,n); }
+  const point={x:17};
+  let total=0;
+  for (let i=0;i<800;i++) total+=forward(Math.max,point,1);
+  return [sum,calls,gets,caught,total].join();
+}")
+
+(defn fragment-input [image]
+  (let [out (java.io.ByteArrayOutputStream.)]
+    (doseq [bytes [(fs/read-all-bytes image)
+                   (.getBytes (json/generate-string ["call" "installGC" ["collectNow"]]) "UTF-8")
+                   (.getBytes (json/generate-string ["call" "evaluate" [fragment-probe]]) "UTF-8")
+                   (.getBytes (json/generate-string ["call" "print" [1]]) "UTF-8")]]
+      (.write out (.getBytes (str (alength bytes) "\n") "UTF-8"))
+      (.write out bytes))
+    (java.io.ByteArrayInputStream. (.toByteArray out))))
+
+(defn check-fragments [runner image flag]
+  (let [expected (json/generate-string (json/generate-string "11823689,1200,1391,15,13600"))]
+    (doseq [[mode fragments] [["off" "off"] ["verify" "off"] ["verify" "on"]]]
+      (let [{:keys [exit out err]} (process/shell {:extra-env {"BBP_JIT" mode "BBP_JIT_FRAGMENTS" fragments}
+                                                   :in (fragment-input image) :continue true
+                                                   :out :string :err :string}
+                                                  runner "--application" "67108864" "1048576")]
+        (assert (and (zero? exit) (= expected (last (str/split-lines out))))
+                (str "fragment " mode " " out " " err))
+        (when (= fragments "off")
+          (assert (not (str/includes? err "BBP fragments")) err))
+        (when (and flag (= fragments "on"))
+          (assert (re-find #"BBP fragments .*hits=[1-9]\d* .*nested=[1-9]\d* misses=[1-9]\d*" err)
+                  (str "Expected native hits, nested calls and guard misses. " err)))))
+    (println "Verified callback results and side effects")))
+
+(let [[runner mode image flag & extra] *command-line-args*]
+  (if (= mode "--fragments")
+    (do (assert (and image (empty? extra) (or (nil? flag) (= flag "--require-native")))
+                "Usage: bb jit.bb SESSION --fragments SERVICES.gsp [--require-native]")
+        (check-fragments runner image flag))
+    (check-loops *command-line-args*)))

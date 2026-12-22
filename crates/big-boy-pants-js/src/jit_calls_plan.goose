@@ -265,12 +265,31 @@ fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: 
     for v in args { initial.push(input(plan, v)); }
     s.missing = literal(plan, source::js_undefined());
     if !push_frame(plan, s, h, callee, this_value, initial, 0) { return false; }
+    return trace(plan, h, s, Trace.Whole);
+}
+
+enum Trace { Whole, Inline, Local }
+
+// Return control to the interpreter *before* this instruction. Never
+// publish a partially recorded callee, or resume in the middle of one.
+fn stop_before(plan: Plan&, s: State&, root: bool) -> bool {
+    if !root { return false; }
+    s.frames[0].pc -= 1; plan.cost -= 1;
+    return true;
+}
+
+// Whole requires a complete return. Inline can cross a nested call.
+// Local retries a rejected fragment without crossing any calls.
+fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i64 = -1) -> bool {
     while plan.cost < max_steps && plan.rows.len + 3 < max_rows && plan.code.len + 4 < max_steps && s.stack.len < max_rows {
         let top = s.frames.len - 1;
         let frame = s.frames[top]; let f = frame.row; let pc = frame.pc;
         if pc < f.start || pc >= f.start + f.count { return false; }
         let ins = h.code.ops[pc]; let a = ins.arg;
         if ins.depth != s.stack.len - frame.operands { return false; }
+        let root = mode != Trace.Whole && top == 0;
+        // During verification the original exit may now be inlineable.
+        if root && pc == exit_pc { return true; }
         s.frames[top].pc += 1; plan.cost += 1;
         match ins.code {
             opcode::Const => {
@@ -282,6 +301,7 @@ fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: 
             },
             opcode::Undefined => { s.stack.push(s.missing); },
             opcode::GetGlobal, opcode::GetGlobalOrUndefined => {
+                if root { return stop_before(plan, s, root); }
                 // The application realm installs these three global data
                 // properties as non-writable and non-configurable. A global
                 // lexical declaration over any of them is rejected.
@@ -295,6 +315,7 @@ fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: 
             opcode::CurrentFunction => { s.stack.push(frame.callee); },
             opcode::GetRawThis => { s.stack.push(frame.receiver); },
             opcode::NewArguments => {
+                if root { return stop_before(plan, s, root); }
                 if !f.strict || pc != f.start || pc + 1 >= f.start + f.count { return false; }
                 let next = h.code.ops[pc + 1];
                 if next.code != opcode::SetLocal { return false; }
@@ -302,6 +323,7 @@ fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: 
                 s.frames[top].pc += 1; plan.cost += 1;
             },
             opcode::GetLocal => {
+                if root && (frame.arguments == a || plan.rows[s.slots[a]].value.is_hole()) { return false; }
                 if frame.arguments == a {
                     if pc + 1 >= f.start + f.count { return false; }
                     let next = h.code.ops[pc + 1];
@@ -382,7 +404,7 @@ fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: 
             },
             opcode::Jump => { if a <= pc { return false; } s.frames[top].pc = a; },
             opcode::Call, opcode::CallMethod => {
-                if ins.direct_eval || a > max_args { return false; }
+                if root && mode == Trace.Local || ins.direct_eval || a > max_args { return stop_before(plan, s, root); }
                 let first = s.stack.len - a; let method = ins.code == opcode::CallMethod;
                 let base = first - (if method { 2 } else { 1 });
                 if base < frame.operands { return false; }
@@ -391,19 +413,21 @@ fn record(plan: Plan&, h: const source::Heap&, target: source::Value, receiver: 
                 let target_value = plan.rows[target_row].value;
                 if method && target_value.is_object() && target_value.id() < h.nodes.len && source::node(h, target_value.id()).kind == node_kind::Builtin &&
                     source::builtin_of(h, target_value.id()) == source::Builtin.FunctionPrototypeCall {
-                    plan.code.push(Step { action: Action.CheckCall, left: target_row });
                     let recv = if a == 0 { s.missing } else { s.stack[first] };
-                    if !push_frame(plan, s, h, this_row, recv, s.stack[(if a == 0 { first } else { first + 1 })..], base) { return false; }
-                } else if !push_frame(plan, s, h, target_row, this_row, s.stack[first..], base) { return false; }
+                    if !push_frame(plan, s, h, this_row, recv, s.stack[(if a == 0 { first } else { first + 1 })..], base) { return stop_before(plan, s, root); }
+                    plan.code.push(Step { action: Action.CheckCall, left: target_row });
+                } else if !push_frame(plan, s, h, target_row, this_row, s.stack[first..], base) { return stop_before(plan, s, root); }
                 s.stack.resize(base);
             },
             opcode::Return => {
+                if root { return stop_before(plan, s, root); }
                 if s.stack.len != frame.operands + 1 { return false; }
                 if top == 0 { plan.result = s.stack.pop(); return true; }
                 s.slots.resize(frame.base); s.frames.pop();
             },
-            _ => { return false; },
+            _ => { return stop_before(plan, s, root); },
         }
     }
+    // Reaching a resource bound never implies a valid continuation.
     return false;
 }

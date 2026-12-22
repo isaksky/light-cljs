@@ -5550,6 +5550,7 @@ inline fn arithmetic(op: i64, x: f64, y: f64) -> Value {
 // Metered workers run portable bytecode. Interactive callers pass their
 // own backend without putting executable state in a job or a snapshot.
 struct Portable {}
+inline fn hot_fragment(backend: Portable&, job: Job&, top: i64, pc: i64&, left: i64) -> i64 { return 0; }
 inline fn prepared_call(backend: Portable&, job: Job&, target: Value, receiver: Value, first: i64, base: i64, left: i64) -> i64 { return 0; }
 fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&) -> i64 {
     let heap .= job.heap; let code .= heap.code;
@@ -5581,6 +5582,9 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                 ran = 1; settle(job, ran, used); return_value(job, top, cached, pc); continue;
             }
         }
+        // A fragment enters only at a settled frame boundary. A miss
+        // returns zero and leaves pc and the complete frame untouched.
+        if job.inline_calls && !checked && !memo.active { ran = hot_fragment(backend, job, top, pc, left); }
         // Each pass of this loop dispatches one instruction; it breaks when
         // the frame stops being the active one or a fault stops it.
         loop {
@@ -5874,6 +5878,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     settle(job, ran, used);
                     if !invoke_direct(job, top, at, c.argc, false, backend, room, used) { break; }
                     left = fuel(job, allowance, used);
+                    if job.inline_calls && !checked && !memo.active { ran = hot_fragment(backend, job, top, pc, left); }
                 },
                 CallMethod c => {
                     if c.argc == 0 && job.inline_calls && !checked && !memo.active && left - ran >= 6 &&
@@ -5889,6 +5894,7 @@ fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backe
                     settle(job, ran, used);
                     if !invoke_direct(job, top, at, c.argc, true, backend, room, used) { break; }
                     left = fuel(job, allowance, used);
+                    if job.inline_calls && !checked && !memo.active { ran = hot_fragment(backend, job, top, pc, left); }
                 },
                 Arguments => {
                     // Only the unmetered application can elide this allocation.
