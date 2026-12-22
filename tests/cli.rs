@@ -2671,6 +2671,31 @@ fn playground_crate_checks_for_wasm32() {
     );
 }
 
+/// The zero-build browser script runner (`scripter/crate`) also compiles the library
+/// for wasm32 without V8 (`bb scripter/build.bb lint`).
+#[test]
+fn scripter_crate_checks_for_wasm32() {
+    let skip = |why: &str| eprintln!("{why}; skipping bb scripter/build.bb lint");
+    match Command::new("bb").arg("--version").output() {
+        Ok(probe) if probe.status.success() => {}
+        _ => return skip("bb unavailable"),
+    }
+    let output = Command::new("bb")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripter/build.bb"))
+        .arg("lint")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && stderr.contains("target may not be installed") {
+        return skip("no wasm32-unknown-unknown target");
+    }
+    assert!(
+        output.status.success(),
+        "{}{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 /// `LIGHT_CLJS_CAPTURE_ARTIFACTS=encode` encodes and decodes every captured
 /// artifact and reports the sizes with `--stats`; the output is unchanged.
 #[test]
