@@ -14,6 +14,28 @@
     "let i=0; while (i<10000) { if (0/(i-8333) < 1) i++; else break; } return i;" 8333]
    ["negative zero"
     "let x=0; for (let i=10001; i>0; i--) x=-x; return 1/x<0 ? 1 : 0;" 1]
+   ["integer operators"
+    "let a=-12.625,b=13,c=-1;
+     for(let i=0;i<12999;i++){
+       a=((a^b)+(i&1023))|0;
+       b=((b<<i)^(a>>i))>>>0;
+       c=c^((i*3.9+549755813887)>>>i);
+     }
+     return a===-1571395889 && b===4152494875 && c===13633 ? 1 : 0;" 1]
+   ["unsigned conversion becomes nonfinite"
+    "let a=1, x=0;
+     for(let i=0;i<9400;i++){ x=a>>>i; a=a*1.125; }
+     return x;" 0]
+   ["remainder negative zero"
+    "let x=0, s=0;
+     for(let i=0;i<9900;i++){x=(i-9906)%7; s+=x;}
+     return 1/x<0 ? s : 0;" -29695]
+   ["remainder overflow"
+    "let x=0; for(let i=0;i<9500;i++) x=(-2147474149-i)%-1;
+     return 1/x<0 ? 1 : 0;" 1]
+   ["remainder guard"
+    "let s=0; for(let i=0;i<8832;i++) s+=i%(i-8211);
+     return s===s ? 0 : 1;" 1]
    ["instruction limit"
     "let s=0; for (let i=0; i<1000000; i++) s+=i; return s;" :limit]])
 
