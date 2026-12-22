@@ -68,10 +68,13 @@ fn prepared_call(cache: jit::Cache&, owner: Job&, target: Value, receiver: Value
         c.route[index] = (hot_call + 1 + page) as u16;
     }
     let p .= c.functions[page];
+    // The caller settles the instructions immediately. Work must also
+    // cover the locals and arguments of every recorded activation.
+    if left < p.steps || h.limits.work - h.work < p.steps + p.work { return 0; }
     // A recorded path has at most max_rows virtual locals, max_rows
     // operands and max_args saved arguments per inlined activation.
     let extra = 2 * calls::max_rows + calls::max_frames * calls::max_args;
-    if p.function != fid || p.argc != job.operands.len - first || left < p.steps || h.constants.len < p.constants ||
+    if p.function != fid || p.argc != job.operands.len - first || h.constants.len < p.constants ||
         h.constants.len == 0 || h.values.len == 0 || job.frames.len + calls::max_frames >= h.limits.frames ||
         job.locals.len + job.operands.len + extra >= h.limits.stack { return 0; }
 
