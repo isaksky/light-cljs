@@ -10,6 +10,7 @@ import .service_image;
 import .reclaim;
 import .compiler_intrinsics;
 import .templates;
+import .jit;
 
 namespace application;
 
@@ -181,7 +182,9 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
     // Field sites cache positions in the append-only code and shape tables.
     // Reuse their storage across requests in this realm. Every compaction
     // or host effect invalidates them. Loop traces belong to just one job.
-    var loops = source::LoopCache {};
+    var native = jit::Cache {}; jit::open(native);
+    defer { jit::close(native); }
+    var loops = source::LoopCache { native_enabled: native.enabled };
     // A compiler session is one JS realm. A fresh request gets a new
     // execution stack, but a tagged template keeps its per-site identity.
     var templates: source::TemplateSite[>..] = [];
@@ -201,11 +204,18 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         loops.header = -1; loops.active = false; loops.inline_ready = false;
         loops.scratch.clear();
         loop {
-            let outcome = source::run_application(job, 8192, loops);
-            if table_bytes(code, heap) + bytes_of(job.templates).len > min(grant, next_collection) {
+            let allowance = 8192;
+            let compiled = loops.inline_ready && loops.native_enabled && jit::advance(native, loops, job, allowance,
+                if loops.native_attempted { 0 } else { grant - table_bytes(code, heap) - bytes_of(job.templates).len });
+            let outcome = if compiled { tiny::Outcome.Yielded } else { source::run_application(job, allowance, loops) };
+            if table_bytes(code, heap) + bytes_of(job.templates).len + jit::memory(native) > min(grant, next_collection) {
                 source::invalidate(loops);
                 source::reclaim(job);
-                let needed = table_bytes(code, heap) + bytes_of(job.templates).len;
+                let live = table_bytes(code, heap) + bytes_of(job.templates).len;
+                // Code can always be recompiled. Retire it before growing
+                // a worker's share or reporting a JavaScript memory fault.
+                if live + jit::memory(native) > grant { jit::trim_cache(native); }
+                let needed = live + jit::memory(native);
                 // Large, mostly live program tables should not buy an
                 // unbounded amount of nursery space in every worker.
                 let interval = max(growth_interval, (needed - initial) * 3 / 4);
@@ -224,6 +234,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
             }
             if outcome != tiny::Outcome.Yielded { break; }
         }
+        if native.report { jit::report(native); }
         lexicals = job.lexicals;
         templates.clear(); templates.append(job.templates[..]);
         release_handles(heap, bytes);
@@ -231,9 +242,9 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         if job.fault != source::Fault.None {
             message(job, reply);
             if (!job.thrown && !source::catchable(job.fault)) || job.fault == source::Fault.StackLimit { fail(reply); return; }
-            send("ERROR", reply, table_bytes(code, heap) + bytes_of(templates).len); continue;
+            send("ERROR", reply, table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native)); continue;
         }
         if !session_wire::encode(heap, job.result, reply) { fail("Unsupported BBP service result"); return; }
-        send("OK", reply, table_bytes(code, heap) + bytes_of(templates).len);
+        send("OK", reply, table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native));
     }
 }

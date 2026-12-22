@@ -3,6 +3,7 @@ import os;
 import .program;
 import .source_vm;
 import .vm;
+import .jit;
 import .census;
 
 // Conformance runner (scripts/conformance.bb): load one exported program
@@ -68,7 +69,8 @@ fn main() {
     var job = source::Job { heap: heap, writable_code: code };
     defer { source::retire(job); }
     if !source::start(job, entry, []) { var detail: u8[>..] = []; format(detail, job.fault); infrastructure("start:", detail); return; }
-    let outcome = source::run(job, -1);
+    var native = jit::Cache {}; jit::open(native); defer { jit::close(native); }
+    let outcome = jit::evaluate(native, job);
     var out: u8[>..] = [];
     // A promise rejected with no reaction once the promise jobs drained
     // (light-cljs-790), as the QuickJS driver and the Pants engine report it.

@@ -513,7 +513,13 @@ fn fold_invariants(t: NumericTrace&) {
 fn resume_inline(job: Job&, cache: LoopCache&, allowance: i64) -> i64 {
     let t .= cache.scratch[0].trace;
     if allowance < t.steps { return -1; }
-    let n, cost = run_numeric_loop(t, job, allowance, job.heap.limits.work - job.heap.work);
+    let n, cost = run_numeric_loop(t, job, min(allowance, job.heap.limits.steps - job.steps), job.heap.limits.work - job.heap.work);
+    finish_inline(job, cache, allowance, n, cost);
+    return n;
+}
+
+fn finish_inline(job: Job&, cache: LoopCache&, allowance: i64, n: i64, cost: i64) {
+    let t .= cache.scratch[0].trace;
     t.committed += n;
     if n == 0 || allowance - n >= t.steps {
         cache.inline_ready = false;
@@ -525,7 +531,6 @@ fn resume_inline(job: Job&, cache: LoopCache&, allowance: i64) -> i64 {
         cache.active = false;
     }
     job.steps += n; job.heap.work += n + cost;
-    return n;
 }
 
 // When the function value is the actual builtin and no argument requires

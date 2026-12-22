@@ -4,6 +4,7 @@ import .program;
 import .js_lower;
 import .source_vm;
 import .vm;
+import .jit;
 
 // Exit status only; all loading, evaluation and heap operations are Goose.
 extern fn process_exit(status: i32) = "exit";
@@ -46,6 +47,7 @@ fn main() {
     var heap = source::Heap { code: code };
     if !source::initialize(heap) { print("heap:", heap.fault); error(); return; }
     let entry = source::closure(heap, 0, []);
+    var native = jit::Cache {}; jit::open(native); defer { jit::close(native); }
     let prepared = clock_ns();
     var result = source::Value.Undefined; var checksum: f64 = 0;
     let warmup: i64 = if repetitions > 1 { 100 } else { 0 };
@@ -56,7 +58,7 @@ fn main() {
         var job = source::Job { heap: heap, logged_values: typed, writable_code: code };
         defer { source::retire(job); }
         if !source::start(job, entry, []) { print("start:", job.fault); error(); return; }
-        let outcome = source::run(job, -1);
+        let outcome = jit::evaluate(native, job);
         if typed { typed_outcome(heap, job); return; }
         if outcome != tiny::Outcome.Complete {
             var fault: u8[>..] = []; source::describe_fault(fault, code, job);

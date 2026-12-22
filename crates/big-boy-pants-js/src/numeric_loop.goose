@@ -32,9 +32,10 @@ struct NumericTrace {
     members: LoopMember[..16] = [],
 }
 root struct LoopCache {
-    header:       i64            = -1, base: i64 = -1, visited: bool = false,
-    inline_ready: bool           = false, active: bool = false, scratch: LoopScratch[>..] = [],
-    fields:       FieldSite[>..] = [],
+    header:         i64            = -1, base: i64 = -1, visited: bool = false,
+    inline_ready:   bool           = false, active: bool = false, scratch: LoopScratch[>..] = [],
+    fields:         FieldSite[>..] = [],
+    native_enabled: bool           = false, native_attempted: bool = false, native_page: i64 = -1,
     // A successful trace is a hint about the *code* only. At a later
     // entry, including in another closure, record using the current
     // bindings and shapes before interpreting a warm-up iteration.
@@ -51,7 +52,7 @@ struct Recorder {
 // actually records. Only their live prefixes contain VM references.
 struct LoopScratch { trace: NumericTrace = NumericTrace {}, recorder: Recorder = Recorder {} }
 fn prepare_loop(cache: LoopCache&) {
-    cache.active = false;
+    cache.active = false; cache.native_attempted = false; cache.native_page = -1;
     if cache.scratch.len == 0 { cache.scratch.push(LoopScratch {}); return; }
     let t .= cache.scratch[0].trace;
     t.steps = 0; t.extra = 0; t.committed = 0;
@@ -283,18 +284,24 @@ fn record_loop(t: NumericTrace&, r: Recorder&, job: const Job&, lb: i64, f: cons
     return false;
 }
 
-// An iteration is committed only when every guard and both budgets pass.
-// The last partial iteration always runs through ordinary dispatch, so
-// cancellation, single stepping and the order of limit failures agree.
-fn run_numeric_loop(t: NumericTrace&, job: Job&, fuel: i64, work: i64) -> i64, i64 {
+fn load_loop(t: NumericTrace&, job: const Job&) -> bool {
     let regs = t.regs[..];
     for read in t.reads {
         let v = job.locals[read.slot];
         if read.original.is_number() {
-            if !v.is_number() { return 0, 0; }
+            if !v.is_number() { return false; }
             regs[read.reg] = v.num();
-        } else if read.original != v { return 0, 0; }
+        } else if read.original != v { return false; }
     }
+    return true;
+}
+
+// An iteration is committed only when every guard and both budgets pass.
+// The last partial iteration always runs through ordinary dispatch, so
+// cancellation, single stepping and the order of limit failures agree.
+fn run_numeric_loop(t: NumericTrace&, job: Job&, fuel: i64, work: i64) -> i64, i64 {
+    if !load_loop(t, job) { return 0, 0; }
+    let regs = t.regs[..];
     var ran: i64 = 0; var extra: i64 = 0;
     let code = t.code[..]; let data = t.data[..];
     while fuel - ran >= t.steps && work - ran - extra >= t.steps + t.extra {
@@ -384,6 +391,13 @@ fn loop_backedge(cache: LoopCache&, job: Job&, lb: i64, f: const Function&, head
         }
     }
     if !cache.active { return 0, 0; }
-    let ran, extra = run_numeric_loop(cache.scratch[0].trace, job, fuel, work);
+    let trace .= cache.scratch[0].trace;
+    let ran, extra = run_numeric_loop(trace, job, fuel, work);
+    // A sustained arithmetic loop can use the same safe point as an
+    // inlined trace. Metered sessions still check both budgets.
+    if cache.native_enabled && ran >= 1024 && fuel - ran < trace.steps && trace.data.len == 0 {
+        cache.inline_ready = true; cache.active = false;
+        trace.committed = ran;
+    }
     return ran, extra;
 }

@@ -333,9 +333,10 @@ fn build_bbp() -> Option<[u8; 32]> {
     collect_files(Path::new(src), &mut inputs);
     inputs.sort();
     let mut fingerprint = sha256::Fingerprint::new("big-boy-pants-js compiler session");
-    let telemetry = "src/goose/telemetry.h";
-    println!("cargo::rerun-if-changed={telemetry}");
-    fingerprint.bytes(&fs::read(telemetry).expect("read BBP host telemetry"));
+    for header in ["src/goose/telemetry.h", "src/goose/jit.h"] {
+        println!("cargo::rerun-if-changed={header}");
+        fingerprint.bytes(&fs::read(header).expect("read BBP host adapter"));
+    }
     for file in inputs {
         if file.ends_with(".goose") || file.ends_with(".build") || file.ends_with(".h") {
             fingerprint
