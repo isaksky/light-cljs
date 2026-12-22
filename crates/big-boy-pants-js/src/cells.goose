@@ -70,7 +70,7 @@ namespace source;
 // cell is published and installed (light-cljs-809). Set by the coordinator
 // before it spawns any program; `base` 0 elsewhere, where a function
 // stored into a cell fails as any cell operation does without an owner.
-var cell_base: snapshot::Header = snapshot::Header {};
+var cell_base: snapshot::Header = snapshot::Header { version: 0 };
 // The flavor names built-ins use in their errors.
 fn flavor_name(flavor: i64) -> const u8[:] { return if flavor == cell_flavor::Atom { "an atom" } else if flavor == cell_flavor::Volatile { "a volatile" } else { "a delay" }; }
 // A named failure the macro cannot catch: NativeBoundary, `name: what`.

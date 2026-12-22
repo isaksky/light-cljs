@@ -99,7 +99,7 @@ fn verify(heap: source::Heap&, bindings: const snapshot::Binding[:], n: i64) -> 
     assert(source::get(heap, definitions, source::text(heap, "cljs.user/right-result")).id() == bindings[3].value.id());
     let form = bindings[7].value; let x = source::form_nth(heap, form, 0); let y = source::form_nth(heap, form, 1);
     assert(x.id() == source::form_nth(heap, form, 2).id() && x.id() != y.id() && source::form_equal(heap, x, y));
-    assert(source::node(heap, x.id()).origin == 10 && source::node(heap, y.id()).span_start == 4 && heap.source_bytes[..] == "one two");
+    assert(source::node(heap, x.id()).origin == 10 && heap.locations[source::node(heap, y.id()).location].start == 4 && heap.source_bytes[..] == "one two");
     let text = source::form_value(heap, source::form_nth(heap, form, 3)); assert(source::utf16(heap, text) == [0xD83D as u16, 0xDE00, 0xD800]);
     let named = source::node(heap, source::form_nth(heap, form, 4).id()); assert(named.kind == node_kind::Symbol && source::node(heap, named.metadata.id()).kind == node_kind::Map);
     assert(source::utf16(heap, named.namespace_value) == ['n' as u16, 's']);
