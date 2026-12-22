@@ -1,6 +1,6 @@
 // A compilation owns this registry. Canonical emitted functions and collections
 // retain their normal runtime brands; only global storage differs by phase.
-(() => {
+((accelerator = null) => {
   // An extension environment data could reach that the runtime noted before
   // the compiler installed its report service (light-cljs-433).
   if (globalThis.__lightEnvironmentExtended) globalThis.__lightBuildService?.('environment-extension');
@@ -35,6 +35,9 @@
   // may run in a unit's frame, so the caller's notes wait for its own check.
   let reads = null, readEpoch = 0, readService = null;
   const readMarks = [], readFrames = [];
+  // This state belongs to one registry. Only the statically linked BBP
+  // service supplies an accelerator. Positions are checked at every read.
+  const rootTables = accelerator && [slots, overlays, installing, nameSynced, readMarks];
   function noteRead(unit) {
     if (unit >= 0 && readMarks[unit] !== readEpoch) { readMarks[unit] = readEpoch; reads.push(unit); }
   }
@@ -258,7 +261,9 @@
   function declarationDemand(protocol, value, typeName) {
     if (frontier === 0) return;
     const native = value == null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
-    if (lastEpoch === demandEpoch && protocol === lastProtocol && typeName === lastType && native === lastNative) return;
+    if (accelerator
+        ? accelerator.bbpDemanded(demanded, protocol, native, typeName)
+        : lastEpoch === demandEpoch && protocol === lastProtocol && typeName === lastType && native === lastNative) return;
     if (demanded.get(protocol)?.get(native)?.has(typeName)) { lastProtocol = protocol; lastNative = native; lastType = typeName; lastEpoch = demandEpoch; return; }
     if (rootService !== null) {
       ensureProtocol(protocol);
@@ -293,6 +298,7 @@
     // A protocol no bundle extends has no entries to force, so the
     // compile-time runtime calls this only for the protocols in
     // `extendedProtocols` (build.rs, `interpreterDispatch`).
+    if (accelerator) accelerator.registry = [declarationDemand, demanded];
     __lightRuntimeForCompiler.setDeclarationDemand(declarationDemand, extendedProtocols);
   }
 
@@ -366,6 +372,10 @@
     return slot;
   }
   function force(name) {
+    if (accelerator && !overlayMode) {
+      const ready = accelerator.bbpReadyRoot(rootTables, name, catalogCursor, reads, readEpoch);
+      if (ready !== undefined) return ready.value;
+    }
     if (overlays.has(name)) return overlays.get(name);
     const owner = installing.at(-1);
     if (owner?.group && owner.names.includes(name)) return forceSlot(name, {unit: -1, bundle: owner});

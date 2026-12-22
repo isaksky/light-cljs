@@ -138,7 +138,9 @@ fn optimized_loops_and_recursion_preserve_side_effects() {
 #[test]
 fn computed_reads_recheck_the_key_and_the_entire_lookup() {
     let engine = Evaluator::new(Default::default()).unwrap();
-    check(&engine, r#"
+    check(
+        &engine,
+        r#"
         let calls = 0;
         const a = {p: 2, q: 3, get s() {return ++calls}}, b = {q: 6, p: 4};
         const o = Object.create(a), p = Object.create(b), values = [];
@@ -152,7 +154,9 @@ fn computed_reads_recheck_the_key_and_the_entire_lookup() {
           values.push(read(x, k));
         }
         return JSON.stringify([values, calls]);
-    "#,"[[4,3,null,null,null,2,6,1,null,null,4,3,null,null,null,2,3,2,7,null,2,3,3,7,null,2,null,4,7,null],4]");
+    "#,
+        "[[4,3,null,null,null,2,6,1,null,null,4,3,null,null,null,2,3,2,7,null,2,3,3,7,null,2,null,4,7,null],4]",
+    );
 }
 
 #[test]
@@ -160,8 +164,11 @@ fn private_brand_survives_collection_and_promotes_on_write_or_another_field() {
     let engine = Evaluator::new(EvaluatorOptions {
         memory_limit: 18 * 1024 * 1024,
         ..Default::default()
-    }).unwrap();
-    check(&engine, r#"
+    })
+    .unwrap();
+    check(
+        &engine,
+        r#"
         class Base {constructor(value) {return value}}
         class A extends Base {
           #x;
@@ -184,5 +191,265 @@ fn private_brand_survives_collection_and_promotes_on_write_or_another_field() {
           results.push(A.has(o), A.get(o) === undefined);
         }
         return results.join();
-    "#,"3,5,true,true,4,5,true,true");
+    "#,
+        "3,5,true,true,4,5,true,true",
+    );
+}
+
+#[test]
+fn tagged_templates_keep_identity_across_requests_and_failures() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        globalThis.readSite = () => ((strings) => strings)`a`;
+        globalThis.template = readSite();
+        return template[0];
+    "#,
+        "a",
+    );
+    assert!(
+        engine
+            .evaluate_unit("rt => { throw Error('expected') }")
+            .is_err()
+    );
+    check(
+        &engine,
+        r#"
+        for (let i = 0; i < 90000; i++) ({i});
+        return String(readSite() === template && ((strings) => strings)`a` !== template);
+    "#,
+        "true",
+    );
+}
+
+#[test]
+fn reduction_checks_do_not_observe_user_accessors_or_replace_arbitrary_reducers() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core, items = [0, -0, 2, 4];
+        const xs = c.chunkCons(c.arrayChunk(items, 0), c.list(5));
+        let reads = 0;
+        const sum = c.reduce(c.add, 0, xs);
+        Object.defineProperty(items, 2, {get() {reads++; return 17;}});
+        const after = c.reduce(c.add, 0, xs);
+        const safe = Number.isSafeInteger, ys = c.mapSeq(c.inc, c.range(36));
+        try {
+            let n = 0;
+            const value = c.reduce((a, x) => {
+                if (++n === 2) Number.isSafeInteger = () => { throw Error("extra call"); };
+                return a + x;
+            }, 0, ys);
+            return [sum, after, reads, value, n].join();
+        } finally { Number.isSafeInteger = safe; }
+    "#,
+        "11,26,1,666,36",
+    );
+}
+
+#[test]
+fn edited_maps_respect_array_species() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core, d = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+        try {
+            Object.defineProperty(Array,Symbol.species, {
+                get() {throw Error("species");}, configurable: true
+            });
+            const span = () => rt.compiledRange([rt.compiledCall(c.range), 20]);
+            return String(c.count(rt.compiledZipmap(rt.compiledCall(c.zipmap), span(), span())));
+        } catch (e) {return e.message;}
+        finally {
+            if (d) Object.defineProperty(Array,Symbol.species,d);
+            else delete Array[Symbol.species];
+        }
+    "#,
+        "species",
+    );
+}
+
+#[test]
+fn atom_defaults_and_deref_recheck_live_program_methods() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core;
+        rt.setDeclarationDemand(() => {}, new Set());
+        const a = c.atom(9),
+            log = [c.deref(a)];
+        let n = 0;
+        const id = "cljs$core$IDeref$_deref$arity$1$LKEY";
+        Object.defineProperty(a, "state", {
+            get() {
+                return ++n;
+            },
+            configurable: true,
+        });
+        log.push(c.deref(a), n);
+        a[id] = () => 23;
+        log.push(c.deref(a));
+        delete a[id];
+        Object.defineProperty(Object.prototype, id, { value: () => 42, configurable: true });
+        try {
+            log.push(c.deref(a));
+        } finally {
+            delete Object.prototype[id];
+        }
+        const p = Object.getPrototypeOf(c.list()),
+            next = "cljs$core$INext$_next$arity$1$LKEY",
+            old = p[next];
+        p[next] = function (x) {
+            n++;
+            return old.call(this, x);
+        };
+        try {
+            log.push(c.deref(c.atom(8)), n);
+        } finally {
+            p[next] = old;
+        }
+        return log.join();
+        "#,
+        "9,2,2,23,42,8,3",
+    );
+}
+
+#[test]
+fn short_vector_walk_checks_next_and_element_descriptors() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core;
+        rt.setDeclarationDemand(() => {}, new Set());
+        const vec = () => rt.vectorFromArray([21, 7]),
+            log = [c.hash(vec()), c.equal(vec(), vec())];
+        const key = "cljs$core$INext$_next$arity$1$LKEY",
+            p = Object.getPrototypeOf(c.seq(vec())),
+            f = p[key];
+        let n = 0;
+        p[key] = function (x) {
+            n++;
+            return f.call(this, x);
+        };
+        try {
+            log.push(c.hash(vec()), c.equal(vec(), vec()), n);
+        } finally {
+            p[key] = f;
+        }
+        const z = vec();
+        Object.defineProperty(z.tail$LKEY, 1, {
+            get() {
+                n++;
+                return 9;
+            },
+        });
+        log.push(c.hash(z), c.equal(vec(), z), n);
+        return log.join();
+        "#,
+        "-1384205983,true,-1384205983,true,6,-1264321600,false,8",
+    );
+}
+
+#[test]
+fn hash_checks_numeric_prototypes_and_arithmetic() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core;
+        rt.setDeclarationDemand(() => {}, new Set());
+        const v = () => rt.vectorFromArray([21, rt.keyword(null, "abc")]),
+            log = [c.hash(v()), c.hash(v())],
+            key = "cljs$lang$kind$$LKEY";
+        let n = 0;
+        const imul = Math.imul;
+        Object.defineProperty(Number.prototype, key, {
+            get() {
+                n++;
+                return undefined;
+            },
+            configurable: true,
+        });
+        try {
+            log.push(c.hash(v()), n);
+        } finally {
+            delete Number.prototype[key];
+        }
+        Math.imul = (a, b) => {
+            n++;
+            return imul(a, b);
+        };
+        try {
+            log.push(c.hash(v()), n);
+        } finally {
+            Math.imul = imul;
+        }
+        return log.join();
+        "#,
+        "-1889295162,-1889295162,-1889295162,6,-1889295162,13",
+    );
+}
+
+#[test]
+fn vector_walk_observes_new_protocol_demands() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core;
+        const seen = [],
+            changes = new Set();
+        rt.setDeclarationDemand((name) => seen.push(name), changes);
+        const v = () => rt.vectorFromArray([37, 11]),
+            log = [c.hash(v()), c.equal(v(), v())];
+        changes.add("IHash");
+        changes.add("INext");
+        changes.add("ISeqable");
+        log.push(c.hash(v()), c.equal(v(), v()));
+        return log.concat(seen).join();
+        "#,
+        "-703341700,true,-703341700,true,IHash,ISeqable,IHash,INext,IHash,INext,ISeqable,ISeqable,INext,INext,INext,INext",
+    );
+}
+
+#[test]
+fn ordinary_constructors_still_run_fields_and_inherited_setters() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const c = rt.core;
+        let n = 0;
+        class C {
+            constructor(x) {
+                this.data = x;
+                this.after = 2;
+            }
+        }
+        class F {
+            a = ++n;
+            constructor(x) {
+                this.data = x;
+                this.after = 2;
+            }
+        }
+        const log = [];
+        for (let i = 0; i < 5; i++) {
+            log.push(new C(i).data, new F(i).a);
+        }
+        Object.defineProperty(C.prototype, "data", {
+            set(x) {
+                n += x;
+            },
+        });
+        log.push(new C(5).after, n);
+        return log.join();
+        "#,
+        "0,1,1,2,2,3,3,4,4,5,2,10",
+    );
 }

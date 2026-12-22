@@ -77,7 +77,7 @@ inline fn read_field(h: Heap&, sites: FieldSite[>..]&, pc: i64, value: Value, na
         // Builtins always store their names and methods as ordinary fields.
         if lazy_function(h, o) && (key_is(h, name, "length") || key_is(h, name, "name") || key_is(h, name, "prototype")) { return Value.Empty; }
     } else if (receiver.kind != node_kind::Object && target == value) || receiver.count != 0 { return Value.Empty; }
-    if sites.len == 0 { sites.resize(field_sites, FieldSite {}); }
+    if sites.len == 0 { sites.resize(field_sites, FieldSite {}); h.field_cache_bytes = bytes_of(sites).len; }
     // A computed read may see a different key at the very same PC.
     // The input string is immutable and sites are discarded before GC.
     let family = if computed { receiver.shape ^ name.sid() } else { receiver.shape };
@@ -118,7 +118,7 @@ inline fn read_global(job: Job&, sites: FieldSite[>..]&, pc: i64, key: Value) ->
     let h .= job.heap;
     if !h.global.is_object() || !key.is_string() { return Value.Empty; }
     let count = if job.lexicals.is_object() { node(h, job.lexicals.id()).key_count } else { 0 as u32 };
-    if sites.len == 0 { sites.resize(field_sites, FieldSite {}); }
+    if sites.len == 0 { sites.resize(field_sites, FieldSite {}); h.field_cache_bytes = bytes_of(sites).len; }
     let index = field_index(pc, node(h, h.global.id()).shape);
     let site .= sites[index];
     if count != 0 && (site.site != pc || site.lexical_count != count) {
@@ -142,7 +142,7 @@ fn literal_field(job: Job&, sites: FieldSite[>..]&, pc: i64, key: Value, value: 
     let o = object.id(); let row .= node(h, o);
     if row.kind != node_kind::Object || row.initialized || row.non_extensible || row.count != 0 ||
         !writable(job, o) { define_field(job, key, value, 0); return; }
-    if sites.len == 0 { sites.resize(field_sites, FieldSite {}); }
+    if sites.len == 0 { sites.resize(field_sites, FieldSite {}); h.field_cache_bytes = bytes_of(sites).len; }
     let before = row.shape;
     let site .= sites[field_index(pc, before)];
     if site.site == pc && site.shape == before {

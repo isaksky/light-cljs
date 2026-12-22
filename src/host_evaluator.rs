@@ -627,6 +627,14 @@ impl CompilerEvaluator for HostEvaluator {
     fn evaluate_js(&self, expression: &str) -> Result<ValueId, EvalError> {
         self.evaluate_unit(&format!("(rt) => ({expression}\n)"))
     }
+    #[cfg(light_bbp)]
+    fn install_registry(&self) -> Result<(), EvalError> {
+        if self.0.application.builtin_registry.get() {
+            return self.enter(|| self.invoke("installRegistry", "[]").map(drop));
+        }
+        let value = self.evaluate_js(include_str!("compiler_roots.js"))?;
+        self.release(value)
+    }
     fn install_compiler_service(
         self: Rc<Self>,
         name: &str,

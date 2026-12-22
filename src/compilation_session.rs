@@ -5667,10 +5667,7 @@ fn prepare_engine(
         tracking.set(crate::evaluator::EnvironmentExtensions::None);
     }
     // Registry and root states stay in JS, so ready reads never cross Rust.
-    let value = evaluator
-        .evaluate_js(include_str!("compiler_roots.js"))
-        .map_err(|e| e.to_string())?;
-    evaluator.release(value).map_err(|e| e.to_string())?;
+    evaluator.install_registry().map_err(|e| e.to_string())?;
     // A new compilation, whose first registration names every namespace.
     if let Some(registered) = evaluator.reader_namespaces() {
         registered.borrow_mut().forget();
@@ -6306,13 +6303,13 @@ pub(crate) fn isolate_count(limit: usize, slots: crate::scheduler::Slots) -> usi
     1 + ((limit - reserved) / crate::evaluator::WORKER_SHARE).min(slots.workers())
 }
 
-/// Default cap on worker V8 isolates started for a build's unit pool.
+/// Default cap on worker JS isolates started for a build's unit pool.
 /// Additional `--jobs` slots run as lightweight engine-less Rust workers taking
 /// macro-free units, while the engine workers serve macro-expanding units first
 /// and fall back to engine-less views for macro-free units (light-cljs-1090).
 pub(crate) const MAX_POOL_WORKER_ISOLATES: usize = 3;
 
-/// How many compile-time isolates (coordinator + workers) a V8 unit
+/// How many compile-time isolates (coordinator + workers) a JS unit
 /// pool sizes for `limit` and `slots`: bounded both by the memory budget
 /// ([`isolate_count`]) and by `1 + MAX_POOL_WORKER_ISOLATES`.
 pub(crate) fn pool_isolate_count(limit: usize, slots: crate::scheduler::Slots) -> usize {

@@ -9,6 +9,7 @@ import .snapshot;
 import .service_image;
 import .reclaim;
 import .compiler_intrinsics;
+import .templates;
 
 namespace application;
 
@@ -179,11 +180,15 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
     // Reuse their storage across requests in this realm. Every compaction
     // or host effect invalidates them. Loop traces belong to just one job.
     var loops = source::LoopCache {};
+    // A compiler session is one JS realm. A fresh request gets a new
+    // execution stack, but a tagged template keeps its per-site identity.
+    var templates: source::TemplateSite[>..] = [];
     loop {
         heap.work = 0; heap.fault = source::Fault.None; reply.clear();
         var job = source::Job { heap: heap, lexicals: lexicals, effects_enabled: true, writable_code: code };
         job.rejection_observer = entry;
         job.inline_calls = true;
+        job.templates.append(templates[..]);
         defer { source::retire(job); }
         let v, ok = receive(heap, bytes); if !ok { return; }
         if !source::start(job, entry, [v]) { message(job, reply); fail(reply); return; }
@@ -195,10 +200,10 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         loops.scratch.clear();
         loop {
             let outcome = source::run_application(job, 8192, loops);
-            if table_bytes(code, heap) > min(grant, next_collection) {
+            if table_bytes(code, heap) + bytes_of(job.templates).len > min(grant, next_collection) {
                 source::invalidate(loops);
                 source::reclaim(job);
-                let needed = table_bytes(code, heap);
+                let needed = table_bytes(code, heap) + bytes_of(job.templates).len;
                 // Large, mostly live program tables should not buy an
                 // unbounded amount of nursery space in every worker.
                 let interval = max(growth_interval, (needed - initial) * 3 / 4);
@@ -218,14 +223,15 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
             if outcome != tiny::Outcome.Yielded { break; }
         }
         lexicals = job.lexicals;
+        templates.clear(); templates.append(job.templates[..]);
         release_handles(heap, bytes);
         if job.fault == source::Fault.MemoryLimit { send("MEMORY", "JavaScript memory limit exceeded"); return; }
         if job.fault != source::Fault.None {
             message(job, reply);
             if (!job.thrown && !source::catchable(job.fault)) || job.fault == source::Fault.StackLimit { fail(reply); return; }
-            send("ERROR", reply, table_bytes(code, heap)); continue;
+            send("ERROR", reply, table_bytes(code, heap) + bytes_of(templates).len); continue;
         }
         if !session_wire::encode(heap, job.result, reply) { fail("Unsupported BBP service result"); return; }
-        send("OK", reply, table_bytes(code, heap));
+        send("OK", reply, table_bytes(code, heap) + bytes_of(templates).len);
     }
 }

@@ -14,8 +14,9 @@ namespace source;
 enum FieldInput { Argument { i: u32 }, Constant { i: u32 } }
 struct ParentLayout { row: u32, shape: u32, dictionary: bool, count: u32 }
 struct Initializer {
-    function:  i64               = -1, shape: u32 = 0, stamp: i64 = -1, revision: i64 = 0,
-    ancestors: ParentLayout[..4] = [], fields: FieldInput[..8] = [],
+    initializer: i64               = -1,
+    function:    i64               = -1, shape: u32 = 0, stamp: i64 = -1, revision: i64 = 0,
+    ancestors:   ParentLayout[..4] = [], fields: FieldInput[..8] = [],
 }
 let initializer_sites = 64;
 
@@ -49,6 +50,15 @@ fn plan_initializer(h: Heap&, site: Initializer&, id: i64, proto: Value) -> bool
     let end = f.start + f.count;
     var pc:    i64 = f.start;
     var shape: i64 = 0;
+    // A base class calls its instance-field initializer even when the
+    // class defines only methods. Check the captured function on every
+    // hit, since different evaluations can share a constructor body.
+    if f.kind == constructor::BaseClass && pc + 5 <= end && c.ops[pc].code == opcode::GetRawThis &&
+        c.ops[pc + 1].code == opcode::GetCapture && c.ops[pc + 2].code == opcode::CellGet &&
+        c.ops[pc + 3].code == opcode::CallMethod && c.ops[pc + 3].arg == 0 && c.ops[pc + 4].code == opcode::Pop {
+        site.initializer = c.ops[pc + 1].arg;
+        pc += 5;
+    }
     while pc + 4 <= end && c.ops[pc].code == opcode::GetRawThis {
         let put = c.ops[pc + 2];
         if site.fields.len >= 8 || put.code != opcode::PutFieldStrict || c.ops[pc + 3].code != opcode::Pop { return false; }
@@ -93,9 +103,20 @@ fn initialize_fields(owner: Job&, callee: Value, proto: Value, base: i64, id: i6
     let job .= owner_ref(owner); let h .= job.heap;
     if h.initializers.len == 0 { return false; }
     let site .= h.initializers[id & (initializer_sites - 1)];
-    if site.function != id {
+    // A change to an unrelated dictionary can invalidate the absence
+    // check. Re-read the chain once instead of disabling a hot site.
+    if site.function != id || site.shape != 0 && !same_layout(h, site, proto) {
         if !plan_initializer(h, site, id, proto) { return false; }
-    } else if site.shape == 0 || !same_layout(h, site, proto) { return false; }
+    } else if site.shape == 0 { return false; }
+    if site.initializer >= 0 {
+        let fn_value = trace_cell(h, slot(h, node(h, callee.id()).start + site.initializer));
+        if !fn_value.is_object() || node(h, fn_value.id()).kind != node_kind::Closure { return false; }
+        let id = node(h, fn_value.id()).function;
+        let code .= h.code; let f .= code.functions[id];
+        if id < code.cold.len && code.cold[id] != 0 || f.generator || f.asynchronous || f.kind >= constructor::BaseClass ||
+            f.count != 2 || code.ops[f.start].code != opcode::Undefined || code.ops[f.start + 1].code != opcode::Return ||
+            job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + f.locals + code.functions[site.function].locals + 8 >= h.limits.stack { return false; }
+    }
     var brand = Value.Undefined;
     if site.stamp >= 0 {
         let fn_value = trace_cell(h, slot(h, node(h, callee.id()).start + site.stamp));

@@ -1,6 +1,7 @@
   // These helpers belong to evaluated units only. A direct reduction is
   // the sole owner of its lazy pipeline. Elide the intermediate seq cells
   // only while all code which could observe them is known to be unchanged.
+  const chunkClass = ArrayChunkCell.prototype, consClass = ChunkedConsCell.prototype;
   const foldApply = Reflect.apply, foldKeys = Reflect.ownKeys;
   const foldDesc = Object.getOwnPropertyDescriptor, foldProto = Object.getPrototypeOf;
   const foldOwn = Object.hasOwn, foldMin = Math.min, foldSafe = Number.isSafeInteger;

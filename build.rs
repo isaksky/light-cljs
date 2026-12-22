@@ -110,29 +110,56 @@ fn main() {
             services.find(anchor).unwrap(),
             include_str!("src/goose/intrinsics.js"),
         );
-        let leaf = "          let tag, a, b;\n          if (v === null) tag";
-        assert_eq!(services.matches(leaf).count(), 1);
-        services.insert_str(services.find(leaf).unwrap(), concat!(
-            "          if (bridgeBrand && kind === \"object\") {\n",
-            "            const leaf = bbpNamedLeaf(v);\n",
-            "            if (leaf !== undefined) {\n",
-            "              unseen?.delete(v);\n",
-            "              leaf[1] = (leaf[0] === \"keyword\" ? primitives.get(v) : borrowed.get(v)) ?? null;\n",
-            "              return leaf;\n",
-            "            }\n",
-            "          }\n",
-        ));
-        let visit = "      return visit(value, \"$\", 0);";
+        let reduce = "  function seqReduceFrom(current, rf, init) {";
+        assert_eq!(services.matches(reduce).count(), 1);
+        let start = services.find(reduce).unwrap();
+        let end = start + services[start..].find("\n  }\n").unwrap() + "\n  }\n".len();
+        services.replace_range(start..end, include_str!("src/compiler_chunks.js"));
+        let same_items = "    let a = seq(left), b = seq(right);";
+        assert_eq!(services.matches(same_items).count(), 1);
+        services.insert_str(
+            services.find(same_items).unwrap(),
+            "    if (bbpSameItems(left, right)) return true;\n",
+        );
+        let atom = "  function atom(state, ...options) {";
+        assert_eq!(services.matches(atom).count(), 1);
+        services.insert_str(services.find(atom).unwrap() + atom.len(),
+            "\n    if (options.length === 0 && bbpDefaultAtom()) return new Atom(state, null, null, null);");
+        // Once a lazy tail or custom value requires the JS visitor, its
+        // ordinary children can still be exported as independent subtrees.
+        let visit = "        if (object && active.has(v)) fail(\"cyclic data\", path);";
         assert_eq!(services.matches(visit).count(), 1);
         services.insert_str(services.find(visit).unwrap(), concat!(
-            "      const encoded = bbpEncode(value, limit, depthLimit, unseen, borrowed, primitives, negativeZero, active, literals);\n",
-            "      if (encoded !== undefined) { remaining -= encoded[1]; return encoded[0]; }\n",
+            "        if (object) {\n",
+            "          const encoded = bbpEncode(v, remaining + 1, depthLimit - depth, unseen, borrowed, primitives, negativeZero, active, literals);\n",
+            "          if (encoded !== undefined) { remaining -= encoded[1] - 1; return encoded[0]; }\n",
+            "        }\n",
         ));
+        // Both descriptor walks use the same private stack. Resume the
+        // original loop at the first conversion that may execute JS.
+        for (indent, table, input, reuse) in [
+            ("        ", "values", "macroInput", "false"),
+            ("            ", "input.values", "false", "true"),
+        ] {
+            let line = format!("\n{indent}const ready = pending.pop(), d = pending.pop();");
+            assert_eq!(services.matches(&line).count(), 1);
+            services.insert_str(services.find(&line).unwrap(), &format!(
+                "\n{indent}if (bbpDecode(pending, {table}, {input}, {reuse}, borrowed, primitives, negativeZero, environments)) continue;"
+            ));
+        }
         let demand = "demandHost = demand; // interpreterDispatch";
         assert_eq!(services.matches(demand).count(), 1);
-        services = services.replace(demand, "demandHost = demand; bbpIntrinsics.extended = demandGate; bbpIntrinsics.methodNames = methodProtocols;");
+        services = services.replace(demand, "demandHost = demand; bbpIntrinsics.extended = demandGate; bbpIntrinsics.demandHost = demand; bbpIntrinsics.methodNames = methodProtocols;");
         services.push_str(";\n");
-        services.push_str(&fs::read_to_string("src/goose/services.js").expect("read BBP adapter"));
+        println!("cargo::rerun-if-changed=src/compiler_roots.js");
+        let roots = include_str!("src/compiler_roots.js")
+            .trim_end()
+            .strip_suffix(")()")
+            .expect("compiler roots factory");
+        let registry = format!("{roots})(host.intrinsics)");
+        let adapter = include_str!("src/goose/services.js");
+        assert_eq!(adapter.matches("__LIGHT_COMPILER_REGISTRY__").count(), 1);
+        services.push_str(&adapter.replace("__LIGHT_COMPILER_REGISTRY__", &registry));
         build_service_image(out, &services);
         if link_bbp() {
             let freeze = std::process::Command::new(out.join("bbp-runner"))
@@ -1033,16 +1060,6 @@ fn compiler_hooks(runtime: &str) -> String {
             .unwrap();
     let body = runtime[visit..end].replace("stamped(v)", "(bridgeBrand || stamped(v))");
     runtime.replace_range(visit..end, &body);
-    // The evaluator loads the full runtime and can use the class stamps
-    // and dispatch guards to avoid allocating an intermediate seq at each
-    // offset. Keep this out of emitted programs and the slicing manifest.
-    const CHUNKS: &str = "  function chunkNth(chunk, i, fallback = missing) {";
-    assert_eq!(runtime.matches(CHUNKS).count(), 1);
-    let chunks = include_str!("src/compiler_chunks.js")
-        .lines()
-        .map(|line| format!("{line} // compilerChunks\n"))
-        .collect::<String>();
-    runtime.insert_str(runtime.find(CHUNKS).unwrap(), &chunks);
     const EXPORT: &str = "  return Object.freeze({setDeclarationDemand,";
     assert_eq!(runtime.matches(EXPORT).count(), 1);
     let folds = include_str!("src/compiler_folds.js")

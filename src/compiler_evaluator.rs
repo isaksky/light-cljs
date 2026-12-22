@@ -18,6 +18,11 @@ pub(crate) trait CompilerEvaluator: MacroEvaluator {
         Err(EvalError("this engine does not export reader data".into()))
     }
     fn evaluate_js(&self, expression: &str) -> Result<ValueId, EvalError>;
+    /// Create an independent registry of roots in this evaluator's realm.
+    fn install_registry(&self) -> Result<(), EvalError> {
+        let registry = self.evaluate_js(include_str!("compiler_roots.js"))?;
+        self.release(registry)
+    }
     fn install_compiler_service(
         self: Rc<Self>,
         name: &str,

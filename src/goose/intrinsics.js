@@ -9,10 +9,22 @@
   stamp(witness);
   // A miss leaves the canonical bridge in charge, including the complete
   // conversion-limit, metadata, getter and cycle checks.
-  function bbpNamedLeaf(value) { return undefined; }
+  function bbpSameItems() { return false; }
+  function bbpDefaultAtom() { return false; }
+  function bbpDecode() { return false; }
   function bbpEncode() { return undefined; }
+  function bbpReadyRoot() { return undefined; }
+  function bbpDemanded() { return false; }
   const bbpIntrinsics = {
-    bbpNamedLeaf, bbpEncode, entryPrototype: ArrayMapEntry.prototype, ifnValues, equivKey: methodKeys[18],
+    bbpReadyRoot, bbpDemanded, typeNames, registry: null, demandHost: null,
+    bbpReduceChunk, chunkItem, chunkClass, consClass, fieldComparisons,
+    ArrayChunkCell, ChunkedConsCell, arrayChunkCountSlot, arrayChunkNth2Slot, arrayChunkDropFirstSlot,
+    chunkFirstMethod: consClass.cljs$core$ISeq$_first$arity$1$LKEY,
+    chunkRestMethod: consClass.cljs$core$ISeq$_rest$arity$1$LKEY,
+    chunkNextMethod: consClass.cljs$core$INext$_next$arity$1$LKEY,
+    sumStep: fixedFn2(add), differenceStep: fixedFn2(subtract),
+    productStep: fixedFn2(multiply), quotientStep: fixedFn2(divide),
+    bbpEncode, bbpDecode, entryPrototype: ArrayMapEntry.prototype, ifnValues, equivKey: methodKeys[18],
     stamp, stamped, witness, stampBrand, add: stampBrand.add, has: stampBrand.has,
     parent: Object.getPrototypeOf(stampBrand), instancePrototype: stampBrand.prototype,
     get, noBranch, slotFirst, operationPaths, getPath, methodNames: null,
@@ -24,6 +36,20 @@
     lookupKey: methodKeys[30], exampleType, record2: recordSlots[0][2], record3: recordSlots[1][2],
     arrayMap2: PersistentArrayMapValue.prototype.cljs$core$ILookup$_lookup$arity$2$LKEY,
     arrayMap3: PersistentArrayMapValue.prototype.cljs$core$ILookup$_lookup$arity$3$LKEY,
+    bbpDefaultAtom, derefProtocol, Loadable, kindHooks, isLoadable: kindHooks.isLoadable,
+    atomClass: Atom.prototype, ArrayMapCell, arrayMapClass: ArrayMapCell.prototype,
+    emptyArrayMap: new ArrayMapCell(0, []), derefKey: methodKeys[12],
+    atomDeref: Atom.prototype.cljs$core$IDeref$_deref$arity$1$LKEY,
+    bbpSameItems, hashOrderedColl, hashPath, hashableValue, hashKey: methodKeys[22], hashTest: methodKeys[23],
+    mapHash, namedHash, vectorHash, setHash, IndexedSeqValue,
+    vectorSeq: PersistentVectorValue.prototype.cljs$core$ISeqable$_seq$arity$1$LKEY,
+    viewNext: IndexedSeqValue.prototype.cljs$core$INext$_next$arity$1$LKEY,
+    hashChars, hashNamed, hashInt, mixCollectionHash, hashNodeFind,
+    implementsHook: protocolHooks.implements, satisfiesHook: protocolHooks.satisfies, protocolSentinel,
+    IndexedSeqCell, indexedClass: IndexedSeqCell.prototype,
+    viewOf, isView, lazyOf, isLazy, chunkedConsOf, isChunkedCons, chunkOf,
+    isMapTransient, transientSetOf, isTransientCell, isTransient, isAtomCell,
+    queueHas: queues.has, recordTypeOf, isTypeValue,
     keyword, internedKeywords, keywordOf, symbolOf, vectorStore, holdsVector,
     mapOf, cellOf, isCell, runtimeKind, ownedKind, kindIn, slotWrites,
     extendedMethod, builtin, keyMethod, keywordEquiv, arrayIndex,

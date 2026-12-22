@@ -19,7 +19,7 @@ struct Binding { id: i64, generation: i64, value: source::Value }
 // version 4 (light-cljs-932) its regular expressions, ends 24 and 25.
 // Version 5 stores compact source::Op rows.
 // Version 6 stores callbacks and rejection tracking with promise reactions.
-let VERSION: i64 = 8;
+let VERSION: i64 = 9;
 struct Header {
     version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
     ends:    i64[27] = [0; 27], buffer_end: i64 = 0, limits: source::Limits = source::Limits {},

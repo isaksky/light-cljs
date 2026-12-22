@@ -33,7 +33,13 @@
     api.checkBridge(message[3]);
     return value;
   }
+  // Compiled once into the image. Only the compiler service can supply
+  // the private slot table. Each installation gets new lexical state.
+  function installRegistry() {
+    return (__LIGHT_COMPILER_REGISTRY__);
+  }
   function execute(name, args) {
+    if (name === "installRegistry") return installRegistry();
     if (name === "coreBindings") {
       const snapshots = [], settings = args[2];
       for (let i = 0; i < settings.length; i++) {

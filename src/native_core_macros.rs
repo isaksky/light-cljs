@@ -1030,7 +1030,14 @@ fn printed(datum: &Datum) -> Option<Vec<u16>> {
             }
             // JavaScript's number printing, in the range where it uses
             // neither an exponent nor more digits than Rust's shortest.
-            DatumKind::Double(value) if *value == 0.0 => ascii("0", out),
+            DatumKind::Double(value) if *value == 0.0 => ascii(
+                if value.is_sign_negative() {
+                    "-0.0"
+                } else {
+                    "0"
+                },
+                out,
+            ),
             DatumKind::Double(value) if (1e-6..1e21).contains(&value.abs()) => {
                 ascii(&value.to_string(), out)
             }
@@ -2398,6 +2405,8 @@ mod tests {
     #[test]
     fn bootstrap_macros_expand_as_their_definitions() {
         compare_all(&[
+            #[cfg(light_bbp)]
+            "(simple-benchmark [t -0.0] -0.0 1)",
             "(cond-> x a f b (g 1))",
             "(cond->> x a f b (g 1))",
             "(some-> x f (g 1))",
