@@ -76,7 +76,7 @@ pub(super) struct Bindings {
 // replace with aliases, refers, excludes and the namespace's macro names.
 fn reader_rows(
     registration: &crate::reader_registration::Registration<'_>,
-    mut reference: impl FnMut(&str) -> Option<usize>,
+    mut dictionary: Option<&mut ReaderDictionary>,
 ) -> String {
     use crate::source_map::json_string;
     fn list<T>(
@@ -94,17 +94,30 @@ fn reader_rows(
         out.push(']');
     }
     let tables = registration.tables;
+    let first_slot = dictionary.as_ref().map(|dict| dict.slots.len());
+    let mut added = String::new();
     let mut args = String::from("[");
-    list(&mut args, registration.plan, |out, row| {
+    list(&mut args, registration.plan, |out, planned| {
+        if let Some(dict) = dictionary.as_ref()
+            && let Some((previous, id)) = dict.last.get(planned.namespace)
+            && previous.ptr_eq(&Rc::downgrade(&planned.row))
+        {
+            write!(out, "{id}").unwrap();
+            return;
+        }
         let start = out.len();
-        let context = row
+        let context = planned
             .full
-            .then(|| tables.reader_contexts.get(row.namespace))
+            .then(|| tables.reader_contexts.get(planned.namespace))
             .flatten();
         out.push('[');
-        json_string(out, row.namespace);
+        json_string(out, planned.namespace);
         out.push(',');
-        let names = row.ids.iter().map(|id| tables.globals[id.0].name.as_str());
+        let names = planned
+            .row
+            .ids
+            .iter()
+            .map(|id| tables.globals[id.0].name.as_str());
         let macros = context
             .into_iter()
             .flat_map(|ctx| &ctx.macros)
@@ -121,26 +134,40 @@ fn reader_rows(
             });
             out.push(',');
             list(out, ctx.excludes.iter().map(String::as_str), json_string);
-        } else if row.full {
+        } else if planned.full {
             out.push_str(",[]");
         }
         out.push(']');
-        if let Some(id) = reference(&out[start..]) {
+        if let Some(dict) = dictionary.as_deref_mut()
+            && let Some(id) = dict.reference(&out[start..], &mut added)
+        {
+            if planned.retained() {
+                dict.last.insert(
+                    planned.namespace.to_owned(),
+                    (Rc::downgrade(&planned.row), id),
+                );
+            }
             out.truncate(start);
             write!(out, "{id}").unwrap();
         }
     });
+    if let Some(start) = first_slot {
+        write!(args, ",{start},[{added}]").unwrap();
+    }
     args.push(']');
     args
 }
 
 // Nested compiler callbacks can require thousands of repeated, full
 // registrations. Share the encoded rows, never the mutable JS arguments.
-// Keys include every name and binding in order. No namespace version or
-// pointer equality can accidentally identify two different snapshots.
+// Only a live, identical compiler row can bypass encoding. On a miss
+// the full text remains the key, including every name and binding in order.
 #[derive(Default)]
 struct ReaderDictionary {
     slots: HashMap<Box<str>, usize>,
+    // At most one entry per namespace in slots. A weak reference keeps
+    // the allocation's identity unique without retaining its IDs or text.
+    last: HashMap<String, (Weak<crate::reader_registration::ReaderRow>, usize)>,
     bytes: usize,
 }
 impl Bindings {
@@ -150,30 +177,27 @@ impl Bindings {
         interactive: bool,
     ) -> String {
         if interactive || registration.plan.len() < 8 {
-            return reader_rows(registration, |_| None);
+            return reader_rows(registration, None);
         }
-        let mut dict = self.readers.borrow_mut();
-        let start = dict.slots.len();
-        let mut added = String::new();
-        let mut arguments = reader_rows(registration, |row| {
-            if let Some(&id) = dict.slots.get(row) {
-                return Some(id);
-            }
-            let id = dict.slots.len();
-            if id >= 2048 || dict.bytes + row.len() > 1024 * 1024 {
-                return None;
-            }
-            if !added.is_empty() {
-                added.push(',');
-            }
-            added.push_str(row);
-            dict.bytes += row.len();
-            dict.slots.insert(row.into(), id);
-            Some(id)
-        });
-        arguments.pop();
-        write!(arguments, ",{start},[{added}]]").unwrap();
-        arguments
+        reader_rows(registration, Some(&mut self.readers.borrow_mut()))
+    }
+}
+impl ReaderDictionary {
+    fn reference(&mut self, row: &str, added: &mut String) -> Option<usize> {
+        if let Some(&id) = self.slots.get(row) {
+            return Some(id);
+        }
+        let id = self.slots.len();
+        if id >= 2048 || self.bytes + row.len() > 1024 * 1024 {
+            return None;
+        }
+        if !added.is_empty() {
+            added.push(',');
+        }
+        added.push_str(row);
+        self.bytes += row.len();
+        self.slots.insert(row.into(), id);
+        Some(id)
     }
 }
 

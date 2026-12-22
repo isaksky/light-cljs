@@ -570,7 +570,16 @@ pub(crate) fn emit_reader_registration(
     );
     let mut source = String::new();
     for planned in plan {
+        let from = source.len();
+        if let Some(statement) = planned.row.source.get() {
+            source.push_str(statement);
+            emitter
+                .registration_chunks
+                .push((planned.namespace.to_owned(), from..source.len()));
+            continue;
+        }
         let names = planned
+            .row
             .ids
             .iter()
             .map(|id| tables.globals[id.0].name.as_str());
@@ -581,6 +590,11 @@ pub(crate) fn emit_reader_registration(
                 .map(|context| &**context)
         });
         emitter.namespace_registration(&mut source, planned.namespace, names, context);
+        // Retain only statements owned by a pending callback, and skip
+        // unusually large rows. Replay the exact text even with custom eval.
+        if planned.retained() && source.len() - from <= 16 * 1024 {
+            let _ = planned.row.source.set(source[from..].into());
+        }
     }
     NamespaceRegistration {
         source,

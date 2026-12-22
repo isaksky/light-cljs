@@ -34,7 +34,8 @@ use crate::compile_trace::RegistrationCounts;
 use crate::evaluator::{EvalError, MacroEvaluator};
 use crate::layered::Layered;
 use crate::shared::Shared;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// A program's reader contexts by namespace.
 pub(crate) type ReaderContexts = Shared<Layered<String, Shared<RuntimeReaderNamespace>>>;
@@ -90,7 +91,26 @@ pub(crate) struct Planned<'t> {
     /// the definitions `ids` and its macros; otherwise it adds the
     /// definitions `ids` to the context the engine has.
     pub full: bool,
+    /// Shared only for identical full rows. The engine must still execute
+    /// the statement, with fresh arguments, on every registration.
+    pub row: Rc<ReaderRow>,
+}
+
+impl Planned<'_> {
+    /// Skip caching when this plan is the row's last owner. Correctness
+    /// depends on row identity, never on the number of owners.
+    pub(crate) fn retained(&self) -> bool {
+        Rc::strong_count(&self.row) > 1
+    }
+}
+
+/// Only compiler-produced text is cached. The engine still receives fresh
+/// arguments on each execution. When a callback's view is replaced or
+/// restored outside the callback, its last statement can be dropped.
+#[derive(Default)]
+pub(crate) struct ReaderRow {
     pub ids: Vec<GlobalId>,
+    pub source: std::cell::OnceCell<Box<str>>,
 }
 
 /// What an engine has registered of one namespace.
@@ -104,6 +124,9 @@ struct Registered {
     /// How many of `ReaderNamespaces::members` of the namespace the
     /// engine has.
     bindings: usize,
+    /// A full registration made inside a callback. A macro may restore an
+    /// earlier view at any point, so repeat it even if the inputs match.
+    callback: Option<Rc<ReaderRow>>,
 }
 
 /// What an engine has registered of a compilation's namespaces.
@@ -118,15 +141,13 @@ pub struct ReaderNamespaces {
     /// The globals of each namespace of `globals`, in ID order.
     members: HashMap<String, Arena<GlobalId>>,
     state: HashMap<String, Registered>,
-    /// The namespaces whose registration may lag what a later program that
-    /// adds nothing to the last one names: with fewer definitions than
-    /// `members`, or a reader context other than the last program's.
-    pending: HashSet<String>,
+    /// Namespace positions to revisit, in registration order. Keep a
+    /// position here while its view may have been restored by a macro or
+    /// its definitions or context may lag a later snapshot.
+    pending: BTreeSet<usize>,
     /// How many compile-unit callbacks of the engine are running
-    /// ([`in_callback`]), and the namespaces registered inside one, which
-    /// a macro's view may have restored since.
+    /// ([`in_callback`]).
     callbacks: usize,
-    touched: HashSet<String>,
 }
 
 impl ReaderNamespaces {
@@ -153,15 +174,6 @@ impl ReaderNamespaces {
             counts.restarts += 1;
             self.forget();
         }
-        // The namespaces to look at, each once.
-        let mut candidates: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut push = |name: &str, candidates: &mut Vec<String>| {
-            if !seen.contains(name) {
-                seen.insert(name.to_owned());
-                candidates.push(name.to_owned());
-            }
-        };
         // Namespaces new to the engine.
         if tables.namespaces.len() > self.namespaces.len() {
             for (offset, namespace) in tables
@@ -170,18 +182,25 @@ impl ReaderNamespaces {
                 .enumerate()
             {
                 let position = self.namespaces.len() + offset;
-                self.state
+                let state = self
+                    .state
                     .entry(namespace.clone())
                     .or_insert_with(|| Registered {
                         position,
                         context: None,
                         registered: false,
                         bindings: 0,
+                        callback: None,
                     });
-                push(namespace, &mut candidates);
+                self.pending.insert(state.position);
             }
             self.namespaces = tables.namespaces.clone();
         }
+        let mut consider = |name: &str| {
+            if let Some(state) = self.state.get(name) {
+                self.pending.insert(state.position);
+            }
+        };
         // Definitions new to the engine.
         if tables.globals.len() > self.globals.len() {
             for (offset, global) in tables.globals.tail_from(self.globals.len()).enumerate() {
@@ -194,7 +213,7 @@ impl ReaderNamespaces {
                         self.members.insert(global.namespace.clone(), ids);
                     }
                 }
-                push(&global.namespace, &mut candidates);
+                consider(&global.namespace);
             }
             self.globals = tables.globals.clone();
         }
@@ -203,80 +222,64 @@ impl ReaderNamespaces {
             Some(before) if Shared::ptr_eq(before, &tables.reader_contexts) => {}
             Some(before) => {
                 for namespace in tables.reader_contexts.changed_keys(before) {
-                    push(namespace, &mut candidates);
+                    consider(namespace);
                 }
             }
-            None => {
-                for namespace in tables.reader_contexts.keys() {
-                    push(namespace, &mut candidates);
-                }
-            }
-        }
-        for namespace in self.pending.iter().chain(&self.touched) {
-            push(namespace, &mut candidates);
+            None => {} // Every namespace is already pending.
         }
         let inside = self.callbacks > 0;
         self.contexts = Some(tables.reader_contexts.clone());
-        let mut plan = Vec::new();
-        for namespace in candidates {
-            let members = self.members.get(&namespace);
-            let Some(state) = self.state.get_mut(&namespace) else {
-                // Not a namespace of the program.
-                continue;
+        let mut plan = Vec::with_capacity(self.pending.len().min(tables.namespaces.len()));
+        self.pending.retain(|&position| {
+            let Some(namespace) = tables.namespaces.get(position) else {
+                // Only a later snapshot contains this namespace.
+                return true;
             };
-            let context = tables.reader_contexts.get(&namespace);
-            if state.position >= tables.namespaces.len() {
-                // A namespace of a later program than this one.
-                if !same_context(&state.context, context) {
-                    self.pending.insert(namespace);
-                }
-                continue;
-            }
+            let state = self.state.get_mut(namespace).unwrap();
+            let members = self.members.get(namespace);
+            let context = tables.reader_contexts.get(namespace);
             // Of the namespace's definitions, those in this program.
             let available = members.map_or(0, |ids| below(ids, tables.globals.len()));
-            let touched = self.touched.contains(&namespace);
+            let same = same_context(&state.context, context);
             let full = !state.registered
-                || !same_context(&state.context, context)
-                || touched
+                || !same
+                || state.callback.is_some()
                 || (inside && available > state.bindings);
             let from = if full { 0 } else { state.bindings };
             if full || available > from {
-                let ids = members.map_or_else(Vec::new, |ids| {
-                    ids.range(from..available).copied().collect()
-                });
+                // diverged() checked the namespace and name of every
+                // shared global. Equal prefix length and context therefore
+                // identify the entire row, even across older snapshots.
+                let row = match &state.callback {
+                    Some(row) if same && available == state.bindings => row.clone(),
+                    _ => Rc::new(ReaderRow {
+                        ids: members.map_or_else(Vec::new, |ids| {
+                            ids.range(from..available).copied().collect()
+                        }),
+                        ..Default::default()
+                    }),
+                };
                 if full {
                     counts.full += 1;
                 } else {
                     counts.added += 1;
                 }
-                plan.push((
-                    state.position,
-                    Planned {
-                        namespace: &tables.namespaces[state.position],
-                        full,
-                        ids,
-                    },
-                ));
+                state.callback = inside.then(|| row.clone());
+                plan.push(Planned {
+                    namespace,
+                    full,
+                    row,
+                });
                 state.bindings = available;
             }
             state.registered = true;
             state.context = context.cloned();
-            if inside && full {
-                self.touched.insert(namespace.clone());
-            } else if touched && !inside {
-                self.touched.remove(&namespace);
-            }
-            if state.bindings < members.map_or(0, |ids| ids.len()) {
-                self.pending.insert(namespace);
-            } else {
-                self.pending.remove(&namespace);
-            }
-        }
+            state.callback.is_some() || state.bindings < members.map_or(0, |ids| ids.len())
+        });
         if plan.is_empty() {
             counts.empty += 1;
         }
-        plan.sort_unstable_by_key(|(position, _)| *position);
-        plan.into_iter().map(|(_, planned)| planned).collect()
+        plan
     }
 
     /// Whether `tables` is not of the program the engine registered: a
@@ -435,6 +438,7 @@ mod tests {
             .into_iter()
             .map(|planned| {
                 let names = planned
+                    .row
                     .ids
                     .iter()
                     .map(|id| tables.globals[id.0].name.clone())
@@ -577,7 +581,112 @@ mod tests {
         assert_eq!(registered.callbacks, 1);
     }
 
-    #[cfg(light_bbp)]
+    #[test]
+    fn only_identical_full_callback_rows_share_ids() {
+        let mut tables = ReaderTables::default();
+        tables.namespaces.push("a".into());
+        tables.globals.push(global("a", "x"));
+        tables.reader_contexts.insert("a".into(), context(&["m"]));
+        let mut registered = ReaderNamespaces {
+            callbacks: 1,
+            ..Default::default()
+        };
+        let mut counts = RegistrationCounts::default();
+        let mut row = |r: &mut ReaderNamespaces, t: &ReaderTables| {
+            let mut plan = r.plan(t, &mut counts);
+            assert_eq!(plan.len(), 1);
+            let planned = plan.pop().unwrap();
+            assert!(planned.full);
+            planned.row
+        };
+        let original = row(&mut registered, &tables);
+        registered.callbacks = 2;
+        let mut later = tables.clone();
+        later.namespaces.push("b".into());
+        later.globals.push(global("b", "y"));
+        // The other namespace is new. The original one is still replayed.
+        let plan = registered.plan(&later, &mut RegistrationCounts::default());
+        assert_eq!(plan.len(), 2);
+        assert!(Rc::ptr_eq(&original, &plan[0].row));
+        assert_eq!(plan[1].namespace, "b");
+        registered.callbacks = 1;
+        let mut changed = tables.clone();
+        changed.reader_contexts.insert("a".into(), context(&["n"]));
+        let macros = row(&mut registered, &changed);
+        assert!(!Rc::ptr_eq(&original, &macros));
+        changed.reader_contexts.get_mut("a").unwrap().aliases[0].1 = "other".into();
+        let aliases = row(&mut registered, &changed);
+        assert!(!Rc::ptr_eq(&macros, &aliases));
+        registered.callbacks = 0;
+        assert!(Rc::ptr_eq(&aliases, &row(&mut registered, &changed)));
+        assert_eq!(
+            planned(&mut registered, &later, &mut counts),
+            [entry("a", true, &["x"]), entry("b", true, &["y"])]
+        );
+        assert!(planned(&mut registered, &later, &mut counts).is_empty());
+    }
+
+    #[test]
+    fn callback_replay_tracks_each_snapshots_binding_prefix() {
+        let mut tables = ReaderTables::default();
+        tables.namespaces.push("a".into());
+        tables.globals.push(global("a", "x"));
+        let older = tables.clone();
+        tables.globals.push(global("a", "y"));
+        let mut registered = ReaderNamespaces {
+            callbacks: 1,
+            ..Default::default()
+        };
+        let mut counts = RegistrationCounts::default();
+        for (snapshot, names) in [
+            (&tables, &["x", "y"][..]),
+            (&older, &["x"][..]),
+            (&tables, &["x", "y"][..]),
+        ] {
+            assert_eq!(
+                planned(&mut registered, snapshot, &mut counts),
+                [entry("a", true, names)]
+            );
+        }
+        assert_eq!(counts.restarts, 0);
+    }
+
+    #[test]
+    fn cached_statements_keep_their_text_and_follow_the_new_chunk_offsets() {
+        let mut tables = ReaderTables::default();
+        tables.namespaces.extend(["a".into(), "b".into()]);
+        tables.globals.extend([global("a", "x"), global("b", "y")]);
+        let mut registered = ReaderNamespaces {
+            callbacks: 1,
+            ..Default::default()
+        };
+        let mut counts = RegistrationCounts::default();
+        let first = registered.plan(&tables, &mut counts);
+        let original = crate::emitter::emit_reader_registration(&tables, &first);
+        assert!(first[1].row.source.get().is_some());
+
+        // A longer first statement shifts the cached second statement.
+        // Non-name changes to its global do not change the statement.
+        let mut changed = tables.clone();
+        changed.reader_contexts.insert("a".into(), context(&["m"]));
+        changed.globals[1].declared = true;
+        let plan = registered.plan(&changed, &mut counts);
+        assert!(Rc::ptr_eq(&first[1].row, &plan[1].row));
+        let mixed = crate::emitter::emit_reader_registration(&changed, &plan);
+        let fresh = emit_every_namespace(&changed);
+        assert_ne!(original.chunks[1].1.start, mixed.chunks[1].1.start);
+        assert_eq!(mixed.chunks, fresh.chunks);
+        assert_eq!(mixed.source, fresh.source);
+
+        // A renamed global at the same position invalidates the cached row.
+        changed.globals[1].name = "renamed".into();
+        let plan = registered.plan(&changed, &mut counts);
+        assert_eq!(counts.restarts, 1);
+        let renamed = crate::emitter::emit_reader_registration(&changed, &plan);
+        assert_eq!(renamed.source, emit_every_namespace(&changed).source);
+    }
+
+    #[cfg(any(light_bbp, light_v8))]
     #[test]
     fn repeated_reader_rows_have_fresh_nested_arrays_even_after_collection() {
         let evaluator = crate::evaluator::Evaluator::new(Default::default()).unwrap();
@@ -586,7 +695,7 @@ mod tests {
                 r#"rt => {
           const entries = [];
           rt.core.registerReaderNamespace = (name, context) => {
-            entries.push([name, context.bindings[0], context.aliases[0].join("/"),
+            entries.push([name, context.bindings.join(","), context.aliases[0].join("/"),
                           context.refers[0][1], context.excludes[0]].join(":"));
             context.bindings[0] = "mutated";
             context.aliases[0][0] = "mutated";
@@ -598,12 +707,14 @@ mod tests {
             )
             .unwrap();
         let mut tables = ReaderTables::default();
-        let names = (0..8).map(|i| format!("demo{i}")).collect::<Vec<_>>();
-        let mut plan = Vec::new();
-        for (i, name) in names.iter().enumerate() {
-            tables.globals.push(global(name, "x"));
+        // Eight rows enable BBP's dictionary. Use the planner so unchanged
+        // callback rows hit the same cache as real compiler registrations.
+        for i in 0..8 {
+            let name = format!("demo{i}");
+            tables.namespaces.push(name.clone());
+            tables.globals.push(global(&name, "x"));
             tables.reader_contexts.insert(
-                name.clone(),
+                name,
                 Shared::new(RuntimeReaderNamespace {
                     aliases: vec![("d".into(), "démo".into())],
                     refers: vec![("local".into(), "target".into(), "name".into())],
@@ -611,28 +722,32 @@ mod tests {
                     macros: vec![],
                 }),
             );
-            plan.push(Planned {
-                namespace: name,
-                full: true,
-                ids: vec![GlobalId(i)],
-            });
         }
+        let mut changed = tables.clone();
+        changed.globals.push(global("demo3", "y"));
+        changed.reader_contexts.get_mut("demo5").unwrap().aliases[0].1 = "other".into();
+        in_callback(&evaluator, || {
+            register(&evaluator, &tables).unwrap();
+            evaluator.collect_garbage();
+            register(&evaluator, &changed).unwrap();
+            register(&evaluator, &changed).unwrap();
+        });
+        register(&evaluator, &tables).unwrap();
+        register(&evaluator, &tables).unwrap(); // Nothing left to restore.
         let mut expected = Vec::new();
-        for pass in 0..2 {
-            if pass == 1 {
-                evaluator.collect_garbage();
-                tables.globals.push(global(&names[3], "y"));
-                plan[3].ids[0] = GlobalId(8);
-            }
-            evaluator
-                .register_readers(Registration {
-                    tables: &tables,
-                    plan: &plan,
-                })
-                .unwrap();
-            for (i, name) in names.iter().enumerate() {
-                let x = if i == 3 && pass == 1 { "y" } else { "x" };
-                expected.push(format!("{name}:{x}:d/démo:target:omit"));
+        for extended in [false, true, true, false] {
+            for name in tables.namespaces.iter() {
+                let bindings = if extended && name == "demo3" {
+                    "x,y"
+                } else {
+                    "x"
+                };
+                let alias = if extended && name == "demo5" {
+                    "other"
+                } else {
+                    "démo"
+                };
+                expected.push(format!("{name}:{bindings}:d/{alias}:target:omit"));
             }
         }
         let value = evaluator.call(observe, &[]).unwrap();
