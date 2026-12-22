@@ -10,12 +10,15 @@ namespace source;
 // bypass JavaScript when all its operands and observable method reads have
 // their ordinary meanings in this realm.
 struct HashKeys {
+    entry:        Value = Value.Empty, named: Value = Value.Empty, multi_fns: Value = Value.Empty, multi_has: Value = Value.Empty,
     sentinel:     Value = Value.Empty, math: Value = Value.Empty, imul: Value = Value.Empty,
     char_code_at: Value = Value.Empty, entry_kind: Value = Value.Empty, protocol_name: Value = Value.Empty,
     native:       Value = Value.Empty, kinds: Value = Value.Empty, marker: Value = Value.Empty,
 }
 fn hash_keys(h: Heap&, t: Value) -> HashKeys {
     return HashKeys {
+        entry:      binding(h, t, "mapEntryValue"), named: binding(h, t, "namedValue"),
+        multi_fns:  binding(h, t, "multiFns"), multi_has: binding(h, t, "multiHas"),
         sentinel:   binding(h, t, "protocolSentinel"), math: key_named(h, "Math"),
         imul:       key_named(h, "imul"), char_code_at: key_named(h, "charCodeAt"),
         entry_kind: key_named(h, "kind"), protocol_name: key_named(h, "name"),
@@ -87,22 +90,44 @@ fn find_hash_entry(job: Job&, args: const Value[:]) -> Value {
     return Value.Empty;
 }
 
+// Both the programMethod and implements hooks check the mask and
+// marker before consulting the protocol's native predicate. All of these
+// probes must be side-effect free for a negative result to be usable.
+fn plain_protocol(job: Job&, info: Value, v: Value) -> bool {
+    let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.hashing;
+    let mask = data_slot(h, info, k.mask);
+    if !mask.is_undefined() && (!dense_slot(h, mask, 1).is_number() ||
+        !primitive_lacks(h, v, protocol_key(h, dense_slot(h, mask, 0)))) { return false; }
+    let name = data_slot(h, info, p.protocol_name);
+    return !p.sentinel.is_undefined() && !p.sentinel.is_hole() && str_len(h, name) > 0 &&
+        primitive_lacks(h, v, protocol_key(h, data_slot(h, info, p.marker))) && primitive_lacks(h, v, k.kind) &&
+        no_demand(job, name, v);
+}
+
 // A populated protocol descriptor admits a mask or marker check. Keep
 // satisfies' demand before the mask and implements' demand after the mask.
 // Never fill kind caches here: a miss can require executing the native test.
 fn protocol_test(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let p .= k.hashing;
     let receiver = arg(args, 1);
-    if !receiver.is_object() { return Value.Empty; }
     let info = data_slot(h, arg(args, 0), k.info);
+    if !receiver.is_object() {
+        if op == Intrinsic.Implements && receiver.is_string() && p.named.is_object() &&
+            data_slot(h, info, p.native) == p.named && data_slot(h, info, p.kinds).is_null() &&
+            p.multi_has.is_object() && data_slot(h, p.multi_fns, k.has) == p.multi_has && plain_protocol(job, info, receiver) {
+            return boolean(false);
+        }
+        return Value.Empty;
+    }
     let name = data_slot(h, info, p.protocol_name);
     if !name.is_string() || str_len(h, name) == 0 || data_slot(h, info, p.native).is_hole() { return Value.Empty; }
     let mask = data_slot(h, info, k.mask); let kinds = data_slot(h, info, p.kinds);
     if kinds.is_hole() { return Value.Empty; }
     let bit = dense_slot(h, mask, 1); let field = protocol_key(h, dense_slot(h, mask, 0));
     let bits = data_slot(h, receiver, field);
-    if !bit.is_number() || !bits.is_number() { return Value.Empty; }
-    let hit = arg(args, 2) != boolean(true) && (to_uint32(bits.num()) & to_uint32(bit.num())) != 0;
+    let entry = op == Intrinsic.Implements && p.entry.is_object() && kinds.is_null() && data_slot(h, info, p.native) == p.entry;
+    if (!entry || !mask.is_undefined()) && (!bit.is_number() || !bits.is_number()) { return Value.Empty; }
+    let hit = bit.is_number() && arg(args, 2) != boolean(true) && (to_uint32(bits.num()) & to_uint32(bit.num())) != 0;
     if hit && op == Intrinsic.Implements { return boolean(true); }
     if !no_demand(job, name, receiver) { return Value.Empty; }
     if hit { return boolean(true); }
@@ -110,6 +135,7 @@ fn protocol_test(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     let present = data_slot(h, receiver, marker);
     if present.is_hole() || p.sentinel.is_hole() { return Value.Empty; }
     if present == p.sentinel { return boolean(true); }
+    if entry { return runtime_value(h, Intrinsic.IsEntry, receiver); }
     let kind = data_slot(h, receiver, k.kind);
     if kind.is_number() && kind.num() < runtime_class::Program && truthy(h, kinds) && truthy(h, bits) { return boolean(false); }
     return Value.Empty;
