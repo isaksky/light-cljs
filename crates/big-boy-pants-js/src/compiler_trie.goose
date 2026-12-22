@@ -299,15 +299,16 @@ fn edit_integer_map(job: Job&, args: const Value[:]) -> Value {
 
 // While building a small map the JS edit owns every bitmap it creates.
 // A retained key can be rehashed on a split. Defer hash cache writes
-// until dispatch is known pure. Leave collisions and promotion to
-// array nodes, including any associated callbacks, to hashNodeAssoc.
-enum Branch { Empty, Leaf { item: u8 }, Child { row: u8 } }
+// until dispatch is known pure. Leave collisions and any unverified
+// method or prototype to hashNodeAssoc.
+enum Branch { Empty, Leaf { item: u8 }, Child { row: u16 } }
 struct Bitmap {
+    depth: i64        = 0,
     slots: Branch[32] = [Branch.Empty; 32],
     count: i64        = 0, length: i64 = 0, value: Value = Value.Empty,
 }
 
-fn insert_branch(routes: Bitmap[>..]&, hashes: const i64[:], item: i64) -> bool {
+fn insert_branch(job: Job&, pairs: Value, routes: Bitmap[>..]&, hashes: const i64[:], item: i64) -> bool {
     var row: i64 = 0;
     for depth in 7 {
         let i = (hashes[item] >> (depth * 5)) & 31;
@@ -321,16 +322,48 @@ fn insert_branch(routes: Bitmap[>..]&, hashes: const i64[:], item: i64) -> bool 
             Child c => { row = c.row; },
             Leaf l => {
                 if depth == 6 || hashes[l.item] == hashes[item] { return false; }
+                // Only a direct leaf comparison can call IEquiv. Probe the
+                // same receiver and key instead of rescanning the prefix.
+                let earlier = dense_slot(job.heap, pairs, 2 * l.item);
+                let incoming = dense_slot(job.heap, pairs, 2 * item);
+                if named_position(job, [earlier, Value.Undefined], incoming, 0) != number(-1) { return false; }
                 let child = routes.len;
-                routes[row].slots[i] = Branch.Child { row: child as u8 };
+                routes[row].slots[i] = Branch.Child { row: child as u16 };
                 row = child;
                 let old = (hashes[l.item] >> ((depth + 1) * 5)) & 31;
-                routes.push(Bitmap { count: 1, length: old + 1 });
+                routes.push(Bitmap { depth: depth + 1, count: 1, length: old + 1 });
                 routes[row].slots[old] = Branch.Leaf { item: l.item };
             },
         }
     }
     return false;
+}
+
+// On the seventeenth occupied slot a transient bitmap becomes an array
+// of nodes. Splits already have the right shape. Wrap any remaining
+// leaves in single-entry children. No insertion can remove a branch.
+fn promote_routes(h: Heap&, routes: Bitmap[>..]&, hashes: const i64[:]) -> bool {
+    let k .= h.intrinsic_keys;
+    for row in routes.len {
+        if routes[row].count <= 16 { continue; }
+        let proto = object(array_prototype_row());
+        if data_slot(h, proto, k.registry.ctor) != object(array_constructor_row()) ||
+            !builtin_slot(h, data_slot(h, proto, k.imports.slice), Builtin.ArrayPrototypeSlice) || !intrinsic_species(h) { return false; }
+        let depth = routes[row].depth + 1;
+        for j in routes[row].length {
+            match routes[row].slots[j] {
+                Leaf l => {
+                    let child = routes.len;
+                    let index = (hashes[l.item] >> (depth * 5)) & 31;
+                    routes[row].slots[j] = Branch.Child { row: child as u16 };
+                    routes.push(Bitmap { depth: depth, count: 1, length: index + 1 });
+                    routes[child].slots[index] = Branch.Leaf { item: l.item };
+                },
+                _ => {},
+            }
+        }
+    }
+    return true;
 }
 
 fn leaf_layout(h: Heap&) -> u32 {
@@ -350,7 +383,7 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
     if args.len != 4 || k.routing_shape == 0 || !dense_access(job, args[0]) { return Value.Empty; }
     let pairs = args[0]; let entries = args[1]; let edit = args[2]; let roots = args[3];
     let length: i64 = node(h, pairs.id()).length;
-    if length < 2 || length > 32 || length % 2 != 0 || length > node(h, pairs.id()).count ||
+    if length < 2 || length > 512 || length % 2 != 0 || length > node(h, pairs.id()).count ||
         !dense_access(job, entries) || !writable(job, entries.id()) || node(h, entries.id()).length != 0 ||
         !edit.is_object() || node(h, edit.id()).kind != node_kind::Object ||
         !t.writer.is_object() || data_slot(h, k.atoms.hooks, t.put) != t.writer ||
@@ -367,7 +400,7 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
         if !data_slot(h, edit, key).is_undefined() { return Value.Empty; }
     }
     let shape = leaf_layout(h); if shape == 0 { return Value.Empty; }
-    var hashes: i64[..16]   = []; var stores: i64[..16] = [];
+    var hashes: i64[>..]    = []; var stores: i64[>..] = [];
     var routes: Bitmap[>..] = []; routes.push(Bitmap {});
     let items = length / 2;
     for i in items {
@@ -380,24 +413,16 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
         stores.push(store);
         if !hash.is_number() { return Value.Empty; }
         let word = to_uint32(hash.num());
-        // A leaf split compares the incoming key before rehashing the old
-        // key. Check equality only when the first five bits share a slot.
-        match routes[0].slots[word & 31] {
-            Empty => {},
-            _ => {
-                let earlier = run(h, node(h, pairs.id()).start, 2 * i);
-                if named_position(job, earlier, key, 0) != number(-1) { return Value.Empty; }
-            },
-        }
         hashes.push(word);
-        if !insert_branch(routes, hashes, i) { return Value.Empty; }
+        if !insert_branch(job, pairs, routes, hashes, i) { return Value.Empty; }
     }
+    if items > 16 && !promote_routes(h, routes, hashes) { return Value.Empty; }
     var needed = items * 2;
     for route in routes { needed += 3 + route.length; }
     if h.fault != Fault.None || !nodes_fit(h, items + routes.len * 2) || !values_fit(h, needed) { return Value.Empty; }
     // No user code or speculative exits after this point. Keep lit in
     // insertion order and share its fresh entry objects with the trie.
-    var leaves: Value[..16] = [];
+    var leaves: Value[>..] = [];
     for i in items {
         let hash = number(signed32(hashes[i]));
         if stores[i] >= 0 { write_own(h, dense_slot(h, pairs, i * 2).id(), stores[i], hash); }
@@ -420,11 +445,11 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
         }
         let slots = new_array(h, fields[..row.length]);
         if h.fault != Fault.None { return Value.Undefined; }
-        let capacity = ((row.count + 3) / 4) * 4;
+        let capacity = if row.count > 16 { 0 } else { ((row.count + 3) / 4) * 4 };
         let start = add_values(h, [edit, number(capacity), number(row.count)]);
         if start < 0 { return Value.Undefined; }
         row.value = allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 5, key_capacity: 3,
-            value: t.bitmap, namespace_value: slots, shape: k.routing_shape });
+            value: if row.count > 16 { t.array } else { t.bitmap }, namespace_value: slots, shape: k.routing_shape });
         if h.fault != Fault.None { return Value.Undefined; }
     }
     let start = add_values(h, leaves);
