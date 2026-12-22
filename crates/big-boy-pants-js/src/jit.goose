@@ -8,6 +8,7 @@ import .numeric_loop;
 import .numeric_calls;
 import .jit_plan;
 import .jit_calls;
+import .jit_fragments;
 import .jit_calls_emit;
 import .jit_arm64;
 import .jit_x64;
@@ -34,18 +35,29 @@ struct CallPage {
 let call_pages = 24;
 let call_entries = 256;
 let route_count = 8192;
+// A fragment keeps only code and frame dimensions. Values and table
+// addresses are supplied by the active frame on every entry.
+struct Fragment {
+    address: u64 = 0, function: i64, pc: i64, next: i64, steps: i64, work: i64,
+    nested:  i64, constants: i64, locals: i64, depth: i64, end: i64,
+    hits:    i64 = 0, misses: i64 = 0,
+}
 root struct Cache {
-    calls_enabled: bool             = false, call_spare: i64 = 0,
-    route:         u16[>..]         = [], functions: CallPage[>..] = [], call_pages: Page[..24] = [],
-    call_keys:     u8[>..]          = [], call_reused: i64 = 0, arguments: u64[128] = [0; 128],
-    call_compiled: i64              = 0, call_steps: i64 = 0, call_hits: i64 = 0, call_misses: i64 = 0,
-    call_inlined:  i64              = 0, call_reads: i64 = 0, call_rejected: i64 = 0,
-    word_inputs:   WordInput[..128] = [], integer_plans: i64 = 0,
-    page_size:     i64              = 0, arm: bool = false, enabled: bool = false,
-    bank:          f64[>..]         = [], pages: Page[..8] = [],
-    keys:          u8[>..]          = [], buffer: u8[>..] = [],
-    verify:        bool             = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
-    iterations:    i64              = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
+    fragments_enabled: bool             = false, sites: u16[>..] = [], fragments: Fragment[>..] = [],
+    images:            u64[>..]         = [], tail: u8[>..] = [], tail_first: i64 = 0,
+    fragment_compiled: i64              = 0, fragment_steps: i64 = 0, fragment_hits: i64 = 0,
+    fragment_misses:   i64              = 0, fragment_rejected: i64 = 0, fragment_nested: i64 = 0,
+    calls_enabled:     bool             = false, call_spare: i64 = 0,
+    route:             u16[>..]         = [], functions: CallPage[>..] = [], call_pages: Page[..24] = [],
+    call_keys:         u8[>..]          = [], call_reused: i64 = 0, arguments: u64[128] = [0; 128],
+    call_compiled:     i64              = 0, call_steps: i64 = 0, call_hits: i64 = 0, call_misses: i64 = 0,
+    call_inlined:      i64              = 0, call_reads: i64 = 0, call_rejected: i64 = 0,
+    word_inputs:       WordInput[..128] = [], integer_plans: i64 = 0,
+    page_size:         i64              = 0, arm: bool = false, enabled: bool = false,
+    bank:              f64[>..]         = [], pages: Page[..8] = [],
+    keys:              u8[>..]          = [], buffer: u8[>..] = [],
+    verify:            bool             = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
+    iterations:        i64              = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
 }
 fn open(c: Cache&) {
     var mode: u8[>..] = [];
@@ -57,6 +69,8 @@ fn open(c: Cache&) {
     c.enabled = c.page_size >= max_code_bytes;
     mode.clear();
     c.calls_enabled = c.enabled && (!env("BBP_JIT_CALLS", mode) || mode != "off") && calls::layout_ok();
+    mode.clear();
+    c.fragments_enabled = c.calls_enabled && (!env("BBP_JIT_FRAGMENTS", mode) || mode != "off");
 }
 fn discard(c: Cache&) {
     for page in c.pages { drop_page(page.address, c.page_size); }
@@ -66,6 +80,8 @@ fn drop_calls(c: Cache&) {
     for page in c.call_pages { drop_page(page.address, c.page_size); }
     c.call_pages.clear(); c.call_keys.clear();
     c.functions.clear(); c.route.clear();
+    for address in c.images { drop_page(address, c.page_size); }
+    c.fragments.clear(); c.sites.clear(); c.images.clear(); c.tail.clear(); c.tail_first = 0;
 }
 fn trim_cache(c: Cache&) {
     drop_calls(c);
@@ -80,6 +96,10 @@ fn report(c: Cache&, last: bool = false) {
         " exits=", c.exits, " skipped=", c.skipped, " retries=", c.retries, " integer=", c.integer_plans, "\n"));
 }
 fn close(c: Cache&) {
+    if c.report && (c.fragments_enabled || c.fragment_compiled > 0) {
+        write_stderr(str("BBP fragments compiled=", c.fragment_compiled, " hits=", c.fragment_hits, " steps=", c.fragment_steps,
+            " nested=", c.fragment_nested, " misses=", c.fragment_misses, " rejected=", c.fragment_rejected, " pages=", c.images.len, "\n"));
+    }
     if c.report && c.calls_enabled {
         write_stderr(str("BBP JS compiled=", c.call_compiled, " shared=", c.call_reused, " calls=", c.call_hits, " steps=", c.call_steps,
             " nested=", c.call_inlined, " fields=", c.call_reads, " misses=", c.call_misses, " rejected=", c.call_rejected, "\n"));
@@ -87,7 +107,9 @@ fn close(c: Cache&) {
     report(c, true); discard(c); drop_calls(c);
 }
 fn memory(c: const Cache&) -> i64 {
-    return c.page_size * (c.pages.len + c.call_pages.len) + bytes_of(c.functions).len + c.call_keys.len + bytes_of(c.route).len + c.keys.len + c.buffer.len + bytes_of(c.bank).len;
+    return c.page_size * (c.pages.len + c.call_pages.len + c.images.len) +
+        bytes_of(c.sites).len + bytes_of(c.fragments).len + bytes_of(c.images).len + c.tail.len +
+        bytes_of(c.functions).len + c.call_keys.len + bytes_of(c.route).len + c.keys.len + c.buffer.len + bytes_of(c.bank).len;
 }
 // The trace disallows array writes. No JS, callback, or collection can
 // intervene between slices of one activation. Copy each distinct run just

@@ -99,22 +99,38 @@ types as required. A changed shape, a getter or a failed check leaves the
 original call intact. The interpreter then executes it with the original
 arguments. No generated path can call user code with uncommitted state.
 
+When only part of a function can run natively, BBP can compile a
+[fragment](src/jit_fragments.goose) at a hot frame entry or after a call.
+For example, it can compute arguments for a callback, let the interpreter
+invoke it, then run another fragment with the returned value. A fragment
+can inline nested calls that return along the recorded path. It commits
+locals and operands only after the final guard succeeds. On a miss, the
+interpreter resumes at the fragment's first instruction.
+
 [The call cache](src/jit_calls.goose) shares identical machine code across
-functions in a single realm, up to 24 pages and 256 entries. A session can
-discard its pages to stay within its memory grant. Code and scratch data
-stay out of snapshots.
+functions in a single realm, up to 24 pages and 256 entries. A separate
+cache packs up to 1,280 fragments into executable pages. Both caches count
+against the session's memory grant and can be discarded to free space.
+Code and scratch data stay out of snapshots.
 
 Use `BBP_JIT=stats` for per-session counters on stderr. `BBP_JIT=off`
-disables both native tiers. `BBP_JIT_CALLS=off` disables only the call
-tier. `BBP_JIT=verify` compares compiled loop slices with the interpreter
-and checks successful native calls against the Goose path recorder.
-The standalone runner keeps its instruction and work limits in every mode.
+disables all native execution. `BBP_JIT_CALLS=off` disables whole calls and
+fragments. `BBP_JIT_FRAGMENTS=off` disables just fragments. `BBP_JIT=verify`
+compares compiled loop slices with the interpreter and successful native
+calls with the Goose path recorder. For fragments it checks the exit,
+work and every live local and operand on success, and checks that a miss
+preserves the incoming frame. The standalone runner keeps its instruction
+and work limits in every mode.
 
 ```sh
 echo '(() => { let s=0; for(let i=0;i<10000;i++) s+=i; return s; })()' > target/bbp/loop.js
 BBP_JIT=verify target/bbp/execute target/bbp/loop.js
 bb crates/big-boy-pants-js/scripts/jit.bb target/bbp/execute --require-native
 ```
+
+The callback probe needs an application session and its compiled services
+image. Run `bb crates/big-boy-pants-js/scripts/jit.bb SESSION --fragments SERVICES.gsp --require-native`
+to check results and require native hits, nested calls and guard misses.
 
 ## Compiler integration
 

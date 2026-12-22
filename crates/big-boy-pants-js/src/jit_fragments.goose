@@ -1,0 +1,179 @@
+import std;
+import .source_vm;
+import .jit;
+import .jit_calls;
+import .jit_calls_plan;
+import .jit_calls_emit;
+import .export_schema;
+
+namespace source;
+
+extern fn enter_fragment(address: u64, bank: u64&, nodes: const u8&, values: const u8&, constants: const u8&,
+    node_count: i64, value_count: i64, locals: u64&, operands: u64&) -> i64 = "bbp_jit_fragment";
+
+let fragment_sites = 16384;
+let fragment_limit = 1280;
+let fragment_warmup = 480;
+let min_fragment_steps = 8;
+
+// Pack small leaves into a page. Keep a byte copy only of the last page.
+// Publish a new RX mapping before retiring the previous mapping. No leaf
+// can be running while this session compiles or updates its entry points.
+fn publish_fragment(c: jit::Cache&, bytes: const u8[:], entry_bytes: i64) -> u64 {
+    if bytes.len == 0 || bytes.len > c.page_size { return 0; }
+    let aligned = (c.tail.len + 15) & ~15;
+    let fresh = c.images.len == 0 || aligned + bytes.len > c.page_size;
+    let start = if fresh { 0 } else { aligned };
+    let growth = start + bytes.len - c.tail.len + (if fresh { c.page_size + 8 } else { 0 });
+    if jit::memory(c) + entry_bytes + growth > c.call_spare { return 0; }
+    c.tail.resize(start, 0); c.tail.append(bytes);
+    let address = jit::publish(c.tail[0], c.tail.len, c.page_size);
+    if address == 0 {
+        c.fragments_enabled = false; c.tail.clear(); return 0;
+    }
+    if fresh {
+        c.images.push(address); c.tail_first = c.fragments.len;
+    } else {
+        let old = c.images[c.images.len - 1];
+        for i in c.tail_first..c.fragments.len {
+            c.fragments[i].address = address + (c.fragments[i].address - old);
+        }
+        c.images[c.images.len - 1] = address;
+        jit::drop_page(old, c.page_size);
+    }
+    return address + (start as u64);
+}
+
+// Preserve the initial rows even if tracing fails. Verification uses them
+// to check that a guard miss left every live frame word intact.
+fn record_fragment(p: calls::Plan&, s: calls::State&, job: const Job&, fr: const Frame&, pc: i64, mode: calls::Trace, exit_pc: i64 = -1) -> bool {
+    let h .= job.heap; let f = h.code.functions[fr.function];
+    let callee = calls::input(p, fr.callee);
+    let receiver = calls::input(p, fr.receiver);
+    for i in f.locals { s.slots.push(calls::input(p, job.locals[fr.local_base + i])); }
+    for v in job.operands[fr.operand_base..] { s.stack.push(calls::input(p, v)); }
+    s.missing = calls::literal(p, js_undefined());
+    s.frames.push(calls::Activation { callee: callee, receiver: receiver, row: f, pc: pc, base: 0, operands: 0, count: fr.argument_count });
+    // The interpreter can defer materializing strict arguments until a
+    // local read. That slot must stay on the interpreter path.
+    if f.strict && f.count >= 2 && h.code.ops[f.start].code == opcode::NewArguments && h.code.ops[f.start + 1].code == opcode::SetLocal {
+        s.frames[0].arguments = h.code.ops[f.start + 1].arg;
+    }
+    return calls::trace(p, h, s, mode, exit_pc);
+}
+
+fn compile_fragment(c: jit::Cache&, job: const Job&, fr: const Frame&, pc: i64) -> i64 {
+    if c.fragments.len >= fragment_limit { return -1; }
+    let h .= job.heap; let f .= h.code.functions[fr.function];
+    let depth = job.operands.len - fr.operand_base;
+    if f.eval || f.generator || f.asynchronous || f.kind >= constructor::BaseClass || f.locals == 0 ||
+        fr.local_base + f.locals > job.locals.len || depth < 0 || calls::frame_start + f.locals + depth + 1 > calls::capture_base { return -1; }
+    var p = calls::Plan {}; var s = calls::State {};
+    if !record_fragment(p, s, job, fr, pc, calls::Trace.Inline) {
+        p = calls::Plan {}; s = calls::State {};
+        if !record_fragment(p, s, job, fr, pc, calls::Trace.Local) { return -1; }
+    }
+    if p.cost < min_fragment_steps || p.rows.len > calls::capture_base || s.stack.len + f.locals > calls::max_rows { return -1; }
+    var e = calls::Emitter { arm: c.arm, locals: f.locals, depth: depth };
+    for r, i in s.slots {
+        if r != calls::frame_start + i { e.writes.push(calls::FrameWrite { row: r, index: i, operand: false }); }
+    }
+    for r, i in s.stack {
+        // A newly pushed operand has no previous value, even if the
+        // producing temporary happens to have the same row number.
+        if i >= depth || r != calls::frame_start + f.locals + i { e.writes.push(calls::FrameWrite { row: r, index: i, operand: true }); }
+    }
+    if !calls::lower(e, p, min(c.page_size, 4096)) { return -1; }
+    var entry = jit::Fragment { function: fr.function, pc: pc, next: s.frames[0].pc, steps: p.cost, work: p.work,
+        nested: p.calls, constants: h.constants.len, locals: f.locals, depth: depth, end: s.stack.len };
+    entry.address = publish_fragment(c, e.bytes, bytes_of([entry]).len);
+    if entry.address == 0 { return -1; }
+    c.fragments.push(entry); c.fragment_compiled += 1;
+    return c.fragments.len - 1;
+}
+
+fn run_fragment(c: jit::Cache&, job: Job&, fr: const Frame&, entry: const jit::Fragment&) -> bool {
+    let h .= job.heap;
+    let base = fr.operand_base; let saved = job.operands.len;
+    // Supply an address even for an empty stack. Only the final commit
+    // may store here, and it cannot address anything past the exit depth.
+    let target = base + max(1, entry.end);
+    if target > saved { job.operands.resize(target, js_undefined()); }
+    let hit = enter_fragment(entry.address, c.arguments[0], bytes_of(h.nodes)[0], bytes_of(h.values)[0], bytes_of(h.constants)[0],
+        h.nodes.len, h.values.len, job.locals[fr.local_base].word, job.operands[base].word) != 0;
+    let size = if hit { base + entry.end } else { saved };
+    if job.operands.len != size { job.operands.resize(size); }
+    return hit;
+}
+
+fn verify_fragment(c: jit::Cache&, job: Job&, fr: const Frame&, entry: const jit::Fragment&) -> bool {
+    var p = calls::Plan {}; var s = calls::State {};
+    let valid = record_fragment(p, s, job, fr, entry.pc, calls::Trace.Inline, entry.next);
+    let hit = run_fragment(c, job, fr, entry);
+    if hit && (!valid || s.frames.len != 1 || s.frames[0].pc != entry.next || s.slots.len != entry.locals ||
+        s.stack.len != entry.end || p.work != entry.work || p.calls != entry.nested || p.cost != entry.steps) {
+        abort("native fragment diverged from the bytecode path");
+    }
+    for i in entry.locals {
+        let r = if hit { s.slots[i] } else { calls::frame_start + i };
+        if job.locals[fr.local_base + i].word != p.rows[r].value.word { abort("native fragment changed a local"); }
+    }
+    let depth = if hit { entry.end } else { entry.depth };
+    if job.operands.len != fr.operand_base + depth { abort("native fragment changed stack depth"); }
+    for i in depth {
+        let r = if hit { s.stack[i] } else { calls::frame_start + entry.locals + i };
+        if job.operands[fr.operand_base + i].word != p.rows[r].value.word { abort("native fragment changed an operand"); }
+    }
+    return hit;
+}
+
+// Count visits before allocating code. A hash collision never establishes
+// identity. Both the PC and function must match on each native entry.
+inline fn hot_fragment(cache: jit::Cache&, job: Job&, top: i64, pc: i64&, left: i64) -> i64 {
+    let c .= owner_ref(cache);
+    if !c.fragments_enabled || left < min_fragment_steps { return 0; }
+    let site = (pc ^ (pc >> 14)) & (fragment_sites - 1);
+    if c.sites.len != 0 {
+        let route = c.sites[site];
+        if route == call_disabled { return 0; }
+        if route < fragment_warmup { c.sites[site] += 1; return 0; }
+    }
+    return invoke_fragment(c, job, top, pc, left, site);
+}
+
+fn invoke_fragment(cache: jit::Cache&, owner: Job&, top: i64, pc: i64&, left: i64, site: i64) -> i64 {
+    let c .= owner_ref(cache); let job .= owner_ref(owner);
+    if job.protected_nodes != 0 || job.root_receiver.is_object() { return 0; }
+    if c.sites.len == 0 {
+        if jit::memory(c) + fragment_sites * 2 + c.page_size > c.call_spare { return 0; }
+        c.sites.resize(fragment_sites, 0); return 0;
+    }
+    let fr .= job.frames[top]; let h .= job.heap;
+    if !fr.callee.is_object() || fr.callee.id() >= h.nodes.len { return 0; }
+    let n .= node(h, fr.callee.id());
+    if n.kind != node_kind::Closure || n.function != fr.function { return 0; }
+    var id = (c.sites[site] as i64) - fragment_warmup - 1;
+    if id < 0 {
+        id = compile_fragment(c, job, fr, pc);
+        if id < 0 { c.sites[site] = call_disabled; c.fragment_rejected += 1; return 0; }
+        c.sites[site] = (fragment_warmup + 1 + id) as u16;
+    }
+    let entry .= c.fragments[id];
+    if entry.pc != pc || entry.function != fr.function || entry.steps > left || h.constants.len < entry.constants ||
+        h.constants.len == 0 || h.values.len == 0 || job.operands.len - fr.operand_base != entry.depth ||
+        fr.local_base + entry.locals > job.locals.len || n.count < h.code.functions[fr.function].captures { return 0; }
+    if entry.nested > 0 && (job.frames.len + calls::max_frames >= h.limits.frames ||
+        job.operands.len + job.locals.len + 2 * calls::max_rows + calls::max_args * calls::max_frames >= h.limits.stack ||
+        h.limits.work - h.work - left < entry.work) { return 0; }
+    c.arguments[calls::capture_base] = n.start;
+    c.arguments[0] = fr.callee.word; c.arguments[1] = fr.receiver.word;
+    let hit = if c.verify { verify_fragment(c, job, fr, entry) } else { run_fragment(c, job, fr, entry) };
+    if !hit {
+        entry.misses += 1; c.fragment_misses += 1;
+        if entry.misses >= 64 && entry.misses > entry.hits { c.sites[site] = call_disabled; }
+        return 0;
+    }
+    h.work += entry.work; c.fragment_nested += entry.nested;
+    entry.hits += 1; c.fragment_hits += 1; c.fragment_steps += entry.steps;
+    pc = entry.next; return entry.steps;
+}
