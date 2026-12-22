@@ -1,4 +1,4 @@
-use light_cljs::compiler::analyze_namespace_entry;
+use light_cljs::compiler::analyze_module;
 use light_cljs::{
     ApplicationOptions, MacroHost, OptimizationLevel, analyze, parse, prepare_application,
 };
@@ -9,36 +9,18 @@ use std::{
 };
 
 // Temporary directories removed when their test ends, however it ends.
+#[path = "support/node.rs"]
+#[allow(dead_code)]
+mod node;
 #[path = "support/temp_dir.rs"]
 #[allow(dead_code)]
 mod temp_dir;
 use temp_dir::TempDir;
 
 #[test]
-fn experimental_goose_selection_never_silently_uses_the_single_form_engine() {
-    for key in ["LIGHT_CLJS_GOOSE_RUNNER", "LIGHT_CLJS_GOOSE_WORKERS"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .env_remove("LIGHT_CLJS_GOOSE_RUNNER")
-            .env_remove("LIGHT_CLJS_GOOSE_WORKERS")
-            .env(key, "1")
-            .args(["--compile", "--text", "(+ 1 2)"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        let expected = if cfg!(feature = "goose-macros") {
-            "requires a release build command"
-        } else {
-            "requires a binary built with --features goose-macros"
-        };
-        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
-    }
-}
-
-#[test]
 fn prints_example() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--text", "(+ 1 2)"])
+        .args(["debug", "lex", "-e", "(+ 1 2)"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -48,109 +30,10 @@ fn prints_example() {
     );
 }
 
-/// `--macro-core port|real` is the Pants build's option (light-cljs-648):
-/// accepted there, an error on every other build, and a value other than
-/// `port` or `real` is an error everywhere.
-#[test]
-fn macro_core_is_the_pants_builds_option() {
-    let compile = |core: &str| {
-        Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args(["--compile", "--text", "(+ 1 2)", "--macro-core", core])
-            .output()
-            .unwrap()
-    };
-    let output = compile("real");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if light_cljs::evaluator::MacroCore::AVAILABLE {
-        assert!(output.status.success(), "{stderr}");
-        assert_eq!(output.stdout, compile("port").stdout);
-    } else {
-        assert!(!output.status.success());
-        assert!(
-            stderr.contains("--macro-core applies to the Pants build only"),
-            "{stderr}"
-        );
-    }
-    let output = compile("both");
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("--macro-core takes port or real"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-// Only the Pants build accepts the core-selection flag.
-#[cfg(all(
-    feature = "bbp-macros",
-    not(any(feature = "v8-macros", feature = "quickjs"))
-))]
-#[test]
-fn macro_core_stats_report_selection_without_macro_execution() {
-    let sources = TempDir::new("cli-macro-core-stats");
-    std::fs::write(
-        sources.join("app.cljs"),
-        "(ns app) (def answer 42) (js/console.log answer)",
-    )
-    .unwrap();
-    let mut reference = None;
-    for (core, selected) in [("port", 0.0), ("real", 1.0)] {
-        let cache = sources.join(core);
-        // A clean build, cache population, then a rebuild reusing output.
-        for run in 0..3 {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
-            command
-                .args(["--compile", "--entry", "app", "--source-root"])
-                .arg(sources.path())
-                .args(["--stats", "--macro-core", core, "--jobs", "1"]);
-            if run == 0 {
-                command.arg("--no-cache");
-            } else {
-                command.arg("--cache-dir").arg(&cache);
-            }
-            let output = command.output().unwrap();
-            let report = String::from_utf8(output.stderr).unwrap();
-            assert!(output.status.success(), "{core}, run {run}: {report}");
-            // Cache reports have additional tables after the counters.
-            let counters = report
-                .lines()
-                .skip(1)
-                .take_while(|line| !line.starts_with('['))
-                .map(|line| {
-                    let (key, value) = line.split_once(' ').unwrap();
-                    (key.to_owned(), value.parse::<f64>().unwrap())
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                counters
-                    .iter()
-                    .filter(|(key, _)| key == "native.core.real")
-                    .map(|(_, value)| *value)
-                    .collect::<Vec<_>>(),
-                [selected],
-                "{core}, run {run}: {report}"
-            );
-            assert!(counters.contains(&("macro-calls".into(), 0.0)), "{report}");
-            assert!(!report.contains("native.tasks.steps"), "{report}");
-            assert!(!report.contains("native.core.boot-ms"), "{report}");
-            if run == 2 {
-                assert!(
-                    counters.contains(&("cache.output.reused".into(), 1.0)),
-                    "{report}"
-                );
-            }
-            if let Some(reference) = &reference {
-                assert_eq!(&output.stdout, reference, "{core}, run {run}");
-            } else {
-                reference = Some(output.stdout);
-            }
-        }
-    }
-}
-
 #[test]
 fn reads_stdin_and_escapes_text() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["debug", "lex"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -175,7 +58,7 @@ fn reads_stdin_and_escapes_text() {
 #[test]
 fn rejects_missing_text() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .arg("--text")
+        .args(["debug", "lex", "-e"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -189,7 +72,7 @@ fn rejects_missing_text() {
 #[test]
 fn reports_lexical_errors_with_spans_and_nonzero_status() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--text", "[\"λ"])
+        .args(["debug", "lex", "-e", "[\"λ"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -207,7 +90,7 @@ fn reports_lexical_errors_with_spans_and_nonzero_status() {
 #[test]
 fn prints_parser_nodes_and_reports_locations() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--parse", "--text", "(+ 1 2)"])
+        .args(["debug", "parse", "-e", "(+ 1 2)"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -220,7 +103,7 @@ fn prints_parser_nodes_and_reports_locations() {
         )
     );
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--parse", "--text", "(λ\n ]"])
+        .args(["debug", "parse", "-e", "(λ\n ]"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -236,7 +119,7 @@ fn compiles_files_and_stdin_to_executable_javascript() {
     let path = dir.join("program.cljs");
     std::fs::write(&path, "(let* [x 10 f (fn* [] x)] (let* [x 20] (f)))").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .arg("--compile")
+        .args(["debug", "compile"])
         .arg(&path)
         .output()
         .unwrap();
@@ -246,15 +129,12 @@ fn compiles_files_and_stdin_to_executable_javascript() {
         String::from_utf8_lossy(&output.stderr)
     );
     let js = String::from_utf8(output.stdout).unwrap();
-    let result = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--print", &js])
-        .output()
-        .unwrap();
+    let result = node::print(&js).unwrap();
     assert!(result.status.success());
     assert_eq!(result.stdout, b"10\n");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--compile", "-"])
+        .args(["debug", "compile", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -268,10 +148,7 @@ fn compiles_files_and_stdin_to_executable_javascript() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     let js = String::from_utf8(output.stdout).unwrap();
-    let result = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--print", &js])
-        .output()
-        .unwrap();
+    let result = node::print(&js).unwrap();
     assert!(result.status.success());
     assert_eq!(result.stdout, b"1\n");
 }
@@ -279,7 +156,7 @@ fn compiles_files_and_stdin_to_executable_javascript() {
 #[test]
 fn analysis_cli_shows_ids_and_compile_errors_never_emit_partial_javascript() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--analyze", "--text", "(let* [x 1] x)"])
+        .args(["debug", "analyze", "-e", "(let* [x 1] x)"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -298,7 +175,7 @@ fn analysis_cli_shows_ids_and_compile_errors_never_emit_partial_javascript() {
         ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args(["--compile", "--text", source])
+            .args(["debug", "compile", "-e", source])
             .output()
             .unwrap();
         assert!(!output.status.success());
@@ -310,7 +187,7 @@ fn analysis_cli_shows_ids_and_compile_errors_never_emit_partial_javascript() {
 #[test]
 fn vector_keyword_acceptance_compiles_and_executes_from_cli() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--compile", "--text", "(let [v [:demo/x 1]] (count v))"])
+        .args(["debug", "compile", "-e", "(let [v [:demo/x 1]] (count v))"])
         .output()
         .unwrap();
     assert!(
@@ -337,7 +214,7 @@ fn vector_keyword_acceptance_compiles_and_executes_from_cli() {
 
 /// A `--macro-memory-limit` that gives one worker an engine beyond the
 /// main one's 64 MiB, which the default does not (light-cljs-437): 64 MiB
-/// for a V8 isolate or a QuickJS runtime (light-cljs-436, light-cljs-441).
+/// for a V8 isolate (light-cljs-441).
 const ONE_WORKER_ENGINE: &str = "134217728";
 
 fn light_cljs(args: &[&str]) -> std::process::Output {
@@ -348,9 +225,10 @@ fn light_cljs(args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-/// `args` with `--no-cache` after `--compile` when they compile namespaces
-/// and name no cache, so the default cache directory (`.light-cljs/cache`
-/// under the current directory) carries nothing from one test to the next.
+/// `args` with `--no-cache` after `compile`/`release` when they compile
+/// namespaces and name no cache, so the default cache directory
+/// (`.light-cljs/cache` under the current directory) carries nothing from one
+/// test to the next.
 fn uncached<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let mut args = args.to_vec();
     let named = args
@@ -358,7 +236,9 @@ fn uncached<'a>(args: &[&'a str]) -> Vec<&'a str> {
         .any(|arg| *arg == "--cache-dir" || *arg == "--no-cache");
     if args.contains(&"--entry")
         && !named
-        && let Some(at) = args.iter().position(|arg| *arg == "--compile")
+        && let Some(at) = args
+            .iter()
+            .position(|arg| *arg == "compile" || *arg == "release")
     {
         args.insert(at + 1, "--no-cache");
     }
@@ -380,8 +260,11 @@ fn optimize_selects_the_application_level_for_text_and_namespace_compiles() {
     let source = r#"(def unused "OPTIMIZE_CLI_SENTINEL") 42"#;
     let program = analyze(source, &parse(source).unwrap()).unwrap();
     let root = "examples/namespaces";
-    let namespace = analyze_namespace_entry(
-        "demo.main",
+    let namespace = analyze_module(
+        &light_cljs::module::Module {
+            entries: vec!["demo.main".into()],
+            ..Default::default()
+        },
         &[Path::new(env!("CARGO_MANIFEST_DIR")).join(root)],
         &mut MacroHost::new(),
         Default::default(),
@@ -398,33 +281,30 @@ fn optimize_selects_the_application_level_for_text_and_namespace_compiles() {
         );
         // The flag may come before or after the input.
         for args in [
-            ["--compile", "--optimize", name, "--text", source],
-            ["--compile", "--text", source, "--optimize", name],
+            ["debug", "compile", "--optimize", name, "-e", source],
+            ["debug", "compile", "-e", source, "--optimize", name],
         ] {
             assert_eq!(compiled(&args), expected, "{args:?}");
         }
-        let result = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-            .args(["--print", &expected])
-            .output()
-            .unwrap();
+        let result = node::print(&expected).unwrap();
         assert_eq!(result.stdout, b"42\n", "{level}");
 
         let expected = prepare_application(&namespace, ApplicationOptions::new(level)).emit_js();
         for args in [
             [
-                "--compile",
+                "compile",
                 "--optimize",
                 name,
                 "--entry",
                 "demo.main",
-                "--source-root",
+                "--source-paths",
                 root,
             ],
             [
-                "--compile",
+                "compile",
                 "--entry",
                 "demo.main",
-                "--source-root",
+                "--source-paths",
                 root,
                 "--optimize",
                 name,
@@ -434,7 +314,7 @@ fn optimize_selects_the_application_level_for_text_and_namespace_compiles() {
         }
     }
     assert_eq!(
-        compiled(&["--compile", "--text", source]),
+        compiled(&["debug", "compile", "-e", source]),
         prepare_application(&program, ApplicationOptions::default()).emit_js(),
         "prepare is the default"
     );
@@ -451,15 +331,12 @@ fn define_replaces_goog_define_defaults_at_every_level() {
     std::fs::create_dir_all(root.join("app")).unwrap();
     std::fs::write(
         root.join("app/main.cljs"),
-        format!("(ns app.main) {source}"),
+        format!("(ns app.main) (js/console.log (do {source}))"),
     )
     .unwrap();
     let root_arg = root.to_str().unwrap();
     let node = |js: &str| {
-        let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-            .args(["--print", js])
-            .output()
-            .unwrap();
+        let output = node::print(js).unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
     for level in OptimizationLevel::ALL {
@@ -476,62 +353,65 @@ fn define_replaces_goog_define_defaults_at_every_level() {
                 "x y!\n",
             ),
         ] {
-            let mut args = vec!["--compile", "--optimize", name];
+            let mut args = vec!["debug", "compile", "--optimize", name];
             args.extend_from_slice(defines);
-            args.extend(["--text", source]);
+            args.extend(["-e", source]);
             assert_eq!(node(&compiled(&args)), expected, "{args:?}");
         }
         let js = compiled(&[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             root_arg,
             "--define",
             "app.main/DEBUG=true",
             "--optimize",
             name,
         ]);
-        assert_eq!(node(&js), "app!\n", "{level}");
+        assert_eq!(node::eval(&js).unwrap().stdout, b"app!\n", "{level}");
     }
     for (args, message) in [
         (
-            &["--compile", "--define", "DEBUG=true", "--text", source][..],
+            &["debug", "compile", "--define", "DEBUG=true", "-e", source][..],
             "--define requires NAMESPACE/NAME=VALUE",
         ),
         (
             &[
-                "--compile",
+                "debug",
+                "compile",
                 "--define",
                 "cljs.user/MISSING=1",
-                "--text",
+                "-e",
                 source,
             ][..],
             "no goog-define named cljs.user/MISSING in the program",
         ),
         (
             &[
-                "--compile",
+                "debug",
+                "compile",
                 "--define",
                 "cljs.user/DEBUG=yes",
-                "--text",
+                "-e",
                 source,
             ][..],
             "define cljs.user/DEBUG requires a boolean value, got \"yes\"",
         ),
         (
-            &["--compile", "--text", source, "--define"][..],
+            &["debug", "compile", "-e", source, "--define"][..],
             "--define requires NS/NAME=VALUE",
         ),
         (
             &[
-                "--parse",
+                "debug",
+                "parse",
                 "--define",
                 "cljs.user/DEBUG=true",
-                "--text",
+                "-e",
                 source,
             ][..],
-            "--define requires --compile",
+            "--define requires debug compile",
         ),
     ] {
         let output = light_cljs(args);
@@ -542,7 +422,7 @@ fn define_replaces_goog_define_defaults_at_every_level() {
     }
 }
 
-/// The warning-mode builds, `--warnings --compile` and `--reloadable`, let a
+/// The warning-mode builds, `compile --warnings` and `compile --out-dir`, let a
 /// macro call a helper its namespace declares first and defines after the
 /// macro's use, as cuerdas.core's `unsafe-concat` calls its `repeat` in
 /// Penpot.
@@ -561,8 +441,8 @@ fn warning_mode_builds_let_macros_call_later_definitions_of_their_namespace() {
     )
     .unwrap();
     let root_arg = root.to_str().unwrap();
-    let namespace = ["--entry", "app.text", "--source-root", root_arg];
-    for flags in [&["--compile"][..], &["--warnings", "--compile"]] {
+    let namespace = ["--entry", "app.text", "--source-paths", root_arg];
+    for flags in [&["compile"][..], &["compile", "--warnings"]] {
         let output = light_cljs(&[flags, &namespace[..], &["--esm"]].concat());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -575,9 +455,9 @@ fn warning_mode_builds_let_macros_call_later_definitions_of_their_namespace() {
     let out = root.join("dev");
     let output = light_cljs(
         &[
-            &["--compile"][..],
+            &["compile"][..],
             &namespace[..],
-            &["--reloadable", "--out-dir", out.to_str().unwrap()],
+            &["--out-dir", out.to_str().unwrap()],
         ]
         .concat(),
     );
@@ -588,8 +468,8 @@ fn warning_mode_builds_let_macros_call_later_definitions_of_their_namespace() {
 }
 
 /// `--config KEY=EDN` gives `light.build/config` its values in a namespace
-/// compile and a `--reloadable` build; a malformed flag, value or a key
-/// given twice is an error, in `--watch` too.
+/// compile and a `compile --out-dir` build; a malformed flag, value or a key
+/// given twice is an error, in `watch` too.
 #[test]
 fn config_gives_macros_build_configuration_values() {
     let root = TempDir::new("cljs-cli-config");
@@ -603,17 +483,11 @@ fn config_gives_macros_build_configuration_values() {
     std::fs::write(
         root.join("app/main.cljs"),
         "(ns app.main (:require [app.macros :refer [setting]]))\n\
-         (str (setting :app/flavor) \" \" (setting :app/ports) \" \" (setting :app/unset))",
+         (js/console.log (str (setting :app/flavor) \" \" (setting :app/ports) \" \" (setting :app/unset)))",
     )
     .unwrap();
     let root_arg = root.to_str().unwrap();
-    let namespace = [
-        "--compile",
-        "--entry",
-        "app.main",
-        "--source-root",
-        root_arg,
-    ];
+    let namespace = ["compile", "--entry", "app.main", "--source-paths", root_arg];
     let flags = [
         "--config",
         "app/flavor=:dev",
@@ -626,24 +500,14 @@ fn config_gives_macros_build_configuration_values() {
         compiled(&[&namespace[..1], &flags[..], &namespace[1..]].concat()),
         js
     );
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--print", &js])
-        .output()
-        .unwrap();
+    let output = node::eval(&js).unwrap();
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         ":dev [80 443] nil\n"
     );
     let out = root.join("dev");
     let out_arg = out.to_str().unwrap();
-    compiled(
-        &[
-            &namespace[..],
-            &flags[..],
-            &["--reloadable", "--out-dir", out_arg],
-        ]
-        .concat(),
-    );
+    compiled(&[&namespace[..], &flags[..], &["--out-dir", out_arg]].concat());
     let unit = std::fs::read_to_string(out.join("app.main.js")).unwrap();
     assert!(
         unit.contains("\":dev\"") && unit.contains("\"[80 443]\""),
@@ -651,10 +515,10 @@ fn config_gives_macros_build_configuration_values() {
     );
 
     let watch = [
-        "--watch",
+        "watch",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root_arg,
         "--out-dir",
         out_arg,
@@ -697,30 +561,24 @@ fn config_gives_macros_build_configuration_values() {
 fn optimize_rejects_unknown_levels_and_non_compile_modes() {
     for (args, message) in [
         (
-            &["--compile", "--optimize", "fast", "--text", "1"][..],
+            &["debug", "compile", "--optimize", "fast", "-e", "1"][..],
             "unknown optimization level \"fast\": expected none, prepare or advanced",
         ),
         (
-            &["--compile", "--text", "1", "--optimize"][..],
+            &["debug", "compile", "-e", "1", "--optimize"][..],
             "--optimize requires a level: none, prepare or advanced",
         ),
         (
-            &[
-                "--compile",
-                "--entry",
-                "demo.main",
-                "--optimize",
-                "ADVANCED",
-            ][..],
+            &["compile", "--entry", "demo.main", "--optimize", "ADVANCED"][..],
             "unknown optimization level \"ADVANCED\"",
         ),
         (
-            &["--parse", "--optimize", "none", "--text", "1"][..],
-            "--optimize requires --compile",
+            &["debug", "parse", "--optimize", "none", "-e", "1"][..],
+            "--optimize requires debug compile",
         ),
         (
-            &["--analyze", "--text", "1", "--optimize", "none"][..],
-            "Usage:",
+            &["debug", "analyze", "-e", "1", "--optimize", "none"][..],
+            "--optimize requires debug compile",
         ),
     ] {
         let output = light_cljs(args);
@@ -738,8 +596,11 @@ fn size_report_prints_the_retention_table_on_stderr_without_changing_output() {
     let source = "(js/console.log (+ 1 (max 2 (.-length \"abc\"))))";
     let program = analyze(source, &parse(source).unwrap()).unwrap();
     let root = "examples/namespaces";
-    let namespace = analyze_namespace_entry(
-        "demo.main",
+    let namespace = analyze_module(
+        &light_cljs::module::Module {
+            entries: vec!["demo.main".into()],
+            ..Default::default()
+        },
         &[Path::new(env!("CARGO_MANIFEST_DIR")).join(root)],
         &mut MacroHost::new(),
         Default::default(),
@@ -754,19 +615,21 @@ fn size_report_prints_the_retention_table_on_stderr_without_changing_output() {
         for (args, prepared) in [
             (
                 &[
-                    "--compile",
+                    "debug",
+                    "compile",
                     "--optimize",
                     name,
                     "--size-report",
-                    "--text",
+                    "-e",
                     source,
                 ][..],
                 &text,
             ),
             (
                 &[
-                    "--compile",
-                    "--text",
+                    "debug",
+                    "compile",
+                    "-e",
                     source,
                     "--size-report",
                     "--optimize",
@@ -776,11 +639,11 @@ fn size_report_prints_the_retention_table_on_stderr_without_changing_output() {
             ),
             (
                 &[
-                    "--compile",
+                    "compile",
                     "--size-report",
                     "--entry",
                     "demo.main",
-                    "--source-root",
+                    "--source-paths",
                     root,
                     "--optimize",
                     name,
@@ -818,23 +681,23 @@ fn size_report_prints_the_retention_table_on_stderr_without_changing_output() {
         }
     }
     // `+` is bytes 17..18 of the source and the first runtime read.
-    let report = light_cljs(&["--compile", "--size-report", "--text", source]).stderr;
+    let report = light_cljs(&["debug", "compile", "--size-report", "-e", source]).stderr;
     let report = String::from_utf8(report).unwrap();
     let root = report.lines().nth(3).unwrap();
     assert!(root.starts_with("rt.core.add "), "{report}");
     assert!(root.ends_with(" source 0, bytes 17..18"), "{report}");
-    let output = light_cljs(&["--parse", "--size-report", "--text", "1"]);
+    let output = light_cljs(&["debug", "parse", "--size-report", "-e", "1"]);
     assert!(!output.status.success());
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("--size-report requires --compile")
+            .contains("--size-report requires debug compile")
     );
 }
 
 /// `--elide-asserts` omits assertions while compiling, as upstream's
 /// `:elide-asserts` does: at every level, for text and namespace compiles and
-/// for `--eval`, an `assert` compiles to the same bytes as `nil` in its place
+/// for `-e`, an `assert` compiles to the same bytes as `nil` in its place
 /// (at `advanced`, as the program without it), and a failing `:pre` condition
 /// no longer throws.
 #[test]
@@ -845,45 +708,46 @@ fn elide_asserts_omits_assertions_at_every_level() {
     let pre = "(defn twice [x] {:pre [(pos? x)]} (* 2 x)) (twice -1)";
     let root = TempDir::new("cljs-cli-elide");
     std::fs::create_dir_all(root.join("app")).unwrap();
-    std::fs::write(root.join("app/main.cljs"), format!("(ns app.main) {pre}")).unwrap();
+    std::fs::write(
+        root.join("app/main.cljs"),
+        format!("(ns app.main) (js/console.log (do {pre}))"),
+    )
+    .unwrap();
     let root_arg = root.to_str().unwrap();
-    let node = |js: &str| {
-        Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-            .args(["--print", js])
-            .output()
-            .unwrap()
-    };
+    let node = |js: &str| node::print(js).unwrap();
     for level in OptimizationLevel::ALL {
         let name = level.name();
         // `none` and `prepare` emit the `nil` statement an elided assertion
         // leaves; `advanced` drops it.
-        let expected = compiled(&["--compile", "--optimize", name, "--text", nil]);
+        let expected = compiled(&["debug", "compile", "--optimize", name, "-e", nil]);
         if level == OptimizationLevel::Advanced {
             assert_eq!(
                 expected,
-                compiled(&["--compile", "--optimize", name, "--text", plain])
+                compiled(&["debug", "compile", "--optimize", name, "-e", plain])
             );
         }
         assert!(
-            compiled(&["--compile", "--optimize", name, "--text", asserting]).len()
+            compiled(&["debug", "compile", "--optimize", name, "-e", asserting]).len()
                 > expected.len(),
             "{level}: assertions are kept by default"
         );
         // The flag may come before or after the input.
         for args in [
             [
-                "--compile",
+                "debug",
+                "compile",
                 "--elide-asserts",
                 "--optimize",
                 name,
-                "--text",
+                "-e",
                 asserting,
             ],
             [
-                "--compile",
+                "debug",
+                "compile",
                 "--optimize",
                 name,
-                "--text",
+                "-e",
                 asserting,
                 "--elide-asserts",
             ],
@@ -891,7 +755,14 @@ fn elide_asserts_omits_assertions_at_every_level() {
             assert_eq!(compiled(&args), expected, "{args:?}");
         }
 
-        let failing = node(&compiled(&["--compile", "--optimize", name, "--text", pre]));
+        let failing = node(&compiled(&[
+            "debug",
+            "compile",
+            "--optimize",
+            name,
+            "-e",
+            pre,
+        ]));
         assert!(!failing.status.success(), "{level}");
         assert!(
             String::from_utf8_lossy(&failing.stderr).contains("Assert failed"),
@@ -899,37 +770,37 @@ fn elide_asserts_omits_assertions_at_every_level() {
             String::from_utf8_lossy(&failing.stderr)
         );
         let elided = compiled(&[
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             name,
             "--elide-asserts",
-            "--text",
+            "-e",
             pre,
         ]);
         assert_eq!(node(&elided).stdout, b"-2\n", "{level}");
         let entry = |elide: bool| {
-            let mut args = vec!["--compile", "--optimize", name];
+            let mut args = vec!["compile", "--optimize", name];
             if elide {
                 args.push("--elide-asserts");
             }
-            args.extend(["--entry", "app.main", "--source-root", root_arg]);
-            node(&compiled(&args))
+            args.extend(["--entry", "app.main", "--source-paths", root_arg]);
+            node::eval(&compiled(&args)).unwrap()
         };
         assert!(!entry(false).status.success(), "{level}");
         assert_eq!(entry(true).stdout, b"-2\n", "{level}");
     }
 
-    // `--eval` runs an interactive session, which runs in QuickJS.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
-        let output = light_cljs(&["--eval", "--text", pre]);
+        let output = light_cljs(&["-e", pre]);
         assert!(!output.status.success());
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("Assert failed"),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let output = light_cljs(&["--eval", "--elide-asserts", "--text", pre]);
+        let output = light_cljs(&["--elide-asserts", "-e", pre]);
         assert!(
             output.status.success(),
             "{}",
@@ -941,15 +812,16 @@ fn elide_asserts_omits_assertions_at_every_level() {
     // The flag is the only switch: `*assert*` is no `goog-define`.
     for (args, message) in [
         (
-            &["--parse", "--elide-asserts", "--text", pre][..],
-            "--elide-asserts requires --compile",
+            &["debug", "parse", "--elide-asserts", "-e", pre][..],
+            "--elide-asserts requires debug compile",
         ),
         (
             &[
-                "--compile",
+                "debug",
+                "compile",
                 "--define",
                 "cljs.core/*assert*=false",
-                "--text",
+                "-e",
                 pre,
             ][..],
             "no goog-define named cljs.core/*assert* in the program",
@@ -966,7 +838,7 @@ fn elide_asserts_omits_assertions_at_every_level() {
 /// `--elide-asserts` is also the `*assert*` that source macros read while
 /// expanding, under each of its names, as upstream's `:elide-asserts` binds
 /// `clojure.core/*assert*` while compiling: for text and namespace compiles
-/// (a macro required from another namespace) and for `--eval`.
+/// (a macro required from another namespace) and for `-e`.
 #[test]
 fn elide_asserts_reaches_the_assert_source_macros_read() {
     let flags = "[*assert* clojure.core/*assert* cljs.core/*assert*]";
@@ -979,19 +851,15 @@ fn elide_asserts_reaches_the_assert_source_macros_read() {
     .unwrap();
     std::fs::write(
         root.join("app/main.cljs"),
-        "(ns app.main (:require [app.macros :refer [m]])) (pr-str (m))",
+        "(ns app.main (:require [app.macros :refer [m]])) (js/console.log (pr-str (m)))",
     )
     .unwrap();
     let root_arg = root.to_str().unwrap();
     let text = format!("(defmacro m [] {flags}) (pr-str (m))");
-    // `--eval` runs an interactive session, which runs in QuickJS.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     let eval = format!("(defmacro m [] {flags}) (m)");
     let node = |js: &str| {
-        let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-            .args(["--print", js])
-            .output()
-            .unwrap();
+        let output = node::print(js).unwrap();
         assert!(output.status.success(), "{js}");
         String::from_utf8(output.stdout).unwrap()
     };
@@ -1000,17 +868,25 @@ fn elide_asserts_reaches_the_assert_source_macros_read() {
         (true, "[false false false]\n"),
     ] {
         let flag = if elide { &["--elide-asserts"][..] } else { &[] };
-        for input in [
-            &["--text", &text][..],
-            &["--entry", "app.main", "--source-root", root_arg],
+        for (prefix, input) in [
+            (&["debug", "compile"][..], &["-e", &text][..]),
+            (
+                &["compile"][..],
+                &["--entry", "app.main", "--source-paths", root_arg],
+            ),
         ] {
-            let args = [&["--compile"][..], flag, input].concat();
-            assert_eq!(node(&compiled(&args)), expected, "{args:?}");
+            let args = [prefix, flag, input].concat();
+            let js = compiled(&args);
+            let printed = if input.contains(&"--entry") {
+                String::from_utf8(node::eval(&js).unwrap().stdout).unwrap()
+            } else {
+                node(&js)
+            };
+            assert_eq!(printed, expected, "{args:?}");
         }
-        // `--eval` runs an interactive session, which runs in QuickJS.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
-            let args = [&["--eval"][..], flag, &["--text", &eval]].concat();
+            let args = [flag, &["-e", &eval]].concat();
             assert_eq!(compiled(&args), expected, "{args:?}");
         }
     }
@@ -1035,6 +911,12 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
     std::fs::write(
         root.join("pick.cljs"),
         "(defn pick [v i]\n  (nth v i))\n\n(pick [1 2] 5)\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("pick-src/app")).unwrap();
+    std::fs::write(
+        root.join("pick-src/app/pick.cljs"),
+        "(ns app.pick)\n\n(defn pick [v i]\n  (nth v i))\n\n(pick [1 2] 5)\n",
     )
     .unwrap();
     std::fs::write(
@@ -1068,8 +950,12 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
     .unwrap();
     let path = |name: &str| root.join(name).to_str().unwrap().to_owned();
     // Node reports the real path of each source.
-    let real = std::fs::canonicalize(&root).unwrap();
-    let real = |name: &str| real.join(name).to_str().unwrap().to_owned();
+    let real = light_cljs::canonical_path::canonicalize(&root).unwrap();
+    // Stack traces print `\` between a relative name's components on Windows.
+    let real = |name: &str| {
+        let name = name.replace('/', std::path::MAIN_SEPARATOR_STR);
+        real.join(name).to_str().unwrap().to_owned()
+    };
     // The runtime line that throws for an index out of bounds.
     let runtime =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/js_runtime.js"))
@@ -1102,9 +988,10 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
     for level in OptimizationLevel::ALL {
         let name = level.name();
         let map = path(&format!("out/app-{name}.js.map"));
-        let plain = compiled(&["--compile", "--optimize", name, &path("app.cljs")]);
+        let plain = compiled(&["debug", "compile", "--optimize", name, &path("app.cljs")]);
         let mapped = compiled(&[
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             name,
             &path("app.cljs"),
@@ -1117,9 +1004,16 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
             "{level}: the JavaScript does not change"
         );
         let json = std::fs::read_to_string(&map).unwrap();
+        // At `advanced` the program reads no runtime: `(str "boom " x)` of
+        // a number is a template (light-cljs-1023).
+        let sources = if level == OptimizationLevel::Advanced {
+            "\"../app.cljs\""
+        } else {
+            "\"../app.cljs\",\"light-cljs/js_runtime.js\""
+        };
         assert!(
             json.starts_with(&format!(
-                "{{\"version\":3,\"file\":\"app-{name}.js\",\"sources\":[\"../app.cljs\",\"light-cljs/js_runtime.js\"],\"names\":["
+                "{{\"version\":3,\"file\":\"app-{name}.js\",\"sources\":[{sources}],\"names\":["
             )),
             "{level}: {json:.200}"
         );
@@ -1138,7 +1032,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
         let map = path(&format!("out/local-{name}.js.map"));
         let script = path(&format!("out/local-{name}.js"));
         let mapped = compiled(&[
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             name,
             "--source-map",
@@ -1162,7 +1057,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
         let map = path(&format!("out/raw-{name}.js.map"));
         let script = path(&format!("out/raw-{name}.js"));
         let mapped = compiled(&[
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             name,
             "--source-map",
@@ -1184,15 +1080,25 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
             let map = path(&format!("out/protocol-{name}-{}.js.map", pseudo.len()));
             let script = path(&format!("out/protocol-{name}-{}.js", pseudo.len()));
             let args = [
-                &["--compile", "--optimize", name][..],
+                &["debug", "compile", "--optimize", name][..],
                 pseudo,
                 &["--source-map", &map, &source],
             ]
             .concat();
             let mapped = compiled(&args);
+            // Terse `Advanced` output calls the slot by its short name
+            // (light-cljs-1048), the code the record's method entry names
+            // in place of its key (light-cljs-1058).
+            let unkeyed = light_cljs::runtime_key::unkeyed(&mapped);
+            let short_call = unkeyed
+                .split("[\"$LKEY")
+                .skip(1)
+                .filter_map(|rest| rest.split_once("\",3,").map(|(code, _)| code))
+                .any(|code| unkeyed.contains(&format!(".$LKEY{code}(")));
             assert_eq!(
                 mapped.contains("let operand0, operand1, operand2;")
-                    || mapped.contains(".cljs$user$Area$area$arity$3("),
+                    || unkeyed.contains(".cljs$user$Area$area$arity$3$LKEY(")
+                    || short_call,
                 level == OptimizationLevel::Advanced,
                 "{args:?}: {mapped}"
             );
@@ -1208,7 +1114,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
         let map = path(&format!("out/pick-{name}.js.map"));
         let script = path(&format!("out/pick-{name}.js"));
         let mapped = compiled(&[
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             name,
             "--source-map",
@@ -1222,17 +1129,46 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
             &format!("{}:{bounds_line}:3", real("out/light-cljs/js_runtime.js")),
             name,
         );
+        // As an ES module, whose `Advanced` units are written around the
+        // program's function rather than as a factory (light-cljs-1062).
+        let map = path(&format!("out/pick-{name}.mjs.map"));
+        let script = path(&format!("out/pick-{name}.mjs"));
+        let pick_root = path("pick-src");
+        let mapped = compiled(&[
+            "compile",
+            "--optimize",
+            name,
+            "--entry",
+            "app.pick",
+            "--source-paths",
+            &pick_root,
+            "--esm",
+            "--source-map",
+            &map,
+        ]);
+        assert_eq!(
+            mapped.contains("return(()=>{"),
+            level == OptimizationLevel::Advanced,
+            "{level}: {mapped:.300}"
+        );
+        std::fs::write(&script, &mapped).unwrap();
+        assert_frame(
+            &first_frame(&script),
+            "outOfBounds",
+            &format!("{}:{bounds_line}:3", real("out/light-cljs/js_runtime.js")),
+            &format!("{name} module"),
+        );
 
         let map = path(&format!("out/main-{name}.mjs.map"));
         let script = path(&format!("out/main-{name}.mjs"));
         let source_root = path("src");
         let mut args = vec![
-            "--compile",
+            "compile",
             "--optimize",
             name,
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             &source_root,
             "--esm",
         ];
@@ -1261,7 +1197,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
 
     // A `:` in a file name is no URL scheme.
     let mapped = compiled(&[
-        "--compile",
+        "debug",
+        "compile",
         &path("app.cljs"),
         "--source-map",
         &path("out/app:dev.js.map"),
@@ -1280,7 +1217,8 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .current_dir(&root)
         .args([
-            "--compile",
+            "debug",
+            "compile",
             "--optimize",
             "advanced",
             "--source-map-inline",
@@ -1294,7 +1232,13 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
     let (code, url) = inline.split_once("//# sourceMappingURL=").unwrap();
     assert_eq!(
         code,
-        compiled(&["--compile", "--optimize", "advanced", &path("app.cljs")])
+        compiled(&[
+            "debug",
+            "compile",
+            "--optimize",
+            "advanced",
+            &path("app.cljs")
+        ])
     );
     assert!(url.starts_with("data:application/json;charset=utf-8;base64,"));
     let script = path("inline.js");
@@ -1305,47 +1249,57 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
         &format!("{}:2:10", real("app.cljs")),
         "inline",
     );
-    // The text of every source, the runtime's too.
+    // The text of every source, the runtime's too: `pick.cljs` reads it
+    // at `advanced`, where `app.cljs` no longer does (light-cljs-1023).
     let map = path("out/sources.js.map");
     compiled(&[
-        "--compile",
+        "debug",
+        "compile",
         "--optimize",
         "advanced",
-        &path("app.cljs"),
+        &path("pick.cljs"),
         "--source-map",
         &map,
         "--source-map-include-sources",
     ]);
     let json = std::fs::read_to_string(&map).unwrap();
+    let pick = std::fs::read_to_string(path("pick.cljs")).unwrap();
     assert!(
-        json.contains(&format!("\"sourcesContent\":[{program:?},\"")),
+        json.contains(&format!("\"sourcesContent\":[{pick:?},\"")),
         "{json:.300}"
     );
     assert!(json.len() > runtime.len());
 
     for (args, message) in [
         (
-            &["--compile", "--text", "1", "--source-map-include-sources"][..],
+            &[
+                "debug",
+                "compile",
+                "-e",
+                "1",
+                "--source-map-include-sources",
+            ][..],
             "--source-map-include-sources requires --source-map PATH or --source-map-inline",
         ),
         (
             &[
-                "--compile",
+                "debug",
+                "compile",
                 "--source-map",
                 "x.map",
                 "--source-map-inline",
-                "--text",
+                "-e",
                 "1",
             ][..],
             "--source-map and --source-map-inline exclude each other",
         ),
         (
-            &["--compile", "--text", "1", "--source-map"][..],
+            &["debug", "compile", "-e", "1", "--source-map"][..],
             "--source-map requires a path",
         ),
         (
-            &["--parse", "--source-map-inline", "--text", "1"][..],
-            "--source-map-inline requires --compile",
+            &["debug", "parse", "--source-map-inline", "-e", "1"][..],
+            "--source-map-inline requires debug compile",
         ),
     ] {
         let output = light_cljs(args);
@@ -1353,6 +1307,302 @@ fn source_maps_point_node_stack_traces_at_the_cljs_source_at_every_level() {
         assert!(output.stdout.is_empty(), "{args:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
+}
+
+/// `release --source-map` on a two-file namespace (`foo.cljc` + `foo.cljs`)
+/// emits both files in `"sources"`, maps compile-time-half expressions against
+/// `foo.cljc` and runtime-half expressions against `foo.cljs`, embeds both in
+/// `"sourcesContent"`, and produces accurate Node `--enable-source-maps` stack
+/// traces at every optimization level and at `--jobs 1` and `--jobs 4`.
+#[test]
+fn two_file_release_source_maps_map_both_halves_at_every_level_and_jobs() {
+    fn decode_vlq_field(bytes: &[u8], at: &mut usize) -> i64 {
+        let mut shift = 0u32;
+        let mut result = 0u64;
+        loop {
+            let b = bytes[*at];
+            *at += 1;
+            let digit = match b {
+                b'A'..=b'Z' => (b - b'A') as u64,
+                b'a'..=b'z' => (b - b'a' + 26) as u64,
+                b'0'..=b'9' => (b - b'0' + 52) as u64,
+                b'+' => 62,
+                b'/' => 63,
+                other => panic!("invalid base64 VLQ digit {other:?}"),
+            };
+            result |= (digit & 31) << shift;
+            shift += 5;
+            if digit & 32 == 0 {
+                break;
+            }
+        }
+        let value = (result >> 1) as i64;
+        if result & 1 != 0 { -value } else { value }
+    }
+
+    fn decode_mappings(mappings: &str) -> Vec<(u32, u32, usize, u32, u32)> {
+        let mut out = Vec::new();
+        let mut prev_source = 0i64;
+        let mut prev_orig_line = 0i64;
+        let mut prev_orig_col = 0i64;
+        let mut prev_name = 0i64;
+        for (gen_line, line) in mappings.split(';').enumerate() {
+            let mut prev_gen_col = 0i64;
+            if line.is_empty() {
+                continue;
+            }
+            for seg in line.split(',') {
+                if seg.is_empty() {
+                    continue;
+                }
+                let bytes = seg.as_bytes();
+                let mut at = 0;
+                prev_gen_col += decode_vlq_field(bytes, &mut at);
+                if at < bytes.len() {
+                    prev_source += decode_vlq_field(bytes, &mut at);
+                    prev_orig_line += decode_vlq_field(bytes, &mut at);
+                    prev_orig_col += decode_vlq_field(bytes, &mut at);
+                    if at < bytes.len() {
+                        prev_name += decode_vlq_field(bytes, &mut at);
+                    }
+                    out.push((
+                        gen_line as u32,
+                        prev_gen_col as u32,
+                        prev_source as usize,
+                        prev_orig_line as u32,
+                        prev_orig_col as u32,
+                    ));
+                }
+            }
+        }
+        let _ = prev_name;
+        out
+    }
+
+    fn line_col_of(haystack: &str, needle: &str) -> (u32, u32) {
+        let offset = haystack
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in generated output"));
+        let prefix = &haystack[..offset];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+        let col = prefix
+            .rsplit_once('\n')
+            .map_or(prefix, |(_, tail)| tail)
+            .encode_utf16()
+            .count() as u32;
+        (line, col)
+    }
+
+    fn lookup_origin(
+        segments: &[(u32, u32, usize, u32, u32)],
+        gen_line: u32,
+        gen_col: u32,
+    ) -> (usize, u32, u32) {
+        let (_, _, src, orig_line, orig_col) = segments
+            .iter()
+            .rev()
+            .find(|&&(l, c, ..)| l == gen_line && c <= gen_col)
+            .copied()
+            .unwrap_or_else(|| panic!("no segment at generated {gen_line}:{gen_col}"));
+        (src, orig_line + 1, orig_col + 1)
+    }
+
+    fn json_string_array_field(json: &str, field: &str) -> Vec<String> {
+        let needle = format!("\"{field}\":[");
+        let start = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {field} in {json}"))
+            + needle.len();
+        let bytes = json.as_bytes();
+        let mut at = start;
+        let mut items = Vec::new();
+        while at < bytes.len() && bytes[at] != b']' {
+            assert_eq!(bytes[at], b'"', "expected string in {field}");
+            at += 1;
+            let mut item = String::new();
+            while bytes[at] != b'"' {
+                if bytes[at] == b'\\' {
+                    at += 1;
+                    match bytes[at] {
+                        b'"' => item.push('"'),
+                        b'\\' => item.push('\\'),
+                        b'n' => item.push('\n'),
+                        b'r' => item.push('\r'),
+                        b't' => item.push('\t'),
+                        other => panic!("unexpected escape \\{}", other as char),
+                    }
+                    at += 1;
+                } else {
+                    let ch = json[at..].chars().next().unwrap();
+                    item.push(ch);
+                    at += ch.len_utf8();
+                }
+            }
+            at += 1;
+            items.push(item);
+            if bytes[at] == b',' {
+                at += 1;
+            }
+        }
+        items
+    }
+
+    fn json_string_field(json: &str, field: &str) -> String {
+        let needle = format!("\"{field}\":\"");
+        let start = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {field} in {json}"))
+            + needle.len();
+        let end = json[start..].find('"').unwrap() + start;
+        json[start..end].to_owned()
+    }
+
+    let root = TempDir::new("cljs-two-file-map");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    let foo_cljc = "\
+(ns foo)
+;; padding line 2
+;; padding line 3
+;; padding line 4
+;; padding line 5
+;; padding line 6
+(defn helper [x] (js/console.log \"cljc-side\" x))
+;; padding line 8
+;; padding line 9
+(defn boom-cljc []
+  (throw (js/Error. \"from-cljc\")))
+";
+    let foo_cljs = "\
+(ns foo)
+;; runtime padding 2
+;; runtime padding 3
+(defn run []
+  (js/console.log \"rt-side\")
+  (helper 1))
+;; runtime padding 7
+(defn boom-rt []
+  (throw (js/Error. \"from-rt\")))
+";
+    let app_cljs = "\
+(ns app (:require [foo]))
+(foo/run)
+(let [which (aget js/process.env \"BOOM\")]
+  (cond
+    (= which \"cljc\") (foo/boom-cljc)
+    (= which \"rt\") (foo/boom-rt)))
+";
+    std::fs::write(root.join("src/foo.cljc"), foo_cljc).unwrap();
+    std::fs::write(root.join("src/foo.cljs"), foo_cljs).unwrap();
+    std::fs::write(root.join("src/app.cljs"), app_cljs).unwrap();
+
+    let src_dir = root.join("src").to_str().unwrap().to_owned();
+    let real_root = light_cljs::canonical_path::canonicalize(&root).unwrap();
+    let real = |rel: &str| {
+        real_root
+            .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    for level in OptimizationLevel::ALL {
+        let level_name = level.name();
+        let mut outputs = Vec::new();
+        for jobs in ["1", "4"] {
+            let map_path = root.join(format!("out/app-{level_name}-j{jobs}.js.map"));
+            let js_path = root.join(format!("out/app-{level_name}-j{jobs}.js"));
+            let out = light_cljs(&[
+                "release",
+                "--no-cache",
+                "--optimize",
+                level_name,
+                "--jobs",
+                jobs,
+                "--entry",
+                "app",
+                "--source-paths",
+                &src_dir,
+                "--source-map",
+                map_path.to_str().unwrap(),
+                "--source-map-include-sources",
+            ]);
+            assert!(
+                out.status.success(),
+                "{level_name} --jobs {jobs}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let js = String::from_utf8(out.stdout).unwrap();
+            let map_json = std::fs::read_to_string(&map_path).unwrap();
+            std::fs::write(&js_path, &js).unwrap();
+
+            let sources = json_string_array_field(&map_json, "sources");
+            let contents = json_string_array_field(&map_json, "sourcesContent");
+            let cljc_idx = sources
+                .iter()
+                .position(|s| s == "../src/foo.cljc")
+                .unwrap_or_else(|| panic!("{level_name} j{jobs}: missing foo.cljc in {sources:?}"));
+            let cljs_idx = sources
+                .iter()
+                .position(|s| s == "../src/foo.cljs")
+                .unwrap_or_else(|| panic!("{level_name} j{jobs}: missing foo.cljs in {sources:?}"));
+            assert_eq!(contents[cljc_idx], foo_cljc, "{level_name} j{jobs}");
+            assert_eq!(contents[cljs_idx], foo_cljs, "{level_name} j{jobs}");
+
+            let mappings = json_string_field(&map_json, "mappings");
+            let segments = decode_mappings(&mappings);
+
+            let (cljc_gen_line, cljc_gen_col) = line_col_of(&js, "\"cljc-side\"");
+            let (src, orig_line, _) = lookup_origin(&segments, cljc_gen_line, cljc_gen_col);
+            assert_eq!(
+                (sources[src].as_str(), orig_line),
+                ("../src/foo.cljc", 7),
+                "{level_name} j{jobs}: cljc-side mapped to {}:{}",
+                sources[src],
+                orig_line
+            );
+
+            let (rt_gen_line, rt_gen_col) = line_col_of(&js, "\"rt-side\"");
+            let (src, orig_line, _) = lookup_origin(&segments, rt_gen_line, rt_gen_col);
+            assert_eq!(
+                (sources[src].as_str(), orig_line),
+                ("../src/foo.cljs", 5),
+                "{level_name} j{jobs}: rt-side mapped to {}:{}",
+                sources[src],
+                orig_line
+            );
+
+            // Node --enable-source-maps stack traces point at each half's own file & line.
+            for (which, expected_file, expected_line) in [
+                ("cljc", real("src/foo.cljc"), 11),
+                ("rt", real("src/foo.cljs"), 9),
+            ] {
+                let run = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
+                    .env("BOOM", which)
+                    .args(["--enable-source-maps", js_path.to_str().unwrap()])
+                    .output()
+                    .unwrap();
+                assert!(!run.status.success(), "{level_name} j{jobs} {which}");
+                let stderr = String::from_utf8(run.stderr).unwrap();
+                let frame = stderr
+                    .lines()
+                    .find(|line| line.starts_with("    at "))
+                    .unwrap_or_else(|| panic!("{level_name} j{jobs} {which}: no frame\n{stderr}"));
+                assert!(
+                    frame.contains(&format!("{expected_file}:{expected_line}:")),
+                    "{level_name} j{jobs} {which}: expected {expected_file}:{expected_line}, got {frame}\n{stderr}"
+                );
+            }
+
+            // Strip the filename-dependent `file` / `sourceMappingURL` when comparing j1 vs j4.
+            let stripped_js = js
+                .rsplit_once("//# sourceMappingURL=")
+                .map_or(js.as_str(), |(body, _)| body)
+                .to_owned();
+            outputs.push((stripped_js, sources, mappings));
+        }
+        assert_eq!(outputs[0], outputs[1], "{level_name}: --jobs 1 vs --jobs 4");
     }
 }
 
@@ -1394,10 +1644,10 @@ fn stats_file_preserves_early_compile_error() {
         (sources.join("missing-root"), "cannot open source root"),
     ] {
         let output = light_cljs(&[
-            "--compile",
+            "compile",
             "--entry",
             "app.missing",
-            "--source-root",
+            "--source-paths",
             root.to_str().unwrap(),
             "--stats-file",
             file.to_str().unwrap(),
@@ -1418,10 +1668,10 @@ fn stats_file_preserves_compile_error_when_unwritable() {
     std::fs::write(sources.join("main.cljs"), "(ns main) (def x missing)").unwrap();
     // A directory cannot be overwritten as a trace, even with elevated permissions.
     let output = light_cljs(&[
-        "--compile",
+        "compile",
         "--entry",
         "main",
-        "--source-root",
+        "--source-paths",
         sources.path().to_str().unwrap(),
         "--stats-file",
         sources.path().to_str().unwrap(),
@@ -1461,10 +1711,10 @@ fn stats_report_a_failed_build_up_to_its_failure() {
     let root = sources.path().to_str().unwrap();
     let file = sources.join("trace.tsv");
     let output = light_cljs(&[
-        "--compile",
+        "compile",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root,
         "--stats",
         "--stats-file",
@@ -1473,7 +1723,7 @@ fn stats_report_a_failed_build_up_to_its_failure() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{stderr}");
     assert!(output.stdout.is_empty());
-    let failure = stderr.find("\nlight-cljs: ").expect(&stderr);
+    let failure = stderr.find("\nlight-cljs compile: ").expect(&stderr);
     assert!(stderr[failure..].contains("stop here"), "{stderr}");
     let (counters, _) = parse_stats(&stderr[..failure]);
     let value = |key: &str| {
@@ -1511,9 +1761,9 @@ fn stats_failed_warning_build_counts_drained_units() {
     .unwrap();
     for threads in ["1", "2", "4", "8"] {
         let output = light_cljs(&[
+            "compile",
             "--warnings",
-            "--compile",
-            "--source-root",
+            "--source-paths",
             sources.path().to_str().unwrap(),
             "--entry",
             "app.main",
@@ -1529,7 +1779,10 @@ fn stats_failed_warning_build_counts_drained_units() {
             stderr.contains("if requires a test"),
             "{threads} threads: {stderr}"
         );
-        let report = stderr.split_once("\nlight-cljs: ").expect(&stderr).0;
+        let report = stderr
+            .split_once("\nlight-cljs compile: ")
+            .expect(&stderr)
+            .0;
         let (counters, _) = parse_stats(report);
         for key in ["deferred-units.analyzed", "deferred-units.prepared"] {
             let value = counters.iter().find(|(name, _)| name == key).unwrap().1;
@@ -1552,8 +1805,8 @@ fn stats_failed_build_reports_cache_work() {
     );
     let cache = sources.join("cache");
     let args = [
-        "--compile",
-        "--source-root",
+        "compile",
+        "--source-paths",
         sources.path().to_str().unwrap(),
         "--cache-dir",
         cache.to_str().unwrap(),
@@ -1580,7 +1833,7 @@ fn stats_failed_build_reports_cache_work() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{stderr}");
     assert!(output.stdout.is_empty());
-    let failure = stderr.find("\nlight-cljs: ").expect(&stderr);
+    let failure = stderr.find("\nlight-cljs compile: ").expect(&stderr);
     assert!(
         stderr[failure..].contains("unresolved symbol: missing"),
         "{stderr}"
@@ -1630,10 +1883,10 @@ fn stats_file_reports_finish_error() {
     );
     let file = sources.join("trace.tsv");
     let output = light_cljs(&[
-        "--compile",
+        "compile",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         sources.path().to_str().unwrap(),
         "--no-cache",
         "--stats",
@@ -1643,7 +1896,7 @@ fn stats_file_reports_finish_error() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{stderr}");
     assert!(output.stdout.is_empty());
-    let failure = stderr.find("\nlight-cljs: ").expect(&stderr);
+    let failure = stderr.find("\nlight-cljs compile: ").expect(&stderr);
     assert!(
         stderr[failure..].contains("main.cljs:2:")
             && stderr[failure..].contains("lazy target app.lib/missing is not defined"),
@@ -1694,24 +1947,24 @@ fn stats_reports_phase_times_and_macro_calls_on_stderr_without_changing_output()
     );
     let root = sources.path().to_str().unwrap();
     let entry = "app.main";
-    let plain = light_cljs(&["--compile", "--entry", entry, "--source-root", root]);
+    let plain = light_cljs(&["compile", "--entry", entry, "--source-paths", root]);
     assert!(plain.status.success());
     assert!(plain.stderr.is_empty());
     // Before or after the namespace options.
     for args in [
         &[
-            "--compile",
+            "compile",
             "--stats",
             "--entry",
             entry,
-            "--source-root",
+            "--source-paths",
             root,
         ][..],
         &[
-            "--compile",
+            "compile",
             "--entry",
             entry,
-            "--source-root",
+            "--source-paths",
             root,
             "--stats",
         ][..],
@@ -1759,15 +2012,14 @@ fn stats_reports_phase_times_and_macro_calls_on_stderr_without_changing_output()
             .map(|(name, count)| (name.to_owned(), count))
         );
     }
-    // The startup build of --reloadable, with the same counts.
+    // The startup build of a dev build, with the same counts.
     let out_dir = sources.join("out");
     let output = light_cljs(&[
-        "--compile",
+        "compile",
         "--entry",
         entry,
-        "--source-root",
+        "--source-paths",
         root,
-        "--reloadable",
         "--out-dir",
         out_dir.to_str().unwrap(),
         "--stats",
@@ -1781,7 +2033,7 @@ fn stats_reports_phase_times_and_macro_calls_on_stderr_without_changing_output()
     );
     assert!(out_dir.join("manifest.json").exists());
     // A single source is no namespace compilation.
-    let output = light_cljs(&["--compile", "--stats", "--text", "1"]);
+    let output = light_cljs(&["debug", "compile", "--stats", "-e", "1"]);
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -1821,12 +2073,10 @@ fn stats_reports_peak_rss_parsed_trees_and_queued_unit_ir_at_any_job_count() {
          (show)",
     );
     let root = sources.path().to_str().unwrap();
-    let args = ["--compile", "--entry", "app.main", "--source-root", root];
+    let args = ["compile", "--entry", "app.main", "--source-paths", root];
     let plain = light_cljs(&args);
     assert!(plain.status.success());
-    // The default memory limit gives no worker an isolate; 96 MiB gives one,
-    // which `pushed`'s `dotimes`, a JavaScript macro, needs (light-cljs-437),
-    // and 128 MiB one QuickJS runtime.
+    // Give a worker its own isolate so it can expand pushed's dotimes macro.
     for (jobs, limit) in [
         ("1", "67108864"),
         ("4", "67108864"),
@@ -1896,7 +2146,7 @@ fn stats_reports_peak_rss_parsed_trees_and_queued_unit_ir_at_any_job_count() {
         if jobs == "4" {
             assert!(value("deferred-units.pooled") > 0.0, "{stderr}");
             let isolates = value("pool.worker-isolates");
-            if limit == "67108864" || !cfg!(any(feature = "quickjs", feature = "v8-macros")) {
+            if limit == "67108864" || !cfg!(light_v8) {
                 assert_eq!(isolates, 0.0, "{stderr}");
             } else {
                 assert!(isolates > 0.0, "{stderr}");
@@ -1929,7 +2179,7 @@ fn stats_queued_ir_peaks_drop_test_units_their_definitions_appended() {
         ),
     );
     let root = sources.path().to_str().unwrap();
-    let args = ["--compile", "--entry", "app.main", "--source-root", root];
+    let args = ["compile", "--entry", "app.main", "--source-paths", root];
     for jobs in ["1", "4"] {
         let output = light_cljs(&[&args[..], &["--stats", "--jobs", jobs]].concat());
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -1978,7 +2228,7 @@ fn stats_parsed_tree_peaks_exclude_trees_released_before_a_lazy_load() {
     );
     write("c.cljs", "(ns app.c) (defn start [] (js/console.log 1))");
     let root = sources.path().to_str().unwrap();
-    let args = ["--compile", "--entry", "app.main", "--source-root", root];
+    let args = ["compile", "--entry", "app.main", "--source-paths", root];
     let plain = light_cljs(&args);
     assert!(plain.status.success());
     for jobs in ["1", "4"] {
@@ -2039,7 +2289,7 @@ fn stats_file_traces_exclusive_stages_and_demand_edges() {
         "(ns app.main (:require [app.macros :as m :refer [bump]])) (js/console.log (bump 1) m/bumped m/plain)",
     );
     let root = sources.path().to_str().unwrap();
-    let args = ["--compile", "--entry", "app.main", "--source-root", root];
+    let args = ["compile", "--entry", "app.main", "--source-paths", root];
     let plain = light_cljs(&args);
     assert!(plain.status.success());
     let file = sources.join("trace.tsv");
@@ -2221,38 +2471,21 @@ fn stats_file_traces_exclusive_stages_and_demand_edges() {
         assert_eq!(unit("app.macros/outer")[8], unit("app.macros/inner")[5]);
         // Positions are the forms' lines.
         assert_eq!(unit("app.macros/plain")[3], "9");
-        // Only the units that run a JavaScript macro enter the host, with
-        // either engine: QuickJS's service calls are timed as V8's are
-        // (light-cljs-435).
+        // V8 enters the host only for units that run a JavaScript macro.
         let host: Vec<_> = units.iter().map(|row| (row[2], row[11])).collect();
-        if cfg!(any(feature = "quickjs", feature = "v8-macros")) {
-            assert_eq!(
-                host,
-                [
-                    ("app.macros/inner", "0"),
-                    ("app.macros/outer", "1"),
-                    ("app.macros/bumped", "1"),
-                    ("app.macros/native", "0"),
-                    ("app.macros/plain", "0"),
-                ],
-                "--jobs {jobs}: {trace}"
-            );
-            assert_eq!(value("trace.units.host"), 2.0);
-            assert_eq!(value("trace.units.without-macro-calls"), 1.0);
-        } else {
-            // Pants also enters the runtime to install catalog views. A
-            // reused task may already have the view, depending on its worker.
-            assert_eq!(unit("app.macros/outer")[11], "1");
-            assert_eq!(unit("app.macros/bumped")[11], "1");
-            assert_eq!(
-                value("trace.units.host"),
-                host.iter().filter(|row| row.1 == "1").count() as f64
-            );
-            assert_eq!(
-                value("trace.units.without-macro-calls"),
-                f64::from(unit("app.macros/plain")[11] == "0")
-            );
-        }
+        assert_eq!(
+            host,
+            [
+                ("app.macros/inner", "0"),
+                ("app.macros/outer", "1"),
+                ("app.macros/bumped", "1"),
+                ("app.macros/native", "0"),
+                ("app.macros/plain", "0"),
+            ],
+            "--jobs {jobs}: {trace}"
+        );
+        assert_eq!(value("trace.units.host"), 2.0);
+        assert_eq!(value("trace.units.without-macro-calls"), 1.0);
         assert!(value("trace.engine-ms") > 0.0, "{stderr}");
         assert!(value("trace.engine.entries") > 0.0, "{stderr}");
         // The units that run a macro and the top levels that expand
@@ -2265,9 +2498,9 @@ fn stats_file_traces_exclusive_stages_and_demand_edges() {
         assert!(parts <= value("trace.engine-ms") + 0.16, "{stderr}");
     }
     // `--stats-file` needs a path, and a namespace compilation.
-    let output = light_cljs(&["--compile", "--text", "1", "--stats-file"]);
+    let output = light_cljs(&["debug", "compile", "-e", "1", "--stats-file"]);
     assert!(!output.status.success());
-    let output = light_cljs(&["--compile", "--stats-file", "x.tsv", "--text", "1"]);
+    let output = light_cljs(&["debug", "compile", "--stats-file", "x.tsv", "-e", "1"]);
     assert!(!output.status.success());
     assert!(
         String::from_utf8(output.stderr)
@@ -2314,10 +2547,10 @@ fn stats_file_traces_prepared_and_bundle_root_reads() {
     let root = sources.path().to_str().unwrap();
     let file = sources.join("trace.tsv");
     let output = light_cljs(&[
-        "--compile",
+        "compile",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root,
         "--stats-file",
         file.to_str().unwrap(),
@@ -2374,8 +2607,7 @@ fn stats_file_traces_prepared_and_bundle_root_reads() {
         row(&square, "top-level", main),
         row(&record, "top-level", main),
     ];
-    // Pants also checks ready roots through the live visibility Proxy, so
-    // the later unit's protocol and constructor reads remain observed.
+    // The later unit observes the already prepared roots too.
     expected.extend([
         row(&protocol, "unit", &later),
         row(&square, "unit", &later),
@@ -2411,7 +2643,7 @@ fn dag_model_tests_pass() {
 }
 
 /// The browser playground (playground/crate) compiles the library for
-/// wasm32 with neither QuickJS nor V8, a cfg path no native build takes:
+/// wasm32 without V8, a cfg path no V8 build takes:
 /// `bb playground/build.bb lint` checks it with warnings denied, so a change
 /// that breaks only that build (light-cljs-396) fails here and not first in
 /// the Pages deploy. Skipped when `bb` is not on PATH or the toolchain has no
@@ -2425,6 +2657,31 @@ fn playground_crate_checks_for_wasm32() {
     }
     let output = Command::new("bb")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("playground/build.bb"))
+        .arg("lint")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && stderr.contains("target may not be installed") {
+        return skip("no wasm32-unknown-unknown target");
+    }
+    assert!(
+        output.status.success(),
+        "{}{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+/// The Scittle-style browser runner (`scittle/crate`) also compiles the library
+/// for wasm32 without V8 (`bb scittle/build.bb lint`).
+#[test]
+fn scittle_crate_checks_for_wasm32() {
+    let skip = |why: &str| eprintln!("{why}; skipping bb scittle/build.bb lint");
+    match Command::new("bb").arg("--version").output() {
+        Ok(probe) if probe.status.success() => {}
+        _ => return skip("bb unavailable"),
+    }
+    let output = Command::new("bb")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scittle/build.bb"))
         .arg("lint")
         .output()
         .unwrap();
@@ -2456,7 +2713,7 @@ fn codec_measurement_reports_sizes_without_changing_output() {
         "(ns app.main (:require [app.macros :refer [bump]])) (js/console.log (bump 41))",
     );
     let root = sources.path().to_str().unwrap();
-    let args = ["--compile", "--entry", "app.main", "--source-root", root];
+    let args = ["compile", "--entry", "app.main", "--source-paths", root];
     let plain = light_cljs(&args);
     assert!(plain.status.success());
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
@@ -2516,62 +2773,67 @@ fn codec_measurement_reports_sizes_without_changing_output() {
     assert!(value("cache.keys-ms") >= 0.0 && value("cache.revalidate-ms") >= 0.0);
 }
 
-/// A helper whose initializer calls `gensym` numbers in a frozen scope of
-/// its own unit, which its namespace's artifact records: a namespace
-/// compiled fresh next to the helper's cache hit, at one slot or four,
-/// quotes the name an uncached build gives (light-cljs-802).
+#[cfg(light_v8)]
 #[test]
-fn a_helper_initializer_gensym_names_alike_next_to_cache_hits() {
-    let sources = TempDir::new("cli-initializer-gensym");
-    std::fs::create_dir(sources.join("app")).unwrap();
-    let write =
-        |name: &str, text: &str| std::fs::write(sources.join("app").join(name), text).unwrap();
-    write(
-        "macros.cljs",
-        "(ns app.macros) (def tag (gensym \"t\")) (defmacro tagged [] (list 'quote tag))",
+fn jobs_reuses_fully_cached_artifacts_from_a_build_with_a_large_macro() {
+    let sources = TempDir::new("cli-cached-large-macro");
+    std::fs::write(
+        sources.join("main.cljs"),
+        "(ns main)
+         (defmacro allocate [] (.-byteLength (js/ArrayBuffer. (* 100 1024 1024))))
+         (js/console.log (allocate))",
+    )
+    .unwrap();
+    let cache = sources.join("cache");
+    let args = [
+        "compile",
+        "--entry",
+        "main",
+        "--source-paths",
+        sources.path().to_str().unwrap(),
+        "--cache-dir",
+        cache.to_str().unwrap(),
+        "--macro-memory-limit",
+        "201326592", // 192 MiB, three 64 MiB shares if the pool starts.
+        "--stats",
+        "--jobs",
+    ];
+    let compile = |jobs| {
+        let output = light_cljs(&[args.as_slice(), &[jobs]].concat());
+        let stats = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stats}");
+        (output.stdout, stats)
+    };
+    let (serial, cold_stats) = compile("1");
+    assert!(
+        cold_stats.lines().any(|line| line == "macro-calls 2"),
+        "{cold_stats}"
     );
-    write(
-        "main.cljs",
-        "(ns app.main (:require [app.macros :refer [tagged]])) (js/console.log (str (tagged)))",
-    );
-    let root = sources.path().to_str().unwrap();
-    let cache = TempDir::new("cli-initializer-gensym-cache");
-    let dir = cache.path().to_str().unwrap();
-    for jobs in ["1", "4"] {
-        let entry = [
-            "--compile",
-            "--entry",
-            "app.main",
-            "--source-root",
-            root,
-            "--jobs",
-            jobs,
-        ];
-        let cached = [&entry[..], &["--cache-dir", dir]].concat();
-        let uncached = compiled(&entry);
-        assert!(uncached.contains("_i1"), "{uncached}");
-        assert_eq!(compiled(&cached), uncached, "jobs {jobs}");
-        // `app.macros` hits; `app.main`, changed, demands its helper.
-        write(
-            "main.cljs",
-            &format!(
-                "(ns app.main (:require [app.macros :refer [tagged]])) (js/console.log (str (tagged)) {jobs})"
-            ),
+    let (warm, warm_stats) = compile("3");
+    assert_eq!(warm, serial);
+    for counter in ["cache.install.namespaces 1", "macro-calls 0"] {
+        assert!(
+            warm_stats.lines().any(|line| line == counter),
+            "{warm_stats}"
         );
-        let uncached = compiled(&entry);
-        assert_eq!(compiled(&cached), uncached, "jobs {jobs}, after a change");
     }
+    assert!(
+        !warm_stats
+            .lines()
+            .any(|line| line.starts_with("pool.workers ")),
+        "{warm_stats}"
+    );
 }
 
 #[test]
 fn jobs_counts_work_slots_without_changing_output() {
     let root = "examples/namespaces";
-    let entry = ["--compile", "--entry", "demo.main", "--source-root", root];
+    let entry = ["compile", "--entry", "demo.main", "--source-paths", root];
     let serial = compiled(&entry);
     for jobs in ["1", "4"] {
         // Before or after the namespace options, and with a cache.
         assert_eq!(
-            compiled(&[&["--compile", "--jobs", jobs], &entry[1..]].concat()),
+            compiled(&[&["compile", "--jobs", jobs], &entry[1..]].concat()),
             serial
         );
         assert_eq!(compiled(&[&entry[..], &["--jobs", jobs]].concat()), serial);
@@ -2589,25 +2851,25 @@ fn jobs_counts_work_slots_without_changing_output() {
     assert_eq!(compiled(&limited), serial);
     // A single source has one namespace; the flag is accepted there too.
     assert_eq!(
-        compiled(&["--compile", "--jobs", "8", "--text", "(+ 1 2)"]),
-        compiled(&["--compile", "--text", "(+ 1 2)"])
+        compiled(&["debug", "compile", "--jobs", "8", "-e", "(+ 1 2)"]),
+        compiled(&["debug", "compile", "-e", "(+ 1 2)"])
     );
     for (args, message) in [
         (
-            &["--compile", "--jobs", "0", "--text", "1"][..],
+            &["debug", "compile", "--jobs", "0", "-e", "1"][..],
             "--jobs requires a positive integer, got 0",
         ),
         (
-            &["--compile", "--text", "1", "--jobs", "many"][..],
+            &["debug", "compile", "-e", "1", "--jobs", "many"][..],
             "--jobs requires a positive integer, got many",
         ),
         (
-            &["--compile", "--text", "1", "--jobs"][..],
+            &["debug", "compile", "-e", "1", "--jobs"][..],
             "--jobs requires a number",
         ),
         (
-            &["--parse", "--jobs", "2", "--text", "1"][..],
-            "--jobs requires --compile",
+            &["debug", "parse", "--jobs", "2", "-e", "1"][..],
+            "--jobs requires debug compile",
         ),
     ] {
         let output = light_cljs(args);
@@ -2617,8 +2879,8 @@ fn jobs_counts_work_slots_without_changing_output() {
     }
 }
 
-// Counts per-worker engine isolates; the Pants build shares one runtime.
-#[cfg(any(feature = "quickjs", feature = "v8-macros"))]
+// Counts per-worker engine isolates.
+#[cfg(light_v8)]
 /// With `--jobs N`, units are analyzed in persistent worker isolates, and
 /// the program is the one a fresh isolate per unit gives, the correctness
 /// reference (docs/compiler-concurrency.md, "As built (light-cljs-339)").
@@ -2651,10 +2913,10 @@ fn worker_isolates_match_a_fresh_isolate_per_unit() {
     // A worker isolate, which the default memory limit does not give
     // (light-cljs-437).
     let entry = [
-        "--compile",
+        "compile",
         "--entry",
         "main",
-        "--source-root",
+        "--source-paths",
         root_arg,
         "--macro-memory-limit",
         ONE_WORKER_ENGINE,
@@ -2674,10 +2936,7 @@ fn worker_isolates_match_a_fresh_isolate_per_unit() {
         String::from_utf8(output.stdout).unwrap()
     };
     let node = |js: &str| {
-        let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-            .args(["--eval", js])
-            .output()
-            .unwrap();
+        let output = node::eval(js).unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
     let serial = run(&["1"], &[]);
@@ -2713,7 +2972,7 @@ fn jobs_stats_report_the_unit_pool_scheduler() {
     body.push_str("(js/console.log (twice (f3 1)))\n");
     std::fs::write(root.join("main.cljs"), body).unwrap();
     let root_arg = root.to_str().unwrap();
-    let entry = ["--compile", "--entry", "main", "--source-root", root_arg];
+    let entry = ["compile", "--entry", "main", "--source-paths", root_arg];
     let limit = ["--macro-memory-limit", "268435456", "--stats"];
     let output = light_cljs(&[&entry[..], &["--jobs", "4"], &limit[..]].concat());
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -2727,27 +2986,13 @@ fn jobs_stats_report_the_unit_pool_scheduler() {
     assert_eq!(stat("pool.workers"), 3.0, "{stderr}");
     assert!(stat("time.pool-ms") > 0.0, "{stderr}");
     assert!((0.0..=1.0).contains(&stat("pool.utilization")), "{stderr}");
-    // Every pooled unit ran as one job, taken by a claim, a steal or from
-    // the worker's own deque. Every unit uses a macro, so only resumable
-    // VM steps can run as helped jobs. Forced helping is covered by
-    // compilation_session's
-    // native_pool_helps_parked_consumers_and_migrates_a_saved_continuation.
     let jobs = stat("pool.jobs");
     let units = stat("deferred-units.pooled");
-    let helped = stat("pool.jobs.helped");
-    if cfg!(any(feature = "quickjs", feature = "v8-macros")) {
-        assert_eq!(jobs, units, "{stderr}");
-    } else {
-        // A parked step can be taken by an ordinary claim as well as by
-        // a helper. Account for either, including a build with no parks.
-        assert!(jobs >= units + helped, "{stderr}");
-        assert!(jobs - units <= stat("native.tasks.steps"), "{stderr}");
-    }
+    assert_eq!(jobs, units, "{stderr}");
     assert!(units >= 24.0, "{stderr}");
     assert!(stat("pool.claims") >= 1.0, "{stderr}");
     let taken = stat("pool.claimed") + stat("pool.stolen") + stat("pool.jobs.local");
-    // Whole units must be accounted for by ordinary claims; saved VM
-    // steps can also run directly from the urgent queue.
+    // Account for units taken from the workers' queues.
     assert!(taken >= units, "{stderr}");
     assert!(stat("pool.peak-admitted") >= 1.0, "{stderr}");
     let (wait, longest) = (
@@ -2781,70 +3026,16 @@ fn jobs_stats_report_the_unit_pool_scheduler() {
     assert!(!stderr.contains("pool."), "{stderr}");
 }
 
-#[test]
-fn a_build_stopped_at_its_deadline_writes_no_output_at_any_job_count() {
-    // Every unit's macro spins until the build's one deadline stops it, on
-    // whichever isolate it runs: the build fails and writes nothing.
-    let root = TempDir::new("cljs-cli-deadline");
-    std::fs::write(
-        root.join("macros.cljs"),
-        "(ns macros) (defmacro spin [] (loop [] (recur)))",
-    )
-    .unwrap();
-    let mut body = String::from("(ns main (:require [macros :refer [spin]]))\n");
-    for k in 0..6 {
-        body.push_str(&format!("(defn f{k} [] (spin))\n"));
-    }
-    std::fs::write(root.join("main.cljs"), body).unwrap();
-    for jobs in ["1", "4"] {
-        let out = root.join(format!("out-{jobs}"));
-        let started = std::time::Instant::now();
-        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args([
-                "--compile",
-                "--no-cache",
-                "--entry",
-                "main",
-                "--source-root",
-                root.to_str().unwrap(),
-                "--out-dir",
-                out.to_str().unwrap(),
-                "--jobs",
-                jobs,
-                "--macro-timeout-ms",
-                "400",
-                "--macro-poll-budget",
-                "1000000000",
-                "--macro-memory-limit",
-                "268435456",
-            ])
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{jobs} jobs");
-        assert!(
-            stderr.contains("deadline exceeded"),
-            "{jobs} jobs: {stderr}"
-        );
-        assert!(output.stdout.is_empty(), "{jobs} jobs");
-        assert!(!out.join("main.js").exists(), "{jobs} jobs");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "{jobs} jobs: {:?}",
-            started.elapsed()
-        );
-    }
-}
-
-/// A command that starts with a flag never reads `light-cljs.edn`
+/// Flag-defined builds (`compile --entry`, `watch --entry`), `-e` with
+/// explicit `--source-paths`, `cljs-repl --connect`,
+/// and `debug` commands never read `light-cljs.edn`
 /// (docs/build-configuration.md, principle 23): from a directory holding one
-/// that would fail to validate, `--compile`, `--watch`'s startup and
-/// `--eval` and `--repl --connect` print, exit and write byte for byte
-/// what they do from a directory without it. The one changed spelling, a
-/// FILE named `compile`, `watch`, `release` or `cljs-repl`, is still lexed
-/// when written `./compile`.
+/// that would fail to validate, they print, exit and write byte for byte what
+/// they do from a directory without it, including `debug lex` and
+/// `debug compile` on files named after build subcommands (`./compile`,
+/// `./watch`, `./release`, `./cljs-repl`).
 #[test]
-fn flag_only_commands_never_read_the_configuration_file() {
+fn flag_and_debug_commands_never_read_the_configuration_file() {
     use std::io::{BufRead, BufReader};
 
     let base = TempDir::new("cli-config-ground-rule");
@@ -2910,63 +3101,64 @@ fn flag_only_commands_never_read_the_configuration_file() {
         (output.status.code(), output.stdout, output.stderr)
     };
     let commands: [&[&str]; 13] = [
-        &["--compile", "--entry", "app.main", "--source-root", "."],
+        &["compile", "--entry", "app.main", "--source-paths", "."],
         &[
-            "--compile",
+            "compile",
             "--cache-retention",
             "1",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             ".",
         ],
         &[
-            "--compile",
+            "release",
             "--optimize",
             "advanced",
+            "--no-elide-asserts",
+            "--load-tests",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             ".",
             "--out-dir",
             "out/release",
         ],
         &[
-            "--compile",
+            "compile",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             ".",
-            "--reloadable",
             "--out-dir",
             "out/dev",
             "--no-cache",
         ],
-        &["--compile", "--entry", "app.missing", "--source-root", "."],
-        &["--eval", "(+ 1 2)"],
+        &["compile", "--entry", "app.missing", "--source-paths", "."],
+        &["--source-paths", ".", "-e", "(+ 1 2)"],
         // Port 1 refuses the connection.
-        &["--repl", "--connect", "127.0.0.1:1"],
+        &["cljs-repl", "--connect", "127.0.0.1:1"],
         &[
-            "--watch",
+            "watch",
             "--entry",
             "app.missing",
-            "--source-root",
+            "--source-paths",
             ".",
             "--out-dir",
             "out/watch",
         ],
-        &["./compile"],
-        &["./release"],
-        &["./watch"],
-        &["./cljs-repl"],
-        &["--compile", "./compile"],
+        &["debug", "lex", "./compile"],
+        &["debug", "lex", "./release"],
+        &["debug", "lex", "./watch"],
+        &["debug", "lex", "./cljs-repl"],
+        &["debug", "compile", "./compile"],
     ];
     for args in commands {
         let [with, without] = [&dirs[0], &dirs[1]].map(|dir| run(dir, args));
         assert_eq!(with, without, "{args:?}");
         assert_eq!(files(&dirs[0]), files(&dirs[1]), "{args:?}");
     }
-    let (status, stdout, _) = run(&dirs[0], &["./compile"]);
+    let (status, stdout, _) = run(&dirs[0], &["debug", "lex", "./compile"]);
     assert_eq!(status, Some(0));
     assert_eq!(
         String::from_utf8(stdout).unwrap(),
@@ -2979,7 +3171,7 @@ fn flag_only_commands_never_read_the_configuration_file() {
     // the dev build it writes.
     let startup = |dir: &Path| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args(["--watch", "--entry", "app.main", "--source-root", "."])
+            .args(["watch", "--entry", "app.main", "--source-paths", "."])
             .args(["--out-dir", "out/watched", "--poll-ms", "20", "--no-cache"])
             .current_dir(dir)
             .env_remove("LIGHT_CLJS")
@@ -3036,7 +3228,7 @@ fn flag_only_commands_never_read_the_configuration_file() {
 #[test]
 fn cache_retention_keeps_n_artifacts_per_namespace() {
     let root = "examples/namespaces";
-    let entry = ["--compile", "--entry", "demo.main", "--source-root", root];
+    let entry = ["compile", "--entry", "demo.main", "--source-paths", root];
     let namespaces = ["demo.main", "demo.math"];
     let configs = ["app/n=1", "app/n=2", "app/n=3", "app/n=4", "app/n=5"];
     let build = |dir: &str, config: &str, extra: &[&str]| {
@@ -3104,16 +3296,16 @@ fn cache_retention_keeps_n_artifacts_per_namespace() {
     assert_eq!(candidates(&kept), [3, 3]);
 }
 
-/// `--cache-retention`'s errors, exact, after `--compile` and `--watch`.
+/// `--cache-retention`'s errors, exact, after `compile --entry` and `watch`.
 #[test]
 fn cache_retention_requires_a_positive_integer() {
     let out = TempDir::new("cli-retention-errors");
     let out = out.to_str().unwrap();
     let watch = [
-        "--watch",
+        "watch",
         "--entry",
         "demo.main",
-        "--source-root",
+        "--source-paths",
         "examples/namespaces",
         "--out-dir",
         out,
@@ -3121,53 +3313,53 @@ fn cache_retention_requires_a_positive_integer() {
     let watching = |extra: &[&'static str]| [&watch[..], extra].concat();
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (
-            vec!["--compile", "--text", "1", "--cache-retention"],
+            vec!["debug", "compile", "-e", "1", "--cache-retention"],
             "light-cljs: --cache-retention requires a number\n",
         ),
         (
-            vec!["--compile", "--cache-retention", "0", "--text", "1"],
+            vec!["debug", "compile", "--cache-retention", "0", "-e", "1"],
             "light-cljs: --cache-retention requires a positive integer, got 0\n",
         ),
         (
-            vec!["--compile", "--text", "1", "--cache-retention", "many"],
+            vec!["debug", "compile", "-e", "1", "--cache-retention", "many"],
             "light-cljs: --cache-retention requires a positive integer, got many\n",
         ),
         (
-            vec!["--compile", "--text", "1", "--cache-retention", "-1"],
+            vec!["debug", "compile", "-e", "1", "--cache-retention", "-1"],
             "light-cljs: --cache-retention requires a positive integer, got -1\n",
         ),
         (
-            vec!["--compile", "--text", "1", "--cache-retention", "2"],
+            vec!["debug", "compile", "-e", "1", "--cache-retention", "2"],
             "light-cljs: --cache-retention bounds the cache of namespaces; it requires \
              --entry NAMESPACE\n",
         ),
         (
-            vec!["--parse", "--cache-retention", "2", "--text", "1"],
-            "light-cljs: --cache-retention requires --compile\n",
+            vec!["debug", "parse", "--cache-retention", "2", "-e", "1"],
+            "light-cljs: --cache-retention requires debug compile\n",
         ),
         (
             vec![
-                "--compile",
+                "compile",
                 "--entry",
                 "demo.main",
-                "--source-root",
+                "--source-paths",
                 "examples/namespaces",
                 "--cache-retention",
                 "0",
             ],
-            "light-cljs: --cache-retention requires a positive integer, got 0\n",
+            "light-cljs compile: --cache-retention requires a positive integer, got 0\n",
         ),
         (
             watching(&["--cache-retention"]),
-            "light-cljs: --cache-retention requires a number\n",
+            "light-cljs watch: --cache-retention requires a number\n",
         ),
         (
             watching(&["--cache-retention", "0"]),
-            "light-cljs: --cache-retention requires a positive integer, got 0\n",
+            "light-cljs watch: --cache-retention requires a positive integer, got 0\n",
         ),
         (
             watching(&["--cache-retention", "three"]),
-            "light-cljs: --cache-retention requires a positive integer, got three\n",
+            "light-cljs watch: --cache-retention requires a positive integer, got three\n",
         ),
     ];
     for (args, message) in cases {
@@ -3180,4 +3372,801 @@ fn cache_retention_requires_a_positive_integer() {
         );
         assert!(output.stdout.is_empty(), "{args:?}");
     }
+}
+
+/// `light-cljs test ARGS` run in `dir`: its success, stdout and stderr.
+fn test_command(dir: &Path, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .current_dir(dir)
+        .arg("test")
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+fn write_source(root: &Path, path: &str, text: &str) {
+    let path = root.join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn project_cli(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn init_creates_a_runnable_project_and_preserves_edits() {
+    let dir = TempDir::new("init");
+    let init = project_cli(&dir, &["init"]);
+    assert!(init.status.success(), "{init:?}");
+    assert!(String::from_utf8_lossy(&init.stdout).contains("light-cljs watch app"));
+    let run = project_cli(&dir, &["-m", "hello.core/init"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"Hello, world!\n");
+    let compile = project_cli(&dir, &["compile", "app"]);
+    assert!(compile.status.success(), "{compile:?}");
+    assert!(dir.join("out/dev/hello.core.js").is_file());
+
+    write_source(&dir, "light-cljs.edn", "; custom config");
+    std::fs::remove_file(dir.join("src/hello/core.cljs")).unwrap();
+    assert!(project_cli(&dir, &["init"]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("light-cljs.edn")).unwrap(),
+        "; custom config"
+    );
+    assert!(!dir.join("src/hello/core.cljs").exists());
+}
+
+#[test]
+fn init_keeps_an_existing_source_and_adds_only_the_config() {
+    let dir = TempDir::new("init-source");
+    let source = "src/hello/core.cljs";
+    let program = "(ns hello.core) (defn init [] (js/console.log \"existing\"))";
+    write_source(&dir, source, program);
+    assert!(project_cli(&dir, &["init"]).status.success());
+    assert_eq!(std::fs::read_to_string(dir.join(source)).unwrap(), program);
+    let run = project_cli(&dir, &["-m", "hello.core/init"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"existing\n");
+}
+
+#[test]
+fn init_help_invalid_arguments_and_blocked_source_do_not_create_a_project() {
+    let dir = TempDir::new("init-args");
+    for flag in ["-h", "--help"] {
+        let help = project_cli(&dir, &["init", flag]);
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("light-cljs.edn"));
+    }
+    assert!(!project_cli(&dir, &["init", "--force"]).status.success());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    write_source(&dir, "src", "unrelated file");
+    let blocked = project_cli(&dir, &["init"]);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("src/hello/core.cljs"));
+    assert!(!dir.join("light-cljs.edn").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src")).unwrap(),
+        "unrelated file"
+    );
+}
+
+/// A passing suite: synchronous, `async` and `^:async` tests in two test
+/// namespaces, one `.cljc`, a helper namespace the tests require, and an
+/// application namespace that is no test namespace and must not load.
+fn passing_suite(root: &Path) {
+    write_source(
+        root,
+        "app/math.cljs",
+        "(ns app.math) (defn add [a b] (+ a b))",
+    );
+    write_source(
+        root,
+        "app/main.cljs",
+        "(ns app.main) (throw (js/Error. \"the application must not load\"))",
+    );
+    // A hyphenated file name no require resolves is not discovered.
+    write_source(
+        root,
+        "app/stray-test.cljs",
+        "(ns app.stray-test) (throw (js/Error. \"never loaded\"))",
+    );
+    write_source(
+        root,
+        "app/math_test.cljs",
+        r#"(ns app.math-test
+  (:require [cljs.test :refer [deftest is testing async]]
+            [app.math :as math]))
+
+(println "loading app.math-test")
+
+(deftest adds
+  (testing "two numbers"
+    (is (= 4 (math/add 2 2)))))
+
+(deftest continued
+  (async done
+    (.then (js/Promise.resolve 5)
+           (fn [v] (is (= 5 v)) (done)))))
+
+(deftest ^:async awaited
+  (let [v (await (js/Promise.resolve 3))]
+    (is (= 3 (math/add v 0)))))
+"#,
+    );
+    write_source(
+        root,
+        "app/util_test.cljc",
+        "(ns app.util-test (:require [clojure.test :refer [deftest is]])) (deftest strs (is (= \"ab\" (str \"a\" \"b\"))))",
+    );
+}
+
+const PASSING_OUTPUT: &str = "loading app.math-test
+
+Testing app.math-test
+
+Testing app.util-test
+
+Ran 4 tests containing 4 assertions.
+0 failures, 0 errors.
+";
+
+#[test]
+fn test_command_runs_passing_suites_with_async_tests_in_embedded_v8() {
+    let dir = TempDir::new("test-command-pass");
+    passing_suite(&dir.join("src"));
+    let (ok, stdout, stderr) = test_command(&dir, &["--source-paths", "src"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout, PASSING_OUTPUT);
+    assert_eq!(stderr, "");
+    // The runner is generated under the cache root, beside the cache.
+    let runner =
+        std::fs::read_to_string(dir.join(".light-cljs/test-runner/light_cljs/test_runner.cljs"))
+            .unwrap();
+    assert!(
+        runner.contains("(t/run-tests 'app.math-test 'app.util-test)"),
+        "{runner}"
+    );
+    assert!(dir.join(".light-cljs/cache").is_dir());
+}
+
+#[test]
+fn test_command_discovers_and_prefers_lcljs_test_namespaces() {
+    let dir = TempDir::new("test-command-lcljs");
+    let root = dir.join("src");
+    write_source(
+        &root,
+        "app/only_lcljs_test.lcljs",
+        "(ns app.only-lcljs-test (:require [cljs.test :refer [deftest is]])) \
+         (deftest lcljs-branch (is (= :lcljs #?(:lcljs :lcljs :cljs :cljs))))",
+    );
+    // `.lcljs` wins over `.cljs` and is listed once in the generated runner.
+    write_source(
+        &root,
+        "app/override_test.cljs",
+        "(ns app.override-test (:require [cljs.test :refer [deftest is]])) \
+         (deftest overridden (is (= 1 2)))",
+    );
+    write_source(
+        &root,
+        "app/override_test.lcljs",
+        "(ns app.override-test (:require [cljs.test :refer [deftest is]])) \
+         (deftest overridden (is (= 2 2)))",
+    );
+    let (ok, stdout, stderr) = test_command(&dir, &["--source-paths", "src", "--no-cache"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stdout,
+        "\nTesting app.only-lcljs-test\n\nTesting app.override-test\n\n\
+         Ran 2 tests containing 2 assertions.\n0 failures, 0 errors.\n"
+    );
+    assert_eq!(stderr, "");
+    let runner =
+        std::fs::read_to_string(dir.join(".light-cljs/test-runner/light_cljs/test_runner.cljs"))
+            .unwrap();
+    assert!(
+        runner.contains("(t/run-tests 'app.only-lcljs-test 'app.override-test)"),
+        "{runner}"
+    );
+}
+
+#[test]
+fn test_command_exits_nonzero_on_failures_errors_and_compile_errors() {
+    let dir = TempDir::new("test-command-fail");
+    let root = dir.join("src");
+    passing_suite(&root);
+    let run = || test_command(&dir, &["--source-paths", "src", "--no-cache"]);
+    write_source(
+        &root,
+        "app/bad_test.cljs",
+        "(ns app.bad-test (:require [cljs.test :refer [deftest is]])) (deftest wrong (is (= 1 2)))",
+    );
+    let (ok, stdout, stderr) = run();
+    assert!(!ok);
+    assert!(
+        stdout.contains("FAIL in (wrong)") && stdout.contains("1 failures, 0 errors."),
+        "{stdout}"
+    );
+    assert_eq!(stderr, "light-cljs: tests failed\n");
+
+    // An exception in a test is an error of the run, synchronous or async.
+    write_source(
+        &root,
+        "app/bad_test.cljs",
+        r#"(ns app.bad-test (:require [cljs.test :refer [deftest is]]))
+(deftest throws (throw (js/Error. "boom")))
+(deftest ^:async rejects (await (js/Promise.reject (js/Error. "later"))))
+"#,
+    );
+    let (ok, stdout, stderr) = run();
+    assert!(!ok);
+    assert!(
+        stdout.contains("ERROR in (throws)")
+            && stdout.contains("ERROR in (rejects)")
+            && stdout.contains("0 failures, 2 errors."),
+        "{stdout}"
+    );
+    assert_eq!(stderr, "light-cljs: tests failed\n");
+
+    // An exception while a namespace loads ends the run.
+    write_source(
+        &root,
+        "app/bad_test.cljs",
+        "(ns app.bad-test) (throw (js/Error. \"at load\"))",
+    );
+    let (ok, _, stderr) = run();
+    assert!(!ok);
+    assert!(stderr.contains("at load"), "{stderr}");
+
+    // So does a compile error, before anything runs.
+    write_source(
+        &root,
+        "app/bad_test.cljs",
+        "(ns app.bad-test) (undefined-thing)",
+    );
+    let (ok, stdout, stderr) = run();
+    assert!(!ok);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("undefined-thing"), "{stderr}");
+}
+
+#[test]
+fn test_command_selects_namespaces_by_name_and_ns_regexp() {
+    let dir = TempDir::new("test-command-filter");
+    passing_suite(&dir.join("src"));
+    let named = |args: &[&str]| {
+        let mut all = vec!["--source-paths", "src", "--no-cache"];
+        all.extend_from_slice(args);
+        test_command(&dir, &all)
+    };
+    let (ok, stdout, stderr) = named(&["app.util-test"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stdout,
+        "\nTesting app.util-test\n\nRan 1 tests containing 1 assertions.\n0 failures, 0 errors.\n"
+    );
+    let (ok, stdout, stderr) = named(&["--ns-regexp", "math"]);
+    assert!(ok, "{stderr}");
+    assert!(
+        stdout.contains("Testing app.math-test") && !stdout.contains("app.util-test"),
+        "{stdout}"
+    );
+    // A namespace named that is not under a root, an invalid pattern, a
+    // pattern that matches nothing and an output flag are errors that run
+    // nothing.
+    let (ok, stdout, stderr) = named(&["app.missing-test"]);
+    assert!(!ok && stdout.is_empty());
+    assert_eq!(
+        stderr,
+        "light-cljs: no namespace app.missing-test under the source roots src\n"
+    );
+    let (ok, _, stderr) = named(&["--ns-regexp", "("]);
+    assert!(!ok);
+    assert!(
+        stderr.starts_with("light-cljs: --ns-regexp: invalid regular expression (: "),
+        "{stderr}"
+    );
+    let (ok, _, stderr) = named(&["--ns-regexp", "-spec$"]);
+    assert!(!ok);
+    assert_eq!(
+        stderr,
+        "light-cljs: no test namespaces match -spec$ under the source roots src\n"
+    );
+    let (ok, _, stderr) = named(&["--optimize", "advanced"]);
+    assert!(!ok);
+    assert!(
+        stderr.starts_with("light-cljs: --optimize is not a flag of test"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn test_command_reads_source_paths_and_cache_root_from_light_cljs_edn() {
+    let dir = TempDir::new("test-command-config");
+    write_source(
+        &dir,
+        "light-cljs.edn",
+        r#"{:source-paths ["src" "test"]
+ :cache-root "build/cache-root"
+ :builds {:app {:target :esm :output-dir "out" :modules {:main {:entries [app.math]}}}}}"#,
+    );
+    write_source(
+        &dir.join("src"),
+        "app/math.cljs",
+        "(ns app.math) (defn add [a b] (+ a b))",
+    );
+    write_source(
+        &dir.join("test"),
+        "app/math_test.cljs",
+        "(ns app.math-test (:require [cljs.test :refer [deftest is]] [app.math :as m])) (deftest adds (is (= 3 (m/add 1 2))))",
+    );
+    // From a subdirectory: the file is the nearest one above it.
+    let (ok, stdout, stderr) = test_command(&dir.join("test/app"), &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stdout,
+        "\nTesting app.math-test\n\nRan 1 tests containing 1 assertions.\n0 failures, 0 errors.\n"
+    );
+    assert!(stderr.starts_with("light-cljs - config: "), "{stderr}");
+    assert!(dir.join("build/cache-root/cache").is_dir());
+    assert!(
+        dir.join("build/cache-root/test-runner/light_cljs/test_runner.cljs")
+            .is_file()
+    );
+
+    // Without a file or --source-paths, there are no roots to search.
+    let bare = TempDir::new("test-command-bare");
+    let (ok, _, stderr) = test_command(&bare, &[]);
+    assert!(!ok);
+    assert!(
+        stderr.starts_with("light-cljs: test requires --source-paths DIR or a light-cljs.edn"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn test_command_reruns_from_the_warm_compiler_cache() {
+    let dir = TempDir::new("test-command-cache");
+    let root = dir.join("src");
+    passing_suite(&root);
+    let run = || {
+        let (ok, stdout, stderr) = test_command(&dir, &["--source-paths", "src", "--stats"]);
+        assert!(ok, "{stderr}");
+        let installed = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("cache.install.namespaces "))
+            .unwrap_or_else(|| panic!("{stderr}"))
+            .to_owned();
+        (stdout, installed)
+    };
+    assert_eq!(run(), (PASSING_OUTPUT.to_owned(), "0".to_owned()));
+    let (stdout, installed) = run();
+    assert_eq!(stdout, PASSING_OUTPUT);
+    assert_ne!(installed, "0");
+    // A new test namespace is discovered, compiled and run on the warm cache.
+    write_source(
+        &root,
+        "app/extra_test.cljs",
+        "(ns app.extra-test (:require [cljs.test :refer [deftest is]])) (deftest extra (is true))",
+    );
+    let (stdout, installed) = run();
+    assert_ne!(installed, "0");
+    assert!(
+        stdout.contains("Testing app.extra-test") && stdout.contains("Ran 5 tests"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn test_command_reports_a_run_that_waits_on_a_timer() {
+    let dir = TempDir::new("test-command-timer");
+    let root = dir.join("src");
+    let run = || test_command(&dir, &["--source-paths", "src", "--no-cache"]);
+    write_source(
+        &root,
+        "app/timer_test.cljs",
+        "(ns app.timer-test (:require [cljs.test :refer [deftest is async]])) (deftest waits (async done (js/setTimeout (fn [] (is true) (done)) 1)))",
+    );
+    // The embedded V8 heap has no timers: the ReferenceError thrown before `done`
+    // is reported as an error in the test, and the run fails.
+    let (ok, stdout, stderr) = run();
+    assert!(!ok);
+    assert!(stdout.contains("ERROR in (waits)"), "{stdout}");
+    assert!(stdout.contains("setTimeout is not defined"), "{stdout}");
+    assert!(stdout.contains("0 failures, 1 errors."), "{stdout}");
+    assert!(stderr.contains("tests failed"), "{stderr}");
+    // A test that awaits a promise that never settles does not finish.
+    write_source(
+        &root,
+        "app/timer_test.cljs",
+        "(ns app.timer-test (:require [cljs.test :refer [deftest is]])) (deftest ^:async waits (await (js/Promise. (fn [_ _]))) (is true))",
+    );
+    let (ok, _, stderr) = run();
+    assert!(!ok);
+    assert!(stderr.contains("the test run did not finish"), "{stderr}");
+}
+
+#[test]
+fn old_source_root_flag_is_rejected() {
+    let old_flag = concat!("--source", "-root");
+    let test_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["test", old_flag, "src"])
+        .output()
+        .expect("run light-cljs test");
+    assert!(!test_out.status.success());
+    let stderr = String::from_utf8_lossy(&test_out.stderr);
+    assert!(stderr.contains("is not a flag of test"), "{stderr}");
+
+    let compile_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["compile", "--entry", "x", old_flag, "src"])
+        .output()
+        .expect("run light-cljs compile");
+    assert!(!compile_out.status.success());
+}
+
+#[test]
+fn debug_subcommand_and_removed_legacy_modes() {
+    // Acceptance criterion 1: `debug compile -e '(+ 1 2)'` emits the compiled expression.
+    let js = compiled(&["debug", "compile", "-e", "(+ 1 2)"]);
+    let program = analyze("(+ 1 2)", &parse("(+ 1 2)").unwrap()).unwrap();
+    assert_eq!(
+        js,
+        prepare_application(&program, ApplicationOptions::default()).emit_js()
+    );
+    let result = node::print(&js).unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"3\n");
+
+    // `debug analyze --warnings` accepts --warnings as an ordinary flag.
+    let warn_analyze = light_cljs(&["debug", "analyze", "--warnings", "-e", "unknown-var"]);
+    assert!(
+        warn_analyze.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warn_analyze.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&warn_analyze.stderr).contains("undeclared-var"),
+        "{}",
+        String::from_utf8_lossy(&warn_analyze.stderr)
+    );
+    // `debug lex --warnings` rejects analysis-only flags.
+    let bad_lex = light_cljs(&["debug", "lex", "--warnings", "-e", "1"]);
+    assert!(!bad_lex.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_lex.stderr)
+            .contains("--warnings requires debug analyze or debug compile")
+    );
+
+    // `debug --help` prints usage and exits 0.
+    let help = light_cljs(&["debug", "--help"]);
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    for sub in ["lex", "parse", "analyze", "compile"] {
+        assert!(help_text.contains(sub), "{help_text}");
+    }
+
+    // Missing or unknown debug subcommand fails clearly.
+    for args in [&["debug"][..], &["debug", "bogus"][..]] {
+        let out = light_cljs(args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("lex, parse, analyze, compile"),
+            "{args:?}: {err}"
+        );
+    }
+
+    // Bare FILE runs as a script (not lexed); no arguments fails listing subcommands.
+    let dir = TempDir::new("debug-no-bare-lex");
+    let file = dir.join("script.cljs");
+    std::fs::write(&file, "(+ 1 2)\n").unwrap();
+    #[cfg(light_v8)]
+    {
+        let out = light_cljs(&[file.to_str().unwrap()]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "3\n");
+        // Files named after subcommands run as scripts via `./NAME`.
+        for name in ["compile", "repl"] {
+            std::fs::write(dir.join(name), "(+ 1 2)\n").unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+                .current_dir(dir.path())
+                .arg(format!("./{name}"))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "./{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), "3\n", "./{name}");
+        }
+    }
+    let no_args = light_cljs(&[]);
+    assert!(!no_args.status.success());
+    assert!(no_args.stdout.is_empty());
+    let no_args_err = String::from_utf8(no_args.stderr).unwrap();
+    for sub in [
+        "compile",
+        "watch",
+        "release",
+        "cljs-repl",
+        "test",
+        "repl",
+        "debug",
+    ] {
+        assert!(no_args_err.contains(sub), "{no_args_err}");
+    }
+
+    // Removed mode flags report unknown flag errors.
+    for args in [
+        vec!["--parse", "-e", "(+ 1 2)"],
+        vec!["--analyze", "-e", "(+ 1 2)"],
+        vec!["--text", "(+ 1 2)"],
+        vec!["--eval", "-e", "(+ 1 2)"],
+        vec!["--repl"],
+        vec!["--main", "app.main"],
+        vec!["--compile", "--entry", "app.main", "--source-paths", "src"],
+        vec!["--compile", "-e", "(+ 1 2)"],
+        vec!["--compile", file.to_str().unwrap()],
+        vec!["--compile", "-"],
+        vec![
+            "--watch",
+            "--entry",
+            "app.main",
+            "--source-paths",
+            "src",
+            "--out-dir",
+            "out",
+        ],
+    ] {
+        let out = light_cljs(&args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("unknown flag"), "{args:?}: {err}");
+    }
+
+    // Prefix warning/checked-array flags before a subcommand tell the user to put them after.
+    for (args, expected) in [
+        (
+            &["--warnings", "debug", "compile", "-e", "1"][..],
+            "--warnings belongs after `debug`, not before it",
+        ),
+        (
+            &["--checked-arrays-warn", "release", "app"][..],
+            "--checked-arrays-warn belongs after `release`, not before it",
+        ),
+    ] {
+        let out = light_cljs(args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(expected), "{args:?}: {err}");
+    }
+
+    // Two inputs to a `debug` subcommand are rejected.
+    for args in [
+        vec!["debug", "lex", "-e", "1", file.to_str().unwrap()],
+        vec!["debug", "lex", file.to_str().unwrap(), "-"],
+    ] {
+        let out = light_cljs(&args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("accepts at most one input"), "{args:?}: {err}");
+    }
+
+    // `debug compile -e -1` treats `-1` as the inline source, not a flag.
+    let neg_js = compiled(&["debug", "compile", "-e", "-1"]);
+    let neg_result = node::print(&neg_js).unwrap();
+    assert!(neg_result.status.success());
+    assert_eq!(neg_result.stdout, b"-1\n");
+}
+
+#[test]
+fn help_presents_one_design_and_removed_flags_point_to_replacements() {
+    let out = light_cljs(&["--help"]);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let help = String::from_utf8(out.stdout).unwrap();
+
+    // Project setup precedes builds, flag-defined builds, running code and internal debug.
+    let headings = [
+        "Create a project in the current directory:",
+        "Builds (light-cljs.edn):",
+        "Builds defined by flags (reads no light-cljs.edn):",
+        "Running code (embedded V8 engine):",
+        "Internal pipeline tools (tests, compiler debugging):",
+    ];
+    let mut prev = 0;
+    for heading in headings {
+        let pos = help
+            .find(heading)
+            .unwrap_or_else(|| panic!("--help missing heading {heading:?}"));
+        assert!(pos >= prev, "--help heading out of order: {heading:?}");
+        prev = pos;
+    }
+
+    // No duplicate synopsis sections from sub-usages.
+    for duplicate in [
+        "Usage: light-cljs debug",
+        "Running code in the embedded V8 engine:",
+        "Watch:\n  light-cljs watch --entry",
+    ] {
+        assert!(
+            !help.contains(duplicate),
+            "--help unexpectedly repeats {duplicate:?}"
+        );
+    }
+
+    // Each subcommand appears once in the top usage block.
+    let synopsis = help.split("\n\nWith debug lex").next().unwrap();
+    for line in [
+        "    light-cljs init",
+        "    light-cljs compile ID [ID ...] [FLAGS] [--print-config]",
+        "    light-cljs watch ID [ID ...] [FLAGS] [--print-config]",
+        "    light-cljs release ID [ID ...] [FLAGS] [--print-config]",
+        "    light-cljs cljs-repl ID [--print-length N] [--print-level N]",
+        "    light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [FLAGS]",
+        "    light-cljs deps [ID] [--mode dev|release] [--source-paths DIR ...] [DEPS_FLAGS]",
+        "    light-cljs compile --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [FLAGS]",
+        "    light-cljs release --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [FLAGS]",
+        "    light-cljs watch --entry NAMESPACE --source-paths DIR [...] --out-dir DIR [WATCH_FLAGS]",
+        "    light-cljs cljs-repl [ID] --connect HOST:PORT [--print-length N] [--print-level N]",
+        "    light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]",
+        "    light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]",
+        "    light-cljs [OPTIONS] FILE [ARG ...]",
+        "    light-cljs [OPTIONS] - [ARG ...]",
+        "    light-cljs repl [OPTIONS]",
+        "    light-cljs debug lex|parse [FILE|-|-e EXPR]",
+        "    light-cljs debug analyze|compile [FILE|-|-e EXPR] [FLAGS]",
+    ] {
+        assert_eq!(
+            synopsis.matches(line).count(),
+            1,
+            "expected {line:?} once in synopsis"
+        );
+    }
+
+    // Build and test subcommands accept --help/-h with or without an id, even with no light-cljs.edn.
+    let empty_dir = TempDir::new("cli-subcommand-help");
+    for sub in ["compile", "release", "watch", "cljs-repl", "test", "deps"] {
+        for args in [
+            vec![sub, "--help"],
+            vec![sub, "-h"],
+            vec![sub, "app", "--help"],
+            vec![sub, "app", "-h"],
+        ] {
+            let sub_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+                .current_dir(empty_dir.path())
+                .args(&args)
+                .output()
+                .expect("run light-cljs subcommand --help");
+            assert!(
+                sub_out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&sub_out.stderr)
+            );
+            assert!(sub_out.stderr.is_empty(), "{args:?}");
+            let sub_help = String::from_utf8(sub_out.stdout).unwrap();
+            assert!(
+                sub_help.contains(sub),
+                "expected {sub:?} in help output for {args:?}, got:\n{sub_help}"
+            );
+        }
+    }
+
+    // Removed flags fail with a short single-line error naming their replacement.
+    let old_source_root = concat!("--source", "-root");
+    for (args, expected) in [
+        (vec!["--eval", "-e", "1"], "use -e, -m or a FILE"),
+        (vec!["--repl"], "use repl or cljs-repl --connect HOST:PORT"),
+        (vec!["--text", "(+ 1 2)"], "use -e EXPR"),
+        (vec!["--main", "app.main"], "use -m NAMESPACE[/FUNCTION]"),
+        (
+            vec!["--compile", "-e", "1"],
+            "use compile, release or debug compile",
+        ),
+        (vec!["--watch", "--entry", "app.main"], "use watch"),
+        (vec!["--parse", "-e", "1"], "use debug parse"),
+        (vec!["--analyze", "-e", "1"], "use debug analyze"),
+        (
+            vec!["--reloadable", "--out-dir", "out"],
+            "use compile --entry NAMESPACE --source-paths DIR --out-dir DIR",
+        ),
+        (
+            vec![old_source_root, "src", "-e", "1"],
+            "use --source-paths",
+        ),
+        (vec!["debug", "compile", "--text", "1"], "use -e EXPR"),
+        (vec!["test", old_source_root, "src"], "use --source-paths"),
+        (vec!["test", "--timeout-ms", "5"], "this limit was removed"),
+        (
+            vec!["compile", "--entry", "app.main", "--macro-timeout-ms", "5"],
+            "this limit was removed",
+        ),
+        (
+            vec!["release", "--entry", "app.main", "--macro-poll-budget", "5"],
+            "this limit was removed",
+        ),
+        (
+            vec!["watch", "--entry", "app.main", "--macro-nodes", "5"],
+            "this limit was removed",
+        ),
+        (
+            vec!["debug", "compile", "-e", "1", "--macro-expansions", "5"],
+            "this limit was removed",
+        ),
+        (
+            vec!["compile", "--entry", "app.main", old_source_root, "src"],
+            "use --source-paths",
+        ),
+        (
+            vec![
+                "watch",
+                "--entry",
+                "app.main",
+                old_source_root,
+                "src",
+                "--out-dir",
+                "out",
+            ],
+            "use --source-paths",
+        ),
+    ] {
+        let out = light_cljs(&args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            err.lines().count(),
+            1,
+            "expected short single-line error for {args:?}, got:\n{err}"
+        );
+        assert!(
+            err.contains(expected),
+            "expected {expected:?} in stderr for {args:?}, got: {err:?}"
+        );
+    }
+
+    // Removed-flag hint also applies on id-named builds from light-cljs.edn.
+    let project_dir = TempDir::new("cli-id-build-removed-flag");
+    std::fs::write(
+        project_dir.join("light-cljs.edn"),
+        "{:source-paths [\"src\"]\n :builds {:app {:target :esm\n                :output-dir \"out\"\n                :modules {:main {:entries [app.main]}}}}}\n",
+    )
+    .unwrap();
+    let id_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .current_dir(project_dir.path())
+        .args(["compile", "app", old_source_root, "src"])
+        .output()
+        .expect("run light-cljs compile app with removed flag");
+    assert!(!id_out.status.success());
+    assert!(id_out.stdout.is_empty());
+    let id_err = String::from_utf8(id_out.stderr).unwrap();
+    assert_eq!(
+        id_err.lines().count(),
+        1,
+        "expected short single-line error, got:\n{id_err}"
+    );
+    assert!(
+        id_err.contains("use --source-paths"),
+        "expected replacement hint in stderr, got: {id_err:?}"
+    );
 }

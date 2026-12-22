@@ -1,7 +1,7 @@
 # Persistent compiler cache design
 
-Status: implemented for `--compile --entry` (light-cljs-322) and for
-`--watch` startup (light-cljs-327), and on by default since light-cljs-328,
+Status: implemented for `compile --entry` (light-cljs-322) and for
+`watch` startup (light-cljs-327), and on by default since light-cljs-328,
 whose Penpot benchmark met the rollout gates ("Validation and performance
 gates"): the cache lives in `.light-cljs/cache` under the current directory,
 `--cache-dir DIR` moves it and `--no-cache` turns it off. This design builds on `b51af6a` and the existing
@@ -12,6 +12,12 @@ when conservative source, dependency, compiler, and configuration keys match.
 Provide explicit APIs for external dependencies and opt-outs for work that must
 execute again. Ordinary macro expansion is assumed reusable under this contract;
 the compiler does not need to prove arbitrary macros pure.
+
+As of December 4, 2026 the expansion-count, node-count, deadline and
+poll-budget limits are removed; only the depth limits and the memory limit
+remain. Artifacts still record the counts, which nothing checks. Where the
+text below names `--macro-expansions`, `--macro-nodes`, the deadline or the
+poll budget, it describes the design as it was built.
 
 A cache hit skips the namespace's analysis and macro calls. It restores immutable
 compiler artifacts, not a JavaScript heap or the effects of those skipped calls.
@@ -24,7 +30,7 @@ The user settled these on October 17, 2026. They fix the spellings this
 document leaves to implementation; pellets do not reopen them. A measurement or
 test that contradicts one is recorded under a new "Open questions" section.
 
-- **CLI.** These flags go with `--compile`, `--watch` and `--reloadable`, parsed
+- **CLI.** These flags go with `compile`, `release` and `watch`, parsed
   by hand in `src/main.rs` in the style of `CompileFlags::accept`:
   - `--cache-dir DIR` opts in and stores artifacts in DIR. During rollout the
     cache is off unless this flag is given.
@@ -37,11 +43,11 @@ test that contradicts one is recorded under a new "Open questions" section.
     off. A fresh uncached build means no `--cache-dir` (later, `--no-cache`).
 
     *As built (light-cljs-328):* the default is flipped. Without either flag,
-    `--compile --entry` (`--reloadable`, `--esm` and `--out-dir` too) and
-    `--watch` keep the cache in `.light-cljs/cache` under the current
+    `compile`/`release` (`--entry`, `--esm` and `--out-dir` too) and
+    `watch` keep the cache in `.light-cljs/cache` under the current
     directory (`compile_cache::DEFAULT_DIR`); `--no-cache` is the fresh
     uncached build, and naming it with `--cache-dir` is an error. A
-    single-file `--compile` has no cache and accepts `--no-cache` as a no-op.
+    single-file `compile` has no cache and accepts `--no-cache` as a no-op.
     This repository ignores `.light-cljs/`, and every test that runs the
     binary on namespaces passes `--no-cache` or its own `--cache-dir`.
 - **Namespace metadata.**
@@ -64,7 +70,7 @@ test that contradicts one is recorded under a new "Open questions" section.
     accepts `{:namespace sym}` and `{:provider token :fingerprint string}`.
   - `(b/depend-on! :namespaces)` depends on a broad view: `:namespaces`,
     `:declarations` or `:config`.
-  - Paths resolve like namespaces, across every `--source-root`, and a path
+  - Paths resolve like namespaces, across every `--source-paths`, and a path
     found in two roots is an error. A path starting with `./` or `../` resolves
     against the file of the namespace being compiled, the expansion site, as
     `shadow.resource/inline` does.
@@ -254,11 +260,12 @@ do not log every runtime read, discover a general call graph, or replay writes.
 *As built (light-cljs-312):* the resource and declaration rows are
 `light.build/resource`, `resource?` and `depend!`, documented in
 [compiler.md](compiler.md), "Compile-time services: light.build";
-configuration and the broad views are light-cljs-313's (below). Both compile-time
-engines run one JavaScript object, `lightCljsBuild` (`src/build_services.js`),
-over a string service that `src/build_services.rs` answers, so V8 and QuickJS
-behave identically: the session heap gets it when the compilation session
-attaches, and the data-reader heap when it is created. These choices settle
+configuration and the broad views are light-cljs-313's (below). The macro
+and compiler data-reader isolates run the same JavaScript service object,
+`lightCljsBuild` (`src/build_services.js`), over a string interface that
+`src/build_services.rs` answers. The macro isolate gets it when the
+compilation session attaches, and the reader isolate when it is created.
+These choices settle
 what the section leaves open:
 
 - The caller is described by the JavaScript side. `compiler_roots.js` keeps a
@@ -286,9 +293,8 @@ what the section leaves open:
   `./x.txt` to `my_app/ui/x.txt`. Each source's site is its namespace and
   file by source index, so a deferred unit analyzed later resolves against
   the namespace that defined it.
-- Service arguments must be well-formed text: a NUL or a lone surrogate is
-  refused in `src/build_services.js` before any request, because V8's bridge
-  would replace a lone surrogate and QuickJS's refuse it.
+- `src/build_services.js` rejects NUL and lone surrogates in service arguments
+  before sending a request. V8's bridge would replace a lone surrogate.
 - A read when the provider supplies no resources at all is an error, and is
   recorded as a non-cacheable absent resource, since a macro can catch it.
 - Interactive compilation (`EvalSession`, `DevSession` and so a watch's
@@ -315,8 +321,8 @@ what the section leaves open:
 `light.build/config` and `light.build/depend-on!`, over the same string
 service. These choices settle what the section leaves open:
 
-- `--config KEY=EDN` is repeatable with `--compile --entry`, `--reloadable`
-  and `--watch`; embedders pass a `BuildConfiguration` to
+- `--config KEY=EDN` is repeatable with `compile`, `release`
+  and `watch`; embedders pass a `BuildConfiguration` to
   `MacroHost::set_build_configuration` and `EvalOptions::configuration`.
   KEY is a keyword name without its colon, and EDN is read with the
   compiler's syntax reader (`parser::parse`) and limited to keywords,
@@ -328,7 +334,7 @@ service. These choices settle what the section leaves open:
   one form or a key given twice is an error. Each value is kept as canonical
   text (numbers as the JavaScript number they read as, strings re-escaped,
   collections single-spaced, discards dropped), which `config` reads back
-  with the EDN reader, so V8 and QuickJS see the same data.
+  with the EDN reader.
 - The fingerprint is the SHA-256 of the whole map's canonical text, keys
   ascending: `{}` for the empty map, which differs from every non-empty
   one. `cache_key::KeyEnvironment::new` takes it from the host as the key's
@@ -392,7 +398,7 @@ that cannot be keyed, and the build's `DependencyManifest`. No artifact is an
 input. `source_metadata` reads the flags from the `ns` symbols the macro host
 keeps for the current sources: `:light-cljs/no-cache` and `:dev/always` in
 the form's metadata or attribute map, set by any value but `nil` and `false`.
-No flag reaches it yet; the `--compile` integration (light-cljs-322) adds
+No flag reaches it yet; the `compile` integration (light-cljs-322) adds
 `--cache-dir` and `--cache-blocker` and reports its `describe` lines.
 
 The returned `CachePolicy` keeps every reason that applies to a namespace and
@@ -421,8 +427,8 @@ settle what the table above leaves open:
 
 Each namespace manifest includes:
 
-- Source content and kind (`.cljs` or `.cljc`), resolved identity, and relevant
-  source locations for diagnostics and macro-visible provenance.
+- Source content and kind (`.lcljs`, `.cljs` or `.cljc`), resolved identity,
+  and relevant source locations for diagnostics and macro-visible provenance.
 - Compiler implementation, embedded runtime/bootstrap, bundled first-party
   library, and binary-schema identities.
 - Analysis/macro options: warning mode, assertions, `opaque_packages`, reader
@@ -478,13 +484,16 @@ those rows, and no per-namespace copy of the graph is kept. Edges carry
 - `LAZY`: a `light.lazy/loadable` target. It is checked when the program
   closes, may come later in load order, and is not a compilation edge.
 
-Each namespace records its `SourceIdentity`: the resolved file, `.cljs` or
-`.cljc`, provider or bundled, and the provider `Lookup` it came from. A lookup
-lists every candidate tried, in order: each root at `.cljs`, then each root at
-`.cljc` when no `.cljs` was present, each marked present or absent. A file that
-would shadow the result or make it ambiguous is therefore an absent candidate
-of the current record. A bundled library keeps the provider lookup it fell
-back from.
+Each namespace records its `SourceIdentity`: the resolved file, `.lcljs`,
+`.cljs` or `.cljc`, provider or bundled, the provider `Lookup` it came from,
+and (for a two-file namespace) its compile-time `.cljc` half's file and kind.
+A lookup lists every candidate tried, in order: each root at `.lcljs`, then each
+root at `.cljs`, then each root at `.cljc` until a file is present; when a
+runtime half (`.lcljs` or `.cljs`) is present, it then probes every root at
+`.cljc` for an optional compile-time half, each marked present or absent. A file
+that would shadow the result, pair as a compile-time half, or make either half
+ambiguous is therefore an absent candidate of the current record. A bundled
+library keeps the provider lookup it fell back from.
 
 Each require records what it became: a namespace, the virtual core, or a
 `goog.*` host namespace. It also records its form (as written, a
@@ -524,7 +533,10 @@ following:
   A namespace that ran a source macro is therefore `coarse`. It gets
   `COARSE` edges to every earlier namespace, and only that namespace does.
   Namespaces that only expand core macros and resolve names keep their exact
-  edges. This is the one case that needed the fallback.
+  edges. This is the one case that needed the fallback. Since
+  light-cljs-347 its key covers each earlier namespace's declaration view
+  rather than its whole key ("View" below); the edges stay in the graph,
+  for blockers and watch invalidation.
 - **Analysis-time tables.** Analysis reaches protocol and record tables only
   through resolved globals, so the edges above already cover them. Compiler
   data readers run in their own heap, with no namespace declarations.
@@ -578,33 +590,43 @@ changed" or "earlier namespaces changed". The components:
 
 - **Compiler.** `build.rs` hashes every file under `src/` (the embedded
   runtime, bootstrap units, core macros and bundled first-party libraries
-  are there), `build.rs`, `Cargo.toml`, `Cargo.lock` and the vendored
-  `rquickjs-sys`, `v8` (with its patch) and `v8-headers`, by path and
+  are there), `build.rs`, `Cargo.toml`, `Cargo.lock` and `vendor/v8-headers`, by path and
   content, with the enabled features, profile, optimization level, target,
   `RUSTFLAGS` and `rustc -vV`. Any edit, even to a comment, is another
   compiler. The key adds the artifact `SCHEMA_VERSION`, the core operation
-  table and the macro engine: V8 with its version for clean compilations,
-  QuickJS for interactive ones, so a key never matches across engines.
+  table and the macro engine. V8 includes its version and a script host
+  provides its engine identifier. A no-engine build uses `no-embedded-engine`.
+  Interactive compilations add an `interactive` marker. Clean compilations
+  omit it.
   Hashing about 16 MB adds 0.4 s to a debug build-script run (1.1 s to
   1.5 s), which reruns on any edit under `src/`.
 - **Options.** Every `AnalysisOptions` field (the warning mode among them),
-  assertions (`--elide-asserts`), `opaque_packages`, the reader features
-  (`:cljs`), each compiler data reader's emitted source by tag and the
-  default reader's, an interactive host's name policy, the logical macro
-  limits (`--macro-expansions`, `--macro-nodes`, the expansion depth) and the
+  assertions (`--elide-asserts`), `opaque_packages`, the fixed reader-feature
+  marker (`:cljs`; reader conditional selection changes are covered by the
+  compiler version), each compiler data reader's emitted source by tag and the
+  default reader's, an interactive host's name policy, the macro
+  expansion depth limit and the
   evaluator stack and memory limits, which a macro can observe by catching
-  their error. The deadline and poll budget terminate work, which is never
-  stored, at machine-dependent points, and are left out. A registered
+  their error. (Until December 4, 2026 the expansion and node limits were
+  in the key too; the deadline and poll budget never were.) A registered
   data reader is always source, so it has a stable identity; there is no
   reader without one today.
 - **Config.** The fingerprint of the host's `--config` map
   (`MacroHost::build_configuration`), which `KeyEnvironment::new` takes.
   It is also the `:config` broad view.
-- **Source.** The name, whether it is the entry, the resolved file, `.cljs`
-  or `.cljc`, provider or bundled, and the SHA-256 of the text.
+- **Source.** The name, whether it is the entry, the resolved file, `.lcljs`,
+  `.cljs` or `.cljc`, provider or bundled, and the SHA-256 of the text. For a
+  two-file namespace (compile-time `.cljc` half plus runtime half), it also
+  hashes the compile-time half's resolved file, extension kind, and text
+  SHA-256; one-file namespaces hash nothing extra.
 - **Resolution.** The lookup of the name, with the namespace that asked,
-  every candidate, present or absent, and the file found; each require as written, its target, its form
-  and the lookups that decided it.
+  every candidate tried for both halves, present or absent, the file found (and
+  compile-time half found when present); each require as written, its target,
+  its form and the lookups that decided it. Adding or removing a `.cljc`
+  compile-time half beside a runtime half, adding or removing `.lcljs` beside
+  `.cljs`, or adding a runtime half beside a sole `.cljc` changes both the
+  source identity and the probed candidate record, invalidating the namespace
+  and its compilation dependents.
 - **Dependencies.** Every compilation edge but the coarse fallback's, with
   its kinds and the target's own key: a Merkle hash, so an edit to a helper
   that keeps its signature changes every consumer's key. A `LAZY` edge is
@@ -623,18 +645,49 @@ changed" or "earlier namespaces changed". The components:
   view gets the same chain whether or not it is coarse, since a helper's
   view is attributed to namespaces that ran no source macro. One with the
   `:namespaces` view gets the build's inventory, every namespace's name and
-  source identity (file, `.cljs` or `.cljc`, provider or bundled) in source
-  order, later ones included, since a watch step recompiles against a
+  source identity (file, `.lcljs`, `.cljs` or `.cljc`, provider or bundled) in
+  source order, later ones included, since a watch step recompiles against a
   retained program that holds them. A namespace that appears anywhere in the
   build, goes or moves changes its key, and an edit to a namespace's text
   does not. The keys still come in source order: the inventory takes no
   key, only the manifest's records, so it needs the compilation's complete
   manifest.
+  *As built (light-cljs-347):* a coarse namespace without the
+  `:declarations` view gets the declaration chain instead of every earlier
+  key: per earlier namespace in source order, what a source macro can see
+  of it that no edge keys (remedy A of "A narrower view for source-macro
+  users" below). That is its name and source identity (the inventory),
+  whether it ran a source macro (which decides what it adds to the
+  compile-time namespace registry), its interface (`DeclarationView`: its
+  reader context, and the names of its Vars that shadow a `cljs.core` name
+  or one of its refers, the only ones that change a code read with `*ns*`
+  bound to it, counting the Vars a function body defines, which reach the
+  program only when its units merge and are read from the settled units;
+  a namespace whose units cannot be read adds its whole key), and, when it
+  registered a declaration bundle or declared a macro, its declaration
+  key: its key with the source text replaced by the text up to the end of the last top-level form that registered one. The
+  other components (dependencies' keys, inputs, view, resolution) decide
+  how that prefix compiles, so the key fixes what each of its bundles does
+  when a later macro dispatches into it, including the earlier Vars of
+  the namespace a method calls. A bundle's code sees only the Vars defined
+  before it (a forward reference is an error), so the prefix is the whole
+  text in the two cases where a later form still matters: it defines a Var
+  that existed before the end (a redefinition, or the definition of a
+  `declare`d Var), or a registration's location is outside the
+  namespace's own file. A namespace that declares a macro also gets the
+  whole text: `&env` shows every macro's metadata and generation, and
+  where its macros are is not looked up. A manifest built after analysis
+  (`dependency_manifest::build`, `revise`) knows no views, so each of its
+  namespaces adds its whole key, as before. Analysis computes the view
+  when the namespace is keyed (`compile_cache::declaration_view`, after
+  its units settled, so a `reify` in a function body is among its
+  registrations) and the manifest stores it, so a lookup computes the
+  chain from installed namespaces without decoding them.
 
 `cache_key::emission_key` is separate: the front-end key, the compiler, and
 every `ApplicationOptions` field (`--optimize`, defines, exports,
-`--pseudo-names`, the inlining and folding switches), the output layout
-(script, `--esm`, `--out-dir` chunks, `--reloadable`), the source map
+`--pseudo-names`, `--runtime-key`, the inlining and folding switches), the output layout
+(script, `--esm`, `--out-dir` chunks, `compile --out-dir`), the source map
 output and, once the caller has it, a fingerprint of the module plan: which
 chunk holds the namespace and what it imports, which depends on the whole
 program's lazy roots rather than on the namespace's inputs. The front-end
@@ -656,16 +709,16 @@ light-cljs-328's numbers exist), those sections go beside the front-end
 artifact under `emission_key`, computed after the chunk plan with
 `EmissionOptions::modules` set to the digest of the chunk holding the
 namespace and its imports; the manifest field stays the front-end
-artifact's zeros. The placement of every `--compile` option is checked by
+artifact's zeros. The placement of every `compile` option is checked by
 `tests/compiler/cache_modes.rs` (see "Validation and performance gates"),
 and none had to move:
 
 - **Emission only, all hits:** `--optimize`, `--esm`, `--out-dir`,
-  `--define`, `--pseudo-names`, `--source-map`, `--source-map-inline` and
+  `--define`, `--pseudo-names`, `--runtime-key` (light-cljs-1018), `--source-map`, `--source-map-inline` and
   `--source-map-include-sources`. A define replaces a `goog-define` during
   application preparation, after analysis, and macros never see it.
 - **Front-end key, a miss:** `--elide-asserts` (assertions) and
-  `--reloadable`, which turns on the warning mode (`AnalysisOptions`).
+  `compile --out-dir`, which turns on the warning mode (`AnalysisOptions`).
 
 *As built (light-cljs-418), whole outputs:* per-namespace emitted
 sections cannot serve advanced output, which is optimized over the whole
@@ -718,8 +771,176 @@ artifact with its real keys. Penpot's numbers are in
   (bundles, macro metadata and the namespace inventory), as the
   `:declarations` and `:namespaces` broad views of `light.build` will
   fingerprint them. It could also record the bundles a macro actually
-  demanded. That is light-cljs-347, deferred until light-cljs-328 measures
-  hit rates.
+  demanded. *Settled by light-cljs-347:* the key takes the declaration
+  view ("View" above); recording what each macro read (remedy C) is not
+  built.
+- **The compile-time namespace registry follows evaluation, not source
+  order** (found by light-cljs-347). `all-ns` and `find-ns` at compile time
+  list the namespaces the engine registered, which come with the reader
+  tables of each unit or macro it evaluated (as of that unit's
+  definition): a macro defined before an earlier namespace does not list
+  it unless something defined after it ran. So which namespaces a source
+  macro lists depends on which units ran before it, and a hit runs none of
+  its namespace's macro calls. The declaration chain keys every earlier
+  namespace's name and whether it ran a source macro, which bounds the
+  registry from above, but a mixed build may still list fewer namespaces
+  than an uncached one; no test shows whether it does.
+  *Settled by light-cljs-1004:* it did, at the parent commit too (`user`
+  missing with `early` a hit listed `cljs.core cljs.user mac user` where the
+  uncached build listed `early` as well). The registry keeps its semantics,
+  which docs/compiler.md describes ("Namespace reflection and
+  reading"); what changed is that a hit adds what its analysis added. The
+  compile-time runtime logs each namespace it adds to the registry while
+  artifacts are captured (a `createNs` hook, build.rs), marked as a
+  registration's or another addition, and each artifact records its
+  namespace's log, deferred units included
+  (`NamespaceArtifact::registry`). Installing the artifact adds them in
+  order, unlogged; before one a registration added, it adds the program's
+  earlier namespaces the registry may lack, as the registration adds every
+  namespace of its program it lacks in program order, so the order holds
+  when an earlier namespace no longer adds one itself. A unit's additions
+  are logged where the coordinator charges it, whichever engine analyzed it,
+  so the artifact is the same at every `--jobs`; a pool worker's registry
+  is its own, so with worker engines the coordinator's gains none of them.
+  *Settled by light-cljs-1005:* each unit entry records the rule that
+  places the unit, which its registration decides at every `--jobs`
+  (`RegistryEntry::unit`, `UnitDispatch`, schema version 14): a
+  definition's, which a pool with engines takes; a declaration bundle's,
+  which it takes with more than one engine worker; and a `:test`
+  definition's and its `:test` form's, which stay on the coordinator.
+  Installing adds an entry where the build's coordinator analyzes such a
+  unit (`CompilationSession::pools`, `pools_bundle`), so with worker
+  engines it still adds a `:test` definition's, and a bundle's with one
+  engine worker.
+  *Settled by light-cljs-1006:* a namespace a worker's unit added and a
+  coordinator-kept unit or a top-level call then adds again is recorded for
+  both. Placements are ranked by how often the coordinator analyzes them
+  (a definition's unit, then a bundle, then a coordinator-kept unit or the
+  namespace's own analysis, `placement_rank`), and the log keeps a
+  namespace's first entry of each rank above every earlier one. With one
+  job the registry already has the namespace, so the runtime marks a
+  namespace that only placeable units added (`pooled`, build.rs) and logs
+  its later touches as well, until a placement the coordinator always
+  runs touches it; installing marks the namespaces it adds the same way.
+  So the artifacts stay byte-identical across `--jobs` here too, and each
+  configuration installs the entries of the placements its coordinator
+  analyzes.
+
+  The declaration chain invalidates a macro caller when earlier namespaces
+  change, but the macro declaration itself can still hit. Each artifact
+  that declares macros records a registration through its own namespace,
+  even if that namespace already existed and the runtime logged no new
+  names. This lets replay include newly earlier namespaces. Installation
+  resolves registration entries against the current program through the
+  installing namespace and drops names outside that prefix. It does this
+  before buffering entries for a deferred pool start because later
+  namespaces may be present by the time replay runs. Explicit `create-ns`
+  calls can add names outside the program, so their entries survive this
+  check. No additional cache key input is needed.
+  `tests/cache_matrix.rs`
+  (`declaration_view_preserves_namespace_inventory_on_mixed_hits`,
+  `installed_registrations_keep_the_registry_order`,
+  `installed_registrations_ignore_removed_or_later_namespaces`,
+  `cached_macro_in_preloaded_namespace_registers_new_predecessors`,
+  `cached_macro_registers_its_namespace_after_create_ns_is_removed`,
+  `unit_registry_additions_install_where_the_unit_ran`,
+  `registry_additions_publish_the_same_artifacts_at_every_jobs`,
+  `coordinator_unit_repeats_a_worker_unit_registry_addition`,
+  `top_level_call_repeats_a_worker_unit_registry_addition`) checks the
+  clean build, the warm build with every namespace a hit and a one-file
+  edit against the uncached build at `--jobs 1` and 4, with and without
+  worker engines, and the artifacts' bytes at one job and with worker
+  engines.
+
+#### A narrower view for source-macro users (proposal, light-cljs-1000)
+
+*Measured* ([benchmarks/generated-shadow-vs-light.md](../benchmarks/generated-shadow-vs-light.md),
+"Why a one-file edit rebuilds slower than a clean build"): on the generated
+400k projects an unused `defn` appended to a leaf worker recompiles 587 of
+1,134 namespaces (plain) and 2,127 of 6,092 (re-frame shape), 504 and 1,550
+of them for "earlier namespaces changed", and the rebuild takes 19.5 s and
+30.8 s against clean builds of 14.8 s and 18.8 s. A probe binary whose view
+left out the earlier-namespace chain recompiled 3 and 4 namespaces, the edited
+leaf and its reverse require closure, in 6.7 s and 11.7 s with the same
+output. That difference, 13 s and 19 s, is what the coarse fallback costs on
+this edit.
+
+*What the fallback protects against.* A source macro sees three things that
+no edge attributes (the audit above):
+
+1. every declaration bundle registered so far, by any namespace: protocols,
+   types, extensions, multimethods, including a namespace's first one, which a
+   compile-time `satisfies?`, protocol call or multimethod dispatch reads;
+2. every loaded JavaScript macro's metadata and generation, in `&env`'s
+   `:light-cljs/macros`, which `MacroHost` builds from the whole compilation's
+   macro table, not the expanding namespace's requires;
+3. the namespace inventory of `all-ns`, `find-ns` and `the-ns`.
+
+*Remedies*, each a change to the dependency model, so none is built:
+
+- **A. Declaration-view fingerprint (light-cljs-347 revived).** A coarse
+  namespace's view digests what 1 to 3 contain before it (each bundle's
+  registration in order, each macro's name, metadata and generation, the
+  inventory's names and source identities) instead of every earlier
+  namespace's key, kept as a running chain so that it costs one hash per
+  registration. Exact edges keep covering what the namespace requires.
+  *Saves:* for an edit that registers nothing (a function body, a new `defn`,
+  a constant) the measured bound above, 13 s and 19 s at 400k; an edit that
+  adds or changes a protocol, type, extension, multimethod or macro still
+  recompiles every later source-macro user. *Risks:* the audit must be
+  complete, since a fingerprint that leaves out something a macro can see
+  gives a stale hit; the list above is the audit's, and the fingerprint is
+  only as good as it. No language change, so it holds in both builds.
+  *Tests:* per category, a `cache_matrix` case where the old view missed
+  needlessly (a body edit in an unrequired earlier namespace now hits) and one
+  where a real observation is still caught (a first extension added to an
+  unrequired namespace that a later macro dispatches on, changed macro
+  metadata read through `&env`, a namespace added to `all-ns`), each against
+  the uncached build as oracle, at `--jobs 1` and 4.
+- **B. Require-closure view.** A coarse namespace's view covers its require
+  closure only, which the exact edges already key. *Saves:* the same bound,
+  and also for edits that add declarations outside the closure. *Risks:*
+  sound only where the rule holds for all three views: the V8 build would
+  need light-cljs-446's visibility (a language change in the shipping build,
+  agreed in principle by the user on 2026-10-23 but whose output differences
+  must be reported first) plus a closure-filtered `&env` macro map in both
+  builds. *Tests:* light-cljs-446's `closure_visibility` suite, plus the
+  matrix cases of A showing that an unrequired namespace's change neither
+  changes the output nor misses.
+- **C. Record what each macro run read.** The macro host records the bundles
+  a dispatch consulted, the `&env` macro entries read (a lazily built map) and
+  inventory calls, as observed edges; only an enumeration (`all-ns`, walking
+  the whole `&env` map) stays coarse. *Saves:* most, including declaration
+  edits elsewhere. *Risks:* every read path in the V8 bridge and the
+  compile-time runtime must record; a missed one is a stale hit, and the
+  instrumentation costs time on every macro call. *Tests:* A's matrix plus a
+  test per recorded read path.
+
+A is the smallest sound step and does not depend on the language rule; B
+follows if the V8 build adopts the require-closure rule anyway; C only if
+declaration edits turn out to be common. The decision is the user's.
+
+*As built (light-cljs-1000), keeping the model:* a manifest no longer lists
+the coarse edges by name; the `coarse` flag stands for them and a lookup adds
+them back (`EdgeKinds::stored`, `ManifestPrefix::push_stored`). At re-frame
+400k that halves the bytes a rebuild after a one-file edit writes (182 to
+93 MB); at 800k it cuts them from 560 to 205 MB and the rebuild from 75 to
+84 s to 66 to 69 s.
+
+*As built (light-cljs-347), remedy A, approved by the user on 2026-11-14:*
+the coarse view is the declaration chain ("View" under "Conservative keys
+and invalidation"). Two refinements over the proposal, both found by
+reading what a macro can reach rather than the audit list: a bundle's
+registration alone is not enough, since a dispatch runs its methods, which
+call the namespace's earlier Vars and its dependencies, so a namespace
+that registered one adds a declaration key (its key with the text cut
+after its last bundle) rather than the registration data; and a code read
+with `*ns*` bound to a namespace sees its reader context and which Vars
+shadow core names or refers, so those are in every namespace's interface.
+The same leaf edit as above now recompiles 3 and 4 namespaces at 400k, in
+6.4 s and 8.5 s, and Penpot's leaf edit 2 instead of 153
+([benchmarks/generated-shadow-vs-light.md](../benchmarks/generated-shadow-vs-light.md),
+[benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md)).
 
 ## Binary artifacts
 
@@ -993,6 +1214,23 @@ all and sorts the compilation's warnings when the bodies' charges pass, or
 the first `UnitCharge::warnings` of them, unsorted as an analyzed drain
 point leaves them, when a charge fails. `SCHEMA_VERSION` 9.
 
+*As built (light-cljs-1189), `.lcljs` and two-file artifacts:* the header's
+identity byte now carries the primary file's `SourceExtension` (`.cljs`,
+`.cljc`, or `.lcljs`), whether reader conditionals were selected, and whether a
+compile-time `.cljc` half is present along with its extension; for two-file
+namespaces only, the manifest appends the compile-time half's path and byte
+length (one-file namespaces add zero bytes). Each IR expression packs
+`Expr::compile_half` into its context byte and each warning packs
+`Warning::compile_half` into its source varint, restoring per-form file
+identity for source maps, `--size-report`, warnings, lazy-target errors, and
+macro definition sites on cache hits without growing one-file artifacts.
+`DeclarationView::prefix` covers the compile-time half's text as well as the
+runtime half's prefix, and `cache_key::revalidate_with_compile_half` checks
+both halves before publishing. Any edit to a `.cljc` compile-time half
+invalidates the namespace and all its compilation dependents (the declaration
+prefix hashes the whole compile half), the same conservative rule a single-file
+namespace body edit follows. `SCHEMA_VERSION` 16.
+
 The decoder reads only its own `SCHEMA_VERSION`; there is no migration,
 since artifacts are disposable. Any change to the bytes written bumps it.
 That includes a field added to an artifact type, which does not compile
@@ -1246,9 +1484,16 @@ This is compiler-owned accounting, not an execution-effect log.
   already holds too, for the same reason. Measuring costs those calls
   and a datum count per expansion, done only while capturing, with the
   environment's large shared entries counted once by identity. A bootstrap
-  macro whose unused environment was elided under half the remaining
-  budget counts twice the environment's nodes, the budget elision needed:
-  with less, the environment is converted instead, which can cost more. Compiler data readers convert their input and result under
+  macro whose unused environment was elided, or a source macro whose
+  environment was projected to its read keys (`reader_view`, light-cljs-1102),
+  under half the remaining budget counts twice the full environment's nodes
+  (including `declared_elsewhere`), the budget elision needed: with less, the
+  whole environment is converted instead, which can cost more. Per-isolate
+  measurement caches (`takeEncodePeak` handle, bounded 16-entry LRU
+  environment-size cache, and lazy capture flags) persist in `WorkCache`
+  across per-unit `WorkMarks` resets, and worker/coordinator unit capture
+  enables `gensymLog` once per isolate and gates `takeNamespaces` on actual
+  macro-engine entry. Compiler data readers convert their input and result under
   the whole node limit, not what is left of it, so the largest of those
   conversions is recorded apart, as the conversion peak, and must fit the
   limit itself. A measurement that cannot be read leaves the namespace
@@ -1291,7 +1536,7 @@ executed macro counts, and validation/decode/write costs. The cache-disabled fre
 build is a supported debugging and comparison path.
 
 *As built (light-cljs-321), the store:* `src/artifact_store.rs`, which
-`--compile` uses from light-cljs-322.
+`compile` uses from light-cljs-322.
 
 - **Layout.** A cache directory holds `v1/`, the store format version, so a
   compiler with another layout ignores it rather than misreading it. In it
@@ -1326,6 +1571,98 @@ build is a supported debugging and comparison path.
   Nothing is synced to disk: after a crash a file can at worst fail its
   hash, a miss that the next publish replaces, and on macOS a sync is a
   full flush per file, two per namespace.
+
+  *As built (light-cljs-1104, light-cljs-1107):* publication splits into
+  lock-free staging (`Store::stage` / `Store::prepare_encoded` +
+  `Store::write_staged`) and batched locking commits (`Store::commit_batch` /
+  `Store::commit_batch_with_cpu`, 64 staged artifacts per lock acquisition and
+  on flush, deduplicating object renames, coalescing index rewrites per
+  namespace, and preparing each index temporary file before renaming that
+  namespace's objects so index write failures leave no new orphans). When
+  `--jobs > 1`, `CompileCache` dispatches all CPU-bound publish work
+  (revalidation for `FileSourceProvider` via
+  `SourceProvider::owned_concurrent`, artifact encoding/SHA-256 hashing, and
+  commit-side index decoding/encoding/hashing) onto the compilation session's
+  existing `UnitPool` worker slots (or inline on the coordinator slot under
+  backpressure or flush) via a `Send + Sync` `PoolTaskSubmitter`, keeping CPU
+  work within `--jobs N` while preserving `CompileCache: Send`. Blocking
+  temporary-file writes, store locking, and renames stay on the single
+  background I/O committer thread behind bounded queues (`(slots * 2).min(16)`
+  in-flight jobs, 32 MiB conservative staging working-set cap including
+  deferred `bodies`, plus bounded pending-commit count and bytes; oversized
+  artifacts drain background work and stage inline), ordering outcomes by
+  submission sequence; `flush_publishes` drains before `finish`, `take_counts`,
+  and `into_output`, and `Slots::ONE` stages inline with batched commits and no
+  background threads. In `cache_key::revalidate`, required-namespace lookups use
+  metadata-only `SourceProvider::revalidate_locate_traced` backed by
+  `FileSourceProvider`'s verified read stamp (falling back to a UTF-8 read if
+  metadata changed or was unverified), `src/sha256.rs::compress` uses a safe
+  16-word rolling message schedule with 8-round unrolled blocks, and
+  `artifact_codec::Interner` uses a contiguous UTF-16 pool with an
+  open-addressed table and an ASCII fast path.
+
+  *As built (light-cljs-1103):* cache keying is decoupled from the per-namespace
+  settling stall. `ObservationLog` indexes observations per `source_index` so
+  each namespace's deferred observations are taken cleanly in canonical order at
+  `merge_namespace` (via `PendingPublication::Unkeyed`), while `CompileCache::has_candidates`
+  gates a miss->hit soundness barrier that calls `settle_pending` (skipping
+  `macro_free` units) and keys earlier unkeyed captures only before a namespace
+  with snapshot candidates is looked up. `ParallelTopLevel` is enabled during
+  artifact capture (skipping speculation on namespaces with snapshot candidates),
+  relocating overlay `view_globals` against canonical `start.globals`, recording
+  overlay namespace registry entries with `unit: None`, and deferring
+  `Unit::emitted` marks to canonical unit charge time so `--jobs 8` and
+  `--jobs 1` publish compatible artifacts.
+
+  *As built (light-cljs-1105):* warm and incremental cache lookup, verification,
+  and decode are parallelized through `src/scheduler.rs` (`scheduler::map` for
+  snapshots, a persistent `scheduler::MapPool` before `UnitPool` starts, and
+  `PoolTaskSubmitter::submit_plain` with coordinator help once `UnitPool` is
+  active so total CPU slots stay within `--jobs`), and redundant hashing,
+  validation, cloning, and startup work are removed:
+  - `Store::snapshot_all_with_slots` reads and verifies `index/` files and
+    checks referenced `objects/` existence and byte sizes across `slots` in
+    deterministic filename order, recording `SnapshotHealth`
+    (`max_per_namespace`, `total_bytes`, `saw_unhealthy`). `CompileCache::finish`
+    skips `Store::trim` when nothing was published, no damaged artifact was
+    observed, the snapshot is already healthy and within retention, and no
+    staging lease has expired (`Store::has_expired_staging_leases`).
+  - `CompileCache::lookup_batched` prefetches consecutive candidate-bearing
+    namespaces in a bounded sliding window (up to 64 namespaces, 3 MiB of
+    selected-candidate encoded bytes, and a shared 24 MiB decoded-byte budget
+    for multi-artifact batches; an oversized candidate runs alone under its
+    per-artifact `DecodeLimits`): Stage A reads uncovered newest-candidate
+    manifest prefixes and computes `source` digests (plus speculative concurrent
+    `inputs_unchanged`) in parallel, counting every completed prefix read once
+    on arrival and retaining entries in bounded lookahead; Stage B walks
+    `NamespaceKeys` serially in topological order via `next_stored` /
+    `append_stored` (rechecking external resources fresh at `offset == 0`,
+    charging each selected `Reading::length()` before Stage C admission, and
+    leaving unread lookahead entries intact on miss, bypass, or budget split);
+    Stage C runs `Reading::finish` (full-file SHA-256 verification) and
+    `artifact_codec::decode_verified_with_budget` (skipping redundant
+    per-section digests and using fused `NamespaceArtifact::validate_with_depth`)
+    in parallel, counting every completed body read once on arrival, dropping
+    raw bytes on workers (or releasing decoded allocations of any hits after
+    the first shared-budget deferment back to verified bytes so the deferred
+    artifact decodes alone in Stage D with no later decoded hits resident);
+    Stage D confirms speculative resource inputs fresh at the namespace's
+    actual frontier and installs decoded artifacts serially via consuming
+    `artifact_install::install_validated` (checking cancellation before
+    resolution) and `install_bodies`, `NamespaceArtifact::into_bodies_only`,
+    borrowed `NameIndex::get_str`, unchanged `reader_contexts` sharing in
+    `Installer::prepared`, `Arena::spill_flat_tail` (with pairwise balanced
+    rebuilding in `Arena::freeze`), and implicit coarse edges in
+    `ManifestPrefix`, revalidating and reusing later prefetched hits after a
+    mid-window read/decode error or refusal whenever their keys and resources
+    still match.
+  - `compiler.rs` starts the unit pool, V8 bootstrap, and `ParallelTopLevel`
+    lazily on the first actual cache miss (shutting down any pre-pool `MapPool`
+    first, wiring `PoolTaskSubmitter` into `CompileCache`, buffering
+    namespace-registry updates in `InstallIndex::set_defer_registry` until
+    `start_pool` runs, and replaying installed indices into
+    `ParallelTopLevel::note_published` before `extend_graph`), so 100% warm
+    cache builds run with zero V8 bootstrap (`trace.engine.entries == 0`).
 - **Failure.** The first failed write (a read-only directory, a full disk)
   prints one `warning:` line and turns writing off for the store's
   lifetime. A failed write leaves at most a temporary file, so what the
@@ -1354,22 +1691,23 @@ build is a supported debugging and comparison path.
 
 ## Development sessions and engine boundaries
 
-Start with persistent reuse for native entry compilation. Existing running
-sessions already retain compiler state; cache integration must preserve their
-reload rules and use the same declared dependency and policy information.
-Invalidate always-compile sets before consulting retained output. Ordinary
-disk bypass, including the cache-blocker set, leaves otherwise valid
-in-memory output usable.
+Clean builds and development sessions use V8 for macros. Their cache keys
+distinguish clean compilation from interactive compilation. Watch startup
+with caching enabled compiles once in the session's macro host and installs
+matching artifacts without re-running their macro expansions. With
+`--no-cache`, watch runs the startup build first and then loads the program
+into the session. Each watch step uses the retained program and macro host.
+Steps neither read nor write artifacts. Registering cached definitions installs
+declarations and lazy helpers without transferring live engine handles or
+mutated roots.
 
-The current [watch startup](../src/dev_watch.rs) compiles a clean build, writes
-output, then loads the entry again into `DevSession`. Measure this separately and
-evaluate a common startup compilation path. It is useful work, but not a
-prerequisite for the binary cache.
+The following startup measurements and rollout notes describe earlier
+implementations. QuickJS was removed from light-cljs.
 
 *As built (light-cljs-326):* measured, and the startup path is kept
 ([benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md), "Watch
 startup"; `bb benchmarks/watch_startup.bb`). Penpot does not start under
-`--watch`, which takes no `--macro-*` flags (light-cljs-349), so the large
+`watch`, which takes no `--macro-*` flags (light-cljs-349), so the large
 fixture is a generated 301-namespace program at the watch's 1,024-expansion
 limit. There the session load is 89% of a 4.55 s startup and grows
 quadratically, while the V8 build analyzes, emits and writes in under 0.5 s.
@@ -1387,13 +1725,13 @@ work, which validates first edits after the install, and a seeded session
 should reuse that installation. The quadratic session load itself, per-form
 copies of the whole retained program, is light-cljs-348.
 
-*As built (light-cljs-327):* with `--cache-dir`, `--watch` takes the seeded
+*As built (light-cljs-327):* with `--cache-dir`, `watch` takes the seeded
 path, and only with it: without the flag the startup is unchanged, a V8
 build and then the session's own load. `DevSession::compile_entry` runs the
 startup build once in the session's macro host, whose engine is QuickJS, with
-the same `CompileCache` lookup, keys and policy as `--compile` (the key's
+the same `CompileCache` lookup, keys and policy as `compile` (the key's
 compiler component names the engine, so these artifacts are not a V8
-`--compile`'s). An installed namespace's declarations, Var bindings and
+`compile`'s). An installed namespace's declarations, Var bindings and
 macros (with their generations) go to that host, and its compile-time units
 to that host's compilation session, prepared, to run in the session's
 engine when an expansion demands them: no catalog crosses engines. The
@@ -1438,33 +1776,24 @@ with `--no-cache`). Numbers are in
 [benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md), "Watch
 startup from the cache".
 
-*As built (light-cljs-349):* `--watch` takes the `--macro-*` limit flags of
-`--compile`, which reach the V8 startup build's host and the session's
+*As built (light-cljs-349):* `watch` takes the `--macro-*` limit flags of
+`compile`, which reach the V8 startup build's host and the session's
 (`EvalOptions::compiler` and `engine`), so the cache-seeded startup build,
 the session's own load (one operation) and each namespace a step compiles
 again (one operation each) run under them, and
-the logical limits enter the key as they do for `--compile`. The watch's
-hosts also take `--compile`'s `opaque_packages`: a macro whose expansion
+the logical limits enter the key as they do for `compile`. The watch's
+hosts also take `compile`'s `opaque_packages`: a macro whose expansion
 demands an initializer that reads a JavaScript package (an extension of a
 type a package builds, as `cognitect.transit` has) used to stop the watch,
-where `--compile` gives it a stub. Penpot `app.main` still does not start:
+where `compile` gives it a stub. Penpot `app.main` still does not start:
 in warning mode a macro cannot call a definition later in its own file
 (`cuerdas.core/repeat`, light-cljs-360), and the session reports an
-unprovided `goog.*` require as a missing namespace where `--compile` takes
+unprovided `goog.*` require as a missing namespace where `compile` takes
 it as a host namespace (`goog.string.format`, light-cljs-361). With both
-worked around in an uncommitted overlay, `--watch --cache-dir` starts on
+worked around in an uncommitted overlay, `watch --cache-dir` starts on
 Penpot: numbers in
 [benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md), "Macro
 limits under watch".
-
-Native clean compilation uses V8 and the interactive session currently uses
-QuickJS. Registering cached definitions in a new evaluator does not transfer
-mutated roots or live function handles. Initial session loading may skip cached
-expansions under the cache contract, but must install compatible declarations,
-source contexts, lazy helpers, and session registrations for future edits.
-Validate first edits and opt-out behavior explicitly; do not simply attach the
-clean-build catalog to another engine. Engine heap migration and application-state
-persistence remain out of scope.
 
 ## Implementation sequence
 
@@ -1473,8 +1802,8 @@ persistence remain out of scope.
    rules. Add contract tests for skipped macro calls and the controls that force
    them to execute. Instrument cold build phases and macro counts.
 
-   *As built (light-cljs-310):* `--stats` (with `--compile --entry`,
-   `--reloadable` and `--watch`'s startup build) prints the report of
+   *As built (light-cljs-310):* `--stats` (with `compile`, `release`
+   and `watch`'s startup build) prints the report of
    `light_cljs::compile_stats::CompileStats` to stderr, and
    `compiler::analyze_namespace_entry_with_stats` returns the same struct to
    Rust callers. The report is a `light-cljs-stats 1` line, one `key value`
@@ -1484,7 +1813,7 @@ persistence remain out of scope.
    deferred units a macro demands while they run), `time.deferred-units-ms`
    (each namespace's drain before its analysis returns, the capture boundary),
    `time.prepare-application-ms`, `time.emission-ms` and `time.write-ms`, with
-   `time.wall-ms` and, for `--watch`, `time.session-load-ms`. A macro call is
+   `time.wall-ms` and, for `watch`, `time.session-load-ms`. A macro call is
    one expansion the `--macro-expansions` limit counts (native, bootstrap and
    source macros alike), attributed to the namespace whose analysis ran it;
    `defmacro` and `defn` forms are themselves calls. `macro-nodes.peak` is the
@@ -1513,7 +1842,7 @@ persistence remain out of scope.
    nothing for it. `NamespaceArtifact::describe` prints the sections and
    `validate` checks that every reference stays inside them. The sections
    and how they relocate are under "Binary artifacts" below. Until the
-   store exists, `LIGHT_CLJS_CAPTURE_ARTIFACTS=1` makes `--compile --entry`
+   store exists, `LIGHT_CLJS_CAPTURE_ARTIFACTS=1` makes `compile --entry`
    capture each namespace and drop its artifact, as a writing store would,
    and `=keep` keeps every artifact until the process exits. With `--stats`
    the report adds `cache.capture.namespaces`, `cache.capture.skipped`,
@@ -1557,7 +1886,7 @@ persistence remain out of scope.
 
    *As built (light-cljs-328), enabling it by default:* the Penpot benchmark
    ("Validation and performance gates") met every gate, and the cache is on
-   by default for `--compile --entry`, `--reloadable` and `--watch`, as the
+   by default for `compile`, `release` and `watch`, as the
    CLI bullet of "Settled decisions" describes.
 
    *As built (light-cljs-320), the byte format:* manifests, bounded decoding
@@ -1576,9 +1905,9 @@ persistence remain out of scope.
    keys and invalidation". The capture modes report `cache.keys.*`,
    `cache.keys-ms` and `cache.revalidate-ms`.
 
-   *As built (light-cljs-322), `--compile` integration:* `--cache-dir DIR`
-   and the repeatable `--cache-blocker NS` with `--compile --entry`
-   (`--reloadable`, `--esm` and `--out-dir` too), and
+   *As built (light-cljs-322), `compile` integration:* `--cache-dir DIR`
+   and the repeatable `--cache-blocker NS` with `compile --entry`
+   (`compile --out-dir`, `--esm` and `--out-dir` too), and
    `compiler::analyze_namespace_entry_cached` for embedders, run the
    compilation with `src/compile_cache.rs` as its `EntryRecorders::cache`.
    It reads every index of the directory into one `Snapshot` and reserves
@@ -1600,15 +1929,21 @@ persistence remain out of scope.
      namespace compiles goes to the later namespaces it reaches, not back
      to earlier consumers of the helper. `LAZY` edges are left out.
    - **Lookup.** A `--cache-blocker` is not looked up. Otherwise each
-     candidate, newest first, is read (size and content hash), its manifest
-     decoded, and the key it would have now computed from the current
+     candidate, newest first, is checked against its size and only its
+     header and manifest are read and decoded (the manifest's own hash
+     and the sections' layout against the file's size), and the key it
+     would have now computed from the current
      loader, the current keys of earlier namespaces and its stored edges,
      inputs and absent names; it must equal the key it was published
      under, and its resources must read as recorded
      (`cache_key::inputs_unchanged`). Since a match means the stored edges
      are the namespace's own, the policy is then checked on them: a
-     dependency a propagated bypass reaches makes it a bypass. The matching
-     candidate is decoded, installed and dropped. The manifest now stores
+     dependency a propagated bypass reaches makes it a bypass. Only the
+     matching candidate is read whole and checked against its content hash
+     (light-cljs-1003: a stale candidate costs its manifest, not a read and
+     hash of the whole artifact); one that fails it is a miss and never
+     installed. The matching candidate is then decoded, installed and
+     dropped. The manifest now stores
      the absent names the view covers (`ManifestFields::absent`,
      `SCHEMA_VERSION` 6).
    - **Miss.** Otherwise the namespace is analyzed and captured, keyed,
@@ -1617,43 +1952,6 @@ persistence remain out of scope.
      The miss reason is the newest candidate's first failure: a key
      component (`source`, `dependencies`, ...) or `no-artifact`, `index`,
      `unreadable`, `undecodable` or `refused` (installation refused it).
-     On the Pants build, `core-write` names the core function the build
-     may write: the build then looks nothing up, since cached macro code
-     may call that function directly, and publishes nothing, since an
-     identical rebuild would not look it up either (light-cljs-571). The
-     build finds writes by spelling, in every source before analysis, in
-     the forms the reader reads: the branch of a reader conditional it
-     selects (`:cljs`, else `:default`), never another branch, nor a `#_`
-     form unless it holds a splicing reader conditional, whose tail the
-     reader may keep (light-cljs-587); renames in top-level namespace
-     directives, `(refer-clojure :rename ...)`, count. A write is a
-     `set!`, `binding`, `with-redefs` or `js*` hole whose place names the
-     function, or an `aset` or `unchecked-set` whose receiver does, in a
-     list or `#(...)`, under metadata, quote or a property access (`.-x`,
-     `.`, `..`, `aget`). A `set!`, `aset` or `unchecked-set` that is the
-     first step of `->` also reads the thread's first operand as its place,
-     since `(-> f (aset "k" v))` is `(aset f "k" v)`, and so does one in
-     `doto`, unless that operand is `(js-obj)`. When the spelling cannot
-     show that a place names no core function, every core function counts
-     as written: an
-     unquoted place or binding vector; a call as a place or receiver, which
-     a macro could expand to a core function's name, unless no macro can
-     make it (a JavaScript or method call, `new`, a constructor) or it fills
-     a `js*` hole, which the analyzer's index never reads; one of
-     those three mutation operators as a later step of `->`, or without its
-     place operand outside `->` and `doto`; a binding form that is not a
-     vector; a tagged literal other than `#js`, `#inst`, `#uuid` or
-     `#queue`; and a mutation operator used as a value (`set!`, `binding`
-     or `with-redefs` anywhere, `aset` or `unchecked-set` under a quote,
-     where a macro may build a write with it as in `(list 'aset o k v)`).
-     Two writes do not count, as in the analyzer's index of resolved
-     writes: one through a receiver such a call computes, `(set! (.-x (.m
-     o)) v)` or `(aset (js/f) k v)`, which leaves unchanged which core
-     functions macro code calls directly, in a build with the cache or one
-     without, so both prepare the same code and emit the same output; and
-     `aset` called as a function value, `(apply aset o [k v])`, which the
-     Pants build's macro runtime does not provide yet (light-cljs-586).
-     Dynamic Vars never count. The V8 build runs no such scan.
    - **Policy.** As `cache_policy::evaluate`, in one forward pass: every
      edge points to an earlier namespace. `^:light-cljs/no-cache` covers
      only its namespace, whose consumers still hit while its key is the
@@ -1688,7 +1986,7 @@ persistence remain out of scope.
    memory fast path, and test subsequent edits. Address duplicate startup work
    independently of engine-state transfer.
 
-   *As built (light-cljs-325), watch invalidation:* `--watch`'s startup build
+   *As built (light-cljs-325), watch invalidation:* `watch`'s startup build
    records the `DependencyManifest`, and each step revises it with
    `DependencyManifest::revise`: the namespaces in the watch's load order, and
    for each namespace the session compiled again its requires as the session
@@ -1715,15 +2013,15 @@ persistence remain out of scope.
    revision is applied once per step, and at once after a compile that
    changes whether its namespace declares macros or adds namespaces, so
    those edges count in the same step; one that adds namespaces or changes a
-   `^:dev/always` mark evaluates the always-compile set again. `--watch`
+   `^:dev/always` mark evaluates the always-compile set again. `watch`
    accepts `--cache-blocker NS` for the evaluator's settings. Runtime-only requirers are not
    recompiled. Measured in [benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md),
    "Watch invalidation".
 
-   *As built (light-cljs-327), the session half:* `--watch --cache-dir DIR`
+   *As built (light-cljs-327), the session half:* `watch --cache-dir DIR`
    (with `--cache-blocker NS`) starts its session from one cached startup
    build in the session's engine, as "Development sessions and engine
-   boundaries" describes; `--reloadable` takes both flags since
+   boundaries" describes; `compile --out-dir` takes both flags since
    light-cljs-322.
 5. **Optimize measured costs.** Consider optional emitted-code sections, more
    precise invalidation, or compression only when end-to-end benchmarks justify
@@ -1759,7 +2057,7 @@ asserting that every cache hit reproduces a fresh compilation's effects.
 | Repeated builds and teardown | No unbounded growth from artifacts, bridge roots, or duplicate program tables |
 
 *As built (light-cljs-323), the contract matrix across processes:*
-`tests/cache_matrix.rs` runs each row below against `--compile --cache-dir`,
+`tests/cache_matrix.rs` runs each row below against `compile --entry --cache-dir`,
 one process per build: it populates the cache, changes one input, builds
 again, and asserts the `--stats` hits, misses and bypasses with their
 reasons, then the output bytes and their execution against a cache-off
@@ -1776,13 +2074,13 @@ cannot register, is a child process of the test binary through
 | Config change | `cache_matrix::config_change`: every namespace misses with `config changed`, even with no `b/config` read; the first configuration's artifacts hit again while retention keeps them |
 | Input read through a helper or a custom reader | `cache_matrix::input_read_through_a_helper_or_a_custom_reader`: both namespaces that use a helper's resource-read value miss for their input, including the one that reused it in memory during population; a reader's resource reaches the namespace it reads |
 | Macro or helper implementation edit | `cache_matrix::macro_or_helper_implementation_edit_with_an_unchanged_signature` |
-| New source, changed alias, reader metadata, `:namespaces` view | `cache_matrix::resolution_and_views`: a `.cljs` file in a later root shadowing a `.cljc` namespace, a macro provider's alias, the `:doc` of a Var a macro resolves, and a `b/depend-on! :namespaces` consumer when a namespace is added (a bypass, see below) |
+| New source, changed alias, reader metadata, `:namespaces` view | `cache_matrix::resolution_and_views`: a `.lcljs` file shadowing a `.cljs` namespace, a `.cljc` compile-time half appearing and disappearing beside a runtime half (invalidating the namespace and its dependents with warm reuse on unchanged builds), a macro provider's alias, the `:doc` of a Var a macro resolves, and a `b/depend-on! :namespaces` consumer when a namespace is added (a bypass, see below); `cache_matrix::two_file_cljc_function_edit_invalidates_cache`, `cache_matrix::two_file_cljc_macro_edit_invalidates_dependents`, `cache_matrix::two_file_resolution_transitions_and_code_split`, `cache_matrix::two_file_warm_parity_across_levels_and_jobs`, and `cache_matrix::previous_schema_version_artifact_is_rejected_and_rebuilt` |
 | Cache off versus always compile | `compiler_cache::policy_changes_with_an_existing_artifact`; watch: `dev_watch::an_always_namespace_recompiles_on_every_step` and its neighbours (light-cljs-325) |
 | Blocker policy changes with an existing artifact | `compiler_cache::policy_changes_with_an_existing_artifact`, `compiler_cache::counter_example_across_processes` |
 | Generated names and source-order generations | `cache_matrix::mixed_generated_names_and_source_order_generations`, and `cache_matrix::custom_reader_gensyms_across_processes` for a custom reader's gensyms, over `tests/compiler/cache_contract.rs` in process |
 | Lowered logical limits | `cache_matrix::lowered_limits` |
 | Corruption or concurrent writes | `compiler_cache::corrupted_artifact_is_a_miss_then_republished`, `compiler_cache::damaged_index_and_removed_require_report_their_first_reason`, `compiler_cache::two_concurrent_compiles_share_one_cache_directory`, `tests/artifact_store.rs` |
-| Cancellation | In process (`tests/compiler/cache_contract.rs`); no test cancels a decode through `--compile` |
+| Cancellation | In process (`tests/compiler/cache_contract.rs`); no test cancels a decode through `compile` |
 | Dev, ordinary output, advanced output, and lazy modules | light-cljs-324 |
 | Session startup followed by edits | light-cljs-325 to 327 |
 | Repeated builds and teardown | Store retention in `tests/artifact_store.rs`; sessions: light-cljs-325 to 327; on Penpot, `examples/cache_repeat.rs` and twenty watch steps (light-cljs-328, below) |
@@ -1815,10 +2113,10 @@ What the matrix pins rather than changes:
   compilation consumers, as `non-cacheable-input` (light-cljs-322): the
   inventory includes namespaces later in the build, which a lookup cannot
   know. It compiles on every build and sees an added namespace.
-- **The logical limits are in every key**, so lowering `--macro-expansions`
-  makes every namespace miss and analysis enforces the limit; an
-  artifact's recorded accounting is checked at installation as well, which
-  the in-process tests cover.
+- **The logical limits were in every key** until they were removed on
+  December 4, 2026: lowering `--macro-expansions`
+  made every namespace miss and analysis enforced the limit, and an
+  artifact's recorded accounting was checked at installation as well.
 
 *As built (light-cljs-324), the row "Dev, ordinary output, advanced
 output, and lazy modules":* `tests/compiler/cache_modes.rs` runs the binary
@@ -1837,7 +2135,7 @@ cache:
   source map flag, `--define` and `--pseudo-names`, and `--out-dir` chunks
   at every level, are all hits with no macro calls, publish nothing and
   leave the artifact files as they were.
-- `--elide-asserts` and the dev build (`--reloadable --out-dir`) miss every
+- `--elide-asserts` and the dev build (`compile --out-dir`) miss every
   namespace for its options, then hit what they published. A build that
   analyzes while the cache holds artifacts reserves every candidate's
   generated names first ("Generated names"). Until light-cljs-332 that
@@ -1856,12 +2154,11 @@ cache:
 - The modes name `--optimize none` where they mean it: the default level
   is `prepare`.
 
-The suite passes on the default and the QuickJS-only build. The
-single-file driver now reads values without the runtime's `inspect` when a
+The single-file driver reads values without the runtime's `inspect` when a
 `prepare` or `advanced` build keeps none.
 
-Run the full compiler/evaluator suites for default V8 and QuickJS-only builds,
-the Node execution workflows, and relevant playground checks as implementation
+Run the compiler and evaluator suites in the V8 build, the Node execution
+workflows, and relevant playground checks as implementation
 touches those paths. Large-project validation includes bundling and browser smoke
 tests; successful compilation alone does not establish application correctness.
 
@@ -1890,7 +2187,7 @@ master `c3f33ad`, quiet machine:
 | A new `--config` value | 26.85 s | 114.8% | 0.897 GB | 0 / 922 |
 | A new shadowing source file | 21.13 s | 90.4% | 0.934 GB | 433 / 489 |
 | `advanced`, warm | 4.04 s | 13.6% of 29.58 s | 0.955 GB | 922 / 0 |
-| `--watch` start, warm | 8.77 s | 5.6% of 157.7 s uncached | 0.673 GB | 922 / 0 |
+| `watch` start, warm | 8.77 s | 5.6% of 157.7 s uncached | 0.673 GB | 922 / 0 |
 
 The cache directory holds 112 MB for Penpot. Warm outputs are
 byte-identical to the cache-off build's. Every flip gate passes: populating
@@ -1906,7 +2203,7 @@ decisions").
 The row "Repeated builds and teardown": twenty warm builds in one process
 through `compiler::analyze_namespace_entry_cached`
 (`examples/cache_repeat.rs`) keep the same program tables and a flat
-physical footprint (65 to 75 MB after each); twenty `--watch` steps keep the
+physical footprint (65 to 75 MB after each); twenty `watch` steps keep the
 process's RSS within 0.5 MB; the store stays within its bound (three
 artifacts per namespace, at most 254 MB here, against 1 GiB). `ps` RSS of
 the repeated builds still rises, by about 25 MB a build, in malloc regions
@@ -1918,18 +2215,18 @@ what a build registers and must release
 artifact counts it from capture, decode or clone until it is dropped),
 JavaScript engines, V8 `Global` handles Rust holds into an isolate (a
 context, its services, cached namespace functions, the bridge's provenance
-template, a failed unit's exception; QuickJS keeps none), and bridge
+template, a failed unit's exception), and bridge
 payloads, the provenance data an engine's imported objects own. Each is one
 relaxed atomic add when made and when dropped; a Penpot cold build makes
 2.1 million payloads, and the cache-off cold build stays within its gates
 (+2.3% wall, +0.5% peak RSS against the parent, loaded machine).
-`--stats` prints them last among the `memory.*` lines, and `--watch --stats`
+`--stats` prints them last among the `memory.*` lines, and `watch --stats`
 after each step, once the session's engines have collected their garbage.
 `tests/cache_matrix.rs` `repeated_builds_and_teardown` builds a fixture ten
 times in one process through `analyze_namespace_entry_cached` (the first
 filling the cache, the others installing all five namespaces) and asserts
-every count is zero after each build, with V8 and with QuickJS;
-`examples/cache_repeat.rs` prints them after each Penpot build, all zero.
+every count is zero after each build. `examples/cache_repeat.rs` prints them
+after each Penpot build, all zero.
 `tests/dev_watch.rs` `repeated_steps_hold_bounded_engine_state_and_no_artifact`
 runs 45 macro-recompiling steps after a start from the cache: no artifact
 after any, the same engine and handles after each, and bridge payloads that
@@ -1938,7 +2235,7 @@ environment and 128 child slots, `form_bridge.rs`) is full after about 33
 steps, then stay flat (shrinking the slots to 8 and 16 flattens them after
 3 steps). Values an engine roots in its private `ValueId` registry live in
 the engine and go with it, so the process-wide counts cover them for builds
-through `engines`; for a session, `--watch --stats` also prints the session
+through `engines`; for a session, `watch --stats` also prints the session
 engine's `value-roots`, which that test asserts are the same, 47, after
 every step. A source macro's function is owned by its declarations: the
 last one dropped, in any frame or table layer, queues the function, and the
@@ -1991,132 +2288,3 @@ the bootstrap macros live as long as their engine, and a worker's
   "As built (light-cljs-380)"). "RSS flat" in the row means the physical
   footprint and the live counts; `ps` RSS on macOS settles after about 30
   warm Penpot builds, at a level the allocator chooses.
-
-## Pants build cache-suite compatibility
-
-On master `1b4195c0`, with Homebrew Rust/Cargo 1.99.1 on macOS arm64,
-`CARGO_BUILD_JOBS=4 cargo nextest run --locked --no-default-features --features
-bbp-macros --test compiler_cache --test cache_matrix -j 3 --no-fail-fast`
-reproduces eight failures (21 passed, eight failed, one ignored child entry).
-The first failure of each test is:
-
-| Test | First error | Classification |
-| --- | --- | --- |
-| `compiler_cache::persistent_inputs_invalidate_their_readers` | `light.build/resource is only available at compile time` from `inputs/inline` | Pants build gap: build object absent |
-| `compiler_cache::cached_optional_resource_absence_becoming_directory` | Printed `failed` instead of `absent` | Same gap, caught by the fixture's guard |
-| `cache_matrix::resource_change` | `light.build/resource is only available at compile time` from `inputs/inline` | Same gap |
-| `cache_matrix::input_read_through_a_helper_or_a_custom_reader` | Printed ` #0, #0` instead of `rows #1,rows #1` | Same gap: the helper's `exists?` guard skipped its read |
-| `cache_matrix::custom_reader_gensyms_across_processes` | Its `child` fails with `this light-cljs build embeds no QuickJS` at `app/a.cljs:1:19` | Pants build gap: explicit compiler readers required QuickJS |
-| `cache_matrix::timestamp_macro` | `RangeError: no host clock supplied (use Task::run_with)` | Pants build gap: clock not connected |
-| `cache_matrix::repeated_builds_and_teardown` | `LiveCounts { artifacts: 0, engines: 0, engine_handles: 0, bridge_payloads: 0 }` while the macro engine is alive | Harness observability gap: Pants runtime and bridge retention were not counted |
-| `cache_matrix::resolution_and_views` | `unsupported operation: native macro runtime Var reflection` from `reflect/doc-of` at `user.cljs:1:59` | Larger Pants build gap, tracked by **light-cljs-589** |
-
-None of these fixtures assumes behavior exclusive to the V8 build. The Pants
-build now installs the shared build object and serves string requests after
-parking its VM task, on the thread that owns the compiler callback. Initializer
-IDs accompany requests, so helper reads and their cached reuse carry the same
-external-input dependencies. Responses are charged to the shared heap and old
-mailboxes do not retain resource contents. Explicit named and fallback compiler
-readers execute native-form units, with definition identity and gensym counters
-kept consistent with the V8 build's reader heap. The real clock is supplied to
-Pants tasks, and runtime/provenance lifetimes enter the existing live counters.
-No expected values or assertions in the cache suites changed.
-
-`compiler_cache` passes all 19 tests (including the new four-thread resource test); `cache_matrix` passes 10 of its 11 parent
-tests, including its custom-reader child builds. The unchanged
-`resolution_and_views` still stops at Var reflection. Light-cljs-589 carries
-that exact source and failure, plus the namespace inventory case later in the
-same test. It must pass the complete test, including metadata-only edits and
-`all-ns`, without skipping rows. The resource and configuration contract suites
-are also reused directly by `bbp_macros`, so they run on the Pants build without
-requiring the compiler integration binary's QuickJS test dependencies.
-
-### Verification and V8 build comparison
-
-Verified on macOS arm64 with Homebrew Rust/Cargo 1.99.1, Node 26.12.1,
-`CARGO_BUILD_JOBS=4`, and ClojureScript source pin `a5e94c98`:
-
-- `cargo nextest run --locked --no-default-features --features bbp-macros,quickjs --lib --test bbp_macros -j 3 --no-fail-fast`, with `LIGHT_CLJS_STRESS_SEEDS=12`: **574 passed**, two existing ignored tests, on pre-rebase source `cbcddd5c`. After the Object selector and profiling/dependency-log rebases onto `61ace815`, all **396** affected combined library/resource/reader/Object/profiling checks pass on `b64d915d`, as do the **12** dependency-handoff engine tests. Unaffected full-run results are reused.
-- The final Pants cache suites pass **29 of 30**, with only `cache_matrix::resolution_and_views` failing as tracked by light-cljs-589. The new parallel-resource fixture gives both builds a 256 MiB macro budget, enough for four V8 isolates; its worker-use, output and invalidation assertions are unchanged.
-- Full V8 build nextest (`LIGHT_CLJS_V8_CACHE=require`, eight test processes): **2,135 of 2,136** cases pass after the exact new fixture rerun. After the final rebase, the library/CLI/cache subset passes **392 of 393** with the same `playground_crate_checks_for_wasm32` failure: the existing nested-worktree Cargo workspace-discovery error, independently reproduced on untouched source. Unaffected full-run results are reused after the test-budget correction and Pants execution/profiling changes; V8 output/reporting is covered by the final subset and release comparison.
-- Formatting, JavaScript syntax checking and strict V8 all-target Clippy pass. Strict combined Clippy retains eight existing engine-library diagnostics; all-target lint passes allowing only `deprecated`, `clippy::chunks_exact_to_as_chunks` and `clippy::byte_char_slices` after `-D warnings`. Pants library/binary lint passes with those same diagnostic categories isolated. Engine-free library/binary strict lint passes; all-target engine-free lint still cannot compile the existing evaluator-dependent benches/examples and ungated QuickJS integration tests, reproduced on master. The Pants-only compiler integration binary likewise fails to compile unchanged QuickJS-dependent tests. Its library run retains 23 failures whose names and normalized errors match the `1b4195c0` baseline (26 failures there, three fixed by this change); the combined run above passes all library tests.
-
-Fresh V8 release executables of master `61ace815` and production source
-`b64d915d` compile the same fixture generated with
-`bb benchmarks/generated-project/generate.bb target/g200k --seed 42 --lines 200k`
-(199,129 nonblank lines, 450 worker namespaces). After one warm-up per executable,
-five alternating master/branch pairs run `release bench --no-cache --jobs 1`.
-Peer load changes sharply during that series: master ranges from 8.67 to
-20.53 s and this change from 8.60 to 16.56 s (medians 9.89 and 10.51 s).
-Five further pairs, alternating which executable starts each pair, give:
-
-| V8 build | Median clean build, one thread | Range | Peak memory range |
-| --- | ---: | ---: | ---: |
-| Master | 8.07 s | 7.95–8.20 s | 1,065,025,536–1,112,686,592 bytes |
-| This change | 8.13 s | 8.06–8.21 s | 1,050,836,992–1,115,406,336 bytes |
-
-Load averages fall from about 35 to 12 over these measurements. The final
-median ratio is 1.007, with overlapping ranges; V8 build time is unchanged
-within this run's variation. Median CPU time is 8.76 s on master and 8.84 s
-with this change. Every measured and warm-up output is
-byte-identical: the 3,456,905-byte JavaScript has SHA-256
-`1a75bc87b26f312196671d4de9ed73110fc8aef077749fd8b6d5ce352bf4524e`, and
-the 12,049-byte chunk manifest has SHA-256
-`02523f07c6e3773d2f689bb59093464f0193c285543b8ed0fbd24bd1653c203f`.
-`node run-light.mjs 42 3` prints `484264`.
-
-### Reader compatibility follow-up
-
-The review fixes restore unscoped reader gensym reservations, reject JavaScript
-`undefined` recursively at the reader export boundary, and export finite Date
-results as instants through their intrinsic time values. Reader reservations
-and import memos remain private to their task, sharing the runtime's executable
-code, aggregate control and memory budget. A previously compiled namespace's
-symbols therefore do not change a reader's unscoped names.
-
-The three regressions in `bbp_macros` fail before their fixes and compare the
-Pants build with the QuickJS reference afterward:
-`native_reader_unscoped_gensyms_skip_input_symbols`,
-`native_compiler_readers_reject_undefined_results`, and
-`native_compiler_readers_export_dates_like_reference`. Coverage includes a
-namespace-warmed runtime, earlier generated spellings, lazy sequences, metadata,
-valid nil, Date constructors and unquoted `#inst`, invalid Dates, throwing
-getters, intrinsic branding and conversion limits. A Date-valued reader's emitted
-application is byte-identical to the QuickJS reference and prints `0` in Node.
-Two evaluator checks also
-cover literal payloads, including unqualified keyword object keys.
-
-Final production code `40cc92c0`, rebased onto `6d669e3d`, was checked with the
-same Mac/toolchain configuration above and `CARGO_BUILD_JOBS=4`:
-
-- The five focused regressions pass in both the Pants-only and combined
-  Pants/QuickJS configurations. The stronger namespace-warmed gensym check also
-  fails before reader-task isolation and passes afterward.
-- After the rebase, combined reader/resource/compiler checks pass **103/103**,
-  library/session/cache checks pass **121/121**, and the selected effect-lane
-  and pool scheduling tests pass **2/2** with one seed. These use three test
-  processes, or one for the scheduling tests.
-- The final Pants cache suites pass **31/32**, including master's added core-write
-  coverage; only `cache_matrix::resolution_and_views` fails, still tracked by
-  **light-cljs-589**. The final V8 cache/reader/namespace subset passes **130/130**,
-  including all **27** V8 cache cases, with eight test processes.
-- The earlier full combined library/`bbp_macros`/compiler run passes **1,810/1,811**;
-  its 12-seed effect-lane test hits nextest's 600-second timeout, then passes
-  alone with the same 12 seeds in **593.99 seconds**. The full V8 run passes
-  **2,135/2,136**, retaining the documented nested-worktree `wasm32` workspace
-  discovery failure. Unchanged full-run results are reused across reader-task
-  isolation and the rebase; the final subsets cover reader isolation, core-write
-  scanning and the equivalent CLJC selector refactor. Engine-package sources
-  have not changed since their full run: all **2,206** tests across 66 binaries
-  and **seven** doc tests pass.
-- Formatting, JavaScript syntax and strict V8 all-target Clippy pass. Strict
-  combined Clippy retains the same eight engine-library diagnostics; engine
-  all-target lint also reports the ninth existing test diagnostic. Both pass
-  allowing only `deprecated`, `clippy::chunks_exact_to_as_chunks` and
-  `clippy::byte_char_slices` after `-D warnings`. Pants library/binary lint passes
-  with those categories isolated. Engine-free library/binary strict lint passes;
-  its all-target check retains the existing evaluator-dependent bench/example
-  compile errors.
-- A fresh final V8 release executable compiles the same 200k fixture with
-  `release bench --no-cache --jobs 1`. `cmp` confirms both output files retain
-  the master baseline bytes and SHA-256 hashes above; Node again prints `484264`.

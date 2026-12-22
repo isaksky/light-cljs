@@ -19,10 +19,11 @@
                 registerNamespaces: functions => { for (const fn of functions) fn(rt); },
                 canCacheRegistration: () => globalThis.eval === compilerEval,
                 registerRoot: (name, unit, once, location, test) => globalThis.__lightRegisterUnit(name, unit, once, location, test),
-                bind: (name, id) => { (globalThis.__lightApplicationRoots ??= Object.create(null))[name] = get(id); },
+                syncCatalog: (cursor, bundles, protocols) => globalThis.__lightSyncCatalog?.(cursor, bundles, protocols),
+                bind: (name, id) => { (globalThis.__lightApplicationRoots$LKEY ??= Object.create(null))[name] = get(id); },
                 coreBinding: (name, id) => { rt.core[name] = get(id); },
                 coreLookup: name => save(rt.core[name]),
-                lookup: name => save((globalThis.__lightApplicationRoots ??= Object.create(null))[name]),
+                lookup: name => save((globalThis.__lightApplicationRoots$LKEY ??= Object.create(null))[name]),
                 hostFunction: callback => (...args) => {
                   const ids = args.map(save);
                   try { const [result, ...owned] = callback(ids); try { return get(result); } finally { owned.forEach(id => values.delete(id)); } }
@@ -38,7 +39,13 @@
                 },
                 importEnvironment: (descriptor, nodes, depth) => { const [value, snapshots, published] = bridge.decode(descriptor, [nodes, depth]); return [save(value), snapshots, published]; },
                 exportForm: (id, nodes, depth) => bridge.encode(get(id), nodes, depth),
-                formServices: (one, all, nodes, depth) => rt.setMacroexpandServices({macroexpand1: form => bridge.decode(one(bridge.encode(form, nodes, depth))), macroexpand: form => bridge.decode(all(bridge.encode(form, nodes, depth)))}),
+                formServices: (one, all, nodes, depth) => {
+                  const expand = callback => form => {
+                    const id = callback(bridge.encode(form, nodes, depth));
+                    try { return get(id); } finally { values.delete(id); }
+                  };
+                  rt.setMacroexpandServices({macroexpand1: expand(one), macroexpand: expand(all)});
+                },
                 bridgeVersion: bridge.version,
                 checkBridge: frame => { bridge.check(); if (frame !== undefined) globalThis.__lightRootReadsChecked?.(frame); },
                 errorData: () => { const error = lastError; return save(rt.core.exData(error)); },

@@ -1,0 +1,70 @@
+<p>The examples use the <a href="getting-started/#program">starter project</a>. Its <a href="configuration/"><code>light-cljs.edn</code></a> defines the <code>:app</code> build used below.</p>
+
+<section id="projects">
+  <h2>Project commands</h2>
+  <p>In a new directory, create the project and start its development server.</p>
+  <pre class="sh">light-cljs init
+light-cljs watch app</pre>
+  <p><code>init</code> works in the current directory. It preserves existing source files and skips setup if <code>light-cljs.edn</code> already exists there.</p>
+  <p><code>watch</code> looks for <code>light-cljs.edn</code> in the current directory and its parents. Both <code>app</code> and <code>:app</code> select the same build. Paths in the configuration resolve relative to that file.</p>
+  <table>
+    <thead><tr><th>Command after <code>light-cljs</code></th><th>Result</th></tr></thead>
+    <tbody>
+      <tr><td><code>init</code></td><td>Creates <code>light-cljs.edn</code> and <code>src/hello/core.cljs</code>.</td></tr>
+      <tr><td><code>compile app</code></td><td>Writes a reloadable development build once.</td></tr>
+      <tr><td><code>watch app</code></td><td>Serves the build and updates it after edits. Additional IDs share the server at <code>/ID/</code>.</td></tr>
+      <tr><td><code>cljs-repl app</code></td><td>Connects to the running watch and evaluates forms in the connected runtime.</td></tr>
+      <tr><td><code>release app</code></td><td>Writes optimized ES modules and <code>chunks.json</code>.</td></tr>
+      <tr><td><code>test</code></td><td>Runs <a href="testing/">tests in V8</a>. The default namespace pattern is <code>-test$</code>. Explicit names or <code>--ns-regexp</code> change the selection.</td></tr>
+      <tr><td><code>deps app</code></td><td>Prints the dependency tree and source directories. <code>--mode release</code> selects release settings.</td></tr>
+    </tbody>
+  </table>
+  <p><code>compile</code>, <code>watch</code>, and <code>release</code> accept several IDs followed by options. <code>--print-config</code> shows the effective settings and their origins without compiling.</p>
+</section>
+
+<section id="run">
+  <h2>Scripts and the REPL</h2>
+  <p>The runner uses <code>:source-paths</code> from the same project file to find namespaces. Use <code>-m</code> to call <code>init</code>. Running the file directly evaluates its definitions without calling <code>init</code>.</p>
+  <pre class="sh">light-cljs -e '(/ 1 2)'
+light-cljs -m hello.core/init
+light-cljs src/hello/core.cljs
+light-cljs repl</pre>
+  <table>
+    <thead><tr><th>Input</th><th>Behavior</th></tr></thead>
+    <tbody>
+      <tr><td><code>-e EXPR</code></td><td>Evaluates an expression and prints the result. Repeated expressions share a session.</td></tr>
+      <tr><td><code>FILE</code> or <code>-</code></td><td>Reads a file or standard input. The script directory does not become a source path automatically.</td></tr>
+      <tr><td><code>-m NS</code></td><td>Calls <code>NS/-main</code> with string arguments. <code>-m NS/FN</code> calls another function. The runner discards the return value.</td></tr>
+      <tr><td><code>repl</code></td><td>Starts an embedded V8 session. <code>*1</code>, <code>*2</code>, and <code>*3</code> hold recent results. <code>*e</code> holds the last error.</td></tr>
+    </tbody>
+  </table>
+  <p>Script options precede the input. Arguments after the input become <code>*command-line-args*</code>.</p>
+</section>
+
+<section id="diagnostics">
+  <h2>Build options and diagnostics</h2>
+  <dl>
+    <dt><code>--source-paths DIR</code></dt><dd>Supplies a source directory. The flag repeats for additional directories and replaces the configured paths.</dd>
+    <dt><code>--deps</code>, <code>--deps-file PATH</code>, <code>--deps-alias NAME</code></dt><dd>Enable <a href="dependencies/">source dependencies</a> with the default manifest, another manifest, or a root alias. <code>--no-deps</code> disables resolution.</dd>
+    <dt><code>--bundler esbuild</code></dt><dd>Runs esbuild for a <a href="packages/">browser build</a> with an output directory.</dd>
+    <dt><code>--optimize LEVEL</code></dt><dd><code>none</code> keeps definitions. <code>prepare</code> removes unused definitions without side effects. <code>advanced</code> also specializes calls, removes unused runtime code, and minifies names. Reloadable builds have a fixed optimization level.</dd>
+    <dt><code>--stats</code></dt><dd>Prints timings and counters to standard error. <code>cache.hits</code> counts reused namespaces. <code>cache.output.reused</code> shows whether the compiler reused the output.</dd>
+    <dt><code>--size-report</code></dt><dd>Lists the runtime code that an optimized program includes and the expressions that require it.</dd>
+    <dt><code>--no-cache</code>, <code>--cache-dir DIR</code></dt><dd>Disable the compiler cache or select a different directory. The flags are mutually exclusive.</dd>
+    <dt><code>--jobs N</code></dt><dd>Sets the number of CPU slots for <code>compile</code> and <code>release</code>, including the calling thread. The default is one.</dd>
+  </dl>
+  <p>Two releases of the <a href="getting-started/">hello project</a> illustrate the cache counters.</p>
+  <pre class="sh">light-cljs release app --stats --cache-dir .light-cljs/example
+light-cljs release app --stats --cache-dir .light-cljs/example</pre>
+  <p>With an empty directory, the first run reports <code>cache.misses 1</code> and <code>cache.output.reused 0</code>. With no edits, the second reports <code>cache.hits 1</code> and <code>cache.output.reused 1</code>.</p>
+  <p><code>light-cljs --help</code> lists the options for your installed version. The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/cli.md">full command-line reference</a> covers warnings, resource limits, tracing, and compiler debugging commands.</p>
+</section>
+<section id="direct">
+  <h2>Build without a project file</h2>
+  <p>With no build ID, <code>--entry</code>, <code>--init-fn</code>, or <code>--export</code> selects a build defined by flags. Paths resolve relative to the current directory. These examples use the <a href="getting-started/#program">hello source file</a>.</p>
+  <pre class="sh">light-cljs release --source-paths src --init-fn hello.core/init &gt; hello.js
+light-cljs release --source-paths src --export greet=hello.core/greet --esm &gt; hello.mjs</pre>
+  <p>The first command writes a program that calls <code>init</code>. The second exports <code>greet</code> for JavaScript callers. <code>--entry hello.core</code> alone loads the namespace for its top-level effects.</p>
+  <p>Without <code>--out-dir</code>, <code>compile</code> and <code>release</code> write to standard output. <code>--esm</code> selects a single ES module. <code>--source-map PATH</code> writes a separate map. <code>--source-map-inline</code> embeds the map.</p>
+  <p>With <code>--out-dir DIR</code>, <code>compile</code> writes a reloadable build and <code>release</code> writes ES modules. A watch requires an output directory. Its HTTP server starts only with <code>--serve PORT</code>.</p>
+</section>

@@ -154,9 +154,9 @@ impl ConfigFile {
     /// build, merged, as one map, each value with its origin.
     ///
     /// A setting with a default prints at its default, but for the compiler
-    /// options and `:cache-retention`, which print when a layer or a flag
-    /// gives them (so a file without `:cache-retention` prints as before), and
-    /// `:optimizations`, which always prints in release mode. In release
+    /// options, `:deps` and `:cache-retention`, which print when a layer or a
+    /// flag gives them (so a file without `:deps` or `:cache-retention` prints
+    /// as before), and `:optimizations`, which always prints in release mode. In release
     /// mode `:closure-defines` and `:checked-arrays` print under `:release`,
     /// since either reaching dev mode is an error and the printed EDN reads
     /// back as a valid file. The settings a
@@ -192,15 +192,20 @@ impl ConfigFile {
         };
         let release = settings.mode() == BuildMode::Release;
 
-        let mut top: Vec<Item> = [
-            Setting::SourcePaths,
-            Setting::CacheRoot,
-            Setting::CacheBlockers,
-            Setting::CompileThreads,
-        ]
-        .into_iter()
-        .filter_map(leaf)
-        .collect();
+        let mut top: Vec<Item> = [Setting::SourcePaths]
+            .into_iter()
+            .filter_map(leaf)
+            .collect();
+        top.extend(given(Setting::Deps));
+        top.extend(
+            [
+                Setting::CacheRoot,
+                Setting::CacheBlockers,
+                Setting::CompileThreads,
+            ]
+            .into_iter()
+            .filter_map(leaf),
+        );
         top.extend(given(Setting::CacheRetention));
         if watch {
             top.extend(map(
@@ -220,10 +225,17 @@ impl ConfigFile {
             ));
         }
 
-        let mut build: Vec<Item> = [Setting::Target, Setting::OutputDir, Setting::Modules]
-            .into_iter()
-            .filter_map(leaf)
-            .collect();
+        let mut build: Vec<Item> = [
+            Setting::Target,
+            Setting::OutputDir,
+            Setting::Modules,
+            Setting::Bundler,
+            Setting::NsRegexp,
+            Setting::Autorun,
+        ]
+        .into_iter()
+        .filter_map(leaf)
+        .collect();
         build.extend(self.config_item(settings, merges));
         let mut options: Vec<Item> = Vec::new();
         if release {
@@ -231,27 +243,22 @@ impl ConfigFile {
             options.extend(
                 [
                     Setting::PseudoNames,
+                    Setting::RuntimeKey,
                     Setting::ElideAsserts,
+                    Setting::LoadTests,
                     Setting::CljsWarnings,
                 ]
                 .into_iter()
                 .filter_map(given),
             );
         } else {
-            options.extend(given(Setting::ElideAsserts));
+            options.extend(
+                [Setting::ElideAsserts, Setting::LoadTests]
+                    .into_iter()
+                    .filter_map(given),
+            );
         }
-        options.extend(
-            [
-                Setting::MacroExpansions,
-                Setting::MacroNodes,
-                Setting::MacroTimeoutMs,
-                Setting::MacroMemoryLimit,
-                Setting::MacroPollBudget,
-                Setting::MacroCore,
-            ]
-            .into_iter()
-            .filter_map(given),
-        );
+        options.extend([Setting::MacroMemoryLimit].into_iter().filter_map(given));
         build.extend(map("compiler-options", options));
         let mut build_options: Vec<Item> = leaf(Setting::CacheLevel).into_iter().collect();
         build_options.extend(own_blockers(settings));

@@ -1,5 +1,7 @@
 # Compiler cache measurements
 
+QuickJS was removed from light-cljs. Results that use it are historical.
+
 Numbers for the persistent compiler cache
 ([design](../docs/compiler-cache.md), "Settled decisions" for the rollout
 gates). Every row is Penpot `app.main --optimize none` built by
@@ -900,3 +902,274 @@ build takes 575 ms at 100k and 2,488 ms at 400k (4.3x), against 1,707 ms and
 [generated-shadow-vs-light.md](generated-shadow-vs-light.md#cached-rebuild-with-no-change-light-cljs-418).
 A stored output is the build's files, 7.2 MB at 400k; the store keeps the
 three most recently used.
+
+## Declaration views for source-macro users (light-cljs-347, November 14, 2026)
+
+A namespace that ran a source macro used to key every earlier namespace's
+key (the coarse fallback); it now keys each earlier namespace's declaration
+view (docs/compiler-cache.md, "Conservative keys and invalidation", View).
+Penpot `app.main --optimize none` with
+[penpot_cache.bb](penpot_cache.bb) `2 off populate warm leaf`, on an APFS
+clone of the port, two rounds per binary, one binary after the other: the
+parent's code as the immutable `bin/light-cljs-5ffa22cc` (master `e379d6c5`
+differs from it only in watch code), then the change. **The machine was not
+reserved**: other workers built and ran tests, 1-minute load 5.4 to 11.4.
+The change was measured before the review fix that also reads the Vars
+function bodies define into the view; that fix kept the generated
+projects' edit rebuilds and recompiled counts, and Penpot was not
+measured again.
+
+The coarse edges stay in the dependency graph (blockers and watch
+invalidation follow them); what changed is what the keys cover. The new
+`--stats` lines count it over every source-macro user keyed:
+`cache.view.earlier-namespaces` is what the fallback covered, one earlier
+key per coarse edge, and `cache.view.declaration-keys` is how many of
+those earlier namespaces the view now covers by a declaration key (a
+namespace that registered a declaration bundle or declared a macro); the
+rest add only their name, source identity, reader interface and whether
+they ran a source macro.
+
+| Count (Penpot, 922 namespaces) | Before | After |
+| --- | ---: | ---: |
+| Coarse edges whose target's whole key a view covers | 354,851 | 0 |
+| Earlier declaration keys a view covers | | 79,223 (22%) |
+
+| Scenario | Binary | Wall (s), rounds | User + system CPU (s) | Peak memory (GB) | Hits / misses | `cache.miss.*` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Cache off | parent | 19.43, 11.32 | 23.3, 13.6 | 0.938, 0.897 | | |
+| Cache off | change | 11.70, 11.69 | 14.1, 14.1 | 0.892, 0.874 | | |
+| Warm, nothing edited | parent | 1.48, 1.30 | 1.5, 1.3 | 0.562, 0.578 | 922 / 0 | |
+| Warm, nothing edited | change | 1.38, 2.08 | 1.4, 1.9 | 0.576, 0.577 | 922 / 0 | |
+| Leaf edit (`app.main.ui.workspace.palette`, a comment) | parent | 5.18, 5.41 | 5.9, 6.1 | 0.877, 0.865 | 769 / 153 | source 1, dependencies 82, view 70 |
+| Leaf edit | change | 2.57, 3.56 | 2.3, 3.0 | 0.743, 0.756 | 920 / 2 | source 1, dependencies 1 |
+
+The parent's first cache-off round (19.43 s, 7.9 s system CPU) ran under a
+load spike and is an outlier. Against the cache-off builds of the same
+binary, the warm run after one leaf edit takes 22% and 30% (change) instead
+of 46% and 48% (parent, against its second cache-off round): the gate is
+"at most 60%". Every build of both binaries printed the same output
+(SHA-256 `d9f1a3e9...`, 31,091,665 bytes). On the generated 400k projects
+the same edit-rebuild gain is in
+[generated-shadow-vs-light.md](generated-shadow-vs-light.md#declaration-views-for-source-macro-users-unreserved-machine-november-14-2026-light-cljs-347).
+
+## Cold cache-fill macro-host capture and `reader_view` projection (light-cljs-1102, November 23, 2026)
+
+Re-enabling `reader_view` `&env` projection under work measurement (charging
+the sound `2 * (nodes + declared)` full-environment budget), splitting
+per-isolate caches (`WorkCache`: 16-entry LRU environment-size cache,
+`takeEncodePeak`, cached `takeNamespaces` wrappers, and `encode_peak_clean`)
+from per-unit `WorkMarks`, enabling permanent `__lightGensym` logging once per
+worker isolate on first macro-engine entry, and gating `takeNamespaces` on
+actual engine entry eliminate the worker and host overhead of cold cache-fill
+builds.
+
+V8 build release binaries (`c405fe2e` base vs `8662934e` candidate), Apple M3
+Ultra VM (24 vCPUs, 32 GiB), **unreserved** machine (1-minute `uptime` load
+3.76–4.91), medians of 3 alternating rounds at `--jobs 8` (1 alternating pair
+for `--jobs 1` and `--no-cache --jobs 8`) on `workload-200k-seed42` and
+`re-frame-200k-seed42` (`release bench --optimize advanced --stats`). Peak
+memory is from `/usr/bin/time -l` (GB = 10^9 bytes, MiB in parentheses).
+
+| Project | Mode | Binary | Wall (ms) | `time.worker-units-ms` | `trace.units.host` | `trace.units.host-ms` | `trace.engine.entries` | Peak memory |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `workload-200k-seed42` | `--no-cache --jobs 8` | base `c405fe2e` | 2,246.9 | 3,230.3 | 2,501 | 1,601.2 | 10,887 | 1.109 GB (1,057.2 MiB) |
+| `workload-200k-seed42` | `--no-cache --jobs 8` | candidate `8662934e` | 2,233.3 | 3,158.2 | 2,497 | 1,564.6 | 10,887 | 1.102 GB (1,051.4 MiB) |
+| `workload-200k-seed42` | cold `--cache-dir --jobs 1` | base `c405fe2e` | 7,619.4 | 0.0 | 13,464 | 2,576.1 | 436,461 | 0.937 GB (893.9 MiB) |
+| `workload-200k-seed42` | cold `--cache-dir --jobs 1` | candidate `8662934e` | 6,756.7 (-11.3%) | 0.0 | 2,580 (-80.8%) | 1,188.2 (-53.9%) | 278,921 (-36.1%) | 0.947 GB (903.3 MiB) |
+| `workload-200k-seed42` | cold `--cache-dir --jobs 8` (median of 3) | base `c405fe2e` | 6,660.6 (6,657.0–6,772.2) | 5,691.2 (5,673.5–5,761.2) | 3,538 | 4,129.0 (4,099.7–4,164.5) | 71,648 | 1.154 GB (1.142–1.154) |
+| `workload-200k-seed42` | cold `--cache-dir --jobs 8` (median of 3) | candidate `8662934e` | 5,255.7 (5,147.0–5,330.7) (-21.1%) | 3,521.0 (3,504.1–3,591.6) (-38.1%) | 2,406 (-32.0%) | 1,753.2 (1,738.0–1,781.9) (-57.5%) | 66,548 (-7.1%) | 1.155 GB (1.152–1.158) |
+| `re-frame-200k-seed42` | `--no-cache --jobs 8` | base `c405fe2e` | 3,537.0 | 3,483.9 | 2,473 | 1,675.6 | 4,987 | 1.358 GB (1,295.3 MiB) |
+| `re-frame-200k-seed42` | `--no-cache --jobs 8` | candidate `8662934e` | 3,338.8 | 3,479.9 | 2,467 | 1,684.0 | 4,987 | 1.341 GB (1,279.1 MiB) |
+| `re-frame-200k-seed42` | cold `--cache-dir --jobs 1` | base `c405fe2e` | 8,997.6 | 0.0 | 17,136 | 2,563.4 | 643,530 | 1.252 GB (1,194.1 MiB) |
+| `re-frame-200k-seed42` | cold `--cache-dir --jobs 1` | candidate `8662934e` | 8,727.9 (-3.0%) | 0.0 | 4,642 (-72.9%) | 1,410.4 (-45.0%) | 425,208 (-33.9%) | 1.214 GB (1,157.5 MiB) |
+| `re-frame-200k-seed42` | cold `--cache-dir --jobs 8` (median of 3) | base `c405fe2e` | 7,461.1 (7,345.6–7,523.7) | 4,275.8 (4,256.4–4,362.5) | 3,643 | 2,591.6 (2,580.7–2,645.1) | 98,498 | 1.371 GB (1.357–1.382) |
+| `re-frame-200k-seed42` | cold `--cache-dir --jobs 8` (median of 3) | candidate `8662934e` | 7,073.6 (6,982.6–7,182.5) (-5.2%) | 3,567.5 (3,542.7–3,582.8) (-16.6%) | 2,436 (-33.1%) | 1,729.8 (1,721.0–1,736.8) (-33.3%) | 96,318 (-2.2%) | 1.331 GB (1.315–1.354) |
+
+- *Parity (post-rebase verification at `1b98cb78` on `master` `6f50f0b0`, unreserved load 4.49).* Emitted `out/light/workload.main.js` is byte-identical between `--no-cache` and cold `--cache-dir` at each `--jobs` value (and matches pre-rebase base hashes at each `--jobs`), with equivalent `:advanced` gzip-9 sizes across `--jobs 1` and `--jobs 8` (under the group's cross-job symbol-numbering decision):
+  - `workload-200k-seed42` (oracle `bb oracle.bb 42 3` = `node run-light.mjs 42 3` = `484264`; `bb check-waste.bb --strict` passes on all 4 builds):
+    - `--no-cache --jobs 1` & cold `--cache-dir --jobs 1`: SHA-256 `94a7f9e2e894`, raw `3,386,878` B, gzip-9 `824,796` B (`trace.units.host` 2,580 vs 2,580; peak memory 0.916 GB vs 0.959 GB).
+    - `--no-cache --jobs 8` & cold `--cache-dir --jobs 8`: SHA-256 `4a4f9189a188`, raw `3,386,824` B, gzip-9 `825,152` B (+0.04% vs `j=1`; `time.worker-units-ms` 3,270.0 ms vs 3,666.7 ms; `trace.units.host` 2,498 vs 2,406; peak memory 1.147 GB vs 1.095 GB).
+  - `re-frame-200k-seed42` (oracle `bb oracle.bb 42 3` = `node run-light.mjs 42 3` = `714878 117718`; `bb check-waste.bb --strict` passes on all 4 builds):
+    - `--no-cache --jobs 1` & cold `--cache-dir --jobs 1`: SHA-256 `4946b32bc6bd`, raw `5,565,520` B, gzip-9 `1,039,448` B (`trace.units.host` 4,642 vs 4,642; peak memory 1.192 GB vs 1.225 GB).
+    - `--no-cache --jobs 8` & cold `--cache-dir --jobs 8`: SHA-256 `e934a4528dc7`, raw `5,565,482` B, gzip-9 `1,039,480` B (+0.003% vs `j=1`; `time.worker-units-ms` 3,403.0 ms vs 3,677.2 ms; `trace.units.host` 2,464 vs 2,436; peak memory 1.329 GB vs 1.266 GB).
+- *Targets.* On `workload-200k-seed42` cold `--jobs 8`, `time.worker-units-ms`
+  drops to 3,521.0 ms (<= 4,100 ms target) and `trace.units.host` drops to
+  2,406 (<= 2,600 target; `j=1` drops from 13,464 to 2,580, matching
+  `--no-cache`). On `re-frame-200k-seed42` cold `--jobs 8`,
+  `time.worker-units-ms` drops to 3,567.5 ms (<= 3,700 ms target; within 88 ms
+  of `--no-cache`), `trace.units.host` drops to 2,436 (`j=1` drops from 17,136
+  to 4,642, matching `--no-cache`), and peak memory drops 40 MB to 1.331 GB
+  (<= 1.42 GB target).
+
+## Parallel cache publishing, batched store commits, metadata-only `revalidate`, and safe `sha256` + `Interner` (light-cljs-1104, November 23, 2026)
+
+Splitting `Store::publish` into lock-free staging (`Store::stage` /
+`Store::stage_encoded`) and batched locking commits (`Store::commit_batch`, 64
+staged artifacts per lock acquisition), driving staging on up to 4 bounded
+background workers (`(slots * 2).min(16)` jobs, 32 MiB estimated bytes) plus a
+sequence-ordered background committer at `--jobs > 1`, switching `:require`
+revalidation to metadata-only `SourceProvider::locate_traced`, optimizing safe
+`sha256::compress` (rolling 16-word schedule, 8-round unrolled blocks), and
+replacing `artifact_codec::Interner`'s double-cloned `HashMap<Box<[u16]>, u32>`
+with a contiguous UTF-16 pool and open-addressed table eliminate the serial
+publish bottleneck on cold cache-fill and speed up warm rebuilds.
+
+V8 build release binaries (`d85b00cc` base vs `640f0a85` candidate), Apple M3
+Ultra VM (24 vCPUs, 32 GiB), **unreserved** machine (1-minute `uptime` load
+3.01–4.55), medians of 3 alternating rounds at `--jobs 8` (cold fill followed
+by warm no-op rebuild) and 1 alternating pair at `--jobs 1` on
+`workload-200k-seed42` and `re-frame-200k-seed42`
+(`release bench --optimize advanced --cache-dir ... --stats`). Peak memory is
+from `/usr/bin/time -l` (GB = 10^9 bytes).
+
+| Project | Mode | Binary | Wall (ms) | `cache.write-ms` | `cache.validate-ms` | `cache.decode-ms` | Peak memory |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `workload-200k-seed42` | cold `--jobs 1` | base `d85b00cc` | 6,447.9 | 1,098.5 | 4.1 | 0.0 | 0.928 GB |
+| `workload-200k-seed42` | cold `--jobs 1` | candidate `640f0a85` | 6,155.4 (-4.5%) | 787.0 (-28.4%) | 5.1 | 0.0 | 0.914 GB |
+| `workload-200k-seed42` | cold `--jobs 8` (median of 3) | base `d85b00cc` | 5,041.0 (4,949.9–5,158.3) | 1,148.1 (1,110.3–1,230.9) | 4.4 (4.2–4.5) | 0.0 | 1.152 GB (1.147–1.159) |
+| `workload-200k-seed42` | cold `--jobs 8` (median of 3) | candidate `640f0a85` | 3,982.2 (3,864.5–3,996.5) (-21.0%) | 14.5 (14.1–14.7) (-98.7%) | 13.8 (13.5–20.6) | 0.0 | 1.189 GB (1.176–1.191) |
+| `workload-200k-seed42` | warm `--jobs 8` (median of 3) | base `d85b00cc` | 1,059.7 (1,026.0–1,244.4) | 0.0 | 368.0 (356.1–435.2) | 418.8 (405.8–506.9) | 0.520 GB (0.515–0.541) |
+| `workload-200k-seed42` | warm `--jobs 8` (median of 3) | candidate `640f0a85` | 919.9 (891.3–921.2) (-13.2%) | 0.0 | 275.5 (275.5–276.3) (-25.1%) | 342.2 (341.5–342.3) (-18.3%) | 0.539 GB (0.537–0.544) |
+| `re-frame-200k-seed42` | cold `--jobs 1` | base `d85b00cc` | 8,556.5 | 1,965.8 | 21.3 | 0.0 | 1.198 GB |
+| `re-frame-200k-seed42` | cold `--jobs 1` | candidate `640f0a85` | 7,801.6 (-8.8%) | 1,423.6 (-27.6%) | 22.4 | 0.0 | 1.216 GB |
+| `re-frame-200k-seed42` | cold `--jobs 8` (median of 3) | base `d85b00cc` | 6,893.2 (6,702.5–6,959.5) | 1,940.4 (1,856.3–2,024.6) | 21.6 (21.1–21.7) | 0.0 | 1.339 GB (1.335–1.347) |
+| `re-frame-200k-seed42` | cold `--jobs 8` (median of 3) | candidate `640f0a85` | 4,933.3 (4,824.1–5,138.6) (-28.4%) | 27.3 (27.3–32.1) (-98.6%) | 68.9 (62.6–87.1) | 0.0 | 1.379 GB (1.357–1.387) |
+| `re-frame-200k-seed42` | warm `--jobs 8` (median of 3) | base `d85b00cc` | 1,519.1 (1,503.5–1,534.4) | 0.0 | 621.5 (615.2–624.0) | 455.4 (423.3–458.4) | 0.658 GB (0.655–0.660) |
+| `re-frame-200k-seed42` | warm `--jobs 8` (median of 3) | candidate `640f0a85` | 1,144.0 (1,128.2–1,163.3) (-24.7%) | 0.0 | 380.7 (371.9–381.6) (-38.7%) | 339.7 (338.9–341.0) (-25.4%) | 0.684 GB (0.660–0.699) |
+
+- *Parity.* `bb oracle.bb 42 3` matches `node run-light.mjs 42 3`, and
+  `bb check-waste.bb --strict out/light/workload.main.js` passes at both
+  `--jobs 1` and `--jobs 8` with identical bundle sizes to `d85b00cc`:
+  `workload-200k-seed42` (`484264`, raw 3,386,878 B / gzip-9 824,796 B at
+  `j=1`, raw 3,386,824 B / gzip-9 825,152 B at `j=8`); `re-frame-200k-seed42`
+  (`714878 117718`, raw 5,565,520 B / gzip-9 1,039,448 B at `j=1`, raw
+  5,565,482 B / gzip-9 1,039,480 B at `j=8`).
+- *Targets.* On `workload-200k-seed42` cold `--jobs 8`, `cache.write-ms` drops
+  from 1,148.1 ms to 14.5 ms (`<= 300 ms` target) and peak memory is 1.189 GB
+  (`<= 1.25 GB` target). On `re-frame-200k-seed42` cold `--jobs 8`,
+  `cache.write-ms` drops from 1,940.4 ms to 27.3 ms (`<= 450 ms` target) and
+  peak memory is 1.379 GB (`<= 1.45 GB` target). Warm no-op rebuilds also drop
+  by 13.2% (plain) and 24.7% (re-frame) from the safe `sha256::compress`
+  optimization alone.
+
+## Decoupled cache settling and `ParallelTopLevel` under capture (light-cljs-1103, November 23, 2026)
+
+Deferred cache keying (per-namespace observation indexing, a miss->hit
+soundness barrier gated on `CompileCache::has_candidates`, and skipping
+`macro_free` units in `settle_pending`) removes the per-namespace settling
+stall on cold cache-fill builds, and enabling `ParallelTopLevel` during
+artifact capture (with canonical `view_globals` relocation on overlay
+publication, `unit: None` namespace registry charging, and deferred
+`Unit::emitted` recording) moves cold-cache top-level analysis off the main
+thread while skipping speculation on namespaces with warm snapshot candidates.
+
+V8 build release binaries (`865f64ca2` base vs `de2f03113` candidate), Apple M3
+Ultra VM (24 vCPUs, 32 GiB), **unreserved** machine (1-minute `uptime` load
+3.34–5.93), medians of 3 alternating rounds at cold `--cache-dir --jobs 8` (1
+alternating pair for `--no-cache --jobs 8` and cold `--cache-dir --jobs 1`) on
+`workload-200k-seed42` and `re-frame-200k-seed42` (`release bench --optimize
+advanced --stats`). Peak memory is from `/usr/bin/time -l` (GB = 10^9 bytes).
+
+| Project | Mode | Binary | Wall (ms) | `trace.top-level-ms` | `trace.wait-ms` | `pool.utilization` | Peak memory |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `workload-200k-seed42` | `--no-cache --jobs 8` | base `865f64ca2` | 2,004.1 | 364.3 | 421.7 | 0.362 | 1.176 GB |
+| `workload-200k-seed42` | `--no-cache --jobs 8` | candidate `de2f03113` | 1,916.2 (-4.4%) | 355.8 | 420.4 | 0.360 | 1.162 GB |
+| `workload-200k-seed42` | cold `--cache-dir --jobs 1` | base `865f64ca2` | 6,857.5 | 1,391.2 | 0.0 | — | 0.933 GB |
+| `workload-200k-seed42` | cold `--cache-dir --jobs 1` | candidate `de2f03113` | 6,866.1 (+0.1%) | 1,400.1 | 0.0 | — | 0.934 GB |
+| `workload-200k-seed42` | cold `--cache-dir --jobs 8` (median of 3) | base `865f64ca2` | 4,905.9 (4,855.2–5,146.4) | 1,465.5 (1,461.2–1,533.4) | 901.3 (900.6–950.5) | 0.120 (0.120–0.121) | 1.151 GB (1.124–1.155) |
+| `workload-200k-seed42` | cold `--cache-dir --jobs 8` (median of 3) | candidate `de2f03113` | 2,878.7 (2,873.9–2,963.3) (-41.3%) | 347.0 (347.0–354.5) (-76.3%) | 11.7 (8.0–17.1) (-98.7%) | 0.208 (0.208–0.208) (+73%) | 1.168 GB (1.157–1.178) |
+| `re-frame-200k-seed42` | `--no-cache --jobs 8` | base `865f64ca2` | 3,040.4 | 752.3 | 330.0 | 0.260 | 1.348 GB |
+| `re-frame-200k-seed42` | `--no-cache --jobs 8` | candidate `de2f03113` | 2,821.3 (-7.2%) | 759.4 | 349.7 | 0.259 | 1.354 GB |
+| `re-frame-200k-seed42` | cold `--cache-dir --jobs 1` | base `865f64ca2` | 8,203.0 | 1,258.3 | 0.0 | — | 1.216 GB |
+| `re-frame-200k-seed42` | cold `--cache-dir --jobs 1` | candidate `de2f03113` | 8,207.0 (+0.0%) | 1,277.7 | 0.0 | — | 1.208 GB |
+| `re-frame-200k-seed42` | cold `--cache-dir --jobs 8` (median of 3) | base `865f64ca2` | 6,475.7 (6,307.0–6,529.8) | 1,345.0 (1,325.9–1,346.2) | 1,058.1 (1,042.0–1,062.3) | 0.096 (0.094–0.096) | 1.361 GB (1.317–1.379) |
+| `re-frame-200k-seed42` | cold `--cache-dir --jobs 8` (median of 3) | candidate `de2f03113` | 5,191.6 (4,960.5–5,331.7) (-19.8%) | 752.2 (739.4–759.7) (-44.1%) | 31.4 (23.1–39.6) (-97.0%) | 0.128 (0.128–0.130) (+33%) | 1.372 GB (1.305–1.383) |
+
+- *Parity and cross-`--jobs` reuse.* On both 200k projects, emitted
+  `out/light/workload.main.js` matches `--no-cache` and base at each `--jobs`
+  value, matches the oracle (`workload-200k-seed42`: `484264`, SHA-256
+  `4a4f9189a188`, raw `3,386,824` B, gzip-9 `825,152` B; `re-frame-200k-seed42`:
+  `714878 117718`, SHA-256 `e934a4528dc7`, raw `5,565,482` B, gzip-9 `1,039,480`
+  B), and passes `bb check-waste.bb --strict`. A warm `--jobs 1` rebuild against
+  the cache populated by cold `--jobs 8` achieves 100% cache hits (`569/569` in
+  `1,160.3 ms` on `workload-200k-seed42`; `3,073/3,073` in `2,292.3 ms` on
+  `re-frame-200k-seed42`) with byte-identical output and matching runtime results.
+- *Targets.* Pre-rebase (`de2f03113` on `865f64ca2`), every `trace.top-level-ms`
+  (`347.0 <= 650 ms`, `752.2 <= 950 ms`), `trace.wait-ms` (`11.7 <= 650 ms`,
+  `31.4 <= 550 ms`), and peak-memory (`1.168 <= 1.25 GB`, `1.372 <= 1.45 GB`)
+  target passed, while `pool.utilization` on `workload-200k-seed42` rose +73%
+  (`0.120 -> 0.208`) below `>= 0.28` only while `1104`'s serial `cache.write-ms`
+  (`1,113.5 ms`) remained on `master`.
+- *Post-rebase on `master` `6961c3a0b` (with `light-cljs-1104` landed, candidate
+  `54a34a441`, unreserved load 5.45–6.34, medians of 3 cold `--cache-dir --jobs 8`
+  rounds + 1 `--no-cache --jobs 8` + 1 `warm-j1-from-j8`):* every target passes:
+  - `workload-200k-seed42`: `--no-cache --jobs 8` wall `2,065.5 ms` (`1.152 GB`);
+    cold `--cache-dir --jobs 8` median wall `2,129.1 ms` (`2,103.5–2,380.6`),
+    `trace.top-level-ms` `380.3 ms` (`365.8–414.5`, `<= 650 ms`), `trace.wait-ms`
+    `207.4 ms` (`201.6–274.9`, `<= 650 ms`), `trace.top-level.wait-ms` `0.0 ms`,
+    `cache.write-ms` `17.6 ms`, `pool.utilization` `0.342` (`0.326–0.343`,
+    `>= 0.28`), peak memory `1.224 GB` (`1.218–1.225`, `<= 1.25 GB`);
+    `warm-j1-from-j8` `960.1 ms` (`569/569` hits, `0.499 GB`), SHA-256
+    `4a4f9189a188`, oracle `484264`, `check-waste.bb --strict` exit 0.
+  - `re-frame-200k-seed42`: `--no-cache --jobs 8` wall `2,956.9 ms` (`1.362 GB`);
+    cold `--cache-dir --jobs 8` median wall `3,474.5 ms` (`3,460.2–3,524.6`),
+    `trace.top-level-ms` `814.7 ms` (`811.5–816.9`, `<= 950 ms`), `trace.wait-ms`
+    `202.6 ms` (`195.5–208.4`, `<= 550 ms`), `trace.top-level.wait-ms` `0.0 ms`,
+    `cache.write-ms` `36.8 ms`, `pool.utilization` `0.215` (`0.214–0.216`),
+    peak memory `1.404 GB` (`1.401–1.417`, `<= 1.45 GB`); `warm-j1-from-j8`
+    `1,223.7 ms` (`3,073/3,073` hits, `0.639 GB`), SHA-256 `e934a4528dc7`,
+    oracle `714878 117718`, `check-waste.bb --strict` exit 0.
+
+## Parallel warm/incremental cache lookup, `decode_verified`, zero-clone install, lazy pool boot, and conditional trim skip (light-cljs-1105, November 23, 2026)
+
+Implementing all five parts of `light-cljs-1105` (`decode_verified` +
+`decode_verified_with_budget` + fused `validate_with_depth` + consuming
+`install_validated`/`install_bodies`, zero-clone `into_bodies_only` +
+`NameIndex::get_str`, parallel `Store::snapshot_all_with_slots` + conditional
+`Store::trim` skip, bounded sliding-window parallel lookup/verify/decode via
+`scheduler::MapPool` before pool boot and shared `PoolTaskSubmitter` slots once
+`UnitPool` starts, lazy unit-pool / V8 bootstrap on first miss, implicit
+coarse-edge tracking in `ManifestPrefix`, `Arena::spill_flat_tail`, and
+unchanged `reader_contexts` reuse) cuts both 1-thread and 8-thread warm rebuild
+wall time and peak memory well below all targets.
+
+V8 build release binaries (`eb6748395` base vs `4bdd5cc58` candidate), Apple M3
+Ultra VM (24 vCPUs, 32 GiB), **unreserved** machine (1-minute `uptime` load
+`2.94–3.35`), medians of 3 alternating rounds at 8 threads (`--jobs 8`) and 1
+alternating pair at 1 thread (`--jobs 1`) on `workload-200k-seed42` and
+`re-frame-200k-seed42` (`release bench --optimize advanced --cache-dir ...
+--stats`). Wall time is `time.wall-ms` and peak memory is from
+`/usr/bin/time -l` (MB = 10^6 bytes).
+
+| Project | Mode | Binary | Wall (ms) | `validate-ms` | `decode-ms` | `install-ms` | `trace.engine.entries` | Peak memory (MB) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `workload-200k-seed42` | Rebuild, nothing changed, 1 thread | base `eb6748395` | 1,402.5 | 698.8 | 345.5 | 129.2 | 0 | 490.7 |
+| `workload-200k-seed42` | Rebuild, nothing changed, 1 thread | cand `4bdd5cc58` | 730.5 (-47.9%) | 387.6 | 123.2 | 63.4 | 0 | 372.3 (-118.4) |
+| `workload-200k-seed42` | Rebuild, nothing changed, 8 threads (med/3) | base `eb6748395` | 915.7 (898.9–941.6) | 307.1 | 329.2 | 112.6 | 339 | 541.1 (534.9–562.6) |
+| `workload-200k-seed42` | Rebuild, nothing changed, 8 threads (med/3) | cand `4bdd5cc58` | 227.6 (227.4–229.5) (-75.1%) | 53.8 | 18.8 | 63.9 | 0 | 426.9 (426.3–428.3) (-114.2) |
+| `workload-200k-seed42` | Rebuild after a one-file edit (`workload.main`), 8 threads (med/3) | base `eb6748395` | 1,947.6 (1,898.6–2,424.9) | 776.6 | 346.3 | 134.4 | 339 | 733.1 (731.3–777.6) |
+| `workload-200k-seed42` | Rebuild after a one-file edit (`workload.main`), 8 threads (med/3) | cand `4bdd5cc58` | 845.3 (836.7–857.3) (-56.6%) | 131.0 | 19.6 | 68.8 | 339 | 764.1 (757.4–774.2) |
+| `re-frame-200k-seed42` | Rebuild, nothing changed, 1 thread | base `eb6748395` | 3,155.8 | 2,214.5 | 335.8 | 157.6 | 0 | 636.9 |
+| `re-frame-200k-seed42` | Rebuild, nothing changed, 1 thread | cand `4bdd5cc58` | 2,208.0 (-30.0%) | 1,288.8 | 145.9 | 109.5 | 0 | 425.6 (-211.3) |
+| `re-frame-200k-seed42` | Rebuild, nothing changed, 8 threads (med/3) | base `eb6748395` | 1,257.0 (1,192.6–1,316.7) | 466.6 | 325.8 | 146.5 | 339 | 683.9 (674.6–700.3) |
+| `re-frame-200k-seed42` | Rebuild, nothing changed, 8 threads (med/3) | cand `4bdd5cc58` | 398.8 (394.4–548.5) (-68.3%) | 108.7 | 23.0 | 100.9 | 0 | 477.4 (473.8–484.1) (-206.5) |
+
+- *Parity.* On both 200k projects, all emitted JS files match byte-for-byte
+  both against clean `--no-cache --jobs 8` (`workload-200k-seed42`: SHA-256
+  `4a4f9189a188`; `re-frame-200k-seed42`: SHA-256 `e934a4528dc7`) and, for warm
+  `--jobs 8` against a `--jobs 1`-populated cache (`569/0` and `3,073/0` hits),
+  against clean `--no-cache --jobs 1` (`workload-200k-seed42`: SHA-256
+  `94a7f9e2e894`; `re-frame-200k-seed42`: SHA-256 `4946b32bc6bd`), match
+  `bb oracle.bb 42` via `node run-light.mjs 42` (`978769` and `42597 642853`),
+  and pass `bb check-waste.bb --strict out/light` (exit 0).
+- *Targets.* Every target passes with margin:
+  - `workload-200k-seed42` warm 8-thread median wall `227.6 ms` (`<= 350 ms`),
+    peak memory `426.9 MB` (`<= 520 MB`), `trace.engine.entries == 0`.
+  - `workload-200k-seed42` 1-file leaf-edit (`workload.main`, `568/1` hits/miss)
+    cache front-end (`validate + decode + install`) `219.1 ms` (`213.9–230.1`,
+    `<= 300 ms`), total wall `845.3 ms` (-56.6% vs base `1,947.6 ms`).
+  - `re-frame-200k-seed42` warm 8-thread median wall `398.8 ms` (`<= 420 ms`),
+    peak memory `477.4 MB` (`<= 670 MB`), `trace.engine.entries == 0`.
+- *Cold-fill sanity (`--jobs 8`, 1 run each).* `workload-200k-seed42`: `2,174.0 ms`,
+  peak memory `1,202.0 MB` (`0/569`); `re-frame-200k-seed42`: `3,690.4 ms`,
+  peak memory `1,386.0 MB` (`0/3,073`).

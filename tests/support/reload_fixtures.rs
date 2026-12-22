@@ -4,7 +4,7 @@
 //! host calls `start`, then when the reload's `^:dev/after-load` hook shows
 //! the state again. The rows run through the Phase 0 driver, which applies
 //! the units of a fresh dev build of the edited sources to the running build
-//! of the first ones (tests/compiler/dev_build.rs), and through `--watch
+//! of the first ones (tests/compiler/dev_build.rs), and through `watch
 //! --serve`, whose client loads the step the edit makes and whose rewritten
 //! units the driver applies too (tests/dev_server.rs): all paths print the
 //! same.
@@ -342,5 +342,48 @@ start
         ),
         reloads: &["app.core"],
         stdout: "A\nA-b\n",
+    },
+    // Deleting or renaming a `defn` unbinds the removed Var from the running
+    // application registry on reload.
+    ReloadFixture {
+        name: "deleted-and-renamed-vars",
+        files: &[
+            ("app/main.cljs", MAIN),
+            (
+                "app/core.cljs",
+                r#"(ns app.core)
+
+(defn gone [] "old")
+
+(defn old-name [] "v1")
+
+(defn show []
+  (let [roots (.-roots js/__lightDev)]
+    (js/console.log
+      (some? (aget roots "app.core/gone"))
+      (some? (aget roots "app.core/old-name"))
+      (some? (aget roots "app.core/new-name"))
+      (gone)
+      (old-name))))
+"#,
+            ),
+        ],
+        edit: (
+            "app/core.cljs",
+            r#"(ns app.core)
+
+(defn new-name [] "v2")
+
+(defn show []
+  (let [roots (.-roots js/__lightDev)]
+    (js/console.log
+      (some? (aget roots "app.core/gone"))
+      (some? (aget roots "app.core/old-name"))
+      (some? (aget roots "app.core/new-name"))
+      (new-name))))
+"#,
+        ),
+        reloads: &["app.core"],
+        stdout: "true true false old v1\nfalse false true v2\n",
     },
 ];

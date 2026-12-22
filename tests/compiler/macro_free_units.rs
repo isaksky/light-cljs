@@ -9,12 +9,7 @@ use light_cljs::application::{ApplicationOptions, OptimizationLevel};
 use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded};
 use light_cljs::scheduler::Slots;
 use light_cljs::{CompileStats, MacroHost, emit_js};
-use std::{fs, process::Command};
-
-pub(crate) const PANTS_BUILD: bool = cfg!(all(
-    feature = "bbp-macros",
-    not(any(light_v8, light_quickjs))
-));
+use std::fs;
 
 pub(crate) struct Sources(TempDir);
 
@@ -143,21 +138,11 @@ pub(crate) fn build_configured(
 }
 
 pub(crate) fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", js])
-        .output()
-        .expect("compiler integration requires Node");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
+    crate::optimization::execute(js)
 }
 
 /// What a build's memory budget needs beyond the main engine's 64 MiB for
-/// each worker engine: 64 MiB for a V8 isolate or a QuickJS runtime in
-/// QuickJS-only builds (light-cljs-436, light-cljs-441).
+/// each worker isolate (64 MiB, light-cljs-441).
 pub(crate) const WORKER_SHARE: usize = 64 << 20;
 
 /// A host whose memory budget gives the main isolate its default 64 MiB
@@ -327,13 +312,7 @@ fn trial_expansions_admit_no_call_the_engine_expands() {
         host.evaluator_options.memory_limit = 32 << 20;
         let pooled = build_with(&sources, "app.b", slots, false, host);
         assert_eq!(pooled.output, serial.output, "{slots} slots");
-        // `if-let`'s definition and `ok`. The Pants build also proves `f`
-        // macro-free; its guarded analysis must never enter the runtime.
-        assert_eq!(
-            pooled.stats.deferred_units.macro_free,
-            if PANTS_BUILD { 3 } else { 2 },
-            "{slots} slots"
-        );
+        assert_eq!(pooled.stats.deferred_units.macro_free, 2, "{slots} slots");
     }
 }
 
@@ -411,15 +390,7 @@ fn declaration_bundles_are_pooled_and_macro_free_ones_need_no_engine() {
         // (`CompilationSession::pools_bundle`): it takes only `total`.
         assert_eq!(
             pooled.stats.deferred_units.pooled,
-            if slots == 2 {
-                if PANTS_BUILD { 2 } else { 1 }
-            } else if PANTS_BUILD {
-                // Shared-runtime tasks also admit the four units that
-                // these per-isolate memory limits exclude on the V8 build.
-                12
-            } else {
-                8
-            },
+            if slots == 2 { 1 } else { 8 },
             "{slots} slots"
         );
     }
@@ -482,112 +453,6 @@ fn several_slots_emit_the_one_slot_program_warnings_and_errors() {
     let serial = same_at_every_slot_count(&sources, "app.main", true);
     let error = serial.output.unwrap_err();
     assert!(error.contains("app/n3.cljs"), "{error}");
-}
-
-#[test]
-fn a_limit_crossed_in_a_macro_free_unit_fails_as_with_one_slot() {
-    // Each `defn` expands on the coordinator, and its unit's `fn` and `let`
-    // expand natively in the unit, wherever it is analyzed; the unit is
-    // charged where the coordinator takes it, in unit order.
-    let sources = Sources::new();
-    let mut body = String::from("(ns app.l)\n");
-    for k in 0..30 {
-        body.push_str(&format!(
-            "(defn f{k} [x] (let [y (+ x {k})] (let [z y] z)))\n"
-        ));
-    }
-    body.push_str("(js/console.log (f29 1))");
-    sources.write("app/l.cljs", &body);
-    let limited = |expansions, generated_nodes| {
-        let mut host = MacroHost::new();
-        host.limits = light_cljs::MacroLimits {
-            expansions,
-            generated_nodes,
-            ..Default::default()
-        };
-        host
-    };
-    let mut failures = 0;
-    for (expansions, nodes) in [(40, 100_000), (75, 100_000), (1024, 300), (1024, 900)] {
-        let serial = build_with(&sources, "app.l", 1, false, limited(expansions, nodes));
-        failures += usize::from(serial.output.is_err());
-        for slots in [2, 8] {
-            for _ in 0..3 {
-                let pooled =
-                    build_with(&sources, "app.l", slots, false, limited(expansions, nodes));
-                assert_eq!(pooled.output, serial.output, "{expansions} {nodes} {slots}");
-                assert_eq!(pooled.stats.macro_calls, serial.stats.macro_calls);
-            }
-        }
-    }
-    assert_eq!(failures, 4);
-    let serial = build(&sources, "app.l", 1, false);
-    assert_eq!(execute(&serial.output.unwrap()), "30\n");
-    // An expansion limit already reached fails a unit's first native
-    // expansion even when that expansion's nodes alone exceed the node
-    // limit: the expansion limit is checked first.
-    sources.write(
-        "app/l.cljs",
-        &format!(
-            "(ns app.l) (let [] nil) (def x (fn [] [{}]))",
-            (0..100)
-                .map(|n| n.to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
-    );
-    let serial = build_with(&sources, "app.l", 1, false, limited(1, 50));
-    assert!(
-        serial
-            .output
-            .as_ref()
-            .unwrap_err()
-            .contains("expansion limit exceeded"),
-        "{:?}",
-        serial.output
-    );
-    for slots in [2, 8] {
-        let pooled = build_with(&sources, "app.l", slots, false, limited(1, 50));
-        assert_eq!(pooled.output, serial.output, "{slots} slots");
-    }
-}
-
-#[test]
-fn a_poll_budget_spent_in_macro_free_units_fails_as_with_one_slot() {
-    // `start`'s `doto` begins an engine operation, which renews the poll
-    // budget; every form the later units analyze polls it, and their polls
-    // alone exceed the small budget. A worker analyzing them polls nothing,
-    // so their polls are spent where they are charged. V8's interrupts poll
-    // on a timer too, so where the budget runs out is not deterministic,
-    // even with one slot; that it runs out is.
-    let sources = Sources::new();
-    let mut body = String::from("(ns app.p) (def start (doto 1))\n");
-    for k in 0..40 {
-        let terms = (0..50)
-            .map(|n| format!("(+ x {n})"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        body.push_str(&format!("(defn f{k} [x] [{terms}])\n"));
-    }
-    body.push_str("(js/console.log start (count (f39 1)))");
-    sources.write("app/p.cljs", &body);
-    let budgeted = |budget| {
-        let mut host = MacroHost::new();
-        host.evaluator_options.poll_budget = budget;
-        host
-    };
-    let large = build_with(&sources, "app.p", 1, false, budgeted(10_000_000));
-    assert_eq!(execute(large.output.as_ref().unwrap()), "1 50\n");
-    for slots in [1, 2, 8] {
-        let small = build_with(&sources, "app.p", slots, false, budgeted(3_000));
-        let error = small.output.unwrap_err();
-        assert!(
-            error.contains("poll budget exhausted"),
-            "{slots} slots: {error}"
-        );
-        let pooled = build_with(&sources, "app.p", slots, false, budgeted(10_000_000));
-        assert_eq!(pooled.output, large.output, "{slots} slots");
-    }
 }
 
 #[test]

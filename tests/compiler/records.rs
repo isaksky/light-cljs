@@ -7,6 +7,25 @@ fn run(source: &str) -> String {
 }
 
 #[test]
+fn named_type_methods_resolve_fields_parameters_factories_and_namespace_vars() {
+    assert_eq!(
+        run("(defprotocol P (copy-with [this n]))
+             (def offset 2)
+             (declare adjust)
+             (let [offset 100]
+               (deftype T [x] P
+                 (copy-with [_ n] ((fn [] (->T (adjust (+ x n offset)))))))
+               (defrecord R [x] P
+                 (copy-with [_ n]
+                   (map->R {:x (.-x (->R (adjust (+ x n offset))))}))))
+             (defn adjust [x] (* x 2))
+             (array (.-x (copy-with (->T 3) 4))
+                    (:x (copy-with (->R 5) 6)))"),
+        "[18,26]\n"
+    );
+}
+
+#[test]
 fn record_updates_preserve_fields_and_drop_nominal_type_only_on_field_dissociation() {
     assert_eq!(
         run(
@@ -158,11 +177,14 @@ fn type_instances_hold_fields_as_own_data_properties() {
 /// type are its prototype's, so an instance's own keys are its fields and a
 /// record's three slots; lower levels give every instance its masks after
 /// them, as upstream's constructor does. Reading a mask gives the same value.
+/// The masks are keyed names (docs/value-layout.md, section 1): the keys
+/// they list are compared with the build's key normalised, and `own` names
+/// the mask in raw JavaScript, which the output writer keys.
 #[test]
 fn advanced_types_hold_their_masks_on_the_prototype() {
     let source = "(defrecord R [a]) (deftype T [x] ICounted (-count [_] 1))
                   (let [r (->R 1) t (T. 2)
-                        own (fn [o] (.hasOwnProperty o \"cljs$lang$protocol_mask$partition0$\"))]
+                        own (fn [o] (.hasOwnProperty o (js* \"'cljs$lang$protocol_mask$partition0$$LKEY'\")))]
                     (array (js/Object.keys r) (js/Object.keys t) (.-cljs$lang$protocol_mask$partition0$ t)
                            (own t) (own (js/Object.getPrototypeOf t)) (count t) (count r)))";
     let program = light_cljs::analyze(source, &light_cljs::parse(source).unwrap()).unwrap();
@@ -170,9 +192,13 @@ fn advanced_types_hold_their_masks_on_the_prototype() {
         let js =
             light_cljs::prepare_application(&program, light_cljs::ApplicationOptions::new(level))
                 .emit_js();
-        super::optimization::execute(&format!("console.log(JSON.stringify({js}));"))
+        let key = light_cljs::runtime_key::RuntimeKey::written(&js).expect("a runtime");
+        key.unapply(&super::optimization::execute(&format!(
+            "console.log(JSON.stringify({js}));"
+        )))
     };
-    let masks = "\"cljs$lang$protocol_mask$partition0$\",\"cljs$lang$protocol_mask$partition1$\"";
+    let masks =
+        "\"cljs$lang$protocol_mask$partition0$$LKEY\",\"cljs$lang$protocol_mask$partition1$$LKEY\"";
     for level in [
         light_cljs::OptimizationLevel::None,
         light_cljs::OptimizationLevel::Prepare,
@@ -227,22 +253,25 @@ fn invalid_record_fields_and_methods_have_located_diagnostics() {
 /// No semantic or macro execution credit and no replacement tag reader.
 mod original_record_tags {
     use light_cljs::compiler_data::Source;
+    #[cfg(light_v8)]
     use light_cljs::source_provider::SourceInput;
-    use light_cljs::{EvalOptions, EvalSession, MacroHost, compile, compile_namespace_with_macros};
+    #[cfg(light_v8)]
+    use light_cljs::{EvalOptions, EvalSession};
+    use light_cljs::{MacroHost, compile, compile_namespace_with_macros};
     use std::io::Write;
 
     #[test]
     #[ignore = "explicit unchanged record-tag diagnostic; no completion credit"]
     fn unchanged_record_tag_namespace_records_current_read_failures() {
-        let source = include_str!(
-            "../../research/clojurescript/src/test/cljs/data_readers_test/records.cljc"
+        let source = crate::research::require_read_to_string(
+            "clojurescript/src/test/cljs/data_readers_test/records.cljc",
         );
         let root = std::path::PathBuf::from(std::env::var("LIGHT_RECORD_TAGS_ARTIFACTS").unwrap());
         let fixture = root.join("source/data_readers_test/records.cljc");
         std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
-        std::fs::write(&fixture, source).unwrap();
+        std::fs::write(&fixture, &source).unwrap();
         let mut output = std::fs::File::create(root.join("observations.tsv")).unwrap();
-        let reader_error = compile(source).expect_err("Original record reader diagnostic changed");
+        let reader_error = compile(&source).expect_err("Original record reader diagnostic changed");
         writeln!(output, "direct-compiler\tfresh\t{reader_error}").unwrap();
         let first_assertion = source
             .lines()
@@ -260,8 +289,7 @@ mod original_record_tags {
         .unwrap();
         for reused in [false, true] {
             let lifecycle = if reused { "reused" } else { "fresh" };
-            // The Pants build embeds no QuickJS to run this half of the check.
-            #[cfg(feature = "quickjs")]
+            #[cfg(light_v8)]
             {
                 let mut session = EvalSession::new(EvalOptions {
                     namespace: "data-readers-test.records".into(),
@@ -274,7 +302,7 @@ mod original_record_tags {
                         .unwrap();
                     session.release(warmup.value).unwrap();
                 }
-                let error = match session.eval_source(&SourceInput::new("records.cljc", source)) {
+                let error = match session.eval_source(&SourceInput::new("records.cljc", &source)) {
                     Err(error) => error.to_string(),
                     Ok(result) => {
                         session.release(result.value).unwrap();
@@ -317,10 +345,9 @@ mod original_record_tags {
         assert_eq!(source.matches(old_namespace).count(), 1);
         let adapted = source.replacen(old_namespace, "(ns data-readers-test.records)", 1);
         std::fs::write(root.join("namespace-adapted-records.cljs"), &adapted).unwrap();
+        #[cfg(light_v8)]
         for reused in [false, true] {
             let lifecycle = if reused { "reused" } else { "fresh" };
-            // The Pants build embeds no QuickJS to run this half of the check.
-            #[cfg(feature = "quickjs")]
             {
                 let mut session = EvalSession::new(EvalOptions {
                     namespace: "data-readers-test.records".into(),
@@ -384,12 +411,12 @@ fn per_type_constructors_keep_receivers_redefinitions_and_field_names() {
 
 /// light-cljs-264: at `Advanced` a type's definition is statements of the
 /// function around it. Its constructor is its own, which assigns the fields
-/// and brands the instance (since light-cljs-346 a class with a private
-/// field of its own, as this program reads brands and calls the
-/// constructors only with `new`), one string holds the type's and the
-/// fields' names, a method entry names the protocol method's dispatcher, the
-/// method reads its fields from `this`, and a positional factory nothing
-/// reads is not defined.
+/// and brands nothing (light-cljs-1037: `defineType` gives its prototype the
+/// keyed kind that tells its instances, where a `TypeBrand` or, since
+/// light-cljs-346, a class's private field branded them), one string holds
+/// the type's and the fields' names, a method entry names the protocol
+/// method's dispatcher, the method reads its fields from `this`, and a
+/// positional factory nothing reads is not defined.
 #[test]
 fn advanced_types_define_their_own_constructors() {
     let source = "(defprotocol Area (area [s]))
@@ -403,36 +430,38 @@ fn advanced_types_define_their_own_constructors() {
     )
     .emit_js();
     for expected in [
-        " = rt$defineClass(class { #b; constructor(a0, a1, a2, a3, a4) { this[\"w\"] = a0; this[\"h\"] = a1; \
-         this[\"__meta\"] = a2; this[\"__extmap\"] = a3; this[\"__hash\"] = a4; } \
-         static c = (a0) => #b in a0; }, \"cljs.user/Rect w h\", [[g",
-        ", 1, function() {\n    return (this[\"w\"] * this[\"h\"]);\n  }]], 1); g",
-        " = rt$defineClass(class { #b; constructor(a0) { this[\"a\"] = a0; } \
-         static c = (a0) => #b in a0; }, \"cljs.user/T a\", [[g",
+        " = rt$defineType(function Type(a0, a1, a2, a3, a4) { this[\"w\"] = a0; this[\"h\"] = a1; \
+         this[\"__meta\"] = a2; this[\"__extmap\"] = a3; this[\"__hash\"] = a4; }, \
+         \"cljs.user/Rect w h\", [[g",
+        ", 1, function() {\n    return (this[\"w\"] * this[\"h\"]);\n  }]], 1); var g",
+        " = rt$defineType(function Type(a0) { this[\"a\"] = a0; }, \"cljs.user/T a\", [[g",
         ", 1, function() {\n    return this[\"a\"];\n  }]]); ",
         " = (a0, a1) => new g",
     ] {
         assert!(js.contains(expected), "{expected}\n{js}");
     }
-    let definitions = &js[js.find("rt$defineClass(class").unwrap()..];
+    let definitions = &js[js.find("rt$defineType(function Type").unwrap()..];
     for unexpected in [
         "(() => { g",
         "const self",
         "(...args) => new",
-        "cljs$lang$type",
+        "rt$TypeBrand",
+        "defineClass(",
     ] {
         assert!(!definitions.contains(unexpected), "{unexpected}\n{js}");
     }
     assert_eq!(run(source), "[6,4]\n");
 }
 
-/// light-cljs-262: at `Advanced` a type's own constructor brands its instance
-/// only where the output keeps a unit that reads brands. A program that only
-/// constructs types and calls their methods has no brand and no `TypeBrand`;
-/// one that updates and prints a record, whose runtime reads its brand, keeps
-/// both.
+/// light-cljs-1037: at `Advanced` no type's constructor brands its instance,
+/// whatever the output reads (light-cljs-262 branded where a unit read
+/// brands, and light-cljs-346 wrote a class with a private field of its own
+/// where every constructor ran only through `new`): a record and a type are
+/// told by their prototypes' keyed kinds, so updating, printing and
+/// comparing a record, and reading a type other than with `new`, keep no
+/// `TypeBrand`, `ClassBrand` or `defineClass`.
 #[test]
-fn advanced_constructors_brand_instances_only_where_a_brand_is_read() {
+fn advanced_constructors_brand_no_instance() {
     let advanced = |source: &str| {
         let program = light_cljs::analyze(source, &light_cljs::parse(source).unwrap()).unwrap();
         light_cljs::prepare_application(
@@ -441,96 +470,65 @@ fn advanced_constructors_brand_instances_only_where_a_brand_is_read() {
         )
         .emit_js()
     };
-    let unread = "(defprotocol Area (area [s]))
-                  (defrecord Rect [w h] Area (area [_] (* w h)))
-                  (deftype T [a] Area (area [_] a))
-                  (+ (area (->Rect 2 3)) (area (T. 4)))";
-    let js = advanced(unread);
-    assert!(
-        js.contains(
-            "function Type(a0, a1, a2, a3, a4) { this[\"w\"] = a0; this[\"h\"] = a1; \
-             this[\"__meta\"] = a2; this[\"__extmap\"] = a3; this[\"__hash\"] = a4; }, "
+    for (source, expected) in [
+        (
+            "(defprotocol Area (area [s]))
+             (defrecord Rect [w h] Area (area [_] (* w h)))
+             (deftype T [a] Area (area [_] a))
+             (+ (area (->Rect 2 3)) (area (T. 4)))",
+            "10\n",
         ),
-        "{js}"
-    );
-    assert!(
-        js.contains("function Type(a0) { this[\"a\"] = a0; }, "),
-        "{js}"
-    );
-    assert!(
-        !js.contains("rt$TypeBrand") && !js.contains("const TypeBrand"),
-        "{js}"
-    );
-    assert_eq!(run(unread), "10\n");
-    let read = "(defrecord R [a]) (deftype T [x])
-                (let [r (->R 1)]
-                  (array (record? (assoc r :a 2)) (pr-str (assoc r :b 2)) (= r (->R 1)) (.-x (T. 3))))";
-    // light-cljs-346: where the brands are read and every constructor runs
-    // only through `new`, each type is a class with a private brand of its
-    // own, whose check `defineClass` takes; the shared `TypeBrand` stays
-    // for `makeType`.
-    let js = advanced(read);
-    assert!(
-        js.contains(
-            "rt$defineClass(class { #b; constructor(a0, a1, a2, a3) { this[\"a\"] = a0; \
-             this[\"__meta\"] = a1; this[\"__extmap\"] = a2; this[\"__hash\"] = a3; } \
-             static c = (a0) => #b in a0; }, \"cljs.user/R a\", [], 1);"
+        (
+            "(defrecord R [a]) (deftype T [x])
+             (let [r (->R 1)]
+               (array (record? (assoc r :a 2)) (pr-str (assoc r :b 2)) (= r (->R 1)) (.-x (T. 3))))",
+            "[true,\"#cljs.user.R{:a 1, :b 2}\",true,3]\n",
         ),
-        "{js}"
-    );
-    assert!(
-        js.contains(
-            "rt$defineClass(class { #b; constructor(a0) { this[\"x\"] = a0; } \
-             static c = (a0) => #b in a0; }, \"cljs.user/T x\", []);"
+        (
+            "(defrecord R [a]) (deftype T [x])
+             (let [r (->R 1)]
+               (array (instance? R r) (pr-str (assoc r :b 2)) (.-x (T. 3))))",
+            "[true,\"#cljs.user.R{:a 1, :b 2}\",3]\n",
         ),
-        "{js}"
-    );
-    assert!(!js.contains("new rt$TypeBrand"), "{js}");
-    assert_eq!(run(read), "[true,\"#cljs.user.R{:a 1, :b 2}\",true,3]\n");
-    // A read of a type other than with `new` keeps the shared brand, which
-    // a call without `new` meets.
-    let escaping = "(defrecord R [a]) (deftype T [x])
-                    (let [r (->R 1)]
-                      (array (instance? R r) (pr-str (assoc r :b 2)) (.-x (T. 3))))";
-    let js = advanced(escaping);
-    assert!(
-        js.contains("this[\"__hash\"] = a3; new rt$TypeBrand(this, Type); }, "),
-        "{js}"
-    );
-    assert!(
-        js.contains("this[\"x\"] = a0; new rt$TypeBrand(this); }, "),
-        "{js}"
-    );
-    assert!(!js.contains("rt$defineClass"), "{js}");
-    assert_eq!(run(escaping), "[true,\"#cljs.user.R{:a 1, :b 2}\",3]\n");
+    ] {
+        let js = advanced(source);
+        assert!(
+            js.contains(
+                "function Type(a0, a1, a2, a3) { this[\"a\"] = a0; this[\"__meta\"] = a1; \
+                 this[\"__extmap\"] = a2; this[\"__hash\"] = a3; }, "
+            ) || js.contains(
+                "function Type(a0, a1, a2, a3, a4) { this[\"w\"] = a0; this[\"h\"] = a1; \
+                 this[\"__meta\"] = a2; this[\"__extmap\"] = a3; this[\"__hash\"] = a4; }, "
+            ),
+            "{js}"
+        );
+        for unexpected in [
+            "rt$TypeBrand",
+            "const TypeBrand",
+            "const ClassBrand",
+            "function defineClass",
+            "#b;",
+        ] {
+            assert!(!js.contains(unexpected), "{unexpected}\n{js}");
+        }
+        assert_eq!(run(source), expected);
+    }
 }
 
-/// An instance takes its brand once, so calling a type's constructor as a
-/// plain function on an existing instance throws at every level, also at
-/// `Advanced` in a program whose runtime reads no brand (light-cljs-262),
-/// after assigning the fields again:
-/// a read of the type other than with `new` keeps the brands.
+/// A type's constructor called as a plain function on an existing instance
+/// assigns its fields again, as upstream's does, at every level: no brand
+/// rejects a second initialization since light-cljs-1037 (light-cljs-262
+/// threw where a brand was written). Calling it on a host object makes no
+/// instance: the host object keeps its prototype, which holds no kind.
 #[test]
-fn constructors_reject_reinitializing_existing_instances() {
+fn constructors_called_without_new_only_assign_fields() {
     assert_eq!(
         run("(deftype T [x]) (defrecord R [a])
-             (let [t (T. 1) r (->R 1)
+             (let [t (T. 1) r (->R 1) host (js-obj)
                    again (fn [f] (try (f) false (catch :default _ true)))]
-               (array (again #(.call T t 2)) (again #(.call R r 2 nil nil nil)) (.-x t) (.-a r)))"),
-        "[true,true,2,2]\n"
-    );
-    // light-cljs-346: where a program reads brands but its types only with
-    // `new`, `Advanced` writes each type as a class, which a call without
-    // `new` cannot run at all: a host's call of an instance's constructor
-    // still throws at every level, after the program printed the record.
-    assert_eq!(
-        run("(deftype T [x]) (defrecord R [a])
-             (let [t (T. 1) r (->R 1)
-                   again (fn [f] (try (f) false (catch :default _ true)))]
-               (array (pr-str r) (record? (assoc r :b 2))
-                      (again #(.call (.-constructor t) t 2)) (again #(.call (.-constructor r) r 2 nil nil nil))
-                      (again #(.apply (.-constructor r) r (array 2 nil nil nil)))))"),
-        "[\"#cljs.user.R{:a 1}\",true,true,true,true]\n"
+               (array (again #(.call T t 2)) (again #(.call R r 2 nil nil nil)) (.-x t) (.-a r)
+                      (again #(.call T host 5)) (.-x host) (instance? T host) (record? r) (pr-str r)))"),
+        "[false,false,2,2,false,5,false,true,\"#cljs.user.R{:a 2}\"]\n"
     );
 }
 
@@ -551,8 +549,8 @@ fn nested_record_redefinitions_copy_to_the_current_constructor() {
         ),
         "[true,true,true,false,2]\n"
     );
-    // light-cljs-346: a program that reads no `R` as a value writes it as a
-    // class at `Advanced`, which keeps its `currentConstructor`.
+    // A program that reads no `R` as a value keeps its `currentConstructor`
+    // at `Advanced` too (light-cljs-346 wrote it as a class there).
     let source = "(defn make [x] (defrecord R [a]) (->R x))
                   (let [[old current] (mapv make [1 2])]
                     (array (identical? (type (assoc old :a 3)) (type current))
@@ -565,7 +563,7 @@ fn nested_record_redefinitions_copy_to_the_current_constructor() {
         super::optimization::readable(light_cljs::OptimizationLevel::Advanced),
     )
     .emit_js();
-    assert!(js.contains("rt$defineClass(class"), "{js}");
+    assert!(js.contains("rt$defineType(function Type("), "{js}");
     assert_eq!(
         run(source),
         "[true,true,true,false,\"#cljs.user.R{:a 3}\"]\n"
@@ -622,16 +620,17 @@ fn advanced_records_compare_and_hash_with_their_own_methods() {
                            (get keys (->P 1 [2 :j]) -1) (count (into #{} [p (->P 1 [2 :k]) (->E) (->E)]))
                            (contains? #{(->E) m} (->M \"s\" nil (->P 1 2))) (= (->V 1) (->V 2))))";
     let js = advanced(source);
+    // The kit is `defineType`'s last argument (light-cljs-1069).
     for expected in [
-        "rt$installMethods(g",
-        ".prototype, [[\"IEquiv/-equiv\", 2, function(a0, a1) { return a1 != null && \
+        "rt$defineType(function Type(",
+        ", [[\"IEquiv/-equiv\", 2, function(a0, a1) { return a1 != null && \
          this.constructor === a1.constructor && rt$equalPair(this[\"x\"], a1[\"x\"]) && \
          rt$equalPair(this[\"y\"], a1[\"y\"]) && rt$equalPair(this[\"__extmap\"], a1[\"__extmap\"]); }], \
          [\"IHash/-hash\", 1, function() { const h = this[\"__hash\"]; if (h != null) return h; \
          const v0 = this[\"x\"], v1 = this[\"y\"], e = this[\"__extmap\"], x = e == null ? null : rt$toArray(e); \
          let r = (2099068185 ^ rt$hash(v0)) + (-1757859776 ^ rt$hash(v1)) | 0; \
          if (x != null) r = rt$recordEntriesHash(x, r); \
-         return this[\"__hash\"] = r ^ 24365320; }]]); ",
+         return this[\"__hash\"] = r ^ 24365320; }], [\"cljs$core$ILookup$_lookup$arity$2$",
         "this[\"foo_bar\"]",
         "{ const h = this[\"__hash\"]; if (h != null) return h; const e = this[\"__extmap\"], \
          x = e == null ? null : rt$toArray(e); let r = 0; if (x",
@@ -702,4 +701,212 @@ fn record_hash_preserves_field_snapshot_order() {
                (array (= first-hash again) (.-y target)))"),
         "[true,2]\n"
     );
+}
+
+/// A record type at `Advanced` takes its 15 markers as their masks alone
+/// (light-cljs-1069), unless the program names a protocol member or mask:
+/// then a marker read by name, and `record?` after the program clears the
+/// mask by name, give what they gave, at every level.
+#[test]
+fn named_record_protocol_markers_remain_visible() {
+    assert_eq!(
+        run("(defrecord R [a])
+             (let [r (->R 1)]
+               (array (some? (.-cljs$core$IRecord$ r)) (record? r)
+                      (do (set! (.-cljs$lang$protocol_mask$partition0$ r) 0) (record? r))))"),
+        "[true,true,true]\n"
+    );
+}
+
+/// light-cljs-1082: at `Advanced` a record type whose program looks up or
+/// associates keys has its own `ILookup/-lookup` (both arities) and
+/// `IAssociative/-assoc` methods: interned field keywords match by identity,
+/// non-interned keywords by spelling (`keywordFqn`), non-keywords and
+/// qualified keywords fall back to `__extmap`, and field `assoc` calls the
+/// type's current constructor with the fields written out. `extend-type`,
+/// `specify!`, `nil` extensions, 0/1/multi-field records, munged names,
+/// `__proto__`, `constructor`, nil/false field values, hash invalidation,
+/// and extmap key identity all match `None`.
+#[test]
+fn advanced_records_lookup_and_assoc_with_their_own_methods() {
+    let advanced = |source: &str| {
+        let program = light_cljs::analyze(source, &light_cljs::parse(source).unwrap()).unwrap();
+        light_cljs::prepare_application(
+            &program,
+            super::optimization::readable(light_cljs::OptimizationLevel::Advanced),
+        )
+        .emit_js()
+    };
+    let source = "(defrecord E [])
+                  (defrecord One [a])
+                  (defrecord M [w foo-bar a? __proto__ constructor])
+                  (defrecord Ext [x])
+                  (extend-type Ext
+                    ILookup (-lookup ([_ k nf] (str \"ext:\" (name k) \":\" nf)))
+                    IAssociative (-assoc [r k v] (str \"assoc:\" (.-x r) \":\" (name k) \":\" v)))
+                  (let [e @(atom (->E))
+                        o @(atom (with-meta (->One nil) {:m 1}))
+                        m @(atom (with-meta (assoc (->M false 2 3 4 5) :extra 6 :ns/w 7 \"w\" 8) {:tag \"m\"}))
+                        h-before (hash m)
+                        fw (keyword \"w\")
+                        fb (keyword \"foo-bar\")
+                        fp (keyword \"__proto__\")
+                        fk (keyword \"fresh-ext\")
+                        m2 (assoc m fw 10)
+                        m3 (assoc m fb 20)
+                        m4 (assoc m fk 30)
+                        m5 (assoc m :ns/w 40)
+                        o2 (assoc o (keyword \"a\") 99)
+                        e2 (assoc e :z 11)
+                        ext @(atom (->Ext 7))
+                        spec @(atom (specify! (->One 1)
+                                      ILookup (-lookup ([_ k nf] (str \"spec:\" (name k) \":\" nf)))
+                                      IAssociative (-assoc [_ k v] (str \"spec-a:\" (name k) \":\" v))))]
+                    (array (:w m) (get m :w \"nf\") (get m fw \"nf\") (fw m)
+                           (:foo-bar m) (get m fb) (:a? m) (:__proto__ m) (get m fp) (:constructor m)
+                           (:ns/w m) (get m \"w\") (get m 'w \"nf\") (get m nil \"nf\") (:extra m) (:missing m \"nf\")
+                           (get o :a \"nf\") (:a o) (:a o2) (:m (meta o2))
+                           (:z e2) (get e :z \"nf\")
+                           (:w m2) (:foo-bar m2) (:tag (meta m2)) (:extra m2) (= (hash m2) h-before)
+                           (:foo-bar m3) (:w m3)
+                           (get m4 fk) (identical? (first (filter #(= % fk) (keys m4))) fk)
+                           (:ns/w m5) (:w m5)
+                           (:x ext) (get ext :x \"nf\") (assoc ext :x 8)
+                           (:a spec) (get spec :a \"nf\") (assoc spec :a 2)))";
+    let js = advanced(source);
+    for expected in [
+        "cljs$core$ILookup$_lookup$arity$2$",
+        "cljs$core$ILookup$_lookup$arity$3$",
+        "cljs$core$IAssociative$_assoc$arity$3$",
+        "switch (rt$keywordFqn(a1))",
+        "case \"foo-bar\": return this[\"foo_bar\"];",
+        "case \"__proto__\": return this[\"__proto__\"];",
+        "return new g",
+    ] {
+        assert!(js.contains(expected), "{expected}\n{js}");
+    }
+    assert_eq!(
+        run(source),
+        "[false,false,false,false,2,2,3,4,4,5,7,8,\"nf\",\"nf\",6,\"nf\",null,null,99,1,11,\"nf\",10,2,\"m\",6,false,20,false,30,true,40,false,\"ext:x:\",\"ext:x:nf\",\"assoc:7:x:8\",\"spec:a:\",\"spec:a:nf\",\"spec-a:a:2\"]\n"
+    );
+
+    // Missing extmap matches `None` (including with nil protocol extensions).
+    assert_eq!(
+        run("(extend-type nil
+               ILookup (-lookup ([_ k] (array \"nil2\" (name k))) ([_ k nf] (array \"nil3\" (name k) nf)))
+               IAssociative (-assoc [_ k v] {:from-nil [k v]}))
+             (defrecord R [a])
+             (let [r @(atom (->R 1))]
+               (array (:a r) (:b r) (get r :b \"nf\") (pr-str (assoc r :b 2)) (pr-str (assoc r :a 9))))"),
+        "[1,null,\"nf\",\"#cljs.user.R{:a 1, :b 2}\",\"#cljs.user.R{:a 9}\"]\n"
+    );
+
+    // A record program that uses seq/reduce without any lookup or assoc writes
+    // no per-type `-lookup` or `-assoc` kit.
+    let no_lookup = "(defprotocol Area (area [s]))
+                     (defrecord Rect [w h] Area (area [_] (* w h)))
+                     (reduce (fn [t r] (+ t (area r))) 0 [(->Rect 2 3) (->Rect 1 4)])";
+    let js = advanced(no_lookup);
+    let definitions = &js[js.find("rt$defineType(function Type").unwrap()..];
+    assert!(
+        !definitions.contains("ILookup$_lookup") && !definitions.contains("IAssociative$_assoc"),
+        "{definitions}"
+    );
+}
+
+#[test]
+fn record_assoc_falls_back_when_constructor_is_rebound_to_nil() {
+    assert_eq!(
+        run("(defrecord E [])
+             (defrecord R [x])
+             (defrecord M [x y])
+             (let [e @(atom (->E))
+                   r @(atom (->R 1))
+                   m @(atom (->M 1 2))]
+               (with-redefs [E nil R nil M nil]
+                 (let [e2 (assoc e :z 9)
+                       r2 (assoc r :x 2)
+                       r3 (assoc r :ext 3)
+                       m2 (assoc m :x 10)
+                       m3 (assoc m :ext 20)]
+                   (array (:z e2) (.-x r2) (:x r2) (.-x r3) (:ext r3)
+                          (.-x m2) (.-y m2) (.-x m3) (.-y m3) (:ext m3)))))"),
+        "[9,2,2,1,3,10,2,1,2,20]\n"
+    );
+}
+
+#[test]
+fn record_assoc_preserves_field_read_order() {
+    assert_eq!(
+        run("(defrecord E [])
+             (defrecord One [x])
+             (defrecord Pair [x y])
+             (let [events (array)
+                   install-throwing (fn [r prop]
+                                      (js/Object.defineProperty r prop
+                                        (js-obj \"get\" (fn [] (throw (js/Error. (str \"read-\" prop)))))))
+                   o (install-throwing (->One 1) \"x\")
+                   p (install-throwing (->Pair 1 2) \"x\")
+                   o-hit (assoc o :x 42)
+                   p-hit (assoc p :x 99)
+                   mut-ext (fn [r target]
+                             (specify! (js-obj)
+                               IAssociative
+                               (-assoc [_ k v]
+                                 (.push events \"ext\")
+                                 (when target (aset r target 22))
+                                 (aset r \"__meta\" {:after true})
+                                 (hash-map k v))))
+                   e0 (with-meta (->E) {:before true})
+                   _ (aset e0 \"__extmap\" (mut-ext e0 nil))
+                   o0 (with-meta (->One 1) {:before true})
+                   _ (aset o0 \"__extmap\" (mut-ext o0 \"x\"))
+                   p0 (with-meta (->Pair 1 2) {:before true})
+                   _ (aset p0 \"__extmap\" (mut-ext p0 \"x\"))
+                   e-miss (assoc e0 :extra 7)
+                   o-miss (assoc o0 :extra 8)
+                   p-miss (assoc p0 :extra 9)
+                   ;; On a zero-field record miss, constructor resolution runs after extmap -assoc.
+                   ctor-events (array)
+                   e-rebind (with-meta (->E) {:rebind true})
+                   _ (aset e-rebind \"__extmap\"
+                       (specify! (js-obj)
+                         IAssociative
+                         (-assoc [_ k v]
+                           (.push ctor-events \"ext-before-ctor\")
+                           (set! E (fn [m ext h]
+                                     (.push ctor-events \"rebound-ctor\")
+                                     (js-obj \"m\" m \"ext\" ext \"h\" h)))
+                           (hash-map k v))))
+                   e-rebound (assoc e-rebind :z 1)]
+               (array (.-x o-hit) (.-x p-hit) (.-y p-hit)
+                      (:extra e-miss) (:before (meta e-miss)) (:after (meta e-miss))
+                      (.-x o-miss) (:extra o-miss) (:before (meta o-miss))
+                      (.-x p-miss) (.-y p-miss) (:extra p-miss) (:before (meta p-miss))
+                      (.-length events)
+                      (aget ctor-events 0) (aget ctor-events 1)
+                      (:rebind (aget e-rebound \"m\")) (:z (aget e-rebound \"ext\"))))"),
+        "[42,99,2,7,true,null,22,8,true,22,2,9,true,3,\"ext-before-ctor\",\"rebound-ctor\",true,1]\n"
+    );
+}
+
+#[test]
+fn advanced_records_emit_lookup_kits_for_named_slots() {
+    let source = "(defrecord R [x])
+                  (let [r @(atom (->R 1))]
+                    (array (.cljs$core$ILookup$_lookup$arity$2 r r :x)
+                           (.cljs$core$ILookup$_lookup$arity$3 r r :missing \"nf\")))";
+    let program = light_cljs::analyze(source, &light_cljs::parse(source).unwrap()).unwrap();
+    let js = light_cljs::prepare_application(
+        &program,
+        super::optimization::readable(light_cljs::OptimizationLevel::Advanced),
+    )
+    .emit_js();
+    let definitions = &js[js.find("rt$defineType(function Type").unwrap()..];
+    assert!(
+        definitions.contains("cljs$core$ILookup$_lookup$arity$2$")
+            && definitions.contains("cljs$core$ILookup$_lookup$arity$3$"),
+        "{definitions}"
+    );
+    assert_eq!(run(source), "[1,\"nf\"]\n");
 }

@@ -24,17 +24,34 @@ fn run(js: &str) -> String {
     );
     String::from_utf8(output.stdout).unwrap()
 }
+/// Runs `script` with Node from its standard input: a script that embeds the
+/// whole runtime (about 1 MB) overflows Node's stack as a `-e` argument.
+fn node_script(script: &str) -> std::process::Output {
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
 fn check(source: &str, expected: &str) {
     let js = compile(source).unwrap_or_else(|e| panic!("{source}: {e}"));
-    // The Pants build embeds no QuickJS; Node still runs the program below.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
-        let quickjs = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
-        let value = quickjs.evaluate_js(&format!("String({js})")).unwrap();
+        let embedded = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
+        let value = embedded.evaluate_js(&format!("String({js})")).unwrap();
         assert_eq!(
-            quickjs.string(value).unwrap(),
+            embedded.string(value).unwrap(),
             expected,
-            "QuickJS: {source}"
+            "embedded engine: {source}"
         );
     }
     assert_eq!(run(&js), format!("{expected}\n"));
@@ -59,8 +76,7 @@ fn complete_pinned_syntax_quote_and_tagged_bodies_execute_in_both_engines() {
         )
         .unwrap();
         assert_eq!(run(&js), format!("{assertions}\n"));
-        // The Pants build embeds no QuickJS; Node ran the program above.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
             let e = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
             assert_eq!(
@@ -77,8 +93,7 @@ fn reader_api_arities_and_rest_execute_in_application_and_macro_phases() {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reader-coverage");
     let js = light_cljs::compile_namespace("reader.api", &[root]).unwrap();
     assert_eq!(run(&js), "true\n");
-    // The Pants build embeds no QuickJS; Node ran the program above.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
         assert_eq!(
@@ -118,8 +133,7 @@ fn spelling_metadata_gensyms_and_public_tagged_data_execute_in_both_phases() {
     )
     .unwrap();
     assert_eq!(run(&js), "true\n");
-    // The Pants build embeds no QuickJS; Node ran the program above.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
         assert_eq!(
@@ -183,8 +197,7 @@ fn parser_acceptance_does_not_hide_contextual_reader_errors_or_numeric_duplicate
     }
 }
 
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 #[test]
 fn cljc_selection_metadata_and_inactive_forms_have_distinct_phase_evidence() {
     use light_cljs::compiler_data::Name;
@@ -229,11 +242,7 @@ fn cljc_selection_metadata_and_inactive_forms_have_distinct_phase_evidence() {
             .unwrap_err();
         assert_eq!(error.location.unwrap().text(), offending);
     }
-    for text in [
-        r#"#?(:cljs 1 :clj "\q")"#,
-        "#?(:cljs 1 :clj {:a})",
-        "#?(:cljs 1 :clj #=(+ 1 2))",
-    ] {
+    for text in [r#"#?(:cljs 1 :clj "\q")"#, "#?(:cljs 1 :clj {:a})"] {
         let error = light_cljs::parse(text).unwrap_err();
         assert!(text.get(error.span).is_some());
         assert!(
@@ -551,8 +560,7 @@ fn runtime_reader_registers_aliases_refers_and_source_namespace_entries() {
     .unwrap();
     let js =
         light_cljs::compile_namespace("reader.app", std::slice::from_ref(root.path())).unwrap();
-    // The Pants build embeds no QuickJS; Node runs the program below.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
         assert_eq!(
@@ -614,8 +622,7 @@ fn runtime_reader_leaves_special_forms_a_namespace_binds_unqualified() {
     );
 }
 
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 #[test]
 fn runtime_reader_macro_and_reused_session_contexts_are_explicit() {
     use light_cljs::{EvalOptions, EvalSession};
@@ -674,6 +681,13 @@ fn runtime_reader_profiles_missing_alias_locations_and_nested_tag_reads() {
         try { return c.readString('::absent/x'); } finally { c.currentNs = saved; }
       });
       assert.throws(() => c.readString('#bad 0'), /Missing namespace alias/);
+      // A chunked cons a tag parser gives is a sequence, alone, nested and as a
+      // tail (the Sol review of light-cljs-1029, finding 1).
+      c.readerRegisterTagParser(rt.symbol(null,'chunked'), value => c.chunkCons(c.arrayChunk([1, 2]), value));
+      c.readerRegisterTagParser(rt.symbol(null,'tail'), value => c.cons(0, c.chunkCons(c.arrayChunk([1, 2]), value)));
+      assert.equal(c.prStr(c.readString('#chunked nil')), '(1 2)');
+      assert.equal(c.prStr(c.readString('[#chunked nil {:k #chunked (3)}]')), '[(1 2) {:k (1 2 3)}]');
+      assert.equal(c.prStr(c.readString('(#tail (3))')), '((0 1 2 3))');
       assert.equal(c.prStr(c.readString('::x')), ':reader.outer/x');
       assert.throws(() => c.readString('#=(1)'), /Unsupported dispatch syntax/);
       const env = c.hashMap(rt.keyword(null,'ns'), c.hashMap(rt.keyword(null,'name'), rt.symbol(null,'reader.caller'),
@@ -690,19 +704,20 @@ fn runtime_reader_profiles_missing_alias_locations_and_nested_tag_reads() {
         include_str!("../../src/js_runtime.js"),
         checks
     );
-    let output = Command::new("node").args(["-e", &script]).output().unwrap();
+    let output = node_script(&script);
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    #[cfg(light_v8)]
+    #[cfg(light_v8)]
     let script = format!(
         "(() => {{ const rt = {}; const assert = {{equal: (a,b) => {{if (a !== b) throw Error(a+' != '+b);}}, throws: (f,test) => {{try {{f();}} catch(e) {{ if (test === undefined || (typeof test === 'function' ? test(e) : test.test(e.message))) return; throw e;}} throw Error('Expected failure');}} }}; {}; return true; }})()",
         include_str!("../../src/js_runtime.js"),
         checks
     );
-    // The Pants build embeds no QuickJS; the same checks run in Node elsewhere.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
         e.evaluate_js(&script).unwrap();
@@ -749,8 +764,7 @@ fn anonymous_nonpositive_bindings_execute_in_application_and_macro_phases() {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reader-coverage");
     let js = light_cljs::compile_namespace("reader.nonpositive", &[root]).unwrap();
     assert_eq!(run(&js), "[true [true 1] 0]\n");
-    // The Pants build embeds no QuickJS; Node ran the program above.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
         assert_eq!(
@@ -877,8 +891,8 @@ fn local_macro_shadows_referred_value_in_syntax_quote() {
         "[2 app/value 1]\n",
         "Node"
     );
-    // Evaluating an analyzed program needs the QuickJS evaluator; Node ran it above.
-    #[cfg(feature = "quickjs")]
+    // Evaluating an analyzed program needs the embedded evaluator; Node ran it above.
+    #[cfg(light_v8)]
     {
         let e = light_cljs::evaluator::Evaluator::new(
             light_cljs::evaluator::EvaluatorOptions::default(),
@@ -889,4 +903,770 @@ fn local_macro_shadows_referred_value_in_syntax_quote() {
             "[2 app/value 1]"
         );
     }
+}
+
+#[test]
+fn discarded_and_unselected_ratio_literals_are_never_lowered() {
+    use light_cljs::compiler_data::{Name, Source};
+    // Discarded non-integral ratios in compile mode (top-level, nested, chained,
+    // metadata, maps, huge ratios, macros, syntax-quote, anonymous functions).
+    for (source, expected) in [
+        ("(pr-str [1 #_4/5 2])", "[1 2]"),
+        ("(pr-str [1 #_(foo 314159/100000) 2])", "[1 2]"),
+        ("#_4/5 1", "1"),
+        ("#_4/5", "null"),
+        ("(pr-str [1 #_#_4/5 3/4 2])", "[1 2]"),
+        ("(pr-str [1 #_^{:a 4/5} x 2])", "[1 2]"),
+        ("(pr-str [1 #_{1/2 :a 1/3 :b} 2])", "[1 2]"),
+        ("(pr-str [1 #_{1/2 :a 0.5 :b} 2])", "[1 2]"),
+        (
+            "(pr-str [1 #_99999999999999999999999999999999999999/3 2])",
+            "[1 2]",
+        ),
+        ("(pr-str `[1 #_4/5 2])", "[1 2]"),
+        ("(#(+ % #_4/5) 7)", "7"),
+        ("(pr-str [4/2 +4/2 -4/2 0/5 -0/5])", "[2 2 -2 0 0]"),
+    ] {
+        check(source, expected);
+    }
+
+    // Discarded ratio inside a macro body and alongside a data reader whose
+    // side effects still run in source order, including huge ratios (> i64).
+    let mut host = MacroHost::new();
+    host.register_compiler_data_reader(
+        Name::new(Some("test"), "tag"),
+        "(let [seen (atom 0)] (fn [x] [x (swap! seen inc)]))",
+    )
+    .unwrap();
+    let js = compile_with_macros(
+        r#"(defmacro dropped [] [1 #_4/5 2])
+           #_4/5 #_#test/tag 1 #_#test/tag 99999999999999999999/7
+           (pr-str [(dropped) #test/tag 2])"#,
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(run(&js), "[[1 2] [2 3]]\n");
+
+    // Duplicate ratio keys (both i64 and huge) inside a discarded map are still
+    // rejected; distinct huge ratios and a huge ratio beside its f64 value stay
+    // distinct. Zero-denominator and malformed ratios fail in the parser even under #_.
+    for dup in [
+        "[1 #_{1/2 :a 2/4 :b} 2]",
+        "[1 #_{99999999999999999999/2 :a 199999999999999999998/4 :b} 2]",
+        "[1 #_{99999999999999999999/2 :a 299999999999999999997/6 :b} 2]",
+    ] {
+        let err = MacroHost::new()
+            .read_compiler_form(&Source::new("dup.cljs", dup))
+            .unwrap_err();
+        assert!(err.message.contains("DuplicateMapKey"), "{dup}: {err}");
+    }
+    for distinct in [
+        "(pr-str [1 #_{99999999999999999999/2 :a 199999999999999999999/4 :b} 2])",
+        "(pr-str [1 #_{99999999999999999999/2 :a 5.0e19 :b} 2])",
+    ] {
+        check(distinct, "[1 2]");
+    }
+    for bad in ["4/0", "0/0", "4/-2", "#_4/0 1", "#_0/0 1"] {
+        assert!(
+            light_cljs::parse(bad).is_err(),
+            "expected parse error: {bad}"
+        );
+    }
+
+    // Discard-only input with a non-integral ratio reads as None.
+    assert!(
+        MacroHost::new()
+            .read_compiler_form(&Source::new("discard.cljs", "#_4/5"))
+            .unwrap()
+            .is_none()
+    );
+
+    // Inactive reader conditional branches and discarded ratios in .cljc files.
+    let root = TempDir::new("cljc-ratio-discards");
+    std::fs::write(
+        root.join("app.cljc"),
+        r#"(ns app)
+           #_4/5
+           #_#?(:cljs 4/5)
+           #_#{1/2 0.5}
+           (pr-str [#?(:clj 4/5 :cljs 1)
+                    #?(:clj (foo 314159/100000) :cljs 2)
+                    #?(:clj 4/5)
+                    #_4/5
+                    #_(foo 314159/100000)
+                    3])"#,
+    )
+    .unwrap();
+    let js = light_cljs::compile_namespace("app", std::slice::from_ref(root.path())).unwrap();
+    assert_eq!(run(&js), "[1 2 3]\n");
+
+    // Discarded duplicate sets in .cljc still fail with "duplicate set member",
+    // both via compile_namespace and via the compile --entry CLI.
+    for (i, dup_set) in ["#_#{1 1} 2", "#_#_#{1 1} 3 2", "#_[1 #_#{1 1} 2] 3"]
+        .into_iter()
+        .enumerate()
+    {
+        let ns = format!("bad-set-{i}");
+        std::fs::write(
+            root.join(format!("bad_set_{i}.cljc")),
+            format!("(ns {ns}) {dup_set}"),
+        )
+        .unwrap();
+        let ns_err =
+            light_cljs::compile_namespace(&ns, std::slice::from_ref(root.path())).unwrap_err();
+        assert!(
+            ns_err.message.contains("duplicate set member"),
+            "{ns}.cljc ({dup_set}): {ns_err}"
+        );
+    }
+    let cli_dup = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "compile",
+            "--no-cache",
+            "--entry",
+            "bad-set-0",
+            "--source-paths",
+        ])
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert!(!cli_dup.status.success(), "compile accepted bad-set-0");
+    let stderr = String::from_utf8(cli_dup.stderr).unwrap();
+    assert!(
+        stderr.contains("duplicate set member"),
+        "compile bad-set-0: {stderr}"
+    );
+
+    // Runtime read-string / cljs.reader still reads ratios as JS Numbers and drops #_ ratios.
+    check(
+        r#"(pr-str [(read-string "4/5")
+                    (read-string "4/2")
+                    (read-string "[1 #_4/5 2]")])"#,
+        "[0.8 2 [1 2]]",
+    );
+    std::fs::write(
+        root.join("runtime_ratio.cljs"),
+        r#"(ns runtime-ratio (:require [cljs.reader :as r] [clojure.edn :as edn]))
+           (pr-str [(r/read-string "4/5")
+                    (r/read-string "4/2")
+                    (r/read-string "[1 #_4/5 2]")
+                    (edn/read-string "[1 #_4/5 2]")])"#,
+    )
+    .unwrap();
+    let js =
+        light_cljs::compile_namespace("runtime-ratio", std::slice::from_ref(root.path())).unwrap();
+    assert_eq!(run(&js), "[0.8 2 [1 2] [1 2]]\n");
+
+    // CLI compile and -e for discarded and unselected ratio literals.
+    for (args, expected) in [
+        (&["-e", "[1 #_4/5 2]"][..], "[1 2]\n"),
+        (&["-e", "[1 #_(foo 314159/100000) 2]"][..], "[1 2]\n"),
+        (&["-e", "#_4/5 1"][..], "1\n"),
+        (
+            &["-e", "[1 #?(:clj 4/5 :cljs 2) #?(:clj 3/4)]"][..],
+            "[1 2]\n",
+        ),
+        (&["-e", "[4/2 +4/2 -4/2 0/5 -0/5]"][..], "[2 2 -2 0 0]\n"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{args:?}"
+        );
+    }
+    let compile_out = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "debug",
+            "compile",
+            "-e",
+            "(pr-str [1 #_4/5 #_(foo 314159/100000) 2])",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        compile_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+    assert_eq!(
+        run(&String::from_utf8(compile_out.stdout).unwrap()),
+        "[1 2]\n"
+    );
+}
+
+#[test]
+fn undiscarded_non_integral_ratio_literals_fail_with_located_error_naming_literal() {
+    use light_cljs::compiler_data::Source;
+    // Reader API (MacroHost::read_compiler_form) reports the literal, never Lower(NumericOverflow).
+    for (source, literal) in [
+        ("(+ 1 4/5)", "4/5"),
+        ("'4/5", "4/5"),
+        ("(- 1 -314159/100000)", "-314159/100000"),
+        ("[#_1 4/5]", "4/5"),
+    ] {
+        let err = MacroHost::new()
+            .read_compiler_form(&Source::new("ratio.cljs", source))
+            .unwrap_err();
+        assert!(
+            err.message.contains("non-integral ratio literal")
+                && err.message.contains(literal)
+                && !err.message.contains("NumericOverflow"),
+            "{source}: {err}"
+        );
+        assert_eq!(err.span.text(), literal, "{source}");
+    }
+
+    // -e CLI gives a located error naming the literal, not Lower(NumericOverflow).
+    for (source, literal, col) in [
+        ("(+ 1 4/5)", "4/5", 6),
+        ("'4/5", "4/5", 2),
+        ("[#_1 314159/100000]", "314159/100000", 6),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(["-e", source])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "-e accepted {source}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("1:{col}:"))
+                && stderr.contains("non-integral ratio literal")
+                && stderr.contains(literal)
+                && !stderr.contains("NumericOverflow"),
+            "-e {source}: {stderr}"
+        );
+    }
+
+    // compile CLI rejects both direct and reader-expanded undiscarded ratios
+    // with a located message naming the literal, never Lower(NumericOverflow).
+    for (source, literal, col) in [
+        ("(+ 1 4/5)", "4/5", 6),
+        ("[#_1 4/5]", "4/5", 6),
+        ("(defmacro m [] 4/5) (m)", "4/5", 16),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(["debug", "compile", "-e", source])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "compile accepted {source}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("1:{col}:"))
+                && stderr.contains("non-integral ratio literal")
+                && stderr.contains(literal)
+                && stderr.contains("is not a valid ClojureScript constant")
+                && !stderr.contains("NumericOverflow"),
+            "compile {source}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn read_eval_skipped_in_suppressed_regions_and_rejected_when_selected() {
+    use std::fs;
+
+    // Issue #4: unsupported #= in unselected #? / #?@ branches and under #_ is skipped.
+    let dir = TempDir::new("read-eval-suppressed");
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::write(
+        dir.join("a/core.cljc"),
+        "(ns a.core)\n\
+         (def x #?(:clj #=(js/console.log 1) :cljs 3))\n\
+         (def nested #?(:clj (let [y (do #=(js/console.log 1))] y) :cljs 4))\n\
+         (def spliced [1 #?@(:clj [#=(js/console.log 1)] :cljs [2 3])])\n\
+         (def unmatched [1 #?@(:clj [#=(js/console.log 1)]) 2])\n\
+         (def discarded #_ #=(js/console.log 1) 5)\n\
+         (def discarded-in-selected #?(:cljs #_ #=(js/console.log 1) 6))\n\
+         (def discarded-conditional #_ #?(:cljs #=(js/console.log 1)) 7)\n\
+         (def discarded-splice [#_ #?@(:cljs [#=(js/console.log 1) 8])])\n\
+         (def discarded-overflow #_ #=(+ 9007199254740991 1) 9)\n\
+         (pr-str [x nested spliced unmatched discarded discarded-in-selected discarded-conditional discarded-splice discarded-overflow])\n",
+    )
+    .unwrap();
+    let js = light_cljs::compile_namespace("a.core", std::slice::from_ref(dir.path())).unwrap();
+    assert_eq!(run(&js), "[3 4 [1 2 3] [1 2] 5 6 7 [8] 9]\n");
+
+    // #_ #=(...) also compiles in standalone .cljs expressions.
+    check("#_ #=(js/console.log 1) 3", "3");
+    check("(pr-str [1 #_ #=(js/console.log 1) 2])", "[1 2]");
+
+    // Issue #4 exact repro through `-e` CLI.
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "-e",
+            "(ns a.core)\n(def x #?(:clj #=(js/console.log 1) :cljs 3))\nx",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "3\n");
+
+    // Selected unsupported #= errors in .cljc namespace compilation with exact
+    // position, single location, and single `(bytes a..b)` suffix.
+    for (body, line, col) in [
+        ("#=(js/console.log 1)", 2, 1),
+        ("(def x #?(:clj 1 :cljs #=(js/console.log 1)))", 2, 24),
+        ("(def x #?(:cljs (do #=(js/console.log 1))))", 2, 21),
+        ("(def x #?(:lcljs #=(js/console.log 1) :cljs 3))", 2, 18),
+        ("(def x #?(:default #=(js/console.log 1)))", 2, 20),
+        ("(def x [#?@(:cljs [#=(js/console.log 1)])])", 2, 20),
+        ("(def x [#_ #?@(:cljs [1 #=(js/console.log 1)])])", 2, 25),
+    ] {
+        fs::write(dir.join("a/bad.cljc"), format!("(ns a.bad)\n{body}\n")).unwrap();
+        let err =
+            light_cljs::compile_namespace("a.bad", std::slice::from_ref(dir.path())).unwrap_err();
+        assert_eq!(err.line_column, Some((line, col)), "{body}: {err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("#=")
+                && text.contains("js/console.log")
+                && text.contains("literal")
+                && text.contains("macro")
+                && text.contains("def"),
+            "{body}: {text}"
+        );
+        let loc = format!(":{line}:{col}:");
+        assert_eq!(
+            text.matches(&loc).count(),
+            1,
+            "duplicated location in {body}: {text}"
+        );
+        assert_eq!(
+            text.matches("(bytes ").count(),
+            1,
+            "duplicated bytes suffix in {body}: {text}"
+        );
+    }
+
+    // Selected unsupported #= via `-e` CLI has exact position, single location,
+    // and no duplicated `(bytes a..b)` suffix.
+    for (source, col) in [
+        ("#=(js/console.log 1)", 1),
+        ("(def x #=(js/console.log 1))", 8),
+        ("(def x #?(:clj 1 :cljs #=(js/console.log 1)))", 24),
+        ("[#?@(:cljs [#=(js/console.log 1)])]", 13),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+            .args(["-e", source])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "-e accepted {source}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let loc = format!("1:{col}:");
+        assert!(
+            stderr.contains(&loc)
+                && stderr.contains("#=")
+                && stderr.contains("js/console.log")
+                && stderr.contains("literal")
+                && stderr.contains("macro")
+                && stderr.contains("def"),
+            "-e {source}: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches(&loc).count(),
+            1,
+            "duplicated location in -e {source}: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("(bytes ").count(),
+            1,
+            "duplicated bytes suffix in -e {source}: {stderr}"
+        );
+    }
+
+    // REPL skips suppressed #=, folds supported #=, and rejects unsupported #=
+    // without duplicated location or bytes.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"#?(:clj #=(js/console.log 1) :cljs 3)\n\
+              #=(* 1000 60 60 24 365)\n\
+              #=(* 2 #=(+ 3 4))\n\
+              #=(js/console.log 1)\n\
+              #?(:cljs #=(js/console.log 1))\n\
+              #_ #=(js/console.log 1) 4\n",
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "3\n31536000000\n14\n4\n"
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let error_lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(error_lines.len(), 2, "{stderr}");
+    for line in error_lines {
+        assert!(
+            line.contains("#=")
+                && line.contains("js/console.log")
+                && line.contains("literal")
+                && line.contains("macro")
+                && line.contains("def"),
+            "{line}"
+        );
+        assert_eq!(line.matches("(bytes ").count(), 1, "{line}");
+    }
+}
+
+#[test]
+fn read_eval_folds_selected_integer_arithmetic_and_rejects_unsupported_forms() {
+    use light_cljs::compiler_data::Name;
+    use std::fs;
+
+    // Issue #4 motivating example compiles to the folded integer literal 31536000000.
+    let dir = TempDir::new("read-eval-fold");
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::write(
+        dir.join("a/core.cljc"),
+        "(ns a.core\n\
+           (:refer-clojure :exclude [+])\n\
+           (:require [cljs.core :as core]))\n\
+         (def millis-per-year #=(* 1000 60 60 24 365))\n\
+         (def nested #=(* 2 #=(+ 3 4)))\n\
+         (def quoted '#=(* 2 #=(+ 3 4)))\n\
+         (def quoted-vec '[a #=(* 2 #=(+ 3 4))])\n\
+         (def syntax-quoted `[#=(* 2 #=(+ 3 4))])\n\
+         (def in-cond #?(:clj #=(js/console.log 1) :cljs #=(* 2 #=(+ 3 4))))\n\
+         (def in-splice [#?@(:cljs [#=(* 2 #=(+ 3 4)) #=(inc 14)])])\n\
+         (def cond-arg #=(+ 1 #?(:cljs 2 :clj (nope))))\n\
+         (def splice-arg #=(+ #?@(:cljs [1 2 3] :clj [x])))\n\
+         (def discard-inside #=(+ 1 #_ #=(js/console.log 1) 2))\n\
+         (def discard-splice-keep [#_ #?@(:cljs [1 #=(+ 1 2)])])\n\
+         (def ignores-local (let [+ (fn [& _] :wrong)] #=(+ 1 2)))\n\
+         (def in-case (case 14 #=(* 2 #=(+ 3 4)) :matched :miss))\n\
+         (def in-map {#=(+ 1 2) :ok})\n\
+         (pr-str [millis-per-year nested quoted quoted-vec syntax-quoted in-cond in-splice cond-arg splice-arg discard-inside discard-splice-keep ignores-local in-case (get in-map 3)])\n",
+    )
+    .unwrap();
+    let js = light_cljs::compile_namespace("a.core", std::slice::from_ref(dir.path())).unwrap();
+    assert!(
+        js.contains("31536000000"),
+        "expected folded literal 31536000000 in emitted JS"
+    );
+    assert_eq!(
+        run(&js),
+        "[31536000000 14 14 [a 14] [14] 14 [14 15] 3 6 3 [3] 3 :matched :ok]\n"
+    );
+
+    // Every allowed head, both qualifications, arity boundaries, signed and radix
+    // operands, and both safe-integer endpoints.
+    for (expr, expected) in [
+        ("#=(+)", "0"),
+        ("#=(cljs.core/+)", "0"),
+        ("#=(+ 7)", "7"),
+        ("#=(cljs.core/+ 1 2 3)", "6"),
+        ("#=(*)", "1"),
+        ("#=(cljs.core/*)", "1"),
+        ("#=(* 7)", "7"),
+        ("#=(cljs.core/* 2 3 4)", "24"),
+        ("#=(- 7)", "-7"),
+        ("#=(cljs.core/- 7)", "-7"),
+        ("#=(- -7)", "7"),
+        ("#=(- +7)", "-7"),
+        ("#=(- 0)", "0"),
+        ("#=(- 10 3 2)", "5"),
+        ("#=(cljs.core/- 10 3 2)", "5"),
+        ("#=(inc 5)", "6"),
+        ("#=(cljs.core/inc -1)", "0"),
+        ("#=(dec 5)", "4"),
+        ("#=(cljs.core/dec 0)", "-1"),
+        ("#=(+ +10 -3 -0 +0)", "7"),
+        ("#=(+ 0x10 010 2r101 36rz)", "64"),
+        ("#=(+ -0x10 -010 -2R101 +16Rff)", "226"),
+        ("#=(* 2 #=(+ 3 4))", "14"),
+        ("'#=(* 2 #=(+ 3 4))", "14"),
+        ("#=(+ 9007199254740991)", "9007199254740991"),
+        ("#=(+ -9007199254740991)", "-9007199254740991"),
+        ("#=(+ 9007199254740990 1)", "9007199254740991"),
+        ("#=(- -9007199254740990 1)", "-9007199254740991"),
+        ("#=(- 9007199254740991)", "-9007199254740991"),
+        ("#=(- -9007199254740991)", "9007199254740991"),
+        ("#=(inc 9007199254740990)", "9007199254740991"),
+        ("#=(dec -9007199254740990)", "-9007199254740991"),
+        ("#=(* 9007199254740991 -1)", "-9007199254740991"),
+        ("#=(+ 0x1fffffffffffff)", "9007199254740991"),
+        ("#=(+ -0x1fffffffffffff)", "-9007199254740991"),
+    ] {
+        check(expr, expected);
+    }
+
+    // Positive `-e` CLI checks.
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "-e",
+            "(def millis-per-year #=(* 1000 60 60 24 365)) [millis-per-year '#=(* 2 #=(+ 3 4))]",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "[31536000000 14]\n"
+    );
+
+    // Rejected forms: unsupported heads, aliases, non-lists, arities, argument
+    // shapes, unsafe literals, and intermediate/result overflows.
+    for (source, expected_col, reason_hint) in [
+        ("#=(+ 1 (* 2 3))", 1, "(* 2 3)"),
+        ("#=(js/console.log 1)", 1, "js/console.log"),
+        ("#=foo", 1, "foo"),
+        ("#=1", 1, "1"),
+        ("#=[+ 1 2]", 1, "[+ 1 2]"),
+        ("#=()", 1, "empty"),
+        ("#=(1 2)", 1, "symbol"),
+        ("#=(/ 4 2)", 1, "/"),
+        ("#=(quot 4 2)", 1, "quot"),
+        ("#=(rem 4 2)", 1, "rem"),
+        ("#=(str 1)", 1, "str"),
+        ("#=(clojure.core/+ 1 2)", 1, "clojure.core/+"),
+        ("#=(c/+ 1 2)", 1, "c/+"),
+        ("#=(-)", 1, "argument"),
+        ("#=(cljs.core/-)", 1, "argument"),
+        ("#=(inc)", 1, "argument"),
+        ("#=(cljs.core/inc)", 1, "argument"),
+        ("#=(inc 1 2)", 1, "argument"),
+        ("#=(cljs.core/inc 1 2)", 1, "argument"),
+        ("#=(dec)", 1, "argument"),
+        ("#=(cljs.core/dec)", 1, "argument"),
+        ("#=(dec 1 2)", 1, "argument"),
+        ("#=(cljs.core/dec 1 2)", 1, "argument"),
+        ("#=(+ 1.5 1)", 1, "1.5"),
+        ("#=(+ 1.0 1)", 1, "1.0"),
+        ("#=(+ 1e2 1)", 1, "1e2"),
+        ("#=(+ 1/2 1)", 1, "1/2"),
+        ("#=(+ 4/2 1)", 1, "4/2"),
+        ("#=(+ 1N 1)", 1, "1N"),
+        ("#=(+ 1M 1)", 1, "1M"),
+        ("#=(+ 1 x)", 1, "x"),
+        ("#=(+ 1 '2)", 1, "'2"),
+        ("#=(+ 1 [2])", 1, "[2]"),
+        ("#=(+ 1 \"2\")", 1, "\"2\""),
+        ("#=(+ 1 ##Inf)", 1, "##Inf"),
+        ("#=(+ 1 #inst \"2020-01-01\")", 1, "#inst"),
+        ("#=(+ 9007199254740992)", 1, "9007199254740992"),
+        ("#=(+ -9007199254740992)", 1, "-9007199254740992"),
+        ("#=(+ 0x20000000000000)", 1, "0x20000000000000"),
+        (
+            "#=(+ 9999999999999999999999999999999999999999)",
+            1,
+            "9999999999999999999999999999999999999999",
+        ),
+        ("#=(* 0 9007199254740992)", 1, "9007199254740992"),
+        ("#=(+ 9007199254740991 1)", 1, "overflow"),
+        ("#=(- -9007199254740991 1)", 1, "overflow"),
+        ("#=(inc 9007199254740991)", 1, "overflow"),
+        ("#=(dec -9007199254740991)", 1, "overflow"),
+        ("#=(- 9007199254740991 -1 1)", 1, "overflow"),
+        ("#=(+ 9007199254740991 1 -1)", 1, "overflow"),
+        ("#=(* 9007199254740991 2 0)", 1, "overflow"),
+        ("#=(* 9007199254740991 9007199254740991)", 1, "overflow"),
+        ("#=(* 2 #=(/ 4 2))", 8, "/"),
+        ("#=(+ 1 #=(inc 9007199254740991))", 8, "overflow"),
+    ] {
+        fs::write(
+            dir.join("a/reject.cljc"),
+            format!("(ns a.reject (:require [cljs.core :as c]))\n{source}\n"),
+        )
+        .unwrap();
+        let err = light_cljs::compile_namespace("a.reject", std::slice::from_ref(dir.path()))
+            .unwrap_err();
+        assert_eq!(err.line_column, Some((2, expected_col)), "{source}: {err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("#=")
+                && text.contains(reason_hint)
+                && text.contains("inc")
+                && text.contains("dec")
+                && text.contains("9007199254740991")
+                && text.contains("literal")
+                && text.contains("macro")
+                && text.contains("def"),
+            "{source}: {text}"
+        );
+        let loc = format!(":2:{expected_col}:");
+        assert_eq!(
+            text.matches(&loc).count(),
+            1,
+            "duplicated location in {source}: {text}"
+        );
+    }
+
+    // A rejected #= argument must not invoke a registered data reader.
+    let mut host = MacroHost::new();
+    host.register_compiler_data_reader(
+        Name::new(Some("test"), "boom"),
+        "(fn [_] (throw (js/Error. \"BOOM_DATA_READER_CALLED\")))",
+    )
+    .unwrap();
+    host.register_compiler_data_reader(
+        Name::new(Some("test"), "count"),
+        "(let [n (atom 0)] (fn [x] [(swap! n inc) x]))",
+    )
+    .unwrap();
+    for bad in [
+        "#=(+ 1 #test/boom 2)",
+        "#=(+ 1 #=(+ #test/boom 2))",
+        "#=(js/console.log #test/boom 1)",
+        "#=(inc #test/boom 1 2)",
+        "#=(+ 1 #_ #test/boom 2 (* 3 4))",
+    ] {
+        let err = compile_with_macros(bad, &mut host).unwrap_err().to_string();
+        assert!(
+            !err.contains("BOOM_DATA_READER_CALLED") && err.contains("#="),
+            "{bad}: {err}"
+        );
+    }
+    let err = compile_with_macros("#=(+ 1 #test/count 2)", &mut host)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("#="), "{err}");
+    // Verify the reader counter was never incremented by the rejected #= form.
+    assert_eq!(
+        run(&compile_with_macros("(pr-str #test/count :after)", &mut host).unwrap()),
+        "[1 :after]\n"
+    );
+
+    // Folded #= integers share reader map-key identity with ordinary integer literals.
+    let dup = compile("{3 :a #=(+ 1 2) :b}").unwrap_err().to_string();
+    assert!(dup.contains("DuplicateMapKey"), "{dup}");
+    check(
+        "(pr-str (= (count {3.0 :a 3 :b}) (count {3.0 :a #=(+ 1 2) :b})))",
+        "true",
+    );
+}
+
+#[test]
+fn conditional_skips_trailing_features_and_reports_reached_reserved_feature() {
+    use std::fs;
+
+    // Issue #5: trailing feature keys after a selected branch (including `:else`,
+    // `:none`, and non-keywords) are skipped for both `#?` and `#?@`.
+    let dir = TempDir::new("conditional-trailing-features");
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::write(
+        dir.join("a/core.cljc"),
+        "(ns a.core)\n\
+         (def x #?(:clj 1 :cljs 2 :jank (cpp/== 1 2) :else false))\n\
+         (def with-none #?(:clj 1 :cljs 3 :none false))\n\
+         (def lcljs-first #?(:lcljs 4 :cljs 5 :else false))\n\
+         (def default-first #?(:default 6 :none false))\n\
+         (def spliced-else [1 #?@(:clj [9] :cljs [2 3] :jank [(cpp/== 1 2)] :else [false])])\n\
+         (def spliced-none [1 #?@(:clj [9] :cljs [4 5] :none [false])])\n\
+         (def non-kw-after #?(:cljs 7 x 8))\n\
+         (def nested-unselected #?(:clj #?(:jank 1 :else 2) :cljs 9))\n\
+         (def discard-after-match #?(:cljs 10 (#_ #unknown/tag 1 :k) 11 #_ #unknown/tag 12))\n\
+         (pr-str [x with-none lcljs-first default-first spliced-else spliced-none non-kw-after nested-unselected discard-after-match])\n",
+    )
+    .unwrap();
+    let js = light_cljs::compile_namespace("a.core", std::slice::from_ref(dir.path())).unwrap();
+    assert_eq!(run(&js), "[2 3 4 6 [1 2 3] [1 4 5] 7 9 10]\n");
+
+    // Issue #5 exact repro through `-e` CLI.
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "-e",
+            "(ns a.core)\n(def x #?(:clj 1 :cljs 2 :jank (cpp/== 1 2) :else false))\nx",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "2\n");
+
+    // Reached reserved features error in `.cljc` compilation with exact column,
+    // naming the reserved feature and suggesting `:default`.
+    for (body, feature, col) in [
+        ("(def x #?(:clj 1 :else 2))", ":else", 18),
+        ("(def x #?(:clj 1 :none 2))", ":none", 18),
+        ("(def x [#?@(:clj [1] :else [2])])", ":else", 22),
+        ("(def x [#?@(:clj [1] :none [2])])", ":none", 22),
+        ("(def x #?(:cljs #?(:clj 1 :else 2)))", ":else", 27),
+    ] {
+        fs::write(dir.join("a/bad.cljc"), format!("(ns a.bad)\n{body}\n")).unwrap();
+        let err =
+            light_cljs::compile_namespace("a.bad", std::slice::from_ref(dir.path())).unwrap_err();
+        assert_eq!(err.line_column, Some((2, col)), "{body}: {err}");
+        let text = err.to_string();
+        assert!(
+            text.contains(feature)
+                && text.contains(":default")
+                && !text.contains("InvalidConditional"),
+            "{body}: {text}"
+        );
+    }
+
+    // Reached `:else` through `-e` CLI reports the reserved feature and suggests `:default`.
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["-e", "#?(:clj 1 :else 2)"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("1:11:")
+            && stderr.contains(":else")
+            && stderr.contains(":default")
+            && !stderr.contains("InvalidConditional"),
+        "{stderr}"
+    );
+
+    // `:lcljs` unreachable-branch warning still triggers even when a reserved
+    // feature appears between the selected branch and the unreachable `:lcljs`.
+    fs::write(
+        dir.join("a/warn.cljc"),
+        "(ns a.warn)\n(def v #?(:cljs 1 :else 2 :lcljs 3))\n(defn -main [] (println v))\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "--warnings",
+            "--source-paths",
+            dir.path().to_str().unwrap(),
+            "-m",
+            "a.warn",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "1\n");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("[unreachable-reader-branch]")
+            && stderr.contains(":lcljs reader conditional branch after :cljs is never read"),
+        "{stderr}"
+    );
 }

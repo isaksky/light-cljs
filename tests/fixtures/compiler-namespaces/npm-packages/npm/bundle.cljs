@@ -12,10 +12,7 @@
 ;; The alias object escapes as a value, so its namespace object is imported.
 (defn describe [package] (.-label package))
 
-;; The entry's value, and what npm.split reads when it loads this namespace
-;; as a feature.
+;; Explicitly exported by the bundler tests and loaded lazily by npm.split.
 (def line
   (str (r/createElement "div") " " (use-state 1) " " (Scoped 2) " "
        (describe debounce) " " (sub/helper 21) " " (exists? debounce/missingExport)))
-
-line

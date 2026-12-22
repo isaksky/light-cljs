@@ -31,16 +31,16 @@ use js_syntax::{Join, Kind, Shape, TerseWriter};
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(light_v8)");
-    println!("cargo::rustc-check-cfg=cfg(light_quickjs)");
     println!(
         "cargo::rustc-env=LIGHT_CLJS_COMPILER_IDENTITY={}",
         sha256::hex(&compiler_identity())
     );
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    // QuickJS is optional on native targets and absent on wasm32.
-    if arch != "wasm32" && env::var_os("CARGO_FEATURE_QUICKJS").is_some() {
-        println!("cargo::rustc-cfg=light_quickjs");
+    // The compiler runs on the main thread, which Windows gives 1 MiB by
+    // default; reserve the 8 MiB macOS and Linux give it.
+    if os == "windows" && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo::rustc-link-arg-bins=/STACK:8388608");
     }
     if env::var_os("CARGO_FEATURE_V8_MACROS").is_some()
         && matches!(arch.as_str(), "aarch64" | "x86_64")
@@ -51,11 +51,22 @@ fn main() {
         println!("cargo::rerun-if-changed=src/v8_thread_stack.cc");
         println!("cargo::rerun-if-changed=src/v8_buffers.cc");
         println!("cargo::rerun-if-changed=vendor/v8-headers/include");
-        cc::Build::new()
+        let mut shims = cc::Build::new();
+        shims
             .cpp(true)
             .std("c++20")
-            .include("vendor/v8-headers/include")
-            .define("V8_COMPRESS_POINTERS", None)
+            .include("vendor/v8-headers/include");
+        // MSVC reports `__cplusplus` as 199711L without this flag, whatever
+        // `-std:c++20` says, and v8config.h requires C++20 by that macro.
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            shims.flag("/Zc:__cplusplus");
+        }
+        // Match the engine Cargo.toml selects: the prebuilt pointer-compressed
+        // engines exist only for macOS and x86_64 Linux.
+        if os == "macos" || (os == "linux" && arch == "x86_64") {
+            shims.define("V8_COMPRESS_POINTERS", None);
+        }
+        shims
             .file("src/v8_stack.cc")
             .file("src/v8_thread_stack.cc")
             .file("src/v8_buffers.cc")
@@ -77,16 +88,9 @@ fn main() {
     )
     .expect("write the compile-time runtime");
     fs::write(out.join("js_runtime.js"), runtime).expect("write the embedded runtime");
+    fs::write(out.join("js_dev_runtime.js"), dev_runtime(&source)).expect("write the dev runtime");
     fs::write(out.join("terse_runtime.rs"), terse_runtime(&source))
         .expect("write the terse runtime");
-
-    println!("cargo::rerun-if-changed=src/js_shared_profile.js");
-    let profile =
-        fs::read_to_string("src/js_shared_profile.js").expect("read src/js_shared_profile.js");
-    let (annotated, shared) = shared_runtime(&source, &profile);
-    fs::write(out.join("js_shared_annotated.js"), annotated)
-        .expect("write the annotated shared-heap runtime");
-    fs::write(out.join("js_shared_runtime.js"), shared).expect("write the shared-heap runtime");
 
     println!("cargo::rerun-if-changed=src/core_operations.tsv");
     let table =
@@ -98,17 +102,14 @@ fn main() {
 /// The trees and files whose every byte the compiler identity covers: the
 /// crate's sources (the embedded runtime, bootstrap, core macros and
 /// bundled first-party libraries are under `src/`), this script, the
-/// manifest and lock file, and the vendored engines with their patches.
-const IDENTITY_INPUTS: [&str; 9] = [
+/// manifest and lock file (which pins the prebuilt V8 crate), and the
+/// vendored V8 headers.
+const IDENTITY_INPUTS: [&str; 5] = [
     "src",
     "build.rs",
     "Cargo.toml",
     "Cargo.lock",
-    "vendor/rquickjs-sys",
-    "vendor/v8",
     "vendor/v8-headers",
-    "crates/big-boy-pants-js/rust/src",
-    "crates/big-boy-pants-js/rust/Cargo.toml",
 ];
 
 /// The SHA-256 identity of the compiler being built, which every cache key
@@ -189,19 +190,30 @@ fn collect_files(path: &Path, files: &mut Vec<String>) {
 ///   (the compile-time runtime's) takes each number from the compiler's
 ///   count of the scope through `__lightGensym`, which core macros expanded
 ///   natively count from too (light-cljs-432); another (a data reader's)
-///   counts in the runtime from zero the first time the runtime sees it; a
-///   native one that has ended throws a named error (the compiler answers
-///   `!`, light-cljs-802). In a scope it skips no
+///   counts in the runtime from zero the first time the runtime sees it, as
+///   does a native one the compiler no longer knows. In a scope it skips no
 ///   `generatedNames`, so its names do not depend on what the heap decoded
 ///   before; it still logs them. Scope 0 is none, where `gensym` uses its
-///   counter (`src/generated_names.rs`, `Scope`). `gensymFrame` puts in
-///   place, or takes away with `null`, a frozen initializer scope that
-///   `gensym` numbers in ahead of every other, from one, and returns the
-///   frame it replaced (`frozen_initializer` in `src/generated_names.rs`).
-///   Once `takeGensyms` has
+///   counter (`src/generated_names.rs`, `Scope`). Once `takeGensyms` has
 ///   been called in a runtime with `__lightGensym`, it logs each name there,
 ///   so that the compiler's log keeps them in order with the names native
 ///   expansions allocate; a name with a surrogate goes as its code units.
+/// - `createNs` logs the name of each namespace it adds to the registry,
+///   after `c`, once the form bridge's `takeNamespaces` has been called, and
+///   `registerReaderNamespace` those a registration adds, after `r`;
+///   `takeNamespaces` hands over the log and clears it, so that a namespace
+///   artifact records the namespaces its analysis made `all-ns` and
+///   `find-ns` see; `createNamespaces` adds an installed artifact's, unlogged
+///   (`src/compilation_session.rs`, `take_namespaces`; light-cljs-1004).
+///   `takeNamespaces(true)` starts the log of an analysis a unit pool may
+///   place on a worker; a namespace it adds is marked `pooled`, and every
+///   later touch of a pooled one (`createNs` or a registration) is logged
+///   too, once per log, until an analysis the coordinator always runs
+///   touches it, which clears the mark: with worker engines that touch adds
+///   it to the coordinator's registry, so the artifact records it at every
+///   `--jobs`, and the compiler keeps what each placement logged first
+///   (light-cljs-1006). `createNamespaces` takes each name after `p`
+///   (pooled) or `c`.
 /// - `encode` records what each encoding charged its node limit when it
 ///   ends, and `takeEncodePeak` hands over the most that any encoding which
 ///   ended since the last call charged and starts again, so that a
@@ -231,16 +243,296 @@ fn collect_files(path: &Path, files: &mut Vec<String>) {
 ///   and demands only a protocol some bundle extends, since no other can
 ///   force one (compiler_roots.js); a resolved key (`methodKey`) keeps the
 ///   protocol its method demands; and `keyMethod`, `builtin`,
-///   `externalMethod` and `publicMethod` run with the calls between them
-///   (`demandMethod`, `keySlot`, `nativeType`, `publicDeclared` and
-///   `externalMethod` where it is still the hook) inlined. Where the stores
-///   are WeakMaps (`weakMapStores`), a `storesPredicate` answers false for
-///   a primitive, which no store holds, tests the stores whose test is a
-///   WeakMap's first, and `maps` and `mapKinds`, whose record test walks
-///   the prototype chain and can reach a proxy's trap, last and in order,
-///   with the first eight tests unrolled.
+///   `externalMethod` and `extendedMethod` run with the calls between them
+///   (`demandMethod`, `keySlot`, `nativeType`, `extendedDeclared` and
+///   `externalMethod` where it is still the hook) inlined. A
+///   `storesPredicate` tests only its class's store (light-cljs-1046).
 fn compiler_runtime(runtime: &str) -> String {
-    compiler_hooks(runtime, false)
+    compiler_hooks(runtime)
+}
+
+/// The dev-build runtime (`src/dev_build.rs::runtime_file`): `src/js_runtime.js`
+/// with the `:advanced`-only `hostExt` disablers (`hostExt.core`,
+/// `hostExtEscaped.on`, `hostExtSeqEscaped.on`, `hostExtPrintEscaped.on`,
+/// `slotWrites.hostExt`) omitted and replaced by an exported `markHostExt(flags)`
+/// hook invoked by dev units that escape a core protocol/dispatcher as a
+/// first-class value or directly write a core protocol method slot by name.
+/// All 20 cold `slotWrites.<op>` fallback wrappers remain active at boot so
+/// both static and computed/reflected core-slot clears preserve base semantics.
+fn dev_runtime(source: &str) -> String {
+    const SKIP_UNITS: &[&str] = &[
+        "hostExt.core",
+        "hostExtEscaped.on",
+        "hostExtSeqEscaped.on",
+        "hostExtPrintEscaped.on",
+        "slotWrites.hostExt",
+    ];
+    const FAST_IMPLEMENTS_PROTOCOL: &str = concat!(
+        "  function implementsProtocol(protocol, value) {\n",
+        "    if (protocol == null) return false;\n",
+        "    const ci = protocol.coreInfo$LKEY;\n",
+        "    if (ci !== undefined) {\n",
+        "      const mask = ci.mask;\n",
+        "      if (value != null) {\n",
+        "        if (mask && (value[mask[0]] & mask[1])) return true;\n",
+        "        if (value[ci.marker] === protocolSentinel) return true;\n",
+        "        if (ci.storeNative && mask && value.cljs$lang$kind$$LKEY < 64 && value[mask[0]]) return false;\n",
+        "      }\n",
+        "      return !!ci.native?.(value);\n",
+        "    }\n",
+        "    let slot = protocol.slot$LKEY;\n",
+        "    if (slot === undefined) {\n",
+        "      const key = protocolNames.get(protocol);\n",
+        "      if (key) slot = protocol.slot$LKEY = protocolSlot(key, 0);\n",
+        "      else return coreProtocolImplementation(protocol, value);\n",
+        "    }\n",
+        "    return value != null && value[slot] === protocolSentinel;\n",
+        "  }\n",
+    );
+    const FAST_SATISFIES: &str = concat!(
+        "  function satisfies(protocol, value) {\n",
+        "    if (protocol == null) return false;\n",
+        "    const ci = protocol.coreInfo$LKEY;\n",
+        "    if (ci !== undefined) {\n",
+        "      const mask = ci.mask;\n",
+        "      if (value != null) {\n",
+        "        if (mask && (value[mask[0]] & mask[1])) return true;\n",
+        "        if (value[ci.marker] === protocolSentinel) return true;\n",
+        "        if (ci.storeNative && mask && value.cljs$lang$kind$$LKEY < 64 && value[mask[0]]) return false;\n",
+        "      }\n",
+        "      if (ci.native?.(value)) return true;\n",
+        "      if (ownedProtocolValue(value)) return false;\n",
+        "      if (mask && value?.[mask[0]]) return false;\n",
+        "      const type = nativeType(value);\n",
+        "      if (protocol[type] || protocol._) return true;\n",
+        "      const natives = nativeMethods.get(ci.name);\n",
+        "      return natives !== undefined && !!(natives.get(type) || natives.get(\"_\"));\n",
+        "    }\n",
+        "    let slot = protocol.slot$LKEY;\n",
+        "    if (slot === undefined) {\n",
+        "      const key = protocolNames.get(protocol);\n",
+        "      if (key) slot = protocol.slot$LKEY = protocolSlot(key, 0);\n",
+        "      else {\n",
+        "        if (coreProtocolImplementation(protocol, value)) return true;\n",
+        "        if (ownedProtocolValue(value)) return false;\n",
+        "        const coreName = coreProtocolNames.get(protocol);\n",
+        "        const mask = protocolMasks.get(coreName);\n",
+        "        if (mask && value?.[mask[0]]) return false;\n",
+        "        return coreName ? !!(protocol[nativeType(value)] || protocol._ || nativeMethods.get(coreName)?.get(nativeType(value)) || nativeMethods.get(coreName)?.get(\"_\")) : false;\n",
+        "      }\n",
+        "    }\n",
+        "    if (value != null && value[slot] === protocolSentinel) return true;\n",
+        "    return !!(protocol[nativeType(value)] || protocol._);\n",
+        "  }\n",
+    );
+    const DEV_PRINT_SEQUENTIAL: &str = concat!(
+        "  function printSequential(writer, printOne, begin, separator, end, options, coll, step = 1) {\n",
+        "    const saved = coreCells.printLevel;\n",
+        "    coreCells.printLevel = saved == null ? null : saved - 1;\n",
+        "    try {\n",
+        "      if (coreCells.printLevel != null && coreCells.printLevel < 0) return writeText(writer, \"#\");\n",
+        "      writeText(writer, begin);\n",
+        "      let items = Array.isArray(coll) && (!protocolHooks.programMethod || protocolHooks.noSeqExt());\n",
+        "      let current = items ? (coll.length ? 0 : null) : printHooks.seq(coll), remaining = printOption(options, \"print-length\", \"printLength\"), printed = false;\n",
+        "      while (current != null && (remaining == null || remaining !== 0)) {\n",
+        "        if (printed) writeText(writer, separator);\n",
+        "        if (step === 2) printOne.call(null, coll[current], writer, options, coll[current + 1]);\n",
+        "        else printOne.call(null, items ? coll[current] : printHooks.first(current), writer, options);\n",
+        "        printed = true;\n",
+        "        if (items && protocolHooks.programMethod && !protocolHooks.noSeqExt()) {\n",
+        "          items = false;\n",
+        "          if (step === 2) {\n",
+        "            const objs = [];\n",
+        "            for (let j = 0; j < coll.length; j += 2) objs.push({key: coll[j], value: coll[j + 1]});\n",
+        "            const orig = printOne;\n",
+        "            printOne = (entry, target, opts) => orig.call(null, entry.key, target, opts, entry.value);\n",
+        "            current = printHooks.next(IndexedSeqValue(objs, current >> 1, null));\n",
+        "            step = 1;\n",
+        "          } else {\n",
+        "            current = printHooks.next(IndexedSeqValue(coll, current, null));\n",
+        "          }\n",
+        "        } else {\n",
+        "          current = items ? (current + step < coll.length ? current + step : null) : printHooks.next(current);\n",
+        "        }\n",
+        "        if (remaining != null) remaining--;\n",
+        "      }\n",
+        "      if (current != null) {\n",
+        "        if (printed) writeText(writer, separator);\n",
+        "        const marker = options == null ? null : printHooks.option(options, \"more-marker\"); writeText(writer, truth(marker) ? marker : \"...\");\n",
+        "      }\n",
+        "      return writeText(writer, end);\n",
+        "    } finally { coreCells.printLevel = saved; }\n",
+        "  }\n",
+    );
+    const DEV_PRINT_MAP_ENTRIES: &str = concat!(
+        "  function printMapEntries(entries, writer, options, prefix = \"\", printKey = printWriter, pairs = false) {\n",
+        "    const ns = !prefix && kindHooks.namespaceOf?.(entries, pairs);\n",
+        "    if (prefix) writeText(writer, prefix);\n",
+        "    if (pairs && !ns && options == null && coreCells.printLevel == null && coreCells.printLength == null && (!protocolHooks.programMethod || protocolHooks.noSeqExt())) {\n",
+        "      writeText(writer, \"{\");\n",
+        "      for (let i = 0; i < entries.length; i += 2) {\n",
+        "        if (i) writeText(writer, \", \");\n",
+        "        printKey(entries[i], writer, null);\n",
+        "        writeText(writer, \" \");\n",
+        "        printWriterImpl(entries[i + 1], writer, null);\n",
+        "        if (protocolHooks.programMethod && !protocolHooks.noSeqExt()) {\n",
+        "          const objs = [];\n",
+        "          for (let j = 0; j < entries.length; j += 2) objs.push({key: entries[j], value: entries[j + 1]});\n",
+        "          let s = printHooks.next(IndexedSeqValue(objs, i >> 1, null));\n",
+        "          while (s != null) {\n",
+        "            writeText(writer, \", \");\n",
+        "            const e = printHooks.first(s);\n",
+        "            printKey(e.key, writer, null);\n",
+        "            writeText(writer, \" \");\n",
+        "            printWriter(e.value, writer, null);\n",
+        "            s = printHooks.next(s);\n",
+        "          }\n",
+        "          break;\n",
+        "        }\n",
+        "      }\n",
+        "      return writeText(writer, \"}\");\n",
+        "    }\n",
+        "    const begin = (ns ? \"#:\" + ns : \"\") + \"{\";\n",
+        "    if (pairs) return printSequential(writer, (key, target, opts, value) => {\n",
+        "      printKey(ns ? kindHooks.unqualified(key) : key, target, opts); writeText(target, \" \"); return printWriter(value, target, opts);\n",
+        "    }, begin, \", \", \"}\", options, entries, 2);\n",
+        "    return printSequential(writer, (entry, target, opts) => {\n",
+        "      printKey(ns ? kindHooks.unqualified(entry.key) : entry.key, target, opts); writeText(target, \" \"); return printWriter(entry.value, target, opts);\n",
+        "    }, begin, \", \", \"}\", options, entries);\n",
+        "  }\n",
+    );
+    const DEV_PRINT_VALUES: &str = concat!(
+        "  function printValues(values, options) {\n",
+        "    if (protocolHooks.programMethod && !protocolHooks.noSeqExt()) return printHooks.seqText(values, options);\n",
+        "    if (!values.length) return \"\";\n",
+        "    const {buffer, writer} = stringWriter();\n",
+        "    for (let i = 0; i < values.length; i++) {\n",
+        "      if (i) write(writer, \" \");\n",
+        "      printWriter(values[i], writer, options);\n",
+        "      if (protocolHooks.programMethod && !protocolHooks.noSeqExt()) {\n",
+        "        let s = printHooks.next(IndexedSeqValue(values, i, null));\n",
+        "        while (s != null) {\n",
+        "          write(writer, \" \");\n",
+        "          printWriter(printHooks.first(s), writer, options);\n",
+        "          s = printHooks.next(s);\n",
+        "        }\n",
+        "        break;\n",
+        "      }\n",
+        "    }\n",
+        "    flushWriter(writer); return buffer.text;\n",
+        "  }\n",
+    );
+    const DEV_INIT: &str = concat!(
+        "  function markHostExt(flags) {\n",
+        "    if (flags & 1) { hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true; }\n",
+        "    if (flags & 2) hostExt.seq = true;\n",
+        "    if (flags & 4) hostExt.p0 = hostExt.p0 | -2147483648;\n",
+        "  }\n",
+        "  for (const [protocol, name] of coreProtocolNames) {\n",
+        "    const mask = protocolMasks.get(name);\n",
+        "    Object.defineProperty(protocol, \"coreInfo$LKEY\", {\n",
+        "      value: {\n",
+        "        name, mask, marker: protocolSlot(name, 0),\n",
+        "        native: nativeImplementations.get(protocol),\n",
+        "        storeNative: storeNativeProtocols.has(name)\n",
+        "      }\n",
+        "    });\n",
+        "  }\n",
+    );
+
+    let mut out = String::with_capacity(source.len() + 4096);
+    let mut current_unit: Option<&str> = None;
+    let mut skipped_count = 0usize;
+    let mut replaced_implements = false;
+    let mut replaced_satisfies = false;
+    let mut replaced_print_seq = false;
+    let mut replaced_print_map = false;
+    let mut replaced_print_values = false;
+    let mut seen_exports = false;
+    let mut exports_patched = false;
+
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("//@unit ") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            current_unit = Some(name);
+            if SKIP_UNITS.contains(&name) {
+                skipped_count += 1;
+            } else if name == "implementsProtocol" {
+                out.push_str(FAST_IMPLEMENTS_PROTOCOL);
+                replaced_implements = true;
+            } else if name == "satisfies" {
+                out.push_str(FAST_SATISFIES);
+                replaced_satisfies = true;
+            } else if name == "printSequential" {
+                out.push_str(DEV_PRINT_SEQUENTIAL);
+                replaced_print_seq = true;
+            } else if name == "printMapEntries" {
+                out.push_str(DEV_PRINT_MAP_ENTRIES);
+                replaced_print_map = true;
+            } else if name == "printValues" {
+                out.push_str(DEV_PRINT_VALUES);
+                replaced_print_values = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("//@exports") {
+            current_unit = None;
+            seen_exports = true;
+            out.push_str(DEV_INIT);
+            continue;
+        }
+        if trimmed.starts_with("//@") {
+            continue;
+        }
+        if let Some(unit) = current_unit
+            && (SKIP_UNITS.contains(&unit)
+                || matches!(
+                    unit,
+                    "implementsProtocol"
+                        | "satisfies"
+                        | "printSequential"
+                        | "printMapEntries"
+                        | "printValues"
+                ))
+        {
+            continue;
+        }
+        if seen_exports && !exports_patched && line.contains("return Object.freeze({") {
+            out.push_str(&line.replacen(
+                "return Object.freeze({",
+                "return Object.freeze({markHostExt, ",
+                1,
+            ));
+            exports_patched = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    assert_eq!(
+        skipped_count,
+        SKIP_UNITS.len(),
+        "dev_runtime expected all hostExt disabler units"
+    );
+    assert!(
+        replaced_implements,
+        "dev_runtime expected implementsProtocol unit"
+    );
+    assert!(replaced_satisfies, "dev_runtime expected satisfies unit");
+    assert!(
+        replaced_print_seq,
+        "dev_runtime expected printSequential unit"
+    );
+    assert!(
+        replaced_print_map,
+        "dev_runtime expected printMapEntries unit"
+    );
+    assert!(
+        replaced_print_values,
+        "dev_runtime expected printValues unit"
+    );
+    assert!(exports_patched, "dev_runtime could not patch exports line");
+    out
 }
 
 /// The compile-time hooks inserted into `runtime` (see [`compiler_runtime`]).
@@ -249,8 +541,22 @@ fn compiler_runtime(runtime: &str) -> String {
 /// marker itself, the hooks' own per-task `let`s are dropped (their defaults
 /// live on `sharedTaskDefaults`), and their reads go through the task's
 /// cells like every other unit's ([`rewrite_task_state`]).
-fn compiler_hooks(runtime: &str, shared: bool) -> String {
+fn compiler_hooks(runtime: &str) -> String {
     const ENCODE_END: &str = "      return visit(value, \"$\", 0);\n    }\n    return Object.freeze({version: 5, decode, encode,";
+    // The full application runtime also embeds the bridge. Add exception
+    // inspection only to the runtime the compiler uses.
+    const LAZY_REALIZATION_DETAIL: &str = r#"    const isNativeError = Error.isError;
+    const {getOwnPropertyDescriptor, hasOwn} = Object;
+    function lazyRealizationDetail(error) {
+      let message = compilerExceptionMessage(error);
+      // The native brand check excludes proxies before any descriptor read.
+      if (message === undefined && isNativeError?.(error)) {
+        const descriptor = getOwnPropertyDescriptor(error, "message");
+        if (descriptor && hasOwn(descriptor, "value")) message = descriptor.value;
+      }
+      return typeof message === "string" && message ? ": " + message : "";
+    }
+"#;
     // Every line holds `readerViews`, which tells the hook's lines from the
     // embedded runtime's (tests/compiler/runtime_manifest.rs).
     const READER_CONTEXT: &str = concat!(
@@ -309,8 +615,8 @@ fn compiler_hooks(runtime: &str, shared: bool) -> String {
         "    const dispatch = external?.[type] ?? external?._; if (!nativeMethods.size && !dispatch) return undefined; // interpreterDispatch\n",
         "    const protocol = cell.protocol ?? (cell.protocol = coreProtocolsByName.get(key.name) ?? null); if (protocol && nativeImplementations.get(protocol)?.(value)) return undefined; // interpreterDispatch\n",
         "    return dispatch ?? cell.natives?.get(type)?.get(arity) ?? cell.natives?.get(\"_\")?.get(arity); }; // interpreterDispatch\n",
-        "  publicMethod = function (value, key, arity, fast = false, directOnly = false) { // interpreterDispatch\n",
-        "    const info = key.info || (key.info = publicMethodInfo(key.key)), protocol = info.protocol, mask = info.mask, native = info.native, name = info.name; // interpreterDispatch\n",
+        "  extendedMethod = function (value, key, arity, fast = false, directOnly = false) { // interpreterDispatch\n",
+        "    const info = key.info || (key.info = protocolMethodInfo(key.key)), protocol = info.protocol, mask = info.mask, native = info.native, name = info.name; // interpreterDispatch\n",
         "    let direct = !!(mask && (value?.[mask[0]] & mask[1])); // interpreterDispatch\n",
         "    if (!direct && name) { // interpreterDispatch\n",
         "      if (demandGate === null) demandProtocol(name, value); else if (demandGate.has(name)) demandHost(name, value, typeNames.get(value?.constructor)); // interpreterDispatch\n",
@@ -325,20 +631,37 @@ fn compiler_hooks(runtime: &str, shared: bool) -> String {
         external_inline!("      "),
         "    } // interpreterDispatch\n",
         "    if (method) return method; // interpreterDispatch\n",
-        "    const declared = key.info || (key.info = publicMethodInfo(key.key)); // interpreterDispatch\n",
+        "    const declared = key.info || (key.info = protocolMethodInfo(key.key)); // interpreterDispatch\n",
         "    if (declared.protocol === IMeta && typeof value === \"function\") return undefined; // interpreterDispatch\n",
         "    if (!declared.native?.(value)) throw new Error(\"No protocol method \" + key.key + \" defined for this value\"); // interpreterDispatch\n",
         "    return undefined; }; // interpreterDispatch\n",
     );
-    const DISPATCH_STORES: &str = concat!(
-        "  if (weakMapStores) storesPredicate = (...stores) => { const late = [maps, mapKinds, recordTypes, typeFields], weak = WeakMap.prototype.has; // interpreterDispatch\n",
-        "    const ordered = [...stores.filter(store => !late.includes(store) && store.has === weak), ...stores.filter(store => !late.includes(store) && store.has !== weak), ...stores.filter(store => late.includes(store))], n = ordered.length, [a, b, c, d, e, f, g, h] = ordered; // interpreterDispatch\n",
-        "    return value => { if (typeof value === \"object\" ? value === null : typeof value !== \"function\") return false; // interpreterDispatch\n",
-        "      if (n > 0 && (a.has(value) || n > 1 && (b.has(value) || n > 2 && (c.has(value) || n > 3 && (d.has(value) || n > 4 && (e.has(value) || n > 5 && (f.has(value) || n > 6 && (g.has(value) || n > 7 && h.has(value))))))))) return true; // interpreterDispatch\n",
-        "      for (let i = 8; i < n; i++) if (ordered[i].has(value)) return true; // interpreterDispatch\n",
-        "      return false; }; }; // interpreterDispatch\n",
-    );
-    const HOOKS: [(&str, &str, &str); 15] = [
+    const HOOKS: [(&str, &str, &str); 19] = [
+        (
+            "    let terminal = null;\n    const fail = (category, path) => {\n",
+            "    let terminal",
+            LAZY_REALIZATION_DETAIL,
+        ),
+        (
+            "catch (error) { fail(\"lazy realization failure\", path); }",
+            "); }",
+            " + lazyRealizationDetail(error)",
+        ),
+        (
+            "  const namespaces = new Map();\n",
+            "",
+            "  let namespaceLog = null; // namespaceLog\n",
+        ),
+        (
+            "    if (!namespaces.has(key)) namespaces.set(key, new Namespace(obj, name));\n",
+            "    if",
+            "    if (namespaceLog !== null) { const known = namespaces.get(key); if (known === undefined) { namespaceLog.push(\"c\" + key); if (namespaceLog.pooled) { const ns = new Namespace(obj, name); ns.pooled = true; namespaces.set(key, ns); } } else if (known.pooled) { if (!namespaceLog.pooled) known.pooled = false; if (!namespaceLog.includes(\"c\" + key) && !namespaceLog.includes(\"r\" + key)) namespaceLog.push(\"c\" + key); } } // namespaceLog\n",
+        ),
+        (
+            "    const ns = createNs(symbol(null, name));\n    if (added && ns.readerContext)",
+            "    const ns",
+            "    if (namespaceLog !== null) { const known = namespaces.get(name); if (known === undefined) { namespaceLog.push(\"r\" + name); const ns = new Namespace(null, symbol(null, name)); if (namespaceLog.pooled) ns.pooled = true; namespaces.set(name, ns); } else if (known.pooled) { if (!namespaceLog.pooled) known.pooled = false; if (!namespaceLog.includes(\"r\" + name)) namespaceLog.push(\"r\" + name); } } // namespaceLog\n",
+        ),
         (
             "    const ns = createNs(name);\n    const context = ns.readerContext ?? {aliases: new Map(), refers: new Map(), excludes: new Set(), bindings: new Set()};\n",
             "    const context",
@@ -348,14 +671,14 @@ fn compiler_hooks(runtime: &str, shared: bool) -> String {
             "  const generatedNames = new Set();\n",
             "",
             concat!(
-                "  let gensymLog = null;\n  let gensymScope = null; const gensymScopes = new Map(); let gensymFrame = null;\n",
+                "  let gensymLog = null;\n  let gensymScope = null; const gensymScopes = new Map();\n",
                 "  const gensymLogName = name => { if (gensymLog === true) globalThis.__lightGensym(/[\\ud800-\\udfff]/.test(name) ? \"U\" + Array.from({length: name.length}, (_, i) => name.charCodeAt(i)).join(\",\") : \"L\" + name); else gensymLog.push(name); };\n",
             ),
         ),
         (
             "    let name; do { name = base + ++gensymCounter; } while (generatedNames.has(name));\n",
             "    let name",
-            "    if (gensymFrame !== null) { const name = base + gensymFrame.prefix + ++gensymFrame.count; if (gensymLog !== null) gensymLogName(name); return symbolCore(name); }\n    if (gensymScope !== null) { const suffix = gensymScope.native ? globalThis.__lightGensym(\"g\" + gensymScope.serial) : \"\"; if (suffix === \"!\") throw new Error(\"gensym called in the generated-name scope \" + gensymScope.prefix + \" after it ended, outside every expansion and initializer\"); const name = base + (suffix || gensymScope.prefix + ++gensymScope.count); if (gensymLog !== null) gensymLogName(name); return symbolCore(name); }\n",
+            "    if (gensymScope !== null) { const suffix = gensymScope.native ? globalThis.__lightGensym(\"g\" + gensymScope.serial) : \"\"; const name = base + (suffix || gensymScope.prefix + ++gensymScope.count); if (gensymLog !== null) gensymLogName(name); return symbolCore(name); }\n",
         ),
         (
             "    generatedNames.add(name);\n    return symbolCore(name);\n",
@@ -368,7 +691,9 @@ fn compiler_hooks(runtime: &str, shared: bool) -> String {
             concat!(
                 "      takeGensyms: () => { const names = Array.isArray(gensymLog) ? gensymLog : []; gensymLog = typeof globalThis.__lightGensym === \"function\" ? true : []; return vectorFromArray([gensymCounter, ...names]); }, raiseGensyms: floor => { if (floor > gensymCounter) gensymCounter = floor; },\n",
                 "      takeEncodePeak: () => { const peak = encode.peak ?? 0; encode.peak = 0; return peak; },\n",
-                "      gensymScope: (serial, prefix, retired, native) => { if (retired) for (const ended of retired.split(\",\")) gensymScopes.delete(+ended); if (serial === 0) { gensymScope = null; return null; } let scope = gensymScopes.get(serial); if (scope === undefined) gensymScopes.set(serial, scope = {serial, prefix, count: 0, native: native === true && typeof globalThis.__lightGensym === \"function\"}); gensymScope = scope; return null; }, gensymScopeCount: () => gensymScopes.size, gensymFrame: frame => { const outer = gensymFrame; gensymFrame = frame; return outer; },\n",
+                "      takeNamespaces: pooled => { const names = namespaceLog ?? []; namespaceLog = []; if (pooled === true) namespaceLog.pooled = true; return vectorFromArray(names); }, // namespaceLog\n",
+                "      createNamespaces: names => { const log = namespaceLog; namespaceLog = null; try { for (const entry of names) { const ns = createNs(symbol(null, entry.slice(1))); if (entry[0] === \"p\") ns.pooled = true; else if (ns.pooled) ns.pooled = false; } } finally { namespaceLog = log; } return null; }, // namespaceLog\n",
+                "      gensymScope: (serial, prefix, retired, native) => { if (retired) for (const ended of retired.split(\",\")) gensymScopes.delete(+ended); if (serial === 0) { gensymScope = null; return null; } let scope = gensymScopes.get(serial); if (scope === undefined) gensymScopes.set(serial, scope = {serial, prefix, count: 0, native: native === true && typeof globalThis.__lightGensym === \"function\"}); gensymScope = scope; return null; }, gensymScopeCount: () => gensymScopes.size,\n",
             ),
         ),
         (
@@ -412,788 +737,100 @@ fn compiler_hooks(runtime: &str, shared: bool) -> String {
             "  protocolHooks",
             DISPATCH,
         ),
-        (
-            "      for (let i = 0; i < stores.length; i++) if (stores[i].has(value)) return true;\n      return false;\n    };\n  }\n",
-            "",
-            DISPATCH_STORES,
-        ),
     ];
     let mut runtime = runtime.to_owned();
     for (anchor, before, hook) in HOOKS {
-        // In the shared-heap profile an anchor reading task state has been
-        // rewritten like the unit around it (a declaring token has not).
-        let rewritten = (shared && !runtime.contains(anchor))
-            .then(|| (shared_hook(anchor), shared_hook(before)));
-        let (anchor, before) = match &rewritten {
-            Some((anchor, before)) => (anchor.as_str(), before.as_str()),
-            None => (anchor, before),
-        };
-        let matches = runtime.matches(anchor).count();
-        if shared && matches == 0 {
-            // The profile swapped the unit holding the anchor; its unit must
-            // carry the hook (`tests/compiler/runtime_manifest.rs` checks the
-            // markers).
-            let marker = hook
-                .split('\n')
-                .next()
-                .unwrap()
-                .rsplit("// ")
-                .next()
-                .unwrap()
-                .trim();
-            assert!(
-                runtime.contains(marker),
-                "shared-heap profile: the swapped unit at hook anchor {anchor:?} lacks the hook ({marker})"
-            );
-            continue;
-        }
-        assert_eq!(matches, 1, "compile-time runtime hook anchor {anchor:?}");
+        assert_eq!(
+            runtime.matches(anchor).count(),
+            1,
+            "compile-time runtime hook anchor {anchor:?}"
+        );
         let within = if before.is_empty() {
             anchor.len()
         } else {
             anchor.find(before).unwrap()
         };
-        let hook = if shared {
-            shared_hook(hook)
-        } else {
-            hook.to_owned()
-        };
-        runtime.insert_str(runtime.find(anchor).unwrap() + within, &hook);
+        runtime.insert_str(runtime.find(anchor).unwrap() + within, hook);
     }
-    runtime
-}
-
-/// The bindings of the runtime that functions assign after boot, which the
-/// shared-heap profile keeps per task on the task's cells
-/// (`globalThis.__lightSharedCells`, whose prototype chain ends at the
-/// profile's `sharedTaskDefaults`): the module-level `let`s and the
-/// per-task registries next to them, and the `let`s the compile-time hooks
-/// declare. Every read and write of one in a unit body is rewritten to a
-/// property of the task's cells at assembly ([`rewrite_task_state`]); the
-/// declaring statement stays as an unread binding.
-const SHARED_TASK_STATE: &[&str] = &[
-    // gensym (the counter is the compiler's `__lightGensym` once the hooks
-    // run; `generatedNames` and the scopes are the task's).
-    "gensymCounter",
-    "generatedNames",
-    "gensymLog",
-    "gensymScope",
-    "gensymScopes",
-    "gensymFrame",
-    // Evaluator services and the declaration journal.
-    "macroexpandServices",
-    "declarationJournal",
-    "demandProtocol",
-    "demandMethod",
-    "demandMulti",
-    "demandGate",
-    "demandHost",
-    "patchDeclaration",
-    "setDeclaration",
-    // The identity counter: dead in this profile, where the engine hashes
-    // a host object by its heap identity (`identityHash`); the verbatim
-    // `hash` unit still names it in the branch the view never takes.
-    "identityCounter",
-    // The global hierarchy (an engine atom under effect lanes is 649's).
-    "globalHierarchy",
-    // Taps.
-    "tapListeners",
-    "tapQueue",
-    "tapDraining",
-    "tapDelivered",
-    "tapPending",
-    "tapLimit",
-    // The slot-name memo of `protocolSlot`.
-    "protocolSlots",
-    // The dispatch and declaration registries written after boot: each
-    // task's own Map, seeded with the boot's entries (`sharedSnapshots` in
-    // the profile), until light-cljs-649 moves them to engine tables.
-    "coreDispatchers",
-    "nativeMethods",
-    "protocolValues",
-    "protocolFunctions",
-    "protocolVariables",
-    "protocolGetters",
-    "reifySites",
-    // The namespace registry `createNs` writes after boot: each task's own
-    // Map, seeded with the boot's `cljs.user` and `cljs.core`.
-    "namespaces",
-];
-
-/// The state the `reader` unit keeps at the top of its own function (the
-/// IIFE's scope, scope 1 of the unit's body), which the shared-heap profile
-/// also keeps per task: the stream and reader-map registries (WeakMaps),
-/// the tag tables (Maps, filled while booting and registered into after
-/// boot) and the default-tag and depth `let`s. Rewritten like
-/// [`SHARED_TASK_STATE`] (light-cljs-666); the declaring statements stay as
-/// unread locals.
-const SHARED_READER_STATE: &[&str] = &[
-    "streams",
-    "readerMaps",
-    "tags",
-    "builtinTags",
-    "defaultTag",
-    "activeDepth",
-];
-
-/// The unit whose scope-1 declarations [`SHARED_READER_STATE`] names.
-const SHARED_READER_UNIT: &str = "reader";
-
-/// The objects the reader's functions capture that no binding reaches, so
-/// the boot's walk cannot seal them: the IIFE's argument object (the
-/// runtime services it reads as `rt`), its two frozen sentinels and the
-/// builtin tag parsers' location (captured by the `inst` and `js` parsers,
-/// which the tag tables' boot snapshots hold; light-cljs-688), sealed
-/// where they are built (`__rt.seal` is shallow; the functions the argument
-/// holds are top-level bindings, sealed by the boot).
-const SHARED_READER_REWRITES: &[(&str, &str)] = &[
-    (
-        "  const builtinLocation = {name: '<tag-parser>', line: 1, column: 1, offset: 0};\n",
-        "  const builtinLocation = __rt.seal({name: '<tag-parser>', line: 1, column: 1, offset: 0});\n",
-    ),
-    (
-        "  })({keyword: freshKeyword, ",
-        "  })(__rt.seal({keyword: freshKeyword, ",
-    ),
-    (
-        "value instanceof Date ? 'instant' : null});\n",
-        "value instanceof Date ? 'instant' : null}));\n",
-    ),
-    (
-        "  const absent = Object.freeze({}), discarded = Object.freeze({});\n",
-        "  const absent = __rt.seal({}), discarded = __rt.seal({});\n",
-    ),
-];
-
-/// Where a unit reads the task's cells: `coreCells.X` in the V8 profile.
-const SHARED_CELLS: &str = "globalThis.__lightSharedCells";
-
-/// The immutable vocabularies the runtime keeps in a Set, which never
-/// publishes: in the shared-heap profile their units build them with the
-/// profile's `sharedWords` instead (`const NAME = new Set(` becomes
-/// `const NAME = sharedWords(`), so the words are written once.
-const SHARED_WORDS: &[&str] = &["reservedNames", "readerCoreNames", "specialSymbols"];
-
-/// A compile-time hook's text for the shared-heap profile: its own `let`
-/// declarations dropped and its reads of task state rewritten.
-fn shared_hook(hook: &str) -> String {
-    let mut text = hook
-        .replace("  let gensymLog = null;\n", "")
-        .replace(
-            "  let gensymScope = null; const gensymScopes = new Map(); let gensymFrame = null;\n",
+    const NS_REFLECT_HOOKS: [(&str, &str, &str); 5] = [
+        (
+            "  const namespaces = new Map();\n",
             "",
-        )
-        .replace(
-            "  let demandGate = null, demandHost = null; // interpreterDispatch\n",
+            "  let _regNsDepth = 0, _flushingNs = false; // namespaceLog\n",
+        ),
+        (
+            "    if (!namespaces.has(key)) namespaces.set(key, new Namespace(obj, name));\n",
+            "    if (!namespaces",
+            "    if (!_regNsDepth && !_flushingNs && typeof globalThis.__lightRootService === \"function\") { const _add = globalThis.__lightRootService(\"c\\u0000\" + key); if (_add) { _flushingNs = true; try { for (const _n of JSON.parse(_add)) createNs(symbol(null, _n)); } finally { _flushingNs = false; } } } // namespaceLog\n",
+        ),
+        (
+            "      excludes: new Set(context.excludes ?? []), bindings: new Set(context.bindings ?? [])};\n    return ns;\n  }\n",
             "",
+            "  const _origRegNs = registerReaderNamespace; registerReaderNamespace = function registerReaderNamespace(name, context, added) { _regNsDepth++; try { return _origRegNs(name, context, added); } finally { _regNsDepth--; } }; // namespaceLog\n",
+        ),
+        (
+            "    return namespaces.get(str(name)) ?? null;\n",
+            "    return",
+            "    if (!_flushingNs && typeof globalThis.__lightRootService === \"function\") { const _add = globalThis.__lightRootService(\"r\\u0000\" + str(name)); if (_add) { _flushingNs = true; try { for (const _n of JSON.parse(_add)) createNs(symbol(null, _n)); } finally { _flushingNs = false; } } } // namespaceLog\n",
+        ),
+        (
+            "  function allNs() { if (arguments.length) return invalidArity(arguments.length); return listFromArray([...namespaces.values()]); }\n",
+            "",
+            "  const _origAllNs = allNs; allNs = function allNs() { if (!_flushingNs && typeof globalThis.__lightRootService === \"function\") { const _add = globalThis.__lightRootService(\"r\\u0000*\"); if (_add) { _flushingNs = true; try { for (const _n of JSON.parse(_add)) createNs(symbol(null, _n)); } finally { _flushingNs = false; } } } return _origAllNs.apply(this, arguments); }; // namespaceLog\n",
+        ),
+    ];
+    for (anchor, before, hook) in NS_REFLECT_HOOKS {
+        assert_eq!(
+            runtime.matches(anchor).count(),
+            1,
+            "compile-time ns-reflect hook anchor {anchor:?}"
         );
-    for name in SHARED_TASK_STATE {
-        text = replace_identifier(&text, name, &format!("{SHARED_CELLS}.{name}"));
-    }
-    text.replace("coreCells.", &format!("{SHARED_CELLS}."))
-        .replace("coreCells[", &format!("{SHARED_CELLS}["))
-}
-
-/// `text` with every whole-identifier occurrence of `name` that is not a
-/// property name (`.name`) replaced.
-fn replace_identifier(text: &str, name: &str, replacement: &str) -> String {
-    let is_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(name) {
-        let before = rest[..at].chars().next_back();
-        let after = rest[at + name.len()..].chars().next();
-        // A property key (`gensymScope: (serial, ...) =>`) keeps its name.
-        let key = rest[at + name.len()..].trim_start().starts_with(':');
-        out.push_str(&rest[..at]);
-        if before.is_some_and(|c| is_word(c) || c == '.') || after.is_some_and(is_word) || key {
-            out.push_str(name);
+        let within = if before.is_empty() {
+            anchor.len()
         } else {
-            out.push_str(replacement);
-        }
-        rest = &rest[at + name.len()..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// A unit body with its reads and writes of [`SHARED_TASK_STATE`] bindings
-/// rewritten to the task's cells, exactly: an identifier token that resolves
-/// to the unit's own top-level declaration of the name (other than the
-/// declaring token itself) or is free (another unit's binding). Locals of
-/// the same name are untouched. In the unit [`SHARED_READER_UNIT`], the
-/// [`SHARED_READER_STATE`] names declared in a scope directly under the top
-/// level (the reader's own function) are rewritten the same way.
-fn rewrite_task_state(unit: &str, source: &str, body: std::ops::Range<usize>) -> String {
-    let tokens = js_syntax::lex(source, body.clone()).unwrap_or_else(|error| {
-        panic!(
-            "shared-heap runtime byte {}: {}",
-            error.offset, error.message
-        )
-    });
-    let resolution = js_syntax::resolve(source, &tokens)
-        .unwrap_or_else(|(offset, message)| panic!("shared-heap runtime byte {offset}: {message}"));
-    let reader = unit == SHARED_READER_UNIT;
-    let mut out = String::with_capacity(body.len());
-    let mut at = body.start;
-    for (position, token) in tokens.iter().enumerate() {
-        let text = token.text(source);
-        let task_state = SHARED_TASK_STATE.contains(&text);
-        let reader_state = reader && SHARED_READER_STATE.contains(&text);
-        if !task_state && !reader_state {
-            continue;
-        }
-        let Some(occurrence) = resolution.occurrences[position] else {
-            continue;
+            anchor.find(before).unwrap()
         };
-        let rewrite = match occurrence.declaration {
-            None => task_state,
-            Some(declaration) => {
-                let declaration = &resolution.declarations[declaration];
-                declaration.token != Some(position)
-                    && ((task_state && declaration.scope == 0)
-                        || (reader_state
-                            && declaration.scope != 0
-                            && resolution.parents[declaration.scope] == 0))
-            }
-        };
-        if !rewrite {
-            continue;
-        }
-        assert!(
-            !occurrence.shorthand,
-            "shared-heap runtime: `{text}` as a shorthand property at byte {}",
-            token.start
-        );
-        out.push_str(&source[at..token.start]);
-        out.push_str(SHARED_CELLS);
-        out.push('.');
-        out.push_str(text);
-        at = token.start + text.len();
+        runtime.insert_str(runtime.find(anchor).unwrap() + within, hook);
     }
-    out.push_str(&source[at..body.end]);
-    out
-}
-
-/// One section of an annotated runtime file: a unit (its name, header and
-/// body) or the export section (name `//@exports`).
-struct Section {
-    name: String,
-    header: std::ops::Range<usize>,
-    body: std::ops::Range<usize>,
-}
-
-/// The sections of an annotated runtime, after the prologue (whose end is
-/// returned first): a header is a `//@unit NAME ...` line with its `//@ `
-/// continuation lines, or `//@exports`; a body runs to the next header.
-fn sections(source: &str) -> (usize, Vec<Section>) {
-    let mut prologue_end = None;
-    let mut sections: Vec<Section> = Vec::new();
-    let mut offset = 0;
-    let mut in_header = false;
-    for line in source.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        let header = line.trim_start();
-        if !header.starts_with("//@") {
-            if let Some(section) = sections.last_mut() {
-                section.body.end = offset;
-            }
-            in_header = false;
-            continue;
-        }
-        prologue_end.get_or_insert(start);
-        if let Some(rest) = header.strip_prefix("//@unit ") {
-            let name = rest
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            sections.push(Section {
-                name,
-                header: start..offset,
-                body: offset..offset,
-            });
-            in_header = true;
-        } else if header.trim_end() == "//@exports" {
-            sections.push(Section {
-                name: "//@exports".to_owned(),
-                header: start..offset,
-                body: offset..offset,
-            });
-            in_header = true;
-        } else if in_header {
-            let section = sections.last_mut().unwrap();
-            section.header.end = offset;
-            section.body = offset..offset;
-        } else {
-            panic!("a `//@` continuation line must follow a `//@unit` header");
-        }
-    }
-    (
-        prologue_end.expect("the runtime has unit headers"),
-        sections,
-    )
-}
-
-/// The shared-heap profile of the runtime (docs/real-core-design.md,
-/// section 1): `src/js_runtime.js` with the units `src/js_shared_profile.js`
-/// names replaced by its units of the same names, its other units placed
-/// first (they declare what the swapped units need), its export section the
-/// profile's (which seals the booted runtime), everything else the V8
-/// profile's text. Returns the annotated result (which
-/// `tests/compiler/runtime_manifest.rs` parses and validates like the
-/// runtime itself) and the runtime to boot: the annotated text without
-/// headers, with `coreCells.X` and the [`SHARED_TASK_STATE`] bindings
-/// rewritten to the task's cells, and with the compile-time hooks.
-fn shared_runtime(base: &str, profile: &str) -> (String, String) {
-    let constructor_base = shared_owned_allocations(base);
-    let update_base = shared_persistent_updates(&constructor_base);
-    let scalar_base = shared_scalar_reads(&update_base);
-    let base = scalar_base.as_str();
-    let (base_prologue, base_sections) = sections(base);
-    let (_, profile_sections) = sections(profile);
-    let mut swapped: HashMap<&str, &Section> = HashMap::new();
-    for section in &profile_sections {
-        assert!(
-            swapped.insert(&section.name, section).is_none(),
-            "src/js_shared_profile.js: duplicate unit `{}`",
-            section.name
-        );
-    }
-    let base_names = base_sections
-        .iter()
-        .map(|section| section.name.as_str())
-        .collect::<HashSet<_>>();
+    // Each runtime class constructor's brand marker becomes the compile-time
+    // stamp (docs/value-layout.md, section 4), which output never has.
     assert!(
-        swapped.contains_key("//@exports"),
-        "src/js_shared_profile.js: no `//@exports` section"
+        runtime.contains(BRAND_MARKER),
+        "no runtime class carries {BRAND_MARKER}"
     );
-    // Each part of the annotated text: its source and the ranges within it.
-    let mut parts: Vec<(&str, &Section)> = Vec::new();
-    for section in &profile_sections {
-        if !base_names.contains(section.name.as_str()) && section.name != "//@exports" {
-            parts.push((profile, section));
-        }
-    }
-    for section in &base_sections {
-        match swapped.get(section.name.as_str()) {
-            Some(swap) => parts.push((profile, swap)),
-            None => parts.push((base, section)),
-        }
-    }
-    // The boot unit seals what every top-level binding holds, so it names
-    // them all: its list and its `requires:` header are generated here
-    // (`SHARED_BINDINGS` in the profile's body), in declaration order.
-    let bindings = parts
-        .iter()
-        .filter(|(_, section)| section.name != "//@exports")
-        .flat_map(|(source, section)| top_level_bindings(source, section.body.clone()))
-        .collect::<Vec<_>>();
-    let boot = parts
-        .iter()
-        .find(|(_, section)| section.name == SHARED_BOOT)
-        .map(|(source, section)| {
-            let own = top_level_bindings(source, section.body.clone());
-            let names = bindings
-                .iter()
-                .filter(|name| !own.contains(name) && !SHARED_UNLISTED.contains(name))
-                .copied()
-                .collect::<Vec<_>>();
-            let quoted = names
-                .iter()
-                .map(|name| format!("\"{name}\""))
-                .collect::<Vec<_>>();
-            let body = source[section.body.clone()]
-                .replace(SHARED_BINDINGS, &wrap_list(&names, "      ", 100))
-                .replace(
-                    SHARED_BINDING_NAMES,
-                    &wrap_list(
-                        &quoted.iter().map(String::as_str).collect::<Vec<_>>(),
-                        "        ",
-                        100,
-                    ),
-                );
-            assert!(
-                body != source[section.body.clone()],
-                "src/js_shared_profile.js: unit `{SHARED_BOOT}` has no `{SHARED_BINDINGS}`"
-            );
-            (shared_boot_header(&names), body)
-        })
-        .unwrap_or_else(|| panic!("src/js_shared_profile.js: no unit `{SHARED_BOOT}`"));
-    let mut annotated = String::with_capacity(base.len());
-    let mut runtime = String::with_capacity(base.len());
-    annotated.push_str(&base[..base_prologue]);
-    runtime.push_str(&base[..base_prologue]);
-    for (source, section) in &parts {
-        if section.name == SHARED_BOOT {
-            annotated.push_str(&boot.0);
-            annotated.push_str(&boot.1);
-            runtime.push_str(&boot.1);
-            continue;
-        }
-        annotated.push_str(&source[section.header.clone()]);
-        annotated.push_str(&source[section.body.clone()]);
-        if section.name == "//@exports" {
-            runtime.push_str(&source[section.body.clone()]);
-        } else {
-            let mut body = rewrite_task_state(&section.name, source, section.body.clone())
-                .replace("coreCells.", &format!("{SHARED_CELLS}."))
-                .replace("coreCells[", &format!("{SHARED_CELLS}["));
-            if SHARED_WORDS.contains(&section.name.as_str()) {
-                let set = format!("const {} = new Set(", section.name);
-                assert_eq!(body.matches(&set).count(), 1, "{set}");
-                body = body.replace(&set, &format!("const {} = sharedWords(", section.name));
-            }
-            if section.name == SHARED_READER_UNIT {
-                // The reader's functions capture objects no binding reaches:
-                // sealed where they are built.
-                for (from, to) in SHARED_READER_REWRITES {
-                    assert_eq!(body.matches(from).count(), 1, "{from}");
-                    body = body.replace(from, to);
-                }
-            }
-            runtime.push_str(&body);
-        }
-    }
-    (annotated, compiler_hooks(&runtime, true))
+    // A marked vector test of a value that may be a host object (`inspect`)
+    // tests that stamp first, which reads no property.
+    assert!(
+        runtime.contains(STAMPED_MARKER),
+        "no kind test carries {STAMPED_MARKER}"
+    );
+    // `ExceptionInfo` records string messages in `exceptionMessages` only in
+    // the compile-time runtime so application output pays no WeakMap write.
+    assert!(
+        runtime.contains(EXCEPTION_MESSAGE_MARKER),
+        "no ExceptionInfo constructor carries {EXCEPTION_MESSAGE_MARKER}"
+    );
+    runtime
+        .replace(BRAND_MARKER, BRAND_STAMP)
+        .replace(STAMPED_MARKER, STAMPED_TEST)
+        .replace(EXCEPTION_MESSAGE_MARKER, EXCEPTION_MESSAGE_RECORD)
 }
 
-/// Public constructors and the public tree builder retain their canonical
-/// algorithms. Only their allocation boundary differs: constructorSlots and
-/// publicTree need runtime-owned objects on which they can attach fields.
-fn shared_owned_allocations(base: &str) -> String {
-    let (prologue, units) = sections(base);
-    let mut result = base[..prologue].to_owned();
-    for unit in units {
-        let builder = match unit.name.as_str() {
-            "publicArrayMap" | "PersistentHashMapValue" => Some(("makeMap", "sharedOwnedMap")),
-            "publicHashSet" => Some(("makeSet", "sharedOwnedSet")),
-            "publicTree" => Some(("mapEntry", "sharedTreeEntry")),
-            _ => None,
-        };
-        let header = &base[unit.header];
-        let body = &base[unit.body];
-        if let Some((from, to)) = builder {
-            let call = format!("{from}(");
-            assert_eq!(body.matches(&call).count(), 1, "constructor {}", unit.name);
-            result.push_str(&replace_identifier(header, from, to));
-            result.push_str(&body.replace(
-                &call,
-                &format!("/*public-constructor*/{to}/*public-constructor*/("),
-            ));
-        } else {
-            result.push_str(header);
-            result.push_str(body);
-        }
-    }
-    result
-}
-
-/// Keep canonical protocol dispatch, arity handling and runtime fallbacks.
-/// Only shared engine forms take the persistent leaves, before an entry-array
-/// read. Mark every insertion so the manifest test restores the V8 bytes.
-fn shared_persistent_updates(base: &str) -> String {
-    let (prologue, units) = sections(base);
-    let mut result = base[..prologue].to_owned();
-    for unit in units {
-        let header = &base[unit.header];
-        let body = &base[unit.body];
-        let leaf = match unit.name.as_str() {
-            "assoc" => Some((
-                "    const mapSlots = publicCollectionSlots.get(value);",
-                "    if (sharedUpdates.accepts(value, [key], \"map\", true)) return sharedUpdates.assoc(value, key, item, pairs);\n",
-            )),
-            "dissoc" => Some((
-                "    const original = maps.get(value);",
-                "    if (sharedUpdates.accepts(value, keys, \"map\")) return sharedUpdates.dissoc(value, keys);\n",
-            )),
-            "makeSet.conj" => Some((
-                "    if (publicCollectionSlots.has(result)) {",
-                "    if (sharedUpdates.accepts(result, [item], \"set\", true)) return sharedUpdates.conj(result, item);\n",
-            )),
-            "disj" => Some((
-                "    const original = sets.get(value);",
-                "    if (sharedUpdates.accepts(value, keys, \"set\")) return sharedUpdates.disj(value, keys);\n",
-            )),
-            "lookup" => Some((
-                "    const entries = maps.get(value);",
-                "    if (sharedUpdates.accepts(value, [key], \"map\")) return sharedUpdates.lookup(value, key, notFound);\n",
-            )),
-            "lookup.sets" => Some((
-                "    const members = sets.get(value);",
-                "    if (sharedUpdates.accepts(value, [key], \"set\")) return sharedUpdates.lookup(value, key, notFound);\n",
-            )),
-            _ => None,
-        };
-        if let Some((before, leaf)) = leaf {
-            assert_eq!(body.matches(before).count(), 1, "update {}", unit.name);
-            result.push_str(&header.replacen("requires:", "requires: sharedUpdates,", 1));
-            result.push_str(&body.replace(
-                before,
-                &format!("/*persistent-update*/{leaf}/*end-persistent-update*/{before}"),
-            ));
-        } else if unit.name == "updatedMap" {
-            let call = "mapFromEntries(entries,";
-            assert_eq!(body.matches(call).count(), 1, "updatedMap allocation");
-            result.push_str(&replace_identifier(
-                header,
-                "mapFromEntries",
-                "sharedUpdatedMapFromEntries",
-            ));
-            result.push_str(&body.replace(
-                call,
-                "/*updated-map*/sharedUpdatedMapFromEntries(original, entries,/*end-updated-map*/",
-            ));
-        } else {
-            result.push_str(header);
-            result.push_str(body);
-        }
-    }
-    result
-}
-
-/// Imported scalar occurrences retain compiler identity until an operation
-/// reads their primitive. Adapt the canonical units only in the shared profile:
-/// do not fork the algorithms or erase arguments at calls/collection storage.
-/// Mark inserted text so the manifest test can restore every canonical byte.
-fn shared_scalar_reads(base: &str) -> String {
-    let (prologue, units) = sections(base);
-    let mut result = base[..prologue].to_owned();
-    for unit in units {
-        let mut body = base[unit.body.clone()].to_owned();
-        let original = body.clone();
-        let name = unit.name.as_str();
-        let scalar = |value: &str| format!("sharedScalar(/*scalar*/{value}/*scalar*/)");
-        // Scalar predicates and arithmetic always produce a computed result.
-        // The canonical arrow expression stays byte-for-byte inside the body.
-        let parameters = match name {
-            "inc" | "dec" | "uncheckedInc" | "uncheckedIncInt" | "uncheckedDec"
-            | "uncheckedDecInt" | "uncheckedNegate" | "uncheckedNegateInt" | "abs" | "int"
-            | "fix" | "bitNot" | "isZero" | "isPositive" | "isNegative" | "isInteger"
-            | "isPositiveInt" | "isNegativeInt" | "isNaturalInt" | "isNumber" | "isFloat"
-            | "isDouble" | "isInfinite" | "boolean" | "not" | "isBoolean" | "isTrue"
-            | "isFalse" | "isNil" | "isSome" | "isUndefined" | "isString" | "isChar"
-            | "isSeqable" => "x",
-            "mod" | "quot" | "jsMod" | "rem" => "n,d",
-            "bitClear"
-            | "bitFlip"
-            | "bitSet"
-            | "bitTest"
-            | "bitShiftLeft"
-            | "bitShiftRight"
-            | "bitShiftRightZeroFill"
-            | "unsignedBitShiftRight" => "x,n",
-            "truth" => "value",
-            _ => "",
-        };
-        if !parameters.is_empty() {
-            assert_eq!(body.matches(" => ").count(), 1, "scalar arrow {name}");
-            let args = if parameters.contains(',') {
-                format!("({})", parameters.replace(',', ", "))
-            } else {
-                parameters.to_owned()
-            };
-            assert!(
-                body.contains(&format!("const {name} = {args} => ")),
-                "scalar arrow {name}"
-            );
-            let (head, expression) = body.split_once(" => ").expect("scalar arrow");
-            let (expression, tail) = expression.rsplit_once(';').expect("scalar arrow end");
-            let inputs = parameters
-                .split(',')
-                .map(|p| format!("{p} = sharedScalar({p}); "))
-                .collect::<String>();
-            body = format!(
-                "{head} => /*scalar-inputs*/{{ {inputs}return /*end-scalar-inputs*/{expression}/*scalar-inputs*/; }}/*end-scalar-inputs*/;{tail}"
-            );
-        } else {
-            // Read-only receivers, numeric indexes and sizes. Defaults, stored
-            // values, callbacks and collection occurrences remain untouched.
-            let (signature, inputs) = match name {
-                "seq" | "first" | "rest" | "next" | "count" | "hash" | "parsingString"
-                | "numberArgument" => (format!("function {name}(value) {{"), "value"),
-                "nth" => (
-                    "function nth(value, index, notFound) {".into(),
-                    "value,index",
-                ),
-                "lookup" | "get" => (format!("function {name}(value, key, notFound) {{"), "value"),
-                "equalPair" => ("function equalPair(left, right) {".into(), "left,right"),
-                "compareKeys" => ("function compareKeys(a, b) {".into(), "a,b"),
-                "printWriterImpl" => (
-                    "function printWriterImpl(value, writer, options, skipMetadata = false) {"
-                        .into(),
-                    "value",
-                ),
-                "subs" => (
-                    "function subs(value, start, end) {".into(),
-                    "value,start,end",
-                ),
-                "range" => (
-                    "function range(start, end, step = 1) {".into(),
-                    "start,end,step",
-                ),
-                "take" | "drop" | "takeNth" => (format!("function {name}(n, coll) {{"), "n"),
-                "nthrest" | "nthnext" => (format!("function {name}(value, n) {{"), "n"),
-                "isEven" | "hostRand" | "hostRandInt" => (format!("function {name}(n) {{"), "n"),
-                "bitCount" => ("function bitCount(v) {".into(), "v"),
-                "symbolCore" | "keywordCore" => (
-                    format!("function {name}(namespace, name) {{"),
-                    "namespace,name",
-                ),
-                "partition" | "partitionV" => {
-                    (format!("function {name}(n, step, pad, coll) {{"), "n,step")
-                }
-                _ => (String::new(), ""),
-            };
-            if !inputs.is_empty() {
-                let reads = inputs
-                    .split(',')
-                    .map(|p| format!("{p} = sharedScalar({p}); "))
-                    .collect::<String>();
-                assert_eq!(
-                    body.matches(&signature).count(),
-                    1,
-                    "scalar adapter {name}: {signature}"
-                );
-                body = body.replacen(
-                    &signature,
-                    &format!("{signature}/*scalar-inputs*/{reads}/*end-scalar-inputs*/"),
-                    1,
-                );
-            }
-            // Selectors keep their original operands on every return path.
-            for (from, to) in match name {
-                "add" => vec![("x + y", format!("{} + {}", scalar("x"), scalar("y"))),
-                    ("result + arguments[i]", format!("result + {}", scalar("arguments[i]")))],
-                "subtract" => vec![("? -x :", format!("? -{} :", scalar("x"))),
-                    ("a - b", format!("{} - {}", scalar("a"), scalar("b")))],
-                "multiply" => vec![("a * b", format!("{} * {}", scalar("a"), scalar("b")))],
-                "divide" => vec![("? 1 / x :", format!("? 1 / {} :", scalar("x"))),
-                    ("a / b", format!("{} / {}", scalar("a"), scalar("b")))],
-                "bitOperation" => vec![("numericFold(operation, x, y, more)", format!("numericFold(operation, {}, {}, more/*scalar-inputs*/.map(sharedScalar)/*end-scalar-inputs*/)", scalar("x"), scalar("y")))],
-                "foldSeq" => vec![("operation(x, y)", format!("operation({}, {})", scalar("x"), scalar("y"))),
-                    ("operation(result, first(s))", format!("operation(result, {})", scalar("first(s)")))],
-                "comparison" | "comparisonVariadic" => vec![("test(x, y)", format!("test({}, {})", scalar("x"), scalar("y"))),
-                    ("test(y, item)", format!("test({}, {})", scalar("y"), scalar("item")))],
-                "extrema" => vec![("isNaN(a)", format!("isNaN({})", scalar("a"))), ("isNaN(b)", format!("isNaN({})", scalar("b"))),
-                    ("test(a, b)", format!("test({}, {})", scalar("a"), scalar("b")))],
-                "char" => vec![("typeof x", format!("typeof {}", scalar("x"))), ("String.fromCharCode(x)", format!("String.fromCharCode({})", scalar("x"))), ("x.length", format!("{}.length", scalar("x")))],
-                "name" => vec![("typeof value", format!("typeof {}", scalar("value")))],
-                "isNaNCore" => vec![("isNaN(x)", format!("isNaN({})", scalar("x")))],
-                "lookup" | "contains" => vec![("const store = vectors.get(value);", "/*scalar-inputs*/key = sharedScalar(key); /*end-scalar-inputs*/const store = vectors.get(value);".into())],
-                "get" => vec![("if (Array.isArray(value)) {", "if (Array.isArray(value)) {/*scalar-inputs*/key = sharedScalar(key); /*end-scalar-inputs*/".into())],
-                "identical" => vec![("a === b", format!("{} === {}", scalar("a"), scalar("b")))],
-                "fnil" => vec![("x == null", format!("{} == null", scalar("x")))],
-                "indexedSequence" => vec![("value != null", format!("{} != null", scalar("value")))],
-                "indexedTransform" => vec![("value == null", format!("{} == null", scalar("value")))],
-                "complement" => vec![("value == null", format!("{} == null", scalar("value"))),
-                    ("value === false", format!("{} === false", scalar("value")))],
-                "bufferedTransform" => vec![("buffer.length === group.n", format!("buffer.length === {}", scalar("group.n")))],
-                "iteration" => vec![("value != null", format!("{} != null", scalar("value"))),
-                    ("key == null", format!("{} == null", scalar("key")))],
-                _ => vec![],
-            } {
-                // A few reads occur twice in the same canonical expression.
-                let expected = match (name, from) {
-                    ("char", "typeof x") | ("indexedSequence", "value != null") | ("iteration", "key == null") => 2,
-                    _ => 1,
-                };
-                assert_eq!(body.matches(from).count(), expected, "scalar adapter {name}: {from}");
-                body = body.replace(from, &to);
-            }
-        }
-        let header = &base[unit.header];
-        if body == original {
-            result.push_str(header);
-        } else if header.contains("requires:") {
-            result.push_str(&header.replacen("requires:", "requires: sharedScalar,", 1));
-        } else {
-            let (first, rest) = header.split_once('\n').expect("unit header");
-            result.push_str(&format!("{first} requires: sharedScalar\n{rest}"));
-        }
-        result.push_str(&body);
-    }
-    result
-}
-
-/// The profile's boot unit, whose body names every top-level binding at
-/// [`SHARED_BINDINGS`].
-const SHARED_BOOT: &str = "sharedProfileBoot";
-const SHARED_BINDINGS: &str = "/* SHARED_BINDINGS */";
-/// Where the boot unit names them, in the same order, for its diagnostic of
-/// the bindings a seal cannot take.
-const SHARED_BINDING_NAMES: &str = "/* SHARED_BINDING_NAMES */";
-/// Bindings the boot unit's list leaves out: `coreMethod`, which the
-/// manifest allows only as `const x = coreMethod(...)` (its load-time
-/// callers hold what it makes; nothing captures the function after boot).
-const SHARED_UNLISTED: &[&str] = &["coreMethod"];
-
-/// The header of the boot unit: `requires:` every other binding, wrapped
-/// like `RuntimeManifest::with_computed_requires` wraps.
-fn shared_boot_header(names: &[&str]) -> String {
-    let mut header = format!("  //@unit {SHARED_BOOT} requires:");
-    let mut column = header.len();
-    for (position, name) in names.iter().enumerate() {
-        let word = if position + 1 < names.len() {
-            format!("{name},")
-        } else {
-            name.to_string()
-        };
-        if column + 1 + word.len() > 100 {
-            header.push_str("\n  //@");
-            column = 5;
-        }
-        header.push(' ');
-        header.push_str(&word);
-        column += 1 + word.len();
-    }
-    header.push('\n');
-    header
-}
-
-/// `names` joined by `, ` on lines of at most `width` columns, each line
-/// after the first indented by `indent`.
-fn wrap_list(names: &[&str], indent: &str, width: usize) -> String {
-    let mut out = String::new();
-    let mut column = 0;
-    for (position, name) in names.iter().enumerate() {
-        let word = if position + 1 < names.len() {
-            format!("{name},")
-        } else {
-            name.to_string()
-        };
-        if column > 0 && column + 1 + word.len() > width {
-            out.push('\n');
-            out.push_str(indent);
-            column = indent.len();
-        } else if column > 0 {
-            out.push(' ');
-            column += 1;
-        }
-        out.push_str(&word);
-        column += word.len();
-    }
-    out
-}
-
-/// The bindings a unit body declares at its top level, in source order.
-fn top_level_bindings(source: &str, body: std::ops::Range<usize>) -> Vec<&str> {
-    let tokens = js_syntax::lex(source, body).unwrap_or_else(|error| {
-        panic!(
-            "shared-heap runtime byte {}: {}",
-            error.offset, error.message
-        )
-    });
-    let resolution = js_syntax::resolve(source, &tokens)
-        .unwrap_or_else(|(offset, message)| panic!("shared-heap runtime byte {offset}: {message}"));
-    resolution
-        .declarations
-        .iter()
-        .filter(|declaration| declaration.scope == 0)
-        .map(|declaration| declaration.name)
-        .collect()
-}
+/// The marker that ends each runtime class constructor, and what the
+/// compile-time runtime has in its place ([`compiler_hooks`]).
+const BRAND_MARKER: &str = "/*@brand*/";
+const BRAND_STAMP: &str = "stamp(this);";
+/// The marker of a kind test (a vector's or a view's) whose value may be a
+/// host object at compile time, and the compile-time runtime's text in its
+/// place: the stamp first, so that the keyed kind is read only from the
+/// runtime's own values.
+const STAMPED_MARKER: &str = "/*@stamped*/";
+const STAMPED_TEST: &str = "stamped(value) && ";
+/// The marker in `ExceptionInfo` that records string messages for evaluator
+/// diagnostics in the compile-time runtime only ([`compiler_hooks`]).
+const EXCEPTION_MESSAGE_MARKER: &str = "/*@exmsg*/";
+const EXCEPTION_MESSAGE_RECORD: &str =
+    "if (typeof message === \"string\") exceptionMessages.set(target, message);";
 
 /// The marker that opens a top-level binding's placeholder in a terse unit:
 /// `\u{1}<binding index>\u{2}`, which the slice replaces with the binding's
@@ -1335,7 +972,7 @@ fn terse_runtime(source: &str) -> String {
         let mut avoid: Vec<(usize, HashSet<String>)> = Vec::new();
         let mut lines = LineMarks::default();
         for (position, token) in tokens.iter().enumerate() {
-            lines.token(&writer.out, &line_starts, token.start);
+            lines.token(&writer.out, &line_starts, token.start as usize);
             match joins[position] {
                 _ if redundant[position] => continue,
                 Join::Drop => continue,

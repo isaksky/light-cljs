@@ -1,9 +1,8 @@
-//! Compiler-owned clojure.string contracts in QuickJS, Node, and macro execution.
+//! Compiler-owned clojure.string contracts in the embedded engine, Node, and macro execution.
 use crate::temp_dir::TempDir;
-use light_cljs::{
-    compile_namespace,
-    evaluator::{Evaluator, EvaluatorOptions},
-};
+use light_cljs::compile_namespace;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use std::{
     fs,
     io::Write,
@@ -25,12 +24,15 @@ impl Sources {
 }
 fn check(name: &str, javascript: &str) {
     let expression = format!("JSON.stringify({javascript})");
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let value = evaluator.evaluate_js(&expression).unwrap();
-        assert_eq!(evaluator.string(value).unwrap(), "true", "QuickJS {name}");
+        assert_eq!(
+            evaluator.string(value).unwrap(),
+            "true",
+            "embedded engine {name}"
+        );
     }
     let mut child = Command::new("node")
         .args(["--max-old-space-size=96", "-"])
@@ -59,7 +61,7 @@ fn check(name: &str, javascript: &str) {
 }
 
 #[test]
-fn public_string_contracts_execute_in_quickjs_and_node() {
+fn public_string_contracts_execute_in_embedded_and_node() {
     let sources = Sources::new();
     for (name, body) in [
         (

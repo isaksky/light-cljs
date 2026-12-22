@@ -1,7 +1,7 @@
 //! Direct phase-contract witnesses; pinned upstream conformance is separate.
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emit_js, parse};
-use std::{cell::RefCell, process::Command, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 fn both(host: &mut MacroHost, source: &str, expected: &str, effects: &[&str]) {
     let program = analyze_with_macros(source, &parse(source).unwrap(), host).unwrap();
@@ -31,7 +31,7 @@ fn both(host: &mut MacroHost, source: &str, expected: &str, effects: &[&str]) {
         "const effects=[]; globalThis.connect=()=>{{effects.push('connect');return 'connection'}}; console.log(String({})); console.log(effects.join(','));",
         emit_js(&program)
     );
-    let output = Command::new("node").args(["-e", &js]).output().unwrap();
+    let output = crate::node::eval(&js).unwrap();
     assert!(
         output.status.success(),
         "{}",

@@ -11,15 +11,15 @@
 //! by index, or fold when the key is absent; an `if` on membership in a small
 //! set of keywords is a `switch` on the tested value's spelling.
 //!
-//! Every program runs at every level in Node and in QuickJS and must give
+//! Every program runs at every level in Node and in the embedded engine and must give
 //! what `None` gives; the `Advanced` text is checked for what folded and what
 //! stayed.
 use super::optimization::{execute, readable};
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{
     ApplicationOptions, OptimizationLevel, Program, analyze, parse, prepare_application,
 };
-use std::time::Duration;
 
 fn program(source: &str) -> Program {
     analyze(source, &parse(source).unwrap()).unwrap_or_else(|error| panic!("{source}\n{error}"))
@@ -29,14 +29,13 @@ fn emit(program: &Program, level: OptimizationLevel) -> String {
     prepare_application(program, ApplicationOptions::new(level)).emit_js()
 }
 
-// Runs the program in QuickJS.
-#[cfg(feature = "quickjs")]
+// Runs the program in the embedded engine.
+#[cfg(light_v8)]
 /// The value of the JavaScript string expression `expression` in a fresh
-/// QuickJS evaluator.
-fn quickjs(expression: &str) -> String {
+/// embedded evaluator.
+fn embedded(expression: &str) -> String {
     let evaluator = Evaluator::new(EvaluatorOptions {
         memory_limit: 1 << 30,
-        timeout: Duration::from_secs(60),
         ..EvaluatorOptions::default()
     })
     .unwrap();
@@ -47,7 +46,7 @@ fn quickjs(expression: &str) -> String {
 }
 
 /// The program, whose value is a string, gives `expected` at every level in
-/// Node and in QuickJS; returns the program part of the readable `Advanced`
+/// Node and in the embedded engine; returns the program part of the readable `Advanced`
 /// output (what follows the runtime slice and the constant table).
 fn every_level(source: &str, expected: &str) -> String {
     let program = program(source);
@@ -58,9 +57,12 @@ fn every_level(source: &str, expected: &str) -> String {
             format!("{expected}\n"),
             "Node at {level}: {source}"
         );
-        // The Pants build embeds no QuickJS; Node ran the program above.
-        #[cfg(feature = "quickjs")]
-        assert_eq!(quickjs(&js), expected, "QuickJS at {level}: {source}");
+        #[cfg(light_v8)]
+        assert_eq!(
+            embedded(&js),
+            expected,
+            "embedded engine at {level}: {source}"
+        );
     }
     let advanced = prepare_application(&program, readable(OptimizationLevel::Advanced)).emit_js();
     let start = advanced
@@ -70,19 +72,28 @@ fn every_level(source: &str, expected: &str) -> String {
     advanced[start..].to_owned()
 }
 
-/// Runtime operations that a folded site no longer calls.
-const LOOKUPS: [&str; 14] = [
+/// Runtime operations that a folded site no longer calls, with their
+/// call-site entries (light-cljs-1016).
+const LOOKUPS: [&str; 22] = [
     "rt$get(",
+    "rt$getSite",
     "rt$getIn(",
     "rt$nth(",
+    "rt$nthSite",
     "rt$vectorNth(",
     "rt$count(",
+    "rt$countSite(",
     "rt$isEmpty(",
     "rt$contains(",
+    "rt$containsSite(",
     "rt$seq(",
+    "rt$seqSite(",
     "rt$first(",
+    "rt$firstSite(",
     "rt$rest(",
+    "rt$restSite(",
     "rt$next(",
+    "rt$nextSite(",
     "rt$isSeq(",
     "rt$notEmpty(",
     ".call(null, ",
@@ -172,22 +183,22 @@ fn calls_that_may_throw_or_are_undecided_stay() {
         r#"["threw: Index out of bounds" "threw: Index argument to nth must be a number" "threw: nth not supported on this type" "threw: nth not supported on this type" "threw: Index out of bounds" "threw: Key must be integer" "threw: Key must be integer" "threw: Index out of bounds" "threw: Index out of bounds" "threw: Invalid arity: 3" :zero :d 2 :d :v 1 :b "b" "b" "b" true]"#,
     );
     for call in [
-        "rt$vectorNth(rt$vectors.get(k0), 5, rt$missing)",
-        "rt$nth(k0, \"a\")",
-        "rt$nth(k2, 0)",
-        "rt$nth(k3, 0)",
+        "rt$vectorNth(rt$vectorStore(k0), 5, rt$missing)",
+        "rt$nthSite(k0, \"a\")",
+        "rt$nthSite(k2, 0)",
+        "rt$nthSite(k3, 0)",
         "(k4).call(null, 5)",
         "(k4).call(null, k1)",
         "(k4).call(null)",
-        "rt$nth(k5, 5)",
-        "rt$nth(k5, -1)",
+        "rt$nthSite(k5, 5)",
+        "rt$nthSite(k5, -1)",
         ".call(null, k1, k6, k7)",
         ", -0)",
         ", NaN, k",
-        "rt$count(k",
-        "rt$get(\"abc\", 1)",
+        "rt$countSite(k",
+        "rt$getSite(\"abc\", 1)",
         "rt$getIn(",
-        "rt$get(\"abc\", \"1\")",
+        "rt$getSite(\"abc\", \"1\")",
     ] {
         assert!(text.contains(call), "{call}:\n{text}");
     }
@@ -256,12 +267,12 @@ fn folded_items_keep_identity_and_metadata() {
     );
     // The built vector's item is read from it, twice.
     assert_eq!(
-        text.matches("rt$vectorNth(rt$vectors.get(l").count(),
+        text.matches("rt$vectorNth(rt$vectorStore(l").count(),
         2,
         "{text}"
     );
     // `early` reads `K` before its definition runs.
-    assert!(text.contains("rt$get(g"), "{text}");
+    assert!(text.contains("rt$getSite(g"), "{text}");
 }
 
 /// Folding needs the runtime's own operations: with a core protocol extended
@@ -345,7 +356,13 @@ fn membership_in_value_position_compares_with_each_member() {
         source,
         r#"[[[true :a :a true] [true :b nil false] [false nil nil false] [true :a :a true] [false nil nil true] [false nil nil false] [false nil nil false]] [[true "a" nil "out"] [true "b" nil "out"] [false nil 1 "in"] [false nil 2 "out"] [false nil nil "in"] [false nil nil "out"] [false nil nil "out"]] ["in" "in" "in" "out" "out"] 14]"#,
     );
-    for call in ["rt$contains(", "rt$get(", ".call(null, l"] {
+    for call in [
+        "rt$contains(",
+        "rt$containsSite(",
+        "rt$get(",
+        "rt$getSite",
+        ".call(null, l",
+    ] {
         assert!(!text.contains(call), "{call}: {text}");
     }
     assert_eq!(text.matches("((caseValue) => ").count(), 4, "{text}");
@@ -359,7 +376,7 @@ fn membership_in_value_position_compares_with_each_member() {
 /// the default, and `count`, `contains?`, `empty?` and `map?` fold; a value
 /// that is a constant or a read of a local is that, where the lookup is in
 /// the function the map was built in; another value is read from its
-/// entry, `rt$maps.get(m)[i].value`, in array maps and hash maps, also in a
+/// entry, `rt$mapValueAt(m, i)`, in array maps and hash maps, also in a
 /// closure and from a literal whose other values have effects, which still
 /// run. A literal whose other values have no effect is its value. A map with
 /// a key that is not a constant, or with two collection keys that may
@@ -393,25 +410,40 @@ fn lookups_in_maps_with_constant_keys_read_their_entries() {
         source,
         r#"[[1 2 2 nil :n :s 2 :zero :q nil :d :d nil 8 true false false true 1 2 :nil 9 nil 1 2 1 2] [nil [1] 1 nil :n :s 1 :zero :q nil :d :d nil 8 true false false true nil 1 :nil 9 nil nil [1] nil 1] [[0 1] [1 2] [2 3]] [2 3 3] [2 3 3] [2 2 1 2 :d [1] [1] nil [1] :d]]"#,
     );
+    // Each definition declares its global, `var g2 = (function(...) {...});`,
+    // a statement of the program's function (light-cljs-1051).
     let function = |name: &str| {
-        let start = text.find(&format!("{name} = (function(")).unwrap();
-        &text[start..start + text[start..].find("})));").unwrap()]
+        let start = text
+            .find(&format!("var {name} = (function("))
+            .unwrap_or_else(|| panic!("{name}: {text}"));
+        &text[start..start + text[start..].find("\n  });\n").unwrap()]
     };
     let read_map = function("g2");
-    for call in ["rt$count(", "rt$contains(", "rt$isEmpty(", "rt$isMap("] {
+    for call in [
+        "rt$count(",
+        "rt$countSite(",
+        "rt$contains(",
+        "rt$containsSite(",
+        "rt$isEmpty(",
+        "rt$isMap(",
+    ] {
         assert!(!read_map.contains(call), "{call}: {read_map}");
     }
     // `(:w m)`, `(alias :w)`, `(:j b)` and the two literals with effects in
     // their other values; the default with an effect keeps its lookup, a
     // `get` (light-cljs-370).
-    assert_eq!(read_map.matches("rt$maps.get(").count(), 5, "{read_map}");
-    assert_eq!(read_map.matches("rt$get(").count(), 1, "{read_map}");
+    assert_eq!(read_map.matches("rt$mapValueAt(").count(), 5, "{read_map}");
+    assert_eq!(read_map.matches("rt$getSite").count(), 1, "{read_map}");
     assert!(!read_map.contains(".call(null, "), "{read_map}");
-    assert_eq!(function("g3").matches("rt$maps.get(l").count(), 2, "{text}");
+    assert_eq!(
+        function("g3").matches("rt$mapValueAt(l").count(),
+        2,
+        "{text}"
+    );
     // `unshaped` keeps its lookups and its count.
     let unshaped = function("g4");
     assert!(
-        unshaped.contains("rt$count(") && unshaped.matches("rt$get(l").count() == 2,
+        unshaped.contains("rt$countSite(") && unshaped.matches("rt$getSite(l").count() == 2,
         "{unshaped}"
     );
 }

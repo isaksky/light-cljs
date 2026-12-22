@@ -1,0 +1,5 @@
+{:source-paths ["."]
+ :builds {:app {:target :esm
+                :modules {:main {:init-fn app.main/start}}
+                :output-dir "out/release"
+                :dev {:output-dir "out/dev"}}}}

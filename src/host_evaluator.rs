@@ -1,7 +1,7 @@
 //! Compiler macro sessions in a JavaScript engine that the embedder supplies
 //! (light-cljs-307, a prototype). The browser playground uses it to run
-//! macros in the browser's own engine instead of in QuickJS inside the
-//! WebAssembly module: [`MacroHost::set_script_host`] selects it for clean
+//! macros in the browser's own engine. [`MacroHost::set_script_host`]
+//! selects it for clean
 //! compilations, and docs/browser-macros.md records what it preserves, what
 //! it gives up and what it measured.
 //!
@@ -104,6 +104,7 @@ struct State {
     host: Rc<dyn ScriptHost>,
     control: ExecutionControl,
     generation: u64,
+    interactive: bool,
     bridge: RefCell<Bridge>,
     callbacks: RefCell<Vec<UnitService>>,
     strings: RefCell<Vec<StringService>>,
@@ -142,12 +143,26 @@ impl HostEvaluator {
         options: &EvaluatorOptions,
     ) -> Result<Self, EvalError> {
         let control = ExecutionControl::new(options)?;
+        Self::open(host, control, false)
+    }
+    pub(crate) fn interactive_with_control(
+        host: Rc<dyn ScriptHost>,
+        control: ExecutionControl,
+    ) -> Result<Self, EvalError> {
+        Self::open(host, control, true)
+    }
+    fn open(
+        host: Rc<dyn ScriptHost>,
+        control: ExecutionControl,
+        interactive: bool,
+    ) -> Result<Self, EvalError> {
         control.poll()?;
         let generation = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let state = Rc::new(State {
             host,
             control,
             generation,
+            interactive,
             bridge: RefCell::new(Bridge::default()),
             callbacks: RefCell::new(Vec::new()),
             strings: RefCell::new(Vec::new()),
@@ -180,6 +195,15 @@ impl HostEvaluator {
         Ok(evaluator)
     }
     fn enter<T>(&self, f: impl FnOnce() -> Result<T, EvalError>) -> Result<T, EvalError> {
+        self.enter_outcome(|| f().map_err(HostFailure::Fatal))
+    }
+    fn enter_recoverable<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, HostFailure>,
+    ) -> Result<T, EvalError> {
+        self.enter_outcome(f)
+    }
+    fn enter_outcome<T>(&self, f: impl FnOnce() -> Result<T, HostFailure>) -> Result<T, EvalError> {
         let state = &self.0;
         state.control.poll()?;
         let result = f();
@@ -192,11 +216,15 @@ impl HostEvaluator {
                 _ => error,
             });
         }
-        if let Err(error) = &result {
-            state.remember_error(error);
-            state.control.invalidate();
+        match result {
+            Ok(value) => Ok(value),
+            Err(HostFailure::Recoverable(error)) if state.interactive => Err(error),
+            Err(HostFailure::Recoverable(error) | HostFailure::Fatal(error)) => {
+                state.remember_error(&error);
+                state.control.invalidate();
+                Err(error)
+            }
         }
-        result
     }
     fn invoke(&self, name: &str, arguments: &str) -> Result<Json, EvalError> {
         let state = &self.0;
@@ -206,8 +234,27 @@ impl HostEvaluator {
             .map_err(EvalError)?;
         Json::parse(&answer)
     }
+    fn invoke_recoverable(&self, name: &str, arguments: &str) -> Result<Json, HostFailure> {
+        let state = &self.0;
+        let answer = state
+            .host
+            .call(state.generation, name, arguments)
+            .map_err(|message| {
+                if is_terminal_bridge_error(&message) {
+                    HostFailure::Fatal(EvalError(message))
+                } else {
+                    HostFailure::Recoverable(EvalError(message))
+                }
+            })?;
+        Json::parse(&answer).map_err(HostFailure::Fatal)
+    }
     fn invoke_id(&self, name: &str, arguments: &str) -> Result<u64, EvalError> {
         self.invoke(name, arguments)?.id()
+    }
+    fn invoke_id_recoverable(&self, name: &str, arguments: &str) -> Result<u64, HostFailure> {
+        self.invoke_recoverable(name, arguments)?
+            .id()
+            .map_err(HostFailure::Fatal)
     }
     fn check(&self, id: ValueId) -> Result<u64, EvalError> {
         if id.session == self.0.generation {
@@ -276,12 +323,16 @@ impl MacroEvaluator for HostEvaluator {
         let mut arguments = String::from("[");
         write_text(&mut arguments, source.encode_utf16());
         arguments.push(']');
-        let index = self.enter(|| self.invoke_id("evaluate", &arguments))?;
+        let index =
+            self.enter_recoverable(|| self.invoke_id_recoverable("evaluate", &arguments))?;
         Ok(self.value(index))
     }
     fn compiler_frontier(&self, next: Option<usize>) -> Result<(), EvalError> {
         let arguments = next.map_or_else(|| "[null]".into(), |next| format!("[{next}]"));
-        self.enter(|| self.invoke("compilerFrontier", &arguments).map(drop))
+        self.enter_recoverable(|| {
+            self.invoke_recoverable("compilerFrontier", &arguments)
+                .map(drop)
+        })
     }
     fn call(&self, function: ValueId, arguments: &[ValueId]) -> Result<ValueId, EvalError> {
         let mut text = format!("[{},[", self.check(function)?);
@@ -292,7 +343,7 @@ impl MacroEvaluator for HostEvaluator {
             let _ = write!(text, "{}", self.check(*argument)?);
         }
         text.push_str("]]");
-        let index = self.enter(|| self.invoke_id("call", &text))?;
+        let index = self.enter_recoverable(|| self.invoke_id_recoverable("call", &text))?;
         Ok(self.value(index))
     }
     fn import_form(&self, form: &Form, limits: ConversionLimits) -> Result<ValueId, EvalError> {
@@ -414,6 +465,15 @@ impl CompilerEvaluator for HostEvaluator {
             _ => Err(error("Expected Number")),
         })
     }
+}
+
+enum HostFailure {
+    Recoverable(EvalError),
+    Fatal(EvalError),
+}
+
+fn is_terminal_bridge_error(message: &str) -> bool {
+    message.contains("Unsupported macro result ") && message.contains("limit")
 }
 
 fn error(message: &str) -> EvalError {
@@ -1077,5 +1137,272 @@ mod tests {
         assert_eq!(units, [0xe9, 0xd83d, 0xde00, 0xdc00]);
         assert!(Json::parse("[1,]").is_err());
         assert!(Json::parse("{\"x\":1}").is_err());
+    }
+
+    struct FailingOnce {
+        fail_next: std::cell::Cell<bool>,
+        calls: RefCell<Vec<String>>,
+    }
+    impl ScriptHost for FailingOnce {
+        fn engine(&self) -> String {
+            "failing-once".into()
+        }
+        fn open(&self, _: u64, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn call(&self, _: u64, name: &str, arguments: &str) -> Result<String, String> {
+            self.calls.borrow_mut().push(format!("{name}:{arguments}"));
+            if name == "evaluate" && self.fail_next.replace(false) {
+                return Err("Error: boom".into());
+            }
+            if name == "evaluate" {
+                return Ok("1".into());
+            }
+            Ok("null".into())
+        }
+        fn install(&self, _: u64, _: &str, _: usize, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&self, _: u64) {}
+    }
+
+    #[test]
+    fn interactive_host_evaluator_distinguishes_recoverable_and_terminal_errors() {
+        // Ordinary JS exception in evaluate/call leaves an interactive session usable.
+        let host = Rc::new(FailingOnce {
+            fail_next: std::cell::Cell::new(true),
+            calls: RefCell::default(),
+        });
+        let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
+        let evaluator = HostEvaluator::interactive_with_control(host.clone(), control).unwrap();
+        let err = evaluator.evaluate_unit("() => { throw new Error('boom'); }");
+        assert!(err.is_err());
+        assert!(evaluator.control().poll().is_ok());
+        let ok = evaluator.evaluate_unit("() => 42");
+        assert!(ok.is_ok());
+
+        // Non-interactive sessions invalidate on any exception.
+        let clean_host = Rc::new(FailingOnce {
+            fail_next: std::cell::Cell::new(true),
+            calls: RefCell::default(),
+        });
+        let clean = HostEvaluator::new(clean_host, &EvaluatorOptions::default()).unwrap();
+        assert!(
+            clean
+                .evaluate_unit("() => { throw new Error('boom'); }")
+                .is_err()
+        );
+        assert!(clean.control().poll().is_err());
+
+        // Malformed host protocol JSON is terminal even in interactive mode.
+        struct BadJsonHost;
+        impl ScriptHost for BadJsonHost {
+            fn engine(&self) -> String {
+                "bad-json".into()
+            }
+            fn open(&self, _: u64, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn call(&self, _: u64, _: &str, _: &str) -> Result<String, String> {
+                Ok("{not-json".into())
+            }
+            fn install(&self, _: u64, _: &str, _: usize, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn close(&self, _: u64) {}
+        }
+        let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
+        let bad_json =
+            HostEvaluator::interactive_with_control(Rc::new(BadJsonHost), control).unwrap();
+        assert!(bad_json.evaluate_unit("() => 1").is_err());
+        assert!(bad_json.control().poll().is_err());
+
+        // Bridge conversion-limit errors (e.g. exportForm failure) are terminal even in interactive mode.
+        struct BridgeLimitHost;
+        impl ScriptHost for BridgeLimitHost {
+            fn engine(&self) -> String {
+                "bridge-limit".into()
+            }
+            fn open(&self, _: u64, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn call(&self, _: u64, name: &str, _: &str) -> Result<String, String> {
+                if name == "evaluate" {
+                    return Ok("1".into());
+                }
+                if name == "exportForm" {
+                    return Err("Error: Unsupported macro result depth limit at root".into());
+                }
+                Ok("null".into())
+            }
+            fn install(&self, _: u64, _: &str, _: usize, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn close(&self, _: u64) {}
+        }
+        let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
+        let bridge_limit =
+            HostEvaluator::interactive_with_control(Rc::new(BridgeLimitHost), control).unwrap();
+        let id = bridge_limit.evaluate_unit("() => 1").unwrap();
+        let source = crate::compiler_data::Source::new("t.cljs", "1");
+        let span = source.span(0..1).unwrap();
+        let form = Form::from_data(
+            Datum::new(D::Integer(1)),
+            span.clone(),
+            crate::compiler_data::Origin::Source,
+        );
+        let origin = ExpansionOrigin {
+            macro_name: crate::compiler_data::Name::new(Some("t"), "m"),
+            call: span,
+            definition: None,
+            helpers: Vec::new(),
+        };
+        assert!(
+            bridge_limit
+                .export_form(id, &form, origin, ConversionLimits::default())
+                .is_err()
+        );
+        assert!(bridge_limit.control().poll().is_err());
+
+        // Failed compiler callback caught by JS still invalidates an interactive session.
+        struct CatchingCallbackHost {
+            installed: RefCell<Option<(u64, usize)>>,
+        }
+        impl ScriptHost for CatchingCallbackHost {
+            fn engine(&self) -> String {
+                "catching-cb".into()
+            }
+            fn open(&self, _: u64, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn call(&self, _: u64, name: &str, _: &str) -> Result<String, String> {
+                if name == "evaluate"
+                    && let Some((session, index)) = *self.installed.borrow()
+                {
+                    // Simulate JS catching the thrown compiler service error and returning normally.
+                    let _ = serve(session, index, false, "0");
+                    return Ok("1".into());
+                }
+                Ok("null".into())
+            }
+            fn install(
+                &self,
+                session: u64,
+                name: &str,
+                index: usize,
+                strings: bool,
+            ) -> Result<(), String> {
+                if !strings && name == "__testFail" {
+                    *self.installed.borrow_mut() = Some((session, index));
+                }
+                Ok(())
+            }
+            fn close(&self, _: u64) {}
+        }
+        let cb_host = Rc::new(CatchingCallbackHost {
+            installed: RefCell::new(None),
+        });
+        let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
+        let cb_eval = Rc::new(HostEvaluator::interactive_with_control(cb_host, control).unwrap());
+        cb_eval
+            .clone()
+            .install_compiler_service("__testFail", Rc::new(|_, _| Err("unit failed".into())))
+            .unwrap();
+        let err = cb_eval.evaluate_unit("() => 1").unwrap_err();
+        assert!(err.0.contains("unit failed"), "{}", err.0);
+        assert!(cb_eval.control().poll().is_err());
+    }
+
+    #[test]
+    fn dev_session_uses_script_host_and_provisional_ns_loading() {
+        use crate::dev_session::{Action, DevSession};
+        use crate::eval_session::EvalOptions;
+        use crate::source_provider::{MemorySourceProvider, SourceInput};
+
+        let host = Rc::new(Recording::default());
+        let provider = Rc::new(MemorySourceProvider::new([(
+            "demo/broken.cljs".into(),
+            "(ns demo.broken) (def recovered 7)".into(),
+        )]));
+        let session = DevSession::new(&EvalOptions {
+            script_host: Some(host.clone()),
+            source_provider: Some(provider),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Confirm a macro-bearing form actually routes compile-time evaluation
+        // through the supplied ScriptHost (not embedded V8).
+        let macro_host = Rc::new(Recording::default());
+        let macro_session = DevSession::new(&EvalOptions {
+            script_host: Some(macro_host.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let _ = macro_session.source(&SourceInput::new(
+            "macro-probe.cljs",
+            "(ns demo.macros) (defmacro id-m [x] x)",
+        ));
+        assert!(
+            !macro_host.0.borrow().is_empty(),
+            "DevSession with script_host must invoke ScriptHost during macro compilation"
+        );
+
+        let actions = session.source(&SourceInput::new(
+            "inline-1.cljs",
+            "(ns demo.util) (defn greet [x] x)",
+        ));
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Error(_))),
+            "{actions:?}"
+        );
+        assert!(!session.loaded("demo.util"));
+        session.mark_loaded("demo.util");
+        assert!(session.loaded("demo.util"));
+
+        let actions = session.source(&SourceInput::new(
+            "inline-2.cljs",
+            "(ns demo.main (:require [demo.util :as u :refer [greet]])) (u/greet (greet 1))",
+        ));
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Error(_))),
+            "{actions:?}"
+        );
+
+        // With set_mark_ns_loaded(true), inline `ns` forms mark themselves loaded
+        // once their section succeeds, even within a single script containing
+        // multiple namespaces.
+        session.set_mark_ns_loaded(true);
+        let actions = session.load_file(&SourceInput::new(
+            "multi-ns.cljs",
+            "(ns demo.one) (def v 42) (ns demo.two (:require [demo.one :as one])) one/v",
+        ));
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Error(_))),
+            "{actions:?}"
+        );
+        assert!(session.loaded("demo.one"));
+        assert!(session.loaded("demo.two"));
+
+        // A failing script must NOT mark its namespace loaded, so a subsequent
+        // require can still load the namespace from the source provider.
+        let failed = session.load_file(&SourceInput::new(
+            "broken-inline.cljs",
+            "(ns demo.broken) (def a",
+        ));
+        assert!(failed.iter().any(|a| matches!(a, Action::Error(_))));
+        assert!(
+            !session.loaded("demo.broken"),
+            "failed script must not mark namespace loaded"
+        );
+        let recovered = session.source(&SourceInput::new(
+            "use-broken.cljs",
+            "(ns demo.use-broken (:require [demo.broken :as b])) b/recovered",
+        ));
+        assert!(
+            !recovered.iter().any(|a| matches!(a, Action::Error(_))),
+            "{recovered:?}"
+        );
+        assert!(session.loaded("demo.broken"));
     }
 }

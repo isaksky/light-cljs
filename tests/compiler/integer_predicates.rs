@@ -1,12 +1,12 @@
 //! Number semantics and phase isolation without external Closure initialization.
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
-use std::process::Command;
 
 fn both(host: &mut MacroHost, source: &str, expected: &str) {
     let program = analyze_with_macros(source, &parse(source).unwrap(), host).unwrap();
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
@@ -14,19 +14,14 @@ fn both(host: &mut MacroHost, source: &str, expected: &str) {
                 .print(evaluator.evaluate(&program).unwrap())
                 .unwrap(),
             expected,
-            "QuickJS: {source}"
+            "embedded engine: {source}"
         );
     }
-    let output = Command::new("node")
-        .args([
-            "-e",
-            &format!(
-                "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
-                emit_js_unit(&program)
-            ),
-        ])
-        .output()
-        .unwrap();
+    let output = crate::node::eval(&format!(
+        "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
+        emit_js_unit(&program)
+    ))
+    .unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -109,19 +104,13 @@ mod original_table {
         assert!(out.stderr.is_empty(), "unexpected Node stderr");
         String::from_utf8(out.stdout).unwrap()
     }
+    #[cfg(light_v8)]
     fn assert_complete_table(packet: &str) {
-        // The Pants build embeds no QuickJS to run this half of the check.
-        #[cfg(feature = "quickjs")]
-        {
-            let runtime = rquickjs::Runtime::new().unwrap();
-            let context = rquickjs::Context::full(&runtime).unwrap();
-            let passed = context.with(|ctx| {
-        ctx.eval::<bool, _>(format!(
-            "(() => {{const packet=JSON.parse({packet:?}); const rows=packet.outcome.value.$vector[1].$vector; return packet.outcome.status==='returned' && rows.length===112 && rows.every(row=>row.$vector[1]===true);}})()"
-        )).unwrap()
-    });
-            assert!(passed, "all 112 original comparisons must pass: {packet}");
-        }
+        let context = crate::embedded_js::EmbeddedJs::new();
+        let passed = context.boolean(&format!(
+                "(() => {{const packet=JSON.parse({packet:?}); const rows=packet.outcome.value.$vector[1].$vector; return packet.outcome.status==='returned' && rows.length===112 && rows.every(row=>row.$vector[1]===true);}})()"
+            )).unwrap();
+        assert!(passed, "all 112 original comparisons must pass: {packet}");
     }
 
     #[test]
@@ -177,24 +166,25 @@ mod original_table {
                 );
                 fs::write(folder.join("script.js"), &script).unwrap();
                 let input = format!("(0, eval)({script:?})");
-                fs::write(folder.join("quickjs.stdin"), &input).unwrap();
-                // The Pants build embeds no QuickJS to run this half of the check.
-                #[cfg(feature = "quickjs")]
+                fs::write(folder.join("embedded.stdin"), &input).unwrap();
+                #[cfg(light_v8)]
                 {
-                    let runtime = rquickjs::Runtime::new().unwrap();
-                    let context = rquickjs::Context::full(&runtime).unwrap();
-                    let qjs = context.with(|ctx| match ctx.eval::<String, _>(input.as_bytes()) {
+                    let context = crate::embedded_js::EmbeddedJs::new();
+                    let embedded = match context.string(&script) {
                         Ok(value) => value,
-                        Err(e) => format!("ERROR {e:?} {:?}", ctx.catch()),
-                    });
-                    fs::write(folder.join("quickjs.stdout"), &qjs).unwrap();
-                    println!("integer-table-observation\t{lifecycle}\t{phase}\tQuickJS\t{qjs}");
-                    assert_complete_table(&qjs);
+                        Err(e) => format!("ERROR {e:?}"),
+                    };
+                    fs::write(folder.join("embedded.stdout"), &embedded).unwrap();
+                    println!(
+                        "integer-table-observation\t{lifecycle}\t{phase}\tembedded engine\t{embedded}"
+                    );
+                    assert_complete_table(&embedded);
                 }
                 let node_input = format!("console.log({script});");
                 fs::write(folder.join("node.stdin"), &node_input).unwrap();
                 let raw = node(&node_input);
                 fs::write(folder.join("node.stdout"), &raw).unwrap();
+                #[cfg(light_v8)]
                 assert_complete_table(&raw);
                 println!(
                     "integer-table-observation\t{lifecycle}\t{phase}\tNode\t{}",

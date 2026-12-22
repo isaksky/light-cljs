@@ -8,9 +8,8 @@
     if (answer[0] === "n") return null;
     throw new Error(answer.slice(1));
   };
-  // Requests carry text, so both engines' bridges see the same request:
-  // NUL separates its fields, and a lone surrogate has no UTF-8 form (V8
-  // would replace it, QuickJS refuse it), so neither may appear.
+  // Requests use NUL to separate fields and cross the bridge as UTF-8.
+  // Reject NUL in a field and reject lone surrogates before conversion.
   const text = (name, value) => {
     if (typeof value !== "string")
       throw new TypeError("light.build/" + name + ": expected a string, got " + (value === null ? "nil" : typeof value));
@@ -33,6 +32,9 @@
     dependProvider: (token, fingerprint) => call("depend-provider", text("depend!", token), text("depend!", fingerprint)),
     // The canonical EDN text of a key's value, or null when it is unset.
     config: key => call("config", text("config", key), ""),
-    dependOn: view => call("depend-on", text("depend-on!", view), "")
+    dependOn: view => call("depend-on", text("depend-on!", view), ""),
+    // What a qualified name names for the macro expanding on this thread:
+    // "fn-var", "var", "macro" or "unresolved".
+    classify: name => call("classify", text("classify", name), "")
   });
 }

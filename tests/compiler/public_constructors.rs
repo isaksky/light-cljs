@@ -1,13 +1,14 @@
 //! Public positional construction in both canonical execution phases.
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use super::optimization::execute;
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
-use std::process::Command;
 
 fn both(source: &str, expected: &str) {
     let program = analyze_with_macros(source, &parse(source).unwrap(), &mut MacroHost::new())
         .unwrap_or_else(|e| panic!("{source}: {e}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
@@ -15,29 +16,14 @@ fn both(source: &str, expected: &str) {
                 .print(evaluator.evaluate(&program).unwrap())
                 .unwrap(),
             expected,
-            "QuickJS: {source}"
+            "embedded engine: {source}"
         );
     }
-    let output = Command::new("node")
-        .args([
-            "-e",
-            &format!(
-                "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
-                emit_js_unit(&program)
-            ),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let script = format!(
+        "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
+        emit_js_unit(&program)
     );
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        expected,
-        "Node: {source}"
-    );
+    assert_eq!(execute(&script).trim(), expected, "Node: {source}");
 }
 
 #[test]
@@ -118,11 +104,10 @@ fn unsupported_constructor_results_keep_expansion_diagnostics_and_recover() {
             error.contains("Unsupported macro result") && error.contains("bad"),
             "{error}"
         );
-        let source = "(defmacro good [] (inst-ms #inst \"1970-01-01T00:00:00.042Z\")) (good)";
-        let program = analyze_with_macros(source, &parse(source).unwrap(), &mut host).unwrap();
-        // The Pants build embeds no QuickJS to run this half of the check.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
+            let source = "(defmacro good [] (inst-ms #inst \"1970-01-01T00:00:00.042Z\")) (good)";
+            let program = analyze_with_macros(source, &parse(source).unwrap(), &mut host).unwrap();
             let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
             assert_eq!(
                 evaluator
@@ -197,7 +182,7 @@ fn explicit_collection_slots_and_protocol_membership_survive_construction() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

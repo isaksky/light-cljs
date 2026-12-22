@@ -1,5 +1,5 @@
-//! `--watch` (docs/dev-workflow.md, "The watch loop"): write the dev build of
-//! `--reloadable`, keep a `DevSession` that has loaded the same program,
+//! `watch` (docs/dev-workflow.md, "The watch loop"): write the dev build of
+//! `compile --out-dir`, keep a `DevSession` that has loaded the same program,
 //! then poll the source roots and rewrite the unit of each namespace whose
 //! file changed, compiled against the session's retained program.
 //!
@@ -42,7 +42,7 @@
 //! (and `light-cljs.edn` for `light-cljs watch ID ...`) and sends every
 //! build the files that changed, each build's manifest deciding which are
 //! its own (docs/build-configuration.md, "Several builds in one process").
-//! `--watch` is one such build, at `/` of its server.
+//! `watch` is one such build, at `/` of its server.
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::cache_policy::{self, CacheSettings};
 use light_cljs::compile_stats::CompileStats;
@@ -78,30 +78,34 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-pub const USAGE: &str = "Watch:
-  light-cljs --watch --entry NAMESPACE --source-root DIR [--source-root DIR ...] --out-dir DIR
-             [--poll-ms N] [--elide-asserts] [--stats] [--config KEY=EDN ...]
-             [--macro-expansions N] [--macro-nodes N] [--macro-timeout-ms N]
-             [--macro-memory-limit N] [--macro-poll-budget N]
+const SYNOPSIS: &str = "Watch:
+  light-cljs watch --entry NAMESPACE [--source-paths DIR ...] [--deps | --deps-file PATH | --deps-alias ALIAS ...] --out-dir DIR
+             [--poll-ms N] [--elide-asserts | --no-elide-asserts] [--load-tests | --no-load-tests]
+             [--warnings] [--stats] [--config KEY=EDN ...]
+             [--macro-memory-limit N]
              [--cache-dir DIR | --no-cache] [--cache-blocker NS ...] [--cache-retention N]
-             [--serve PORT [--serve-host HOST] [--reload-dependents] [--nrepl PORT | --no-nrepl]]
+             [--serve PORT [--serve-host HOST] [--reload-dependents] [--nrepl PORT | --no-nrepl]]";
 
-Write the dev build of --compile --reloadable into DIR, then poll the .cljs
+pub const OPTIONS_HELP: &str =
+    "Write the reloadable dev build into DIR, then poll the .lcljs, .cljs
 and .cljc files under the source roots, and every file a light.build
-resource was looked for at, every N milliseconds (100), comparing
-modification times and sizes. A changed namespace is compiled again against
+resource was looked for at, every N milliseconds (--poll-ms N, default 100),
+comparing modification times and sizes. A changed namespace is compiled again against
 the program the watch keeps, and its unit, source map and manifest.json are
 rewritten; so is every namespace whose macro expansions may have changed:
 one that uses a macro of a recompiled namespace, or a macro whose namespace
 requires a recompiled one. A changed, new or deleted resource recompiles
 the namespaces that read it, a new require adds the units of the namespaces
 it loads, and every step also recompiles the namespaces marked ^:dev/always
-and those that depend on them.
-Each step prints one line to stderr with the namespaces recompiled and the
-time taken; a form that fails prints its error with file, line and column,
-and the namespace keeps its previous unit. Runs until interrupted.
+and those that depend on them. Deleting a file recompiles its namespace
+when a lower-precedence source remains (.cljs after .lcljs, or .cljc after
+.cljs) or when the .cljc compile-time half of a two-file namespace is
+removed, or reports the deletion and keeps the previous unit when none
+remains. Each step prints one line to stderr with the namespaces recompiled
+and the time taken; a form that fails prints its error with file, line and
+column, and the namespace keeps its previous unit. Runs until interrupted.
 
-With --stats, print the --compile --stats report of the startup build before
+With --stats, print the compile --stats report of the startup build before
 that build's line, with the time the watch's session took to load the
 program as time.session-load-ms, and after each step's line a line
 light-cljs: live artifacts=N engines=N engine-handles=N bridge-payloads=N
@@ -109,18 +113,16 @@ value-roots=N with what the process still holds once the session's engines
 have collected their garbage, and the values the session's macro engine
 roots for the compiler.
 
-With --macro-expansions N, --macro-nodes N, --macro-timeout-ms N,
---macro-memory-limit N and --macro-poll-budget N, raise the macro limits as
---compile does (defaults 1024, 100000, 10000, 67108864 and 1000000), for the
-startup build and for the watch's session: its load of the program at
-startup is one operation under the deadline and poll budget, and in a step
-so is each namespace compiled again. As with --compile, macros see stub JavaScript packages, which only the
-application has.
+With --macro-memory-limit N, set the macro heap in bytes as compile does
+(default 67108864), for the startup build and for the watch's session.
+Nothing else limits macros: a step has no deadline and runs until it ends.
+As with compile, macros see stub JavaScript packages, which only the
+application has. Use --bundler esbuild to bundle browser packages.
 
 With --config KEY=EDN, repeatable, give light.build/config the value EDN for
-the keyword KEY in the build and in every step, as --compile does.
+the keyword KEY in the build and in every step, as compile does.
 
-Start from the persistent compiler cache that --compile keeps, in
+Start from the persistent compiler cache that compile keeps, in
 .light-cljs/cache under the current directory or in DIR with --cache-dir
 DIR: the startup build runs once, in the engine
 of the watch's session, installing each namespace whose artifact is current
@@ -134,12 +136,12 @@ session loads the program again. With --stats, the report adds the cache.*
 lines.
 
 With --cache-blocker NS, repeatable, keep NS and every namespace whose
-compilation depends on it out of the persistent compiler cache, as --compile
+compilation depends on it out of the persistent compiler cache, as compile
 does. A blocker never makes a step compile a namespace whose retained unit
 is still valid.
 
 With --cache-retention N, a positive integer, keep N artifacts per namespace
-(three by default) when the startup build trims the cache, as --compile
+(three by default) when the startup build trims the cache, as compile
 does.
 
 With --serve PORT (0 for any free port), also serve the build over HTTP on
@@ -150,7 +152,7 @@ the source roots, a built-in page at / when DIR has no index.html, and at
 the build's client.js loads into the page between the ^:dev/before-load and
 ^:dev/after-load hooks, and its warnings and errors, which it draws over
 the page. A page that connects late catches up with the build. The server
-also answers light-cljs --repl --connect 127.0.0.1:PORT, whose forms it
+also answers light-cljs cljs-repl --connect 127.0.0.1:PORT, whose forms it
 compiles with the program the watch keeps and runs in a connected runtime,
 and nREPL clients (editors), whose sessions are such REPLs: the operations
 clone, close, describe, eval, load-file, interrupt, completions, lookup and
@@ -180,10 +182,12 @@ pub(crate) enum PortRule {
     Strict,
 }
 
-/// The options of `--watch`, and of `light-cljs watch ID`, which
+/// The options of `watch`, and of `light-cljs watch ID`, which
 /// translates a build of `light-cljs.edn` into them (`crate::config_cli`).
+#[derive(Clone)]
 pub(crate) struct Options {
     pub(crate) entry: String,
+    pub(crate) module: light_cljs::module::Module,
     pub(crate) roots: Vec<PathBuf>,
     pub(crate) out_dir: PathBuf,
     pub(crate) poll: Duration,
@@ -196,6 +200,7 @@ pub(crate) struct Options {
     pub(crate) serve_host: Option<String>,
     /// `--reload-dependents`.
     pub(crate) reload_dependents: bool,
+    pub(crate) packages: crate::packages::Packages,
     /// `--nrepl PORT`.
     pub(crate) nrepl: Option<u16>,
     /// `--no-nrepl`: the server's port answers no nREPL client.
@@ -204,10 +209,10 @@ pub(crate) struct Options {
     /// project directory of `light-cljs watch ID`.
     pub(crate) nrepl_port_dir: PathBuf,
     /// `light-cljs watch ID`'s `<:cache-root>/http.port`, which holds the
-    /// server's port while the watch runs; none for `--watch`.
+    /// server's port while the watch runs; none for `watch`.
     pub(crate) http_port_file: Option<PathBuf>,
     /// The build id of `light-cljs watch ID`, the server's mount name, which
-    /// serves the build under `/ID/` and at `/`; none for `--watch`, whose
+    /// serves the build under `/ID/` and at `/`; none for `watch`, whose
     /// one mount is at `/` alone.
     pub(crate) mount: Option<String>,
     /// `--stats`: report the startup build (`light_cljs::compile_stats`).
@@ -222,36 +227,183 @@ pub(crate) struct Options {
     /// `--cache-retention N`: the artifacts the startup build's trim keeps
     /// per namespace; three when `None`.
     pub(crate) cache_retention: Option<usize>,
-    /// `--macro-expansions N` and the other macro limit flags, for the
+    /// `--macro-memory-limit N`, for the
     /// startup build and the session.
     pub(crate) macro_limits: crate::MacroLimitFlags,
+    /// A `:node-test` or `:browser-test` build of `light-cljs watch ID`:
+    /// its runner, whose root is the last of `roots`, is written before the
+    /// build starts and again when a step finds the test namespaces
+    /// changed, and with `:autorun` the build runs in Node after its
+    /// startup build and each step that compiles. None for `watch`.
+    pub(crate) test: Option<light_cljs::test_runner::TestBuild>,
 }
 
-/// The configuration file of `light-cljs watch ID ...` in the watch's poll
+/// Configuration and dependency-manifest watcher polled on every watch tick
 /// (docs/build-configuration.md, "Watching the configuration file").
 pub(crate) struct ConfigWatch {
-    /// `light-cljs.edn`, whose stamp the poll compares.
-    pub(crate) path: PathBuf,
-    /// Take the file's text, read by the poll once it found the stamp
-    /// changed and the same stamp after the read, and compare each build's
-    /// settings with those it runs with (`crate::config_cli`), reporting on
-    /// stderr what a restart does not apply.
-    pub(crate) reread: Box<dyn FnMut(std::io::Result<String>) -> Reread>,
+    /// Poll watched configuration files, active `deps.edn` manifests, and
+    /// resolved dependency roots. Returns `None` when nothing changed on disk,
+    /// or `Some(Reread)` once a change has been evaluated.
+    pub(crate) poll: Box<dyn FnMut() -> Option<Reread>>,
 }
 
-/// What reading the configuration file again found.
+/// What polling configuration or dependency manifests found.
 pub(crate) enum Reread {
-    /// Its text, or the builds' settings in it, did not change: a comment,
-    /// a section of a build the watch does not run, or only a setting the
-    /// running server holds.
+    /// A watched file was touched/saved, but no build's settings or resolved
+    /// roots changed: a comment, a section of a build the watch does not run,
+    /// an inactive alias, or only a setting the running server holds.
     Unchanged,
-    /// It is invalid: the error as printed, and located for the overlays.
-    /// Every build keeps running with its settings.
+    /// Configuration or dependency resolution is invalid, or a cached
+    /// dependency root went missing and could not be re-resolved: the error as
+    /// printed and located for overlays. Every build keeps running.
     Invalid(String, Diagnostic),
-    /// The settings of these builds, by their index in the watch's builds,
-    /// changed: each starts again with its options, of which those of the
-    /// server and the poll are not used.
-    Restart(Vec<(usize, Box<Options>)>),
+    /// The settings or resolved roots of these builds, by their index in the
+    /// watch's builds, changed: each starts again with its options, of which
+    /// those of the server and the poll are not used.
+    Restart {
+        restarts: Vec<(usize, Box<Options>)>,
+        /// Force re-initializing the file scanner even if the canonical root
+        /// paths are identical (for example after a missing cached root was
+        /// re-extracted in place).
+        force_rescan: bool,
+    },
+}
+
+/// What changed when polling watched dependency manifests, roots, absent
+/// default directories, and declared symlink targets.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DepsWatchChange {
+    pub(crate) changed_manifest: Option<PathBuf>,
+    pub(crate) missing_roots: Vec<PathBuf>,
+    pub(crate) restored_roots: Vec<PathBuf>,
+    pub(crate) changed_paths: Vec<PathBuf>,
+    pub(crate) retargeted_paths: Vec<PathBuf>,
+}
+
+impl DepsWatchChange {
+    pub(crate) fn any(&self) -> bool {
+        self.changed_manifest.is_some()
+            || !self.missing_roots.is_empty()
+            || !self.restored_roots.is_empty()
+            || !self.changed_paths.is_empty()
+            || !self.retargeted_paths.is_empty()
+    }
+}
+
+/// Tracks active `deps.edn` manifests (by content SHA-256), resolved
+/// dependency root directories and absent default directories (by path state),
+/// and declared paths (by canonical target) for a running watch.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DepsWatchState {
+    manifests: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    roots: BTreeMap<PathBuf, light_cljs::source_deps::WatchedPathState>,
+    declared_targets: BTreeMap<PathBuf, Option<PathBuf>>,
+}
+
+impl DepsWatchState {
+    pub(crate) fn from_resolved(
+        resolved: &[Option<&light_cljs::source_deps::ResolvedDependencies>],
+    ) -> Self {
+        let mut state = Self::default();
+        state.update_from_resolved(resolved);
+        state
+    }
+
+    pub(crate) fn update_from_resolved(
+        &mut self,
+        resolved: &[Option<&light_cljs::source_deps::ResolvedDependencies>],
+    ) {
+        use light_cljs::source_deps::WatchedPathState;
+        let mut manifests = BTreeMap::new();
+        let mut roots = BTreeMap::new();
+        let mut declared_targets = BTreeMap::new();
+        for deps in resolved.iter().flatten() {
+            let inputs = deps.watch_inputs();
+            for manifest in inputs.manifests {
+                manifests
+                    .entry(manifest.clone())
+                    .or_insert_with(|| manifest_digest(&manifest));
+            }
+            for root in inputs.dependency_roots {
+                roots.entry(root).or_insert(WatchedPathState::Dir);
+            }
+            for absent_dir in inputs.absent_default_dirs {
+                roots.entry(absent_dir).or_insert(WatchedPathState::Missing);
+            }
+            for (raw, canonical) in inputs.declared_path_targets {
+                declared_targets.entry(raw).or_insert(Some(canonical));
+            }
+        }
+        self.manifests = manifests;
+        self.roots = roots;
+        self.declared_targets = declared_targets;
+    }
+
+    /// Merge filesystem inputs observed before a failed resolution into the
+    /// currently watched sets so editing, creating, or retargeting any broken
+    /// input triggers automatic recovery while still watching running builds.
+    pub(crate) fn merge_failed_inputs(
+        &mut self,
+        failed: &light_cljs::source_deps::FailedWatchInputs,
+    ) {
+        for (manifest, digest) in &failed.manifests {
+            self.manifests.insert(manifest.clone(), *digest);
+        }
+        for (path, state) in &failed.paths {
+            self.roots.insert(path.clone(), *state);
+        }
+        for (raw, target) in &failed.declared_path_targets {
+            self.declared_targets.insert(raw.clone(), target.clone());
+        }
+    }
+
+    pub(crate) fn poll(&mut self) -> DepsWatchChange {
+        use light_cljs::source_deps::WatchedPathState;
+        let mut change = DepsWatchChange::default();
+        for (path, previous) in &mut self.manifests {
+            let now = manifest_digest(path);
+            if now != *previous {
+                *previous = now;
+                if change.changed_manifest.is_none() {
+                    change.changed_manifest = Some(path.clone());
+                }
+            }
+        }
+        for (root, previous) in &mut self.roots {
+            let now = WatchedPathState::inspect(root);
+            if now != *previous {
+                if *previous == WatchedPathState::Dir && now != WatchedPathState::Dir {
+                    change.missing_roots.push(root.clone());
+                } else if *previous != WatchedPathState::Dir && now == WatchedPathState::Dir {
+                    change.restored_roots.push(root.clone());
+                } else {
+                    change.changed_paths.push(root.clone());
+                }
+                *previous = now;
+            }
+        }
+        for (raw_path, previous_target) in &mut self.declared_targets {
+            let now_target = light_cljs::canonical_path::canonicalize(raw_path).ok();
+            if now_target != *previous_target {
+                *previous_target = now_target;
+                change.retargeted_paths.push(raw_path.clone());
+            }
+        }
+        change
+    }
+}
+
+fn manifest_digest(path: &Path) -> Option<[u8; 32]> {
+    fs::read(path)
+        .ok()
+        .map(|bytes| light_cljs::sha256::digest(&bytes))
+}
+
+pub(crate) fn canonicalize_roots_lossy(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .map(|root| light_cljs::canonical_path::canonicalize(root).unwrap_or_else(|_| root.clone()))
+        .collect()
 }
 
 /// An error that ends the watch, with the index of the build whose it is;
@@ -275,10 +427,13 @@ pub(crate) fn poll_value(text: &std::ffi::OsStr) -> Result<u64> {
         .ok_or_else(|| "--poll-ms requires a positive integer".into())
 }
 
-fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
-    let (mut entry, mut roots, mut out_dir) = (None, Vec::new(), None);
+fn options_for(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Option<ConfigWatch>)> {
+    let (mut roots, mut out_dir) = (Vec::new(), None);
+    let mut deps = light_cljs::source_deps::DepsFlag::default();
+    let mut module = light_cljs::module::Module::default();
     let mut poll = Duration::from_millis(100);
     let mut assertions = true;
+    let mut load_tests = None;
     let (mut serve, mut serve_host, mut reload_dependents) = (None, None, false);
     let (mut nrepl, mut no_nrepl) = (None, false);
     let mut stats = false;
@@ -287,6 +442,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
     let mut cache_dir = None;
     let mut no_cache = false;
     let mut cache_retention = None;
+    let mut packages = crate::packages::Packages::Host;
     let mut macro_limits = crate::MacroLimitFlags::default();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().unwrap_or("");
@@ -295,22 +451,31 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
                 .ok_or_else(|| format!("{flag} requires a value"))
         };
         match flag {
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return Ok(None);
+            "--entry" | "--init-fn" | "--export" => {
+                crate::module_flag(&mut module, flag, value()?)?
             }
-            "--entry" if entry.is_none() => {
-                entry = Some(
-                    value()?
-                        .into_string()
-                        .map_err(|_| "entry namespace must be valid UTF-8")?,
-                );
-            }
-            "--entry" => return Err("--entry may only be specified once".into()),
-            "--source-root" => roots.push(PathBuf::from(value()?)),
+            "--source-paths" => roots.push(PathBuf::from(value()?)),
             "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
             "--poll-ms" => poll = Duration::from_millis(poll_value(&value()?)?),
             "--elide-asserts" => assertions = false,
+            "--no-elide-asserts" => assertions = true,
+            "--warnings" => {}
+            "--reloadable" => {
+                return Err(
+                    "the command chooses the build: watch --entry ... --out-dir DIR writes and \
+                     watches the dev build; give no --reloadable"
+                        .into(),
+                );
+            }
+            "--config-merge" | "--print-config" => {
+                return Err(format!(
+                    "{flag} requires a build id from light-cljs.edn; flag-defined builds read no \
+                     light-cljs.edn"
+                )
+                .into());
+            }
+            "--load-tests" => load_tests = Some(true),
+            "--no-load-tests" => load_tests = Some(false),
             "--serve" => serve = Some(port_value(flag, &value()?)?),
             "--serve-host" => {
                 serve_host = Some(
@@ -319,6 +484,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
                         .map_err(|_| "--serve-host must be valid UTF-8")?,
                 );
             }
+            "--bundler" => packages = crate::packages::Packages::from_flag(value()?)?,
             "--reload-dependents" => reload_dependents = true,
             "--nrepl" => nrepl = Some(port_value(flag, &value()?)?),
             "--no-nrepl" => no_nrepl = true,
@@ -341,14 +507,48 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
             "--no-cache" => no_cache = true,
             "--cache-retention" => cache_retention = Some(crate::cache_retention(&mut args)?),
             _ if macro_limits.accept(flag, &mut args)? => {}
-            _ => return Err(format!("unexpected watch option: {flag}\n{USAGE}").into()),
+            _ if deps.accept(flag, &mut args)? => {}
+            _ => {
+                if let Some(hint) = crate::removed_flag_replacement(flag) {
+                    return Err(format!("unexpected watch option: {flag} ({hint})").into());
+                }
+                return Err(format!(
+                    "unexpected watch option: {flag}\n{SYNOPSIS}\n\n{OPTIONS_HELP}"
+                )
+                .into());
+            }
         }
     }
-    let entry = entry.ok_or("--watch requires --entry NAMESPACE")?;
-    if roots.is_empty() {
-        return Err("--watch requires --source-root DIR".into());
+    let entry = module.entry()?.to_owned();
+    let base_roots = roots.clone();
+    let mut active_deps: Option<(
+        light_cljs::source_deps::Activation,
+        light_cljs::source_deps::ResolvedDependencies,
+    )> = None;
+    if deps.is_enabled_explicitly() {
+        let cwd = std::env::current_dir()?;
+        let activation = light_cljs::source_deps::select_activation(
+            &light_cljs::source_deps::DepsConfig::disabled(),
+            &deps,
+            &cwd,
+        );
+        let (merged, resolved) =
+            light_cljs::source_deps::resolve_and_merge_roots(roots, &activation)?;
+        roots = merged;
+        if roots.is_empty() {
+            return Err(
+                "no source paths resolved from deps.edn; pass --source-paths DIR or add :paths / \
+                 :deps"
+                    .into(),
+            );
+        }
+        if let Some(resolved) = resolved {
+            active_deps = Some((activation, resolved));
+        }
+    } else if roots.is_empty() {
+        return Err("requires --source-paths DIR".into());
     }
-    let out_dir = out_dir.ok_or("--watch requires --out-dir DIR")?;
+    let out_dir = out_dir.ok_or("requires --out-dir DIR")?;
     if serve_host.is_some() && serve.is_none() {
         return Err("--serve-host requires --serve PORT".into());
     }
@@ -370,7 +570,11 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
     let cache_dir = (!no_cache).then(|| {
         cache_dir.unwrap_or_else(|| PathBuf::from(light_cljs::compile_cache::DEFAULT_DIR))
     });
-    Ok(Some(Options {
+    if let Some(load) = load_tests {
+        crate::apply_load_tests(&mut configuration, load);
+    }
+    let options = Options {
+        module,
         entry,
         roots,
         out_dir,
@@ -380,6 +584,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
         port_rule: PortRule::Exact,
         serve_host,
         reload_dependents,
+        packages,
         nrepl,
         no_nrepl,
         nrepl_port_dir: PathBuf::from("."),
@@ -391,55 +596,300 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> 
         cache_dir,
         cache_retention,
         macro_limits,
-    }))
+        test: None,
+    };
+    let deps_watch = active_deps.map(|(activation, resolved)| {
+        let template = options.clone();
+        let mut running_roots = canonicalize_roots_lossy(&options.roots);
+        let mut deps_state = DepsWatchState::from_resolved(&[Some(&resolved)]);
+        let mut last_error = false;
+        ConfigWatch {
+            poll: Box::new(move || {
+                let change = deps_state.poll();
+                if !change.any() {
+                    return None;
+                }
+                match light_cljs::source_deps::resolve_and_merge_roots_with_watch_inputs(
+                    base_roots.clone(),
+                    &activation,
+                ) {
+                    Ok((merged, Some(resolved))) => {
+                        let watch_roots = resolved.watch_inputs().dependency_roots;
+                        deps_state.update_from_resolved(&[Some(&resolved)]);
+                        if merged.is_empty() {
+                            last_error = true;
+                            let message = "no source paths resolved from deps.edn; pass \
+                                           --source-paths DIR or add :paths / :deps"
+                                .to_owned();
+                            let diagnostic = Diagnostic {
+                                message: message.clone(),
+                                file: change
+                                    .changed_manifest
+                                    .as_ref()
+                                    .or_else(|| change.retargeted_paths.first())
+                                    .map(|p| p.display().to_string()),
+                                line: None,
+                                column: None,
+                            };
+                            return Some(Reread::Invalid(message, diagnostic));
+                        }
+                        let next_roots = canonicalize_roots_lossy(&merged);
+                        let restored_missing = change
+                            .missing_roots
+                            .iter()
+                            .find(|root| watch_roots.contains(root));
+                        let recovered = restored_missing.is_some()
+                            || !change.restored_roots.is_empty()
+                            || last_error;
+                        last_error = false;
+                        if next_roots != running_roots || recovered {
+                            running_roots = next_roots;
+                            let mut next = template.clone();
+                            next.roots = merged;
+                            if let Some(restored) = restored_missing {
+                                eprintln!(
+                                    "light-cljs: dependency root {} was restored by \
+                                     re-resolution; restarting the build",
+                                    restored.display()
+                                );
+                            } else if let Some(retargeted) = change.retargeted_paths.first() {
+                                eprintln!(
+                                    "light-cljs: dependency path {} changed target; restarting \
+                                     the build",
+                                    retargeted.display()
+                                );
+                            } else if let Some(manifest) = &change.changed_manifest {
+                                eprintln!(
+                                    "light-cljs: {} changed; restarting the build",
+                                    manifest.display()
+                                );
+                            } else {
+                                eprintln!(
+                                    "light-cljs: dependency roots changed; restarting the build"
+                                );
+                            }
+                            Some(Reread::Restart {
+                                restarts: vec![(0, Box::new(next))],
+                                force_rescan: recovered,
+                            })
+                        } else {
+                            Some(Reread::Unchanged)
+                        }
+                    }
+                    Ok((_, None)) => Some(Reread::Unchanged),
+                    Err((error, failed_inputs)) => {
+                        deps_state.merge_failed_inputs(&failed_inputs);
+                        last_error = true;
+                        let message = if let Some(missing) = change.missing_roots.first() {
+                            format!(
+                                "cached dependency root {} is missing ({error}); restore the \
+                                 dependency cache or restart the watch",
+                                missing.display()
+                            )
+                        } else {
+                            error.to_string()
+                        };
+                        let diagnostic = Diagnostic {
+                            message: message.clone(),
+                            file: change
+                                .changed_manifest
+                                .as_ref()
+                                .or_else(|| change.retargeted_paths.first())
+                                .map(|p| p.display().to_string()),
+                            line: None,
+                            column: None,
+                        };
+                        Some(Reread::Invalid(message, diagnostic))
+                    }
+                }
+            }),
+        }
+    });
+    Ok((options, deps_watch))
 }
 
 /// A file's modification time and size, which saving it changes.
 type Stamp = (Option<SystemTime>, u64);
 
-/// The `.cljs` and `.cljc` files under `roots`, with their stamps. Hidden
-/// files and directories (an editor's lock and swap files) are left out. A
-/// symbolic link is followed, as the source provider follows it, but each
-/// directory is read once.
-fn scan(roots: &[PathBuf]) -> BTreeMap<PathBuf, Stamp> {
-    let mut files = BTreeMap::new();
-    let mut directories = roots.to_vec();
-    let mut read = HashSet::new();
-    while let Some(directory) = directories.pop() {
-        if !fs::canonicalize(&directory).is_ok_and(|canonical| read.insert(canonical)) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&directory) else {
-            continue;
+/// What identifies a directory however a path reaches it, as its canonical
+/// path does: on Unix its device and inode, which the `stat` the scan makes
+/// of every entry gives without resolving the path again each poll.
+#[cfg(unix)]
+type DirectoryKey = (u64, u64);
+#[cfg(not(unix))]
+type DirectoryKey = PathBuf;
+
+/// The [`DirectoryKey`] of the directory at `path`, whose metadata (links
+/// followed) is `metadata`; none when it cannot be resolved.
+#[cfg(unix)]
+fn directory_key(_path: &Path, metadata: &fs::Metadata) -> Option<DirectoryKey> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
+#[cfg(not(unix))]
+fn directory_key(path: &Path, _metadata: &fs::Metadata) -> Option<DirectoryKey> {
+    light_cljs::canonical_path::canonicalize(path).ok()
+}
+
+/// How long before a directory is read its last change must be for the
+/// poll to keep the names it read: a directory whose stamp is the same
+/// later has the same entries, as long as the change that would have
+/// moved its modification time cannot fall in the same tick of a coarse
+/// clock (two seconds on FAT) as the change before the read.
+const QUIET_DIRECTORY: Duration = Duration::from_secs(2);
+
+/// The `.lcljs`, `.cljs` and `.cljc` files under the source roots, with their
+/// stamps, as each poll finds them. Hidden files and directories (an editor's
+/// lock and swap files) are left out. A symbolic link is followed, as the
+/// source provider follows it, but each directory is read once.
+struct Scan {
+    roots: Vec<PathBuf>,
+    files: HashMap<PathBuf, Stamp>,
+    /// The names each directory held when the poll last read it, with the
+    /// directory's identity and stamp then, kept only where it had been quiet for
+    /// [`QUIET_DIRECTORY`]: while its stamp stays, a poll stamps its
+    /// entries again without reading it.
+    listings: HashMap<PathBuf, (DirectoryKey, Stamp, Rc<[OsString]>)>,
+    /// [`QUIET_DIRECTORY`], which a test shortens.
+    quiet: Duration,
+}
+
+impl Scan {
+    /// The files under `roots` now.
+    fn new(roots: Vec<PathBuf>) -> Self {
+        Self::with_quiet(roots, QUIET_DIRECTORY)
+    }
+
+    /// [`Self::new`] keeping the names of a directory quiet for `quiet`.
+    fn with_quiet(roots: Vec<PathBuf>, quiet: Duration) -> Self {
+        let mut scan = Scan {
+            roots,
+            files: HashMap::new(),
+            listings: HashMap::new(),
+            quiet,
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with(['.', '#']) {
+        scan.files = scan.walk();
+        scan
+    }
+
+    /// Scan again: the files that changed or appeared since the last scan,
+    /// and those that went, each in path order. Only the files and
+    /// directories are stamped; a directory is read again only when its
+    /// stamp changed.
+    fn poll(&mut self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let now = self.walk();
+        let mut changed = now
+            .iter()
+            .filter(|&(path, stamp)| self.files.get(path) != Some(stamp))
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        let mut deleted = self
+            .files
+            .keys()
+            .filter(|path| !now.contains_key(*path))
+            .cloned()
+            .collect::<Vec<_>>();
+        changed.sort();
+        deleted.sort();
+        self.files = now;
+        (changed, deleted)
+    }
+
+    fn walk(&mut self) -> HashMap<PathBuf, Stamp> {
+        let mut files = HashMap::with_capacity(self.files.len());
+        let mut listings = HashMap::with_capacity(self.listings.len());
+        let mut directories = self
+            .roots
+            .iter()
+            .filter_map(|root| {
+                let metadata = fs::metadata(root).ok()?;
+                let key = directory_key(root, &metadata)?;
+                Some((root.clone(), key, stamp_of(&metadata)))
+            })
+            .collect::<Vec<_>>();
+        let mut read = HashSet::new();
+        while let Some((directory, key, stamp)) = directories.pop() {
+            if !read.insert(key.to_owned()) {
                 continue;
             }
-            let path = entry.path();
-            let Ok(metadata) = fs::metadata(&path) else {
-                continue;
+            let (names, keep) = match self.listings.remove(&directory) {
+                Some((same, known, names)) if same == key && known == stamp => (names, true),
+                _ => {
+                    let reading = SystemTime::now();
+                    let Ok(entries) = fs::read_dir(&directory) else {
+                        continue;
+                    };
+                    let names = entries
+                        .flatten()
+                        .map(|entry| entry.file_name())
+                        .collect::<Rc<[OsString]>>();
+                    let quiet = stamp.0.is_some_and(|modified| {
+                        reading
+                            .duration_since(modified)
+                            .is_ok_and(|age| age > self.quiet)
+                    });
+                    (names, quiet)
+                }
             };
-            if metadata.is_dir() {
-                directories.push(path);
-            } else if metadata.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "cljs" || extension == "cljc")
-            {
-                files.insert(path, (metadata.modified().ok(), metadata.len()));
+            visit_entries(&directory, &names, &mut directories, &mut files);
+            if keep {
+                listings.insert(directory, (key, stamp, names));
+            }
+        }
+        self.listings = listings;
+        return files;
+
+        /// Stamp the entries `names` of `directory`: a directory joins
+        /// `directories`, a source file `files`.
+        fn visit_entries(
+            directory: &Path,
+            names: &[OsString],
+            directories: &mut Vec<(PathBuf, DirectoryKey, Stamp)>,
+            files: &mut HashMap<PathBuf, Stamp>,
+        ) {
+            for name in names {
+                if name.to_string_lossy().starts_with(['.', '#']) {
+                    continue;
+                }
+                let path = directory.join(name);
+                let Ok(metadata) = fs::metadata(&path) else {
+                    continue;
+                };
+                if metadata.is_dir() {
+                    if let Some(key) = directory_key(&path, &metadata) {
+                        directories.push((path, key, stamp_of(&metadata)));
+                    }
+                } else if metadata.is_file()
+                    && path.extension().is_some_and(|extension| {
+                        extension == "lcljs" || extension == "cljs" || extension == "cljc"
+                    })
+                {
+                    files.insert(path, stamp_of(&metadata));
+                }
             }
         }
     }
-    files
 }
 
-/// The session's source provider: the source roots, recording the file
+/// The [`Stamp`] of a file or directory whose metadata is `metadata`.
+fn stamp_of(metadata: &fs::Metadata) -> Stamp {
+    (metadata.modified().ok(), metadata.len())
+}
+
+/// The resolved file(s) a namespace was last loaded from: its primary file
+/// (runtime half or sole `.cljc`) and, for a two-file namespace, its
+/// compile-time `.cljc` half.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedFiles {
+    primary: PathBuf,
+    compile_half: Option<PathBuf>,
+}
+
+/// The session's source provider: the source roots, recording the file(s)
 /// each namespace was last loaded from.
 struct Recording {
     roots: FileSourceProvider,
-    files: RefCell<HashMap<String, PathBuf>>,
+    files: RefCell<HashMap<String, RecordedFiles>>,
 }
 
 impl SourceProvider for Recording {
@@ -455,7 +905,13 @@ impl SourceProvider for Recording {
         if let Some(source) = &source {
             self.files.borrow_mut().insert(
                 String::from_utf16_lossy(request.namespace.name()),
-                PathBuf::from(&source.file),
+                RecordedFiles {
+                    primary: PathBuf::from(&source.file),
+                    compile_half: source
+                        .compile_half
+                        .as_deref()
+                        .map(|(file, _)| PathBuf::from(file)),
+                },
             );
         }
         Ok(source)
@@ -478,6 +934,9 @@ struct Watch {
     base: PathBuf,
     /// The last `manifest.json` and `index.js` written.
     written: [String; 2],
+    packages: crate::packages::Packages,
+    package_entry: String,
+    loader: light_cljs::dev_build::PackageLoader,
     /// The namespaces a failed step left uncompiled, compiled again at the
     /// next change: the one that failed (perhaps over a file that does not
     /// exist yet) and those after it.
@@ -485,10 +944,10 @@ struct Watch {
     /// The build's mount of the dev server of `--serve`.
     server: Option<DevMount>,
     /// `[:ID] ` for a build of `light-cljs.edn`, which begins its lines on
-    /// stderr and its messages to the overlay; empty for `--watch`.
+    /// stderr and its messages to the overlay; empty for `watch`.
     tag: String,
     /// With a server, the text of each namespace's unit as written.
-    units: HashMap<String, String>,
+    units: HashMap<String, std::sync::Arc<str>>,
     /// The namespaces whose units failed steps wrote but did not push,
     /// which the next step that succeeds pushes.
     unpushed: Vec<String>,
@@ -511,6 +970,11 @@ struct Watch {
     settings: CacheSettings,
     /// What the step under way compiled again, not yet in `graph`.
     revisions: HashMap<String, Revision>,
+    /// The revision `graph` last took of each namespace, and the load order
+    /// and macro namespaces it was revised with: a step whose revisions,
+    /// order and macro namespaces are those again leaves `graph` as it is.
+    applied: HashMap<String, Revision>,
+    applied_with: Option<(Vec<String>, HashSet<String>)>,
     /// Every file a `light.build` resource of `graph` was looked for at,
     /// with its stamp, `None` where there is no file.
     resources: BTreeMap<PathBuf, Option<Stamp>>,
@@ -531,16 +995,15 @@ enum Failure {
     Output(Box<dyn Error>),
 }
 
-pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let Some(options) = options(args)? else {
-        return Ok(());
-    };
-    run_builds(vec![options], None).map_err(|(_, error)| error)
+/// Run `light-cljs watch --entry ...` without reading `light-cljs.edn`.
+pub(crate) fn run_flag_watch(args: impl Iterator<Item = OsString>) -> Result<()> {
+    let (options, config) = options_for(args)?;
+    run_builds(vec![options], config).map_err(|(_, error)| error)
 }
 
 /// `[:ID] ` for a build of `light-cljs.edn`, which begins its lines on stderr
 /// and its messages to the overlay, as shadow-cljs's `[:app] Build
-/// completed.` names the build; empty for `--watch`.
+/// completed.` names the build; empty for `watch`.
 fn tag(options: &Options) -> String {
     options
         .mount
@@ -549,7 +1012,7 @@ fn tag(options: &Options) -> String {
 }
 
 /// How a build's status lines begin: its tag, or `light-cljs: ` for
-/// `--watch`.
+/// `watch`.
 fn lead(tag: &str) -> &str {
     if tag.is_empty() { "light-cljs: " } else { tag }
 }
@@ -563,13 +1026,17 @@ fn tagged(tag: &str, mut diagnostic: Diagnostic) -> Diagnostic {
 }
 
 /// The source roots of `options`, canonical: they name files as the source
-/// provider does.
+/// provider does. A test build's runner is written first, so its root
+/// exists.
 fn canonical_roots(options: &Options) -> Result<Vec<PathBuf>> {
+    if let Some(test) = &options.test {
+        test.write_runner()?;
+    }
     let roots = options
         .roots
         .iter()
         .map(|root| {
-            fs::canonicalize(root)
+            light_cljs::canonical_path::canonicalize(root)
                 .map_err(|error| format!("cannot read source root {}: {error}", root.display()))
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -585,15 +1052,6 @@ fn start(
     roots: Vec<PathBuf>,
     begun: Instant,
 ) -> Result<(Watch, Vec<Diagnostic>)> {
-    let mut host = MacroHost::new();
-    host.set_assertions(options.assertions);
-    host.set_build_configuration(options.configuration.clone());
-    // Macros see stub packages, as with --compile: only the application
-    // has the host's packages.
-    host.opaque_packages = true;
-    options
-        .macro_limits
-        .apply(&mut host.limits, &mut host.evaluator_options);
     // Dev compilation reports undeclared Vars and arity conflicts as
     // warnings (docs/dev-workflow.md, "Dev-mode contract").
     let analysis = AnalysisOptions {
@@ -617,11 +1075,7 @@ fn start(
         opaque_packages: true,
         ..EvalOptions::default()
     };
-    // The limits bound the session's startup load, its `require` of the
-    // entry, as one operation, and each step's.
-    options
-        .macro_limits
-        .apply(&mut session_options.compiler, &mut session_options.engine);
+    options.macro_limits.apply(&mut session_options.engine);
     let cache = options
         .cache_dir
         .clone()
@@ -634,10 +1088,11 @@ fn start(
     // host and engine, with the persistent cache, and the session starts
     // from it (`DevSession::compile_entry`). Without it, the build runs
     // with V8 and the session loads the program again below.
-    let (program, seeded) = match &cache {
-        Some(cache) => match DevSession::compile_entry(
+    let compiled = match &cache {
+        Some(cache) => DevSession::compile_entry(
             &session_options,
             EntryStart {
+                module: &options.module,
                 entry: &options.entry,
                 roots: &options.roots,
                 cache: Some(cache),
@@ -645,12 +1100,21 @@ fn start(
                 manifest: Some(&mut graph),
             },
             &mut warnings,
-        ) {
-            Ok((session, program, sources)) => (Ok((program, sources)), Some(session)),
-            Err(error) => (Err(error), None),
-        },
-        None => (
+        )
+        .map(|(session, program, sources)| (Some(session), program, sources)),
+        None => {
+            // Reject invalid heap limits before the build, even when it
+            // uses no macros and would never start a V8 isolate.
+            #[cfg(light_v8)]
+            DevSession::validate_macro_memory_limit(session_options.engine.memory_limit)?;
+            let mut host = MacroHost::new();
+            host.set_assertions(options.assertions);
+            host.set_build_configuration(options.configuration.clone());
+            // Macros see stub packages, as with compile.
+            host.opaque_packages = true;
+            options.macro_limits.apply(&mut host.evaluator_options);
             crate::analyze_entry(
+                &options.module,
                 &options.entry,
                 &options.roots,
                 &mut host,
@@ -668,71 +1132,103 @@ fn start(
                         include_sources: false,
                     })
                 },
-            ),
-            None,
-        ),
+            )
+            .map(|(program, sources)| (None, program, sources))
+        }
     };
     let tag = tag(options);
+    warnings.retain(light_cljs::analyzer::AnalysisWarning::applies_to_module);
     crate::print_tagged_warnings(&tag, &warnings);
-    let (program, sources) = program?;
+    let (seeded, mut program, sources) = compiled?;
     // The build's warnings, located for the server, which shows them to the
-    // runtimes that connect before the first step.
+    // runtimes that connect before the first step. Cache each source's
+    // canonical path and fallback line index once per source with warnings.
+    let mut startup_sources: HashMap<usize, (String, Option<LineIndex>)> = HashMap::new();
     let startup = warnings
         .iter()
         .map(|warning| {
-            let (path, text) = &sources[warning.source_index];
-            let (line, column) = LineIndex::new(text)
-                .line_column(warning.span.start)
-                .unwrap_or((1, 1));
-            Diagnostic {
-                message: format!("{} [{}]", warning.message, warning.kind),
-                file: Some(
-                    fs::canonicalize(path)
+            let source_index = program.warning_source_index(warning);
+            let (path, text) = &sources[source_index];
+            let (file, lines) = startup_sources.entry(source_index).or_insert_with(|| {
+                (
+                    light_cljs::canonical_path::canonicalize(path)
                         .unwrap_or_else(|_| path.clone())
                         .display()
                         .to_string(),
-                ),
+                    None,
+                )
+            });
+            let (line, column) = warning.line_column.unwrap_or_else(|| {
+                lines
+                    .get_or_insert_with(|| LineIndex::new(text))
+                    .line_column(warning.span.start)
+                    .unwrap_or((1, 1))
+            });
+            Diagnostic {
+                message: format!("{} [{}]", warning.message, warning.kind),
+                file: Some(file.clone()),
                 line: Some(line),
                 column: Some(column),
             }
         })
         .collect::<Vec<_>>();
     crate::write_dev_build(
-        &program,
+        &mut program,
         &sources,
         &options.out_dir,
+        options.mount.as_deref(),
         stats.as_mut().map(|stats| &mut stats.phases),
     )?;
+    let package_entry = light_cljs::dev_build::packages_module(&program);
+    let loader = options
+        .packages
+        .dev(&options.out_dir, !package_entry.is_empty())?;
     let manifest = DevManifest::new(&program);
     drop(program);
     let session_started = stats.is_some().then(Instant::now);
-    let session = match seeded {
-        // The session has the build's program; the provider records the
-        // file each namespace of the source roots was loaded from, as a
-        // load through it would.
-        Some(session) => {
-            // Every namespace a source root provided, at the file the
-            // loader resolved: a symbolic link's target may lie outside
-            // the roots.
-            let mut files = provider.files.borrow_mut();
-            for record in &graph.namespaces {
-                if record.source.origin == SourceOrigin::Provider {
-                    files.insert(record.name.clone(), PathBuf::from(&record.source.file));
-                }
+    let session = if let Some(session) = seeded {
+        // The session has the build's program. Record each namespace's
+        // resolved file(s) as a load through the provider would, including
+        // symbolic link targets outside the roots and optional `.cljc` halves.
+        let mut files = provider.files.borrow_mut();
+        for record in &graph.namespaces {
+            if record.source.origin == SourceOrigin::Provider {
+                files.insert(
+                    record.name.clone(),
+                    RecordedFiles {
+                        primary: PathBuf::from(&record.source.file),
+                        compile_half: record
+                            .source
+                            .compile_half
+                            .as_deref()
+                            .map(|half| PathBuf::from(&half.file)),
+                    },
+                );
             }
-            drop(files);
-            session
         }
-        // The session loads the program again, which is the program its
-        // steps compile against; the build printed the warnings.
-        None => DevSession::new(&session_options)?,
+        session
+    } else {
+        DevSession::new(&session_options)?
     };
-    // A `require` of the entry, which a seeded session has loaded already.
+    // The build's key, which its runtime.js loaded with: every unit, step
+    // and REPL form the session writes for the page has it.
+    session.set_page_key(light_cljs::dev_build::dev_key(
+        options.mount.as_deref(),
+        &manifest.entry,
+    ));
+    // Require all eager roots. A seeded session has already loaded them.
     let actions = session.source(&SourceInput::new(
         "<watch>",
-        format!("(require '{})", options.entry),
+        options
+            .module
+            .roots()
+            .map(|ns| format!("(require '{ns})\n"))
+            .collect::<String>(),
     ));
-    if let Some(Action::Error(error)) = actions.last() {
+    if let Some(error) = actions.iter().find_map(|a| match a {
+        Action::Error(error) => Some(error),
+        _ => None,
+    }) {
         return Err(crate::eval_cli::diagnostic(error).into());
     }
     if let (Some(stats), Some(started)) = (&mut stats, session_started)
@@ -741,9 +1237,12 @@ fn start(
         stats.session_load = Some(started.elapsed());
     }
     crate::print_stats(stats, begun)?;
-    let base = fs::canonicalize(&options.out_dir)?;
+    let base = light_cljs::canonical_path::canonicalize(&options.out_dir)?;
     let mut watch = Watch {
-        written: [manifest.to_json(), manifest.index()],
+        written: [manifest.to_json(), manifest.index(&session.page_key())],
+        packages: options.packages.clone(),
+        package_entry,
+        loader,
         session,
         provider,
         roots: roots.clone(),
@@ -765,6 +1264,8 @@ fn start(
             blockers: options.blockers.clone(),
         },
         revisions: HashMap::new(),
+        applied: HashMap::new(),
+        applied_with: None,
         resources: BTreeMap::new(),
         resource_consumers: HashMap::new(),
         stale_resources: Vec::new(),
@@ -780,7 +1281,7 @@ fn start(
             let path = options.out_dir.join(&namespace.file);
             let text = fs::read_to_string(&path)
                 .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-            watch.units.insert(namespace.name.clone(), text);
+            watch.units.insert(namespace.name.clone(), text.into());
         }
     }
     Ok((watch, startup))
@@ -803,6 +1304,9 @@ enum Work {
     Restart(Box<Options>),
     /// The server started: serve the build on mount `MountId` of it.
     Attach(Arc<DevServer>, MountId),
+    /// The watch printed every build's startup line: run a `:node-test`
+    /// build's startup build with `:autorun`.
+    Started,
     /// A form of a connected REPL, for the session of the build's start
     /// numbered `u64`: one for a session that ended is dropped unanswered,
     /// as a session's requests were when it ended.
@@ -825,7 +1329,7 @@ struct Worker {
     thread: Option<JoinHandle<std::result::Result<(), String>>>,
 }
 
-/// How deep a build's thread analyzes: as deep as `--compile` on the main
+/// How deep a build's thread analyzes: as deep as `compile --entry` on the main
 /// thread, which has 8 MiB.
 const BUILD_STACK: usize = 8 << 20;
 
@@ -833,7 +1337,7 @@ const BUILD_STACK: usize = 8 << 20;
 /// watch starts.
 const STARTUP_WAKE: Duration = Duration::from_millis(20);
 
-/// Build, serve and watch each of `builds` (one for `--watch`; those named
+/// Build, serve and watch each of `builds` (one for `watch`; those named
 /// for `light-cljs watch ID ...`, docs/build-configuration.md, "Several
 /// builds in one process"), until interrupted, or a startup build fails, or
 /// a step cannot write its build.
@@ -874,8 +1378,15 @@ pub(crate) fn run_builds(
     let named = first.mount.is_some();
     // The stamps come first, so a file saved while a build is made is a
     // change.
-    let mut roots = canonical_roots(first).map_err(general)?;
-    let mut stamps = scan(&roots);
+    // Each build's roots: the shared source paths, and a test build's
+    // runner root, which the poll watches too.
+    let mut build_roots = builds
+        .iter()
+        .enumerate()
+        .map(|(index, options)| canonical_roots(options).map_err(|error| (Some(index), error)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut roots = union(&build_roots);
+    let mut scan = Scan::new(roots.clone());
     // Restarts, too, make one analysis at a time, in the order named.
     let starts = Arc::new(Starts::default());
     let (report, reports) = channel();
@@ -888,8 +1399,12 @@ pub(crate) fn run_builds(
         let out_dir = options.out_dir.clone();
         let name = options.mount.clone().unwrap_or_default();
         let thread = {
-            let (roots, report, work, starts) =
-                (roots.clone(), report.clone(), work.clone(), starts.clone());
+            let (roots, report, work, starts) = (
+                build_roots[index].clone(),
+                report.clone(),
+                work.clone(),
+                starts.clone(),
+            );
             // The first build's time counts from the process's start, as a
             // single build's always has.
             let begun = if index == 0 { begun } else { Instant::now() };
@@ -1033,78 +1548,67 @@ pub(crate) fn run_builds(
     for line in lines.into_iter().flatten() {
         eprintln!("{line}");
     }
-    // The configuration file's stamp at the last poll; none before the first
-    // poll, which reads the file in case it was saved since it was read.
-    let mut config_stamp = None;
+    for index in 0..workers.len() {
+        send(&mut workers, index, Work::Started)?;
+    }
     loop {
         std::thread::sleep(poll);
         ended(&mut workers)?;
-        if let Some(config) = &mut config {
-            let now = stamp(&config.path);
-            let read = (config_stamp != Some(now))
-                .then(|| stamped_text(&config.path, now))
-                .flatten();
-            if let Some(read) = read {
-                config_stamp = Some(now);
-                // The builds this save restarts, which need no touch: a
-                // touch that came after a restart failed would start it
-                // again for the same save.
-                let mut restarted = vec![false; workers.len()];
-                match (config.reread)(read) {
-                    Reread::Unchanged => {}
-                    Reread::Invalid(printed, diagnostic) => {
-                        eprintln!("light-cljs: {printed}");
-                        for mount in server.iter().flat_map(|server| server.mounts()) {
-                            mount.publish(Step {
-                                error: Some(diagnostic.clone()),
-                                ..Step::default()
-                            });
-                        }
-                    }
-                    Reread::Restart(restarts) => {
-                        // A restart that moves the source roots, which every
-                        // build shares, moves the poll, stamped before the
-                        // build reads them.
-                        if let Some(next) = restarts
-                            .first()
-                            .and_then(|(_, options)| canonical_roots(options).ok())
-                            .filter(|next| *next != roots)
-                        {
-                            roots = next;
-                            stamps = scan(&roots);
-                        }
-                        for &(index, _) in &restarts {
-                            starts.enqueue(index);
-                            restarted[index] = true;
-                        }
-                        for (index, options) in restarts {
-                            send(&mut workers, index, Work::Restart(options))?;
-                        }
+        if let Some(config) = &mut config
+            && let Some(reread) = (config.poll)()
+        {
+            // The builds this change restarts, which need no touch: a
+            // touch that came after a restart failed would start it
+            // again for the same save.
+            let mut restarted = vec![false; workers.len()];
+            match reread {
+                Reread::Unchanged => {}
+                Reread::Invalid(printed, diagnostic) => {
+                    eprintln!("light-cljs: {printed}");
+                    for mount in server.iter().flat_map(|server| server.mounts()) {
+                        mount.publish(Step {
+                            error: Some(diagnostic.clone()),
+                            ..Step::default()
+                        });
                     }
                 }
-                for (index, restarted) in restarted.into_iter().enumerate() {
-                    if !restarted {
-                        send(&mut workers, index, Work::Touched)?;
+                Reread::Restart {
+                    restarts,
+                    force_rescan,
+                } => {
+                    // A restart that moves the source roots, which every
+                    // build shares, moves the poll, stamped before the
+                    // build reads them.
+                    for (index, options) in &restarts {
+                        if let Ok(next) = canonical_roots(options) {
+                            build_roots[*index] = next;
+                        }
+                    }
+                    let next = union(&build_roots);
+                    if next != roots || force_rescan {
+                        roots = next;
+                        scan = Scan::new(roots.clone());
+                    }
+                    for &(index, _) in &restarts {
+                        starts.enqueue(index);
+                        restarted[index] = true;
+                    }
+                    for (index, options) in restarts {
+                        send(&mut workers, index, Work::Restart(options))?;
                     }
                 }
             }
+            for (index, restarted) in restarted.into_iter().enumerate() {
+                if !restarted {
+                    send(&mut workers, index, Work::Touched)?;
+                }
+            }
         }
-        let now = scan(&roots);
-        if now == stamps {
+        let (changed, deleted) = scan.poll();
+        if changed.is_empty() && deleted.is_empty() {
             continue;
         }
         let noticed = Instant::now();
-        let changed = now
-            .iter()
-            .filter(|&(path, stamp)| stamps.get(path) != Some(stamp))
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        let deleted = stamps
-            .keys()
-            .filter(|path| !now.contains_key(*path))
-            .cloned()
-            .collect::<Vec<_>>();
-        stamps = now;
         for index in 0..workers.len() {
             let changes = Work::Changes {
                 changed: changed.clone(),
@@ -1113,6 +1617,35 @@ pub(crate) fn run_builds(
             };
             send(&mut workers, index, changes)?;
         }
+    }
+}
+
+/// Every root of `builds`, in order, each once.
+fn union(builds: &[Vec<PathBuf>]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in builds.iter().flatten() {
+        if !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    roots
+}
+
+/// With `:autorun`, run the test build `options` writes in Node, as
+/// shadow-cljs's `:node-test` does after each compile: its output goes to
+/// the watch's own streams, and a line on stderr says how it ended.
+fn autorun(options: &Options) {
+    if !options.test.as_ref().is_some_and(|test| test.autorun) {
+        return;
+    }
+    let tag = tag(options);
+    let lead = lead(&tag);
+    let file = light_cljs::test_runner::TestBuild::node_file(&options.out_dir, false);
+    eprintln!("{lead}running node {}", file.display());
+    match light_cljs::test_runner::TestBuild::run_node(&options.out_dir, false) {
+        Ok(true) => eprintln!("{lead}tests passed"),
+        Ok(false) => eprintln!("{lead}tests failed"),
+        Err(error) => eprintln!("{lead}{error}"),
     }
 }
 
@@ -1289,6 +1822,11 @@ impl BuildThread {
                         restart = true;
                     }
                     Work::Attach(..) => {}
+                    Work::Started => {
+                        if current.is_some() {
+                            autorun(&self.options);
+                        }
+                    }
                 }
             }
             // A restart is due: the build's settings changed, or a restart
@@ -1319,9 +1857,20 @@ impl BuildThread {
             if changed.is_empty() && deleted.is_empty() && resources.is_empty() {
                 continue;
             }
-            watch
+            // A test namespace added, removed or renamed rewrites the
+            // runner, a source the next poll finds changed.
+            if let Some(test) = &self.options.test
+                && (!changed.is_empty() || !deleted.is_empty())
+                && let Err(error) = test.write_runner()
+            {
+                eprintln!("{}{error}; the runner is left as it was", lead(&tag));
+            }
+            let compiled = watch
                 .step(&changed, &deleted, &resources, noticed)
                 .map_err(text)?;
+            if compiled {
+                autorun(&self.options);
+            }
         }
     }
 
@@ -1365,6 +1914,7 @@ impl BuildThread {
                     watch.server = Some(served);
                 }
                 eprintln!("{}", built(options, &watch, begun, self.poll));
+                autorun(options);
                 Ok(Some(watch))
             }
             Err(error) => {
@@ -1462,13 +2012,13 @@ fn built(options: &Options, watch: &Watch, begun: Instant, poll: Duration) -> St
 /// before it is one the next poll, finding the stamp changed, would take
 /// for another save: a touch that starts once more a build the save's
 /// restart failed.
-fn stamped_text(path: &Path, now: Option<Stamp>) -> Option<std::io::Result<String>> {
+pub(crate) fn stamped_text(path: &Path, now: Option<Stamp>) -> Option<std::io::Result<String>> {
     let read = fs::read_to_string(path);
     (stamp(path) == now).then_some(read)
 }
 
 /// The stamp of the file at `path`, `None` when there is no file there.
-fn stamp(path: &Path) -> Option<Stamp> {
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     fs::metadata(path)
         .ok()
         .filter(fs::Metadata::is_file)
@@ -1512,18 +2062,47 @@ impl Watch {
         deleted: &[PathBuf],
         resources: &[PathBuf],
         noticed: Instant,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut recompile_deleted = Vec::new();
         for path in deleted {
             if let Some(namespace) = self.namespace_of(path) {
-                eprintln!(
-                    "{}{} was deleted; {namespace} keeps its unit",
-                    lead(&self.tag),
-                    path.display()
-                );
+                let request = LoadRequest {
+                    namespace: Name::new(None, &namespace),
+                    requesting_namespace: Name::new(None, &namespace),
+                    requesting_file: None,
+                    reload: Reload::Namespace,
+                };
+                match self.provider.roots.locate_halves(&request) {
+                    Ok(None) => {
+                        eprintln!(
+                            "{}{} was deleted; {namespace} keeps its unit",
+                            lead(&self.tag),
+                            path.display()
+                        );
+                    }
+                    Ok(Some((primary, compile_half))) => {
+                        let resolved = RecordedFiles {
+                            primary,
+                            compile_half,
+                        };
+                        let unchanged = self
+                            .provider
+                            .files
+                            .borrow()
+                            .get(&namespace)
+                            .is_some_and(|current| *current == resolved);
+                        if !unchanged || self.pending.contains(&namespace) {
+                            recompile_deleted.push(namespace);
+                        }
+                    }
+                    Err(_) => {
+                        recompile_deleted.push(namespace);
+                    }
+                }
             }
         }
-        if changed.is_empty() && resources.is_empty() {
-            return Ok(());
+        if changed.is_empty() && resources.is_empty() && recompile_deleted.is_empty() {
+            return Ok(false);
         }
         let mut queue = std::mem::take(&mut self.pending);
         let enqueue = |queue: &mut Vec<String>, namespace: String| {
@@ -1531,9 +2110,43 @@ impl Watch {
                 queue.push(namespace);
             }
         };
+        for namespace in recompile_deleted {
+            enqueue(&mut queue, namespace);
+        }
         for path in changed {
             if let Some(namespace) = self.namespace_of(path) {
-                enqueue(&mut queue, namespace);
+                let request = LoadRequest {
+                    namespace: Name::new(None, &namespace),
+                    requesting_namespace: Name::new(None, &namespace),
+                    requesting_file: None,
+                    reload: Reload::Namespace,
+                };
+                let should_compile = match self.provider.roots.locate_halves(&request) {
+                    Ok(Some((primary, compile_half))) => {
+                        let matches = |target: &Path| {
+                            target == path
+                                || light_cljs::canonical_path::canonicalize(path)
+                                    .is_ok_and(|canonical| canonical == target)
+                        };
+                        let active_edit =
+                            matches(&primary) || compile_half.as_deref().is_some_and(matches);
+                        let resolved = RecordedFiles {
+                            primary,
+                            compile_half,
+                        };
+                        let resolution_changed = self
+                            .provider
+                            .files
+                            .borrow()
+                            .get(&namespace)
+                            .is_none_or(|current| *current != resolved);
+                        active_edit || resolution_changed || queue.contains(&namespace)
+                    }
+                    Ok(None) | Err(_) => true,
+                };
+                if should_compile {
+                    enqueue(&mut queue, namespace);
+                }
             }
         }
         // A resource invalidates the namespaces the manifest records as
@@ -1544,7 +2157,7 @@ impl Watch {
             }
         }
         if queue.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // A triggered step recompiles the always-compile set before it keeps
         // any retained unit (docs/compiler-cache.md, "Opt-outs and their
@@ -1553,6 +2166,7 @@ impl Watch {
         for namespace in self.always_compile() {
             enqueue(&mut queue, namespace);
         }
+        self.session.reset_expansion_budget();
         let mut recompiled = Vec::new();
         let mut failed = None;
         while !queue.is_empty() {
@@ -1581,8 +2195,23 @@ impl Watch {
         // A step that succeeds finds the hooks again in the retained
         // program; a failed one leaves them, as it leaves its namespace's
         // unit.
+        let mut reload_page = false;
         if failed.is_none() {
             self.refresh_hooks();
+            match self.refresh_packages() {
+                Ok(changed) => reload_page = changed,
+                Err(error) => {
+                    let message = error.to_string();
+                    eprintln!("{}{message}", lead(&self.tag));
+                    failed = Some((
+                        "packages.mjs".into(),
+                        Diagnostic {
+                            message,
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
         }
         self.write_manifest()?;
         recompiled.sort_by_key(|namespace: &String| self.manifest.position(namespace));
@@ -1606,10 +2235,19 @@ impl Watch {
                     .filter_map(|namespace| self.load_unit(namespace))
                     .collect();
                 if !load.is_empty() {
-                    self.published = self.namespaces().map(str::to_owned).collect();
+                    // The build's namespaces only grow, so those it has
+                    // sent already stay.
+                    for namespace in &self.manifest.namespaces {
+                        if !self.published.contains(&namespace.name) {
+                            self.published.insert(namespace.name.clone());
+                        }
+                    }
                 }
             } else {
                 self.unpushed.extend(recompiled.iter().cloned());
+            }
+            if reload_page {
+                load.clear();
             }
             server.publish(Step {
                 load,
@@ -1624,7 +2262,11 @@ impl Watch {
                 // with the last step that succeeded, then gets the error.
                 build: (failed.is_none() && !recompiled.is_empty()).then(|| self.build()),
             });
+            if reload_page {
+                server.reload_page();
+            }
         }
+        let compiled = failed.is_none() && !recompiled.is_empty();
         let millis = noticed.elapsed().as_secs_f64() * 1000.0;
         let lead = lead(&self.tag);
         match failed {
@@ -1634,8 +2276,8 @@ impl Watch {
             ),
         }
         if self.stats {
-            // What the session's engines can still reach, not what they
-            // have yet to collect.
+            // Sample after requesting a collection. V8 can hold temporary
+            // roots through a full collection.
             self.session.collect_garbage();
             let live = light_cljs::compile_stats::live_counts();
             let roots = match self.session.value_roots() {
@@ -1644,7 +2286,7 @@ impl Watch {
             };
             eprintln!("{lead}live {} value-roots={roots}", live.summary());
         }
-        Ok(())
+        Ok(compiled)
     }
 
     /// Compile the source of `namespace` again, as the source provider finds
@@ -1743,7 +2385,7 @@ impl Watch {
         let mut seen = HashSet::new();
         entered.retain(|name| seen.insert(*name));
         // A require the session does not refuse, of a namespace it has
-        // loaded, can close a cycle, which `--compile` refuses.
+        // loaded, can close a cycle, which `compile --entry` refuses.
         if error.is_none()
             && let Some(cycle) = self.cycle(namespace)
         {
@@ -1828,7 +2470,8 @@ impl Watch {
                 self.write(file).map_err(Failure::Output)?;
             }
             if self.server.is_some() {
-                self.units.insert(name.to_owned(), files[0].text.clone());
+                self.units
+                    .insert(name.to_owned(), files[0].text.as_str().into());
             }
             let index = self.manifest.position(name).unwrap();
             let entry = &mut self.manifest.namespaces[index];
@@ -1850,13 +2493,19 @@ impl Watch {
         }
         let files = self.provider.files.borrow();
         for name in &revised {
+            let recorded = files.get(name);
             self.revisions.insert(
                 name.clone(),
                 Revision {
-                    file: files
-                        .get(name)
-                        .map(|file| file.display().to_string())
+                    file: recorded
+                        .map(|recorded| recorded.primary.display().to_string())
                         .unwrap_or_default(),
+                    compile_half: recorded.and_then(|recorded| {
+                        recorded
+                            .compile_half
+                            .as_ref()
+                            .map(|file| file.display().to_string())
+                    }),
                     requires: self.session.requires(name),
                     observations: observations.clone(),
                 },
@@ -1918,10 +2567,56 @@ impl Watch {
         let revisions = std::mem::take(&mut self.revisions);
         let macros = self.session.macro_namespaces();
         let order = self.namespaces().collect::<Vec<_>>();
+        // A revision the graph took already, with the same order and macro
+        // namespaces, revises it into itself: the records of the revised
+        // namespaces are made again from the same revisions, and the others
+        // are kept, so the step need not rebuild every record and edge.
+        let unchanged =
+            self.applied_with
+                .as_ref()
+                .is_some_and(|(applied_order, applied_macros)| {
+                    applied_order
+                        .iter()
+                        .map(String::as_str)
+                        .eq(order.iter().copied())
+                        && *applied_macros == macros
+                })
+                && revisions
+                    .iter()
+                    .all(|(name, revision)| self.applied.get(name) == Some(revision));
+        if unchanged {
+            debug_assert!(
+                self.graph
+                    .revise(&order, &revisions, |name| macros.contains(name))
+                    == self.graph,
+                "a revision taken already changed the dependency manifest"
+            );
+            return;
+        }
         let graph = self
             .graph
             .revise(&order, &revisions, |name| macros.contains(name));
+        let order = order.into_iter().map(str::to_owned).collect::<Vec<_>>();
         self.graph = graph;
+        // A revision repeats into the same records only under the order and
+        // macro namespaces it was taken with, and only while no other
+        // namespace's revision added to its record since: an input read
+        // while a helper's compile-time unit ran goes to the helper's
+        // consumers too, which a revision of one of them alone drops again.
+        let context = (order, macros);
+        if self.applied_with.as_ref() != Some(&context) {
+            self.applied.clear();
+        }
+        if revisions
+            .values()
+            .any(|revision| !revision.observations.helper_inputs.is_empty())
+        {
+            self.applied.clear();
+            self.applied_with = None;
+        } else {
+            self.applied_with = Some(context);
+            self.applied.extend(revisions);
+        }
     }
 
     /// The always-compile set of the policy evaluator, by name: the
@@ -2064,11 +2759,45 @@ impl Watch {
         [self.manifest.before_load, self.manifest.after_load] = self.session.hooks(&names);
     }
 
+    /// Ordinary edits keep the existing module instances and page state.
+    /// A new browser bundle needs a fresh page (React singletons, CSS, etc.).
+    fn refresh_packages(&mut self) -> Result<bool> {
+        let entry = self.session.packages_module(self.namespaces());
+        if entry == self.package_entry {
+            return Ok(false);
+        }
+        let write = |text: &str| {
+            self.write(&DevFile {
+                name: "packages.mjs".into(),
+                text: text.into(),
+            })
+        };
+        write(&entry)?;
+        let loader = match self.packages.dev(&self.out_dir, !entry.is_empty()) {
+            Ok(loader) => loader,
+            Err(error) => {
+                write(&self.package_entry)?;
+                return Err(error.into());
+            }
+        };
+        self.loader = loader;
+        self.package_entry = entry;
+        Ok(matches!(
+            self.packages,
+            crate::packages::Packages::Browser(_)
+        ))
+    }
+
     /// Write `manifest.json` and `index.js` where they changed.
     fn write_manifest(&mut self) -> Result<()> {
         for (at, name, text) in [
             (0, "manifest.json", self.manifest.to_json()),
-            (1, "index.js", self.manifest.index()),
+            (
+                1,
+                "index.js",
+                self.manifest
+                    .index_with_packages(&self.session.page_key(), self.loader),
+            ),
         ] {
             if text != self.written[at] {
                 self.write(&DevFile {
@@ -2144,13 +2873,17 @@ impl Watch {
 
     /// The unit of `namespace` as a `load` message carries it.
     fn load_unit(&self, namespace: &str) -> Option<LoadUnit> {
+        self.unit_at(namespace, self.manifest.position(namespace))
+    }
+
+    /// [`Self::load_unit`] of `namespace`, whose first entry in the manifest
+    /// is at `at`.
+    fn unit_at(&self, namespace: &str, at: Option<usize>) -> Option<LoadUnit> {
         Some(LoadUnit {
             namespace: namespace.to_owned(),
             file: unit_file(namespace),
             js: self.units.get(namespace)?.clone(),
-            requires: self
-                .manifest
-                .position(namespace)
+            requires: at
                 .map(|at| self.manifest.namespaces[at].requires.clone())
                 .unwrap_or_default(),
         })
@@ -2158,12 +2891,21 @@ impl Watch {
 
     /// The build as the server keeps it for runtimes that connect later.
     fn build(&self) -> Build {
+        // Each name's first position, as `DevManifest::position` finds it,
+        // without a search of the manifest per unit.
+        let mut positions = HashMap::with_capacity(self.manifest.namespaces.len());
+        for (at, namespace) in self.manifest.namespaces.iter().enumerate() {
+            positions.entry(namespace.name.as_str()).or_insert(at);
+        }
         Build {
             units: self
                 .manifest
                 .namespaces
                 .iter()
-                .filter_map(|namespace| self.load_unit(&namespace.name))
+                .filter_map(|namespace| {
+                    let at = positions.get(namespace.name.as_str()).copied();
+                    self.unit_at(&namespace.name, at)
+                })
                 .collect(),
             before_load: self.manifest.before_load.clone(),
             after_load: self.manifest.after_load.clone(),
@@ -2196,6 +2938,43 @@ impl Watch {
 mod tests {
     use super::*;
 
+    /// `watch` takes `--load-tests` and `--no-load-tests` as `compile --entry`
+    /// does: the last one given, recorded in the configuration only when it
+    /// omits tests or overrides a `--config` of the key (light-cljs-1162).
+    #[test]
+    fn watch_load_tests_flags_reach_the_configuration() {
+        let configuration = |flags: &[&str]| {
+            let args = [
+                "--entry",
+                "app.main",
+                "--source-paths",
+                "src",
+                "--out-dir",
+                "out",
+            ]
+            .iter()
+            .chain(flags)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+            options_for(args.into_iter())
+                .unwrap()
+                .0
+                .configuration
+                .text()
+        };
+        assert_eq!(configuration(&[]), "{}");
+        assert_eq!(configuration(&["--load-tests"]), "{}");
+        assert_eq!(
+            configuration(&["--no-load-tests"]),
+            "{:light-cljs/load-tests false}"
+        );
+        assert_eq!(configuration(&["--no-load-tests", "--load-tests"]), "{}");
+        assert_eq!(
+            configuration(&["--config", "light-cljs/load-tests=false", "--load-tests"]),
+            "{:light-cljs/load-tests true}"
+        );
+    }
+
     /// A save of light-cljs.edn between the poll's stamp and its read gives
     /// no text, so the poll keeps its stamp and the next one reads the file
     /// again with the stamp the text is of. Taken with the older stamp, the
@@ -2221,5 +3000,103 @@ mod tests {
         // A file that is gone is read, as an error, with its stamp: none.
         assert!(stamped_text(&path, None).unwrap().is_err());
         fs::remove_dir(&directory).unwrap();
+    }
+
+    /// A poll reads again only the directories whose stamps changed, and
+    /// still finds every file added, changed, moved over or removed, as a
+    /// fresh scan does (light-cljs-1001).
+    #[test]
+    fn a_poll_finds_what_a_fresh_scan_finds_from_the_directories_it_kept() {
+        let root = std::env::temp_dir().join(format!("light-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for directory in ["app", ".hidden", "lib"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        let write = |file: &str, text: &str| fs::write(root.join(file), text).unwrap();
+        write("app/a.cljs", "(ns app.a)");
+        write("app/b.txt", "not a source");
+        write(".hidden/x.cljs", "(ns x)");
+        write("lib/c.cljc", "(ns c)");
+        // Every change comes well after the listing before it, as the quiet
+        // time the watch keeps a listing after asks of a coarse clock.
+        let settle = || std::thread::sleep(Duration::from_millis(50));
+        settle();
+        let mut scan = Scan::with_quiet(vec![root.clone()], Duration::ZERO);
+        let mut files = scan.files.keys().cloned().collect::<Vec<_>>();
+        files.sort();
+        assert_eq!(files, [root.join("app/a.cljs"), root.join("lib/c.cljc")]);
+        let mut poll = |expected: (&[&str], &[&str])| {
+            settle();
+            let (changed, deleted) = scan.poll();
+            let paths =
+                |files: &[&str]| files.iter().map(|file| root.join(file)).collect::<Vec<_>>();
+            assert_eq!((changed, deleted), (paths(expected.0), paths(expected.1)));
+            assert!(
+                scan.listings.contains_key(&root.join("app")),
+                "the listing is kept"
+            );
+            settle();
+        };
+        poll((&[], &[]));
+        write("app/d.lcljs", "(ns app.d)");
+        poll((&["app/d.lcljs"], &[]));
+        write("app/a.cljs", "(ns app.a) (def x 1)");
+        poll((&["app/a.cljs"], &[]));
+        fs::create_dir(root.join("app/sub")).unwrap();
+        write("app/sub/e.cljs", "(ns app.sub.e)");
+        write("lib/f.cljs", "(ns f)");
+        poll((&["app/sub/e.cljs", "lib/f.cljs"], &[]));
+        fs::remove_file(root.join("app/d.lcljs")).unwrap();
+        poll((&[], &["app/d.lcljs"]));
+        write("app/.saving", "(ns app.a) (def x 2)");
+        fs::rename(root.join("app/.saving"), root.join("app/a.cljs")).unwrap();
+        poll((&["app/a.cljs"], &[]));
+        assert_eq!(scan.files, Scan::new(vec![root.clone()]).files);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A kept listing is of one directory: a symbolic link moved to another
+    /// directory with the same stamp is listed again (light-cljs-1001).
+    #[cfg(unix)]
+    #[test]
+    fn a_poll_lists_a_retargeted_directory_with_the_same_stamp_again() {
+        let base = std::env::temp_dir().join(format!("light-scan-retarget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("src");
+        for (directory, file) in [("first", "view.cljc"), ("second", "view.cljs")] {
+            fs::create_dir_all(base.join(directory)).unwrap();
+            fs::write(base.join(directory).join(file), "(ns app.view)").unwrap();
+        }
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(base.join("first"), root.join("app")).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(60);
+        for directory in ["first", "second"] {
+            fs::File::open(base.join(directory))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let stamp = |directory: &str| stamp_of(&fs::metadata(base.join(directory)).unwrap());
+        assert_eq!(
+            stamp("first"),
+            stamp("second"),
+            "the scenario needs equal stamps"
+        );
+        let mut scan = Scan::new(vec![root.clone()]);
+        assert!(
+            scan.listings.contains_key(&root.join("app")),
+            "the listing is kept"
+        );
+        std::os::unix::fs::symlink(base.join("second"), root.join(".app")).unwrap();
+        fs::rename(root.join(".app"), root.join("app")).unwrap();
+        assert_eq!(
+            scan.poll(),
+            (
+                vec![root.join("app/view.cljs")],
+                vec![root.join("app/view.cljc")]
+            )
+        );
+        assert_eq!(scan.files, Scan::new(vec![root.clone()]).files);
+        fs::remove_dir_all(&base).unwrap();
     }
 }

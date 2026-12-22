@@ -262,9 +262,9 @@ fn compiled_batch_script(cases: &[Case], first_index: usize) -> String {
 fn literal_cases_in_both_engines(cases: &[Case], label: &str) -> String {
     let script = compiled_batch_script(cases, 0);
     let node_output = node(&script);
-    #[cfg(not(light_quickjs))]
+    #[cfg(not(light_v8))]
     let _ = label;
-    #[cfg(light_quickjs)]
+    #[cfg(light_v8)]
     {
         // These exact literal cases use the shared observer's empty text stream.
         // Reject byte writes here: this is not a Node Buffer/IO compatibility layer.
@@ -284,25 +284,25 @@ fn literal_cases_in_both_engines(cases: &[Case], label: &str) -> String {
         };
         globalThis.console = {log: (...xs) => process.stdout.write(xs.join(" ") + "\n")};
     "#;
-        let runtime = rquickjs::Runtime::new().unwrap();
-        let context = rquickjs::Context::full(&runtime).unwrap();
-        let quickjs_input = format!("{prelude}\n{script}\nliteralOutput");
-        let quickjs_output =
-            context.with(|ctx| ctx.eval::<String, _>(quickjs_input.as_bytes()).unwrap());
+        use light_cljs::evaluator::Evaluator;
+        let evaluator = Evaluator::new(Default::default()).unwrap();
+        let v8_input = format!("(() => {{\n{prelude}\n{script}\nreturn literalOutput;\n}})()");
+        let value = evaluator.evaluate_js(&v8_input).unwrap();
+        let v8_output = evaluator.string(value).unwrap();
         if let Some(root) = std::env::var_os("LIGHT_LITERAL_EXECUTION_AUDIT_ROOT") {
             let directory = PathBuf::from(root).join(label);
             fs::create_dir_all(&directory).unwrap();
             for (name, value) in [
                 ("node.stdin", &script),
                 ("node.stdout", &node_output),
-                ("quickjs.stdin", &quickjs_input),
-                ("quickjs.stdout", &quickjs_output),
+                ("v8.stdin", &v8_input),
+                ("v8.stdout", &v8_output),
             ] {
                 fs::write(directory.join(name), value).unwrap();
             }
         }
         assert_eq!(
-            quickjs_output, node_output,
+            v8_output, node_output,
             "Complete literal packets differ between engines"
         );
     }
@@ -664,6 +664,18 @@ fn empty_files_and_top_level_forms_execute() {
 
 #[test]
 fn deeply_nested_accepted_source_compiles_and_executes() {
+    // The CLI compiles on a main thread of 8 MiB (build.rs reserves it on
+    // Windows); an unoptimized build needs more than a test thread's 2 MiB
+    // at the parser's nesting limit.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(deeply_nested_accepted_source)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn deeply_nested_accepted_source() {
     let source = format!("{}0{}", "(let* [] ".repeat(127), ")".repeat(127));
     let js = compile(&source).unwrap();
     assert_eq!(node(&format!("console.log({js});")), "0\n");
@@ -677,6 +689,17 @@ fn deeply_nested_accepted_source_compiles_and_executes() {
             "nested {opening} forms"
         );
     }
+}
+
+#[test]
+fn call_trees_at_the_nesting_limit_compile_on_a_test_thread() {
+    // Unlike the forms above, a call tree compiles within a test thread's
+    // 2 MiB in an unoptimized build: each level pays the emitter's
+    // `value_expr` dispatch, one kind's function and `arguments`, not every
+    // kind's locals at once (light-cljs-1027).
+    let source = format!("(count {}0{})", "(list ".repeat(126), ")".repeat(126));
+    let js = compile(&source).unwrap();
+    assert_eq!(node(&format!("console.log({js});")), "1\n");
 }
 
 #[test]
@@ -815,7 +838,7 @@ fn reference_build(
             "{:mvn/version \"1.12.134\"}".to_owned(),
         ),
         Reference::Checkout { path, revision } => {
-            let path = fs::canonicalize(path).unwrap_or_else(|error| {
+            let path = light_cljs::canonical_path::canonicalize(path).unwrap_or_else(|error| {
                 panic!(
                     "required checkout unavailable at {}: {error}",
                     path.display()
@@ -843,7 +866,8 @@ fn reference_build(
     let paths = macro_roots
         .iter()
         .map(|path| {
-            let path = fs::canonicalize(path).expect("fixture macro source root must exist");
+            let path = light_cljs::canonical_path::canonicalize(path)
+                .expect("fixture macro source root must exist");
             let path = path.to_str().expect("macro source root must be UTF-8");
             assert!(
                 !path.chars().any(char::is_control),
@@ -1172,6 +1196,11 @@ fn reference_case_envelope(case: &Case, identity: &str) -> String {
         r#"{"status":"returned","value":{"$vector":[1,true]}}"#
     } else if case.id == "destructure-reify-pre-failure" {
         r#"{"status":"returned","value":9}"#
+    } else if case.id == "sequences-chunk-public-helpers" {
+        // Deliberate departure (light-cljs-1213, docs/compiler.md): light-cljs
+        // respects ArrayChunk.end (returns 3); upstream ClojureScript
+        // ArrayChunk.-reduce calls array-reduce without end (returns 6).
+        r#"{"status":"returned","value":6}"#
     } else {
         core_protocol_reference_outcome(case, identity)
     };
@@ -1585,12 +1614,16 @@ fn collection_namespace_macros_execute_typed_results_once_with_fresh_runtime_sta
     // Compiled macros use fresh JS roots for both compilations. The complete
     // output assertions above retain generated values, order and effects.
     // Two units in one host process retain separate globals, runtime brands and
-    // immutable values. No observer/runtime must be installed for production JS.
+    // immutable values. No observer/runtime must be installed for production JS:
+    // the page's runtime key registry is the runtime's only global write
+    // (docs/value-layout.md, section 1), which the same output loaded twice
+    // finds holding its own key.
     let isolation = format!(
         "const before = Reflect.ownKeys(globalThis); const a = {}; const b = {};\n\
          const x = a(x => x), y = a(x => x), z = b(x => x);\n\
          if (x === y || x === z || Object.isFrozen(x)) throw Error('shared result');\n\
-         if (Reflect.ownKeys(globalThis).length !== before.length) throw Error('global install');\n\
+         const added = Reflect.ownKeys(globalThis).filter(key => !before.includes(key));\n\
+         if (added.length !== 1 || added[0] !== Symbol.for('light-cljs.runtime-keys')) throw Error('global install');\n\
          console.log('isolated');",
         outputs[0], outputs[1]
     );
@@ -1598,8 +1631,10 @@ fn collection_namespace_macros_execute_typed_results_once_with_fresh_runtime_sta
         node(&isolation),
         "data\nops\nmain\ndata\nops\nmain\nisolated\n"
     );
-    // The embedded runtime, which excludes the source file's manifest headers.
-    let runtime_bytes = light_cljs::runtime_manifest::RUNTIME.len();
+    // The embedded runtime, which excludes the source file's manifest headers,
+    // as the output writer writes it: each key placeholder spelled as the key
+    // (`written_len`, as the size reports count runtime text).
+    let runtime_bytes = light_cljs::runtime_key::written_len(light_cljs::runtime_manifest::RUNTIME);
     assert!(
         outputs
             .iter()
@@ -1610,11 +1645,14 @@ fn collection_namespace_macros_execute_typed_results_once_with_fresh_runtime_sta
             let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
             command
                 .args([
-                    "--compile",
+                    "compile",
                     "--no-cache",
                     "--entry",
                     "batch.main",
-                    "--source-root",
+                    "--esm",
+                    "--export",
+                    "default=batch.main/run",
+                    "--source-paths",
                 ])
                 .arg(&example);
             command
@@ -1623,7 +1661,14 @@ fn collection_namespace_macros_execute_typed_results_once_with_fresh_runtime_sta
         Duration::from_secs(30),
     );
     assert_eq!(
-        compiled_collection_program(std::str::from_utf8(&cli.stdout).unwrap()),
+        compiled_collection_program(
+            std::str::from_utf8(&cli.stdout)
+                .unwrap()
+                .strip_prefix("export default ")
+                .unwrap()
+                .trim_end()
+                .trim_end_matches(';')
+        ),
         COLLECTION_PROGRAM_EXPECTED
     );
 }
@@ -1760,17 +1805,13 @@ fn resolved_numeric_functions_evaluate_each_argument_once_in_order() {
 }
 
 #[test]
-fn numeric_fixture_applications_match_expected_outcomes_in_quickjs_and_node() {
+fn numeric_fixture_applications_match_expected_outcomes_in_embedded_engine_and_node() {
     let numeric = cases()
         .into_iter()
         .filter(|case| case.id.starts_with("numeric-"))
         .collect::<Vec<_>>();
     let actual = compiled_cases(&numeric);
-    for (_index, (case, line)) in numeric
-        .iter()
-        .zip(outcomes(&actual, &numeric).unwrap())
-        .enumerate()
-    {
+    for (case, line) in numeric.iter().zip(outcomes(&actual, &numeric).unwrap()) {
         assert_eq!(
             line,
             format!(
@@ -1781,9 +1822,8 @@ fn numeric_fixture_applications_match_expected_outcomes_in_quickjs_and_node() {
                 case.stdout
             )
         );
-        #[cfg(light_quickjs)]
+        #[cfg(light_v8)]
         {
-            let index = _index;
             use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
             let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
             e.evaluate_js(&format!(
@@ -1791,7 +1831,7 @@ fn numeric_fixture_applications_match_expected_outcomes_in_quickjs_and_node() {
                 include_str!("support/numeric_observation.js")
             ))
             .unwrap();
-            let namespace = format!("semantic.case{index}");
+            let namespace = format!("semantic.{}", case.id);
             let source = format!(
                 "(ns {namespace} (:require [cljs.core :as c]))\n(js/numericObservation (fn* [observe] {}))",
                 case.source
@@ -2467,8 +2507,9 @@ fn destructuring_and_assertions_execute_without_the_shared_encoder() {
 #[test]
 fn destructured_method_conditions_check_each_arity_and_receiver_context() {
     let mut sources = Vec::new();
+    // Named type methods evaluate these body maps with % as an ordinary Var.
     for kind in ["deftype", "defrecord"] {
-        sources.push(format!("(defprotocol P (run [this input] [this input other])) ({kind} T [a] P (run [_ [x]] {{:pre [(pos? x)] :post [(pos? %)]}} (- x a)) (run [_ {{:keys [x]}} [y]] {{:pre [(pos? x) (pos? y)] :post [(pos? %)]}} (- (+ x y) a))) (let [t (->T 2)] (array (fn [x] (run t [x])) (fn [x y] (run t {{:x x}} [y]))))"));
+        sources.push(format!("(declare %) (defprotocol P (run [this input] [this input other])) ({kind} T [a] P (run [_ [x]] {{:pre [(pos? x)] :post [(pos? %)]}} (- x a)) (run [_ {{:keys [x]}} [y]] {{:pre [(pos? x) (pos? y)] :post [(pos? %)]}} (- (+ x y) a))) (let [t (->T 2)] (array (fn [x] (run t [x])) (fn [x y] (run t {{:x x}} [y]))))"));
     }
     sources.push("(defprotocol P (run [this input] [this input other])) (let [a 2 t (reify P (run [_ [x]] {:pre [(pos? x)] :post [(pos? %)]} (- x a)) (run [_ {:keys [x]} [y]] {:pre [(pos? x) (pos? y)] :post [(pos? %)]} (- (+ x y) a)))] (array (fn [x] (run t [x])) (fn [x y] (run t {:x x} [y]))))".into());
     sources.push("(let [a 2 t (reify IFn (-invoke [_ [x]] {:pre [(pos? x)] :post [(pos? %)]} (- x a)) (-invoke [_ {:keys [x]} [y]] {:pre [(pos? x) (pos? y)] :post [(pos? %)]} (- (+ x y) a)))] (array (fn [x] (t [x])) (fn [x y] (t {:x x} [y]))))".into());
@@ -2583,6 +2624,261 @@ fn exceptions_preserve_identity_and_abrupt_completion_without_the_encoder() {
       assert.equal(dataOf(e), null); assert.equal(causeOf(e), undefined);
       assert.throws(() => make(), /Invalid arity: 0/);
       console.log('ok');
+    "#
+        )),
+        "ok\n"
+    );
+}
+
+#[test]
+fn exception_info_semantics_stack_printing_and_catch_dispatch() {
+    let program = compile(
+        r##"
+        (let [cause (js/Error. "root")
+              make-at-site (fn [] (ex-info "boom" {:k 1} cause))
+              e (make-at-site)
+              stack-after (.-stack e)
+              no-stack-caught
+              (try
+                (throw (ex-info "silent" {:n 2} cause))
+                (catch ExceptionInfo caught
+                  [(instance? js/Error caught)
+                   (instance? ExceptionInfo caught)
+                   (.-name caught)
+                   (.-message caught)
+                   (ex-message caught)
+                   (ex-data caught)
+                   (identical? (ex-cause caught) cause)]))
+              ex-info-as-error
+              (try
+                (throw (ex-info "as-err" {:m 3}))
+                (catch js/Error caught
+                  [(instance? ExceptionInfo caught)
+                   (ex-message caught)
+                   (ex-data caught)
+                   (ex-cause caught)]))
+              plain-error-catch
+              (try
+                (try
+                  (throw (js/Error. "plain"))
+                  (catch ExceptionInfo _ :wrong))
+                (catch js/Error caught
+                  [(instance? ExceptionInfo caught)
+                   (instance? js/Error caught)
+                   (.-name caught)
+                   (ex-message caught)
+                   (ex-data caught)
+                   (ex-cause caught)]))
+              direct (ExceptionInfo. "direct" {:d 4} nil)
+              printed [(pr-str e) (str e) (pr-str direct) (pr-str (ex-info "bare" nil))]
+              tmap (Throwable->map e)]
+          (assert (instance? js/Error e))
+          (assert (instance? ExceptionInfo e))
+          (assert (= "Error" (.-name e)))
+          (assert (= "boom" (.-message e) (ex-message e)))
+          (assert (= {:k 1} (ex-data e)))
+          (assert (identical? cause (ex-cause e)))
+          (assert (string? stack-after))
+          (assert (pos? (.-length stack-after)))
+          (assert (not= -1 (.indexOf stack-after "boom")))
+          (assert (= stack-after (.-stack e)))
+          (assert (= [true true "Error" "silent" "silent" {:n 2} true] no-stack-caught))
+          (assert (= [true "as-err" {:m 3} nil] ex-info-as-error))
+          (assert (= [false true "Error" "plain" nil nil] plain-error-catch))
+          (assert (instance? js/Error direct))
+          (assert (instance? ExceptionInfo direct))
+          (assert (= "direct" (ex-message direct)))
+          (assert (= {:d 4} (ex-data direct)))
+          (assert (nil? (ex-cause direct)))
+          (assert (= "#error {:message \"boom\", :data {:k 1}, :cause #object[Error Error: root]}"
+                     (nth printed 0)
+                     (nth printed 1)))
+          (assert (= "#error {:message \"direct\", :data {:d 4}}" (nth printed 2)))
+          (assert (= "#error {:message \"bare\"}" (nth printed 3)))
+          (assert (= "root" (:cause tmap)))
+          (assert (= '[cljs.core/ExceptionInfo js/Error] (mapv :type (:via tmap))))
+          "ok")
+        "##,
+    )
+    .unwrap();
+    assert_eq!(node(&format!("console.log(({program}));")), "ok\n");
+}
+
+#[test]
+fn advanced_exception_info_defers_stack_formatting() {
+    use light_cljs::{ApplicationOptions, OptimizationLevel, analyze, parse, prepare_application};
+    let source = r#"
+        (fn []
+          (let [caught (try
+                         (throw (ex-info "original" nil))
+                         (catch ExceptionInfo e e))]
+            (set! (.-message caught) "edited")
+            caught))
+    "#;
+    let parsed = parse(source).unwrap();
+    let analyzed = analyze(source, &parsed).unwrap();
+    let advanced = prepare_application(
+        &analyzed,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+    assert!(
+        !advanced.contains("new WeakMap"),
+        "advanced ExceptionInfo-only output should not embed exceptionMessages WeakMap"
+    );
+    assert_eq!(
+        node(&format!(
+            r#"
+      const assert = require('node:assert/strict');
+      const prev = Error.prepareStackTrace;
+      let calls = 0;
+      let seenNative = false;
+      Error.prepareStackTrace = (err, sites) => {{
+        calls++;
+        seenNative = err.constructor === Error;
+        return `formatted:${{err.message}}:${{sites.length}}`;
+      }};
+      try {{
+        const run = ({advanced});
+        const caught = run();
+        assert.equal(calls, 0);
+        assert.equal(caught.message, 'edited');
+        assert.equal(Object.getOwnPropertyDescriptor(caught, 'stack').enumerable, true);
+        const first = caught.stack;
+        assert.equal(calls, 1);
+        assert.equal(seenNative, true);
+        assert.ok(first.startsWith('formatted:original:'));
+        const second = caught.stack;
+        assert.equal(calls, 1);
+        assert.equal(second, first);
+        assert.equal(({{ ...caught }}).stack, first);
+        console.log('ok');
+      }} finally {{
+        Error.prepareStackTrace = prev;
+      }}
+    "#
+        )),
+        "ok\n"
+    );
+}
+
+#[test]
+fn advanced_runtime_factory_constructs_no_error_during_startup() {
+    use light_cljs::{ApplicationOptions, OptimizationLevel, analyze, parse, prepare_application};
+    let source = r#"
+        (fn []
+          (let [e (ex-info "boom" {:k 1})]
+            e))
+    "#;
+    let parsed = parse(source).unwrap();
+    let analyzed = analyze(source, &parsed).unwrap();
+    let advanced = prepare_application(
+        &analyzed,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+    assert_eq!(
+        node(&format!(
+            r#"
+      const assert = require('node:assert/strict');
+      const RealError = globalThis.Error;
+      const prevPrepare = RealError.prepareStackTrace;
+      let errorConstructs = 0;
+      let prepareCalls = 0;
+      RealError.prepareStackTrace = (err, sites) => {{
+        prepareCalls++;
+        return `formatted:${{err.message}}:${{sites.length}}`;
+      }};
+      globalThis.Error = new Proxy(RealError, {{
+        construct(target, args, newTarget) {{
+          errorConstructs++;
+          return Reflect.construct(target, args, newTarget === globalThis.Error ? target : newTarget);
+        }},
+        apply(target, thisArg, args) {{
+          errorConstructs++;
+          return Reflect.apply(target, thisArg, args);
+        }},
+      }});
+      try {{
+        const make = ({advanced});
+        assert.equal(errorConstructs, 0, 'runtime startup must not construct Error');
+        assert.equal(prepareCalls, 0, 'runtime startup must not format stack');
+        const ex = make();
+        assert.equal(errorConstructs, 2, 'first ex-info constructs its Error plus one lazyErrorStack probe');
+        assert.equal(prepareCalls, 0, 'first ex-info should defer stack formatting');
+        const ex2 = make();
+        assert.equal(errorConstructs, 3, 'subsequent ex-info reuses cached probe');
+        assert.equal(prepareCalls, 0, 'second ex-info should defer stack formatting');
+        assert.ok(ex instanceof RealError);
+        assert.ok(ex2 instanceof RealError);
+        assert.ok(ex.stack.startsWith('formatted:boom:'));
+        assert.equal(prepareCalls, 1);
+        console.log('ok');
+      }} finally {{
+        globalThis.Error = RealError;
+        RealError.prepareStackTrace = prevPrepare;
+      }}
+    "#
+        )),
+        "ok\n"
+    );
+}
+
+#[test]
+fn exception_stack_probe_ignores_temporary_error_override() {
+    use light_cljs::{ApplicationOptions, OptimizationLevel, analyze, parse, prepare_application};
+    let source = r#"
+        (fn [msg] (ex-info msg {:k 1}))
+    "#;
+    let parsed = parse(source).unwrap();
+    let analyzed = analyze(source, &parsed).unwrap();
+    let advanced = prepare_application(
+        &analyzed,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    )
+    .emit_js();
+    assert_eq!(
+        node(&format!(
+            r#"
+      const assert = require('node:assert/strict');
+      const RealError = globalThis.Error;
+      const realGetOwnPropDesc = Object.getOwnPropertyDescriptor;
+      const prevPrepare = RealError.prepareStackTrace;
+      const make = ({advanced});
+      function EagerError(msg) {{
+        const err = new RealError(msg);
+        Object.defineProperty(err, 'stack', {{
+          value: `eager:${{String(msg)}}`,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        }});
+        return err;
+      }}
+      EagerError.prototype = RealError.prototype;
+      let prepareCalls = 0;
+      try {{
+        globalThis.Error = EagerError;
+        Object.getOwnPropertyDescriptor = () => ({{ value: 'fake' }});
+        const wrapped = make('wrapped');
+        assert.equal(wrapped.stack, 'eager:wrapped');
+        globalThis.Error = RealError;
+        Object.getOwnPropertyDescriptor = realGetOwnPropDesc;
+        RealError.prepareStackTrace = (err, sites) => {{
+          prepareCalls++;
+          return `formatted:${{err.message}}:${{sites.length}}`;
+        }};
+        const restored = make('after-restore');
+        assert.equal(prepareCalls, 0, 'temporary Error override must not disable lazy stack mode');
+        assert.equal(typeof realGetOwnPropDesc(restored, 'stack').get, 'function');
+        assert.ok(restored.stack.startsWith('formatted:after-restore:'));
+        assert.equal(prepareCalls, 1);
+        console.log('ok');
+      }} finally {{
+        globalThis.Error = RealError;
+        Object.getOwnPropertyDescriptor = realGetOwnPropDesc;
+        RealError.prepareStackTrace = prevPrepare;
+      }}
     "#
         )),
         "ok\n"
@@ -3558,7 +3854,13 @@ fn compiled_sequences_match_pinned_values_effects_and_stdout() {
                 case.stdout
             );
             assert_eq!(local, expected, "{}: {}", case.id, case.source);
-            assert_eq!(oracle, expected, "{}: {}", reference.identity, case.id);
+            assert_eq!(
+                oracle,
+                reference_case_envelope(case, &reference.identity),
+                "{}: {}",
+                reference.identity,
+                case.id
+            );
         }
         eprintln!(
             "Matched {} sequence outcomes, effects and stdout against {}",

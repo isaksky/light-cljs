@@ -1,6 +1,5 @@
 //! A per-thread timeline of what each compiling thread does and waits for,
-//! for measuring why a parallel build leaves cores idle (light-cljs-573,
-//! docs/shared-heap-compilation.md, "Why the Pants build leaves cores idle").
+//! for measuring idle time in parallel builds (light-cljs-573).
 //!
 //! It records only in a `--stats` build run with `LIGHT_CLJS_WAIT_TIMELINE`
 //! naming a file; the build writes the events there when it reports its
@@ -28,12 +27,12 @@ pub const VARIABLE: &str = "LIGHT_CLJS_WAIT_TIMELINE";
 /// one thread; the rest are instants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[cfg_attr(not(feature = "bbp-macros"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) enum Kind {
     /// A `compile_trace` stage frame: `a` the stage's index, `b` its owner
     /// (namespace or unit).
     Stage = 0,
-    /// An outermost engine service call (V8, QuickJS or Pants task command).
+    /// An outermost engine service call.
     Engine = 1,
     /// A pool job: `a` the unit (or the task of a resumed macro step), `b`
     /// 0 for a unit, 1 for a macro-free unit, 2 for a macro step.

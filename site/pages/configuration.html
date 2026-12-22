@@ -1,0 +1,83 @@
+<p><code>light-cljs.edn</code> defines named builds. Run <a href="getting-started/#program"><code>light-cljs init</code></a> to create a project with one <code>:app</code> build. The compiler uses the nearest file in the current directory or a parent directory. Relative paths start in the directory that contains the file.</p>
+
+<section id="example">
+  <h2>Example configuration</h2>
+  <pre class="cljs" data-file="light-cljs.edn">{:source-paths ["src" "test"]
+ :builds
+ {:app
+	{:target :esm
+	 :output-dir "out/release"
+	 :modules {:main {:init-fn hello.core/init}}
+	 :dev {:output-dir "out/dev"}}
+  :test
+	{:target :node-test
+	 :output-dir "out/test"
+	 :autorun true}}}</pre>
+  <p><code>light-cljs watch app</code> serves the development build. <code>light-cljs release app</code> writes the optimized application. <code>light-cljs compile test</code> builds the test runner and starts Node.js.</p>
+</section>
+
+<section id="project">
+  <h2>Project settings</h2>
+  <dl>
+    <dt><code>:builds</code></dt><dd>A required map of IDs to build configurations.</dd>
+    <dt><code>:source-paths</code></dt><dd>A vector of directories shared by all builds. Required unless <code>:deps</code> supplies source paths for every build in both modes.</dd>
+    <dt><code>:deps</code></dt><dd><code>false</code> by default. <code>true</code> enables <code>deps.edn</code>. A map such as <code>{:aliases [:dev]}</code> enables <a href="dependencies/">source libraries</a> and applies the named aliases.</dd>
+    <dt><code>:http</code></dt><dd>The development server defaults to <code>127.0.0.1</code> on port <code>9630</code>. If the port is busy, the server tries higher ports unless <code>:strict</code> is true. Port <code>0</code> requests any free port.</dd>
+    <dt><code>:nrepl</code></dt><dd>The editor REPL shares the HTTP port by default. <code>false</code> disables it. <code>{:port 0}</code> selects a separate port and writes <code>.nrepl-port</code>.</dd>
+    <dt><code>:fs-watch</code></dt><dd><code>{:loop-wait 100}</code> sets the default interval between file checks in milliseconds.</dd>
+    <dt><code>:cache-root</code></dt><dd>Defaults to <code>".light-cljs"</code>. The compiler stores reusable build data under <code>cache</code> in that directory.</dd>
+    <dt><code>:cache-retention</code></dt><dd>The number of versions the cache keeps per namespace. The default is three.</dd>
+    <dt><code>:cache-blockers</code></dt><dd>A set of namespace symbols. The compiler bypasses the cache for each named namespace and its compilation dependents.</dd>
+    <dt><code>:compile-threads</code></dt><dd>The number of CPU slots for compilation. The default is one.</dd>
+  </dl>
+</section>
+
+<section id="build">
+  <h2>Build settings</h2>
+  <p>Each entry in <code>:builds</code> requires a <code>:target</code> and an <code>:output-dir</code>.</p>
+  <table>
+    <thead><tr><th>Target</th><th>Entry point</th></tr></thead>
+    <tbody>
+      <tr><td><code>:esm</code></td><td>One module in <code>:modules</code> selects the code to load.</td></tr>
+      <tr><td><code>:node-test</code></td><td>The compiler generates a runner. <code>:autorun true</code> runs Node.js after the build.</td></tr>
+      <tr><td><code>:browser-test</code></td><td>The page runs the generated tests on startup and after each reload.</td></tr>
+    </tbody>
+  </table>
+  <p>Both <a href="testing/">test targets</a> reject <code>:modules</code>. Their <code>:ns-regexp</code> defaults to <code>"-test$"</code>.</p>
+  <p><code>:bundler :esbuild</code> enables <a href="packages/">browser bundling</a> for <code>:esm</code> and <code>:browser-test</code>. A Node.js test uses the Node.js module loader.</p>
+  <p><code>:devtools {:reload-strategy :full}</code> reloads the namespaces that depend on the changed code. <code>:build-options {:cache-level :off}</code> disables caching for the build.</p>
+</section>
+
+<section id="startup">
+  <h2>Startup and exports</h2>
+  <p>A module needs at least one of the following keys. The keys can appear together.</p>
+  <dl>
+    <dt><code>:entries [app.setup]</code></dt><dd>Loads the named namespaces and their dependencies for top-level effects.</dd>
+    <dt><code>:init-fn hello.core/init</code></dt><dd>Loads the namespace and calls the function once with no arguments. A hot reload runs <a href="development/#reload">reload hooks</a> instead.</dd>
+    <dt><code>:exports {greet hello.core/greet}</code></dt><dd>Publishes named values to JavaScript. A default export needs an explicit <code>default</code> key.</dd>
+  </dl>
+  <p>The first entry namespace names the release file. Without entries, the compiler uses the initializer namespace, then the first exported namespace. A development build writes <code>index.js</code> and adds <code>index.mjs</code> for exports.</p>
+  <p>A release with <a href="libraries/#lazy">lazy imports</a> writes separate chunks. The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/module-startup.md">module reference</a> describes startup order and export bindings.</p>
+</section>
+
+<section id="options">
+  <h2>Compiler options</h2>
+  <p>The <code>:compiler-options</code> map controls analysis and output. Application builds have these defaults.</p>
+  <table>
+    <thead><tr><th>Key</th><th>Development</th><th>Release</th></tr></thead>
+    <tbody>
+      <tr><td><code>:optimizations</code></td><td><code>:none</code></td><td><code>:advanced</code></td></tr>
+      <tr><td><code>:elide-asserts</code></td><td><code>false</code></td><td><code>true</code></td></tr>
+      <tr><td><code>:load-tests</code></td><td><code>true</code></td><td><code>false</code></td></tr>
+      <tr><td><code>:cljs-warnings</code></td><td><code>true</code></td><td><code>false</code></td></tr>
+    </tbody>
+  </table>
+  <p><code>:pseudo-names true</code> preserves readable names in optimized output. <code>:closure-defines</code> overrides values declared with <code>goog-define</code>. The build's <code>:config</code> map supplies values to <code>light.build/config</code> during macro expansion.</p>
+</section>
+
+<section id="overrides">
+  <h2>Overrides</h2>
+  <p><code>compile</code> and <code>watch</code> apply the build's <code>:dev</code> map. <code>release</code> applies <code>:release</code>. A <code>--config-merge</code> map overrides the selected mode. Individual flags take precedence over the merged values.</p>
+  <pre class="sh">light-cljs release app --optimize none --print-config</pre>
+  <p>The output identifies the origin of each setting. The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/build-configuration.md#schema">full schema</a> covers environment variables, cache settings, and additional compiler options.</p>
+</section>

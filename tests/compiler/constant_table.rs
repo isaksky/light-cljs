@@ -10,9 +10,10 @@
 //! exactly the identities pinned here.
 use super::optimization::{execute, readable};
 use light_cljs::{
-    ApplicationOptions, EvalOptions, EvalSession, OptimizationLevel, Program, analyze, parse,
-    prepare_application,
+    ApplicationOptions, OptimizationLevel, Program, analyze, parse, prepare_application,
 };
+#[cfg(light_v8)]
+use light_cljs::{EvalOptions, EvalSession};
 
 fn program(source: &str) -> Program {
     analyze(source, &parse(source).unwrap()).unwrap_or_else(|error| panic!("{source}\n{error}"))
@@ -79,7 +80,7 @@ fn advanced_declares_each_distinct_literal_once_after_the_runtime() {
             r#"9 = rt$symbol(null, "sym2");"#,
             r#"10 = rt$keyword(null, "m");"#,
             r#"11 = rt$hashed(rt$arrayMapFromArray([k10, true]), 1882657429);"#,
-            r#"12 = rt$withMeta(k9, k11);"#,
+            r#"12 = rt$collectionWithMeta(k9, k11);"#,
             r#"13 = rt$hashed(rt$listFromArray([k5, k3]), 7800204);"#,
         ]
     );
@@ -88,14 +89,14 @@ fn advanced_declares_each_distinct_literal_once_after_the_runtime() {
     // namespace registration (which would follow the table).
     let table = advanced.find("  const k0 = ").unwrap();
     assert!(advanced.find("  const [rt$").unwrap() < table);
-    assert!(table < advanced.find("  let g").unwrap());
+    assert!(table < advanced.find("  var g").unwrap());
     assert!(!advanced.contains("registerReaderNamespace"));
     assert_eq!(advanced.matches("rt$keyword(").count(), 8);
     assert_eq!(advanced.matches("rt$symbol(").count(), 2);
     // Constant collections are entries too (light-cljs-218), with their
     // keywords and symbols declared first: the map, the quoted list, and the
     // quoted symbol with metadata, which is `with-meta` of the shared symbol.
-    assert_eq!(advanced.matches("rt$withMeta(").count(), 1);
+    assert_eq!(advanced.matches("rt$collectionWithMeta(").count(), 1);
     assert_eq!(advanced.matches("rt$listFromArray(").count(), 1);
     // Bundler output declares the same table.
     let esm = prepare_application(&program, readable(OptimizationLevel::Advanced)).emit_esm();
@@ -227,8 +228,7 @@ fn keyword_case_switches_on_the_spelling_without_printing_at_advanced() {
     ));
 }
 
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 #[test]
 fn literal_keyword_identity_holds_across_repl_inputs_and_redefinition() {
     // Each REPL input is its own unit over the session runtime, which interns

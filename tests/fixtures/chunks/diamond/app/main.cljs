@@ -11,5 +11,3 @@
   (-> (lazy/load editor)
       (.then (fn [f] (js/console.log (f "draft")) (lazy/load reports)))
       (.then (fn [f] (js/console.log (f [3 4 5])) nil))))
-
-start

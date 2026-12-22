@@ -4,13 +4,6 @@
 //! Run one suite with `cargo nextest run --test compiler <feature>::` or
 //! `cargo test --test compiler <feature>::`.
 
-// The Pants build compiles out the QuickJS half of cross-engine checks, which
-// leaves some of their imports, helpers and inputs unused there.
-#![cfg_attr(
-    not(feature = "quickjs"),
-    allow(unused_imports, unused_variables, unused_mut, unused_macros, dead_code)
-)]
-
 // `row_tests!` declares one test per fixture row, row range or share of the rows.
 #[macro_use]
 #[path = "../support/row_tests.rs"]
@@ -48,7 +41,21 @@ mod reload_fixtures;
 #[allow(dead_code)]
 mod temp_dir;
 
-// Canonical JSON of engine observations, computed in QuickJS or, without it, Node.
+// Run Node on a program sent through stdin, avoiding argv/stack size limits.
+#[path = "../support/node.rs"]
+#[allow(dead_code)]
+mod node;
+
+// Runtime resolution of optional upstream checkouts under gitignored `research/`.
+#[path = "../support/research.rs"]
+#[allow(dead_code)]
+mod research;
+
+// Embedded execution of standalone JavaScript fixture scripts.
+#[cfg(light_v8)]
+mod embedded_js;
+
+// Canonical JSON of engine observations, computed in the embedded engine or Node.
 #[path = "../support/canonical_json.rs"]
 mod canonical_json;
 
@@ -57,6 +64,7 @@ mod canonical_json;
 #[allow(dead_code)]
 mod json;
 
+mod array_list;
 mod array_settings;
 mod artifact_codec;
 mod async_await;
@@ -67,6 +75,7 @@ mod boundary_completion;
 mod build_config;
 mod build_resources;
 mod builtin_types;
+mod bundled_macro_limits;
 mod cache_contract;
 mod cache_keys;
 mod cache_modes;
@@ -77,6 +86,15 @@ mod case_char_string_gap;
 mod case_numeric;
 mod chunks;
 mod cljc_prefixes;
+mod cljs_math;
+mod cljs_pprint;
+mod cljs_pprint_conformance;
+mod cljs_test;
+mod cljs_test_conformance;
+mod clojure_data;
+mod clojure_datafy;
+mod clojure_template;
+mod clojure_zip;
 mod compile_time_units;
 mod configured_custom_source_context;
 mod configured_source_context;
@@ -98,6 +116,7 @@ mod definitions;
 mod dependency_manifest;
 mod destructuring_completion;
 mod dev_build;
+mod direct_var_calls;
 mod edn;
 mod edn_stream;
 mod eduction_contracts;
@@ -107,6 +126,7 @@ mod equality_contracts;
 mod extensions;
 mod features_example;
 mod find_effects;
+mod fixed_arity_calls;
 mod folding_inlining;
 mod generated_names;
 mod generated_optimization;
@@ -114,10 +134,13 @@ mod hash_branch_effects;
 mod hash_map_from_arrays;
 mod hash_map_source;
 mod host_hooks;
+mod host_ifn_arity;
 mod hosted_import_source_context;
 mod hosted_namespace_source_context;
 mod ifn_public_context;
 mod ifn_rest;
+mod ifn_subclass_chain;
+mod ifn_variadic_overloads;
 mod integer_predicates;
 mod interop;
 mod invoke_program_scope;
@@ -127,6 +150,7 @@ mod key_shapes;
 mod keyword_calls;
 mod language_namespace;
 mod lazy;
+mod lazy_variadic_ifn_apply;
 mod library_bodies;
 mod literal_char_string;
 mod literal_map_traversal;
@@ -140,6 +164,8 @@ mod map_entries;
 mod map_reader_order;
 mod map_value_equiv;
 mod mapv_apply;
+mod multi_arity_variadic;
+mod multi_key_disj;
 mod multimethod_evidence;
 mod multimethod_tables;
 mod multimethods;
@@ -151,13 +177,19 @@ mod ns_name;
 mod object_equiv;
 mod optimization;
 mod original_eval_source_probe;
+mod out_var;
 mod parallel_diagnostics;
+mod parallel_top_level;
+mod persistent_collection_edits;
+mod portable_example;
+mod porting_guide;
 mod positional_constructors;
 mod predicate_macro;
 mod prim_seq;
 mod primitives;
 mod print_install;
 mod printing_completion;
+mod protocol_invoke;
 mod protocols;
 mod public_constructors;
 mod public_print_helper_gap;
@@ -173,9 +205,12 @@ mod reduce_kv_entries;
 mod reflection_completion;
 mod regex;
 mod reify;
+mod repeated_key_fusion;
+mod research_paths;
 mod residual_bodies;
 mod residual_completion;
 mod residual_source_context;
+mod runtime_key;
 mod runtime_manifest;
 mod runtime_map_order;
 mod runtime_map_traversal;
@@ -184,6 +219,8 @@ mod runtime_set_order;
 mod runtime_set_traversal;
 mod runtime_slicing;
 // The scheduling perturbation it drives exists in debug builds only.
+mod build_classify;
+mod clojure_fallback;
 #[cfg(debug_assertions)]
 mod schedule_stress;
 mod sci_cljc_accepted_probe;
@@ -213,6 +250,8 @@ mod sorted_collections;
 mod sorted_contracts;
 mod source_loading;
 mod source_metadata;
+mod standard_namespaces;
+mod standard_namespaces_differential;
 mod state;
 mod string_fixtures;
 mod string_join;
@@ -223,13 +262,17 @@ mod test_metadata;
 mod transducer_contracts;
 mod transducers;
 mod transients;
+mod two_file_release;
 mod type_inference;
 mod types;
 mod unscoped_core_macros;
 mod utilities_bodies;
 mod utilities_completion;
 mod utility_macros;
+mod var_lazy_apply;
+mod var_metafn_21_args;
 mod var_test_metadata;
+mod variadic_ifn_apply_receiver;
 mod warnings;
 mod watch_keys;
 mod worker_isolates;

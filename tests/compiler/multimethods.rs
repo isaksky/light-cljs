@@ -1,39 +1,33 @@
 //! Canonical hierarchy/multimethod behavior and phase-owned declaration demand.
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
-use light_cljs::{
-    EvalOptions, EvalSession, MacroHost, analyze_with_macros, emitter::emit_js_unit, parse,
-};
-use std::process::Command;
+use super::optimization::execute;
+#[cfg(light_v8)]
+use light_cljs::EvalOptions;
+#[cfg(light_v8)]
+use light_cljs::EvalSession;
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
+use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
 
 fn both(source: &str, expected: &str) {
     let mut host = MacroHost::new();
     let p = analyze_with_macros(source, &parse(source).unwrap(), &mut host).unwrap();
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
             evaluator.print(evaluator.evaluate(&p).unwrap()).unwrap(),
             expected,
-            "QuickJS: {source}"
+            "embedded engine: {source}"
         );
     }
     let script = format!(
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap().trim(),
-        expected,
-        "Node: {source}"
-    );
+    assert_eq!(execute(&script).trim(), expected, "Node: {source}");
 }
+#[cfg(light_v8)]
 fn printed(s: &mut EvalSession, source: &str) -> String {
     let value = s.eval_string(source).unwrap().value;
     let result = s.print(value).unwrap();
@@ -195,8 +189,7 @@ fn macro_method_replacements_follow_declaration_frontiers() {
     );
 }
 
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 #[test]
 fn sessions_and_dynamic_hierarchy_roots_invalidate_independently() {
     let mut first = EvalSession::new(EvalOptions::default()).unwrap();
@@ -343,7 +336,7 @@ fn public_api_arities_execute_in_macro_phase() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

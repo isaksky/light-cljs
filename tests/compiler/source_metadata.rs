@@ -1,16 +1,16 @@
 //! Definition provenance is independent of user metadata and execution engine.
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
+#[cfg(light_v8)]
+use light_cljs::source_provider::SourceInput;
+#[cfg(light_v8)]
+use light_cljs::{EvalOptions, EvalSession};
 use light_cljs::{
-    EvalOptions, EvalSession, MacroHost, analyze_with_macros,
-    emitter::emit_js_unit,
-    evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE},
-    parse,
-    source_provider::SourceInput,
+    MacroHost, analyze_with_macros, emitter::emit_js_unit, evaluator::RUNTIME_SOURCE, parse,
 };
-use std::process::Command;
 fn both(source: &str, host: &mut MacroHost, expected: &str) {
     let p = analyze_with_macros(source, &parse(source).unwrap(), host).unwrap();
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(e.print(e.evaluate(&p).unwrap()).unwrap(), expected);
@@ -19,13 +19,7 @@ fn both(source: &str, host: &mut MacroHost, expected: &str) {
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &js]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), expected);
+    assert_eq!(super::optimization::execute(&js).trim(), expected);
 }
 #[test]
 fn reserved_metadata_and_macro_definitions_keep_source_sites_in_both_engines() {
@@ -57,8 +51,7 @@ fn reserved_metadata_and_macro_definitions_keep_source_sites_in_both_engines() {
         "[\"cljs.user\" 2]",
     );
 }
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 #[test]
 fn incremental_files_errors_and_fresh_sessions_preserve_source_identity() {
     let mut session = EvalSession::new(EvalOptions::default()).unwrap();
@@ -114,17 +107,14 @@ fn ordinary_namespace_files_and_macro_generated_definitions_keep_paths() {
     let root =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/source-metadata");
     let js = light_cljs::compile_namespace("metadata.main", std::slice::from_ref(&root)).unwrap();
+    #[cfg(light_v8)]
     let expected = "true";
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(e.print(e.evaluate_js(&js).unwrap()).unwrap(), expected);
     }
-    let out = Command::new("node")
-        .args(["-e", &format!("console.log({js});")])
-        .output()
-        .unwrap();
+    let out = crate::node::eval(&format!("console.log({js});")).unwrap();
     assert!(
         out.status.success(),
         "{}",

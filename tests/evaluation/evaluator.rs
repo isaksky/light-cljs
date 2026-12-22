@@ -5,7 +5,7 @@ use light_cljs::{
     parse,
 };
 use std::{
-    process::Command,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -15,8 +15,21 @@ fn program(source: &str) -> light_cljs::Program {
 
 const COLLECTION_SOURCE: &str = "[{:a 1} #{2 3} (apply (fn [a b] (+ a b)) [4 5])]";
 
+/// The maps' keyed slots (light-cljs-1012), which the compile-time
+/// protocol lookup calls directly, answer every map of their class, a public
+/// constructor's included (tests/compiler/builtin_types.rs has the same).
+const MAP_SLOTS_SOURCE: &str = "(let [pub (cljs.core/PersistentArrayMap. nil 2 (array :a 1 :b 2) nil)
+      big (cljs.core/PersistentArrayMap. nil 8 (array :a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8) nil)
+      h (hash-map :a 1 :b 2) s (sorted-map :b 2 :a 1) m (with-meta {:x 1} {:m 1})]
+  [(-count pub) (-lookup pub :a) (-lookup pub :z :none) (-contains-key? pub :b) (-assoc pub :c 3) (-dissoc pub :a)
+   (count (-assoc big :i 9)) (map? (-assoc big :i 9)) (-count h) (-dissoc h :a) (-lookup (-assoc h :c 3) :c) (-count (-conj h [:d 4]))
+   (-lookup s :a) (-assoc s :c 3) (-count s) (count pub) (get pub :b) (contains? pub :z) (assoc pub :c 3) (dissoc pub :b)
+   (conj s [:c 3]) (meta (assoc m :y 2)) (meta (dissoc m :x)) (dissoc {:a 1 :b 2 :c 3} :b) (dissoc {:a 1} :a) (dissoc {:a 1} :z)
+   (get (dissoc (zipmap (range 20) (range 20)) 3) 4) (count (dissoc (zipmap (range 20) (range 20)) 3 4)) (contains? {nil 1} nil)
+   (get (assoc {:a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8} :i 9) :i) (persistent! (assoc! (transient {:a 1}) :b 2))])";
+
 #[test]
-fn compiler_units_execute_with_identical_expected_results_in_quickjs_and_node() {
+fn compiler_units_execute_with_identical_expected_results_in_embedded_engine_and_node() {
     let cases = [
         ("(+ 20 22)", "42"),
         (COLLECTION_SOURCE, "[{:a 1} #{3 2} 9]"),
@@ -36,18 +49,22 @@ fn compiler_units_execute_with_identical_expected_results_in_quickjs_and_node() 
             "[9 \"HI\" true 7 1]",
         ),
         ("(if false (js/process.exit 1) 42)", "42"),
+        (
+            MAP_SLOTS_SOURCE,
+            "[2 1 :none true {:a 1, :b 2, :c 3} {:b 2} 9 true 2 {:b 2} 3 3 1 {:a 1, :b 2, :c 3} 2 2 2 false {:a 1, :b 2, :c 3} {:a 1} {:a 1, :b 2, :c 3} {:m 1} {:m 1} {:a 1, :c 3} {} {:a 1} 4 18 true 9 {:a 1, :b 2}]",
+        ),
     ];
     let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
     for (source, expected) in cases {
         let p = program(source);
         let id = evaluator.evaluate(&p).unwrap();
-        assert_eq!(evaluator.print(id).unwrap(), expected, "QuickJS: {source}");
+        assert_eq!(evaluator.print(id).unwrap(), expected, "embedded: {source}");
         let script = format!(
             "const rt = {}; console.log(rt.core.prStr(({})(rt)));",
             light_cljs::evaluator::RUNTIME_SOURCE,
             emit_js_unit(&p)
         );
-        let out = Command::new("node").args(["-e", &script]).output().unwrap();
+        let out = crate::node::eval(&script).unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -75,14 +92,14 @@ fn complete_collection_fixture_preserves_typed_values_and_printing_in_both_engin
         ))
         .unwrap();
     let observation = evaluator.call(observe, &[value]).unwrap();
-    assert_eq!(evaluator.string(observation).unwrap(), expected, "QuickJS");
+    assert_eq!(evaluator.string(observation).unwrap(), expected, "embedded");
     let script = format!(
         "const rt = {}; console.log(({})(rt.inspect, rt.core.prStr, ({})(rt)));",
         light_cljs::evaluator::RUNTIME_SOURCE,
         observer,
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
+    let out = crate::node::eval(&script).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -94,6 +111,39 @@ fn complete_collection_fixture_preserves_typed_values_and_printing_in_both_engin
         "Node"
     );
 }
+/// The compile-time runtime's `inspect` tells a vector by its compile-time
+/// stamp before it reads the keyed kind (docs/value-layout.md, section 4;
+/// light-cljs-1009): inspecting a host Proxy runs none of its traps, and a
+/// vector, which the runtime's constructor stamped, still inspects and
+/// prints.
+#[test]
+fn compile_time_inspect_tests_the_stamp_before_the_keyed_kind() {
+    let probe = "(rt => { const reads = []; \
+        const proxy = new Proxy({}, {get(target, key, receiver) { reads.push(String(key)); return Reflect.get(target, key, receiver); }}); \
+        const shape = rt.inspect(proxy); \
+        const vector = rt.vectorFromArray([1, 2]); \
+        return JSON.stringify([shape, reads, rt.inspect(vector), rt.core.prStr(vector)]); })";
+    let expected = r#"[null,[],{"kind":"vector","items":[1,2]},"[1 2]"]"#;
+    let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+    let observation = evaluator.evaluate_js(&format!("({probe})(rt)")).unwrap();
+    assert_eq!(evaluator.string(observation).unwrap(), expected, "embedded");
+    let script = format!(
+        "const rt = {}; console.log(({probe})(rt));",
+        light_cljs::evaluator::RUNTIME_SOURCE
+    );
+    let out = crate::node::eval(&script).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        expected,
+        "Node"
+    );
+}
+
 #[test]
 fn units_share_brands_and_functions_but_sessions_reject_foreign_ids() {
     let a = Evaluator::new(EvaluatorOptions::default()).unwrap();
@@ -129,15 +179,16 @@ fn javascript_capabilities_are_explicit_and_demanded() {
 #[test]
 fn terminal_controls_survive_catch_and_fresh_host_sessions_recover() {
     let mut host = MacroHost::new();
-    host.evaluator_options.poll_budget = 1_000;
+    host.evaluator_options.timeout = std::time::Duration::from_millis(1500);
     let e = host.new_evaluator().unwrap();
     assert!(
         e.evaluate_js("(()=>{try { while(true) {} } catch(e) {} return 42;})()")
             .unwrap_err()
             .0
-            .contains("budget")
+            .contains("deadline exceeded")
     );
     assert!(e.evaluate_js("42").is_err());
+    host.evaluator_options = Default::default();
     let fresh = host.new_evaluator().unwrap();
     assert_eq!(
         fresh.number(fresh.evaluate_js("42").unwrap()).unwrap(),
@@ -174,8 +225,9 @@ fn deadline_allocation_and_panics_produce_owned_failures() {
     .unwrap();
     std::thread::sleep(Duration::from_millis(110));
     assert!(e.evaluate_js("42").unwrap_err().0.contains("deadline"));
+    // V8 can start in 16 MiB. The million objects below exceed that limit.
     let e = Evaluator::new(EvaluatorOptions {
-        memory_limit: 5 * 1024 * 1024,
+        memory_limit: 16 << 20,
         ..Default::default()
     })
     .unwrap();
@@ -189,28 +241,44 @@ fn deadline_allocation_and_panics_produce_owned_failures() {
     );
 }
 #[test]
-fn clean_sessions_drop_cycles_callbacks_and_mutable_roots() {
+fn fresh_host_heaps_drop_cycles_callbacks_and_mutable_roots() {
     let host = MacroHost::new();
-    let mut baseline = None;
+    let mut previous_root = None;
     for _ in 0..30 {
         let e = host.new_evaluator().unwrap();
-        let bytes = e.memory_usage_bytes();
-        if let Some(baseline) = baseline {
-            assert_eq!(bytes, baseline);
-        } else {
-            baseline = Some(bytes);
+        assert_eq!(e.value_roots().unwrap(), 0);
+        if let Some(root) = previous_root {
+            assert!(
+                e.print(root)
+                    .unwrap_err()
+                    .0
+                    .contains("another JavaScript session")
+            );
         }
-        e.install_callback("echo", |_, text| Ok(text)).unwrap();
+        let clean = e
+            .evaluate_js("typeof echo === 'undefined' && typeof counter === 'undefined'")
+            .unwrap();
+        assert_eq!(e.print(clean).unwrap(), "true");
+        e.release(clean).unwrap();
+
+        let callback = Rc::new(String::from("echo:"));
+        let weak = Rc::downgrade(&callback);
+        e.install_callback("echo", move |_, text| Ok(format!("{callback}{text}")))
+            .unwrap();
         assert_eq!(
-            e.number(
-                e.evaluate_js("globalThis.counter = (globalThis.counter || 0) + 1")
-                    .unwrap()
-            )
-            .unwrap(),
+            e.number(e.evaluate_js("globalThis.counter = 1").unwrap())
+                .unwrap(),
             1.0
         );
-        e.evaluate_js("(()=>{const o={callback:echo};o.self=o;return o})()")
-            .unwrap();
+        previous_root = Some(
+            e.evaluate_js("(()=>{const o={callback:echo};o.self=o;return o})()")
+                .unwrap(),
+        );
+        let echoed = e.evaluate_js("echo('ok')").unwrap();
+        assert_eq!(e.string(echoed).unwrap(), "echo:ok");
+        assert!(weak.upgrade().is_some());
+        drop(e);
+        assert!(weak.upgrade().is_none());
     }
 }
 #[test]
@@ -303,7 +371,7 @@ fn wide_radix_literals_round_once_in_applications_and_macro_arguments() {
                 emit_js_unit(&p),
                 light_cljs::evaluator::RUNTIME_SOURCE
             );
-            let out = Command::new("node").args(["-e", &script]).output().unwrap();
+            let out = crate::node::eval(&script).unwrap();
             assert!(
                 out.status.success(),
                 "{}",
@@ -319,7 +387,7 @@ fn wide_radix_literals_round_once_in_applications_and_macro_arguments() {
 }
 
 #[test]
-fn quoted_javascript_macro_literals_execute_in_fresh_quickjs_and_node_heaps() {
+fn quoted_javascript_macro_literals_execute_in_fresh_embedded_and_node_heaps() {
     let cases = [
         ("(defmacro m [] '#js []) (alength (m))", "0"),
         // Keep the original failure path through the generated let binding.
@@ -354,14 +422,14 @@ fn quoted_javascript_macro_literals_execute_in_fresh_quickjs_and_node_heaps() {
             assert_eq!(
                 evaluator.print(evaluator.evaluate(&p).unwrap()).unwrap(),
                 expected,
-                "QuickJS: {source}"
+                "embedded: {source}"
             );
             let script = format!(
                 "const rt = {}; console.log(rt.core.prStr(({})(rt)));",
                 light_cljs::evaluator::RUNTIME_SOURCE,
                 emit_js_unit(&p)
             );
-            let out = Command::new("node").args(["-e", &script]).output().unwrap();
+            let out = crate::node::eval(&script).unwrap();
             assert!(
                 out.status.success(),
                 "{}",
@@ -374,21 +442,4 @@ fn quoted_javascript_macro_literals_execute_in_fresh_quickjs_and_node_heaps() {
             );
         }
     }
-}
-#[test]
-fn quickjs_sessions_keep_payload_stores_in_weak_maps() {
-    // The evaluator states that a WeakMap entry costs its QuickJS less than a
-    // private field, so the session's runtime stores a `reduced` marker's
-    // payload with one entry, where Node's runtime writes none (light-cljs-292).
-    let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
-    let writes = e
-        .evaluate_unit(
-            "rt => { const set = WeakMap.prototype.set; let writes = 0; \
-             WeakMap.prototype.set = function (...args) { writes++; return set.apply(this, args); }; \
-             let marker; try { marker = rt.core.reduced(42); } finally { WeakMap.prototype.set = set; } \
-             return rt.core.isReduced(marker) && rt.core.deref(marker) === 42 \
-               && globalThis.lightCljsWeakMapStores === true ? writes : -1; }",
-        )
-        .unwrap();
-    assert_eq!(e.number(writes).unwrap(), 1.0);
 }

@@ -19,7 +19,7 @@ subprocess.run(["cargo", "build", "--locked", "--quiet"], cwd=ROOT, check=True, 
 binary = ROOT / "target/debug/light-cljs"
 fixture = ROOT / "tests/fixtures/namespaces/integrated"
 javascript = subprocess.check_output(
-    [str(binary), "--compile", "--no-cache", "--entry", "integrated.main", "--source-root", str(fixture)],
+    [str(binary), "compile", "--no-cache", "--entry", "integrated.main", "--source-paths", str(fixture)],
     cwd=ROOT, timeout=30)
 marker = b" = // Original bounded runtime"
 assert javascript.count(marker) == 1, "namespace program must embed exactly one runtime"
@@ -60,7 +60,7 @@ runtime = b"".join(line for line in (ROOT / "src/js_runtime.js").read_bytes().sp
                    if not line.lstrip().startswith(b"//@"))
 small_programs = []
 for label, source, expected_value in [("primitive", "42", 42), ("core-call", "(+ 1 2)", 3)]:
-    emitted = subprocess.check_output([str(binary), "--compile", "--text", source], cwd=ROOT, timeout=30)
+    emitted = subprocess.check_output([str(binary), "debug", "compile", "-e", source], cwd=ROOT, timeout=30)
     small_path = args.output / (label + ".js")
     small_path.write_bytes(emitted)
     observed = subprocess.check_output(

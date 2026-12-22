@@ -1,0 +1,68 @@
+<p>Most changes to an existing project concern code that runs during compilation. light-cljs runs your macros as JavaScript, reads source libraries without a JVM, and omits the Google Closure Library.</p>
+
+<section id="macros">
+  <h2>Macros run as JavaScript</h2>
+  <p>The JVM ClojureScript compiler can load a macro from <code>.clj</code> and call Java while it expands. light-cljs compiles your macro to JavaScript and runs it in V8. The playground uses the browser's JavaScript engine.</p>
+  <p>A macro can live beside its callers in a <code>.cljs</code> file. Another namespace imports it with <code>:require</code>. The compiler rejects <code>:require-macros</code> and never reads <code>.clj</code> files.</p>
+  <pre class="cljs" data-file="src/demo/core.cljs">(ns demo.core)
+
+(defmacro unless [test body]
+	`(if ~test nil ~body))
+
+(unless false (js/console.log "ran"))</pre>
+  <p>Java classes and JVM file APIs are unavailable during expansion. A macro can read a text resource with <a href="libraries/#build"><code>light.build/resource</code></a>. The compiler tracks that file as a build input.</p>
+</section>
+
+<section id="files">
+  <h2>Which file defines a namespace?</h2>
+  <p>For <code>app.clock</code>, the compiler checks every source directory for <code>app/clock.lcljs</code> before it looks for <code>app/clock.cljs</code>. A matching <code>.cljc</code> file has a separate role.</p>
+  <table>
+    <thead><tr><th>Available files</th><th>What light-cljs loads</th></tr></thead>
+    <tbody>
+      <tr><td>Only <code>clock.cljc</code></td><td>The whole namespace.</td></tr>
+      <tr><td><code>clock.cljs</code> and <code>clock.lcljs</code></td><td>Only <code>clock.lcljs</code>.</td></tr>
+      <tr><td><code>clock.cljc</code> and either runtime file</td><td>The compile-time definitions in <code>clock.cljc</code> first, then the runtime file.</td></tr>
+      <tr><td>Two different files with the winning extension</td><td>An ambiguity error that names both paths.</td></tr>
+    </tbody>
+  </table>
+  <p>The last rule differs from classpath lookup, where the first match wins. Moving a directory earlier in <code>:source-paths</code> cannot resolve a tie.</p>
+</section>
+
+<section id="conditionals">
+  <h2>Reader conditionals</h2>
+  <p>In <code>.cljc</code> and <code>.lcljs</code> files, the first matching branch wins. light-cljs recognizes <code>:lcljs</code>, <code>:cljs</code>, and <code>:default</code>. A <code>.cljs</code> file cannot contain reader conditionals.</p>
+  <pre class="cljs">#?(:lcljs "light-cljs" :cljs "ClojureScript")
+#?(:cljs "ClojureScript" :lcljs "light-cljs")</pre>
+  <p>The first form returns <code>"light-cljs"</code>. The second returns <code>"ClojureScript"</code> on both compilers. With <code>--warnings</code>, light-cljs reports the unreachable <code>:lcljs</code> branch.</p>
+</section>
+
+<section id="libraries">
+  <h2>Libraries and JavaScript packages</h2>
+  <p>A JAR can supply <a href="dependencies/">source files through deps.edn</a>. The compiler ignores JVM bytecode. A successful download says nothing about whether a library's macros can run.</p>
+  <p>The <a href="libraries/">bundled namespaces</a> include <code>clojure.string</code> and <code>cljs.test</code>. The compiler supplies no <code>goog.*</code> namespaces. A call to <code>goog.string/format</code>, for example, needs a <a href="porting/#replace">replacement</a>.</p>
+  <p>A string such as <code>["react" :as react]</code> names a JavaScript package. Node.js or a bundler resolves the package. Browser projects can <a href="packages/">run esbuild as part of the build</a>.</p>
+</section>
+
+<section id="values">
+  <h2>Results that can change</h2>
+  <p>Direct comparisons in light-cljs evaluate each argument once, in order. The JVM ClojureScript compiler can skip a later operand if an earlier comparison fails.</p>
+  <pre class="cljs" data-result="[false 1]">(let [calls (atom 0)]
+	[(&lt; 3 2 (swap! calls inc)) @calls])</pre>
+  <p>light-cljs returns <code>[false 1]</code>. ClojureScript 1.12.134 returns <code>[false 0]</code>. Binding the result of <code>swap!</code> before the comparison makes the effect explicit on both compilers.</p>
+  <p>When the match is a string, <code>clojure.string/replace</code> in light-cljs treats the replacement as literal text.</p>
+  <pre class="cljs" data-result="&quot;$&amp;!&quot;">(require '[clojure.string :as s])
+(s/replace "cat" "cat" "$&amp;!")</pre>
+  <p>light-cljs returns <code>"$&amp;!"</code>. ClojureScript 1.12.134 passes the replacement to JavaScript, where <code>$&amp;</code> means the matched text. The result is <code>"cat!"</code>.</p>
+</section>
+
+<section id="numbers">
+  <h2>Numbers inside macros</h2>
+  <p>Both compilers use JavaScript numbers at runtime. The difference matters when a macro computes a value. A JVM macro can use exact integers and ratios. A light-cljs macro uses JavaScript numbers even for literals with an <code>N</code> or <code>M</code> suffix.</p>
+  <p>For example, <code>9007199254740993N</code> rounds to <code>9007199254740992</code>. The reader accepts <code>4/2</code> as <code>2</code> and rejects <code>1/3</code>. The expression <code>(/ 1 3)</code> gives a floating-point approximation.</p>
+</section>
+
+<section id="builds">
+  <h2>Moving a shadow-cljs build</h2>
+  <p>The <a href="configuration/">light-cljs.edn file</a> shares key names with shadow-cljs. An application uses <code>:target :esm</code> and one startup module. Calls to <code>light.lazy/loadable</code> determine where a release splits into chunks.</p>
+  <p>The <code>:advanced</code> setting runs the light-cljs optimizer. It removes unused definitions and parts of the runtime. It does not invoke the Closure Compiler. The <a href="https://github.com/isaksky/light-cljs/blob/master/docs/compiler.md">compiler reference</a> covers individual forms and runtime behavior.</p>
+</section>

@@ -1,5 +1,7 @@
 //! Complete receiver dispatch contracts; no native-function -invoke controls.
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -72,15 +74,14 @@ fn execute(identity: &str) {
                     .unwrap_or_else(|error| {
                         panic!("{identity} macro={macro_phase} reuse={reuse}: {error}")
                     });
-            // The Pants build embeds no QuickJS to run this half of the check.
-            #[cfg(feature = "quickjs")]
+            #[cfg(light_v8)]
             let actual = {
                 let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
                 let actual = evaluator
                     .string(evaluator.evaluate(&program).unwrap())
                     .unwrap();
                 println!(
-                    "ifn-observation\t{identity}\tmacro={macro_phase}\treuse={reuse}\tQuickJS\t{actual}"
+                    "ifn-observation\t{identity}\tmacro={macro_phase}\treuse={reuse}\tembedded engine\t{actual}"
                 );
                 actual
             };
@@ -92,7 +93,7 @@ fn execute(identity: &str) {
                 "ifn-observation\t{identity}\tmacro={macro_phase}\treuse={reuse}\tNode\t{actual_node}"
             );
             // Node's run above throws unless the value equals the expected literal.
-            #[cfg(feature = "quickjs")]
+            #[cfg(light_v8)]
             assert_eq!(
                 actual_node, actual,
                 "{identity} macro={macro_phase} reuse={reuse}"

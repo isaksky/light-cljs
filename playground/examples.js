@@ -4,10 +4,11 @@
 //
 // The small examples show one feature each, log through js/console.log and
 // end in a number or string, so that the emitted JavaScript holds little
-// beyond the feature; only "Printing" and the calculator call
-// (enable-console-print!). At --optimize advanced a program that never prints
-// embeds no printer, so a collection as its final value has no toString and
-// the page shows [object Object]; check.mjs allows that at advanced only.
+// beyond the feature; only "Printing", "Unit tests", "Pretty printing",
+// "Standard libraries" and the calculator call (enable-console-print!). At
+// --optimize advanced a program that never prints embeds no printer, so a
+// collection as its final value has no toString and the page shows
+// [object Object]; check.mjs allows that at advanced only.
 
 export const EXAMPLES = [
   {
@@ -25,7 +26,7 @@ export const EXAMPLES = [
 
 (js/console.log (greet "world"))
 
-;; The entry namespace's last form is the program's value.
+;; The playground displays the last expression's value.
 (greet "playground")
 `,
       },
@@ -55,6 +56,40 @@ export const EXAMPLES = [
 
 ;; The last form's value is the program's value, here the macro's body.
 (unless (> 1 2) "the body ran")
+`,
+      },
+    ],
+  },
+  {
+    id: "portable",
+    title: "Portable :lcljs branch",
+    entry: "feature.portable",
+    expect: "[light-cljs] 09:05",
+    files: [
+      {
+        path: "feature/portable.cljc",
+        source: `(ns feature.portable)
+
+;; In .cljc (and .lcljs) files, reader conditionals select the first
+;; matching branch in source order from :lcljs, :cljs, and :default.
+;; Place :lcljs before :cljs to give light-cljs a JS-native branch.
+#?(:clj
+   (defmacro labeled [tag expr]
+     \`(str "[" ~tag "] " ~expr))
+   :lcljs
+   (defmacro labeled [tag expr]
+     \`(str "[" ~tag "] " ~expr)))
+
+(defn pad2 [n]
+  #?(:clj (format "%02d" n)
+     :lcljs (.padStart (str n) 2 "0")
+     :cljs (if (< n 10) (str "0" n) (str n))))
+
+(def dialect #?(:clj "jvm" :lcljs "light-cljs" :cljs "cljs"))
+(def stamp (labeled dialect (str (pad2 9) ":" (pad2 5))))
+(js/console.log stamp)
+
+stamp
 `,
       },
     ],
@@ -246,6 +281,123 @@ data
     (if (> i n)
       total
       (recur (inc i) (+ total (square i))))))
+`,
+      },
+    ],
+  },
+  {
+    id: "testing",
+    title: "Unit tests with clojure.test",
+    entry: "demo.test",
+    expect: "2 tests, 5 passed, 0 failed",
+    files: [
+      {
+        path: "demo/test.cljs",
+        source: `(ns demo.test
+  (:require [clojure.test :as t :refer [deftest is testing are]]))
+
+;; The bundled cljs.test (also required as clojure.test) reports with
+;; println, so it needs a print function.
+(enable-console-print!)
+
+(deftest arithmetic
+  (testing "addition"
+    (is (= 4 (+ 2 2)))
+    (are [x y] (= x y)
+      2 (+ 1 1)
+      6 (* 2 3))))
+
+(deftest strings
+  (is (= "ab" (str "a" "b")))
+  (is (thrown? js/Error (throw (js/Error. "boom")))))
+
+;; A report method sees the summary when the run ends.
+(def summary (atom nil))
+(defmethod t/report [::t/default :end-run-tests] [m]
+  (reset! summary m))
+
+(t/run-tests)
+
+(let [{:keys [test pass fail error]} @summary]
+  (str test " tests, " pass " passed, " (+ fail error) " failed"))
+`,
+      },
+    ],
+  },
+  {
+    id: "pprint",
+    title: "Pretty printing with cljs.pprint",
+    entry: "demo.pprint",
+    expect: "light-cljs is third (XIV)",
+    files: [
+      {
+        path: "demo/pprint.cljs",
+        source: `(ns demo.pprint
+  (:require [cljs.pprint :as pp :refer [pprint cl-format print-table with-pprint-dispatch]]))
+
+;; The bundled cljs.pprint (also required as clojure.pprint) prints via
+;; *print-fn*, so enable console printing for pprint and print-table.
+(enable-console-print!)
+
+(binding [pp/*print-right-margin* 36]
+  (pprint {:compiler "light-cljs"
+           :levels [:none :prepare :advanced]
+           :counts (vec (range 12))}))
+
+(print-table [:name :kind]
+             [{:name "pprint" :kind :data}
+              {:name "cl-format" :kind :format}
+              {:name "code-dispatch" :kind :code}])
+
+(with-pprint-dispatch pp/code-dispatch
+  (pprint '(defn greet [who]
+             (let [msg (str "Hello, " who)]
+               (if (seq who) msg "Hello!")))))
+
+(cl-format nil "~a is ~:r (~@r)" "light-cljs" 3 14)
+`,
+      },
+    ],
+  },
+  {
+    id: "standard-libraries",
+    title: "Standard libraries: data, zip, and math",
+    entry: "demo.stdlib",
+    expect: "after=[1 [20 3] 4] diff=[{:b 2} {:b 3} {:a 1}] hypot=5 floor-div=3",
+    files: [
+      {
+        path: "demo/stdlib.cljs",
+        source: `(ns demo.stdlib
+  (:require [clojure.data :as data]
+            [clojure.zip :as zip]
+            [clojure.math :as math]))
+
+;; Bundled standard libraries work with no extra configuration: clojure.data,
+;; clojure.zip, and clojure.math (which falls back to bundled cljs.math).
+(enable-console-print!)
+
+(def before [1 [2 3] 4])
+
+(def after
+  (-> (zip/vector-zip before)
+      zip/down
+      zip/right
+      zip/down
+      (zip/edit * 10)
+      zip/root))
+
+(let [[only-before only-after both] (data/diff before after)
+      [only-a only-b same] (data/diff {:a 1 :b 2} {:a 1 :b 3})
+      dist (math/hypot 3 4)
+      q (math/floor-div 7 2)]
+  (println "edited tree:" after)
+  (println "tree diff:  " [only-before only-after both])
+  (println "map diff:   " [only-a only-b same])
+  (println "math:       " {:hypot dist :floor-div q :sqrt (math/sqrt 16)})
+  (str "after=" (pr-str after)
+       " diff=" (pr-str [only-a only-b same])
+       " hypot=" dist
+       " floor-div=" q))
 `,
       },
     ],

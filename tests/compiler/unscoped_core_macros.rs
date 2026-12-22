@@ -1,8 +1,5 @@
-//! Core macro calls analyzed outside every scope of generated names (a single
-//! source, `light-cljs --compile FILE`) expand on the Pants build as they do in
-//! the V8 build, and calls their definitions reject fail with the definitions'
-//! diagnostics (light-cljs-611). The expectations are the V8 build's: there
-//! the definitions run in the engine, on the Pants build natively.
+//! Core macros outside a generated-name scope use the engine's definitions
+//! and report their diagnostics (light-cljs-611).
 use super::optimization::execute;
 use light_cljs::{MacroHost, analyze_with_macros, compile_with_macros, parse};
 
@@ -78,16 +75,12 @@ fn valid_declined_core_calls_expand_like_v8() {
 }
 
 /// A `doseq` of nine bindings, past the native expander's name budget,
-/// expands as the V8 build's engine expands it where the limits leave room
-/// for its expansion, and fails as the engine's conversion of that
-/// expansion fails at the default node limit (light-cljs-620).
+/// expands as the V8 build's engine expands it (light-cljs-620).
 #[test]
-fn declined_doseq_expands_with_raised_node_limit() {
+fn declined_doseq_expands_in_the_engine() {
     let source =
         "(doseq [a [0 1] b [0] c [0] d [0] e [0] f [0] g [0] h [0] i [2 3]] (js/console.log a i))";
     let mut host = MacroHost::new();
-    host.limits.generated_nodes = 10_000_000;
-    host.limits.expansions = 100_000;
     let js = compile_with_macros(source, &mut host).unwrap_or_else(|error| panic!("{error}"));
     // Too long for a command line.
     let root = crate::temp_dir::TempDir::new("declined-doseq");
@@ -103,14 +96,6 @@ fn declined_doseq_expands_with_raised_node_limit() {
         String::from_utf8_lossy(&ran.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "0 2\n0 3\n1 2\n1 3\n");
-    let error = analyze_with_macros(source, &parse(source).unwrap(), &mut MacroHost::new())
-        .unwrap_err()
-        .to_string();
-    let path = "$[2][3][2][3][2][2][2][2][2][3][2][3][2][2][3][2][3][2][2][2][2][2][3][2][3][2][2][2][2][2][2][3]";
-    let expected = format!(
-        "macro cljs.core/doseq: Error: Unsupported macro result lazy realization failure at {path}; definition compiler_sequence_macros.cljs:63:1"
-    );
-    assert!(without_stack(&error).contains(&expected), "{error}");
 }
 
 /// A regular expression of such a `doseq` that does not compile fails as
@@ -236,26 +221,12 @@ fn declined_doseq_rejects_invalid_regex_before_conversion_limits() {
         }),
     ) {
         let source = format!("(doseq [{bindings}] #\"{regex}\")");
-        for raised in [false, true] {
-            let mut host = MacroHost::new();
-            if raised {
-                host.limits.generated_nodes = 10_000_000;
-                host.limits.expansions = 100_000;
-            }
-            let failure = analyze_with_macros(&source, &parse(&source).unwrap(), &mut host)
-                .unwrap_err()
-                .to_string();
-            let expected = format!("macro cljs.core/doseq: SyntaxError: {error}; definition");
-            // The QuickJS reference words the reason in its own way, in
-            // its `RegExp` constructor all the same.
-            let found = if cfg!(all(light_quickjs, not(light_v8))) {
-                failure.contains("macro cljs.core/doseq: ") && failure.contains("at RegExp")
-            } else {
-                without_stack(&failure).contains(&expected)
-            };
-            if !found {
-                failures.push(format!("{source} raised {raised}: {failure}"));
-            }
+        let failure = analyze_with_macros(&source, &parse(&source).unwrap(), &mut MacroHost::new())
+            .unwrap_err()
+            .to_string();
+        let expected = format!("macro cljs.core/doseq: SyntaxError: {error}; definition");
+        if !without_stack(&failure).contains(&expected) {
+            failures.push(format!("{source}: {failure}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -273,14 +244,7 @@ fn declined_doseq_preserves_surrogate_regex_ranges() {
         r#"(defmacro wide [] (list 'doseq '{bindings} (list 'js/console.log (list '.test (js/RegExp. "^[\uD800-\uE000]$") "\uDBFF") (list '.test #"(?u)^[😀-😂]$" "😁") 'i)))
         (wide)"#
     );
-    // The QuickJS reference's own decoding refuses the lone surrogate's
-    // range ("invalid class range").
-    if cfg!(all(light_quickjs, not(light_v8))) {
-        return;
-    }
     let mut host = MacroHost::new();
-    host.limits.generated_nodes = 10_000_000;
-    host.limits.expansions = 100_000;
     let js = compile_with_macros(&source, &mut host).unwrap_or_else(|error| panic!("{error}"));
     let root = crate::temp_dir::TempDir::new("surrogate-regex");
     let file = root.join("main.js");
@@ -309,43 +273,6 @@ fn declined_doseq_preserves_surrogate_regex_ranges() {
         ),
         "{error}"
     );
-}
-
-/// The engine's snapshot of a call charges a map's keys it finds equal
-/// (`0` and `-0.0`) as one entry, and the Pants build's emulation of it
-/// refuses the call where the engine does (light-cljs-620).
-#[test]
-fn snapshots_of_calls_merge_keys_the_engine_finds_equal() {
-    let source = "(if-not 1 2 3 4 {-0.0 1 0 2})";
-    // From a limit of 16 the V8 build also converts the environment, which
-    // it then refuses.
-    for (limit, expected) in [
-        (10, "compiler input conversion limit"),
-        (11, "Error: Unsupported macro result sequence limit at $"),
-        (12, "Error: Unsupported macro result node limit at $[5]"),
-        (
-            13,
-            "Error: Unsupported macro result node limit at $[5].key[0]",
-        ),
-        (
-            14,
-            "Error: Unsupported macro result node limit at $[5].value[0]",
-        ),
-        (15, "Error: Unsupported macro result sequence limit at $"),
-    ] {
-        let mut host = MacroHost::new();
-        host.limits.generated_nodes = limit;
-        let error = analyze_with_macros(source, &parse(source).unwrap(), &mut host)
-            .unwrap_err()
-            .to_string();
-        // The QuickJS reference names its conversion between the two.
-        let error = without_stack(&error);
-        assert!(
-            error.contains("macro cljs.core/if-not: ")
-                && error.contains(&format!("{expected}; definition")),
-            "{limit}: {error}"
-        );
-    }
 }
 
 /// `simple-benchmark` prints its bindings and expression as the engine
@@ -416,7 +343,7 @@ fn cached_core_definitions_keep_rejection_checks() {
     }
 }
 
-/// `light-cljs --compile FILE` with core macros and no namespace.
+/// `light-cljs compile FILE` with core macros and no namespace.
 #[test]
 fn compile_file_expands_core_macros_outside_a_namespace() {
     let root = crate::temp_dir::TempDir::new("unscoped-core-macros");
@@ -427,7 +354,7 @@ fn compile_file_expands_core_macros_outside_a_namespace() {
     )
     .unwrap();
     let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .arg("--compile")
+        .args(["debug", "compile"])
         .arg(&file)
         .output()
         .unwrap();
@@ -456,7 +383,7 @@ fn rejected_core_macro_calls_report_the_definitions_errors() {
         ("(if-let [a 1])", "if-let: Error: Unsupported macro result undefined at $[2][2][2]; definition compiler_core_macros.cljs:49:1".into()),
         ("(if-not 1 2 3 4)", "if-not: Error: Invalid arity: 6; definition compiler_core_macros.cljs:24:1".into()),
         ("(memfn)", "memfn: Error: Unsupported macro result undefined at $[2][2][0]; definition compiler_core_macros.cljs:207:1".into()),
-        ("(unchecked-max)", "unchecked-max: Error: Unsupported macro result undefined at $[1][1]; definition compiler_core_macros.cljs:258:1".into()),
+        ("(unchecked-max)", "unchecked-max: Error: Invalid arity: 2; definition compiler_core_macros.cljs:258:1".into()),
         ("(dotimes [a] 1)", "dotimes: Error: dotimes requires exactly two binding forms; definition compiler_core_macros.cljs:160:1".into()),
         ("(cond-> 1 2)", "cond->: Error: conditional threading requires test/step pairs; definition compiler_core_macros.cljs:120:1".into()),
         ("(selector {:select nil})", "selector: Error: form must contain at least one of :select :excess :missing :all; definition compiler_core_macros.cljs:282:1".into()),
@@ -493,26 +420,10 @@ fn rejected_core_macro_calls_report_the_definitions_errors() {
             .to_string();
         assert!(error.contains(expected), "{source}\n{error}");
     }
-    // The engine's conversion of a call over the node limit.
-    let mut host = MacroHost::new();
-    host.limits.generated_nodes = 100;
-    let source = format!("(when x [{}])", "0 ".repeat(200));
-    let error = analyze_with_macros(&source, &parse(&source).unwrap(), &mut host)
-        .unwrap_err()
-        .to_string();
-    // The QuickJS reference names its conversion between the two.
-    assert!(
-        error.contains("macro cljs.core/when: ")
-            && error.contains(
-                "compiler input conversion limit; definition compiler_core_macros.cljs:29:1"
-            ),
-        "{error}"
-    );
 }
 
-/// `error` without the stack the QuickJS reference adds to an engine error
-/// (`    at call (...)` lines before `; definition`), which the V8 and Pants
-/// builds do not give.
+/// `error` without JavaScript stack frames
+/// (`    at call (...)` lines before `; definition`).
 fn without_stack(error: &str) -> String {
     error
         .split('\n')

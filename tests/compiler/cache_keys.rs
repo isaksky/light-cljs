@@ -117,7 +117,7 @@ impl Project {
         FileSourceProvider::new(
             self.roots()
                 .iter()
-                .map(|root| fs::canonicalize(root).unwrap())
+                .map(|root| light_cljs::canonical_path::canonicalize(root).unwrap())
                 .collect(),
         )
     }
@@ -397,12 +397,6 @@ fn each_analysis_option_changes_every_key() {
         "analysis options changed",
     );
     let mut host = MacroHost::new();
-    host.limits.expansions += 1;
-    every(
-        &project.build_with(&mut host, AnalysisOptions::default()),
-        "analysis options changed",
-    );
-    let mut host = MacroHost::new();
     host.register_compiler_data_reader(Name::new(Some("app"), "upper"), "(fn [s] s)")
         .unwrap();
     every(
@@ -431,8 +425,7 @@ fn each_analysis_option_changes_every_key() {
             "analysis options changed",
         );
     }
-    let hosts: [fn(&mut MacroHost); 4] = [
-        |host| host.limits.generated_nodes += 1,
+    let hosts: [fn(&mut MacroHost); 3] = [
         |host| host.limits.expansion_depth += 1,
         // A macro can catch a stack overflow and return normally.
         |host| host.evaluator_options.stack_limit *= 2,
@@ -465,10 +458,9 @@ fn each_analysis_option_changes_every_key() {
             .iter()
             .all(|(_, mismatch)| mismatch == &Some(Mismatch::Options))
     );
-    // The deadline and poll budget terminate work, which is never stored.
+    // A deadline terminates work, which is never stored.
     let mut host = MacroHost::new();
-    host.evaluator_options.timeout *= 2;
-    host.evaluator_options.poll_budget *= 2;
+    host.evaluator_options.timeout = std::time::Duration::from_secs(600);
     assert!(
         only(&base.mismatches(&project.build_with(&mut host, AnalysisOptions::default())))
             .is_empty()
@@ -720,9 +712,15 @@ fn emission_options_change_only_the_emission_key() {
     no_inlining.no_inlining = true;
     let mut no_folding = ApplicationOptions::new(OptimizationLevel::None);
     no_folding.no_folding = true;
+    let mut keyed = ApplicationOptions::new(OptimizationLevel::None);
+    keyed.runtime_key = Some("a".into());
+    let mut other_key = ApplicationOptions::new(OptimizationLevel::None);
+    other_key.runtime_key = Some("b".into());
     for application in [
         &advanced,
         &pseudo,
+        &keyed,
+        &other_key,
         &defined,
         &other_value,
         &exported,

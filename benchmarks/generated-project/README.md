@@ -4,6 +4,8 @@
 light-cljs with shadow-cljs. It requires only Babashka. The same seed and size
 options produce byte-identical files, independent of the output directory.
 Generated projects need no porting, npm packages, or external application code.
+The [re-frame shape](#the-re-frame-shape) is the exception: it is a runnable
+re-frame app that uses reagent, re-frame and React.
 
 From the repository root:
 
@@ -84,116 +86,111 @@ cache. For timing experiments distinguish warm/cold builds, JVM startup,
 optimization, and execution; the generator itself makes no timing comparison.
 `--stats` can be added to the light commands.
 
-`compare.bb` times advanced builds of one generated project with both compilers,
-uncached and cached, checks each output against the oracle and the waste checker,
-and writes `compare-result.edn` into the project
-([results of October 22, 2026](../generated-shadow-vs-light.md)):
+`compare.bb` times release builds of one project with both compilers, alternated
+and load-gated, as a clean build, a rebuild with nothing changed and a rebuild
+after a one-file edit, checks a generated project's outputs against the oracle
+and the waste checker, and writes `compare-result.edn` and `compare-result.md`
+into the project ([how to run it](../README.md#the-shadow-cljs-head-to-head),
+[results](../generated-shadow-vs-light.md)):
 
 ```sh
-bb benchmarks/generated-project/compare.bb /tmp/cljs-200k --light "$LIGHT" --runs 3 --warm-jvm 4
+bb benchmarks/generated-project/compare.bb /tmp/cljs-200k --light "$LIGHT" --leaf src/workload/babomhol.cljs --warm-jvm 4
 ```
 
-## Pinned source-macro comparison
+With `--shadow-heaps 1g,2g,...` it instead sweeps shadow-cljs's maximum heap over
+clean builds and reports its smallest adequate heap
+([how](../README.md#the-shadow-cljs-head-to-head)).
 
-The pinned Goose comparison extends the same `compare.bb` command. It requires
-the exact seed-42/200k manifest, including every source and shim, and checks
-all five input/iteration pairs in the
-[target contract](../../crates/big-boy-pants-js/evidence/generated-200k.md).
-Build both executables outside measurement:
+## The re-frame shape
+
+`--shape re-frame` makes a project shaped like a real re-frame app, so that both
+compilers expand reagent's and re-frame's own macros and run their runtime and
+React. Same seed and size options; the output is byte-identical for the same
+options and library sources (`manifest.edn` records their hashes).
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target" GOOSE_HOME="$PWD/target/goose"
-export CARGO_BUILD_JOBS=3 LIGHT_CLJS_V8_CACHE=require
-cargo build --release --locked --features goose-macros --bin light-cljs
-goose build crates/big-boy-pants-js/src/compiler_session.goose -o target/generated-200k-runner
-bb benchmarks/generated-project/generate.bb target/generated-200k --seed 42 --lines 200k
-bb benchmarks/generated-project/compare.bb target/generated-200k --light target/release/light-cljs --backend all --runner target/generated-200k-runner --phase check --runs 1
-bb benchmarks/generated-project/compare.bb target/generated-200k --light target/release/light-cljs --backend all --runner target/generated-200k-runner --phase measure --runs 5
-bb benchmarks/generated-project/compare.bb target/generated-200k --light target/release/light-cljs --backend all --runner target/generated-200k-runner --phase instrument --runs 1
+# Once: the vendored library sources (needs Java, the Clojure CLI, Node and npm,
+# research/re-frame and the porter in research/shadow-port-tool):
+bb benchmarks/generated-project/re-frame-libs.bb      # -> research/shadow-credibility/re-frame-libs
+
+bb benchmarks/generated-project/generate.bb /tmp/rf-5k --seed 42 --lines 5k --shape re-frame
+cd /tmp/rf-5k && npm install
+bb oracle.bb 42 3                                     # 317532 191053
+"$LIGHT" release bench && node run-light.mjs 42 3
+clojure -M:shadow release bench && node out/shadow.js 42 3
+bb check-waste.bb --strict out/light/workload.main.js out/shadow.js
 ```
 
-Each phase preserves `macro-PHASE/samples.edn` and refuses to overwrite it.
-Every cell has an explicit warmup; measured rounds alternate the cell order.
-`--backend goose --workers 1,2,4,8` uses a reference produced by a prior V8
-check; Goose-only instrumentation also requires a prior V8 instrument run.
-By default each Goose worker count also sets `--jobs` to the same value.
-Add `--compiler-slots 4,8 --workers 4,8` to run the full Cartesian product of
-compiler slots and native Goose workers independently. These runs use separate
-`macro-PHASE-slots-4-8` result directories and filenames containing both limits;
-the original modes retain their filenames. V8 uses each requested compiler-slot
-count with its single execution worker.
-Without `--v8-jobs`, the V8 cell always runs at `--jobs 1`, so a Goose N cell
-is compared with V8 on one compiler slot. `--v8-jobs 1,2,4,8` instead adds a
-V8 cell at each of those `--jobs` counts, each right before the Goose cell of
-the same count in every round, in `macro-PHASE-v8-jobs-1-2-4-8`. V8 at
-`--jobs N` runs deferred units on N-1 worker isolates (`--stats` prints
-`pool.worker-isolates`); its samples still record `:execution-workers 1`,
-which there means the main isolate's top-level expansion only.
-`--also-light LABEL=BINARY` (repeatable) puts another CLI's cells into the same
-rounds, each right after the primary cell of the same setting, so a predecessor
-and its successor interleave; `LABEL=BINARY,goose` gives that binary only the
-Goose cells, as for a Goose build that links no V8, and a trailing
-`,runner=RUNNER` runs that binary's Goose cells with its own runner instead of
-`--runner`, as for a predecessor whose runner protocol differs. Those cells'
-names and samples carry the label, binary and runner paths, and the manifest
-records each binary's (and runner's) SHA-256 under `:also-light`. The primary `--light` stays unlabelled and
-produces the V8 reference. It is refused with the cache and leaf phases, which
-share one cache directory or edited source.
-Every completed build must match its complete emitted JavaScript bytes,
-all five independent oracle outputs (including final newlines), and the strict
-waste check. Sources/configuration are hashed before and after each build.
-`--timeout-ms` bounds each compiler process tree (default one hour); validation
-commands have a separate three-minute watchdog. Interrupts kill owned children.
-macOS `--phase measure` requires at least five rounds, >=90% CPU idle before
-each run, and no competing compiler/build process; a rejected gate waits 5 s and
-tries again, at most 12 times, and the sample keeps every rejected reading
-(`:rejected-idle-percent`). Generation, binary building
-and output/oracle checks are outside the measured command.
+**What it contains.** About 40% of the lines are the plain shape's worker
+namespaces, kept as the app's utility code: protocols, records, multimethods,
+macros, varied arities and destructuring, and every waste marker. The rest are
+features. Each feature has four namespaces:
 
-Selection is restricted to release build commands; other entry points reject it.
-Selection uses the feature-gated `LIGHT_CLJS_GOOSE_RUNNER` and
-`LIGHT_CLJS_GOOSE_WORKERS` embedding. It executes emitted user macros/helpers
-in Goose and expands core macros in Rust, with no V8 isolate, V8 platform,
-QuickJS runtime or Pants runtime: the Goose report's `ENGINES` line and the
-`--stats` `engines.*` lines count them (all zero); it preserves the release/advanced
-compiler pipeline and production defaults. `--jobs` is separately recorded as
-compiler slots (equal to execution workers unless `--compiler-slots` is set).
-Unsupported work fails without fallback: anything that would start a
-compile-time engine on the Goose path, a compiler data reader function
-included, fails with a named `goose compiler path:` error, and `instrument`
-asserts every Goose cell's all-zero `ENGINES` line. `instrument` adds inclusive macro/bootstrap/helper-demand
-intervals, compiler trace/DAG diagnostics, and Goose session costs. Instrumented
-runs also require identical qualified source-macro entry counts to V8; intervals
-overlap and must not be summed. Helper-demand counts describe compiler callbacks,
-not producer compilations or every invocation of a published callable. The native
-diagnostic mode also records per-worker capacity/reset counts and verifies all
-spawned threads join. Its 4,096-row protocol trace is bounded; final worker/thread
-rows survive truncation, and session cost counters cover the whole build.
-The instrument phase also preserves the complete native protocol through `tee`,
-native-only `/usr/bin/time -l` rusage, and 100 ms RSS samples of the owned command
-process tree. Its sampled RSS sums count shared resident pages per process and
-can miss between-sample peaks; they are neither PSS nor clean timing results.
-Optional `phase-*.edn` sidebands written by a diagnostic runner are copied before
-session-directory teardown. These measurements add wrapper/sampler overhead.
+- `db`: the slice's default value and its spec, a predicate per key;
+- `events`: `reg-event-db` and `reg-event-fx` handlers behind `path`, `trim-v`,
+  `inject-cofx`, an `after` spec check, an `enrich` that keeps a derived total, and a
+  custom `->interceptor` that counts events; effects through `:fx` and a `reg-fx`;
+  one handler calls a worker's `run`;
+- `subs`: layered `reg-sub`s, with `:<-` signals, a signal function, and a
+  subscription to an earlier feature's;
+- `views`: hiccup with keyed lists, form-2 components, `r/with-let`, a form-3
+  `create-class` with `:component-did-mount`, and an unused view with a waste
+  marker.
 
-V8 `--phase cached --runs 1` populates a dedicated cache, then checks a
-no-change rebuild. `--phase leaf --leaf src/workload/jourklijo.cljs --runs 2`
-uses that cache, appends a distinct inert function per round, checks each output,
-then restores exact source bytes, including on signals. These two phases include
-stats/probe instrumentation to disclose executed/skipped macros and are separate
-from clean timings. Goose cached installation is explicitly rejected until
-validated. `samples.edn` records raw toolchain, source and executable hashes,
-commands, stdout, CPU times and memory scope; stderr/rusage and trace files sit
-beside it. Historical Shadow measurements and the older comparison mode remain
-available through the original options.
+Seeded choices vary the number of fields, events and items and the spelling of
+handlers, classes and conditionals. `app.core` registers the boot event and the
+root view; `workload.main/main` mounts the app with `react-dom/client`,
+dispatches `3 x ITERATIONS x features` events chosen by a seeded generator from
+INPUT and ITERATIONS, renders with `flushSync` after each round, and prints a
+checksum of `app-db` and one of the rendered markup. Under Node without a DOM,
+`main` makes one with jsdom; `run-light.mjs` makes it before loading the
+light-cljs output and supplies React through `globalThis.lightCljsPackages`.
 
-For an explicitly uncached edited-source diagnostic, use `--phase leaf-uncached
---leaf src/workload/jourklijo.cljs --backend all --workers 4 --runs 1` with the
-same binary/runner options. It checks a warmup and the edited build in both V8
-and Goose, requires the full source-macro identity/count table, and restores the
-source. It passes `--no-cache`; it does not implement Goose cached installation.
-The [full performance report](../../crates/big-boy-pants-js/evidence/generated-200k-performance.md)
-keeps these scenarios and the 200k clean matrix separate.
+**The oracle.** `oracle.bb` (`re-frame-oracle.bb` in this directory) replays the
+same event sequence on a model of `app-db` and renders the markup as React's
+`innerHTML` shows it, from `model.edn` alone; worker calls go to the plain
+oracle, copied as `workload-oracle.bb`.
+
+**Libraries.** As in re-frame's examples, reagent 1.2.0 and React 18.2.0;
+re-frame is the `research/re-frame` checkout (`lib/libs.edn` names the commit).
+shadow-cljs compiles re-frame's own sources (`lib/shadow`) with reagent from
+Maven. light-cljs compiles the porter's port of both (`lib/light`), made from a
+small probe app that uses the same library API as the generated apps; its compat
+shims are the TodoMVC port's. `re-frame-libs.bb` then makes four edits, listed
+with their causes in `libs.edn`:
+
+| File | Edit | Cause |
+| --- | --- | --- |
+| `vendor/reagent/core.cljs` | `ra/with-let` to `reagent.ratom/with-let` | The spliced `with-let` macro names the alias `ra` of `reagent/core.clj`, which `core.cljs` lacks |
+| `vendor/reagent/ratom.cljs` | `d/error` to `reagent.debug/error` | Same, for the alias `d` of `reagent/ratom.clj` |
+| `compat/goog.cljs` | `typeOf` | The shim called `js/typeof` as a function, a `ReferenceError`; reagent calls `goog/typeOf` while rendering |
+| `compat/goog/async/nextTick.cljs` | new | `re-frame.interop` reads `goog.async.nextTick` as a JavaScript global; light-cljs has no Closure Library |
+
+The compiler has nothing reagent- or re-frame-specific. Building these apps
+found one general defect, fixed with this shape: at advanced, an `and`/`or`
+whose second operand recurs to an enclosing `loop` (reagent's `arr-eq`)
+panicked the emitter.
+
+**Smoke row, November 13, 2026** (unreserved machine: another worker and an
+outside job were running, load average 9.5 to 34.6 before the runs; a smoke check,
+not a baseline). Seed 42, `--lines 200k`: 202,053 lines, 8,211,436 bytes, 700
+features (2,800 feature namespaces) and 180 worker namespaces. Master's
+`compare.bb --runs 3` drove it unchanged, with light-cljs built from `4d2669bc`
+(the commit with the emitter fix; master's `627b9ed5` panics on this app) and
+shadow-cljs 3.5.3. Both outputs printed the oracle's `714878 117718` for
+(42, 3) and passed `check-waste.bb --strict`. Medians with ranges; `compare.bb`
+records wall and user CPU time and peak memory, not system CPU time, and runs
+all light-cljs samples before shadow-cljs's rather than alternating; light-cljs-968
+rewrites `compare.bb` for both, so a careful row needs that version.
+
+| | Nothing cached | Cached | Output (gzip) |
+| --- | --- | --- | --- |
+| light-cljs advanced | 8.59 s (8.51–9.75), 8.7 s user, 1.39 GB | 1.86 s (1.80–2.60), 0.68 GB | 6,223,230 (1,108,990) |
+| shadow-cljs release | 76.88 s (74.52–79.76), 160.3 s user, 3.91 GB | 61.94 s (56.44–65.28), 3.25 GB | 6,963,411 (1,172,447) |
+
+Neither output includes React, which both get from `node_modules` at run time.
+At 5k lines (seed 42) light none/prepare/advanced and shadow dev/release all
+matched the oracle for (0, 1), (1, 1), (42, 3), (1000002, 2) and (7, 5).
 
 ## How a project is made
 
@@ -348,6 +345,14 @@ bb benchmarks/generated-project/test.bb
 # expectations, and fail on shadow warnings:
 bb benchmarks/generated-project/test.bb --light target/release/light-cljs --shadow
 ```
+
+The re-frame shape has its own tests in a separate region of `test.bb`:
+determinism, the 5k line target, every re-frame and reagent construct in every
+feature, unique markers, readable sources and a frozen oracle checksum; with the
+library sources present, a standalone project and its oracle; and with
+`--light`/`--shadow`, two seeds at light none/advanced and shadow dev/release
+against the oracle for three input/iteration pairs (this runs `npm install`).
+Without the library sources those tests print `SKIP` and pass.
 
 The end-to-end checks use fresh temporary projects and remove them on exit.
 Compiler regressions fail the test; the generator does not silently change its

@@ -10,12 +10,16 @@ use crate::chunked_execution::run_modules;
 use crate::phase_oracle::{Case, run};
 use light_cljs::analyzer::{AnalysisOptions, LazyTargetId};
 use light_cljs::compiler::{analyze_namespace_entry, analyze_namespace_entry_with_provider};
+#[cfg(light_v8)]
 use light_cljs::eval_session::FileLoadRequest;
 use light_cljs::source_provider::{LoadError, LoadRequest, SourceInput};
 use light_cljs::{
-    ApplicationOptions, EvalOptions, EvalSession, ExprKind, MacroHost, NamespaceCompileError,
-    OptimizationLevel, Program, prepare_application,
+    ApplicationOptions, ExprKind, MacroHost, NamespaceCompileError, OptimizationLevel, Program,
+    prepare_application,
 };
+#[cfg(light_v8)]
+use light_cljs::{EvalOptions, EvalSession};
+#[cfg(light_v8)]
 use std::rc::Rc;
 
 /// The in-memory source of each namespace by its path, as the browser
@@ -294,7 +298,22 @@ fn the_entry_value_survives_lazy_namespaces_analyzed_after_it() {
 /// Node driver of Phase 0 at every level, and return its record, which must
 /// be the same at every level.
 fn run_module_at_every_level(files: &'static [(&'static str, &'static str)]) -> String {
-    let program = analyze(files).unwrap_or_else(|error| panic!("{error}"));
+    let module = light_cljs::module::Module {
+        exports: vec![("default".into(), "app.main/start".into())],
+        ..Default::default()
+    };
+    let (program, _) = light_cljs::compiler::analyze_namespace_entry_recorded_with_provider(
+        "app.main",
+        &provider(files),
+        &mut MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut Vec::new(),
+        light_cljs::compiler::EntryRecorders {
+            module: Some(&module),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let records = OptimizationLevel::ALL.map(|level| {
         let module = prepare_application(&program, ApplicationOptions::new(level)).emit_esm();
         assert!(
@@ -333,8 +352,7 @@ static LOADING: &[(&str, &str)] = &[
                           (lazy/load reports)))\n\
                  (.then (fn [value]\n\
                           (js/console.log \"namespace:\" (pr-str value) (pr-str @shared/log))\n\
-                          nil)))))\n\
-         start\n",
+                          nil)))))\n",
     ),
     ("app/shared.cljs", "(ns app.shared)\n(def log (atom []))\n"),
     (
@@ -390,8 +408,7 @@ fn loadables_read_the_current_value_of_a_reassigned_target_at_every_level() {
                               ((deref change) 3)\n\
                               (js/console.log \"after set!:\" @value)\n\
                               (lazy/load value)))\n\
-                     (.then (fn [v] (js/console.log \"load again:\" v) nil)))))\n\
-             start\n",
+                     (.then (fn [v] (js/console.log \"load again:\" v) nil)))))\n",
         ),
         (
             "app/editor.cljs",
@@ -431,8 +448,7 @@ fn a_var_only_a_loadable_reads_keeps_its_arities_and_what_it_reaches() {
              (def l (lazy/loadable app.lib/f))\n\
              (defn start []\n\
                (-> (lazy/load l)\n\
-                   (.then (fn [f] (js/console.log (f) (f 2) (f \"x\")) nil))))\n\
-             start\n",
+                   (.then (fn [f] (js/console.log (f) (f 2) (f \"x\")) nil))))\n",
         ),
         (
             "app/lib.cljs",
@@ -467,8 +483,7 @@ fn a_namespace_target_keeps_its_effects_and_drops_its_unread_definitions() {
              (def reports (lazy/loadable app.reports))\n\
              (defn start []\n\
                (-> (lazy/load reports)\n\
-                   (.then (fn [value] (js/console.log \"loaded\" (pr-str value)) nil))))\n\
-             start\n",
+                   (.then (fn [value] (js/console.log \"loaded\" (pr-str value)) nil))))\n",
         ),
         (
             "app/reports.cljs",
@@ -531,13 +546,10 @@ fn a_loadable_is_a_type_implementing_ideref_to_each_observer_at_every_level() {
         ("(.-cljs$lang$protocol_mask$partition0$ l)", "32768"),
         ("(.-cljs$lang$ctorStr lazy/Loadable)", "light.lazy/Loadable"),
         ("(.-cljs$lang$type lazy/Loadable)", "true"),
-        // ... in a string, in `js*` text and in a `js/` path.
+        // ... read as a property, in `js*` text and in a `js/` path.
+        ("(.call (.-cljs$core$IDeref$_deref$arity$1 l) l l)", "value"),
         (
-            "(.call (aget l \"cljs$core$IDeref$_deref$arity$1\") l l)",
-            "value",
-        ),
-        (
-            "(js* \"~{}.cljs$core$IDeref$_deref$arity$1(~{})\" l l)",
+            "(js* \"~{}.cljs$core$IDeref$_deref$arity$1$LKEY(~{})\" l l)",
             "value",
         ),
         (
@@ -597,8 +609,7 @@ fn loadable_ideref_overrides_are_honored_at_every_level() {
                (js/console.log @plain @specified)\n\
                (-> (lazy/load plain)\n\
                    (.then (fn [v] (js/console.log \"load\" v) (lazy/load specified)))\n\
-                   (.then (fn [v] (js/console.log \"load\" v) nil))))\n\
-             start\n",
+                   (.then (fn [v] (js/console.log \"load\" v) nil))))\n",
         ),
         ("app/lib.cljs", "(ns app.lib)\n(def f \"target\")\n"),
     ];
@@ -624,8 +635,7 @@ fn loadable_getters_keep_cljs_invocation_semantics_at_every_level() {
                (js/console.log \"this is the loadable\"\n\
                                @(lazy/Loadable. nil (fn [] (this-as t (instance? lazy/Loadable t)))))\n\
                (.then (lazy/load (lazy/Loadable. nil (reify IFn (-invoke [_] 43))))\n\
-                      (fn [v] (js/console.log \"load\" v) nil)))\n\
-             start\n",
+                      (fn [v] (js/console.log \"load\" v) nil)))\n",
     )];
     assert_eq!(
         run_module_at_every_level(GETTERS),
@@ -713,11 +723,11 @@ fn analysis_errors_name_the_site() {
     // A namespace no source provides.
     assert_eq!(
         case!("(ns app.main)\n(light.lazy/loadable app.nope/start)\n"),
-        "app/main.cljs:2:1: lazy target namespace app.nope not found: expected app/nope.cljs or .cljc in explicit source roots"
+        "app/main.cljs:2:1: lazy target namespace app.nope not found: expected app/nope.lcljs, .cljs or .cljc in explicit source roots"
     );
     assert_eq!(
         case!("(ns app.main)\n[(light.lazy/loadable app.nope)]\n"),
-        "app/main.cljs:2:2: lazy target namespace app.nope not found: expected app/nope.cljs or .cljc in explicit source roots"
+        "app/main.cljs:2:2: lazy target namespace app.nope not found: expected app/nope.lcljs, .cljs or .cljc in explicit source roots"
     );
     // The runtime's type takes no argument.
     assert_eq!(
@@ -737,7 +747,7 @@ fn analysis_errors_name_the_site() {
     // The symbol is the target as written: an unqualified one is a namespace.
     assert_eq!(
         case!("(ns app.main)\n(def s 'app.lib)\n(light.lazy/loadable s)\n"),
-        "app/main.cljs:3:1: lazy target namespace s not found: expected s.cljs or .cljc in explicit source roots"
+        "app/main.cljs:3:1: lazy target namespace s not found: expected s.lcljs, .cljs or .cljc in explicit source roots"
     );
     assert_eq!(
         case!("(ns app.main)\n(light.lazy/loadable)\n"),
@@ -949,6 +959,7 @@ mod phase_oracles {
 
 /// A REPL session over `files`, evaluating source text to its printed value
 /// or its error message after the name of the file the error is in.
+#[cfg(light_v8)]
 fn repl(
     files: &'static [(&'static str, &'static str)],
 ) -> impl FnMut(&str) -> Result<String, String> {
@@ -979,12 +990,14 @@ fn repl(
 }
 
 /// `app.editor` requires `app.main`, which holds a loadable of `app.editor`.
+#[cfg(light_v8)]
 const EDITOR: (&str, &str) = (
     "app/editor.cljs",
     "(ns app.editor (:require [app.main :as main]))\n\
      (def loads (swap! main/loads inc))\n\
      (defn start [] [:started (main/ready)])\n",
 );
+#[cfg(light_v8)]
 const MAIN: (&str, &str) = (
     "app/main.cljs",
     "(ns app.main)\n\
@@ -993,8 +1006,7 @@ const MAIN: (&str, &str) = (
      (defn ready [] :ready)\n",
 );
 
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// The REPL loads the namespace of a loadable it has not loaded, as a
 /// `require` of it would: before a top-level form runs, and after the
 /// namespace holding the loadable when that namespace is loading, as the
@@ -1046,8 +1058,7 @@ fn the_repl_loads_the_namespace_a_loadable_names() {
     );
 }
 
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A Var target is checked once every namespace the REPL loads for a form is
 /// loaded, at the site that names it.
 #[test]
@@ -1071,8 +1082,7 @@ fn the_repl_checks_lazy_targets_after_their_namespaces_load() {
     assert_eq!(eval(":next"), Ok(":next".into()));
 }
 
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// `load-file` evaluates its forms through a runtime callback, which loads
 /// lazy targets the same way.
 #[test]

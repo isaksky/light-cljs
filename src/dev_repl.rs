@@ -200,9 +200,19 @@ fn compile(
     let location = at(&form.span());
     match command(&form) {
         Some(Ok(command)) => {
-            return compiled(cursor, location, Vec::new(), Outcome::Command(command));
+            let warnings = session
+                .take_warnings(&form)
+                .iter()
+                .map(Diagnostic::located)
+                .collect();
+            return compiled(cursor, location, warnings, Outcome::Command(command));
         }
         Some(Err(message)) => {
+            let warnings = session
+                .take_warnings(&form)
+                .iter()
+                .map(Diagnostic::located)
+                .collect();
             let error = EvalDiagnostic {
                 message,
                 location: Some(form.span()),
@@ -212,7 +222,7 @@ fn compile(
                 error: Diagnostic::located(&error),
                 loads: String::new(),
             };
-            return compiled(cursor, location, Vec::new(), outcome);
+            return compiled(cursor, location, warnings, outcome);
         }
         None => {}
     }
@@ -237,24 +247,33 @@ fn compile(
     }
     // What the form loaded, which the session now counts as loaded, goes
     // to the runtimes also when a later part of the form failed.
+    // Everything goes to pages, which have their build's key, which the
+    // session keeps (`DevSession::page_key`); the session's own runtime keeps
+    // the placeholder.
+    let key = session.page_key().units();
     let loads = if loads.iter().any(|action| matches!(action, Action::Load(_))) {
-        script(&loads)
+        key.apply(&script(&loads))
     } else {
         String::new()
     };
     let outcome = match error {
         Some(error) => Outcome::Error { error, loads },
         None => Outcome::Run {
-            setup: script(&setup),
+            setup: key.apply(&script(&setup)),
             loads,
-            unit: unit.map(|unit| {
+            unit: unit.map(|mut unit| {
                 // The server names the unit's text for its error stacks.
                 let url = format!(
                     "\n//# sourceURL={}\n",
                     crate::dev_build::unit_file(&unit.namespace)
                 );
+                let js = unit.js.strip_suffix(&url).unwrap_or(&unit.js);
+                let js = match &mut unit.mapping {
+                    Some(mapping) => key.apply_mapped(js, mapping),
+                    None => key.apply(js),
+                };
                 ReplUnit {
-                    js: unit.js.strip_suffix(&url).unwrap_or(&unit.js).to_owned(),
+                    js,
                     namespace: unit.namespace,
                     mapping: unit.mapping,
                 }

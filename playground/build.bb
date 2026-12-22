@@ -5,15 +5,12 @@
 ;;                                  wasm-bindgen and assemble playground/dist
 ;;   bb playground/build.bb check   run playground/check.mjs (Node) against dist
 ;;   bb playground/build.bb lint    cargo check playground/crate for wasm32 with
-;;                                  warnings denied: the one build of the
-;;                                  compiler without QuickJS or V8, which no
-;;                                  native test compiles (light-cljs-396)
+;;                                  warnings denied
 ;;   bb playground/build.bb serve   serve playground/dist on http://localhost:8787
 ;;   bb playground/build.bb         build, then serve
 ;;
 ;; Needs: a Rust toolchain with the wasm32-unknown-unknown target and the
-;; wasm-bindgen CLI at the version playground/crate/Cargo.toml pins. No C
-;; compiler: the module embeds no QuickJS (light-cljs-357).
+;; wasm-bindgen CLI at the version playground/crate/Cargo.toml pins.
 ;; See playground/README.md.
 ;;
 ;; Toolchain discovery, each overridable through the environment:
@@ -111,6 +108,8 @@
         (let [bg (str (fs/path pkg (str wasm-name "_bg.wasm")))]
           (run! {:command [(str wasm-opt) "-O2" "--enable-bulk-memory" "--enable-nontrapping-float-to-int" "-o" bg bg]
                  :env {} :dir playground-dir})))
+      (doseq [file ["theme.css" "theme.js" "logo.svg" "icons.svg"]]
+        (fs/copy (fs/path (fs/parent playground-dir) "site" file) (fs/path dist-dir file) {:replace-existing true}))
       (doseq [file static-files]
         (fs/copy (fs/path playground-dir file) (fs/path dist-dir file) {:replace-existing true}))
       (let [bg (fs/path pkg (str wasm-name "_bg.wasm"))]
@@ -120,6 +119,7 @@
   {"html" "text/html; charset=utf-8"
    "js" "text/javascript; charset=utf-8"
    "css" "text/css; charset=utf-8"
+   "svg" "image/svg+xml"
    "wasm" "application/wasm"
    "json" "application/json"
    "map" "application/json"})

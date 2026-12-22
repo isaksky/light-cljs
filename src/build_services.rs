@@ -6,8 +6,7 @@
 //! returned, absence and every location tried ([`crate::dependency_manifest`]).
 //!
 //! All compile-time engines run the same JavaScript object, `lightCljsBuild`
-//! ([`BUILD_OBJECT`]), over one string service. The Pants build, V8 build
-//! and QuickJS reference share the request contract: `CALLER \0 UNITS \0 OPERATION \0 FIRST \0
+//! ([`BUILD_OBJECT`]), over one string service. A request is `CALLER \0 UNITS \0 OPERATION \0 FIRST \0
 //! SECOND`, and an answer is `v` and a text, `n` for nil, or `e` and an error
 //! message, which the object throws.
 
@@ -96,6 +95,22 @@ impl BuildGuard {
             }
         }
     }
+
+    /// Record source metadata for `index` ahead of parallel top-level analysis
+    /// without advancing the coordinator's current `window`.
+    pub(crate) fn register_source(&self, index: usize, name: &str, file: Option<&str>) {
+        if let Some(context) = self.build.borrow_mut().as_mut() {
+            if context.sources.len() <= index {
+                context.sources.resize(index + 1, None);
+            }
+            if context.sources[index].is_none() {
+                context.sources[index] = Some(Site {
+                    namespace: name.to_owned(),
+                    file: file.map(str::to_owned),
+                });
+            }
+        }
+    }
 }
 
 impl Drop for BuildGuard {
@@ -129,6 +144,22 @@ pub(crate) const BUILD_OBJECT: &str = include_str!("build_services.js");
 /// The caller part of a request from a data reader's heap.
 pub(crate) const READER_CALLER: &str = "() => 'r\\u0000'";
 
+/// Answer a request that the thread running the code must serve itself,
+/// before a worker forwards anything to its coordinator: `classify`, which
+/// reads the declarations of the expansion running on this thread
+/// ([`crate::macro_host::ClassifyScope`]). `None` for any other request.
+pub(crate) fn serve_local(request: &str) -> Option<String> {
+    let mut parts = request.splitn(5, '\0');
+    let (_, _, operation, target) = (parts.next(), parts.next(), parts.next()?, parts.next()?);
+    if operation != "classify" {
+        return None;
+    }
+    Some(match crate::macro_host::classify_name(target) {
+        Ok(kind) => format!("v{kind}"),
+        Err(message) => format!("e{message}"),
+    })
+}
+
 /// Parse and serve one request. `units` maps the deferred units a request
 /// names to their sources, and `analysis` gives the sources of the units
 /// being analyzed, innermost last.
@@ -139,6 +170,9 @@ pub(crate) fn serve_request(
     units: impl Fn(usize) -> Option<u32>,
     analysis: Vec<u32>,
 ) -> String {
+    if let Some(answer) = serve_local(request) {
+        return answer;
+    }
     let mut parts = request.splitn(5, '\0');
     let (Some(caller), Some(initializing), Some(operation), Some(first), Some(second)) = (
         parts.next(),

@@ -3,10 +3,10 @@
 //!
 //! The manifest marks the units of the compiler, the macro host and the REPL
 //! `compile-time`: the compiler form bridge, declaration demand and
-//! transactions, the namespace registry, the macro reader context, `inspect`
-//! and the `eval` stub. Application code reaches them only through reflection,
-//! and an `Advanced` program registers its namespaces (and switches `*ns*` at
-//! namespace entries) only when it does. The declaration hooks woven into
+//! transactions, the namespace registry, the macro reader context, the code
+//! reader and the `eval` stub. Application code reaches them only through
+//! reflection, and an `Advanced` program registers its namespaces (and switches
+//! `*ns*` at namespace entries) only when it does. The declaration hooks woven into
 //! application paths start as plain versions in application slices.
 use super::optimization::{Sources, execute, readable};
 use light_cljs::analyzer::AnalysisOptions;
@@ -59,29 +59,11 @@ fn compile_time_units(roots: &[UnitId]) -> Vec<&'static str> {
 const REFLECTION: &[&str] = &[
     "*ns*",
     "all-ns",
-    "compiler-edn-read",
-    "compiler-edn-read-string",
     "compiler-macro-var*",
-    "compiler-reader-close",
-    "compiler-reader-current-input",
-    "compiler-reader-deregister-default-tag-parser",
-    "compiler-reader-deregister-tag-parser",
-    "compiler-reader-initial-tag-table",
-    "compiler-reader-input-provider",
-    "compiler-reader-parse-timestamp",
-    "compiler-reader-parse-timestamp-fields",
-    "compiler-reader-read",
-    "compiler-reader-read-line",
-    "compiler-reader-read-string",
-    "compiler-reader-register-default-tag-parser",
-    "compiler-reader-register-tag-parser",
-    "compiler-reader-string-reader",
-    "compiler-reader-with-input",
     "create-ns",
     "eval",
     "find-ns",
     "read",
-    "read-line",
     "read-string",
     "the-ns",
 ];
@@ -196,12 +178,37 @@ fn registers(js: &str) -> bool {
     js.contains("registerReaderNamespace(\"") || js.contains(".currentNs = rt")
 }
 
-/// `text` as the emitter spells a namespace or binding name in the namespace
-/// registration: a string of `\u` escapes.
+/// `text` as the emitter spells an ASCII namespace or binding name in the
+/// namespace registration: a plain string literal.
 fn escaped(text: &str) -> String {
-    text.encode_utf16()
-        .map(|unit| format!("\\u{unit:04x}"))
-        .collect()
+    format!("\"{text}\"")
+}
+
+#[test]
+fn the_registration_spells_names_without_escapes() {
+    // The registration once wrote every character of every name as a `\u`
+    // escape, which made TodoMVC's registration four times its size
+    // (light-cljs-979). Names are plain strings; only a non-ASCII character,
+    // a quote and a backslash are escaped, and the program still reads them.
+    // The values are read from the host: a literal def that nothing
+    // reassigns folds into its reads and goes (light-cljs-984).
+    let source = "(def café (.-length \"a\")) (def plain-name (.-length \"ab\"))
+                  (pr-str [café plain-name (read-string \"`plain-name\") (read-string \"`café\")])";
+    let program = program(source);
+    let readable_advanced = emit_readable(&program, OptimizationLevel::Advanced);
+    let bindings = readable_advanced
+        .lines()
+        .find(|line| line.trim_start().starts_with("bindings: [") && line.contains("plain-name"))
+        .unwrap_or_else(|| panic!("{readable_advanced}"));
+    assert!(bindings.contains("\"plain-name\""), "{bindings}");
+    assert!(bindings.contains("\"caf\\u00e9\""), "{bindings}");
+    assert!(!bindings.contains("\\u0070"), "{bindings}");
+    let terse = emit(&program, OptimizationLevel::Advanced);
+    assert!(terse.contains("\"plain-name\""), "{terse}");
+    assert_eq!(
+        printed(&terse),
+        "[1 2 (quote cljs.user/plain-name) (quote cljs.user/café)]\n"
+    );
 }
 
 /// Reflection programs and what they print in `cljs.user`; also built by
@@ -254,9 +261,9 @@ fn advanced_programs_register_namespaces_only_when_they_reach_reflection() {
     for level in [OptimizationLevel::None, OptimizationLevel::Prepare] {
         assert!(registers(&emit(&program("(+ 1 2)"), level)), "{level}");
     }
-    // Reflection registers, and the program prints what `None` prints. The
-    // reader is one unit, so EDN reading counts as reflection too; `eval` keeps
-    // its stub; a quoted `#js` literal keeps the compiler form bridge.
+    // Reflection registers, and the program prints what `None` prints. Code
+    // reading qualifies by `*ns*`; `eval` keeps its stub; a quoted `#js`
+    // literal keeps the compiler form bridge.
     for &(source, expected) in REFLECTION_PROGRAMS {
         let program = program(source);
         let advanced = emit(&program, OptimizationLevel::Advanced);
@@ -295,7 +302,9 @@ fn a_registered_namespace_lists_only_retained_definitions() {
     // reader's syntax quote. `map` and `unused` are removed: at `Advanced` the
     // registration does not list them, so `map` resolves to `cljs.core/map`
     // (the advanced-mode contract), while lower levels list every definition.
-    let source = r#"(def map 3) (def unused 5) (def inc 4)
+    // `inc`'s value is read from the host: a literal def that nothing
+    // reassigns folds into its reads and goes too (light-cljs-984).
+    let source = r#"(def map 3) (def unused 5) (def inc (.-length "abcd"))
                     (pr-str [inc (read-string "`inc") (read-string "`map")])"#;
     let program = program(source);
     let advanced = emit(&program, OptimizationLevel::Advanced);
@@ -414,4 +423,63 @@ fn application_slices_keep_plain_declaration_hooks() {
     let expected = "[12 25 true \"number\" \"other\"]\n";
     assert_eq!(printed(&advanced), expected);
     assert_eq!(printed(&emit(&program, OptimizationLevel::None)), expected);
+}
+
+#[test]
+fn edn_reading_is_not_reflection() {
+    // cljs.reader and clojure.edn read data and resolve no namespace, so a
+    // program whose only reader use is theirs keeps no compile-time unit and
+    // registers no namespace at `Advanced` (light-cljs-985); reading code
+    // (`read-string` of cljs.core) still does.
+    let entry = |body: &str| {
+        let sources = Sources::new();
+        sources.write(
+            "app/main.cljs",
+            &format!(
+                "(ns app.main (:require [cljs.reader :as reader] [clojure.edn :as edn]))\n{body}\n"
+            ),
+        );
+        analyze_namespace_entry(
+            "app.main",
+            std::slice::from_ref(sources.0.path()),
+            &mut MacroHost::new(),
+            AnalysisOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap()
+    };
+    let data = entry(
+        r##"(pr-str [(reader/read-string "{:a [1 2 #{x}] :b \"s\" :c (q/r :k)}")
+                    (reader/read-string "#uuid \"00000000-0000-4000-8000-000000000000\"")
+                    (reader/read-string {:readers {'p (fn [v] [:p v])}} "#p 3")
+                    (edn/read-string {:readers {'p (fn [v] [:edn v])}} "#p [4]")
+                    (edn/read-string "nil")])"##,
+    );
+    let expected = "[{:a [1 2 #{x}], :b \"s\", :c (q/r :k)} \
+                    #uuid \"00000000-0000-4000-8000-000000000000\" [:p 3] [:edn [4]] nil]\n";
+    let prepared = prepare_application(&data, ApplicationOptions::new(OptimizationLevel::Advanced));
+    let manifest = manifest();
+    for unit in &prepared.retention().units {
+        assert!(!manifest.unit(unit.unit).compile_time, "{}", unit.name);
+    }
+    let readable_advanced = emit_readable(&data, OptimizationLevel::Advanced);
+    assert!(!registers(&readable_advanced), "{readable_advanced}");
+    assert!(!readable_advanced.contains("readerCoreNames"));
+    assert_eq!(printed(&prepared.emit_js()), expected);
+    assert_eq!(printed(&emit(&data, OptimizationLevel::None)), expected);
+
+    // Reading code beside them qualifies by the current namespace, so it
+    // registers and keeps the core names, from a string or a stream.
+    let code = entry(
+        r#"(pr-str [(reader/read-string ":x") (read-string "`inc") (read-string "`v")
+                    (read (reader/string-push-back-reader "`[map w]"))])"#,
+    );
+    let readable_advanced = emit_readable(&code, OptimizationLevel::Advanced);
+    assert!(registers(&readable_advanced));
+    assert!(readable_advanced.contains("readerCoreNames"));
+    let expected = "[:x (quote cljs.core/inc) (quote app.main/v) \
+                    (cljs.core/vec (cljs.core/sequence (cljs.core/seq (cljs.core/concat \
+                    (cljs.core/list (quote cljs.core/map)) (cljs.core/list (quote app.main/w))))))]\n";
+    assert_eq!(printed(&emit(&code, OptimizationLevel::Advanced)), expected);
+    assert_eq!(printed(&emit(&code, OptimizationLevel::None)), expected);
 }

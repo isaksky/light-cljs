@@ -1,7 +1,7 @@
 //! Validate the provenance contract without requiring the research checkout.
 use std::collections::HashSet;
 
-const CASE_FILES: [(&str, &str, usize); 14] = [
+const CASE_FILES: [(&str, &str, usize); 16] = [
     (
         "tests/fixtures/compiler-core-factories.tsv",
         include_str!("fixtures/compiler-core-factories.tsv"),
@@ -71,6 +71,16 @@ const CASE_FILES: [(&str, &str, usize); 14] = [
         "tests/reference/lexical-reference-limits.tsv",
         include_str!("reference/lexical-reference-limits.tsv"),
         4,
+    ),
+    (
+        "tests/fixtures/cljs-pprint/differential-corpus.tsv",
+        include_str!("fixtures/cljs-pprint/differential-corpus.tsv"),
+        3,
+    ),
+    (
+        "tests/fixtures/standard-namespaces/differential-corpus.tsv",
+        include_str!("fixtures/standard-namespaces/differential-corpus.tsv"),
+        3,
     ),
 ];
 const ORIGINS: &str = include_str!("reference/fixture-origins.tsv");
@@ -208,7 +218,9 @@ fn fixture_ids_are_unique_and_have_complete_provenance() {
                 | "tests/fixtures/execution-outcomes.tsv"
                 | "tests/fixtures/execution-literals.tsv"
                 | "tests/fixtures/analysis-boundaries.tsv"
-                | "tests/reference/lexical-reference-limits.tsv" => {
+                | "tests/reference/lexical-reference-limits.tsv"
+                | "tests/fixtures/cljs-pprint/differential-corpus.tsv"
+                | "tests/fixtures/standard-namespaces/differential-corpus.tsv" => {
                     assert!(
                         cases.contains(&(local_path, id)),
                         "unknown fixture ID: {id}"
@@ -242,6 +254,64 @@ fn fixture_ids_are_unique_and_have_complete_provenance() {
                 "tests/compiler/macros.rs" => assert!(
                     contains_rust_test(include_str!("compiler/macros.rs"), id),
                     "unknown compiler macro test: {id}"
+                ),
+                "tests/compiler/cljs_test_conformance.rs" => assert!(
+                    contains_rust_test(include_str!("compiler/cljs_test_conformance.rs"), id),
+                    "unknown cljs.test conformance test: {id}"
+                ),
+                "tests/compiler/cljs_pprint_conformance.rs" => assert!(
+                    contains_rust_test(include_str!("compiler/cljs_pprint_conformance.rs"), id),
+                    "unknown cljs.pprint conformance test: {id}"
+                ),
+                "tests/fixtures/cljs-pprint/cljs/pprint_test.cljs" => {
+                    let source = include_str!("fixtures/cljs-pprint/cljs/pprint_test.cljs");
+                    assert!(
+                        source.contains(&format!("(simple-tests {id}"))
+                            || source.contains(&format!("(code-block {id}"))
+                            || source.contains(&format!("(deftest {id}")),
+                        "unknown cljs.pprint upstream test: {id}"
+                    );
+                }
+                "tests/fixtures/clojure-data/clojure/data_test.cljs" => assert!(
+                    include_str!("fixtures/clojure-data/clojure/data_test.cljs")
+                        .contains(&format!("(deftest {id}")),
+                    "unknown clojure.data upstream test: {id}"
+                ),
+                "tests/fixtures/clojure-data/clojure/data_extra_test.cljs" => assert!(
+                    include_str!("fixtures/clojure-data/clojure/data_extra_test.cljs")
+                        .contains(&format!("(deftest {id}")),
+                    "unknown clojure.data extra test: {id}"
+                ),
+                "tests/compiler/clojure_data.rs" => assert!(
+                    contains_rust_test(include_str!("compiler/clojure_data.rs"), id),
+                    "unknown clojure.data test: {id}"
+                ),
+                "tests/fixtures/clojure-datafy/clojure/datafy_test.cljs" => assert!(
+                    include_str!("fixtures/clojure-datafy/clojure/datafy_test.cljs")
+                        .contains(&format!("(deftest {id}")),
+                    "unknown clojure.datafy upstream test: {id}"
+                ),
+                "tests/compiler/clojure_datafy.rs" => assert!(
+                    contains_rust_test(include_str!("compiler/clojure_datafy.rs"), id),
+                    "unknown clojure.datafy test: {id}"
+                ),
+                "tests/fixtures/clojure-zip/clojure/zip_test.cljs" => assert!(
+                    include_str!("fixtures/clojure-zip/clojure/zip_test.cljs")
+                        .contains(&format!("(deftest {id}")),
+                    "unknown clojure.zip test: {id}"
+                ),
+                "tests/compiler/clojure_zip.rs" => assert!(
+                    contains_rust_test(include_str!("compiler/clojure_zip.rs"), id),
+                    "unknown clojure.zip driver test: {id}"
+                ),
+                "tests/fixtures/cljs-math/clojure/math_test.cljs" => assert!(
+                    include_str!("fixtures/cljs-math/clojure/math_test.cljs")
+                        .contains(&format!("(deftest {id}")),
+                    "unknown cljs.math upstream test: {id}"
+                ),
+                "tests/compiler/cljs_math.rs" => assert!(
+                    contains_rust_test(include_str!("compiler/cljs_math.rs"), id),
+                    "unknown cljs.math test: {id}"
                 ),
                 "tests/compiler/reader.rs" => assert!(
                     contains_rust_test(include_str!("compiler/reader.rs"), id),
@@ -285,6 +355,13 @@ fn fixture_ids_are_unique_and_have_complete_provenance() {
                 "tests/evaluation/eval_cli.rs" => assert!(
                     include_str!("evaluation/eval_cli.rs").contains(&format!("#[test]\nfn {id}()")),
                     "unknown native CLI test: {id}"
+                ),
+                "tests/compiler/standard_namespaces_differential.rs" => assert!(
+                    contains_rust_test(
+                        include_str!("compiler/standard_namespaces_differential.rs"),
+                        id
+                    ),
+                    "unknown standard namespaces differential test: {id}"
                 ),
                 _ => panic!("register a local fixture source before using it: {local_path}"),
             }

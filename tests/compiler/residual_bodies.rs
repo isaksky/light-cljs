@@ -1,8 +1,8 @@
 //! Complete pinned residual language bodies in canonical applications and macros.
 use crate::temp_dir::TempDir;
 use light_cljs::MacroHost;
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
-use std::process::Command;
 
 fn both(id: &str, source: &str, expected: &str, macro_phase: bool) {
     // Rows run as parallel tests (threads of one process under `cargo test`), so
@@ -30,40 +30,25 @@ fn both(id: &str, source: &str, expected: &str, macro_phase: bool) {
     // bounded macro computation needs a visible test budget above the default
     // interactive ten seconds; no iteration or original assertion is removed.
     let mut host = MacroHost::new();
-    host.evaluator_options.timeout = std::time::Duration::from_secs(120);
     let javascript = light_cljs::compile_namespace_with_macros(
         "residualbody.probe",
         std::slice::from_ref(root.path()),
         &mut host,
     )
     .unwrap_or_else(|e| panic!("{source}: {e}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
-        let evaluator = Evaluator::new(EvaluatorOptions {
-            timeout: std::time::Duration::from_secs(120),
-            ..EvaluatorOptions::default()
-        })
-        .unwrap();
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
             evaluator
                 .string(evaluator.evaluate_js(&javascript).unwrap())
                 .unwrap(),
             expected,
-            "QuickJS: {source}"
+            "embedded engine: {source}"
         );
     }
-    let output = Command::new("node")
-        .args(["-e", &format!("console.log({javascript});")])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
+        crate::canonical_json::node_stdout(&format!("console.log({javascript});")).trim(),
         expected,
         "Node: {source}"
     );
@@ -93,7 +78,7 @@ mod complete_residual_bodies_execute_in_both_phases {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

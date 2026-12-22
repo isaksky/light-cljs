@@ -2,10 +2,11 @@
 //! Original SCI source operations have matching observations on both pins.
 //! Normal tests assert standalone and macro execution; the optional audit only
 //! records hosted diagnostics and supplies no coverage by itself.
+#[cfg(light_v8)]
 use light_cljs::{EvalOptions, EvalSession};
 
-// Observes every probe in an interactive session, which runs in QuickJS.
-#[cfg(feature = "quickjs")]
+// Observes every probe in an interactive session, which runs in the embedded engine.
+#[cfg(light_v8)]
 #[test]
 #[ignore = "explicit SCI service/phase diagnostic; records macro failures, no gate coverage"]
 fn audit_original_sci_macroexpand_phase_services() {
@@ -66,12 +67,9 @@ fn audit_original_sci_macroexpand_phase_services() {
     }
 }
 
-use light_cljs::{
-    MacroHost, analyze_with_macros,
-    emitter::emit_js_unit,
-    evaluator::{Evaluator, EvaluatorOptions},
-    parse,
-};
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
+use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -80,8 +78,7 @@ fn both(source: &str, expected: &str) {
     let mut host = MacroHost::new();
     let program = analyze_with_macros(source, &parse(source).unwrap(), &mut host)
         .unwrap_or_else(|e| panic!("{source}\n{e}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let value = evaluator
@@ -153,8 +150,7 @@ fn quoted_expansion_contract_and_dynamic_host_service_are_independent() {
         "(defmacro macroexpand-1 [x] :custom) (macroexpand-1 '(let [] 1))",
         ":custom",
     );
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let mut session = EvalSession::new(EvalOptions::default()).unwrap();
         let result = session

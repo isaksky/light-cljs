@@ -1,31 +1,67 @@
 # Synchronous evaluator
 
 For supported scripting and embedding use [EvalSession](evaluation.md). The
-low-level `Evaluator` remains the QuickJS execution boundary; it does not itself
-provide interactive compiler symbol state.
+low-level `evaluator::Evaluator` executes compiler units against a single
+runtime. Applications that need interactive compiler symbol state use
+`EvalSession`.
 
-Native clean compilations use the private V8 implementation through
-`compiler_evaluator::CompilerEvaluator`. Interactive sessions, WebAssembly and
-builds without the `v8-macros` feature use `Evaluator`. Both engines load the
-same runtime and execute the same compiler-emitted macro bodies. The V8 bridge
-preserves immutable form identity and namespace snapshots while releasing
-session roots on completion. Its timeout, polling and stack limits are terminal;
-the shared interrupt scheduler has no per-idle-session thread. Heap and buffer
-storage share a cooperative memory budget (not an RSS ceiling), including
-resizable/shared buffers and Wasm memory. The initial collection threshold is
-at most 256 MiB; live heaps can grow toward the configured budget. Startup
-requires at least 16 MiB. See [native engine build details](../vendor/v8/README.md).
-A third implementation, `host_evaluator::HostEvaluator`, drives the same V8
-services in an engine the embedder supplies through `ScriptHost`; the browser
-playground uses it to run macros in the browser
-([browser macros](browser-macros.md), the playground's default).
-The remainder of this document describes the public QuickJS evaluator API.
+The V8 build exposes `V8Evaluator` as `Evaluator`. Clean compilations and
+interactive sessions use V8 for macros. Compiler data readers run in their own
+V8 isolate, with a separate registry and access to the compiler's reader build
+services. In a build, the reader shares the build's cancellation.
+The V8 bridge preserves immutable form identity and namespace
+snapshots while releasing session roots on completion. Its interrupt scheduler
+runs on a shared thread.
+Heap and buffer storage, including shared buffers, draw on a cooperative memory
+budget. Stock V8 maps resizable and growable buffers and Wasm memory
+outside the allocator the budget charges, so the macro realm has no
+`WebAssembly` and rejects `maxByteLength` (`RESTRICTED_BUFFERS` in
+`src/v8_evaluator.rs`). The initial collection threshold is at most 256 MiB;
+live heaps can grow toward the configured budget. Startup requires at least
+16 MiB (16,777,216 bytes). See the memory limits for builds with multiple
+isolates. [Parallel compilation](compiler-concurrency.md#parallel-compilation)
 
-`evaluator::Evaluator` executes compiler-produced JavaScript with exactly
-`rquickjs = "=0.14.0"`, default features disabled and only `std` enabled.
-Cargo.lock pins the engine and build dependencies. Building requires the normal
-Rust toolchain and a C compiler for QuickJS. No Node process is required for
-embedded execution. Node remains an independent runtime in execution tests.
+`host_evaluator::HostEvaluator` drives the same macro services for clean
+compilations in an engine the embedder supplies through `ScriptHost`. The
+WebAssembly compiler embeds no engine and the playground supplies the browser's
+engine. [Browser macros](browser-macros.md)
+
+Embedded execution runs in-process. Node remains an independent runtime in
+execution tests.
+
+## Evaluator methods used by the compiler and embedders
+
+| Purpose | Methods and options used in this repository |
+| --- | --- |
+| Create a heap | `new`, `interactive`, `MacroHost::new_evaluator`, and the internal `interactive_with_control` and `new_for_build` constructors |
+| Run code and inspect values | `evaluate`, `evaluate_unit`, `evaluate_js`, `call`, `number`, `string`, `print`, and `release` |
+| Move compiler data across the engine boundary | `import_form`, `import_data`, `export_form`, and `export_data` |
+| Install capabilities | `install_callback`, `install_gc_callback`, `input_provider`, and `install_form_services` |
+| Reenter the compiler from an engine callback | The internal `CompilerEvaluator` service uses the active V8 scope |
+| Observe heap ownership | `collect_garbage`, `value_roots`, and `memory_usage_bytes` |
+| Configure and control execution | `EvaluatorOptions::{memory_limit, stack_limit, timeout}` and `control` (cancellation and deadline checks) |
+
+The evaluation tests match `another` for foreign value IDs, `Released` for
+released IDs, and the missing global's name on a reference error. The limit
+tests match `deadline`, `cancelled`, and
+`memory limit`. Compiler bridge tests additionally check conversion limits,
+paths to unsupported values and macro call/definition provenance. Those
+diagnostics come from the shared bridge and compiler.
+
+### V8 behavior
+
+- `new`, `interactive`, and `MacroHost::new_evaluator` require at least 16 MiB
+  for startup. V8 enforces a heap and backing storage budget and bounds its
+  stack by the host thread's available stack. `interactive` installs the
+  `queueMicrotask` shim and rejection hooks.
+- Engine operations preserve terminal resource and cancellation errors. A V8
+  stack overflow is typically `RangeError: Maximum call stack size exceeded`.
+- `collect_garbage` and `install_gc_callback` request collection through V8's
+  low-memory notification. `memory_usage_bytes` reports live heap and charged
+  backing storage. `value_roots` counts outstanding value IDs. Released
+  values and bridge payloads can remain allocated until collection.
+- `install_callback` accepts a string and returns a string. Callback failures
+  return owned diagnostics and terminate the isolate's execution.
 
 `emitter::emit_js` retains self-contained application output. `emit_js_unit`
 returns a function accepting a canonical runtime instance; `Evaluator::evaluate`
@@ -43,33 +79,32 @@ Malformed quoted calls produce located compiler errors. Lexical/source shadowing
 is respected. Dynamic computed forms remain an explicit hosted service; these
 source macros do not provide bare-runtime `eval` or loading capabilities.
 
-`MacroHost::evaluator_options` contains reusable configuration;
-`MacroHost::new_evaluator()` creates a fresh heap. CLI scripts, the REPL and public
-`EvalSession` embedding use compiler-emitted JavaScript; there is no other
-evaluator to fall back to. `Evaluator::active(ctx)` borrows the
-already-entered context for nested compilation, without reacquiring its runtime
-lock. `install_unit_service` installs a reentrant `Fn` receiving that context and
-an owned request ID. It catches panics, preserves owned failure diagnostics, and
-shares sticky cancellation/resource limits with the outer operation.
+`MacroHost::evaluator_options` contains reusable configuration.
+`MacroHost::new_evaluator()` creates a fresh V8 isolate. Compiler reentry
+uses an active engine scope and shares cancellation and resource limits
+with the outer operation.
 
 ## Compile-time phase contract
 
 Rust owns reading, source metadata, name resolution, analysis, semantic IR,
-optimization and JavaScript emission. QuickJS only executes the emitted code; it
-does not implement the language or core library. Macros and the ordinary helpers
+optimization and JavaScript emission. The engine executes the emitted code.
+Macros and the ordinary helpers
 they call run as compiler-emitted JavaScript using the same canonical
 `src/js_runtime.js` operations as applications, so both phases share lowering and
 JavaScript Number semantics.
 
-- `defmacro` in a `.cljs`/`.cljc` file declares a compile-time binding. It
-  produces no application function or initializer and evaluates to nil. Its Var
-  identity and metadata are reflectable; using the macro as a runtime value,
+- `defmacro` in a `.lcljs`/`.cljs`/`.cljc` file declares a compile-time binding.
+  It produces no application function or initializer and evaluates to nil. Its
+  Var identity and metadata are reflectable; using the macro as a runtime value,
   `apply`ing, dereferencing or assigning it is a located phase error.
 - Ordinary `:require` (with `:as`, `:refer`, `:rename`) imports both macros and
-  runtime functions from the same namespace, and macros can call that namespace's
-  ordinary helpers. Source lookup prefers `.cljs` over `.cljc` and never loads
-  `.clj`; legacy macro-import clauses get migration diagnostics. Both phases
-  select the `:cljs` (then `:default`) branch of `.cljc` reader conditionals;
+  runtime functions from the same namespace, and macros can call that
+  namespace's ordinary helpers. Source lookup resolves the runtime half from
+  `.lcljs`, then `.cljs`, pairing it with `.cljc` loaded first as the
+  compile-time half when present (or `.cljc` alone as the whole namespace), and
+  never loads `.clj`; legacy macro-import clauses get migration
+  diagnostics. Both phases select the first matching `:lcljs`, `:cljs`, or
+  `:default` branch in source order of `.lcljs`/`.cljc` reader conditionals;
   `.cljs` files reject reader conditionals.
 - Definitions become visible in source order, including inside top-level `do`
   and macro-generated declarations. Locals shadow unqualified macros. Macro
@@ -136,34 +171,35 @@ Examples (each runs today):
 Core macros bootstrap from the first-party `src/compiler_core_macros.cljs` and
 `src/compiler_sequence_macros.cljs`, which this compiler analyzes and emits
 (using a bounded Rust seed for primitive and binding/destructuring forms) and
-installs in QuickJS. Only the emitted strings are cached in memory; there is no
+installs in the selected engine. Only the emitted strings are cached in memory; there is no
 disk or bytecode cache.
 
 ## Ownership and capabilities
 
 Only opaque `ValueId` values leave the engine boundary. IDs include a unique
 session generation, fail explicitly in another session, and become invalid when
-released or when their owner drops. The private JavaScript registry holds roots;
-Rust stores no `Value`, `Function`, `Ctx` or `Persistent` outside an entry scope.
-Drop clears registry roots using a captured intrinsic, then drops Context before
-Runtime and runs collection. Cycles and callbacks stay within that ownership.
+released or when their owner drops. The private JavaScript registry holds
+value roots. The evaluator drops its engine handles before disposing the
+context and isolate. Cycles and callbacks stay within that ownership.
 
 `evaluate_js` is an explicit JavaScript embedding capability, not an untrusted
 code sandbox. ECMAScript Math, strings, RegExp, JSON and Object work. DOM, process,
 Node module loading and network globals are absent unless explicitly provided;
 untaken branches do not probe them. `install_callback` currently supports a small
-owned-string bridge. Its callable captures only Rust state, plus a weak execution
-control reference. The structured compiler-form bridge does not use this string API as a form encoding. Nothing awaits a promise, and
-promise jobs run only where `EvalSession` runs them, at its outer boundary after each top-level form
-([evaluation](evaluation.md#script-and-repl-commands)), never inside a callback or a plain `Evaluator` operation. Only an `EvalSession` heap tracks promise rejections: its rejection tracker captures only a Rust flag and records the promise in the heap, and the session reports the ones still unhandled after the jobs.
+owned-string bridge. Its callable captures only Rust state and shares the
+execution control. Nothing awaits a promise, and
+promise jobs run where `EvalSession` drives them, at its outer boundary after each
+top-level form. The interactive heap records rejected promises and the session
+reports the ones still unhandled after the jobs.
+[Script and REPL commands](evaluation.md#script-and-repl-commands)
 
 ## Compiler form bridge
 
 `form_bridge::FORM_BRIDGE_VERSION` and `rt.compilerForms.version` identify the
-in-process descriptor ABI (currently 4). `Evaluator::import_form`/`import_data`
+in-process descriptor ABI (currently 5). `Evaluator::import_form`/`import_data`
 and `export_form`/`export_data` transport actual engine arrays with primitive
-payloads. Strings and name components cross as native engine strings through
-QuickJS's UTF-16 API, preserving lone surrogates without per-character arrays. Number payloads
+payloads. Strings and name components cross as native UTF-16 engine strings,
+preserving lone surrogates. Number payloads
 cross as doubles, preserving signed zero and nonfinite values. Neither ordinary
 JSON nor printing/reading is used. Symbols and keywords retain separate namespace
 and name components; list/vector/map/set kinds remain distinct. Metadata stays in
@@ -272,49 +308,6 @@ transit, rumext, promesa and beicon extend core protocols on computed
 targets early in the build (benchmarks/generated-shadow-vs-light.md, "The
 narrowed environment's gate").
 
-As built (light-cljs-815): the Goose compiler path opens the same gate. The
-Goose evaluator keeps an `EnvironmentExtensions` too, unknown until a
-compilation prepares it for an expansion (`prepare_goose`) and then `None`
-for good, because compile-time code in Goose cannot install an extension
-that environment data could reach. The Goose runtime has no `extendType` or
-`extendInstance`: `extend-type`, `extend-protocol`, `specify!`, `reify` and
-the protocol methods of a `deftype` fail their job with a fault JavaScript
-cannot catch, before anything is written, and the compilation fails with
-it; writes to the realm's objects and to forms fail the same way; and each
-job starts again from the session's image. Arguments, the environment
-included, reach Goose as form nodes that the bridge builds directly, calling
-no compile-time code, and keyword invocation and the other core operations
-on forms are Goose code that calls no JavaScript. Registered bundles and
-the other conditions (conversion budget, cache measurement) keep the whole
-environment as on V8. Since one Goose conversion budget covers a call's
-arguments, its environment, its nested calls and its result, and Goose
-refuses data V8 converts (characters, integers no double holds), the
-evaluator is given the whole environment beside the narrowed one
-(`import_environment_view`): the bridge converts the entries the macro
-reads and walks the others without building them, with the same checks,
-charges and refusals in the same order, so a call fails where and as it
-failed with the whole environment. A left-out collection walked before,
-such as the macro inventory, is charged its measured cost at once when
-that fits what is left of every limit, and walked again otherwise. Goose
-also checks its own per-job capacities when it imports a job's arguments
-(nodes, value rows, text units, string rows, bridge work and bytes, poll
-by poll), so the narrowed graph carries an omission record (version 3 of
-the graph encoding, light-cljs-820): the left-out entries' nodes, child
-values, text units, string rows, the units Goose reads in their names,
-and their depth. Goose's decode, validation and import check, poll and
-charge these as if the entries were present, and the import reserves
-their rows for the rest of the job, which ends with the job when the
-worker resets, so a job runs out of heap rows where it ran out with the
-whole environment; the result's export polls the reserved nodes as heap
-rows. Goose refuses some data the compiler does not (a `/` in a symbol's
-namespace, non-map metadata, a map of an odd number of children); a
-left-out entry that holds such data sends the whole environment instead,
-so Goose refuses it. On the seed-42 200k project this cuts the argument
-graph from about 30.5 million nodes to about 0.54 million. The Goose
-session counts what it sends (`SessionStats`: calls, argument nodes,
-argument bytes, the source text in them, result bytes), and
-`LIGHT_CLJS_GOOSE_REPORT` prints them.
-
 Finite canonical lists, sequences, vectors, maps and sets are readable results.
 Lazy sequences may realize under the same engine control and conversion bounds;
 functions, Vars, atoms, type/protocol objects, promises, arbitrary objects,
@@ -326,8 +319,8 @@ descriptors; an arbitrary host object never becomes a Clojure map implicitly.
 
 `install_form_services` routes nested `macroexpand-1` and `macroexpand` through
 one compiler-supplied resolution service. It releases all Rust table borrows
-before compiler reentry and uses the active `Ctx` for nested engine work. Callback
-returns own only Rust forms; lifetime-generic `IntoJs` creates temporary JS edges.
+before compiler reentry and uses the active engine scope for nested engine work.
+Callback returns own only Rust forms, converted under that same engine scope.
 An explicit `install_gc_callback` exercises GC during lazy output conversion and
 between nested service callbacks, verifying retained descriptors and roots.
 Normal collection operations remain JavaScript operations. Gensym shares one
@@ -339,36 +332,26 @@ Focused bridge execution checks are in
 
 ## Resource controls
 
-Limits are configured before Context entry. Defaults are a 64 MiB allocation
-ceiling, 1 MiB engine stack limit, one million cooperative polls, and a ten-second
-session deadline. These are session-wide compilation limits, not reset per nested
-call. Engine interrupts and Rust `ExecutionControl::poll` share fuel/deadline/
-cancellation. Long Rust callbacks must poll cooperatively. A clone of the control
-can cancel from another thread without accessing the engine.
+Limits are configured before context entry. Defaults are a 64 MiB memory
+budget, a 1 MiB engine stack limit and no deadline. `timeout` sets a
+deadline for an embedder that wants one; no command does. Nested operations
+share execution control. When a deadline is set, the interactive evaluator
+starts a new one for each operation while the session is
+usable. Rust callbacks check the control cooperatively. A clone of the control can cancel
+from another thread.
 
-QuickJS's bundled regex matching VM polls this handler during backtracking;
-bounded pathological matching tests verify budget, deadline and cross-thread
-cancellation. This is cooperative interruption, not a hard latency guarantee
-for every builtin: pattern compilation and string copying can run until their
-next poll or return. The host checks controls again after return. Emitted Node
-applications use their embedding's resource controls.
+The compiler does not limit how many macro expansions run or how many forms
+they generate; it counts them only for `--stats`.
 
-Allocation accounting wraps the upstream `RustAllocator` with a small documented
-unsafe boundary. It rejects over-budget allocation before allocation and marks
-the terminal state even if JavaScript catches the resulting exception. This is
-needed because the engine's ordinary memory limit alone is catchable. Alignment
-and deallocation delegate to the same upstream allocator; accounting includes
-rounded usable payload sizes (not allocator headers or Rust compiler allocations).
-Callback panics are contained before crossing C and poison the session. Controls
-are checked again on return, so catches cannot restore a cancelled/exhausted
-operation. Errors are owned strings, and a new session on the same host starts
-clean. Compiler callers must poll the same control during their Rust work.
+The host checks execution control on return.
+Cancellation, deadline and memory errors remain terminal even
+when JavaScript catches an exception.
 
 ## Verification and measurements
 
 `cargo test --locked --test evaluation evaluator::` compares compiler-produced arithmetic,
 collections, closures/apply, state, exceptions, lazy sequences, protocols, types,
-records and interop against direct expected values in QuickJS and Node. It also
+records and interop against direct expected values in the embedded engine and Node. It also
 checks cross-session/released IDs, explicit capabilities, cancellation in caught
 Rust callbacks, caught infinite work/allocation failure, panic containment,
 cycles, fresh roots and repeatable live engine allocation counts.
@@ -384,10 +367,6 @@ is a focused cold-session startup/heap measurement; it is deliberately not a
 flaky timing gate. `node tests/support/js_runtime.test.js` exercises the same
 canonical runtime source and bootstrap hooks directly in Node. A past measurement
 run is recorded in [benchmarks/results](../benchmarks/results/evaluator-2026-10-10.md).
-
-Upstream implementation provenance: [rquickjs 0.14.0 source](https://docs.rs/crate/rquickjs/0.14.0/source/)
-and [rquickjs-core 0.14.0 source](https://docs.rs/crate/rquickjs-core/0.14.0/source/),
-especially synchronous runtime/context, allocator and function callback tracing.
 
 ## Deferred compiler units
 
@@ -406,7 +385,7 @@ helper dependency path; ordinary recursive functions use already-installed code.
 A scope guard unwinds the analysis stack even on failure. Frame ownership restores
 namespace and macro environments automatically. Active engine handles reuse the
 same context for calls, conversion and installation; they never configure the
-runtime, collect garbage or call `Context::with`.
+runtime or collect garbage.
 
 Successful semantic IR is reused by compile-time emission and final application
 assembly. `program_fragment` remaps arena IDs while preserving binding identity
@@ -448,10 +427,11 @@ does not make "`def" read as `clojure.spec.alpha/def` (light-cljs-368).
 The unit cache is scoped to a fresh compilation. No application-source artifact
 survives host reuse, so source, options, imports and selected conditional edits
 cannot reuse stale IR. The separately cached bootstrap source is immutable and
-built from this binary's embedded sources. Required `.cljs`/`.cljc` namespaces
-use the same compiler and selected `:cljs` branch for macros and ordinary helpers.
-Legacy macro-import syntax reports a migration diagnostic; `.clj` companions
-are never loaded by compiler source lookup. The session's JS registry now retains compiled
+built from this binary's embedded sources. Required `.lcljs`/`.cljs`/`.cljc`
+namespaces use the same compiler and selected `:lcljs`/`:cljs`/`:default` branch
+for macros and ordinary helpers.
+Legacy macro-import syntax reports a migration diagnostic; `.clj` files are
+never read by compiler source lookup. The session's JS registry now retains compiled
 code and pending/initializing/ready/failed roots. Only missing code crosses the
 Rust service boundary; cached reads and ordinary initializer cycles stay in JS.
 Var construction and `resolve` inspect identity without demanding roots. Dynamic

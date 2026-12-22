@@ -1,15 +1,14 @@
 //! nREPL from the dev server (docs/dev-workflow.md, "The connected REPL"
 //! and "Phase 4: connected REPL and nREPL"), run as subprocesses: a
-//! `--watch --serve 0 --nrepl 0` process on a copy of examples/dev bound to
+//! `watch --serve 0 --nrepl 0` process on a copy of examples/dev bound to
 //! 127.0.0.1, a Node runtime (the Phase 0 driver,
 //! tests/support/dev_execution.mjs, with `--connect`), and a Node nREPL
 //! client speaking bencode over TCP (tests/support/nrepl_client.mjs), as an
 //! editor does.
 
-// The Pants build compiles out the tests that need QuickJS, which leaves
-// some of their helpers and imports unused there.
+// Some helpers and imports are used only by tests that require V8.
 #![cfg_attr(
-    not(feature = "quickjs"),
+    not(light_v8),
     allow(unused_imports, unused_variables, unused_mut, unused_macros, dead_code)
 )]
 
@@ -91,7 +90,7 @@ impl Drop for Process {
     }
 }
 
-/// A `--watch --serve 0 --nrepl 0` process on a copy of examples/dev, run
+/// A `watch --serve 0 --nrepl 0` process on a copy of examples/dev, run
 /// in its directory.
 struct Watch {
     dir: TempDir,
@@ -112,13 +111,14 @@ impl Watch {
             let file = format!("app/{name}.cljs");
             fs::copy(Path::new(EXAMPLE).join(&file), src.join(&file)).unwrap();
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+        let mut child = command
             .args([
-                "--watch",
+                "watch",
                 "--no-cache",
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 "src",
             ])
             .args(["--out-dir", "dev", "--poll-ms", "20", "--serve", "0"])
@@ -131,13 +131,13 @@ impl Watch {
             .unwrap();
         let lines = lines(child.stderr.take().unwrap());
         let process = Process(child);
-        let (_, serving) = until(&lines, "light-cljs: serving ", "--watch");
+        let (_, serving) = until(&lines, "light-cljs: serving ", "watch");
         let address = serving
             .rsplit_once(" at http://")
             .and_then(|(_, url)| url.strip_suffix('/'))
             .unwrap_or_else(|| panic!("no address in {serving:?}"))
             .to_owned();
-        let (_, nrepl) = until(&lines, "light-cljs: nREPL at ", "--watch");
+        let (_, nrepl) = until(&lines, "light-cljs: nREPL at ", "watch");
         let nrepl = nrepl["light-cljs: nREPL at ".len()..]
             .split_once(',')
             .unwrap_or_else(|| panic!("no address in {nrepl:?}"))
@@ -147,7 +147,7 @@ impl Watch {
             nrepl.starts_with("127.0.0.1:") && nrepl != address,
             "{nrepl}"
         );
-        until(&lines, "light-cljs: built ", "--watch");
+        until(&lines, "light-cljs: built ", "watch");
         Self {
             dir,
             process,
@@ -164,7 +164,7 @@ impl Watch {
         let temporary = path.with_file_name(".saving");
         fs::write(&temporary, text).unwrap();
         fs::rename(&temporary, &path).unwrap();
-        let (step, summary) = until(&self.lines, "light-cljs: recompiled ", "--watch");
+        let (step, summary) = until(&self.lines, "light-cljs: recompiled ", "watch");
         assert!(
             !summary.contains("failed") && !step.iter().any(|line| line.contains("WARNING")),
             "{step:#?}\n{summary}"
@@ -427,8 +427,7 @@ fn info(response: &Json) -> Vec<String> {
     lines
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// Every operation, through an editor's protocol: `describe` lists them;
 /// `clone` opens sessions that evaluate in a Node runtime with `eval` (with
 /// `ns`, errors and warnings) and `load-file`; `completions` and `lookup`
@@ -514,11 +513,12 @@ fn nrepl_operations_round_trip_through_a_node_runtime() {
         ["1 @ app.view", "status: done"]
     );
     assert_eq!(client.value(&session, "(str *ns*)"), "\"app.view\"");
+    assert_eq!(client.value(&session, "(labeled \"x\" 2)"), "\"x: [2]\"");
     assert_eq!(
         client.eval(&session, "(in-ns 'app.main) (str *ns*)", ""),
         ["nil @ app.main", "\"app.main\" @ app.main", "status: done"]
     );
-    // Errors as --repl --connect prints them, each with an `ex`; a form that
+    // Errors as `cljs-repl` prints them, each with an `ex`; a form that
     // fails leaves the next to run; warnings go to `err`.
     let thrown = client.eval(
         &session,
@@ -545,7 +545,7 @@ fn nrepl_operations_round_trip_through_a_node_runtime() {
     assert_eq!(
         client.eval(&session, "(+ 1", ""),
         [
-            "err: <nrepl>:1:5: unexpected end of input; expected a closing delimiter (bytes 4..4); opened at <nrepl>:1:1",
+            "err: <nrepl>:1:5: unexpected end of input; expected a closing delimiter; opened at <nrepl>:1:1",
             "ex: light-cljs/compile-error",
             "status: done"
         ]
@@ -598,10 +598,7 @@ fn nrepl_operations_round_trip_through_a_node_runtime() {
     let click = lookup(&mut client, "app.view", "state/click!");
     let file = format!(
         "file={}",
-        watch
-            .dir
-            .join("src/app/state.cljs")
-            .canonicalize()
+        light_cljs::canonical_path::canonicalize(watch.dir.join("src/app/state.cljs"))
             .unwrap()
             .display()
     );
@@ -792,8 +789,7 @@ fn interrupt_watch(watch: &mut Watch) -> std::process::ExitStatus {
     watch.process.0.wait().unwrap()
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A signal leaves `.nrepl-port` alone when another server has written its
 /// port there since.
 #[cfg(unix)]
@@ -806,8 +802,7 @@ fn a_signal_leaves_another_servers_port_file() {
     assert_eq!(fs::read_to_string(&port_file).unwrap(), "1");
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A shared session runs evaluations in the order the server received them,
 /// whichever connection sent them: an update queued on one connection
 /// behind a blocked evaluation runs before one another connection sends
@@ -859,8 +854,7 @@ fn shared_session_requests_preserve_cross_connection_arrival_order() {
     assert_eq!(first.value(&session, "@order"), "[:a :b]");
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// Closing a shared session ends its running evaluation as interrupted and
 /// answers each evaluation still queued on it, on the connection that sent
 /// it, with an error and `done`, without running it.
@@ -1053,8 +1047,7 @@ fn runtime_of(build: &Path, url: &str) -> (Process, u32, String, Receiver<String
     (process, pid, id, lines)
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// The Phase 3 exit criterion (docs/build-configuration.md, "Phase 3" and
 /// "Several builds in one process"), on a temporary copy of the multi
 /// fixture: `light-cljs watch app worker` serves the page and its worker
@@ -1266,8 +1259,7 @@ fn http_address(project: &Path) -> String {
     format!("127.0.0.1:{}", port.trim())
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A session cloned from one bound to the worker is bound to the worker
 /// too, in its namespace and with its runtime choice; a session that ran in
 /// both builds, when it closes, leaves the history of each build's runtime,
@@ -1323,8 +1315,7 @@ fn switched_sessions_clone_and_close_across_builds() {
     assert_eq!(client.value(&clone, "(jobs/run 2)"), "42");
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A build whose restart failed answers no form, but its sessions still
 /// switch to another build, and a session opened after the failure too.
 #[test]
@@ -1364,4 +1355,304 @@ fn can_switch_away_from_a_build_whose_restart_failed() {
             ]
         );
     }
+}
+
+#[cfg(light_v8)]
+/// nREPL with `.lcljs` and two-file namespaces:
+/// - `(in-ns 'app.two)` sees definitions, macros, and aliases from both halves;
+/// - `lookup` reports `:file` naming the right half for `.cljc` defs, `.cljc`
+///   macros, and `.lcljs` defs;
+/// - `load-file` of one half loads ONLY that file into its namespace and
+///   restores the session's namespace;
+/// - `(require '[app.late :as late] :reload)` reloads both halves and reports
+///   errors against the right file.
+#[test]
+fn nrepl_in_ns_load_file_lookup_and_reload_for_two_file_namespaces() {
+    let dir = TempDir::new("dev-nrepl-two-file");
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("app")).unwrap();
+    fs::write(
+        src.join("app/helper.cljs"),
+        "(ns app.helper)\n(def h-val \"helper\")\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/two.cljc"),
+        "(ns app.two (:require [app.helper :as h]))\n\
+         (defmacro tag-m \"Macro doc\" [x] `(str \"m:\" ~x))\n\
+         (defn cljc-fn \"Cljc doc\" [] (str \"cljc:\" h/h-val))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/two.lcljs"),
+        "(ns app.two)\n\
+         (defn rt-fn \"Runtime doc\" [] (tag-m #?(:lcljs \"rt-v1\" :cljs \"wrong\")))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("app/main.lcljs"),
+        "(ns app.main (:require [app.two :as two]))\n\
+         (defn start [] (js/console.log (two/rt-fn)))\n\
+         start\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "watch",
+            "--no-cache",
+            "--entry",
+            "app.main",
+            "--source-paths",
+            "src",
+            "--out-dir",
+            "dev",
+            "--poll-ms",
+            "20",
+            "--serve",
+            "0",
+            "--nrepl",
+            "0",
+        ])
+        .current_dir(&*dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let watch_lines = lines(child.stderr.take().unwrap());
+    let process = Process(child);
+    let (_, serving) = until(&watch_lines, "light-cljs: serving ", "watch");
+    let address = serving
+        .rsplit_once(" at http://")
+        .and_then(|(_, url)| url.strip_suffix('/'))
+        .unwrap()
+        .to_owned();
+    let (_, nrepl_line) = until(&watch_lines, "light-cljs: nREPL at ", "watch");
+    let nrepl = nrepl_line["light-cljs: nREPL at ".len()..]
+        .split_once(',')
+        .unwrap()
+        .0
+        .to_owned();
+    until(&watch_lines, "light-cljs: built ", "watch");
+    let watch = Watch {
+        dir,
+        process,
+        lines: watch_lines,
+        address,
+        nrepl,
+    };
+    let (_rt, _rt_lines) = watch.runtime();
+    let mut client = watch.client(&watch.nrepl);
+    let session = client.clone_session();
+
+    // 1. `(in-ns 'app.two)` sees defs, macros, and aliases from BOTH halves.
+    assert_eq!(client.value(&session, "(in-ns 'app.two)"), "nil");
+    assert_eq!(client.value(&session, "(cljc-fn)"), "\"cljc:helper\"");
+    assert_eq!(client.value(&session, "(rt-fn)"), "\"m:rt-v1\"");
+    assert_eq!(client.value(&session, "(tag-m h/h-val)"), "\"m:helper\"");
+
+    // 2. `lookup` returns `:file` naming the right half for `.cljc` def, `.cljc`
+    //    macro, and `.lcljs` def.
+    let cljc_def = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"cljc-fn\""
+    ));
+    let cljc_def_file = text(cljc_def.get("info").unwrap(), "file");
+    assert!(
+        cljc_def_file.ends_with("app/two.cljc"),
+        "expected app/two.cljc, got {cljc_def_file}"
+    );
+
+    let cljc_macro = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"tag-m\""
+    ));
+    let macro_info = cljc_macro.get("info").unwrap();
+    assert_eq!(text(macro_info, "type"), "macro");
+    assert_eq!(text(macro_info, "doc"), "Macro doc");
+    assert_eq!(text(macro_info, "arglists-str"), "([x])");
+
+    let rt_def = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"rt-fn\""
+    ));
+    let rt_def_file = text(rt_def.get("info").unwrap(), "file");
+    assert!(
+        rt_def_file.ends_with("app/two.lcljs"),
+        "expected app/two.lcljs, got {rt_def_file}"
+    );
+
+    // 3. `load-file` of ONLY the runtime half (`app/two.lcljs`) loads that file
+    //    only into `app.two` and leaves the session's namespace restored.
+    assert_eq!(client.value(&session, "(in-ns 'app.main)"), "nil");
+    let load_rt = client.call(&format!(
+        "\"op\":\"load-file\",\"session\":\"{session}\",\"file-path\":\"src/app/two.lcljs\",\"file\":{}",
+        json(
+            "(ns app.two)\n\
+             (defn rt-fn [] (tag-m #?(:lcljs \"rt-loaded-only\" :cljs \"wrong\")))\n"
+        )
+    ));
+    let load_summary = summary(&load_rt);
+    assert!(
+        load_summary.iter().any(|s| s == "status: done")
+            && !load_summary.iter().any(|s| s.starts_with("err:")),
+        "{load_summary:#?}"
+    );
+    // Session namespace is still `app.main`, `two/rt-fn` updated, `two/cljc-fn` untouched.
+    assert_eq!(
+        client.eval(&session, "[(two/rt-fn) (two/cljc-fn)]", ""),
+        [
+            "[\"m:rt-loaded-only\" \"cljc:helper\"] @ app.main",
+            "status: done",
+        ]
+    );
+
+    // 4. `load-file` of ONLY the `.cljc` half loads that file only into `app.two`.
+    let load_cljc = client.call(&format!(
+        "\"op\":\"load-file\",\"session\":\"{session}\",\"file-path\":\"src/app/two.cljc\",\"file\":{}",
+        json(
+            "(ns app.two (:require [app.helper :as h]))\n\
+             (defn cljc-fn [] (str \"cljc-loaded-only:\" h/h-val))\n"
+        )
+    ));
+    let load_cljc_summary = summary(&load_cljc);
+    assert!(
+        load_cljc_summary.iter().any(|s| s == "status: done")
+            && !load_cljc_summary.iter().any(|s| s.starts_with("err:")),
+        "{load_cljc_summary:#?}"
+    );
+    assert_eq!(
+        client.eval(&session, "[(two/rt-fn) (two/cljc-fn)]", ""),
+        [
+            "[\"m:rt-loaded-only\" \"cljc-loaded-only:helper\"] @ app.main",
+            "status: done",
+        ]
+    );
+
+    // 5. Require and reload a two-file namespace, and report errors against the right file.
+    let late_cljc = watch.dir.join("src/app/late.cljc");
+    let late_lcljs = watch.dir.join("src/app/late.lcljs");
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro wrap-l [x] `(str \"L1:\" ~x))\n",
+    )
+    .unwrap();
+    fs::write(
+        &late_lcljs,
+        "(ns app.late)\n(defn val-l [] (wrap-l #?(:lcljs \"ok\" :cljs \"no\")))\n",
+    )
+    .unwrap();
+    assert_eq!(
+        client.value(&session, "(require '[app.late :as late])"),
+        "nil"
+    );
+    assert_eq!(client.value(&session, "(late/val-l)"), "\"L1:ok\"");
+
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro wrap-l [x] `(str \"L2:\" ~x))\n",
+    )
+    .unwrap();
+    assert_eq!(
+        client.value(&session, "(require '[app.late :as late] :reload)"),
+        "nil"
+    );
+    assert_eq!(client.value(&session, "(late/val-l)"), "\"L2:ok\"");
+
+    fs::write(&late_cljc, "(ns app.late)\n(defn broken [\n").unwrap();
+    let bad_cljc = client.eval(&session, "(require '[app.late :as late] :reload)", "");
+    assert!(
+        bad_cljc.iter().any(|s| s.contains("app/late.cljc")),
+        "expected nREPL error naming app/late.cljc, got {bad_cljc:#?}"
+    );
+    fs::write(
+        &late_cljc,
+        "(ns app.late)\n(defmacro wrap-l [x] `(str \"L3:\" ~x))\n",
+    )
+    .unwrap();
+    fs::write(&late_lcljs, "(ns app.late)\n(defn val-l [\n").unwrap();
+    let bad_lcljs = client.eval(&session, "(require '[app.late :as late] :reload)", "");
+    assert!(
+        bad_lcljs.iter().any(|s| s.contains("app/late.lcljs")),
+        "expected nREPL error naming app/late.lcljs, got {bad_lcljs:#?}"
+    );
+}
+
+#[cfg(light_v8)]
+/// nREPL `:reload` removes deleted Vars from the runtime, `lookup`, and
+/// `completions`, while keeping Vars defined at the REPL.
+#[test]
+fn nrepl_reload_removes_deleted_vars_from_runtime_completions_and_lookup() {
+    let watch = Watch::start("dev-nrepl-unbind-vars");
+    let (_rt, _rt_lines) = watch.runtime();
+    let mut client = watch.client(&watch.nrepl);
+    let session = client.clone_session();
+
+    let late = watch.dir.join("src/app/late.cljs");
+    fs::write(
+        &late,
+        "(ns app.late)\n\
+         (defn deleted-fn \"Old doc\" [] \"gone\")\n\
+         (defn kept-fn \"Kept doc\" [] \"ok\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        client.value(&session, "(require '[app.late :as late])"),
+        "nil"
+    );
+    assert_eq!(client.value(&session, "(in-ns 'app.late)"), "nil");
+    assert_eq!(client.value(&session, "(def repl-kept 99)"), "99");
+
+    // Before reload: `deleted-fn`, `kept-fn`, and `repl-kept` all resolve.
+    let before_lookup = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"deleted-fn\""
+    ));
+    assert_eq!(text(before_lookup.get("info").unwrap(), "doc"), "Old doc");
+    let before_comp = client.one(&format!(
+        "\"op\":\"completions\",\"session\":\"{session}\",\"prefix\":\"deleted-\""
+    ));
+    assert!(
+        format!("{before_comp:?}").contains("deleted-fn"),
+        "{before_comp:?}"
+    );
+
+    // Delete `deleted-fn` and `:reload`.
+    fs::write(
+        &late,
+        "(ns app.late)\n(defn kept-fn \"Kept doc\" [] \"ok\")\n",
+    )
+    .unwrap();
+    assert_eq!(
+        client.value(&session, "(require '[app.late :as late] :reload)"),
+        "nil"
+    );
+
+    // Runtime call fails, `lookup` returns no-info, `completions` drops it.
+    let call_deleted = client.eval(&session, "(deleted-fn)", "");
+    assert!(
+        call_deleted.iter().any(|s| s.contains("TypeError:")),
+        "expected TypeError for deleted-fn, got {call_deleted:#?}"
+    );
+    let after_lookup = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"deleted-fn\""
+    ));
+    assert!(
+        format!("{after_lookup:?}").contains("no-info"),
+        "expected no-info for deleted-fn, got {after_lookup:?}"
+    );
+    let after_comp = client.one(&format!(
+        "\"op\":\"completions\",\"session\":\"{session}\",\"prefix\":\"deleted-\""
+    ));
+    assert!(
+        !format!("{after_comp:?}").contains("deleted-fn"),
+        "expected deleted-fn absent from completions, got {after_comp:?}"
+    );
+
+    // `kept-fn` and REPL-defined `repl-kept` both stay callable and discoverable.
+    assert_eq!(
+        client.value(&session, "[(kept-fn) repl-kept]"),
+        "[\"ok\" 99]"
+    );
+    let repl_lookup = client.one(&format!(
+        "\"op\":\"lookup\",\"session\":\"{session}\",\"sym\":\"repl-kept\""
+    ));
+    assert_eq!(text(repl_lookup.get("info").unwrap(), "name"), "repl-kept");
 }

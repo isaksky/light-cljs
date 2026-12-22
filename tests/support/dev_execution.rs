@@ -53,10 +53,26 @@ pub fn write_none_build(program: &Program, path: &Path) {
 /// fails, times out or prints anything but one record is an error carrying
 /// its stdout and stderr.
 pub fn run_dev(build: &Path, start: bool, units: &[PathBuf]) -> Result<String, String> {
+    run_driver(build, start, false, units)
+}
+
+pub fn run_application(build: &Path, units: &[PathBuf]) -> Result<String, String> {
+    run_driver(build, false, true, units)
+}
+
+fn run_driver(
+    build: &Path,
+    start: bool,
+    application: bool,
+    units: &[PathBuf],
+) -> Result<String, String> {
     let dir = TempDir::new("dev-run");
     let (stdout, stderr) = (dir.join("stdout.txt"), dir.join("stderr.txt"));
     let mut command = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()));
     command.arg(DRIVER).arg(build);
+    if application {
+        command.arg("--application");
+    }
     if start {
         command.arg("--start");
     }

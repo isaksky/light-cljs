@@ -9,5 +9,5 @@
  {:features
   {:target :esm
    :output-dir "out/release"
-   :modules {:main {:entries [app.main]}}
+   :modules {:main {:exports {start app.main/start}}}
    :dev {:output-dir "out/dev"}}}}

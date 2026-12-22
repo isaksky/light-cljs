@@ -22,17 +22,15 @@ fn unhex(s: &str) -> String {
 }
 fn observe(script: &str, artifact: &std::path::Path) -> Vec<(String, String)> {
     let mut observed = Vec::new();
-    // The Pants build embeds no QuickJS; Node still runs the script below.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
-        let runtime = rquickjs::Runtime::new().unwrap();
-        let context = rquickjs::Context::full(&runtime).unwrap();
-        let quickjs = context.with(|ctx| match ctx.eval::<String, _>(script.as_bytes()) {
+        let context = crate::embedded_js::EmbeddedJs::new();
+        let embedded = match context.string(script) {
             Ok(value) => value,
-            Err(error) => format!("HARNESS_ERROR:{error:?}: {:?}", ctx.catch()),
-        });
-        fs::write(artifact.join("quickjs.raw"), &quickjs).unwrap();
-        observed.push(("QuickJS".into(), quickjs));
+            Err(error) => format!("HARNESS_ERROR:{error:?}"),
+        };
+        fs::write(artifact.join("embedded.raw"), &embedded).unwrap();
+        observed.push(("embedded engine".into(), embedded));
     }
     let mut child = Command::new(std::env::var("NODE").unwrap())
         .arg("-")
@@ -451,23 +449,18 @@ fn canonical_numeric_literal_constants_and_same_host_diagnostic_recovery() {
                 "(() => {{const observerRuntime={observer_runtime};const value={captured};return ({})(globalThis.lightRuntime)('{id}',()=>value);}})()",
                 include_str!("../support/sci_execution_observation.js")
             );
-            #[cfg(feature = "quickjs")]
-            let runtime = rquickjs::Runtime::new().unwrap();
-            #[cfg(feature = "quickjs")]
-            let context = rquickjs::Context::full(&runtime).unwrap();
+            #[cfg(light_v8)]
+            let context = crate::embedded_js::EmbeddedJs::new();
             assert_eq!(
                 canonical(&node(&script)),
                 canonical(expected),
                 "Node: {id}, macro={phase}"
             );
-            #[cfg(feature = "quickjs")]
-            let raw = context.with(|ctx| {
-                ctx.eval::<String, _>(script.as_bytes())
-                    .unwrap_or_else(|error| {
-                        panic!("{id}, macro={phase}: {error:?}: {:?}", ctx.catch())
-                    })
-            });
-            #[cfg(feature = "quickjs")]
+            #[cfg(light_v8)]
+            let raw = context
+                .string(&script)
+                .unwrap_or_else(|error| panic!("{id}, macro={phase}: {error}"));
+            #[cfg(light_v8)]
             assert_eq!(canonical(&raw), canonical(expected), "{id}, macro={phase}");
         }
     }
@@ -510,11 +503,11 @@ fn canonical_numeric_literal_constants_and_same_host_diagnostic_recovery() {
         ),
         (
             r###"{1/2 :first 2/4 :second}"###,
-            r###"number is not a valid ClojureScript constant"###,
+            r###"non-integral ratio literal 1/2 is not a valid ClojureScript constant"###,
         ),
         (
             r###"#{1/2 2/4}"###,
-            r###"number is not a valid ClojureScript constant"###,
+            r###"non-integral ratio literal 1/2 is not a valid ClojureScript constant"###,
         ),
         (
             r###"{:x {[1] :first [0x1] :second}}"###,
@@ -526,7 +519,7 @@ fn canonical_numeric_literal_constants_and_same_host_diagnostic_recovery() {
         (r###"#{1 1.0"###, r###"expected"###),
         (
             r###"[(count {1/2 :ratio 0.5 :float}) (get {1/2 :ratio 0.5 :float} 0.5) (count #{1/2 0.5}) (vec (seq #{1/2 0.5}))]"###,
-            r###"number is not a valid ClojureScript constant"###,
+            r###"non-integral ratio literal 1/2 is not a valid ClojureScript constant"###,
         ),
     ];
     for (source, diagnostic) in diagnostics {
@@ -541,8 +534,6 @@ fn canonical_numeric_literal_constants_and_same_host_diagnostic_recovery() {
                 .to_string();
             assert!(
                 error.contains(diagnostic)
-                    || (*diagnostic == "number is not a valid ClojureScript constant"
-                        && error.contains("NumericOverflow"))
                     || (phase
                         && *diagnostic == "duplicate map key"
                         && error.contains("DuplicateMapKey")),
@@ -553,16 +544,11 @@ fn canonical_numeric_literal_constants_and_same_host_diagnostic_recovery() {
                 &mut host,
             )
             .unwrap();
-            #[cfg(feature = "quickjs")]
-            let runtime = rquickjs::Runtime::new().unwrap();
-            #[cfg(feature = "quickjs")]
-            let context = rquickjs::Context::full(&runtime).unwrap();
+            #[cfg(light_v8)]
+            let context = crate::embedded_js::EmbeddedJs::new();
             assert_eq!(node(&format!("String({js})")), "42");
-            #[cfg(feature = "quickjs")]
-            assert_eq!(
-                context.with(|ctx| ctx.eval::<i32, _>(js.as_bytes()).unwrap()),
-                42
-            );
+            #[cfg(light_v8)]
+            assert_eq!(context.number(&js).unwrap(), 42.0);
         }
     }
 }

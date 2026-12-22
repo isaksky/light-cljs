@@ -1,8 +1,7 @@
 //! `light.build`: compile-time resource reads and declared dependencies,
 //! from macros, helpers and data readers, each recorded in the dependency
 //! manifest of every namespace whose compilation used it (docs/compiler.md,
-//! "Compile-time services: light.build"). This suite runs on the V8 build,
-//! QuickJS reference and, through `bbp_macros`, the Pants build.
+//! "Compile-time services: light.build").
 use crate::temp_dir::TempDir;
 use light_cljs::cache_policy::{self, Bypass, CacheSettings};
 use light_cljs::compiler::{
@@ -17,13 +16,11 @@ use light_cljs::source_provider::{
     LoadError, LoadRequest, ResourceInput, ResourceProvider, SourceInput, SourceProvider,
 };
 use light_cljs::{MacroHost, analyzer::AnalysisOptions};
-use std::{fs, path::PathBuf, process::Command, rc::Rc};
+use std::{fs, path::PathBuf, rc::Rc};
 
 fn host() -> MacroHost {
     #[allow(unused_mut)]
     let mut host = MacroHost::new();
-    #[cfg(feature = "bbp-macros")]
-    host.use_native_macros();
     host
 }
 
@@ -39,7 +36,9 @@ impl Roots {
         fs::write(path, source).unwrap();
     }
     fn path(&self, root: usize, path: &str) -> PathBuf {
-        fs::canonicalize(self.0[root].path()).unwrap().join(path)
+        light_cljs::canonical_path::canonicalize(self.0[root].path())
+            .unwrap()
+            .join(path)
     }
     fn paths(&self) -> Vec<PathBuf> {
         self.0.iter().map(|root| root.path().clone()).collect()
@@ -76,9 +75,7 @@ impl Roots {
 }
 
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", &format!("console.log({js});")])
-        .output()
+    let output = crate::node::eval(&format!("console.log({js});"))
         .expect("compiler integration requires Node");
     assert!(
         output.status.success(),

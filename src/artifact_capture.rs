@@ -23,6 +23,15 @@ use crate::compiler_data::{Datum as SourceDatum, DatumKind as SourceDatumKind};
 use crate::macro_host::{MacroHost, SourceBindingKind};
 use crate::namespace_artifact::*;
 
+#[cfg(test)]
+thread_local! {
+    /// How many warning entries [`begin`], [`finish`], and [`finish_bodies`]
+    /// inspected on this thread, for regressions that capture scales linearly
+    /// with a namespace's own warnings.
+    pub(crate) static ARTIFACT_CAPTURE_WARNING_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The program and session before a namespace's analysis.
 pub(crate) struct CaptureStart {
     exprs: usize,
@@ -33,21 +42,20 @@ pub(crate) struct CaptureStart {
     globals: usize,
     lazy_targets: usize,
     namespaces: usize,
-    /// How many warnings there were, and those of the namespace's own source
-    /// (its `ns` form's): analysis sorts every warning by source and offset,
-    /// so the namespace's are found by source, less these.
+    /// How many warnings there were before the captured pass began: the pass
+    /// only appends this namespace's warnings, leaving earlier warnings intact.
     warnings: usize,
-    own_warnings: Vec<ir::AnalysisWarning>,
     units: usize,
     registrations: usize,
     bundles: usize,
     /// Frozen clones: they share every entry until the analysis writes one.
     globals_before: crate::arena::Arena<GlobalBinding>,
-    protocols: crate::shared::Shared<HashMap<GlobalId, Vec<ir::ProtocolMethod>>>,
-    record_constructors: crate::shared::Shared<std::collections::HashSet<GlobalId>>,
-    field_bindings: crate::shared::Shared<HashMap<ir::LocalId, (ir::RecurTargetId, bool)>>,
-    type_methods: crate::shared::Shared<std::collections::HashSet<ir::RecurTargetId>>,
-    macro_functions: crate::shared::Shared<std::collections::HashSet<ir::ExprId>>,
+    protocols: crate::shared::Shared<crate::layered::Layered<GlobalId, Vec<ir::ProtocolMethod>>>,
+    record_constructors: crate::shared::Shared<crate::layered::LayeredSet<GlobalId>>,
+    field_bindings:
+        crate::shared::Shared<crate::layered::Layered<ir::LocalId, (ir::RecurTargetId, bool)>>,
+    type_methods: crate::shared::Shared<crate::layered::LayeredSet<ir::RecurTargetId>>,
+    macro_functions: crate::shared::Shared<crate::layered::LayeredSet<ir::ExprId>>,
     reader_contexts: crate::shared::Shared<
         crate::layered::Layered<String, crate::shared::Shared<ir::RuntimeReaderNamespace>>,
     >,
@@ -58,12 +66,20 @@ impl CaptureStart {
     pub(crate) fn units(&self) -> usize {
         self.units
     }
+    /// How many registrations the session held.
+    pub(crate) fn registrations(&self) -> usize {
+        self.registrations
+    }
+    /// How many globals the program held.
+    pub(crate) fn globals(&self) -> usize {
+        self.globals
+    }
 }
 
 /// Note the program's tables before the next namespace's analysis.
 pub(crate) fn begin(
     program: &mut Program,
-    source_index: usize,
+    _source_index: usize,
     warnings: &[ir::AnalysisWarning],
     session: Option<&CompilationSession>,
 ) -> CaptureStart {
@@ -83,11 +99,6 @@ pub(crate) fn begin(
         lazy_targets: program.lazy_targets.len(),
         namespaces: program.namespaces.len(),
         warnings: warnings.len(),
-        own_warnings: warnings
-            .iter()
-            .filter(|warning| warning.source_index == source_index)
-            .cloned()
-            .collect(),
         units,
         registrations,
         bundles,
@@ -106,6 +117,9 @@ pub(crate) struct CaptureInput<'a> {
     pub namespace: &'a str,
     pub path: &'a str,
     pub source_length: usize,
+    /// Optional compile-time `.cljc` half `(path, byte_length)` for two-file
+    /// namespaces.
+    pub compile_half: Option<(&'a str, usize)>,
     pub entry: bool,
     pub resolution: &'a NamespaceResolution,
     pub aliases: &'a [(String, String)],
@@ -177,6 +191,10 @@ pub(crate) fn finish(
         .as_ref()
         .map(|s| s.take_captured())
         .unwrap_or_default();
+    let mut registry = match &session {
+        Some(session) => session.take_namespaces()?,
+        None => Vec::new(),
+    };
     // A cancelled or failed session leaves no artifact, even of an analysis
     // that returned: what its macros saw may be what the failure left.
     if let Some(reason) = macro_host.halted(input.control) {
@@ -232,6 +250,7 @@ pub(crate) fn finish(
                 span: bytes(&expr.span),
                 context: expr.context,
                 source: c.source(expr.source_index),
+                compile_half: expr.compile_half,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -268,6 +287,21 @@ pub(crate) fn finish(
     // ([`finish_bodies`]).
     let units = DeferredUnits::default();
     let macros = c.macros(input.namespace, captured_macros)?;
+    // Declaring a macro registers the program through this namespace.
+    // The runtime logs only additions, so the endpoint can be missing if
+    // the namespace already existed (e.g. cljs.user or an earlier create-ns).
+    // Keep it even for an empty log: a hit may have different predecessors.
+    if !macros.is_empty()
+        && !registry.iter().any(|entry| {
+            entry.registered && entry.unit.is_none() && entry.namespace == input.namespace
+        })
+    {
+        registry.push(RegistryEntry {
+            namespace: input.namespace.to_owned(),
+            registered: true,
+            unit: None,
+        });
+    }
     let expansions = captured_expansions
         .into_iter()
         .map(|expansion| {
@@ -288,29 +322,26 @@ pub(crate) fn finish(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let mut before = start.own_warnings.clone();
-    let own = completed
-        .warnings
+    if completed.warnings.len() < start.warnings {
+        return Err("the analysis removed earlier warnings".into());
+    }
+    let own = &completed.warnings[start.warnings..];
+    #[cfg(test)]
+    ARTIFACT_CAPTURE_WARNING_SCANS.with(|scans| scans.set(scans.get() + own.len()));
+    if own
         .iter()
-        .filter(|warning| warning.source_index == completed.source_index)
-        .filter(|warning| match before.iter().position(|b| b == *warning) {
-            Some(index) => {
-                before.swap_remove(index);
-                false
-            }
-            None => true,
-        })
-        .collect::<Vec<_>>();
-    if completed.warnings.len() - start.warnings != own.len() {
+        .any(|warning| warning.source_index != completed.source_index)
+    {
         return Err("the analysis reported warnings about another source".into());
     }
     let warnings = own
-        .into_iter()
+        .iter()
         .map(|warning| Warning {
             kind: warning.kind.to_owned(),
             message: warning.message.clone(),
             span: bytes(&warning.span),
             source: c.source(warning.source_index),
+            compile_half: warning.compile_half,
         })
         .collect();
     let mut declarations = declarations;
@@ -328,7 +359,15 @@ pub(crate) fn finish(
             namespace: input.namespace.to_owned(),
             path: input.path.to_owned(),
             source_length: input.source_length as u32,
-            cljc: input.resolution.cljc,
+            extension: SourceExtension::from_path(input.path),
+            reader_conditionals: input.resolution.reader_conditionals,
+            compile_half: input.compile_half.map(|(path, len)| {
+                Box::new(CompileHalfHeader {
+                    path: path.to_owned(),
+                    source_length: len as u32,
+                    extension: SourceExtension::from_path(path),
+                })
+            }),
             source_name: input.resolution.source_name.clone(),
             entry: input.entry,
             root,
@@ -357,6 +396,7 @@ pub(crate) fn finish(
             }
         },
         accounting: accounting(macro_host, input.work),
+        registry,
         bodies: None,
         live: Default::default(),
     };
@@ -416,6 +456,10 @@ pub(crate) fn finish_bodies(
         Some(session) => Some(session.take_gensyms()?),
         None => None,
     };
+    let registry = match &session {
+        Some(session) => session.take_namespaces()?,
+        None => Vec::new(),
+    };
     let unit_charges = session
         .as_ref()
         .map(|s| s.take_unit_charges())
@@ -438,6 +482,11 @@ pub(crate) fn finish_bodies(
         artifact.names.gensym_to = artifact.names.gensym_to.max(gensym_to);
         artifact.names.gensyms.extend(names);
     }
+    // The drain point's additions to the compile-time registry install
+    // with the first part: a pool worker's unit adds them where it is
+    // charged, one of the parts, while a serial build's adds them where it
+    // is analyzed (light-cljs-1004).
+    artifact.registry.extend(registry);
     if !captured_macros.is_empty() {
         return Err("a unit declared a macro".into());
     }
@@ -534,6 +583,7 @@ pub(crate) fn finish_bodies(
                 span: bytes(&expr.span),
                 context: expr.context,
                 source: c.source(expr.source_index),
+                compile_half: expr.compile_half,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -578,24 +628,15 @@ pub(crate) fn finish_bodies(
     let namespace = artifact.header.namespace.clone();
     let declarations = c.tables(&namespace)?;
     let patches = c.patches()?;
-    let mut before = start.own_warnings.clone();
-    let own = completed
+    let added = completed
         .warnings
-        .iter()
-        .filter(|warning| warning.source_index == completed.source_index)
-        .filter(|warning| match before.iter().position(|b| b == *warning) {
-            Some(index) => {
-                before.swap_remove(index);
-                false
-            }
-            None => true,
-        })
-        .collect::<Vec<_>>();
-    if completed.warnings.len() - start.warnings != own.len() {
-        return Err("the merge reported warnings about another source".into());
-    }
+        .len()
+        .checked_sub(start.warnings)
+        .ok_or_else(|| "the merge removed earlier warnings".to_owned())?;
+    #[cfg(test)]
+    ARTIFACT_CAPTURE_WARNING_SCANS.with(|scans| scans.set(scans.get() + merged.warnings.len()));
     // The first part's warnings and the merge's, in the drain point's order.
-    if merged.warnings.len() != artifact.diagnostics.warnings.len() + own.len()
+    if merged.warnings.len() != artifact.diagnostics.warnings.len() + added
         || merged
             .warnings
             .iter()
@@ -611,6 +652,7 @@ pub(crate) fn finish_bodies(
             message: warning.message.clone(),
             span: bytes(&warning.span),
             source: SourceRef::Own,
+            compile_half: warning.compile_half,
         })
         .collect();
     let ir = SemanticIr {
@@ -656,16 +698,26 @@ pub(crate) fn finish_bodies(
 }
 
 /// What a drain point's charge of `event` records for installation to
-/// charge again ([`ChargedExpansion`]).
+/// charge again ([`ChargedExpansion`]). `capture_charges` already drops
+/// exempt bundled-library events before they reach this function.
 fn charged_expansion(event: crate::macro_host::UnitEvent) -> Option<ChargedExpansion> {
     use crate::macro_host::UnitEvent;
     match event {
-        UnitEvent::Expansion(expansion) => Some(ChargedExpansion {
-            operator: Some(expansion.operator),
-            call: bytes(&expansion.span),
-            nodes: expansion.nodes as u64,
-        }),
-        UnitEvent::Script { nodes, span, site } => {
+        UnitEvent::Expansion(expansion) => {
+            debug_assert!(!expansion.exempt);
+            Some(ChargedExpansion {
+                operator: Some(expansion.operator),
+                call: bytes(&expansion.span),
+                nodes: expansion.nodes as u64,
+            })
+        }
+        UnitEvent::Script {
+            nodes,
+            span,
+            site,
+            exempt,
+        } => {
+            debug_assert!(!exempt);
             let (operator, call) = match site {
                 Some((operator, call)) => (Some(operator), call),
                 None => (None, span),
@@ -678,6 +730,24 @@ fn charged_expansion(event: crate::macro_host::UnitEvent) -> Option<ChargedExpan
         }
         _ => None,
     }
+}
+
+/// The distinct `keys` (changed keys come with repeats) to `keep`, by
+/// `index`. Filtered first: after a layered table merged into a new base,
+/// its changed keys are all of them.
+fn sorted<K: Copy>(
+    keys: Vec<&K>,
+    index: impl Fn(&K) -> usize,
+    keep: impl Fn(&K) -> bool,
+) -> Vec<K> {
+    let mut keys = keys
+        .into_iter()
+        .filter(|key| keep(key))
+        .copied()
+        .collect::<Vec<_>>();
+    keys.sort_unstable_by_key(&index);
+    keys.dedup_by_key(|key| index(key));
+    keys
 }
 
 /// Earlier globals first, then the namespace's own, each in creation order.
@@ -837,6 +907,9 @@ impl Converter<'_> {
             private: self
                 .macro_host
                 .runtime_var(&format!("{}/{}", binding.namespace, binding.name)),
+            function: self
+                .macro_host
+                .runtime_function(&format!("{}/{}", binding.namespace, binding.name)),
         });
         self.external_globals.insert(id.0, index);
         Ok(GlobalRef::External(index))
@@ -1255,6 +1328,7 @@ impl Converter<'_> {
                 span: bytes(&binding.span),
                 source: self.source(binding.source_index),
                 private: host.runtime_var(&key),
+                function: host.runtime_function(&key),
                 binding: host
                     .tables
                     .source_bindings
@@ -1266,11 +1340,25 @@ impl Converter<'_> {
             });
         }
         // Tables keyed by earlier entries may only keep them as they were.
+        // Each is read through its keys that changed since the start, in
+        // key order, not walked whole, so a namespace's capture costs what
+        // it changed, not the size of the program before it
+        // (light-cljs-997). A key only the start has is a removal, which
+        // these checks never covered: they read the program's entries. The
+        // keys kept are those whose entry the loop below captures or
+        // refuses; it skips every other.
         let mut protocols = Vec::new();
-        for (global, methods) in program.protocols.iter() {
+        for global in sorted(
+            program.protocols.changed_keys(&start.protocols),
+            |g| g.0,
+            |g| program.protocols.get(g) != start.protocols.get(g),
+        ) {
+            let Some(methods) = program.protocols.get(&global) else {
+                continue;
+            };
             // A protocol on a global an earlier namespace reserved is new
             // here; an earlier protocol must keep its methods.
-            match start.protocols.get(global) {
+            match start.protocols.get(&global) {
                 Some(before) if before == methods => continue,
                 Some(_) => {
                     return Err("the namespace changed an earlier protocol's methods".into());
@@ -1281,53 +1369,94 @@ impl Converter<'_> {
                 .iter()
                 .map(|method| self.protocol_method(method))
                 .collect::<Result<Vec<_>, _>>()?;
-            protocols.push((self.global(*global)?, methods));
+            protocols.push((self.global(global)?, methods));
         }
         protocols.sort_by_key(|(global, _)| order(global));
         let mut record_constructors = Vec::new();
-        for global in program.record_constructors.iter() {
-            if start.record_constructors.contains(global) {
+        for global in sorted(
+            (program.record_constructors).changed_keys(&start.record_constructors),
+            |g| g.0,
+            |g| program.record_constructors.contains(g) && !start.record_constructors.contains(g),
+        ) {
+            if !program.record_constructors.contains(&global)
+                || start.record_constructors.contains(&global)
+            {
                 continue;
             }
-            record_constructors.push(self.global(*global)?);
+            record_constructors.push(self.global(global)?);
         }
         record_constructors.sort_by_key(order);
         let mut field_bindings = Vec::new();
-        for (local, (target, mutable)) in program.field_bindings.iter() {
+        for local in sorted(
+            program.field_bindings.changed_keys(&start.field_bindings),
+            |l| l.0,
+            |l| {
+                let now = program.field_bindings.get(l);
+                now.is_some() && (l.0 >= start.locals || start.field_bindings.get(l) != now)
+            },
+        ) {
+            let Some(&(target, mutable)) = program.field_bindings.get(&local) else {
+                continue;
+            };
             if local.0 < start.locals {
-                if start.field_bindings.get(local) != Some(&(*target, *mutable)) {
+                if start.field_bindings.get(&local) != Some(&(target, mutable)) {
                     return Err("the namespace changed an earlier type's fields".into());
                 }
                 continue;
             }
-            field_bindings.push((self.local(*local)?, self.recur(*target)?, *mutable));
+            field_bindings.push((self.local(local)?, self.recur(target)?, mutable));
         }
         field_bindings.sort_by_key(|(local, _, _)| local.0);
         let mut type_methods = Vec::new();
-        for target in program.type_methods.iter() {
+        for target in sorted(
+            program.type_methods.changed_keys(&start.type_methods),
+            |t| t.0,
+            |t| {
+                program.type_methods.contains(t)
+                    && (t.0 >= start.recur_targets || !start.type_methods.contains(t))
+            },
+        ) {
+            if !program.type_methods.contains(&target) {
+                continue;
+            }
             if target.0 < start.recur_targets {
-                if !start.type_methods.contains(target) {
+                if !start.type_methods.contains(&target) {
                     return Err("the namespace changed an earlier type's methods".into());
                 }
                 continue;
             }
-            type_methods.push(self.recur(*target)?);
+            type_methods.push(self.recur(target)?);
         }
-        type_methods.sort_by_key(|target| target.0);
         let mut macro_functions = Vec::new();
-        for expr in program.macro_functions.iter() {
+        for expr in sorted(
+            program.macro_functions.changed_keys(&start.macro_functions),
+            |e| e.0,
+            |e| {
+                program.macro_functions.contains(e)
+                    && (e.0 >= start.exprs || !start.macro_functions.contains(e))
+            },
+        ) {
+            if !program.macro_functions.contains(&expr) {
+                continue;
+            }
             if expr.0 < start.exprs {
-                if !start.macro_functions.contains(expr) {
+                if !start.macro_functions.contains(&expr) {
                     return Err("the namespace made an earlier function a macro".into());
                 }
                 continue;
             }
-            macro_functions.push(self.expr(*expr)?);
+            macro_functions.push(self.expr(expr)?);
         }
-        macro_functions.sort_by_key(|expr| expr.0);
-        for other in program.namespaces.range(0..start.namespaces) {
+        // Only an earlier namespace's context must keep its entry; whether
+        // a namespace is an earlier one is looked up only for a context
+        // other than the namespace's own whose entry changed.
+        for other in program.reader_contexts.changed_keys(&start.reader_contexts) {
             if other != namespace
                 && start.reader_contexts.get(other) != program.reader_contexts.get(other)
+                && program
+                    .namespaces
+                    .range(0..start.namespaces)
+                    .any(|earlier| earlier == other)
             {
                 return Err(format!(
                     "the namespace changed the reader context of {other}"
@@ -1440,7 +1569,7 @@ impl Converter<'_> {
                         .text(&text)
                         .parse::<usize>()
                         .map_err(|e| format!("unit reference {}: {e}", id.text(&text)))?;
-                    units.push(((id.start as u32, id.end as u32), self.unit(unit)?));
+                    units.push(((id.start, id.end), self.unit(unit)?));
                 }
             }
         }
@@ -1501,7 +1630,6 @@ impl Converter<'_> {
                 )?,
                 extension_frontier: record.extension_frontier.saturating_sub(self.start.bundles)
                     as u32,
-                names: record.names.as_deref().map(str::to_owned),
             });
         }
         let own_method = format!("method@{}:", self.source_index);
@@ -1682,6 +1810,7 @@ mod tests {
                 namespace: "lib.refused",
                 path: "lib/refused.cljs",
                 source_length: 0,
+                compile_half: None,
                 entry: false,
                 resolution: &resolution,
                 aliases: &[],
@@ -1696,5 +1825,343 @@ mod tests {
         assert!(refused.is_err());
         let (macros, expansions) = session.take_captured();
         assert!(macros.is_empty() && expansions.is_empty());
+    }
+
+    /// A program with `earlier` locals and recur targets, each of the
+    /// first `earlier` locals a field of target 0, an earlier protocol and
+    /// type, and the namespaces `earlier.ns` (with a reader context) and
+    /// `new.ns`.
+    fn program_with_earlier_tables(earlier: usize) -> Program {
+        let mut program = crate::analyzer::empty_program();
+        program.namespaces.push("earlier.ns".to_owned());
+        program.namespaces.push("new.ns".to_owned());
+        for index in 0..earlier {
+            program.locals.push(ir::LocalBinding {
+                name: format!("field{index}"),
+                span: 0..0,
+                source_index: 0,
+            });
+            program.recur_targets.push(ir::RecurTarget {
+                params: Vec::new(),
+                protocol_impl: false,
+                receiver_from_this: false,
+                used: false,
+                argument_slots: Vec::new(),
+            });
+            program
+                .field_bindings
+                .insert(ir::LocalId(index), (ir::RecurTargetId(0), false));
+        }
+        program.protocols.insert(GlobalId(usize::MAX), Vec::new());
+        program.type_methods.insert(ir::RecurTargetId(0));
+        program.reader_contexts.insert(
+            "earlier.ns".to_owned(),
+            crate::shared::Shared::new(ir::RuntimeReaderNamespace {
+                aliases: Vec::new(),
+                refers: Vec::new(),
+                excludes: Vec::new(),
+                macros: Vec::new(),
+            }),
+        );
+        program
+    }
+
+    fn tables_of(program: &Program, start: &CaptureStart) -> Result<Declarations, String> {
+        let host = MacroHost::new();
+        let names = crate::name_index::NameIndex::default();
+        let mut c = Converter {
+            program,
+            start,
+            names: &names,
+            macro_host: &host,
+            source_index: 1,
+            units: 0..0,
+            registrations_end: 0,
+            references: References::default(),
+            external_globals: HashMap::new(),
+            namespaces: HashMap::new(),
+            strings: Vec::new(),
+            external_strings: HashMap::new(),
+            named_literals: Vec::new(),
+            external_named: HashMap::new(),
+            js_globals: HashMap::new(),
+            js_table: Vec::new(),
+        };
+        c.tables("new.ns")
+    }
+
+    /// Capture reads the side tables through what changed since the start
+    /// (light-cljs-997): what the namespace added is captured in order,
+    /// whether or not a layered table merged its layers meanwhile, and a
+    /// change to an earlier entry is still refused.
+    #[test]
+    fn capture_reads_what_changed_in_the_side_tables() {
+        let context = |alias: &str| {
+            crate::shared::Shared::new(ir::RuntimeReaderNamespace {
+                aliases: vec![(alias.to_owned(), "earlier.ns".to_owned())],
+                refers: Vec::new(),
+                excludes: Vec::new(),
+                macros: Vec::new(),
+            })
+        };
+        // Few new fields keep the start's base; many merge the layers.
+        for added in [3, 400] {
+            let earlier = 300;
+            let mut program = program_with_earlier_tables(earlier);
+            let start = begin(&mut program, 1, &[], None);
+            for index in (0..added).rev() {
+                program.locals.push(ir::LocalBinding {
+                    name: format!("new{index}"),
+                    span: 0..0,
+                    source_index: 1,
+                });
+                program.field_bindings.insert(
+                    ir::LocalId(earlier + index),
+                    (ir::RecurTargetId(earlier), index % 2 == 0),
+                );
+                program.macro_functions.insert(ir::ExprId(index));
+            }
+            program.recur_targets.push(ir::RecurTarget {
+                params: Vec::new(),
+                protocol_impl: false,
+                receiver_from_this: false,
+                used: false,
+                argument_slots: Vec::new(),
+            });
+            program.protocols.insert(GlobalId(5), Vec::new());
+            program.protocols.insert(GlobalId(2), Vec::new());
+            program.record_constructors.insert(GlobalId(7));
+            program.type_methods.insert(ir::RecurTargetId(earlier));
+            program
+                .reader_contexts
+                .insert("new.ns".to_owned(), context("e"));
+            // Not a namespace of the program: no earlier namespace's.
+            program
+                .reader_contexts
+                .insert("elsewhere.ns".to_owned(), context("e"));
+            let tables = tables_of(&program, &start).expect("captured");
+            assert_eq!(
+                tables.field_bindings,
+                (0..added)
+                    .map(|index| (LocalRef(index as u32), RecurRef(0), index % 2 == 0))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                tables.protocols,
+                [
+                    (GlobalRef::Own(2), Vec::new()),
+                    (GlobalRef::Own(5), Vec::new())
+                ]
+            );
+            assert_eq!(tables.record_constructors, [GlobalRef::Own(7)]);
+            assert_eq!(tables.type_methods, [RecurRef(0)]);
+            assert_eq!(
+                tables.macro_functions,
+                (0..added)
+                    .map(|index| ExprRef(index as u32))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(tables.reader_context.aliases, context("e").aliases);
+
+            let mut changed = program.clone();
+            changed
+                .field_bindings
+                .insert(ir::LocalId(earlier - 1), (ir::RecurTargetId(1), false));
+            assert_eq!(
+                tables_of(&changed, &start).unwrap_err(),
+                "the namespace changed an earlier type's fields"
+            );
+            let mut changed = program.clone();
+            changed.type_methods.insert(ir::RecurTargetId(1));
+            assert_eq!(
+                tables_of(&changed, &start).unwrap_err(),
+                "the namespace changed an earlier type's methods"
+            );
+            let mut changed = program.clone();
+            changed.protocols.insert(
+                GlobalId(usize::MAX),
+                vec![ir::ProtocolMethod {
+                    global: GlobalId(0),
+                    key: "m".to_owned(),
+                    arities: vec![1],
+                    variadic: None,
+                }],
+            );
+            assert_eq!(
+                tables_of(&changed, &start).unwrap_err(),
+                "the namespace changed an earlier protocol's methods"
+            );
+            let mut changed = program.clone();
+            changed
+                .reader_contexts
+                .insert("earlier.ns".to_owned(), context("x"));
+            assert_eq!(
+                tables_of(&changed, &start).unwrap_err(),
+                "the namespace changed the reader context of earlier.ns"
+            );
+        }
+    }
+
+    #[test]
+    fn warning_capture_scales_linearly_with_own_warnings() {
+        let make_warning = |source_index: usize, offset: usize| ir::AnalysisWarning {
+            kind: "undeclared-var",
+            message: format!("Use of undeclared Var ns{source_index}/missing-{offset}"),
+            span: offset..(offset + 4),
+            source_index,
+            file: None,
+            line_column: None,
+            compile_half: false,
+        };
+
+        let measure = |earlier_warnings: usize, own_count: usize| -> (usize, usize) {
+            let mut host = MacroHost::new();
+            let session = CompilationSession::new();
+            session.begin_capture();
+            host.engine.session = Some(session.clone());
+            let mut program = crate::analyzer::empty_program();
+            program.namespaces.push("earlier.ns".to_owned());
+            program.namespaces.push("app.main".to_owned());
+            let names = crate::name_index::NameIndex::default();
+            let resolution = NamespaceResolution::default();
+
+            let mut warnings: Vec<ir::AnalysisWarning> = (0..earlier_warnings)
+                .map(|i| make_warning(0, i * 10))
+                .collect();
+            // Also include pre-existing own header warnings before top-level capture.
+            for i in 0..own_count {
+                warnings.push(make_warning(1, i * 10));
+            }
+            ARTIFACT_CAPTURE_WARNING_SCANS.with(|s| s.set(0));
+            let top_start = begin(&mut program, 1, &warnings, Some(&session));
+            let root = ir::ExprId(program.exprs.len());
+            program.exprs.push(ir::Expr {
+                kind: ir::ExprKind::Nil,
+                span: 0..0,
+                context: ir::ExprContext::Return,
+                source_index: 1,
+                compile_half: false,
+            });
+            let top_added_start = warnings.len();
+            for i in 0..own_count {
+                warnings.push(make_warning(1, 100_000 + i * 10));
+            }
+            let mut artifact = finish(
+                &top_start,
+                Completed {
+                    program: &program,
+                    names: &names,
+                    root,
+                    source_index: 1,
+                    warnings: &warnings,
+                },
+                CaptureInput {
+                    namespace: "app.main",
+                    path: "app/main.cljs",
+                    source_length: 10_000_000,
+                    compile_half: None,
+                    entry: true,
+                    resolution: &resolution,
+                    aliases: &[],
+                    requires: &[],
+                    names_from: Default::default(),
+                    options: ir::AnalysisOptions {
+                        warning_mode: true,
+                        ..Default::default()
+                    },
+                    work: host.begin_namespace_work(),
+                    control: None,
+                },
+                &host,
+            )
+            .unwrap();
+            assert_eq!(artifact.diagnostics.warnings.len(), own_count);
+
+            let bodies_start = begin(&mut program, 1, &warnings, Some(&session));
+            for i in 0..own_count {
+                warnings.push(make_warning(1, 200_000 + i * 10));
+            }
+            let merged = ir::Merged {
+                source_index: 1,
+                placeholders: Vec::new(),
+                lazy: Vec::new(),
+                warnings: warnings[top_added_start..].to_vec(),
+                kept: Vec::new(),
+            };
+            finish_bodies(
+                &mut artifact,
+                &top_start,
+                &bodies_start,
+                Completed {
+                    program: &program,
+                    names: &names,
+                    root: ir::ExprId(0),
+                    source_index: 1,
+                    warnings: &warnings,
+                },
+                &merged,
+                0..0,
+                0,
+                &host,
+                host.begin_namespace_work(),
+            )
+            .unwrap();
+            assert_eq!(artifact.diagnostics.warnings.len(), own_count * 2);
+            let scans = ARTIFACT_CAPTURE_WARNING_SCANS.with(|s| s.get());
+            (artifact.diagnostics.warnings.len(), scans)
+        };
+
+        let (_, scans_small) = measure(2_000, 200);
+        let (_, scans_large) = measure(2_000, 400);
+        // finish inspects `own_count`, finish_bodies inspects `2 * own_count` => 3 * own_count.
+        assert_eq!(scans_small, 600);
+        assert_eq!(scans_large, 1_200);
+        // Must not depend on earlier sources' warnings count either.
+        let (_, scans_many_earlier) = measure(10_000, 200);
+        assert_eq!(scans_many_earlier, scans_small);
+
+        // Foreign source warnings added during a pass are still refused.
+        let mut host = MacroHost::new();
+        let session = CompilationSession::new();
+        session.begin_capture();
+        host.engine.session = Some(session.clone());
+        let mut program = crate::analyzer::empty_program();
+        program.namespaces.push("earlier.ns".to_owned());
+        program.namespaces.push("app.main".to_owned());
+        let names = crate::name_index::NameIndex::default();
+        let resolution = NamespaceResolution::default();
+        let mut warnings = Vec::new();
+        let start = begin(&mut program, 1, &warnings, Some(&session));
+        warnings.push(make_warning(0, 0));
+        let err = finish(
+            &start,
+            Completed {
+                program: &program,
+                names: &names,
+                root: ir::ExprId(0),
+                source_index: 1,
+                warnings: &warnings,
+            },
+            CaptureInput {
+                namespace: "app.main",
+                path: "app/main.cljs",
+                source_length: 100,
+                compile_half: None,
+                entry: true,
+                resolution: &resolution,
+                aliases: &[],
+                requires: &[],
+                names_from: Default::default(),
+                options: ir::AnalysisOptions {
+                    warning_mode: true,
+                    ..Default::default()
+                },
+                work: host.begin_namespace_work(),
+                control: None,
+            },
+            &host,
+        )
+        .unwrap_err();
+        assert_eq!(err, "the analysis reported warnings about another source");
     }
 }

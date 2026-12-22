@@ -18,8 +18,8 @@ fn original_closure_and_ownership_controls() {
     .unwrap();
     for reuse in [false, true] {
         for (name, source, rejection) in [
-            ("original-complete", format!("(ns user)\n(defmacro upstream [] (list 'quote (do {ORIGINAL})))\n(defn run [] (upstream))\n"), Some("unavailable definition: user/kept")),
-            ("original-split", format!("(ns user)\n{}(defmacro upstream [] (list 'quote ((p (->R 2)))))\n(defn run [] (upstream))\n", ORIGINAL.strip_suffix("((p (->R 2)))").unwrap()), Some("unavailable definition: user/->R")),
+            ("original-complete", format!("(ns user)\n(defmacro upstream [] (list 'quote (do {ORIGINAL})))\n(defn run [] (upstream))\n"), Some("unresolved symbol: kept")),
+            ("original-split", format!("(ns user)\n{}(defmacro upstream [] (list 'quote ((p (->R 2)))))\n(defn run [] (upstream))\n", ORIGINAL.strip_suffix("((p (->R 2)))").unwrap()), Some("unresolved symbol: kept")),
             ("ordinary-declared-missing", "(ns user)\n(declare absent) (defmacro upstream [] absent) (defn run [] (upstream))\n".to_string(), Some("unavailable definition: user/absent")),
             // This is a distinct source/setup control, never a substitute original adapter.
             ("explicit-global-control", format!("(ns user)\n(def kept [99])\n(defmacro upstream [] (list 'quote (do {ORIGINAL})))\n(defn run [] (upstream))\n"), None),
@@ -44,15 +44,13 @@ fn original_closure_and_ownership_controls() {
                     let expected = if name == "explicit-global-control" { r#"{"$vector":[2,99,true]}"# } else { "40" };
                     let captured = javascript.replacen(" = // Original bounded runtime", " = globalThis.lightRuntime = // Original bounded runtime", 1);
                     let script = format!("(() => {{ const run = {captured}; return ({}) (globalThis.lightRuntime)('control',observe=>run(observe)); }})()", include_str!("../support/sci_execution_observation.js"));
-                    #[cfg(feature = "quickjs")]
-                    let runtime = rquickjs::Runtime::new().unwrap();
-                    #[cfg(feature = "quickjs")]
-                    let context = rquickjs::Context::full(&runtime).unwrap();
-                    #[cfg(feature = "quickjs")]
-                    let observation = context.with(|ctx| ctx.eval::<String, _>(script.as_bytes()).unwrap());
-                    #[cfg(feature = "quickjs")]
-                    fs::write(directory.join("quickjs.json"), &observation).unwrap();
-                    #[cfg(feature = "quickjs")]
+                    #[cfg(light_v8)]
+                    let context = crate::embedded_js::EmbeddedJs::new();
+                    #[cfg(light_v8)]
+                    let observation = context.string(&script).unwrap();
+                    #[cfg(light_v8)]
+                    fs::write(directory.join("embedded.json"), &observation).unwrap();
+                    #[cfg(light_v8)]
                     assert!(observation.contains(&format!("\"value\":{expected}")), "{variant}: {observation}");
                     use std::{io::Write, process::{Command, Stdio}};
                     let mut node = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into())).arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -63,9 +61,9 @@ fn original_closure_and_ownership_controls() {
                     assert!(result.status.success() && result.stderr.is_empty());
                     let node_observation = String::from_utf8(result.stdout).unwrap();
                     assert!(node_observation.contains(&format!("\"value\":{expected}")), "{variant}: {node_observation}");
-                    #[cfg(feature = "quickjs")]
+                    #[cfg(light_v8)]
                     assert_eq!(node_observation.trim(), observation);
-                    println!("{variant}: actual MacroHost then Node/QuickJS observed {expected}");
+                    println!("{variant}: actual MacroHost then Node/embedded engine observed {expected}");
                 }
                 (Err(error), None) => panic!("{variant}: unexpected {error}"),
                 (Ok(_), Some(expected)) => panic!("{variant}: lost rejection {expected}"),

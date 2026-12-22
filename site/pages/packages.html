@@ -1,0 +1,49 @@
+<p>Bundle React for a browser with esbuild. The <a href="https://github.com/isaksky/light-cljs/tree/master/examples/react">counter example</a> includes a lockfile, a Node.js test, and an HTML page for the release.</p>
+
+<section id="install">
+  <h2>Install the packages</h2>
+  <p>Install Node.js and npm. From the root of the light-cljs checkout, run the following commands.</p>
+  <pre class="sh">cd examples/react
+npm ci
+light-cljs watch app</pre>
+  <p>Open the URL that <code>watch</code> prints. Click the button to increase the count. In <code>src/demo/main.cljs</code>, change the label and save. Check that the count stays the same.</p>
+</section>
+
+<section id="imports">
+  <h2>Import a package in your app</h2>
+  <p>In your own project, install the packages and the bundler.</p>
+  <pre class="sh">npm install react react-dom
+npm install --save-dev esbuild</pre>
+  <p>Quote package names in the namespace declaration. Use <code>:as</code> for the module or <code>:refer</code> for a named export.</p>
+  <pre class="cljs">(ns demo.main
+	(:require ["react" :as react]
+	          ["react-dom/client" :refer [createRoot]]))</pre>
+  <p>Add <code>:bundler :esbuild</code> to the application build in <code>light-cljs.edn</code>. Keep both output directories inside the project so esbuild can find <code>node_modules</code>.</p>
+  <pre class="cljs">{:source-paths ["src"]
+ :builds
+ {:app
+	{:target :esm
+	 :modules {:main {:init-fn demo.main/init}}
+	 :bundler :esbuild
+	 :output-dir "out/release"
+	 :dev {:output-dir "out/dev"}}}}</pre>
+  <p>Define <code>demo.main/init</code> in <code>src/demo/main.cljs</code>. For a complete implementation, see the <a href="https://github.com/isaksky/light-cljs/blob/master/examples/react/src/demo/main.cljs">counter source</a>.</p>
+  <p>Run <code>light-cljs watch app</code>. Changing the imports reloads the whole page. If you upgrade a package without changing its import, restart the watch.</p>
+</section>
+
+<section id="release">
+  <h2>Load a release</h2>
+  <p>In the counter example, stop the watch and build the test and the app.</p>
+  <pre class="sh">light-cljs release test
+light-cljs release app</pre>
+  <p>Serve the example directory over HTTP. Open <code>index.html</code> and check the button. For your own HTML, load the bundled entry module.</p>
+  <pre>&lt;script type="module" src="./out/release/bundle/demo.main.js"&gt;&lt;/script&gt;</pre>
+  <p>Deploy the whole <code>bundle</code> directory to keep lazy imports intact. If the packages emit CSS, link the generated stylesheet in the page.</p>
+</section>
+
+<section id="other-bundlers">
+  <h2>Use another bundler</h2>
+  <p>For a single ES module, pass <code>--esm</code> and redirect the output to a file. Give that file to your bundler as its entry point.</p>
+  <pre class="sh">light-cljs release --init-fn demo.main/init --source-paths src --esm &gt; app.mjs</pre>
+  <p>For development builds without <code>:bundler</code>, bundle the generated <code>packages.mjs</code> and load it before <code>index.js</code>. See the <a href="https://github.com/isaksky/light-cljs/blob/master/docs/cli.md#javascript-packages-and---esm">package loading rules</a>.</p>
+</section>

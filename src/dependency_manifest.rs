@@ -62,7 +62,9 @@ impl EdgeKinds {
     /// declaration bundle registered so far: protocols, types, extensions
     /// and multimethods, including a namespace's first one. It includes
     /// every loaded macro's metadata in `&env`, and the namespace inventory
-    /// of `all-ns`, `find-ns` and `the-ns`.
+    /// of `all-ns`, `find-ns` and `the-ns`. The key does not cover these
+    /// edges' targets' keys but their declaration views
+    /// ([`DeclarationView`], light-cljs-347).
     pub const COARSE: Self = Self(1 << 4);
     /// A `light.lazy/loadable` target. Not a compilation dependency: the
     /// target is checked when the program closes, and it may come later.
@@ -75,6 +77,18 @@ impl EdgeKinds {
     }
     pub fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
+    }
+
+    /// The kinds an artifact's manifest stores for an edge of these kinds:
+    /// all but [`Self::COARSE`], or `None` for an edge with no other kind.
+    /// The manifest's `coarse` flag stands for the coarse fallback's edges,
+    /// one to every earlier namespace, which a lookup adds back
+    /// ([`crate::manifest_prefix::ManifestPrefix::push_stored`]). Listing
+    /// them by name would make each source-macro user's manifest grow with
+    /// its position in the program (light-cljs-1000).
+    pub fn stored(self) -> Option<Self> {
+        let kinds = Self(self.0 & !Self::COARSE.0);
+        (kinds != Self::default()).then_some(kinds)
     }
 }
 
@@ -99,9 +113,11 @@ pub struct Candidate {
 }
 
 /// One question to the source provider: the namespace, every candidate
-/// tried in order (for explicit roots, each root at `.cljs`, then each root
-/// at `.cljc` when no `.cljs` was present), and the file it answered. A
-/// provider other than source roots reports no candidates, only its answer.
+/// tried in order (for explicit roots, each root at `.lcljs`, then each root
+/// at `.cljs`, then each root at `.cljc` until a runtime file is present, and
+/// when a runtime half is present, each root at `.cljc` for its compile-time
+/// half), and the file(s) it answered. A provider other than source roots
+/// reports no candidates, only its answer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Lookup {
     pub namespace: String,
@@ -110,12 +126,55 @@ pub struct Lookup {
     pub requester: String,
     pub candidates: Vec<Candidate>,
     pub found: Option<String>,
+    /// The resolved compile-time `.cljc` half when the lookup returned a
+    /// two-file namespace; `None` for single-file and absent lookups.
+    pub compile_half_found: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceKind {
+    Lcljs,
     Cljs,
     Cljc,
+}
+
+impl SourceKind {
+    pub(crate) fn from_path(path: &std::path::Path) -> Self {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("lcljs") => Self::Lcljs,
+            Some("cljc") => Self::Cljc,
+            _ => Self::Cljs,
+        }
+    }
+
+    pub(crate) fn from_name(file: &str) -> Self {
+        if file.ends_with(".lcljs") {
+            Self::Lcljs
+        } else if file.ends_with(".cljc") {
+            Self::Cljc
+        } else {
+            Self::Cljs
+        }
+    }
+
+    pub(crate) fn allows_reader_conditionals(self) -> bool {
+        matches!(self, Self::Lcljs | Self::Cljc)
+    }
+
+    pub(crate) fn tag(self) -> u64 {
+        match self {
+            Self::Cljs => 0,
+            Self::Cljc => 1,
+            Self::Lcljs => 2,
+        }
+    }
+}
+
+/// The compile-time half (`.cljc`) of a two-file namespace.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompileHalfIdentity {
+    pub file: String,
+    pub kind: SourceKind,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,6 +197,9 @@ pub struct SourceIdentity {
     /// The provider lookup of the name, absent candidates included, which
     /// a bundled source followed.
     pub lookup: LookupId,
+    /// Present only for two-file namespaces (compile-time `.cljc` half plus
+    /// runtime half).
+    pub compile_half: Option<Box<CompileHalfIdentity>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,7 +215,8 @@ pub enum RequireTarget {
 pub enum RequireForm {
     /// As written in the `ns` form.
     Declared,
-    /// `clojure.X` had no source and `cljs.X` did.
+    /// `clojure.X` had no source and `cljs.X` had one or was bundled while
+    /// `clojure.X` was not (`crate::compiler::clojure_fallback`).
     ClojureRewrite,
     /// Added because the source spells `light.lazy/loadable`.
     ImplicitLazy,
@@ -241,6 +304,30 @@ pub struct ResolvedResource {
     pub bytes: u64,
 }
 
+/// What a source macro of a later namespace can see of a namespace beyond
+/// what that namespace's compilation edges key (docs/compiler-cache.md,
+/// "Conservative keys and invalidation", light-cljs-347).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct DeclarationView {
+    /// The SHA-256 of what the namespace inventory (`all-ns`, `find-ns`,
+    /// `the-ns`) and a code read with `*ns*` bound to the namespace show of
+    /// it, whatever it declares: its reader context (aliases, refers,
+    /// excludes and reader macros) and the names of its Vars that shadow a
+    /// `cljs.core` name or one of its refers, which change how such a read
+    /// qualifies a symbol. No other Var name changes a read.
+    pub interface: [u8; 32],
+    /// When the namespace registered a declaration bundle (a protocol,
+    /// type, record, extension, multimethod method or `reify`) or declared
+    /// a macro: the SHA-256 of its source text up to the end of the last
+    /// top-level form that did, which with the rest of its key fixes every
+    /// such bundle's behavior and every such macro's metadata. It is the
+    /// whole text when a later form could still change them: it defines a
+    /// Var that existed before that end (a redefinition, or the definition
+    /// of a `declare`d Var), or a registration's location is not in the
+    /// namespace's own file. `None` when it registered neither.
+    pub prefix: Option<[u8; 32]>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NamespaceRecord {
     pub name: String,
@@ -254,6 +341,11 @@ pub struct NamespaceRecord {
     /// Whether the namespace depends on every earlier one
     /// ([`EdgeKinds::COARSE`]) because it ran a source macro.
     pub coarse: bool,
+    /// What a later namespace's source macro can see of this one: a coarse
+    /// namespace's view covers each earlier namespace's [`DeclarationView`]
+    /// instead of its key, and its whole key when this is `None`, unknown,
+    /// as for a manifest built after analysis or revised by a session.
+    pub declarations: Option<DeclarationView>,
     /// The [`DependencyManifest::inputs`] this namespace depends on,
     /// ascending: those read or declared while it was analyzed, and those
     /// recorded by a helper unit or data reader of it or of any namespace in
@@ -354,7 +446,7 @@ impl DependencyManifest {
         self.forward.targets.len()
     }
 
-    /// The manifest of the same program after a running session (`--watch`)
+    /// The manifest of the same program after a running session (`watch`)
     /// compiled some of its namespaces again: the namespaces in `order`, load
     /// order, dependencies first; `revised` gives, by name, what the session
     /// knows of each one it compiled again, and `declares_macros` whether a
@@ -391,31 +483,68 @@ impl DependencyManifest {
         for (at, &name) in order.iter().enumerate() {
             let observer = at as u32;
             let old = self.id(name).map(|id| (id, self.record(id)));
-            let (file, kind, origin, lookup) = match old {
-                Some((_, record)) => (
-                    record.source.file.clone(),
-                    record.source.kind,
-                    record.source.origin,
-                    record.source.lookup,
-                ),
+            let (file, kind, origin, lookup, compile_half) = match old {
+                Some((_, record)) => match revised.get(name).filter(|r| !r.file.is_empty()) {
+                    Some(revision)
+                        if revision.file != record.source.file
+                            || revision.compile_half.as_deref()
+                                != record
+                                    .source
+                                    .compile_half
+                                    .as_deref()
+                                    .map(|half| half.file.as_str()) =>
+                    {
+                        loader.lookups.push(Lookup {
+                            namespace: name.to_owned(),
+                            requester: name.to_owned(),
+                            candidates: Vec::new(),
+                            found: Some(revision.file.clone()),
+                            compile_half_found: revision.compile_half.clone(),
+                        });
+                        let lookup = LookupId(loader.lookups.len() as u32 - 1);
+                        let compile_half = revision.compile_half.as_ref().map(|file| {
+                            Box::new(CompileHalfIdentity {
+                                kind: SourceKind::from_name(file),
+                                file: file.clone(),
+                            })
+                        });
+                        (
+                            revision.file.clone(),
+                            SourceKind::from_name(&revision.file),
+                            SourceOrigin::Provider,
+                            lookup,
+                            compile_half,
+                        )
+                    }
+                    _ => (
+                        record.source.file.clone(),
+                        record.source.kind,
+                        record.source.origin,
+                        record.source.lookup,
+                        record.source.compile_half.clone(),
+                    ),
+                },
                 None => {
-                    let file = revised
+                    let (file, compile_half_file) = revised
                         .get(name)
-                        .map(|r| r.file.clone())
+                        .map(|r| (r.file.clone(), r.compile_half.clone()))
                         .unwrap_or_default();
                     loader.lookups.push(Lookup {
                         namespace: name.to_owned(),
                         requester: name.to_owned(),
                         candidates: Vec::new(),
                         found: Some(file.clone()),
+                        compile_half_found: compile_half_file.clone(),
                     });
-                    let kind = if file.ends_with(".cljc") {
-                        SourceKind::Cljc
-                    } else {
-                        SourceKind::Cljs
-                    };
+                    let kind = SourceKind::from_name(&file);
                     let lookup = LookupId(loader.lookups.len() as u32 - 1);
-                    (file, kind, SourceOrigin::Provider, lookup)
+                    let compile_half = compile_half_file.map(|file| {
+                        Box::new(CompileHalfIdentity {
+                            kind: SourceKind::from_name(&file),
+                            file,
+                        })
+                    });
+                    (file, kind, SourceOrigin::Provider, lookup, compile_half)
                 }
             };
             let mut requires = Vec::new();
@@ -528,6 +657,7 @@ impl DependencyManifest {
                 kind,
                 origin,
                 lookup,
+                compile_half,
                 requires,
             });
         }
@@ -660,8 +790,12 @@ impl DependencyManifest {
 /// [`DependencyManifest::revise`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Revision {
-    /// The file the namespace was loaded from.
+    /// The primary file the namespace was loaded from (runtime half or sole
+    /// `.cljc`).
     pub file: String,
+    /// The compile-time `.cljc` half when the namespace is a two-file
+    /// namespace; `None` for a single-file namespace.
+    pub compile_half: Option<String>,
     /// The namespaces it requires now, in the order its directives named them.
     pub requires: Vec<String>,
     pub observations: Observations,
@@ -743,6 +877,10 @@ impl ObservationLog {
     /// An observation of `namespace` by the source being analyzed.
     pub fn named(&mut self, namespace: &str, kinds: EdgeKinds) {
         let observer = self.window;
+        self.named_for(observer, namespace, kinds);
+    }
+    /// An observation of `namespace` attributed to `observer`.
+    pub fn named_for(&mut self, observer: u32, namespace: &str, kinds: EdgeKinds) {
         if self.named.last().is_none_or(|(last, name, last_kinds)| {
             *last != observer || name != namespace || *last_kinds != kinds
         }) {
@@ -763,19 +901,98 @@ impl ObservationLog {
     /// (docs/compiler-concurrency.md, "As built (light-cljs-374)"). Its
     /// observations by the source being analyzed are this log's window's.
     pub(crate) fn absorb(&mut self, other: ObservationLog) {
-        for (observer, position) in other.loaded {
-            self.loaded(observer as usize, position as usize);
+        let observer = self.window;
+        self.absorb_for(observer, other);
+    }
+    /// Like [`Self::absorb`], attributing `other.named` to `observer` instead
+    /// of `self.window` (used when draining deferred units after `self.window`
+    /// has advanced to a later namespace).
+    pub(crate) fn absorb_for(&mut self, observer: u32, other: ObservationLog) {
+        for (loaded_observer, position) in other.loaded {
+            self.loaded(loaded_observer as usize, position as usize);
         }
         for (_, namespace, kinds) in other.named {
-            self.named(&namespace, kinds);
+            self.named_for(observer, &namespace, kinds);
         }
-        for (observer, namespace) in other.absent {
-            self.absent(observer as usize, &namespace);
+        for (absent_observer, namespace) in other.absent {
+            self.absent(absent_observer as usize, &namespace);
         }
         for source in other.executes {
             self.executes(source as usize);
         }
         self.inputs.extend(other.inputs);
+    }
+    /// Extract all observations attributed to `observer` while leaving entries
+    /// for other in-flight namespaces in `self`, preserving relative order.
+    pub(crate) fn take_observations_for(&mut self, observer: u32) -> ObservationLog {
+        let mut taken = ObservationLog {
+            window: observer,
+            configuration: self.configuration,
+            ..Default::default()
+        };
+        let mut keep_loaded = Vec::with_capacity(self.loaded.len());
+        for entry in self.loaded.drain(..) {
+            if entry.0 == observer {
+                taken.loaded.push(entry);
+            } else {
+                keep_loaded.push(entry);
+            }
+        }
+        self.loaded = keep_loaded;
+
+        let mut keep_named = Vec::with_capacity(self.named.len());
+        for entry in self.named.drain(..) {
+            if entry.0 == observer {
+                taken.named.push(entry);
+            } else {
+                keep_named.push(entry);
+            }
+        }
+        self.named = keep_named;
+
+        let mut keep_absent = Vec::with_capacity(self.absent.len());
+        for entry in self.absent.drain(..) {
+            if entry.0 == observer {
+                taken.absent.push(entry);
+            } else {
+                keep_absent.push(entry);
+            }
+        }
+        self.absent = keep_absent;
+
+        let mut keep_executes = Vec::with_capacity(self.executes.len());
+        for source in self.executes.drain(..) {
+            if source == observer {
+                taken.executes.push(source);
+            } else {
+                keep_executes.push(source);
+            }
+        }
+        self.executes = keep_executes;
+
+        let mut keep_inputs = Vec::with_capacity(self.inputs.len());
+        for record in self.inputs.drain(..) {
+            if record.own == observer {
+                taken.inputs.push(record);
+            } else {
+                keep_inputs.push(record);
+            }
+        }
+        self.inputs = keep_inputs;
+
+        taken
+    }
+    /// Append another log's already-attributed entries preserving each entry's
+    /// recorded observer and order.
+    pub(crate) fn append_attributed(&mut self, other: ObservationLog) {
+        self.loaded.extend(other.loaded);
+        self.named.extend(other.named);
+        self.absent.extend(other.absent);
+        self.executes.extend(other.executes);
+        self.inputs.extend(other.inputs);
+        if self.configuration.is_none() {
+            self.configuration = other.configuration;
+        }
     }
 }
 
@@ -787,6 +1004,7 @@ pub(crate) struct LoadedSource {
     pub kind: SourceKind,
     pub origin: SourceOrigin,
     pub lookup: LookupId,
+    pub compile_half: Option<Box<CompileHalfIdentity>>,
     /// Requires with target names, resolved to ids once all are loaded.
     pub requires: Vec<(String, String, RequireForm, Vec<LookupId>)>,
 }
@@ -854,10 +1072,12 @@ pub(crate) fn build(
                 kind: source.kind,
                 origin: source.origin,
                 lookup: source.lookup,
+                compile_half: source.compile_half,
             },
             requires,
             absent: Vec::new(),
             coarse: false,
+            declarations: None,
             external_inputs: Vec::new(),
         });
     }
@@ -974,7 +1194,7 @@ pub(crate) fn build(
 /// [`NamespaceId`], each to an earlier namespace) and the `lazy` references
 /// the loader followed, as `(source, target)`: what
 /// [`crate::manifest_prefix::ManifestPrefix`] assembles one namespace at a
-/// time, made whole once its compilation ends (`--watch` with
+/// time, made whole once its compilation ends (`watch` with
 /// `--cache-dir`). The records keep their inputs, and each input read while
 /// helper units of the namespaces `helper_inputs` names ran goes, as
 /// [`build`] gives it, to those namespaces and their reverse closures,

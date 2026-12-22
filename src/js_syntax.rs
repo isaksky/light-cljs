@@ -33,18 +33,22 @@ pub enum Kind {
     Regex,
 }
 
+/// Sentinel value in a `partners` table for tokens without a matching bracket.
+pub const NO_PARTNER: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Token {
     pub kind: Kind,
-    pub start: usize,
-    pub end: usize,
+    pub start: u32,
+    pub end: u32,
     /// Whether a line terminator (or a comment holding one) precedes the token.
     pub newline_before: bool,
 }
 
 impl Token {
+    #[inline]
     pub fn text<'a>(&self, source: &'a str) -> &'a str {
-        &source[self.start..self.end]
+        &source[self.start as usize..self.end as usize]
     }
 }
 
@@ -155,6 +159,12 @@ pub fn lex_section(
     range: Range<usize>,
     balanced: bool,
 ) -> Result<Vec<Token>, LexError> {
+    if range.end >= u32::MAX as usize {
+        return Err(LexError {
+            offset: range.start,
+            message: "source exceeds u32::MAX - 1 byte offset limit",
+        });
+    }
     let bytes = source.as_bytes();
     let end = range.end;
     let at = |i: usize| if i < end { bytes[i] } else { 0 };
@@ -351,8 +361,8 @@ pub fn lex_section(
         }
         tokens.push(Token {
             kind,
-            start,
-            end: i,
+            start: start as u32,
+            end: i as u32,
             newline_before: newline,
         });
         newline = false;
@@ -377,6 +387,10 @@ pub struct Facts<'a> {
     pub references: Vec<&'a str>,
     /// The references called directly by code run at load time.
     pub load_time_calls: Vec<&'a str>,
+    /// The references whose code runs at load time: those called directly
+    /// (`name(...)`, `new name(...)`) or through a method (`name.method(...)`),
+    /// sorted and without duplicates.
+    pub load_time_runs: Vec<&'a str>,
     /// The references the body assigns (`seq = wrap(seq)`, `n += 1`, `n++`),
     /// sorted and without duplicates.
     pub assigns: Vec<&'a str>,
@@ -488,7 +502,7 @@ struct Parser<'t, 'a> {
     source: &'a str,
     tokens: &'t [Token],
     /// For each bracket token, the index of its partner.
-    partners: Vec<usize>,
+    partners: Vec<u32>,
     pos: usize,
     scopes: Vec<Scope<'a>>,
     /// Each scope's names by scope and name: the name's position in
@@ -565,7 +579,10 @@ fn parse_with_variables<'t, 'a>(
     tokens: &'t [Token],
     record_variables: bool,
 ) -> Result<(Parser<'t, 'a>, bool), (usize, String)> {
-    let mut partners = vec![usize::MAX; tokens.len()];
+    if tokens.len() >= u32::MAX as usize {
+        return Err((0, "token count exceeds u32::MAX - 1".to_string()));
+    }
+    let mut partners = vec![NO_PARTNER; tokens.len()];
     let mut open = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if token.kind != Kind::Punct {
@@ -581,10 +598,10 @@ fn parse_with_variables<'t, 'a>(
                 };
                 match open.pop() {
                     Some(opener) if tokens[opener].text(source) == expected => {
-                        partners[opener] = index;
-                        partners[index] = opener;
+                        partners[opener] = index as u32;
+                        partners[index] = opener as u32;
                     }
-                    _ => return Err((token.start, format!("unbalanced `{close}`"))),
+                    _ => return Err((token.start as usize, format!("unbalanced `{close}`"))),
                 }
             }
             _ => {}
@@ -592,7 +609,7 @@ fn parse_with_variables<'t, 'a>(
     }
     if let Some(&opener) = open.last() {
         return Err((
-            tokens[opener].start,
+            tokens[opener].start as usize,
             format!("unclosed `{}`", tokens[opener].text(source)),
         ));
     }
@@ -631,7 +648,7 @@ fn parse_with_variables<'t, 'a>(
             && (parser.pos == start + 1
                 || (parser.pos == start + 2 && tokens[start + 1].text(source) == ";"))
         {
-            parser.directive_end = tokens[parser.pos - 1].end;
+            parser.directive_end = tokens[parser.pos - 1].end as usize;
         } else {
             prologue = false;
         }
@@ -668,16 +685,16 @@ pub(crate) fn assign_existing_vars(source: &str, locals: &[&str]) -> Option<Stri
         // Parentheses make an object pattern an assignment in statement
         // position. In a for-in/of head the grammar requires a bare target.
         edits.push((
-            tokens[statement.keyword].start..tokens[statement.keyword].end,
+            tokens[statement.keyword].start as usize..tokens[statement.keyword].end as usize,
             if statement.enumeration { "" } else { "(" }.to_string(),
         ));
         if !statement.enumeration {
-            let end = tokens[statement.end - 1].end;
+            let end = tokens[statement.end - 1].end as usize;
             edits.push((end..end, ")".to_string()));
             for declarator in statement.declarators {
                 if !declarator.initialized {
-                    let start = tokens[declarator.range.start].start;
-                    let end = tokens[declarator.range.end - 1].end;
+                    let start = tokens[declarator.range.start].start as usize;
+                    let end = tokens[declarator.range.end - 1].end as usize;
                     // A repeated `var x;` leaves an existing value alone.
                     edits.push((start..end, "void 0".to_string()));
                 }
@@ -717,6 +734,7 @@ pub fn analyze<'a>(source: &'a str, tokens: &[Token]) -> Result<Facts<'a>, (usiz
     let declares = parser.scopes[0].names.clone();
     let mut references = Vec::new();
     let mut load_time_calls = Vec::new();
+    let mut load_time_runs = Vec::new();
     let mut assigns = Vec::new();
     let mut call_time_assigns = Vec::new();
     let mut load_time_appends = Vec::new();
@@ -773,6 +791,16 @@ pub fn analyze<'a>(source: &'a str, tokens: &[Token]) -> Result<Facts<'a>, (usiz
             if load_time && call {
                 load_time_calls.push(name);
             }
+            let method_call = || {
+                matches!(punct(Some(token + 1)), Some("." | "?."))
+                    && tokens
+                        .get(token + 2)
+                        .is_some_and(|method| method.kind == Kind::Name)
+                    && punct(Some(token + 3)) == Some("(")
+            };
+            if load_time && !shorthand && (call || method_call()) {
+                load_time_runs.push(name);
+            }
             if assigned {
                 assigns.push(name);
             }
@@ -798,6 +826,8 @@ pub fn analyze<'a>(source: &'a str, tokens: &[Token]) -> Result<Facts<'a>, (usiz
     references.dedup();
     load_time_calls.sort_unstable();
     load_time_calls.dedup();
+    load_time_runs.sort_unstable();
+    load_time_runs.dedup();
     assigns.sort_unstable();
     assigns.dedup();
     call_time_assigns.sort_unstable();
@@ -808,6 +838,7 @@ pub fn analyze<'a>(source: &'a str, tokens: &[Token]) -> Result<Facts<'a>, (usiz
         declares,
         references,
         load_time_calls,
+        load_time_runs,
         assigns,
         call_time_assigns,
         load_time_appends,
@@ -852,7 +883,10 @@ impl<'a> Parser<'_, 'a> {
 
     fn fail(&mut self, message: impl Into<String>) {
         if self.error.is_none() {
-            let offset = self.peek().or(self.tokens.last()).map_or(0, |t| t.start);
+            let offset = self
+                .peek()
+                .or(self.tokens.last())
+                .map_or(0, |t| t.start as usize);
             self.error = Some((offset, message.into()));
         }
         self.pos = self.tokens.len();
@@ -930,7 +964,9 @@ impl<'a> Parser<'_, 'a> {
 
     /// Whether the `(` at `index` opens arrow function parameters.
     fn arrow_parameters_at(&self, index: usize) -> bool {
-        self.punct_at(index) == Some("(") && self.punct_at(self.partners[index] + 1) == Some("=>")
+        self.punct_at(index) == Some("(")
+            && self.partners[index] != NO_PARTNER
+            && self.punct_at(self.partners[index] as usize + 1) == Some("=>")
     }
 
     fn statements_until_brace(&mut self, scope: usize) {
@@ -1343,7 +1379,7 @@ impl<'a> Parser<'_, 'a> {
             // A left-hand-side expression; its end is the class body's `{`.
             while self.pos < self.tokens.len() && !self.at_punct("{") {
                 if self.at_punct("(") || self.at_punct("[") {
-                    let close = self.partners[self.pos];
+                    let close = self.partners[self.pos] as usize;
                     self.pos += 1;
                     self.expression(scope, SEQUENCE);
                     if self.pos != close {
@@ -1523,7 +1559,7 @@ impl<'a> Parser<'_, 'a> {
                     }
                     "(" if self.arrow_parameters_at(self.pos) => self.arrow(scope),
                     "(" | "[" => {
-                        let close = self.partners[self.pos];
+                        let close = self.partners[self.pos] as usize;
                         self.pos += 1;
                         self.expression(scope, SEQUENCE);
                         if self.pos != close {
@@ -1775,11 +1811,15 @@ pub enum Join {
     Drop,
 }
 
-/// Joins each `let` or `const` statement with the one right after it of the
-/// same kind: `const a = 1; const b = 2;` is `const a = 1, b = 2;`, which
-/// declares, initializes and leaves the bindings in their temporal dead
-/// zones in the same order. (Two declaration statements that touch are in
-/// one statement list; neither can be a statement's body.)
+/// Joins each `var`, `let` or `const` statement with the one right after it
+/// of the same kind: `const a = 1; const b = 2;` is `const a = 1, b = 2;`,
+/// which declares, initializes and leaves the bindings in their temporal
+/// dead zones in the same order, and `var a = 1; var b = 2;` is `var a = 1,
+/// b = 2;`, which hoists both as before and assigns them in the same order.
+/// (Two declaration statements that touch are in one statement list, except
+/// a `var` that is a statement's body, `if (x) var a = 1;`, which joins
+/// nothing: only a `var` after the start, a `;`, a `{` or a `}` joins the
+/// next. A `let` or `const` can be no statement's body.)
 pub fn joined_declarations(
     source: &str,
     tokens: &[Token],
@@ -1788,10 +1828,18 @@ pub fn joined_declarations(
     let mut joins = vec![Join::Keep; tokens.len()];
     let mut statements = statements.to_vec();
     statements.sort_unstable();
+    let listed = |keyword: usize| {
+        keyword == 0
+            || (tokens[keyword - 1].kind == Kind::Punct
+                && matches!(tokens[keyword - 1].text(source), ";" | "{" | "}"))
+    };
     for pair in statements.windows(2) {
         let [(first, semicolon), (second, _)] = [pair[0], pair[1]];
         let keyword = tokens[first].text(source);
-        if second == semicolon + 1 && keyword != "var" && tokens[second].text(source) == keyword {
+        if second == semicolon + 1
+            && tokens[second].text(source) == keyword
+            && (keyword != "var" || listed(first))
+        {
             joins[semicolon] = Join::Comma;
             joins[second] = Join::Drop;
         }
@@ -1989,6 +2037,25 @@ struct Previous {
     punct: [u8; 2],
 }
 
+/// Summary of the end of a [`TerseWriter`] buffer, used to compute the exact
+/// minimal separator when joining independently rewritten slices.
+#[derive(Clone, Copy)]
+pub struct WriterEnd {
+    previous: Option<Previous>,
+    ends_with_newline: bool,
+    ends_with_slash: bool,
+}
+
+/// First written token (or leading comment) of a rewritten slice, used with
+/// [`WriterEnd`] to join independently rewritten slices safely.
+#[derive(Clone, Debug)]
+pub struct FirstToken {
+    pub kind: Kind,
+    pub text: String,
+    pub is_comment: bool,
+    pub newline_before: bool,
+}
+
 fn word_byte(byte: u8) -> bool {
     identifier_part(byte) || byte == b'\\'
 }
@@ -2026,31 +2093,73 @@ fn may_start_statement(shape: Shape) -> bool {
     }
 }
 
+fn token_separator(
+    previous: Previous,
+    ends_with_newline: bool,
+    shape: Shape,
+    newline_before: bool,
+) -> &'static str {
+    if ends_with_newline {
+        return "";
+    }
+    let first = shape.text.as_bytes()[0];
+    let line = newline_before
+        && ((previous.restricted && !matches!(shape.text, ";" | "}"))
+            || (previous.ends_statement && may_start_statement(shape)));
+    if line {
+        return "\n";
+    }
+    let space = (word_byte(previous.last) && word_byte(first))
+        || (previous.last == b'+' && first == b'+')
+        || (previous.last == b'-' && first == b'-')
+        || (previous.last == b'/' && matches!(first, b'/' | b'*'))
+        || (previous.regex && word_byte(first))
+        || (previous.plain_number && first == b'.')
+        || (previous.last == b'<' && first == b'!')
+        || (previous.punct == *b"--" && first == b'>');
+    if space { " " } else { "" }
+}
+
 impl TerseWriter {
+    /// Snapshot of the writer's end state for joining with a following slice.
+    pub fn end_state(&self) -> Option<WriterEnd> {
+        (!self.out.is_empty()).then(|| WriterEnd {
+            previous: self.previous,
+            ends_with_newline: self.out.ends_with('\n'),
+            ends_with_slash: self.out.ends_with('/'),
+        })
+    }
+
+    /// Minimal separator between a slice ending with `prev` and a following
+    /// slice starting with `next` (assuming a line break separated their
+    /// top-level statements in the original source).
+    pub fn boundary_separator(prev: WriterEnd, next: &FirstToken) -> &'static str {
+        if next.is_comment {
+            if next.newline_before && !prev.ends_with_newline {
+                "\n"
+            } else if prev.ends_with_slash {
+                " "
+            } else {
+                ""
+            }
+        } else if let Some(previous) = prev.previous {
+            let shape = Shape {
+                kind: next.kind,
+                text: &next.text,
+            };
+            token_separator(previous, prev.ends_with_newline, shape, true)
+        } else {
+            ""
+        }
+    }
+
     /// Writes `text`, separated as a token of `shape` (`text` itself for most
     /// tokens) that follows a line break when `newline_before`.
     pub fn write(&mut self, shape: Shape, text: &str, newline_before: bool) {
-        let first = shape.text.as_bytes()[0];
         if let Some(previous) = self.previous {
-            let line = newline_before
-                && ((previous.restricted && !matches!(shape.text, ";" | "}"))
-                    || (previous.ends_statement && may_start_statement(shape)));
-            let space = (word_byte(previous.last) && word_byte(first))
-                || (previous.last == b'+' && first == b'+')
-                || (previous.last == b'-' && first == b'-')
-                || (previous.last == b'/' && matches!(first, b'/' | b'*'))
-                || (previous.regex && word_byte(first))
-                || (previous.plain_number && first == b'.')
-                || (previous.last == b'<' && first == b'!')
-                || (previous.punct == *b"--" && first == b'>');
-            // After a line comment ([`TerseWriter::comment`]) the line has
-            // ended already.
-            if !self.out.ends_with('\n') {
-                if line {
-                    self.out.push('\n');
-                } else if space {
-                    self.out.push(' ');
-                }
+            let sep = token_separator(previous, self.out.ends_with('\n'), shape, newline_before);
+            if !sep.is_empty() {
+                self.out.push_str(sep);
             }
         }
         self.out.push_str(text);
@@ -2118,9 +2227,13 @@ impl TerseWriter {
 }
 
 /// For each bracket punctuator of `tokens`, the index of its partner; other
-/// tokens and unmatched brackets have `usize::MAX`.
-pub fn partners(source: &str, tokens: &[Token]) -> Vec<usize> {
-    let mut partners = vec![usize::MAX; tokens.len()];
+/// tokens and unmatched brackets have [`NO_PARTNER`].
+pub fn partners(source: &str, tokens: &[Token]) -> Vec<u32> {
+    assert!(
+        tokens.len() < u32::MAX as usize,
+        "token count exceeds u32::MAX - 1"
+    );
+    let mut partners = vec![NO_PARTNER; tokens.len()];
     let mut open: Vec<usize> = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if token.kind != Kind::Punct {
@@ -2139,8 +2252,8 @@ pub fn partners(source: &str, tokens: &[Token]) -> Vec<usize> {
                     && tokens[opener].text(source) == expected
                 {
                     open.pop();
-                    partners[opener] = index;
-                    partners[index] = opener;
+                    partners[opener] = index as u32;
+                    partners[index] = opener as u32;
                 }
             }
             _ => {}
@@ -2151,18 +2264,13 @@ pub fn partners(source: &str, tokens: &[Token]) -> Vec<usize> {
 
 /// Whether the `)` at `close` ends the head of an `if`, `for`, `while` or
 /// `with` statement, after which a statement starts.
-pub fn closes_control_head(
-    source: &str,
-    tokens: &[Token],
-    partners: &[usize],
-    close: usize,
-) -> bool {
+pub fn closes_control_head(source: &str, tokens: &[Token], partners: &[u32], close: usize) -> bool {
     let open = partners[close];
-    open != usize::MAX
+    open != NO_PARTNER
         && open > 0
-        && tokens[open - 1].kind == Kind::Name
+        && tokens[open as usize - 1].kind == Kind::Name
         && matches!(
-            tokens[open - 1].text(source),
+            tokens[open as usize - 1].text(source),
             "if" | "for" | "while" | "with"
         )
 }
@@ -2170,7 +2278,7 @@ pub fn closes_control_head(
 /// The `;` tokens that can go: those right before a `}`, which ends the
 /// statement anyway, unless the `;` is an empty statement that a statement
 /// needs as its body (`if (a) ;`, `else ;`, `do ;`, `label: ;`, `case a: ;`).
-pub fn redundant_semicolons(source: &str, tokens: &[Token], partners: &[usize]) -> Vec<bool> {
+pub fn redundant_semicolons(source: &str, tokens: &[Token], partners: &[u32]) -> Vec<bool> {
     let mut redundant = vec![false; tokens.len()];
     for index in 1..tokens.len().saturating_sub(1) {
         let token = &tokens[index];
@@ -2212,10 +2320,12 @@ mod tests {
 
     #[test]
     fn dispatched_punctuation_preserves_longest_matches_and_section_boundaries() {
-        let reference = |source: &str| PUNCTUATORS.iter().copied().find(|p| {
-            source.starts_with(p)
-                && !(*p == "?." && source.as_bytes().get(2).is_some_and(u8::is_ascii_digit))
-        });
+        let reference = |source: &str| {
+            PUNCTUATORS.iter().copied().find(|p| {
+                source.starts_with(p)
+                    && !(*p == "?." && source.as_bytes().get(2).is_some_and(u8::is_ascii_digit))
+            })
+        };
         for first in 0..128u8 {
             for second in 0..128u8 {
                 let bytes = [first, second];
@@ -2224,7 +2334,10 @@ mod tests {
             }
         }
         for operator in PUNCTUATORS {
-            for suffix in ["", "0", "9", "x", ".0", ".9", ".x", "=", "=>", "?", "?.", "??=", "/", "//", "/*", "😀"] {
+            for suffix in [
+                "", "0", "9", "x", ".0", ".9", ".x", "=", "=>", "?", "?.", "??=", "/", "//", "/*",
+                "😀",
+            ] {
                 let text = format!("{operator}{suffix}");
                 for end in (0..=text.len()).filter(|&end| text.is_char_boundary(end)) {
                     let section = &text[..end];
@@ -2234,8 +2347,13 @@ mod tests {
         }
         let text = "?.3";
         let whole = lex_section(text, 0..text.len(), false).unwrap();
-        assert_eq!(whole.iter().map(|t| (t.kind, t.text(text))).collect::<Vec<_>>(),
-                   [(Kind::Punct, "?"), (Kind::Number, ".3")]);
+        assert_eq!(
+            whole
+                .iter()
+                .map(|t| (t.kind, t.text(text)))
+                .collect::<Vec<_>>(),
+            [(Kind::Punct, "?"), (Kind::Number, ".3")]
+        );
         let section = lex_section(text, 0..2, false).unwrap();
         assert_eq!(section.len(), 1);
         assert_eq!(section[0].text(text), "?.");
@@ -2484,7 +2602,8 @@ mod tests {
 
     #[test]
     fn adjacent_declarations_join() {
-        let text = "const a = 1; const b = () => { let c; let d = 2; return c; }; let e; var f; var g; const h = 3;";
+        // A `var` that is a statement's body joins nothing (light-cljs-1051).
+        let text = "const a = 1; const b = () => { let c; let d = 2; return c; }; let e; var f; var g = 1; const h = 3; if (h) var i = 2; var j; for (;;) var k; var l; label: var m; var n; { var o; } var p;";
         let tokens = lex(text, 0..text.len()).unwrap();
         let resolution = resolve(text, &tokens).unwrap();
         let joins = joined_declarations(text, &tokens, &resolution.statements);
@@ -2505,7 +2624,7 @@ mod tests {
         }
         assert_eq!(
             writer.out,
-            "const a=1,b=()=>{let c,d=2;return c;};let e;var f;var g;const h=3;"
+            "const a=1,b=()=>{let c,d=2;return c;};let e;var f,g=1;const h=3;if(h)var i=2;var j;for(;;)var k;var l;label:var m;var n;{var o;}var p;"
         );
     }
 
@@ -2519,5 +2638,22 @@ mod tests {
         for word in ["do", "if", "in", "of", "NaN", "Map", "Set", "let"] {
             assert!(!names.contains(&word.to_owned()), "{word}");
         }
+    }
+
+    #[test]
+    fn token_is_compact_and_guards_u32_limits() {
+        assert_eq!(std::mem::size_of::<Token>(), 12);
+        assert_eq!(NO_PARTNER, u32::MAX);
+        assert!(lex_section("", 0..(u32::MAX as usize), false).is_err());
+
+        let text = "f(a, [b]) + )";
+        let tokens = lex_section(text, 0..text.len(), false).unwrap();
+        let table = partners(text, &tokens);
+        assert_eq!(table[0], NO_PARTNER); // `f`
+        assert_eq!(table[1], 7); // `(` -> `)`
+        assert_eq!(table[7], 1); // `)` -> `(`
+        assert_eq!(table[4], 6); // `[` -> `]`
+        assert_eq!(table[6], 4); // `]` -> `[`
+        assert_eq!(*table.last().unwrap(), NO_PARTNER); // unmatched `)`
     }
 }

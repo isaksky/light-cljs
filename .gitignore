@@ -4,9 +4,19 @@
 .claude/
 /playground/dist
 /playground/crate/target
+/scittle/dist
+/scittle/crate/target
 /site/dist
 .light-cljs/
+/examples/dev/out/
+/examples/dev-two-file/out/
 /examples/features/out/
+/examples/portable/out/
+/examples/testing/out/
+/examples/react/node_modules/
+/examples/react/out/
+/.clj-kondo/.cache
+/.lsp/.cache
 
 # Build directories left by the bbp Goose scripts (smoke.bb, compiler.bb)
 crates/big-boy-pants-js/scripts/.goose-smoke-*/

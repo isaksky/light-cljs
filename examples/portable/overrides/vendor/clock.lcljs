@@ -1,0 +1,11 @@
+(ns vendor.clock
+  "light-cljs override for vendor.clock in a separate source root.
+  Because .lcljs resolves ahead of .cljs across all source roots,
+  vendor/vendor/clock.cljs is never read.")
+
+(defn- pad2 [n]
+  #?(:lcljs (.padStart (str n) 2 "0")
+     :cljs (if (< n 10) (str "0" n) (str n))))
+
+(defn format-hhmm [hours minutes]
+  (str (pad2 hours) ":" (pad2 minutes)))

@@ -1,0 +1,15 @@
+;; shadow-cljs builds of the persistent-edits benchmark (README.md).
+{:deps {:aliases [:shadow]}
+ :builds
+ {:bench
+  {:target :node-script
+   :output-to "out/shadow.js"
+   :output-dir "out/shadow-dev"
+   :main persistent-edits.main/main
+   :compiler-options {:source-map false :warnings {:invalid-arithmetic false}}}
+  :no-edits
+  {:target :node-script
+   :output-to "out/shadow-no-edits.js"
+   :output-dir "out/shadow-no-edits-dev"
+   :main persistent-edits.no-edits/main
+   :compiler-options {:source-map false :warnings {:invalid-arithmetic false}}}}}

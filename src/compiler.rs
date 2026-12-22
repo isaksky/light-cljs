@@ -2,15 +2,15 @@
 
 use std::{
     collections::HashMap,
-    fmt, fs,
+    fmt,
     ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use crate::analyzer::{
-    AnalysisOptions, AnalysisWarning, JsRefer, LAZY_NAMESPACE, NamespaceAnalysis, NamespaceInput,
-    analyze_with_macros,
+    AnalysisOptions, AnalysisWarning, CompileHalfInput, JsRefer, LAZY_NAMESPACE, NamespaceAnalysis,
+    NamespaceInput, SourceHalf, analyze_with_macros,
 };
 use crate::compile_stats::{self, CompileStats};
 use crate::dependency_manifest::DependencyManifest;
@@ -114,55 +114,155 @@ struct RequireSpec {
     alias_only: bool,
     alias_node: Option<NodeId>,
     span: Range<usize>,
+    half: SourceHalf,
     package: bool,
     /// The local bound to a package's default export by `:default`.
     default: Option<String>,
 }
 
+/// The optional compile-time `.cljc` half of a two-file namespace, loaded
+/// before the runtime half (`.lcljs` or `.cljs`) into the same namespace.
+#[derive(Clone)]
+struct CompileTimeHalf {
+    path: PathBuf,
+    path_display: String,
+    source: std::sync::Arc<String>,
+    syntax: std::sync::Arc<SyntaxTree>,
+    /// Package libspecs without :as, :refer or :default in this half.
+    inert_packages: Vec<(String, Range<usize>)>,
+    /// Reader-conditional warnings collected when parsing this `.cljc` half.
+    reader_warnings: Vec<crate::compiler_reader::ReaderWarning>,
+}
+
+/// Stack-local provenance recorded only while merging the two `ns` forms of a
+/// two-file namespace, so cross-half conflicts name both files and positions
+/// with zero permanent overhead on single-file namespaces.
+#[derive(Default)]
+struct HeaderOrigins {
+    aliases: HashMap<String, (SourceHalf, Range<usize>, String)>,
+    js_refers: HashMap<String, (SourceHalf, Range<usize>)>,
+    requires: HashMap<String, (SourceHalf, Range<usize>)>,
+    /// `(half, span)` for each entry pushed to `resolution.refers` during
+    /// `read_header` (from `:refer-clojure :rename`).
+    core_refers: HashMap<String, (SourceHalf, Range<usize>, String)>,
+}
+
+#[derive(Clone)]
 struct NamespaceSource {
     name: String,
     name_span: Range<usize>,
     path: PathBuf,
-    source: String,
-    syntax: SyntaxTree,
+    source: std::sync::Arc<String>,
+    syntax: std::sync::Arc<SyntaxTree>,
+    /// Present only for two-file namespaces (`.cljc` compile-time half plus
+    /// `.lcljs`/`.cljs` runtime half). `None` for single-file namespaces.
+    compile_half: Option<Box<CompileTimeHalf>>,
     aliases: Vec<(String, String)>,
     requires: Vec<String>,
-    require_spans: Vec<Range<usize>>,
+    require_spans: Vec<(SourceHalf, Range<usize>)>,
     runtime_specs: Vec<RequireSpec>,
     resolution: crate::analyzer::NamespaceResolution,
     namespace_imports: Vec<(String, String)>,
     warning_mode: bool,
     /// Package libspecs without :as, :refer or :default; they bind nothing.
     inert_packages: Vec<(String, Range<usize>)>,
+    /// Reader-conditional warnings collected when parsing a `.lcljs` or `.cljc` file.
+    reader_warnings: Vec<crate::compiler_reader::ReaderWarning>,
 }
 
 impl NamespaceSource {
-    fn text(&self, node: NodeId) -> &str {
-        &self.source[self.syntax.nodes[node.0].span.clone()]
+    fn half_path_source(&self, half: SourceHalf) -> (&Path, &str) {
+        match (half, &self.compile_half) {
+            (SourceHalf::CompileTime, Some(cljc)) => (&cljc.path, &cljc.source),
+            _ => (&self.path, &self.source),
+        }
+    }
+    fn half_syntax(&self, half: SourceHalf) -> &SyntaxTree {
+        match (half, &self.compile_half) {
+            (SourceHalf::CompileTime, Some(cljc)) => &cljc.syntax,
+            _ => &self.syntax,
+        }
+    }
+    fn half_syntax_mut(&mut self, half: SourceHalf) -> &mut SyntaxTree {
+        match (half, &mut self.compile_half) {
+            (SourceHalf::CompileTime, Some(cljc)) => std::sync::Arc::make_mut(&mut cljc.syntax),
+            _ => std::sync::Arc::make_mut(&mut self.syntax),
+        }
+    }
+    fn compile_half_input(&self) -> Option<CompileHalfInput<'_>> {
+        self.compile_half.as_deref().map(|cljc| CompileHalfInput {
+            path: &cljc.path_display,
+            source: &cljc.source,
+            syntax: &cljc.syntax,
+        })
+    }
+    fn error_at_half(
+        &self,
+        half: SourceHalf,
+        span: Range<usize>,
+        message: impl Into<String>,
+    ) -> NamespaceCompileError {
+        let (path, source) = self.half_path_source(half);
+        NamespaceCompileError::new(message).at(path, source, span)
+    }
+    fn format_location(&self, half: SourceHalf, span: &Range<usize>) -> String {
+        let (path, source) = self.half_path_source(half);
+        let (line, column) = LineIndex::new(source)
+            .line_column(span.start)
+            .unwrap_or((1, 1));
+        format!("{}:{line}:{column}", path.display())
+    }
+    fn text_in(&self, half: SourceHalf, node: NodeId) -> &str {
+        let (_, source) = self.half_path_source(half);
+        let syntax = self.half_syntax(half);
+        &source[syntax.nodes[node.0].span.clone()]
+    }
+    fn error_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+        message: impl Into<String>,
+    ) -> NamespaceCompileError {
+        let span = self.half_syntax(half).nodes[node.0].span.clone();
+        self.error_at_half(half, span, message)
+    }
+    fn symbol_in(&self, half: SourceHalf, node: NodeId) -> Option<&str> {
+        matches!(self.half_syntax(half).nodes[node.0].kind, NodeKind::Symbol)
+            .then(|| self.text_in(half, node))
     }
     fn error(&self, node: NodeId, message: impl Into<String>) -> NamespaceCompileError {
-        NamespaceCompileError::new(message).at(
-            &self.path,
-            &self.source,
-            self.syntax.nodes[node.0].span.clone(),
-        )
+        self.error_in(SourceHalf::Runtime, node, message)
     }
     fn symbol(&self, node: NodeId) -> Option<&str> {
-        matches!(self.syntax.nodes[node.0].kind, NodeKind::Symbol).then(|| self.text(node))
+        self.symbol_in(SourceHalf::Runtime, node)
     }
-    /// The span of the first `light.lazy/loadable` symbol among the forms the
-    /// source compiles: not in quoted data, and for `.cljc` only in the
-    /// selected branches. Syntax quote counts, since a macro writes code with it.
-    fn spells_loadable(&self) -> Option<Range<usize>> {
-        let mut pending = self.syntax.roots.iter().rev().copied().collect::<Vec<_>>();
+    /// The span (and half) of the first `light.lazy/loadable` symbol among the
+    /// forms the source compiles: not in quoted data, and for `.lcljs`/`.cljc`
+    /// only in the selected branches. Syntax quote counts, since a macro writes
+    /// code with it.
+    fn spells_loadable(&self) -> Option<(SourceHalf, Range<usize>)> {
+        if self.compile_half.is_some()
+            && let Some(span) = self.spells_loadable_in(SourceHalf::CompileTime)
+        {
+            return Some((SourceHalf::CompileTime, span));
+        }
+        self.spells_loadable_in(SourceHalf::Runtime)
+            .map(|span| (SourceHalf::Runtime, span))
+    }
+    fn spells_loadable_in(&self, half: SourceHalf) -> Option<Range<usize>> {
+        let syntax = self.half_syntax(half);
+        let mut pending = syntax.roots.iter().rev().copied().collect::<Vec<_>>();
         while let Some(node) = pending.pop() {
-            match &self.syntax.nodes[node.0].kind {
-                NodeKind::Symbol if self.text(node) == "light.lazy/loadable" => {
-                    return Some(self.syntax.nodes[node.0].span.clone());
+            match &syntax.nodes[node.0].kind {
+                NodeKind::Symbol if self.text_in(half, node) == "light.lazy/loadable" => {
+                    return Some(syntax.nodes[node.0].span.clone());
                 }
                 NodeKind::Collection { kind, children } => {
                     let quoted = *kind == CollectionKind::List
-                        && children.first().and_then(|first| self.symbol(*first)) == Some("quote");
+                        && children
+                            .first()
+                            .and_then(|first| self.symbol_in(half, *first))
+                            == Some("quote");
                     if !quoted {
                         pending.extend(children.iter().rev());
                     }
@@ -181,63 +281,108 @@ impl NamespaceSource {
         None
     }
     fn collection(&self, node: NodeId, expected: CollectionKind) -> Option<&[NodeId]> {
-        match &self.syntax.nodes[node.0].kind {
+        self.collection_in(SourceHalf::Runtime, node, expected)
+    }
+    fn collection_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+        expected: CollectionKind,
+    ) -> Option<&[NodeId]> {
+        match &self.half_syntax(half).nodes[node.0].kind {
             NodeKind::Collection { kind, children } if *kind == expected => Some(children),
             _ => None,
         }
     }
-    fn simple_symbol(&self, node: NodeId) -> Result<String, NamespaceCompileError> {
-        self.symbol(node)
+    fn simple_symbol_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+    ) -> Result<String, NamespaceCompileError> {
+        self.symbol_in(half, node)
             .filter(|s| !s.contains('.') && (!s.contains('/') || *s == "/") && *s != "&")
             .map(str::to_owned)
-            .ok_or_else(|| self.error(node, "expected a simple symbol"))
+            .ok_or_else(|| self.error_in(half, node, "expected a simple symbol"))
     }
-    fn names(&self, node: NodeId) -> Result<Vec<String>, NamespaceCompileError> {
-        self.collection(node, CollectionKind::Vector)
-            .or_else(|| self.collection(node, CollectionKind::List))
-            .ok_or_else(|| self.error(node, ":refer/:exclude needs a sequence of simple symbols"))?
+    fn names_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+    ) -> Result<Vec<String>, NamespaceCompileError> {
+        self.collection_in(half, node, CollectionKind::Vector)
+            .or_else(|| self.collection_in(half, node, CollectionKind::List))
+            .ok_or_else(|| {
+                self.error_in(
+                    half,
+                    node,
+                    ":refer/:exclude needs a sequence of simple symbols",
+                )
+            })?
             .iter()
-            .map(|&n| self.simple_symbol(n))
+            .map(|&n| self.simple_symbol_in(half, n))
             .collect()
     }
-    fn renames(&self, node: NodeId) -> Result<Vec<(String, String)>, NamespaceCompileError> {
-        self.collection(node, CollectionKind::Map)
-            .ok_or_else(|| self.error(node, ":rename needs a map of simple symbols"))?
+    fn renames_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+    ) -> Result<Vec<(String, String)>, NamespaceCompileError> {
+        self.collection_in(half, node, CollectionKind::Map)
+            .ok_or_else(|| self.error_in(half, node, ":rename needs a map of simple symbols"))?
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|p| Ok((self.simple_symbol(p[0])?, self.simple_symbol(p[1])?)))
+            .map(|p| {
+                Ok((
+                    self.simple_symbol_in(half, p[0])?,
+                    self.simple_symbol_in(half, p[1])?,
+                ))
+            })
             .collect()
     }
     /// A string library names a JavaScript package that the host supplies.
-    fn package(&self, node: NodeId) -> Option<Result<String, NamespaceCompileError>> {
-        let NodeKind::String(value) = &self.syntax.nodes[node.0].kind else {
+    fn package_in(
+        &self,
+        half: SourceHalf,
+        node: NodeId,
+    ) -> Option<Result<String, NamespaceCompileError>> {
+        let (_, source) = self.half_path_source(half);
+        let NodeKind::String(value) = &self.half_syntax(half).nodes[node.0].kind else {
             return None;
         };
         Some(
-            String::from_utf16(&value.to_utf16(&self.source))
+            String::from_utf16(&value.to_utf16(source))
                 .ok()
                 .filter(|name| {
                     !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || c.is_control())
                 })
                 .ok_or_else(|| {
-                    self.error(
+                    self.error_in(
+                        half,
                         node,
                         "JavaScript package name must be a nonempty string without whitespace",
                     )
                 }),
         )
     }
-    fn read_spec(&self, spec: NodeId, only: bool) -> Result<RequireSpec, NamespaceCompileError> {
-        let items = if self.symbol(spec).is_some()
-            || matches!(self.syntax.nodes[spec.0].kind, NodeKind::String(_))
-        {
+    fn read_spec_in(
+        &self,
+        half: SourceHalf,
+        spec: NodeId,
+        only: bool,
+    ) -> Result<RequireSpec, NamespaceCompileError> {
+        let items = if self.symbol_in(half, spec).is_some()
+            || matches!(
+                self.half_syntax(half).nodes[spec.0].kind,
+                NodeKind::String(_)
+            ) {
             vec![spec]
         } else {
-            self.collection(spec, CollectionKind::Vector)
-                .or_else(|| self.collection(spec, CollectionKind::List))
+            self.collection_in(half, spec, CollectionKind::Vector)
+                .or_else(|| self.collection_in(half, spec, CollectionKind::List))
                 .ok_or_else(|| {
-                    self.error(
+                    self.error_in(
+                        half,
                         spec,
                         "require expects a namespace symbol, a package string or [library options]",
                     )
@@ -246,10 +391,11 @@ impl NamespaceSource {
         };
         let dependency = *items
             .first()
-            .ok_or_else(|| self.error(spec, "require specification cannot be empty"))?;
-        let package = self.package(dependency).transpose()?;
+            .ok_or_else(|| self.error_in(half, spec, "require specification cannot be empty"))?;
+        let package = self.package_in(half, dependency).transpose()?;
         if only && package.is_some() {
-            return Err(self.error(
+            return Err(self.error_in(
+                half,
                 dependency,
                 ":use requires a namespace symbol; require JavaScript packages with :require",
             ));
@@ -257,10 +403,11 @@ impl NamespaceSource {
         let namespace = match &package {
             Some(name) => name.clone(),
             None => self
-                .symbol(dependency)
+                .symbol_in(half, dependency)
                 .filter(|n| valid_namespace(n))
                 .ok_or_else(|| {
-                    self.error(
+                    self.error_in(
+                        half,
                         dependency,
                         "require library must be a supported namespace symbol or a JavaScript package string",
                     )
@@ -275,93 +422,117 @@ impl NamespaceSource {
             renames: vec![],
             alias_only: false,
             alias_node: None,
-            span: self.syntax.nodes[dependency.0].span.clone(),
+            span: self.half_syntax(half).nodes[dependency.0].span.clone(),
+            half,
             package: package.is_some(),
             default: None,
         };
         if items.len().is_multiple_of(2) {
-            return Err(self.error(spec, "require options need values"));
+            return Err(self.error_in(half, spec, "require options need values"));
         }
         let mut seen = std::collections::HashSet::new();
         for pair in items[1..].as_chunks::<2>().0.iter() {
-            let option = self.text(pair[0]);
+            let option = self.text_in(half, pair[0]);
             if !seen.insert(option) {
-                return Err(self.error(spec, "duplicate require option; only one :as alias and one :refer/:rename option are allowed"));
+                return Err(self.error_in(half, spec, "duplicate require option; only one :as alias and one :refer/:rename option are allowed"));
             }
             if only && !matches!(option, ":only" | ":rename") {
-                return Err(self.error(spec, ":use expects :only and optional :rename"));
+                return Err(self.error_in(half, spec, ":use expects :only and optional :rename"));
             }
             match option {
-                ":only" if only => result.import.refers = self.names(pair[1])?,
+                ":only" if only => result.import.refers = self.names_in(half, pair[1])?,
                 ":as" | ":as-alias" => {
                     if result.import.alias.is_some() {
-                        return Err(self.error(spec, "only one :as alias is allowed"));
+                        return Err(self.error_in(half, spec, "only one :as alias is allowed"));
                     }
                     result.alias_only = option == ":as-alias";
                     result.alias_node = Some(pair[1]);
-                    result.import.alias = Some(self.symbol(pair[1]).filter(|n| valid_namespace(n) || (self.warning_mode && *n == "js")).ok_or_else(|| self.error(pair[1], ":as alias must be a supported namespace symbol; js is reserved"))?.to_owned());
+                    result.import.alias = Some(self.symbol_in(half, pair[1]).filter(|n| valid_namespace(n) || (self.warning_mode && *n == "js")).ok_or_else(|| self.error_in(half, pair[1], ":as alias must be a supported namespace symbol; js is reserved"))?.to_owned());
                 }
-                ":refer" => result.import.refers = self.names(pair[1])?,
-                ":rename" => result.renames = self.renames(pair[1])?,
+                ":refer" => result.import.refers = self.names_in(half, pair[1])?,
+                ":rename" => result.renames = self.renames_in(half, pair[1])?,
                 ":default" if result.package => {
-                    result.default = Some(self.simple_symbol(pair[1])?);
+                    result.default = Some(self.simple_symbol_in(half, pair[1])?);
                 }
                 ":default" => {
-                    return Err(
-                        self.error(pair[0], ":default requires a JavaScript package string")
-                    );
+                    return Err(self.error_in(
+                        half,
+                        pair[0],
+                        ":default requires a JavaScript package string",
+                    ));
                 }
                 ":refer-macros" | ":include-macros" => {
-                    return Err(self.error(pair[0], format!("{option} is retired; import macros and functions with ordinary :require and :refer from .cljs/.cljc sources")));
+                    return Err(self.error_in(half, pair[0], format!("{option} is retired; import macros and functions with ordinary :require and :refer from .lcljs/.cljs/.cljc sources")));
                 }
-                _ => return Err(self.error(spec, "unsupported require options")),
+                _ => return Err(self.error_in(half, spec, "unsupported require options")),
             }
         }
         if only && !seen.contains(":only") {
-            return Err(self.error(spec, ":use requires :only"));
+            return Err(self.error_in(half, spec, ":use requires :only"));
         }
         for (original, _) in &result.renames {
             if !result.import.refers.contains(original) {
-                return Err(self.error(spec, format!(":rename symbol {original} is not referred")));
+                return Err(self.error_in(
+                    half,
+                    spec,
+                    format!(":rename symbol {original} is not referred"),
+                ));
             }
         }
         if result.alias_only && (items.len() != 3 || !result.import.refers.is_empty()) {
-            return Err(self.error(spec, ":as-alias cannot be combined with other options"));
+            return Err(self.error_in(
+                half,
+                spec,
+                ":as-alias cannot be combined with other options",
+            ));
         }
         Ok(result)
     }
-    fn quoted_argument(
+    fn quoted_argument_in(
         &self,
+        half: SourceHalf,
         node: NodeId,
         operator: &str,
     ) -> Result<NodeId, NamespaceCompileError> {
         if let NodeKind::Prefix {
             kind: PrefixKind::Quote,
             form,
-        } = self.syntax.nodes[node.0].kind
+        } = self.half_syntax(half).nodes[node.0].kind
         {
             return Ok(form);
         }
-        if let Some(parts) = self.collection(node, CollectionKind::List)
+        if let Some(parts) = self.collection_in(half, node, CollectionKind::List)
             && parts.len() == 2
-            && self.symbol(parts[0]) == Some("quote")
+            && self.symbol_in(half, parts[0]) == Some("quote")
         {
             return Ok(parts[1]);
         }
-        Err(self.error(node, format!("Arguments to {operator} must be quoted")))
+        Err(self.error_in(
+            half,
+            node,
+            format!("Arguments to {operator} must be quoted"),
+        ))
     }
     fn top_level_clauses(
         &mut self,
         node: NodeId,
         clauses: &mut Vec<(NodeId, String, Vec<NodeId>)>,
     ) -> Result<(), NamespaceCompileError> {
+        self.top_level_clauses_in(SourceHalf::Runtime, node, clauses)
+    }
+    fn top_level_clauses_in(
+        &mut self,
+        half: SourceHalf,
+        node: NodeId,
+        clauses: &mut Vec<(NodeId, String, Vec<NodeId>)>,
+    ) -> Result<(), NamespaceCompileError> {
         let Some(parts) = self
-            .collection(node, CollectionKind::List)
+            .collection_in(half, node, CollectionKind::List)
             .map(<[NodeId]>::to_vec)
         else {
             return Ok(());
         };
-        let Some(operator) = parts.first().and_then(|&head| self.symbol(head)) else {
+        let Some(operator) = parts.first().and_then(|&head| self.symbol_in(half, head)) else {
             return Ok(());
         };
         let operator = operator
@@ -371,19 +542,24 @@ impl NamespaceSource {
             .to_owned();
         if operator == "do" {
             for &child in &parts[1..] {
-                self.top_level_clauses(child, clauses)?;
+                self.top_level_clauses_in(half, child, clauses)?;
             }
             return Ok(());
         }
         if operator == "ns*" {
             if parts.len() != 2 {
-                return Err(self.error(node, "ns* requires one namespace directive"));
+                return Err(self.error_in(half, node, "ns* requires one namespace directive"));
             }
             let directive = self
-                .collection(parts[1], CollectionKind::List)
-                .ok_or_else(|| self.error(parts[1], "ns* requires a literal namespace directive"))?
+                .collection_in(half, parts[1], CollectionKind::List)
+                .ok_or_else(|| {
+                    self.error_in(half, parts[1], "ns* requires a literal namespace directive")
+                })?
                 .to_vec();
-            let kind = directive.first().map(|&head| self.text(head)).unwrap_or("");
+            let kind = directive
+                .first()
+                .map(|&head| self.text_in(half, head))
+                .unwrap_or("");
             if !matches!(
                 kind,
                 ":require"
@@ -395,21 +571,27 @@ impl NamespaceSource {
                     | ":require-macros"
                     | ":use-macros"
             ) {
-                return Err(self.error(parts[1], "unsupported ns* namespace directive"));
+                return Err(self.error_in(half, parts[1], "unsupported ns* namespace directive"));
             }
             let kind = kind.to_owned();
             let mut arguments = Vec::new();
             for &arg in &directive[1..] {
-                if matches!(self.syntax.nodes[arg.0].kind, NodeKind::Keyword { .. })
-                    && matches!(kind.as_str(), ":refer-clojure" | ":refer-global")
+                if matches!(
+                    self.half_syntax(half).nodes[arg.0].kind,
+                    NodeKind::Keyword { .. }
+                ) && matches!(kind.as_str(), ":refer-clojure" | ":refer-global")
                 {
                     arguments.push(arg);
                 } else {
-                    arguments.push(self.quoted_argument(arg, kind.trim_start_matches(':'))?);
+                    arguments.push(self.quoted_argument_in(
+                        half,
+                        arg,
+                        kind.trim_start_matches(':'),
+                    )?);
                 }
             }
             clauses.push((parts[1], kind, arguments));
-            self.syntax.nodes[node.0].kind = NodeKind::Nil;
+            self.half_syntax_mut(half).nodes[node.0].kind = NodeKind::Nil;
             return Ok(());
         }
         if !matches!(
@@ -427,18 +609,20 @@ impl NamespaceSource {
         }
         let mut arguments = Vec::new();
         for &arg in &parts[1..] {
-            if matches!(self.syntax.nodes[arg.0].kind, NodeKind::Keyword { .. })
-                && matches!(operator.as_str(), "refer-clojure" | "refer-global")
+            if matches!(
+                self.half_syntax(half).nodes[arg.0].kind,
+                NodeKind::Keyword { .. }
+            ) && matches!(operator.as_str(), "refer-clojure" | "refer-global")
             {
                 arguments.push(arg);
             } else {
-                arguments.push(self.quoted_argument(arg, &operator)?);
+                arguments.push(self.quoted_argument_in(half, arg, &operator)?);
             }
         }
         clauses.push((node, format!(":{operator}"), arguments));
         // Namespace loading is a compile-time operation. Preserve its original
         // span and nil result, including when it appears in a top-level do.
-        self.syntax.nodes[node.0].kind = NodeKind::Nil;
+        self.half_syntax_mut(half).nodes[node.0].kind = NodeKind::Nil;
         Ok(())
     }
     /// Bind `spec`, a require of a `goog.*` namespace that no source
@@ -447,12 +631,13 @@ impl NamespaceSource {
     /// (renamed) name host paths, and nothing is loaded. The caller drops the
     /// namespace from the requires ([`Self::drop_host_namespaces`]).
     fn bind_host_namespace(&mut self, spec: &RequireSpec) -> Result<(), NamespaceCompileError> {
+        let half = spec.half;
         let namespace = &spec.import.namespace;
-        let node = spec.alias_node.unwrap_or(self.syntax.roots[0]);
-        self.add_js_refer(node, "goog".into(), "goog".into())?;
-        self.add_js_refer(node, namespace.clone(), namespace.clone())?;
+        let node = spec.alias_node.unwrap_or(self.half_syntax(half).roots[0]);
+        self.add_js_refer_in(half, node, "goog".into(), "goog".into(), &mut None)?;
+        self.add_js_refer_in(half, node, namespace.clone(), namespace.clone(), &mut None)?;
         if let Some(alias) = &spec.import.alias {
-            self.add_js_refer(node, alias.clone(), namespace.clone())?;
+            self.add_js_refer_in(half, node, alias.clone(), namespace.clone(), &mut None)?;
         }
         for original in &spec.import.refers {
             let local = spec
@@ -460,7 +645,13 @@ impl NamespaceSource {
                 .iter()
                 .find(|(from, _)| from == original)
                 .map_or_else(|| original.clone(), |(_, to)| to.clone());
-            self.add_js_refer(node, local, format!("{namespace}.{original}"))?;
+            self.add_js_refer_in(
+                half,
+                node,
+                local,
+                format!("{namespace}.{original}"),
+                &mut None,
+            )?;
         }
         Ok(())
     }
@@ -509,21 +700,68 @@ impl NamespaceSource {
             self.runtime_specs.push(spec);
         }
         self.drop_host_namespaces(&hosts);
+        // A `clojure.X` require no source provides resolves to `cljs.X` as
+        // the loader resolves it ([`clojure_fallback`]).
+        let mut rewrites = Vec::new();
+        let mut stale = Vec::new();
+        for dependency in &mut self.requires {
+            if let Some(rewritten) =
+                clojure_fallback(dependency, &mut |namespace| !hosted(namespace, &self.name))
+            {
+                rewrites.push((dependency.clone(), rewritten.clone()));
+                *dependency = rewritten;
+            } else if let Some(suffix) = dependency.strip_prefix("clojure.") {
+                // A source that appeared since an earlier fallback wins.
+                stale.push((dependency.clone(), format!("cljs.{suffix}")));
+            }
+        }
+        self.aliases.retain(|pair| !stale.contains(pair));
+        for (written, rewritten) in &rewrites {
+            self.rewrite_clojure_require(written, rewritten);
+        }
         Ok(())
     }
-    fn add_js_refer(
+    /// Make `rewritten`, the `cljs.*` namespace a require of `written`
+    /// resolved to, the target of the libspecs and aliases that named
+    /// `written`, which itself becomes an alias of `rewritten`, so both
+    /// qualifiers resolve. The requires are already rewritten.
+    fn rewrite_clojure_require(&mut self, written: &str, rewritten: &str) {
+        for (_, target) in &mut self.aliases {
+            if target == written {
+                *target = rewritten.to_owned();
+            }
+        }
+        if !self
+            .aliases
+            .iter()
+            .any(|(alias, target)| alias == written && target == rewritten)
+        {
+            self.aliases
+                .push((written.to_owned(), rewritten.to_owned()));
+        }
+        for spec in &mut self.runtime_specs {
+            if spec.import.namespace == written {
+                spec.import.namespace = rewritten.to_owned();
+            }
+        }
+    }
+    fn add_js_refer_in(
         &mut self,
+        half: SourceHalf,
         node: NodeId,
         local: String,
         path: String,
+        origins: &mut Option<HeaderOrigins>,
     ) -> Result<(), NamespaceCompileError> {
-        self.add_js_target(node, local, JsRefer::Global(path))
+        self.add_js_target_in(half, node, local, JsRefer::Global(path), origins)
     }
-    fn add_js_target(
+    fn add_js_target_in(
         &mut self,
+        half: SourceHalf,
         node: NodeId,
         local: String,
         target: JsRefer,
+        origins: &mut Option<HeaderOrigins>,
     ) -> Result<(), NamespaceCompileError> {
         if let Some((_, previous)) = self
             .resolution
@@ -534,37 +772,100 @@ impl NamespaceSource {
             if previous == &target {
                 return Ok(());
             }
-            return Err(self.error(node, format!("conflicting global refer: {local}")));
+            if let Some(origins) = origins.as_ref()
+                && let Some((prev_half, prev_span)) = origins.js_refers.get(&local)
+                && *prev_half != half
+            {
+                let span = self.half_syntax(half).nodes[node.0].span.clone();
+                let first = self.format_location(*prev_half, prev_span);
+                let second = self.format_location(half, &span);
+                return Err(self.error_at_half(
+                    half,
+                    span,
+                    format!("conflicting global refer {local}: bound at {first} and at {second}"),
+                ));
+            }
+            return Err(self.error_in(half, node, format!("conflicting global refer: {local}")));
+        }
+        if let Some(origins) = origins.as_mut() {
+            let span = self.half_syntax(half).nodes[node.0].span.clone();
+            origins
+                .js_refers
+                .entry(local.clone())
+                .or_insert((half, span));
         }
         self.resolution.js_refers.push((local, target));
         Ok(())
     }
     /// Bind a package's alias, referred exports and default export. The host
     /// loads the package; nothing is added to the namespace dependency graph.
-    fn add_package(
+    fn add_package_in(
         &mut self,
+        half: SourceHalf,
         node: NodeId,
         spec: RequireSpec,
+        origins: &mut Option<HeaderOrigins>,
     ) -> Result<(), NamespaceCompileError> {
         let package = spec.import.namespace;
-        if spec.import.alias.is_none() && spec.import.refers.is_empty() && spec.default.is_none() {
-            self.inert_packages.push((package, spec.span));
+        let side_effect =
+            spec.import.alias.is_none() && spec.import.refers.is_empty() && spec.default.is_none();
+        if !side_effect || half == SourceHalf::Runtime {
+            self.resolution
+                .packages
+                .push(crate::analyzer::PackageRequire {
+                    name: package.clone(),
+                    side_effect,
+                });
+        }
+        if side_effect {
+            match (half, &mut self.compile_half) {
+                (SourceHalf::CompileTime, Some(cljc)) => {
+                    cljc.inert_packages.push((package, spec.span));
+                }
+                _ => self.inert_packages.push((package, spec.span)),
+            }
             return Ok(());
         }
         if let Some(alias) = spec.import.alias {
-            if self.aliases.iter().any(|(existing, _)| existing == &alias) {
-                return Err(self.error(
-                    spec.alias_node.unwrap_or(node),
+            let alias_node = spec.alias_node.unwrap_or(node);
+            if let Some((_, prev_ns)) = self.aliases.iter().find(|(existing, _)| existing == &alias)
+            {
+                if let Some(origins) = origins.as_ref()
+                    && let Some((prev_half, prev_span, _)) = origins.aliases.get(&alias)
+                    && *prev_half != half
+                {
+                    let span = self.half_syntax(half).nodes[alias_node.0].span.clone();
+                    let first = self.format_location(*prev_half, prev_span);
+                    let second = self.format_location(half, &span);
+                    return Err(self.error_at_half(
+                        half,
+                        span,
+                        format!(
+                            "conflicting namespace alias {alias}: bound to {prev_ns} at {first} and to \"{package}\" at {second}"
+                        ),
+                    ));
+                }
+                return Err(self.error_in(
+                    half,
+                    alias_node,
                     format!("duplicate or conflicting namespace alias: {alias}"),
                 ));
             }
-            self.add_js_target(node, alias, JsRefer::Package(package.clone(), None))?;
+            self.add_js_target_in(
+                half,
+                alias_node,
+                alias,
+                JsRefer::Package(package.clone(), None),
+                origins,
+            )?;
         }
         if let Some(local) = spec.default {
-            self.add_js_target(
+            self.add_js_target_in(
+                half,
                 node,
                 local,
                 JsRefer::Package(package.clone(), Some("default".into())),
+                origins,
             )?;
         }
         for original in spec.import.refers {
@@ -574,39 +875,54 @@ impl NamespaceSource {
                 .find(|(from, _)| from == &original)
                 .map_or_else(|| original.clone(), |(_, to)| to.clone());
             let member = crate::analyzer::munge_js_member(&original);
-            self.add_js_target(node, local, JsRefer::Package(package.clone(), Some(member)))?;
+            self.add_js_target_in(
+                half,
+                node,
+                local,
+                JsRefer::Package(package.clone(), Some(member)),
+                origins,
+            )?;
         }
         Ok(())
     }
-    fn read_header(&mut self) -> Result<(), NamespaceCompileError> {
-        let Some(&root) = self.syntax.roots.first() else {
-            return Err(NamespaceCompileError::new(
+    fn validate_ns_header_in(
+        &self,
+        half: SourceHalf,
+    ) -> Result<(NodeId, Vec<NodeId>, Range<usize>), NamespaceCompileError> {
+        let Some(&root) = self.half_syntax(half).roots.first() else {
+            return Err(self.error_at_half(
+                half,
+                0..0,
                 "namespace source must begin with (ns NAME ...)",
-            )
-            .at(&self.path, &self.source, 0..0));
+            ));
         };
         let forms = self
-            .collection(root, CollectionKind::List)
-            .filter(|xs| xs.first().and_then(|&n| self.symbol(n)) == Some("ns"))
-            .ok_or_else(|| self.error(root, "namespace source must begin with (ns NAME ...)"))?
+            .collection_in(half, root, CollectionKind::List)
+            .filter(|xs| xs.first().and_then(|&n| self.symbol_in(half, n)) == Some("ns"))
+            .ok_or_else(|| {
+                self.error_in(half, root, "namespace source must begin with (ns NAME ...)")
+            })?
             .to_vec();
         let mut declared = *forms
             .get(1)
-            .ok_or_else(|| self.error(root, "ns requires a namespace name"))?;
-        while let NodeKind::Metadata { target, .. } = self.syntax.nodes[declared.0].kind {
+            .ok_or_else(|| self.error_in(half, root, "ns requires a namespace name"))?;
+        while let NodeKind::Metadata { target, .. } = self.half_syntax(half).nodes[declared.0].kind
+        {
             declared = target;
         }
         let name = self
-            .symbol(declared)
+            .symbol_in(half, declared)
             .filter(|n| valid_namespace(n))
             .ok_or_else(|| {
-                self.error(
+                self.error_in(
+                    half,
                     declared,
                     "namespace must use dot-separated ASCII names; js is reserved",
                 )
             })?;
         if name != self.name {
-            return Err(self.error(
+            return Err(self.error_in(
+                half,
                 declared,
                 format!(
                     "declared namespace {name} does not match requested namespace {}",
@@ -614,47 +930,100 @@ impl NamespaceSource {
                 ),
             ));
         }
-        self.name_span = self.syntax.nodes[declared.0].span.clone();
-        let mut clauses = self.header_clauses(&forms)?;
-        for &node in &self.syntax.roots[1..].to_vec() {
-            self.top_level_clauses(node, &mut clauses)?;
+        let name_span = self.half_syntax(half).nodes[declared.0].span.clone();
+        Ok((root, forms, name_span))
+    }
+    fn read_header(&mut self) -> Result<Option<HeaderOrigins>, NamespaceCompileError> {
+        if self.compile_half.is_some() {
+            let (cljc_root, cljc_forms, _) = self.validate_ns_header_in(SourceHalf::CompileTime)?;
+            let mut cljc_clauses = self.header_clauses_in(SourceHalf::CompileTime, &cljc_forms)?;
+            let cljc_rest = self.half_syntax(SourceHalf::CompileTime).roots[1..].to_vec();
+            for node in cljc_rest {
+                self.top_level_clauses_in(SourceHalf::CompileTime, node, &mut cljc_clauses)?;
+            }
+
+            let (rt_root, rt_forms, rt_name_span) =
+                self.validate_ns_header_in(SourceHalf::Runtime)?;
+            self.name_span = rt_name_span;
+            let mut rt_clauses = self.header_clauses_in(SourceHalf::Runtime, &rt_forms)?;
+            let rt_rest = self.syntax.roots[1..].to_vec();
+            for node in rt_rest {
+                self.top_level_clauses_in(SourceHalf::Runtime, node, &mut rt_clauses)?;
+            }
+
+            let mut origins = Some(HeaderOrigins::default());
+            self.read_clauses_in(
+                SourceHalf::CompileTime,
+                cljc_root,
+                cljc_clauses,
+                &mut origins,
+            )?;
+            self.read_clauses_in(SourceHalf::Runtime, rt_root, rt_clauses, &mut origins)?;
+            self.check_alias_qualifier_conflicts(SourceHalf::Runtime, rt_root, origins.as_ref())?;
+            return Ok(origins);
         }
-        self.read_clauses(root, clauses)
+        let (root, forms, name_span) = self.validate_ns_header_in(SourceHalf::Runtime)?;
+        self.name_span = name_span;
+        let mut clauses = self.header_clauses_in(SourceHalf::Runtime, &forms)?;
+        for &node in &self.syntax.roots[1..].to_vec() {
+            self.top_level_clauses_in(SourceHalf::Runtime, node, &mut clauses)?;
+        }
+        self.read_clauses_in(SourceHalf::Runtime, root, clauses, &mut None)?;
+        self.check_alias_qualifier_conflicts(SourceHalf::Runtime, root, None)?;
+        Ok(None)
     }
     /// The clauses of the `ns` form `forms` after its name, docstring and
-    /// attribute map, each kind at most once.
+    /// attribute map, each kind at most once. A clause is a list or, as
+    /// upstream's ns parser destructures either, a vector: the shape
+    /// `#?@(:cljs [[:require ...]])` splices in.
     #[allow(clippy::type_complexity)]
     fn header_clauses(
         &self,
         forms: &[NodeId],
     ) -> Result<Vec<(NodeId, String, Vec<NodeId>)>, NamespaceCompileError> {
+        self.header_clauses_in(SourceHalf::Runtime, forms)
+    }
+    #[allow(clippy::type_complexity)]
+    fn header_clauses_in(
+        &self,
+        half: SourceHalf,
+        forms: &[NodeId],
+    ) -> Result<Vec<(NodeId, String, Vec<NodeId>)>, NamespaceCompileError> {
+        let syntax = self.half_syntax(half);
         let mut offset = 2;
         if forms
             .get(offset)
-            .is_some_and(|id| matches!(self.syntax.nodes[id.0].kind, NodeKind::String(_)))
+            .is_some_and(|id| matches!(syntax.nodes[id.0].kind, NodeKind::String(_)))
         {
             offset += 1;
         }
         if forms
             .get(offset)
-            .is_some_and(|&id| self.collection(id, CollectionKind::Map).is_some())
+            .is_some_and(|&id| self.collection_in(half, id, CollectionKind::Map).is_some())
         {
             offset += 1;
         }
         let mut seen = std::collections::HashSet::new();
         let mut clauses = Vec::new();
         for &clause in forms.iter().skip(offset) {
+            // Metadata the reader attached to a clause is ignored, as upstream.
+            let mut clause = clause;
+            while let NodeKind::Metadata { target, .. } = syntax.nodes[clause.0].kind {
+                clause = target;
+            }
             let parts = self
-                .collection(clause, CollectionKind::List)
-                .ok_or_else(|| self.error(clause, "unsupported namespace clause"))?
+                .collection_in(half, clause, CollectionKind::List)
+                .or_else(|| self.collection_in(half, clause, CollectionKind::Vector))
+                .ok_or_else(|| self.error_in(half, clause, "unsupported namespace clause"))?
                 .to_vec();
             let kind = parts
                 .first()
-                .map(|&id| self.text(id))
+                .map(|&id| self.text_in(half, id))
                 .unwrap_or("")
                 .to_owned();
             if !seen.insert(kind.clone()) {
-                return Err(self.error(
+                return Err(self.error_in(
+                    half,
                     clause,
                     format!("only one {kind} clause is allowed per namespace"),
                 ));
@@ -668,6 +1037,16 @@ impl NamespaceSource {
         root: NodeId,
         clauses: Vec<(NodeId, String, Vec<NodeId>)>,
     ) -> Result<(), NamespaceCompileError> {
+        self.read_clauses_in(SourceHalf::Runtime, root, clauses, &mut None)?;
+        self.check_alias_qualifier_conflicts(SourceHalf::Runtime, root, None)
+    }
+    fn read_clauses_in(
+        &mut self,
+        half: SourceHalf,
+        _root: NodeId,
+        clauses: Vec<(NodeId, String, Vec<NodeId>)>,
+        origins: &mut Option<HeaderOrigins>,
+    ) -> Result<(), NamespaceCompileError> {
         for (clause, kind, arguments) in clauses {
             // Existing readers use a head slot; its spelling is irrelevant here.
             let mut parts = vec![clause];
@@ -675,21 +1054,31 @@ impl NamespaceSource {
             match kind.as_str() {
                 ":require-global" => {
                     for spec in &parts[1..] {
-                        let parsed = self.read_spec(*spec, false)?;
+                        let parsed = self.read_spec_in(half, *spec, false)?;
                         if parsed.package {
-                            return Err(self.error(
+                            return Err(self.error_in(
+                                half,
                                 *spec,
                                 "require-global expects a global name symbol; require JavaScript packages with :require",
                             ));
                         }
                         if parsed.alias_only {
-                            return Err(self
-                                .error(*spec, "require-global supports :as, :refer, and :rename"));
+                            return Err(self.error_in(
+                                half,
+                                *spec,
+                                "require-global supports :as, :refer, and :rename",
+                            ));
                         }
                         let namespace = parsed.import.namespace;
-                        self.add_js_refer(*spec, namespace.clone(), namespace.clone())?;
+                        self.add_js_refer_in(
+                            half,
+                            *spec,
+                            namespace.clone(),
+                            namespace.clone(),
+                            origins,
+                        )?;
                         if let Some(alias) = parsed.import.alias {
-                            self.add_js_refer(*spec, alias, namespace.clone())?;
+                            self.add_js_refer_in(half, *spec, alias, namespace.clone(), origins)?;
                         }
                         for original in parsed.import.refers {
                             let local = parsed
@@ -697,126 +1086,241 @@ impl NamespaceSource {
                                 .iter()
                                 .find(|(from, _)| from == &original)
                                 .map_or_else(|| original.clone(), |(_, to)| to.clone());
-                            self.add_js_refer(*spec, local, format!("{namespace}.{original}"))?;
+                            self.add_js_refer_in(
+                                half,
+                                *spec,
+                                local,
+                                format!("{namespace}.{original}"),
+                                origins,
+                            )?;
                         }
                     }
                 }
                 ":import" => {
                     for &spec in &parts[1..] {
-                        let imported = if let Some(name) = self.symbol(spec) {
+                        let imported = if let Some(name) = self.symbol_in(half, spec) {
                             vec![name.to_owned()]
                         } else {
                             let names = self
-                                .collection(spec, CollectionKind::Vector)
-                                .or_else(|| self.collection(spec, CollectionKind::List))
+                                .collection_in(half, spec, CollectionKind::Vector)
+                                .or_else(|| self.collection_in(half, spec, CollectionKind::List))
                                 .filter(|names| !names.is_empty())
                                 .ok_or_else(|| {
-                                    self.error(
+                                    self.error_in(
+                                        half,
                                         spec,
                                         "import expects a symbol or [namespace constructors]",
                                     )
                                 })?;
                             let namespace = self
-                                .symbol(names[0])
+                                .symbol_in(half, names[0])
                                 .filter(|name| valid_namespace(name))
                                 .ok_or_else(|| {
-                                    self.error(names[0], "import namespace must be a symbol")
+                                    self.error_in(
+                                        half,
+                                        names[0],
+                                        "import namespace must be a symbol",
+                                    )
                                 })?;
                             names[1..]
                                 .iter()
                                 .map(|&name| {
-                                    Ok(format!("{namespace}.{}", self.simple_symbol(name)?))
+                                    Ok(format!(
+                                        "{namespace}.{}",
+                                        self.simple_symbol_in(half, name)?
+                                    ))
                                 })
                                 .collect::<Result<Vec<_>, NamespaceCompileError>>()?
                         };
                         for qualified in imported {
                             if !valid_namespace(&qualified) {
-                                return Err(self.error(spec, "import name must be a dotted symbol"));
+                                return Err(self.error_in(
+                                    half,
+                                    spec,
+                                    "import name must be a dotted symbol",
+                                ));
                             }
                             // Upstream ignores a bare namespace import such as goog.
                             let Some((_, local)) = qualified.rsplit_once('.') else {
                                 continue;
                             };
-                            self.add_js_refer(spec, local.to_owned(), qualified.clone())?;
-                            self.add_js_refer(spec, qualified.clone(), qualified.clone())?;
-                            self.namespace_imports.push((local.to_owned(), qualified));
+                            self.add_js_refer_in(
+                                half,
+                                spec,
+                                local.to_owned(),
+                                qualified.clone(),
+                                origins,
+                            )?;
+                            self.add_js_refer_in(
+                                half,
+                                spec,
+                                qualified.clone(),
+                                qualified.clone(),
+                                origins,
+                            )?;
+                            let import_pair = (local.to_owned(), qualified);
+                            if !self.namespace_imports.contains(&import_pair) {
+                                self.namespace_imports.push(import_pair);
+                            }
                         }
                     }
                 }
                 ":refer-global" => {
                     if parts.len().is_multiple_of(2) {
-                        return Err(self.error(clause, ":refer-global options need values"));
+                        return Err(self.error_in(
+                            half,
+                            clause,
+                            ":refer-global options need values",
+                        ));
                     }
                     let mut names = None;
                     let mut renames = Vec::new();
                     let mut options = std::collections::HashSet::new();
                     for pair in parts[1..].as_chunks::<2>().0 {
-                        let option = self.text(pair[0]);
+                        let option = self.text_in(half, pair[0]);
                         if !options.insert(option.to_owned()) {
-                            return Err(self.error(pair[0], "duplicate :refer-global option"));
+                            return Err(self.error_in(
+                                half,
+                                pair[0],
+                                "duplicate :refer-global option",
+                            ));
                         }
                         match option {
-                            ":only" => names = Some(self.names(pair[1])?),
-                            ":rename" => renames = self.renames(pair[1])?,
+                            ":only" => names = Some(self.names_in(half, pair[1])?),
+                            ":rename" => renames = self.renames_in(half, pair[1])?,
                             _ => {
-                                return Err(
-                                    self.error(pair[0], ":refer-global supports :only and :rename")
-                                );
+                                return Err(self.error_in(
+                                    half,
+                                    pair[0],
+                                    ":refer-global supports :only and :rename",
+                                ));
                             }
                         }
                     }
-                    let names =
-                        names.ok_or_else(|| self.error(clause, ":refer-global requires :only"))?;
+                    let names = names.ok_or_else(|| {
+                        self.error_in(half, clause, ":refer-global requires :only")
+                    })?;
                     if renames
                         .iter()
                         .any(|(original, _)| !names.contains(original))
                     {
-                        return Err(
-                            self.error(clause, ":refer-global rename requires a referred name")
-                        );
+                        return Err(self.error_in(
+                            half,
+                            clause,
+                            ":refer-global rename requires a referred name",
+                        ));
                     }
                     for original in names {
                         let local = renames
                             .iter()
                             .find(|(name, _)| name == &original)
                             .map_or_else(|| original.clone(), |(_, local)| local.clone());
-                        if self
+                        let target = JsRefer::Global(original);
+                        if let Some((_, existing)) = self
                             .resolution
                             .js_refers
                             .iter()
-                            .any(|(name, _)| name == &local)
+                            .find(|(name, _)| name == &local)
                         {
-                            return Err(self.error(clause, "duplicate global refer"));
+                            if let Some(origins) = origins.as_ref()
+                                && let Some((prev_half, prev_span)) = origins.js_refers.get(&local)
+                                && *prev_half != half
+                            {
+                                if existing == &target {
+                                    continue;
+                                }
+                                let span = self.half_syntax(half).nodes[clause.0].span.clone();
+                                let first = self.format_location(*prev_half, prev_span);
+                                let second = self.format_location(half, &span);
+                                return Err(self.error_at_half(
+                                    half,
+                                    span,
+                                    format!(
+                                        "conflicting global refer {local}: bound at {first} and at {second}"
+                                    ),
+                                ));
+                            }
+                            return Err(self.error_in(half, clause, "duplicate global refer"));
                         }
-                        self.resolution
-                            .js_refers
-                            .push((local, JsRefer::Global(original)));
+                        if let Some(origins) = origins.as_mut() {
+                            let span = self.half_syntax(half).nodes[clause.0].span.clone();
+                            origins
+                                .js_refers
+                                .entry(local.clone())
+                                .or_insert((half, span));
+                        }
+                        self.resolution.js_refers.push((local, target));
                     }
                 }
                 ":refer-clojure" => {
                     if parts.len().is_multiple_of(2) {
-                        return Err(self.error(clause, ":refer-clojure options need values"));
+                        return Err(self.error_in(
+                            half,
+                            clause,
+                            ":refer-clojure options need values",
+                        ));
                     }
                     let mut options = std::collections::HashSet::new();
                     for pair in parts[1..].as_chunks::<2>().0.iter() {
-                        let option = self.text(pair[0]);
+                        let option = self.text_in(half, pair[0]);
                         if !options.insert(option.to_owned()) {
-                            return Err(self.error(clause, "duplicate :refer-clojure option"));
+                            return Err(self.error_in(
+                                half,
+                                clause,
+                                "duplicate :refer-clojure option",
+                            ));
                         }
                         match option {
-                            ":exclude" => self.resolution.excludes.extend(self.names(pair[1])?),
+                            ":exclude" => {
+                                for name in self.names_in(half, pair[1])? {
+                                    if !self.resolution.excludes.contains(&name) {
+                                        self.resolution.excludes.push(name);
+                                    }
+                                }
+                            }
                             ":rename" => {
-                                for (original, local) in self.renames(pair[1])? {
-                                    self.resolution.excludes.push(original.clone());
-                                    self.resolution.refers.push((
-                                        local,
-                                        "cljs.core".into(),
-                                        original,
-                                    ));
+                                let rename_span =
+                                    self.half_syntax(half).nodes[pair[1].0].span.clone();
+                                for (original, local) in self.renames_in(half, pair[1])? {
+                                    if !self.resolution.excludes.contains(&original) {
+                                        self.resolution.excludes.push(original.clone());
+                                    }
+                                    let entry =
+                                        (local.clone(), "cljs.core".into(), original.clone());
+                                    if self.resolution.refers.contains(&entry) {
+                                        continue;
+                                    }
+                                    if let Some(origins) = origins.as_ref()
+                                        && let Some((prev_half, prev_span, prev_orig)) =
+                                            origins.core_refers.get(&local)
+                                        && *prev_half != half
+                                    {
+                                        let first = self.format_location(*prev_half, prev_span);
+                                        let second = self.format_location(half, &rename_span);
+                                        return Err(self.error_at_half(
+                                            half,
+                                            rename_span,
+                                            format!(
+                                                "conflicting refer {local}: refers to cljs.core/{prev_orig} at {first} and to cljs.core/{original} at {second}"
+                                            ),
+                                        ));
+                                    }
+                                    if let Some(origins) = origins.as_mut() {
+                                        origins.core_refers.entry(local).or_insert((
+                                            half,
+                                            rename_span.clone(),
+                                            original,
+                                        ));
+                                        self.resolution
+                                            .refer_origins
+                                            .push((half, rename_span.clone()));
+                                    }
+                                    self.resolution.refers.push(entry);
                                 }
                             }
                             _ => {
-                                return Err(self.error(
+                                return Err(self.error_in(
+                                    half,
                                     clause,
                                     "unsupported :refer-clojure option; use :exclude or :rename",
                                 ));
@@ -825,39 +1329,98 @@ impl NamespaceSource {
                     }
                 }
                 ":require-macros" | ":use-macros" => {
-                    return Err(self.error(clause, format!("{kind} is retired; import macros and functions with ordinary :require from .cljs/.cljc sources")));
+                    return Err(self.error_in(half, clause, format!("{kind} is retired; import macros and functions with ordinary :require from .lcljs/.cljs/.cljc sources")));
                 }
                 ":require" | ":use" => {
                     for spec in parts.into_iter().skip(1) {
-                        let parsed = self.read_spec(spec, kind == ":use")?;
+                        let parsed = self.read_spec_in(half, spec, kind == ":use")?;
                         if parsed.package && !parsed.alias_only {
-                            self.add_package(spec, parsed)?;
+                            self.add_package_in(half, spec, parsed, origins)?;
                             continue;
                         }
                         if let Some(alias) = &parsed.import.alias {
-                            if self.resolution.js_refers.iter().any(|(local, target)| {
-                                local == alias && matches!(target, JsRefer::Package(..))
-                            }) {
-                                return Err(self.error(
-                                    parsed.alias_node.unwrap_or(spec),
+                            let alias_node = parsed.alias_node.unwrap_or(spec);
+                            let alias_span =
+                                self.half_syntax(half).nodes[alias_node.0].span.clone();
+                            if let Some((_, JsRefer::Package(prev_pkg, _))) =
+                                self.resolution.js_refers.iter().find(|(local, target)| {
+                                    local == alias && matches!(target, JsRefer::Package(..))
+                                })
+                            {
+                                if let Some(origins) = origins.as_ref()
+                                    && let Some((prev_half, prev_span)) =
+                                        origins.js_refers.get(alias)
+                                    && *prev_half != half
+                                {
+                                    let first = self.format_location(*prev_half, prev_span);
+                                    let second = self.format_location(half, &alias_span);
+                                    return Err(self.error_at_half(
+                                        half,
+                                        alias_span,
+                                        format!(
+                                            "conflicting namespace alias {alias}: bound to \"{prev_pkg}\" at {first} and to {} at {second}",
+                                            parsed.import.namespace
+                                        ),
+                                    ));
+                                }
+                                return Err(self.error_in(
+                                    half,
+                                    alias_node,
                                     format!("duplicate or conflicting namespace alias: {alias}"),
                                 ));
                             }
                             if let Some((_, previous)) =
                                 self.aliases.iter().find(|(existing, _)| existing == alias)
                             {
-                                if previous != &parsed.import.namespace {
-                                    return Err(self.error(
-                                        parsed.alias_node.unwrap_or(spec),
+                                // Or the `cljs.X` an earlier directive
+                                // resolved this `clojure.X` to.
+                                let rewritten = self.aliases.iter().any(|(written, target)| {
+                                    written == &parsed.import.namespace && target == previous
+                                });
+                                if previous != &parsed.import.namespace && !rewritten {
+                                    if let Some(origins) = origins.as_ref()
+                                        && let Some((prev_half, prev_span, prev_ns)) =
+                                            origins.aliases.get(alias)
+                                        && *prev_half != half
+                                    {
+                                        let first = self.format_location(*prev_half, prev_span);
+                                        let second = self.format_location(half, &alias_span);
+                                        return Err(self.error_at_half(
+                                            half,
+                                            alias_span,
+                                            format!(
+                                                "conflicting namespace alias {alias}: bound to {prev_ns} at {first} and to {} at {second}",
+                                                parsed.import.namespace
+                                            ),
+                                        ));
+                                    }
+                                    return Err(self.error_in(
+                                        half,
+                                        alias_node,
                                         format!(
                                             "duplicate or conflicting namespace alias: {alias}"
                                         ),
                                     ));
                                 }
                             } else {
+                                if let Some(origins) = origins.as_mut() {
+                                    origins.aliases.insert(
+                                        alias.clone(),
+                                        (half, alias_span, parsed.import.namespace.clone()),
+                                    );
+                                }
                                 self.aliases
                                     .push((alias.clone(), parsed.import.namespace.clone()));
                             }
+                        }
+                        // In a two-file namespace, a require of the namespace
+                        // itself in either half is dropped (a namespace does
+                        // not depend on itself).
+                        if !parsed.package
+                            && self.compile_half.is_some()
+                            && parsed.import.namespace == self.name
+                        {
+                            continue;
                         }
                         if !parsed.alias_only {
                             if self.runtime_specs.iter().any(|existing| {
@@ -866,38 +1429,137 @@ impl NamespaceSource {
                             }) {
                                 continue;
                             }
+                            if let Some(origins) = origins.as_mut() {
+                                origins
+                                    .requires
+                                    .entry(parsed.import.namespace.clone())
+                                    .or_insert((half, parsed.span.clone()));
+                            }
                             self.requires.push(parsed.import.namespace.clone());
-                            self.require_spans.push(parsed.span.clone());
+                            self.require_spans.push((half, parsed.span.clone()));
                             self.runtime_specs.push(parsed);
                         }
                     }
                 }
-                _ => return Err(self.error(clause, "unsupported namespace clause")),
+                _ => return Err(self.error_in(half, clause, "unsupported namespace clause")),
             }
         }
+        Ok(())
+    }
+    fn check_alias_qualifier_conflicts(
+        &self,
+        default_half: SourceHalf,
+        root: NodeId,
+        origins: Option<&HeaderOrigins>,
+    ) -> Result<(), NamespaceCompileError> {
         for (alias, target) in &self.aliases {
+            // A `clojure.X` an earlier directive resolved to `cljs.X`
+            // ([`clojure_fallback`]) names `cljs.X` again when required again.
+            let rewrite = alias
+                .strip_prefix("clojure.")
+                .is_some_and(|suffix| target.strip_prefix("cljs.") == Some(suffix));
             if alias != target
+                && !rewrite
                 && (alias == &self.name
                     || self.requires.contains(alias)
                     || matches!(alias.as_str(), "cljs.core" | "clojure.core"))
             {
-                let node = self
-                    .syntax
+                if let Some(origins) = origins
+                    && let Some((alias_half, alias_span, _)) = origins.aliases.get(alias)
+                {
+                    if let Some((req_half, req_span)) = origins.requires.get(alias)
+                        && alias_half != req_half
+                    {
+                        let first = self.format_location(*alias_half, alias_span);
+                        let second = self.format_location(*req_half, req_span);
+                        return Err(self.error_at_half(
+                            *req_half,
+                            req_span.clone(),
+                            format!(
+                                "namespace alias {alias} conflicts with namespace qualifier {alias}: alias at {first}, require at {second}"
+                            ),
+                        ));
+                    }
+                    return Err(self.error_at_half(
+                        *alias_half,
+                        alias_span.clone(),
+                        format!(
+                            "namespace alias {alias} conflicts with namespace qualifier {alias}"
+                        ),
+                    ));
+                }
+                let syntax = self.half_syntax(default_half);
+                let (_, source) = self.half_path_source(default_half);
+                let node = syntax
                     .nodes
                     .iter()
                     .enumerate()
                     .rev()
                     .find(|(_, n)| {
-                        n.span.end <= self.syntax.nodes[root.0].span.end
+                        n.span.end <= syntax.nodes[root.0].span.end
                             && matches!(n.kind, NodeKind::Symbol)
-                            && &self.source[n.span.clone()] == alias
+                            && &source[n.span.clone()] == alias
                     })
                     .map(|(i, _)| NodeId(i))
                     .unwrap_or(root);
-                return Err(self.error(
+                return Err(self.error_in(
+                    default_half,
                     node,
                     format!("namespace alias {alias} conflicts with namespace qualifier {alias}"),
                 ));
+            }
+        }
+        Ok(())
+    }
+    /// After `clojure_fallback` rewrites in `parse_source`, verify that the
+    /// two halves of a two-file namespace do not refer the same local name
+    /// from two different namespaces (or two different Vars), reporting both
+    /// files and positions when they do.
+    fn validate_two_file_refers(
+        &self,
+        origins: &HeaderOrigins,
+    ) -> Result<(), NamespaceCompileError> {
+        let mut seen: HashMap<String, (SourceHalf, Range<usize>, String, String)> = HashMap::new();
+        for (local, (half, span, original)) in &origins.core_refers {
+            seen.insert(
+                local.clone(),
+                (*half, span.clone(), "cljs.core".into(), original.clone()),
+            );
+        }
+        for spec in &self.runtime_specs {
+            for original in &spec.import.refers {
+                let local = spec
+                    .renames
+                    .iter()
+                    .find(|(from, _)| from == original)
+                    .map_or(original, |(_, to)| to);
+                if let Some((prev_half, prev_span, prev_ns, prev_orig)) = seen.get(local) {
+                    if prev_ns == &spec.import.namespace && prev_orig == original {
+                        continue;
+                    }
+                    if *prev_half != spec.half {
+                        let first = self.format_location(*prev_half, prev_span);
+                        let second = self.format_location(spec.half, &spec.span);
+                        return Err(self.error_at_half(
+                            spec.half,
+                            spec.span.clone(),
+                            format!(
+                                "conflicting refer {local}: refers to {prev_ns}/{prev_orig} at {first} and to {}/{original} at {second}",
+                                spec.import.namespace
+                            ),
+                        ));
+                    }
+                } else {
+                    seen.insert(
+                        local.clone(),
+                        (
+                            spec.half,
+                            spec.span.clone(),
+                            spec.import.namespace.clone(),
+                            original.clone(),
+                        ),
+                    );
+                }
             }
         }
         Ok(())
@@ -915,7 +1577,7 @@ pub(crate) struct SessionNamespaceDirective {
     /// form does, instead of adding to it, as `ns*` does.
     pub replaces: bool,
     /// The warnings about the directive's header and libspecs, as
-    /// `--compile` reports them before a namespace's body.
+    /// `compile --entry` reports them before a namespace's body.
     pub warnings: Vec<AnalysisWarning>,
     /// The namespace's symbol with its metadata (name metadata, docstring
     /// and attribute map) and its docstring, which macros read in `&env`,
@@ -928,9 +1590,9 @@ pub(crate) struct SessionNamespaceDirective {
 
 /// The directive `form` as a namespace source's syntax tree and root, and
 /// whether its positions are the source's. A form read from source text is
-/// that text read again, the reader conditionals of a `.cljc` source
-/// selected and metadata on the form skipped, once it reads as the same data
-/// in `namespace`. Any other form, as one built from data, is its data
+/// that text read again, the reader conditionals of a `.lcljs` or `.cljc`
+/// source selected and metadata on the form skipped, once it reads as the same
+/// data in `namespace`. Any other form, as one built from data, is its data
 /// written as text: positions in it are not the source's.
 fn session_syntax(
     form: &crate::compiler_data::Form,
@@ -938,6 +1600,7 @@ fn session_syntax(
 ) -> Result<(NamespaceSource, NodeId, bool), NamespaceCompileError> {
     let span = form.span();
     let name = span.source().name();
+    let reader_conditionals = allows_reader_conditionals(name);
     let read = (form.node().origin == crate::compiler_data::Origin::Source)
         .then(|| {
             let source = span.source().text();
@@ -952,7 +1615,7 @@ fn session_syntax(
             if syntax.nodes[root.0].span != span.bytes() {
                 return None;
             }
-            if name.ends_with(".cljc") {
+            if reader_conditionals {
                 crate::compiler_reader::select_cljs(source, &mut syntax, &mut discards).ok()?;
             }
             let view = crate::compiler_reader::NamespaceView::new(namespace, span.source());
@@ -989,8 +1652,9 @@ fn session_syntax(
         name: String::new(),
         name_span: 0..0,
         path: name.into(),
-        source: text,
-        syntax,
+        source: std::sync::Arc::new(text),
+        syntax: std::sync::Arc::new(syntax),
+        compile_half: None,
         aliases: vec![],
         requires: vec![],
         require_spans: vec![],
@@ -998,11 +1662,12 @@ fn session_syntax(
         namespace_imports: vec![],
         resolution: crate::analyzer::NamespaceResolution {
             source_name: Some(name.into()),
-            cljc: name.ends_with(".cljc"),
+            reader_conditionals,
             ..Default::default()
         },
         warning_mode: false,
         inert_packages: vec![],
+        reader_warnings: vec![],
     };
     Ok((file, root, from_source))
 }
@@ -1025,16 +1690,16 @@ fn session_located<T>(
     Ok((value, staged))
 }
 
-/// A session's `ns` form, read as `--compile` reads a namespace source's
+/// A session's `ns` form, read as `compile --entry` reads a namespace source's
 /// header: its name (with metadata), docstring, attribute map and clauses,
 /// each clause once, from a fresh context, since an `ns` form declares all
 /// of its namespace's requires, as upstream's replaces them. The name may be
 /// any symbol without a namespace, as `in-ns` takes, where a source file's
 /// is ASCII. Returns the declared namespace and the staged directive. With
 /// `warning_mode`, `[lib :as js]` is a warning, and so is a single-segment
-/// name, as in `--compile --warnings`. `namespace` is the current one.
+/// name, as in `compile --warnings`. `namespace` is the current one.
 /// A `goog.*` libspec for which `hosted` says that no source provides it
-/// binds a host namespace and imports nothing, as `--compile` binds it.
+/// binds a host namespace and imports nothing, as `compile --entry` binds it.
 pub(crate) fn session_ns(
     form: &crate::compiler_data::Form,
     namespace: &str,
@@ -1096,6 +1761,107 @@ pub(crate) fn session_nsstar(
     Ok(session_located(form, from_source, result)?.1)
 }
 
+/// Parse and merge both `(ns ...)` headers of a two-file namespace (`cljc`
+/// compile-time half plus runtime half) for a script or interactive session,
+/// using the exact same rules as `compile --entry`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn session_two_file_ns(
+    expected_ns: &str,
+    cljc_file: &str,
+    cljc_source: &str,
+    runtime_file: &str,
+    runtime_source: &str,
+    warning_mode: bool,
+    macros: &MacroHost,
+    hosted: &mut dyn FnMut(&str, &str) -> bool,
+) -> Result<SessionNamespaceDirective, NamespaceCompileError> {
+    let cljc_path = PathBuf::from(cljc_file);
+    let runtime_path = PathBuf::from(runtime_file);
+    // Leave reader warnings to the caller's per-form reader (as `session_syntax`
+    // does for single-file `ns` forms), so `staged.warnings` carries only header
+    // semantic warnings and body/header reader warnings are reported once.
+    let (cljc_syntax, _) = parse_file_syntax(&cljc_path, cljc_source, true, false)?;
+    let reader_conditionals = allows_reader_conditionals(runtime_file);
+    let (runtime_syntax, _) =
+        parse_file_syntax(&runtime_path, runtime_source, reader_conditionals, false)?;
+    let mut file = NamespaceSource {
+        name: expected_ns.to_owned(),
+        name_span: 0..0,
+        path: runtime_path,
+        source: std::sync::Arc::new(runtime_source.to_owned()),
+        syntax: std::sync::Arc::new(runtime_syntax),
+        compile_half: Some(Box::new(CompileTimeHalf {
+            path: cljc_path,
+            path_display: cljc_file.to_owned(),
+            source: std::sync::Arc::new(cljc_source.to_owned()),
+            syntax: std::sync::Arc::new(cljc_syntax),
+            inert_packages: Vec::new(),
+            reader_warnings: Vec::new(),
+        })),
+        aliases: Vec::new(),
+        requires: Vec::new(),
+        require_spans: Vec::new(),
+        runtime_specs: Vec::new(),
+        namespace_imports: Vec::new(),
+        warning_mode,
+        inert_packages: Vec::new(),
+        reader_warnings: Vec::new(),
+        resolution: crate::analyzer::NamespaceResolution {
+            source_name: Some(runtime_file.to_owned()),
+            reader_conditionals,
+            ..Default::default()
+        },
+    };
+    let origins = file.read_header()?;
+    file.bind_session_hosts(hosted)?;
+    if let Some(origins) = &origins {
+        file.validate_two_file_refers(origins)?;
+    }
+    let rt_meta =
+        extract_ns_header_meta(macros, &file, SourceHalf::Runtime).map_err(|(half, err)| {
+            let message = err.to_string();
+            file.error_at_half(half, err.span, message)
+        })?;
+    let cljc_meta =
+        extract_ns_header_meta(macros, &file, SourceHalf::CompileTime).map_err(|(half, err)| {
+            let message = err.to_string();
+            file.error_at_half(half, err.span, message)
+        })?;
+    let symbol = match (rt_meta, cljc_meta) {
+        (Some((name_datum, rt_has_meta, rt_metadata, rt_doc)), cljc) => {
+            let c = crate::compiler_data::DataBuilder;
+            let (cljc_has_meta, cljc_metadata, cljc_doc) = match cljc {
+                Some((_, has_meta, metadata, doc)) => (has_meta, Some(metadata), doc),
+                None => (false, None, None),
+            };
+            let chosen_metadata = if rt_has_meta {
+                rt_metadata
+            } else if cljc_has_meta {
+                cljc_metadata.expect("compile-time half metadata")
+            } else {
+                rt_metadata
+            };
+            let chosen_doc = rt_doc.or(cljc_doc);
+            let sym = c
+                .with_meta(&name_datum, &chosen_metadata)
+                .map_err(|e| NamespaceCompileError::new(e.to_string()))?;
+            Some((sym, chosen_doc))
+        }
+        (None, Some((name_datum, _, cljc_metadata, cljc_doc))) => {
+            let c = crate::compiler_data::DataBuilder;
+            let sym = c
+                .with_meta(&name_datum, &cljc_metadata)
+                .map_err(|e| NamespaceCompileError::new(e.to_string()))?;
+            Some((sym, cljc_doc))
+        }
+        (None, None) => None,
+    };
+    let root = file.syntax.roots[0];
+    let mut staged = session_directive(file, root, true)?;
+    staged.symbol = symbol;
+    Ok(staged)
+}
+
 /// The staged directive of a read `file`: its imports with the refers they
 /// bind, and its warnings.
 fn session_directive(
@@ -1152,6 +1918,33 @@ fn session_directive(
         symbol: None,
     })
 }
+/// The `cljs.X` namespace a require of `dependency`, `clojure.X` other than
+/// `clojure.core`, resolves to, as upstream resolves a missing `clojure.*`
+/// namespace: when no source provides `clojure.X` (`provided` answers for
+/// the source provider or roots, and a session's loaded namespaces) and
+/// either a source provides `cljs.X` or `cljs.X` is bundled while `clojure.X`
+/// is not ([`bundled_rewrite`]). The loader asks the same questions, and
+/// records their lookups, in [`parse_source`].
+pub(crate) fn clojure_fallback(
+    dependency: &str,
+    provided: &mut dyn FnMut(&str) -> bool,
+) -> Option<String> {
+    let suffix = dependency.strip_prefix("clojure.")?;
+    if dependency == "clojure.core" || provided(dependency) {
+        return None;
+    }
+    let rewritten = format!("cljs.{suffix}");
+    (provided(&rewritten) || bundled_rewrite(dependency, &rewritten)).then_some(rewritten)
+}
+
+/// Whether a require of `written`, a `clojure.*` namespace no source
+/// provides, resolves to `rewritten`, its `cljs.*` namespace, as a bundled
+/// library: a bundled `written` is the library the require names.
+fn bundled_rewrite(written: &str, rewritten: &str) -> bool {
+    crate::compiler_libraries::source(written).is_none()
+        && crate::compiler_libraries::source(rewritten).is_some()
+}
+
 pub(crate) fn valid_namespace(name: &str) -> bool {
     name != "js"
         && name.split('.').all(|part| {
@@ -1161,71 +1954,22 @@ pub(crate) fn valid_namespace(name: &str) -> bool {
         })
 }
 
-/// The file of namespace `name` in `roots`: each root at the first
-/// extension, then each at the next, until one has a file. With `tried`,
-/// also append each path considered, in that order, and whether it was
-/// present, for a dependency manifest.
-pub(crate) fn locate_source_traced(
-    roots: &[PathBuf],
-    name: &str,
-    extensions: &[&str],
-    mut tried: Option<&mut Vec<crate::dependency_manifest::Candidate>>,
-) -> Result<Option<PathBuf>, NamespaceCompileError> {
-    let relative = name.replace('.', "/").replace('-', "_");
-    for extension in extensions {
-        let mut candidates = Vec::new();
-        for root in roots {
-            let path = root.join(format!("{relative}.{extension}"));
-            let metadata = fs::metadata(&path);
-            if let Some(tried) = tried.as_deref_mut() {
-                tried.push(crate::dependency_manifest::Candidate {
-                    path: path.clone(),
-                    present: metadata.as_ref().is_ok_and(|m| m.is_file()),
-                });
-            }
-            match metadata {
-                Ok(metadata) if metadata.is_file() => {
-                    let canonical = fs::canonicalize(&path).map_err(|e| {
-                        NamespaceCompileError::new(format!(
-                            "cannot resolve {}: {e}",
-                            path.display()
-                        ))
-                    })?;
-                    if !candidates.contains(&canonical) {
-                        candidates.push(canonical);
-                    }
-                }
-                Ok(_) => {
-                    return Err(NamespaceCompileError::new(format!(
-                        "namespace source is not a file: {}",
-                        path.display()
-                    )));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => {
-                    return Err(NamespaceCompileError::new(format!(
-                        "cannot inspect {}: {e}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-        if candidates.len() > 1 {
-            return Err(NamespaceCompileError::new(format!(
-                "ambiguous namespace {name}: {}",
-                candidates
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-        if let Some(path) = candidates.pop() {
-            return Ok(Some(path));
-        }
-    }
-    Ok(None)
+/// Namespace source extensions in resolution order: each extension is tried
+/// across every source root before the next.
+pub(crate) const SOURCE_EXTENSIONS: &[&str] = &["lcljs", "cljs", "cljc"];
+
+/// Whether a source named `name` (a file path or synthetic name such as
+/// `<text>.cljc`) allows reader conditionals (`#?` and `#?@`).
+pub(crate) fn allows_reader_conditionals(name: &str) -> bool {
+    name.ends_with(".lcljs") || name.ends_with(".cljc")
 }
+
+/// Whether `path` has a source extension that allows reader conditionals.
+pub(crate) fn path_allows_reader_conditionals(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "lcljs" || ext == "cljc")
+}
+
 #[derive(Clone, Copy)]
 enum LoadState {
     Unseen,
@@ -1239,14 +1983,22 @@ fn core_namespace(name: &str) -> bool {
     matches!(name, "cljs.core" | "clojure.core")
 }
 
-/// A provider's answer as the loader reads it: the file name and text, or
-/// `None` when the provider has no such namespace.
-type Found = Result<Option<(PathBuf, String)>, NamespaceCompileError>;
+/// A provider's answer as the loader reads it: the file name, text, and
+/// optional compile-time `.cljc` half, or `None` when the provider has no
+/// such namespace.
+type FoundSource = (PathBuf, String, Option<Box<(PathBuf, String)>>);
+type Found = Result<Option<FoundSource>, NamespaceCompileError>;
 
 /// A provider's answer read as a [`Found`].
 fn provided_source(loaded: Result<Option<SourceInput>, LoadError>) -> Found {
     match loaded {
-        Ok(Some(input)) => Ok(Some((PathBuf::from(input.file), input.source))),
+        Ok(Some(input)) => Ok(Some((
+            PathBuf::from(input.file),
+            input.source,
+            input
+                .compile_half
+                .map(|half| Box::new((PathBuf::from(half.0), half.1))),
+        ))),
         Ok(None) => Ok(None),
         Err(LoadError::Provider(message)) => Err(NamespaceCompileError::new(message)),
         Err(error) => Err(NamespaceCompileError::new(error.to_string())),
@@ -1261,6 +2013,16 @@ fn found_file(loaded: &Result<Option<SourceInput>, LoadError>) -> Option<String>
         .and_then(|input| input.as_ref().map(|input| input.file.clone()))
 }
 
+/// The compile-time `.cljc` half a provider's answer names, for a manifest
+/// lookup.
+fn found_compile_half(loaded: &Result<Option<SourceInput>, LoadError>) -> Option<String> {
+    loaded.as_ref().ok().and_then(|input| {
+        input
+            .as_ref()
+            .and_then(|input| input.compile_half.as_deref().map(|(file, _)| file.clone()))
+    })
+}
+
 /// A require of a parsed source for the manifest: as written, its target,
 /// its form and the job-numbered lookups that resolved it.
 type ParsedRequire = (
@@ -1272,10 +2034,10 @@ type ParsedRequire = (
 
 /// One namespace's source as its parse job made it
 /// (docs/compiler-concurrency.md, "Source discovery and readiness"): read,
-/// parsed whole with its discarded forms, its `.cljc` branches selected and
-/// its namespace directives read, raw ones later in the file included, with
-/// `file.requires` in order as its edges. Lookups are numbered by the job's
-/// own provider lookups, in the order it made them.
+/// parsed whole with its discarded forms, its `.lcljs`/`.cljc` branches
+/// selected and its namespace directives read, raw ones later in the file
+/// included, with `file.requires` in order as its edges. Lookups are numbered
+/// by the job's own provider lookups, in the order it made them.
 struct ParsedSource {
     file: NamespaceSource,
     origin: crate::dependency_manifest::SourceOrigin,
@@ -1289,12 +2051,47 @@ struct ParsedSource {
     hosts: Vec<ParsedRequire>,
 }
 
+/// Parse one file (`path`, `source`), selecting reader conditionals when
+/// `reader_conditionals` is true.
+fn parse_file_syntax(
+    path: &Path,
+    source: &str,
+    reader_conditionals: bool,
+    warning_mode: bool,
+) -> Result<(SyntaxTree, Vec<crate::compiler_reader::ReaderWarning>), NamespaceCompileError> {
+    let mut parser = crate::Parser::new(source).retaining_discards();
+    let mut roots = Vec::new();
+    while let Some(root) = parser.read_form().map_err(|error| {
+        NamespaceCompileError::new(error.to_string()).at(path, source, error.span)
+    })? {
+        roots.push(root);
+    }
+    let mut discards = parser.discarded().to_vec();
+    let mut syntax = SyntaxTree {
+        nodes: parser.into_nodes(),
+        roots,
+    };
+    let mut reader_warnings = Vec::new();
+    if reader_conditionals {
+        crate::compiler_reader::select_cljs_with_warnings(
+            source,
+            &mut syntax,
+            &mut discards,
+            warning_mode.then_some(&mut reader_warnings),
+        )
+        .map_err(|error| {
+            NamespaceCompileError::new(error.to_string()).at(path, source, error.span)
+        })?;
+    }
+    Ok((syntax, reader_warnings))
+}
+
 /// The parse job of namespace `name`: ask `find` for its source (falling
-/// back to the bundled first-party library), parse it, select its `.cljc`
-/// branches and read its directives, asking `find` for each `goog.*` and
-/// `clojure.*` require's source too. It is the same job whether the loader
-/// runs it where its depth-first walk reaches `name` or the parse queue runs
-/// it on a worker.
+/// back to the bundled first-party library), parse it, select its
+/// `.lcljs`/`.cljc` branches and read its directives, asking `find` for each
+/// `goog.*` and `clojure.*` require's source too. It is the same job whether
+/// the loader runs it where its depth-first walk reaches `name` or the parse
+/// queue runs it on a worker.
 fn parse_source(
     name: &str,
     warning_mode: bool,
@@ -1308,44 +2105,49 @@ fn parse_source(
     };
     let (found, lookup) = find(name)?;
     let mut origin = SourceOrigin::Provider;
-    let (path, source) = if let Some(found) = found {
+    let (path, source, compile_half) = if let Some(found) = found {
         found
     } else if let Some(source) = crate::compiler_libraries::source(name) {
         origin = SourceOrigin::Bundled;
         (
             PathBuf::from(format!("<first-party>/{}.cljs", name.replace('.', "/"))),
             source.to_owned(),
+            None,
         )
     } else {
         return Err(NamespaceCompileError::new(format!(
-            "namespace {name} not found: expected {}.cljs or .cljc in explicit source roots",
+            "namespace {name} not found: expected {}.lcljs, .cljs or .cljc in explicit source roots; if {name} is a JavaScript package, require it as a string: [\"{name}\" :as ...]",
             name.replace('.', "/").replace('-', "_")
         )));
     };
-    let cljc = path.extension().is_some_and(|ext| ext == "cljc");
-    let mut parser = crate::Parser::new(&source).retaining_discards();
-    let mut roots = Vec::new();
-    while let Some(root) = parser.read_form().map_err(|error| {
-        NamespaceCompileError::new(error.to_string()).at(&path, &source, error.span)
-    })? {
-        roots.push(root);
-    }
-    let mut discards = parser.discarded().to_vec();
-    let mut syntax = SyntaxTree {
-        nodes: parser.into_nodes(),
-        roots,
+    // Parse the compile-time `.cljc` half first when present so errors in it
+    // are reported before the runtime half.
+    let compile_half = if let Some(half) = compile_half {
+        let (cljc_path, cljc_source) = *half;
+        let (cljc_syntax, cljc_warnings) =
+            parse_file_syntax(&cljc_path, &cljc_source, true, warning_mode)?;
+        let path_display = cljc_path.to_string_lossy().into_owned();
+        Some(Box::new(CompileTimeHalf {
+            path: cljc_path,
+            path_display,
+            source: std::sync::Arc::new(cljc_source),
+            syntax: std::sync::Arc::new(cljc_syntax),
+            inert_packages: Vec::new(),
+            reader_warnings: cljc_warnings,
+        }))
+    } else {
+        None
     };
-    if cljc {
-        crate::compiler_reader::select_cljs(&source, &mut syntax, &mut discards).map_err(
-            |error| NamespaceCompileError::new(error.to_string()).at(&path, &source, error.span),
-        )?;
-    }
+    let reader_conditionals = path_allows_reader_conditionals(&path);
+    let (syntax, reader_warnings) =
+        parse_file_syntax(&path, &source, reader_conditionals, warning_mode)?;
     let mut file = NamespaceSource {
         name: name.to_owned(),
         name_span: 0..0,
         path: path.clone(),
-        source,
-        syntax,
+        source: std::sync::Arc::new(source),
+        syntax: std::sync::Arc::new(syntax),
+        compile_half,
         aliases: Vec::new(),
         requires: Vec::new(),
         require_spans: Vec::new(),
@@ -1353,13 +2155,15 @@ fn parse_source(
         namespace_imports: Vec::new(),
         warning_mode,
         inert_packages: Vec::new(),
+        reader_warnings,
         resolution: crate::analyzer::NamespaceResolution {
             source_name: Some(path.to_string_lossy().into_owned()),
-            cljc,
+            reader_conditionals,
+            bundled: origin == SourceOrigin::Bundled,
             ..Default::default()
         },
     };
-    file.read_header()?;
+    let header_origins = file.read_header()?;
     // Closure libraries are JavaScript host namespaces. A source namespace
     // provided explicitly by the caller still takes precedence.
     let mut host_namespaces = Vec::new();
@@ -1397,6 +2201,10 @@ fn parse_source(
             (dependency.clone(), RequireForm::Declared, checks)
         })
         .collect();
+    // A missing `clojure.X` resolves to an existing `cljs.X`: one a source
+    // provides, else a bundled one ([`clojure_fallback`]), asking `find` so
+    // the manifest records both lookups.
+    let mut rewrites = Vec::new();
     for (index, dependency) in file.requires.iter_mut().enumerate() {
         if let Some(suffix) = dependency.strip_prefix("clojure.")
             && dependency != "clojure.core"
@@ -1409,22 +2217,18 @@ fn parse_source(
             let rewritten = format!("cljs.{suffix}");
             let (found, lookup) = find(&rewritten)?;
             forms[index].2.push(lookup);
-            if found.is_some() {
+            if found.is_some() || bundled_rewrite(dependency, &rewritten) {
                 forms[index].1 = RequireForm::ClojureRewrite;
-                for (_, target) in &mut file.aliases {
-                    if target == dependency {
-                        *target = rewritten.clone();
-                    }
-                }
-                file.aliases.push((dependency.clone(), rewritten.clone()));
-                for spec in &mut file.runtime_specs {
-                    if spec.import.namespace == *dependency {
-                        spec.import.namespace = rewritten.clone();
-                    }
-                }
+                rewrites.push((dependency.clone(), rewritten.clone()));
                 *dependency = rewritten;
             }
         }
+    }
+    for (written, rewritten) in &rewrites {
+        file.rewrite_clojure_require(written, rewritten);
+    }
+    if let Some(origins) = &header_origins {
+        file.validate_two_file_refers(origins)?;
     }
     // `light.lazy/loadable` is a special form that needs no require, but
     // its sites construct a `light.lazy/Loadable` when the source runs: a
@@ -1434,10 +2238,10 @@ fn parse_source(
             .requires
             .iter()
             .any(|required| required == LAZY_NAMESPACE)
-        && let Some(span) = file.spells_loadable()
+        && let Some((half, span)) = file.spells_loadable()
     {
         file.requires.push(LAZY_NAMESPACE.to_owned());
-        file.require_spans.push(span);
+        file.require_spans.push((half, span));
         forms.push((
             LAZY_NAMESPACE.to_owned(),
             RequireForm::ImplicitLazy,
@@ -1459,6 +2263,7 @@ struct JobLookup {
     namespace: String,
     candidates: Vec<crate::dependency_manifest::Candidate>,
     found: Option<String>,
+    compile_half_found: Option<String>,
 }
 
 /// The build generation of each pooled load phase, so that a completion
@@ -1528,6 +2333,7 @@ fn run_parse_job(
                 namespace: namespace.to_owned(),
                 candidates,
                 found: found_file(&loaded),
+                compile_half_found: found_compile_half(&loaded),
             });
             loaded
         } else {
@@ -1545,7 +2351,7 @@ fn run_parse_job(
 }
 
 /// The slots the parse queue and the unit pool may use: `slots` in a
-/// native build, with V8 or QuickJS-only (light-cljs-436); one, which runs
+/// build with threads, and one, which runs
 /// every job inline on the calling thread, in WebAssembly, which has no
 /// threads (docs/compiler-concurrency.md, after "Engineering inventory").
 fn parse_slots(slots: crate::scheduler::Slots) -> crate::scheduler::Slots {
@@ -1647,10 +2453,9 @@ impl ParsedTrees {
 /// An estimate of the bytes a loaded source's text and syntax tree hold:
 /// the text, its nodes and roots, the nodes' child lists and decoded
 /// strings.
-fn tree_bytes(file: &NamespaceSource) -> usize {
+fn tree_bytes_one(source: &str, syntax: &SyntaxTree) -> usize {
     use crate::parser::{Node, NodeKind, StringValue};
     use std::mem::size_of;
-    let syntax = &file.syntax;
     let owned: usize = syntax
         .nodes
         .iter()
@@ -1660,10 +2465,18 @@ fn tree_bytes(file: &NamespaceSource) -> usize {
             _ => 0,
         })
         .sum();
-    file.source.len()
+    source.len()
         + syntax.nodes.len() * size_of::<Node>()
         + syntax.roots.len() * size_of::<NodeId>()
         + owned
+}
+
+fn tree_bytes(file: &NamespaceSource) -> usize {
+    tree_bytes_one(&file.source, &file.syntax)
+        + file
+            .compile_half
+            .as_deref()
+            .map_or(0, |cljc| tree_bytes_one(&cljc.source, &cljc.syntax))
 }
 
 struct Loader<'a> {
@@ -1714,6 +2527,7 @@ impl Loader<'_> {
                     requester: requesting,
                     candidates,
                     found: found_file(&loaded),
+                    compile_half_found: found_compile_half(&loaded),
                 });
                 loaded
             }
@@ -1894,6 +2708,7 @@ impl Loader<'_> {
                                 requester: requester.clone(),
                                 candidates: lookup.candidates,
                                 found: lookup.found,
+                                compile_half_found: lookup.compile_half_found,
                             }
                         }));
                 }
@@ -1914,10 +2729,11 @@ impl Loader<'_> {
         } = parsed;
         self.states.insert(name.to_owned(), LoadState::Loading);
         self.stack.push(name.to_owned());
-        for (dependency, span) in file.requires.iter().zip(&file.require_spans) {
+        for (dependency, (half, span)) in file.requires.iter().zip(&file.require_spans) {
             self.visit(dependency).map_err(|error| {
                 if error.path.is_none() {
-                    error.at(&file.path, &file.source, span.clone())
+                    let (path, source) = file.half_path_source(*half);
+                    error.at(path, source, span.clone())
                 } else {
                     error
                 }
@@ -1949,13 +2765,15 @@ impl Loader<'_> {
                 .push(crate::dependency_manifest::LoadedSource {
                     name: name.to_owned(),
                     file: file.path.to_string_lossy().into_owned(),
-                    kind: if file.resolution.cljc {
-                        SourceKind::Cljc
-                    } else {
-                        SourceKind::Cljs
-                    },
+                    kind: SourceKind::from_path(&file.path),
                     origin,
                     lookup: LookupId(base + lookup),
+                    compile_half: file.compile_half.as_deref().map(|cljc| {
+                        Box::new(crate::dependency_manifest::CompileHalfIdentity {
+                            file: cljc.path_display.clone(),
+                            kind: SourceKind::from_path(&cljc.path),
+                        })
+                    }),
                     requires,
                 });
         }
@@ -1982,7 +2800,7 @@ impl Loader<'_> {
         let result = match self.find(name) {
             Ok(None) if crate::compiler_libraries::source(name).is_none() => {
                 Err(NamespaceCompileError::new(format!(
-                    "lazy target namespace {name} not found: expected {}.cljs or .cljc in explicit source roots",
+                    "lazy target namespace {name} not found: expected {}.lcljs, .cljs or .cljc in explicit source roots",
                     name.replace('.', "/").replace('-', "_")
                 )))
             }
@@ -1996,8 +2814,10 @@ impl Loader<'_> {
 
 /// Load an entry namespace and its dependencies from explicit roots, then emit
 /// one JavaScript expression. Dependencies initialize once, in depth-first order.
-/// Namespace dots become directories and hyphens become underscores. `.cljs`
-/// takes precedence over `.cljc`; distinct matches at that extension are ambiguous.
+/// Namespace dots become directories and hyphens become underscores. The
+/// runtime half prefers `.lcljs` over `.cljs`, pairing with a same-named
+/// `.cljc` compile-time half loaded first when present (or `.cljc` alone as
+/// the whole namespace); distinct matches at a winning extension are ambiguous.
 pub fn compile_namespace(
     entry: &str,
     source_roots: &[PathBuf],
@@ -2050,8 +2870,8 @@ pub fn compile_namespace_with_macro_warnings(
 
 /// Compile an entry namespace into one ES module for a bundler. JavaScript
 /// package references become static `import` declarations instead of
-/// [`crate::analyzer::PACKAGE_REGISTRY`] lookups, and the entry value is the
-/// default export. See [`crate::emitter::emit_esm`].
+/// [`crate::analyzer::PACKAGE_REGISTRY`] lookups. This loads the namespace for its
+/// effects. Use [`analyze_module`] to request an initializer or exports.
 pub fn compile_namespace_esm(
     entry: &str,
     source_roots: &[PathBuf],
@@ -2071,8 +2891,12 @@ pub fn compile_namespace_esm_with_warnings(
     options: AnalysisOptions,
     warnings: &mut Vec<AnalysisWarning>,
 ) -> Result<String, NamespaceCompileError> {
-    analyze_namespace_entry(
-        entry,
+    let module = crate::module::Module {
+        entries: vec![entry.to_owned()],
+        ..Default::default()
+    };
+    analyze_module(
+        &module,
         source_roots,
         &mut MacroHost::new(),
         options,
@@ -2081,11 +2905,35 @@ pub fn compile_namespace_esm_with_warnings(
     .map(|p| crate::emitter::emit_esm(&p))
 }
 
+/// Analyze a module for application or ESM output. Each root loads once.
+/// Use the namespace expression APIs below when the host needs an evaluation result.
+pub fn analyze_module(
+    module: &crate::module::Module,
+    roots: &[PathBuf],
+    host: &mut MacroHost,
+    options: AnalysisOptions,
+    warnings: &mut Vec<AnalysisWarning>,
+) -> Result<crate::Program, NamespaceCompileError> {
+    let entry = module.entry().map_err(NamespaceCompileError::new)?;
+    analyze_namespace_entry_recorded(
+        entry,
+        roots,
+        host,
+        options,
+        warnings,
+        EntryRecorders {
+            module: Some(module),
+            ..Default::default()
+        },
+    )
+    .map(|(p, _)| p)
+}
+
 /// Load and analyze an entry namespace and its dependencies like
 /// [`compile_namespace`], but return the combined program instead of emitting
 /// it, so the caller picks the optimization level and output format:
 /// `prepare_application(&program, ApplicationOptions::new(level))` followed by
-/// `emit_js()` or `emit_esm()`. The `--compile --entry` CLI uses this.
+/// `emit_js()` or `emit_esm()`. Use [`analyze_module`] for application builds.
 pub fn analyze_namespace_entry(
     entry: &str,
     source_roots: &[PathBuf],
@@ -2192,15 +3040,72 @@ pub fn analyze_namespace_entry_cached_output(
     cache: &crate::compile_cache::CacheOptions,
     stats: Option<&mut CompileStats>,
     slots: crate::scheduler::Slots,
-) -> Result<
-    (
-        crate::Program,
-        SourceFiles,
-        crate::compile_cache::OutputCache,
-    ),
-    NamespaceCompileError,
-> {
-    let mut store = crate::compile_cache::CompileCache::open(cache, macros, options, entry);
+) -> Result<CachedOutput, NamespaceCompileError> {
+    analyze_cached_output(
+        None,
+        entry,
+        source_roots,
+        macros,
+        options,
+        warnings,
+        cache,
+        stats,
+        slots,
+    )
+}
+
+/// Analyze explicit module roots with the namespace cache. Use the module
+/// fingerprint in the emission key when reusing a whole output.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_module_cached_output(
+    module: &crate::module::Module,
+    source_roots: &[PathBuf],
+    macros: &mut MacroHost,
+    options: AnalysisOptions,
+    warnings: &mut Vec<AnalysisWarning>,
+    cache: &crate::compile_cache::CacheOptions,
+    stats: Option<&mut CompileStats>,
+    slots: crate::scheduler::Slots,
+) -> Result<CachedOutput, NamespaceCompileError> {
+    let entry = module.entry().map_err(NamespaceCompileError::new)?;
+    analyze_cached_output(
+        Some(module),
+        entry,
+        source_roots,
+        macros,
+        options,
+        warnings,
+        cache,
+        stats,
+        slots,
+    )
+}
+
+type CachedOutput = (
+    crate::Program,
+    SourceFiles,
+    crate::compile_cache::OutputCache,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_cached_output(
+    module: Option<&crate::module::Module>,
+    entry: &str,
+    source_roots: &[PathBuf],
+    macros: &mut MacroHost,
+    options: AnalysisOptions,
+    warnings: &mut Vec<AnalysisWarning>,
+    cache: &crate::compile_cache::CacheOptions,
+    stats: Option<&mut CompileStats>,
+    slots: crate::scheduler::Slots,
+) -> Result<CachedOutput, NamespaceCompileError> {
+    let mut store = crate::compile_cache::CompileCache::open_with_slots(
+        cache,
+        macros,
+        options,
+        if module.is_some() { "" } else { entry },
+        parse_slots(slots),
+    );
     let mut stats = stats;
     if let Some(stats) = stats.as_deref_mut() {
         *stats = CompileStats::default();
@@ -2212,6 +3117,7 @@ pub fn analyze_namespace_entry_cached_output(
         options,
         warnings,
         EntryRecorders {
+            module,
             stats: stats.as_deref_mut(),
             cache: Some(&mut store),
             slots,
@@ -2300,6 +3206,8 @@ pub fn analyze_namespace_entry_with_dependencies(
 /// the artifacts it installs in place of analysis.
 #[derive(Default)]
 pub struct EntryRecorders<'a> {
+    /// Absent for expression evaluation. Module sources all have statement context.
+    pub module: Option<&'a crate::module::Module>,
     /// Reset, then filled as [`analyze_namespace_entry_with_stats`] fills it.
     pub stats: Option<&'a mut CompileStats>,
     /// Filled as [`analyze_namespace_entry_with_dependencies`] fills it.
@@ -2415,7 +3323,7 @@ fn analyze_from_roots(
     }
     let mut roots: Vec<PathBuf> = Vec::new();
     for root in source_roots {
-        let canonical = fs::canonicalize(root).map_err(|error| {
+        let canonical = crate::canonical_path::canonicalize(root).map_err(|error| {
             NamespaceCompileError::new(format!(
                 "cannot open source root {}: {error}",
                 root.display()
@@ -2444,9 +3352,9 @@ fn analyze_from_roots(
 /// [`analyze_namespace_entry`] with sources from any [`SourceProvider`]
 /// instead of directories on disk, for hosts without a filesystem such as the
 /// browser playground. The provider answers each namespace with its file name
-/// (whose extension decides `.cljc` reading) and text; a `clojure.*`
-/// namespace it does not have falls back to the bundled first-party library
-/// or to the `cljs.*` spelling, as with roots.
+/// (whose extension decides whether reader conditionals are allowed) and text;
+/// a `clojure.*` namespace it does not have falls back to the bundled
+/// first-party library or to the `cljs.*` spelling, as with roots.
 pub fn analyze_namespace_entry_with_provider(
     entry: &str,
     sources: &dyn SourceProvider,
@@ -2480,6 +3388,27 @@ pub fn analyze_namespace_entry_with_provider(
 /// calls; without, no clock is read.
 /// The artifact of a namespace whose first part was captured where its
 /// analysis returned, until its units merge ([`merge_namespace`]).
+/// Information saved when an analyzed namespace's cache keying is deferred
+/// until its `merge_namespace` drain point or the next miss->hit barrier.
+struct DeferredKeying {
+    source_name: Option<String>,
+    forms: Vec<std::ops::Range<usize>>,
+    globals_end: usize,
+    /// Whether `cache.lookup` already ran (and missed or was refused), leaving
+    /// its miss reason in `cache.pending`.
+    looked_up: bool,
+}
+
+/// Keying state of a [`PendingCapture`] in the persistent cache.
+enum PendingPublication {
+    /// No persistent cache is active (capture sink only).
+    None,
+    /// Already keyed at a miss->hit barrier; `None` means bypassed or skipped.
+    Keyed(Option<Box<crate::compile_cache::Publication>>),
+    /// Deferred until `merge_namespace` or the next miss->hit barrier.
+    Unkeyed(DeferredKeying),
+}
+
 struct PendingCapture {
     /// The namespace's position in the loader's order.
     index: usize,
@@ -2490,7 +3419,89 @@ struct PendingCapture {
     registrations: usize,
     artifact: Result<crate::namespace_artifact::NamespaceArtifact, String>,
     /// Its key in the persistent cache, which publishes it.
-    publication: Option<Option<crate::compile_cache::Publication>>,
+    publication: PendingPublication,
+}
+
+/// Key a deferred [`PendingCapture`] in canonical source order, isolating its
+/// observations from later in-flight namespaces.
+#[allow(clippy::too_many_arguments)]
+fn key_pending_capture(
+    capture: &PendingCapture,
+    deferred: DeferredKeying,
+    merged: bool,
+    analysis: &NamespaceAnalysis,
+    ordered: &[NamespaceSource],
+    record: &crate::dependency_manifest::LoaderRecord,
+    sources: &dyn SourceProvider,
+    macros: &MacroHost,
+    control: Option<&crate::evaluator::ExecutionControl>,
+    cache: &mut crate::compile_cache::CompileCache,
+) -> Result<Option<crate::compile_cache::Publication>, NamespaceCompileError> {
+    let file = &ordered[capture.index];
+    let compile_half_text = file
+        .compile_half
+        .as_deref()
+        .map(|cljc| cljc.source.as_str());
+    if !deferred.looked_up {
+        let cancelled = || macros.halted(control).is_some();
+        let cached = cache
+            .lookup(record, &file.source, compile_half_text, sources, &cancelled)
+            .map_err(|message| {
+                NamespaceCompileError::new(format!("loading {}: {message}", file.name))
+            })?;
+        debug_assert!(
+            cached.is_none(),
+            "deferred lookup ran only for a namespace with no snapshot candidates"
+        );
+    }
+    let declarations = {
+        let source = crate::compile_cache::DeclarationSource {
+            namespace: &file.name,
+            source_index: capture.index,
+            source_name: deferred.source_name.as_deref().unwrap_or(&file.name),
+            text: &file.source,
+            compile_half_text,
+            forms: &deferred.forms,
+            units_end: capture.units.end,
+            registrations_end: capture.registrations,
+            globals_end: deferred.globals_end,
+            merged,
+        };
+        let session = macros.session_handle();
+        let program = analysis.program();
+        crate::compile_cache::declaration_view(
+            program,
+            &capture.start,
+            session.as_deref(),
+            macros,
+            &source,
+        )
+    };
+    struct RestoreLog<'a>(
+        &'a std::cell::RefCell<Option<crate::dependency_manifest::ObservationLog>>,
+        Option<crate::dependency_manifest::ObservationLog>,
+    );
+    impl Drop for RestoreLog<'_> {
+        fn drop(&mut self) {
+            *self.0.borrow_mut() = self.1.take();
+        }
+    }
+    let previous = {
+        let mut slot = macros.engine.dependency_log.borrow_mut();
+        let taken = slot
+            .as_mut()
+            .map(|log| log.take_observations_for(capture.index as u32));
+        std::mem::replace(&mut *slot, taken)
+    };
+    let _restore = RestoreLog(&macros.engine.dependency_log, previous);
+    Ok(cache.analyzed(
+        record,
+        &file.source,
+        compile_half_text,
+        macros,
+        analysis.program_namespaces(),
+        declarations,
+    ))
 }
 
 /// What a namespace's drain point reaches ([`merge_namespace`]).
@@ -2498,8 +3509,11 @@ struct Merging<'a, 'b> {
     macros: &'a MacroHost,
     warnings: &'a mut Vec<AnalysisWarning>,
     ordered: &'a [NamespaceSource],
+    record: Option<&'a crate::dependency_manifest::LoaderRecord>,
     sources: &'a dyn SourceProvider,
+    control: Option<&'a crate::evaluator::ExecutionControl>,
     cache: Option<&'a mut crate::compile_cache::CompileCache>,
+    settled_observations: Option<&'a mut crate::dependency_manifest::ObservationLog>,
     sink: Option<&'a mut (dyn FnMut(crate::namespace_artifact::NamespaceCapture) + 'b)>,
     counts: &'a mut crate::compile_stats::CaptureCounts,
     cache_time: &'a mut Duration,
@@ -2510,7 +3524,7 @@ struct Merging<'a, 'b> {
 struct DrainPoint {
     source_index: usize,
     /// The namespaces its bodies' lazy references name, in site order.
-    lazy: Vec<(String, std::ops::Range<usize>)>,
+    lazy: Vec<(String, std::ops::Range<usize>, SourceHalf)>,
     /// The macro calls its units' charges executed.
     macro_calls: usize,
 }
@@ -2527,8 +3541,11 @@ fn merge_namespace(
         macros,
         warnings,
         ordered,
+        record,
         sources,
-        cache,
+        control,
+        mut cache,
+        settled_observations,
         sink,
         counts,
         cache_time,
@@ -2548,13 +3565,10 @@ fn merge_namespace(
     let merged = analysis
         .merge_front(macros, warnings)
         .map_err(|error| match error {
-            crate::analyzer::DrainError::Unit(index, error) => {
+            crate::analyzer::DrainError::Unit(index, half, error) => {
                 let file = &ordered[index];
-                NamespaceCompileError::new(error.to_string()).at(
-                    &file.path,
-                    &file.source,
-                    error.span,
-                )
+                let message = error.to_string();
+                file.error_at_half(half, error.span, message)
             }
             crate::analyzer::DrainError::Install(message) => match &capture {
                 Some(capture) => NamespaceCompileError::new(format!(
@@ -2567,6 +3581,12 @@ fn merge_namespace(
     let Some(merged) = merged else {
         return Ok(None);
     };
+    if let Some(settled) = settled_observations
+        && let Some(log) = macros.engine.dependency_log.borrow_mut().as_mut()
+    {
+        let taken = log.take_observations_for(merged.source_index as u32);
+        settled.append_attributed(taken);
+    }
     let point = DrainPoint {
         source_index: merged.source_index,
         lazy: merged.lazy.clone(),
@@ -2576,6 +3596,25 @@ fn merge_namespace(
         return Ok(Some(point));
     };
     let file = &ordered[capture.index];
+    // Key deferred captures BEFORE `finish_bodies` consumes `captured_units`'s
+    // `added` global lists so `declaration_view` sees every deferred `def`
+    // identically to the pre-hit barrier.
+    if let (Some(cache_ref), Some(record)) = (cache.as_deref_mut(), record)
+        && matches!(capture.publication, PendingPublication::Unkeyed(_))
+    {
+        let key_started = compile_stats::start(timed);
+        let PendingPublication::Unkeyed(deferred) =
+            std::mem::replace(&mut capture.publication, PendingPublication::None)
+        else {
+            unreachable!()
+        };
+        let publication = key_pending_capture(
+            &capture, deferred, true, analysis, ordered, record, sources, macros, control,
+            cache_ref,
+        )?;
+        capture.publication = PendingPublication::Keyed(publication.map(Box::new));
+        compile_stats::add(cache_time, key_started);
+    }
     let started = compile_stats::start(timed);
     if let Ok(artifact) = &mut capture.artifact
         && let Err(reason) = analysis.finish_bodies(
@@ -2603,10 +3642,21 @@ fn merge_namespace(
     }
     compile_stats::add(&mut counts.time, started);
     let started = compile_stats::start(timed);
-    match (cache, capture.publication) {
-        (Some(cache), Some(publication)) => {
+    let publication = std::mem::replace(&mut capture.publication, PendingPublication::None);
+    match (cache, publication) {
+        (Some(cache), PendingPublication::Keyed(publication)) => {
             if let Some(publication) = publication {
-                cache.publish(publication, &file.source, sources, capture.artifact);
+                let compile_half_text = file
+                    .compile_half
+                    .as_deref()
+                    .map(|cljc| cljc.source.as_str());
+                cache.publish(
+                    *publication,
+                    &file.source,
+                    compile_half_text,
+                    sources,
+                    capture.artifact,
+                );
             }
         }
         _ => {
@@ -2622,9 +3672,8 @@ fn merge_namespace(
     Ok(Some(point))
 }
 
-#[cfg(feature = "bbp-macros")]
-#[path = "compiler_namespace_workers.rs"]
-mod namespace_workers;
+#[path = "parallel_top_level.rs"]
+mod parallel_top_level;
 
 fn analyze_entry(
     entry: &str,
@@ -2634,7 +3683,87 @@ fn analyze_entry(
     warnings: &mut Vec<AnalysisWarning>,
     recorders: EntryRecorders<'_>,
 ) -> Result<(crate::Program, Vec<(PathBuf, String)>), NamespaceCompileError> {
+    if !valid_namespace(entry) {
+        return Err(NamespaceCompileError::new(
+            "invalid entry namespace: use dot-separated ASCII names; js is reserved",
+        ));
+    }
+    let mut loader = Loader {
+        sources,
+        entry: entry.to_owned(),
+        states: HashMap::new(),
+        stack: Vec::new(),
+        ordered: Vec::new(),
+        warning_mode: options.warning_mode,
+        record: (recorders.manifest.is_some() || recorders.cache.is_some()).then(Default::default),
+        slots: parse_slots(recorders.slots),
+        parses: ParseRecords::default(),
+        pooled_times: Vec::new(),
+        parse_pool: None,
+        // Its own log: the perturbation's is the unit pool's assignment.
+        #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
+        perturbation: recorders
+            .perturbation
+            .clone()
+            .map(|p| crate::scheduler::Perturbation {
+                log: Default::default(),
+                ..p
+            }),
+    };
+    let warnings_start = warnings.len();
+    let record_module = recorders.module;
+    let result = analyze_entry_with_loader(
+        &mut loader,
+        entry,
+        sources,
+        macros,
+        options,
+        warnings,
+        recorders,
+    );
+    locate_warnings(&loader.ordered, &mut warnings[warnings_start..]);
+    let mut program = result?;
+    if let Some(module) = record_module {
+        module
+            .link(&mut program)
+            .map_err(NamespaceCompileError::new)?;
+    }
+    let mut files = Vec::with_capacity(loader.ordered.len());
+    let mut compile_halves = Vec::new();
+    for (index, file) in loader.ordered.into_iter().enumerate() {
+        files.push((file.path, std::sync::Arc::unwrap_or_clone(file.source)));
+        if let Some(cljc) = file.compile_half {
+            compile_halves.push((
+                index,
+                cljc.path,
+                std::sync::Arc::unwrap_or_clone(cljc.source),
+            ));
+        }
+    }
+    if !compile_halves.is_empty() {
+        let mut indices = vec![None; files.len()];
+        for (source_index, path, source) in compile_halves {
+            let extra = files.len();
+            files.push((path, source));
+            indices[source_index] = Some(extra);
+        }
+        program.compile_half_sources = indices;
+    }
+    Ok((program, files))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_entry_with_loader(
+    loader: &mut Loader<'_>,
+    entry: &str,
+    sources: &dyn SourceProvider,
+    macros: &mut MacroHost,
+    options: AnalysisOptions,
+    warnings: &mut Vec<AnalysisWarning>,
+    recorders: EntryRecorders<'_>,
+) -> Result<crate::Program, NamespaceCompileError> {
     let EntryRecorders {
+        module,
         mut stats,
         manifest,
         mut capture,
@@ -2647,18 +3776,10 @@ fn analyze_entry(
         #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
         perturbation,
     } = recorders;
-    if let Some(stats) = stats.as_deref_mut() {
-        stats.macro_core = macros
-            .native_macro_backend()
-            .then_some(macros.evaluator_options.macro_core);
-    }
     // V8 is initialized before this compilation starts a thread: the load
-    // pool's now, the analysis workers' later. The Goose compiler path runs
-    // no V8 (light-cljs-778).
+    // pool's now, the analysis workers' later.
     #[cfg(light_v8)]
-    if !macros.goose_path() {
-        crate::v8_evaluator::initialize_platform();
-    }
+    crate::v8_evaluator::initialize_platform();
     let cache_reservation = cache
         .as_deref()
         .filter(|_| reserve.is_none())
@@ -2666,12 +3787,6 @@ fn analyze_entry(
     let reserve = reserve.or(cache_reservation.as_ref());
     // The cache captures each namespace it analyzes, to publish it.
     let capturing = capture.is_some() || cache.is_some();
-    // Investigative path until namespace metadata, failures, budgets and
-    // compiler services have passed the same production conformance tests.
-    let namespace_workers = cfg!(feature = "bbp-macros")
-        && macros.native_macro_backend()
-        && std::env::var_os("LIGHT_CLJS_NAMESPACE_WORKERS").is_some()
-        && !capturing && manifest.is_none() && install.is_none() && blockers.is_empty();
     if let Some(reservation) = reserve {
         crate::generated_names::reserve(&reservation.to);
     }
@@ -2685,42 +3800,30 @@ fn analyze_entry(
     if timed {
         crate::wait_timeline::start_from_environment();
     }
-    if !valid_namespace(entry) {
-        return Err(NamespaceCompileError::new(
-            "invalid entry namespace: use dot-separated ASCII names; js is reserved",
-        ));
-    }
-    let mut loader = Loader {
-        sources,
-        entry: entry.to_owned(),
-        states: HashMap::new(),
-        stack: Vec::new(),
-        ordered: Vec::new(),
-        warning_mode: options.warning_mode,
-        record: (manifest.is_some() || cache.is_some()).then(Default::default),
-        slots: parse_slots(slots),
-        parses: ParseRecords::default(),
-        pooled_times: Vec::new(),
-        parse_pool: None,
-        // Its own log: the perturbation's is the unit pool's assignment.
-        #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
-        perturbation: perturbation
-            .clone()
-            .map(|p| crate::scheduler::Perturbation {
-                log: Default::default(),
-                ..p
-            }),
-    };
     let mut resolve_parse = Duration::ZERO;
     let started = compile_stats::start(timed);
-    loader.load(entry)?;
+    if let Some(module) = module {
+        if module.entry().map_err(NamespaceCompileError::new)? != entry {
+            return Err(NamespaceCompileError::new("module entry mismatch"));
+        }
+        for ns in module.roots() {
+            loader.load(ns)?;
+        }
+    } else {
+        loader.load(entry)?;
+    }
     compile_stats::add(&mut resolve_parse, started);
     // `--stats`: the parsed trees the loader holds.
     let mut trees = timed.then(ParsedTrees::default);
     if let Some(trees) = &mut trees {
         trees.loaded(&loader.ordered);
     }
-    let entry_index = loader.ordered.len() - 1;
+    let eager_end =
+        loader.ordered.len().checked_sub(1).ok_or_else(|| {
+            NamespaceCompileError::new(format!("no source for namespace {entry}"))
+        })?;
+    let entry_index = module.is_none().then_some(eager_end);
+    let initial_warnings = warnings.len();
     source_warnings(&loader.ordered, 0, options, warnings);
     let analysis_started = compile_stats::start(timed);
     // Lazily reached sources are resolved and parsed between analyses.
@@ -2728,27 +3831,12 @@ fn analyze_entry(
     // The persistent cache's lookups and publications, outside `analysis`.
     let mut cache_time = Duration::ZERO;
     let mut analysis = NamespaceAnalysis::new(macros);
-    #[cfg(feature = "bbp-macros")]
-    if namespace_workers {
-        macros.session_handle().unwrap().enable_namespace_publication().map_err(NamespaceCompileError::new)?;
-    }
-    #[cfg(feature = "bbp-macros")]
-    if let Some(session) = macros.session_handle() {
-        for file in &loader.ordered {
-            session
-                .shared()
-                .index_native_core_writes(&file.source, &file.syntax);
-        }
-    }
+    analysis.set_initial_warnings(initial_warnings);
     analysis.begin_generated_names(names_start);
     // Each namespace's macro-free units may be analyzed on the pool.
     analysis.unit_slots = parse_slots(slots);
-    // On the native backend, compile-time atom effects keep their `--jobs
-    // 1` order at every `--jobs` (light-cljs-480).
-    if macros.native_macro_backend()
-        && let Some(session) = macros.session_handle()
-    {
-        session.shared().lanes().enable();
+    if let Some(cache) = cache.as_deref_mut() {
+        cache.set_slots(analysis.unit_slots);
     }
     #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
     let fresh_isolates = perturbation.as_ref().is_some_and(|p| p.fresh_isolates);
@@ -2778,6 +3866,9 @@ fn analyze_entry(
     if capturing && let Some(session) = macros.session_handle() {
         session.begin_capture();
         session.log_gensyms().map_err(NamespaceCompileError::new)?;
+        session
+            .log_namespaces()
+            .map_err(NamespaceCompileError::new)?;
     }
     // Analysis logs what it observes beyond the `ns` forms only while a
     // manifest is recorded, and stops when this compilation ends, however.
@@ -2803,9 +3894,8 @@ fn analyze_entry(
     let mut index = 0;
     // With `--jobs N` the build's deferred units are analyzed on one pool
     // for the whole build of N-1 workers, as many as the macro memory limit
-    // allows each in a V8 isolate of its own (a QuickJS runtime in
-    // QuickJS-only builds, light-cljs-436), which share the build's
-    // deadline and macro memory limit, one budget for them all
+    // allows each in a V8 isolate of its own, sharing the build's
+    // cancellation and macro memory limit, one pool for them all
     // (light-cljs-341), and the others without an engine, which take only
     // macro-free units (light-cljs-437). While artifacts are captured or a
     // manifest is recorded, a worker's unit hands what its analysis
@@ -2813,77 +3903,108 @@ fn analyze_entry(
     // adds them where it charges the unit, in unit order
     // (docs/compiler-concurrency.md, "As built (light-cljs-374)").
     let memory_limit = macros.evaluator_options.memory_limit;
-    if !namespace_workers && analysis.unit_slots.get() > 1
-        && let Some(session) = macros.session_handle()
-    {
-        use crate::compilation_session::PoolEngines;
-        let fresh = fresh_isolates || std::env::var_os("LIGHT_CLJS_FRESH_UNIT_ISOLATES").is_some();
-        // On the Goose compiler path every worker is Goose-bound, with no
-        // isolate limit, no bootstrap units and no shared V8 budget: the
-        // Goose session's control, which every thread's evaluator shares,
-        // gives the build's deadline, poll budget and cancellation
-        // (light-cljs-778). Elsewhere V8 isolates, or in QuickJS-only
-        // builds QuickJS runtimes (light-cljs-436).
-        let engines = if macros.goose_path() {
-            if fresh {
-                return Err(NamespaceCompileError::new(
-                    crate::compilation_session::goose_fresh_error(macros.refused_engine()),
-                ));
+    let isolates =
+        crate::compilation_session::pool_isolate_count(memory_limit, analysis.unit_slots);
+    let can_pool_engines = cfg!(light_v8)
+        && isolates > 1
+        && macros.engine.script_host.is_none()
+        && !macros.tables.interactive;
+    #[cfg(light_v8)]
+    if can_pool_engines && let Some(session) = macros.session_handle() {
+        // An engine can start before the first miss decides whether to start
+        // the pool, so its memory budget must already include worker shares.
+        session.plan_v8_pool(isolates);
+    }
+    let mut initial_environment = (analysis.unit_slots.get() > 1).then(|| macros.environment());
+    let mut pool_started = false;
+    let mut parallel_top: Option<parallel_top_level::ParallelTopLevel> = None;
+    let parallel_recording = crate::macro_host::UnitRecording {
+        observe: observations.is_some(),
+        capture: capturing,
+    };
+    let parallel_top_eligible = !macros.tables.interactive
+        && macros.engine.script_host.is_none()
+        && install.is_none()
+        && blockers.is_empty()
+        // In `warning_mode`, non-macro namespaces drain units inline per form
+        // instead of queuing deferred-unit batches, so enabling lookahead
+        // namespaces at `--jobs 2` keeps the single worker busy instead of
+        // starving deferred units.
+        && (analysis.unit_slots.get() >= 3
+            || (options.warning_mode && analysis.unit_slots.get() >= 2));
+    // Start the unit pool, macro bootstrap, and parallel top-level scheduler
+    // lazily on the first actual cache miss (or immediately when no cache or
+    // external artifact lookup is active), so 100% warm cache builds incur
+    // zero V8 bootstrap and zero worker-pool spawn.
+    macro_rules! ensure_pool_started {
+        ($at_index:expr) => {{
+            if !pool_started {
+                pool_started = true;
+                if analysis.unit_slots.get() > 1
+                    && let Some(session) = macros.session_handle()
+                {
+                    use crate::compilation_session::PoolEngines;
+                    let engines = if can_pool_engines {
+                        if fresh_isolates
+                            || std::env::var_os("LIGHT_CLJS_FRESH_UNIT_ISOLATES").is_some()
+                        {
+                            PoolEngines::Fresh
+                        } else {
+                            PoolEngines::Persistent
+                        }
+                    } else {
+                        PoolEngines::None
+                    };
+                    if engines != PoolEngines::None {
+                        // Every isolate installs the bootstrap units: they are compiled
+                        // before the build's deadline starts (light-cljs-378).
+                        crate::compiler_bootstrap::prepare(macros)
+                            .map_err(NamespaceCompileError::new)?;
+                    }
+                    if let Some(cache) = cache.as_deref_mut() {
+                        cache.shutdown_lookup_pool();
+                    }
+                    let started = session.start_pool(
+                        analysis.unit_slots,
+                        engines,
+                        isolates,
+                        initial_environment
+                            .take()
+                            .unwrap_or_else(|| macros.environment()),
+                        parallel_recording,
+                    );
+                    if let Err(error) = started {
+                        macros.evaluator_options.memory_limit = memory_limit;
+                        return Err(NamespaceCompileError::new(error));
+                    }
+                    if let Some(cache) = cache.as_deref_mut() {
+                        cache.set_pool(session.pool_task_submitter());
+                    }
+                }
+                analysis
+                    .flush_deferred_registry(macros)
+                    .map_err(NamespaceCompileError::new)?;
+                if parallel_top_eligible
+                    && let Some(policy) = macros
+                        .session_handle()
+                        .and_then(|session| session.pool_policy())
+                {
+                    let mut parallel =
+                        parallel_top_level::ParallelTopLevel::new(policy, analysis.unit_slots);
+                    let at: usize = $at_index;
+                    for prev in 0..at {
+                        parallel.note_published(prev, &loader.ordered[prev].name, false);
+                    }
+                    parallel.extend_graph(&loader.ordered);
+                    parallel_top = Some(parallel);
+                }
             }
-            PoolEngines::Goose
-        } else if (macros.native_macro_backend() || cfg!(any(light_v8, light_quickjs)))
-            && macros.engine.script_host.is_none()
-            && !macros.tables.interactive
-        {
-            if fresh {
-                PoolEngines::Fresh
-            } else {
-                PoolEngines::Persistent
-            }
-        } else {
-            PoolEngines::None
-        };
-        // The main isolate's reservation and as many workers' as the rest
-        // of the limit gives `WORKER_SHARE` each; with none, no worker has an
-        // engine.
-        let isolates = if macros.native_macro_backend() || engines == PoolEngines::Goose {
-            analysis.unit_slots.get()
-        } else {
-            crate::compilation_session::isolate_count(memory_limit, analysis.unit_slots)
-        };
-        let engines = if isolates < 2 {
-            PoolEngines::None
-        } else {
-            engines
-        };
-        let mut resources = None;
-        if !matches!(engines, PoolEngines::None | PoolEngines::Goose)
-            && !macros.native_macro_backend()
-        {
-            // Every isolate installs the bootstrap units: they are compiled
-            // before the build's deadline starts (light-cljs-378).
-            crate::compiler_bootstrap::prepare(macros).map_err(NamespaceCompileError::new)?;
-            resources = Some(
-                crate::evaluator::BuildResources::new(&macros.evaluator_options, isolates)
-                    .map_err(|e| NamespaceCompileError::new(e.0))?,
-            );
-        }
-        let recording = crate::macro_host::UnitRecording {
-            observe: observations.is_some(),
-            capture: capturing,
-        };
-        let started = session.start_pool(
-            analysis.unit_slots,
-            engines,
-            isolates,
-            macros.environment(),
-            resources,
-            recording,
-        );
-        if let Err(error) = started {
-            macros.evaluator_options.memory_limit = memory_limit;
-            return Err(NamespaceCompileError::new(error));
-        }
+        }};
+    }
+    if cache.is_none() && install.is_none() {
+        ensure_pool_started!(0);
+    } else if analysis.unit_slots.get() > 1 && !macros.tables.interactive {
+        analysis.set_defer_registry(true);
     }
     // A cache blocker and its consumers keep their units on this thread's
     // isolate (docs/compiler-concurrency.md, "As built (light-cljs-340)").
@@ -2897,16 +4018,15 @@ fn analyze_entry(
             capture: capturing,
         });
     }
-    // While the build records what analysis observes, a namespace is
-    // keyed with what its units observed before the next namespace is
-    // looked up: their outcomes are taken, and their observations logged,
-    // before it, and they are charged, published and merged at their drain
-    // point, as in any build (light-cljs-394). After a unit failed there,
-    // no later namespace settles, since the pool starts none of their
-    // units; the failure is reported at its drain point, as without
-    // settling.
-    let settling = observations.is_some() || cache.is_some();
-    let mut settled_failure = false;
+    // For manifest-only builds (`cache.is_none()`), observations are drained
+    // per namespace in canonical `0, 1, 2, ...` order at `merge_namespace`
+    // instead of stalling after every namespace (light-cljs-1103).
+    let mut settled_observations = (observations.is_some() && cache.is_none()).then(|| {
+        crate::dependency_manifest::ObservationLog {
+            configuration: Some(macros.tables.configuration.fingerprint()),
+            ..Default::default()
+        }
+    });
     let stats_base = stats.as_ref().map_or(0, |stats| stats.namespaces.len());
     // A cancelled build reports its cancellation, whatever the drain points
     // of the namespaces it leaves give.
@@ -2926,14 +4046,15 @@ fn analyze_entry(
             let requester: usize = $requester;
             let loaded = loader.ordered.len();
             let started = compile_stats::start(timed);
-            for (namespace, span) in $lazy {
+            for (namespace, span, half) in $lazy {
                 if let Some(record) = &mut loader.record {
                     record.lazy.push((requester as u32, namespace.clone()));
                 }
                 loader.visit_lazy(&namespace, requester).map_err(|error| {
                     if error.path.is_none() {
                         let file = &loader.ordered[requester];
-                        error.at(&file.path, &file.source, span)
+                        let (path, source) = file.half_path_source(half);
+                        error.at(path, source, span)
                     } else {
                         error
                     }
@@ -2958,8 +4079,11 @@ fn analyze_entry(
                     macros,
                     warnings,
                     ordered: &loader.ordered,
+                    record: loader.record.as_ref(),
                     sources,
+                    control,
                     cache: cache.as_deref_mut(),
+                    settled_observations: settled_observations.as_mut(),
                     sink: capture.as_deref_mut(),
                     counts: &mut capture_counts,
                     cache_time: &mut cache_time,
@@ -2985,88 +4109,153 @@ fn analyze_entry(
             }
         }};
     }
-    #[cfg(feature = "bbp-macros")]
-    let mut namespace_results = std::collections::VecDeque::new();
     let looped = (|| -> Result<(), NamespaceCompileError> {
         loop {
             // Past the last source, the namespaces still waiting reach
             // their drain points, whose lazy references may load more.
             if index >= loader.ordered.len() {
-                if let Some(session) = macros.session_handle() {
-                    session.end_top_level_passes();
-                }
                 if !drain_front!() {
                     break;
                 }
                 continue;
             }
-            #[cfg(feature = "bbp-macros")]
-            if namespace_workers && namespace_results.is_empty() && analysis.unit_slots.get() > 1 {
-                let end = namespace_workers::end(&loader.ordered, index, analysis.unit_slots.get());
-                if end > index + 1 {
-                    namespace_results = namespace_workers::run(&mut analysis, macros, &loader.ordered[index..end], index, entry_index, options);
+            if let Some(parallel) = parallel_top.as_mut() {
+                parallel.extend_graph(&loader.ordered);
+                let cache_ref = cache.as_deref();
+                parallel.dispatch_ready(
+                    index,
+                    entry_index,
+                    &loader.ordered,
+                    &mut analysis,
+                    macros,
+                    &build,
+                    options,
+                    parallel_recording,
+                    |name| cache_ref.is_some_and(|c| c.has_candidates(name)),
+                );
+            }
+            let mark = loader.ordered.len();
+            {
+                let file = &loader.ordered[index];
+                let runtime_symbols = file
+                    .syntax
+                    .nodes
+                    .iter()
+                    .filter(|node| matches!(node.kind, crate::parser::NodeKind::Symbol))
+                    .map(|node| &file.source[node.span.clone()]);
+                let cljc_symbols = file.compile_half.iter().flat_map(|cljc| {
+                    cljc.syntax
+                        .nodes
+                        .iter()
+                        .filter(|node| matches!(node.kind, crate::parser::NodeKind::Symbol))
+                        .map(|node| &cljc.source[node.span.clone()])
+                });
+                analysis.main_isolate = blocked.admit(
+                    &file.name,
+                    &file.requires,
+                    &file.aliases,
+                    cljc_symbols.chain(runtime_symbols),
+                );
+                let source_len = file.source.len()
+                    + file
+                        .compile_half
+                        .as_deref()
+                        .map_or(0, |cljc| cljc.source.len());
+                crate::compile_trace::namespace(index, &file.name, source_len, &file.requires);
+                macros.observe(|log| log.window = index as u32);
+                build.analyze(index, &file.name, file.path.to_str());
+                // A cancelled compilation stops at the next namespace.
+                if let Some(reason) = control.and_then(|control| control.check().err()) {
+                    cancelled = true;
+                    return Err(NamespaceCompileError::new(format!(
+                        "compiling {}: {}",
+                        file.name, reason.0
+                    )));
+                }
+            }
+            let calls_before = macros.executed_expansions();
+            // An artifact installs at the frontier its analysis would have run.
+            let started = compile_stats::start(timed);
+            // Soundness barrier for mixed miss->hit builds (light-cljs-1103):
+            // only flush & key queued unkeyed earlier namespaces when the next
+            // namespace actually has cache candidates in the snapshot.
+            let mut looked_up = false;
+            let has_candidates = cache
+                .as_deref()
+                .is_some_and(|c| c.has_candidates(&loader.ordered[index].name));
+            if has_candidates
+                && let (Some(cache_mut), Some(record)) = (cache.as_deref_mut(), &loader.record)
+            {
+                let mut barrier_failed = false;
+                for slot in &mut captures {
+                    let Some(pending) = slot.as_mut() else {
+                        continue;
+                    };
+                    if !matches!(pending.publication, PendingPublication::Unkeyed(_)) {
+                        continue;
+                    }
+                    if analysis.settle_pending(pending.index, macros).is_err() {
+                        barrier_failed = true;
+                        break;
+                    }
+                    let PendingPublication::Unkeyed(deferred) =
+                        std::mem::replace(&mut pending.publication, PendingPublication::None)
+                    else {
+                        unreachable!()
+                    };
+                    let publication = key_pending_capture(
+                        pending,
+                        deferred,
+                        false,
+                        &analysis,
+                        &loader.ordered,
+                        record,
+                        sources,
+                        macros,
+                        control,
+                        cache_mut,
+                    )?;
+                    pending.publication = PendingPublication::Keyed(publication.map(Box::new));
+                }
+                if barrier_failed {
+                    // Drain from the front to report the earliest
+                    // failing namespace identically to `--jobs 1`.
+                    while drain_front!() {}
                 }
             }
             let file = &loader.ordered[index];
-            let mark = loader.ordered.len();
-            let symbols = file
-                .syntax
-                .nodes
-                .iter()
-                .filter(|node| matches!(node.kind, crate::parser::NodeKind::Symbol))
-                .map(|node| &file.source[node.span.clone()]);
-            analysis.main_isolate =
-                blocked.admit(&file.name, &file.requires, &file.aliases, symbols);
-            let calls_before = macros.executed_expansions();
-            let at = |error: AnalysisError| {
-                NamespaceCompileError::new(error.to_string()).at(
-                    &file.path,
-                    &file.source,
-                    error.span,
-                )
+            let at = |(half, error): (SourceHalf, AnalysisError)| {
+                let message = error.to_string();
+                file.error_at_half(half, error.span, message)
             };
-            crate::compile_trace::namespace(index, &file.name, file.source.len(), &file.requires);
-            // Its require closure, which bounds what its effect lanes wait
-            // for (light-cljs-672).
-            if let Some(session) = macros.session_handle() {
-                (session.shared().lanes()).register_namespace(index, &file.name, &file.requires);
-            }
-            macros.observe(|log| log.window = index as u32);
-            build.analyze(index, &file.name, file.path.to_str());
-            // A cancelled compilation stops at the next namespace.
-            if let Some(reason) = control.and_then(|control| control.check().err()) {
-                cancelled = true;
-                return Err(NamespaceCompileError::new(format!(
-                    "compiling {}: {}",
-                    file.name, reason.0
-                )));
-            }
-            // An artifact installs at the frontier its analysis would have run.
-            let started = compile_stats::start(timed);
-            // Prepared native factories can have cached core functions under
-            // an earlier compilation's replacement set. Reanalyze their source
-            // when this compilation writes a cacheable core function, rather
-            // than installing code specialized for that earlier context.
-            #[cfg(feature = "bbp-macros")]
-            let core_write = macros
-                .native_macro_backend()
-                .then(|| macros.session_handle())
-                .flatten()
-                .and_then(|session| session.shared().native_core_function_write());
-            #[cfg(not(feature = "bbp-macros"))]
-            let core_write: Option<&str> = None;
-            let native_core_writes = core_write.is_some();
             let cached = match (cache.as_deref_mut(), &loader.record) {
-                (Some(cache), Some(_)) if let Some(core) = core_write => {
-                    cache.core_write(format!(
-                        "the build may write the core function {core}, which cached macro code may call directly"
-                    ));
-                    None
-                }
-                (Some(cache), Some(record)) => {
-                    let cancelled = || macros.halted(control).is_some();
+                (Some(cache), Some(record)) if has_candidates => {
+                    looked_up = true;
+                    let build_control = control.cloned();
+                    let session_control = macros.engine.interactive_control.clone().or_else(|| {
+                        macros
+                            .engine
+                            .bootstrap
+                            .as_ref()
+                            .map(|b| b.evaluator.control())
+                    });
+                    let cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+                        std::sync::Arc::new(move || {
+                            build_control.as_ref().is_some_and(|c| c.check().is_err())
+                                || session_control.as_ref().is_some_and(|c| c.check().is_err())
+                        });
+                    let text_of = |i: usize| {
+                        let source = &loader.ordered[i];
+                        (
+                            source.source.as_str(),
+                            source
+                                .compile_half
+                                .as_deref()
+                                .map(|cljc| cljc.source.as_str()),
+                        )
+                    };
                     cache
-                        .lookup(record, &file.source, sources, &cancelled)
+                        .lookup_batched(record, index, &text_of, sources, cancelled)
                         .map_err(|message| {
                             NamespaceCompileError::new(format!("loading {}: {message}", file.name))
                         })?
@@ -3074,135 +4263,311 @@ fn analyze_entry(
                 _ => None,
             };
             compile_stats::add(&mut cache_time, started);
-            let installed = match cached
-                .as_ref()
-                .or_else(|| install.and_then(|lookup| lookup(&file.name)))
-                .filter(|_| !native_core_writes)
-            {
-                Some(artifact) => {
-                    let started = compile_stats::start(timed);
-                    let path = file.path.to_string_lossy();
-                    let outcome = analysis.install(
-                        artifact,
-                        &crate::artifact_install::InstallSource {
-                            namespace: &file.name,
-                            path: &path,
-                            text: &file.source,
-                            entry: index == entry_index,
-                            options,
-                            control,
-                        },
-                        macros,
-                    );
-                    compile_stats::add(&mut install_counts.time, started);
-                    match outcome {
-                        Ok(()) => {
-                            if let (Some(cache), Some(_)) = (cache.as_deref_mut(), &cached) {
-                                cache.installed(macros);
-                            }
-                            install_counts.installed.push(file.name.clone());
-                            crate::compile_trace::installed(index);
-                            true
+            let mut mutated_foreign = false;
+            let installed = if let Some(artifact) = cached {
+                let started = compile_stats::start(timed);
+                let path = file.path.to_string_lossy();
+                let compile_half = file
+                    .compile_half
+                    .as_deref()
+                    .map(|cljc| (cljc.path_display.as_str(), cljc.source.as_str()));
+                let globals_before = analysis.globals_len();
+                let has_patches = !artifact.patches.is_empty();
+                let outcome = analysis.install_validated(
+                    artifact,
+                    &crate::artifact_install::InstallSource {
+                        namespace: &file.name,
+                        path: &path,
+                        text: &file.source,
+                        compile_half,
+                        entry: Some(index) == entry_index,
+                        options,
+                        control,
+                    },
+                    macros,
+                );
+                compile_stats::add(&mut install_counts.time, started);
+                match outcome {
+                    Ok(()) => {
+                        if parallel_top.is_some() {
+                            mutated_foreign = has_patches
+                                || analysis
+                                    .program()
+                                    .globals
+                                    .range(globals_before..analysis.program().globals.len())
+                                    .any(|g| g.declared && g.namespace != file.name);
                         }
-                        Err(crate::artifact_install::InstallError::Refused(reason)) => {
-                            if let (Some(cache), Some(_)) = (cache.as_deref_mut(), &cached) {
-                                cache.refused(&reason);
-                            }
-                            install_counts.refused.push((file.name.clone(), reason));
-                            false
+                        if let Some(cache) = cache.as_deref_mut() {
+                            cache.installed(macros);
                         }
-                        Err(crate::artifact_install::InstallError::Failed(message)) => {
-                            return Err(NamespaceCompileError::new(format!(
-                                "installing {}: {message}",
-                                file.name
-                            ))
-                            .at(&file.path, &file.source, 0..0));
+                        install_counts.installed.push(file.name.clone());
+                        crate::compile_trace::installed(index);
+                        true
+                    }
+                    Err(crate::artifact_install::InstallError::Refused(reason)) => {
+                        if let Some(cache) = cache.as_deref_mut() {
+                            cache.refused(&reason);
                         }
+                        install_counts.refused.push((file.name.clone(), reason));
+                        false
+                    }
+                    Err(crate::artifact_install::InstallError::Failed(message)) => {
+                        return Err(NamespaceCompileError::new(format!(
+                            "installing {}: {message}",
+                            file.name
+                        ))
+                        .at(&file.path, &file.source, 0..0));
                     }
                 }
-                None => false,
+            } else if let Some(artifact) = install.and_then(|lookup| lookup(&file.name)) {
+                let started = compile_stats::start(timed);
+                let path = file.path.to_string_lossy();
+                let compile_half = file
+                    .compile_half
+                    .as_deref()
+                    .map(|cljc| (cljc.path_display.as_str(), cljc.source.as_str()));
+                let globals_before = analysis.globals_len();
+                let outcome = analysis.install(
+                    artifact,
+                    &crate::artifact_install::InstallSource {
+                        namespace: &file.name,
+                        path: &path,
+                        text: &file.source,
+                        compile_half,
+                        entry: Some(index) == entry_index,
+                        options,
+                        control,
+                    },
+                    macros,
+                );
+                compile_stats::add(&mut install_counts.time, started);
+                match outcome {
+                    Ok(()) => {
+                        if parallel_top.is_some() {
+                            mutated_foreign = !artifact.patches.is_empty()
+                                || analysis
+                                    .program()
+                                    .globals
+                                    .range(globals_before..analysis.program().globals.len())
+                                    .any(|g| g.declared && g.namespace != file.name);
+                        }
+                        install_counts.installed.push(file.name.clone());
+                        crate::compile_trace::installed(index);
+                        true
+                    }
+                    Err(crate::artifact_install::InstallError::Refused(reason)) => {
+                        install_counts.refused.push((file.name.clone(), reason));
+                        false
+                    }
+                    Err(crate::artifact_install::InstallError::Failed(message)) => {
+                        return Err(NamespaceCompileError::new(format!(
+                            "installing {}: {message}",
+                            file.name
+                        ))
+                        .at(&file.path, &file.source, 0..0));
+                    }
+                }
+            } else {
+                false
             };
-            // A decoded artifact is released once installed.
-            drop(cached);
             if installed {
                 captures.push_back(None);
                 lazy_marks.push_back((mark, index));
             } else {
-                let names_from = crate::generated_names::current();
-                let work = capturing.then(|| macros.begin_namespace_work());
-                let traced = crate::compile_trace::enter(
-                    crate::compile_trace::Stage::PrepareSource,
-                    index,
-                    None,
-                );
-                let resolution = prepare_source(macros, file).map_err(at)?;
-                drop(traced);
-                let captured = capturing.then(|| {
-                    let started = compile_stats::start(timed);
-                    let start = analysis.begin_capture(warnings, macros);
-                    compile_stats::add(&mut capture_counts.time, started);
-                    (start, resolution.clone())
-                });
-                let input = NamespaceInput {
-                    name: &file.name,
-                    source: &file.source,
-                    syntax: &file.syntax,
-                    aliases: &file.aliases,
-                    requires: &file.requires,
-                };
-                #[cfg(feature = "bbp-macros")]
-                let published = if let Some(result) = namespace_results.pop_front() {
-                    let mut completed = result?;
-                    let session = macros.session_handle().unwrap();
-                    session.publish_namespace_registrations(completed.registrations).map_err(NamespaceCompileError::new)?;
-                    completed.publication.charge(macros).map_err(at)?;
-                    session.adopt_completed_namespace_units(completed.publication.deferred_units(), macros).map_err(NamespaceCompileError::new)?;
-                    macros.publish_namespace_metadata(&completed.metadata).map_err(NamespaceCompileError::new)?;
-                    analysis.publish_namespace(completed.publication);
-                    true
-                } else { false };
-                #[cfg(not(feature = "bbp-macros"))]
-                let published = false;
-                if !published { analysis.analyze(
-                        &input,
-                        resolution,
-                        index == entry_index,
-                        macros,
-                        options,
-                        warnings,
-                    )
-                    .map_err(at)?; }
-                lazy_marks.push_back((mark, index));
-                // A unit kept on this thread that failed stops the build
-                // now, before any later top-level pass, as with one slot
-                // always; its drain point, which the failure's drains
-                // reach, reports it.
-                if analysis.kept_unit_failed(macros) {
-                    if let Some(stats) = stats.as_deref_mut() {
-                        stats.namespaces.push(compile_stats::NamespaceStats {
-                            name: file.name.clone(),
-                            macro_calls: macros.executed_expansions() - calls_before,
-                        });
+                if !pool_started {
+                    ensure_pool_started!(index);
+                    if let Some(parallel) = parallel_top.as_mut() {
+                        let cache_ref = cache.as_deref();
+                        parallel.dispatch_ready(
+                            index,
+                            entry_index,
+                            &loader.ordered,
+                            &mut analysis,
+                            macros,
+                            &build,
+                            options,
+                            parallel_recording,
+                            |name| cache_ref.is_some_and(|c| c.has_candidates(name)),
+                        );
                     }
-                    return Err(NamespaceCompileError::new(format!(
-                        "compiling {}: a deferred unit failed",
-                        file.name
-                    )));
                 }
-                if settling && !settled_failure {
-                    settled_failure = analysis.settle_last(macros).is_err();
-                }
-                if let (Some((start, resolution)), Some(work)) = (&captured, work) {
+                let parallel_ready = if let Some(parallel) = parallel_top.as_mut() {
+                    match parallel
+                        .take_or_wait(index, file, &analysis, macros)
+                        .map_err(NamespaceCompileError::new)?
+                    {
+                        Some(Ok(ready)) => Some(ready),
+                        Some(Err(error)) => return Err(at(error)),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let (names_from, work, captured, globals_end) =
+                    if let Some(parallel_top_level::ReadyNamespace {
+                        mut publication,
+                        metadata,
+                        overlay,
+                        resolution,
+                        snap_globals_len,
+                    }) = parallel_ready
+                    {
+                        let names_from = crate::generated_names::current();
+                        let work = capturing.then(|| macros.begin_namespace_work());
+                        let captured = capturing.then(|| {
+                            let started = compile_stats::start(timed);
+                            let start = analysis.begin_capture(warnings, macros);
+                            compile_stats::add(&mut capture_counts.time, started);
+                            (start, resolution)
+                        });
+                        let canonical_globals_len = analysis.globals_len();
+                        let session = macros.session_handle().expect("compilation session");
+                        let dispatched_local = publication.dispatched_local_ids();
+                        let any_engine = publication.any_may_enter_engine();
+                        mutated_foreign = publication.mutated_foreign_ns();
+                        publication
+                            .charge(macros)
+                            .map_err(|error| at((SourceHalf::Runtime, error)))?;
+                        let (base_unit_id, pooled_pairs) = session
+                            .publish_overlay(
+                                overlay,
+                                macros,
+                                &dispatched_local,
+                                analysis.unit_slots.get() > 1 && !analysis.main_isolate,
+                                snap_globals_len,
+                                canonical_globals_len,
+                            )
+                            .map_err(NamespaceCompileError::new)?;
+                        macros
+                            .publish_namespace_metadata(&metadata)
+                            .map_err(NamespaceCompileError::new)?;
+                        let charged = (
+                            macros.engine.expansions.get(),
+                            macros.engine.generated_nodes.get(),
+                        );
+                        let pooled: Vec<usize> = if !pooled_pairs.is_empty()
+                            && session.submit_units(pooled_pairs.clone(), charged)
+                        {
+                            pooled_pairs.into_iter().map(|(id, _)| id).collect()
+                        } else {
+                            session.note_charged(charged);
+                            Vec::new()
+                        };
+                        if any_engine {
+                            macros.start_session_engine();
+                        }
+                        let mut given = pooled.iter().copied().peekable();
+                        for &local_id in &dispatched_local {
+                            let id = if local_id >= crate::compilation_session::LOCAL_UNIT_BASE {
+                                base_unit_id
+                                    + (local_id - crate::compilation_session::LOCAL_UNIT_BASE)
+                            } else {
+                                local_id
+                            };
+                            if given.next_if_eq(&id).is_some() {
+                                continue;
+                            }
+                            if session.analyze_held(id, None).is_err() {
+                                break;
+                            }
+                        }
+                        analysis.publish_overlay_namespace(
+                            publication,
+                            base_unit_id,
+                            pooled,
+                            warnings,
+                        );
+                        lazy_marks.push_back((mark, index));
+                        if analysis.kept_unit_failed(macros) {
+                            if let Some(stats) = stats.as_deref_mut() {
+                                stats.namespaces.push(compile_stats::NamespaceStats {
+                                    name: file.name.clone(),
+                                    macro_calls: macros.executed_expansions() - calls_before,
+                                });
+                            }
+                            return Err(NamespaceCompileError::new(format!(
+                                "compiling {}: a deferred unit failed",
+                                file.name
+                            )));
+                        }
+                        (names_from, work, captured, analysis.globals_len())
+                    } else {
+                        let names_from = crate::generated_names::current();
+                        let work = capturing.then(|| macros.begin_namespace_work());
+                        let traced = crate::compile_trace::enter(
+                            crate::compile_trace::Stage::PrepareSource,
+                            index,
+                            None,
+                        );
+                        let resolution = prepare_source(macros, file).map_err(at)?;
+                        drop(traced);
+                        let captured = capturing.then(|| {
+                            let started = compile_stats::start(timed);
+                            let start = analysis.begin_capture(warnings, macros);
+                            compile_stats::add(&mut capture_counts.time, started);
+                            (start, resolution.clone())
+                        });
+                        let input = NamespaceInput {
+                            name: &file.name,
+                            source: &file.source,
+                            syntax: &file.syntax,
+                            aliases: &file.aliases,
+                            requires: &file.requires,
+                        };
+                        let globals_before = analysis.globals_len();
+                        analysis
+                            .analyze(
+                                &input,
+                                file.compile_half_input(),
+                                resolution,
+                                Some(index) == entry_index,
+                                macros,
+                                options,
+                                warnings,
+                            )
+                            .map_err(at)?;
+                        let globals_end = analysis.globals_len();
+                        if parallel_top.is_some() {
+                            mutated_foreign = analysis
+                                .program()
+                                .globals
+                                .range(globals_before..globals_end)
+                                .any(|g| g.declared && g.namespace != file.name);
+                        }
+                        lazy_marks.push_back((mark, index));
+                        // A unit kept on this thread that failed stops the build
+                        // now, before any later top-level pass, as with one slot
+                        // always; its drain point, which the failure's drains
+                        // reach, reports it.
+                        if analysis.kept_unit_failed(macros) {
+                            if let Some(stats) = stats.as_deref_mut() {
+                                stats.namespaces.push(compile_stats::NamespaceStats {
+                                    name: file.name.clone(),
+                                    macro_calls: macros.executed_expansions() - calls_before,
+                                });
+                            }
+                            return Err(NamespaceCompileError::new(format!(
+                                "compiling {}: a deferred unit failed",
+                                file.name
+                            )));
+                        }
+                        (names_from, work, captured, globals_end)
+                    };
+                if let (Some((start, resolution)), Some(work)) = (captured, work) {
                     let started = compile_stats::start(timed);
                     let path = file.path.to_string_lossy();
                     let artifact = analysis.finish_capture(
-                        start,
+                        &start,
                         crate::artifact_capture::CaptureInput {
                             namespace: &file.name,
                             path: &path,
                             source_length: file.source.len(),
-                            entry: index == entry_index,
-                            resolution,
+                            compile_half: file
+                                .compile_half
+                                .as_deref()
+                                .map(|cljc| (cljc.path_display.as_str(), cljc.source.len())),
+                            entry: Some(index) == entry_index,
+                            resolution: &resolution,
                             aliases: &file.aliases,
                             requires: &file.requires,
                             names_from,
@@ -3221,19 +4586,22 @@ fn analyze_entry(
                         None => (0..0, 0),
                     };
                     compile_stats::add(&mut capture_counts.time, started);
-                    let started = compile_stats::start(timed);
-                    // Keyed now, published once its units merge.
-                    let publication = match (cache.as_deref_mut(), &loader.record) {
-                        (Some(cache), Some(record)) => Some(cache.analyzed(
-                            record,
-                            &file.source,
-                            macros,
-                            analysis.program_namespaces(),
-                        )),
-                        _ => None,
+                    let publication = if cache.is_some() && loader.record.is_some() {
+                        let forms = file
+                            .syntax
+                            .roots
+                            .iter()
+                            .map(|root| file.syntax.nodes[root.0].span.clone())
+                            .collect();
+                        PendingPublication::Unkeyed(DeferredKeying {
+                            source_name: resolution.source_name,
+                            forms,
+                            globals_end,
+                            looked_up,
+                        })
+                    } else {
+                        PendingPublication::None
                     };
-                    compile_stats::add(&mut cache_time, started);
-                    let (start, _) = captured.expect("captured");
                     captures.push_back(Some(PendingCapture {
                         index,
                         start,
@@ -3245,6 +4613,9 @@ fn analyze_entry(
                 } else {
                     captures.push_back(None);
                 }
+            }
+            if let Some(parallel) = parallel_top.as_mut() {
+                parallel.note_published(index, &file.name, mutated_foreign);
             }
             // Its warnings wait with it for its drain point.
             analysis.hold_warnings(warnings);
@@ -3258,9 +4629,16 @@ fn analyze_entry(
             // Keep source text for diagnostics, but release each parsed tree as
             // soon as analysis finishes instead of retaining all trees until the
             // last namespace (including lazily discovered ones) has completed.
-            let syntax = &mut loader.ordered[index].syntax;
-            syntax.nodes = Vec::new();
-            syntax.roots = Vec::new();
+            loader.ordered[index].syntax = std::sync::Arc::new(SyntaxTree {
+                nodes: Vec::new(),
+                roots: Vec::new(),
+            });
+            if let Some(cljc) = loader.ordered[index].compile_half.as_deref_mut() {
+                cljc.syntax = std::sync::Arc::new(SyntaxTree {
+                    nodes: Vec::new(),
+                    roots: Vec::new(),
+                });
+            }
             if let Some(trees) = &mut trees {
                 trees.released(index);
             }
@@ -3291,8 +4669,11 @@ fn analyze_entry(
                         macros,
                         warnings,
                         ordered: &loader.ordered,
+                        record: loader.record.as_ref(),
                         sources,
+                        control,
                         cache: cache.as_deref_mut(),
+                        settled_observations: settled_observations.as_mut(),
                         sink: capture.as_deref_mut(),
                         counts: &mut capture_counts,
                         cache_time: &mut cache_time,
@@ -3315,6 +4696,7 @@ fn analyze_entry(
         }
         other => other,
     };
+    analysis.flush_sorted_warnings(warnings);
     if looped.is_err()
         && let Some((mark, failed)) = failed_mark
     {
@@ -3341,16 +4723,20 @@ fn analyze_entry(
     // counts stop at ([`CompilationSession::failed_unit_counts`]).
     let stopped = looped.is_err();
     let program = looped.and_then(|()| {
+        #[cfg(light_v8)]
+        if !pool_started
+            && can_pool_engines
+            && let Some(session) = macros.session_handle()
+        {
+            session.elide_v8_pool();
+        }
         let _traced = crate::compile_trace::enter(crate::compile_trace::Stage::Finish, 0, None);
         analysis
-            .finish(entry_index, macros)
-            .map_err(|(index, error)| {
+            .finish(eager_end, module.is_none(), macros)
+            .map_err(|(index, half, error)| {
                 let file = &loader.ordered[index];
-                NamespaceCompileError::new(error.to_string()).at(
-                    &file.path,
-                    &file.source,
-                    error.span,
-                )
+                let message = error.to_string();
+                file.error_at_half(half, error.span, message)
             })
     });
     drop(build);
@@ -3372,15 +4758,9 @@ fn analyze_entry(
             stats.install = Some(install_counts);
         }
         stats.macro_calls = macros.executed_expansions();
-        stats.native_macro_calls = macros.native_macro_calls();
         stats.peak_macro_nodes = macros.engine.generated_nodes.get();
         stats.trace = recording.and_then(crate::compile_trace::Recording::finish);
         if let Some(session) = macros.session_handle() {
-            #[cfg(feature = "bbp-macros")]
-            {
-                stats.native_helpers = session.shared().native_counts();
-            }
-            stats.lanes = session.shared().lanes().counts();
             stats.deferred_units = if stopped {
                 session.failed_unit_counts()
             } else {
@@ -3394,7 +4774,15 @@ fn analyze_entry(
         stats.parse_pool = loader.parse_pool;
         compile_stats::add(&mut stats.wall, begun);
     }
-    let program = program?;
+    let mut program = program?;
+    // The loader reads headers even on artifact hits. Keep their package
+    // order independently of optimized expressions and cached declarations.
+    program.packages = loader
+        .ordered
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(index, file)| file.resolution.packages.drain(..).map(move |p| (index, p)))
+        .collect();
     // With the cache, installed namespaces observed nothing: the records it
     // keyed every namespace with, stored ones for those, are the manifest.
     let mut manifest = manifest;
@@ -3407,7 +4795,9 @@ fn analyze_entry(
         (manifest, loader.record.take(), observations)
         && cache.is_none()
     {
-        let log = observations.0.borrow_mut().take().unwrap_or_default();
+        let remaining = observations.0.borrow_mut().take().unwrap_or_default();
+        let mut log = settled_observations.unwrap_or_default();
+        log.append_attributed(remaining);
         // The macro host's inventory, not the program's reader contexts, which
         // a drained deferred unit can restore to a snapshot from before a
         // later `defmacro`.
@@ -3421,12 +4811,7 @@ fn analyze_entry(
             owners.contains(name)
         });
     }
-    let files = loader
-        .ordered
-        .into_iter()
-        .map(|file| (file.path, file.source))
-        .collect();
-    Ok((program, files))
+    Ok(program)
 }
 
 /// Stops a compilation's observation log when the compilation ends.
@@ -3440,6 +4825,34 @@ impl Drop for ObservationGuard {
     }
 }
 
+/// Populate `file` and 1-based `line_column` on every warning from its
+/// originating source (single-file namespace, either half of a two-file
+/// namespace, or bundled library). Zero cost when `warnings` is empty.
+fn locate_warnings(files: &[NamespaceSource], warnings: &mut [AnalysisWarning]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let mut cache: HashMap<(usize, bool), (String, LineIndex)> = HashMap::new();
+    for warning in warnings {
+        let Some(file) = files.get(warning.source_index) else {
+            continue;
+        };
+        let half = if warning.compile_half {
+            SourceHalf::CompileTime
+        } else {
+            SourceHalf::Runtime
+        };
+        let (path_display, lines) = cache
+            .entry((warning.source_index, warning.compile_half))
+            .or_insert_with(|| {
+                let (path, source) = file.half_path_source(half);
+                (path.to_string_lossy().into_owned(), LineIndex::new(source))
+            });
+        warning.file = Some(path_display.clone());
+        warning.line_column = lines.line_column(warning.span.start);
+    }
+}
+
 /// The warnings about the headers of `files[from..]`, which analysis reports
 /// before the warnings of their bodies.
 fn source_warnings(
@@ -3449,6 +4862,21 @@ fn source_warnings(
     warnings: &mut Vec<AnalysisWarning>,
 ) {
     for (source_index, file) in files.iter().enumerate().skip(from) {
+        if let Some(cljc) = file.compile_half.as_deref() {
+            for (package, span) in &cljc.inert_packages {
+                warnings.push(AnalysisWarning {
+                    kind: "package-require-no-effect",
+                    message: format!(
+                        "requiring JavaScript package \"{package}\" without :as, :refer or :default has no effect; the host loads packages"
+                    ),
+                    span: span.clone(),
+                    source_index,
+                    file: None,
+                    line_column: None,
+                    compile_half: true,
+                });
+            }
+        }
         for (package, span) in &file.inert_packages {
             warnings.push(AnalysisWarning {
                 kind: "package-require-no-effect",
@@ -3457,31 +4885,65 @@ fn source_warnings(
                 ),
                 span: span.clone(),
                 source_index,
+                file: None,
+                line_column: None,
+                compile_half: false,
             });
         }
     }
     if options.warning_mode {
         for (source_index, file) in files.iter().enumerate().skip(from) {
+            if let Some(cljc) = file.compile_half.as_deref() {
+                for warning in &cljc.reader_warnings {
+                    warnings.push(AnalysisWarning {
+                        kind: warning.kind,
+                        message: warning.message.clone(),
+                        span: warning.span.clone(),
+                        source_index,
+                        file: None,
+                        line_column: None,
+                        compile_half: true,
+                    });
+                }
+            }
+            for warning in &file.reader_warnings {
+                warnings.push(AnalysisWarning {
+                    kind: warning.kind,
+                    message: warning.message.clone(),
+                    span: warning.span.clone(),
+                    source_index,
+                    file: None,
+                    line_column: None,
+                    compile_half: false,
+                });
+            }
             if !file.name.contains('.') {
                 warnings.push(AnalysisWarning {
                     kind: "single-segment-namespace",
                     message: format!("{} is a single segment namespace", file.name),
                     span: file.name_span.clone(),
                     source_index,
+                    file: None,
+                    line_column: None,
+                    compile_half: false,
                 });
             }
             for spec in file.runtime_specs.iter() {
                 if spec.import.alias.as_deref() == Some("js") {
+                    let syntax = file.half_syntax(spec.half);
                     warnings.push(AnalysisWarning {
                         kind: "js-used-as-alias",
                         message: format!(
                             "In [{} :as js], the alias name js is reserved for JavaScript interop",
                             spec.import.namespace
                         ),
-                        span: file.syntax.nodes[spec.alias_node.expect("alias node").0]
+                        span: syntax.nodes[spec.alias_node.expect("alias node").0]
                             .span
                             .clone(),
                         source_index,
+                        file: None,
+                        line_column: None,
+                        compile_half: spec.half == SourceHalf::CompileTime,
                     });
                 }
             }
@@ -3489,16 +4951,118 @@ fn source_warnings(
     }
 }
 
+/// Extract namespace symbol metadata and docstring from one half's `(ns ...)`
+/// form, returning `Ok(None)` when neither metadata nor docstring is present.
+#[allow(clippy::type_complexity)]
+fn extract_ns_header_meta(
+    macros: &MacroHost,
+    file: &NamespaceSource,
+    half: SourceHalf,
+) -> Result<
+    Option<(
+        crate::compiler_data::Datum,
+        bool,
+        crate::compiler_data::Datum,
+        Option<crate::compiler_data::Datum>,
+    )>,
+    (SourceHalf, AnalysisError),
+> {
+    let syntax = file.half_syntax(half);
+    let (path, source_text) = file.half_path_source(half);
+    let header_span = syntax.nodes[syntax.roots[0].0].span.clone();
+    let error = |span: Range<usize>, message: String| {
+        (
+            half,
+            AnalysisError {
+                kind: crate::AnalysisErrorKind::MacroExpansion(message),
+                span,
+            },
+        )
+    };
+    let NodeKind::Collection { children, .. } = &syntax.nodes[syntax.roots[0].0].kind else {
+        unreachable!()
+    };
+    let declared = children[1];
+    let has_name_meta = matches!(syntax.nodes[declared.0].kind, NodeKind::Metadata { .. });
+    let mut offset = 2;
+    let doc_node = children
+        .get(offset)
+        .copied()
+        .filter(|n| matches!(syntax.nodes[n.0].kind, NodeKind::String(_)));
+    if doc_node.is_some() {
+        offset += 1;
+    }
+    let attrs_node = children.get(offset).copied().filter(|n| {
+        matches!(
+            syntax.nodes[n.0].kind,
+            NodeKind::Collection {
+                kind: CollectionKind::Map,
+                ..
+            }
+        )
+    });
+    if !has_name_meta && doc_node.is_none() && attrs_node.is_none() {
+        return Ok(None);
+    }
+    let _metadata_scope = crate::generated_names::enter_namespace_metadata(&file.name, source_text);
+    let aliases = macros.reader_aliases(&file.name, &file.aliases, &file.requires);
+    let source = crate::compiler_data::Source::new(path.to_string_lossy(), source_text);
+    let c = crate::compiler_data::DataBuilder;
+    let mut view = crate::compiler_reader::NamespaceView::new(&file.name, &source);
+    view.aliases = aliases
+        .iter()
+        .map(|(a, n)| {
+            (
+                crate::compiler_data::Name::new(None, a),
+                crate::compiler_data::Name::new(None, n),
+            )
+        })
+        .collect();
+    let lower = |node: NodeId| {
+        crate::compiler_reader::lower_form(&source, syntax, node, &view, &[])
+            .map_err(|e| error(e.span.bytes(), e.message))
+    };
+    let name = lower(declared)?;
+    let mut metadata = name.metadata().map(|f| f.data()).unwrap_or(
+        c.map(&[])
+            .map_err(|e| error(header_span.clone(), e.to_string()))?,
+    );
+    let mut docstring = metadata
+        .get(&c.keyword(crate::compiler_data::Name::new(None, "doc")))
+        .map_err(|e| error(header_span.clone(), e.to_string()))?;
+    if let Some(doc) = doc_node {
+        docstring = Some(lower(doc)?.data());
+    }
+    if let Some(attrs) = attrs_node {
+        for (key, value) in lower(attrs)?
+            .data()
+            .entries()
+            .map_err(|e| error(header_span.clone(), e.to_string()))?
+        {
+            metadata = c
+                .assoc(&metadata, &key, &value)
+                .map_err(|e| error(header_span.clone(), e.to_string()))?;
+        }
+    }
+    let has_meta = has_name_meta || attrs_node.is_some();
+    Ok(Some((name.data(), has_meta, metadata, docstring)))
+}
+
 /// Configure the macro host for analyzing `file` and return how its names
 /// resolve: its imports, refers, renamed macros and namespace metadata.
 fn prepare_source(
     macros: &mut MacroHost,
     file: &NamespaceSource,
-) -> Result<crate::analyzer::NamespaceResolution, AnalysisError> {
+) -> Result<crate::analyzer::NamespaceResolution, (SourceHalf, AnalysisError)> {
     macros.set_namespace_imports(&file.name, file.namespace_imports.clone());
-    let error = |span: Range<usize>, message: String| AnalysisError {
-        kind: crate::AnalysisErrorKind::MacroExpansion(message),
-        span,
+    let error = |half: SourceHalf, span: Range<usize>, message: String| {
+        (
+            half,
+            AnalysisError {
+                kind: crate::AnalysisErrorKind::MacroExpansion(message),
+                span,
+            },
+        )
     };
     let header_span = file.syntax.nodes[file.syntax.roots[0].0].span.clone();
     let mut imports = Vec::new();
@@ -3509,6 +5073,7 @@ fn prepare_source(
         for original in &spec.import.refers {
             if macros.source_binding_private(&import.namespace, original) {
                 return Err(error(
+                    spec.half,
                     spec.span.clone(),
                     format!(
                         "{}/{original} is private; :refer requires a public binding",
@@ -3518,7 +5083,7 @@ fn prepare_source(
             }
             if macros
                 .has_macro(&import.namespace, original)
-                .map_err(|m| error(spec.span.clone(), m))?
+                .map_err(|m| error(spec.half, spec.span.clone(), m))?
             {
                 let local = spec
                     .renames
@@ -3538,6 +5103,7 @@ fn prepare_source(
         }
         imports.push(import);
     }
+    let two_file = file.compile_half.is_some();
     let mut resolution = file.resolution.clone();
     for spec in &file.runtime_specs {
         for original in &spec.import.refers {
@@ -3558,9 +5124,15 @@ fn prepare_source(
             }
             if resolution.refers.iter().any(|(name, _, _)| name == local) {
                 return Err(error(
+                    spec.half,
                     spec.span.clone(),
                     format!("duplicate or conflicting refer: {local}"),
                 ));
+            }
+            if two_file {
+                resolution
+                    .refer_origins
+                    .push((spec.half, spec.span.clone()));
             }
             resolution.refers.push(refer);
         }
@@ -3569,88 +5141,49 @@ fn prepare_source(
         if matches!(namespace.as_str(), "cljs.core" | "clojure.core")
             && macros
                 .has_macro(namespace, original)
-                .map_err(|m| error(header_span.clone(), m))?
+                .map_err(|m| error(SourceHalf::Runtime, header_span.clone(), m))?
         {
             renamed_macros.push((local.clone(), namespace.clone(), original.clone()));
         }
     }
     macros
         .set_imports(&file.name, imports)
-        .map_err(|m| error(header_span.clone(), m))?;
+        .map_err(|m| error(SourceHalf::Runtime, header_span.clone(), m))?;
     macros.set_renames(&file.name, renamed_macros);
-    let NodeKind::Collection { children, .. } = &file.syntax.nodes[file.syntax.roots[0].0].kind
-    else {
-        unreachable!()
+    let rt_meta = extract_ns_header_meta(macros, file, SourceHalf::Runtime)?;
+    let cljc_meta = if file.compile_half.is_some() {
+        extract_ns_header_meta(macros, file, SourceHalf::CompileTime)?
+    } else {
+        None
     };
-    let declared = children[1];
-    if matches!(
-        file.syntax.nodes[declared.0].kind,
-        NodeKind::Metadata { .. }
-    ) || children.get(2).is_some_and(|n| {
-        matches!(
-            file.syntax.nodes[n.0].kind,
-            NodeKind::String(_)
-                | NodeKind::Collection {
-                    kind: CollectionKind::Map,
-                    ..
-                }
-        )
-    }) {
-        let aliases = macros.reader_aliases(&file.name, &file.aliases, &file.requires);
-        let source = crate::compiler_data::Source::new(file.path.to_string_lossy(), &file.source);
-        let c = crate::compiler_data::DataBuilder;
-        let mut view = crate::compiler_reader::NamespaceView::new(&file.name, &source);
-        view.aliases = aliases
-            .iter()
-            .map(|(a, n)| {
-                (
-                    crate::compiler_data::Name::new(None, a),
-                    crate::compiler_data::Name::new(None, n),
-                )
-            })
-            .collect();
-        let lower = |node| {
-            crate::compiler_reader::lower_form(&source, &file.syntax, node, &view, &[])
-                .map_err(|e| error(file.syntax.nodes[node.0].span.clone(), e.to_string()))
-        };
-        let name = lower(declared)?;
-        let mut metadata = name.metadata().map(|f| f.data()).unwrap_or(
-            c.map(&[])
-                .map_err(|e| error(header_span.clone(), e.to_string()))?,
-        );
-        let mut docstring = metadata
-            .get(&c.keyword(crate::compiler_data::Name::new(None, "doc")))
-            .map_err(|e| error(header_span.clone(), e.to_string()))?;
-        let mut offset = 2;
-        if let Some(&doc) = children.get(offset)
-            && matches!(file.syntax.nodes[doc.0].kind, NodeKind::String(_))
-        {
-            docstring = Some(lower(doc)?.data());
-            offset += 1;
+    match (rt_meta, cljc_meta) {
+        (Some((name_datum, rt_has_meta, rt_metadata, rt_doc)), cljc) => {
+            let c = crate::compiler_data::DataBuilder;
+            let (cljc_has_meta, cljc_metadata, cljc_doc) = match cljc {
+                Some((_, has_meta, metadata, doc)) => (has_meta, Some(metadata), doc),
+                None => (false, None, None),
+            };
+            let chosen_metadata = if rt_has_meta {
+                rt_metadata
+            } else if cljc_has_meta {
+                cljc_metadata.expect("compile-time half metadata")
+            } else {
+                rt_metadata
+            };
+            let chosen_doc = rt_doc.or(cljc_doc);
+            let symbol = c
+                .with_meta(&name_datum, &chosen_metadata)
+                .map_err(|e| error(SourceHalf::Runtime, header_span.clone(), e.to_string()))?;
+            macros.set_namespace_symbol(&file.name, symbol, chosen_doc);
         }
-        if let Some(&attrs) = children.get(offset)
-            && matches!(
-                file.syntax.nodes[attrs.0].kind,
-                NodeKind::Collection {
-                    kind: CollectionKind::Map,
-                    ..
-                }
-            )
-        {
-            for (key, value) in lower(attrs)?
-                .data()
-                .entries()
-                .map_err(|e| error(header_span.clone(), e.to_string()))?
-            {
-                metadata = c
-                    .assoc(&metadata, &key, &value)
-                    .map_err(|e| error(header_span.clone(), e.to_string()))?;
-            }
+        (None, Some((name_datum, _, cljc_metadata, cljc_doc))) => {
+            let c = crate::compiler_data::DataBuilder;
+            let symbol = c
+                .with_meta(&name_datum, &cljc_metadata)
+                .map_err(|e| error(SourceHalf::CompileTime, header_span.clone(), e.to_string()))?;
+            macros.set_namespace_symbol(&file.name, symbol, cljc_doc);
         }
-        let symbol = c
-            .with_meta(&name.data(), &metadata)
-            .map_err(|e| error(header_span.clone(), e.to_string()))?;
-        macros.set_namespace_symbol(&file.name, symbol, docstring);
+        (None, None) => {}
     }
     Ok(resolution)
 }

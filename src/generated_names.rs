@@ -25,14 +25,16 @@
 //! hits gives those of an uncached build.
 //!
 //! Analysis outside every scope (a single source, a REPL form, an
-//! evaluation session) draws from the process-wide counters below, whose
+//! evaluation session) draws from this thread's counters below, whose
 //! spellings are one number, so they never meet a scope's. Within one
-//! process every such allocation is new. A namespace artifact can come from
-//! another process, or from an
+//! thread every such allocation is new, and keeping the counters per thread
+//! keeps concurrent compilations and tests (including [`rewind`]) from
+//! advancing or rewinding another thread's captured [`GeneratedNames`]
+//! window. A namespace artifact can come from another process, or from an
 //! earlier compilation of this one, so the names it retains can be ones this
 //! compilation would allocate again. Each artifact therefore records the
 //! names its namespace's analysis generated ([`GeneratedNames`]): the window
-//! of each process-wide counter it drew from, and the compile-time runtime's
+//! of each unscoped counter it drew from, and the compile-time runtime's
 //! `gensym` counter and the spellings it returned. Every generated name the
 //! artifact retains, its own or one an earlier namespace's code made, was
 //! numbered below those marks. Installing it reserves them ([`reserve`], and
@@ -56,7 +58,6 @@
 //! | [`next_binding`] | `binding__D_0_N__auto__` | `binding__N__auto__` | per scope; window reserved |
 //! | [`next_destructure`] | `compiler_destructure__D_0_N__auto__` | `compiler_destructure__N__auto__` | per scope; window reserved |
 //! | the compile-time runtime's `gensym` | `G__D_N`, `prefixD_N` | `G__N` | per scope, counted here; counter and spellings reserved |
-//! | an initializer's `gensym` | `G__D_K_iN` | `G__N` | frozen per unit, counted in each heap (light-cljs-802); spellings reserved |
 //! | a custom data reader evaluator's `gensym` | `G__D_0_N` | `G__N` | per scope (light-cljs-350); not reserved |
 //! | `READER_GENERATION` (macro_host.rs) | a compilation's reader generation | | never spelled in output, never retained |
 //! | `NEXT_SOURCE` (compiler_data.rs) | [`crate::compiler_data::SourceId`] | | never spelled, never retained |
@@ -109,10 +110,14 @@ use std::sync::{Arc, Mutex};
 
 pub use crate::namespace_artifact::{Counters, GeneratedNames};
 
-static SYNTAX_QUOTE: AtomicU64 = AtomicU64::new(1);
-static ANONYMOUS: AtomicU64 = AtomicU64::new(1);
-static BINDING: AtomicU64 = AtomicU64::new(0);
-static DESTRUCTURE: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Unscoped generated-name allocators for this thread (outside every
+    /// [`Scope`]): single-source analysis, REPL forms and evaluation sessions.
+    static SYNTAX_QUOTE: Cell<u64> = const { Cell::new(1) };
+    static ANONYMOUS: Cell<u64> = const { Cell::new(1) };
+    static BINDING: Cell<u64> = const { Cell::new(0) };
+    static DESTRUCTURE: Cell<u64> = const { Cell::new(0) };
+}
 /// Identifies each [`Scope`] of the process, so that a compile-time runtime
 /// keeps the `gensym` counter of each apart. Never spelled.
 static SCOPE_SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -279,117 +284,11 @@ fn next_gensym(counter: &AtomicU64) -> u64 {
         .expect("scoped gensym identities exhausted")
 }
 
-/// Only the generated-name state a native VM step needs. The analyzer keeps
-/// its scopes and capture log; a migrated step shares their counters and log,
-/// never consulting the unrelated analyzer thread that happens to run it.
-#[cfg(feature = "bbp-macros")]
-pub(crate) struct NativeGensyms {
-    scopes: BTreeMap<u64, Arc<AtomicU64>>,
-    log: Option<NameLog>,
-}
-
-#[cfg(feature = "bbp-macros")]
-impl NativeGensyms {
-    pub(crate) fn capture_scope(serial: u64) -> Option<Self> {
-        let scope = installed_scope(serial)?;
-        Some(Self {
-            scopes: [(serial, scope.gensym.clone())].into(),
-            log: LOG.with(|log| log.borrow().clone()),
-        })
-    }
-    pub(crate) fn capture() -> Self {
-        let mut scopes = BTreeMap::new();
-        for scope in ENDED
-            .with(|s| s.borrow().clone())
-            .into_iter()
-            .chain(SCOPES.with(|s| s.borrow().clone()))
-        {
-            scopes.insert(scope.serial, scope.gensym.clone());
-        }
-        Self {
-            scopes,
-            log: LOG.with(|log| log.borrow().clone()),
-        }
-    }
-
-    pub(crate) fn next(&self, serial: u64) -> Option<u64> {
-        self.scopes.get(&serial).map(|count| next_gensym(count))
-    }
-
-    pub(crate) fn log(&self, name: &[u16]) {
-        if let Some(log) = &self.log {
-            log.lock().unwrap().push(name.to_vec());
-        }
-    }
-}
-
-/// A Goose job's window on the `gensym` count of the scope its macro
-/// expands in (light-cljs-798): the job numbers from [`Self::start`] in its
-/// own thread program, and [`Self::close`] moves the count past what it
-/// took, so its names are the ones a V8 runtime put in the scope would
-/// return there, taking each number here ([`serve_gensym`]).
-#[cfg(feature = "goose-macros")]
-pub(crate) struct GensymWindow {
-    counter: Arc<AtomicU64>,
-    start: u64,
-}
-
-#[cfg(feature = "goose-macros")]
-impl GensymWindow {
-    /// The window on the scope with `serial` that a compile-time runtime of
-    /// this thread was put in ([`sync_gensym_scope`]), or `None` if this
-    /// thread no longer knows it.
-    pub(crate) fn open(serial: u64) -> Option<Self> {
-        let counter = installed_scope(serial)?.gensym.clone();
-        let start = counter.load(Ordering::Relaxed);
-        Some(Self { counter, start })
-    }
-
-    /// The next number of the scope's count when the job starts.
-    pub(crate) fn start(&self) -> u64 {
-        self.start
-    }
-
-    /// Move the scope's count to `next`, the number after the last one the
-    /// job took. Nothing else numbers in the scope while its macro runs,
-    /// since the analyzing thread waits for the job and a helper the job
-    /// demands is analyzed in a scope of its own; if anything did, or if
-    /// the compilation logs `gensym` names for artifact capture, which the
-    /// Goose path does not (it requires `--no-cache`), this refuses rather
-    /// than let two names collide or go unlogged.
-    pub(crate) fn close(self, next: u64) -> Result<(), String> {
-        if next == self.start {
-            return Ok(());
-        }
-        if next < self.start {
-            return Err(format!(
-                "Goose gensym count went back from {} to {next}",
-                self.start
-            ));
-        }
-        if LOG.with(|log| log.borrow().is_some()) {
-            return Err("Goose gensym names cannot be logged for artifact capture".into());
-        }
-        self.counter
-            .compare_exchange(self.start, next, Ordering::Relaxed, Ordering::Relaxed)
-            .map(drop)
-            .map_err(|now| {
-                format!(
-                    "Goose gensym scope was numbered elsewhere during the job ({} to {now})",
-                    self.start
-                )
-            })
-    }
-}
-
 /// How many ended scopes [`ENDED`] keeps.
 const ENDED_BOUND: usize = 64;
 
 /// The scope with `serial` that a compile-time runtime of this thread was
-/// put in: an entered one, innermost first, or one that ended since. Only
-/// the Pants and Goose runtimes number in an ended scope ([`ENDED`]); V8's
-/// and QuickJS's fault there ([`serve_gensym`]).
-#[cfg(any(feature = "bbp-macros", feature = "goose-macros"))]
+/// put in: an entered one, innermost first, or one that ended since.
 fn installed_scope(serial: u64) -> Option<Rc<Scope>> {
     SCOPES
         .with(|scopes| {
@@ -444,61 +343,21 @@ pub(crate) fn stand_in(base: &str) -> String {
     format!("{base}{prefix}_s{number}")
 }
 
-/// What the `gensym` of an initializer appends before its own count, for
-/// the unit analyzed in the scope `unit` (`D_K`): `D_K_i`, whose `i` no
-/// count spells, so its names, `G__D_K_iN`, are never a scope's
-/// (light-cljs-802). An initializer runs once in each heap that demands its
-/// unit, and numbers from one in this frozen scope there, so a helper's
-/// initializer gives the same names whichever namespace demands it first,
-/// in whichever engine, and however many compiler slots run.
-pub(crate) fn initializer_gensym_prefix(unit: &str) -> String {
-    format!("{unit}_i")
-}
-
-/// `code`, a unit's compiled initializer (`__lightCompileUnit`), made to
-/// number its `gensym` in the frozen scope `prefix`
-/// ([`initializer_gensym_prefix`]) while it runs: the runtime's
-/// `gensymFrame` (build.rs) holds the scope until the initializer returns,
-/// and a unit compiled meanwhile puts none in place while its macros expand
-/// (`__lightCompileUnit` in compiler_roots.js). A runtime without frames
-/// runs the code as it is.
-pub(crate) fn frozen_initializer(prefix: &str, code: &str) -> String {
-    format!(
-        "(code => rt => {{ const forms = rt?.compilerForms, outer = forms?.gensymFrame?.({{prefix: \"{prefix}\", count: 0}}); if (outer === undefined) return code(rt); try {{ return code(rt); }} finally {{ forms.gensymFrame(outer); }} }})(\n{code}\n)"
-    )
-}
-
-/// [`serve_gensym`]'s answer for a scope that has ended, which no suffix
-/// spells; build.rs `compiler_runtime` throws on it.
-const ENDED_SCOPE: &str = "!";
-
 /// Answer a compile-time runtime's `gensym` (`__lightGensym`, build.rs
 /// `compiler_runtime`): `g` and a scope's serial take the next number of
 /// that scope's count, and answer what the name appends to the prefix
-/// argument; `L` and a name, or `U` and its UTF-16 code units, log a name
-/// the runtime returned, while the compilation logs them.
-///
-/// Only a scope entered on this thread numbers. Code that calls `gensym`
-/// once its scope has ended, outside every expansion and initializer, gets
-/// [`ENDED_SCOPE`], on which the runtime throws a named error, as the Goose
-/// runtime faults there (light-cljs-802): its count would depend on what
-/// ran since, and counting in the runtime could repeat the scope's names.
+/// argument, or nothing for a scope this thread no longer knows, which the
+/// runtime then counts itself, from one, as it counted every scope before
+/// light-cljs-432; `L` and a name, or `U` and its UTF-16 code units, log a
+/// name the runtime returned, while the compilation logs them.
 pub(crate) fn serve_gensym(request: &str) -> String {
     match request.split_at_checked(1) {
         Some(("g", serial)) => serial
-            .parse::<u64>()
+            .parse()
             .ok()
-            .and_then(|serial| {
-                SCOPES.with(|scopes| {
-                    scopes
-                        .borrow()
-                        .iter()
-                        .rev()
-                        .find(|scope| scope.serial == serial)
-                        .cloned()
-                })
-            })
-            .map_or_else(|| ENDED_SCOPE.into(), |scope| scope.gensym_suffix()),
+            .and_then(installed_scope)
+            .map(|scope| scope.gensym_suffix())
+            .unwrap_or_default(),
         Some(("L", name)) => {
             log(|| name.encode_utf16().collect());
             String::new()
@@ -514,13 +373,6 @@ pub(crate) fn serve_gensym(request: &str) -> String {
         }
         _ => String::new(),
     }
-}
-
-/// Add `name`, which the compile-time runtime's `gensym` returned outside
-/// every scope, to this thread's log, if the compilation logs them.
-#[cfg(feature = "bbp-macros")]
-pub(crate) fn log_name(name: Vec<u16>) {
-    log(|| name);
 }
 
 /// Add a name to this thread's log, if the compilation logs them.
@@ -659,6 +511,18 @@ pub(crate) fn enter_reader_definition(key: &str, unit: &str) -> ScopeGuard {
     enter_namespace(namespace_discriminator(key, unit))
 }
 
+/// Enter the scope in which a namespace's `ns` metadata is lowered before its
+/// body scope begins (`compiler::prepare_source`): its prefix hashes `@<name>`
+/// and `text`, distinct from both the namespace body scope and reader scopes,
+/// so serial and parallel overlay compilation produce the same generated names
+/// without allocating from process-wide counters.
+pub(crate) fn enter_namespace_metadata(name: &str, text: &str) -> ScopeGuard {
+    let mut key = String::with_capacity(name.len() + 1);
+    key.push('@');
+    key.push_str(name);
+    enter_namespace(namespace_discriminator(&key, text))
+}
+
 /// The prefix of a unit registered now in the innermost scope, numbered by
 /// that scope's count, or `None` outside every scope.
 pub(crate) fn child() -> Option<Arc<str>> {
@@ -773,12 +637,16 @@ impl Drop for RestoreGensymScope<'_> {
 
 /// Forget which heap was put in which scope: a heap created now can take
 /// the place of one that went away.
-#[cfg_attr(not(light_quickjs), allow(dead_code))]
+#[cfg(light_v8)]
 pub(crate) fn forget_installed_scopes() {
     INSTALLED.set((0, 0));
 }
 
-fn allocate(process: &AtomicU64, what: &str, expansion: bool) -> GeneratedId {
+fn allocate(
+    counter: &'static std::thread::LocalKey<Cell<u64>>,
+    what: &str,
+    expansion: bool,
+) -> GeneratedId {
     match innermost() {
         Some(scope) => GeneratedId {
             number: Scope::next(if expansion {
@@ -789,13 +657,19 @@ fn allocate(process: &AtomicU64, what: &str, expansion: bool) -> GeneratedId {
             prefix: Some(scope.prefix.clone()),
             expansion,
         },
-        None => GeneratedId {
-            prefix: None,
-            expansion,
-            number: process
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .unwrap_or_else(|_| panic!("{what} gensym identities exhausted")),
-        },
+        None => {
+            let number = counter.get();
+            counter.set(
+                number
+                    .checked_add(1)
+                    .unwrap_or_else(|| panic!("{what} gensym identities exhausted")),
+            );
+            GeneratedId {
+                prefix: None,
+                expansion,
+                number,
+            }
+        }
     }
 }
 
@@ -819,36 +693,35 @@ pub(crate) fn next_destructure() -> GeneratedId {
     allocate(&DESTRUCTURE, "destructure", true)
 }
 
-/// The next number each process-wide allocator will allocate.
+/// The next number each unscoped allocator on this thread will allocate.
 pub fn current() -> Counters {
     Counters {
-        syntax_quote: SYNTAX_QUOTE.load(Ordering::Relaxed),
-        anonymous: ANONYMOUS.load(Ordering::Relaxed),
-        binding: BINDING.load(Ordering::Relaxed),
-        destructure: DESTRUCTURE.load(Ordering::Relaxed),
+        syntax_quote: SYNTAX_QUOTE.get(),
+        anonymous: ANONYMOUS.get(),
+        binding: BINDING.get(),
+        destructure: DESTRUCTURE.get(),
     }
 }
 
-/// Move the process-wide allocators to at least `to`, so none of them
+/// Move this thread's unscoped allocators to at least `to`, so none of them
 /// allocates a number below it again.
 pub fn reserve(to: &Counters) {
-    SYNTAX_QUOTE.fetch_max(to.syntax_quote, Ordering::Relaxed);
-    ANONYMOUS.fetch_max(to.anonymous, Ordering::Relaxed);
-    BINDING.fetch_max(to.binding, Ordering::Relaxed);
-    DESTRUCTURE.fetch_max(to.destructure, Ordering::Relaxed);
+    SYNTAX_QUOTE.set(SYNTAX_QUOTE.get().max(to.syntax_quote));
+    ANONYMOUS.set(ANONYMOUS.get().max(to.anonymous));
+    BINDING.set(BINDING.get().max(to.binding));
+    DESTRUCTURE.set(DESTRUCTURE.get().max(to.destructure));
 }
 
-/// Set the process-wide allocators back to `to`, as a new process would
+/// Set this thread's unscoped allocators back to `to`, as a new process would
 /// start below the numbers an artifact captured elsewhere retains. Only for
-/// tests that stand for such a process: every compilation still running in
-/// this process can allocate its numbers again. Each nextest test is its own
-/// process.
+/// tests that stand for such a process; keeping the counters per thread
+/// leaves compilations running on other threads unaffected.
 #[doc(hidden)]
 pub fn rewind(to: &Counters) {
-    SYNTAX_QUOTE.store(to.syntax_quote, Ordering::Relaxed);
-    ANONYMOUS.store(to.anonymous, Ordering::Relaxed);
-    BINDING.store(to.binding, Ordering::Relaxed);
-    DESTRUCTURE.store(to.destructure, Ordering::Relaxed);
+    SYNTAX_QUOTE.set(to.syntax_quote);
+    ANONYMOUS.set(to.anonymous);
+    BINDING.set(to.binding);
+    DESTRUCTURE.set(to.destructure);
 }
 
 /// What a compilation reserves before its first namespace for the artifacts
@@ -915,16 +788,16 @@ impl Taken {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(light_quickjs)]
+    #[cfg(light_v8)]
     use crate::evaluator::Evaluator;
 
-    #[cfg(light_quickjs)]
+    #[cfg(light_v8)]
     fn evaluate(engine: &Evaluator, source: &str) -> String {
         let value = engine.evaluate_unit(source).unwrap();
         engine.print(value).unwrap()
     }
 
-    #[cfg(light_quickjs)]
+    #[cfg(light_v8)]
     fn gensym(engine: &Evaluator) -> String {
         sync_gensym_scope(engine).unwrap();
         evaluate(engine, "rt => rt.core.gensym(\"g\")")
@@ -935,7 +808,7 @@ mod tests {
     /// the counts of scopes that ended; entering the same scope again counts
     /// from one again.
     #[test]
-    #[cfg(light_quickjs)]
+    #[cfg(light_v8)]
     fn completed_gensym_scopes_are_released() {
         let engine = Evaluator::new(Default::default()).unwrap();
         for _ in 0..3 {
@@ -956,71 +829,13 @@ mod tests {
         );
     }
 
-    /// A runtime left in a scope that has ended, outside every expansion and
-    /// initializer, gets a named error from `gensym`, however many scopes
-    /// ended since, while a frozen initializer scope numbers on its own
-    /// (light-cljs-802).
-    #[test]
-    #[cfg(light_quickjs)]
-    fn gensym_in_an_ended_scope_fails_by_name() {
-        let unsynced = |engine: &Evaluator| {
-            engine
-                .evaluate_unit("rt => rt.core.gensym(\"g\")")
-                .and_then(|value| engine.print(value))
-        };
-        let frozen = "rt => { const forms = rt.compilerForms, outer = forms.gensymFrame({prefix: \"5_1_i\", count: 0}); try { return rt.core.gensym(\"g\"); } finally { forms.gensymFrame(outer); } }";
-        for ended in [1, ENDED_BOUND + 2] {
-            // The failure invalidates the engine's session.
-            let engine = Evaluator::new(Default::default()).unwrap();
-            {
-                let _namespace = enter_namespace(7);
-                assert_eq!(gensym(&engine), "g7_1");
-            }
-            for _ in 1..ended {
-                let _other = enter_namespace(8);
-            }
-            assert_eq!(evaluate(&engine, frozen), "g5_1_i1");
-            let error = unsynced(&engine).unwrap_err();
-            assert!(error.0.contains("after it ended"), "{error}");
-        }
-    }
-
-    /// [`gensym_in_an_ended_scope_fails_by_name`] on V8: the frozen
-    /// initializer scope numbers on its own and an unscoped `gensym` after
-    /// its scope ended gets the named error (light-cljs-802).
-    #[test]
-    #[cfg(light_v8)]
-    fn v8_gensym_in_an_ended_scope_fails_by_name() {
-        use crate::evaluator::SessionEvaluator;
-        use crate::v8_evaluator::V8Evaluator;
-        let run = |engine: &V8Evaluator, source: &str| {
-            SessionEvaluator::evaluate_unit(engine, source)
-                .and_then(|value| SessionEvaluator::print(engine, value))
-        };
-        let frozen = "rt => { const forms = rt.compilerForms, outer = forms.gensymFrame({prefix: \"5_1_i\", count: 0}); try { return rt.core.gensym(\"g\"); } finally { forms.gensymFrame(outer); } }";
-        for ended in [1, ENDED_BOUND + 2] {
-            let engine = V8Evaluator::new(Default::default()).unwrap();
-            {
-                let _namespace = enter_namespace(7);
-                sync_gensym_scope(&engine).unwrap();
-                assert_eq!(run(&engine, "rt => rt.core.gensym(\"g\")").unwrap(), "g7_1");
-            }
-            for _ in 1..ended {
-                let _other = enter_namespace(8);
-            }
-            assert_eq!(run(&engine, frozen).unwrap(), "g5_1_i1");
-            let error = run(&engine, "rt => rt.core.gensym(\"g\")").unwrap_err();
-            assert!(error.0.contains("after it ended"), "{error}");
-        }
-    }
-
     /// A custom data reader's runtime numbers in the scope apart from the
     /// compile-time runtime, in a scope of a reader's own while its
     /// definition is evaluated, which counts from one again each time, and
     /// forgets the counts of scopes that ended, which the compile-time
     /// runtime forgets as well.
     #[test]
-    #[cfg(light_quickjs)]
+    #[cfg(light_v8)]
     fn reader_gensyms_number_apart_in_each_scope() {
         let session = Evaluator::new(Default::default()).unwrap();
         let reader = Evaluator::new(Default::default()).unwrap();
@@ -1062,7 +877,7 @@ mod tests {
     /// and while the compilation logs, both log here, in the order the
     /// names were returned, once (light-cljs-432).
     #[test]
-    #[cfg(light_quickjs)]
+    #[cfg(light_v8)]
     fn native_and_runtime_gensyms_share_count_and_log() {
         let engine = Evaluator::new(Default::default()).unwrap();
         start_log();
@@ -1113,5 +928,61 @@ mod tests {
             namespace_discriminator("b", "x")
         );
         assert_ne!(namespace_discriminator("a", "x"), BOOTSTRAP_SCOPE);
+    }
+
+    /// Unscoped counter allocations, reservations and rewinds on one thread
+    /// never advance or rewind another thread's captured counter window.
+    #[test]
+    fn unscoped_counters_are_isolated_per_thread() {
+        let before = current();
+        let high = Counters {
+            syntax_quote: before.syntax_quote + 50,
+            anonymous: before.anonymous + 60,
+            binding: before.binding + 70,
+            destructure: before.destructure + 80,
+        };
+        reserve(&high);
+        assert_eq!(current(), high);
+        std::thread::spawn(move || {
+            let start = current();
+            assert_eq!(
+                start,
+                Counters {
+                    syntax_quote: 1,
+                    anonymous: 1,
+                    binding: 0,
+                    destructure: 0,
+                }
+            );
+            let _ = (
+                next_syntax_quote(),
+                next_anonymous(),
+                next_binding(),
+                next_destructure(),
+            );
+            assert_eq!(
+                current(),
+                Counters {
+                    syntax_quote: 2,
+                    anonymous: 2,
+                    binding: 1,
+                    destructure: 1,
+                }
+            );
+            reserve(&Counters {
+                syntax_quote: 99,
+                anonymous: 99,
+                binding: 99,
+                destructure: 99,
+            });
+            assert_eq!(current().destructure, 99);
+            rewind(&start);
+            assert_eq!(current(), start);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(current(), high);
+        rewind(&before);
+        assert_eq!(current(), before);
     }
 }

@@ -1,6 +1,9 @@
 //! Complete equality upstream bodies, pinned references and source provenance.
+use super::optimization::execute;
 use crate::temp_dir::TempDir;
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
 use std::{
     fs,
@@ -13,35 +16,24 @@ use std::{
 fn both(source: &str, expected: &str) {
     let mut host = MacroHost::new();
     let p = analyze_with_macros(source, &parse(source).unwrap(), &mut host).unwrap();
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
             e.print(
                 e.evaluate(&p)
-                    .unwrap_or_else(|error| panic!("QuickJS {source}: {error}"))
+                    .unwrap_or_else(|error| panic!("embedded engine {source}: {error}"))
             )
             .unwrap(),
             expected,
-            "QuickJS: {source}"
+            "embedded engine: {source}"
         );
     }
     let script = format!(
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(&p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap().trim(),
-        expected,
-        "Node: {source}"
-    );
+    assert_eq!(execute(&script).trim(), expected, "Node: {source}");
 }
 
 const FIXTURES: &str = include_str!("../fixtures/compiler-equality.tsv");
@@ -120,9 +112,7 @@ fn reference_node(script: &str) -> String {
 #[ignore = "requires Clojure CLI, Java, Node, and both pinned CLJS references"]
 fn equality_fixtures_match_pinned_release_and_checkout() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let checkout = std::env::var_os("LIGHT_CLJS_REFERENCE_CHECKOUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("research/clojurescript"));
+    let checkout = crate::research::require_clojurescript_checkout();
     let fixtures = format!("{FIXTURES}\n{KEYWORD_MAP_FIXTURES}");
     let cases: Vec<_> = fixtures
         .lines()
@@ -216,7 +206,7 @@ fn equality_fixtures_match_pinned_release_and_checkout() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

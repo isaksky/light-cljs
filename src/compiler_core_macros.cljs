@@ -323,3 +323,17 @@
 (defmacro macro-defmethod [multifn dispatch-value & fn-tail]
   (list 'cljs.core/-add-method multifn dispatch-value
     (cons 'cljs.core/fn fn-tail)))
+
+(defmacro macro-caching-hash [coll hash-fn cache]
+  (if (= 4 (count &form)) nil
+    (throw (ex-info "caching-hash requires three arguments" {})))
+  (if (symbol? cache) nil
+    (throw (ex-info "caching-hash requires a symbol as its cache target" {})))
+  (let [cached (gensym "cached_hash")
+        computed (gensym "computed_hash")]
+    (list 'let* [cached cache]
+      (list 'if (list 'cljs.core/nil? cached)
+        (list 'let* [computed (list hash-fn coll)]
+          (list 'set! cache computed)
+          computed)
+        cached))))

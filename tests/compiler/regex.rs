@@ -1,14 +1,17 @@
 //! Canonical ECMAScript regex execution and finite macro-form transfer.
 use crate::temp_dir::TempDir;
+#[cfg(light_v8)]
 use light_cljs::eval_session::{EvalOptions, EvalSession};
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, compile_namespace, compile_with_macros};
+#[cfg(light_v8)]
+use std::time::Duration;
 use std::{
     fs,
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
-    time::Duration,
 };
 const CONTRACT: &str = include_str!("../fixtures/compiler-regex-reference/reference/main.cljs");
 struct Sources(TempDir);
@@ -48,12 +51,11 @@ fn node(script: &str) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 fn both(javascript: &str, expected: &str) {
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = e.evaluate_js(javascript).unwrap();
-        assert_eq!(e.print(result).unwrap(), expected, "QuickJS");
+        assert_eq!(e.print(result).unwrap(), expected, "embedded engine");
     }
     // Namespace bundles return their final expression's native JS representation.
     assert_eq!(
@@ -104,8 +106,7 @@ fn regex_macro_results_preserve_flags_tags_and_diagnose_host_values() {
         "true",
     );
 }
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 #[test]
 fn regex_failures_reuse_sessions_and_reset_clears_state_and_bounds() {
     let mut session = EvalSession::new(EvalOptions {
@@ -118,17 +119,8 @@ fn regex_failures_reuse_sessions_and_reset_clears_state_and_bounds() {
         .eval_string("(re-pattern \"[\")")
         .unwrap_err()
         .message;
-    // Each engine words its own SyntaxError.
-    let (quickjs, v8) = (
-        error.contains("unexpected end") && error.contains("RegExp"),
-        error.contains("Invalid regular expression") && error.contains("Unterminated"),
-    );
     assert!(
-        if session.backend() == light_cljs::EvalEngine::QuickJs {
-            quickjs
-        } else {
-            v8
-        },
+        error.contains("Invalid regular expression") && error.contains("Unterminated"),
         "{error}"
     );
     let value = session
@@ -156,41 +148,13 @@ fn regex_failures_reuse_sessions_and_reset_clears_state_and_bounds() {
     assert_eq!(session.print(value).unwrap(), "\"aaa\"");
     assert!(session.eval_string("re").is_err());
 }
-// Poll budgets and cancellation of the QuickJS evaluator are the subject.
-#[cfg(feature = "quickjs")]
+// Cancellation of the embedded evaluator is the subject.
+#[cfg(light_v8)]
 #[test]
-fn built_in_backtracking_observes_budget_deadline_and_cancellation() {
-    // The bounded input causes pathological backtracking inside native RegExp,
-    // not an infinite JS loop. QuickJS 0.14 polls its regexp VM itself.
-    // The 40 ms deadline case lives in evaluator's unit tests so it can arm the
-    // existing operation control after runtime initialization, before matching.
+fn built_in_backtracking_observes_cancellation() {
+    // The input causes pathological backtracking inside native RegExp. The
+    // deadline case lives in evaluator's unit tests.
     let work = "(()=>{try { /^(a+)+$/.test('a'.repeat(28)+'!'); } catch(e) {} return 42;})()";
-    let mut host = MacroHost::new();
-    host.evaluator_options.poll_budget = 100;
-    let e = host.new_evaluator().unwrap();
-    assert!(
-        e.evaluate_js(work)
-            .unwrap_err()
-            .0
-            .contains("poll budget exhausted")
-    );
-    assert!(
-        e.evaluate_js("42")
-            .unwrap_err()
-            .0
-            .contains("poll budget exhausted")
-    );
-    let fresh = host.new_evaluator().unwrap();
-    assert_eq!(
-        fresh.number(fresh.evaluate_js("42").unwrap()).unwrap(),
-        42.0
-    );
-    assert!(
-        e.evaluate_js("42")
-            .unwrap_err()
-            .0
-            .contains("poll budget exhausted")
-    );
     let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
     let control = e.control();
     let canceller = std::thread::spawn(move || {
@@ -205,7 +169,7 @@ fn built_in_backtracking_observes_budget_deadline_and_cancellation() {
 #[ignore = "requires Java, Clojure CLI and both pinned CLJS references"]
 fn regex_contract_passes_both_pinned_references() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let checkout = root.join("research/clojurescript");
+    let checkout = crate::research::require_clojurescript_checkout();
     for (kind, identity, dependency, checkout_arg) in [
         (
             "release",
@@ -266,15 +230,25 @@ fn regex_contract_passes_both_pinned_references() {
 }
 #[test]
 fn upstream_regex_full_body_provenance_is_retained() {
+    let Some(primitives) =
+        crate::research::read_to_string("clojurescript/src/test/cljs/cljs/primitives_test.cljs")
+    else {
+        return;
+    };
+    let Some(core) =
+        crate::research::read_to_string("clojurescript/src/test/cljs/cljs/core_test.cljs")
+    else {
+        return;
+    };
     let bodies = include_str!("../fixtures/compiler-upstream-regex-tests.cljs");
     for (source, marker, end) in [
         (
-            include_str!("../../research/clojurescript/src/test/cljs/cljs/primitives_test.cljs"),
+            primitives.as_str(),
             "(deftest test-regexps",
             "(deftest test-arrays",
         ),
         (
-            include_str!("../../research/clojurescript/src/test/cljs/cljs/core_test.cljs"),
+            core.as_str(),
             "(deftest test-cljs-2453",
             "(deftest test-cljs-2001",
         ),

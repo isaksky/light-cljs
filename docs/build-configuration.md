@@ -11,7 +11,8 @@ built (light-cljs-400)"), `--print-config` ("As built
 builds in one process"), several builds in one watch ("As built
 (light-cljs-406)"), `light.dev/repl` with the Phase 3 exit criterion's
 server and nREPL parts ("As built (light-cljs-407)") and `cljs-repl` ("As
-built (light-cljs-408)") are implemented.
+built (light-cljs-408)") are implemented, and so are the `:node-test` and
+`:browser-test` targets ("Test builds", light-cljs-1164).
 The implementation is queued as the pellets group `build-configuration`,
 one or more pellets per phase ("Phases"). Names that shadow-cljs has no
 word for are listed under "Names for review"; the pellets use them as
@@ -75,15 +76,20 @@ key, value and behavior.
 
 | shadow-cljs | light-cljs | Why |
 |---|---|---|
-| `:target` `:browser`, `:esm`, `:node-script`, `:npm-module`, ... | `:esm` only | The compiler writes one output shape, ES modules, which runs in browsers, Node and bundlers; another target is a new output format, not a key |
-| `:modules`, an explicit chunk graph | Exactly one module with one `:entries` namespace; its chunk is named after the namespace (`app.main.js`), not the module id; no `:init-fn`, `:depends-on`, `:exports` | Chunks are inferred from `light.lazy/loadable` sites (code-splitting.md) and named by the compiler; the entry's value is the startup chunk's default export. More modules arrive with code-splitting's Phase 4 shaping |
+| `:target` `:browser`, `:esm`, `:node-script`, `:npm-module`, ... | `:esm`, and the test targets `:node-test` and `:browser-test` | The compiler writes one output shape, ES modules, which runs in browsers, Node and bundlers; another target is a new output format, not a key. The test targets write the same output for a runner light-cljs generates ("Test builds") |
+| `:node-test` `:output-to "out/node-tests.js"`, `:main`; `:browser-test` `:test-dir`, `:runner-ns` | `:output-dir`, as every build; no `:main` or `:runner-ns` | A build writes a directory of ES modules, never one file: Node runs the dev build's `index.js` or the release build's `light-cljs.test-runner.js`, and the dev server serves a `:browser-test` build's `:output-dir` with its built-in page. The runner is generated, so there is no runner namespace to name |
+| `:node-test` `:autorun` runs Node after each dev compile | after `compile`, each `watch` step that compiles, and `release` | One rule for every command; a failing run fails `compile` and `release` |
+| `:browser-test` renders results in its own page with `:devtools {:http-root ...}` | the console, which the built-in dev page shows, and the page's title | The dev server's built-in page already shows console output; the runner adds `PASS`/`FAIL` counts to the title and `globalThis.lightCljsTestResult` for drivers |
+| Release mode defaults `:load-tests false` for every build | `true` for a test build | A test build's release output without tests would run nothing |
+| `:modules`, an explicit chunk graph | One module with optional `:entries`, `:init-fn` and `:exports`. The startup file uses the first root namespace in place of the module id; no `:init-fn`, `:depends-on`, `:exports` | Chunks are inferred from `light.lazy/loadable` sites (code-splitting.md) and named by the compiler; the entry's value is the startup chunk's default export. More modules arrive with code-splitting's Phase 4 shaping |
 | `:optimizations` `:advanced`, `:simple`, `:whitespace` | `:none`, `:prepare`, `:advanced` | light-cljs's optimizer levels (`--optimize`) are not Closure's |
-| `:dependencies`, `:deps`, `:js-options`, `classpath:` | none | The compiler resolves no dependencies and has no classpath: library sources are source paths, and JavaScript packages are host- or bundler-supplied (compiler.md, "JavaScript packages") |
+| `:deps` (`true`, `false`, `{:aliases [...]}`) | `:deps` (`true`, `false`, `{:aliases [...]}`) at top level or per build (plus `--deps`, `--deps-file`, `--deps-alias`, `--no-deps`) | Opt-in Rust resolution of `deps.edn` source libraries (`:local/root`, pinned Git, exact Maven Central/Clojars releases) into ordinary source roots at the CLI boundary — no JVM `tools.deps`, no `:deps/prep-lib` build hooks, and no implicit activation when a `deps.edn` happens to sit nearby ("Source dependencies") |
+| `:dependencies`, `:js-options`, `classpath:` | none | light-cljs uses `deps.edn` with `:deps true` instead of Leiningen `:dependencies`, has no JVM classpath, and leaves JavaScript packages to the host or a bundler (compiler.md, "JavaScript packages") |
 | `:dev-http`, `:asset-path` | none: the `:http` dev server serves each build's `:output-dir` | One server serves builds, events and REPL on one port (dev-workflow.md, "The server and the client"); chunks import one another by relative URL |
 | `:build-hooks`, `:devtools` `:before-load`/`:after-load` symbols | none; `^:dev/before-load` and `^:dev/after-load` metadata, which shadow-cljs also reads | No user code runs outside macros, whose inputs the cache contract governs |
-| `:closure-defines` and `:checked-arrays` apply in dev | an error when they reach dev mode, permanently | The dev build takes no `--define` (`--reloadable` refuses it) and the watch no checked-arrays flag; an error, not a dev build that silently differs. The user decided on 2026-10-20 that dev builds do not gain either, so this is a lasting deviation, not a gap to close ("Settled questions") |
+| `:closure-defines` and `:checked-arrays` apply in dev | an error when they reach dev mode, permanently | The dev build takes no `--define` (`compile --out-dir` refuses it) and the watch no checked-arrays flag; an error, not a dev build that silently differs. The user decided on 2026-10-20 that dev builds do not gain either, so this is a lasting deviation, not a gap to close ("Settled questions") |
 | nREPL on its own port, starting in a Clojure REPL, `.shadow-cljs/nrepl.port` | nREPL always on the `:http` port, sessions in ClojureScript from the start; `:nrepl {:port N}` adds a listener and writes `.nrepl-port` | There is no JVM or Clojure runtime to start in (dev-workflow.md, "The connected REPL") |
-| `server`, `start`, `stop`, commands that connect to a running server; about twenty actions | `compile`, `watch`, `release` and `cljs-repl` | No JVM startup to amortize, so no server mode; `--repl` and `--eval` are flags already, and `classpath`, `pom`, `npm-deps` and `clj-*` have no counterpart |
+| `server`, `start`, `stop`, commands that connect to a running server; about twenty actions | `compile`, `watch`, `release`, `cljs-repl` and `repl` | No JVM startup to amortize, so no server mode; `repl` and `-e`/`-m`/`FILE` run code directly, and `classpath`, `pom`, `npm-deps` and `clj-*` have no counterpart |
 | `cljs-repl ID` starts a server and the build when none is running | `cljs-repl ID` connects to a running `watch` and is an error without one | There is no server mode to start in the background; the watch is the server |
 | `~/.shadow-cljs/config.edn`; `#env` beside `#shadow/env` | none; `#light-cljs/env` only | The user file exists for per-user dependencies and nREPL middleware, which light-cljs has none of; EDN reserves unqualified tags such as `#env` |
 | `release --source-maps`, `--debug` | refused | Chunked output has no source maps yet (`--out-dir` refuses the source map flags) |
@@ -97,20 +103,24 @@ key, value and behavior.
 ## Goal
 
 - One file says how to build the project, so a command names builds
-  instead of repeating `--entry`, `--source-root`, `--out-dir`, `--config`,
+  instead of repeating `--entry`, `--source-paths`, `--out-dir`, `--config`,
   `--serve` and the macro limits.
 - A shadow-cljs user reads the file and the commands without a glossary.
 - Every existing flag-only command keeps working unchanged. A command that
   starts with a flag never reads the file.
 - A build from the file compiles exactly what the equivalent flags
   compile: the same output bytes and the same cache keys. The cache never
-  sees the file, only the compiler inputs the file produced.
+  sees the file, only the compiler inputs the file produced. One string
+  differs, by design: a dev build's `runtime.js` registers the build's id
+  with its entry namespace as its identity on the page, which no flag
+  names (docs/value-layout.md, section 1; light-cljs-1025).
 - The file is strict: an unknown key, a misplaced key or a bad value is an
   error at its line and column, with a suggestion where one exists.
 
-Non-goals: dependency resolution, build hooks, a per-user configuration
-file, and settings that no flag has today (each new setting is a flag
-first, then a key; see "Design principles").
+Non-goals: JVM/Leiningen dependency resolution (`:dependencies`), implicit `deps.edn`
+downloads without opt-in, dependency build hooks (`:deps/prep-lib`), npm installation,
+build hooks, a per-user configuration file, and settings that no flag has today (each new
+setting is a flag first, then a key; see "Design principles").
 
 ## What shadow-cljs does
 
@@ -178,9 +188,9 @@ Citations are into `research/shadow-cljs/src/main/shadow/`.
     under the map shadow-cljs would put it in.
 22. **Flags win.** A flag on the command line overrides every layer for its
     setting. Cache blockers accumulate instead (see "Precedence").
-23. **A subcommand reads the file; a flag-only command never does.**
-    `light-cljs --compile --entry ...` with a `light-cljs.edn` present
-    behaves exactly as today.
+23. **Build IDs read the file; flag-defined builds never do.**
+    `light-cljs compile --entry ...` (with no build ID) reads no `light-cljs.edn`,
+    even when one is present in the current or a parent directory.
 24. **Strict and located.** The key sets are closed. Every error names the
     file, line and column, the build and the mode, and what would be valid.
     The whole file is validated each time it is read.
@@ -201,7 +211,7 @@ directory is the **project directory**.
 - **The project directory is the working directory.** As shadow-cljs runs
   its JVM there, every relative path resolves against it: paths in the
   file, and paths in flags after a subcommand (`--out-dir`,
-  `--source-root`, `--cache-dir`, `--config-merge FILE`). `.nrepl-port` is
+  `--source-paths`, `--cache-dir`, `--config-merge FILE`). `.nrepl-port` is
   written there.
 - **Not found** is an error naming where it looked: `light-cljs release
   app: no light-cljs.edn in /work/site/src or any parent directory; create
@@ -213,21 +223,19 @@ directory is the **project directory**.
 
 Shadow-cljs's shape, subcommands with build ids:
 
-| Command | Mode | Today's equivalent, per build |
+| Command | Mode | Flag-defined equivalent, per build |
 |---|---|---|
-| `light-cljs compile ID [ID ...] [FLAGS]` | dev | `--compile --reloadable --entry NS --source-root ... --out-dir DIR` |
-| `light-cljs watch ID [ID ...] [FLAGS]` | dev | `--watch --entry NS --source-root ... --out-dir DIR --serve PORT` |
-| `light-cljs release ID [ID ...] [FLAGS]` | release | `--compile --optimize advanced --entry NS --source-root ... --out-dir DIR` |
-| `light-cljs cljs-repl ID [FLAGS]` (Phase 3) | - | `--repl --connect 127.0.0.1:PORT`, PORT the running watch's, then `(light.dev/repl :ID)` |
+| `light-cljs compile ID [ID ...] [FLAGS]` | dev | `compile --entry NS --source-paths ... --out-dir DIR` |
+| `light-cljs watch ID [ID ...] [FLAGS]` | dev | `watch --entry NS --source-paths ... --out-dir DIR --serve PORT` |
+| `light-cljs release ID [ID ...] [FLAGS]` | release | `release --entry NS --source-paths ... --out-dir DIR` |
+| `light-cljs cljs-repl ID [FLAGS]` (Phase 3) | - | `cljs-repl ID --connect 127.0.0.1:PORT`, PORT the running watch's |
 
-**Why subcommands, not flags.** e05a164 chose `--watch --build app` to fit
-the flag CLI. Shadow-cljs's shape wins here because nothing compelling
-argues against it: several build ids read naturally as positional
+**Why subcommands, not flags.** Shadow-cljs's shape wins here because nothing
+compelling argues against it: several build ids read naturally as positional
 arguments (`watch app worker`); the mode is the command, so `release` can
-default to `:advanced` as shadow-cljs's does without changing what
-`--compile` means; and principle 23 gets a visible boundary, a subcommand
-reads the file and a leading flag never does. The flag CLI stays exactly as
-it is, as the scripting and test interface.
+default to `:advanced` as shadow-cljs's does while `compile` keeps dev
+defaults; and principle 23 gets a visible boundary, a build ID reads the file
+and a flag-defined build (`--entry` with no build ID) never does.
 
 The one spelling that changes: today a first argument that is not a flag
 is a FILE to tokenize, so `light-cljs compile` lexes a file named
@@ -242,13 +250,12 @@ Parsing:
   as shadow-cljs drops it (`release :app`). No id is an error, as in
   shadow-cljs: `light-cljs release: requires one or more build ids;
   /work/site/light-cljs.edn defines :app, :test, :worker`.
-- **Flags after the ids** are today's flags for that mode, and override the
-  file for every build named: `compile` takes what `--compile --reloadable`
-  takes, `watch` what `--watch` takes, `release` what `--compile` takes,
-  plus `--warnings` and `--checked-arrays-*` (today's prefix flags) where
-  they apply. `--entry` and `--out-dir` are refused with more than one id,
-  since two builds cannot share them. `--source-map*` and `--esm` are
-  refused, as `--out-dir` refuses them today.
+- **Flags after the ids** are the flags for that mode, and override the
+  file for every build named: `compile` takes dev-build flags, `watch` takes
+  watch flags, `release` takes release-build flags, plus `--warnings` and
+  `--checked-arrays-*` where they apply. `--entry` and `--out-dir` are refused
+  with more than one id, since two builds cannot share them. `--source-map*`
+  and `--esm` are refused, as `--out-dir` refuses them.
 - **New flags**, valid after any command: `--config-merge DATA`
   (shadow-cljs's, see "Environment values and --config-merge") and
   `--print-config`. `release` also takes `--pseudo-names`, which exists.
@@ -274,7 +281,7 @@ Parsing:
      :config {:app/api-origin "https://api.example.org"} ; light-cljs.edn:10:29
      :compiler-options {:optimizations :none           ; --optimize none, over the release default :advanced
                         :elide-asserts true            ; light-cljs.edn:16:48 (:release)
-                        :macro-timeout-ms 30000}       ; light-cljs.edn:11:41
+                        :macro-memory-limit 134217728} ; light-cljs.edn:11:43
      :build-options {:cache-level :all}                ; default
      :release {:closure-defines {app.config/DEBUG false ; light-cljs.edn:14:49 (:release)
                                  app.config/VERSION "2.4.0"}}}}} ; light-cljs.edn:15:51 (:release), from APP_VERSION
@@ -286,9 +293,9 @@ Parsing:
 - **`light-cljs cljs-repl ID`** (Phase 3) is shadow-cljs's command for a
   REPL into a running watch's build. It reads the file for `:cache-root`
   and the build ids, reads the port the running watch wrote to
-  `<:cache-root>/http.port` (see `:http`), and runs today's `--repl
+  `<:cache-root>/http.port` (see `:http`), and runs the `cljs-repl
   --connect 127.0.0.1:PORT` client with its session bound to build ID, as
-  if its first form were `(light.dev/repl :ID)`. It takes the `--repl`
+  if its first form were `(light.dev/repl :ID)`. It takes the connected
   client's flags (`--print-length`, `--print-level`). Errors: an id the
   file does not define (the unknown-id message of "Errors"); no port file
   or a refused connection, `light-cljs cljs-repl app: no watch is running
@@ -307,17 +314,21 @@ conditional, and no discard that hides a duplicate key.
 
 | Flag | Key | Where | Modes |
 |---|---|---|---|
-| `--source-root DIR` | `:source-paths ["DIR" ...]` | top level | both |
+| `--source-paths DIR` | `:source-paths ["DIR" ...]` | top level | both |
+| `--deps`, `--deps-alias ALIAS`, `--no-deps` | `:deps true\|false\|{:aliases [:kw ...]}` | top level, build | both (`--deps-file PATH` is CLI-only) |
+| `--init-fn NS/FN` | `:modules {:main {:init-fn NS/FN}}` | build | both |
+| `--export NAME=NS/VAR` | `:modules {:main {:exports {NAME NS/VAR}}}` | build | both |
 | `--entry NS` | `:modules {:main {:entries [NS]}}` | build | both |
 | `--out-dir DIR` | `:output-dir "DIR"` | build | both |
 | `--optimize LEVEL` | `:compiler-options {:optimizations :none\|:prepare\|:advanced}` | build | release (ignored in dev, as shadow-cljs ignores it) |
 | `--define NS/NAME=VALUE` | `:closure-defines {NS/NAME VALUE}`, or under `:compiler-options` | build | release |
 | `--pseudo-names` | `:compiler-options {:pseudo-names true}` | build | release (ignored in dev) |
-| `--elide-asserts` | `:compiler-options {:elide-asserts true}` | build | both |
+| `--runtime-key KEY` | `:compiler-options {:runtime-key "KEY"}` | build | release (ignored in dev) |
+| `--elide-asserts`, `--no-elide-asserts` | `:compiler-options {:elide-asserts true\|false}` | build | both (release elides by default; `--no-elide-asserts` or `{:elide-asserts false}` keeps asserts) |
+| `--load-tests`, `--no-load-tests` | `:compiler-options {:load-tests true\|false}` | build | both (release omits tests by default) |
 | `--checked-arrays-warn`, `--checked-arrays-error` | `:compiler-options {:checked-arrays :warn\|:error}` | build | release |
 | `--warnings` | `:compiler-options {:cljs-warnings true}` | build | release (dev implies it) |
-| `--macro-expansions N`, `--macro-nodes N`, `--macro-timeout-ms N`, `--macro-memory-limit N`, `--macro-poll-budget N` | `:compiler-options {:macro-expansions N ...}`, the flag's name as key | build | both |
-| `--macro-core port\|real` (the Pants build only) | `:compiler-options {:macro-core :port\|:real}` | build | both |
+| `--macro-memory-limit N` | `:compiler-options {:macro-memory-limit N}` | build | both |
 | `--config KEY=EDN` | `:config {KEY EDN}` | build | both |
 | `--jobs N` | `:compile-threads N` | top level | both (the watch runs one slot) |
 | `--cache-dir DIR` | `:cache-root "ROOT"`, the store in `ROOT/cache` | top level | both |
@@ -329,10 +340,9 @@ conditional, and no discard that hides a duplicate key.
 | `--nrepl PORT` | `:nrepl {:port PORT}` | top level | `watch` |
 | `--no-nrepl` | `:nrepl false` | top level | `watch` |
 | `--reload-dependents` | `:devtools {:reload-strategy :full}` | build | `watch` |
-| `--compile`, `--reloadable`, `--watch` | the command: `compile`, `watch`, `release` | - | - |
 
 Keys light-cljs adds, because shadow-cljs has no word for them:
-`:compiler-options` `:cljs-warnings` and the five `:macro-*` limits, the
+`:compiler-options` `:cljs-warnings`, `:runtime-key` (light-cljs-1018) and the five `:macro-*` limits, the
 build's `:config`, and the top-level `:cache-retention` (light-cljs-409).
 They are listed under "Names for review".
 
@@ -340,7 +350,8 @@ They are listed under "Names for review".
 
 | Key | Value | Default |
 |---|---|---|
-| `:source-paths` | vector of directory strings | required |
+| `:source-paths` | vector of directory strings | required unless `:deps` is enabled (at top level, or on every build in both modes) |
+| `:deps` | `true`, `false`, or `{:aliases [:kw ...]}` | `false` (inactive; `deps.edn` is never read implicitly) |
 | `:builds` | map of build id to build configuration, at least one | required |
 | `:cache-root` | directory string | `".light-cljs"`; the store is `.light-cljs/cache`, today's default |
 | `:cache-blockers` | set of namespace symbols | `#{}` |
@@ -352,7 +363,17 @@ They are listed under "Names for review".
 
 - `:source-paths` is the search path of every build, as in shadow-cljs: a
   test build's namespaces sit in a path every build can resolve, and only
-  what an entry requires is read. `--source-root` replaces the list.
+  what an entry requires is read. `--source-paths` replaces the list.
+  Namespaces resolve `.lcljs` ahead of `.cljs` across all source paths, pairing
+  a runtime half with a sibling `.cljc` compile-time half loaded first when
+  present, or loading `.cljc` alone as the whole namespace (`.clj` files are
+  never read; see
+  [compiler.md](compiler.md#source-resolution-and-two-file-namespaces)).
+- `:deps` opts the project into `deps.edn` source dependency resolution at the
+  CLI boundary (`true`, `false`, or `{:aliases [:dev ...]}`). A nearby
+  `deps.edn` is never read unless `:deps` is enabled here, on the build, or via
+  `--deps` / `--deps-file` / `--deps-alias`. Resolved roots are merged after
+  `:source-paths` (deduplicating canonical paths). See "Source dependencies".
 - `:cache-root` is light-cljs's state directory, as `.shadow-cljs` is
   shadow-cljs's. The store under it is content-addressed by its keys
   ([compiler-cache.md](compiler-cache.md)), so every build and mode share
@@ -377,7 +398,7 @@ They are listed under "Names for review".
   process"). Once bound, `watch` writes the port to
   `<:cache-root>/http.port` and removes the file when it exits, as
   shadow-cljs writes `.shadow-cljs/http.port` (`cljs/devtools/server.clj:148`);
-  `cljs-repl` reads it. A flag-only `--watch` writes no such file.
+  `cljs-repl` reads it. A flag-only `watch --entry` writes no such file.
 - `:nrepl {:port N}` adds the separate nREPL listener of `--nrepl` and
   writes `.nrepl-port`; `false` turns nREPL off on the `:http` port too.
 
@@ -393,9 +414,13 @@ only in the file, the commands and messages.
 
 | Key | Value | Required |
 |---|---|---|
-| `:target` | `:esm` | yes |
+| `:target` | `:esm`, or a test target, `:node-test` or `:browser-test` ("Test builds") | yes |
 | `:output-dir` | directory string | yes |
-| `:modules` | `{ID {:entries [NS]}}`: one module, conventionally `:main`, with one namespace | yes |
+| `:modules` | one module, conventionally `:main`, with at least one root | yes for `:esm`; an error for a test target |
+| `:ns-regexp` | a JavaScript regular expression string selecting the test namespaces | no; test targets only, `"-test$"` by default |
+| `:autorun` | boolean: run the build in Node once it is written | no; `:node-test` only, `false` by default |
+| `:bundler` | keyword, currently `:esbuild`, selects the [browser bundler](cli.md#javascript-packages-and---esm) for dev packages and releases | optional for `:esm` and `:browser-test`. Omit for `:node-test`. By default no bundler runs |
+| `:deps` | `true`, `false`, or `{:aliases [:kw ...]}`: per-build or per-mode override of top-level `:deps` | no |
 | `:config` | map of keyword to EDN value | no |
 | `:compiler-options` | map, below | no |
 | `:closure-defines` | map of qualified symbol to boolean, number or string | no; release only |
@@ -403,15 +428,15 @@ only in the file, the commands and messages.
 | `:devtools` | `{:reload-strategy :full}` | no; `watch` only |
 | `:dev`, `:release` | a map of any of the keys above but `:dev` and `:release` | no |
 
-- **`:modules`** names the build's entry, the one shadow-cljs concept for
-  it. Its one module's `:entries` holds the namespace `--entry` takes. The
-  release output is what `--out-dir` writes: the startup chunk
-  `NAMESPACE.js`, whose default export is the entry value, one chunk per
-  loadable group and `chunks.json`; the module id appears in messages only.
-  A second module, a second entry, `:init-fn`, `:depends-on`, `:exports`
-  and `:prepend` are errors that point to code-splitting.md "Phase 4:
-  shaping and tooling", where named chunk groups (`--chunk NAME:ns,ns`)
-  become further `:modules` with `:entries` and `:depends-on`.
+- **`:modules`** holds one module. For example,
+  `{:main {:entries [app.setup] :init-fn app.main/init :exports {add app.api/add}}}`.
+  Each field is optional. The initializer and exported Vars include their
+  namespaces automatically. Use qualified symbols for the bindings and
+  JavaScript identifiers (symbols or keywords) for public names, including
+  `default`. The first entry, otherwise the initializer namespace, otherwise
+  the first export's namespace names the startup file. See [module startup](module-startup.md).
+  Release writes that file, lazy chunks and `chunks.json`. Dev writes
+  `index.js` plus `index.mjs` when the module has exports.
 - **`:output-dir`** is shared by both modes unless a mode map overrides
   it, as in shadow-cljs. Each mode writes its own files and leaves others
   alone (the dev build's `manifest.json` and units beside release's
@@ -431,7 +456,10 @@ only in the file, the commands and messages.
   the goog-define's own type decides, and a define naming no `goog-define`
   fails the build with the flag's message.
 - **`:build-options`**: `:cache-level :off` is `--no-cache`; shadow-cljs's
-  `:jars` is an error, since there are no jars.
+  `:jars` is an error because the compiler sees ordinary source roots (Maven
+  JARs are extracted into cached source roots at the CLI boundary before
+  analysis, so `:cache-level :all` caches their namespaces alongside project
+  sources).
 
 ### Compiler options
 
@@ -439,16 +467,16 @@ only in the file, the commands and messages.
 |---|---|---|
 | `:optimizations` | `:none`, `:prepare` or `:advanced` | `:advanced` in release, as shadow-cljs's; dev builds run at none semantics |
 | `:pseudo-names` | boolean | `false` |
-| `:elide-asserts` | boolean | `false` |
+| `:runtime-key` | nonempty string: derives the release output's runtime key from it as well ("As built (light-cljs-1018)") | unset |
+| `:elide-asserts` | boolean: omit every `assert` and `fn` `:pre`/`:post` check | `true` in release, as shadow-cljs's release mode; `false` in dev. `false` in release keeps asserts |
+| `:load-tests` | boolean: `false` makes every `cljs.test/deftest` expand to `nil`, as upstream's `:load-tests` does, so tests written next to application code define nothing | `false` in release, as shadow-cljs's release mode; `true` in dev. `true` in release keeps tests |
 | `:checked-arrays` | `:warn` or `:error`; implies `:cljs-warnings`, as the flags do | unset |
 | `:cljs-warnings` | boolean: undeclared Vars and conflicting arities are warnings, not errors | `false` in release, implied in dev |
 | `:closure-defines` | as the build key | `{}` |
-| `:macro-expansions` | positive integer | 1024 |
-| `:macro-nodes` | positive integer | 100000 |
-| `:macro-timeout-ms` | positive integer | 10000 |
-| `:macro-memory-limit` | positive integer, bytes; one budget for all isolates under `:compile-threads` (compiler-concurrency.md, "Memory is one budget"); with native macros, the shared runtime's accounted managed-heap cap, not an RSS cap (native-macros.md, "Memory limit") | 67108864 |
-| `:macro-poll-budget` | positive integer | 1000000 |
-| `:macro-core` | `:port` or `:real`: the `cljs.core` the Pants build's macros run on, the hand-written port or the real runtime booted once per compilation (real-core-design.md, section 5); an error on every other build | `:port` |
+| `:macro-memory-limit` | positive integer in bytes for macro heaps and backing stores. Allow at least 16 MiB for V8 startup. Custom compiler data readers run in an isolate of their own, which may use up to this limit again. | 67108864 |
+
+`:macro-memory-limit` is the only macro limit a build can set. A build has no deadline and no cap on macro expansions or the forms they generate; the fixed nesting depth limits remain. The keys `:macro-expansions`, `:macro-nodes`, `:macro-timeout-ms` and `:macro-poll-budget` were removed, and a file that sets one is an error that says to remove the key. The same memory rules apply with `:compile-threads` and `--jobs`.
+[Parallel compilation](compiler-concurrency.md#parallel-compilation)
 
 Shadow-cljs's other compiler options (`:infer-externs`, `:externs`,
 `:output-feature-set`, `:output-wrapper`, `:source-map`, `:warnings`,
@@ -463,12 +491,37 @@ yet).
 dropped, as shadow-cljs's `config-merge` does; both are validated whenever
 the file is read. A key applies in the modes the table gives. A key that
 reaches a mode that does not use it is ignored where shadow-cljs ignores it
-(`:optimizations` and `:pseudo-names` in dev, `:devtools` in `compile` and
+(`:optimizations`, `:pseudo-names` and `:runtime-key` in dev, `:devtools` in `compile` and
 `release`) and an error where shadow-cljs would apply it but light-cljs
 cannot (`:closure-defines` and `:checked-arrays` in dev, a permanent
 deviation, see "Deviations").
 Dev mode means the same for `compile` and `watch`: the settings both
 commands' flags accept.
+
+Release mode elides asserts by default, as shadow-cljs's release mode does
+(light-cljs-999): `:elide-asserts` defaults to true there, so every
+`assert` and `fn` `:pre`/`:post` check is omitted, which is about 1.4 KB
+after gzip in the re-frame examples (benchmarks/re-frame-vs-shadow.md).
+`:compiler-options {:elide-asserts false}`, shadow-cljs's name, in the
+build, its `:release` map, `LIGHT_CLJS` or a `--config-merge` keeps them.
+Dev builds and flag-defined `compile` (at every `--optimize` level) keep
+asserts unless `--elide-asserts` or `:elide-asserts true` says otherwise.
+
+Release mode also omits tests by default, as shadow-cljs's release mode
+does (light-cljs-1162): `:load-tests` defaults to false there, so every
+`cljs.test/deftest` expands to `nil` and a test written next to the code it
+tests adds nothing to the release output. `:compiler-options {:load-tests
+true}` or `--load-tests` keeps them; `{:load-tests false}` or
+`--no-load-tests` omits them from a dev build too, and the flag after the
+command wins over the file. Dev builds and flag-defined `compile`/`watch`
+load tests unless `{:load-tests false}` or `--no-load-tests`
+says otherwise. The setting reaches `deftest` as the configuration key
+`:light-cljs/load-tests`, which `light.build/config` answers: it is set to
+`false` when tests are omitted, and to the option's value when a flag or
+the file gives `:load-tests` over a `:config` or `--config` that names the
+key itself; otherwise it is left unset, so a build that loads tests keeps
+the configuration, and the cache keys, of one that never names the option.
+Release's default omits tests whatever `:config` says.
 
 ### Not in the file
 
@@ -476,7 +529,7 @@ commands' flags accept.
 |---|---|
 | `--stats`, `--stats-file`, `--size-report` | They report on one run and change no output |
 | `--source-map`, `--source-map-inline`, `--source-map-include-sources`, `--esm` | Builds from the file write directories, which refuse source maps and imply ES modules; a key arrives with chunk source maps |
-| `--parse`, `--analyze`, `--text`, FILE, `--eval`, `--repl` | Not builds |
+| `debug lex|parse|analyze|compile`, `-e`/`-m`/`FILE`/`-`, `repl` | Not builds |
 
 ### A full illustration
 
@@ -493,7 +546,7 @@ A project with a page, a web worker and a test runner:
    :output-dir "out/app"
    :modules {:main {:entries [app.main]}}
    :config {:app/api-origin "https://api.example.org"}
-   :compiler-options {:macro-timeout-ms 30000}
+   :compiler-options {:macro-memory-limit 134217728}
    :devtools {:reload-strategy :full}
    :dev {:config {:app/api-origin "http://127.0.0.1:8080"}}
    :release {:closure-defines {app.config/DEBUG false
@@ -574,14 +627,14 @@ From lowest to highest, each layer deep-merged over the ones before:
 
 Layers 2-5 merge with shadow-cljs's `deep-merge`: maps by key, vectors
 concatenated keeping distinct elements, sets unioned, anything else
-replaced. The result is then validated, so a merge that adds a second
-`:entries` namespace is an error like any other. Flags then set their one
-setting each:
+replaced. The result is validated before applying individual flags.
 
 | Flag | Effect |
 |---|---|
-| Scalar flags (`--entry`, `--out-dir`, `--optimize`, `--jobs`, `--cache-retention`, `--poll-ms`, `--serve`, the macro limits, ...) | Replace the value |
-| `--source-root` (repeated) | The list replaces `:source-paths` |
+| Repeated `--entry` or `--export` | Replace the corresponding list or map |
+| Scalar flags (`--init-fn`, `--out-dir`, `--optimize`, `--jobs`, `--cache-retention`, `--poll-ms`, `--serve`, the macro limits, ...) | Replace the value |
+| `--source-paths` (repeated) | The list replaces `:source-paths` |
+| `--deps`, `--deps-file PATH`, `--deps-alias ALIAS`, `--no-deps` | Override `:deps` activation (`--no-deps` disables `:deps`; `--deps-file` selects an explicit manifest; `--deps-alias` implies `--deps` and replaces configured `:aliases`) |
 | `--config K=V`, `--define NS/NAME=V` | Set that key; the flag naming one key twice is still an error |
 | `--cache-dir DIR` | Names the store, and turns the cache on over `:cache-level :off`; `--no-cache` turns it off |
 | `--cache-blocker NS` | Unioned with the file's blockers |
@@ -591,7 +644,7 @@ blocker declares impure macros and dropping it could reuse a stale
 artifact. Shadow-cljs's set union already behaves so.
 
 **Exclusions are checked after merging**, with both origins in the
-message: `release app --serve 0` fails as `--compile --serve` does today,
+message: `release app --serve 0` fails as `release --entry ... --serve 0` does,
 and `:devtools` outside a build fails at its line. Two flags that exclude
 each other (`--no-cache --cache-dir`) still do; a flag and a file value
 never conflict, since the flag wins.
@@ -608,12 +661,12 @@ for any flag-only build:
 | Setting | Where it enters | Key component |
 |---|---|---|
 | `:config` | `BuildConfiguration`, `MacroHost::set_build_configuration` | Config: the SHA-256 of the whole map's canonical text, in every namespace's front-end key and the `:config` broad view |
+| `:load-tests` | `BuildConfiguration`, key `:light-cljs/load-tests` when `false` | Config, as `:config` |
 | `:elide-asserts`, `:cljs-warnings`, `:checked-arrays`, dev mode's warning mode | `AnalysisOptions`, `MacroHost::set_assertions` | Options |
-| `:macro-expansions`, `:macro-nodes`, `:macro-memory-limit` | `MacroLimits`, `EvaluatorOptions` | Options (the logical limits and the memory limit) |
-| `:macro-timeout-ms`, `:macro-poll-budget` | `EvaluatorOptions` | None, as for the flags: they stop work, which is never stored |
-| `:macro-core` | `EvaluatorOptions::macro_core` | Compiler: `:real` adds to the Pants build's compiler identity; `:port`'s is unchanged |
+| `:macro-memory-limit` | `EvaluatorOptions` | Options (the memory limit) |
 | `:source-paths` | `FileSourceProvider` roots | Resolution: every candidate path and the file found |
-| `:optimizations`, `:closure-defines`, `:pseudo-names`, `:output-dir`, `:modules` | `ApplicationOptions`, `OutputLayout`, the entry | Emission key only (recorded as zeros today; compiler-cache "As built (light-cljs-324)"); the entry is the build's root, not a key |
+| `:deps` (`deps.edn`) | Resolved at the CLI boundary into ordinary `FileSourceProvider` roots | Resolution: only the resulting source roots enter compiler namespace keys; `deps.edn` itself never enters the compiler cache key (resolution graphs are cached separately under `LIGHT_CLJS_DEPS_CACHE`) |
+| `:optimizations`, `:closure-defines`, `:pseudo-names`, `:runtime-key`, `:output-dir`, `:modules` | `ApplicationOptions`, `OutputLayout`, the entry | Emission key only (recorded as zeros today; compiler-cache "As built (light-cljs-324)"); the entry is the build's root, not a key |
 | `:cache-root`, `:cache-blockers`, `:cache-level` | `CacheOptions`, the policy evaluator | Policy: what may read or write, never a key |
 | `:cache-retention` | `CacheOptions::retention`, `Store::trim` | None: what the store keeps after a build, never a key |
 | `:compile-threads` | `scheduler::Slots` | None: output does not depend on it |
@@ -699,10 +752,11 @@ that run.
 | Case | Message |
 |---|---|
 | Unknown key, close to a valid one | `light-cljs.edn:8:4: unknown key :output-path in build :app; did you mean :output-dir?` |
-| A shadow-cljs key with no equivalent | `light-cljs.edn:1:2: :dependencies: light-cljs resolves no dependencies; put library sources in :source-paths, and let the host or a bundler supply JavaScript packages` |
+| A shadow-cljs key with no equivalent | `light-cljs.edn:1:2: :dependencies: light-cljs uses deps.edn with :deps true instead of Leiningen :dependencies; put library sources in deps.edn or :source-paths, and let the host or a bundler supply JavaScript packages` |
 | `:dev-http`, `:asset-path`, `:js-options`, `:build-hooks` | the reason from "Deviations", and what to use instead |
-| `:target :browser` | `light-cljs.edn:7:12: :target of build :app must be :esm: light-cljs writes ES modules, which run in browsers, Node and bundlers` |
-| A second module or entry, `:init-fn`, `:depends-on` | `light-cljs.edn:9:13: build :app has two modules; chunks are inferred from light.lazy/loadable sites (docs/code-splitting.md), and named chunks arrive with its Phase 4` |
+| `:target :browser` | `light-cljs.edn:7:12: :target of build :app must be :esm, :node-test or :browser-test: light-cljs writes ES modules, which run in browsers, Node and bundlers` |
+| `:modules` in a test build, `:autorun` in a `:browser-test` build, `:ns-regexp` or `:autorun` in an `:esm` build | `light-cljs compile test: build :test is a :node-test build, whose entry is the cljs.test runner light-cljs generates; delete its :modules`, and the like, when the command runs the build |
+| A second module or `:depends-on` | `light-cljs.edn:9:13: build :app has two modules; chunks are inferred from light.lazy/loadable sites (docs/code-splitting.md), and named chunks arrive with its Phase 4` |
 | A key in the wrong place | `light-cljs.edn:12:4: :http in build :app is a top-level key, as in shadow-cljs` |
 | A dev-only or release-only key reaching the other mode, where it is an error | `light-cljs.edn:13:10: :closure-defines of build :app applies in dev mode, whose dev build takes no defines; write it under :release` |
 | A bad value | `light-cljs.edn:11:41: :optimizations of build :app must be :none, :prepare or :advanced, got :simple` |
@@ -753,7 +807,7 @@ named, stopping at the first failure with a nonzero status.
   bound to the first build named. `(light.dev/repl :worker)` rebinds a
   session, as shadow-cljs's `(shadow.cljs.devtools.api/repl :worker)` does,
   and `light.dev/runtimes` lists each runtime with its build. A REPL
-  request goes to its session's build's thread. `--repl --connect` sessions
+  request goes to its session's build's thread. `cljs-repl --connect` sessions
   behave the same.
 - **Failures stay in their build.** A compile error in one build is that
   build's overlay and stderr; the other keeps stepping.
@@ -765,7 +819,7 @@ gives the builds' `BuildId`s the same order). `DevServer::mounts()` and
 `mount(id)` hand out a `DevMount` per build, which a build's thread keeps to
 `publish`, `invoke` and `serve_repl` on its own mount; `DevServer`'s methods of
 the same names act on the first mount. `DevServer::start`, which the
-flag-only `--watch` still calls, is one unnamed mount at `/` alone, so its
+flag-only `watch --entry` still calls, is one unnamed mount at `/` alone, so its
 responses are unchanged. Choices the design left open:
 
 - A mount's name is one URL path segment (the build id without its colon);
@@ -799,11 +853,18 @@ merged settings with the new ones:
 - **Changed** for a build: that build restarts in the same process, ending
   its session and starting from the cache as at startup; connected pages
   reconnect to the new session.
-- **Top-level `:source-paths`, `:cache-root`, `:cache-blockers` or
+- **Top-level `:source-paths`, `:deps`, `:cache-root`, `:cache-blockers` or
   `:compile-threads` changed**: every build restarts. **`:http`, `:nrepl`
   or `:fs-watch` changed**: reported once, `light-cljs: :http changed in
   light-cljs.edn; restart the watch to apply it`, since the running server
   holds connections, as shadow-cljs's server does.
+- **Active `deps.edn` manifests changed**: when `:deps` (or `--deps*`) is
+  active, `watch` also polls the root `deps.edn`, transitive `:local/root`
+  manifests, absent default roots, and declared symlink targets. Edits
+  refresh resolved source roots and restart affected builds from cache; if a
+  transient edit breaks resolution, the error is reported to stderr and the
+  overlay and the watch automatically recovers once the manifest or missing
+  root is fixed.
 
 ## Migration
 
@@ -818,7 +879,7 @@ merged settings with the new ones:
   example
 
   ```sh
-  light-cljs --watch --entry app.main --source-root examples/dev \
+  light-cljs watch --init-fn app.main/start --source-paths examples/dev \
     --out-dir /tmp/light-dev --serve 9630 --nrepl 0
   ```
 
@@ -840,6 +901,130 @@ merged settings with the new ones:
   `light-cljs.edn` from Penpot's `:main` build, keeping its `#shadow/env`
   forms as `#light-cljs/env`), following AGENTS.md: babashka, not Python.
 
+## Test builds
+
+A build whose `:target` is `:node-test` or `:browser-test` runs `cljs.test`
+suites outside the embedded V8 heap of `light-cljs test`, which has no
+timers, DOM or Node APIs (light-cljs-1164). The names are shadow-cljs's
+targets and keys; the deviations table lists where they differ.
+
+```clojure
+{:source-paths ["src" "test"]
+ :builds
+ {:node-test    {:target :node-test :output-dir "out/node-test" :autorun true}
+  :browser-test {:target :browser-test :output-dir "out/browser-test"}}}
+```
+
+- **Discovery.** The build's test namespaces are the namespaces of the
+  `.lcljs`, `.cljs` and `.cljc` files under `:source-paths` whose name the
+  JavaScript regular expression `:ns-regexp` finds a match in, `"-test$"` by
+  default, as `light-cljs test` discovers them (docs/cli.md). No match is an
+  error.
+- **The runner.** The build's entry is a runner namespace,
+  `light-cljs.test-runner`, that light-cljs writes, with
+  `light-cljs.test-console` (which calls `enable-console-print!`), under
+  `<:cache-root>/test-runner/<build id>/`, one more source root of the
+  build. It requires the test namespaces and runs them with
+  `cljs.test/run-tests`; its `:end-run-tests` report sets
+  `globalThis.lightCljsTestResult` to the run's `test`, `pass`, `fail` and
+  `error` counts after the default reporter prints the summary. A test
+  build takes no `:modules` and no `--entry`.
+- **`:node-test`.** The runner runs the tests when it loads and sets
+  `process.exitCode = 1` when a test failed or threw, so `node FILE` exits
+  nonzero; Node waits for timers, so `async` tests with `js/setTimeout`
+  finish first. FILE is `<:output-dir>/index.js` for `compile` (a dev build,
+  which imports the generated `packages.mjs` first when present) and `<:output-dir>/light-cljs.test-runner.js`
+  for `release` (an ES module, which Node runs as one from version 22.12,
+  which detects module syntax in a `.js` file). A run that ends before
+  `cljs.test` reports its end, as when an `async` test never calls `done`,
+  also exits nonzero. With `:autorun true`, `compile` and
+  `release` run `node FILE` once the build is written and fail with
+  `light-cljs compile ID: tests failed` when it exits nonzero, and `watch`
+  runs it after its startup build and after each step that compiles,
+  printing `[:ID] tests passed` or `[:ID] tests failed`; the build waits for
+  Node to exit before its next step, so a suite that leaves a server or an
+  interval open holds it.
+- **`:browser-test`.** The runner runs the tests when the page loads, and
+  again from its `^:dev/after-load` function after every reload the dev
+  client applies: a saved test, the code it tests, or the runner itself.
+  Its report goes to the console, which the dev server's built-in page
+  shows, and the page's title says `PASS` or `FAIL` with the counts.
+  `light-cljs watch ID` serves it; open the printed URL.
+- **New and removed tests in `watch`.** Each step that sees a source change
+  discovers the test namespaces again and rewrites the runner when they
+  changed; the next poll recompiles it, which loads a new test namespace.
+- **`:load-tests`** is `true` for a test build in both modes, so its release
+  build keeps its `deftest`s; `{:load-tests false}` still omits them.
+
+```sh
+light-cljs compile node-test    # dev build, then node out/node-test/index.js
+light-cljs release node-test    # :advanced build, then node runs it
+light-cljs watch node-test      # rebuilt on save, the tests run again
+light-cljs watch browser-test   # open http://127.0.0.1:9630/
+```
+
+examples/testing is this file with a suite whose asynchronous test waits
+on `js/setTimeout`; `tests/config_file/test_builds.rs` and
+`tests/dev_watch.rs` run it.
+
+## Source dependencies (`:deps` and `deps.edn`)
+
+`light-cljs.edn` owns build definitions and project `:source-paths`, while
+`deps.edn` owns shared library `:paths` and `:deps` (`:local/root`, pinned
+`:git/url` + `:git/sha` with optional `:git/tag` and `:deps/root`, and exact
+`:mvn/version` releases from Maven Central and Clojars). Existing projects
+never opt into dependency resolution implicitly just because a JVM `deps.edn`
+sits next to `light-cljs.edn`.
+
+Enable `:deps` at the top level or per build (including inside `:dev`,
+`:release`, `LIGHT_CLJS`, or `--config-merge`):
+
+```clojure
+{:deps true
+ :builds
+ {:app
+  {:target :esm
+   :output-dir "out/release"
+   :modules {:main {:init-fn app.main/start}}
+   :dev {:output-dir "out/dev"
+         :deps {:aliases [:dev]}}}}}
+```
+
+- When `:deps` is enabled at the top level (or on every build in both modes),
+  `:source-paths` may be omitted and `deps.edn`'s `:paths` (defaulting to
+  `["src"]`) supply the project roots.
+- `:deps {:aliases [:dev]}` activates `deps.edn` and applies the listed root
+  aliases in order (`:extra-paths`, `:extra-deps`, and `:override-deps` only).
+  Inactive JVM aliases and unrelated top-level keys in `deps.edn` are ignored.
+- Resolved dependency roots are merged after `:source-paths` (deduplicating
+  canonical paths). Across all roots, `.lcljs` still supersedes `.cljs`
+  regardless of root order, paired `.cljc` loads first, and duplicate winning
+  files remain errors ([compiler.md](compiler.md#source-resolution-and-two-file-namespaces)).
+- CLI flags override the file per run: `--no-deps` disables `:deps`,
+  `--deps-file PATH` points to another manifest, and repeatable
+  `--deps-alias ALIAS` implies `--deps` and replaces configured `:aliases`.
+- `light-cljs release app --print-config` prints the merged `:deps` setting
+  with its origin, and `light-cljs deps [ID] [--mode dev|release]` inspects
+  the resolved dependency tree, overrides, exclusions, skipped platform
+  coordinates, and effective source roots without compiling:
+
+```sh
+light-cljs compile app --print-config
+# ;; build :app, dev mode, from /.../app/light-cljs.edn
+# {:deps {:aliases [:dev]}                             ; light-cljs.edn:6:29 (:dev)
+#  :cache-root ".light-cljs"                           ; default
+#  ...
+
+light-cljs deps app --mode release
+light-cljs deps app --deps-alias dev
+```
+
+See [cli.md](cli.md#source-dependencies-depsedn-and-light-cljs-deps) for
+manifest rules, caches, and offline use, and
+[porting.md](porting.md#8-publishing-consuming-and-patching-source-libraries)
+for publishing libraries and building Clojars-backed `.lcljs` compatibility
+libraries.
+
 ## Example: examples/features
 
 `examples/features/light-cljs.edn`, the code-splitting application
@@ -857,14 +1042,14 @@ merged settings with the new ones:
  {:features
   {:target :esm
    :output-dir "out/release"
-   :modules {:main {:entries [app.main]}}
+   :modules {:main {:exports {start app.main/start}}}
    :dev {:output-dir "out/dev"}}}}
 ```
 
 `light-cljs release features --optimize none` compiles it at `none` into
-the same directory. The release output is what `--compile --optimize
-advanced --entry app.main --source-root examples/features --out-dir
-examples/features/out/release` writes today, byte for byte;
+the same directory. The release output is what `release --export start=app.main/start
+--source-paths examples/features --out-dir examples/features/out/release`
+writes, byte for byte;
 `examples/features/out/` joins `.gitignore` with the file. `index.html`
 stays where it is; as its own comment says, it is served beside the
 chunks, now those in `out/release`.
@@ -1001,7 +1186,8 @@ Names are decisions for review; the structure is a sketch.
   #{}` at both levels, `:compile-threads 1`, `:http {:port 9630 :host
   "127.0.0.1"}`, `:fs-watch {:loop-wait 100}`, `:optimizations :advanced`
   in release and `:none` in dev (which runs at none semantics),
-  `:pseudo-names` and `:elide-asserts` false, `:cljs-warnings` false in
+  `:pseudo-names` false, `:elide-asserts` true in release (as shadow-cljs's
+  release mode elides asserts) and false in dev, `:cljs-warnings` false in
   release and true in dev (which implies it), the five macro limits from
   `MacroLimits::default()` and `EvaluatorOptions::default()`, and
   `:cache-level :all`. `:http :strict`, `:nrepl`, `:fs-watch :impl`,
@@ -1031,13 +1217,12 @@ Names are decisions for review; the structure is a sketch.
   form is not a map. Inside it, a top-level key says it is one ("is a
   top-level key"), and messages name "the merged build".
 - **Checks after merging at read**: each build's own map with each mode
-  map over it, after `LIGHT_CLJS`, must hold one module of one `:entries`
-  namespace, whichever build and mode a command runs (an unset
+  map over it, after `LIGHT_CLJS`, must hold one module with at least one root, whichever build and mode a command runs (an unset
   variable's nil is not counted; `settings` reports it in the mode that
   reads it).
 - **Checks after merging**, in `settings`: in dev mode, a merge's
   `:closure-defines` (at either level) or `:checked-arrays`, at its key; a
-  second module or `:entries` namespace, at the second; a nil from an
+  second module, at the second; a nil from an
   unset variable without a default where a value is required, at the tag:
   `:source-paths`, `:target`, `:output-dir` or `:modules` themselves, a
   source path, a cache blocker, a module, its `:entries` or its entry, a
@@ -1070,7 +1255,7 @@ Names are decisions for review; the structure is a sketch.
   build's `ConfigFile::settings` is computed, `ConfigFile::check_outputs`
   compares them, and every build is translated, all before anything compiles.
   When a flag replaces an output directory, the source roots or the cache
-  store (`--out-dir`, `--source-root`, `--cache-dir`, `--no-cache`), the
+  store (`--out-dir`, `--source-paths`, `--cache-dir`, `--no-cache`), the
   builds' settings come from `ConfigFile::settings_before_flags`, which skips
   the output comparison, and the command compares the directories each build
   will use instead: its output directory against the other builds' (as the
@@ -1079,20 +1264,20 @@ Names are decisions for review; the structure is a sketch.
   :app and :other both write out/app in release mode (:other's from
   --out-dir, :app's from light-cljs.edn:7:21)`; `build :app writes out/app in
   release mode (light-cljs.edn:7:21), the source path "out/app"
-  (--source-root); give it a directory of its own`). So a flag can move a
+  (--source-paths); give it a directory of its own`). So a flag can move a
   build out of a conflict a merge made, and cannot move it into one.
   Without such a flag, `settings` checks as light-cljs-399 built it.
   The builds then run in the order named; a repeated id is built once. A
   failure stops the command with status 1, so a later build's directory is
   never created.
 - **Translation** (layer 6) builds a `NamespaceFlags` and a `CompileFlags`
-  per build, the structures `--compile --entry` fills (its argument loop is
-  now `NamespaceFlags::accept` and `CompileFlags::accept`, then
-  `build_namespace`, so a flag-only build runs the same code). The flags after
+  per build, the structures `compile --entry` / `release --entry` fill (the
+  shared `NamespaceFlags::accept` and `CompileFlags::accept`, then
+  `build_namespace`, so a flag-defined build runs the same code). The flags after
   the ids are read once with those two parsers into a separate pair, and each
   build's values are taken from them where given, else from the settings:
   - Paths go through `ConfigFile::resolve`, the project directory joined with
-    the path and normalized by name: source paths, `--source-root`,
+    the path and normalized by name: source paths, `--source-paths`,
     `:output-dir`, `--out-dir`, `--cache-dir`, `--stats-file` and the store
     `<:cache-root>/cache`. So a command from a subdirectory gets the same
     roots and keys; a flag-only build still spells them as typed.
@@ -1103,7 +1288,7 @@ Names are decisions for review; the structure is a sketch.
     NS/NAME=TEXT`, a string by its characters; a `--define` of the same name
     replaces it, and two `--define`s of one name are an error (`--define
     app.other/label=b: the define app.other/label is given twice`; a
-    flag-only `--compile` still lets the last one win). `:cljs-warnings` and `:checked-arrays` set the analysis
+    flag-defined `compile`/`release` still lets the last one win). `:cljs-warnings` and `:checked-arrays` set the analysis
     options as `--warnings` and `--checked-arrays-*` do, and those flags after
     the ids win.
   - `:config` goes through `BuildConfiguration::insert`, then each `--config`
@@ -1117,22 +1302,21 @@ Names are decisions for review; the structure is a sketch.
     off, else the store is `<:cache-root>/cache`. Blockers are the build's
     (the top level's already unioned in) followed by each `--cache-blocker`
     not among them.
-- **Flags after the ids.** `compile` takes what `--compile --reloadable` takes
-  plus `--warnings` (which dev mode implies); `release` takes what
-  `--compile` takes plus `--warnings`, `--checked-arrays-warn` and
+- **Flags after the ids.** `compile` takes dev-build flags (`compile --entry ... --out-dir`)
+  plus `--warnings` (which dev mode implies); `release` takes release-build
+  flags plus `--warnings`, `--checked-arrays-warn` and
   `--checked-arrays-error`; both take `--config-merge DATA`. Refused, each
   with the flag (and its value) in the message's prefix:
   `--esm` and the source map flags (`light-cljs release app --esm: release
   writes a chunked build into :output-dir, as --out-dir does: ES modules
   without source maps; it takes no --esm`; `compile` says it writes the dev
-  build, as `--reloadable` does, with a source map per namespace);
-  `--watch`'s flags (`light-cljs release app --serve 0: --serve is a flag of
+  build into `:output-dir` with a source map per namespace);
+  watch-only flags (`light-cljs release app --serve 0: --serve is a flag of
   light-cljs watch, which serves and watches the build; release builds
-  once`, where `--compile --serve` prints the usage text); `--reloadable`
-  (the command chooses the build); in `compile`, `--optimize`,
-  `--size-report`, `--pseudo-names`, `--define` and the checked-arrays flags
-  (`--optimize applies to release builds; compile writes the dev build at
-  none semantics, as --compile --reloadable does`), since dev builds take no
+  once`); `--reloadable` (the command chooses the build); in `compile`,
+  `--optimize`, `--size-report`, `--pseudo-names`, `--define` and the
+  checked-arrays flags (`--optimize applies to release builds; compile writes
+  the dev build at none semantics`), since config-file dev builds take no
   checked arrays (the user's decision); `--entry` and `--out-dir` with more
   than one id; and anything else (`--frobnicate is not a flag of release;
   see light-cljs --help`). `--no-cache --cache-dir` is refused as before.
@@ -1148,7 +1332,7 @@ Names are decisions for review; the structure is a sketch.
   PATH` and `[:app] Build completed.`: `light-cljs - config: PATH` once,
   then `[:ID] Compiling ...` and `[:ID] Build completed in N ms: DIR` per
   build, DIR the absolute output directory. `--stats`, `--size-report` and
-  warnings print between them as for `--compile`.
+  warnings print between them as for `compile --entry` / `release --entry`.
 - **Flag-only commands** run no new code before their own: the dispatch
   looks at the first argument only. Their output, messages, status, written
   files and cache keys are unchanged, but for `USAGE`, which now lists the
@@ -1161,9 +1345,9 @@ Names are decisions for review; the structure is a sketch.
 
 - **Every row.** `tests/config_file/equivalence.rs` writes a `light-cljs.edn`
   over a copy of `tests/fixtures/build-configuration/commands` per case and
-  runs `ID --stats` and the equivalent flags, `--compile --reloadable` for
-  `compile` and `--compile --optimize advanced` for `release`, with the
-  project directory joined to every path (`--source-root`, `--out-dir`,
+  runs `ID --stats` and the equivalent flag-defined build (`compile --entry ...
+  --out-dir` for `compile`, `release --entry ... --out-dir` for `release`),
+  with the project directory joined to every path (`--source-paths`, `--out-dir`,
   `--cache-dir <project>/.light-cljs/cache`). Each pair runs in both orders,
   each order from an empty store. All four runs write the same bytes into
   `out/app`, and the second of each order has `cache.misses 0` and
@@ -1180,8 +1364,8 @@ Names are decisions for review; the structure is a sketch.
   `:closure-defines` under `:release` and under its `:compiler-options`, as
   `--define`; `:pseudo-names`; `:checked-arrays` `:warn` and `:error`; and
   `:cljs-warnings`, as `--warnings` on a namespace that fails without it.
-  `--warnings` and the checked-arrays flags go before `--compile`, where the
-  flag CLI takes them.
+  `--warnings` and the checked-arrays flags are passed as ordinary flags on
+  `compile --entry` and `release --entry`.
 - **Two roots that both hold a required namespace** are `ambiguous
   namespace app.main: ROOT/alt/app/main.cljs, ROOT/src/app/main.cljs`, from
   the file as from the flags; the order of `:source-paths` does not pick
@@ -1207,7 +1391,7 @@ Names are decisions for review; the structure is a sketch.
   files in the new directory).
 - **The exit criterion is met.** In a copy of examples/features, `light-cljs
   release features --stats` and `light-cljs --compile --optimize advanced
-  --entry app.main --source-root . --out-dir out/release --stats`, run in
+  --entry app.main --source-paths . --out-dir out/release --stats`, run in
   the same directory with the default `.light-cljs/cache`, write the same
   five files byte for byte (`app.editor+app.reports.js`, `app.editor.js`,
   `app.main.js`, `app.reports.js`, `chunks.json`) in either order; the first
@@ -1240,7 +1424,7 @@ Names are decisions for review; the structure is a sketch.
   over "out/app" at light-cljs.edn:7:21`, `--cache-blocker app.util, added
   to #{app.macros} at light-cljs.edn:4:18`, or the flag alone over nothing.
   `config_cli::apply_flags` maps the flags as `translate` applies them;
-  `translate` is unchanged. The flags: `--source-root` (the list), `--entry`
+  `translate` is unchanged. The flags: `--source-paths` (the list), `--entry`
   (the file's module id kept), `--out-dir`, `--optimize`, `--pseudo-names`,
   `--define` (a boolean or decimal number as itself, anything else a string,
   each giving `--define` its text back), `--warnings`, the checked-arrays
@@ -1310,16 +1494,14 @@ Names are decisions for review; the structure is a sketch.
   `--jobs` and `--stats-file` (`--jobs is not a flag of watch; see
   light-cljs --help`), plus `--serve`, `--serve-host`, `--nrepl`,
   `--no-nrepl`, `--poll-ms` and `--reload-dependents`, read with
-  `--watch`'s own messages (`dev_watch::port_value`, `poll_value`). The
+  `watch`'s own messages (`dev_watch::port_value`, `poll_value`). The
   release-only flags are refused as `compile` refuses them (`--optimize
-  applies to release builds; watch writes the dev build at none semantics, as
-  --watch does`), and so are `--esm`, the source map flags and
-  `--reloadable`. `compile` and `release` refuse `--no-nrepl` with the other
-  watch flags.
+  applies to release builds; watch writes the dev build at none semantics`),
+  and so are `--esm`, the source map flags and `--reloadable`. `compile` and
+  `release` refuse `--no-nrepl` with the other watch flags.
 - **Translation.** `config_cli::watch_options` builds the watch's `Options`
-  (now `pub(crate)` in `src/dev_watch.rs`, whose `run` parses the flags and
-  calls `dev_watch::watch(options)`) from what `translate` makes of the build
-  for `--compile --reloadable` (entry, roots, output directory, `:config`,
+  (now `pub(crate)` in `src/dev_watch.rs`) from what `translate` makes of a
+  dev build (entry, roots, output directory, `:config`,
   `:elide-asserts`, macro limits, cache store and blockers, with the flags
   already over them) and the watch's settings: `:http :port` (default 9630)
   as `--serve`, `:http :host` as `--serve-host`, `:fs-watch :loop-wait` as
@@ -1670,11 +1852,11 @@ Checked by a Node driver, not in a browser.
   whose connection is refused are all `light-cljs cljs-repl app: no watch
   is running for /work/site/light-cljs.edn; start one with light-cljs watch
   app`, the id without its colon. Any other failure to open the session is
-  `--repl --connect`'s message under the command's words. The host is
+  `cljs-repl --connect`'s message under the command's words. The host is
   127.0.0.1, as designed, whatever `:http :host` says: a watch bound to
-  another interface alone is reachable with `--repl --connect HOST:PORT`.
+  another interface alone is reachable with `cljs-repl --connect HOST:PORT`.
 - **Binding.** The client opens a session on `/repl` (the first build's
-  endpoint, as `--repl --connect` does; the session is the server's and
+  endpoint, as `cljs-repl --connect` does; the session is the server's and
   goes to the build it is bound to, light-cljs-407) and posts
   `(light.dev/repl :ID)` before reading stdin, printing nothing for it; its
   error is the command's, the server's own text: `light-cljs cljs-repl test:
@@ -1840,6 +2022,47 @@ startup, an edit to 2 restarts the build and trims to two, and
 `--cache-retention 4` over `:cache-retention 1` keeps four at startup and
 after a reread that changes the key and restarts the build).
 
+### As built (light-cljs-1018): :runtime-key
+
+A runtime keeps its values apart from host objects and from other light-cljs
+runtimes on the page with its key, eight characters that end every protocol
+slot, marker and kind name (docs/value-layout.md, section 1). A release
+build's key is derived from its output, so two different programs, or one
+program at two levels or with another constant, never share one; and two
+copies of the same output do, and recognise each other's values.
+`:compiler-options {:runtime-key "KEY"}`, any nonempty string, is derived
+into the key as well, so that:
+
+- one program built twice keeps its values apart on one page (two widgets of
+  one app, embedded independently): give each build its own `:runtime-key`;
+- two different outputs whose keys match, a one in 2.8 x 10^12 accident that
+  the second runtime to load reports by throwing "Two light-cljs builds share
+  the runtime key ...: give one a different :runtime-key", can load side by
+  side.
+
+Shadow-cljs has no such option (its output has no key); the name follows
+its kebab-case `:compiler-options`. It is `--runtime-key KEY` on the
+command line, `ApplicationOptions::runtime_key` in Rust, an emission option
+in the output cache's key (a build with another key never reuses the
+output of one without), and a release option: a dev build refuses
+`--runtime-key` and ignores the key, as it ignores `:pseudo-names`, since
+every dev build takes its key from the runtime it loads and its identity,
+the build of light-cljs.edn and the entry, and every unit, reload and REPL
+form written against its page must share that key. Since light-cljs-1045
+two dev builds of different builds, `light-cljs watch app worker` served
+under `/app/` and `/worker/` say, run on one page, each with its own key
+(docs/value-layout.md, section 1, "Two runtimes on one page"), so a dev
+build needs no `:runtime-key` for that either.
+
+Tests: `tests/config_file/commands.rs` (the flag and the key change only
+the key of examples/features' release chunks, with the cache on; the flag
+over the key; a dev build ignores it; an empty key is an error),
+`tests/config_file/print_config.rs` (`--runtime-key` printed as its origin,
+and the printed file building what the flags build),
+`tests/compiler/cache_keys.rs` and `tests/compiler/cache_modes.rs`, and
+the page tests of `tests/support/two_runtimes.mjs`, whose `:keyed` build is
+`two.app` with a `:runtime-key`.
+
 ## Phases
 
 Queued on 2026-10-20 as the pellets group `build-configuration`, in this
@@ -1948,8 +2171,8 @@ shadow-cljs's style:
 | The concept and this document | **configuration file**, **build configuration**; `docs/build-configuration.md` | - |
 | Build-time values for `light.build/config` | build key `:config` | `--config KEY=EDN` |
 | ClojureScript warning compatibility | `:compiler-options {:cljs-warnings true}` | `--warnings` |
-| Macro limits | `:compiler-options` `:macro-expansions`, `:macro-nodes`, `:macro-timeout-ms`, `:macro-memory-limit`, `:macro-poll-budget` | the same names |
-| The Pants build's `cljs.core` | `:compiler-options :macro-core` | `--macro-core` |
+| Macro memory limit | `:compiler-options` `:macro-memory-limit` | the same name |
+| What a release build's runtime key derives from besides its output (light-cljs-1018) | `:compiler-options :runtime-key` | `--runtime-key` |
 | Environment values | `#light-cljs/env`, and the variable `LIGHT_CLJS` | - |
 | Printing the merged configuration | `--print-config` | - |
 | No nREPL on the dev server's port | `:nrepl false` (shadow-cljs's) | `--no-nrepl` |

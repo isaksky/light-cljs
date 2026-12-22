@@ -6,12 +6,9 @@ use light_cljs::{
     MacroHost, analyze_with_macros, compile, compile_namespace, compile_namespace_with_macros,
     emit_js, parse,
 };
-use std::{
-    fs,
-    path::PathBuf,
-    process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+#[cfg(light_v8)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{fs, path::PathBuf, process::Command};
 
 #[test]
 fn reader_qualification_preserves_alias_collisions_refers_and_definition_views() {
@@ -87,10 +84,7 @@ impl Sources {
     }
 }
 fn execute(js: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--eval", js])
-        .output()
-        .expect("compiler integration requires Node");
+    let output = crate::node::eval(js).expect("compiler integration requires Node");
     assert!(
         output.status.success(),
         "{}\n{js}",
@@ -309,11 +303,11 @@ fn two_runtime_namespaces_use_cljs_macros_through_api_and_cli() {
     );
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
             "--entry",
             "demo.main",
-            "--source-root",
+            "--source-paths",
         ])
         .arg(root)
         .output()
@@ -551,11 +545,7 @@ fn a_blind_source_macro_still_reports_an_unconvertible_environment() {
         .to_string();
     assert!(error.contains("main.cljs:4:17"), "{error}");
     assert!(error.contains("macro app.main/blind"), "{error}");
-    // V8 and QuickJS word the regular expression's failure differently.
-    assert!(
-        error.contains("Invalid regular expression") || error.contains("at RegExp"),
-        "{error}"
-    );
+    assert!(error.contains("Invalid regular expression"), "{error}");
     s.write(
         "app/main.cljs",
         "(ns app.main)\n(defmacro ignored {:probe #\"\\[\"} [] nil)\n(defmacro blind [] 42)\n(js/console.log (blind))\n",
@@ -752,6 +742,7 @@ fn macro_import_validation_and_loader_failures_are_located() {
         "main.cljs",
         "(ns main (:require [macros :as m])) (m/visible)",
     );
+    fs::remove_file(s.0.join("macros.cljs")).unwrap();
     s.write("macros.cljc", "(ns macros) (defmacro visible [] 5)");
     assert_eq!(result(&s.compile("main").unwrap()), "5\n");
 }
@@ -801,7 +792,7 @@ fn compiled_source_macros_preserve_form_env_and_caller_owned_syntax() {
 }
 
 #[test]
-fn recursive_and_growing_expansions_obey_depth_count_size_and_execution_limits() {
+fn recursive_and_spinning_expansions_obey_the_depth_limit_and_a_deadline() {
     let mut h = host(
         "(ns macros) (defmacro again [] '(do (again))) (defmacro one [] 1) (defmacro grow [] '(do 1 2 3 4)) (defmacro spin [] (loop [] (recur)))",
         &["again", "one", "grow", "spin"],
@@ -813,32 +804,12 @@ fn recursive_and_growing_expansions_obey_depth_count_size_and_execution_limits()
             .to_string()
             .contains("depth limit")
     );
-    h.limits.expansions = 2;
-    assert!(
-        compile_with_macros("(do (one) (one) (one))", &mut h)
-            .unwrap_err()
-            .to_string()
-            .contains("expansion limit")
-    );
-    h.limits.generated_nodes = 3;
-    assert!(
-        compile_with_macros("(grow)", &mut h)
-            .unwrap_err()
-            .to_string()
-            .contains("generated-node limit")
-    );
-    h.limits.generated_nodes = 100_000;
-    h.limits.expansions = 1024;
-    // The poll budget, a count of engine slices, is the limit under test.
-    // On the Pants build a poll is one 10,000-instruction VM step, so the
-    // default 10 s deadline raced it and won on a loaded machine
-    // (light-cljs-687); a deadline far away keeps the outcome deterministic.
-    h.evaluator_options.poll_budget = 10_000;
-    h.evaluator_options.timeout = std::time::Duration::from_secs(600);
+    // An embedder's deadline ends a macro that never returns.
+    h.evaluator_options.timeout = std::time::Duration::from_millis(300);
     let spin = compile_with_macros("(spin)", &mut h)
         .unwrap_err()
         .to_string();
-    assert!(spin.contains("budget"), "{spin}");
+    assert!(spin.contains("deadline exceeded"), "{spin}");
     h.evaluator_options = Default::default();
     // Per-compilation counters are fresh after failure; no poisoned expansion cache.
     assert_eq!(
@@ -1175,8 +1146,7 @@ fn generated_map_keys_keep_reader_name_parts_before_runtime_spelling_equality() 
         execute(&compile_with_macros(source, &mut h).unwrap()),
         "1 null a/b a b\n"
     );
-    // The Pants build embeds no QuickJS; Node still runs every program.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     let evaluator = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
     // The exact direct-source fixtures also pass through ordinary source macro
     // imports. Generated keys keep both sets of parts; the generated literal
@@ -1196,7 +1166,7 @@ fn generated_map_keys_keep_reader_name_parts_before_runtime_spelling_equality() 
             compile_with_macros(&format!("(js/console.log (pr-str {source}))"), &mut h).unwrap();
         let expected = format!("{}\n", columns[2]);
         assert_eq!(execute(&js), expected, "Node: {}", columns[0]);
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
             let value = evaluator
                 .evaluate_js(&format!(
@@ -1206,7 +1176,7 @@ fn generated_map_keys_keep_reader_name_parts_before_runtime_spelling_equality() 
             assert_eq!(
                 evaluator.string(value).unwrap(),
                 expected,
-                "QuickJS: {}",
+                "embedded engine: {}",
                 columns[0]
             );
         }
@@ -1323,11 +1293,11 @@ fn unsupported_generated_collection_program_forms_keep_file_macro_and_callsite_d
         );
         let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
             .args([
-                "--compile",
+                "compile",
                 "--no-cache",
                 "--entry",
                 "bad.main",
-                "--source-root",
+                "--source-paths",
             ])
             .arg(sources.0.path())
             .output()
@@ -1376,10 +1346,10 @@ fn generated_qualified_operations_keep_core_identity_under_lexical_and_global_sh
 fn collection_macro_compilation_obeys_shared_limits_and_recovers_with_the_same_host() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/collections");
     let mut host = MacroHost::new();
-    host.evaluator_options.poll_budget = 0;
+    host.evaluator_options.timeout = std::time::Duration::ZERO;
     let error = compile_namespace_with_macros("batch.main", std::slice::from_ref(&root), &mut host)
         .unwrap_err();
-    assert!(error.to_string().contains("budget"), "{error}");
+    assert!(error.to_string().contains("deadline exceeded"), "{error}");
     host.evaluator_options = Default::default();
     let js = compile_namespace_with_macros("batch.main", &[root], &mut host).unwrap();
     assert_eq!(
@@ -1531,8 +1501,7 @@ fn imported_macro_environment_keeps_qualified_ids_across_a_long_shadow_chain() {
         assert_eq!(result(&js), format!("{expected}\n"));
         // Application evaluation owns a fresh heap: macro mutation is quoted
         // into the expansion, while the imported application atom stays zero.
-        // The Pants build embeds no QuickJS; Node ran the program above.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
             let e = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
             let value = e.evaluate_js(&js).unwrap();
@@ -1715,10 +1684,9 @@ fn generated_metadata_evaluates_runtime_forms_and_preserves_macro_definition_met
     );
 }
 
-// Compiler/QuickJS bridge observations, with emitted macro functions and source
+// Compiler form bridge observations, with emitted macro functions and source
 // declarations. The numeric fixtures retain their pinned expected outcomes.
-// The QuickJS form bridge is the subject.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 mod javascript_form_bridge {
     use super::*;
     use light_cljs::{
@@ -2196,7 +2164,8 @@ mod javascript_form_bridge {
             ("(js/Symbol 'x)", "symbol"),
             ("(js/BigInt 1)", "bigint"),
             ("#js [1]", "object"),
-            ("(range)", "limit"),
+            // Nothing counts its nodes: it ends at the engine's memory limit.
+            ("(range)", "memory limit"),
             ("(lazy-seq (throw (js/Error. \"bad\")))", "realization"),
             (
                 "(js* \"(()=>{const x=rt.compilerForms.jsArray([]); x.push(x); return x;})()\")",
@@ -2216,7 +2185,6 @@ mod javascript_form_bridge {
             };
             let call = read("\n(macros/identity)");
             let mut host = MacroHost::new();
-            host.limits.generated_nodes = 100;
             let error = host
                 .expand_javascript(&e, f, &call, &Datum::new(DatumKind::Nil), origin(&call))
                 .unwrap_err();
@@ -2226,7 +2194,8 @@ mod javascript_form_bridge {
                 "macros/identity",
                 "macros.cljs:1:1",
                 "macros/helper",
-                "$",
+                // The path into the result, which a result without end has not.
+                if category == "memory limit" { "" } else { "$" },
             ] {
                 assert!(error.contains(detail), "{error}");
             }
@@ -2607,6 +2576,65 @@ mod javascript_form_bridge {
         }
         assert_eq!(hits.load(Ordering::Relaxed), 0);
     }
+
+    #[test]
+    fn lazy_failure_diagnostics_never_call_arbitrary_hooks() {
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let call = read("(macros/identity)");
+        for thrown in [
+            "Object.defineProperty(new Error(), 'message', {get(){probe('bad'); return 'getter';}})",
+            "Object.assign(new Error(), {message: {toString(){probe('bad'); return 'coerced';}}})",
+            "new Proxy(new Error(), {get(){probe('bad');}, getOwnPropertyDescriptor(){probe('bad');}, getPrototypeOf(){probe('bad');}})",
+            "Symbol('unusual error')",
+        ] {
+            let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
+            let h = hits.clone();
+            e.install_callback("probe", move |_, _| {
+                h.fetch_add(1, Ordering::Relaxed);
+                Ok(String::new())
+            })
+            .unwrap();
+            let f = e
+                .evaluate_js(&format!(
+                    "()=>rt.core.vector(new rt.core.LazySeq(null,()=>{{throw {thrown};}},null))"
+                ))
+                .unwrap();
+            let error = MacroHost::new()
+                .expand_javascript(&e, f, &call, &Datum::new(DatumKind::Nil), origin(&call))
+                .unwrap_err();
+            assert!(
+                error.contains(
+                    "Unsupported macro result lazy realization failure at $[0]; definition "
+                ),
+                "{thrown}: {error}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn lazy_realization_keeps_the_sequence_limit_diagnostic() {
+        let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let lazy = e
+            .call(function(&e, "(fn* [] (lazy-seq (list 1)))"), &[])
+            .unwrap();
+        let error = e
+            .export_data(
+                lazy,
+                ConversionLimits {
+                    nodes: 2,
+                    depth: 128,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("Unsupported macro result sequence limit at $"),
+            "{error}"
+        );
+    }
 }
 
 mod same_file_javascript_macros {
@@ -2614,6 +2642,35 @@ mod same_file_javascript_macros {
 
     fn javascript_host() -> MacroHost {
         MacroHost::new()
+    }
+
+    #[test]
+    fn lazy_macro_errors_keep_the_original_message_and_locations() {
+        for (body, path, message) in [
+            (
+                r#"(lazy-seq (throw (js/Error. "deliberate failure")))"#,
+                "$",
+                "deliberate failure",
+            ),
+            (
+                r#"[42 (lazy-seq (throw (ex-info "nested failure" {:reason :test})))]"#,
+                "$[1]",
+                "nested failure",
+            ),
+        ] {
+            let source = format!("(defmacro kaboom [] {body})\n(kaboom)");
+            let error = compile_with_macros(&source, &mut javascript_host())
+                .unwrap_err()
+                .to_string();
+            for detail in [
+                "macro cljs.user/kaboom",
+                "cljs.user:2:1",
+                "definition cljs.user:1:1",
+                &format!("Unsupported macro result lazy realization failure at {path}: {message}"),
+            ] {
+                assert!(error.contains(detail), "{body}: {error}");
+            }
+        }
     }
 
     #[test]
@@ -2854,7 +2911,7 @@ mod same_file_javascript_macros {
     fn reused_host_refreshes_source_macros_and_preserves_configuration() {
         let mut host = javascript_host();
         host.set_assertions(false);
-        host.limits.expansions = 64;
+        host.limits.expansion_depth = 32;
         host.evaluator_options.memory_limit = 64 * 1024 * 1024;
         let source = "(defmacro answer [] (assert false) 42) (answer)";
         for _ in 0..2 {
@@ -2863,7 +2920,7 @@ mod same_file_javascript_macros {
                 "42\n"
             );
             assert!(!host.assertions_enabled());
-            assert_eq!(host.limits.expansions, 64);
+            assert_eq!(host.limits.expansion_depth, 32);
             assert_eq!(host.evaluator_options.memory_limit, 64 * 1024 * 1024);
         }
         assert!(compile_with_macros("(answer)", &mut host).is_err());
@@ -3038,10 +3095,7 @@ mod reentrant_deferred_units {
         )
         .unwrap_err()
         .to_string();
-        assert!(
-            error.contains("deadline") || error.contains("budget"),
-            "{error}"
-        );
+        assert!(error.contains("deadline"), "{error}");
         host.evaluator_options = Default::default();
         assert_eq!(
             result(
@@ -3200,7 +3254,7 @@ mod ordinary_helper_demand {
 
     #[test]
     fn var_identity_quote_metadata_and_resolve_are_lazy_until_consumed() {
-        // No console is installed in QuickJS. Var construction, equality,
+        // Var construction, equality,
         // metadata and resolve must not demand this pending host initializer.
         assert!(
             compile_with_macros(
@@ -3594,8 +3648,7 @@ fn ordinary_dual_use_require_executes_exact_tools_example_through_api_and_cli() 
         for host in [&mut h, &mut MacroHost::new()] {
             let js = s.compile_host("app", host).unwrap();
             assert_eq!(inspect(&js), "[42 42 42]\n");
-            // The Pants build embeds no QuickJS; Node ran the program above.
-            #[cfg(feature = "quickjs")]
+            #[cfg(light_v8)]
             {
                 let evaluator = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
                 let value = evaluator.evaluate_js(&format!("String({js})")).unwrap();
@@ -3603,8 +3656,9 @@ fn ordinary_dual_use_require_executes_exact_tools_example_through_api_and_cli() 
             }
         }
     }
+    s.write("app.cljs", "(ns app (:require [tools :as t :refer [doubled]])) (js/console.log (pr-str [(doubled 21) (t/doubled 21) (t/twice 21)]))");
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(["--compile", "--no-cache", "--entry", "app", "--source-root"])
+        .args(["compile", "--no-cache", "--entry", "app", "--source-paths"])
         .arg(s.0.path())
         .output()
         .unwrap();
@@ -3614,7 +3668,7 @@ fn ordinary_dual_use_require_executes_exact_tools_example_through_api_and_cli() 
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        inspect(&String::from_utf8(output.stdout).unwrap()),
+        execute(&String::from_utf8(output.stdout).unwrap()),
         "[42 42 42]\n"
     );
 }
@@ -3669,7 +3723,7 @@ fn required_unrelated_initializers_run_only_in_application_and_failure_is_not_sw
         "(ns tools) (def unavailable (throw (js/Error. \"runtime-only\"))) (defmacro answer [] 42)",
     );
     let js = s.compile("app").unwrap();
-    let output = Command::new("node").args(["--eval", &js]).output().unwrap();
+    let output = crate::node::eval(&js).unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("runtime-only"));
 }
@@ -3696,7 +3750,14 @@ fn macro_source_selection_splices_discards_conflicts_and_recovery_are_current() 
     s.write("leaf.cljs", "(ns leaf) (defn helper [x] (+ x 4))");
     assert_eq!(result(&s.compile_host("app", &mut h).unwrap()), "44\n");
     s.write("tools.cljs", "(ns tools) (defmacro value [x] 45)");
-    assert_eq!(result(&s.compile_host("app", &mut h).unwrap()), "45\n");
+    let e = s.compile_host("app", &mut h).unwrap_err();
+    for detail in [
+        "tools/value is defined in both halves",
+        "tools.cljc",
+        "tools.cljs",
+    ] {
+        assert!(e.to_string().contains(detail), "missing {detail}: {e}");
+    }
     fs::remove_file(s.0.join("tools.cljs")).unwrap();
     s.write(
         "tools.cljc",
@@ -3710,6 +3771,7 @@ fn macro_source_selection_splices_discards_conflicts_and_recovery_are_current() 
         "(ns tools (:require [leaf :as h])) (defmacro value [x] (h/helper x))",
     );
     assert_eq!(result(&s.compile_host("app", &mut h).unwrap()), "44\n");
+    fs::remove_file(s.0.join("app.cljc")).unwrap();
     s.write(
         "app.cljs",
         "(ns app) #_nil (require '[tools :refer [value]]) (value 40)",
@@ -3729,7 +3791,16 @@ fn macro_source_selection_splices_discards_conflicts_and_recovery_are_current() 
     let e = compile_namespace_with_macros("app", &roots, &mut h).unwrap_err();
     assert!(e.message.contains("ambiguous namespace tools"), "{e}");
     assert!(e.path.unwrap().ends_with("app.cljs"));
+    // Two `.cljc` roots stay ambiguous even when a `.cljs` runtime half exists.
     duplicate.write("tools.cljs", "(ns tools) (defmacro value [x] 46)");
+    assert!(
+        compile_namespace_with_macros("app", &roots, &mut h)
+            .unwrap_err()
+            .message
+            .contains("ambiguous namespace tools")
+    );
+    fs::remove_file(s.0.join("tools.cljc")).unwrap();
+    fs::remove_file(duplicate.0.join("tools.cljc")).unwrap();
     assert_eq!(
         result(&compile_namespace_with_macros("app", &roots, &mut h).unwrap()),
         "46\n"
@@ -3809,8 +3880,7 @@ mod top_level_definition_groups {
     fn checked(source: &str, host: &mut MacroHost) {
         let js = compile_with_macros(source, host).unwrap();
         assert_eq!(result(&js), "true\n");
-        // The Pants build embeds no QuickJS; Node ran the program above.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
             let evaluator = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
             let value = evaluator.evaluate_js(&format!("Number({js})")).unwrap();
@@ -3864,6 +3934,36 @@ mod top_level_definition_groups {
                 &mut host,
             );
         }
+    }
+
+    // Upstream's analyzer does not check a symbol marked
+    // :cljs.analyzer/no-resolve and emits its JavaScript path. Macros guard
+    // a reference to an optional namespace that way behind `exists?`, as
+    // cljs.spec.gen.alpha's dynaload does for test.check (light-cljs-980).
+    #[test]
+    fn no_resolve_symbols_of_unloaded_namespaces_read_javascript_paths() {
+        let mut host = MacroHost::new();
+        checked(
+            r#"
+              (defmacro optional [s]
+                `(fn [] (if (exists? ~s) ~(vary-meta s assoc :cljs.analyzer/no-resolve true) :absent)))
+              (defmacro raw [s] (vary-meta s assoc :cljs.analyzer/no-resolve true))
+              (def absent (optional made.up/unknown))
+              (set! (.-lightNoResolve js/globalThis) #js {:probe 5})
+              (and (= :absent (absent))
+                   (= 5 (raw lightNoResolve/probe))
+                   (= 5 ^:cljs.analyzer/no-resolve lightNoResolve/probe)
+                   (= cljs.core/mapv (raw cljs.core/mapv)))
+            "#,
+            &mut host,
+        );
+        let error = compile_with_macros("(defn f [] made.up/unknown) true", &mut host)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unknown namespace or alias made.up"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -4124,10 +4224,7 @@ mod top_level_definition_groups {
         )
         .unwrap_err()
         .to_string();
-        assert!(
-            error.contains("deadline") || error.contains("budget"),
-            "{error}"
-        );
+        assert!(error.contains("deadline"), "{error}");
         host.evaluator_options = Default::default();
         checked(
             "(let [x 42] (defn a [] x)) (defmacro m [] (= 42 (a))) (m)",

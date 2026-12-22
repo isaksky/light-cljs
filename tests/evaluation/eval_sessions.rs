@@ -1,49 +1,8 @@
-use light_cljs::{EvalEngine, EvalOptions};
+use light_cljs::{EvalOptions, EvalSession};
 
-/// The engine this copy of the suite runs its sessions on. main.rs includes
-/// the file once per engine: `eval_sessions` runs on the default engine (V8
-/// where the build has it), and `eval_sessions_quickjs` on QuickJS.
-fn engine() -> EvalEngine {
-    if module_path!().ends_with("_quickjs") {
-        EvalEngine::QuickJs
-    } else {
-        EvalEngine::default()
-    }
-}
-/// A session on [`engine`], whatever engine its options name.
-struct EvalSession(light_cljs::EvalSession);
-impl EvalSession {
-    fn new(mut options: EvalOptions) -> Result<Self, light_cljs::EvalDiagnostic> {
-        options.backend = engine();
-        light_cljs::EvalSession::new(options).map(Self)
-    }
-}
-impl std::ops::Deref for EvalSession {
-    type Target = light_cljs::EvalSession;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for EvalSession {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-impl std::fmt::Debug for EvalSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "EvalSession({})", self.backend().name())
-    }
-}
-
-/// A heap limit the session's own allocations reach soon: QuickJS peaks at
-/// about 4 MiB while it loads the runtime (light-cljs-358), and V8 refuses a
-/// limit under 16 MB at startup.
+// The session runtime fits here, while the allocation probe exceeds the limit.
 fn small_heap() -> usize {
-    if engine() == EvalEngine::QuickJs {
-        5 * 1024 * 1024
-    } else {
-        32 * 1024 * 1024
-    }
+    32 * 1024 * 1024
 }
 fn printed(s: &mut light_cljs::EvalSession, source: &str) -> String {
     let v = s.eval_string(source).unwrap().value;
@@ -51,6 +10,7 @@ fn printed(s: &mut light_cljs::EvalSession, source: &str) -> String {
     s.release(v).unwrap();
     text
 }
+
 #[test]
 fn incremental_application_roots_and_macro_roots_are_independent() {
     let mut s = EvalSession::new(EvalOptions::default()).unwrap();
@@ -277,9 +237,10 @@ fn cancellation_and_limits_require_reset_but_host_compilation_recovers() {
     );
     s.reset().unwrap();
     assert_eq!(printed(&mut s, "42"), "42");
+    drop(s);
     let mut s = EvalSession::new(EvalOptions {
         engine: light_cljs::evaluator::EvaluatorOptions {
-            poll_budget: 2000,
+            timeout: std::time::Duration::from_millis(500),
             ..Default::default()
         },
         ..Default::default()
@@ -292,6 +253,9 @@ fn cancellation_and_limits_require_reset_but_host_compilation_recovers() {
     assert!(s.eval_string("42").is_err());
     s.reset().unwrap();
     assert_eq!(printed(&mut s, "42"), "42");
+    drop(s);
+
+    // The separate compiler check runs its output in a fresh embedded heap.
     let mut host = light_cljs::MacroHost::new();
     for _ in 0..2 {
         let source = "(def hits (atom 0)) (defn next-id [] (swap! hits inc)) (defmacro id [] (next-id)) [(id) (id) @hits]";
@@ -392,9 +356,69 @@ fn failed_macro_compile_can_recover_in_same_session() {
         &mut s,
         "(defmacro bad [] (throw (js/Error. \"macro failed\")))",
     );
-    assert!(s.eval_string("(bad)").is_err());
+    let error = s.eval_string("(bad)").unwrap_err();
+    assert!(error.to_string().contains("macro failed"), "{error}");
     assert_eq!(printed(&mut s, "(defmacro good [] 42) (good)"), "42");
 }
+
+#[cfg(light_v8)]
+#[test]
+fn a_small_v8_macro_heap_is_rejected_at_session_configuration() {
+    let options = EvalOptions {
+        engine: light_cljs::evaluator::EvaluatorOptions {
+            memory_limit: 4 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let Err(error) = light_cljs::dev_session::DevSession::new(&options) else {
+        panic!("V8 macro session accepted a 4 MiB heap");
+    };
+    assert!(error.message.contains("16 MiB"), "{error}");
+    let Err(error) = EvalSession::new(options) else {
+        panic!("expected session initialization to fail")
+    };
+    assert!(error.message.contains("16 MiB"), "{error}");
+}
+
+#[test]
+fn macro_limits_are_terminal_until_reset() {
+    use light_cljs::evaluator::EvaluatorOptions;
+    for (engine, body, expected) in [
+        (
+            EvaluatorOptions {
+                timeout: std::time::Duration::from_secs(1),
+                ..Default::default()
+            },
+            "(loop [] (recur))",
+            "deadline exceeded",
+        ),
+        (
+            EvaluatorOptions {
+                memory_limit: 32 * 1024 * 1024,
+                ..Default::default()
+            },
+            r#"(js* "(() => { const a = []; while (true) a.push(new Array(4096).fill(1)); })()")"#,
+            "memory limit",
+        ),
+    ] {
+        let mut s = EvalSession::new(EvalOptions {
+            engine,
+            ..Default::default()
+        })
+        .unwrap();
+        printed(
+            &mut s,
+            &format!("(defmacro stop [] (try {body} (catch :default e 42)))"),
+        );
+        let error = s.eval_string("(stop)").unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(s.eval_string("42").is_err(), "{body}");
+        s.reset().unwrap();
+        assert_eq!(printed(&mut s, "42"), "42");
+    }
+}
+
 #[test]
 fn session_drop_releases_callback_captures_and_cyclic_application_roots() {
     use light_cljs::{HostArity, HostFunction};
@@ -550,6 +574,96 @@ fn exception_data_survives_the_session() {
     assert!(error.to_string().contains("details"));
 }
 #[test]
+fn exception_diagnostics_preserve_original_messages() {
+    let mut s = EvalSession::new(EvalOptions::default()).unwrap();
+    // Mutating `.message` after construction does not alter the evaluator's
+    // original diagnostic snapshot.
+    let edited = s
+        .eval_string(
+            r#"(let [e (ex-info "original" {:k 1})]
+                 (set! (.-message e) "edited")
+                 (throw e))"#,
+        )
+        .unwrap_err();
+    assert!(
+        edited.to_string().contains("original"),
+        "expected original diagnostic, got: {edited}"
+    );
+    assert!(
+        !edited.to_string().contains("edited"),
+        "mutated message leaked into diagnostic: {edited}"
+    );
+    // A throwing `.message` getter on an ExceptionInfo cannot hijack the diagnostic.
+    let getter = s
+        .eval_string(
+            r#"(let [e (ex-info "snapshot" {:k 2})]
+                 (js/Object.defineProperty e "message"
+                   #js {:get (fn [] (throw (js/Error. "getter-boom"))) :configurable true})
+                 (throw e))"#,
+        )
+        .unwrap_err();
+    assert!(
+        getter.to_string().contains("snapshot"),
+        "expected snapshot diagnostic, got: {getter}"
+    );
+    assert!(
+        !getter.to_string().contains("getter-boom"),
+        "getter error replaced diagnostic: {getter}"
+    );
+    // A thrown Proxy must not have `.message` probed by `compilerExceptionMessage`.
+    s.eval_string("(def proxy-props (atom []))").unwrap();
+    let proxy_err = s
+        .eval_string(
+            r#"(throw (js/Proxy. #js {}
+                        #js {:get (fn [_ prop _]
+                                    (swap! proxy-props conj (str prop))
+                                    (when (= prop "message")
+                                      (throw (js/Error. "proxy-message-trap")))
+                                    nil)}))"#,
+        )
+        .unwrap_err();
+    assert!(
+        !proxy_err.to_string().contains("proxy-message-trap"),
+        "proxy message trap leaked into diagnostic: {proxy_err}"
+    );
+    assert_eq!(
+        printed(&mut s, "(boolean (some #{\"message\"} @proxy-props))"),
+        "false"
+    );
+    // A custom Error.prepareStackTrace formatter receives a native Error, not ExceptionInfo.
+    assert_eq!(
+        printed(
+            &mut s,
+            r#"(let [prev (.-prepareStackTrace js/Error)
+                     seen (atom nil)]
+                 (set! (.-prepareStackTrace js/Error)
+                   (fn [err _]
+                     (reset! seen (identical? (.-constructor err) js/Error))
+                     (str "fmt:" (.-message err))))
+                 (try
+                   (let [e (ex-info "fmt-msg" {:a 1})
+                         _ (set! (.-message e) "mutated")
+                         s (.-stack e)]
+                     [@seen s])
+                   (finally
+                     (set! (.-prepareStackTrace js/Error) prev))))"#
+        ),
+        "[true \"fmt:fmt-msg\"]"
+    );
+    // V8 exposes the stack as a lazy own getter.
+    assert_eq!(
+        printed(
+            &mut s,
+            r#"(let [e (ex-info "desc-check" nil)
+                     d (js/Object.getOwnPropertyDescriptor e "stack")]
+                 [(fn? (.-get d))
+                  (.-enumerable d)
+                  (if (fn? (.-get d)) true (string? (.-value d)))])"#
+        ),
+        "[true true true]"
+    );
+}
+#[test]
 fn name_policy_preserves_local_and_global_shadowing() {
     use light_cljs::compiler_data::Name;
     let mut s = EvalSession::new(EvalOptions {
@@ -698,8 +812,7 @@ fn promise_jobs_run_after_each_top_level_form() {
     assert_eq!(printed(&mut s, "@log"), "[1 2 3 4]");
 }
 
-/// Promise jobs run under the operation's deadline, poll budget and memory
-/// limit, which end a job that loops, an endless chain of jobs and a job
+/// Promise jobs run under the operation's deadline and memory limit, which end a job that loops, an endless chain of jobs and a job
 /// that allocates without bound as they end any other evaluation.
 #[test]
 fn promise_jobs_stay_within_the_session_limits() {
@@ -708,7 +821,6 @@ fn promise_jobs_stay_within_the_session_limits() {
         (
             EvaluatorOptions {
                 timeout: std::time::Duration::from_millis(200),
-                poll_budget: u64::MAX,
                 ..Default::default()
             },
             "(.then (js/Promise.resolve) (fn [_] (try (loop [] (recur)) (catch :default _ 0))))",
@@ -717,7 +829,6 @@ fn promise_jobs_stay_within_the_session_limits() {
         (
             EvaluatorOptions {
                 timeout: std::time::Duration::from_millis(200),
-                poll_budget: u64::MAX,
                 ..Default::default()
             },
             "(defn ^:async f [] (await nil) (loop [] (recur))) (.catch (f) (fn [_] 0))",
@@ -725,11 +836,11 @@ fn promise_jobs_stay_within_the_session_limits() {
         ),
         (
             EvaluatorOptions {
-                poll_budget: 2000,
+                timeout: std::time::Duration::from_millis(200),
                 ..Default::default()
             },
             "(defn again [_] (.then (js/Promise.resolve) again)) (again nil)",
-            "poll budget exhausted",
+            "deadline exceeded",
         ),
         (
             EvaluatorOptions {
@@ -1011,7 +1122,7 @@ fn macroexpand_seed_preserves_pending_reader_declarations() {
     assert_eq!(printed(&mut s, "(macroexpand '(+ 1 2))"), "(+ 1 2)");
     assert_eq!(printed(&mut s, "(probe)"), "cljs.user/map");
 }
-/// A session's macros read its build configuration, as `--watch --config`
+/// A session's macros read its build configuration, as `watch --config`
 /// gives the watch's session.
 #[test]
 fn session_macros_read_the_build_configuration() {

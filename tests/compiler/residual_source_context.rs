@@ -1,6 +1,7 @@
 //! Complete upstream namespace bodies and setup execute in both phases.
 use crate::temp_dir::TempDir;
 use light_cljs::MacroHost;
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use std::path::Path;
 use std::process::Command;
@@ -81,8 +82,7 @@ fn complete_residual_namespace_bodies_execute_in_both_phases() {
                     },
                 )
                 .unwrap_or_else(|error| panic!("{} macro={macro_phase}: {error}", fields[0]));
-                // The Pants build embeds no QuickJS to run this half of the check.
-                #[cfg(feature = "quickjs")]
+                #[cfg(light_v8)]
                 {
                     let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
                     assert_eq!(
@@ -92,10 +92,22 @@ fn complete_residual_namespace_bodies_execute_in_both_phases() {
                         "true"
                     );
                 }
-                let output = Command::new("node")
-                    .args(["-e", &format!("console.log({javascript});")])
-                    .output()
+                use std::io::Write as _;
+                use std::process::Stdio;
+                let script = format!("console.log({javascript});");
+                let mut child = Command::new("node")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
                     .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(script.as_bytes())
+                    .unwrap();
+                let output = child.wait_with_output().unwrap();
                 assert!(
                     output.status.success(),
                     "{}",
@@ -108,7 +120,7 @@ fn complete_residual_namespace_bodies_execute_in_both_phases() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

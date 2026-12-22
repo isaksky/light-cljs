@@ -1,6 +1,8 @@
 //! Complete syntax semantics in applications and actual MacroHost bodies.
 use crate::temp_dir::TempDir;
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -73,15 +75,19 @@ fn literal(identity: &str) {
         let parsed = parse(&observed_source).unwrap();
         let program =
             analyze_with_macros(&observed_source, &parsed, &mut MacroHost::new()).unwrap();
-        // The Pants build embeds no QuickJS to run this half of the check.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
             let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
             let actual = evaluator
                 .string(evaluator.evaluate(&program).unwrap())
                 .unwrap();
-            println!("syntax-observation\t{identity}\tmacro={macro_phase}\tQuickJS\t{actual}");
-            assert_eq!(actual, expected, "{identity} macro={macro_phase} QuickJS");
+            println!(
+                "syntax-observation\t{identity}\tmacro={macro_phase}\tembedded engine\t{actual}"
+            );
+            assert_eq!(
+                actual, expected,
+                "{identity} macro={macro_phase} embedded engine"
+            );
         }
         let script = format!(
             "const rt = {RUNTIME_SOURCE}; console.log(({})(rt));",
@@ -146,15 +152,14 @@ fn syntax_namespace_context_executes_with_actual_macro_environment() {
             &mut MacroHost::new(),
         )
         .unwrap();
-        // The Pants build embeds no QuickJS to run this half of the check.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
             let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
             let actual = evaluator
                 .string(evaluator.evaluate_js(&javascript).unwrap())
                 .unwrap();
             println!(
-                "syntax-observation\tnamespace-header-context\tmacro={macro_phase}\tQuickJS\t{actual}"
+                "syntax-observation\tnamespace-header-context\tmacro={macro_phase}\tembedded engine\t{actual}"
             );
             assert_eq!(actual, "true");
         }
@@ -193,14 +198,13 @@ fn syntax_raw_nsstar_alias_executes_in_fresh_and_reused_macro_hosts() {
                     host,
                 )
                 .unwrap();
-                // The Pants build embeds no QuickJS to run this half of the check.
-                #[cfg(feature = "quickjs")]
+                #[cfg(light_v8)]
                 {
                     let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
                     let actual = evaluator
                         .string(evaluator.evaluate_js(&javascript).unwrap())
                         .unwrap();
-                    assert_eq!(actual, "true", "ns* macro={macro_phase} QuickJS");
+                    assert_eq!(actual, "true", "ns* macro={macro_phase} embedded engine");
                 }
                 assert_eq!(
                     node(&format!("console.log({javascript});")),
@@ -267,7 +271,7 @@ fn raw_nsstar_validation_keeps_source_ownership_and_recovers() {
         assert!(error.message.contains(expected), "{body}: {error}");
         assert_eq!(
             error.path.as_ref(),
-            Some(&std::fs::canonicalize(&path).unwrap())
+            Some(&light_cljs::canonical_path::canonicalize(&path).unwrap())
         );
         // Unresolved unused refers retain the existing namespace-header diagnostic.
         let expected_line = if body.contains(":refer [absent]") {
@@ -330,8 +334,7 @@ fn raw_nsstar_imports_keep_ordinary_cljs_macro_and_definition_ownership() {
                 host,
             )
             .unwrap();
-            // The Pants build embeds no QuickJS to run this half of the check.
-            #[cfg(feature = "quickjs")]
+            #[cfg(light_v8)]
             {
                 let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
                 assert_eq!(
@@ -358,7 +361,7 @@ fn raw_nsstar_imports_keep_ordinary_cljs_macro_and_definition_ownership() {
     assert!(error.message.contains("macro"), "{error}");
     assert_eq!(
         error.path.as_ref(),
-        Some(&std::fs::canonicalize(&path).unwrap())
+        Some(&light_cljs::canonical_path::canonicalize(&path).unwrap())
     );
     assert_eq!(error.line_column.unwrap().0, 3);
 }

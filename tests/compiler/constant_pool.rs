@@ -12,9 +12,11 @@
 //! literals may be `identical?`.
 use super::optimization::{execute, readable};
 use light_cljs::{
-    ApplicationOptions, ConstantPool, EvalOptions, EvalSession, OptimizationLevel, Program,
-    analyze, parse, prepare_application,
+    ApplicationOptions, ConstantPool, OptimizationLevel, Program, analyze, parse,
+    prepare_application,
 };
+#[cfg(light_v8)]
+use light_cljs::{EvalOptions, EvalSession};
 
 fn program(source: &str) -> Program {
     analyze(source, &parse(source).unwrap()).unwrap_or_else(|error| panic!("{source}\n{error}"))
@@ -87,7 +89,7 @@ fn counted(js: &str, names: &[&str]) -> String {
         let found = js.matches(&header).count();
         assert!(found <= 1, "{name} is declared {found} times");
         if let Some(start) = js.find(&header) {
-            let body = start + js[start..].find("{\n").unwrap() + 1;
+            let body = start + js[start..].find(") {").unwrap() + 3;
             js.insert_str(body, &format!(" globalThis.lightCalls.{name}++;"));
         }
     }
@@ -179,8 +181,7 @@ fn empty_literals_read_the_runtime_singletons_at_every_level() {
             .all(|line| !line.contains("EMPTY"))
     );
 
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let mut session = EvalSession::new(EvalOptions::default()).unwrap();
         let value = session
@@ -215,10 +216,10 @@ fn advanced_hash_conses_constants_on_their_emitted_structure() {
     assert_eq!(
         declarations(&advanced),
         [
-            "0 = rt$hashed(rt$vectorFromArray([1, 2]), 1185709346);",
+            "0 = rt$vectorFromArray([1, 2], 1185709346);",
             "1 = rt$keyword(null, \"k\");",
             "2 = rt$hashed(rt$arrayMapFromArray([k1, k0]), 1918603281);",
-            "3 = rt$hashed(rt$vectorFromArray([k0, k2]), 1067525070);",
+            "3 = rt$vectorFromArray([k0, k2], 1067525070);",
             "4 = rt$hashed(rt$listFromArray([1, 2]), 1185709346);",
         ]
     );
@@ -226,14 +227,15 @@ fn advanced_hash_conses_constants_on_their_emitted_structure() {
     // each a read of an entry, are inlined at their calls (light-cljs-214),
     // and `first`, `second` and `:k` of the inlined constants read the entries
     // of their items (light-cljs-221).
-    assert_eq!(advanced.matches("rt$vectorFromArray(").count(), 3);
+    // The printed vector, built at its site, is its tail (light-cljs-1023).
+    assert_eq!(advanced.matches("rt$vectorFromArray(").count(), 2);
     assert!(
-        advanced.contains("rt$vectorFromArray([k0, k3, k4, (k0 === k0), (k0 === k0)"),
+        advanced.contains("rt$vectorOfTail([k0, k3, k4, (k0 === k0), (k0 === k0)"),
         "{advanced}"
     );
     // The table precedes the program in bundler output too.
     let esm = prepare_application(&program, readable(OptimizationLevel::Advanced)).emit_esm();
-    assert!(esm.contains("  const k3 = rt$hashed(rt$vectorFromArray([k0, k2]), 1067525070);\n"));
+    assert!(esm.contains("  const k3 = rt$vectorFromArray([k0, k2], 1067525070);\n"));
     // Below `Advanced` each evaluation builds its literal, as before.
     for level in [OptimizationLevel::None, OptimizationLevel::Prepare] {
         let js = emit(&program, level);
@@ -398,15 +400,12 @@ fn large_constants_are_lazy_cells_built_on_first_read() {
     assert_eq!(declarations.len(), 3, "{declarations:?}");
     assert_eq!(
         declarations[0],
-        "0 = () => c0 ??= rt$hashed(rt$vectorFromArray([7, 8, 9]), 298402038);"
+        "0 = () => c0 ??= rt$vectorFromArray([7, 8, 9], 298402038);"
     );
-    assert!(
-        declarations[1]
-            .starts_with("1 = () => c1 ??= rt$hashed(rt$vectorFromArray([k0(), 0, 1, 2, ")
-    );
+    assert!(declarations[1].starts_with("1 = () => c1 ??= rt$vectorFromArray([k0(), 0, 1, 2, "));
     assert_eq!(
         declarations[2],
-        "2 = rt$hashed(rt$vectorFromArray([1, 2]), 1185709346);"
+        "2 = rt$vectorFromArray([1, 2], 1185709346);"
     );
     assert!(advanced.contains("  let c1; const k1 = () => c1 ??= "));
     assert!(advanced.contains("return k1();") && advanced.contains("return k0();"));
@@ -453,11 +452,15 @@ fn hot_loop_allocations_and_pool_size_are_pinned() {
     // Below `Advanced` each iteration builds every literal (keywords are
     // interned but still looked up per site); at `Advanced` the constant
     // parts are built once, and only the map with a dynamic value is built
-    // per iteration, on its key shape (light-cljs-220), and the constant map
+    // per iteration, of its pooled keys and its values in one array
+    // (`arrayMapOfLiteral`, light-cljs-1080; before it on its key shape,
+    // light-cljs-220, which the pool no longer holds), and the constant map
     // by `arrayMapFromArray` (light-cljs-230), the constant set by
     // `arraySetFromArray` (light-cljs-231). The row passes through
     // `identity`: read directly, the lookups of its constant values and their
-    // counts fold, and no row is built at all (light-cljs-221).
+    // counts fold, and no row is built at all (light-cljs-221). Since
+    // light-cljs-1034 `mapFromArray` builds its array maps with
+    // `arrayMapFromArray`, which each of its calls here counts too.
     let source = r#"
       (defn row [i] {:id i :tags #{:a :b} :pos [1 2] :empty [] :meta {:kind :row :dims [1 2]}})
       (defn total [n]
@@ -471,6 +474,7 @@ fn hot_loop_allocations_and_pool_size_are_pinned() {
         "mapFromArray",
         "arrayMapFromArray",
         "mapFromShape",
+        "arrayMapOfLiteral",
         "setFromArray",
         "arraySetFromArray",
         "keyword",
@@ -478,9 +482,9 @@ fn hot_loop_allocations_and_pool_size_are_pinned() {
     ];
     let program = program(source);
     let expected = [
-        r#"{"vectorFromArray":2000,"mapFromArray":2000,"arrayMapFromArray":0,"mapFromShape":0,"setFromArray":1000,"arraySetFromArray":0,"keyword":13000,"makeVector":2001}"#,
-        r#"{"vectorFromArray":2000,"mapFromArray":2000,"arrayMapFromArray":0,"mapFromShape":0,"setFromArray":1000,"arraySetFromArray":0,"keyword":13000,"makeVector":2001}"#,
-        r#"{"vectorFromArray":1,"mapFromArray":0,"arrayMapFromArray":1,"mapFromShape":1000,"setFromArray":0,"arraySetFromArray":1,"keyword":10,"makeVector":2}"#,
+        r#"{"vectorFromArray":2000,"mapFromArray":2000,"arrayMapFromArray":2000,"mapFromShape":0,"arrayMapOfLiteral":0,"setFromArray":1000,"arraySetFromArray":0,"keyword":13000,"makeVector":2001}"#,
+        r#"{"vectorFromArray":2000,"mapFromArray":2000,"arrayMapFromArray":2000,"mapFromShape":0,"arrayMapOfLiteral":0,"setFromArray":1000,"arraySetFromArray":0,"keyword":13000,"makeVector":2001}"#,
+        r#"{"vectorFromArray":1,"mapFromArray":0,"arrayMapFromArray":1,"mapFromShape":0,"arrayMapOfLiteral":1000,"setFromArray":0,"arraySetFromArray":1,"keyword":10,"makeVector":2}"#,
     ];
     for (level, expected) in OptimizationLevel::ALL.into_iter().zip(expected) {
         assert_eq!(
@@ -498,27 +502,28 @@ fn hot_loop_allocations_and_pool_size_are_pinned() {
             "2 = rt$keyword(null, \"pos\");",
             "3 = rt$keyword(null, \"empty\");",
             "4 = rt$keyword(null, \"meta\");",
-            "5 = rt$mapShape([k0, k1, k2, k3, k4], \
-             [-1388402092, 1771418977, -864607220, 767870958, 1499536964]);",
-            "6 = rt$keyword(null, \"b\");",
-            "7 = rt$keyword(null, \"a\");",
-            "8 = rt$hashed(rt$arraySetFromArray([k6, k7]), 551401264);",
-            "9 = rt$hashed(rt$vectorFromArray([1, 2]), 1185709346);",
-            "10 = rt$keyword(null, \"kind\");",
-            "11 = rt$keyword(null, \"row\");",
-            "12 = rt$keyword(null, \"dims\");",
-            "13 = rt$hashed(rt$arrayMapFromArray([k10, k11, k12, k9]), 1014014460);",
+            "5 = rt$keyword(null, \"b\");",
+            "6 = rt$keyword(null, \"a\");",
+            "7 = rt$hashed(rt$arraySetFromArray([k5, k6]), 551401264);",
+            "8 = rt$vectorFromArray([1, 2], 1185709346);",
+            "9 = rt$keyword(null, \"kind\");",
+            "10 = rt$keyword(null, \"row\");",
+            "11 = rt$keyword(null, \"dims\");",
+            "12 = rt$hashed(rt$arrayMapFromArray([k9, k10, k11, k8]), 1014014460);",
         ]
     );
+    // 582 bytes since light-cljs-1227 passed constant vector hashes directly to
+    // `vectorFromArray` (593 since light-cljs-1080 took out the row's key shape,
+    // 705 before light-cljs-1011, 826 while keyword constants carried hashes).
     let table = pool(&program, OptimizationLevel::Advanced);
     assert_eq!(
         table,
         ConstantPool {
-            entries: 14,
+            entries: 13,
             composites: 3,
             functions: 0,
             lazy: 0,
-            bytes: 705
+            bytes: 582
         }
     );
     assert_eq!(
@@ -530,7 +535,7 @@ fn hot_loop_allocations_and_pool_size_are_pinned() {
         .to_string()
         .lines()
         .nth(1),
-        Some("constant pool: 14 entries (3 composite, 0 lazy), 705 bytes")
+        Some("constant pool: 13 entries (3 composite, 0 lazy), 582 bytes")
     );
     assert_eq!(table.bytes, table_bytes(&advanced));
     for level in [OptimizationLevel::None, OptimizationLevel::Prepare] {

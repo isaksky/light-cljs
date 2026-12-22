@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use light_cljs::CoreFnId;
 use light_cljs::core_operations::{COLUMNS, Calls, Purity, TABLE, Type, operations};
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::runtime_manifest::{ANNOTATED_RUNTIME, CORE_CELLS, CoreReference, RuntimeManifest};
 
@@ -145,7 +146,8 @@ fn moving_an_operation_into_its_own_unit_moves_its_units() {
     assert_eq!(embedded["inc"], ["inc"]);
     assert_eq!(embedded["add"], ["add"]);
     assert_eq!(embedded["keyword"], ["keywordCore"]);
-    assert_eq!(embedded["readString"], ["reader"]);
+    assert_eq!(embedded["readString"], ["codeReader"]);
+    assert_eq!(embedded["readerReadString"], ["reader"]);
     assert_eq!(embedded["PersistentVector"], ["PersistentVectorValue"]);
     assert_eq!(embedded["printLength"], ["coreCells"]);
     assert_eq!(CoreFnId::Second.operation().units, ["second"]);
@@ -380,16 +382,15 @@ fn signatures_hold_on_sample_arguments() {
 }})()"#,
         rows = rows.join(",\n  ")
     );
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     let violations = {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let report = evaluator.evaluate_js(&script).unwrap();
         evaluator.string(report).unwrap()
     };
-    // The Pants build embeds no QuickJS; Node runs the same check over the
     // runtime. Sampled printing functions write to Node's stdout too, so the
     // report follows a marker line.
-    #[cfg(not(feature = "quickjs"))]
+    #[cfg(not(light_v8))]
     let violations = {
         let output = crate::canonical_json::node_stdout(&format!(
             "const rt = {}; const report = {script}; process.stdout.write('\\n@@report@@\\n' + report);",

@@ -19,10 +19,10 @@ use light_cljs::source_provider::{LoadError, LoadRequest, SourceInput};
 use light_cljs::{
     ApplicationOptions, MacroHost, OptimizationLevel, analyze, parse, prepare_application,
 };
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
-const UPSTREAM: &str =
-    include_str!("../../research/clojurescript/src/test/cljs/cljs/async_await_test.cljs");
+const UPSTREAM_PATH: &str = "clojurescript/src/test/cljs/cljs/async_await_test.cljs";
 
 /// `clojure.test` is not provided (README, "Known boundaries"): this one
 /// keeps upstream's `deftest` and `is` spellings, registering each test as a
@@ -90,17 +90,18 @@ const TAIL: &str = r#"(deftest ^:async async-test-error-reporting-test
 /// - its `:require-macros` becomes an ordinary `:require` (light-cljs
 ///   retires legacy macro imports);
 /// - the `cljs.test` reporting test and its `defmethod` give way to [`TAIL`].
-fn adapted() -> String {
+fn adapted() -> Option<String> {
+    let upstream = crate::research::read_to_string(UPSTREAM_PATH)?;
     let from = "            [goog.object :as gobj])\n  (:require-macros [cljs.macro-test.macros :refer [await!] :as macros]))";
     let to = "            [goog.object :as gobj]\n            [cljs.macro-test.macros :refer [await!] :as macros]))";
-    assert!(UPSTREAM.contains(from), "upstream no longer has {from:?}");
-    let mut source = UPSTREAM.replace(from, to);
+    assert!(upstream.contains(from), "upstream no longer has {from:?}");
+    let mut source = upstream.replace(from, to);
     let tail = source
         .find("(def async-error-reports")
         .expect("upstream's reporting test");
     source.truncate(tail);
     source.push_str(TAIL);
-    source
+    Some(source)
 }
 
 /// The program of entry namespace `entry` from in-memory `files`.
@@ -130,10 +131,28 @@ fn namespace_program(entry: &str, files: &[(&str, &str)]) -> light_cljs::Program
 
 /// Run the ES module `module` in Node and return what it prints.
 fn execute_module(module: &str) -> String {
-    let output = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
-        .args(["--input-type=module", "--eval", module])
-        .output()
-        .expect("async tests require Node");
+    let node = std::env::var_os("NODE").unwrap_or_else(|| "node".into());
+    let output = if module.len() > 131_072 {
+        let mut child = Command::new(node)
+            .arg("--input-type=module")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("async tests require Node");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(module.as_bytes())
+            .expect("failed writing module to Node stdin");
+        child.wait_with_output().expect("async tests require Node")
+    } else {
+        Command::new(node)
+            .args(["--input-type=module", "--eval", module])
+            .output()
+            .expect("async tests require Node")
+    };
     assert!(
         output.status.success(),
         "{}\n{module}",
@@ -169,7 +188,9 @@ fn source_program(source: &str) -> light_cljs::Program {
 /// `cljs.core` alias, `cljs.core/` and `clojure.core/` spellings and a macro.
 #[test]
 fn upstream_async_await_tests_pass_at_every_level() {
-    let test = adapted();
+    let Some(test) = adapted() else {
+        return;
+    };
     let program = namespace_program(
         "cljs.async-await-test",
         &[
@@ -237,7 +258,7 @@ fn static_method_values_stay_detached_when_inlined() {
 
 /// `await` in the body of anything but an `^:async` function is upstream's
 /// failed assertion, located at the `await`: at the top level (also under
-/// `--eval`, where upstream has no top-level `await` either), in a plain
+/// `-e`, where upstream has no top-level `await` either), in a plain
 /// `fn`, and in a function nested in an `^:async` one, including the
 /// functions `#()`, `delay`, `lazy-seq`, `for` and type methods make.
 #[test]

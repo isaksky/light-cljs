@@ -535,7 +535,7 @@
   [bin label probes]
   (let [tag (str label "-" (ffirst probes) "-" (count probes))
         js (str work "/" tag ".js")
-        compiled (sh (into [bin "--compile" "--text" (probe-source probes)] (when (= label "pants") pants-flags)))
+        compiled (sh (into [bin "debug" "compile" "-e" (probe-source probes)] (when (= label "pants") pants-flags)))
         split (fn [] (let [[a b] (split-at (quot (count probes) 2) probes)]
                        (merge (run-batch bin label a) (run-batch bin label b))))]
     (if (zero? (:exit compiled))

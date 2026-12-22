@@ -1,9 +1,8 @@
 //! Repeatable eduction observations measured against both pinned CLJS references.
 use crate::temp_dir::TempDir;
-use light_cljs::{
-    compile,
-    evaluator::{Evaluator, EvaluatorOptions},
-};
+use light_cljs::compile;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use std::{
     fs,
     io::Write,
@@ -68,13 +67,14 @@ fn node(script: &str) -> String {
 }
 
 #[test]
-fn eduction_values_effects_and_errors_match_in_quickjs_and_node() {
+fn eduction_values_effects_and_errors_match_in_embedded_and_node() {
     let cases = cases();
     let mut failures = Vec::new();
     for group in cases.chunks(8) {
         let mut script = String::new();
         let mut compiled = Vec::new();
         for case in group {
+            #[cfg(light_v8)]
             let expected = if case.local == "-" {
                 case.expected
             } else {
@@ -83,20 +83,15 @@ fn eduction_values_effects_and_errors_match_in_quickjs_and_node() {
             let javascript =
                 compile(case.source).unwrap_or_else(|error| panic!("{}: {error}", case.id));
             // Each case receives its own runtime and reducer instances in both engines.
-            // The Pants build embeds no QuickJS to run this half of the check.
-            #[cfg(feature = "quickjs")]
+            #[cfg(light_v8)]
             {
-                let evaluator = Evaluator::new(EvaluatorOptions {
-                    timeout: Duration::from_secs(60),
-                    ..EvaluatorOptions::default()
-                })
-                .unwrap();
+                let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
                 let actual = evaluator
                     .evaluate_js(&format!("JSON.stringify({javascript})"))
                     .and_then(|value| evaluator.string(value));
                 if actual.as_deref() != Ok(expected) {
                     failures.push(format!(
-                        "QuickJS {}: expected {}, got {:?}",
+                        "embedded engine {}: expected {}, got {:?}",
                         case.id, expected, actual
                     ));
                 }
@@ -134,9 +129,7 @@ fn eduction_values_effects_and_errors_match_in_quickjs_and_node() {
 #[ignore = "requires Clojure CLI, Java, Node, and both pinned CLJS references"]
 fn eduction_fixtures_match_pinned_release_and_checkout() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let checkout = std::env::var_os("LIGHT_CLJS_REFERENCE_CHECKOUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("research/clojurescript"));
+    let checkout = crate::research::require_clojurescript_checkout();
     let cases = cases();
     for (kind, identity, dependency, checkout_arg) in [
         (

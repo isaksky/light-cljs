@@ -1,5 +1,8 @@
 # Advanced optimization design
 
+QuickJS was removed from light-cljs. QuickJS results below are historical.
+The compiler benchmark times emitted JavaScript in Node today.
+
 Status: design, October 2026. Phase 0's optimization levels, size ratchet,
 differential test, runtime retention report and startup benchmark are
 implemented (see "Phase 0 extension points"), and so are Phase 1's unit
@@ -280,12 +283,12 @@ retention report covers runtime units. Later phases plug in here:
   escape (Phase 2 steps 6 and 7), so its output is `Prepare` output minus
   those definitions, reading `rt$<binding>` instead of `rt.<export>`, with a
   smaller runtime factory.
-- **CLI.** `--optimize` is parsed in `src/main.rs` for single-file `--compile`
-  and `--compile --entry`, with or without `--esm`. Namespace builds go through
+- **CLI.** `--optimize` is parsed for `debug compile`, `compile --entry`
+  (without `--out-dir`), and `release`, with or without `--esm`. Namespace builds go through
   `compiler::analyze_namespace_entry` and `prepare_application`, so the CLI
   holds the `PreparedApplication`; level-dependent reports go next to it, as
-  `--size-report` (the retention report, on stderr) does. `--eval` and
-  `--repl` have no level.
+  `--size-report` (the retention report, on stderr) does. Scripts (`-e`/`-m`/`FILE`/`-`) and
+  `repl` have no level.
 - **Ratchet.** `tests/support/ratchet_fixtures.rs` holds `FIXTURES`: the five
   Targets rows, `(+ 1 2)`, `(fn [& xs] xs)`, a keyword `case`, a
   `defrecord` with a protocol call, unused pure definitions and retained
@@ -497,7 +500,7 @@ Step 2 is implemented (light-cljs-203) in `src/runtime_slice.rs`:
   emission order, then the namespace registration), each embedded unit with
   its body bytes, and the index of the first root whose closure reaches it
   (`RuntimeManifest::reached_by`), so a later root lists only the units it
-  adds. Its `Display` is the table `--compile --size-report` prints to
+  adds. Its `Display` is the table `--size-report` prints to
   stderr: a summary line, a root table (units and bytes each root adds,
   demanding expression as source index and byte span) and a unit table.
   Below `Advanced` it lists the whole runtime and attributes what the roots
@@ -619,6 +622,61 @@ loading that the manifest does not attach to the units needing it:
   it although the output does not read it, so dispatch through a dispatcher
   no kept code calls still finds the patch. The report prints such roots in
   parentheses.
+- **Classes only extended** (light-cljs-1052). An `extend-type` or
+  `extend-protocol` of a runtime class the program never assigns
+  (`cljs.core/PersistentTreeSet`) makes no value of it: `extendType` writes
+  the methods onto the class's prototype and reads its kind there. At
+  `Advanced` the target is a `NameUse::Extend` root (`RootUse::Extend`),
+  which the report prints as `rt$treeSetConstructor (extended)`, and any
+  other read of the class (a call, `new`, a member, `instance?`) makes it a
+  value root, as before.
+  - **Prototype only.** `RuntimeManifest::reached_by_uses` keeps such a unit
+    for its prototype alone: the unit, its requires and the effects that
+    build the prototype, each kept the same way. Those are the effects
+    without `when:` (the class's type units, `treeSetConstructor.type` and
+    `TreeSetCell.type`, which set the kind, masks and markers `satisfies?`,
+    `implements?` and `extendType` read), and an effect that assigns its
+    target, which defines the class (`MapEntryType.vector`, with its
+    `when: makeVector`, or `MapEntryType.lean` where no vector is built). A
+    require whose code runs while a unit loads (a call, `new` or a method
+    call outside every function body, `Unit::load_time_runs`) is kept
+    whole: `builtinType` and `viewType` run.
+  - **What goes.** No effect only values need is kept for a unit kept this
+    way: an `effect: ... when:` unit that assigns no target, the methods and
+    slots of the class's values (`TreeSetCell.members`,
+    `treeSetConstructor.hashSlot`), and an effect marked `values`, the
+    members a class's type installs for its values (the 17 `.members`
+    units, `Eduction.members` among them). With no value they never run,
+    and neither do the helpers only they reach.
+  - **Values bring the slots back.** A unit is kept whole wherever a value
+    root or a unit kept whole requires it. Every code path that makes a
+    value of a class reaches its constructor or its cell class, and each
+    cell's type unit requires the class (`TreeSetCell.type` requires
+    `treeSetConstructor`), so a core function, a constant, a reader literal
+    or a macro's code that builds a value keeps the class whole, with its
+    slots. A condition (`when:`) counts however its unit is kept. The rule
+    is the manifest's own: it names no class.
+    `runtime_slicing::every_runtime_class_extended_alone_answers_at_every_level`
+    extends each class `cljs.core` names, alone, and compares the answers
+    with the whole runtime's.
+  - **Chunks.** `RuntimeManifest::signatures` keeps, per root, which units
+    are kept whole, so each root alone keeps what `reached_by_uses` keeps
+    for it. A slot or member kept for one root's values goes also to every
+    root that keeps its class only for the prototype, so that it loads
+    before that root's `extend-type`, whose method it would otherwise
+    replace
+    (`chunks::a_class_startup_extends_and_a_feature_builds_keeps_the_extension`).
+  - **Measured** (V8 build, against master `dbf91703`): cljs.spec's
+    `specize*` pattern, which extends the hash set a program builds and the
+    sorted set it never builds (the ratchet's `extended-classes`), drops
+    from 109,065 to 72,416 bytes. TodoMVC, whose cljs.spec extends the
+    sorted set, drops the set's 8 slot units, 847 bytes of runtime: its
+    whole bundle shrinks 814 bytes raw and 337 after gzip. light-cljs-1047
+    expected 1,087 after gzip from the 26 units the retention report gave
+    the set, but 15 of them, the tree seq class and the tree walks, are the
+    sorted map's too, which TodoMVC builds (`sorted-map` in `todomvc.db`),
+    and 4 are the prototype. simple and flow, which builds sorted sets, do
+    not change.
 - **Left for later.** `namespaces.cljsUser` and `namespaces.cljsCore` stay
   effects of the namespace registry, which only the namespace registration
   and reflection reach (step 5), and so does `compilerForms`. (Since step 5
@@ -651,17 +709,20 @@ no compiler machinery unless the program reaches reflection:
   the patch helpers), the namespace registry (`namespaces` with its
   `cljs.user` and `cljs.core` effects, `createNs`, `registerReaderNamespace`,
   `findNs`, `theNs`, `allNs`, `readerCoreNames`), the macro reader context
-  (`macroReaderFunction`, `withMacroReaderContext`, `compilerMacroVar`),
-  `inspect`, `setMacroexpandServices`, `compilerExceptionMessage` and the
-  `eval` stub (`evalCore`). The shared runtime still exports them, and the
+  (`macroReaderFunction`, `withMacroReaderContext`, `compilerMacroVar`), the
+  code reader (`codeReader`), `setMacroexpandServices`,
+  `compilerExceptionMessage` and the `eval` stub (`evalCore`). The shared runtime still exports them, and the
   shared path is unchanged.
 - **Reflection.** The `compile_time_units` suite in `tests/compiler/` pins
   the core operations whose units reach a compile-time unit: `*ns*` (the
   `currentNs` cell, `runtime_slice::REGISTRY_CELLS`), `find-ns`, `the-ns`,
-  `all-ns`, `create-ns`, `eval`, `compiler-macro-var*`, and every operation
-  of the reader (`read-string`, `read`, `read-line`, and the `cljs.reader`
-  and `clojure.edn` operations), because the reader is one unit and requires
-  `readerCoreNames` and `inspect`. The emitter's other roots reach none,
+  `all-ns`, `create-ns`, `eval`, `compiler-macro-var*`, and code reading
+  (`read-string` and `read`), whose syntax quote qualifies symbols by `*ns*`,
+  the registered namespaces and `readerCoreNames`: the core table points them
+  at `codeReader`, which builds them from the `reader` unit's code profile
+  with those names (light-cljs-985). The `reader` unit itself, with the EDN
+  and `cljs.reader` profiles, `read-line` and the tag tables, requires no
+  compile-time unit, so reading data is not reflection. The emitter's other roots reach none,
   except the namespace registration, macro functions defined in the program
   (`macroReaderFunction`), quoted `#js` literals (`compilerForms`) and the
   `declarationReceiver` of compile-time emission. `resolve`, `ns-publics`,
@@ -693,10 +754,9 @@ no compiler machinery unless the program reaches reflection:
   at the bridge's builders that mark literals for the macro host, so a reader
   program keeps no bridge. A new hook follows the same pattern: an
   application unit with the plain behavior, replaced by a compile-time unit.
-- **Left for later.** The reader is one unit, so EDN reading counts as
-  reflection and keeps `readerCoreNames` (9.4 KB), `inspect` and the
-  `compilerInput*` window; splitting the EDN reader from the code reader would
-  separate them. The registration needs `symbol` and `Namespace`, so a
+- **Left for later.** A program that reads data still keeps the whole
+  `reader` unit, with the code profile's syntax quote and the
+  `compilerInput*` window. The registration needs `symbol` and `Namespace`, so a
   reflective program keeps the generic core (about 330 units) until step 6
   and rapid type analysis shrink it.
 - **Measured.** `(js/console.log (+ 1 2))` drops from 137,360 to 713 bytes at
@@ -870,7 +930,22 @@ literals (Pellets 218-221) extend the same table.
   equal symbol literals are one value, which is the contract's "equal
   constant literals may be `identical?`". Below `Advanced` each evaluation
   builds a new symbol. A symbol with metadata keeps its per-site `with-meta`
-  around the shared symbol.
+  around the shared symbol. Escaping `#'f` / `(resolve ...)` sites
+  (`definitionVar` / `constVar` / `makeVar`) that appear inside a repeatable scope (`fn`,
+  method, `loop`, `js*`, or Var getter) or share their `(ns, name)` spelling
+  with another Var or symbol literal reuse the same constant-table entry
+  (`light-cljs-1232`), keeping `(identical? #'f #'f)` `false` while making
+  `(identical? (.-sym #'f) (.-sym #'f))` and `(identical? (.-sym #'f) 'ns/f)`
+  `true` at `Advanced`; a single once-evaluated top-level `#'f` with a unique
+  symbol stays inline to avoid constant-table size overhead. Calling
+  `reset-meta!` or `specify!` on `(.-sym #'f)` mutates the same cell as the
+  quoted `'ns/f` at `Advanced`, as already holds between two quoted symbols.
+  When an escaping definition Var targets an immutable, already-initialized
+  top-level binding (no `set!`, `binding`, `with-redefs`, `defonce`,
+  redefinition, `js*` hole, `^:dynamic`, dynamic/mutable core cell, or dynamic
+  `eval`/`Function`/`load-file`), `Advanced` emits `constVar(root, sym, meta)`
+  (`light-cljs-1223`) so held-Var calls, `deref`, and `apply` read `varRoot`
+  directly without invoking the getter closure.
 - **Measured.** The shared runtime grows by 590 bytes, and every `Advanced`
   slice that reaches `keyword` grows by 442; at the time that was every
   slice, through the namespace registration (since step 5, only slices that
@@ -991,7 +1066,9 @@ and `Prepare` output does not change.
 
 - **API.** `PreparedApplication::inference()` is the `Inference` of the
   program `PreparedApplication::program()` emits, built by
-  `Inference::new(program, ProgramFacts::new(program, top), &closed)`, where
+  `Inference::new(program, ProgramFacts::new(program, top), &closed)` (or
+  `Inference::new_with_slots(..., slots)` when `prepare_owned_application_with_slots`
+  has a multi-slot budget, light-cljs-1100), where
   `closed` is `call_shapes::closed_functions(program, exports)` (since
   light-cljs-229; see "Phase 2 parameter type extension points").
   `value(expr)` is an `Inferred`: a `core_operations::Type` and a `Known`
@@ -1025,8 +1102,15 @@ and `Prepare` output does not change.
   - Positional, map and `new` constructors of program types build instances
     of their type.
   - A global that is defined once and never assigned has its `def` site's
-    type. A later top-level form reads the initializer's type; every other
-    read may see `nil` first.
+    type. For `def`, bare uninitialized declarations (`declare` and `(def g)`
+    without `:test` or `defonce`) do not count against a single initialized
+    `def` of the same global because they write nothing at run time, and a
+    global with only a single bare declaration keeps `nil`; `deftype` and
+    `defprotocol` still require no `declare` on their globals, because their
+    callers (`core_protocols`, `stable_protocol`, `extend-type`,
+    `rta::devirtualize`) assume no earlier form can observe them before
+    definition (light-cljs-1175). A later top-level form reads the
+    initializer's type; every other read may see `nil` first.
   - Locals bound by `let`, `loop` and `letfn` join their initializer and
     their `recur` arguments. The parameters of closed functions join the
     arguments of their calls and their method's `recur` arguments (229).
@@ -1052,12 +1136,20 @@ and `Prepare` output does not change.
   the parameters of functions that read `(js-arguments)`, which aliases them.
 - **Fixed point.** Locals and expressions start at `never` and grow until
   nothing changes. Every transfer is monotone over a finite lattice, and
-  calling `nil` gives `never`, so recursive functions converge. Rounds walk
-  the top-level forms forward and backward in turn: values flow forward from
-  a definition to later reads, and parameter types backward from a call to
-  the earlier definition it calls. After `ROUND_LIMIT` rounds, inference
-  starts over without parameter types, and if that does not converge either,
-  everything is `any`.
+  calling `nil` gives `never`, so recursive functions converge. Internally the
+  solver tracks per-class refinements associatively so parallel merges and
+  serial sweeps converge to the same state, projects converged results into
+  16-byte `CompactInferred` storage (converting to `Inferred` at the public
+  query boundary), records per-form read dependencies during the initial
+  forward round, and re-walks only dirty forms in alternating reverse/forward
+  rounds (partitioned across `scheduler::map` slices in parallel BSP waves when
+  `slots > 1` and the dirty work exceeds a threshold, falling back to serial
+  rounds past `ROUND_LIMIT / 2`, and retrying serially with the original
+  `ClosedFunctions` before discarding parameter types if a multi-slot solve
+  reaches `ROUND_LIMIT`). Per-expression `values` population is deferred to a
+  single read-only pass after convergence (batched on `scheduler::map` when
+  `slots > 1`). After `ROUND_LIMIT` rounds, inference starts over without
+  parameter types, and if that does not converge either, everything is `any`.
 - **Program-wide conditions.** `ProgramFacts` is the scan `Inert` used,
   moved here. It records:
   - replaced core operations, whose calls are `any`;
@@ -1065,7 +1157,8 @@ and `Prepare` output does not change.
     are, `dispatch` and `invoke` calls are `any`;
   - sole definitions;
   - `ILookup` implementations per program type;
-  - whether any program type implements `IEquiv`;
+  - whether any program type implements `IEquiv`, and whether the program
+    writes `IEquiv`'s method by name (`equiv_by_name`, light-cljs-1061);
   - the implementations of each program protocol.
 - **Lowerings.** At `Advanced` the emitter:
   - tests a value directly instead of with `truth` when its type allows it.
@@ -1078,19 +1171,60 @@ and `Prepare` output does not change.
     `some?`, `zero?`, `pos?` and `neg?` as JavaScript operators, whatever the
     operand types, because their runtime definitions are those operators. A
     comparison chain needs operands that can be read twice;
+  - writes the bit operations as the operators their runtime definitions and
+    upstream's macros use, whatever the operand types (light-cljs-1020):
+    `bit-and`, `bit-or`, `bit-xor` and `bit-and-not` on two operands, or on
+    more when the operands after the second are pure (a literal, a local
+    nothing assigns or a global defined once), since the runtime reads every
+    operand before a coercion's `valueOf` runs; `bit-not`, the shifts,
+    `bit-clear`, `bit-flip`, `bit-set` and `bit-test` at their fixed arity.
+    Other arities and higher-order uses keep the runtime's function;
+  - writes `(array a b ...)` as the literal `[a, b, ...]`, as upstream's macro
+    does (light-cljs-1021). The runtime's `array` is `(...args) => args`, a
+    fresh array of the evaluated arguments in order, which the literal also
+    is. The literal's elements keep their kind, such as small integers, where
+    a rest parameter's are generic. Higher-order uses keep the function;
   - writes `(not x)` as `!x` when `x`'s type allows it;
   - writes `(= a b)` and `not=` as `===` and `!==` when a non-nil primitive
     decides it. For a keyword literal it uses 208's lowering, `x === k<n> ||
     rt$keywordFqn(x) === "k"`, or only the spelling test when `x` cannot be
     read twice. The literal may come second only when `a` is no program type
-    or no program type implements `IEquiv`;
+    or no program type implements `IEquiv`. A program that writes `IEquiv`'s
+    method by name (`(set! (.-cljs$core$IEquiv$_equiv$arity$2 k) f)`, or raw
+    text spelling it) may have given any operand one, a keyword constant
+    too, which upstream's `=` calls: its `=` and `not=` are the runtime's,
+    and `=` of constants does not fold (light-cljs-1061);
   - writes `==` on numbers as `===`;
   - writes `(count x)` as `.length` of a string or array, or of a flat
     vector's payload;
   - writes `(nth v i)` on a flat vector with a number index as the runtime's
     direct path, `rt$vectorNth(rt$vectors.get(v), i, rt$missing)`;
   - writes `(:k rec)` and `(get rec :k)` as the field's property when `rec`
-    is a record of a known type with a field `k` and no program `ILookup`.
+    is a record of a known type with a field `k` and no program `ILookup`;
+  - writes every other call of `count`, `nth`, `get`, `(:k m)`, `first`,
+    `rest`, `next`, `seq`, `peek`, `conj`, `assoc`, `dissoc`, `contains?`,
+    two-argument `-nth`, three-argument `reduce` and three- or four-argument `update`
+    at the arities their slot-first wrappers serve as a call of the
+    operation's call-site entry, `rt$countSite(x)`, `rt$getSite(m, k)`,
+    which calls the value's keyed slot or else the operation
+    (light-cljs-1016, docs/value-layout.md). These need, besides core
+    protocols intact, that the program writes no core protocol member by
+    name and spells none in raw text. An unfused `update` finishes lookup
+    before reading the updater's `.call` and dispatches `assoc` after it returns.
+    A five-argument `assoc` keeps the variadic path, including vector batching.
+  - uses the protocol mask for collection predicates and the corresponding
+    `satisfies?` and `implements?` calls when the program neither extends
+    the protocol nor exposes its dispatch table or names protocol members.
+    The `ISeq` and `IDeref` tests also recognize runtime values whose
+    membership depends on their representation (light-cljs-1278).
+  - writes `(str ...)` as its operands' texts joined with `+`, as upstream's
+    `str` macro does (light-cljs-1023): a string operand as it is, a number
+    or boolean as a template (`` `${i}` ``), any other through
+    `rt$strOne(x)`. An operand evaluated after one whose text may run code
+    must be a pure operand, or the call stays `rt$str(...)`, which evaluates
+    every operand first. A vector literal of at most 32 items built at its
+    site is `rt$vectorOfTail([...])`, a vector of the new array as its tail,
+    with no copy and no trie.
 
   Except for the operators, these lowerings need core protocols intact. A
   replaced operation keeps its call.
@@ -1153,9 +1287,16 @@ extension points").
   - makes a type without instances a bare constructor (no methods, record
     methods or factories) when `instance?` or `extend-type` reads it, and
     removes its form otherwise;
-  - removes an `extend-type` left without methods when it targets a host type
-    name or a type defined earlier at top level. The extension of a type not
-    yet defined still fails;
+  - removes an `extend-type` left without methods when its result is discarded
+    and it targets a host type name string, a program type defined earlier at
+    top level, an unreplaced runtime constructor (`CoreFn` with an uppercase
+    runtime name, e.g. `ExceptionInfo`, `Var`, `Atom`, `Delay`, `Reduced`,
+    `Volatile`, `PersistentVector`), or an unmodified standard ECMAScript
+    built-in constructor (`js/Error`, `js/Map`, `js/Array`, etc., since
+    light-cljs-1199). Extensions of types not yet defined, replaced core
+    bindings (`set!`/`with-redefs`), non-constructor globals (`js/Math`,
+    `js/Proxy`, unknown host globals), local or effectful targets, `specify!`,
+    and value-position `extend-type` forms stay intact;
   - does not define a map factory nothing reads, since `recordFromMap` keeps
     the generic core;
   - makes a `defprotocol` define only the protocol value and the dispatchers
@@ -1214,7 +1355,10 @@ extension points").
   of `protocolMethod`, which makes the dispatcher from it, a function that
   goes on after the slot read, and each arity's slot
   (`Emitter::protocol_fast_path`):
-  `(m0, m1) => function (r0, a1 = undefined) { return r0?.[m1] != null ? r0[m1](r0, a1) : m0(r0, a1); }`.
+  `(m0, m1) => function (r0, a1 = undefined) { return r0 != null && r0[m1] != null ? r0[m1](r0, a1) : m0(r0, a1); }`.
+  The receiver test is upstream's `x != null`, not optional chaining
+  (`r0?.[m1]`), which took 3.56 against 2.85 ns a call of the core-ops
+  gate's `protocol-on-record` (light-cljs-1022).
   The default keeps the dispatcher's `length` 1, the shared path's. With
   several arities `arguments.length` selects the slot, and a count that
   selects none goes to the shared path, which throws the arity error. The
@@ -1438,7 +1582,7 @@ collection's host-facing methods only where it builds another kind of seq.
   `into` (IEditableCollection), the chunked seqs of `concat`, `drop` and
   `map`, `print-meta?`, `clj->js` and `js->clj`.
 - **String writer.** `StringBufferWriter` implements `IWriter` natively
-  (the `stringBufferWriters` store, `writerValue`), without
+  (its kind test `stringBufferWriters`, `writerValue`), without
   `installMethods`.
 - **Print options.** Options other than nil reach the printer only from its
   public entries `pr-str-with-opts`, `pr-seq-writer`, `pr-sequential-writer`,
@@ -1450,19 +1594,214 @@ collection's host-facing methods only where it builds another kind of seq.
   `printHooks.optionsWriter` (`:alt-impl`), which the entries' `printOptions`
   effects install. A program that prints without options keeps no `assoc`,
   map lookup or keyword construction for them.
-- **`str` and `atom`.** `str` prints a collection through
+- **`str`, `atom`, `seqToMap`, and `recordDissoc`.** `str` prints a collection through
   `kindHooks.strCollection`, which the units building collections install,
   so `(str 1 2)` keeps no printer. At `Advanced` the emitter writes
   `(atom x)`, an atom without options, as `new rt$Atom(x, null, null, null)`
   (`Emitter::lowered_core_call`), so it keeps no option parsing (`seqToMap`,
-  `into`).
+  `into`). `seqToMap` (`seq-to-map-for-destructuring`, used by map
+  destructuring, `atom` with options, `clj->js`, and `iteration`) has two
+  manifest-selected whole bodies (`light-cljs-1210`, no aliased helper
+  binding): when the slice already keeps `into`, `seqToMap.into` (`when: into`)
+  builds the base map with `arrayMapFromArray` and delegates odd trailing
+  collections to `into`; otherwise `seqToMap.direct` (`unless: into`) merges
+  into the base pair array and constructs a fresh `ArrayMapCell` in `fin`
+  without mutating `cnt$LKEY` in place (`light-cljs-1215`, preserving V8's
+  `const` field descriptor on `ArrayMapCell.cnt$LKEY` so downstream `count`,
+  `assoc`, `dissoc`, and `seq` code never deoptimizes on field-constness
+  invalidation), promoting past 8 distinct keys into an iteratively built
+  `bitmap`/`array` HAMT trie that keeps separate `array`/`bitmap` `slots[i]`
+  load sites so array-node slots stay `PACKED_ELEMENTS`, delegates only 32-bit
+  hash collisions to `hashNodeAssoc` so persistent `edit = null` feedback stays
+  clean, and reduces arbitrary trailing collections with `assocEntry` /
+  `isVector` / `seq`, omitting
+  `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`, `assoc`,
+  `mapFromArray`, and map/set transient machinery (`91,510 -> 57,737` raw /
+  `-33,773 B`, `23,785 -> 15,624` `gzip -9` / `-8,161 B`, `626 -> 385` runtime
+  units on the `seq-to-map-destructuring` ratchet fixture; `117,995 -> 104,711`
+  single-file bytes on `clojure-zip` in `light-cljs-1210`, `104,726` after
+  `light-cljs-1213` and `light-cljs-1215`). Similarly, `recordMethods.dissoc`
+  delegates declared-field record conversion to `recordDissoc`, which has two
+  manifest-selected whole bodies (`light-cljs-1214`): when the slice already
+  keeps `into`, `recordDissoc.into` (`when: into`, `19 B`) delegates to
+  `into(mapFromArray([]), self)` so programs retaining `into` pay only `+21 B`
+  raw (`+23 B` `gzip -9` on the `release` bundle; `+12 B` `gzip -9` single-file
+  on the `record-dissoc-with-into` ratchet fixture); otherwise
+  `recordDissoc.direct` (`unless: into`, `555 B`) builds a packed
+  `ArrayMapCell` (`len <= 8`, populated with `push` so the backing array stays
+  `PACKED_ELEMENTS`) or `HashMapCell` (`len > 8`, via `hashNodeAssocTransient`)
+  from the record's declared fields, folds `self.__extmap` entries through
+  `assocEntry` / `conj`, and falls back to `reduce` when core seq, reduce,
+  iterable, or map-entry protocols or instance slots are extended. This lets
+  `std-all-five` (`all-five`) select both `recordDissoc.direct` and
+  `seqToMap.direct`, omitting `into`, `transduce`, and transient machinery
+  (`182,233 -> 169,615` ESM raw / `-12,618 B`, `49,359 -> 46,924` `gzip -9` /
+  `-2,435 B`, `1,214 -> 1,116` runtime units; `169,252` single-file bytes,
+  ceiling `182,000 -> 170,000`).
 - **Transients and `into`.** `persistent!`, `conj!` and transient lookup
   reach a map's or a set's branch through kind hooks (`persistMap`,
   `persistSet`, `conjTransientMap`, `transientEntryIndex`, ...) that the units
   building maps and sets install, so `(into [] ...)` keeps neither type.
   `-with-meta` of a function reaches `fnWithMeta` through
   `kindHooks.withMetaFn`, or `protocolHooks.fnWithMeta` with protocol
-  implementations, so `into` keeps no function metadata.
+  implementations, so `into` keeps no function metadata. Similarly
+  (`light-cljs-1202`), `vec` and `set` strip metadata through
+  `collectionWithMeta` and only reach `fnWithMeta` through
+  `protocolHooks.clearMeta` (an effect of `extendType`/`extendInstance`
+  when `vec` or `set` is kept, covering `extend-type`/`specify!` of `IVector`
+  or `ISet` onto functions); at `Advanced`, when `with-meta` is not replaced,
+  `with-meta` calls, reader metadata (`ExprKind::WithMeta`), and constant-pool
+  `Composite::WithMeta` entries whose target's inferred type contains neither
+  `fn` nor `host` route directly to `collectionWithMeta` (`Emitter::non_function_with_meta`),
+  while inference preserves non-function return types for `vec` (when core
+  slots are runtime-only and no type implements `IVector` or
+  `ITransientCollection`), `set` (when no type implements `ISet`), and
+  `with-meta` (for built-in classes, and for records/objects when no type
+  implements `IWithMeta`). Sites whose target may be a function or host value,
+  first-class `with-meta` values, and replaced `with-meta` keep `withMeta` and
+  `fnWithMeta`. For `vary-meta` (`light-cljs-1204`), at `Advanced` when
+  `vary-meta`, `with-meta`, and `meta` are not replaced, `lower_vary_meta` in
+  `src/application.rs` makes a whole-program decision in one walk before
+  inference, rapid type analysis, and call shapes (extending `ProgramFacts` in
+  place without rebuilding it, and skipping the pass entirely when no emitted
+  form references `vary-meta`). Fixed-arity `(vary-meta x f a1 ... an)` sites
+  (`2..=21` arguments) are lowered only when `vary-meta` never escapes as a
+  value or appears at an unlowered arity, every site's target is statically
+  non-function and no other expression keeps `rt$withMeta` (so `withMeta`,
+  `fnWithMeta`, `MetaFnCell`, and `varyMeta` drop, and `apply` also drops when
+  nothing else reaches `apply` in `RuntimeManifest::embedded()`), and the
+  estimated per-site expansion stays strictly below the budget (a pessimistic
+  `6,000 B` estimate when `apply` drops, not a measured growth point, and
+  `350 B` when only `withMeta` drops, charging `12 B` per direct
+  `CoreFn`/literal `fn`/top-level `defn` site, `50 B` per keyword site,
+  `110 B` per dynamic `IFn` site, and `18 B` per temporary `let` binding). When
+  lowered, sites rewrite to single-evaluation
+  `(with-meta x' (f' (meta x') a1' ... an'))` (omitting temporaries for
+  single-evaluation-safe operands, folding `(meta x)` to `nil` on bare
+  collection literals when core protocols and slots are intact, binding
+  impure/mutable operands left-to-right, and evaluating `(meta x')` before
+  invoking an arbitrary `f`), keeping immutable callees such as unreplaced
+  `assoc` in callee position (`rt$assocSite`) instead of escaping as a
+  `NameUse::Value` root. When `f` is `nil` at a lowered site, the error occurs
+  at the exact same point (after `x`, `f`, arguments, and `(meta x)` evaluate)
+  as a `TypeError` whose property-access wording reflects the direct call
+  (`reading 'call'`) rather than `apply`'s (`reading 'cljs$lang$applyTo'`),
+  matching other direct calls across optimization levels. Gate and emitter share
+  one predicate pair (`implements_with_meta_local` and
+  `is_non_fn_with_meta_target` in `src/application.rs`) plus the same
+  `scan_mutable_locals` table whenever `lower_vary_meta` lowers sites: when core
+  protocol slots are runtime-only and neither `implements?` nor `IWithMeta` is
+  replaced, immutable locals (including function parameters that do not alias
+  `arguments`/`js*`) in the matching branch of `(if (implements? IWithMeta
+  local) ...)` (and its `not` negation) are known not to be plain JavaScript
+  functions (`typeof !== "function"`; `MetaFnCell` has `typeof === "object"` and
+  `collectionWithMeta` already dispatches it through `kindHooks.withMetaFn`), so
+  `Emitter::non_function_with_meta` always agrees with the gate and routes their
+  `with-meta` through `collectionWithMeta` without retaining `withMeta` or
+  `fnWithMeta`. For non-escaping literal Var invocations (`light-cljs-1228`),
+  at `Advanced` only (never dev builds, watch, REPL, `None`, or `Prepare`),
+  `ProgramFacts` scans the whole emitted program (including every code-split
+  and `light.lazy` chunk) and turns the lowering off if any of the following
+  appear:
+  - `extend-type`, `extend-protocol`, or `specify`/`specify!` extending `IFn`
+    (or `Object/call`, `Object/apply`, `Object/cljs$lang$applyTo`,
+    `Object/cljs$core$IFn*`) or `IDeref` (or `Object/cljs$core$IDeref*`) on
+    `Var`, `Object`, `object`, `default`, or any target not provably disjoint
+    from `Var` (only `IFn` sites are disabled by `IFn` extensions, and only
+    `deref` sites by `IDeref` extensions);
+  - `Var` (`CoreFnId::VarClass`) replaced or used outside `instance?` /
+    `instanceof` / `extend-type` target position;
+  - core protocol slot writes by name (`core_slots_by_name`), or `set!` /
+    `binding` targeting `.call`, `.apply`, `.cljs$lang$applyTo`,
+    `.cljs$core$IFn$*`, `.cljs$core$IDeref$*`, or a `JsIndex` write directly on
+    `.prototype`;
+  - spelled `Object.prototype`, `Object.getPrototypeOf`,
+    `Object.defineProperty`, `Object.defineProperties`,
+    `Object.setPrototypeOf`, `Reflect.getPrototypeOf`, `Reflect.defineProperty`,
+    `Reflect.setPrototypeOf`, `Reflect.set`, `Reflect.deleteProperty`,
+    `.__proto__`, `(aget js/Object ...)`, or `.prototype` taken directly or
+    through a `def`/`let` from `(type x)` or `(.-constructor x)` where `x` may
+    be a `Var`;
+  - dynamic code loading (`eval`, `load-file`, `js/eval`, `.eval`,
+    `js/Function`, or `js*` text containing `eval`, `Function`, `import(`,
+    `prototype`, `Reflect.set`, `Reflect.deleteProperty`, `cljs$core$IFn`,
+    `cljs$core$IDeref`, or `cljs$lang$applyTo`).
+  The gate is all-or-nothing per program: one matching form in any required
+  library disables the lowering everywhere in that build (for example, a
+  required library that calls `Object.defineProperty` disables it across a
+  `re-frame`/`reagent` program). The lowering assumes no code deletes or
+  overwrites a Var's hidden runtime fields or its prototype's own methods by
+  reflection: a Var's prototype reached through a function parameter, or
+  through any data flow other than a `def` or `let` of
+  `(type x)`/`(.-constructor x)`, is not caught (for example,
+  `(defn nuke [c] (let [p (.-prototype c)] (doseq [k (js/Object.getOwnPropertyNames p)] (js-delete p k)))) (nuke (type #'f))`
+  followed by `(@#'f 5)` throws at `None` and returns normally at `Advanced`),
+  nor is external JavaScript or unspelled reflection; such a program may behave
+  differently at `Advanced` than at `None`.
+  When no emitted form is a `Var`, the pass is skipped at zero cost. Otherwise,
+  before inference, rapid type analysis, and call shapes,
+  `lower_literal_var_invocations` in `src/application.rs` rewrites:
+  - `(deref #'f)` / `@#'f` (when `!var_deref_extended` and `deref` is not
+    replaced) directly to the live binding `f`, so `(@#'f args...)` becomes a
+    direct call `(f args...)`;
+  - `(#'f args...)` (when `!var_ifn_extended`) directly to `(f args...)` when
+    `f` is a fixed initialized function or all arguments are immutable operands,
+    and otherwise binds non-immutable arguments in left-to-right `let`
+    temporaries before reading live `f` so argument side effects (`set!`,
+    throws) and unbound/nullish errors occur in the exact un-lowered order
+    (forward-declared `defn` sites before their definition bind `f` to a local
+    so `call_shapes` does not devirtualize them);
+  - `(apply #'f a0 ... tail)` (when `!var_ifn_extended` and `apply` is not
+    replaced) directly to `(apply f a0 ... tail)` when `f` is a fixed
+    initialized non-nullish binding, and otherwise evaluates arguments first,
+    reads live `f`, and guards `f == null` by realizing `tail` with `to-array`
+    and calling `f.call(null)` so unbound and `nil` Vars throw the exact same
+    `Cannot read properties of undefined/null (reading 'call')` error.
+  For a Var whose root value is not callable (such as a number), the `TypeError`
+  message at `Advanced` differs from the un-lowered call only in the minified
+  callee spelling (`U.call is not a function` instead of `b(...).call is not a
+  function`).
+  For `disj` and `collectionWithMeta`/`clone` (`light-cljs-1207`),
+  multi-key `disjOf` dispatches directly through the existing `ISet/-disjoin`
+  prototype slots (`PersistentHashSetValue.disjoinSlot` and
+  `treeSetConstructor.disjoinSlot`, `when: disj, disjOf`, sharing
+  `hashSetDisjoin` and `treeSetDisjoin` with `disjPath`'s conditional
+  `PersistentHashSetValue.disjPath` / `treeSetConstructor.disjPath` `kindHooks`
+  so `slotWrites` still works when a program clears the prototype slot), so
+  programs that call `disj` without constructing sets omit `setDisjoin`,
+  `PersistentHashSetValue`, `setPrototype`, and
+  `dissoc`/`arrayMapDissoc`/`hashMapDissoc`; likewise, `collectionWithMeta` and
+  `clone` share `copyCollection` and dispatch vector, map, set/queue, `Var`,
+  `MetaFnCell`, and `ReifyCell` copies through conditional `kindHooks`
+  (`vectorCellCopy`, `mapCellCopy`, `setQueueCopy`, `makeVar.copy`,
+  `fnWithMeta.meta` `kindHooks.isMetaFn = metaFunctions.has`, and
+  `makeReify.meta`) instead of retaining unused collection/var/reify/fn-meta
+  copy units. For `vec`
+  (`light-cljs-1203`), at `Advanced` when `vec` is not
+  replaced, core protocol slots are runtime-only
+  (`ProgramFacts::core_slots_runtime_only`), and no emitted program code
+  implements `IVector`, `IMapEntry`, `IReduce`, or `IIterable` or references
+  `eduction`/`Eduction`, `array-chunk`/`ArrayChunk`, `-chunked-first`,
+  `-drop-first`, `.chunk`/`.-chunk`, or an escaping `chunk-first`/`chunk`,
+  single-argument `(vec x)` calls route to
+  `vecDirect` (`Emitter::direct_vec`). It returns unannotated persistent
+  vectors and subvectors directly (clearing metadata via `collectionWithMeta`
+  when present), collects items into a packed array via its own walk
+  (map-entry/JS-array `for..of`, conditional `makeMap.vec`/`makeSet.vec` kind
+  hooks, direct `IntegerRange` and non-integer `ChunkedCons`/`ArrayChunk` loops
+  (including chunks accessed dynamically by string such as `(aget s "chunk")`),
+  and `seq`/`first`/`next`), and builds a `VectorCell` with an unfrozen packed
+  32-way trie matching `into`/transients' trie shape at every size (without
+  modifying shared `vectorTrie` or calling shared `reduce`) while dropping
+  `into`, `transduce`, `transient`, `persistentBang`, `conjBangOwn`,
+  `TransientVectorCell`, and map/set transient machinery. Routing to
+  `vecDirect` is a whole-program decision: any emitted type implementing
+  `IReduce` or `IIterable`, or an escaping `chunk-first`/`chunk` (as well as
+  core protocol extensions, direct core slot writes, custom
+  `IVector`/`IMapEntry` implementations, `eduction`, `array-chunk`,
+  `-chunked-first`, `-drop-first`, `.chunk`/`.-chunk`, first-class `vec`
+  values, or replaced `vec`), turns the direct path off for the entire program
+  and keeps the general `vec` path (`into(vector(), value)`).
 - **Host-facing methods.** Without protocol implementations a vector answers
   iteration, `indexOf`, `lastIndexOf` and its `cnt` field from its items as
   `seq` walks them (`vectorStorage`, which includes the tail that the public
@@ -2172,11 +2511,17 @@ search.
 light-cljs-246 separates the two things `installMethods` stood for. A
 program type (a `deftype`, `defrecord` or `reify`) implements protocols for
 its own values, which the generic operations dispatch to through their own
-slots. Only `extend-type` and `specify!` (`extendType`, `extendInstance`) give
-the runtime's values or host values implementations, which the runtime's own
-paths for them must then defer to. Before, a program type with a vector or a
-keyword kept about 30 KB of runtime that neither kept alone, through the
-host-facing methods of the vector and the keyword.
+slots. For core protocols, `IFn` and `Object`, only `extend-type` and
+`specify!` (`extendType`, `extendInstance`) give the runtime's values or host
+values implementations, which the runtime's own paths for them must then defer
+to. Before, a program type with a vector or a keyword kept about 30 KB of
+runtime that neither kept alone, through the host-facing methods of the vector
+and the keyword. Since light-cljs-1201, `extend-type`, `extend-protocol` and
+`specify!` forms at `Advanced` that touch only program-defined protocols (their
+methods and 0-arity namespace-qualified markers) route through
+`extendUserHost`, `extendUserType` and `installUserMethods` instead, so they do
+not set `protocolHooks.extend`, `protocolHooks.external` or
+`protocolHooks.programMethod`.
 
 - **Extended values.** The host-facing methods and upstream `cnt` fields of
   vectors, maps and sets take the generic operations (`hostHooks`) only
@@ -2184,8 +2529,10 @@ host-facing methods of the vector and the keyword.
   extendType, extendInstance` does, instead of wherever `protocolHooks.builtin`
   is. So `count.host`, `contains.host`, `sequentialIndex.host`,
   `es6Iterator.host`, `es6EntriesIterator.host` and `mapProjection.host`
-  target `extendType` and `extendInstance` instead of `installMethods`. The
-  contract below lists what this leaves unsupported.
+  target `extendType` and `extendInstance` instead of `installMethods` (and
+  user-only extensions through `extendUserHost`, `extendUserType` and
+  `installUserMethods` do not trigger them). The contract below lists what
+  this leaves unsupported.
 - **Protocol hooks.** `protocolHooks.install` is one install unit per hook
   (`protocolHooks.builtin`, `.ownMethod`, `.satisfies`,
   `.implementsProtocol`, `.dispatchers`; since light-cljs-251 one per core
@@ -2196,14 +2543,17 @@ host-facing methods of the vector and the keyword.
     `coreDispatchers`, `nativeMethods` and `builtinCoreImplementation`) is
     `protocolHooks.externalMethod`, which `protocolHooks.external`, an effect
     of `extendType`, installs: `extendType` is the only unit that fills those
-    tables.
-  - `protocolHooks.publicMethod` is `ownMethod`, installed with
-    `installMethods`, and `publicMethod`, installed later with `extendType`
-    and `extendInstance`. Without them only values that declare a protocol
+    core-protocol tables (`extendUserHost` writes only program-defined
+    protocol dispatch tables and leaves `protocolHooks.external` uninstalled).
+  - `protocolHooks.programMethod` (historically `publicMethod`) is `ownMethod`,
+    installed with `installMethods`, and `extendedMethod`, installed later
+    with `extendType` and `extendInstance` (and left unset by user-only
+    extensions through `extendUserHost`, `extendUserType` and
+    `installUserMethods`). Without them only values that declare a protocol
     (its marker or mask bit) have its methods, so `ownMethod` returns such a
     value's method, nothing for a value that does not declare the protocol
     (a host object holding a slot-named function is no lookup), and throws
-    for one that declares it without the method, as `publicMethod` does,
+    for one that declares it without the method, as `extendedMethod` does,
     except where the runtime implements it natively (`IMeta` of a function,
     whose slot counts without a marker, or of a `reify`). A record has the
     method of every operation the program keeps, since each record method
@@ -2526,6 +2876,30 @@ host-facing methods of the vector and the keyword.
     methods answer the same, more slowly. The `record-keys` workload
     (benchmarks/compiler.md, "Record equality and hash") went from 7.7×
     to 2.07× upstream's time.
+  - **Per-type record lookup and assoc (light-cljs-1082).** The shared
+    `recordMethods.lookup` and `recordMethods.assoc` look up the field
+    in a per-type `Map` (`recordKeywordFieldIndex`), read it with a
+    megamorphic keyed load, and for `-assoc` allocate an array, a
+    closure, and a spread on every update. At `Advanced` (single-file),
+    `splice_record_kits` appends each record type's own `ILookup/-lookup`
+    (both arities) and `IAssociative/-assoc` to the `defineType` kit
+    argument wherever the slice keeps `recordMethods.lookup` (with a
+    lookup use in `RECORD_LOOKUP_USES` or a direct `get`/`getOf` root,
+    since `recordEntries` pulls `get` through `keywordPrototype`) or
+    `recordMethods.assoc`. Arity 2 of `-lookup` delegates through the
+    receiver's 3-arity slot so `extend-type`/`specify!` replacing only
+    3-arity `-lookup` still governs 2-arity calls; arity 3 and `-assoc`
+    compare `key` against each field's interned keyword constant by
+    identity (`===`), fall back to a `switch (rt$keywordFqn(key))` for
+    fresh non-interned keywords (such as `(keyword "w")`), and delegate
+    other keys to `rt$get`/`rt$assoc` on `this["__extmap"]`. `-assoc`
+    selects the matching field index first, captures `__meta` and runs
+    `rt$assoc(this["__extmap"], a1, a2)` on a miss, and then constructs
+    the record at one `new` site (`O(N)` code size per record), skipping
+    the replaced field's read on a hit and falling back to
+    `this.cljs$lang$record$$LKEY` when a non-sole constructor is rebound
+    to `nil`. The shared runtime methods stay for `defrecord*`, lower
+    levels, chunked builds, the evaluator, and the macro host.
   - **One unit per core dispatcher (light-cljs-254).** The unit
     `seqProtocol` declared eight core dispatchers and
     `protocolHooks.dispatchers` installed six; each is a unit of its own now,
@@ -2602,12 +2976,28 @@ walks its hierarchy, only where the program could see the difference.
   The cache stays where it can tell: a cached answer survives a change of
   a constructor's prototypes, as upstream's does, and the cache starts as
   the method table, whose entry for a function wins over a later key it
-  also isa. Only answers for a function, or a vector holding one
-  (`leanCached`), are cached; any other value isa only the keys equal to it,
-  so its answer is the walk's, and the cache, a scan of entries, does not
-  grow with distinct numbers or keywords. A function, equal only to itself,
-  has its answer in a `Map` by identity (`fns`), so distinct closures do not
-  scan a growing cache either (from the Sol review).
+  also isa. Answers for a function, or a vector holding one
+  (`leanCached`), are always cached. Any other value isa only the keys equal
+  to it, so its answer is the walk's; a plain one (`leanPlain`: nil, a
+  boolean, a string, a number equal to itself, a keyword, a symbol, or a
+  vector of them) is cached too, as upstream caches every answer: in the
+  cache while it holds fewer than 16 entries, past them in a `Map` by a text
+  that equal plain values share (`more`, `leanCode`, serialized once at the
+  root so nested vectors stay linear), so that the cache, a
+  scan of entries, does not grow with distinct numbers or keywords
+  (light-cljs-1083). `getMethod`
+  scans the cache by identity first, as upstream's `array-index-of` compares
+  keywords, so an interned keyword literal finds its method or cached
+  answer with no walk; else `leanMethod` looks up the cache by equality and
+  walks. A function, equal only to itself, has its answer in a `Map` by
+  identity (`fns`), so distinct closures do not scan a growing cache either
+  (from the Sol review). `MultiFn`'s `call` passes 0 to 3 arguments to the
+  dispatch function and the method through a step per count
+  (`multiCall1`), with no rest array or spread, and more through
+  `multiApply`; where the tables are in atoms, its `-get-method` is the
+  dispatcher's steps for two arguments, which `getMethodProtocol` puts in
+  `multiHooks.getMethodProtocol`: a program's method from the protocol
+  lookup, else `getMethod`.
 - **Where the tables stay in atoms.** `MultiFn.tables effect: multiHooks
   when: ...` installs the persistent path (`multiHooks.addMethod`,
   `.getMethod` and `.getMethodProtocol`, through which a call dispatches
@@ -2770,10 +3160,13 @@ shapes below.
     every call, so a method that none of them selects gets no entry and no
     `let` (`CallShapes::entry_used`); Closure drops such an arity because
     nothing reads its collapsed property. And the `Inert` removal treats an
-    alias, `(def f other/g)` where an earlier top-level `def` of a `fn`
-    literal defines `other/g` once and nothing assigns it, as inert: nothing
-    can tell whether it ran, so an unread alias goes, and its function no
-    longer escapes through it. On the generated project (seed 42, 200k
+    alias, `(def f other/g)`, or a pure/allocating call over `other/g` (such
+    as `(def m (memoize other/g))`), where an earlier top-level `def` of a
+    `fn` literal is `other/g`'s sole initialized definition (ignoring bare
+    uninitialized `declare` and `(def g)` forms, since light-cljs-1175),
+    nothing assigns it, and its name is no host path, as inert: nothing can
+    tell whether it ran, so an unread alias or wrapper goes, and its function
+    no longer escapes through it. On the generated project (seed 42, 200k
     lines) unused arities kept at advanced drop from 86 to 49 of 204
     (shadow-cljs keeps 51) and the output from 4,097,518 to 4,040,250
     bytes. A read alias, `apply`, `partial` or any other value use keeps
@@ -3314,14 +3707,83 @@ under `js*` below.
   top-level `deftype` or `defrecord` that runs earlier and is never
   reassigned. Since light-cljs-300 `new MultiFn` as `defmulti` builds it is
   inert too (`Inert::multimethod`): a keyword, `fn` literal, core value or
-  earlier, never assigned function Var as its dispatch, a scalar
-  default, the global hierarchy, whose lazy creation is unobservable, and
-  fresh atoms; a `:hierarchy` or computed dispatch is not. Reading any core
+  earlier, never assigned function Var (whose sole initialized `def` is a `fn`
+  literal, ignoring bare uninitialized `declare`/`(def g)` forms, and whose
+  name is no dotted host path, since light-cljs-1175) as its dispatch, a
+  scalar default, the global hierarchy, whose lazy creation is unobservable,
+  and fresh atoms; a `:hierarchy` or computed dispatch is not. Since
+  light-cljs-1161 a `set!` of the `cljs$lang$test` property of a local bound
+  to a `fn` literal in the same initializer, with an inert value, is inert
+  too: that is how a definition with `:test` metadata (every `deftest`) sets
+  its test on its function, so an unread test goes with its body. Other
+  properties stay effectful (a function's own `name` or `length` throws).
+  Since light-cljs-1165 a top-level `defmethod`, `(-add-method g dispatch
+  (fn ...))`, whose dispatch value is inert plain data, on a global `g` whose
+  only definition is an earlier inert `defmulti` (`builds_multimethod`: any
+  other value, such as a program type implementing `IMultiFn`, may run code
+  or throw), is a root only once something else reads `g` (`Inert::method`): adding a method changes only
+  the fresh tables of that multimethod, so a multimethod nothing else reads
+  is removed with its methods and what only they read. A replaced
+  `-add-method` or a second definition of `g` keeps the methods roots. A
+  program that requires `cljs.test` and runs no test so loses its `report`
+  and compile-time `assert-expr` methods: the `cljs-test-require` ratchet row
+  is 165 bytes at `advanced`, from 158,979 before. Reading any core
   value is inert, but since light-cljs-363 an initializer that reads one
   whose value may change while the program runs (a dynamic var or settable
   value, row value `any`, or a core value the program replaces) marks its
   definition `Retained::pinned`: removable when unread, but not movable,
-  since a feature chunk would evaluate it later. `throws` and
+  since a feature chunk would evaluate it later. Since light-cljs-1176, a
+  regex literal (`#"..."`) or `re-pattern` call on a single constant string
+  literal is inert (`Purity::Allocates`, opaque `host`, never pooled because
+  `lastIndex` is mutable) while `re-pattern` is not replaced, core protocols
+  are intact, and `is_known_valid_js_regex` proves the pattern in a small
+  conservative subset: at most 4,096 UTF-16 code units, an optional leading
+  `(?...)` prefix with unique flags from `g`, `i`, `m`, `s`, `y` (matching
+  `rt$rePattern`'s prefix strip, rejecting `d`, `u`, `v`, `x` and duplicates),
+  non-syntax non-surrogate characters, `.`, `^`, `$`, `|`, escapes `\d \D \s
+  \S \w \W \b \B \f \n \r \t \v \xHH` and escaped syntax characters, `* + ?`
+  quantifiers (with optional lazy `?`) on quantifiable atoms, balanced `(...)`,
+  `(?:...)`, `(?=...)`, `(?!...)` groups up to depth 64, and `[...]` / `[^...]`
+  classes whose ranges join ascending plain or `\xHH` endpoints. The subset is
+  kept small because every construct in it is valid in every ECMAScript edition
+  the runtime supports (ES2021+), whereas newer or subtler features (such as
+  lookbehind, the `d` or `u` flag, named groups, backreferences, `{...}`
+  quantifiers, `\u`, `\c` and `\p`), invalid patterns and dynamic
+  `(re-pattern s)` calls stay effectful roots and preserve load-time
+  `SyntaxError`s. Like other host-backed operations, the proof assumes the
+  host's global `RegExp` constructor is unmodified (`rt$rePattern` calls
+  `new RegExp`), and at `Advanced` the same assumption applies to the host's
+  built-in `Math`, `Number`, `ArrayBuffer`, TypedArray, and standard ECMAScript
+  constructors (`Error`, `Object`, `Array`, `Date`, `Map`, `Set`, etc.): a
+  program that replaces or deletes one of these globals may find an unused
+  `def` reading or constructing it, or a discarded empty `extend-type` /
+  `extend-protocol` targeting it, silently dropped at `Advanced`, so a
+  load-time error it would have raised does not occur. Since light-cljs-1200,
+  `Advanced` also treats four further classes of pure top-level initializers
+  as inert: (1) reads of the standard non-writable, non-configurable
+  ECMAScript numeric constants on `Math` (`E`, `LN10`, `LN2`, `LOG2E`,
+  `LOG10E`, `PI`, `SQRT1_2`, `SQRT2`) and `Number` (`EPSILON`,
+  `MAX_SAFE_INTEGER`, `MAX_VALUE`, `MIN_SAFE_INTEGER`, `MIN_VALUE`,
+  `NEGATIVE_INFINITY`, `POSITIVE_INFINITY`, `NaN`); (2) fresh `ArrayBuffer`
+  and numeric TypedArray (`Int8Array`, `Uint8Array`, `Uint8ClampedArray`,
+  `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float32Array`,
+  `Float64Array`) construction with provably valid constant sizes and aligned
+  offsets up to 65,536 bytes, plus single-index numeric `aset` writes and
+  `aget` reads on such fresh local views (in-bounds constant indices yield
+  `number`, others `number|nil`);
+  (3) reads of earlier single-definition, non-dynamic, non-host-path
+  top-level `def`/`defonce` bindings whose inert initializer produced an
+  immutable scalar (propagating `Retained::pinned` if changeable); and (4)
+  non-recursive calls (capped at depth 8 and 512 helper expression steps per
+  top-level initializer) to earlier single-definition top-level `fn` helpers
+  or direct `fn` literals whose body is inert for the argument shapes and
+  constants, including `assert` forms whose condition evaluates to a provably
+  truthy constant and `if` forms with a constant test. Invalid or unbounded
+  buffer sizes, misaligned views, non-fresh buffers, BigInt typed arrays,
+  non-numeric `aset` indices/values, failing or unknown `assert`s, recursion,
+  loops, async helpers, variadic-only or reassigned/redefined/rebound
+  helpers, and calls exceeding the budget stay effectful roots. Other
+  `throws` and
   `effect` rows, calls outside a row's domain, other global reads, `map->T`
   and everything else stay effectful. Since
   light-cljs-210, element-wise `invoke` rows are inert when their function
@@ -3383,6 +3845,18 @@ and call shapes, which therefore see the simplified program. `None` and
     functions they define, keep the read, which may see the global unset.
     Upstream likewise substitutes a `^:const` Var's value at the references
     it analyzes after the definition;
+  - the same holds without `^:const` (light-cljs-984) for a global that
+    nothing assigns or redefines (no `set!`, `binding`, `with-redefs`, `js*`
+    hole or second definition anywhere in the program) whose one top-level
+    `def` gives it a scalar or symbol literal (a string of at most 16 code
+    units, so that long text is not copied to every read), a read of such a
+    global defined earlier, or a call without arguments of such a function;
+    and a call without arguments of a global whose one top-level `def` is a
+    `fn` of one method without parameters returning such a value is that
+    value. So `(defn ^boolean on? [] enabled?)` and `(def alias? enabled?)`
+    fold wherever `enabled?` does. A `^boolean` global whose value would not
+    be `true`, `false` or `nil` is left alone, since its tests read
+    JavaScript truth;
   - a `let` binding of a literal is substituted and dropped, and so is an
     unread binding whose initializer has no effect (literals, local and
     global reads, `fn`, and vector, list, map and set literals of those whose
@@ -3492,7 +3966,7 @@ and call shapes, which therefore see the simplified program. `None` and
   `:closure-defines` do at `:none` too; a define that names no `goog-define`
   or has another kind is ignored and listed by
   `PreparedApplication::rejected_defines`. `--define NS/NAME=VALUE` (repeatable,
-  after `--compile`, for text and `--entry` builds) reads the value as the
+  on `debug compile`, `compile --entry`, and `release`) reads the value as the
   default's kind with `Define::parse` and rejects what does not fit. At
   `Advanced` folding then substitutes the value, so `(when DEBUG ...)` folds
   away with everything only it reads.
@@ -3675,8 +4149,10 @@ tier 4 (light-cljs-220); tier 5 (light-cljs-221) has a section of its own,
   hashes, ordered and unordered collections, map entries) and
   `ConstantHashes` applies it to the pool: parts precede their entries, so
   each composite's hash is computed from its parts' hashes as it is
-  declared. Its initializer stores it, `rt$hashed(rt$vectorFromArray([1,
-  k0]), -1713415597)`, where the runtime's `hashed` seeds the cache, so the
+  declared. Its initializer stores it directly for vectors
+  (`rt$vectorFromArray([1, k0], -1713415597)`, avoiding a post-construction
+  `VectorCell.hash` write) and via `rt$hashed(..., hash)` for lists, maps and
+  sets, so the
   first hash of a pooled constant is a lookup too. `withMeta` entries inherit
   their value's hash, and `#uuid` entries cache their own on first use. Map
   and set literals merge equal keys as their builders do (first key, last
@@ -3690,13 +4166,16 @@ tier 4 (light-cljs-220); tier 5 (light-cljs-221) has a section of its own,
 - **Key shapes (tier 4, light-cljs-220).** At `Advanced`, when the table has
   `hashes` (core protocols intact), `Emitter::shaped` builds a `Map` literal
   whose keys are all constants and whose values are not (a map of constants
-  is pooled whole) from a key shape, `ConstantKey::Shape { set: false, keys }`
-  declared from the map site in `value_expr`: `const k3 =
-  rt$mapShape([k0, k1, k2], [1174270348, 2099068185, -1757859776]);`, the
-  keys' parts and their hashes from `ConstantHashes::part`. The site passes
-  the values, `rt$mapFromShape(k3, [k4, l0, l1])`, and each evaluation only
-  makes the frozen entries `{key, value, hash}` and the map: no key is looked
-  up, compared or hashed. `ConstantHashes::distinct` must prove the keys
+  is pooled whole) without looking up, comparing or hashing a key per
+  evaluation. Up to 8 entries the site builds the array map of one new array
+  of the keys' pooled parts and the values in turn, which the map keeps as
+  upstream's literal keeps its array, `rt$arrayMapOfLiteral([k0, k4, k1, l0,
+  k2, l1])` (light-cljs-1080; before it a pooled `rt$mapShape` that
+  `rt$mapFromShape(k3, [k4, l0, l1])` copied the keys from at each
+  evaluation). Past 8 entries the keys come from a key shape,
+  `ConstantKey::Shape { set: false, keys }` declared from the map site in
+  `value_expr`, the keys' parts and their hashes from `ConstantHashes::part`
+  (below). `ConstantHashes::distinct` must prove the keys
   pairwise unequal; keys it cannot tell apart (`{:a 1}` and `{:a 1.0}`, map or
   set keys with items, NaN, keywords spelled alike) keep `mapFromArray` and its
   merging, and reader-distinct numbers that are `=` (`1`, `1.0`) already make a
@@ -3709,9 +4188,9 @@ tier 4 (light-cljs-220); tier 5 (light-cljs-221) has a section of its own,
   evaluation's entries. Trie nodes are never mutated and the shape's token
   never reaches a transient, so the map has exactly the entries, root, nodes,
   capacities and collision order `mapFromArray` gives it, which later
-  operations (transient removal reorders collision nodes) can observe. The
-  only difference is that an array map's entries hold their hash from the
-  start, where `putEntry` computes it on the first read. Values are evaluated
+  operations (transient removal reorders collision nodes) can observe; an
+  array map holds the flat key, value array `arrayMapFromArray` builds of the
+  same pairs. Values are evaluated
   once each in the operand order the reader gave the literal, as before. A
   shape is a lazy cell when one of its keys is.
 - **Set shapes.** A `Set` literal whose first members in reader order are
@@ -3877,7 +4356,8 @@ runs in its rounds.
   keywords is a `switch` on `rt$keywordFqn(x)`, one `case` per member before
   the branch (`Emitter::membership`). An array set compares the value with
   each member by `equalPair` without hashing it, and with core protocols
-  intact and no program `IEquiv` (whose instance may be `=` to a keyword) a
+  intact and no program `IEquiv` (whose instance may be `=` to a keyword;
+  nor a method written by name, which a keyword may hold, light-cljs-1061) a
   value is `=` to a keyword exactly when it is one of the same spelling; a
   sequential or map value checks the keyword's kind before walking itself,
   so nothing realizes. `Folder::member_set` replaces a local or `^:const`
@@ -3954,6 +4434,9 @@ Renaming, runtime stripping and terse syntax are implemented
 `Advanced` only. `ApplicationOptions::pseudo_names` (`--pseudo-names`) turns
 all of it off and gives the readable output of Phases 1 and 2: the
 compiler's names, the runtime with its comments and the emitter's layout.
+It also keeps the keyed names whole, which terse output writes short
+(light-cljs-1048; docs/value-layout.md, section 1, "Short names at
+`:advanced`").
 Tests that read the output's text use it (`optimization::readable` in
 `tests/compiler/`); the programs they run, and every differential suite,
 run the terse output.
@@ -4165,6 +4648,81 @@ run the terse output.
   863,496 the wrappers gave (`53cdb94`); raw grows 0.6%, since less
   frequent operand locals get two-character table names ("Names that
   repeat across functions" in `benchmarks/compiler.md`).
+- **Declarations where they are defined. As built (light-cljs-1051).** A
+  single file's `Advanced` output no longer lists its globals up front,
+  `let gq,gr,...;`, short distinct names that compress badly. A `def` that
+  is a statement of the program's own function (a form of its `do`, or of
+  a `let` or `letfn` block there: `Emitter::top_statement`) declares its
+  global where it defines it, `var g3 = ...;` (`Emitter::declared_def`),
+  and adjacent ones share one statement: `joined_declarations` joins `var`
+  statements too, except after a token other than `;`, `{` or `}`, where a
+  `var` may be a statement's body (`if (x) var a = 1;`). A `var` is hoisted
+  to the start of the program's function, so a read before the definition
+  runs (a `defonce`'s test, a `declare`d global, a function called earlier)
+  finds `undefined`, as the `let g3;` up front gave; a `let` or `const`
+  there would throw instead. A `defonce` is `var g3 = typeof g3 ===
+  "undefined" ? init : g3;`, a function with method entries `var g3_0 =
+  ..., g3 = ...;` (its arity properties follow as statements), a
+  `defprotocol` one `var` of its protocol and dispatchers, and a type
+  definition's own statements declare the type, its factory and its map
+  factory (`Emitter::declared_product`; `defined_type` takes the mode, so
+  a type defined in one of its methods does not). The `let` up front,
+  written once the body is, lists the rest: definitions inside a function,
+  a loop or a `try`, with `:test` metadata or of a host path, and globals
+  that no definition assigns (a `declare`d name only `typeof` reads).
+  Chunked builds declare their globals at module level, as before.
+  - **Measured**, against master `c49a646a`, gzip -9 (benchmarks/
+    re-frame-vs-shadow.md and benchmarks/runtime-vs-shadow.md, "Declarations
+    where they are defined"): see those sections for each app's whole
+    bundle; at 200k lines of the generated workload the output is 18,014
+    bytes smaller raw and 12,754 (1.4%) after gzip.
+  - **Not done: the runtime binding list.** The slice's factory still
+    returns its roots as an array the program destructures,
+    `const[b,m,...]=(()=>{"use strict";...return[Atom,iY,...]})()`. Writing
+    the units in the program's own function instead, with one name table
+    for the units and the program (as a chunked build's module-level units
+    are), was built and measured, then left out: it saved 3,265 more bytes
+    after gzip in re-frame flow's bundle, but made the 200k workload's
+    output 17,360 bytes (1.9%) larger after gzip, its runtime's own names
+    lengthened by the program's tens of thousands; nesting the program's
+    function inside the runtime's cost about as much there. Outside a
+    module it would also need the program to become strict code, which
+    `js-arguments` aliasing and writes to frozen objects can tell. A
+    follow-up pellet holds these numbers; light-cljs-1062 below removes the
+    list in ES modules.
+- **The slice's roots without the binding list. As built (light-cljs-1062).**
+  A single file's terse ES module writes its slice's units in a function
+  around the program's own, `(()=>{<units>return(()=>{<program>})()})()`
+  (`terse::terse_program_nested`), rather than the factory whose returned
+  array the program destructures. The program's names are those
+  `terse_program` gives it, a root `rt$x` one of the locals of the
+  program's function as the destructured constant was, but that name is
+  the units' binding `x` itself: the root's name also avoids the units'
+  locals visible where they read `x` (the `avoid` lists of `build.rs`), so
+  `Locals::constrained_names` names a constrained local by frequency and
+  then gives each length's names in order of first occurrence, a
+  constrained local the first it does not avoid. A root that keeps its
+  spelling (`Atom`) is read by a short local declared where the list was,
+  `const a=Atom;`, so the program never spells it. The units' other
+  bindings are named by their frequency in the units, as a factory's, and
+  avoid the roots' names and every other identifier of the program: a host
+  global the program reads resolves through the units' scope. The
+  program's own names may be theirs, since its function shadows them; that
+  is what one table for both (light-cljs-1051) could not do.
+  - **Kept the factory:** output that is no module (its `"use strict"`
+    would make the program strict); raw `js*` text with a direct `eval`, a
+    name spelled with an escape, text that does not lex alone, or any word
+    that a binding keeping its spelling has; a program whose other
+    identifiers include one; and a program that does not lex.
+  - **Measured** (benchmarks/re-frame-vs-shadow.md, "The slice's roots
+    without the binding list"): the re-frame bundles shrink by 747, 929 and
+    1,763 bytes after gzip, 99%, 80% and 88% of light-cljs-1047's upper
+    bounds for the list, and the 200k workload's output by 365 (it is 396
+    bytes larger raw: the roots take short names the units' other bindings
+    had). Counting the units' reads of a root toward its name measured
+    larger after gzip. No operation of the core-ops gate is more than 3%
+    slower and the 200k workload's steady state does not move; its startup
+    measured about 1.5% slower (benchmarks/runtime-vs-shadow.md).
 - **Not done.**
   - ABI property mangling: no property is mangled. The arity ABI
     (`cljs$core$IFn$_invoke$arity$N`, `$variadic`,
@@ -4358,7 +4916,11 @@ upstream states that advanced mode is unsafe for certain patterns.
   a call before the definition it reads, so such a call still throws.
 - A `goog-define`'s value comes from the build at every level, as upstream's
   `:closure-defines`; at `Advanced`, a `^:const` or `goog-define` Var read
-  after its top-level definition is its value (light-cljs-214).
+  after its top-level definition is its value (light-cljs-214). So is a Var
+  nothing in the program reassigns whose top-level definition is a literal,
+  another such Var or a call without arguments of a function that returns
+  one, and so is such a call (light-cljs-984); a definition left unread
+  then goes, which a registered namespace shows as above.
 - Where the program has no `extend-type`, `extend-protocol` or `specify!`
   (before light-cljs-246: no protocol implementation), the host-facing
   methods of the runtime's vectors and maps (iteration, `indexOf`,
@@ -4372,11 +4934,12 @@ upstream states that advanced mode is unsafe for certain patterns.
   `hostHooks`.
 - The runtime's types have their upstream fields and methods (`first` and
   `rest` of a `Cons`, `cnt` of a vector, `meta`, `__hash`, `sval` of a
-  `LazySeq`, ...: `UPSTREAM_MEMBERS` in `src/runtime_slice.rs`) only where
-  reachable code names one of them as a property, a method, a component of a
-  JavaScript global path or a string, or as an identifier in `js*` text, or
-  calls `reset-meta!` or `alter-meta!`,
-  which assign `meta` (light-cljs-238). Upstream they are compiler-owned
+  `LazySeq`, ...: `UPSTREAM_MEMBERS` in `src/runtime_slice.rs`) each only
+  where reachable code names that member as a property, a method, a component
+  of a JavaScript global path or a string, or as an identifier in `js*` text
+  (light-cljs-238; each by its own name since light-cljs-1077, where naming
+  one gave every type all of them), and `meta` also where it calls
+  `reset-meta!` or `alter-meta!`, which assign it. Upstream they are compiler-owned
   names, which Closure renames and removes where nothing names them. Host
   code that reads one the program does not name gets `undefined`, which is
   unsupported, as for protocol slots. The host-facing methods that
@@ -4393,7 +4956,8 @@ upstream states that advanced mode is unsafe for certain patterns.
   throws `typeHooks.arrayMap is not a function`.
 - The runtime's types have their statics (`EMPTY`, `HASHMAP_THRESHOLD`,
   `fromArray`, `fromArrays`: `TYPE_STATICS` in `src/runtime_slice.rs`) only
-  where reachable code names one of them as it names upstream members, or
+  where reachable code names that static as it names upstream members
+  (each by its own name since light-cljs-1077), and `EMPTY` also where it
   reads an empty literal (light-cljs-247). Reading one through a name
   computed at run time otherwise gets `undefined`, which is unsupported.
 - A multimethod's tables (`method-table`, `method-cache`, `prefer-table` and

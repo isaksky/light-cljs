@@ -1,14 +1,13 @@
-//! `--watch --serve` (docs/dev-workflow.md, "The server and the client" and
+//! `watch --serve` (docs/dev-workflow.md, "The server and the client" and
 //! "Phase 3: server, client and reload policy"), run as a subprocess on a
 //! copy of examples/dev and bound to 127.0.0.1. The runtime is the Phase 0
 //! driver (tests/support/dev_execution.mjs) with `--connect`: it loads a dev
 //! build and starts it, then the build's own client.js reads the server's
 //! event stream with `fetch` and applies its loads with the hook protocol.
 
-// The Pants build compiles out the tests that need QuickJS, which leaves
-// some of their helpers and imports unused there.
+// Some helpers and imports are used only by tests that require V8.
 #![cfg_attr(
-    not(feature = "quickjs"),
+    not(light_v8),
     allow(unused_imports, unused_variables, unused_mut, unused_macros, dead_code)
 )]
 
@@ -87,7 +86,7 @@ fn until(lines: &Receiver<String>, prefix: &str, what: &str) -> (Vec<String>, St
     }
 }
 
-/// A `--watch --serve 0` process, on a copy of examples/dev unless a test
+/// A `watch --serve 0` process, on a copy of examples/dev unless a test
 /// writes other sources, killed when dropped.
 struct Watch {
     dir: TempDir,
@@ -151,8 +150,9 @@ impl Watch {
     /// extra flags `flags`; the process, its stderr lines after the first
     /// build, and its address.
     fn spawn(dir: &Path, port: &str, flags: &[&str]) -> (Child, Receiver<String>, String) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args(["--watch", "--entry", "app.main", "--source-root"])
+        let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+        let mut child = command
+            .args(["watch", "--init-fn", "app.main/start", "--source-paths"])
             .arg(dir.join("src"))
             .arg("--out-dir")
             .arg(dir.join("dev"))
@@ -165,14 +165,14 @@ impl Watch {
             .spawn()
             .unwrap();
         let lines = lines(child.stderr.take().unwrap());
-        let (_, serving) = until(&lines, "light-cljs: serving ", "--watch");
+        let (_, serving) = until(&lines, "light-cljs: serving ", "watch");
         let address = serving
             .rsplit_once(" at http://")
             .and_then(|(_, url)| url.strip_suffix('/'))
             .unwrap_or_else(|| panic!("no address in {serving:?}"))
             .to_owned();
         assert!(address.starts_with("127.0.0.1:"), "{serving}");
-        until(&lines, "light-cljs: built ", "--watch");
+        until(&lines, "light-cljs: built ", "watch");
         (child, lines, address)
     }
 
@@ -203,7 +203,7 @@ impl Watch {
         let temporary = path.with_file_name(".saving");
         fs::write(&temporary, text).unwrap();
         fs::rename(&temporary, &path).unwrap();
-        until(&self.lines, "light-cljs: recompiled ", "--watch")
+        until(&self.lines, "light-cljs: recompiled ", "watch")
     }
 
     fn source(&self, file: &str) -> String {
@@ -249,7 +249,7 @@ impl Runtime {
         let mut child = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
             .arg(DRIVER)
             .arg(build)
-            .arg("--start")
+            .arg("--application")
             .arg("--connect")
             .arg(format!("http://{address}/events"))
             .arg("--messages")
@@ -345,8 +345,7 @@ fn request(address: &str, text: &str) -> Response {
     }
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A runtime running the build made before any change receives the build
 /// when it connects, which it already runs, then the unit of a saved change
 /// to `app.view`, which it loads between the hooks: the next render runs the
@@ -390,8 +389,7 @@ fn a_connected_runtime_loads_a_saved_change() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A step that fails pushes its error, located, and no load; a step with a
 /// warning pushes the warning and its load; and a runtime that connects
 /// after a failed step receives the error after the build.
@@ -399,7 +397,8 @@ fn a_connected_runtime_loads_a_saved_change() {
 fn a_compile_error_is_pushed_without_a_load() {
     let mut watch = Watch::start("dev-server-error");
     let view = watch.source("app/view.cljs");
-    let path = fs::canonicalize(watch.dir.join("src/app/view.cljs")).unwrap();
+    let path =
+        light_cljs::canonical_path::canonicalize(watch.dir.join("src/app/view.cljs")).unwrap();
     let path = path.display();
     let runtime = watch.runtime("before", 4);
     runtime.until("message load replay ");
@@ -468,8 +467,7 @@ fn a_compile_error_is_pushed_without_a_load() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A runtime that connects after a step receives the build as it is now: a
 /// runtime running the build made before the step loads the changed unit
 /// (between the hooks), and one running the rewritten build loads nothing.
@@ -501,8 +499,7 @@ fn a_late_runtime_catches_up() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// When the server goes away, the client connects again with backoff, and
 /// catches up with the build of the server it reaches: here a new watch on
 /// the same port, started after a change to the sources.
@@ -532,8 +529,7 @@ fn a_runtime_reconnects_and_catches_up() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// `GET` serves the build directory's files and the source roots' (at the
 /// paths the source maps name them by) with content types and ETags, the
 /// built-in page at `/` until the directory has an `index.html`, and
@@ -583,7 +579,20 @@ fn get_serves_the_build_the_sources_and_a_page() {
     );
     let source = watch.get("/src/app/view.cljs", "");
     assert_eq!(source.status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        source.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
     assert_eq!(source.body, watch.source("app/view.cljs"));
+    let lcljs_body = "(ns app.override)\n(def v #?(:lcljs 1 :cljs 2))\n";
+    fs::write(watch.dir.join("src/app/override.lcljs"), lcljs_body).unwrap();
+    let lcljs = watch.get("/src/app/override.lcljs", "");
+    assert_eq!(lcljs.status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        lcljs.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(lcljs.body, lcljs_body);
     for path in [
         "/missing.js",
         "/../src/app/view.cljs",
@@ -643,14 +652,13 @@ fn example_build(dir: &Path) -> PathBuf {
     let out = dir.join("dev");
     let output = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
         .args([
-            "--compile",
+            "compile",
             "--no-cache",
-            "--entry",
-            "app.main",
-            "--source-root",
+            "--init-fn",
+            "app.main/start",
+            "--source-paths",
             EXAMPLE,
         ])
-        .arg("--reloadable")
         .arg("--out-dir")
         .arg(&out)
         .output()
@@ -659,8 +667,7 @@ fn example_build(dir: &Path) -> PathBuf {
     out
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// An `invoke` runs a REPL form's unit in the runtime, in the application's
 /// state, and the runtime posts the value printed with the print options
 /// sent, or the error it threw, to `/reply` with the request ID; a reply
@@ -679,7 +686,7 @@ fn an_invoke_replies_with_the_printed_value() {
     )
     .unwrap();
     let address = server.address().to_string();
-    let runtime = Runtime::connect(&build, &address, 5);
+    let runtime = Runtime::connect(&build, &address, 6);
     runtime.until("message hello 1");
     assert_eq!(server.runtimes(), [1]);
     let session = DevSession::new(&EvalOptions {
@@ -692,6 +699,9 @@ fn an_invoke_replies_with_the_printed_value() {
     // The session loads app.state to compile against it; the runtime
     // already runs it.
     session.source(&SourceInput::new("<repl>", "(require 'app.state)"));
+    // The key of the page's build, `compile --entry app.main` of no build
+    // of light-cljs.edn, for the placeholder of the session's units.
+    let key = light_cljs::dev_build::dev_key(None, "app.main");
     let unit = |text: &str| -> Unit {
         let actions = session.source(&SourceInput::new("<repl>", text));
         match actions.last() {
@@ -700,7 +710,7 @@ fn an_invoke_replies_with_the_printed_value() {
         }
     };
     let reply = |text: &str, print: &PrintOptions| -> Json {
-        let invocation = server.invoke(None, &unit(text), print).unwrap();
+        let invocation = server.invoke(None, &unit(text), &key, print).unwrap();
         assert_eq!(invocation.runtime, 1);
         invocation.reply.recv_timeout(TIMEOUT).unwrap()
     };
@@ -709,6 +719,17 @@ fn an_invoke_replies_with_the_printed_value() {
     let value = reply("(+ 1 2)", &print);
     assert_eq!(field(&value, "value").as_deref(), Some("3"));
     assert_eq!(field(&value, "runtime").as_deref(), Some("1"));
+    // The form's keyed names have the key the page's runtime loaded with
+    // (docs/value-layout.md, section 1): the runtime counts a host object
+    // through the slot and marker the form writes.
+    let counted = "(let [o (js-obj)] (set! (.-cljs$core$ICounted$ o) true)
+                     (set! (.-cljs$core$ICounted$_count$arity$1 o) (fn [_] 4)) (count o))";
+    let counted = reply(counted, &print);
+    assert_eq!(
+        field(&counted, "value").as_deref(),
+        Some("4"),
+        "{counted:?}"
+    );
     assert_eq!(
         field(&reply("@app.state/state", &print), "value").as_deref(),
         Some("{:clicks 1, :card #app.view.Card{:label \"clicks\", :clicks 1}}")
@@ -736,6 +757,7 @@ fn an_invoke_replies_with_the_printed_value() {
         .invoke(
             None,
             &unit("(let [end (+ (js/Date.now) 1000)] (while (< (js/Date.now) end)) 42)"),
+            &key,
             &print,
         )
         .unwrap();
@@ -771,7 +793,10 @@ fn an_invoke_replies_with_the_printed_value() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
-        server.invoke(None, &unit("1"), &print).err().as_deref(),
+        server
+            .invoke(None, &unit("1"), &key, &print)
+            .err()
+            .as_deref(),
         Some("no runtime is connected")
     );
 }
@@ -839,8 +864,7 @@ fn a_replay_runs_again_a_unit_that_threw() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A failed step that loaded a new namespace before its error pushes the
 /// error alone, and a runtime that connects after it catches up with the
 /// build of the last step that succeeded; the next step that succeeds loads
@@ -901,8 +925,7 @@ fn a_failed_step_is_not_replayed() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// The build's own warnings reach a runtime that connects before any step,
 /// located as a step's are.
 #[test]
@@ -922,7 +945,8 @@ fn startup_warnings_reach_a_runtime() {
         )
         .unwrap();
     });
-    let path = fs::canonicalize(watch.dir.join("src/app/view.cljs")).unwrap();
+    let path =
+        light_cljs::canonical_path::canonicalize(watch.dir.join("src/app/view.cljs")).unwrap();
     let runtime = watch.runtime("dev", 2);
     runtime.until("message load replay ");
     let (_, warnings) = runtime.until("message ");
@@ -937,8 +961,7 @@ fn startup_warnings_reach_a_runtime() {
     assert_eq!(record_line, record("start\nlater clicks: [1]\n"));
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// The connected client runs the hooks around a load: the before-load ones
 /// in reverse definition order, waiting for an async one's continuation
 /// before the next, a throwing one logged and skipped; then the units; then
@@ -1003,8 +1026,7 @@ start
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A saved change to the macro namespace `app.macros` loads its unit and
 /// the unit of `app.view`, which requires it, recompiled with the new
 /// expansion.
@@ -1042,15 +1064,14 @@ fn loud_example(src: &Path) {
     fs::write(
         &main,
         text.replace(
-            "\n\nstart\n",
-            "\n\n(js/console.log \"main loads\")\n\nstart\n",
+            "\n\n(defn start",
+            "\n\n(js/console.log \"main loads\")\n\n(defn start",
         ),
     )
     .unwrap();
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A saved change to `app.state` reloads `app.state` alone; with
 /// `--reload-dependents`, also `app.view` and `app.main`, which depend on
 /// it, in that order, unchanged. A runtime that missed the step catches up
@@ -1105,8 +1126,7 @@ fn reload_dependents_reload_downstream_namespaces_in_order() {
     }
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A namespace marked `^:dev/once` is never loaded again: a step that
 /// recompiles it rewrites its unit and loads nothing, a load of a change it
 /// depends on leaves it out, even with `--reload-dependents`, which then
@@ -1191,8 +1211,7 @@ fn a_once_namespace_is_never_reloaded() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A namespace marked `^:dev/always` is compiled again with its compilation
 /// consumer `app.main` by every step, and loaded with every load and with
 /// every replay that loads anything.
@@ -1258,8 +1277,7 @@ fn an_always_namespace_loads_with_every_load() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A step finds the hooks again in the program it compiled: a definition
 /// that lost its `^:dev/before-load` is no hook, and a new
 /// `^:dev/after-load-async` one is, in the load the step pushes and in the
@@ -1273,8 +1291,8 @@ fn a_step_finds_the_hooks_again() {
         .source("app/main.cljs")
         .replace("(defn ^:dev/before-load stop", "(defn stop")
         .replace(
-            "\n\nstart\n",
-            "\n\n(defn ^:dev/after-load-async again [done]\n  (js/console.log \"again\")\n  (done))\n\nstart\n",
+            "\n\n(defn start",
+            "\n\n(defn ^:dev/after-load-async again [done]\n  (js/console.log \"again\")\n  (done))\n\n(defn start",
         );
     let (_, step) = watch.save("app/main.cljs", &main);
     assert!(
@@ -1303,9 +1321,71 @@ fn a_step_finds_the_hooks_again() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
-/// The reload fixtures (tests/support/reload_fixtures.rs) through `--watch
+#[cfg(light_v8)]
+/// Steps look again only at the definitions they changed for hooks, and
+/// keep the dependency manifest when a namespace's requires, observations
+/// and macros are those its last step gave it (light-cljs-1001). The
+/// manifest after saves that change no hook is the first build's, and one
+/// that adds or drops a hook flag lists the hooks as a fresh build would;
+/// the debug binary also checks each step's hooks, registration and
+/// dependency manifest against a pass over the whole program.
+#[test]
+fn repeated_steps_find_the_hooks_of_the_changed_definitions() {
+    let mut watch = Watch::start("dev-server-repeated-steps");
+    let original = watch.source("app/main.cljs");
+    let first = fs::read_to_string(watch.dir.join("before/manifest.json")).unwrap();
+    let manifest = |watch: &Watch| fs::read_to_string(watch.dir.join("dev/manifest.json")).unwrap();
+    let edited =
+        |extra: &str| original.replace("\n\n(defn start", &format!("\n\n{extra}\n\n(defn start"));
+    for round in 1..=3 {
+        let (_, step) = watch.save("app/main.cljs", &edited(&format!("(def edits {round})")));
+        assert!(
+            step.starts_with("light-cljs: recompiled app.main in "),
+            "{step}"
+        );
+        assert_eq!(manifest(&watch), first, "save {round}");
+    }
+    let hooks = |before: &str, after: &str| {
+        format!("  \"before-load\": [{before}],\n  \"after-load\": [\n{after}\n  ]\n}}\n")
+    };
+    let again = "(defn ^:dev/after-load-async again [done] (done))";
+    watch.save("app/main.cljs", &edited(again));
+    let reload = r#"    {"name": "app.main/reload", "async": false}"#;
+    let stop = "\n    {\"name\": \"app.main/stop\", \"async\": false}\n  ";
+    let listed = manifest(&watch);
+    assert!(
+        listed.ends_with(&hooks(
+            stop,
+            &format!("{reload},\n    {{\"name\": \"app.main/again\", \"async\": true}}")
+        )),
+        "{listed}"
+    );
+    watch.save(
+        "app/main.cljs",
+        &edited(again).replace("(defn ^:dev/before-load stop", "(defn stop"),
+    );
+    let listed = manifest(&watch);
+    assert!(
+        listed.ends_with(&hooks(
+            "",
+            &format!("{reload},\n    {{\"name\": \"app.main/again\", \"async\": true}}")
+        )),
+        "{listed}"
+    );
+    // Restoring the flag lists `stop` again, and `again` follows its flag.
+    watch.save("app/main.cljs", &edited(&again.replace("-async", "")));
+    let listed = manifest(&watch);
+    assert!(
+        listed.ends_with(&hooks(
+            stop,
+            &format!("{reload},\n    {{\"name\": \"app.main/again\", \"async\": false}}")
+        )),
+        "{listed}"
+    );
+}
+
+#[cfg(light_v8)]
+/// The reload fixtures (tests/support/reload_fixtures.rs) through `watch
 /// --serve`: a runtime running the first build of a row's sources loads the
 /// step its edit makes, which names the namespaces the row reloads, and
 /// prints the row's output; so does the Phase 0 driver given the units the
@@ -1355,8 +1435,7 @@ fn reload_fixtures_print_their_output_through_the_server() {
     });
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// A step that rewrites a `^:dev/once` namespace still compiles and loads
 /// the `^:dev/always` namespaces with their compilation consumers, and with
 /// `--reload-dependents` the namespaces downstream of them, as every step
@@ -1410,8 +1489,7 @@ fn a_once_edit_loads_the_always_namespaces_and_their_dependents() {
     );
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 /// Hooks run by namespace in load order, then by definition, also after
 /// steps that compiled a later namespace first and an earlier one after
 /// it: the before-load functions of `app.main` run before those of
@@ -1449,10 +1527,7 @@ fn hooks_keep_their_namespace_order_across_steps() {
         ("app/main.cljs", "(js/console.log \"main saved again\")"),
     ] {
         let text = watch.source(file);
-        let text = match text.rfind("\n\nstart\n") {
-            Some(at) => format!("{}\n\n{edit}{}", &text[..at], &text[at..]),
-            None => format!("{text}\n{edit}\n"),
-        };
+        let text = format!("{text}\n{edit}\n");
         let (_, step) = watch.save(file, &text);
         assert!(step.starts_with("light-cljs: recompiled "), "{step}");
         runtime.until("message load ");
@@ -1554,7 +1629,7 @@ fn logging_step(namespace: &str, text: &str) -> Step {
             file: format!("{namespace}.js"),
             js: format!(
                 "globalThis.__lightDev.define({namespace:?}, [], (rt) => {{\n  console.log({text:?} + \" in \" + globalThis.whoami);\n  return null;\n}});\n"
-            ),
+            ).into(),
             requires: Vec::new(),
         }],
         ..Step::default()
@@ -1574,14 +1649,8 @@ fn two_mounts_serve_their_own_builds_steps_and_repl() {
     let dir = TempDir::new("dev-server-mounts");
     copy_example(&dir.join("src"));
     let compiled = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args([
-            "--compile",
-            "--no-cache",
-            "--reloadable",
-            "--entry",
-            "app.main",
-        ])
-        .arg("--source-root")
+        .args(["compile", "--no-cache", "--entry", "app.main"])
+        .arg("--source-paths")
         .arg(dir.join("src"))
         .arg("--out-dir")
         .arg(dir.join("app"))
@@ -1767,6 +1836,192 @@ fn two_mounts_serve_their_own_builds_steps_and_repl() {
     }
 }
 
+/// The dev clients of two dev builds in one realm, a page's in Node: for
+/// each base URL after the address, it fetches the build's `runtime.js` and
+/// `client.js` and runs them as a page's scripts would, so each client
+/// connects to the `events` beside its own URL. Its console lines go to
+/// stdout.
+const REALM_CLIENTS: &str = r#"
+const [address, ...bases] = process.argv.slice(1);
+for (const base of bases) {
+  for (const file of ["runtime.js", "client.js"]) {
+    const url = `http://${address}${base}${file}`;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(url + ": " + response.status);
+    globalThis.document = { currentScript: { src: url } };
+    (0, eval)(await response.text());
+  }
+}
+"#;
+
+#[cfg(light_v8)]
+/// Two dev builds of one entry, `compile app worker` of examples/dev, with
+/// two keys (docs/value-layout.md, section 1, "Two runtimes on one page";
+/// light-cljs-1045), whose clients run in one realm, each connected to its
+/// own mount: a step of each runs its own build's after-load hook of the
+/// same name, and each build's REPL session runs in its own runtime, with
+/// its own references by number and history.
+#[test]
+fn two_dev_builds_in_one_realm_keep_their_hooks_and_repl_state() {
+    let dir = TempDir::new("dev-server-one-realm");
+    copy_example(&dir.join("src"));
+    let build = |dev: &str| {
+        format!(
+            "{{:target :esm :output-dir \"out/{dev}-release\" \
+             :modules {{:main {{:entries [app.main]}}}} \
+             :build-options {{:cache-level :off}} :dev {{:output-dir \"{dev}\"}}}}"
+        )
+    };
+    fs::write(
+        dir.join("light-cljs.edn"),
+        format!(
+            "{{:source-paths [\"src\"] :builds {{:app {} :worker {}}}}}",
+            build("app"),
+            build("worker")
+        ),
+    )
+    .unwrap();
+    let compiled = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args(["compile", "app", "worker"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "{compiled:?}");
+    let keys = ["app", "worker"].map(|name| light_cljs::dev_build::dev_key(Some(name), "app.main"));
+    assert_ne!(keys[0].key(), keys[1].key());
+    let mount = |name: &str| Mount {
+        name: name.into(),
+        out_dir: dir.join(name),
+        build: Build::default(),
+    };
+    let server = DevServer::start_mounts(
+        "127.0.0.1",
+        0,
+        vec![mount("app"), mount("worker")],
+        &[dir.join("src")],
+    )
+    .unwrap();
+    let address = server.address().to_string();
+    let mounts = server.mounts();
+    let (app, worker) = (&mounts[0], &mounts[1]);
+    let mut child = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
+        .args(["--input-type=module", "-e", REALM_CLIENTS])
+        .args([&address, "/app/", "/worker/"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("the dev server tests require Node");
+    let realm = PageClient {
+        lines: lines(child.stdout.take().unwrap()),
+        child,
+    };
+    for _ in 0..2 {
+        realm.until("light-cljs: connected to ");
+    }
+    assert_eq!((app.runtimes(), worker.runtimes()), (vec![1], vec![2]));
+
+    // A step that defines `app.hooks/after`, which logs `which`, in the
+    // build whose key is `key`, and runs the build's hook of that name.
+    let hook_step = |key: &light_cljs::runtime_key::RuntimeKey, which: &str| {
+        let key = key.key();
+        let hook = format!("() => console.log(\"{which} hook ran\")");
+        let js = format!(
+            "globalThis.__lightDev${key}.define(\"app.hooks\", [], (rt) => {{\n  \
+             globalThis.__lightApplicationRoots${key}[\"app.hooks/after\"] = {hook};\n  \
+             return null;\n}});\n"
+        );
+        let unit = LoadUnit {
+            namespace: "app.hooks".into(),
+            file: "app.hooks.js".into(),
+            js: js.into(),
+            requires: Vec::new(),
+        };
+        let after = light_cljs::dev_build::DevHook {
+            name: "app.hooks/after".into(),
+            asynchronous: false,
+        };
+        Step {
+            load: vec![unit],
+            build: Some(Build {
+                after_load: vec![after],
+                ..Build::default()
+            }),
+            ..Step::default()
+        }
+    };
+    worker.publish(hook_step(&keys[1], "worker"));
+    realm.until("worker hook ran");
+    realm.until("light-cljs: reloaded app.hooks in ");
+    // The worker's client loaded last, so it is `globalThis.__lightDev`:
+    // the app's step still runs the app's hook.
+    app.publish(hook_step(&keys[0], "app"));
+    let (before, _) = realm.until("app hook ran");
+    assert!(before.is_empty(), "{before:#?}");
+    realm.until("light-cljs: reloaded app.hooks in ");
+
+    // Each build's REPL session compiles with its build's key and runs in
+    // its build's runtime.
+    let receivers = [app.serve_repl("cljs.user"), worker.serve_repl("cljs.user")];
+    let compilers = keys.each_ref().map(|key| {
+        let compiler = DevSession::new(&EvalOptions::default()).unwrap();
+        light_cljs::dev_repl::declare(&compiler).unwrap();
+        compiler.set_page_key(key.clone());
+        compiler
+    });
+    let sessions = ["/app/repl", "/worker/repl"].map(|path| {
+        let (status, opened) = post_json(&address, path, "{\"op\":\"open\"}");
+        assert_eq!(status, "HTTP/1.1 200 OK", "{opened}");
+        let opened = Json::parse(&opened).unwrap();
+        opened
+            .get("session")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_owned()
+    });
+    let eval = |at: usize, code: &str| -> String {
+        let path = ["/app/repl", "/worker/repl"][at];
+        let body = format!(
+            "{{\"op\":\"eval\",\"session\":\"{}\",\"code\":\"{code}\"}}",
+            sessions[at]
+        );
+        let (done, result) = channel();
+        let posting = {
+            let address = address.clone();
+            std::thread::spawn(move || done.send(post_json(&address, path, &body)))
+        };
+        let begun = std::time::Instant::now();
+        let (status, body) = loop {
+            if let Ok(answer) = result.try_recv() {
+                break answer;
+            }
+            assert!(begun.elapsed() < TIMEOUT, "no answer to {code}");
+            if let Ok(request) = receivers[at].recv_timeout(Duration::from_millis(10)) {
+                request.answer(&compilers[at]);
+            }
+        };
+        posting.join().unwrap().unwrap();
+        assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+        let body = Json::parse(&body).unwrap();
+        let result = &body.get("results").unwrap();
+        let Json::Array(results) = result else {
+            panic!("{body:?}")
+        };
+        results[0]
+            .get("value")
+            .and_then(Json::as_str)
+            .unwrap_or_else(|| panic!("{body:?}"))
+            .to_owned()
+    };
+    // An atom is no finite data: each runtime gives its own reference 1.
+    eval(0, "(atom :app)");
+    eval(1, "(atom :worker)");
+    assert_eq!(eval(0, "@(light.dev/ref 1)"), ":app");
+    assert_eq!(eval(1, "@(light.dev/ref 1)"), ":worker");
+    assert_eq!(eval(0, "[*1 (keyword? *1)]"), "[:app true]");
+    assert_eq!(eval(1, "[*1 (keyword? *1)]"), "[:worker true]");
+}
+
 /// A mount's name is one URL path segment, and two mounts are not named
 /// alike; a server serves at least one.
 #[test]
@@ -1821,14 +2076,8 @@ fn a_features_build_is_served_at_its_prefix_and_at_the_root() {
     fs::copy(example.join("index.html"), features.join("index.html")).unwrap();
     let out = features.join("out/dev");
     let compiled = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-        .args([
-            "--compile",
-            "--no-cache",
-            "--reloadable",
-            "--entry",
-            "app.main",
-        ])
-        .arg("--source-root")
+        .args(["compile", "--no-cache", "--entry", "app.main"])
+        .arg("--source-paths")
         .arg(&features)
         .arg("--out-dir")
         .arg(&out)
@@ -1925,7 +2174,7 @@ fn two_mounts_replay_their_own_build_and_diagnostics() {
     let unit = |namespace: &str| LoadUnit {
         namespace: namespace.into(),
         file: format!("{namespace}.js"),
-        js: format!("globalThis.__lightDev.define({namespace:?}, [], (rt) => null);\n"),
+        js: format!("globalThis.__lightDev.define({namespace:?}, [], (rt) => null);\n").into(),
         requires: Vec::new(),
     };
     let build = |namespaces: &[&str]| Build {
@@ -2164,7 +2413,7 @@ fn a_listen_gives_way_to_the_next_port_and_can_refuse_nrepl() {
 /// `light-cljs watch features` binds `:http`'s port, and when the test holds
 /// it the next free one upward, saying so, unless `:strict true`, which
 /// fails with the bind's error; `--serve PORT` binds that port or fails, as
-/// `--watch --serve PORT` does today. No failed watch leaves an `http.port`.
+/// `watch --serve PORT` does today. No failed watch leaves an `http.port`.
 #[test]
 fn watch_id_takes_the_next_port_unless_strict_or_given_by_serve() {
     let (_dir, project) = file_watch::features("dev-server-file-ports");
@@ -2206,10 +2455,10 @@ fn watch_id_takes_the_next_port_unless_strict_or_given_by_serve() {
         ),
         (
             vec![
-                "--watch",
+                "watch",
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 ".",
                 "--out-dir",
                 "out/flags",
@@ -2217,7 +2466,7 @@ fn watch_id_takes_the_next_port_unless_strict_or_given_by_serve() {
                 &held_text,
             ],
             None,
-            format!("light-cljs: cannot serve on 127.0.0.1:{held}: {error}"),
+            format!("light-cljs watch: cannot serve on 127.0.0.1:{held}: {error}"),
         ),
     ];
     for (args, merged, message) in failures {
@@ -2229,15 +2478,14 @@ fn watch_id_takes_the_next_port_unless_strict_or_given_by_serve() {
     }
 }
 
-// --watch, the dev server and the REPL compile in a QuickJS session; the Pants build has none yet (light-cljs-476).
-#[cfg(feature = "quickjs")]
-/// A flag-only `--watch --serve` never reads `light-cljs.edn`, even one
+#[cfg(light_v8)]
+/// A flag-only `watch --serve` never reads `light-cljs.edn`, even one
 /// that fails to validate, and writes no `http.port`: from such a
 /// directory it serves as it does from one without the file.
 #[test]
 fn a_flag_only_watch_reads_no_configuration_file_and_writes_no_port_file() {
     let dir = TempDir::new("dev-server-flag-only");
-    let dir = fs::canonicalize(&*dir).unwrap();
+    let dir = light_cljs::canonical_path::canonicalize(&*dir).unwrap();
     copy_example(&dir.join("src"));
     fs::write(
         dir.join("light-cljs.edn"),
@@ -2247,10 +2495,10 @@ fn a_flag_only_watch_reads_no_configuration_file_and_writes_no_port_file() {
     let mut watch = file_watch::Light::spawn(
         &dir,
         &[
-            "--watch",
+            "watch",
             "--entry",
             "app.main",
-            "--source-root",
+            "--source-paths",
             "src",
             "--out-dir",
             "dev",
@@ -2303,7 +2551,8 @@ fn watch_of_two_builds_serves_each_under_its_id_and_the_first_at_the_root() {
         Some("{:http {:port 0}}"),
     );
     let (address, _, serving) = watch.serving();
-    let (dev, dev_b) = (project.join("out/dev"), project.join("out/dev-b"));
+    let out = project.join("out");
+    let (dev, dev_b) = (out.join("dev"), out.join("dev-b"));
     assert_eq!(
         serving,
         format!("light-cljs: serving {} at http://{address}/", dev.display())
@@ -2343,4 +2592,118 @@ fn watch_of_two_builds_serves_each_under_its_id_and_the_first_at_the_root() {
         );
     }
     assert!(watch.child.try_wait().unwrap().is_none());
+}
+
+#[cfg(light_v8)]
+/// The dev server serves `.lcljs` and `.cljc` source files as plain text,
+/// reports startup warnings and compile errors for two-file namespaces against
+/// the right half's file in the overlay, and runs compile-time half
+/// `^:dev/before-load` and `^:dev/after-load` hooks once per hot reload while
+/// preserving `defonce` state.
+#[test]
+fn dev_server_serves_lcljs_and_two_file_overlays_warnings_and_hooks() {
+    let cljc_v1 = "(ns app.two)\n\
+                   (defonce hook-events (atom []))\n\
+                   (defn ^:dev/before-load two-before [] (swap! hook-events conj :before))\n\
+                   (defn ^:dev/after-load two-after [] (swap! hook-events conj :after))\n\
+                   (defn cljc-warn [] (undeclared-in-cljc))\n\
+                   (defn cljc-tag [] \"cljc-v1\")\n\
+                   (defmacro wrap [x] `(str (cljc-tag) \"-\" ~x))\n";
+    let lcljs_v1 = "(ns app.two)\n\
+                    (defn render-tag [n] (wrap #?(:lcljs (str \"lcljs:\" n) :cljs \"wrong\")))\n";
+    let mut watch = Watch::start_on("dev-server-two-file", &[], |src| {
+        fs::create_dir_all(src.join("app")).unwrap();
+        fs::write(src.join("app/two.cljc"), cljc_v1).unwrap();
+        fs::write(src.join("app/two.lcljs"), lcljs_v1).unwrap();
+        fs::write(
+            src.join("app/main.lcljs"),
+            "(ns app.main (:require [app.two :as two]))\n\
+             (defonce ticks (atom 0))\n\
+             (defn ^:dev/after-load show []\n\
+               (swap! ticks inc)\n\
+               (js/console.log (str (two/render-tag @ticks) \" \" (pr-str @two/hook-events))))\n\
+             (defn start []\n\
+               (swap! ticks inc)\n\
+               (js/console.log (two/render-tag @ticks)))\n\
+             start\n",
+        )
+        .unwrap();
+    });
+
+    // 1. `.lcljs` and `.cljc` sources are served as text/plain; charset=utf-8.
+    let lcljs_resp = watch.get("/src/app/two.lcljs", "");
+    assert_eq!(lcljs_resp.status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        lcljs_resp.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(lcljs_resp.body, lcljs_v1);
+
+    let cljc_resp = watch.get("/src/app/two.cljc", "");
+    assert_eq!(cljc_resp.status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        cljc_resp.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(cljc_resp.body, cljc_v1);
+
+    // 2. Startup warning from `.cljc` half names `app/two.cljc` line 5 (not `app/two.lcljs`).
+    let cljc_path =
+        light_cljs::canonical_path::canonicalize(watch.dir.join("src/app/two.cljc")).unwrap();
+    let lcljs_path =
+        light_cljs::canonical_path::canonicalize(watch.dir.join("src/app/two.lcljs")).unwrap();
+    let runtime = watch.runtime("before", 5);
+    runtime.until("message load replay ");
+    let (_, startup_warn) = runtime.until("message warnings ");
+    assert!(
+        startup_warn.contains(&format!("{}:5:", cljc_path.display()))
+            && startup_warn.contains("undeclared-in-cljc"),
+        "expected startup warning on app/two.cljc:5, got: {startup_warn}"
+    );
+
+    // 3. Compile error in `.cljc` half pushes overlay error naming `app/two.cljc`.
+    let (_, step) = watch.save("app/two.cljc", "(ns app.two)\n(defn bad [\n");
+    assert!(
+        step.ends_with("; app.two failed and keeps its previous unit"),
+        "{step}"
+    );
+    let (_, err_cljc) = runtime.until("message error ");
+    assert!(
+        err_cljc.contains(&cljc_path.display().to_string()),
+        "expected .cljc overlay error, got: {err_cljc}"
+    );
+
+    // 4. Repair `.cljc` half (and remove the warning): hot reload runs `.cljc`
+    //    hooks once (not twice) and preserves both `defonce` atoms.
+    let cljc_v2 = "(ns app.two)\n\
+                   (defonce hook-events (atom []))\n\
+                   (defn ^:dev/before-load two-before [] (swap! hook-events conj :before))\n\
+                   (defn ^:dev/after-load two-after [] (swap! hook-events conj :after))\n\
+                   (defn cljc-tag [] \"cljc-v2\")\n\
+                   (defmacro wrap [x] `(str (cljc-tag) \"+\" ~x))\n";
+    let (_, step) = watch.save("app/two.cljc", cljc_v2);
+    assert!(
+        step.starts_with("light-cljs: recompiled app.two, app.main in "),
+        "{step}"
+    );
+    let (_, load) = runtime.until("message load ");
+    assert_eq!(load, "message load app.two app.main");
+
+    // 5. Compile error in `.lcljs` half pushes overlay error naming `app/two.lcljs`.
+    let (_, step) = watch.save("app/two.lcljs", "(ns app.two)\n(defn render-tag [\n");
+    assert!(
+        step.ends_with("; app.two failed and keeps its previous unit"),
+        "{step}"
+    );
+    let (_, err_lcljs) = runtime.until("message error ");
+    assert!(
+        err_lcljs.contains(&lcljs_path.display().to_string()),
+        "expected .lcljs overlay error, got: {err_lcljs}"
+    );
+
+    let (output, _) = runtime.finish();
+    assert_eq!(
+        output,
+        record("cljc-v1-lcljs:1\ncljc-v2+lcljs:2 [:before :after]\n")
+    );
 }

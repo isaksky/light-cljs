@@ -8,8 +8,9 @@
 //! command's mode ([`ConfigFile::settings`], layers 1-5), and translates the
 //! result into the flags' own structures, [`NamespaceFlags`] and
 //! [`CompileFlags`], before the flags after the command write over it
-//! (layer 6). Each build then runs as `--compile --entry` runs: `compile` as
-//! `--reloadable --out-dir`, `release` as `--out-dir` at `:optimizations`,
+//! (layer 6). Each build then runs through the shared build path: `compile`
+//! as a dev build (`compile --entry ... --out-dir`), `release` as chunked
+//! release output (`release --entry ... --out-dir` at `:optimizations`),
 //! one after another in the order named, stopping at the first failure.
 //! `watch` translates each build into the watch's `Options` instead
 //! (`crate::dev_watch`), which runs them in one process, a thread each,
@@ -17,9 +18,9 @@
 //! flags.
 //!
 //! `cljs-repl ID` ([`cljs_repl`]) runs no build: it reads the file for its
-//! builds and `:cache-root`, and connects `--repl --connect`'s client to
-//! the running watch whose port is in `<:cache-root>/http.port`, bound to
-//! build ID.
+//! builds and `:cache-root`, and connects the REPL client to the running
+//! watch's port. `cljs-repl [ID] --connect HOST:PORT` connects directly to a
+//! watch serving at `HOST:PORT` without reading `light-cljs.edn`.
 //!
 //! Every relative path, in the file and in the flags after the command,
 //! resolves against the project directory, the file's.
@@ -37,15 +38,22 @@ use light_cljs::config_file::{
     BuildId, BuildMode, BuildSettings, ConfigFile, ConfigMerge, FILE_NAME, Setting, Value,
     ValueKind,
 };
+use light_cljs::source_deps::{
+    Activation, DepsConfig, DepsFlag, DepsSourceFlag, FailedWatchInputs, ResolveError,
+    ResolveOptions, ResolvedDependencies, merge_source_roots, resolve_and_merge_roots,
+    resolve_manifest_cached_with_watch_inputs, resolve_manifest_with_options, select_activation,
+};
+
+use light_cljs::test_runner::{self, TestBuild, TestTarget};
 
 use crate::{CompileFlags, NamespaceFlags, build_namespace};
 
 /// A command that runs builds of the configuration file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Command {
-    /// `compile ID...`: the dev build of each, once (`--reloadable`).
+    /// `compile ID...`: the dev build of each, once.
     Compile,
-    /// `watch ID...`: the dev build of each, watched and served (`--watch`).
+    /// `watch ID...`: the dev build of each, watched and served.
     Watch,
     /// `release ID...`: the release build of each, at `:optimizations`.
     Release,
@@ -77,25 +85,14 @@ impl Command {
         }
     }
 
-    /// The flag-only command it runs as: for a dev build's messages.
-    fn runs_as(self) -> &'static str {
-        match self {
-            Self::Compile => "--compile --reloadable",
-            Self::Watch => "--watch",
-            Self::Release => "--compile",
-        }
-    }
-
     /// What the command writes, for refusing an output flag it does not take.
     fn writes(self) -> &'static str {
         match self {
             Self::Compile => {
-                "compile writes the dev build into :output-dir, as --reloadable does, with a \
-                 source map per namespace"
+                "compile writes the dev build into :output-dir with a source map per namespace"
             }
             Self::Watch => {
-                "watch writes the dev build into :output-dir, as --watch does, with a source map \
-                 per namespace"
+                "watch writes the dev build into :output-dir with a source map per namespace"
             }
             Self::Release => {
                 "release writes a chunked build into :output-dir, as --out-dir does: ES modules \
@@ -123,7 +120,7 @@ fn failure(words: &str, message: impl fmt::Display) -> Box<dyn Error> {
     Box::new(CommandError(format!("light-cljs {words}: {message}")))
 }
 
-/// Flags of `--watch` alone, which serve and watch the build.
+/// Flags of `watch` alone, which serve and watch the build.
 const WATCH_FLAGS: [&str; 6] = [
     "--serve",
     "--serve-host",
@@ -133,16 +130,18 @@ const WATCH_FLAGS: [&str; 6] = [
     "--reload-dependents",
 ];
 
-/// Flags `--compile` takes that `--watch` does not: the watch's session
+/// Flags `compile`/`release` take that `watch` does not: the watch's session
 /// compiles on one slot and reports no trace file.
 const NOT_WATCH_FLAGS: [&str; 2] = ["--jobs", "--stats-file"];
 
-/// Flags `--compile` takes that `--reloadable` refuses: they shape release
-/// output, or, for the checked-arrays flags, no dev build takes them.
-const RELEASE_FLAGS: [&str; 6] = [
+/// Flags `release` takes that dev builds (`compile ID` / `watch ID`) refuse:
+/// they shape release output, or, for the checked-arrays flags, no config-file
+/// dev build takes them.
+const RELEASE_FLAGS: [&str; 7] = [
     "--optimize",
     "--size-report",
     "--pseudo-names",
+    "--runtime-key",
     "--define",
     "--checked-arrays-warn",
     "--checked-arrays-error",
@@ -157,11 +156,16 @@ const OUTPUT_FLAGS: [&str; 4] = [
 ];
 
 /// The refused flags that take a value, which the message quotes with it.
-const VALUED: [&str; 9] = [
+const VALUED: [&str; 14] = [
+    "--init-fn",
+    "--export",
     "--entry",
     "--out-dir",
+    "--deps-file",
+    "--deps-alias",
     "--source-map",
     "--optimize",
+    "--runtime-key",
     "--define",
     "--serve",
     "--serve-host",
@@ -172,9 +176,9 @@ const VALUED: [&str; 9] = [
 /// The flags after the build ids: layer 6 of "Precedence".
 #[derive(Default)]
 struct CommandFlags {
-    /// `--entry`, `--source-root` and `--out-dir`.
+    /// `--entry`, `--source-paths` and `--out-dir`.
     namespace: NamespaceFlags,
-    /// Every flag `--compile` collects.
+    /// Every flag `compile --entry` collects.
     compile: CompileFlags,
     /// Whether `--jobs` was given, which [`CompileFlags`] does not record.
     jobs: bool,
@@ -218,10 +222,54 @@ pub(crate) fn run(
     command: Command,
     args: impl Iterator<Item = OsString>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut args = args.peekable();
+    let args: Vec<OsString> = args.collect();
+    // Accepted edge case: a flag value of `-h`/`--help` (e.g. `--out-dir -h`) also prints help.
+    if args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg.to_str(), Some("--help" | "-h")))
+    {
+        crate::print_help();
+        return Ok(());
+    }
+    let mut args = args.into_iter().peekable();
     let mut typed = Vec::new();
     while let Some(arg) = args.next_if(|arg| !arg.to_string_lossy().starts_with('-')) {
         typed.push(arg.to_string_lossy().into_owned());
+    }
+    if typed.is_empty() {
+        let rest: Vec<OsString> = args.collect();
+        // Any flag may precede `--entry`; matching a flag's value is harmless because
+        // `run_flag_build` still parses flags normally and rejects a missing `--entry`.
+        if rest
+            .iter()
+            .any(|arg| arg == "--entry" || arg == "--init-fn" || arg == "--export")
+        {
+            return run_flag_build(command, rest);
+        }
+        let words = command.name();
+        let environment = |name: &str| std::env::var(name).ok();
+        let start = std::env::current_dir().map_err(|error| failure(words, error))?;
+        let path = ConfigFile::discover(&start).ok_or_else(|| {
+            failure(
+                words,
+                format!(
+                    "no {FILE_NAME} in {} or any parent directory; create one \
+                     (docs/build-configuration.md); or pass --entry NAMESPACE for a flag-defined \
+                     build",
+                    start.display()
+                ),
+            )
+        })?;
+        let file = ConfigFile::read(&path, &environment).map_err(|error| failure(words, error))?;
+        let names = defined(&file);
+        return Err(failure(
+            words,
+            format!(
+                "requires one or more build ids (or --entry NAMESPACE); {} defines {names}",
+                path.display()
+            ),
+        ));
     }
     let mut words = command.name().to_owned();
     for id in &typed {
@@ -232,16 +280,6 @@ pub(crate) fn run(
 
     let environment = |name: &str| std::env::var(name).ok();
     let (path, file) = discover(words, &environment)?;
-    let names = defined(&file);
-    if typed.is_empty() {
-        return Err(failure(
-            words,
-            format!(
-                "requires one or more build ids; {} defines {names}",
-                path.display()
-            ),
-        ));
-    }
     let mut builds: Vec<BuildId> = Vec::new();
     for id in &typed {
         let build = find_build(&file, &path, id, words)?;
@@ -273,20 +311,20 @@ pub(crate) fn run(
         .collect::<Result<Vec<_>, _>>()?;
     file.check_outputs(&settings, &merges)
         .map_err(|error| failure(words, error))?;
-    let translated = settings
-        .iter()
-        .map(|settings| {
+    let activations = resolve_build_activations(&file, &settings, &flags)
+        .map_err(|error| failure(words, error))?;
+
+    // `--print-config`: validate settings and flags, and print without
+    // compiling, resolving dependencies, writing, or opening the cache.
+    if flags.print {
+        for settings in &settings {
             if replaced {
                 check_directories(&file, settings, &merges, &flags)
                     .map_err(|error| failure(words, error))?;
             }
-            translate(&file, settings, command, &flags).map_err(|error| failure(words, error))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // `--print-config`: every check above has passed, and nothing compiles,
-    // writes or opens the cache.
-    if flags.print {
+            translate(&file, settings, command, &flags, &[], true)
+                .map_err(|error| failure(words, error))?;
+        }
         let mut out = String::new();
         for (index, settings) in settings.into_iter().enumerate() {
             let mut settings = settings;
@@ -301,6 +339,29 @@ pub(crate) fn run(
         return Ok(());
     }
 
+    let resolved_deps = resolve_activations(&activations).map_err(|error| failure(words, error))?;
+
+    let translated = settings
+        .iter()
+        .zip(&resolved_deps)
+        .map(|(settings, deps)| {
+            if replaced {
+                check_directories(&file, settings, &merges, &flags)
+                    .map_err(|error| failure(words, error))?;
+            }
+            let resolved_roots: &[PathBuf] = deps
+                .as_ref()
+                .map_or(&[], ResolvedDependencies::source_roots);
+            let built = translate(&file, settings, command, &flags, resolved_roots, false)
+                .map_err(|error| failure(words, error))?;
+            if let Some(deps) = deps {
+                check_resolved_output_collision(settings, &built.0, deps)
+                    .map_err(|error| failure(words, error))?;
+            }
+            Ok(built)
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+
     eprintln!("light-cljs - config: {}", path.display());
     if command == Command::Watch {
         // Every build named, in that order, in one process: one thread
@@ -309,16 +370,29 @@ pub(crate) fn run(
         let mut builds = Vec::with_capacity(settings.len());
         let mut names = Vec::with_capacity(settings.len());
         let mut running = Vec::with_capacity(settings.len());
-        for (settings, (namespace, _, compile)) in settings.iter().zip(translated) {
-            builds.push(
-                watch_options(&file, settings, namespace, compile, &flags)
-                    .map_err(|error| failure(words, error))?,
-            );
+        let mut running_roots = Vec::with_capacity(settings.len());
+        for (settings, (namespace, _, compile, test)) in settings.iter().zip(translated) {
+            let options = watch_options(&file, settings, namespace, compile, test, &flags)
+                .map_err(|error| failure(words, error))?;
+            running_roots.push(crate::dev_watch::canonicalize_roots_lossy(&options.roots));
+            builds.push(options);
             names.push(settings.name().to_owned());
             running.push(effective(&file, settings, &merges, &flags));
         }
+        let resolved_refs: Vec<Option<&ResolvedDependencies>> =
+            resolved_deps.iter().map(Option::as_ref).collect();
+        let deps_state = crate::dev_watch::DepsWatchState::from_resolved(&resolved_refs);
         let text = file.source().to_owned();
-        let config = config_watch(path, names.clone(), running, text, merges, flags);
+        let config = config_watch(
+            path,
+            names.clone(),
+            running,
+            running_roots,
+            deps_state,
+            text,
+            merges,
+            flags,
+        );
         // An error names its build, or every build for the server's.
         return crate::dev_watch::run_builds(builds, Some(config)).map_err(|(build, error)| {
             let named = match build {
@@ -328,20 +402,166 @@ pub(crate) fn run(
             failure(&format!("watch {named}"), error)
         });
     }
-    for (settings, (namespace, options, compile)) in settings.iter().zip(translated) {
+    for (settings, (namespace, options, compile, test)) in settings.iter().zip(translated) {
         let name = settings.name();
         let out_dir = namespace.out_dir.clone().unwrap_or_default();
+        let words = format!("{} {name}", command.name());
+        if let Some(test) = &test {
+            test.write_runner()
+                .map_err(|error| failure(&words, error))?;
+        }
         eprintln!("[:{name}] Compiling ...");
         let begun = Instant::now();
-        build_namespace(namespace, options, compile)
-            .map_err(|error| failure(&format!("{} {name}", command.name()), error))?;
+        build_namespace(namespace, options, compile).map_err(|error| failure(&words, error))?;
         eprintln!(
             "[:{name}] Build completed in {} ms: {}",
             begun.elapsed().as_millis(),
             out_dir.display()
         );
+        // `:autorun`: the tests run in Node once the build is written, and
+        // a failing run fails the command, as shadow-cljs's does.
+        if test.is_some_and(|test| test.autorun) {
+            let release = command == Command::Release;
+            let file = TestBuild::node_file(&out_dir, release);
+            eprintln!("[:{name}] Running node {}", file.display());
+            if !TestBuild::run_node(&out_dir, release).map_err(|error| failure(&words, error))? {
+                return Err(failure(&words, "tests failed"));
+            }
+        }
     }
     Ok(())
+}
+
+/// Run `compile`, `watch` or `release` with no build id and `--entry`,
+/// taking every setting from flags and defaults without reading
+/// `light-cljs.edn`.
+fn run_flag_build(command: Command, args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
+    let words = command.name();
+    if command == Command::Watch {
+        return crate::dev_watch::run_flag_watch(args.into_iter())
+            .map_err(|error| failure(words, error));
+    }
+
+    let release = command == Command::Release;
+    let mut namespace = NamespaceFlags::default();
+    let mut compile = CompileFlags::default();
+    let mut options = AnalysisOptions::default();
+    let mut checked_arrays: Option<CheckedArrays> = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let Some(flag) = arg.to_str() else {
+            return Err(failure(
+                words,
+                format!("{} is not a flag of {words}", arg.to_string_lossy()),
+            ));
+        };
+        match flag {
+            "--help" | "-h" => {
+                crate::print_help();
+                return Ok(());
+            }
+            "--reloadable" => {
+                return Err(refused(
+                    words,
+                    flag,
+                    &mut args,
+                    "the command chooses the build: compile --entry ... --out-dir DIR writes the \
+                     dev build, and release --entry ... --out-dir DIR the optimized chunks; give \
+                     no --reloadable",
+                ));
+            }
+            "--config-merge" | "--print-config" => {
+                return Err(failure(
+                    words,
+                    format!(
+                        "{flag} requires a build id from light-cljs.edn; flag-defined builds \
+                         read no light-cljs.edn"
+                    ),
+                ));
+            }
+            flag if WATCH_FLAGS.contains(&flag) => {
+                return Err(refused(
+                    words,
+                    flag,
+                    &mut args,
+                    format!(
+                        "{flag} is a flag of light-cljs watch, which serves and watches the \
+                         build; {words} builds once"
+                    ),
+                ));
+            }
+            "--warnings" => options.warning_mode = true,
+            "--checked-arrays-warn" => checked_arrays = Some(CheckedArrays::Warn),
+            "--checked-arrays-error" => checked_arrays = Some(CheckedArrays::Error),
+            flag => {
+                let accepted = namespace
+                    .accept(flag, &mut args)
+                    .and_then(|accepted| Ok(accepted || compile.accept(flag, &mut args)?))
+                    .map_err(|error| failure(words, error))?;
+                if !accepted {
+                    if let Some(hint) = crate::removed_flag_replacement(flag) {
+                        return Err(failure(
+                            words,
+                            format!("{flag} is not a flag of {words} ({hint})"),
+                        ));
+                    }
+                    return Err(failure(
+                        words,
+                        format!("{flag} is not a flag of {words}; see light-cljs --help"),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(checks) = checked_arrays {
+        options.warning_mode = true;
+        options.checked_arrays = true;
+        options.array_checks = checks;
+    }
+
+    if !release && namespace.out_dir.is_some() {
+        if namespace.esm
+            || compile.optimize
+            || compile.size_report
+            || compile.pseudo_names
+            || compile.runtime_key.is_some()
+            || !compile.defines.is_empty()
+            || compile.source_map.is_some()
+            || compile.source_map_inline
+            || compile.include_sources
+        {
+            return Err(failure(
+                words,
+                "compile --entry ... --out-dir DIR writes the dev build at none semantics with \
+                 source maps; it excludes --esm, --optimize, --size-report, --pseudo-names, \
+                 --runtime-key, --define and the --source-map flags",
+            ));
+        }
+        namespace.reloadable = true;
+    }
+
+    if release {
+        if !compile.optimize {
+            compile.level = light_cljs::OptimizationLevel::Advanced;
+        }
+        if compile.elide_asserts.is_none() {
+            compile.elide_asserts = Some(true);
+        }
+        if compile.load_tests.is_none() {
+            compile.load_tests = Some(false);
+        }
+    }
+
+    if namespace.deps.is_enabled_explicitly() {
+        let cwd = std::env::current_dir().map_err(|error| failure(words, error))?;
+        let activation = select_activation(&DepsConfig::disabled(), &namespace.deps, &cwd);
+        let (merged, _) = resolve_and_merge_roots(namespace.roots, &activation)
+            .map_err(|error| failure(words, error))?;
+        namespace.roots = merged;
+    }
+
+    build_namespace(namespace, options, compile).map_err(|error| failure(words, error))
 }
 
 /// The configuration file, found by walking up from the current directory,
@@ -391,23 +611,123 @@ fn find_build(
     })
 }
 
-/// `light-cljs cljs-repl ID [--print-length N] [--print-level N]`: the
-/// `--repl --connect 127.0.0.1:PORT` client on the port the running watch
-/// wrote to `<:cache-root>/http.port`, its session bound to build ID before
-/// the first form is read, as `(light.dev/repl :ID)` binds it
-/// (docs/build-configuration.md, "Commands"). It never starts a watch.
-pub(crate) fn cljs_repl(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
-    let mut args = args.peekable();
-    let mut typed = Vec::new();
-    while let Some(arg) = args.next_if(|arg| !arg.to_string_lossy().starts_with('-')) {
-        typed.push(arg.to_string_lossy().into_owned());
-    }
+fn cljs_repl_words(typed: &[String]) -> String {
     let mut words = "cljs-repl".to_owned();
-    for id in &typed {
+    for id in typed {
         words.push(' ');
         words.push_str(id);
     }
+    words
+}
+
+/// `light-cljs cljs-repl ID [--print-length N] [--print-level N]` or
+/// `light-cljs cljs-repl [ID] --connect HOST:PORT [--print-length N] [--print-level N]`:
+/// connects the terminal REPL client either to the running watch that wrote
+/// `<:cache-root>/http.port` (binding to build `ID`), or directly to `HOST:PORT`
+/// without reading `light-cljs.edn` (binding to the watch's sole build when no
+/// `ID` is given, or requiring an `ID` if the watch runs several builds). It
+/// never starts a watch.
+pub(crate) fn cljs_repl(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let mut args = args.peekable();
+    let mut typed = Vec::new();
+    let mut connect: Option<String> = None;
+    let mut print = crate::eval_cli::print_defaults();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if text.starts_with('-') {
+            let flag = text.into_owned();
+            match flag.as_str() {
+                "--help" | "-h" => {
+                    crate::print_help();
+                    return Ok(());
+                }
+                "--connect" => {
+                    let words = cljs_repl_words(&typed);
+                    if connect.is_some() {
+                        return Err(failure(&words, "--connect may only be given once"));
+                    }
+                    let value = args
+                        .next()
+                        .ok_or_else(|| failure(&words, "--connect requires HOST:PORT"))?
+                        .into_string()
+                        .map_err(|_| failure(&words, "--connect requires HOST:PORT"))?;
+                    if value.is_empty() || value.starts_with('-') {
+                        return Err(failure(&words, "--connect requires HOST:PORT"));
+                    }
+                    connect = Some(value);
+                }
+                _ => {
+                    let words = cljs_repl_words(&typed);
+                    if !crate::eval_cli::print_flag(&flag, &mut args, &mut print)
+                        .map_err(|error| failure(&words, error))?
+                    {
+                        return Err(failure(
+                            &words,
+                            format!(
+                                "{flag} is not a flag of cljs-repl, which connects to a running watch; it \
+                                 takes --connect, --print-length and --print-level"
+                            ),
+                        ));
+                    }
+                }
+            }
+        } else {
+            typed.push(text.into_owned());
+        }
+    }
+    let words = cljs_repl_words(&typed);
     let words = words.as_str();
+
+    if let Some(address) = connect {
+        let build_name = match &typed[..] {
+            [] => None,
+            [id] => {
+                let name = id.strip_prefix(':').unwrap_or(id);
+                if name.is_empty() {
+                    return Err(failure(words, "build id cannot be empty"));
+                }
+                Some(name)
+            }
+            _ => {
+                return Err(failure(
+                    words,
+                    "takes one build id, the build the session is bound to; (light.dev/repl :ID) \
+                     binds it to another",
+                ));
+            }
+        };
+        let mut connection = match crate::repl_connect::Connection::open(&address) {
+            Ok(connection) => connection,
+            Err(error @ crate::repl_connect::OpenError::Timeout(_)) => {
+                return Err(failure(words, error.to_string()));
+            }
+            Err(error) => {
+                return Err(failure(
+                    words,
+                    format!("cannot open a REPL session at {address}: {error}"),
+                ));
+            }
+        };
+        if let Some(name) = build_name {
+            if let Err(error) = connection.bind(name, &print) {
+                connection.close();
+                return Err(failure(words, error));
+            }
+        } else if connection.builds().len() > 1 {
+            let names = connection
+                .builds()
+                .iter()
+                .map(|name| format!(":{name}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            connection.close();
+            return Err(failure(
+                words,
+                format!("the watch at {address} runs several builds ({names}); pass a build id"),
+            ));
+        }
+        return crate::repl_connect::repl(connection, &print);
+    }
 
     let environment = |name: &str| std::env::var(name).ok();
     let (path, file) = discover(words, &environment)?;
@@ -432,21 +752,6 @@ pub(crate) fn cljs_repl(args: impl Iterator<Item = OsString>) -> Result<(), Box<
         }
     };
     let build = find_build(&file, &path, id, words)?;
-    let mut print = crate::eval_cli::print_defaults();
-    while let Some(arg) = args.next() {
-        let flag = arg.to_string_lossy().into_owned();
-        if !crate::eval_cli::print_flag(&flag, &mut args, &mut print)
-            .map_err(|error| failure(words, error))?
-        {
-            return Err(failure(
-                words,
-                format!(
-                    "{flag} is not a flag of cljs-repl, which connects to a running watch; it \
-                     takes --print-length and --print-level"
-                ),
-            ));
-        }
-    }
 
     // The watch writes `http.port` under the file's `:cache-root` of its
     // dev settings (layers 1-5), which no flag moves; the build's output
@@ -478,6 +783,9 @@ pub(crate) fn cljs_repl(args: impl Iterator<Item = OsString>) -> Result<(), Box<
             if error.kind() == std::io::ErrorKind::ConnectionRefused =>
         {
             return Err(not_running());
+        }
+        Err(error @ crate::repl_connect::OpenError::Timeout(_)) => {
+            return Err(failure(words, error.to_string()));
         }
         Err(error) => {
             return Err(failure(
@@ -535,7 +843,7 @@ fn command_flags(
                     .into_string()
                     .map_err(|_| failure(words, "--config-merge must be valid UTF-8"))?,
             ),
-            "--entry" | "--out-dir" if builds > 1 => {
+            "--entry" | "--init-fn" | "--export" | "--out-dir" if builds > 1 => {
                 return Err(refused(
                     words,
                     flag,
@@ -604,8 +912,8 @@ fn command_flags(
                     words,
                     flag,
                     &mut args,
-                    "the command chooses the build: compile writes the dev build, as \
-                     --reloadable does, and release the optimized chunks; give no --reloadable",
+                    "the command chooses the build: compile writes the dev build and release the \
+                     optimized chunks; give no --reloadable",
                 ));
             }
             flag if command != Command::Release && RELEASE_FLAGS.contains(&flag) => {
@@ -615,9 +923,8 @@ fn command_flags(
                     &mut args,
                     format!(
                         "{flag} applies to release builds; {} writes the dev build at none \
-                         semantics, as {} does",
+                         semantics",
                         command.name(),
-                        command.runs_as()
                     ),
                 ));
             }
@@ -633,6 +940,12 @@ fn command_flags(
                     .and_then(|accepted| Ok(accepted || flags.compile.accept(flag, &mut args)?))
                     .map_err(|error| failure(words, error))?;
                 if !accepted {
+                    if let Some(hint) = crate::removed_flag_replacement(flag) {
+                        return Err(failure(
+                            words,
+                            format!("{flag} is not a flag of {} ({hint})", command.name()),
+                        ));
+                    }
                     return Err(failure(
                         words,
                         format!(
@@ -734,16 +1047,39 @@ fn entries(settings: &BuildSettings, setting: Setting) -> &[(Value, Value)] {
     }
 }
 
-/// The namespace of the build's one module's one entry.
-fn entry(settings: &BuildSettings) -> Option<String> {
-    let (_, module) = entries(settings, Setting::Modules).first()?;
-    match &module.get("entries")?.kind {
-        ValueKind::Vector(namespaces) => match &namespaces.first()?.kind {
-            ValueKind::Symbol(namespace) => Some(namespace.clone()),
-            _ => None,
-        },
-        _ => None,
+fn module_options(settings: &BuildSettings, flags: &CommandFlags) -> light_cljs::module::Module {
+    let mut plan = flags.namespace.module.clone();
+    let Some((_, module)) = entries(settings, Setting::Modules).first() else {
+        return plan;
+    };
+    if plan.entries.is_empty()
+        && let Some(Value {
+            kind: ValueKind::Vector(names),
+            ..
+        }) = module.get("entries")
+    {
+        plan.entries = names.iter().map(Value::to_edn).collect();
     }
+    if plan.init_fn.is_none() {
+        plan.init_fn = module.get("init-fn").map(Value::to_edn);
+    }
+    if plan.exports.is_empty()
+        && let Some(Value {
+            kind: ValueKind::Map(exports),
+            ..
+        }) = module.get("exports")
+    {
+        plan.exports = exports
+            .iter()
+            .map(|(name, var)| {
+                (
+                    name.to_edn().trim_start_matches(':').to_owned(),
+                    var.to_edn(),
+                )
+            })
+            .collect();
+    }
+    plan
 }
 
 /// The `NS/NAME` of a `--define NS/NAME=VALUE` text: everything before its
@@ -856,7 +1192,7 @@ fn check_directories(
             .namespace
             .roots
             .iter()
-            .map(|root| given(root, "--source-root"))
+            .map(|root| given(root, "--source-paths"))
             .collect()
     };
     if let Some(root) = roots.iter().find(|root| root.path == out.path) {
@@ -864,6 +1200,151 @@ fn check_directories(
             "build :{name} writes {} in {mode_name} mode ({}), the source path {:?} ({}); give \
              it a directory of its own",
             out.text, out.origin, root.text, root.origin
+        ));
+    }
+    Ok(())
+}
+
+/// Compute each build's dependency activation and verify that every build
+/// still has a source-path provider.
+fn resolve_build_activations(
+    file: &ConfigFile,
+    settings: &[BuildSettings],
+    flags: &CommandFlags,
+) -> Result<Vec<Activation>, String> {
+    let mut activations = Vec::with_capacity(settings.len());
+    for build_settings in settings {
+        let activation = select_activation(
+            &build_settings.deps_config(),
+            &flags.namespace.deps,
+            file.project_dir(),
+        );
+        if !activation.is_active()
+            && flags.namespace.roots.is_empty()
+            && file.setting(Setting::SourcePaths).is_none()
+        {
+            if flags.namespace.deps.is_disabled() {
+                return Err(
+                    "no source paths: --no-deps disabled :deps and neither :source-paths nor \
+                     --source-paths was given"
+                        .to_owned(),
+                );
+            }
+            return Err(format!(
+                "no source paths: build :{} has :deps disabled and neither :source-paths nor \
+                 --source-paths was given",
+                build_settings.name()
+            ));
+        }
+        activations.push(activation);
+    }
+    Ok(activations)
+}
+
+/// Resolve each active build's `deps.edn` manifest, deduplicating identical
+/// `(manifest, aliases)` pairs within one command invocation.
+fn resolve_activations(
+    activations: &[Activation],
+) -> Result<Vec<Option<ResolvedDependencies>>, ResolveError> {
+    let mut cache: std::collections::BTreeMap<(PathBuf, Vec<String>), ResolvedDependencies> =
+        std::collections::BTreeMap::new();
+    let mut resolved = Vec::with_capacity(activations.len());
+    for activation in activations {
+        match activation {
+            Activation::Off => resolved.push(None),
+            Activation::Manifest { manifest, aliases } => {
+                let key = (manifest.clone(), aliases.clone());
+                let entry = match cache.get(&key) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let options = ResolveOptions::new().with_aliases(aliases.iter().cloned());
+                        let deps = resolve_manifest_with_options(manifest, &options)?;
+                        cache.insert(key, deps.clone());
+                        deps
+                    }
+                };
+                resolved.push(Some(entry));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Like [`resolve_activations`], also returning all filesystem inputs observed
+/// across succeeded and failed builds so a running watch can detect fixes and
+/// retry resolution automatically.
+fn resolve_activations_with_watch_inputs(
+    activations: &[Activation],
+) -> Result<Vec<Option<ResolvedDependencies>>, (ResolveError, FailedWatchInputs)> {
+    let mut cache: std::collections::BTreeMap<(PathBuf, Vec<String>), ResolvedDependencies> =
+        std::collections::BTreeMap::new();
+    let mut resolved = Vec::with_capacity(activations.len());
+    for (idx, activation) in activations.iter().enumerate() {
+        match activation {
+            Activation::Off => resolved.push(None),
+            Activation::Manifest { manifest, aliases } => {
+                let key = (manifest.clone(), aliases.clone());
+                let entry = match cache.get(&key) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let options = ResolveOptions::new().with_aliases(aliases.iter().cloned());
+                        match resolve_manifest_cached_with_watch_inputs(manifest, &options) {
+                            Ok(outcome) => {
+                                cache.insert(key, outcome.resolved.clone());
+                                outcome.resolved
+                            }
+                            Err((error, mut failed)) => {
+                                for prev in resolved.iter().flatten() {
+                                    failed.merge_resolved(prev);
+                                }
+                                for remaining in &activations[idx + 1..] {
+                                    if let Activation::Manifest { manifest, .. } = remaining {
+                                        failed.manifests.entry(manifest.clone()).or_insert_with(
+                                            || {
+                                                std::fs::read(manifest)
+                                                    .ok()
+                                                    .map(|b| light_cljs::sha256::digest(&b))
+                                            },
+                                        );
+                                    }
+                                }
+                                return Err((error, failed));
+                            }
+                        }
+                    }
+                };
+                resolved.push(Some(entry));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Ensure a build's output directory does not collide with any canonical
+/// source root resolved from `deps.edn`.
+fn check_resolved_output_collision(
+    settings: &BuildSettings,
+    namespace: &NamespaceFlags,
+    resolved: &ResolvedDependencies,
+) -> Result<(), String> {
+    let Some(out_dir) = &namespace.out_dir else {
+        return Ok(());
+    };
+    let Ok(canonical_out) = light_cljs::canonical_path::canonicalize(out_dir) else {
+        return Ok(());
+    };
+    if resolved
+        .source_roots()
+        .iter()
+        .any(|root| root == &canonical_out)
+    {
+        return Err(format!(
+            "build :{} writes {} in {} mode, a resolved source path from {}; give it a \
+             directory of its own",
+            settings.name(),
+            out_dir.display(),
+            settings.mode().name(),
+            resolved.root_manifest.display()
         ));
     }
     Ok(())
@@ -908,7 +1389,7 @@ fn apply_flags(
     if !roots.is_empty() {
         let typed = roots
             .iter()
-            .map(|root| format!("--source-root {}", root.display()))
+            .map(|root| format!("--source-paths {}", root.display()))
             .collect::<Vec<_>>()
             .join(" ");
         let paths = roots
@@ -917,22 +1398,117 @@ fn apply_flags(
             .collect();
         settings.set_by_flag(Setting::SourcePaths, ValueKind::Vector(paths), &typed);
     }
-    if let Some(namespace) = &flags.namespace.entry {
-        // The module keeps the file's id; only its entry is the flag's.
-        let module = entries(settings, Setting::Modules)
+    let deps_flag = &flags.namespace.deps;
+    let alias_value = |aliases: &[String]| {
+        ValueKind::Map(vec![(
+            Value::from(named("aliases")),
+            Value::from(ValueKind::Vector(
+                aliases
+                    .iter()
+                    .map(|alias| Value::from(named(alias)))
+                    .collect(),
+            )),
+        )])
+    };
+    let alias_flags_text = |aliases: &[String]| {
+        aliases
+            .iter()
+            .map(|alias| format!("--deps-alias :{alias}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match &deps_flag.source {
+        DepsSourceFlag::Disabled => {
+            settings.set_by_flag(Setting::Deps, ValueKind::Boolean(false), "--no-deps");
+        }
+        DepsSourceFlag::File(path) => {
+            let mut flag = format!("--deps-file {}", path.display());
+            let default_manifest = file.resolve(Path::new(light_cljs::library_manifest::FILE_NAME));
+            if printing && file.resolve(path) != default_manifest {
+                return Err(format!(
+                    "{flag}: a light-cljs.edn reads {} in the project directory, so \
+                     --print-config cannot print another manifest path",
+                    light_cljs::library_manifest::FILE_NAME
+                ));
+            }
+            if !deps_flag.aliases.is_empty() {
+                flag.push(' ');
+                flag.push_str(&alias_flags_text(&deps_flag.aliases));
+                settings.set_by_flag(Setting::Deps, alias_value(&deps_flag.aliases), &flag);
+            } else {
+                let existing = settings.deps_config();
+                let kind = if existing.aliases.is_empty() {
+                    ValueKind::Boolean(true)
+                } else {
+                    alias_value(&existing.aliases)
+                };
+                settings.set_by_flag(Setting::Deps, kind, &flag);
+            }
+        }
+        DepsSourceFlag::Enabled => {
+            if !deps_flag.aliases.is_empty() {
+                let flag = format!("--deps {}", alias_flags_text(&deps_flag.aliases));
+                settings.set_by_flag(Setting::Deps, alias_value(&deps_flag.aliases), &flag);
+            } else {
+                let existing = settings.deps_config();
+                let kind = if existing.aliases.is_empty() {
+                    ValueKind::Boolean(true)
+                } else {
+                    alias_value(&existing.aliases)
+                };
+                settings.set_by_flag(Setting::Deps, kind, "--deps");
+            }
+        }
+        DepsSourceFlag::Unset => {
+            if !deps_flag.aliases.is_empty() {
+                let flag = alias_flags_text(&deps_flag.aliases);
+                settings.set_by_flag(Setting::Deps, alias_value(&deps_flag.aliases), &flag);
+            }
+        }
+    }
+    if flags.namespace.module != Default::default() {
+        let plan = module_options(settings, flags);
+        let id = entries(settings, Setting::Modules)
             .first()
             .and_then(|(id, _)| id.as_keyword())
-            .unwrap_or("main")
-            .to_owned();
-        let entries = ValueKind::Vector(vec![Value::from(ValueKind::Symbol(namespace.clone()))]);
-        let module = ValueKind::Map(vec![(
-            Value::from(named(&module)),
-            Value::from(ValueKind::Map(vec![(
+            .unwrap_or("main");
+        let sym = |s: &String| Value::from(ValueKind::Symbol(s.clone()));
+        let mut fields = Vec::new();
+        let mut typed = Vec::new();
+        if !plan.entries.is_empty() {
+            fields.push((
                 Value::from(named("entries")),
-                Value::from(entries),
-            )])),
+                Value::from(ValueKind::Vector(plan.entries.iter().map(sym).collect())),
+            ));
+            for ns in &flags.namespace.module.entries {
+                typed.push(format!("--entry {ns}"));
+            }
+        }
+        if let Some(init) = &plan.init_fn {
+            fields.push((Value::from(named("init-fn")), sym(init)));
+            if flags.namespace.module.init_fn.is_some() {
+                typed.push(format!("--init-fn {init}"));
+            }
+        }
+        if !plan.exports.is_empty() {
+            fields.push((
+                Value::from(named("exports")),
+                Value::from(ValueKind::Map(
+                    plan.exports
+                        .iter()
+                        .map(|(name, var)| (sym(name), sym(var)))
+                        .collect(),
+                )),
+            ));
+            for (name, var) in &flags.namespace.module.exports {
+                typed.push(format!("--export {name}={var}"));
+            }
+        }
+        let module = ValueKind::Map(vec![(
+            Value::from(named(id)),
+            Value::from(ValueKind::Map(fields)),
         )]);
-        settings.set_by_flag(Setting::Modules, module, &format!("--entry {namespace}"));
+        settings.set_by_flag(Setting::Modules, module, &typed.join(" "));
     }
     if let Some(dir) = &flags.namespace.out_dir {
         settings.set_by_flag(
@@ -954,6 +1530,13 @@ fn apply_flags(
                 Setting::PseudoNames,
                 ValueKind::Boolean(true),
                 "--pseudo-names",
+            );
+        }
+        if let Some(key) = &user.runtime_key {
+            settings.set_by_flag(
+                Setting::RuntimeKey,
+                ValueKind::String(key.clone()),
+                &format!("--runtime-key {key}"),
             );
         }
         for text in &user.defines {
@@ -983,50 +1566,33 @@ fn apply_flags(
             settings.set_by_flag(Setting::CheckedArrays, named(name), flag);
         }
     }
-    if user.elide_asserts {
+    if let Some(elide) = user.elide_asserts {
         settings.set_by_flag(
             Setting::ElideAsserts,
-            ValueKind::Boolean(true),
-            "--elide-asserts",
+            ValueKind::Boolean(elide),
+            if elide {
+                "--elide-asserts"
+            } else {
+                "--no-elide-asserts"
+            },
         );
     }
-    let limits = &user.macro_limits;
-    for (setting, flag, value) in [
-        (
-            Setting::MacroExpansions,
-            "--macro-expansions",
-            limits.expansions.map(|n| n as u128),
-        ),
-        (
-            Setting::MacroNodes,
-            "--macro-nodes",
-            limits.nodes.map(|n| n as u128),
-        ),
-        (
-            Setting::MacroTimeoutMs,
-            "--macro-timeout-ms",
-            limits.timeout_ms.map(u128::from),
-        ),
-        (
-            Setting::MacroMemoryLimit,
-            "--macro-memory-limit",
-            limits.memory_limit.map(|n| n as u128),
-        ),
-        (
-            Setting::MacroPollBudget,
-            "--macro-poll-budget",
-            limits.poll_budget.map(u128::from),
-        ),
-    ] {
-        if let Some(value) = value {
-            settings.set_by_flag(setting, integer(value), &format!("{flag} {value}"));
-        }
-    }
-    if let Some(core) = limits.core {
+    if let Some(load) = user.load_tests {
         settings.set_by_flag(
-            Setting::MacroCore,
-            ValueKind::Keyword(core.name().into()),
-            &format!("--macro-core {}", core.name()),
+            Setting::LoadTests,
+            ValueKind::Boolean(load),
+            if load {
+                "--load-tests"
+            } else {
+                "--no-load-tests"
+            },
+        );
+    }
+    if let Some(value) = user.macro_limits.memory_limit {
+        settings.set_by_flag(
+            Setting::MacroMemoryLimit,
+            integer(value as u128),
+            &format!("--macro-memory-limit {value}"),
         );
     }
     if flags.jobs {
@@ -1142,6 +1708,9 @@ fn apply_flags(
             &format!("--poll-ms {millis}"),
         );
     }
+    if let Some(name) = flags.namespace.packages.bundler_name() {
+        settings.set_by_flag(Setting::Bundler, named(name), &format!("--bundler {name}"));
+    }
     if flags.reload_dependents {
         settings.set_by_flag(
             Setting::ReloadStrategy,
@@ -1176,7 +1745,8 @@ fn define_value(text: &str) -> Value {
 }
 
 /// The watch's `Options` for the dev build of `settings`, from what
-/// [`translate`] made of it for `--compile --reloadable` and the watch's own
+/// [`translate`] made of it for a dev build (`compile --entry ... --out-dir`)
+/// and the watch's own
 /// settings, each under its flag: `:http` as `--serve` and `--serve-host`
 /// (the server always starts; a port in use gives way to the next unless
 /// `:strict true` or `--serve`), `:nrepl {:port N}` as `--nrepl N` with
@@ -1190,6 +1760,7 @@ fn watch_options(
     settings: &BuildSettings,
     namespace: NamespaceFlags,
     compile: CompileFlags,
+    test: Option<TestBuild>,
     flags: &CommandFlags,
 ) -> Result<crate::dev_watch::Options, String> {
     use crate::dev_watch::PortRule;
@@ -1234,11 +1805,12 @@ fn watch_options(
         .unwrap_or(100);
     let cache_root = string(settings, Setting::CacheRoot).unwrap_or(".light-cljs");
     Ok(crate::dev_watch::Options {
-        entry: namespace.entry.ok_or("the build has no entry")?,
+        entry: namespace.module.entry()?.to_owned(),
+        module: namespace.module,
         roots: namespace.roots,
         out_dir: namespace.out_dir.ok_or("the build has no :output-dir")?,
         poll: std::time::Duration::from_millis(poll),
-        assertions: !compile.elide_asserts,
+        assertions: !compile.elide_asserts.unwrap_or(false),
         serve: Some(serve),
         port_rule,
         serve_host: Some(
@@ -1248,6 +1820,7 @@ fn watch_options(
                 .or_else(|| string(settings, Setting::HttpHost).map(str::to_owned))
                 .unwrap_or_else(|| "127.0.0.1".to_owned()),
         ),
+        packages: namespace.packages,
         reload_dependents: flags.reload_dependents
             || keyword(settings, Setting::ReloadStrategy) == Some("full"),
         nrepl,
@@ -1263,6 +1836,7 @@ fn watch_options(
         blockers: compile.cache_blockers,
         configuration: compile.configuration,
         macro_limits: compile.macro_limits,
+        test,
     })
 }
 
@@ -1315,20 +1889,29 @@ fn effective(
 ///   settings, under the same flags: a top-level setting, every build;
 /// - otherwise (a comment, the section of a build not watched) nothing
 ///   happens.
+#[allow(clippy::too_many_arguments)]
 fn config_watch(
     path: PathBuf,
     names: Vec<String>,
     mut running: Vec<BuildSettings>,
+    mut running_roots: Vec<Vec<PathBuf>>,
+    mut deps_state: crate::dev_watch::DepsWatchState,
     text: String,
     merges: Vec<ConfigMerge>,
     flags: CommandFlags,
 ) -> crate::dev_watch::ConfigWatch {
-    use crate::dev_watch::Reread;
+    use crate::dev_watch::{Reread, canonicalize_roots_lossy, stamp, stamped_text};
     use light_cljs::dev_server::Diagnostic;
-    let watched = path.clone();
+    // The configuration file's stamp at the last poll; none before the first
+    // poll, which reads the file in case it was saved since it was read.
+    let mut config_stamp = None;
     // The text last read, valid or not, so that a save that leaves it as it
     // was reads nothing again.
     let mut last = Some(text);
+    // Whether the previous dependency reread failed, so a subsequent fix that
+    // restores the previous root list still restarts affected builds to clear
+    // any error overlay.
+    let mut last_deps_error = false;
     let located = |error: light_cljs::config_file::ConfigFileError| {
         let diagnostic = Diagnostic {
             message: error.message.clone(),
@@ -1338,38 +1921,67 @@ fn config_watch(
         };
         Reread::Invalid(error.to_string(), diagnostic)
     };
-    let plain = |message: String| {
+    let plain = |message: String, file: Option<PathBuf>| {
         let diagnostic = Diagnostic {
             message: message.clone(),
-            file: None,
+            file: file.map(|p| p.display().to_string()),
             line: None,
             column: None,
         };
         Reread::Invalid(message, diagnostic)
     };
-    let reread = move |read: std::io::Result<String>| {
-        let environment = |name: &str| std::env::var(name).ok();
-        let text = read.as_ref().ok();
-        if text == last.as_ref() {
-            return Reread::Unchanged;
+    let poll = move || {
+        let now = stamp(&path);
+        let config_read = (config_stamp != Some(now))
+            .then(|| stamped_text(&path, now))
+            .flatten();
+        if config_read.is_some() {
+            config_stamp = Some(now);
         }
-        last = text.cloned();
-        let file = match read {
-            Ok(text) => ConfigFile::from_source(&path, text, &environment),
-            Err(_) => ConfigFile::read(&path, &environment),
+        let deps_change = deps_state.poll();
+        if config_read.is_none() && !deps_change.any() {
+            return None;
+        }
+        let config_text_changed = match &config_read {
+            Some(read) => {
+                let text = read.as_ref().ok();
+                if text == last.as_ref() {
+                    false
+                } else {
+                    last = text.cloned();
+                    true
+                }
+            }
+            None => false,
+        };
+        if !config_text_changed && !deps_change.any() {
+            return Some(Reread::Unchanged);
+        }
+
+        let environment = |name: &str| std::env::var(name).ok();
+        let file = match config_read {
+            Some(Ok(text)) => ConfigFile::from_source(&path, text, &environment),
+            Some(Err(_)) => ConfigFile::read(&path, &environment),
+            None => match &last {
+                Some(text) => ConfigFile::from_source(&path, text.clone(), &environment),
+                None => ConfigFile::read(&path, &environment),
+            },
         };
         let file = match file {
             Ok(file) => file,
-            Err(error) => return located(error),
+            Err(error) => return Some(located(error)),
         };
         let mut settings = Vec::with_capacity(names.len());
         for name in &names {
             let Some(build) = file.find_build(name) else {
-                return plain(format!(
-                    "{} defines no build :{name}; the build keeps its settings until it does, \
-                     and its builds are {}",
-                    path.display(),
-                    defined(&file)
+                return Some(plain(
+                    format!(
+                        "{} defines no build :{name}; the build keeps its settings until it does, \
+                         and its builds are {}",
+                        path.display(),
+                        defined(&file)
+                    ),
+                    None,
                 ));
             };
             let merged = if flags.replaces_directories() {
@@ -1379,24 +1991,73 @@ fn config_watch(
             };
             match merged {
                 Ok(merged) => settings.push(merged),
-                Err(error) => return located(error),
+                Err(error) => return Some(located(error)),
             }
         }
         if let Err(error) = file.check_outputs(&settings, &merges) {
-            return located(error);
+            return Some(located(error));
         }
+        let activations = match resolve_build_activations(&file, &settings, &flags) {
+            Ok(activations) => activations,
+            Err(message) => return Some(plain(message, None)),
+        };
+        let resolved_deps = match resolve_activations_with_watch_inputs(&activations) {
+            Ok(deps) => deps,
+            Err((error, failed_inputs)) => {
+                deps_state.merge_failed_inputs(&failed_inputs);
+                last_deps_error = true;
+                let message = if let Some(missing) = deps_change.missing_roots.first() {
+                    format!(
+                        "cached dependency root {} is missing ({error}); restore the dependency \
+                         cache or restart the watch",
+                        missing.display()
+                    )
+                } else {
+                    error.to_string()
+                };
+                let file = deps_change
+                    .changed_manifest
+                    .clone()
+                    .or_else(|| deps_change.retargeted_paths.first().cloned());
+                return Some(plain(message, file));
+            }
+        };
+        let resolved_refs: Vec<Option<&ResolvedDependencies>> =
+            resolved_deps.iter().map(Option::as_ref).collect();
+        deps_state.update_from_resolved(&resolved_refs);
+
         let mut options = Vec::with_capacity(settings.len());
-        for settings in &settings {
+        let mut next_roots = Vec::with_capacity(settings.len());
+        for (settings, deps) in settings.iter().zip(&resolved_deps) {
+            let resolved_roots: &[PathBuf] = deps
+                .as_ref()
+                .map_or(&[], ResolvedDependencies::source_roots);
             let translated = (|| {
                 if flags.replaces_directories() {
                     check_directories(&file, settings, &merges, &flags)?;
                 }
-                let (namespace, _, compile) = translate(&file, settings, Command::Watch, &flags)?;
-                watch_options(&file, settings, namespace, compile, &flags)
+                let (namespace, _, compile, test) = translate(
+                    &file,
+                    settings,
+                    Command::Watch,
+                    &flags,
+                    resolved_roots,
+                    false,
+                )?;
+                if let Some(deps) = deps {
+                    check_resolved_output_collision(settings, &namespace, deps)?;
+                }
+                watch_options(&file, settings, namespace, compile, test, &flags)
             })();
             match translated {
-                Ok(translated) => options.push(translated),
-                Err(message) => return plain(message),
+                Ok(translated) => {
+                    next_roots.push(canonicalize_roots_lossy(&translated.roots));
+                    options.push(translated);
+                }
+                Err(message) => {
+                    last_deps_error = true;
+                    return Some(plain(message, None));
+                }
             }
         }
         let next = settings
@@ -1408,7 +2069,11 @@ fn config_watch(
             .zip(&next)
             .map(|(running, next)| running.changed(next))
             .collect::<Vec<_>>();
+        let previous_roots = std::mem::replace(&mut running_roots, next_roots);
         running = next;
+        let recovered_from_error = std::mem::take(&mut last_deps_error);
+        let root_event =
+            !deps_change.missing_roots.is_empty() || !deps_change.restored_roots.is_empty();
         let held = |setting: &Setting| HELD.iter().any(|(_, slots)| slots.contains(setting));
         // The held settings are the top level's, the same for every build:
         // each is reported once.
@@ -1424,58 +2089,202 @@ fn config_watch(
             }
         }
         let mut restarts = Vec::new();
-        for (index, (changed, options)) in changed.iter().zip(options).enumerate() {
-            if changed.iter().all(held) {
+        for (index, ((changed, options), deps)) in
+            changed.iter().zip(options).zip(&resolved_deps).enumerate()
+        {
+            let settings_changed = !changed.iter().all(held);
+            let roots_changed = running_roots[index] != previous_roots[index];
+            let restored_missing = deps.as_ref().and_then(|resolved| {
+                let watch_roots = resolved.watch_inputs().dependency_roots;
+                deps_change
+                    .missing_roots
+                    .iter()
+                    .find(|root| watch_roots.contains(root))
+            });
+            let build_root_recovered = restored_missing.is_some()
+                || deps.as_ref().is_some_and(|resolved| {
+                    let watch_roots = resolved.watch_inputs().dependency_roots;
+                    deps_change
+                        .restored_roots
+                        .iter()
+                        .any(|root| watch_roots.contains(root))
+                })
+                || (recovered_from_error && deps.is_some());
+            if !settings_changed && !roots_changed && !build_root_recovered {
                 continue;
             }
-            eprintln!(
-                "light-cljs: {FILE_NAME} changed the settings of :{}; restarting the build",
-                names[index]
-            );
+            if settings_changed {
+                eprintln!(
+                    "light-cljs: {FILE_NAME} changed the settings of :{}; restarting the build",
+                    names[index]
+                );
+            } else if let Some(restored) = restored_missing {
+                eprintln!(
+                    "light-cljs: dependency root {} was restored by re-resolution for :{}; \
+                     restarting the build",
+                    restored.display(),
+                    names[index]
+                );
+            } else if let Some(retargeted) = deps_change.retargeted_paths.first() {
+                eprintln!(
+                    "light-cljs: dependency path {} changed target for :{}; restarting the build",
+                    retargeted.display(),
+                    names[index]
+                );
+            } else if let Some(manifest) = &deps_change.changed_manifest {
+                eprintln!(
+                    "light-cljs: {} changed the dependencies of :{}; restarting the build",
+                    manifest.display(),
+                    names[index]
+                );
+            } else {
+                eprintln!(
+                    "light-cljs: dependencies of :{} changed; restarting the build",
+                    names[index]
+                );
+            }
             restarts.push((index, Box::new(options)));
         }
         if restarts.is_empty() {
-            Reread::Unchanged
+            Some(Reread::Unchanged)
         } else {
-            Reread::Restart(restarts)
+            Some(Reread::Restart {
+                restarts,
+                force_rescan: root_event || recovered_from_error,
+            })
         }
     };
     crate::dev_watch::ConfigWatch {
-        path: watched,
-        reread: Box::new(reread),
+        poll: Box::new(poll),
     }
 }
 
+/// The build's test target and what selects its tests, when its `:target`
+/// is `:node-test` or `:browser-test`, with `roots` its source roots; the
+/// error of a key the target does not take (docs/build-configuration.md,
+/// "Test builds").
+fn test_build(
+    file: &ConfigFile,
+    settings: &BuildSettings,
+    roots: &[PathBuf],
+    flags: &CommandFlags,
+) -> Result<Option<TestBuild>, String> {
+    let name = settings.name();
+    let target = keyword(settings, Setting::Target).and_then(TestTarget::named);
+    let Some(target) = target else {
+        for setting in [Setting::NsRegexp, Setting::Autorun] {
+            if settings.get(setting).is_some() {
+                return Err(format!(
+                    ":{} of build :{name} applies to a :node-test or :browser-test build, \
+                     and its :target is :{}",
+                    setting.key(),
+                    keyword(settings, Setting::Target).unwrap_or("esm")
+                ));
+            }
+        }
+        return Ok(None);
+    };
+    let target_name = target.name();
+    if settings.get(Setting::Modules).is_some() {
+        return Err(format!(
+            "build :{name} is a :{target_name} build, whose entry is the cljs.test runner \
+             light-cljs generates; delete its :modules"
+        ));
+    }
+    if flags.namespace.module != Default::default() {
+        return Err(format!(
+            "--entry: build :{name} is a :{target_name} build, whose entry is the cljs.test \
+             runner light-cljs generates; select its tests with :ns-regexp"
+        ));
+    }
+    let autorun = boolean(settings, Setting::Autorun);
+    if autorun && target == TestTarget::Browser {
+        return Err(format!(
+            ":autorun of build :{name} runs a :node-test build in Node; a :browser-test \
+             build runs its tests in the page, again after each reload"
+        ));
+    }
+    let cache_root = string(settings, Setting::CacheRoot).unwrap_or(".light-cljs");
+    Ok(Some(TestBuild {
+        target,
+        roots: roots.to_vec(),
+        ns_regexp: string(settings, Setting::NsRegexp).map(str::to_owned),
+        autorun,
+        runner_root: file
+            .resolve(Path::new(cache_root))
+            .join("test-runner")
+            .join(name),
+    }))
+}
+
 /// Translate `settings` into the flags' structures, as the equivalent
-/// flags would set them, then write the flags after the command over them.
+/// flags would set them, then write the flags after the command over them;
+/// for a test build, its entry is the runner, whose root is one more source
+/// root, and the [`TestBuild`] says how to write it.
 fn translate(
     file: &ConfigFile,
     settings: &BuildSettings,
     command: Command,
     flags: &CommandFlags,
-) -> Result<(NamespaceFlags, AnalysisOptions, CompileFlags), String> {
+    resolved_roots: &[PathBuf],
+    for_print: bool,
+) -> Result<
+    (
+        NamespaceFlags,
+        AnalysisOptions,
+        CompileFlags,
+        Option<TestBuild>,
+    ),
+    String,
+> {
     let release = command == Command::Release;
     let user = &flags.compile;
     let resolve = |path: &Path| file.resolve(path);
 
-    let namespace = NamespaceFlags {
-        entry: flags.namespace.entry.clone().or_else(|| entry(settings)),
-        roots: if flags.namespace.roots.is_empty() {
-            elements(settings, Setting::SourcePaths)
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|path| resolve(Path::new(path)))
-                .collect()
-        } else {
-            flags
-                .namespace
-                .roots
-                .iter()
-                .map(|path| resolve(path))
-                .collect()
-        },
+    let project_roots: Vec<PathBuf> = if flags.namespace.roots.is_empty() {
+        elements(settings, Setting::SourcePaths)
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|path| resolve(Path::new(path)))
+            .collect()
+    } else {
+        flags
+            .namespace
+            .roots
+            .iter()
+            .map(|path| resolve(path))
+            .collect()
+    };
+    let roots = if resolved_roots.is_empty() {
+        project_roots
+    } else {
+        merge_source_roots(project_roots, resolved_roots.iter().cloned())
+    };
+    if !for_print && roots.is_empty() {
+        return Err(format!(
+            "build :{} has no source paths; add :source-paths, pass --source-paths, or declare \
+             :paths or :deps in {}",
+            settings.name(),
+            light_cljs::library_manifest::FILE_NAME
+        ));
+    }
+
+    let mut namespace = NamespaceFlags {
+        module: module_options(settings, flags),
+        roots,
+        deps: DepsFlag::unset(),
         esm: false,
+        packages: match flags
+            .namespace
+            .packages
+            .bundler_name()
+            .or_else(|| keyword(settings, Setting::Bundler))
+        {
+            Some(name) => crate::packages::Packages::browser(name, file.project_dir())?,
+            None => crate::packages::Packages::Host,
+        },
         reloadable: !release,
+        build: Some(settings.name().to_owned()),
         out_dir: flags
             .namespace
             .out_dir
@@ -1483,6 +2292,25 @@ fn translate(
             .or_else(|| string(settings, Setting::OutputDir).map(Path::new))
             .map(resolve),
     };
+
+    let test = test_build(file, settings, &namespace.roots, flags)?;
+    if let Some(test) = &test {
+        if test.target == TestTarget::Node {
+            if matches!(namespace.packages, crate::packages::Packages::Browser(_)) {
+                return Err(":node-test loads packages through Node; omit :bundler".into());
+            }
+            namespace.packages = crate::packages::Packages::Node;
+        }
+        namespace
+            .module
+            .entries
+            .push(test_runner::RUNNER_NAMESPACE.to_owned());
+        if test.target == TestTarget::Browser {
+            namespace.module.init_fn = Some(format!("{}/run", test_runner::RUNNER_NAMESPACE));
+        }
+        namespace.roots.push(test.runner_root.clone());
+    }
+    namespace.module.entry()?;
 
     let mut options = AnalysisOptions::default();
     let mut compile = CompileFlags::default();
@@ -1497,6 +2325,10 @@ fn translate(
                 .map_err(|error| format!("{error}"))?
         };
         compile.pseudo_names = user.pseudo_names || boolean(settings, Setting::PseudoNames);
+        compile.runtime_key = user
+            .runtime_key
+            .clone()
+            .or_else(|| string(settings, Setting::RuntimeKey).map(str::to_owned));
         compile.size_report = user.size_report;
         for (name, value) in entries(settings, Setting::ClosureDefines) {
             let ValueKind::Symbol(name) = &name.kind else {
@@ -1523,27 +2355,16 @@ fn translate(
             options.array_checks = checks;
         }
     }
-    compile.elide_asserts = user.elide_asserts || boolean(settings, Setting::ElideAsserts);
+    compile.elide_asserts = user
+        .elide_asserts
+        .or_else(|| Some(boolean(settings, Setting::ElideAsserts)));
 
     let limits = &user.macro_limits;
     let usize_count = |setting| count(settings, setting).map(|n| n as usize);
     compile.macro_limits = crate::MacroLimitFlags {
-        expansions: limits
-            .expansions
-            .or_else(|| usize_count(Setting::MacroExpansions)),
-        nodes: limits.nodes.or_else(|| usize_count(Setting::MacroNodes)),
-        timeout_ms: limits
-            .timeout_ms
-            .or_else(|| count(settings, Setting::MacroTimeoutMs)),
         memory_limit: limits
             .memory_limit
             .or_else(|| usize_count(Setting::MacroMemoryLimit)),
-        poll_budget: limits
-            .poll_budget
-            .or_else(|| count(settings, Setting::MacroPollBudget)),
-        core: limits
-            .core
-            .or_else(|| keyword(settings, Setting::MacroCore).and_then(|core| core.parse().ok())),
     };
 
     compile.stats = user.stats;
@@ -1563,6 +2384,23 @@ fn translate(
             .configuration
             .set(key, value)
             .map_err(|error| format!("--config {key}={value}: {error}"))?;
+    }
+    // `:load-tests` reaches `cljs.test/deftest` through the configuration,
+    // false by default in release, as shadow-cljs's release mode. Dev's
+    // default names nothing, so a `:config` or `--config` that sets
+    // `:light-cljs/load-tests` itself is left as it is there.
+    let load_tests = user.load_tests.or_else(|| {
+        settings
+            .slot(Setting::LoadTests)
+            .filter(|slot| slot.origin.source != light_cljs::config_file::ConfigSource::Default)
+            .map(|slot| slot.value.kind == ValueKind::Boolean(true))
+    });
+    match load_tests {
+        Some(load) => crate::apply_load_tests(&mut compile.configuration, load),
+        None if release && test.is_none() => {
+            crate::apply_load_tests(&mut compile.configuration, false)
+        }
+        None => {}
     }
 
     // `--cache-dir` names the store and turns the cache on over
@@ -1605,5 +2443,5 @@ fn translate(
     compile.cache_retention = user
         .cache_retention
         .or_else(|| count(settings, Setting::CacheRetention).and_then(|n| usize::try_from(n).ok()));
-    Ok((namespace, options, compile))
+    Ok((namespace, options, compile, test))
 }

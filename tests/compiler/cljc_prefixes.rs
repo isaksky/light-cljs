@@ -1,7 +1,11 @@
 //! Reader prefixes own the next selected form in their original CLJC stream.
 use crate::temp_dir::TempDir;
-use light_cljs::{EvalOptions, EvalSession, MacroHost, source_provider::SourceInput};
-use std::{fs, process::Command};
+use light_cljs::MacroHost;
+#[cfg(light_v8)]
+use light_cljs::source_provider::SourceInput;
+#[cfg(light_v8)]
+use light_cljs::{EvalOptions, EvalSession};
+use std::fs;
 struct Sources(TempDir);
 impl Sources {
     fn new() -> Self {
@@ -18,16 +22,12 @@ impl Sources {
     }
 }
 fn both(js: &str, expected: &str) {
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = light_cljs::evaluator::Evaluator::new(Default::default()).unwrap();
         assert_eq!(e.string(e.evaluate_js(js).unwrap()).unwrap(), expected);
     }
-    let out = Command::new("node")
-        .args(["-e", &format!("console.log({js});")])
-        .output()
-        .unwrap();
+    let out = crate::node::eval(&format!("console.log({js});")).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -68,6 +68,15 @@ const CASES: &[(&str, &str)] = &[
     ("'#?(:clj 1) 2", "2"),
     ("''#?(:clj 1) 2", "(quote 2)"),
     ("[(meta '^:private #?(:clj x) z)]", "[{:private true}]"),
+    // `:lcljs` is read beside `:cljs` and `:default`; the first of them in
+    // source order wins, as `:bb` and `:clj` do in babashka.
+    ("[#?(:lcljs 1) 2]", "[1 2]"),
+    ("[#?(:clj 0 :lcljs 1 :cljs 2 :default 3)]", "[1]"),
+    ("[#?(:clj 0 :cljs 2 :lcljs 1)]", "[2]"),
+    ("[#?(:default 3 :lcljs 1)]", "[3]"),
+    ("[#?@(:lcljs [1 2] :cljs [3]) 4]", "[1 2 4]"),
+    ("[#?(:lcljs #_ 0 1 :cljs 2) 3]", "[1 3]"),
+    ("[#_ #?(:lcljs 1) 2 3]", "[2 3]"),
 ];
 #[test]
 fn scalar_splice_and_nested_prefix_controls_execute_both_phases_and_lifecycles() {
@@ -98,10 +107,9 @@ fn scalar_splice_and_nested_prefix_controls_execute_both_phases_and_lifecycles()
 fn located_active_and_missing_target_errors_recover_in_hosts_and_sessions() {
     let sources = Sources::new();
     let mut host = MacroHost::new();
-    // Interactive sessions run in QuickJS.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     let mut session = EvalSession::new(EvalOptions::default()).unwrap();
-    for (original, location) in [
+    for (original, _location) in [
         ("[0 '#?@(:cljs 1) 2]", "#?@(:cljs 1)"),
         ("[0 ^:private #?@(:cljs 1) z]", "#?@(:cljs 1)"),
         ("[#_ #?@(:cljs 1) 2]", "#?@(:cljs 1)"),
@@ -129,13 +137,13 @@ fn located_active_and_missing_target_errors_recover_in_hosts_and_sessions() {
                 "[42]",
             );
         }
-        // Interactive sessions run in QuickJS; the host checks above run in every build.
-        #[cfg(feature = "quickjs")]
+        // The host checks above also run without an embedded engine.
+        #[cfg(light_v8)]
         {
             let error = session
                 .eval_source(&SourceInput::new("bad.cljc", format!("\n{original}")))
                 .unwrap_err();
-            assert_eq!(error.location.as_ref().unwrap().text(), location);
+            assert_eq!(error.location.as_ref().unwrap().text(), _location);
             assert!(error.to_string().starts_with("bad.cljc:2:"));
             let value = session
                 .eval_source(&SourceInput::new("recovered.cljc", "42"))
@@ -147,15 +155,14 @@ fn located_active_and_missing_target_errors_recover_in_hosts_and_sessions() {
     }
     let error = sources.compile("(ns user) #?(:cljs 1)", &mut host);
     assert!(error.is_ok());
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     assert!(
         session
             .eval_source(&SourceInput::new("plain.cljs", "[#?(:cljs 1)]"))
             .is_err()
     );
 }
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 #[test]
 fn selected_targets_keep_metadata_quote_ownership_and_source_locations() {
     let mut session = EvalSession::new(EvalOptions::default()).unwrap();
@@ -178,8 +185,7 @@ fn selected_targets_keep_metadata_quote_ownership_and_source_locations() {
     assert_eq!(selected[0].span().source().name(), "ownership.cljc");
 }
 
-// Interactive sessions (EvalSession, --eval, --repl) run in QuickJS.
-#[cfg(feature = "quickjs")]
+#[cfg(light_v8)]
 #[test]
 fn nested_discarded_readers_keep_canonical_effect_order() {
     use light_cljs::compiler_data::Name;
@@ -258,16 +264,14 @@ mod original_reader_rejections {
         )
         .unwrap()
     }
-    // QuickJS's entry, in builds that embed it, comes before Node's.
+    // The embedded engine's entry comes before Node's when available.
     #[allow(clippy::vec_init_then_push)]
     fn observe(js: &str) -> Vec<(&'static str, String)> {
         let script = format!("JSON.stringify({js})");
-        #[cfg(feature = "quickjs")]
-        let rt = rquickjs::Runtime::new().unwrap();
-        #[cfg(feature = "quickjs")]
-        let ctx = rquickjs::Context::full(&rt).unwrap();
-        #[cfg(feature = "quickjs")]
-        let q = ctx.with(|cx| cx.eval::<String, _>(script.as_bytes()).unwrap());
+        #[cfg(light_v8)]
+        let engine = crate::embedded_js::EmbeddedJs::new();
+        #[cfg(light_v8)]
+        let embedded = engine.string(&script).unwrap();
         let mut child = Command::new("node")
             .arg("-")
             .stdin(Stdio::piped())
@@ -285,9 +289,8 @@ mod original_reader_rejections {
         assert!(out.status.success());
         assert!(out.stderr.is_empty());
         let mut observed = Vec::new();
-        // The Pants build embeds no QuickJS; Node still runs the script above.
-        #[cfg(feature = "quickjs")]
-        observed.push(("QuickJS", q));
+        #[cfg(light_v8)]
+        observed.push(("embedded engine", embedded));
         observed.push(("Node", String::from_utf8(out.stdout).unwrap().trim().into()));
         observed
     }

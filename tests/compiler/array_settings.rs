@@ -1,7 +1,9 @@
 //! File-scoped compiler state is separate from the public runtime Var.
 use crate::temp_dir::TempDir;
 use light_cljs::analyzer::{AnalysisOptions, CheckedArrays, analyze_with_macro_warnings};
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions, RUNTIME_SOURCE};
+use light_cljs::evaluator::RUNTIME_SOURCE;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, Program, emitter::emit_js_unit, parse};
 use std::{path::PathBuf, process::Command};
 
@@ -24,28 +26,21 @@ fn program(
     (p, warnings)
 }
 fn both(p: &Program, expected: &str) {
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
             e.print(e.evaluate(p).unwrap()).unwrap(),
             expected,
-            "QuickJS"
+            "embedded engine"
         );
     }
     let script = format!(
         "const rt = {RUNTIME_SOURCE}; console.log(rt.core.prStr(({})(rt)));",
         emit_js_unit(p)
     );
-    let out = Command::new("node").args(["-e", &script]).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     assert_eq!(
-        String::from_utf8(out.stdout).unwrap().trim(),
+        super::optimization::execute(&script).trim(),
         expected,
         "Node"
     );
@@ -112,7 +107,7 @@ fn named_function_macro_environments_capture_boolean_array_settings() {
           (list 'quote
             [(:light-cljs/unchecked-arrays &env)
              (boolean? (:light-cljs/unchecked-arrays &env))
-             (= #{:locals :context :ns :line :column
+             (= #{:locals :context :ns :line :column :file
                   :light-cljs/macros :light-cljs/unchecked-arrays
                   :light-cljs/reader-context}
                 (set (keys &env)))
@@ -232,20 +227,16 @@ fn complete_source_bodies_retain_modules_and_file_isolation() {
         let source = format!(
             "JSON.stringify(({js})(() => {{ throw new Error('unexpected host request'); }}))"
         );
-        // The Pants build embeds no QuickJS to run this half of the check.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
             let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
             assert_eq!(
                 e.string(e.evaluate_js(&source).unwrap()).unwrap(),
                 "true",
-                "{name} QuickJS"
+                "{name} embedded engine"
             );
         }
-        let out = Command::new("node")
-            .args(["-e", &format!("console.log({source});")])
-            .output()
-            .unwrap();
+        let out = crate::node::eval(&format!("console.log({source});")).unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -282,16 +273,12 @@ fn checked_options_reset_between_loaded_files_and_capture_definitions() {
     .unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     let script = format!("JSON.stringify(({js})())");
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(e.string(e.evaluate_js(&script).unwrap()).unwrap(), "true");
     }
-    let out = Command::new("node")
-        .args(["-e", &format!("console.log({script});")])
-        .output()
-        .unwrap();
+    let out = crate::node::eval(&format!("console.log({script});")).unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -314,7 +301,7 @@ fn cli_array_check_modes_execute_the_compiled_program() {
         ),
     ] {
         let compiled = Command::new(env!("CARGO_BIN_EXE_light-cljs"))
-            .args([flag, "--compile", "--text", source])
+            .args(["debug", "compile", flag, "-e", source])
             .output()
             .unwrap();
         assert!(
@@ -326,7 +313,7 @@ fn cli_array_check_modes_execute_the_compiled_program() {
             "console.log({});",
             String::from_utf8(compiled.stdout).unwrap()
         );
-        let out = Command::new("node").args(["-e", &script]).output().unwrap();
+        let out = crate::node::eval(&script).unwrap();
         assert!(
             out.status.success(),
             "{}",

@@ -1,4 +1,5 @@
 //! Variadic callable types bind rest sequences in both engines and phases.
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
 use std::{
@@ -10,8 +11,7 @@ fn both(source: &str, expected: &str) {
     let mut host = MacroHost::new();
     let program = analyze_with_macros(source, &parse(source).unwrap(), &mut host)
         .unwrap_or_else(|error| panic!("{source}\n{error}"));
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let value = evaluator.evaluate(&program).unwrap();
@@ -57,7 +57,7 @@ fn callable_rest_sequences_receivers_effects_and_lazy_values_match_references() 
         let fields: Vec<_> = line.split('\t').collect();
         assert_eq!(fields.len(), 3);
         both(fields[1], fields[2]);
-        // Macro computation is executed in QuickJS, with its own fresh roots.
+        // Macro computation is executed in the embedded engine, with its own fresh roots.
         both(
             &format!(
                 "(defmacro rest-contract [] (pr-str (do {}))) (rest-contract)",
@@ -70,8 +70,7 @@ fn callable_rest_sequences_receivers_effects_and_lazy_values_match_references() 
 
 #[test]
 fn invalid_rest_forms_and_failed_invocations_leave_reused_sessions_usable() {
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let mut session = light_cljs::EvalSession::new(Default::default()).unwrap();
         for source in [
@@ -104,13 +103,14 @@ fn invalid_rest_forms_and_failed_invocations_leave_reused_sessions_usable() {
         "(defmacro restored-rest [] (list 'quote ((reify IFn (-invoke [_ & xs] (vec xs))) 1 2))) (restored-rest)",
         "[1 2]",
     );
-    let source = "(defmacro restored-rest [] (list 'quote ((reify IFn (-invoke [_ & xs] (vec xs))) 1 2))) (restored-rest)";
-    let js =
-        light_cljs::compile_with_macros(&format!("{source} (pr-str (restored-rest))"), &mut host)
-            .unwrap();
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
+        let source = "(defmacro restored-rest [] (list 'quote ((reify IFn (-invoke [_ & xs] (vec xs))) 1 2))) (restored-rest)";
+        let js = light_cljs::compile_with_macros(
+            &format!("{source} (pr-str (restored-rest))"),
+            &mut host,
+        )
+        .unwrap();
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let value = evaluator.evaluate_js(&js).unwrap();
         assert_eq!(evaluator.string(value).unwrap(), "[1 2]");
@@ -118,7 +118,7 @@ fn invalid_rest_forms_and_failed_invocations_leave_reused_sessions_usable() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

@@ -164,11 +164,25 @@ struct Compiled {
 }
 
 /// Load the program's entry namespace and its dependencies from a temporary
-/// source root, as `--compile --entry` does.
+/// source root, as `compile --entry` does.
 pub(super) fn analyze(program: &NamespaceProgram, sources: &[(String, String)]) -> Program {
     let root = Sources::new();
     for (path, source) in sources {
         root.write(path, source);
+    }
+    if program.lazy.is_some() {
+        let module = light_cljs::module::Module {
+            exports: vec![("default".into(), format!("{}/run-lazy", program.entry))],
+            ..Default::default()
+        };
+        return light_cljs::compiler::analyze_module(
+            &module,
+            std::slice::from_ref(root.0.path()),
+            &mut MacroHost::new(),
+            AnalysisOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
     }
     analyze_namespace_entry(
         &program.entry,
@@ -348,10 +362,13 @@ fn pool_composites(js: &str) -> usize {
 /// size, and without the hashes constant declarations embed
 /// (`rt$hashed(<value>, <hash>)`, light-cljs-219), whose length varies with
 /// the source paths in var metadata. Digits of other numeric literals count.
+/// The runtime key and hash, which the output's text gives, are counted as
+/// their placeholders.
 fn normalized_len(js: &str) -> usize {
     let mut length = 0;
     let mut identifier = false;
-    let unhashed: String = js
+    let unkeyed = light_cljs::runtime_key::unkeyed(js);
+    let unhashed: String = unkeyed
         .split_inclusive('\n')
         .map(|line| {
             let Some(body) = line

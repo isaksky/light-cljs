@@ -3,8 +3,8 @@ use crate::{
     compiler_data::{Datum, ExpansionOrigin, Form},
     compiler_evaluator::{CompilerEvaluator, UnitService},
     evaluator::{
-        EvalError, EvaluatorOptions, ExecutionControl, MacroEvaluator, NEXT_SESSION,
-        RUNTIME_SOURCE, ValueId,
+        BuildResources, EvalError, EvaluatorOptions, ExecutionControl, MacroEvaluator,
+        NEXT_SESSION, RUNTIME_SOURCE, ValueId,
     },
     form_bridge::ConversionLimits,
     v8_bridge::{self as bridge, BridgeState},
@@ -17,6 +17,23 @@ use std::{
     time::{Duration, Instant},
 };
 use v8::{Local, PinScope};
+
+const INITIAL_HEAP_LIMIT: usize = 256 * 1024 * 1024;
+// V8 allocates its initial heap before it can call the near-limit handler.
+const MINIMUM_HEAP_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Bytes a small integer takes in a V8 array: 4 with the pointer-compressed
+/// engines (macOS and x86_64 Linux, see Cargo.toml) and 8 elsewhere, so
+/// tests can size heaps the same on both.
+#[cfg(test)]
+const SLOT_BYTES: usize = if cfg!(any(
+    target_os = "macos",
+    all(target_os = "linux", target_arch = "x86_64")
+)) {
+    4
+} else {
+    8
+};
 
 #[cfg(test)]
 #[path = "v8_buffer_tests.rs"]
@@ -44,7 +61,8 @@ struct State {
     bridge: RefCell<BridgeState>,
     services: RefCell<Option<bridge::Root<v8::Object>>>,
     callbacks: RefCell<Vec<UnitService>>,
-    string_services: RefCell<Vec<crate::compiler_evaluator::StringService>>,
+    string_services: RefCell<Vec<StringCallback>>,
+    form_service: RefCell<Option<session::FormService>>,
     interrupt: Arc<watchdog::Task>,
     pending_error: RefCell<Option<EvalError>>,
     source_bytes: Cell<usize>,
@@ -58,6 +76,7 @@ struct State {
     host_functions: RefCell<Vec<session::HostEntry>>,
     input_providers: RefCell<Vec<crate::eval_session::Input>>,
 }
+type StringCallback = Rc<dyn Fn(ExecutionControl, String) -> Result<String, EvalError>>;
 #[derive(Default)]
 struct NamespaceCache {
     entries: HashMap<String, (String, bridge::Root<v8::Function>)>,
@@ -94,15 +113,31 @@ impl State {
         // Without backing storage the existing near-heap-limit callback owns
         // enforcement. Heap statistics retire V8's allocation areas, so avoid
         // asking for them on every compiler/bridge call or interrupt.
+        if self.buffers.refused() {
+            // V8 already collected garbage and retried before giving up, and
+            // JavaScript may have caught the RangeError it threw instead.
+            self.control.memory_exhausted();
+            isolate.terminate_execution();
+            return;
+        }
         if self.buffers.used() == 0
             || (!force && self.memory_sample.get().elapsed() < Duration::from_millis(5))
         {
             return;
         }
         self.memory_sample.set(Instant::now());
-        self.buffers
-            .observe_heap(isolate.get_heap_statistics().used_heap_size());
+        let stats = isolate.get_heap_statistics();
+        self.buffers.observe_heap(stats.used_heap_size());
         if self.buffers.exhausted() {
+            // A forced full collection of a heap already near V8's own limit
+            // can abort the process ("Reached heap limit") instead of
+            // returning; without pointer compression (Windows) a heap gets
+            // there sooner. Past three quarters of it, end the session now.
+            if stats.used_heap_size() / 3 > stats.heap_size_limit() / 4 {
+                self.control.memory_exhausted();
+                isolate.terminate_execution();
+                return;
+            }
             // The first snapshot may include unreachable heap objects and
             // backing stores. Give the collector its normal chance to release
             // them before making the session terminal.
@@ -127,7 +162,9 @@ impl State {
         }
     }
 }
-pub(crate) struct V8Evaluator {
+/// A synchronous V8 isolate running units against one canonical runtime.
+/// Its values are owned by the isolate and can only leave it as opaque IDs.
+pub struct V8Evaluator {
     context: Option<bridge::Root<v8::Context>>,
     isolate: RefCell<v8::OwnedIsolate>,
     state: Rc<State>,
@@ -206,9 +243,8 @@ extern "C" fn near_heap_limit(data: *mut std::ffi::c_void, current: usize, _: us
     }
     let used = state.buffers.used();
     let mut available = state.buffers.allowance().saturating_sub(used);
-    // A build's isolate grows past its allowance only by taking from the
-    // build's pool what the others left (docs/compiler-concurrency.md, "As
-    // built (light-cljs-341)"); the session's limit stays its own cap.
+    // A macro in a parallel build can take unused headroom from the macro
+    // pool. A reader can instead grow toward its independent cap.
     let mut wanted = current
         .saturating_add((current / 2).max(16 * 1024 * 1024))
         .min(state.maximum.saturating_sub(used));
@@ -249,7 +285,6 @@ pub(crate) fn initialize_platform() {
     platform();
 }
 fn platform() -> v8::SharedRef<v8::Platform> {
-    crate::engine_census::v8_platform();
     static PLATFORM: OnceLock<v8::SharedRef<v8::Platform>> = OnceLock::new();
     PLATFORM
         .get_or_init(|| {
@@ -270,6 +305,32 @@ fn platform() -> v8::SharedRef<v8::Platform> {
         })
         .clone()
 }
+/// Runs first in every V8 context. The session budget charges backing
+/// stores through the `ArrayBuffer::Allocator` (`v8_buffers.cc`), but stock
+/// V8 maps resizable `ArrayBuffer`s, growable `SharedArrayBuffer`s and
+/// WebAssembly memory with its page allocator, outside that interface. So
+/// the macro realm has no `WebAssembly`, and a `maxByteLength` option is a
+/// `TypeError`; fixed-length buffers keep their native behavior.
+const RESTRICTED_BUFFERS: &str = r#"(() => {
+  delete globalThis.WebAssembly;
+  for (const name of ["ArrayBuffer", "SharedArrayBuffer"]) {
+    const native = globalThis[name];
+    const restricted = new Proxy(native, {
+      construct(target, args, newTarget) {
+        const options = args[1];
+        if (options !== null && (typeof options === "object" || typeof options === "function")) {
+          if (options.maxByteLength !== undefined) {
+            throw new TypeError(`${name} maxByteLength is not available to macros`);
+          }
+          return Reflect.construct(target, [args[0]], newTarget === restricted ? target : newTarget);
+        }
+        return Reflect.construct(target, args, newTarget === restricted ? target : newTarget);
+      },
+    });
+    Object.defineProperty(native.prototype, "constructor", { value: restricted });
+    Object.defineProperty(globalThis, name, { value: restricted });
+  }
+})()"#;
 fn script<'s>(
     scope: &mut PinScope<'s, '_>,
     source: &str,
@@ -301,62 +362,198 @@ fn invoke<'s>(
     result.ok_or_else(|| bridge::error("V8 service failed"))
 }
 impl V8Evaluator {
-    pub(crate) fn new(options: EvaluatorOptions) -> Result<Self, EvalError> {
-        Self::new_with_startup(options, || {
-            include_str!("v8_services.js").replace("__LIGHT_RUNTIME_SOURCE__", RUNTIME_SOURCE)
+    pub(crate) fn validate_memory_limit(limit: usize) -> Result<(), EvalError> {
+        if limit < MINIMUM_HEAP_LIMIT {
+            return Err(EvalError(format!(
+                "JavaScript memory limit must be at least {MINIMUM_HEAP_LIMIT} bytes (16 MiB) for V8 startup"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Allocate a fresh heap. An engine failure ends the heap's session.
+    pub fn new(options: EvaluatorOptions) -> Result<Self, EvalError> {
+        Self::new_with_startup(options, Self::startup_source)
+    }
+
+    pub fn control(&self) -> ExecutionControl {
+        self.state.control.clone()
+    }
+
+    /// Emit and execute a compiler unit against this heap's runtime.
+    pub fn evaluate(&self, program: &crate::Program) -> Result<ValueId, EvalError> {
+        self.state.control.poll()?;
+        let source = crate::emitter::emit_js_unit(program);
+        self.state.control.poll()?;
+        self.evaluate_unit(&source)
+    }
+
+    /// Execute a compiler unit produced by `emit_js_unit`.
+    pub fn evaluate_unit(&self, source: &str) -> Result<ValueId, EvalError> {
+        self.with_active(|e| e.evaluate_unit(source))
+    }
+
+    /// Evaluate a JavaScript expression with `rt` bound to the heap's runtime.
+    pub fn evaluate_js(&self, expression: &str) -> Result<ValueId, EvalError> {
+        self.evaluate_unit(&format!("(rt) => ({expression}\n)"))
+    }
+
+    pub fn call(&self, function: ValueId, arguments: &[ValueId]) -> Result<ValueId, EvalError> {
+        self.with_active(|e| e.call(function, arguments))
+    }
+
+    pub fn release(&self, id: ValueId) -> Result<(), EvalError> {
+        self.with_active(|e| e.release(id))
+    }
+
+    pub fn import_form(&self, form: &Form, limits: ConversionLimits) -> Result<ValueId, EvalError> {
+        self.with_active(|e| e.import_form(form, limits))
+    }
+
+    pub fn import_data(
+        &self,
+        data: &Datum,
+        limits: ConversionLimits,
+    ) -> Result<ValueId, EvalError> {
+        self.with_active(|e| e.import_data(data, limits))
+    }
+
+    pub fn export_form(
+        &self,
+        id: ValueId,
+        call: &Form,
+        origin: ExpansionOrigin,
+        limits: ConversionLimits,
+    ) -> Result<Form, EvalError> {
+        self.with_active(|e| e.export_form(id, call, origin, limits))
+    }
+
+    /// Request a full collection at an outer boundary.
+    pub fn collect_garbage(&self) {
+        let mut isolate = self.isolate.borrow_mut();
+        Entered::new(&mut isolate).0.low_memory_notification();
+    }
+
+    /// Count the values rooted by their outstanding IDs.
+    pub fn value_roots(&self) -> Result<usize, EvalError> {
+        self.with_active(|e| {
+            e.enter(|scope| {
+                let count = invoke(scope, e.state, "valueCount", &[])?;
+                bridge::number(scope, count)
+            })
         })
+        .map(|count| count as usize)
+    }
+
+    /// Register a synchronous callback from one string to another. Its
+    /// closure must retain only Rust data and may poll the shared control.
+    pub fn install_callback(
+        &self,
+        name: &str,
+        callback: impl Fn(ExecutionControl, String) -> Result<String, EvalError> + 'static,
+    ) -> Result<(), EvalError> {
+        let index = self.state.string_services.borrow().len();
+        self.state
+            .string_services
+            .borrow_mut()
+            .push(Rc::new(callback));
+        self.with_active(|e| {
+            e.enter(|scope| {
+                let data = v8::Number::new(scope, index as f64);
+                let callback = v8::Function::builder(string_service)
+                    .data(data.into())
+                    .build(scope)
+                    .ok_or_else(|| bridge::error("V8 callback allocation failed"))?;
+                let name = bridge::string(scope, name)?;
+                let global = scope.get_current_context().global(scope);
+                global
+                    .set(scope, name.into(), callback.into())
+                    .ok_or_else(|| bridge::error("V8 callback installation failed"))?;
+                Ok(())
+            })
+        })
+    }
+
+    fn startup_source() -> String {
+        include_str!("v8_services.js").replace("__LIGHT_RUNTIME_SOURCE__", RUNTIME_SOURCE)
     }
 
     fn new_with_startup(
         options: EvaluatorOptions,
         source: impl FnOnce() -> String,
     ) -> Result<Self, EvalError> {
-        Self::new_with_initial_heap_limit(options, 256 * 1024 * 1024, source, None)
-    }
-
-    /// An isolate of a build with several unit slots: its control follows
-    /// `resources`' deadline and cancellation, through the build's control
-    /// for the `main` isolate and the workers' for a worker's, and its
-    /// memory comes from the build's pool, with the main isolate's base or
-    /// a worker's.
-    pub(crate) fn new_for_build(
-        options: EvaluatorOptions,
-        resources: &crate::evaluator::BuildResources,
-        main: bool,
-    ) -> Result<Self, EvalError> {
-        Self::new_with_initial_heap_limit(
+        let control = ExecutionControl::new(&options)?;
+        Self::create(
             options,
-            256 * 1024 * 1024,
-            || include_str!("v8_services.js").replace("__LIGHT_RUNTIME_SOURCE__", RUNTIME_SOURCE),
-            Some((resources, main)),
+            control,
+            buffers::BudgetKind::Standalone,
+            INITIAL_HEAP_LIMIT,
+            source,
         )
     }
 
-    fn new_with_initial_heap_limit(
+    /// A macro isolate with the build's deadline, cancellation and memory pool.
+    pub(crate) fn new_for_build(
         options: EvaluatorOptions,
+        resources: &BuildResources,
+        main: bool,
+    ) -> Result<Self, EvalError> {
+        if main && resources.isolates == 1 {
+            // The serial coordinator can exempt process-wide bootstrap work.
+            return Self::create(
+                options,
+                resources.control.clone(),
+                buffers::BudgetKind::Standalone,
+                INITIAL_HEAP_LIMIT,
+                Self::startup_source,
+            );
+        }
+        let build = if main {
+            &resources.control
+        } else {
+            &resources.workers
+        };
+        let control = ExecutionControl::linked(&options, build)?;
+        Self::create(
+            options,
+            control,
+            buffers::BudgetKind::Build {
+                pool: resources.memory.clone(),
+                main,
+            },
+            INITIAL_HEAP_LIMIT,
+            Self::startup_source,
+        )
+    }
+
+    /// Give a reader its own allowance, as large as the macro memory limit,
+    /// and keep its memory failures local.
+    pub(crate) fn new_data_reader(
+        options: EvaluatorOptions,
+        parent: Option<&ExecutionControl>,
+        interactive: bool,
+    ) -> Result<Self, EvalError> {
+        let control = ExecutionControl::for_data_reader(&options, parent, interactive)?;
+        let evaluator = Self::create(
+            options,
+            control,
+            buffers::BudgetKind::Reader,
+            MINIMUM_HEAP_LIMIT,
+            Self::startup_source,
+        )?;
+        evaluator.state.interactive.set(interactive);
+        Ok(evaluator)
+    }
+
+    fn create(
+        options: EvaluatorOptions,
+        control: ExecutionControl,
+        budget: buffers::BudgetKind,
         initial_heap_limit: usize,
         source: impl FnOnce() -> String,
-        build: Option<(&crate::evaluator::BuildResources, bool)>,
     ) -> Result<Self, EvalError> {
-        if options.memory_limit < 1024 * 1024 {
-            return Err(bridge::error(
-                "JavaScript memory limit must be at least 1048576 bytes for engine startup",
-            ));
-        }
+        Self::validate_memory_limit(options.memory_limit)?;
         crate::generated_names::forget_installed_scopes();
-        // Isolate allocation precedes the near-limit callback. Retain the
-        // conservative startup minimum until that native startup allocation
-        // has a separate failure boundary.
-        if options.memory_limit < 16 * 1024 * 1024 {
-            return Err(bridge::error(
-                "JavaScript session memory limit exhausted during V8 startup",
-            ));
-        }
-        let control = match build {
-            Some((resources, true)) => ExecutionControl::linked(&options, &resources.control)?,
-            Some((resources, false)) => ExecutionControl::linked(&options, &resources.workers)?,
-            None => ExecutionControl::new(&options)?,
-        };
         control.poll()?;
         let platform = platform();
         let heap = v8::cppgc::Heap::create(
@@ -366,15 +563,10 @@ impl V8Evaluator {
                 sweeping_support: v8::cppgc::SweepingType::Atomic,
             },
         );
-        let buffers = buffers::Budget::new(
-            options.memory_limit,
-            control.clone(),
-            build.map(|(resources, main)| (resources.memory.clone(), main)),
-        );
+        let buffers = buffers::Budget::new(options.memory_limit, control.clone(), budget);
         // V8 reserves its code range from the heap limit, which must be
         // page aligned: a build's share of the memory limit need not be.
-        let heap_limit =
-            initial_heap_limit.clamp(16 * 1024 * 1024, buffers.allowance()) & !((1 << 20) - 1);
+        let heap_limit = initial_heap_limit.min(buffers.allowance()) & !((1 << 20) - 1);
         let stack = stack::StackLimit::new(options.stack_limit)?;
         // SAFETY: the stack helper verifies a boundary within this thread's
         // stack. Rc state prevents moving the evaluator to another thread.
@@ -385,7 +577,6 @@ impl V8Evaluator {
                 .heap_limits(0, heap_limit)
                 .set_stack_limit(stack.boundary()?)
         };
-        crate::engine_census::v8_isolate();
         let mut isolate = v8::Isolate::new(params);
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         let state = Rc::new(State {
@@ -400,6 +591,7 @@ impl V8Evaluator {
             services: RefCell::new(None),
             callbacks: RefCell::new(Vec::new()),
             string_services: RefCell::new(Vec::new()),
+            form_service: RefCell::default(),
             interrupt: watchdog::Task::new(isolate.thread_safe_handle())?,
             pending_error: RefCell::new(None),
             source_bytes: Cell::new(0),
@@ -468,13 +660,15 @@ impl V8Evaluator {
             let _execution = self.state.interrupt.enter();
             let scope = &mut v8::ContextScope::new(scope, local);
             v8::tc_scope!(let scope, scope);
-            let result = script(scope, &source()).and_then(|_| {
-                let services: Local<v8::Object> = script(scope, "__lightEvaluator")?
-                    .try_into()
-                    .map_err(|_| bridge::error("Invalid evaluator services"))?;
-                *self.state.services.borrow_mut() = Some(bridge::Root::new(scope, services));
-                Ok(())
-            });
+            let result = script(scope, RESTRICTED_BUFFERS)
+                .and_then(|_| script(scope, &source()))
+                .and_then(|_| {
+                    let services: Local<v8::Object> = script(scope, "__lightEvaluator")?
+                        .try_into()
+                        .map_err(|_| bridge::error("Invalid evaluator services"))?;
+                    *self.state.services.borrow_mut() = Some(bridge::Root::new(scope, services));
+                    Ok(())
+                });
             result.map_err(|error| {
                 scope
                     .exception()
@@ -713,6 +907,34 @@ impl MacroEvaluator for Active<'_, '_, '_> {
                 self.state,
                 "registerRoot",
                 &[name, unit, once, location, test],
+            )?;
+            Ok(())
+        })
+    }
+    fn sync_catalog(
+        &self,
+        cursor: usize,
+        bundles: usize,
+        new_protocols: &[String],
+    ) -> Result<(), EvalError> {
+        self.enter(|scope| {
+            let cursor = v8::Number::new(scope, cursor as f64).into();
+            let bundles = v8::Number::new(scope, bundles as f64).into();
+            let protocols: Local<v8::Value> = if new_protocols.is_empty() {
+                v8::null(scope).into()
+            } else {
+                let array = v8::Array::new(scope, new_protocols.len() as i32);
+                for (index, protocol) in new_protocols.iter().enumerate() {
+                    let s = bridge::string(scope, protocol)?;
+                    bridge::put(scope, array, index as u32, s.into())?;
+                }
+                array.into()
+            };
+            invoke(
+                scope,
+                self.state,
+                "syncCatalog",
+                &[cursor, bundles, protocols],
             )?;
             Ok(())
         })
@@ -1011,7 +1233,7 @@ impl MacroEvaluator for Active<'_, '_, '_> {
 }
 impl MacroEvaluator for V8Evaluator {
     fn control(&self) -> ExecutionControl {
-        self.state.control.clone()
+        self.control()
     }
     fn register_compiler_root(
         &self,
@@ -1023,6 +1245,14 @@ impl MacroEvaluator for V8Evaluator {
     ) -> Result<(), EvalError> {
         self.with_active(|e| e.register_compiler_root(name, unit, once, location, test))
     }
+    fn sync_catalog(
+        &self,
+        cursor: usize,
+        bundles: usize,
+        new_protocols: &[String],
+    ) -> Result<(), EvalError> {
+        self.with_active(|e| e.sync_catalog(cursor, bundles, new_protocols))
+    }
     fn evaluate_registration(
         &self,
         source: &str,
@@ -1031,7 +1261,7 @@ impl MacroEvaluator for V8Evaluator {
         self.with_active(|e| e.evaluate_registration(source, chunks))
     }
     fn evaluate_unit(&self, source: &str) -> Result<ValueId, EvalError> {
-        self.with_active(|e| e.evaluate_unit(source))
+        self.evaluate_unit(source)
     }
     fn compiler_frontier(&self, next: Option<usize>) -> Result<(), EvalError> {
         self.with_active(|e| e.compiler_frontier(next))
@@ -1057,10 +1287,10 @@ impl MacroEvaluator for V8Evaluator {
         self.with_active(|e| e.gensym_scope(serial, prefix, retired, native))
     }
     fn call(&self, function: ValueId, arguments: &[ValueId]) -> Result<ValueId, EvalError> {
-        self.with_active(|e| e.call(function, arguments))
+        self.call(function, arguments)
     }
     fn import_form(&self, form: &Form, limits: ConversionLimits) -> Result<ValueId, EvalError> {
-        self.with_active(|e| e.import_form(form, limits))
+        self.import_form(form, limits)
     }
     fn import_macro_form(
         &self,
@@ -1078,7 +1308,7 @@ impl MacroEvaluator for V8Evaluator {
         self.with_active(|e| e.macro_arguments(form, call, limits))
     }
     fn import_data(&self, data: &Datum, limits: ConversionLimits) -> Result<ValueId, EvalError> {
-        self.with_active(|e| e.import_data(data, limits))
+        self.import_data(data, limits)
     }
     fn import_environment(
         &self,
@@ -1094,10 +1324,10 @@ impl MacroEvaluator for V8Evaluator {
         origin: ExpansionOrigin,
         limits: ConversionLimits,
     ) -> Result<Form, EvalError> {
-        self.with_active(|e| e.export_form(id, call, origin, limits))
+        self.export_form(id, call, origin, limits)
     }
     fn release(&self, id: ValueId) -> Result<(), EvalError> {
-        self.with_active(|e| e.release(id))
+        self.release(id)
     }
 }
 fn compile_unit(
@@ -1161,8 +1391,7 @@ fn compile_unit(
     state.control.invalidate();
     scope.terminate_execution();
 }
-/// A [`crate::compiler_evaluator::StringService`]: one primitive string in,
-/// one string out. A non-string argument is a TypeError, never coerced.
+/// A non-string argument is a TypeError and is never coerced.
 fn string_service(
     scope: &mut PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -1172,28 +1401,30 @@ fn string_service(
         scope.terminate_execution();
         return;
     };
-    let request = args.get(0);
-    if !request.is_string() {
-        let message = v8::String::new(scope, "compiler service expects a string").unwrap();
-        let error = v8::Exception::type_error(scope, message);
-        scope.throw_exception(error);
-        return;
-    }
-    let request = request.to_rust_string_lossy(scope);
+    let request = match bridge::rust_string(scope, args.get(0)) {
+        Ok(request) => request,
+        Err(error) => {
+            if let Some(message) = v8::String::new(scope, &error.0) {
+                let error = v8::Exception::type_error(scope, message);
+                scope.throw_exception(error);
+            } else {
+                scope.terminate_execution();
+            }
+            return;
+        }
+    };
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let index = bridge::number(scope, args.data())
-            .map_err(|_| "invalid compiler string service".to_owned())?
-            as usize;
+        let index = bridge::number(scope, args.data())? as usize;
         let callback = state
             .string_services
             .borrow()
             .get(index)
             .cloned()
-            .ok_or("unknown compiler string service")?;
-        state.control.poll().map_err(|e| e.to_string())?;
-        let answer = callback(&request);
-        state.control.poll().map_err(|e| e.to_string())?;
-        Ok::<_, String>(answer)
+            .ok_or_else(|| bridge::error("unknown string callback"))?;
+        state.control.poll()?;
+        let answer = callback(state.control.clone(), request);
+        state.control.poll()?;
+        answer
     }));
     let failure = match output {
         Ok(Ok(answer)) => match bridge::string(scope, &answer) {
@@ -1203,66 +1434,47 @@ fn string_service(
             }
             Err(error) => error,
         },
-        Ok(Err(error)) => EvalError(error),
-        Err(_) => bridge::error("compiler string service panicked"),
+        Ok(Err(error)) => error,
+        Err(_) => bridge::error("string callback panicked"),
     };
     state.remember_error(&failure);
     state.control.invalidate();
     scope.terminate_execution();
 }
 impl CompilerEvaluator for V8Evaluator {
+    #[cfg(test)]
+    fn v8_heap_limit(&self) -> usize {
+        let mut isolate = self.isolate.borrow_mut();
+        Entered::new(&mut isolate)
+            .0
+            .get_heap_statistics()
+            .heap_size_limit()
+    }
+    fn export_data(&self, id: ValueId, limits: ConversionLimits) -> Result<Datum, EvalError> {
+        V8Evaluator::export_data(self, id, limits)
+    }
     fn headroom_held(&self) -> usize {
         self.state.buffers.headroom_held()
     }
     fn collect_garbage(&self) {
-        let mut isolate = self.isolate.borrow_mut();
-        Entered::new(&mut isolate).0.low_memory_notification();
+        self.collect_garbage()
     }
     fn value_roots(&self) -> Result<usize, EvalError> {
-        self.with_active(|e| {
-            e.enter(|scope| {
-                let count = invoke(scope, e.state, "valueCount", &[])?;
-                bridge::number(scope, count)
-            })
-        })
-        .map(|count| count as usize)
+        self.value_roots()
     }
     fn install_string_service(
         &self,
         name: &str,
         callback: crate::compiler_evaluator::StringService,
     ) -> Result<(), EvalError> {
-        let index = self.state.string_services.borrow().len();
-        self.state.string_services.borrow_mut().push(callback);
-        self.with_active(|e| {
-            e.enter(|scope| {
-                let data = v8::Number::new(scope, index as f64);
-                let callback = v8::Function::builder(string_service)
-                    .data(data.into())
-                    .build(scope)
-                    .ok_or_else(|| bridge::error("V8 callback allocation failed"))?;
-                let name = bridge::string(scope, name)?;
-                let global = scope.get_current_context().global(scope);
-                global
-                    .set(scope, name.into(), callback.into())
-                    .ok_or_else(|| bridge::error("V8 callback installation failed"))?;
-                Ok(())
-            })
-        })
+        self.install_callback(name, move |_, request| Ok(callback(&request)))
     }
     fn evaluate_js(&self, expression: &str) -> Result<ValueId, EvalError> {
-        self.evaluate_unit(&format!("(rt) => ({expression}\n)"))
+        self.evaluate_js(expression)
     }
     #[cfg(test)]
     fn number(&self, id: ValueId) -> Result<f64, EvalError> {
-        self.with_active(|e| {
-            let id = e.check(id)?;
-            e.enter(|scope| {
-                let id = v8::Number::new(scope, id as f64);
-                let value = invoke(scope, e.state, "number", &[id.into()])?;
-                bridge::number(scope, value)
-            })
-        })
+        self.number(id)
     }
     fn install_compiler_service(
         self: Rc<Self>,
@@ -1292,7 +1504,311 @@ impl CompilerEvaluator for V8Evaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler_data::DatumKind;
     use std::time::Duration;
+
+    #[test]
+    fn frontier_service_preserves_errors_dynamic_lookup_and_cancellation() {
+        let evaluator = V8Evaluator::interactive(EvaluatorOptions::default()).unwrap();
+        let setup = evaluator.evaluate_js(r#"(() => {
+            globalThis.frontierEvents = [];
+            globalThis.frontierError = rt.core.exInfo('frontier failed', rt.core.hashMap('code', 42));
+            globalThis.__lightEnterCompilerFrontier = next => {
+                frontierEvents.push(next);
+                if (next === 7) throw frontierError;
+                return {unneeded: new Array(10000)};
+            };
+            globalThis.__lightLeaveCompilerFrontier = () => frontierEvents.push('leave');
+        })()"#).unwrap();
+        evaluator.release(setup).unwrap();
+        evaluator.compiler_frontier(Some(0)).unwrap();
+        evaluator
+            .with_active(|active| active.compiler_frontier(None))
+            .unwrap();
+        let error = evaluator.compiler_frontier(Some(7)).unwrap_err();
+        assert!(error.0.contains("frontier failed"), "{error}");
+        evaluator
+            .with_active(|active| {
+                active.enter(|scope| {
+                    let error = invoke(scope, active.state, "errorValue", &[])?;
+                    let key = bridge::string(scope, "frontierError")?;
+                    let expected = scope
+                        .get_current_context()
+                        .global(scope)
+                        .get(scope, key.into())
+                        .unwrap();
+                    assert!(error.strict_equals(expected));
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let change = evaluator
+            .evaluate_js(
+                "globalThis.__lightEnterCompilerFrontier = next => frontierEvents.push(next + 100)",
+            )
+            .unwrap();
+        evaluator.release(change).unwrap();
+        evaluator.compiler_frontier(Some(3)).unwrap();
+        evaluator
+            .with_active(|active| {
+                active.enter(|scope| {
+                    assert!(invoke(scope, active.state, "errorValue", &[])?.is_null());
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let events = evaluator
+            .evaluate_js("JSON.stringify(frontierEvents)")
+            .unwrap();
+        assert_eq!(evaluator.string(events).unwrap(), "[0,\"leave\",7,103]");
+        evaluator.release(events).unwrap();
+        evaluator.control().cancel();
+        assert!(
+            evaluator
+                .compiler_frontier(None)
+                .unwrap_err()
+                .0
+                .contains("cancelled")
+        );
+    }
+
+    #[test]
+    fn failed_macro_calls_release_their_imported_object_arguments() {
+        use crate::compiler_data::{DataBuilder, ExpansionOrigin, Name, Source};
+        let evaluator = V8Evaluator::interactive(EvaluatorOptions::default()).unwrap();
+        let function = evaluator
+            .evaluate_js("() => { throw new Error('expected failure'); }")
+            .unwrap();
+        let mut host = crate::MacroHost::new();
+        let form = host
+            .read_compiler_form(&Source::new("failed.cljs", "(explode [some-name])"))
+            .unwrap()
+            .unwrap();
+        let env = DataBuilder.map(&[]).unwrap();
+        let roots = evaluator.value_roots().unwrap();
+        for _ in 0..25 {
+            let error = host
+                .expand_javascript(
+                    &evaluator,
+                    function,
+                    &form,
+                    &env,
+                    ExpansionOrigin {
+                        macro_name: Name::new(Some("cljs.user"), "explode"),
+                        call: form.span(),
+                        definition: None,
+                        helpers: vec![],
+                    },
+                )
+                .unwrap_err();
+            assert!(error.contains("expected failure"), "{error}");
+        }
+        evaluator.collect_garbage();
+        assert_eq!(
+            evaluator.state.bridge.borrow().external_estimate(),
+            0,
+            "failed calls must not pin their input forms"
+        );
+        assert_eq!(evaluator.value_roots().unwrap(), roots);
+        evaluator.release(function).unwrap();
+    }
+
+    #[test]
+    fn failed_macro_environments_release_pending_input_graphs() {
+        use crate::compiler_data::{
+            CompilerLiteralKind, DataBuilder, ExpansionOrigin, Name, Source,
+        };
+        let evaluator = V8Evaluator::interactive(EvaluatorOptions::default()).unwrap();
+        let function = evaluator
+            .evaluate_js("(_form, _env, value) => value")
+            .unwrap();
+        let mut host = crate::MacroHost::new();
+        let form = host
+            .read_compiler_form(&Source::new("pending.cljs", "(identity [some-name])"))
+            .unwrap()
+            .unwrap();
+        let environment = Datum::new(DatumKind::CompilerLiteral {
+            kind: CompilerLiteralKind::Uuid,
+            payload: DataBuilder.string("not-valid".encode_utf16().collect::<Vec<_>>()),
+        });
+        let roots = evaluator.value_roots().unwrap();
+        for _ in 0..25 {
+            let error = host
+                .expand_javascript(
+                    &evaluator,
+                    function,
+                    &form,
+                    &environment,
+                    ExpansionOrigin {
+                        macro_name: Name::new(Some("cljs.user"), "identity"),
+                        call: form.span(),
+                        definition: None,
+                        helpers: vec![],
+                    },
+                )
+                .unwrap_err();
+            assert!(error.contains("invalid UUID"), "{error}");
+        }
+        evaluator.collect_garbage();
+        assert_eq!(
+            evaluator.state.bridge.borrow().external_estimate(),
+            0,
+            "failed calls must release their input graphs and scalar provenance"
+        );
+        assert_eq!(evaluator.value_roots().unwrap(), roots);
+        evaluator.release(function).unwrap();
+    }
+
+    #[test]
+    fn failed_argument_snapshots_drop_the_pending_graph_and_partial_results() {
+        use crate::compiler_data::Source;
+        let evaluator = V8Evaluator::interactive(EvaluatorOptions::default()).unwrap();
+        let mut host = crate::MacroHost::new();
+        let form = host
+            .read_compiler_form(&Source::new(
+                "arguments.cljs",
+                "(identity [first] #js [second])",
+            ))
+            .unwrap()
+            .unwrap();
+        let mutate = evaluator
+            .evaluate_js("form => { rt.core.nth(form, 2).push(() => null); return null; }")
+            .unwrap();
+        let roots = evaluator.value_roots().unwrap();
+        let limits = ConversionLimits::default();
+        for _ in 0..25 {
+            let input = evaluator.import_macro_form(&form, limits).unwrap();
+            let result = evaluator.call(mutate, &[input]).unwrap();
+            evaluator.release(result).unwrap();
+            let error = evaluator.macro_arguments(input, &form, limits).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Unsupported macro result function"),
+                "{error}"
+            );
+            evaluator.release(input).unwrap();
+        }
+        evaluator.collect_garbage();
+        assert_eq!(
+            evaluator.state.bridge.borrow().external_estimate(),
+            0,
+            "failed preparation must not retain snapshots or descriptor graphs"
+        );
+        assert_eq!(evaluator.value_roots().unwrap(), roots);
+        evaluator.release(mutate).unwrap();
+    }
+
+    #[test]
+    fn released_bridge_inputs_release_native_provenance() {
+        let evaluator = V8Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let c = crate::compiler_data::DataBuilder;
+        for n in 0..1000 {
+            let data = c
+                .vector(&[c.symbol(crate::compiler_data::Name::new(None, &format!("input-{n}")))])
+                .unwrap();
+            let input = evaluator
+                .import_data(&data, ConversionLimits::default())
+                .unwrap();
+            evaluator.release(input).unwrap();
+        }
+        evaluator.collect_garbage();
+        assert_eq!(
+            evaluator.state.bridge.borrow().external_estimate(),
+            0,
+            "released input provenance must not be session-owned"
+        );
+    }
+
+    #[test]
+    fn scalar_provenance_retains_values_instead_of_import_history() {
+        let evaluator = V8Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let c = crate::compiler_data::DataBuilder;
+        let limits = ConversionLimits::default();
+        let external = || {
+            evaluator.collect_garbage();
+            evaluator.state.bridge.borrow().external_estimate()
+        };
+        for scalar in [c.integer(42), c.nil(), c.boolean(true)] {
+            let input = evaluator.import_data(&scalar, limits).unwrap();
+            evaluator.release(input).unwrap();
+        }
+        let scalar_charge = external();
+        assert!(scalar_charge > 0, "latest scalar provenance is retained");
+        for _ in 0..1000 {
+            let data = c
+                .vector(&[c.integer(42), c.nil(), c.boolean(true)])
+                .unwrap();
+            let input = evaluator.import_data(&data, limits).unwrap();
+            evaluator.release(input).unwrap();
+        }
+        assert_eq!(external(), scalar_charge);
+    }
+
+    #[test]
+    fn failed_import_validation_releases_temporary_roots() {
+        let c = crate::compiler_data::DataBuilder;
+        // The engine can construct this UUID, but canonical validation rejects
+        // its payload after the value has been imported and assigned an ID.
+        let invalid_cases = [
+            (
+                crate::compiler_data::CompilerLiteralKind::Uuid,
+                "invalid UUID",
+            ),
+            (
+                crate::compiler_data::CompilerLiteralKind::Instant,
+                "invalid instant",
+            ),
+        ];
+        let limits = ConversionLimits::default();
+        let payload = c.string("not-valid".encode_utf16().collect::<Vec<_>>());
+        for (kind, message) in invalid_cases {
+            let invalid = Datum::new(DatumKind::CompilerLiteral {
+                kind,
+                payload: payload.clone(),
+            });
+            for mode in 0..3 {
+                let evaluator = V8Evaluator::interactive(EvaluatorOptions::default()).unwrap();
+                let roots = evaluator.value_roots().unwrap();
+                let data = if mode == 0 {
+                    c.vector(std::slice::from_ref(&invalid)).unwrap()
+                } else {
+                    c.map(&[(
+                        c.keyword(crate::compiler_data::Name::new(None, "invalid")),
+                        invalid.clone(),
+                    )])
+                    .unwrap()
+                };
+                let scalar = evaluator.import_data(&payload, limits).unwrap();
+                evaluator.release(scalar).unwrap();
+                evaluator.collect_garbage();
+                let scalar_charge = evaluator.state.bridge.borrow().external_estimate();
+                for _ in 0..100 {
+                    let result = match mode {
+                        0 => evaluator.import_data(&data, limits),
+                        1 => evaluator.import_environment(&data, limits),
+                        _ => {
+                            evaluator.with_active(|active| active.import_environment(&data, limits))
+                        }
+                    };
+                    let error = result.unwrap_err();
+                    assert!(error.0.contains(message), "{error}");
+                }
+                evaluator.collect_garbage();
+                assert_eq!(
+                    evaluator.state.bridge.borrow().external_estimate(),
+                    scalar_charge,
+                    "only the latest string provenance survives, mode {mode}"
+                );
+                assert_eq!(evaluator.value_roots().unwrap(), roots);
+                let valid = evaluator
+                    .import_data(&c.vector(&[]).unwrap(), limits)
+                    .unwrap();
+                assert_eq!(evaluator.print(valid).unwrap(), "[]");
+                evaluator.release(valid).unwrap();
+            }
+        }
+    }
 
     fn startup_error(options: EvaluatorOptions, source: &str) -> EvalError {
         match V8Evaluator::new_with_startup(options, || source.into()) {
@@ -1385,15 +1901,16 @@ mod tests {
         };
         let (mut built, mut exhausted) = (0, 0);
         // From three quarters of the worker's share to 2 MiB past it, old
-        // arrays of 256 KiB (64,000 compressed small integers) in steps of
+        // arrays of about 256 KiB (`slots` small integers) in steps of
         // 512 KiB, then young ones the teardown's collection promotes.
         // Without the callback, the teardown at 57 MiB aborted.
         let share = crate::evaluator::WORKER_SHARE >> 18;
+        let slots = 256_000 / SLOT_BYTES;
         for old in (share * 3 / 4..=share + 8).step_by(2) {
-            let resources = crate::evaluator::BuildResources::new(&options, 3).unwrap();
+            let resources = crate::evaluator::BuildResources::new(&options, 3, true).unwrap();
             let worker = V8Evaluator::new_for_build(options.clone(), &resources, false).unwrap();
             let result = worker.evaluate_js(&format!(
-                "(() => {{ globalThis.kept = []; for (let i = 0; i < {old}; i++) kept.push(new Array(64000).fill(1)); globalThis.young = []; for (let i = 0; i < 2000; i++) young.push(new Array(64).fill(i)); return kept.length; }})()"
+                "(() => {{ globalThis.kept = []; for (let i = 0; i < {old}; i++) kept.push(new Array({slots}).fill(1)); globalThis.young = []; for (let i = 0; i < 2000; i++) young.push(new Array(64).fill(i)); return kept.length; }})()"
             ));
             match result {
                 Ok(id) => {
@@ -1449,29 +1966,16 @@ mod tests {
 
     #[test]
     fn startup_rejects_exhausted_control_before_generating_source() {
-        for (options, diagnostic) in [
-            (
-                EvaluatorOptions {
-                    timeout: Duration::ZERO,
-                    ..Default::default()
-                },
-                "deadline exceeded",
-            ),
-            (
-                EvaluatorOptions {
-                    poll_budget: 0,
-                    ..Default::default()
-                },
-                "poll budget exhausted",
-            ),
-        ] {
-            let result =
-                V8Evaluator::new_with_startup(options, || panic!("source must not be evaluated"));
-            let Err(error) = result else {
-                panic!("exhausted startup must fail")
-            };
-            assert!(error.0.contains(diagnostic), "{error}");
-        }
+        let options = EvaluatorOptions {
+            timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        let result =
+            V8Evaluator::new_with_startup(options, || panic!("source must not be evaluated"));
+        let Err(error) = result else {
+            panic!("exhausted startup must fail")
+        };
+        assert!(error.0.contains("deadline exceeded"), "{error}");
     }
 
     #[test]
@@ -1639,45 +2143,6 @@ mod tests {
         let result = evaluator.evaluate_js("42").unwrap();
         assert_eq!(evaluator.number(result).unwrap(), 42.0);
         evaluator.release(result).unwrap();
-    }
-
-    #[test]
-    fn shared_scheduler_does_not_consume_idle_session_fuel() {
-        let idle = V8Evaluator::new(EvaluatorOptions::default()).unwrap();
-        idle.state
-            .control
-            .begin(&EvaluatorOptions {
-                poll_budget: 32,
-                ..Default::default()
-            })
-            .unwrap();
-        let active = V8Evaluator::new(EvaluatorOptions::default()).unwrap();
-        active
-            .state
-            .control
-            .begin(&EvaluatorOptions {
-                timeout: Duration::from_millis(100),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(
-            active
-                .evaluate_js("(() => { for (;;) {} })()")
-                .unwrap_err()
-                .0
-                .contains("deadline exceeded")
-        );
-        for _ in 0..31 {
-            idle.state.control.poll().unwrap();
-        }
-        assert!(
-            idle.state
-                .control
-                .poll()
-                .unwrap_err()
-                .0
-                .contains("poll budget exhausted")
-        );
     }
 
     #[test]
@@ -1914,5 +2379,33 @@ mod tests {
             "{error}"
         );
         assert!(evaluator.evaluate_js("1").is_err());
+    }
+
+    #[test]
+    fn object_memory_usage_tracks_retained_js_objects_and_collection() {
+        let evaluator = V8Evaluator::new(EvaluatorOptions {
+            memory_limit: 16 << 20,
+            timeout: Duration::from_secs(60),
+            ..Default::default()
+        })
+        .unwrap();
+        evaluator.collect_garbage();
+        let baseline = evaluator.object_memory_usage_bytes();
+        let held = evaluator
+            .evaluate_js("Array.from({length: 128}, (_, i) => new Array(1000).fill(i))")
+            .unwrap();
+        evaluator.collect_garbage();
+        let retained = evaluator.object_memory_usage_bytes();
+        assert!(
+            retained >= baseline + 256 * 1024,
+            "retained JS arrays must show up in object heap: {baseline} -> {retained}"
+        );
+        evaluator.release(held).unwrap();
+        evaluator.collect_garbage();
+        let after_gc = evaluator.object_memory_usage_bytes();
+        assert!(
+            after_gc < baseline + 128 * 1024,
+            "released JS arrays must be collected from object heap: {baseline} -> {after_gc}"
+        );
     }
 }

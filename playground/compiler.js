@@ -9,12 +9,12 @@
 // instantiation, and the next compile redoes the macro bootstrap.
 //
 // Every compile also has a watchdog (light-cljs-356, docs/browser-macros.md):
-// macros run in the browser's engine, which does not check the macro
-// session's 10 s deadline while JavaScript runs. A compile that has run
+// macros run in the browser's engine, which does not check the 10 s deadline
+// the playground sets (crate/src/lib.rs) while JavaScript runs. A compile that has run
 // DEADLINE_MS with a macro host call still open can only end with the
 // deadline, which the compiler checks when the call returns, so the watchdog
 // terminates its worker. To give the located diagnostic that an engine
-// checking the deadline itself gives (the native compiler's QuickJS), it
+// checking the deadline itself gives, it
 // replays the request in a fresh worker with `stopAt` naming that call,
 // which then fails at once; the worker checks that the replay reached it by
 // the same path (`fingerprint`).
@@ -36,6 +36,22 @@
 // onerror) running compiler-worker.js; `module` is the compiled
 // WebAssembly.Module. check.mjs passes a Node worker_threads adapter.
 export const DEADLINE_MS = 10_000;
+// Validates a virtual playground file path and derives its initial namespace
+// symbol. Returns { ok: true, namespace } for .lcljs/.cljs/.cljc paths, or
+// { ok: false, error } for unsupported extensions (such as .clj).
+export function namespaceFromPath(path) {
+  const match = /^((?:[^/]+\/)*[^/]+)\.(?:lcljs|cljs|cljc)$/.exec(path);
+  if (!match) {
+    return {
+      ok: false,
+      error: `Unsupported file path "${path}": playground files must end in .lcljs, .cljs, or .cljc (.clj files are not read)`,
+    };
+  }
+  return {
+    ok: true,
+    namespace: match[1].replace(/\//g, ".").replace(/_/g, "-"),
+  };
+}
 // The compiler starts its clock after the worker posts "started".
 const GRACE_MS = 250;
 export const ALLOWANCE_MS = 3000;
@@ -234,4 +250,19 @@ export function createCompiler({ spawn, module }) {
       return true;
     },
   };
+}
+
+// Compiles the wasm module once, here, so a worker that replaces a stopped one
+// only instantiates it.
+export async function loadCompiler() {
+  const url = new URL("./pkg/light_cljs_playground_bg.wasm", import.meta.url);
+  let module;
+  try {
+    module = await WebAssembly.compileStreaming(fetch(url));
+  } catch (error) {
+    // A server that does not send application/wasm.
+    module = await WebAssembly.compile(await (await fetch(url)).arrayBuffer());
+  }
+  const script = new URL("./compiler-worker.js", import.meta.url);
+  return createCompiler({ spawn: () => new Worker(script, { type: "module" }), module });
 }

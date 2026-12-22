@@ -108,9 +108,22 @@ fn error_rows() -> Vec<(String, String)> {
     );
     row(
         app(":zzz 1"),
-        "light-cljs.edn:7:4: unknown key :zzz in build :app; the keys here are :build-options, \
-         :closure-defines, :compiler-options, :config, :dev, :devtools, :modules, :output-dir, \
-         :release, :target",
+        "light-cljs.edn:7:4: unknown key :zzz in build :app; the keys here are :autorun, \
+         :build-options, :bundler, :closure-defines, :compiler-options, :config, :deps, :dev, :devtools, :modules, \
+         :ns-regexp, :output-dir, :release, :target",
+    );
+    row(
+        app(":ns-regexp 1"),
+        "light-cljs.edn:7:15: :ns-regexp of build :app must be a JavaScript regular expression \
+         string, such as \"-test$\", got 1",
+    );
+    row(
+        app(":bundler :yes"),
+        "light-cljs.edn:7:13: :bundler of build :app must be :esbuild, got :yes",
+    );
+    row(
+        app(":autorun :yes"),
+        "light-cljs.edn:7:13: :autorun of build :app must be true or false, got :yes",
     );
     row(
         top(":source-path [\"x\"]"),
@@ -139,14 +152,25 @@ fn error_rows() -> Vec<(String, String)> {
     // Shadow-cljs keys with no equivalent: the reason, and what to use.
     row(
         top(":dependencies [[reagent \"1.2.0\"]]"),
-        "light-cljs.edn:2:2: :dependencies: light-cljs resolves no dependencies; put library \
-         sources in :source-paths, and let the host or a bundler supply JavaScript packages",
+        "light-cljs.edn:2:2: :dependencies: light-cljs uses deps.edn with :deps true instead of \
+         Leiningen :dependencies; put library sources in deps.edn or :source-paths, and let the \
+         host or a bundler supply JavaScript packages",
     );
     row(
-        top(":deps true"),
-        "light-cljs.edn:2:2: :deps: light-cljs reads no deps.edn and resolves no dependencies; \
-         put library sources in :source-paths, and let the host or a bundler supply JavaScript \
-         packages",
+        top(":deps :yes"),
+        "light-cljs.edn:2:8: :deps must be true, false or a map such as {:aliases [:dev]}, got :yes",
+    );
+    row(
+        top(":deps {:unknown 1}"),
+        "light-cljs.edn:2:9: unknown key :unknown in :deps; the keys here are :aliases",
+    );
+    row(
+        top(":deps {:aliases :dev}"),
+        "light-cljs.edn:2:18: :aliases of :deps must be a vector of alias keywords, such as [:dev], got :dev",
+    );
+    row(
+        top(":deps {:aliases [\"dev\"]}"),
+        "light-cljs.edn:2:19: each of :aliases of :deps must be an alias keyword, such as :dev, got \"dev\"",
     );
     row(
         top(":dev-http {8080 \"public\"}"),
@@ -175,10 +199,24 @@ fn error_rows() -> Vec<(String, String)> {
     );
     row(
         app(":init-fn app.main/init"),
-        "light-cljs.edn:7:4: :init-fn in build :app: the entry's value is the startup chunk's \
-         default export, and the entry namespace runs when it loads; call the function from \
-         there",
+        "light-cljs.edn:7:4: :init-fn in build :app belongs in a module under :modules, as in shadow-cljs",
     );
+    // The macro limits that were removed say so (December 2026).
+    for key in [
+        "macro-expansions",
+        "macro-nodes",
+        "macro-timeout-ms",
+        "macro-poll-budget",
+    ] {
+        row(
+            option(&format!(":{key} 5000000")),
+            &format!(
+                "light-cljs.edn:7:23: :{key} in :compiler-options of build :app: this limit was \
+                 removed, so remove the key: a build has no deadline and no cap on macro \
+                 expansions or the forms they generate, only :macro-memory-limit"
+            ),
+        );
+    }
     row(
         option(":infer-externs :auto"),
         "light-cljs.edn:7:23: :infer-externs in :compiler-options of build :app: light-cljs \
@@ -239,25 +277,12 @@ fn error_rows() -> Vec<(String, String)> {
    :output-dir \"out\"
    :modules {:main {:entries [app.main]}}",
         ),
-        "light-cljs.edn:4:12: :target of build :app must be :esm: light-cljs writes ES \
+        "light-cljs.edn:4:12: :target of build :app must be :esm, :node-test or :browser-test: light-cljs writes ES \
          modules, which run in browsers, Node and bundlers",
     );
     row(
         app_modules("{:main {:entries [app.main]} :extra {:entries [app.extra]}}"),
         &format!("light-cljs.edn:6:42: build :app has two modules; {CODE_SPLITTING}"),
-    );
-    row(
-        app_modules("{:main {:entries [app.main app.extra]}}"),
-        &format!(
-            "light-cljs.edn:6:40: module :main of build :app has two entries; give one \
-             namespace: {CODE_SPLITTING}"
-        ),
-    );
-    row(
-        app_modules("{:main {:entries [app.main] :init-fn app.main/init}}"),
-        "light-cljs.edn:6:41: :init-fn in module :main of build :app: the entry's value is the \
-         startup chunk's default export, and the entry namespace runs when it loads; call the \
-         function from there",
     );
     row(
         app_modules("{:main {:entries [app.main] :depends-on #{:shared}}}"),
@@ -267,24 +292,17 @@ fn error_rows() -> Vec<(String, String)> {
         ),
     );
     row(
-        app_modules("{:main {:entries [app.main] :exports {default app.main/x}}}"),
-        "light-cljs.edn:6:41: :exports in module :main of build :app: the startup chunk's \
-         default export is the entry's value; there are no named exports",
-    );
-    row(
         app_modules("{:main {:entries [app.main] :prepend \"x\"}}"),
         "light-cljs.edn:6:41: :prepend in module :main of build :app: light-cljs writes the \
          startup chunk as compiled; put other scripts in the page",
     );
     row(
         app_modules("{:main {}}"),
-        "light-cljs.edn:6:20: module :main of build :app has no :entries; give its namespace, \
-         such as {:entries [app.main]}",
+        "light-cljs.edn:6:20: module :main of build :app has no :entries, :init-fn or :exports",
     );
     row(
         app_modules("{:main {:entries app.main}}"),
-        "light-cljs.edn:6:30: :entries of module :main of build :app must be a vector of one \
-         namespace symbol, such as [app.main], got app.main",
+        "light-cljs.edn:6:30: :entries of module :main of build :app must be a nonempty vector of namespace symbols, such as [app.main], got app.main",
     );
 
     // A key in the wrong map says where it belongs.
@@ -296,6 +314,10 @@ fn error_rows() -> Vec<(String, String)> {
         app(":cache-retention 4"),
         "light-cljs.edn:7:4: :cache-retention in build :app is a top-level key, as in \
          shadow-cljs",
+    );
+    row(
+        app(":deps {:aliases [\"test\"]}"),
+        "light-cljs.edn:7:21: each of :aliases of :deps of build :app must be an alias keyword, such as :dev, got \"test\"",
     );
     row(
         app(":optimizations :advanced"),
@@ -417,6 +439,14 @@ fn error_rows() -> Vec<(String, String)> {
     row(
         top(":http #?(:clj {:port 1})"),
         "light-cljs.edn:2:8: #?: the configuration file is EDN, which has no reader conditionals",
+    );
+    row(
+        port("#=(+ 8000 80)"),
+        "light-cljs.edn:2:15: #=: the configuration file is EDN, which has no reader evaluation",
+    );
+    row(
+        port("#=(js/console.log 1)"),
+        "light-cljs.edn:2:15: #=: the configuration file is EDN, which has no reader evaluation",
     );
 
     // Each malformed #light-cljs/env.
@@ -618,7 +648,7 @@ fn type_rows() -> Vec<(String, String)> {
    :output-dir \"out\"
    :modules {:main {:entries [app.main]}}",
         ),
-        "light-cljs.edn:4:12: :target of build :app must be :esm: light-cljs writes ES \
+        "light-cljs.edn:4:12: :target of build :app must be :esm, :node-test or :browser-test: light-cljs writes ES \
          modules, which run in browsers, Node and bundlers",
     );
     row(
@@ -710,26 +740,13 @@ fn type_rows() -> Vec<(String, String)> {
             40,
             "a map of qualified symbol to boolean, number or string",
         ),
-        ("macro-expansions", "0", 41, "a positive integer"),
-        ("macro-nodes", "-5", 36, "a positive integer"),
-        ("macro-timeout-ms", "1.5", 41, "a positive integer"),
         ("macro-memory-limit", "\"64M\"", 43, "a positive integer"),
-        ("macro-poll-budget", "1N", 42, "a positive integer"),
-        ("macro-core", ":fast", 35, ":port or :real"),
     ] {
         row(
             option(&format!(":{key} {value}")),
             &format!(
                 "light-cljs.edn:7:{column}: :{key} of build :app must be {expected}, got {value}"
             ),
-        );
-    }
-    // The Pants build's cljs.core (light-cljs-648) is its option only.
-    if !light_cljs::evaluator::MacroCore::AVAILABLE {
-        row(
-            option(":macro-core :real"),
-            "light-cljs.edn:7:35: :macro-core applies to the Pants build only (built with \
-             --no-default-features --features bbp-macros); this build runs macros on another engine",
         );
     }
     rows

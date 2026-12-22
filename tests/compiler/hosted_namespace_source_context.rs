@@ -1,6 +1,9 @@
 //! Scoped real goog delegation and exact upstream Error->map source providers.
+#![cfg(light_v8)]
+
 use light_cljs::MacroHost;
-use std::{fs, io::Write, path::PathBuf};
+use std::io::Write;
+use std::{fs, path::PathBuf};
 fn hex(value: &str) -> String {
     value
         .as_bytes()
@@ -110,15 +113,9 @@ fn original_namespace_bodies_execute_in_fresh_and_reused_hosts() {
                 "(() => {{ {loader}; const run = {captured}; return ({})(globalThis.lightRuntime)('{id}',observe => run(observe)); }})()",
                 include_str!("../support/sci_execution_observation.js")
             );
-            // The Pants build embeds no QuickJS to run this half of the check.
-            #[cfg(feature = "quickjs")]
             {
-                let runtime = rquickjs::Runtime::new().unwrap();
-                runtime.set_memory_limit(128 * 1024 * 1024);
-                runtime.set_max_stack_size(4 * 1024 * 1024);
-                let context = rquickjs::Context::full(&runtime).unwrap();
-                let observed =
-                    context.with(|ctx| ctx.eval::<String, _>(script.as_bytes()).unwrap());
+                let context = crate::embedded_js::EmbeddedJs::new();
+                let observed = context.string(&script).unwrap();
                 writeln!(
                     output,
                     "{id}\t{variant}\t{}\t{}\t{}\t{}",

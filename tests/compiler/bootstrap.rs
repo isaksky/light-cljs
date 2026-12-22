@@ -1,15 +1,16 @@
 //! Core macros must expand through compiled source with native evaluation disabled.
-use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
+#[cfg(light_v8)]
+use light_cljs::evaluator::Evaluator;
+use light_cljs::evaluator::EvaluatorOptions;
 use light_cljs::{MacroHost, analyze_with_macros, compile_with_macros, parse};
 
-/// The printed value of `source`: in QuickJS, or in Node in the Pants build,
-/// which embeds no QuickJS.
+/// The printed value of `source`: in the embedded engine when available, otherwise in Node.
 fn result(source: &str) -> String {
     let mut host = MacroHost::new();
     let syntax = parse(source).unwrap();
     let program = analyze_with_macros(source, &syntax, &mut host)
         .unwrap_or_else(|error| panic!("{source}\n{error}"));
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let value = evaluator
@@ -17,7 +18,7 @@ fn result(source: &str) -> String {
             .unwrap_or_else(|error| panic!("{source}\n{error}"));
         evaluator.print(value).unwrap()
     }
-    #[cfg(not(feature = "quickjs"))]
+    #[cfg(not(light_v8))]
     {
         let printed = crate::canonical_json::node_stdout(&format!(
             "const rt = {}; console.log(rt.core.prStr(({})(rt)));",
@@ -167,7 +168,7 @@ fn volatile_swap_rechecks_target_after_evaluating_the_function() {
 }
 
 #[test]
-fn interop_macros_execute_in_quickjs() {
+fn interop_macros_execute_in_embedded() {
     assert_eq!(
         result(
             r#"
@@ -217,19 +218,13 @@ fn source_declarations_are_compile_time_only_and_can_use_ecmascript() {
 }
 
 #[test]
-fn bootstrap_failure_and_expansion_limits_leave_reused_host_clean() {
+fn bootstrap_failure_leaves_reused_host_clean() {
     let mut host = MacroHost::new();
-    // `while` expands in the engine, which a poll budget of zero fails.
-    host.evaluator_options.poll_budget = 0;
+    // `while` expands in the engine, which a deadline already passed fails.
+    host.evaluator_options.timeout = std::time::Duration::ZERO;
     assert!(compile_with_macros("(while false 7)", &mut host).is_err());
     host.evaluator_options = EvaluatorOptions::default();
     assert!(compile_with_macros("(while false 7)", &mut host).is_ok());
-    host.limits.expansions = 1;
-    let error = compile_with_macros("(when true (when true 7))", &mut host)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("expansion limit"), "{error}");
-    host.limits.expansions = 1024;
     assert!(compile_with_macros("(cond true)", &mut host).is_err());
     assert!(compile_with_macros("(when true 7)", &mut host).is_ok());
 }
@@ -256,9 +251,9 @@ fn seed_bindings_assertions_and_reflection_remain_native_free() {
 #[test]
 fn default_compile_and_analyze_emit_have_identical_literal_results() {
     let source = "(reduce + (for [x [1 2 3]] (if-some [y x] (-> y inc) 0)))";
+    #[cfg(light_v8)]
     let js = light_cljs::compile(source).unwrap();
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(

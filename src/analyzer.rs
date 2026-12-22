@@ -76,6 +76,9 @@ pub enum CoreFnId {
     PrnStrWithOpts,
     PrSequentialWriter,
     PrSeqWriter,
+    PrWriterFn,
+    PrintMap,
+    PrintPrefixMap,
     PrintMetaQ,
     EnableConsolePrint,
     PrintFnBodies,
@@ -664,6 +667,8 @@ pub enum CoreFnId {
     Into,
     IsVar,
     Hash,
+    HashCombine,
+    MixCollectionHash,
     HashOrderedColl,
     HashUnorderedColl,
     HashDouble,
@@ -676,6 +681,7 @@ pub enum CoreFnId {
     VarClass,
     Test,
     Print,
+    Out,
     PrintFn,
     UncheckedArrays,
     PrintNewline,
@@ -687,6 +693,32 @@ pub enum CoreFnId {
     RangeClass,
     IntegerRangeClass,
     NodeSeqClass,
+    PersistentArrayMapSeqClass,
+    ArrayNodeSeqClass,
+    RSeqClass,
+    BlackNodeClass,
+    RedNodeClass,
+    TransientVectorClass,
+    TransientArrayMapClass,
+    TransientHashMapClass,
+    TransientHashSetClass,
+    ArrayList,
+    ArrayListClass,
+    ArrayNodeClass,
+    ArrayNodeIteratorClass,
+    BitmapIndexedNodeClass,
+    BoxClass,
+    HashCollisionNodeClass,
+    HashMapIterClass,
+    HashMapLiteClass,
+    HashSetIterClass,
+    NeverEquivClass,
+    ObjMapClass,
+    ObjMapIteratorClass,
+    SetLiteClass,
+    VectorLiteClass,
+    VectorLiteIteratorClass,
+    VectorNodeClass,
     TreeSeq,
     Flatten,
     Iter,
@@ -1313,6 +1345,8 @@ impl CoreFnId {
             "into" => Self::Into,
             "var?" => Self::IsVar,
             "hash" => Self::Hash,
+            "hash-combine" => Self::HashCombine,
+            "mix-collection-hash" => Self::MixCollectionHash,
             "hash-ordered-coll" => Self::HashOrderedColl,
             "hash-unordered-coll" => Self::HashUnorderedColl,
             "hash-double" => Self::HashDouble,
@@ -1326,6 +1360,7 @@ impl CoreFnId {
             "Var" | "->Var" => Self::VarClass,
             "test" => Self::Test,
             "print" => Self::Print,
+            "*out*" => Self::Out,
             "*print-fn*" => Self::PrintFn,
             "*unchecked-arrays*" => Self::UncheckedArrays,
             "*print-newline*" => Self::PrintNewline,
@@ -1337,6 +1372,32 @@ impl CoreFnId {
             "Range" => Self::RangeClass,
             "IntegerRange" => Self::IntegerRangeClass,
             "NodeSeq" => Self::NodeSeqClass,
+            "PersistentArrayMapSeq" => Self::PersistentArrayMapSeqClass,
+            "ArrayNodeSeq" => Self::ArrayNodeSeqClass,
+            "RSeq" => Self::RSeqClass,
+            "BlackNode" => Self::BlackNodeClass,
+            "RedNode" => Self::RedNodeClass,
+            "TransientVector" => Self::TransientVectorClass,
+            "TransientArrayMap" => Self::TransientArrayMapClass,
+            "TransientHashMap" => Self::TransientHashMapClass,
+            "TransientHashSet" => Self::TransientHashSetClass,
+            "array-list" => Self::ArrayList,
+            "ArrayList" => Self::ArrayListClass,
+            "ArrayNode" => Self::ArrayNodeClass,
+            "ArrayNodeIterator" => Self::ArrayNodeIteratorClass,
+            "BitmapIndexedNode" => Self::BitmapIndexedNodeClass,
+            "Box" => Self::BoxClass,
+            "HashCollisionNode" => Self::HashCollisionNodeClass,
+            "HashMapIter" => Self::HashMapIterClass,
+            "HashMapLite" => Self::HashMapLiteClass,
+            "HashSetIter" => Self::HashSetIterClass,
+            "NeverEquiv" => Self::NeverEquivClass,
+            "ObjMap" => Self::ObjMapClass,
+            "ObjMapIterator" => Self::ObjMapIteratorClass,
+            "SetLite" => Self::SetLiteClass,
+            "VectorLite" => Self::VectorLiteClass,
+            "VectorLiteIterator" => Self::VectorLiteIteratorClass,
+            "VectorNode" => Self::VectorNodeClass,
             "tree-seq" => Self::TreeSeq,
             "flatten" => Self::Flatten,
             "iter" => Self::Iter,
@@ -1428,6 +1489,9 @@ impl CoreFnId {
             "prn-str-with-opts" => Self::PrnStrWithOpts,
             "pr-sequential-writer" => Self::PrSequentialWriter,
             "pr-seq-writer" => Self::PrSeqWriter,
+            "pr-writer" => Self::PrWriterFn,
+            "print-map" => Self::PrintMap,
+            "print-prefix-map" => Self::PrintPrefixMap,
             "print-meta?" => Self::PrintMetaQ,
             "enable-console-print!" => Self::EnableConsolePrint,
             "*print-fn-bodies*" => Self::PrintFnBodies,
@@ -1588,6 +1652,9 @@ impl CoreFnId {
             Self::PrnStrWithOpts => "prnStrWithOpts",
             Self::PrSequentialWriter => "prSequentialWriter",
             Self::PrSeqWriter => "prSeqWriter",
+            Self::PrWriterFn => "prWriterFn",
+            Self::PrintMap => "printMap",
+            Self::PrintPrefixMap => "printPrefixMap",
             Self::PrintMetaQ => "printMetaQ",
             Self::EnableConsolePrint => "enableConsolePrint",
             Self::PrintFnBodies => "printFnBodies",
@@ -2151,6 +2218,8 @@ impl CoreFnId {
             Self::Into => "into",
             Self::IsVar => "isVar",
             Self::Hash => "hash",
+            Self::HashCombine => "hashCombine",
+            Self::MixCollectionHash => "mixCollectionHash",
             Self::HashOrderedColl => "hashOrderedColl",
             Self::HashUnorderedColl => "hashUnorderedColl",
             Self::HashDouble => "hashDouble",
@@ -2164,6 +2233,7 @@ impl CoreFnId {
             Self::VarClass => "Var",
             Self::Test => "test",
             Self::Print => "printCore",
+            Self::Out => "out",
             Self::PrintFn => "printFn",
             Self::UncheckedArrays => "uncheckedArrays",
             Self::PrintNewline => "printNewline",
@@ -2175,6 +2245,32 @@ impl CoreFnId {
             Self::RangeClass => "Range",
             Self::IntegerRangeClass => "IntegerRange",
             Self::NodeSeqClass => "NodeSeq",
+            Self::PersistentArrayMapSeqClass => "PersistentArrayMapSeq",
+            Self::ArrayNodeSeqClass => "ArrayNodeSeq",
+            Self::RSeqClass => "RSeq",
+            Self::BlackNodeClass => "BlackNode",
+            Self::RedNodeClass => "RedNode",
+            Self::TransientVectorClass => "TransientVector",
+            Self::TransientArrayMapClass => "TransientArrayMap",
+            Self::TransientHashMapClass => "TransientHashMap",
+            Self::TransientHashSetClass => "TransientHashSet",
+            Self::ArrayList => "arrayList",
+            Self::ArrayListClass => "ArrayList",
+            Self::ArrayNodeClass => "ArrayNode",
+            Self::ArrayNodeIteratorClass => "ArrayNodeIterator",
+            Self::BitmapIndexedNodeClass => "BitmapIndexedNode",
+            Self::BoxClass => "Box",
+            Self::HashCollisionNodeClass => "HashCollisionNode",
+            Self::HashMapIterClass => "HashMapIter",
+            Self::HashMapLiteClass => "HashMapLite",
+            Self::HashSetIterClass => "HashSetIter",
+            Self::NeverEquivClass => "NeverEquiv",
+            Self::ObjMapClass => "ObjMap",
+            Self::ObjMapIteratorClass => "ObjMapIterator",
+            Self::SetLiteClass => "SetLite",
+            Self::VectorLiteClass => "VectorLite",
+            Self::VectorLiteIteratorClass => "VectorLiteIterator",
+            Self::VectorNodeClass => "VectorNode",
             Self::TreeSeq => "treeSeq",
             Self::Flatten => "flatten",
             Self::Iter => "iter",
@@ -2243,6 +2339,9 @@ pub struct GlobalBinding {
     pub type_descriptor: bool,
     /// Existence probes may reserve storage before an actual definition.
     pub declared: bool,
+    /// Removed on a dev watch or REPL reload. Always `false` in release builds
+    /// and for globals never unbound by a reload (such as `exists?` reservations).
+    pub unbound: bool,
     pub constant: bool,
     /// Defined by `goog-define`: a `constant` whose literal initializer a build
     /// may replace (`ApplicationOptions::defines`, `--define`).
@@ -2550,12 +2649,66 @@ pub enum MethodDispatch {
     Builtin(String),
 }
 
+/// Which file of a namespace a form, diagnostic, warning, or deferred unit
+/// originated from. For a single-file namespace this is always [`Self::Runtime`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SourceHalf {
+    CompileTime,
+    #[default]
+    Runtime,
+}
+
+/// The optional compile-time `.cljc` half of a two-file namespace.
+pub(crate) struct CompileHalfInput<'a> {
+    pub path: &'a str,
+    pub source: &'a str,
+    pub syntax: &'a SyntaxTree,
+}
+
+/// Bindings recorded while analyzing the compile-time `.cljc` half of a
+/// two-file namespace, checked against every definition in the runtime half.
+#[derive(Clone)]
+pub(crate) struct TwoFileCompileBindings {
+    pub compile_path: String,
+    pub compile_source: std::sync::Arc<String>,
+    pub runtime_path: String,
+    pub bindings: HashMap<String, (crate::macro_host::SourceBindingKind, Span)>,
+}
+
+/// Two-file namespace identity carried by a [`crate::compilation_session::DefinitionSnapshot`].
+#[derive(Clone)]
+pub(crate) struct TwoFileDeferred {
+    pub in_compile_half: bool,
+    pub compile_path: String,
+    pub runtime_path: String,
+    pub compile_bindings: Option<std::sync::Arc<TwoFileCompileBindings>>,
+}
+
+pub(crate) enum TwoFileState {
+    Compile {
+        compile_path: String,
+        compile_source: std::sync::Arc<String>,
+        runtime_path: String,
+        bindings: HashMap<String, (crate::macro_host::SourceBindingKind, Span)>,
+    },
+    Runtime {
+        compile_bindings: std::sync::Arc<TwoFileCompileBindings>,
+    },
+    DeferredCompile {
+        compile_path: String,
+        runtime_path: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
     pub context: ExprContext,
     pub source_index: usize,
+    /// True when this expression came from the compile-time `.cljc` half of
+    /// a two-file namespace. Packed alongside `context` with zero size growth.
+    pub compile_half: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2587,6 +2740,7 @@ pub struct RuntimeReaderNamespace {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
+    pub(crate) module: Option<Box<crate::module::LinkedModule>>,
     /// Source namespaces present in this unit, including namespaces without Vars.
     pub namespaces: crate::arena::Arena<String>,
     /// Explicit source reader contexts; runtime reads never consult a loader.
@@ -2598,12 +2752,13 @@ pub struct Program {
     pub exprs: crate::arena::Arena<Expr>,
     pub locals: crate::arena::Arena<LocalBinding>,
     pub recur_targets: crate::arena::Arena<RecurTarget>,
-    pub protocols: crate::shared::Shared<HashMap<GlobalId, Vec<ProtocolMethod>>>,
-    pub record_constructors: crate::shared::Shared<std::collections::HashSet<GlobalId>>,
-    pub field_bindings: crate::shared::Shared<HashMap<LocalId, (RecurTargetId, bool)>>,
-    pub type_methods: crate::shared::Shared<std::collections::HashSet<RecurTargetId>>,
+    pub protocols: crate::shared::Shared<crate::layered::Layered<GlobalId, Vec<ProtocolMethod>>>,
+    pub record_constructors: crate::shared::Shared<crate::layered::LayeredSet<GlobalId>>,
+    pub field_bindings:
+        crate::shared::Shared<crate::layered::Layered<LocalId, (RecurTargetId, bool)>>,
+    pub type_methods: crate::shared::Shared<crate::layered::LayeredSet<RecurTargetId>>,
     /// Runtime macro functions have two implicit parameters but public user arities.
-    pub macro_functions: crate::shared::Shared<std::collections::HashSet<ExprId>>,
+    pub macro_functions: crate::shared::Shared<crate::layered::LayeredSet<ExprId>>,
     pub globals: crate::arena::Arena<GlobalBinding>,
     pub js_globals: crate::arena::Arena<JsGlobal>,
     /// Owned UTF-16 preserves even lone surrogate escapes.
@@ -2615,6 +2770,8 @@ pub struct Program {
     /// The distinct namespaces lazy targets name, in first-site order; a
     /// [`LazyTarget::namespace`] indexes this table.
     pub lazy_namespaces: crate::shared::Shared<Vec<String>>,
+    /// Package declarations in dependency and libspec order, keyed by source index.
+    pub(crate) packages: crate::shared::Shared<Vec<(usize, PackageRequire)>>,
     /// For a program of several namespace sources, by source index (the
     /// position in `namespaces`): the source indices of the namespaces that
     /// source requires, in its `ns` form's order. Lazy references are not
@@ -2624,10 +2781,19 @@ pub struct Program {
     /// references: it is neither the entry nor a static dependency of it.
     /// Such sources follow the entry; see `NamespaceAnalysis::finish`.
     pub namespace_lazy_only: crate::shared::Shared<Vec<bool>>,
+    /// For a program with two-file namespaces, maps each primary `source_index`
+    /// to the extra index in [`crate::compiler::SourceFiles`] holding its
+    /// compile-time `.cljc` half. Empty when no namespace is two-file.
+    pub compile_half_sources: Vec<Option<usize>>,
     pub root: ExprId,
 }
 
 impl Program {
+    /// Whether the dev build needs a package entry.
+    pub fn has_packages(&self) -> bool {
+        !self.packages.is_empty()
+    }
+
     /// Whether the source namespace `namespace` declares macros: expanded
     /// code is part of every namespace that uses them, so a change to it
     /// reaches its requirers only by recompiling them.
@@ -2635,6 +2801,36 @@ impl Program {
         self.reader_contexts
             .get(namespace)
             .is_some_and(|context| !context.macros.is_empty())
+    }
+
+    /// The index into [`crate::compiler::SourceFiles`] for `expr`: for an
+    /// expression from a two-file namespace's compile-time `.cljc` half, this
+    /// resolves to its extra `.cljc` entry; otherwise `expr.source_index`.
+    pub(crate) fn expr_source_index(&self, expr: &Expr) -> usize {
+        if expr.compile_half {
+            self.compile_half_sources
+                .get(expr.source_index)
+                .copied()
+                .flatten()
+                .unwrap_or(expr.source_index)
+        } else {
+            expr.source_index
+        }
+    }
+
+    /// The index into [`crate::compiler::SourceFiles`] for `warning`: for a
+    /// warning from a two-file namespace's compile-time `.cljc` half, this
+    /// resolves to its extra `.cljc` entry; otherwise `warning.source_index`.
+    pub fn warning_source_index(&self, warning: &AnalysisWarning) -> usize {
+        if warning.compile_half {
+            self.compile_half_sources
+                .get(warning.source_index)
+                .copied()
+                .flatten()
+                .unwrap_or(warning.source_index)
+        } else {
+            warning.source_index
+        }
     }
 
     /// Freeze every table, so a clone shares the entries so far instead of
@@ -2662,6 +2858,155 @@ impl Program {
         self.js_globals.unfreeze();
         self.strings.unfreeze();
         self.named_literals.unfreeze();
+    }
+
+    /// [`Program::unfreeze`] on `slots` CPU work slots (`--jobs N`), unfreezing
+    /// independent frozen tables and balanced chunks of `exprs` concurrently
+    /// via [`crate::scheduler::map`]. With [`crate::scheduler::Slots::ONE`] or
+    /// small tables, runs [`Program::unfreeze`] inline with no thread overhead.
+    pub fn unfreeze_with_slots(&mut self, slots: crate::scheduler::Slots) {
+        const PARALLEL_TOTAL_THRESHOLD: usize = 4_096;
+        const PARALLEL_EXPRS_THRESHOLD: usize = 8_192;
+
+        let total_frozen = self.namespaces.frozen()
+            + self.exprs.frozen()
+            + self.locals.frozen()
+            + self.recur_targets.frozen()
+            + self.globals.frozen()
+            + self.js_globals.frozen()
+            + self.strings.frozen()
+            + self.named_literals.frozen();
+        if slots == crate::scheduler::Slots::ONE || total_frozen < PARALLEL_TOTAL_THRESHOLD {
+            self.unfreeze();
+            return;
+        }
+
+        enum UnfreezeJob<'a> {
+            Namespaces(&'a mut crate::arena::Arena<String>),
+            Exprs(&'a mut crate::arena::Arena<Expr>),
+            ExprBucket {
+                len: usize,
+                bucket: crate::arena::FrozenBucket<Expr>,
+            },
+            Locals(&'a mut crate::arena::Arena<LocalBinding>),
+            RecurTargets(&'a mut crate::arena::Arena<RecurTarget>),
+            Globals(&'a mut crate::arena::Arena<GlobalBinding>),
+            JsGlobals(&'a mut crate::arena::Arena<JsGlobal>),
+            Strings(&'a mut crate::arena::Arena<Vec<u16>>),
+            NamedLiterals(&'a mut crate::arena::Arena<NamedLiteral>),
+        }
+
+        let exprs_frozen = self.exprs.frozen();
+        let split_exprs = exprs_frozen >= PARALLEL_EXPRS_THRESHOLD;
+
+        let mut jobs: Vec<(u64, UnfreezeJob<'_>)> = Vec::new();
+        if split_exprs {
+            let parts = slots.get().saturating_mul(2).min(exprs_frozen).max(1);
+            let buckets = self.exprs.take_frozen_buckets(parts);
+            for (len, bucket) in buckets {
+                jobs.push((len as u64, UnfreezeJob::ExprBucket { len, bucket }));
+            }
+        } else if exprs_frozen > 0 {
+            jobs.push((exprs_frozen as u64, UnfreezeJob::Exprs(&mut self.exprs)));
+        }
+        if self.namespaces.frozen() > 0 {
+            jobs.push((
+                self.namespaces.frozen() as u64,
+                UnfreezeJob::Namespaces(&mut self.namespaces),
+            ));
+        }
+        if self.locals.frozen() > 0 {
+            jobs.push((
+                self.locals.frozen() as u64,
+                UnfreezeJob::Locals(&mut self.locals),
+            ));
+        }
+        if self.recur_targets.frozen() > 0 {
+            jobs.push((
+                self.recur_targets.frozen() as u64,
+                UnfreezeJob::RecurTargets(&mut self.recur_targets),
+            ));
+        }
+        if self.globals.frozen() > 0 {
+            jobs.push((
+                self.globals.frozen() as u64,
+                UnfreezeJob::Globals(&mut self.globals),
+            ));
+        }
+        if self.js_globals.frozen() > 0 {
+            jobs.push((
+                self.js_globals.frozen() as u64,
+                UnfreezeJob::JsGlobals(&mut self.js_globals),
+            ));
+        }
+        if self.strings.frozen() > 0 {
+            jobs.push((
+                self.strings.frozen() as u64,
+                UnfreezeJob::Strings(&mut self.strings),
+            ));
+        }
+        if self.named_literals.frozen() > 0 {
+            jobs.push((
+                self.named_literals.frozen() as u64,
+                UnfreezeJob::NamedLiterals(&mut self.named_literals),
+            ));
+        }
+
+        let results = crate::scheduler::map(slots, jobs, |job| match job {
+            UnfreezeJob::Namespaces(arena) => {
+                arena.unfreeze();
+                None
+            }
+            UnfreezeJob::Exprs(arena) => {
+                arena.unfreeze();
+                None
+            }
+            UnfreezeJob::ExprBucket { len, bucket } => {
+                Some(crate::arena::Arena::unfreeze_bucket(bucket, len))
+            }
+            UnfreezeJob::Locals(arena) => {
+                arena.unfreeze();
+                None
+            }
+            UnfreezeJob::RecurTargets(arena) => {
+                arena.unfreeze();
+                None
+            }
+            UnfreezeJob::Globals(arena) => {
+                arena.unfreeze();
+                None
+            }
+            UnfreezeJob::JsGlobals(arena) => {
+                arena.unfreeze();
+                None
+            }
+            UnfreezeJob::Strings(arena) => {
+                arena.unfreeze();
+                None
+            }
+            UnfreezeJob::NamedLiterals(arena) => {
+                arena.unfreeze();
+                None
+            }
+        });
+
+        if split_exprs {
+            let buckets: Vec<Vec<Expr>> = results.into_iter().flatten().collect();
+            self.exprs.finish_unfreeze_buckets(buckets);
+        }
+    }
+
+    /// Flatten frozen chunk trees into a direct leaf directory without copying
+    /// or moving entries; see [`crate::arena::Arena::flatten_leaves`].
+    pub fn flatten_leaves(&mut self) {
+        self.namespaces.flatten_leaves();
+        self.exprs.flatten_leaves();
+        self.locals.flatten_leaves();
+        self.recur_targets.flatten_leaves();
+        self.globals.flatten_leaves();
+        self.js_globals.flatten_leaves();
+        self.strings.flatten_leaves();
+        self.named_literals.flatten_leaves();
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
@@ -2698,11 +3043,13 @@ pub enum AnalysisErrorKind {
     InvalidForm(&'static str),
     InvalidBinding,
     DuplicateParameter(String),
-    NumberOutOfRange,
+    NumberOutOfRange(String),
     MacroExpansion(String),
     /// A `light.lazy/loadable` site whose target is not a defined Var of a
     /// loadable namespace other than the site's own.
     LazyTarget(String),
+    /// A binding defined in both halves of a two-file namespace.
+    DuplicateDefinition(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2719,6 +3066,21 @@ pub struct AnalysisWarning {
     pub message: String,
     pub span: Span,
     pub source_index: usize,
+    /// The originating source file path (or buffer name), when known.
+    pub file: Option<String>,
+    /// One-based `(line, byte_column)` of `span.start` in the originating
+    /// source file, when known.
+    pub line_column: Option<(usize, usize)>,
+    /// True when this warning originated in the compile-time `.cljc` half.
+    pub(crate) compile_half: bool,
+}
+
+impl AnalysisWarning {
+    /// Module builds load bare package requires for their effects. The
+    /// compile-time half and plain registry hosts still have no loader.
+    pub fn applies_to_module(&self) -> bool {
+        self.compile_half || self.kind != "package-require-no-effect"
+    }
 }
 
 /// Runtime validation for direct source aget/aset calls. Saved functions retain
@@ -2754,9 +3116,8 @@ impl fmt::Display for AnalysisError {
             AnalysisErrorKind::DuplicateParameter(name) => write!(f, "duplicate parameter: {name}"),
             AnalysisErrorKind::MacroExpansion(message) => write!(f, "macro expansion: {message}"),
             AnalysisErrorKind::LazyTarget(message) => f.write_str(message),
-            AnalysisErrorKind::NumberOutOfRange => {
-                f.write_str("number is not a valid ClojureScript constant")
-            }
+            AnalysisErrorKind::DuplicateDefinition(message) => f.write_str(message),
+            AnalysisErrorKind::NumberOutOfRange(message) => f.write_str(message),
         }
     }
 }
@@ -2892,22 +3253,41 @@ pub(crate) enum JsRefer {
     Package(String, Option<String>),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PackageRequire {
+    pub name: String,
+    pub side_effect: bool,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct NamespaceResolution {
+    pub packages: Vec<PackageRequire>,
     pub refers: Vec<(String, String, String)>,
+    /// For a two-file namespace, parallel `(half, span)` origin for each entry
+    /// in `refers` so invalid `:refer` errors report the half that wrote it.
+    /// Empty for single-file namespaces.
+    pub refer_origins: Vec<(SourceHalf, Span)>,
     pub excludes: Vec<String>,
     pub js_refers: Vec<(String, JsRefer)>,
-    pub cljc: bool,
+    /// Whether reader conditionals (`#?`, `#?@`) are allowed (`.lcljs` and `.cljc`).
+    pub reader_conditionals: bool,
     pub source_name: Option<String>,
+    /// True when the namespace's source is a compiler-owned bundled library
+    /// (`src/compiler_libraries.rs`) rather than an explicit source root.
+    pub bundled: bool,
 }
 
 pub(crate) type DiagnosticArities = HashMap<GlobalId, Vec<(usize, bool)>>;
 
 /// The expression warnings of source `source_index` among `program`'s
-/// expressions in `ranges` (its own, in ID order), added to `warnings`,
-/// which are then sorted by source and offset. `arities`, the earlier
-/// sources' declared arities, is first extended with those `declarations`
-/// declare; `checked` holds the source's checked array accesses.
+/// expressions in `ranges` (its own, in ID order), added to `warnings`.
+/// `arities`, the earlier sources' declared arities, is first extended with
+/// those `declarations` declare; `checked` holds the source's checked array
+/// accesses. `prior_warnings` and `dedup_from` bound the slices of `warnings`
+/// that may already hold `invalid-array-access` diagnostics for `source_index`
+/// (`warnings[..prior_warnings]` and `warnings[dedup_from..]`), avoiding scans
+/// of unrelated namespaces' warnings.
+#[allow(clippy::too_many_arguments)]
 fn expression_warnings(
     program: &Program,
     ranges: &[std::ops::Range<usize>],
@@ -2916,12 +3296,30 @@ fn expression_warnings(
     checked: &std::collections::HashSet<ExprId>,
     arities: &mut DiagnosticArities,
     warnings: &mut Vec<AnalysisWarning>,
+    prior_warnings: usize,
+    dedup_from: usize,
 ) {
     let mut locals = HashMap::new();
+    let record =
+        |locals: &mut HashMap<LocalId, u8>, local: LocalId, kind: u8| match locals.entry(local) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(kind);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let next = *slot.get() | kind;
+                if next != *slot.get() {
+                    *slot.get_mut() = next;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
     // Each local's type is a finite union. Iterate recurrence edges until
     // no union changes; unknown operands remain unknown, never guessed.
     for _ in 0..=program.locals.len() * 8 {
-        let before = locals.clone();
+        let mut changed = false;
         for expr in ranges
             .iter()
             .flat_map(|range| program.exprs.range(range.clone()))
@@ -2930,19 +3328,19 @@ fn expression_warnings(
                 ExprKind::Let { bindings, .. } | ExprKind::Loop { bindings, .. } => {
                     for &(local, init) in bindings {
                         let kind = diagnostic_type(program, init, &locals, 0);
-                        *locals.entry(local).or_insert(0) |= kind;
+                        changed |= record(&mut locals, local, kind);
                     }
                 }
                 ExprKind::Recur { target, args } => {
                     for (&local, &arg) in program.recur_targets[target.0].params.iter().zip(args) {
                         let kind = diagnostic_type(program, arg, &locals, 0);
-                        *locals.entry(local).or_insert(0) |= kind;
+                        changed |= record(&mut locals, local, kind);
                     }
                 }
                 _ => {}
             }
         }
-        if locals == before {
+        if !changed {
             break;
         }
     }
@@ -2952,21 +3350,27 @@ fn expression_warnings(
     for range in declarations {
         extend_arities(program, range.clone(), arities);
     }
-    // Assignment targets are children, not separate array reads. Build
-    // their index once: checking each access by scanning all expressions
-    // makes checked-array diagnostics quadratic in large programs.
+    // Assignment targets are children in the same analyzed unit or namespace,
+    // not separate array reads. Scan only `ranges` so checked-array diagnostics
+    // stay linear in this source's expressions rather than the whole program's.
     let assignment_targets: std::collections::HashSet<ExprId> = if checked.is_empty() {
         std::collections::HashSet::new()
     } else {
-        program
-            .exprs
+        ranges
             .iter()
+            .flat_map(|range| {
+                #[cfg(test)]
+                EXPRESSION_WARNING_SCANS.with(|scans| scans.set(scans.get() + range.len()));
+                program.exprs.range(range.clone())
+            })
             .filter_map(|expr| match expr.kind {
                 ExprKind::SetGlobal { target, .. } => Some(target),
                 _ => None,
             })
             .collect()
     };
+    let mut seen_array_warnings: Option<std::collections::HashSet<(bool, usize, usize, String)>> =
+        None;
     for (expr_index, expr) in ranges
         .iter()
         .flat_map(|range| (range.start..).zip(program.exprs.range(range.clone())))
@@ -3107,29 +3511,69 @@ fn expression_warnings(
         for (kind, message) in arithmetic.into_iter().chain(warning) {
             // Some intrinsic lowering shares an indexed child node. Emit
             // each source diagnostic once, retaining separate occurrences.
-            if kind != "invalid-array-access"
-                || !warnings.iter().any(|w| {
-                    w.source_index == expr.source_index
-                        && w.span == expr.span
-                        && w.kind == kind
-                        && w.message == message
-                })
-            {
+            let emit = if kind != "invalid-array-access" {
+                true
+            } else {
+                let seen = seen_array_warnings.get_or_insert_with(|| {
+                    let start = dedup_from.min(warnings.len());
+                    let prior = prior_warnings.min(start);
+                    let mut set = std::collections::HashSet::new();
+                    for slice in [&warnings[..prior], &warnings[start..]] {
+                        #[cfg(test)]
+                        EXPRESSION_WARNING_SCANS.with(|scans| scans.set(scans.get() + slice.len()));
+                        for w in slice {
+                            if w.kind == "invalid-array-access" && w.source_index == source_index {
+                                set.insert((
+                                    w.compile_half,
+                                    w.span.start,
+                                    w.span.end,
+                                    w.message.clone(),
+                                ));
+                            }
+                        }
+                    }
+                    set
+                });
+                #[cfg(test)]
+                EXPRESSION_WARNING_SCANS.with(|scans| scans.set(scans.get() + 1));
+                seen.insert((
+                    expr.compile_half,
+                    expr.span.start,
+                    expr.span.end,
+                    message.clone(),
+                ))
+            };
+            if emit {
                 warnings.push(AnalysisWarning {
                     kind,
                     message,
                     span: expr.span.clone(),
                     source_index: expr.source_index,
+                    file: None,
+                    line_column: None,
+                    compile_half: expr.compile_half,
                 });
             }
         }
     }
 }
 
-/// Order the compilation's warnings by source and offset, stably, as each
-/// namespace's expression warnings are added.
+/// Order the compilation's warnings by source, half (compile-time before
+/// runtime), and offset, stably, as each namespace's expression warnings are
+/// added.
 fn sort_warnings(warnings: &mut [AnalysisWarning]) {
-    warnings.sort_by_key(|warning| (warning.source_index, warning.span.start));
+    if warnings.len() <= 1 {
+        return;
+    }
+    #[cfg(test)]
+    WARNING_SORT_ITEMS.with(|items| items.set(items.get() + warnings.len()));
+    warnings.sort_by_key(|warning| {
+        (
+            warning.source_index,
+            !warning.compile_half,
+            warning.span.start,
+        )
+    });
 }
 
 /// The arities the definitions among `program`'s expressions from `from` on
@@ -3141,6 +3585,47 @@ pub(crate) fn extend_declared_arities(
     arities: &mut DiagnosticArities,
 ) {
     extend_arities(program, from..program.exprs.len(), arities);
+}
+
+/// Replace/update `arities` for every definition in `program.exprs[from..]`,
+/// used by interactive sessions where `retained` drops definition bodies and
+/// deferred top-level definitions wrap their initializer in a 1-element `Do`.
+pub(crate) fn update_declared_arities(
+    program: &Program,
+    from: usize,
+    arities: &mut DiagnosticArities,
+) {
+    for definition in program.exprs.range(from..program.exprs.len()) {
+        match &definition.kind {
+            ExprKind::DefType { layout, .. } => {
+                if let Some(global) = layout.constructor {
+                    arities.insert(global, vec![(layout.fields.len(), false)]);
+                }
+            }
+            ExprKind::Def { global, init, .. } => {
+                arities.remove(global);
+                if let Some(mut init) = *init {
+                    loop {
+                        match &program.exprs[init.0].kind {
+                            ExprKind::WithMeta { value, .. } => init = *value,
+                            ExprKind::Do(items) if items.len() == 1 => init = items[0],
+                            _ => break,
+                        }
+                    }
+                    if let ExprKind::Fn { methods, .. } = &program.exprs[init.0].kind {
+                        arities.insert(
+                            *global,
+                            methods
+                                .iter()
+                                .map(|m| (m.params.len(), m.rest.is_some()))
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Add the arities the definitions among `program.exprs[from..]` declare:
@@ -3210,15 +3695,38 @@ struct DeferredUnit {
     /// every `--jobs` value so that the coordinator's engine starts at the
     /// same point at every one ([`Analyzer::dispatch_deferred`]).
     may_enter_engine: bool,
+    /// Whether this unit was dispatched as macro-free (`macro_free_form` /
+    /// `macro_free_bundle` with `unit_slots > 1`): cannot record observations
+    /// or define globals, so observation/key settling skips waiting for it.
+    macro_free: bool,
+    /// Which half of a namespace this deferred unit came from.
+    half: SourceHalf,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many expressions [`RecordLayouts::extend`] scanned on this
+    /// thread, for regressions that a form's analysis scans only what is new.
+    pub(crate) static RECORD_LAYOUT_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// How many expressions/warnings [`expression_warnings`] scanned on this
+    /// thread for checked-array targets and duplicate detection.
+    pub(crate) static EXPRESSION_WARNING_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Total warning slice elements passed to [`sort_warnings`] on this thread.
+    pub(crate) static WARNING_SORT_ITEMS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// The field count of each record type, from the first [`ExprKind::DefType`]
 /// declaring it among a program's first `scanned` expressions, extended over
 /// the later ones when a lookup misses and before each top-level form, when
 /// the earlier forms' expressions are final. A namespace's analysis keeps it
-/// for the next (as [`NamespaceAnalysis`]'s program only grows), and a
-/// deferred unit's snapshot carries the one its analysis starts from, so
-/// that a record constructor call no longer searches every expression the
+/// for the next (as [`NamespaceAnalysis`]'s program only grows), a deferred
+/// unit's snapshot carries the one its analysis starts from, and an
+/// interactive session keeps its retained program's for each form's analysis
+/// ([`InteractiveIndexes::record_layouts`]), so that neither a record
+/// constructor call nor a top-level form searches every expression the
 /// program holds.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RecordLayouts {
@@ -3237,10 +3745,20 @@ impl RecordLayouts {
         self.fields.get(&global).copied()
     }
 
-    fn extend(&mut self, exprs: &crate::arena::Arena<Expr>) {
+    pub(crate) fn remove(&mut self, global: GlobalId) -> Option<usize> {
+        self.fields.remove(&global)
+    }
+
+    pub(crate) fn insert(&mut self, global: GlobalId, fields: usize) {
+        self.fields.insert(global, fields);
+    }
+
+    pub(crate) fn extend(&mut self, exprs: &crate::arena::Arena<Expr>) {
         if exprs.len() < self.scanned {
             *self = Self::default();
         }
+        #[cfg(test)]
+        RECORD_LAYOUT_SCANS.with(|scans| scans.set(scans.get() + exprs.len() - self.scanned));
         for expr in exprs.range(self.scanned..exprs.len()) {
             if let ExprKind::DefType { global, layout, .. } = &expr.kind
                 && !self.fields.contains_key(global)
@@ -3290,6 +3808,7 @@ fn publish_globals(
                             .or_insert_with(|| GlobalFlags::of(existing));
                     }
                     existing.declared = true;
+                    existing.unbound = false;
                     existing.type_descriptor = global.type_descriptor;
                     existing.constant = global.constant;
                     existing.define = global.define;
@@ -3315,6 +3834,7 @@ fn publish_globals(
 #[derive(Clone, Copy, Debug, Default)]
 struct GlobalFlags {
     declared: bool,
+    unbound: bool,
     type_descriptor: bool,
     constant: bool,
     define: bool,
@@ -3325,6 +3845,7 @@ impl GlobalFlags {
     fn of(binding: &GlobalBinding) -> Self {
         Self {
             declared: binding.declared,
+            unbound: binding.unbound,
             type_descriptor: binding.type_descriptor,
             constant: binding.constant,
             define: binding.define,
@@ -3334,6 +3855,7 @@ impl GlobalFlags {
 
     fn restore(self, binding: &mut GlobalBinding) {
         binding.declared = self.declared;
+        binding.unbound = self.unbound;
         binding.type_descriptor = self.type_descriptor;
         binding.constant = self.constant;
         binding.define = self.define;
@@ -3489,6 +4011,10 @@ struct Analyzer<'a> {
     /// The CPU work slots its namespace's macro-free units may be analyzed
     /// on (`--jobs N`, [`crate::compilation_session::with_unit_pool`]).
     unit_slots: crate::scheduler::Slots,
+    /// Present only while analyzing a two-file namespace (`.cljc` compile-time
+    /// half plus `.lcljs`/`.cljs` runtime half). `None` for single-file
+    /// namespaces so they pay zero allocation and zero checks.
+    two_file: Option<TwoFileState>,
 }
 
 /// The reader's view of an analyzer's namespace, kept between forms and
@@ -3553,8 +4079,11 @@ pub(crate) fn empty_program() -> Program {
         named_literals: Default::default(),
         lazy_targets: Default::default(),
         lazy_namespaces: Default::default(),
+        packages: Default::default(),
         namespace_requires: Default::default(),
+        module: None,
         namespace_lazy_only: Default::default(),
+        compile_half_sources: Vec::new(),
         root: ExprId(0),
     }
 }
@@ -3607,6 +4136,23 @@ pub fn analyze_named_with_warnings(
     )
 }
 
+fn locate_single_source_warnings(
+    file: Option<&str>,
+    source: &str,
+    warnings: &mut [AnalysisWarning],
+) {
+    if warnings.is_empty() {
+        return;
+    }
+    let lines = crate::LineIndex::new(source);
+    for warning in warnings {
+        if let Some(file) = file {
+            warning.file = Some(file.to_owned());
+        }
+        warning.line_column = lines.line_column(warning.span.start);
+    }
+}
+
 /// [`analyze_named_with_warnings`] with an explicitly supplied macro host, whose
 /// settings (such as [`MacroHost::set_assertions`]) apply to the analysis.
 pub fn analyze_named_with_macro_warnings(
@@ -3618,7 +4164,8 @@ pub fn analyze_named_with_macro_warnings(
     warnings: &mut Vec<AnalysisWarning>,
 ) -> Result<Program, AnalysisError> {
     macro_host.begin_compilation();
-    analyze_input(
+    let warnings_start = warnings.len();
+    let result = analyze_input(
         source,
         syntax,
         macro_host,
@@ -3636,7 +4183,9 @@ pub fn analyze_named_with_macro_warnings(
             }),
             ..Default::default()
         },
-    )
+    );
+    locate_single_source_warnings(Some(name), source, &mut warnings[warnings_start..]);
+    result
 }
 
 pub fn analyze_with_macro_warnings(
@@ -3646,14 +4195,17 @@ pub fn analyze_with_macro_warnings(
     options: AnalysisOptions,
     warnings: &mut Vec<AnalysisWarning>,
 ) -> Result<Program, AnalysisError> {
-    analyze_input(
+    let warnings_start = warnings.len();
+    let result = analyze_input(
         source,
         syntax,
         macro_host,
         options,
         warnings,
         AnalysisInputState::default(),
-    )
+    );
+    locate_single_source_warnings(None, source, &mut warnings[warnings_start..]);
+    result
 }
 
 /// Start a standalone compilation from an immutable compiler form. Generated
@@ -3687,10 +4239,12 @@ pub(crate) fn analyze_deferred_form(
     // A unit's names depend only on where it was registered, not on when
     // it is analyzed, what was analyzed before it or on which thread.
     let _names = snapshot.names.clone().map(crate::generated_names::enter);
-    // Given none, the host's: the bootstrap's, or the Goose evaluator on the
-    // Goose compiler path (light-cljs-778).
-    let evaluator = host.engine.compile_time_engine();
-    let engine = engine.or(evaluator.as_deref());
+    let evaluator = host.engine.bootstrap.as_ref().map(|b| b.evaluator.clone());
+    let engine = engine.or_else(|| {
+        evaluator
+            .as_ref()
+            .map(|e| e.as_ref() as &dyn crate::evaluator::MacroEvaluator)
+    });
     let program = analyze_input(
         form.span().source().text(),
         &SyntaxTree {
@@ -3713,6 +4267,7 @@ pub(crate) fn analyze_deferred_form(
             previous: None,
             indexes: None,
             ahead: false,
+            two_file: None,
         },
     )?;
     Ok((program, warnings))
@@ -3764,6 +4319,8 @@ pub(crate) struct InteractiveIndexes<'a> {
     pub namespaces: &'a SessionNamespaces,
     /// The arities the retained program's definitions declare.
     pub arities: &'a DiagnosticArities,
+    /// The retained program's record layouts, over all its expressions.
+    pub record_layouts: &'a RecordLayouts,
     /// The retained program's namespaces, by name, with their positions.
     pub namespace_positions: &'a HashMap<String, usize>,
 }
@@ -3780,6 +4337,9 @@ struct AnalysisInputState<'a> {
     /// Whether the forms register their definitions ahead of their turn
     /// (`Analyzer::registers_ahead`).
     ahead: bool,
+    /// Two-file compile/runtime state carried across forms of one namespace in
+    /// interactive/script sessions.
+    two_file: Option<&'a mut Option<TwoFileState>>,
 }
 
 fn analyze_input(
@@ -3798,6 +4358,7 @@ fn analyze_input(
         previous,
         indexes,
         ahead,
+        mut two_file,
     } = state;
     if definition_view.is_none() && previous.is_none() {
         macro_host.begin_compilation();
@@ -3811,10 +4372,6 @@ fn analyze_input(
         compiler_syntax(source, syntax)
     };
     let mut roots = syntax.roots.clone();
-    #[cfg(feature = "bbp-macros")]
-    if let Some(session) = macro_host.session_handle() {
-        session.shared().index_native_core_writes(source, &syntax);
-    }
     let NamespaceAnalysisView {
         namespace,
         aliases,
@@ -3882,6 +4439,23 @@ fn analyze_input(
         session_namespaces: Default::default(),
         pending_reader_registration: None,
         unit_slots: crate::scheduler::Slots::ONE,
+        two_file: two_file.as_deref_mut().and_then(Option::take).or_else(|| {
+            snapshot.and_then(|s| s.two_file.as_ref()).map(|tf| {
+                if tf.in_compile_half {
+                    TwoFileState::DeferredCompile {
+                        compile_path: tf.compile_path.clone(),
+                        runtime_path: tf.runtime_path.clone(),
+                    }
+                } else {
+                    TwoFileState::Runtime {
+                        compile_bindings: tf
+                            .compile_bindings
+                            .clone()
+                            .expect("runtime half deferred unit carries compile bindings"),
+                    }
+                }
+            })
+        }),
     };
     let mut interactive_arities = None;
     if let Some(indexes) = &indexes {
@@ -3891,6 +4465,7 @@ fn analyze_input(
         analyzer.program = previous.clone();
         if let Some(indexes) = indexes {
             interactive_arities = Some(indexes.arities.clone());
+            analyzer.record_layouts = indexes.record_layouts.clone();
             analyzer.globals = indexes.names.clone();
             analyzer.namespace_globals =
                 (previous.globals.len(), indexes.namespace_globals.clone());
@@ -4026,6 +4601,9 @@ fn analyze_input(
     {
         analyzer.program.compilation_uses = session.compilation_uses();
     }
+    if let Some(slot) = two_file {
+        *slot = analyzer.two_file.take();
+    }
     Ok(analyzer.program)
 }
 
@@ -4069,29 +4647,25 @@ pub(crate) fn analyze_namespaces_prepared_with_warnings(
     mut prepare: impl FnMut(&mut MacroHost, usize) -> Result<NamespaceResolution, AnalysisError>,
 ) -> Result<Program, (usize, AnalysisError)> {
     let mut analysis = NamespaceAnalysis::new(macro_host);
-    #[cfg(feature = "bbp-macros")]
-    if let Some(session) = macro_host.session_handle() {
-        for input in inputs {
-            session
-                .shared()
-                .index_native_core_writes(input.source, input.syntax);
-        }
-    }
+    analysis.set_initial_warnings(warnings.len());
     // Without artifacts, only a unit can fail a drain point.
     let drained = |outcome: Result<(), DrainError>| match outcome {
-        Err(DrainError::Unit(source_index, error)) => Err((source_index, error)),
+        Err(DrainError::Unit(source_index, _, error)) => Err((source_index, error)),
         _ => Ok(()),
     };
     for (source_index, input) in inputs.iter().enumerate() {
         let analyzed = prepare(macro_host, source_index).and_then(|resolution| {
-            analysis.analyze(
-                input,
-                resolution,
-                source_index + 1 == inputs.len(),
-                macro_host,
-                options,
-                warnings,
-            )
+            analysis
+                .analyze(
+                    input,
+                    None,
+                    resolution,
+                    source_index + 1 == inputs.len(),
+                    macro_host,
+                    options,
+                    warnings,
+                )
+                .map_err(|(_, error)| error)
         });
         // A failure is reported after every earlier namespace's drain
         // point, whose units come before it, and so whose failure would be
@@ -4110,7 +4684,9 @@ pub(crate) fn analyze_namespaces_prepared_with_warnings(
         }
     }
     drained(analysis.merge_all(macro_host, warnings))?;
-    analysis.finish(inputs.len().saturating_sub(1), macro_host)
+    analysis
+        .finish(inputs.len().saturating_sub(1), true, macro_host)
+        .map_err(|(source_index, _, error)| (source_index, error))
 }
 
 /// The name of the global that holds the entry namespace's value while the
@@ -4157,12 +4733,19 @@ pub(crate) struct NamespaceAnalysis {
     pending: std::collections::VecDeque<Pending>,
     /// The namespaces the last namespace's lazy references name, in site
     /// order ([`Self::lazy_namespaces`]).
-    last_lazy: Vec<(String, Span)>,
+    last_lazy: Vec<(String, Span, SourceHalf)>,
     /// The program's globals by namespace, which each top-level pass
     /// starts from.
     members: NamespaceMembers,
     /// The program's record layouts, which each top-level pass extends.
     record_layouts: RecordLayouts,
+    /// Warnings already in the caller's sink before this compilation started.
+    initial_warnings: usize,
+    /// Exclusive end of the prefix of `warnings` that completed merges have
+    /// contributed to and need one final stable sort (deferred out of
+    /// [`Self::merge_front`] so M namespaces do not re-sort the full list M
+    /// times).
+    sorted_warnings_end: Option<usize>,
 }
 
 /// The globals of each namespace, in ID order, among the namespace program's
@@ -4173,9 +4756,25 @@ pub(crate) struct NamespaceAnalysis {
 struct NamespaceMembers {
     indexed: usize,
     members: HashMap<String, crate::arena::Arena<GlobalId>>,
+    /// The program's namespaces among its first `listed`, so that a pass
+    /// finds whether the program has its namespace without reading every
+    /// namespace before it.
+    listed: usize,
+    namespaces: std::collections::HashSet<String>,
 }
 
 impl NamespaceMembers {
+    /// Whether `namespaces`, the program's, has `namespace`.
+    fn lists(&mut self, namespaces: &crate::arena::Arena<String>, namespace: &str) -> bool {
+        if namespaces.len() < self.listed {
+            self.listed = 0;
+            self.namespaces.clear();
+        }
+        self.namespaces
+            .extend(namespaces.range(self.listed..namespaces.len()).cloned());
+        self.listed = namespaces.len();
+        self.namespaces.contains(namespace)
+    }
     /// How many globals `globals` holds, and which of them are `namespace`'s.
     fn of(
         &mut self,
@@ -4225,8 +4824,8 @@ pub(crate) struct Merged {
     /// Each merged unit's placeholder and the root of its body.
     pub(crate) placeholders: Vec<(ExprId, ExprId)>,
     /// The namespaces its bodies' lazy references name, in site order, with
-    /// the first site's span, which the loader reads at its drain point.
-    pub(crate) lazy: Vec<(String, Span)>,
+    /// the first site's span and half, which the loader reads at its drain point.
+    pub(crate) lazy: Vec<(String, Span, SourceHalf)>,
     /// An analyzed namespace's warnings in the order its drain point had
     /// them before they were sorted into the compilation's, which its
     /// artifact keeps ([`crate::namespace_artifact::Diagnostics::warnings`]).
@@ -4285,8 +4884,8 @@ pub const DRAIN_LAG: usize = 6;
 pub(crate) enum DrainError {
     /// Its artifact's bodies did not install.
     Install(String),
-    /// A unit of the namespace of this source index failed.
-    Unit(usize, AnalysisError),
+    /// A unit of the namespace of this source index and half failed.
+    Unit(usize, SourceHalf, AnalysisError),
 }
 
 impl NamespaceAnalysis {
@@ -4294,6 +4893,43 @@ impl NamespaceAnalysis {
     /// positions index.
     pub(crate) fn program_namespaces(&self) -> &crate::arena::Arena<String> {
         &self.program.namespaces
+    }
+
+    pub(crate) fn program(&self) -> &Program {
+        &self.program
+    }
+
+    pub(crate) fn globals_len(&self) -> usize {
+        self.program.globals.len()
+    }
+
+    pub(crate) fn has_global_in_namespace_since(&self, since: usize, namespace: &str) -> bool {
+        self.program
+            .globals
+            .range(since..self.program.globals.len())
+            .any(|g| g.namespace == namespace)
+    }
+
+    /// Whether any `(namespace, name)` key already exists in the canonical
+    /// global table at index `>= since` (used to reject speculative overlays
+    /// whose added-global suffix would coalesce with an earlier sibling's
+    /// publication and shift `UnitCapture::view_globals`).
+    pub(crate) fn has_any_global_key_since<'a>(
+        &self,
+        since: usize,
+        keys: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> bool {
+        if self.program.globals.len() <= since {
+            return false;
+        }
+        for (namespace, name) in keys {
+            if let Some(id) = self.globals.get(&(namespace.to_owned(), name.to_owned()))
+                && id.0 >= since
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn new(macro_host: &mut MacroHost) -> Self {
@@ -4318,27 +4954,59 @@ impl NamespaceAnalysis {
             last_lazy: Vec::new(),
             members: Default::default(),
             record_layouts: Default::default(),
+            initial_warnings: 0,
+            sorted_warnings_end: None,
+        }
+    }
+
+    /// Record how many warnings were already present in the caller's sink
+    /// before this compilation began.
+    pub(crate) fn set_initial_warnings(&mut self, len: usize) {
+        self.initial_warnings = len;
+    }
+
+    /// Apply the deferred stable sort to the prefix of `warnings` produced by
+    /// completed merges, once, instead of sorting after every namespace.
+    pub(crate) fn flush_sorted_warnings(&mut self, warnings: &mut [AnalysisWarning]) {
+        if let Some(end) = self.sorted_warnings_end.take() {
+            let end = end.min(warnings.len());
+            sort_warnings(&mut warnings[..end]);
+        }
+    }
+
+    /// Flush the deferred sort only up to `limit`, leaving later partial
+    /// warnings from a failing drain point in their form order.
+    fn flush_sorted_warnings_up_to(&mut self, warnings: &mut [AnalysisWarning], limit: usize) {
+        if let Some(end) = self.sorted_warnings_end.take() {
+            let end = end.min(limit).min(warnings.len());
+            sort_warnings(&mut warnings[..end]);
         }
     }
 
     /// The distinct namespaces the lazy references of the namespace last
     /// analyzed or installed name, in site order, with the first site's
-    /// span: its units' sites included, before they merge.
-    pub(crate) fn lazy_namespaces(&self) -> &[(String, Span)] {
+    /// span and half: its units' sites included, before they merge.
+    pub(crate) fn lazy_namespaces(&self) -> &[(String, Span, SourceHalf)] {
         &self.last_lazy
     }
 
     /// The distinct namespaces the lazy targets from site `first` on name, in
     /// site order.
-    fn lazy_namespaces_since(&self, first: usize) -> Vec<(String, Span)> {
-        let mut namespaces: Vec<(String, Span)> = Vec::new();
+    fn lazy_namespaces_since(&self, first: usize) -> Vec<(String, Span, SourceHalf)> {
+        let mut namespaces: Vec<(String, Span, SourceHalf)> = Vec::new();
         for target in &self.program.lazy_targets[first..] {
             let namespace = &self.program.lazy_namespaces[target.namespace];
-            if !namespaces.iter().any(|(existing, _)| existing == namespace) {
-                namespaces.push((
-                    namespace.clone(),
-                    self.program.exprs[target.site.0].span.clone(),
-                ));
+            if !namespaces
+                .iter()
+                .any(|(existing, _, _)| existing == namespace)
+            {
+                let expr = &self.program.exprs[target.site.0];
+                let half = if expr.compile_half {
+                    SourceHalf::CompileTime
+                } else {
+                    SourceHalf::Runtime
+                };
+                namespaces.push((namespace.clone(), expr.span.clone(), half));
             }
         }
         namespaces
@@ -4348,17 +5016,26 @@ impl NamespaceAnalysis {
     /// `result` marks the entry namespace, whose value is the program's.
     /// Its units merge once the caller has analyzed or installed the next
     /// one ([`Self::merge_front`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn analyze(
         &mut self,
         input: &NamespaceInput<'_>,
+        compile_half: Option<CompileHalfInput<'_>>,
         resolution: NamespaceResolution,
         result: bool,
         macro_host: &mut MacroHost,
         options: AnalysisOptions,
         warnings: &mut Vec<AnalysisWarning>,
-    ) -> Result<(), AnalysisError> {
-        let analyzed =
-            self.analyze_source(input, resolution, result, macro_host, options, warnings)?;
+    ) -> Result<(), (SourceHalf, AnalysisError)> {
+        let analyzed = self.analyze_source(
+            input,
+            compile_half,
+            resolution,
+            result,
+            macro_host,
+            options,
+            warnings,
+        )?;
         self.pending.push_back(Pending::Analyzed(analyzed));
         Ok(())
     }
@@ -4420,24 +5097,32 @@ impl NamespaceAnalysis {
             .any(|unit| pooled.next_if_eq(&unit.unit).is_none() && session.unit_failed(unit.unit))
     }
 
-    /// Take the outcomes of the units of the namespace just analyzed, in
-    /// unit order, waiting for the pool's, and add what they observed to
-    /// the dependency log now, before the next namespace's top-level pass:
-    /// in a build that records what analysis observes, whose namespace is
-    /// keyed by it before the next one is looked up. Their drain point
-    /// still charges, publishes and merges them after the lag, as in a
-    /// build that records nothing (light-cljs-394). `Err` at the first
-    /// that failed, which its drain point reports; the pool starts no later
-    /// unit, so no later namespace settles.
-    pub(crate) fn settle_last(&self, macro_host: &MacroHost) -> Result<(), ()> {
-        let (Some(Pending::Analyzed(drained)), Some(session)) =
-            (self.pending.back(), macro_host.session_handle())
-        else {
+    /// Take the observations of the non-`macro_free` units of the pending
+    /// namespace `source_index`, in unit order, waiting for the pool's, and
+    /// add what they observed to the dependency log now (used at a miss->hit
+    /// cache barrier before looking up a later namespace with candidates).
+    /// `macro_free` units cannot record observations or execute `def`, so they
+    /// are skipped here and finish at their normal `DRAIN_LAG` drain point.
+    /// `Err` at the first unit that failed, which its drain point reports.
+    pub(crate) fn settle_pending(
+        &self,
+        source_index: usize,
+        macro_host: &MacroHost,
+    ) -> Result<(), ()> {
+        let Some(session) = macro_host.session_handle() else {
+            return Ok(());
+        };
+        let Some(Pending::Analyzed(drained)) = self.pending.iter().find(
+            |pending| matches!(pending, Pending::Analyzed(d) if d.source_index == source_index),
+        ) else {
             return Ok(());
         };
         let mut pooled = drained.pooled.iter().copied().peekable();
         for unit in &drained.dispatched {
             let queued = pooled.next_if_eq(&unit.unit).is_some();
+            if unit.macro_free {
+                continue;
+            }
             session.observe_pooled(unit.unit, queued).map_err(drop)?;
         }
         Ok(())
@@ -4465,7 +5150,7 @@ impl NamespaceAnalysis {
         let mut drained = match pending {
             Pending::Analyzed(drained) => drained,
             Pending::Installed {
-                artifact,
+                mut artifact,
                 top,
                 source_index,
                 exprs,
@@ -4475,16 +5160,33 @@ impl NamespaceAnalysis {
                 // and a failure keeps the warnings its drain point had
                 // reported before the failing unit, unsorted, as
                 // [`Self::drain_dispatched`] does.
-                if let Err((kept, error)) =
-                    crate::artifact_install::charge_bodies(&artifact, macro_host)
-                {
-                    warnings.extend(held.into_iter().take(kept));
-                    return Err(DrainError::Unit(source_index, error));
-                }
+                crate::artifact_install::charge_bodies(&artifact, macro_host);
                 warnings.extend(held);
-                sort_warnings(warnings);
+                self.sorted_warnings_end = Some(warnings.len());
+                let mut lazy: Vec<(String, Span, SourceHalf)> = Vec::new();
+                if let Some(bodies) = &artifact.bodies {
+                    for target in &bodies.declarations.lazy_targets {
+                        if !lazy
+                            .iter()
+                            .any(|(existing, _, _)| *existing == target.namespace)
+                        {
+                            let site = &bodies.ir.exprs[target.site.0 as usize];
+                            let (start, end) = site.span;
+                            let half = if site.compile_half {
+                                SourceHalf::CompileTime
+                            } else {
+                                SourceHalf::Runtime
+                            };
+                            lazy.push((
+                                target.namespace.clone(),
+                                start as usize..end as usize,
+                                half,
+                            ));
+                        }
+                    }
+                }
                 let bodies = self.program.exprs.len();
-                crate::artifact_install::install_bodies(
+                if let Err(err) = crate::artifact_install::install_bodies(
                     crate::artifact_install::Target {
                         program: &mut self.program,
                         names: &mut self.globals,
@@ -4492,24 +5194,14 @@ impl NamespaceAnalysis {
                         source_index,
                         warnings,
                     },
-                    &artifact,
+                    &mut artifact,
                     top,
-                )
-                .map_err(DrainError::Install)?;
+                ) {
+                    self.flush_sorted_warnings(warnings);
+                    return Err(DrainError::Install(err));
+                }
                 for range in [exprs, bodies..self.program.exprs.len()] {
                     extend_arities(&self.program, range, &mut self.arities);
-                }
-                let mut lazy: Vec<(String, Span)> = Vec::new();
-                if let Some(bodies) = &artifact.bodies {
-                    for target in &bodies.declarations.lazy_targets {
-                        if !lazy
-                            .iter()
-                            .any(|(existing, _)| *existing == target.namespace)
-                        {
-                            let (start, end) = bodies.ir.exprs[target.site.0 as usize].span;
-                            lazy.push((target.namespace.clone(), start as usize..end as usize));
-                        }
-                    }
                 }
                 return Ok(Some(Merged {
                     source_index,
@@ -4566,20 +5258,26 @@ impl NamespaceAnalysis {
             if let Some(time) = &mut self.deferred_time {
                 crate::compile_stats::add(time, timed);
             }
-            outcome.map_err(|error| DrainError::Unit(drained.source_index, error))?;
+            if let Err((half, error)) = outcome {
+                self.flush_sorted_warnings_up_to(warnings, from);
+                return Err(DrainError::Unit(drained.source_index, half, error));
+            }
         }
         // Its bodies' lazy references, in the order the program has them.
-        let mut lazy: Vec<(String, Span)> = Vec::new();
+        let mut lazy: Vec<(String, Span, SourceHalf)> = Vec::new();
         for unit in &drained.units {
             for target in unit.program.lazy_targets.iter() {
                 let namespace = &unit.program.lazy_namespaces[target.namespace];
                 if target.site.0 >= unit.shared.exprs()
-                    && !lazy.iter().any(|(existing, _)| existing == namespace)
+                    && !lazy.iter().any(|(existing, _, _)| existing == namespace)
                 {
-                    lazy.push((
-                        namespace.clone(),
-                        unit.program.exprs[target.site.0].span.clone(),
-                    ));
+                    let expr = &unit.program.exprs[target.site.0];
+                    let half = if expr.compile_half {
+                        SourceHalf::CompileTime
+                    } else {
+                        SourceHalf::Runtime
+                    };
+                    lazy.push((namespace.clone(), expr.span.clone(), half));
                 }
             }
         }
@@ -4626,9 +5324,11 @@ impl NamespaceAnalysis {
             &drained.checked_array_exprs,
             &mut self.arities,
             warnings,
+            self.initial_warnings,
+            from,
         );
         let own = warnings[from.min(warnings.len())..].to_vec();
-        sort_warnings(warnings);
+        self.sorted_warnings_end = Some(warnings.len());
         Ok(Some(Merged {
             source_index: drained.source_index,
             placeholders,
@@ -4655,7 +5355,7 @@ impl NamespaceAnalysis {
         (base, from): (usize, usize),
         warnings: &mut Vec<AnalysisWarning>,
         kept: &mut Vec<(usize, usize)>,
-    ) -> Result<(), AnalysisError> {
+    ) -> Result<(), (SourceHalf, AnalysisError)> {
         let units = std::mem::take(&mut drained.dispatched);
         let mut pooled = drained.pooled.iter().copied().peekable();
         let mut position = units
@@ -4670,6 +5370,7 @@ impl NamespaceAnalysis {
             unit,
             shared,
             warnings_at,
+            half,
             ..
         } in units
         {
@@ -4678,13 +5379,16 @@ impl NamespaceAnalysis {
             position = position.max(at);
             kept.push((unit, warnings.len().saturating_sub(from)));
             let queued = pooled.next_if_eq(&unit).is_some();
-            let (program, unit_warnings) = match session.analyze_drained(unit, queued) {
+            let (program, unit_warnings, released) = match session.analyze_drained(unit, queued) {
                 Ok(analyzed) => analyzed,
                 Err(message) => {
-                    failure = Some(session.diagnostic(unit).unwrap_or_else(|| AnalysisError {
-                        span: self.program.exprs[placeholder.0].span.clone(),
-                        kind: AnalysisErrorKind::MacroExpansion(message),
-                    }));
+                    failure = Some((
+                        half,
+                        session.diagnostic(unit).unwrap_or_else(|| AnalysisError {
+                            span: self.program.exprs[placeholder.0].span.clone(),
+                            kind: AnalysisErrorKind::MacroExpansion(message),
+                        }),
+                    ));
                     break;
                 }
             };
@@ -4702,7 +5406,7 @@ impl NamespaceAnalysis {
                 program,
                 shared,
             });
-            {
+            if !released {
                 let _traced = crate::compile_trace::enter(
                     crate::compile_trace::Stage::Release,
                     drained.source_index,
@@ -4728,18 +5432,21 @@ impl NamespaceAnalysis {
         warnings: &mut Vec<AnalysisWarning>,
     ) -> Result<(), DrainError> {
         while self.merge_front(macro_host, warnings)?.is_some() {}
+        self.flush_sorted_warnings(warnings);
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn analyze_source(
         &mut self,
         input: &NamespaceInput<'_>,
+        compile_half: Option<CompileHalfInput<'_>>,
         resolution: NamespaceResolution,
         result: bool,
         macro_host: &mut MacroHost,
         options: AnalysisOptions,
         warnings: &mut Vec<AnalysisWarning>,
-    ) -> Result<DrainedNamespace, AnalysisError> {
+    ) -> Result<DrainedNamespace, (SourceHalf, AnalysisError)> {
         let first_lazy = self.program.lazy_targets.len();
         let mut top = NamespaceTop {
             program: std::mem::replace(&mut self.program, empty_program()),
@@ -4751,7 +5458,15 @@ impl NamespaceAnalysis {
             main_isolate: self.main_isolate,
             deferred_time: self.deferred_time.take(),
         };
-        let outcome = top.analyze(input, resolution, result, macro_host, options, warnings);
+        let outcome = top.analyze(
+            input,
+            compile_half,
+            resolution,
+            result,
+            macro_host,
+            options,
+            warnings,
+        );
         // Even a failed pass owns declarations made before its failure. Put
         // those back before reporting the error or draining earlier sources.
         self.program = top.program;
@@ -4783,49 +5498,116 @@ struct NamespaceTop {
 }
 
 impl NamespaceTop {
+    #[allow(clippy::too_many_arguments)]
     fn analyze(
         &mut self,
         input: &NamespaceInput<'_>,
+        compile_half: Option<CompileHalfInput<'_>>,
         resolution: NamespaceResolution,
         result: bool,
         macro_host: &mut MacroHost,
         options: AnalysisOptions,
         warnings: &mut Vec<AnalysisWarning>,
-    ) -> Result<(ExprId, DrainedNamespace), AnalysisError> {
+    ) -> Result<(ExprId, DrainedNamespace), (SourceHalf, AnalysisError)> {
+        let previous_exempt = macro_host.set_budget_exempt(resolution.bundled);
+        let outcome = self.analyze_inner(
+            input,
+            compile_half,
+            resolution,
+            result,
+            macro_host,
+            options,
+            warnings,
+        );
+        macro_host.set_budget_exempt(previous_exempt);
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_inner(
+        &mut self,
+        input: &NamespaceInput<'_>,
+        compile_half: Option<CompileHalfInput<'_>>,
+        mut resolution: NamespaceResolution,
+        result: bool,
+        macro_host: &mut MacroHost,
+        options: AnalysisOptions,
+        warnings: &mut Vec<AnalysisWarning>,
+    ) -> Result<(ExprId, DrainedNamespace), (SourceHalf, AnalysisError)> {
         let source_index = self.source_index;
         let warnings_start = warnings.len();
         // The names its analysis generates, deferred units included, are
         // the same whenever and wherever it runs ([`crate::generated_names`]).
-        let _names = crate::generated_names::enter_namespace(
-            crate::generated_names::namespace_discriminator(input.name, input.source),
-        );
-        // The pass is the next position of the compilation's effect lanes;
-        // a blocker's consumer starts after every earlier unit
-        // (light-cljs-480).
-        let _pass = macro_host
-            .session_handle()
-            .map(|session| session.begin_pass(self.main_isolate, source_index));
+        let discriminator = match &compile_half {
+            None => crate::generated_names::namespace_discriminator(input.name, input.source),
+            Some(cljc) => {
+                let mut combined =
+                    String::with_capacity(cljc.source.len() + 1 + input.source.len());
+                combined.push_str(cljc.source);
+                combined.push('\0');
+                combined.push_str(input.source);
+                crate::generated_names::namespace_discriminator(input.name, &combined)
+            }
+        };
+        let _names = crate::generated_names::enter_namespace(discriminator);
         let top_level = crate::compile_trace::enter(
             crate::compile_trace::Stage::TopLevel,
             source_index,
             Some(&*macro_host),
         );
         let (mut syntax, mut discards) = compiler_syntax(input.source, input.syntax);
-        if resolution.cljc {
-            crate::compiler_reader::select_cljs(input.source, syntax.to_mut(), &mut discards)?;
+        if resolution.reader_conditionals {
+            crate::compiler_reader::select_cljs(input.source, syntax.to_mut(), &mut discards)
+                .map_err(|error| (SourceHalf::Runtime, error))?;
         }
-        let source_roots = syntax.roots.clone();
-        #[cfg(feature = "bbp-macros")]
-        if let Some(session) = macro_host.session_handle() {
-            session
-                .shared()
-                .index_native_core_writes(input.source, &syntax);
-        }
+        let runtime_roots = syntax.roots.clone();
+        let (initial_source, initial_syntax, initial_discards, runtime_stage, two_file) =
+            if let Some(cljc) = compile_half {
+                let (mut cljc_syntax, mut cljc_discards) =
+                    compiler_syntax(cljc.source, cljc.syntax);
+                crate::compiler_reader::select_cljs(
+                    cljc.source,
+                    cljc_syntax.to_mut(),
+                    &mut cljc_discards,
+                )
+                .map_err(|error| (SourceHalf::CompileTime, error))?;
+                let cljc_roots = cljc_syntax.roots.clone();
+                let runtime_source_name = resolution.source_name.clone();
+                let runtime_rc = resolution.reader_conditionals;
+                let runtime_path = runtime_source_name
+                    .clone()
+                    .unwrap_or_else(|| input.name.to_owned());
+                let compile_path = cljc.path.to_owned();
+                resolution.source_name = Some(compile_path.clone());
+                resolution.reader_conditionals = true;
+                let state = TwoFileState::Compile {
+                    compile_path,
+                    compile_source: std::sync::Arc::new(cljc.source.to_owned()),
+                    runtime_path,
+                    bindings: HashMap::new(),
+                };
+                (
+                    cljc.source,
+                    cljc_syntax,
+                    cljc_discards,
+                    Some((
+                        cljc_roots,
+                        syntax,
+                        discards,
+                        runtime_source_name,
+                        runtime_rc,
+                    )),
+                    Some(state),
+                )
+            } else {
+                (input.source, syntax, discards, None, None)
+            };
         let namespace_globals = self.members.of(&self.program.globals, input.name);
+        let listed = self.members.lists(&self.program.namespaces, input.name);
         let mut analyzer = Analyzer {
-            source: input.source,
-            syntax,
-            discards,
+            source: initial_source,
+            syntax: initial_syntax,
+            discards: initial_discards,
             next_discard: 0,
             generated: Vec::new(),
             spellings: Vec::new(),
@@ -4876,29 +5658,24 @@ impl NamespaceTop {
             } else {
                 self.unit_slots
             },
+            two_file,
         };
         analyzer.first_expr = analyzer.program.exprs.len();
         let outcome = namespace_forms(
             &mut analyzer,
             input,
-            &source_roots,
+            &runtime_roots,
+            runtime_stage,
             result,
             &mut self.deferred_time,
             top_level,
+            listed,
         );
         analyzer.withhold_published();
         let top = analyzer.first_expr..analyzer.program.exprs.len();
         let units = analyzer.drained.take().unwrap_or_default();
         let checked_array_exprs = std::mem::take(&mut analyzer.checked_array_exprs);
         let defines_macros = analyzer.defines_macros;
-        if !analyzer
-            .program
-            .namespaces
-            .iter()
-            .any(|ns| ns == input.name)
-        {
-            analyzer.program.namespaces.push(input.name.into());
-        }
         self.program = analyzer.program;
         self.globals = analyzer.globals;
         self.record_layouts = std::mem::take(&mut analyzer.record_layouts);
@@ -4929,7 +5706,7 @@ mod namespace_top_tests {
     fn owned_top_level_state_and_result_cross_threads_without_engine_handles() {
         fn send<T: Send>() {}
         send::<NamespaceTop>();
-        send::<Result<(ExprId, DrainedNamespace), AnalysisError>>();
+        send::<Result<(ExprId, DrainedNamespace), (SourceHalf, AnalysisError)>>();
         let empty = || NamespaceTop {
             program: empty_program(),
             globals: Default::default(),
@@ -4957,6 +5734,7 @@ mod namespace_top_tests {
             let (root, drained) = top
                 .analyze(
                     &input,
+                    None,
                     Default::default(),
                     true,
                     &mut host,
@@ -4998,6 +5776,7 @@ mod namespace_top_tests {
             };
             let result = analysis.analyze(
                 &input,
+                None,
                 Default::default(),
                 true,
                 &mut host,
@@ -5005,7 +5784,7 @@ mod namespace_top_tests {
                 &mut warnings,
             );
             assert_eq!(result.is_err(), fails);
-            if let Err(error) = result {
+            if let Err((_, error)) = result {
                 assert_eq!(
                     error.kind,
                     AnalysisErrorKind::UnresolvedSymbol("missing".into())
@@ -5025,29 +5804,273 @@ mod namespace_top_tests {
         analysis.merge_all(&host, &mut warnings).unwrap();
         assert_eq!(analysis.pending_merges(), 0);
     }
+
+    #[test]
+    fn every_top_level_pass_lists_its_namespace_once_even_when_its_refers_fail() {
+        let mut host = MacroHost::new();
+        let mut analysis = NamespaceAnalysis::new(&mut host);
+        let mut warnings = Vec::new();
+        for (name, source, refers, fails) in [
+            ("first", "(ns first) (def kept 42) kept", vec![], false),
+            (
+                "refers",
+                "(ns refers) 1",
+                vec![("absent".into(), "first".into(), "absent".into())],
+                true,
+            ),
+            ("body", "(ns body) missing", vec![], true),
+            ("last", "(ns last) 2", vec![], false),
+        ] {
+            let syntax = crate::parse(source).unwrap();
+            let input = NamespaceInput {
+                name,
+                source,
+                syntax: &syntax,
+                aliases: &[],
+                requires: &[],
+            };
+            let resolution = NamespaceResolution {
+                refers,
+                ..Default::default()
+            };
+            let result = analysis.analyze(
+                &input,
+                None,
+                resolution,
+                true,
+                &mut host,
+                Default::default(),
+                &mut warnings,
+            );
+            assert_eq!(result.is_err(), fails, "{name}");
+        }
+        assert_eq!(
+            analysis.program.namespaces.to_vec(),
+            ["first", "refers", "body", "last"]
+        );
+    }
+
+    #[test]
+    fn a_snapshot_keeps_its_protocols_while_the_program_adds_more() {
+        let mut program = empty_program();
+        let method = |key: &str, global| ProtocolMethod {
+            key: key.into(),
+            global: GlobalId(global),
+            arities: vec![1],
+            variadic: None,
+        };
+        for index in 0..200 {
+            program
+                .protocols
+                .insert(GlobalId(index), vec![method("-m", index + 1000)]);
+        }
+        let snapshot = program.clone();
+        for index in 200..400 {
+            program
+                .protocols
+                .insert(GlobalId(index), vec![method("-m", index + 1000)]);
+        }
+        program
+            .protocols
+            .insert(GlobalId(0), vec![method("-changed", 7)]);
+        assert_eq!(snapshot.protocols.len(), 200);
+        assert_eq!(snapshot.protocols[&GlobalId(0)], vec![method("-m", 1000)]);
+        assert!(!snapshot.protocols.contains_key(&GlobalId(200)));
+        assert_eq!(program.protocols.len(), 400);
+        assert_eq!(program.protocols[&GlobalId(0)], vec![method("-changed", 7)]);
+        assert_eq!(program.protocols.values().count(), 400);
+    }
+
+    #[test]
+    fn expression_warnings_assignment_targets_and_dedup_scale_linearly() {
+        let options = AnalysisOptions {
+            warning_mode: true,
+            checked_arrays: true,
+            ..AnalysisOptions::default()
+        };
+        let measure = |source: &str| -> (usize, usize) {
+            let syntax = crate::parse(source).unwrap();
+            let input = NamespaceInput {
+                name: "app.main",
+                source,
+                syntax: &syntax,
+                aliases: &[],
+                requires: &[],
+            };
+            let mut host = MacroHost::new();
+            let mut warnings = Vec::new();
+            EXPRESSION_WARNING_SCANS.with(|s| s.set(0));
+            analyze_namespaces_prepared_with_warnings(
+                &[input],
+                &mut host,
+                options,
+                &mut warnings,
+                |_, _| Ok(NamespaceResolution::default()),
+            )
+            .unwrap();
+            let scans = EXPRESSION_WARNING_SCANS.with(|s| s.get());
+            (warnings.len(), scans)
+        };
+
+        // Top-level invalid-array-access deduplication: O(W), not O(W^2).
+        let build_top = |n: usize| {
+            let mut s = String::from("(ns app.main)\n");
+            for i in 0..n {
+                s.push_str(&format!("(aget (js-obj \"k{i}\" 1) \"k{i}\")\n"));
+            }
+            s.push_str("1\n");
+            s
+        };
+        let (w_small, scans_small) = measure(&build_top(200));
+        let (w_large, scans_large) = measure(&build_top(400));
+        assert_eq!(w_small, 200);
+        assert_eq!(w_large, 400);
+        assert!(
+            scans_large <= scans_small * 2 + 64,
+            "top-level invalid-array-access scans grew superlinearly: 200 -> {scans_small}, 400 -> {scans_large}"
+        );
+
+        // Deferred-unit assignment-target scan: O(N), not O(N^2).
+        let build_defns = |n: usize| {
+            let mut s = String::from("(ns app.main)\n");
+            for i in 0..n {
+                s.push_str(&format!(
+                    "(defn f{i} [] (aget (js-obj \"k{i}\" 1) \"k{i}\"))\n"
+                ));
+            }
+            s.push_str("f0\n");
+            s
+        };
+        let (w_small, scans_small) = measure(&build_defns(200));
+        let (w_large, scans_large) = measure(&build_defns(400));
+        assert_eq!(w_small, 200);
+        assert_eq!(w_large, 400);
+        assert!(
+            scans_large <= scans_small * 2 + 64,
+            "deferred-unit invalid-array-access scans grew superlinearly: 200 -> {scans_small}, 400 -> {scans_large}"
+        );
+    }
+
+    #[test]
+    fn multi_namespace_warning_sorting_runs_once_instead_of_per_namespace() {
+        let options = AnalysisOptions {
+            warning_mode: true,
+            ..AnalysisOptions::default()
+        };
+        let measure = |ns_count: usize| -> (Vec<AnalysisWarning>, usize) {
+            let names: Vec<String> = (0..ns_count).map(|i| format!("app.m{i}")).collect();
+            let sources: Vec<String> = (0..ns_count)
+                .map(|i| {
+                    let mut s = format!("(ns app.m{i})\n");
+                    for j in 0..5 {
+                        s.push_str(&format!("(def v{j} missing-{i}-{j})\n"));
+                    }
+                    s
+                })
+                .collect();
+            let syntaxes: Vec<SyntaxTree> =
+                sources.iter().map(|s| crate::parse(s).unwrap()).collect();
+            let inputs: Vec<NamespaceInput<'_>> = (0..ns_count)
+                .map(|i| NamespaceInput {
+                    name: &names[i],
+                    source: &sources[i],
+                    syntax: &syntaxes[i],
+                    aliases: &[],
+                    requires: &[],
+                })
+                .collect();
+            let mut host = MacroHost::new();
+            let mut warnings = Vec::new();
+            WARNING_SORT_ITEMS.with(|items| items.set(0));
+            analyze_namespaces_prepared_with_warnings(
+                &inputs,
+                &mut host,
+                options,
+                &mut warnings,
+                |_, _| Ok(NamespaceResolution::default()),
+            )
+            .unwrap();
+            let sorted_items = WARNING_SORT_ITEMS.with(|items| items.get());
+            (warnings, sorted_items)
+        };
+
+        let (warnings_small, items_small) = measure(30);
+        let (warnings_large, items_large) = measure(60);
+        assert_eq!(warnings_small.len(), 150);
+        assert_eq!(warnings_large.len(), 300);
+        assert_eq!(
+            items_small,
+            warnings_small.len(),
+            "expected a single final sort over {} warnings, got {items_small} sorted items",
+            warnings_small.len()
+        );
+        assert_eq!(
+            items_large,
+            warnings_large.len(),
+            "expected a single final sort over {} warnings, got {items_large} sorted items",
+            warnings_large.len()
+        );
+        // Verify sorted order is preserved across all namespaces and spans.
+        for pair in warnings_large.windows(2) {
+            let key = |w: &AnalysisWarning| (w.source_index, !w.compile_half, w.span.start);
+            assert!(key(&pair[0]) <= key(&pair[1]));
+        }
+    }
 }
 
-#[cfg(all(test, feature = "bbp-macros"))]
-#[path = "analyzer_parallel_probe.rs"]
-mod parallel_probe;
-
-#[cfg(feature = "bbp-macros")]
 #[path = "namespace_publication.rs"]
 pub(crate) mod namespace_publication;
 
+type RuntimeStage<'a> = (
+    Vec<NodeId>,
+    Cow<'a, SyntaxTree>,
+    Vec<NodeId>,
+    Option<String>,
+    bool,
+);
+
 /// A namespace's top-level pass and drain ([`NamespaceAnalysis::analyze`]):
 /// the value of its body, or the error that stopped it.
-fn namespace_forms(
-    analyzer: &mut Analyzer<'_>,
-    input: &NamespaceInput<'_>,
-    source_roots: &[NodeId],
+#[allow(clippy::too_many_arguments)]
+fn namespace_forms<'a>(
+    analyzer: &mut Analyzer<'a>,
+    input: &NamespaceInput<'a>,
+    runtime_roots: &[NodeId],
+    runtime_stage: Option<RuntimeStage<'a>>,
     result: bool,
     deferred_time: &mut Option<std::time::Duration>,
     top_level: crate::compile_trace::Span,
-) -> Result<ExprId, AnalysisError> {
+    listed: bool,
+) -> Result<ExprId, (SourceHalf, AnalysisError)> {
     let source_index = analyzer.source_index;
     {
-        for (local, namespace, original) in &analyzer.resolution.refers.clone() {
+        // The pass owns its namespace from the start, so a pass that fails,
+        // even on its refers below, leaves the namespace in the program, and
+        // nothing after the pass looks through every namespace again.
+        // Definition snapshots include their own namespace, so analyzing each
+        // deferred definition need not insert another copy of its reader data.
+        // Whether the program has it already comes from the coordinator's
+        // index (`listed`), not from reading every namespace before it.
+        debug_assert_eq!(
+            listed,
+            analyzer
+                .program
+                .namespaces
+                .iter()
+                .any(|ns| ns == input.name)
+        );
+        if !listed {
+            analyzer.program.namespaces.push(input.name.into());
+        }
+        let refers = analyzer.resolution.refers.clone();
+        let refer_origins = analyzer.resolution.refer_origins.clone();
+        for (idx, (local, namespace, original)) in refers.iter().enumerate() {
+            let (err_half, err_span) = refer_origins.get(idx).cloned().unwrap_or_else(|| {
+                (
+                    SourceHalf::Runtime,
+                    input.syntax.nodes[input.syntax.roots[0].0].span.clone(),
+                )
+            });
             let runtime = if matches!(namespace.as_str(), "cljs.core" | "clojure.core") {
                 CoreFnId::resolve(original).is_some()
                     || crate::compiler_names::is_definition_macro(namespace, original)
@@ -5060,17 +6083,25 @@ fn namespace_forms(
             let mac = analyzer
                 .macro_host
                 .resolves_macro(input.name, local, true)
-                .map_err(|message| AnalysisError {
-                    kind: AnalysisErrorKind::MacroExpansion(message),
-                    span: input.syntax.nodes[input.syntax.roots[0].0].span.clone(),
+                .map_err(|message| {
+                    (
+                        err_half,
+                        AnalysisError {
+                            kind: AnalysisErrorKind::MacroExpansion(message),
+                            span: err_span.clone(),
+                        },
+                    )
                 })?;
             if !runtime && !mac {
-                return Err(AnalysisError {
-                    kind: AnalysisErrorKind::UnresolvedSymbol(format!(
-                        "{namespace}/{original} (:refer does not name a public Var or macro)"
-                    )),
-                    span: input.syntax.nodes[input.syntax.roots[0].0].span.clone(),
-                });
+                return Err((
+                    err_half,
+                    AnalysisError {
+                        kind: AnalysisErrorKind::UnresolvedSymbol(format!(
+                            "{namespace}/{original} (:refer does not name a public Var or macro)"
+                        )),
+                        span: err_span,
+                    },
+                ));
             }
         }
         let context = if result {
@@ -5078,16 +6109,6 @@ fn namespace_forms(
         } else {
             ExprContext::Discard
         };
-        // Definition snapshots include their own namespace, so analyzing each
-        // deferred definition need not insert another copy of its reader data.
-        if !analyzer
-            .program
-            .namespaces
-            .iter()
-            .any(|ns| ns == input.name)
-        {
-            analyzer.program.namespaces.push(input.name.into());
-        }
         analyzer.program.reader_contexts.insert(
             input.name.into(),
             RuntimeReaderNamespace {
@@ -5098,10 +6119,97 @@ fn namespace_forms(
             }
             .into(),
         );
-        let root = analyzer.body(&source_roots[1..], 0..input.source.len(), context);
-        let root = analyzer.drained_before_failure(root)?;
-        let read = analyzer.read_discards_before(input.source.len());
-        analyzer.drained_before_failure(read)?;
+        let root = if let Some((
+            cljc_roots,
+            runtime_syntax,
+            runtime_discards,
+            runtime_source_name,
+            runtime_rc,
+        )) = runtime_stage
+        {
+            let has_runtime_forms = runtime_roots.len() > 1;
+            let cljc_context = if has_runtime_forms {
+                ExprContext::Discard
+            } else {
+                context
+            };
+            let cljc_len = analyzer.source.len();
+            let cljc_root = analyzer.body(&cljc_roots[1..], 0..cljc_len, cljc_context);
+            let cljc_root = analyzer
+                .drained_before_failure(cljc_root)
+                .map_err(|error| (SourceHalf::CompileTime, error))?;
+            let read = analyzer.read_discards_before(cljc_len);
+            analyzer
+                .drained_before_failure(read)
+                .map_err(|error| (SourceHalf::CompileTime, error))?;
+            analyzer.refresh_reader_macros();
+
+            // Transition analyzer state to the runtime half of the same namespace.
+            if let Some(TwoFileState::Compile {
+                compile_path,
+                compile_source,
+                runtime_path,
+                bindings,
+            }) = analyzer.two_file.take()
+            {
+                analyzer.two_file = Some(TwoFileState::Runtime {
+                    compile_bindings: std::sync::Arc::new(TwoFileCompileBindings {
+                        compile_path,
+                        compile_source,
+                        runtime_path,
+                        bindings,
+                    }),
+                });
+            }
+            analyzer.source = input.source;
+            analyzer.syntax = runtime_syntax;
+            analyzer.discards = runtime_discards;
+            analyzer.next_discard = 0;
+            analyzer.generated.clear();
+            analyzer.spellings.clear();
+            analyzer.numbers.clear();
+            analyzer.macro_source = None;
+            analyzer.reader_view = None;
+            analyzer.resolution.source_name = runtime_source_name;
+            analyzer.resolution.reader_conditionals = runtime_rc;
+
+            if has_runtime_forms {
+                let runtime_root =
+                    analyzer.body(&runtime_roots[1..], 0..input.source.len(), context);
+                let runtime_root = analyzer
+                    .drained_before_failure(runtime_root)
+                    .map_err(|error| (SourceHalf::Runtime, error))?;
+                let read = analyzer.read_discards_before(input.source.len());
+                analyzer
+                    .drained_before_failure(read)
+                    .map_err(|error| (SourceHalf::Runtime, error))?;
+                if cljc_roots.len() > 1 {
+                    analyzer.push(
+                        ExprKind::Do(vec![cljc_root, runtime_root]),
+                        0..input.source.len(),
+                        context,
+                    )
+                } else {
+                    runtime_root
+                }
+            } else {
+                let read = analyzer.read_discards_before(input.source.len());
+                analyzer
+                    .drained_before_failure(read)
+                    .map_err(|error| (SourceHalf::Runtime, error))?;
+                cljc_root
+            }
+        } else {
+            let root = analyzer.body(&runtime_roots[1..], 0..input.source.len(), context);
+            let root = analyzer
+                .drained_before_failure(root)
+                .map_err(|error| (SourceHalf::Runtime, error))?;
+            let read = analyzer.read_discards_before(input.source.len());
+            analyzer
+                .drained_before_failure(read)
+                .map_err(|error| (SourceHalf::Runtime, error))?;
+            root
+        };
         analyzer.refresh_reader_macros();
         analyzer
             .program
@@ -5268,8 +6376,61 @@ impl NamespaceAnalysis {
         Ok(())
     }
 
+    /// Consuming counterpart of [`Self::install`] for freshly decoded cache
+    /// artifacts that already passed [`NamespaceArtifact::validate_with_depth`],
+    /// skipping redundant validation and moving `bodies` without cloning.
+    pub(crate) fn install_validated(
+        &mut self,
+        mut artifact: crate::namespace_artifact::NamespaceArtifact,
+        source: &crate::artifact_install::InstallSource<'_>,
+        macro_host: &mut MacroHost,
+    ) -> Result<(), crate::artifact_install::InstallError> {
+        let mut warnings = Vec::new();
+        let first_expr = self.program.exprs.len();
+        let first_lazy = self.program.lazy_targets.len();
+        let first_unit = macro_host.session_handle().map_or(0, |s| s.next_unit());
+        let source_index = self.roots.len();
+        let root = crate::artifact_install::install_validated(
+            crate::artifact_install::Target {
+                program: &mut self.program,
+                names: &mut self.globals,
+                index: &mut self.install_index,
+                source_index: self.roots.len(),
+                warnings: &mut warnings,
+            },
+            &mut artifact,
+            source,
+            macro_host,
+        )?;
+        // Its bodies' lazy references are read at its drain point.
+        self.last_lazy = self.lazy_namespaces_since(first_lazy);
+        self.roots.push(root);
+        self.requires
+            .push(std::mem::take(&mut artifact.declarations.requires));
+        self.pending.push_back(Pending::Installed {
+            artifact: Box::new(artifact.into_bodies_only()),
+            top: crate::artifact_install::InstalledTop {
+                exprs: first_expr,
+                first_unit,
+            },
+            source_index,
+            exprs: first_expr..self.program.exprs.len(),
+            warnings,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn set_defer_registry(&mut self, defer: bool) {
+        self.install_index.set_defer_registry(defer);
+    }
+
+    pub(crate) fn flush_deferred_registry(&mut self, macro_host: &MacroHost) -> Result<(), String> {
+        self.install_index
+            .flush_deferred_registry(&self.program, macro_host)
+    }
+
     /// Check the lazy targets and close the program. Its root runs every
-    /// source in order. Its value is the value of source `entry`: when
+    /// source in order. Only expression evaluation needs a result. When
     /// sources reached only through lazy references follow the entry, the
     /// entry's last form stores its value in the [`ENTRY_VALUE`] global and
     /// the root returns that global after those sources have run, so they run
@@ -5277,8 +6438,9 @@ impl NamespaceAnalysis {
     pub(crate) fn finish(
         self,
         entry: usize,
+        evaluate: bool,
         macro_host: &MacroHost,
-    ) -> Result<Program, (usize, AnalysisError)> {
+    ) -> Result<Program, (usize, SourceHalf, AnalysisError)> {
         let Self {
             mut program,
             mut roots,
@@ -5296,8 +6458,14 @@ impl NamespaceAnalysis {
             for target in &program.lazy_targets {
                 if let Some(message) = check(&program, &index, target) {
                     let site = &program.exprs[target.site.0];
+                    let half = if site.compile_half {
+                        SourceHalf::CompileTime
+                    } else {
+                        SourceHalf::Runtime
+                    };
                     return Err((
                         site.source_index,
+                        half,
                         AnalysisError {
                             kind: AnalysisErrorKind::LazyTarget(message),
                             span: site.span.clone(),
@@ -5317,7 +6485,7 @@ impl NamespaceAnalysis {
             })
             .collect();
         program.namespace_lazy_only = (0..roots.len()).map(|source| source > entry).collect();
-        if entry + 1 < roots.len() {
+        if evaluate && entry + 1 < roots.len() {
             let value = entry_value(&mut program, roots[entry], entry);
             roots.push(value);
         }
@@ -5330,6 +6498,7 @@ impl NamespaceAnalysis {
             span: 0..0,
             context: ExprContext::Return,
             source_index: 0,
+            compile_half: false,
         });
         Ok(program)
     }
@@ -5402,6 +6571,7 @@ fn entry_value(program: &mut Program, root: ExprId, entry: usize) -> ExprId {
             span,
             context,
             source_index: entry,
+            compile_half: false,
         });
         ExprId(program.exprs.len() - 1)
     };
@@ -5424,6 +6594,7 @@ fn entry_value(program: &mut Program, root: ExprId, entry: usize) -> ExprId {
     program.globals.push(GlobalBinding {
         type_descriptor: false,
         declared: false,
+        unbound: false,
         constant: false,
         boolean_tag: false,
         define: false,
@@ -5629,6 +6800,8 @@ impl Analyzer<'_> {
             &self.checked_array_exprs,
             prior_arities.unwrap_or(&mut local_arities),
             self.warnings,
+            0,
+            0,
         );
         sort_warnings(self.warnings);
     }
@@ -5653,37 +6826,107 @@ impl Analyzer<'_> {
         depth >= self.macro_host.limits.expansion_depth.min(64)
     }
 
+    fn active_half(&self) -> SourceHalf {
+        match &self.two_file {
+            Some(TwoFileState::Compile { .. } | TwoFileState::DeferredCompile { .. }) => {
+                SourceHalf::CompileTime
+            }
+            _ => SourceHalf::Runtime,
+        }
+    }
+
+    /// For a two-file namespace, record a binding defined in the compile-time
+    /// `.cljc` half, or check a binding defined in the runtime half against
+    /// those from the compile-time half. A single-file namespace (`two_file`
+    /// is `None`) returns immediately with no allocation or work.
+    fn record_or_check_two_file_binding(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        kind: crate::macro_host::SourceBindingKind,
+    ) -> Result<(), AnalysisError> {
+        if self.two_file.is_none() {
+            return Ok(());
+        }
+        let span = self
+            .generated
+            .get(node.0)
+            .and_then(Option::as_ref)
+            .map(|form| form.span().bytes())
+            .unwrap_or_else(|| self.syntax.nodes[node.0].span.clone());
+        if let Some(TwoFileState::Compile { bindings, .. }) = &mut self.two_file {
+            // Preserve the first definition's span in the compile-time half.
+            // A same-half phase conflict (Var <-> macro) is still reported by
+            // `macro_host.register_source_binding`.
+            if !bindings
+                .get(name)
+                .is_some_and(|(prev_kind, _)| *prev_kind != kind)
+            {
+                bindings.entry(name.to_owned()).or_insert((kind, span));
+            }
+            return Ok(());
+        }
+        let conflict = if let Some(TwoFileState::Runtime { compile_bindings }) = &self.two_file {
+            compile_bindings
+                .bindings
+                .get(name)
+                .map(|(prev_kind, prev_span)| {
+                    let (l1, c1) = crate::LineIndex::new(&compile_bindings.compile_source)
+                        .line_column(prev_span.start)
+                        .unwrap_or((1, 1));
+                    (
+                        *prev_kind,
+                        compile_bindings.compile_path.clone(),
+                        l1,
+                        c1,
+                        compile_bindings.runtime_path.clone(),
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some((prev_kind, compile_path, l1, c1, runtime_path)) = conflict {
+            let (l2, c2) = self
+                .generated
+                .get(node.0)
+                .and_then(Option::as_ref)
+                .and_then(|form| {
+                    let s = form.span();
+                    s.source().line_column(s.bytes().start)
+                })
+                .or_else(|| self.source_line_column(span.start))
+                .unwrap_or((1, 1));
+            let kind = if prev_kind == kind {
+                AnalysisErrorKind::DuplicateDefinition(format!(
+                    "{}/{name} is defined in both halves: at {compile_path}:{l1}:{c1} and at {runtime_path}:{l2}:{c2}",
+                    self.namespace
+                ))
+            } else {
+                AnalysisErrorKind::MacroExpansion(format!(
+                    "binding {}/{name} cannot change between an ordinary Var and a compile-time macro; use distinct names for the two phases (at {compile_path}:{l1}:{c1} and at {runtime_path}:{l2}:{c2})",
+                    self.namespace
+                ))
+            };
+            return Err(AnalysisError { kind, span });
+        }
+        Ok(())
+    }
+
     fn warn(&mut self, node: NodeId, kind: &'static str, message: String) {
         self.warnings.push(AnalysisWarning {
             kind,
             message,
             span: self.syntax.nodes[node.0].span.clone(),
             source_index: self.source_index,
+            file: None,
+            line_column: None,
+            compile_half: self.active_half() == SourceHalf::CompileTime,
         });
     }
     fn push(&mut self, kind: ExprKind, span: Span, context: ExprContext) -> ExprId {
         // A macro may construct mutation operators and core names without
         // spelling either in source. Publish each resolved write as it is
         // analyzed, before later factories lose access to this unit's IR.
-        #[cfg(feature = "bbp-macros")]
-        if matches!(kind, ExprKind::SetGlobal { .. } | ExprKind::Binding { .. }) {
-            let session = self.macro_host.session_handle();
-            let catalog = self.macro_host.engine.catalog.as_ref();
-            let shared = session.as_ref().map(|session| session.shared()).or(catalog);
-            if let Some(shared) = shared {
-                match &kind {
-                    ExprKind::SetGlobal { target, .. } => {
-                        shared.index_native_core_target(&self.program, *target);
-                    }
-                    ExprKind::Binding { bindings, .. } => {
-                        for &(target, _) in bindings {
-                            shared.index_native_core_target(&self.program, target);
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
-        }
         let id = ExprId(self.program.exprs.len());
         if !self.unchecked_arrays
             && (self.options.checked_arrays || self.options.array_checks != CheckedArrays::Off)
@@ -5696,6 +6939,7 @@ impl Analyzer<'_> {
             span,
             context,
             source_index: self.source_index,
+            compile_half: self.active_half() == SourceHalf::CompileTime,
         });
         id
     }
@@ -5934,7 +7178,17 @@ impl Analyzer<'_> {
                     .copied()
                     .flatten()
                     .unwrap_or_else(|| number(self.spelling(id), *kind))
-                    .ok_or_else(|| self.error(id, AnalysisErrorKind::NumberOutOfRange))?;
+                    .ok_or_else(|| {
+                        let literal = self.spelling(id);
+                        let message = if *kind == NumberKind::Ratio {
+                            format!(
+                                "non-integral ratio literal {literal} is not a valid ClojureScript constant"
+                            )
+                        } else {
+                            format!("number literal {literal} is not a valid ClojureScript constant")
+                        };
+                        self.error(id, AnalysisErrorKind::NumberOutOfRange(message))
+                    })?;
                 ExprKind::Number(value)
             }
             NodeKind::Character(value) => {
@@ -6051,6 +7305,7 @@ impl Analyzer<'_> {
                     NodeKind::Tagged { .. } => "tagged literals",
                     NodeKind::Conditional { .. } => "reader conditionals",
                     NodeKind::NamespacedMap { .. } => "namespaced maps",
+                    NodeKind::ReadEval { .. } => "reader evaluation",
                     NodeKind::Argument { .. } => "anonymous reader function arguments",
                     _ => unreachable!(),
                 };
@@ -6306,7 +7561,7 @@ impl Analyzer<'_> {
             "resolve" => self.resolve_form(id, args, context).map(Some),
             "require-macros" | "use-macros" => {
                 Err(self.error(operator, AnalysisErrorKind::Unsupported(
-                    "legacy macro imports are retired; import macros and functions with ordinary :require from .cljs/.cljc sources".into(),
+                    "legacy macro imports are retired; import macros and functions with ordinary :require from .lcljs/.cljs/.cljc sources".into(),
                 )))
             }
             "require" => {
@@ -6415,6 +7670,22 @@ impl Analyzer<'_> {
         let form = self
             .compiler_read_form(id)
             .map_err(|e| self.error(id, AnalysisErrorKind::MacroExpansion(e.to_string())))?;
+        if self.two_file.is_some()
+            && let Some(name_form) = form.children().get(1)
+            && let DatumView::Symbol(sym) = name_form.data().inspect()
+            && sym.namespace().is_none()
+        {
+            let macro_name = String::from_utf16_lossy(sym.name());
+            let name_node = match &self.syntax.nodes[id.0].kind {
+                NodeKind::Collection { children, .. } => children.get(1).copied().unwrap_or(id),
+                _ => id,
+            };
+            self.record_or_check_two_file_binding(
+                name_node,
+                &macro_name,
+                crate::macro_host::SourceBindingKind::Macro,
+            )?;
+        }
         if self.macro_host.tables.bootstrap_seed {
             let lowered = crate::compiler_bootstrap::lower_declaration(&form)
                 .map_err(|e| self.error(id, AnalysisErrorKind::MacroExpansion(e)))?
@@ -6448,7 +7719,8 @@ impl Analyzer<'_> {
             self.macro_depth -= 1;
             return result.map_err(|error| AnalysisError {
                 kind: match error.kind {
-                    AnalysisErrorKind::MacroExpansion(_) => error.kind,
+                    AnalysisErrorKind::MacroExpansion(_)
+                    | AnalysisErrorKind::DuplicateDefinition(_) => error.kind,
                     _ => AnalysisErrorKind::MacroExpansion(format!(
                         "generated by {}: {}",
                         self.spelling(operator),
@@ -6824,9 +8096,16 @@ impl Analyzer<'_> {
                     }
                 }
             {
+                // As upstream's analyzer, a symbol marked
+                // :cljs.analyzer/no-resolve is not checked: it reads its
+                // JavaScript path, which macros guard with `exists?`.
+                if self.metadata_is(id, "cljs.analyzer/no-resolve", "true") {
+                    return self.resolve(id, &format!("js/{namespace}.{symbol}"));
+                }
                 if self.options.warning_mode {
                     let namespace = namespace.to_owned();
-                    self.warn(id, "undeclared-ns", format!("No such namespace: {namespace}, could not locate {}.cljs, {}.cljc, or JavaScript source providing \"{namespace}\"", namespace.replace('.', "/").replace('-', "_"), namespace.replace('.', "/").replace('-', "_")));
+                    let path = namespace.replace('.', "/").replace('-', "_");
+                    self.warn(id, "undeclared-ns", format!("No such namespace: {namespace}, could not locate {path}.lcljs, {path}.cljs, {path}.cljc, or JavaScript source providing \"{namespace}\""));
                     self.warn(
                         id,
                         "undeclared-var",
@@ -6923,7 +8202,7 @@ impl Analyzer<'_> {
             "undeclared-var",
             format!("Use of undeclared Var {namespace}/{symbol}"),
         );
-        if self.options.warning_mode || self.type_fields.is_some() {
+        if self.options.warning_mode {
             let global = self.reserve_global(&namespace, &symbol, id);
             Ok(ExprKind::Global(global))
         } else {
@@ -7755,8 +9034,7 @@ impl Analyzer<'_> {
                     "defmethod",
                     &datum,
                     self.namespace,
-                    self.macro_host.limits.generated_nodes,
-                    self.macro_host.core_routing(),
+                    self.macro_host.conversion_node_limit(),
                 )
                 .is_some_and(|expanded| {
                     self.macro_free_datum(&expanded, 1, true)
@@ -7861,8 +9139,7 @@ impl Analyzer<'_> {
                                 &core,
                                 datum,
                                 self.namespace,
-                                self.macro_host.limits.generated_nodes,
-                                self.macro_host.core_routing(),
+                                self.macro_host.conversion_node_limit(),
                             )
                             .is_some_and(|expanded| {
                                 self.macro_free_datum(&expanded, depth + 1, true)
@@ -8128,7 +9405,7 @@ impl Analyzer<'_> {
                     SymbolUse::Ineligible
                 } else if matches!(name.as_str(), "let" | "loop" | "fn" | "letfn") {
                     SymbolUse::Free
-                } else if crate::native_core_macros::native(&name, self.macro_host.core_routing()) {
+                } else if crate::native_core_macros::native(&name) {
                     // A name the namespace shadows is no core macro to
                     // analysis (`Analyzer::expand_macro`): nothing to judge
                     // by expanding it.
@@ -8189,6 +9466,30 @@ impl Analyzer<'_> {
                 .session_handle()
                 .map_or(0, |s| s.extension_frontier()),
             names: crate::generated_names::child(),
+            two_file: self.two_file.as_ref().map(|state| match state {
+                TwoFileState::Compile {
+                    compile_path,
+                    runtime_path,
+                    ..
+                }
+                | TwoFileState::DeferredCompile {
+                    compile_path,
+                    runtime_path,
+                } => std::sync::Arc::new(TwoFileDeferred {
+                    in_compile_half: true,
+                    compile_path: compile_path.clone(),
+                    runtime_path: runtime_path.clone(),
+                    compile_bindings: None,
+                }),
+                TwoFileState::Runtime { compile_bindings } => {
+                    std::sync::Arc::new(TwoFileDeferred {
+                        in_compile_half: false,
+                        compile_path: compile_bindings.compile_path.clone(),
+                        runtime_path: compile_bindings.runtime_path.clone(),
+                        compile_bindings: Some(compile_bindings.clone()),
+                    })
+                }
+            }),
         };
         (snapshot, shared)
     }
@@ -8278,24 +9579,26 @@ impl Analyzer<'_> {
             return;
         };
         let units = std::mem::take(&mut self.deferred);
-        // Each unit's lane position follows the pass (light-cljs-480); a
-        // blocker's consumer's units wait for their lanes.
-        session.hold_units(units.iter().map(|d| d.unit), self.unit_slots.get() == 1);
+        if session.is_local_overlay() {
+            // Parallel top-level pass (Stage C): keep deferred units unanalyzed
+            // until canonical publication assigns their canonical unit IDs and
+            // submits them to the shared unit pool.
+            self.dispatched = Some((units, Vec::new()));
+            return;
+        }
+        let pooled_pairs =
+            session.hold_and_poolable(units.iter().map(|d| d.unit), self.unit_slots.get() > 1);
         let charged = (
             self.macro_host.engine.expansions.get(),
             self.macro_host.engine.generated_nodes.get(),
         );
-        let pooled = if self.unit_slots.get() > 1 {
-            session.poolable(units.iter().map(|d| d.unit))
-        } else {
-            Vec::new()
-        };
-        let pooled = if !pooled.is_empty() && session.submit_units(pooled.clone(), charged) {
-            pooled
-        } else {
-            session.note_charged(charged);
-            Vec::new()
-        };
+        let pooled =
+            if !pooled_pairs.is_empty() && session.submit_units(pooled_pairs.clone(), charged) {
+                pooled_pairs.into_iter().map(|(id, _)| id).collect()
+            } else {
+                session.note_charged(charged);
+                Vec::new()
+            };
         // The coordinator's engine starts here if one of the units may
         // enter one and nothing has started it, at every `--jobs` value: a
         // unit analyzed here would start it inside its analysis, and a
@@ -8317,39 +9620,107 @@ impl Analyzer<'_> {
     }
 
     fn drain_deferred_keeping(&mut self, keep_later: bool) -> Result<(), AnalysisError> {
-        if self.registers_ahead {
+        if self.registers_ahead || self.deferred.is_empty() {
             return Ok(());
         }
         let Some(session) = self.macro_host.session_handle() else {
             return Ok(());
         };
         let units = std::mem::take(&mut self.deferred);
-        session.schedule_units(
-            &units.iter().map(|d| d.unit).collect::<Vec<_>>(),
-            self.unit_slots.get() == 1,
-        );
+        if session.is_local_overlay() {
+            return self.drain_local_units(&session, units, keep_later);
+        }
         // With `--jobs N`, the build pool analyzes the units given to it,
         // one batch in unit order, while this thread drains every unit in
         // order, as with one slot, waiting for those
         // (docs/compiler-concurrency.md, "As built (light-cljs-339)").
-        let pooled = if self.unit_slots.get() > 1 {
+        // Do not submit a 1-unit batch: `drain_units` immediately blocks
+        // waiting for it, turning per-form `warning_mode` drains into
+        // sequential cross-thread ping-pongs with zero parallelism.
+        let pooled_pairs = if self.unit_slots.get() > 1 && units.len() > 1 {
             session.poolable(units.iter().map(|d| d.unit))
         } else {
             Vec::new()
         };
-        let pooled = if !pooled.is_empty()
-            && session.submit_units(
-                pooled.clone(),
-                (
-                    self.macro_host.engine.expansions.get(),
-                    self.macro_host.engine.generated_nodes.get(),
-                ),
-            ) {
-            pooled
-        } else {
-            Vec::new()
-        };
+        let charged = (
+            self.macro_host.engine.expansions.get(),
+            self.macro_host.engine.generated_nodes.get(),
+        );
+        let pooled: Vec<usize> =
+            if !pooled_pairs.is_empty() && session.submit_units(pooled_pairs.clone(), charged) {
+                pooled_pairs.into_iter().map(|(id, _)| id).collect()
+            } else {
+                session.note_charged(charged);
+                Vec::new()
+            };
         self.drain_units(&session, units, keep_later, &pooled)
+    }
+
+    /// Drain local overlay units inline on a parallel namespace worker
+    /// (`warning_mode` form-by-form draining).
+    fn drain_local_units(
+        &mut self,
+        session: &crate::compilation_session::CompilationSession,
+        units: Vec<DeferredUnit>,
+        keep_later: bool,
+    ) -> Result<(), AnalysisError> {
+        let mut position = units
+            .first()
+            .and_then(|d| d.warnings_at)
+            .unwrap_or(usize::MAX)
+            .min(self.warnings.len());
+        let mut later = self.warnings.split_off(position).into_iter();
+        let mut failure = None;
+        for DeferredUnit {
+            placeholder,
+            unit,
+            shared,
+            warnings_at,
+            ..
+        } in units
+        {
+            let at = warnings_at.unwrap_or(usize::MAX);
+            self.warnings
+                .extend(later.by_ref().take(at.saturating_sub(position)));
+            position = position.max(at);
+            let (program, warnings) =
+                match session.analyze_local(unit, self.engine, &self.macro_host.engine) {
+                    Ok(analyzed) => analyzed,
+                    Err(message) => {
+                        failure =
+                            Some(
+                                session
+                                    .local_diagnostic(unit)
+                                    .unwrap_or_else(|| AnalysisError {
+                                        span: self.program.exprs[placeholder.0].span.clone(),
+                                        kind: AnalysisErrorKind::MacroExpansion(message),
+                                    }),
+                            );
+                        break;
+                    }
+                };
+            let drained = DrainedUnit {
+                placeholder,
+                unit,
+                program,
+                shared,
+            };
+            if let Some(drained_units) = &mut self.drained {
+                publish_globals(
+                    &mut self.program,
+                    &mut self.globals,
+                    &drained.program,
+                    &drained.shared,
+                    Some(&mut self.withheld),
+                );
+                drained_units.push(drained);
+            }
+            self.warnings.extend(warnings);
+        }
+        if failure.is_none() || keep_later {
+            self.warnings.extend(later);
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     /// Append `units` in order, analyzing each unless another thread has
@@ -8497,6 +9868,17 @@ impl Analyzer<'_> {
         context: ExprContext,
         once: bool,
     ) -> Result<ExprId, AnalysisError> {
+        self.definition_inner(id, args, context, once, false)
+    }
+
+    fn definition_inner(
+        &mut self,
+        id: NodeId,
+        args: &[NodeId],
+        context: ExprContext,
+        once: bool,
+        declared_only: bool,
+    ) -> Result<ExprId, AnalysisError> {
         if !(1..=3).contains(&args.len())
             || (once && args.len() != 2)
             || (args.len() == 3
@@ -8528,7 +9910,6 @@ impl Analyzer<'_> {
             }
             raw.to_owned()
         };
-        let key = (self.namespace.to_owned(), name.clone());
         if name.len() > 1
             && name.starts_with('*')
             && name.ends_with('*')
@@ -8536,35 +9917,7 @@ impl Analyzer<'_> {
         {
             self.warn(args[0], "non-dynamic-earmuffed-var", format!("{name} not declared dynamic and thus is not dynamically rebindable, but its name suggests otherwise. Please either indicate ^:dynamic {name} or change the name"));
         }
-        let global = if let Some(&global) = self.globals.get(&key) {
-            if self.program.globals[global.0].constant {
-                return Err(self.error(
-                    args[0],
-                    AnalysisErrorKind::InvalidForm("Can't redefine a constant"),
-                ));
-            }
-            global
-        } else {
-            let global = GlobalId(self.program.globals.len());
-            self.program.globals.push(GlobalBinding {
-                type_descriptor: false,
-                declared: true,
-                constant: false,
-                boolean_tag: false,
-                define: false,
-                metadata: None,
-                namespace: self.namespace.into(),
-                name,
-                span: self.syntax.nodes[args[0].0].span.clone(),
-                source_index: self.source_index,
-            });
-            self.globals.insert(key, global);
-            global
-        };
-        if !self.withheld.is_empty() {
-            self.withheld.remove(&global);
-        }
-        self.program.globals[global.0].declared = true;
+        let global = self.bind_declared_global(name, args[0], true)?;
         self.program.globals[global.0].constant = self.metadata_is(args[0], "const", "true");
         self.program.globals[global.0].boolean_tag = self.metadata_is(args[0], "tag", "boolean");
         let test_form = self.metadata_entry(args[0], "test");
@@ -8626,11 +9979,29 @@ impl Analyzer<'_> {
             }
         }
         self.program.globals[global.0].metadata = Some(metadata);
+        // A `def` without a value assigns nothing, so it keeps what the
+        // Var's last definition with one bound.
+        let function = match args.get(if args.len() == 3 { 2 } else { 1 }) {
+            Some(&init) => self.function_literal(init),
+            None => self.macro_host.runtime_function(&format!(
+                "{}/{}",
+                self.namespace, self.program.globals[global.0].name
+            )),
+        };
+        if !declared_only {
+            let def_name = self.program.globals[global.0].name.clone();
+            self.record_or_check_two_file_binding(
+                args[0],
+                &def_name,
+                crate::macro_host::SourceBindingKind::Value,
+            )?;
+        }
         self.macro_host
             .register_runtime_var(
                 self.namespace,
                 &self.program.globals[global.0].name,
                 self.metadata_is(args[0], "private", "true"),
+                function,
             )
             .map_err(|e| self.error(args[0], AnalysisErrorKind::MacroExpansion(e)))?;
         // Registration precedes initializer/test analysis, so both see the live global.
@@ -8676,8 +10047,13 @@ impl Analyzer<'_> {
             let macro_free = self.unit_slots.get() > 1 && judged;
             let (mut snapshot, shared) = self.definition_snapshot();
             snapshot.definition_test = test_form.clone();
+            // The build pool takes macro-free units, and with engines of its
+            // own every unit but a `:test` one; a namespace kept on the main
+            // isolate has one slot here.
+            let pooled =
+                self.unit_slots.get() > 1 && session.pools(macro_free, test_form.is_some());
             let unit = session
-                .register(
+                .register_with_flags(
                     format!("{}/{}", self.namespace, self.program.globals[global.0].name),
                     form,
                     snapshot,
@@ -8690,31 +10066,25 @@ impl Analyzer<'_> {
                         let loc = crate::compiler_data::DiagnosticLocation::from_span(&form.span());
                         format!("{}:{}:{}", loc.source, loc.line, loc.column)
                     },
+                    macro_free,
+                    pooled,
                 )
                 .map_err(|e| self.error(id, AnalysisErrorKind::MacroExpansion(e)))?;
-            // The build pool takes macro-free units, and with engines of its
-            // own every unit but a `:test` one; a namespace kept on the main
-            // isolate has one slot here.
-            let pooled =
-                self.unit_slots.get() > 1 && session.pools(macro_free, test_form.is_some());
             Ok(unit.map(|unit| {
-                if macro_free {
-                    session.set_macro_free(unit);
-                }
-                if pooled {
-                    session.set_pooled(unit);
-                }
                 let placeholder = self.push(
                     ExprKind::Nil,
                     self.syntax.nodes[initializer.unwrap().0].span.clone(),
                     ExprContext::Value,
                 );
+                let half = self.active_half();
                 self.deferred.push(DeferredUnit {
                     placeholder,
                     unit,
                     shared,
                     warnings_at: None,
                     may_enter_engine: !judged,
+                    macro_free,
+                    half,
                 });
                 placeholder
             }))
@@ -8836,7 +10206,7 @@ impl Analyzer<'_> {
                 .get(&key)
                 .is_some_and(|g| self.program.globals[g.0].metadata.is_some())
             {
-                self.definition(id, &[name], ExprContext::Discard, false)?;
+                self.definition_inner(id, &[name], ExprContext::Discard, false, true)?;
                 let global = self.globals[&key];
                 let marker = self.data_source(":declared")?;
                 let yes = self.data_source("true")?;
@@ -8933,7 +10303,7 @@ impl Analyzer<'_> {
                     for _ in 0..2 {
                         if namespace != self.namespace && !self.required(&namespace) {
                             let path = namespace.replace('.', "/").replace('-', "_");
-                            self.warn(args[0], "undeclared-ns", format!("No such namespace: {namespace}, could not locate {path}.cljs, {path}.cljc, or JavaScript source providing \"{namespace}\""));
+                            self.warn(args[0], "undeclared-ns", format!("No such namespace: {namespace}, could not locate {path}.lcljs, {path}.cljs, {path}.cljc, or JavaScript source providing \"{namespace}\""));
                         }
                         if !self
                             .globals
@@ -9042,7 +10412,7 @@ impl Analyzer<'_> {
         {
             return self.var_form(id, &[symbol], context);
         }
-        let resolved = self.existence_target(symbol)?;
+        let resolved = self.resolve_target(symbol)?;
         let value = if let ExprKind::Local(local) = resolved {
             let (line, column) = self
                 .source_line_column(self.program.locals[local.0].span.start)
@@ -9117,50 +10487,58 @@ impl Analyzer<'_> {
         ))
     }
 
+    /// Target of `(resolve 'sym)`: probes for a local or Var without falling
+    /// back to a host `JsGlobal` under `warning_mode`, and inherits
+    /// `existence_target`'s suppression of `undeclared-ns`, `undeclared-var`,
+    /// and `private-var-access` warnings (matching upstream `resolve` and Var
+    /// literals `#'ns/private`), while preserving non-probe warnings such as
+    /// `js-shadowed-by-local`.
+    fn resolve_target(&mut self, node: NodeId) -> Result<ExprKind, AnalysisError> {
+        let saved_warning_mode = self.options.warning_mode;
+        self.options.warning_mode = false;
+        let resolved = self.existence_target(node);
+        self.options.warning_mode = saved_warning_mode;
+        resolved
+    }
+
+    /// Target of `(exists? sym)` (and `(resolve 'sym)` with `warning_mode`
+    /// temporarily disabled): resolves `node` or reserves an undeclared global,
+    /// suppressing `undeclared-ns`, `undeclared-var`, and `private-var-access`
+    /// probe warnings (matching upstream `exists?`, `resolve`, and Var literals
+    /// `#'ns/private`) while preserving non-probe warnings such as
+    /// `js-shadowed-by-local`. Under `warning_mode`, `exists?` retains its
+    /// host-global fallback for unloaded namespaces.
     fn existence_target(&mut self, node: NodeId) -> Result<ExprKind, AnalysisError> {
         let name = self.spelling(node).to_owned();
-        match self.resolve(node, &name) {
+        let warnings_len = self.warnings.len();
+        let resolved = match self.resolve(node, &name) {
             Ok(value) => Ok(value),
             Err(AnalysisError {
                 kind: AnalysisErrorKind::UnresolvedSymbol(_),
                 ..
             }) => {
                 let (namespace, name) = if let Some((ns, name)) = name.split_once('/') {
-                    (
-                        self.aliases
-                            .iter()
-                            .find(|(a, _)| a == ns)
-                            .map(|(_, ns)| ns.as_str())
-                            .unwrap_or(ns),
-                        name,
-                    )
+                    (self.alias_target(ns), name.to_owned())
                 } else {
-                    (self.namespace, name.as_str())
+                    (self.namespace.to_owned(), name)
                 };
-                let key = (namespace.to_owned(), name.to_owned());
-                let global = if let Some(&global) = self.globals.get(&key) {
-                    global
-                } else {
-                    let g = GlobalId(self.program.globals.len());
-                    self.program.globals.push(GlobalBinding {
-                        type_descriptor: false,
-                        declared: false,
-                        constant: false,
-                        boolean_tag: false,
-                        define: false,
-                        metadata: None,
-                        namespace: namespace.into(),
-                        name: name.into(),
-                        span: self.syntax.nodes[node.0].span.clone(),
-                        source_index: self.source_index,
-                    });
-                    self.globals.insert(key, g);
-                    g
-                };
+                let global = self.reserve_global(&namespace, &name, node);
                 Ok(ExprKind::Global(global))
             }
             Err(error) => Err(error),
+        };
+        let mut kept = warnings_len;
+        for i in warnings_len..self.warnings.len() {
+            if !matches!(
+                self.warnings[i].kind,
+                "undeclared-ns" | "undeclared-var" | "private-var-access"
+            ) {
+                self.warnings.swap(kept, i);
+                kept += 1;
+            }
         }
+        self.warnings.truncate(kept);
+        resolved
     }
 
     fn exists_form(
@@ -9301,14 +10679,15 @@ impl Analyzer<'_> {
     /// The global `namespace/name`, reserved by name as an existence probe
     /// reserves one when nothing has defined it yet.
     fn reserve_global(&mut self, namespace: &str, name: &str, node: NodeId) -> GlobalId {
-        let key = (namespace.to_owned(), name.to_owned());
-        if let Some(&global) = self.globals.get(&key) {
+        if let Some(&global) = self.globals.get_str(namespace, name) {
             return global;
         }
+        let key = (namespace.to_owned(), name.to_owned());
         let global = GlobalId(self.program.globals.len());
         self.program.globals.push(GlobalBinding {
             type_descriptor: false,
             declared: false,
+            unbound: false,
             constant: false,
             boolean_tag: false,
             define: false,
@@ -9517,27 +10896,73 @@ impl Analyzer<'_> {
         result
     }
 
-    fn declare_global(&mut self, node: NodeId) -> Result<GlobalId, AnalysisError> {
-        let name = self.binding_name(node)?.to_owned();
-        self.macro_host
-            .register_runtime_var(
-                self.namespace,
-                &name,
-                self.metadata_is(node, "private", "true"),
-            )
-            .map_err(|e| self.error(node, AnalysisErrorKind::MacroExpansion(e)))?;
-        let key = (self.namespace.to_owned(), name.clone());
-        if let Some(&global) = self.globals.get(&key) {
+    /// Whether `node` is a function literal, as upstream's analyzer marks a
+    /// `def` of one `:fn-var`: a `fn*` form or a call of the core `fn`
+    /// macro, which `defn` expands to.
+    fn function_literal(&self, node: NodeId) -> bool {
+        let NodeKind::Collection {
+            kind: CollectionKind::List,
+            children,
+        } = &self.syntax.nodes[node.0].kind
+        else {
+            return false;
+        };
+        let Some(&head) = children.first() else {
+            return false;
+        };
+        if !matches!(self.syntax.nodes[head.0].kind, NodeKind::Symbol) {
+            return false;
+        }
+        match self.spelling(head) {
+            "fn*" | "cljs.core/fn" | "clojure.core/fn" => true,
+            "fn" => {
+                self.lookup("fn").is_none()
+                    && !self.macro_host.has_source_value(self.namespace, "fn")
+                    && !self.resolution.excludes.iter().any(|name| name == "fn")
+                    && !self
+                        .resolution
+                        .refers
+                        .iter()
+                        .any(|(local, _, _)| local == "fn")
+            }
+            _ => false,
+        }
+    }
+
+    /// Bind `self.namespace/name` as a declared global, promoting any existing
+    /// reservation (from `exists?`, `resolve`, `loadable`, or warning mode) or
+    /// reload-unbound entry so later references resolve to it.
+    fn bind_declared_global(
+        &mut self,
+        name: String,
+        node: NodeId,
+        reject_constant: bool,
+    ) -> Result<GlobalId, AnalysisError> {
+        if let Some(&global) = self.globals.get_str(self.namespace, &name) {
+            if reject_constant && self.program.globals[global.0].constant {
+                return Err(self.error(
+                    node,
+                    AnalysisErrorKind::InvalidForm("Can't redefine a constant"),
+                ));
+            }
             if !self.withheld.is_empty() {
                 self.withheld.remove(&global);
             }
-            self.program.globals[global.0].declared = true;
+            let binding = &mut self.program.globals[global.0];
+            let was_unbound = binding.unbound;
+            binding.declared = true;
+            binding.unbound = false;
+            if was_unbound {
+                self.rebind_namespace_global(global);
+            }
             return Ok(global);
         }
         let global = GlobalId(self.program.globals.len());
+        let key = (self.namespace.to_owned(), name.clone());
         self.program.globals.push(GlobalBinding {
             type_descriptor: false,
             declared: true,
+            unbound: false,
             constant: false,
             boolean_tag: false,
             define: false,
@@ -9549,6 +10974,26 @@ impl Analyzer<'_> {
         });
         self.globals.insert(key, global);
         Ok(global)
+    }
+
+    /// Declare the global `node` names; `function` says whether its value
+    /// is a function, as a protocol method's is.
+    fn declare_global(&mut self, node: NodeId, function: bool) -> Result<GlobalId, AnalysisError> {
+        let name = self.binding_name(node)?.to_owned();
+        self.record_or_check_two_file_binding(
+            node,
+            &name,
+            crate::macro_host::SourceBindingKind::Value,
+        )?;
+        self.macro_host
+            .register_runtime_var(
+                self.namespace,
+                &name,
+                self.metadata_is(node, "private", "true"),
+                function,
+            )
+            .map_err(|e| self.error(node, AnalysisErrorKind::MacroExpansion(e)))?;
+        self.bind_declared_global(name, node, false)
     }
 
     fn protocol_predicate_form(
@@ -9744,6 +11189,9 @@ impl Analyzer<'_> {
             return Ok(expr);
         };
         let mut products = Vec::new();
+        // The products whose values are functions: protocol methods and
+        // type factories.
+        let mut functions = Vec::new();
         let mut once = false;
         let mut extensions = Vec::new();
         let mut work = vec![expr];
@@ -9786,11 +11234,14 @@ impl Analyzer<'_> {
                 } => {
                     products.push(*global);
                     products.extend(methods.iter().map(|m| m.global));
+                    functions.extend(methods.iter().map(|m| m.global));
                 }
                 ExprKind::DefType { global, layout, .. } => {
                     products.push(*global);
                     products.extend(layout.constructor);
                     products.extend(layout.map_constructor);
+                    functions.extend(layout.constructor);
+                    functions.extend(layout.map_constructor);
                     if self.options.warning_mode {
                         self.record_fields.insert(*global, layout.fields.len());
                     }
@@ -9844,9 +11295,21 @@ impl Analyzer<'_> {
             }
         }
         for g in &products {
-            let b = &self.program.globals[g.0];
+            let (ns, name) = {
+                let b = &self.program.globals[g.0];
+                (b.namespace.clone(), b.name.clone())
+            };
+            if ns == self.namespace {
+                self.record_or_check_two_file_binding(
+                    id,
+                    &name,
+                    crate::macro_host::SourceBindingKind::Value,
+                )?;
+            }
+            let function =
+                functions.contains(g) || self.macro_host.runtime_function(&format!("{ns}/{name}"));
             self.macro_host
-                .register_runtime_var(&b.namespace, &b.name, false)
+                .register_runtime_var(&ns, &name, false, function)
                 .map_err(|e| self.error(id, AnalysisErrorKind::MacroExpansion(e)))?;
         }
         let form = self
@@ -9857,9 +11320,10 @@ impl Analyzer<'_> {
         // new work; the dispatch starts the coordinator's engine for a
         // bundle at every slot count, as before.
         let macro_free = self.unit_slots.get() > 1 && self.macro_free_bundle(intrinsic, &form);
+        let pooled = self.unit_slots.get() > 1 && session.pools_bundle(macro_free);
         let (snapshot, shared) = self.definition_snapshot();
         let unit = session
-            .register_bundle(
+            .register_bundle_with_flags(
                 &self.program,
                 crate::compilation_session::BundleRegistration {
                     products: &products,
@@ -9871,27 +11335,20 @@ impl Analyzer<'_> {
                     location: format!("{}:{}:{}", loc.source, loc.line, loc.column),
                     analyzed: None,
                 },
+                macro_free,
+                pooled,
             )
             .map_err(|e| self.error(id, AnalysisErrorKind::MacroExpansion(e)))?;
-        // The build pool takes a bundle under a definition's rule: its
-        // workers' isolates install the catalog's bundles and restore the
-        // unit's extension frontier as the main isolate does
-        // (`analyze_unit`), and a namespace kept on the main isolate has
-        // one slot here; with a single worker the coordinator keeps it
-        // (`CompilationSession::pools_bundle`).
-        if macro_free {
-            session.set_macro_free(unit);
-        }
-        if self.unit_slots.get() > 1 && session.pools_bundle(macro_free) {
-            session.set_pooled(unit);
-        }
         self.program.exprs[expr.0].kind = ExprKind::Nil;
+        let half = self.active_half();
         self.deferred.push(DeferredUnit {
             placeholder: expr,
             unit,
             shared,
             warnings_at: None,
             may_enter_engine: true,
+            macro_free,
+            half,
         });
         Ok(expr)
     }
@@ -9911,7 +11368,7 @@ impl Analyzer<'_> {
         // The protocol and its methods are the bundle's own products: no
         // code is analyzed here, so a macro-free unit may declare them.
         let _declaring = crate::macro_host::OwnDeclaration::enter();
-        let global = self.declare_global(name)?;
+        let global = self.declare_global(name, false)?;
         self.program.globals[global.0].type_descriptor = false;
         self.definition(id, &[name], ExprContext::Discard, false)?;
         let protocol_name = format!("{}/{}", self.namespace, self.program.globals[global.0].name);
@@ -9965,7 +11422,7 @@ impl Analyzer<'_> {
                     AnalysisErrorKind::InvalidForm("empty protocol method"),
                 ));
             };
-            let method = self.declare_global(name)?;
+            let method = self.declare_global(name, true)?;
             self.definition(spec, &[name], ExprContext::Discard, false)?;
             let mut arities = Vec::new();
             let mut variadic = None;
@@ -10347,6 +11804,9 @@ impl Analyzer<'_> {
     ) -> Result<Vec<(MethodDispatch, FnMethod)>, AnalysisError> {
         let mut protocol = None;
         let mut methods = Vec::new();
+        // The current protocol and the names of its methods so far, as
+        // written, for upstream's `extend-type-invalid-method-shape` warning.
+        let mut written: (String, Vec<String>) = Default::default();
         for &arg in args {
             let arg = if matches!(self.syntax.nodes[arg.0].kind, NodeKind::Metadata { .. }) {
                 self.expand_reader(arg)?
@@ -10355,6 +11815,7 @@ impl Analyzer<'_> {
             };
             if matches!(self.syntax.nodes[arg.0].kind, NodeKind::Symbol) {
                 let name = self.spelling(arg).to_owned();
+                written = (name.clone(), Vec::new());
                 let builtin = match name.split_once('/') {
                     Some((qualifier, local))
                         if matches!(qualifier, "cljs.core" | "clojure.core")
@@ -10529,6 +11990,23 @@ impl Analyzer<'_> {
                     AnalysisErrorKind::InvalidForm("a protocol must precede its methods"),
                 ));
             };
+            // `extend-type` and `specify!` take a method's arities in one form,
+            // `(m ([x] ...) ([x y] ...))`; upstream warns of a method named
+            // again under its protocol (light-cljs-1063), whose answers stay
+            // upstream's: a host type keeps the last form (`native` below),
+            // a prototype each form's arities.
+            if !strict {
+                let method = self.spelling(name).to_owned();
+                if written.1.contains(&method) {
+                    let message = format!(
+                        "Bad extend-type method shape for protocol {} method {method}, method arities must be grouped together",
+                        written.0
+                    );
+                    self.warn(id, "extend-type-invalid-method-shape", message);
+                } else {
+                    written.1.push(method);
+                }
+            }
             let (dispatch, kind, arities) = match protocol {
                 Ok(protocol) => {
                     let method = self.program.protocols[protocol]
@@ -10655,6 +12133,9 @@ impl Analyzer<'_> {
                     AnalysisErrorKind::InvalidForm("IFn extension signatures must be grouped"),
                 ));
             }
+            // A host type's table holds one function per method, as upstream's
+            // `(unchecked-set m "number" (fn ...))` of each method form: a
+            // later form of the method replaces the earlier, all its arities.
             if native {
                 methods.retain(|(key, _)| key != &dispatch);
             }
@@ -10694,7 +12175,7 @@ impl Analyzer<'_> {
                 )?;
                 if !native && !strict {
                     self.program.recur_targets[parsed.target.0].receiver_from_this =
-                        kind != MethodKind::IFn;
+                        kind != MethodKind::IFn || parsed.rest.is_some();
                     if !self.raw_type
                         && matches!(&dispatch, MethodDispatch::Builtin(name) if name == "IFn/-invoke")
                         && self.program.recur_targets[parsed.target.0].used
@@ -10759,7 +12240,7 @@ impl Analyzer<'_> {
         }
         let global = {
             let _declaring = crate::macro_host::OwnDeclaration::enter();
-            self.declare_global(args[0])?
+            self.declare_global(args[0], false)?
         };
         self.program.globals[global.0].type_descriptor = true;
         if record {
@@ -10779,34 +12260,18 @@ impl Analyzer<'_> {
             ));
         }
         let name = self.program.globals[global.0].name.clone();
-        let mut declare = |prefix: &str| {
-            let name = format!("{prefix}{name}");
-            let key = (self.namespace.to_owned(), name.clone());
-            if let Some(&global) = self.globals.get(&key) {
-                // The type's factory is the top-level pass's own.
-                if !self.withheld.is_empty() {
-                    self.withheld.remove(&global);
-                }
-                return global;
-            }
-            let global = GlobalId(self.program.globals.len());
-            self.program.globals.push(GlobalBinding {
-                type_descriptor: false,
-                declared: true,
-                constant: false,
-                boolean_tag: false,
-                define: false,
-                metadata: None,
-                namespace: self.namespace.into(),
-                name,
-                span: self.syntax.nodes[args[0].0].span.clone(),
-                source_index: self.source_index,
-            });
-            self.globals.insert(key, global);
-            global
-        };
-        let constructor = declare("->");
-        let map_constructor = record.then(|| declare("map->"));
+        let constructor = self.bind_declared_global(format!("->{name}"), args[0], false)?;
+        let map_constructor = record
+            .then(|| self.bind_declared_global(format!("map->{name}"), args[0], false))
+            .transpose()?;
+        for factory in std::iter::once(constructor).chain(map_constructor) {
+            let factory_name = self.program.globals[factory.0].name.clone();
+            self.record_or_check_two_file_binding(
+                args[0],
+                &factory_name,
+                crate::macro_host::SourceBindingKind::Value,
+            )?;
+        }
         for (factory, prefix, suffix) in
             std::iter::once((constructor, "Positional factory function for ", ".")).chain(
                 map_constructor.map(|factory| {
@@ -10918,7 +12383,7 @@ impl Analyzer<'_> {
                 ),
             ));
         }
-        let global = self.declare_global(args[0])?;
+        let global = self.declare_global(args[0], false)?;
         self.program.globals[global.0].type_descriptor = true;
         let masks = self.datum(args[2], ExprContext::Value)?;
         if record {
@@ -11079,10 +12544,10 @@ impl Analyzer<'_> {
         if let ExprKind::JsGlobal(global) = root
             && fields
                 .split('.')
-                .all(|field| js_identifier(&munge_js_member(field)))
+                .all(|field| js_identifier(&keyed_js_member(field)))
         {
             let mut path = self.program.js_globals[global.0].path.clone();
-            path.extend(fields.split('.').map(munge_js_member));
+            path.extend(fields.split('.').map(keyed_js_member));
             return Ok(self.js_global(path));
         }
         let mut kind = root;
@@ -11100,7 +12565,7 @@ impl Analyzer<'_> {
             );
             kind = ExprKind::Property {
                 receiver,
-                property: munge_js_member(field),
+                property: keyed_js_member(field),
             };
         }
         Ok(kind)
@@ -11583,7 +13048,7 @@ impl Analyzer<'_> {
         // would (light-cljs-426); a call one would reject is left to it.
         if let Some(core_name) = core_name
             .as_deref()
-            .filter(|name| crate::native_core_macros::native(name, self.macro_host.core_routing()))
+            .filter(|name| crate::native_core_macros::native(name))
         {
             if self.expansion_depth_exceeded(self.macro_depth) {
                 return Err(error(
@@ -11594,53 +13059,9 @@ impl Analyzer<'_> {
             let form = self
                 .compiler_read_form(call)
                 .map_err(|e| error(e.to_string()))?;
-            // Outside every scope the V8 build converts the environment
-            // first; the Pants build checks what that conversion rejects.
-            // The Goose compiler path has no engine to convert it for: its
-            // expansion declines such a call.
-            #[cfg(feature = "bbp-macros")]
-            if !crate::generated_names::scoped()
-                && self.macro_host.core_routing() == crate::native_core_macros::CoreRouting::Pants
-            {
-                let locals = self
-                    .env
-                    .scopes
-                    .iter()
-                    .flat_map(|s| s.iter())
-                    .map(|id| {
-                        let (kind, argument) =
-                            self.local_kinds.get(id).copied().unwrap_or(("let", None));
-                        (self.program.locals[id.0].name.clone(), id.0, kind, argument)
-                    })
-                    .collect::<Vec<_>>();
-                let location = self
-                    .source_line_column(self.syntax.nodes[call.0].span.start)
-                    .unwrap();
-                let environment = self
-                    .macro_host
-                    .compiler_environment(
-                        self.namespace,
-                        context,
-                        &locals,
-                        self.aliases,
-                        self.requires,
-                        location,
-                    )
-                    .map_err(error)?;
-                let environment = self.array_environment(environment).map_err(error)?;
-                self.macro_host
-                    .check_core_environment(core_name, &form, &environment)
-                    .map_err(error)?;
-            }
             if let Some(expanded) = self
                 .macro_host
-                .expand_core_native(
-                    core_name,
-                    &form,
-                    self.namespace,
-                    (&name, &call_span),
-                    self.engine,
-                )
+                .expand_core_native(core_name, &form, self.namespace, (&name, &call_span))
                 .map_err(error)?
             {
                 return self.import_form(&expanded).map(Some);
@@ -11656,13 +13077,6 @@ impl Analyzer<'_> {
             let form = self
                 .compiler_read_form(call)
                 .map_err(|e| error(e.to_string()))?;
-            // The Goose compiler path runs no bootstrap definition
-            // (light-cljs-777).
-            if self.macro_host.goose_core_macros() {
-                return Err(error(
-                    self.macro_host.decline_goose_core_call(&core_name, &form),
-                ));
-            }
             let locals = self
                 .env
                 .scopes
@@ -11865,6 +13279,20 @@ impl Analyzer<'_> {
             )),
             &c.boolean(self.unchecked_arrays),
         )?;
+        // The calling source's name, as definitions record it in `:file`
+        // metadata, so a macro such as `cljs.test/is` can report where it
+        // was called.
+        let file = self
+            .resolution
+            .source_name
+            .as_deref()
+            .unwrap_or(self.namespace)
+            .to_owned();
+        let environment = c.assoc(
+            &environment,
+            &c.keyword(crate::compiler_data::Name::new(None, "file")),
+            &c.string(file.encode_utf16().collect::<Vec<_>>()),
+        )?;
         // Upstream's `&env` has `:async` in an `^:async` function's body,
         // which macros such as `await` read.
         if self.asynchronous {
@@ -11892,6 +13320,26 @@ impl Analyzer<'_> {
             .then(|| alias.to_owned())
     }
 
+    /// Re-insert a previously reload-unbound global of `self.namespace` into
+    /// `self.namespace_globals` if `*seen` has already moved past its ID.
+    fn rebind_namespace_global(&mut self, global: GlobalId) {
+        if global.0 >= self.namespace_globals.0
+            || self.program.globals[global.0].namespace != self.namespace
+        {
+            return;
+        }
+        let ids = &mut self.namespace_globals.1;
+        let mut list: Vec<GlobalId> = ids.iter().copied().collect();
+        match list.binary_search_by_key(&global.0, |id| id.0) {
+            Ok(_) => return,
+            Err(at) => list.insert(at, global),
+        }
+        let mut rebuilt = crate::arena::Arena::new();
+        rebuilt.extend(list);
+        *ids = rebuilt;
+        self.reader_view = None;
+    }
+
     /// Snapshots preserve these namespace member IDs, so a new deferred analyzer only
     /// examines declarations added after its definition-time view.
     fn count_namespace_globals(&mut self, shared: usize) -> usize {
@@ -11901,7 +13349,8 @@ impl Analyzer<'_> {
             (*seen..shared)
                 .zip(self.program.globals.range(*seen..shared))
                 .filter_map(|(index, global)| {
-                    (global.namespace == self.namespace).then_some(GlobalId(index))
+                    (global.namespace == self.namespace && !global.unbound)
+                        .then_some(GlobalId(index))
                 }),
         );
         *seen = shared;
@@ -11931,6 +13380,7 @@ impl Analyzer<'_> {
                 | NodeKind::Tagged { .. }
                 | NodeKind::Metadata { .. }
                 | NodeKind::NamespacedMap { .. }
+                | NodeKind::ReadEval { .. }
                 | NodeKind::Collection {
                     kind: CollectionKind::AnonymousFn,
                     ..
@@ -11958,7 +13408,34 @@ impl Analyzer<'_> {
                 break;
             }
             self.next_discard += 1;
-            self.expand_reader(id)?;
+            self.read_discard(id)?;
+        }
+        Ok(())
+    }
+
+    fn read_discard(&mut self, id: NodeId) -> Result<(), AnalysisError> {
+        let check_discard_sets = |analyzer: &mut Self, discard: NodeId| {
+            let inner = match analyzer.syntax.nodes[discard.0].kind {
+                NodeKind::Discard { form } => form,
+                _ => discard,
+            };
+            analyzer.check_compiler_sets(inner)
+        };
+        if self.resolution.reader_conditionals {
+            check_discard_sets(self, id)?;
+        }
+        self.compiler_read_form(id).map_err(|e| AnalysisError {
+            span: e.span.bytes(),
+            kind: AnalysisErrorKind::MacroExpansion(format!("reader: {}", e.message)),
+        })?;
+        while let Some(&discard) = self.discards.get(self.next_discard) {
+            if self.syntax.nodes[discard.0].span.start >= self.syntax.nodes[id.0].span.end {
+                break;
+            }
+            self.next_discard += 1;
+            if self.resolution.reader_conditionals {
+                check_discard_sets(self, discard)?;
+            }
         }
         Ok(())
     }
@@ -11998,11 +13475,12 @@ impl Analyzer<'_> {
                 .1
                 .iter()
                 .map(|id| &self.program.globals[id.0])
+                .filter(|g| !g.unbound)
                 .chain(
                     self.program
                         .globals
                         .range(shared..self.program.globals.len())
-                        .filter(|g| g.namespace == self.namespace),
+                        .filter(|g| g.namespace == self.namespace && !g.unbound),
                 )
                 .map(|g| (g.name.clone(), g.namespace.clone(), g.name.clone())),
         );
@@ -12129,7 +13607,7 @@ impl Analyzer<'_> {
         self.check_compiler_sets(id)?;
         let form = self.compiler_read_form(id).map_err(|e| AnalysisError {
             span: e.span.bytes(),
-            kind: AnalysisErrorKind::MacroExpansion(format!("reader: {e}")),
+            kind: AnalysisErrorKind::MacroExpansion(format!("reader: {}", e.message)),
         })?;
         while self.discards.get(self.next_discard).is_some_and(|discard| {
             self.syntax.nodes[discard.0].span.start < self.syntax.nodes[id.0].span.end
@@ -12295,7 +13773,10 @@ impl Analyzer<'_> {
         self.import_form_view(form.view())
     }
 
-    fn import_form_view(&mut self, form: crate::compiler_data::FormView<'_>) -> Result<NodeId, AnalysisError> {
+    fn import_form_view(
+        &mut self,
+        form: crate::compiler_data::FormView<'_>,
+    ) -> Result<NodeId, AnalysisError> {
         use crate::compiler_data::DatumKind;
         let mut spelling = None;
         let mut numeric = None;
@@ -12363,7 +13844,8 @@ impl Analyzer<'_> {
                 }
                 DatumKind::Collection { .. } => {
                     return Err(unsupported(format!(
-                        "runtime value generated by a macro: {:?}", form.data().inspect()
+                        "runtime value generated by a macro: {:?}",
+                        form.data().inspect()
                     )));
                 }
             },
@@ -12371,9 +13853,6 @@ impl Analyzer<'_> {
         let id = NodeId(self.syntax.nodes.len());
         self.syntax.to_mut().nodes.push(crate::Node {
             kind,
-            #[cfg(feature = "bbp-macros")]
-            span: form.compiler_span().bytes(),
-            #[cfg(not(feature = "bbp-macros"))]
             span: form.span().bytes(),
         });
         self.generated.resize(id.0, None);
@@ -12415,7 +13894,7 @@ impl Analyzer<'_> {
             // drain here publishes is the namespace's own: later namespaces
             // see it from its drain point on, as without warnings
             // ([`Self::withhold_published`]).
-            if self.options.warning_mode {
+            if self.options.warning_mode && !self.deferred.is_empty() {
                 if self.defines_macros {
                     let at = self.warnings.len();
                     for deferred in self.deferred.iter_mut().rev() {
@@ -13413,8 +14892,57 @@ pub(crate) fn munge_js_path(name: &str) -> Vec<String> {
     name.replace("..", "_DOT__DOT_")
         .replace('/', ".")
         .split('.')
-        .map(munge_js_member)
+        .map(keyed_js_member)
         .collect()
+}
+
+/// A host member as source names it, munged ([`munge_js_member`]), and keyed
+/// where it has the shape of a protocol slot (`ns$P$m$arity$N`), marker
+/// (`ns$P$`) or mask (`cljs$lang$protocol_mask$partitionN$`): the runtime and
+/// emission write those names with the build's key ([`crate::rta::RUNTIME_KEY`],
+/// docs/value-layout.md, section 1), so source that names them as members
+/// keeps reaching them. The functions' invoke convention
+/// (`cljs$core$IFn$_invoke$arity$N`) is not keyed.
+pub(crate) fn keyed_js_member(name: &str) -> String {
+    let member = munge_js_member(name);
+    if protocol_member(&member) {
+        member + crate::rta::RUNTIME_KEY
+    } else {
+        member
+    }
+}
+
+/// Whether `name` is a keyed name as [`keyed_js_member`] writes one: the
+/// shape of a protocol slot, marker or mask followed by the key's
+/// placeholder.
+pub(crate) fn keyed_name(name: &str) -> bool {
+    name.strip_suffix(crate::rta::RUNTIME_KEY)
+        .is_some_and(protocol_member)
+}
+
+/// Whether the munged `member` has the shape of a protocol slot, marker or
+/// mask name ([`keyed_js_member`]).
+pub(crate) fn protocol_member(member: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let segments = |s: &str, at_least: usize| {
+        let mut count = 0;
+        s.split('$').all(|part| {
+            count += 1;
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c == '_' || c.is_alphanumeric() || !c.is_ascii())
+        }) && count >= at_least
+    };
+    if let Some(rest) = member.strip_prefix("cljs$lang$protocol_mask$partition") {
+        return rest.strip_suffix('$').is_some_and(digits);
+    }
+    if let Some((stem, arity)) = member.rsplit_once("$arity$") {
+        return digits(arity) && stem != "cljs$core$IFn$_invoke" && segments(stem, 3);
+    }
+    member
+        .strip_suffix('$')
+        .is_some_and(|stem| segments(stem, 2))
 }
 
 /// CLJS host-member munging does not suffix JavaScript reserved words.
@@ -13470,6 +14998,7 @@ pub(crate) fn analyze_interactive_forms(
     options: AnalysisOptions,
     warnings: &mut Vec<AnalysisWarning>,
     ahead: bool,
+    two_file: Option<&mut Option<TwoFileState>>,
 ) -> Result<Program, AnalysisError> {
     let source = forms[0].span().source().clone();
     analyze_input(
@@ -13487,6 +15016,7 @@ pub(crate) fn analyze_interactive_forms(
             previous,
             indexes: Some(indexes),
             ahead,
+            two_file,
             ..Default::default()
         },
     )

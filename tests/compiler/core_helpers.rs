@@ -1,4 +1,5 @@
 //! Core helpers checked with literal host outcomes and independent runtime tests.
+#[cfg(light_v8)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, compile, emit_js, parse};
 use std::{path::PathBuf, process::Command};
@@ -13,14 +14,11 @@ fn helper_arities_order_lazy_tails_and_collections_match_expected_values() {
         assert_eq!(fields.len(), 3);
         let javascript =
             compile(fields[1]).unwrap_or_else(|error| panic!("{}: {error}", fields[0]));
-        let output = Command::new("node")
-            .args([
-                "--max-old-space-size=96",
-                "-e",
-                &format!("console.log(JSON.stringify({javascript}));"),
-            ])
-            .output()
-            .unwrap();
+        let output = crate::node::run(
+            &["--max-old-space-size=96", "-"],
+            &format!("console.log(JSON.stringify({javascript}));"),
+        )
+        .unwrap();
         assert!(
             output.status.success(),
             "{}: {}",
@@ -84,20 +82,14 @@ fn applied_partial_and_juxt_constructors_preserve_lazy_tails_in_both_phases() {
     for _ in 0..2 {
         for (source, expected) in cases {
             let program = analyze_with_macros(source, &parse(source).unwrap(), &mut host).unwrap();
-            // The Pants build embeds no QuickJS to run this half of the check.
-            #[cfg(feature = "quickjs")]
+            #[cfg(light_v8)]
             {
                 let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
                 let value = evaluator.evaluate(&program).unwrap();
-                assert_eq!(evaluator.print(value).unwrap(), expected, "QuickJS");
+                assert_eq!(evaluator.print(value).unwrap(), expected, "embedded engine");
             }
-            let output = Command::new("node")
-                .args([
-                    "-e",
-                    &format!("console.log(String({}));", emit_js(&program)),
-                ])
-                .output()
-                .unwrap();
+            let output =
+                crate::node::eval(&format!("console.log(String({}));", emit_js(&program))).unwrap();
             assert!(
                 output.status.success(),
                 "{}",
@@ -113,7 +105,7 @@ fn applied_partial_and_juxt_constructors_preserve_lazy_tails_in_both_phases() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

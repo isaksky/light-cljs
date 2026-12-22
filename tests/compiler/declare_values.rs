@@ -1,8 +1,7 @@
 //! Canonical declaration values, with complete typed packets in both engines/phases.
-use light_cljs::{
-    MacroHost,
-    evaluator::{Evaluator, EvaluatorOptions},
-};
+use light_cljs::MacroHost;
+#[cfg(light_v8)]
+use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -35,25 +34,18 @@ fn node(script: &str) -> String {
         .to_owned()
 }
 fn host() -> MacroHost {
-    let mut host = MacroHost::new();
-    host.evaluator_options.timeout = std::time::Duration::from_secs(120);
-    host
+    MacroHost::new()
 }
 
 #[test]
 fn complete_declaration_sources_execute_in_fresh_and_reused_hosts_and_both_phases() {
     let mut reused = host();
-    // The Pants build embeds no QuickJS; Node runs every script below.
-    #[cfg(feature = "quickjs")]
-    let evaluator = Evaluator::new(EvaluatorOptions {
-        timeout: std::time::Duration::from_secs(120),
-        ..EvaluatorOptions::default()
-    })
-    .unwrap();
+    #[cfg(light_v8)]
+    let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
     let adapter = include_str!("../support/sci_execution_observation.js");
     let mut node_batch = String::new();
     let mut expected_batch = Vec::new();
-    for cycle in 0..2 {
+    for _cycle in 0..2 {
         for row in include_str!("../fixtures/declare-values.tsv").lines() {
             let fields: Vec<_> = row.split('\t').collect();
             assert_eq!(fields.len(), 3);
@@ -94,21 +86,15 @@ fn complete_declaration_sources_execute_in_fresh_and_reused_hosts_and_both_phase
                         let emitted = light_cljs::compile_with_macros(&computation, host).unwrap();
                         format!("eval({emitted:?})")
                     };
-                    // The Pants build embeds no QuickJS; Node runs the script below.
-                    #[cfg(feature = "quickjs")]
+                    #[cfg(light_v8)]
                     let actual = evaluator
                         .string(evaluator.evaluate_js(&script).unwrap())
                         .unwrap();
-                    #[cfg(feature = "quickjs")]
-                    assert_eq!(actual, expected, "{id} {phase} {session} {cycle}");
-                    // The Pants build embeds no QuickJS to run this half of the check.
-                    #[cfg(feature = "quickjs")]
+                    #[cfg(light_v8)]
+                    assert_eq!(actual, expected, "{id} {phase} {session} {_cycle}");
+                    #[cfg(light_v8)]
                     {
-                        let fresh_engine = Evaluator::new(EvaluatorOptions {
-                            timeout: std::time::Duration::from_secs(120),
-                            ..EvaluatorOptions::default()
-                        })
-                        .unwrap();
+                        let fresh_engine = Evaluator::new(EvaluatorOptions::default()).unwrap();
                         assert_eq!(
                             fresh_engine
                                 .string(fresh_engine.evaluate_js(&script).unwrap())
@@ -119,8 +105,8 @@ fn complete_declaration_sources_execute_in_fresh_and_reused_hosts_and_both_phase
                     assert_eq!(node(&script), expected, "Node {id} {phase} {session}");
                     node_batch.push_str(&format!("console.log({script});\n"));
                     expected_batch.push(expected.to_owned());
-                    #[cfg(feature = "quickjs")]
-                    println!("declare-value-packet\t{cycle}\t{phase}\t{session}\t{id}\t{actual}");
+                    #[cfg(light_v8)]
+                    println!("declare-value-packet\t{_cycle}\t{phase}\t{session}\t{id}\t{actual}");
                 }
             }
         }
@@ -179,14 +165,9 @@ fn declaration_demand_failures_ownership_and_generations_recover() {
             node(&format!("eval({js:?})")),
             "[[[true [:pending]] 43 [:pending]] 43 [:pending :unrelated]]"
         );
-        // The Pants build embeds no QuickJS to run this half of the check.
-        #[cfg(feature = "quickjs")]
+        #[cfg(light_v8)]
         {
-            let evaluator = Evaluator::new(EvaluatorOptions {
-                timeout: std::time::Duration::from_secs(120),
-                ..EvaluatorOptions::default()
-            })
-            .unwrap();
+            let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
             assert_eq!(
                 evaluator
                     .string(evaluator.evaluate_js(&js).unwrap())
@@ -201,14 +182,9 @@ fn declaration_demand_failures_ownership_and_generations_recover() {
         light_cljs::compile("(pr-str (let [d (declare single)] [(undefined? d) (nil? d)]))")
             .unwrap();
     assert_eq!(node(&format!("eval({direct:?})")), "[true true]");
-    // The Pants build embeds no QuickJS to run this half of the check.
-    #[cfg(feature = "quickjs")]
+    #[cfg(light_v8)]
     {
-        let direct_engine = Evaluator::new(EvaluatorOptions {
-            timeout: std::time::Duration::from_secs(120),
-            ..EvaluatorOptions::default()
-        })
-        .unwrap();
+        let direct_engine = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
             direct_engine
                 .string(direct_engine.evaluate_js(&direct).unwrap())
@@ -226,7 +202,7 @@ fn declaration_demand_failures_ownership_and_generations_recover() {
 }
 
 /// Complete sources in both compiler phases and both host lifecycles, each run in
-/// QuickJS and Node (see `tests/support/phase_oracle.rs`).
+/// the embedded engine and Node (see `tests/support/phase_oracle.rs`).
 mod phase_oracles {
     use crate::phase_oracle::{Case, run};
 

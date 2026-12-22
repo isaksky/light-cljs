@@ -1,7 +1,5 @@
 //! First-party bootstrap compiled by the same Rust analyzer/emitter as applications.
 //! Only immutable bootstrap artifacts are cached; every compilation has a fresh JS heap.
-#[cfg(all(test, light_quickjs))]
-use crate::evaluator::Evaluator;
 use crate::{
     MacroHost,
     compiler_data::{DataBuilder, Datum, ExpansionOrigin, Form, Name, Source},
@@ -39,6 +37,7 @@ const MACROS: &[(&str, &str)] = &[
     ("while", "while"),
     ("dotimes", "dotimes"),
     ("vswap!", "vswap!"),
+    ("caching-hash", "caching-hash"),
     ("doto", "doto"),
     ("js-obj", "js-obj"),
     ("hash-map", "hash-map"),
@@ -58,10 +57,6 @@ const MACROS: &[(&str, &str)] = &[
     ("unchecked-max", "unchecked-max"),
     ("unchecked-min", "unchecked-min"),
 ];
-/// The names a compile-time runtime's `gensym` returned, one per prefix
-/// ([`MacroHost::unscoped_gensyms`]).
-#[cfg(feature = "bbp-macros")]
-type Names = Result<Vec<String>, String>;
 #[derive(Clone)]
 pub(crate) struct Bootstrap {
     pub(crate) evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator>,
@@ -349,9 +344,73 @@ fn elidable_size(
 /// How many environments' collections [`elidable_map_environment`] keeps the
 /// sizes of.
 const ELIDABLE_SIZES: usize = 8;
-/// The node counts and heights [`elidable_map_environment`] keeps, by the
-/// collection measured, most recently used last.
-pub(crate) type ElidableSizes = std::cell::RefCell<Vec<(Datum, (usize, usize))>>;
+/// A measured node count and height, kept by the identity of the data
+/// measured, which the entry keeps alive.
+type MeasuredSizes = std::collections::HashMap<usize, (Datum, (usize, usize))>;
+/// How many entries that are collections a collection
+/// [`elidable_map_environment`] walked needs for their sizes to be kept.
+const ELIDABLE_ENTRIES: usize = 64;
+/// The node counts and heights [`elidable_map_environment`] keeps: by the
+/// collection measured, most recently used last, and of the entries that
+/// are collections of the last collection it walked that had many
+/// ([`ELIDABLE_ENTRIES`]).
+#[derive(Default)]
+pub(crate) struct ElidableCache {
+    recent: Vec<(Datum, (usize, usize))>,
+    entries: MeasuredSizes,
+}
+pub(crate) type ElidableSizes = std::cell::RefCell<ElidableCache>;
+/// [`elidable_size`] of the collection `data`, taking the size of each of
+/// its entries that is a collection from `previous`, by identity, when it
+/// is there, and recording the size of each such entry in `next`. A walk
+/// takes exactly the nodes and height it found, within the budget or not at
+/// all, so a kept size answers as the walk would. The map of every macro
+/// the compilation declared is made again after each declaration, with the
+/// same metadata for the macros it had: this walks it in a lookup per macro
+/// rather than every node of their metadata (light-cljs-994).
+fn elidable_size_reusing(
+    data: &Datum,
+    nodes: usize,
+    depth: usize,
+    control: &crate::evaluator::ExecutionControl,
+    previous: &MeasuredSizes,
+    next: &mut MeasuredSizes,
+) -> Option<(usize, usize)> {
+    use crate::compiler_data::DatumKind;
+    if depth == 0 || nodes == 0 {
+        return None;
+    }
+    let mut visited = 1;
+    if let DatumKind::CompilerLiteral { .. } = data.kind() {
+        return None;
+    }
+    let (mut count, mut height) = (1, 1);
+    if let Some(metadata) = data.metadata() {
+        let (n, h) = elidable_size(&metadata, nodes - count, depth - 1, control, &mut visited)?;
+        count += n;
+        height = height.max(h + 1);
+    }
+    if let DatumKind::Collection { children, .. } = data.kind() {
+        for child in children.iter() {
+            let budget = nodes - count;
+            let collection = matches!(child.kind(), DatumKind::Collection { .. });
+            let kept = collection
+                .then(|| previous.get(&child.identity()).map(|(_, size)| *size))
+                .flatten();
+            let (n, h) = match kept {
+                Some((n, h)) if n > budget || h >= depth => return None,
+                Some(size) => size,
+                None => elidable_size(child, budget, depth - 1, control, &mut visited)?,
+            };
+            if collection {
+                next.insert(child.identity(), (child.clone(), (n, h)));
+            }
+            count += n;
+            height = height.max(h + 1);
+        }
+    }
+    Some((count, height))
+}
 /// [`elidable_environment`] for a macro's environment, the same answer with
 /// the same budget left: the size of each collection the map holds is kept
 /// by its identity in `sizes`, most recently used last, so that one shared
@@ -383,7 +442,7 @@ fn elidable_map_environment(
         }
         let identity = child.identity();
         let known = {
-            let mut sizes = sizes.borrow_mut();
+            let sizes = &mut sizes.borrow_mut().recent;
             let position = sizes
                 .iter()
                 .position(|(data, _)| data.identity() == identity);
@@ -395,12 +454,24 @@ fn elidable_map_environment(
             })
         };
         let size = known.or_else(|| {
-            let size = elidable_size(child, *remaining, depth - 1, control, &mut 0)?;
             let mut sizes = sizes.borrow_mut();
-            if sizes.len() == ELIDABLE_SIZES {
-                sizes.remove(0);
+            let mut entries = MeasuredSizes::new();
+            let size = elidable_size_reusing(
+                child,
+                *remaining,
+                depth - 1,
+                control,
+                &sizes.entries,
+                &mut entries,
+            )?;
+            if entries.len() >= ELIDABLE_ENTRIES {
+                sizes.entries = entries;
             }
-            sizes.push((child.clone(), size));
+            let recent = &mut sizes.recent;
+            if recent.len() == ELIDABLE_SIZES {
+                recent.remove(0);
+            }
+            recent.push((child.clone(), size));
             Some(size)
         });
         match size {
@@ -422,8 +493,6 @@ fn elidable_map_environment(
 static UNITS: std::sync::OnceLock<[BootstrapUnit; 2]> = std::sync::OnceLock::new();
 // Every bootstrap uses the same immutable builder code. A lent task keeps
 // one cached handle even when a new host binds another bootstrap to it.
-#[cfg(feature = "bbp-macros")]
-static NATIVE_JS_OBJ: std::sync::OnceLock<CodeIdentity> = std::sync::OnceLock::new();
 fn compile(source: &str, host: &mut MacroHost) -> Result<BootstrapUnit, String> {
     compile_with(source, host, crate::emitter::emit_js_unit)
 }
@@ -496,137 +565,7 @@ fn definitions(
     }
     Ok(definitions)
 }
-/// The Pants build's core macro definitions: for each core macro, the code
-/// identity under which a task keeps its function, the source a task
-/// evaluates it from, and whether it reads `&env`. They are compiled once
-/// per process, as the other engines' bootstrap units are, and emitted as
-/// the Pants build emits source macros.
-#[cfg(feature = "bbp-macros")]
-type NativeDefinitions = HashMap<&'static str, (CodeIdentity, std::sync::Arc<str>, bool)>;
-#[cfg(feature = "bbp-macros")]
-fn native_definitions() -> Result<&'static NativeDefinitions, String> {
-    static DEFINITIONS: std::sync::OnceLock<NativeDefinitions> = std::sync::OnceLock::new();
-    if let Some(definitions) = DEFINITIONS.get() {
-        return Ok(definitions);
-    }
-    let _names = crate::generated_names::enter_namespace(crate::generated_names::BOOTSTRAP_SCOPE);
-    let _unlogged = crate::generated_names::unlogged();
-    // As the Pants build compiles them, also beside another engine: the
-    // core macros only it expands natively (`hash-map`) stay native.
-    let mut host = MacroHost::new();
-    host.use_native_macros();
-    host.tables.bootstrap_seed = true;
-    let compile = |source: &str, host: &mut MacroHost| {
-        compile_with(source, host, |program| {
-            crate::emitter::emit_native_macro_unit(program, false, &[])
-        })
-    };
-    let getter = compile("(fn* [m k] (get m k))", &mut host)?;
-    let core = compile(&native_core_source()?, &mut host)?;
-    let sequence = compile(
-        &format!("{SEQUENCES}\n{{\"for\" sequence-for \"doseq\" sequence-doseq}}"),
-        &mut host,
-    )?;
-    let mut definitions = HashMap::new();
-    for (name, unit) in MACROS
-        .iter()
-        .map(|(name, _)| (*name, &core))
-        .chain([("for", &sequence), ("doseq", &sequence)])
-    {
-        let declared = if matches!(name, "for" | "doseq") {
-            format!("sequence-{name}")
-        } else {
-            format!("macro-{}", MACROS.iter().find(|p| p.0 == name).unwrap().1)
-        };
-        let source = format!(
-            "rt => ({})(rt)(({})(rt), {name:?})",
-            getter.source, unit.source
-        );
-        definitions.insert(
-            name,
-            (
-                CodeIdentity::next(),
-                std::sync::Arc::from(source),
-                unit.environment_reads
-                    .get(&declared)
-                    .copied()
-                    .unwrap_or(true),
-            ),
-        );
-    }
-    // Another thread may have set them first, from the same text.
-    let _ = DEFINITIONS.set(definitions);
-    Ok(DEFINITIONS.get().unwrap())
-}
-/// The core macro definitions as the Pants build runs them. The V8 build's
-/// engine decodes a macro's map and set arguments into its own maps and
-/// sets: keys equal there merge, and more than eight entries take the
-/// order of their hashes. The Pants build's runtime receives them as
-/// literal forms in reader order. Where a definition computes from them
-/// (`simple-benchmark` printing them, `selector` and `defmulti` merging
-/// into them) it uses them decoded as the engine does (`macro-decoded`);
-/// what it returns of them unchanged stays as it was.
-#[cfg(feature = "bbp-macros")]
-fn native_core_source() -> Result<String, String> {
-    const DECODED: &str = r#"
-(defn macro-decoded [x]
-  (let [decoded (cond
-                  (map? x) (into (if (> (count x) 8) (hash-map) {})
-                             (map (fn [entry] [(macro-decoded (key entry)) (macro-decoded (val entry))]) x))
-                  (set? x) (into #{} (map macro-decoded x))
-                  (vector? x) (mapv macro-decoded x)
-                  (seq? x) (apply list (map macro-decoded x))
-                  :else x)
-        metadata (meta x)]
-    (if (some? metadata) (with-meta decoded (macro-decoded metadata)) decoded)))
-"#;
-    // Where a definition computes from its arguments' maps: what
-    // `simple-benchmark` prints, the map `selector` merges its names into
-    // and the metadata `defmulti` merges.
-    const DECODE: [(&str, &str); 5] = [
-        ("(pr-str bindings)", "(pr-str (macro-decoded bindings))"),
-        ("(pr-str expr)", "(pr-str (macro-decoded expr))"),
-        (
-            "(pr-str (last options))",
-            "(pr-str (macro-decoded (last options)))",
-        ),
-        ("(merge m names)", "(merge (macro-decoded m) names)"),
-        (
-            "(merge (meta name) attributes",
-            "(merge (macro-decoded (meta name)) (macro-decoded attributes)",
-        ),
-    ];
-    let mut core = core_source();
-    for (from, to) in DECODE {
-        if core.matches(from).count() != 1 {
-            return Err(format!("bootstrap definitions no longer spell {from}"));
-        }
-        core = core.replace(from, to);
-    }
-    let start = core
-        .find("(defmacro macro-simple-benchmark")
-        .ok_or("missing bootstrap declaration macro-simple-benchmark")?;
-    Ok(format!("{}{DECODED}{}", &core[..start], &core[start..]))
-}
-/// Where the core macro `name`'s bootstrap definition is.
-#[cfg(feature = "bbp-macros")]
-fn definition_span(name: &str) -> Result<crate::compiler_data::SourceSpan, String> {
-    let (names, declared): (&[&str], _) = if matches!(name, "for" | "doseq") {
-        (&["for"], format!("sequence-{name}"))
-    } else {
-        let declared = MACROS
-            .iter()
-            .find(|p| p.0 == name)
-            .ok_or_else(|| format!("core macro {name} is not a compiler declaration"))?;
-        (&[], format!("macro-{}", declared.1))
-    };
-    definitions(names)?
-        .remove(&declared)
-        .ok_or_else(|| format!("missing bootstrap declaration {declared}"))
-}
 fn install(unit: &BootstrapUnit, bootstrap: &mut Bootstrap, names: &[&str]) -> Result<(), String> {
-    #[cfg(feature = "goose-macros")]
-    let _probe = crate::compiler_probe::scope(|| format!("bootstrap/install/{}", names.join(",")));
     let definitions = definitions(names)?;
     let e = &bootstrap.evaluator;
     let values = e.evaluate_unit(unit).map_err(|e| e.to_string())?;
@@ -682,71 +621,40 @@ fn install(unit: &BootstrapUnit, bootstrap: &mut Bootstrap, names: &[&str]) -> R
 }
 /// The bootstrap heap is `owner`'s compile-time evaluator, so its settings
 /// (including the `*assert*` source macros read) reach every macro it runs.
-/// The Goose compiler path builds none and refuses with a named error.
 pub(crate) fn build(owner: &MacroHost, cache: bool) -> Result<Bootstrap, String> {
-    if owner.goose_path() {
-        return Err(goose_engine_error(
-            "the bootstrap engine",
-            owner.refused_engine(),
-        ));
-    }
     let evaluator = owner.new_compiler_evaluator().map_err(|e| e.to_string())?;
-    build_in(evaluator, cache)
+    build_in(evaluator, cache, SEQUENCES)
 }
 /// The bootstrap of a host bound to `evaluator` on its own thread
 /// ([`MacroHost::bind`]): the process-wide units installed in it, compiled
-/// only if no thread has compiled them yet. It starts no engine: its
-/// caller made `evaluator`, which is never the Goose evaluator (that is no
-/// `CompilerEvaluator`), and on the Goose compiler path `MacroHost::bind`
-/// refuses any engine before it gets here.
+/// only if no thread has compiled them yet.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn bind(
     evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator>,
 ) -> Result<Bootstrap, String> {
-    build_in(evaluator, true)
+    build_in(evaluator, true, SEQUENCES)
 }
 /// Compile the process-wide bootstrap units now, unless a thread has, in a
 /// short-lived engine of the kind `owner` makes, with the default limits:
 /// a build with several isolates does this before it starts the deadline
 /// they share, which no isolate's own exemption stops (light-cljs-378).
-/// The Goose compiler path compiles no bootstrap units and refuses with a
-/// named error, even once a thread has compiled them.
 pub(crate) fn prepare(owner: &MacroHost) -> Result<(), String> {
-    if owner.goose_path() {
-        return Err(goose_engine_error(
-            "the bootstrap units' preparation",
-            owner.refused_engine(),
-        ));
-    }
     if UNITS.get().is_some() {
         return Ok(());
     }
     let mut host = MacroHost::new();
     host.engine.script_host = owner.engine.script_host.clone();
     let evaluator = host.new_compiler_evaluator().map_err(|e| e.to_string())?;
-    build_in(evaluator, true).map(drop)
+    build_in(evaluator, true, SEQUENCES).map(drop)
 }
 fn build_in(
     evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator>,
     cache: bool,
+    sequence_source: &str,
 ) -> Result<Bootstrap, String> {
-    #[cfg(feature = "goose-macros")]
-    let _probe = crate::compiler_probe::scope(|| {
-        format!(
-            "bootstrap/build-in/cached={}",
-            cache && UNITS.get().is_some()
-        )
-    });
-    if evaluator.native_forms() {
-        return Ok(Bootstrap {
-            evaluator,
-            functions: HashMap::new(),
-            dropped: Default::default(),
-        });
-    }
     let cached = if cache { UNITS.get() } else { None };
     // Compiling the units is the process's work, not the build's: the
-    // engine's deadline and poll budget stand still meanwhile, so a build
+    // engine's deadline, where an embedder set one, stands still meanwhile, so a build
     // is charged only for installing them, the same whether or not the
     // process compiled them before (light-cljs-378). Their text depends on
     // no engine or setting.
@@ -764,8 +672,6 @@ fn build_in(
     let core = match cached {
         Some(units) => &units[0],
         None => {
-            #[cfg(feature = "goose-macros")]
-            let _probe = crate::compiler_probe::scope(|| "bootstrap/compile-core".into());
             compiled_core = control.exempt(|| compile(&core_source(), &mut host))?;
             &compiled_core
         }
@@ -780,11 +686,11 @@ fn build_in(
     let sequence = match cached {
         Some(units) => &units[1],
         None => {
-            #[cfg(feature = "goose-macros")]
-            let _probe = crate::compiler_probe::scope(|| "bootstrap/compile-sequences".into());
             compiled_sequence = control.exempt(|| {
                 compile(
-                    &format!("{SEQUENCES}\n{{\"for\" sequence-for \"doseq\" sequence-doseq}}"),
+                    &format!(
+                        "{sequence_source}\n{{\"for\" sequence-for \"doseq\" sequence-doseq}}"
+                    ),
                     &mut host,
                 )
             })?;
@@ -798,257 +704,14 @@ fn build_in(
     }
     Ok(bootstrap)
 }
-/// The V8 build's `RegExp` constructor's error for `pattern` (UTF-16 code
-/// units) with `flags`, which the Pants build's parser refuses with
-/// `error`: V8's wording of the reasons the two share, which for some
-/// depends on where in the pattern the parser stopped, and the flags after
-/// the pattern.
-#[cfg(feature = "bbp-macros")]
-fn v8_regex_error(
-    pattern: &[u16],
-    flags: &str,
-    error: &big_boy_pants_js::regexp::parse::SyntaxError,
-) -> String {
-    let message = error.message.as_str();
-    if matches!(
-        message,
-        "unknown regular expression flag" | "duplicate regular expression flag"
-    ) {
-        return format!("SyntaxError: Invalid flags supplied to RegExp constructor '{flags}'");
-    }
-    let at = error.offset.min(pattern.len());
-    let before = &pattern[..at];
-    let unit = |c: u8| u16::from(c);
-    let escaped = |index: usize| {
-        before[..index]
-            .iter()
-            .rev()
-            .take_while(|&&u| u == unit(b'\\'))
-            .count()
-            % 2
-            == 1
-    };
-    let ends = |text: &str| {
-        let suffix = text.encode_utf16().collect::<Vec<_>>();
-        before.ends_with(&suffix) && !escaped(at - suffix.len())
-    };
-    // Where an atom may start: at the start, after `(` or `|`, an assertion
-    // that takes no quantifier, or a group's prefix, a capture's name
-    // included. Escaped syntax characters are completed atoms, including
-    // an escaped `(` followed by text that resembles a group prefix.
-    let atom_start = before.last().is_none_or(|&last| {
-        [b'(', b'|', b'^', b'$'].iter().any(|&c| last == unit(c)) && !escaped(at - 1)
-    }) || before.split_last().is_some_and(|(&last, _)| {
-        // `\b` or `\B`, not an escaped backslash and `b`.
-        (last == unit(b'b') || last == unit(b'B')) && escaped(at - 1)
-    }) || ["(?:", "(?=", "(?!", "(?<=", "(?<!"]
-        .iter()
-        .any(|prefix| ends(prefix))
-        || before.last() == Some(&unit(b'>'))
-            && before
-                .iter()
-                .rposition(|&u| u == unit(b'<'))
-                .is_some_and(|open| {
-                    before[..open].ends_with(&[unit(b'('), unit(b'?')])
-                        && !escaped(open - 2)
-                        && !before[open..].contains(&unit(b')'))
-                });
-    // After a completed quantifier (`a*`, `a*?`, `a{1}`, ...), a malformed
-    // `{` starts a new term. Probe that position with another quantifier so the
-    // parser distinguishes these from escaped characters (`\*`), classes,
-    // and braced escapes (`\u{31}`) that still take a quantifier. Keep later
-    // captures so forward references stay valid. Only this error path needs
-    // a second parse.
-    let quantified_term = || {
-        let mut probe = pattern.to_vec();
-        // An invalid quantifier's offset points at its opening `{`.
-        probe[at] = unit(b'*');
-        big_boy_pants_js::JsString::from_code_units(probe).is_some_and(|probe| {
-            big_boy_pants_js::regexp::parse::validate_syntax(
-                &probe,
-                &big_boy_pants_js::JsString::from(flags),
-            )
-            .is_err_and(|error| error.offset == at && error.message == "nothing to repeat")
-        })
-    };
-    // Whether the parser stopped inside a character class.
-    let in_class = {
-        let (mut class, mut index) = (false, 0);
-        while index < at {
-            match pattern[index] {
-                u if u == unit(b'\\') => index += 1,
-                u if u == unit(b'[') => class = true,
-                u if u == unit(b']') => class = false,
-                _ => {}
-            }
-            index += 1;
-        }
-        class
-    };
-    // A group of modifiers `(?ims-ims:`, from the `(` the parser stopped at.
-    let modifiers = || {
-        let group = &pattern[at..];
-        let mut seen = Vec::new();
-        let mut index = 2;
-        let mut repeated = false;
-        while let Some(&u) = group.get(index) {
-            if u == unit(b'-') {
-            } else if [b'i', b'm', b's'].iter().any(|&flag| u == unit(flag)) {
-                repeated |= seen.contains(&u);
-                seen.push(u);
-            } else {
-                break;
-            }
-            index += 1;
-        }
-        match group.get(index) {
-            Some(&u) if u == unit(b':') && repeated => "Repeated flag in flag group",
-            Some(&u) if u == unit(b':') => "Invalid flag group",
-            _ => "Invalid group",
-        }
-    };
-    let reason = match message {
-        // `^*`, `$+`, `\b?`; a quantified lookaround.
-        "assertion cannot be quantified" if before.last() == Some(&unit(b')')) => {
-            "Invalid quantifier".to_owned()
-        }
-        "assertion cannot be quantified" => "Nothing to repeat".to_owned(),
-        // A `{` that does not end a quantifier with the u flag: after an
-        // atom, or at the start of a new term; or a lone `}` or `]`.
-        "invalid quantifier" if !atom_start && !quantified_term() => {
-            "Incomplete quantifier".to_owned()
-        }
-        "invalid quantifier" | "unexpected syntax character" => {
-            "Lone quantifier brackets".to_owned()
-        }
-        "unmatched closing parenthesis" => "Unmatched ')'".to_owned(),
-        "quantifier range out of order" => "numbers out of order in {} quantifier".to_owned(),
-        "class range out of order" => "Range out of order in character class".to_owned(),
-        "duplicate group name" => "Duplicate capture group name".to_owned(),
-        "invalid group name" => "Invalid capture group name".to_owned(),
-        "invalid group prefix" => "Invalid group".to_owned(),
-        "duplicate group modifier" => "Repeated flag in flag group".to_owned(),
-        "invalid group modifiers" => modifiers().to_owned(),
-        "invalid named backreference" => "Invalid named reference".to_owned(),
-        "unknown named backreference" => "Invalid named capture referenced".to_owned(),
-        "invalid identity escape in u mode"
-        | "invalid hexadecimal escape"
-        | "invalid decimal backreference" => "Invalid escape".to_owned(),
-        "invalid control escape" => "Invalid Unicode escape".to_owned(),
-        "unknown Unicode property"
-        | "unknown or unsupported Unicode property"
-        | "invalid Unicode property escape"
-            if in_class =>
-        {
-            "Invalid property name in character class".to_owned()
-        }
-        "unknown Unicode property"
-        | "unknown or unsupported Unicode property"
-        | "invalid Unicode property escape" => "Invalid property name".to_owned(),
-        "class escape cannot be a range endpoint" => "Invalid character class".to_owned(),
-        // `nothing to repeat`, `unterminated group` and the like.
-        _ => {
-            let mut chars = message.chars();
-            chars
-                .next()
-                .map(|first| first.to_uppercase().chain(chars).collect())
-                .unwrap_or_default()
-        }
-    };
-    let pattern = String::from_utf16_lossy(pattern);
-    format!("SyntaxError: Invalid regular expression: /{pattern}/{flags}: {reason}")
-}
-/// The error of the first regular expression literal in `data` (in the
-/// order the V8 build's engine decodes it: children, then metadata) whose
-/// pattern does not compile, as that engine's `RegExp` constructor reports
-/// it, or `None`. As `rePattern` does, a leading `(?flags)` group gives the
-/// flags; the pattern is validated as its UTF-16 code units, lone
-/// surrogates included.
-#[cfg(feature = "bbp-macros")]
-pub(crate) fn invalid_regex(data: &Datum) -> Option<String> {
-    use crate::compiler_data::{CompilerLiteralKind, DatumKind};
-    match data.kind() {
-        DatumKind::CompilerLiteral {
-            kind: CompilerLiteralKind::Regex,
-            payload,
-        } => {
-            let DatumKind::String(text) = payload.kind() else {
-                return None;
-            };
-            let (flags, pattern) = text
-                .strip_prefix(&[u16::from(b'('), u16::from(b'?')][..])
-                .and_then(|rest| {
-                    let close = rest.iter().position(|&u| u == u16::from(b')'))?;
-                    let flags = &rest[..close];
-                    flags
-                        .iter()
-                        .all(|&u| u8::try_from(u).is_ok_and(|b| b"dgimsuxy".contains(&b)))
-                        .then(|| (flags, &rest[close + 1..]))
-                })
-                .unwrap_or((&[][..], &text[..]));
-            let js = |units: &[u16]| big_boy_pants_js::JsString::from_code_units(units.to_vec());
-            big_boy_pants_js::regexp::parse::validate_syntax(&js(pattern)?, &js(flags)?)
-                .err()
-                .map(|error| v8_regex_error(pattern, &String::from_utf16_lossy(flags), &error))
-        }
-        DatumKind::CompilerLiteral { payload, .. } => invalid_regex(payload),
-        DatumKind::Collection { children, .. } => children.iter().find_map(invalid_regex),
-        _ => None,
-    }
-    .or_else(|| {
-        data.metadata()
-            .and_then(|metadata| invalid_regex(&metadata))
-    })
-}
-/// On the Goose compiler path no core macro call enters a bootstrap engine
-/// (light-cljs-777): each expands in Rust or fails
-/// ([`crate::native_core_macros`], [`MacroHost::decline_goose_core_call`]).
-fn forbid_goose_core_engine(host: &MacroHost, name: &str) {
-    debug_assert!(
-        !host.goose_core_macros(),
-        "goose compiler path: core macro {name} reached its bootstrap engine"
-    );
-}
-/// The named error of the Goose compiler path for a call of the core macro
-/// `name` no Rust expansion applies to and whose definition's diagnostic
-/// cannot be told without running it.
-pub(crate) fn goose_core_error(name: &str) -> String {
-    format!(
-        "goose compiler path: core macro {name}: this call has no Rust expansion and the Goose path runs no bootstrap engine"
-    )
-}
-/// The named error of the Goose compiler path when `responsibility` would
-/// start `engine`, an engine other than the Goose evaluator: that path
-/// makes no bootstrap engine, V8 isolate, QuickJS runtime or Pants runtime,
-/// and nothing falls back to one (light-cljs-778, light-cljs-779).
-pub(crate) fn goose_engine_error(responsibility: &str, engine: &str) -> String {
-    format!(
-        "goose compiler path: {responsibility} would start {engine}; the Goose path runs no bootstrap engine, V8 isolate, QuickJS runtime or Pants runtime"
-    )
-}
-/// The engine a compile-time engine of this build would be when it is not
-/// the native backend's: a V8 isolate, else a QuickJS runtime, else a
-/// Pants runtime.
-pub(crate) const BUILD_ENGINE: &str = if cfg!(light_v8) {
-    "a V8 isolate"
-} else if cfg!(light_quickjs) {
-    "a QuickJS runtime"
-} else {
-    "a Pants runtime"
-};
 impl MacroHost {
     /// Start the compilation's compile-time engine now, as the first
     /// JavaScript macro it expands would: at a namespace's dispatch whose
     /// units may need it, so that it starts at the same point whichever
     /// thread analyzes them (light-cljs-391). Nothing without a session or
-    /// once it has an engine, nor on the Goose compiler path, whose engine
-    /// is the Goose evaluator the host has from the start. A start that
-    /// fails is left to the expansion that needs it, which fails as it
-    /// would have.
+    /// once it has an engine. A start that fails is left to the expansion
+    /// that needs it, which fails as it would have.
     pub(crate) fn start_session_engine(&mut self) {
-        if self.goose_path() {
-            return;
-        }
         let Some(session) = self.session_handle() else {
             return;
         };
@@ -1057,14 +720,12 @@ impl MacroHost {
         }
     }
     /// Give the host its bootstrap, the session's or a new one, as the
-    /// first expansion of the core macro `name` that needs it does; on the
-    /// Goose compiler path, the named error that it has none.
+    /// first expansion of the core macro `name` that needs it does.
     fn ensure_bootstrap(&mut self, name: &str) -> Result<(), String> {
-        forbid_goose_core_engine(self, name);
-        if self.goose_path() {
-            return Err(goose_core_error(name));
-        }
         if self.engine.bootstrap.is_none() {
+            if self.engine.forbid_engine_boot.get() {
+                return Err(crate::macro_host::NEEDS_ENGINE_SENTINEL.into());
+            }
             if self.tables.bootstrap_seed && self.session_handle().is_none() {
                 return Err(format!("bootstrap primitive seed cannot expand {name}"));
             }
@@ -1077,121 +738,6 @@ impl MacroHost {
         }
         Ok(())
     }
-    /// The compile-time runtime in which the call `call` of the core macro
-    /// `name`, expanded natively outside every scope of generated names,
-    /// numbers its names: the one its bootstrap definition would run in
-    /// ([`Self::expand_core_javascript`]), `engine` or the bootstrap's.
-    /// Its `gensym` there skips the names that runtime decoded, which the
-    /// call's own join first ([`crate::bbp_evaluator::BbpEvaluator::unscoped_gensyms`]),
-    /// so the names are the ones the V8 build's engine gives (light-cljs-611).
-    #[cfg(feature = "bbp-macros")]
-    pub(crate) fn unscoped_gensyms<'e>(
-        &mut self,
-        name: &str,
-        engine: Option<&'e dyn crate::evaluator::MacroEvaluator>,
-    ) -> Result<impl FnMut(&Datum, &[&str]) -> Names + use<'e>, String> {
-        forbid_goose_core_engine(self, name);
-        self.ensure_bootstrap(name)?;
-        let bootstrap = self.engine.bootstrap.as_ref().unwrap().clone();
-        if engine.is_none()
-            && let Some(session) = self.session_handle()
-        {
-            session.attach(&bootstrap, self)?;
-        }
-        let name = name.to_owned();
-        Ok(move |call: &Datum, bases: &[&str]| {
-            engine
-                .unwrap_or(bootstrap.evaluator.as_ref())
-                .native_shell()
-                .ok_or_else(|| {
-                    format!("core macro {name} outside a scope needs the native runtime")
-                })?
-                .unscoped_gensyms(call, bases)
-                .map_err(|e| e.to_string())
-        })
-    }
-    /// The Pants build's diagnostic for the call `call` of the core macro
-    /// `name` that native expansion declines: the one the V8 build's engine
-    /// gives running its definition
-    /// ([`crate::native_core_macros::rejection`]), or, where that cannot
-    /// be told, that the Pants build does not expand the call.
-    #[cfg(feature = "bbp-macros")]
-    fn reject_core_call(&self, name: &str, call: &Form) -> Option<String> {
-        let message = crate::native_core_macros::rejection(
-            name,
-            &call.data(),
-            "cljs.user",
-            self.limits.generated_nodes,
-        )?;
-        let origin = ExpansionOrigin {
-            macro_name: Name::new(Some("cljs.core"), name),
-            call: call.span(),
-            definition: definition_span(name).ok(),
-            helpers: vec![],
-        };
-        Some(crate::macro_host::expansion_failure(&origin, message))
-    }
-    /// The Goose compiler path's failure for the call `call` of the core
-    /// macro `name` that no Rust expansion applies to (light-cljs-777): the
-    /// diagnostic the V8 build's engine gives running its definition, as the
-    /// Pants build gives it ([`Self::reject_core_call`]), or, where that
-    /// cannot be told, a named error, as that path runs no bootstrap engine.
-    pub(crate) fn decline_goose_core_call(&self, name: &str, call: &Form) -> String {
-        #[cfg(feature = "bbp-macros")]
-        if let Some(rejected) = self.reject_core_call(name, call) {
-            return rejected;
-        }
-        let origin = ExpansionOrigin {
-            macro_name: Name::new(Some("cljs.core"), name),
-            call: call.span(),
-            definition: None,
-            helpers: vec![],
-        };
-        crate::macro_host::expansion_failure(&origin, goose_core_error(name))
-    }
-    /// Outside every scope of generated names the V8 build's engine runs
-    /// the core macro `name`'s definition, converting the call's
-    /// environment `env` first unless the definition never reads it and it
-    /// can be elided ([`elidable_map_environment`]); a regular expression
-    /// literal there that does not compile fails the call. The Pants build,
-    /// which expands the call natively without the environment, checks the
-    /// same literals with its engine's parser.
-    #[cfg(feature = "bbp-macros")]
-    pub(crate) fn check_core_environment(
-        &mut self,
-        name: &str,
-        call: &Form,
-        env: &Datum,
-    ) -> Result<(), String> {
-        forbid_goose_core_engine(self, name);
-        self.ensure_bootstrap(name)?;
-        let control = self.engine.bootstrap.as_ref().unwrap().evaluator.control();
-        let mut remaining = self.limits.generated_nodes / 2;
-        // Only `defmulti`'s definition reads `&env`.
-        if name != "defmulti"
-            && elidable_map_environment(
-                env,
-                &mut remaining,
-                128,
-                &control,
-                &self.engine.elidable_sizes,
-            )
-        {
-            return Ok(());
-        }
-        match invalid_regex(env) {
-            None => Ok(()),
-            Some(message) => Err(crate::macro_host::expansion_failure(
-                &ExpansionOrigin {
-                    macro_name: Name::new(Some("cljs.core"), name),
-                    call: call.span(),
-                    definition: definition_span(name).ok(),
-                    helpers: vec![],
-                },
-                message,
-            )),
-        }
-    }
     pub(crate) fn expand_core_javascript(
         &mut self,
         name: &str,
@@ -1199,74 +745,8 @@ impl MacroHost {
         env: &Datum,
         engine: Option<&dyn crate::evaluator::MacroEvaluator>,
     ) -> Result<Form, String> {
-        #[cfg(feature = "goose-macros")]
-        let _probe = crate::compiler_probe::scope(|| format!("core/cljs.core/{name}"));
-        #[cfg(feature = "goose-macros")]
-        let engine = engine.filter(|engine| !engine.source_only());
-        forbid_goose_core_engine(self, name);
         crate::macro_host::forbid_engine_entry(name);
         self.ensure_bootstrap(name)?;
-        #[cfg(feature = "bbp-macros")]
-        if name == "js-obj" {
-            let bootstrap = self.engine.bootstrap.as_mut().unwrap();
-            if bootstrap.evaluator.native_forms() && !bootstrap.functions.contains_key(name) {
-                // The active helper producer may own a different task from
-                // this bootstrap. Keep code identity here, and resolve its
-                // function only in the selected task below.
-                bootstrap.functions.insert(
-                    name.into(),
-                    CompiledMacro {
-                        function: MacroFunction::NativeJsObj(
-                            *NATIVE_JS_OBJ.get_or_init(CodeIdentity::next),
-                        ),
-                        definition: definitions(&[name])?
-                            .remove("macro-js-obj")
-                            .ok_or("missing bootstrap declaration macro-js-obj")?,
-                        metadata: None,
-                        generation: 0,
-                        reads_environment: false,
-                        environment_keys: None,
-                    },
-                );
-            }
-        }
-        // On the Pants build a call native expansion declines that the
-        // definition rejects fails as the V8 build's engine reports it, every
-        // time, as the Pants runtime's conversions do not refuse what the
-        // engine's do; any other runs the definition, installed in the
-        // runtime on first use.
-        #[cfg(feature = "bbp-macros")]
-        if name != "js-obj"
-            && self
-                .engine
-                .bootstrap
-                .as_ref()
-                .unwrap()
-                .evaluator
-                .native_forms()
-        {
-            if let Some(rejected) = self.reject_core_call(name, call) {
-                return Err(rejected);
-            }
-            let bootstrap = self.engine.bootstrap.as_mut().unwrap();
-            if !bootstrap.functions.contains_key(name) {
-                let (identity, source, reads_environment) = native_definitions()?
-                    .get(name)
-                    .ok_or_else(|| format!("core macro {name} is not a compiler declaration"))?;
-                let bootstrap = self.engine.bootstrap.as_mut().unwrap();
-                bootstrap.functions.insert(
-                    name.into(),
-                    CompiledMacro {
-                        function: MacroFunction::NativeDefinition(*identity, source.clone()),
-                        definition: definition_span(name)?,
-                        metadata: None,
-                        generation: 0,
-                        reads_environment: *reads_environment,
-                        environment_keys: None,
-                    },
-                );
-            }
-        }
         let bootstrap = self.engine.bootstrap.as_ref().unwrap().clone();
         if engine.is_none()
             && let Some(session) = self.session_handle()
@@ -1277,13 +757,7 @@ impl MacroHost {
             .functions
             .get(name)
             .ok_or_else(|| {
-                if bootstrap.evaluator.native_forms() {
-                    format!("big-boy-pants-js: unsupported operation: bootstrap macro {name}")
-                } else {
-                    format!(
-                        "core macro {name} is not a compiler declaration or bootstrapped function"
-                    )
-                }
+                format!("core macro {name} is not a compiler declaration or bootstrapped function")
             })?
             .clone();
         let origin = ExpansionOrigin {
@@ -1306,9 +780,9 @@ impl MacroHost {
         // cannot observe the compiler-owned map during construction. Source
         // macros and reader wrappers continue to receive the complete view.
         let unused = DataBuilder.nil();
-        // Half the node limit, as each conversion takes at most the
-        // limit ([`MacroHost::expand_javascript`]).
-        let mut remaining = self.limits.generated_nodes / 2;
+        // Half the conversion node limit, as each conversion takes at
+        // most that limit ([`MacroHost::expand_javascript`]).
+        let mut remaining = self.conversion_node_limit() / 2;
         let budget = remaining;
         let env = if !declaration.reads_environment
             && elidable_map_environment(
@@ -1330,20 +804,6 @@ impl MacroHost {
         } else {
             env
         };
-        #[cfg(feature = "bbp-macros")]
-        if name == "js-obj" && engine.has_native_bridge() {
-            let result = self.expand_form_javascript(
-                engine,
-                declaration.function(engine, &self.engine)?,
-                call,
-                env,
-                origin,
-            );
-            if result.is_err() {
-                self.engine.bootstrap = None;
-            }
-            return result;
-        }
         let result = self.expand_javascript(
             engine,
             declaration.function(engine, &self.engine)?,
@@ -1353,6 +813,7 @@ impl MacroHost {
         );
         if result.is_err() {
             self.engine.bootstrap = None;
+            self.engine.work_cache.clear_engine_state();
         }
         result
     }
@@ -1373,15 +834,6 @@ pub(crate) struct CompiledMacro {
 /// a macro installed from its namespace's artifact, on its first expansion.
 #[derive(Clone)]
 enum MacroFunction {
-    /// Native bootstrap code whose callable handle belongs to the active
-    /// task, including a producer analyzing while the bootstrap task waits.
-    #[cfg(feature = "bbp-macros")]
-    NativeJsObj(CodeIdentity),
-    /// A core macro's bootstrap definition on the Pants build, which each
-    /// task evaluates from its source (`rt => ...`) once, under the identity
-    /// ([`native_definitions`]).
-    #[cfg(feature = "bbp-macros")]
-    NativeDefinition(CodeIdentity, std::sync::Arc<str>),
     /// Evaluated in the engine that declared it; a source macro's also with
     /// the code that declared it, which a worker's engine evaluates itself.
     Ready(
@@ -1474,25 +926,10 @@ impl CompiledMacro {
         engine: &dyn crate::evaluator::MacroEvaluator,
         binding: &crate::macro_host::EngineBinding,
     ) -> Result<ValueId, String> {
-        if engine.has_native_bridge() {
-            // A helper's analysis runs in a fresh native task, even on the
-            // coordinator. Only its declaring task may use the ready handle;
-            // every other task materializes the declaration from its code.
-            if let MacroFunction::Ready(function, _) = &self.function
-                && function.id.session as usize == engine.heap()
-            {
-                return Ok(function.id);
-            }
-            return self.foreign_function(engine, binding);
-        }
         if binding.foreign {
             return self.foreign_function(engine, binding);
         }
         let installed = match &self.function {
-            #[cfg(feature = "bbp-macros")]
-            MacroFunction::NativeJsObj(_) => return self.foreign_function(engine, binding),
-            #[cfg(feature = "bbp-macros")]
-            MacroFunction::NativeDefinition(..) => return self.foreign_function(engine, binding),
             MacroFunction::Ready(function, _) => return Ok(function.id),
             MacroFunction::Published(_) => return self.foreign_function(engine, binding),
             MacroFunction::Installed(installed) => installed,
@@ -1501,6 +938,7 @@ impl CompiledMacro {
             return Ok(function.id);
         }
         let (tables, unit) = installed.lock().expect("installed macro").parts();
+        binding.on_engine_entry(engine);
         crate::reader_registration::register(engine, &tables).map_err(|e| e.to_string())?;
         let function = engine
             .evaluate_unit(&format!(
@@ -1526,18 +964,6 @@ impl CompiledMacro {
         binding: &crate::macro_host::EngineBinding,
     ) -> Result<ValueId, String> {
         let key = match &self.function {
-            #[cfg(feature = "bbp-macros")]
-            MacroFunction::NativeJsObj(identity) => {
-                return engine
-                    .source_macro_function(identity.0, "rt => rt.compilerForms.jsObj")
-                    .map_err(|e| e.to_string());
-            }
-            #[cfg(feature = "bbp-macros")]
-            MacroFunction::NativeDefinition(identity, source) => {
-                return engine
-                    .source_macro_function(identity.0, source)
-                    .map_err(|e| e.to_string());
-            }
             MacroFunction::Ready(_, Some(code)) | MacroFunction::Published(code) => code.identity.0,
             // A bootstrap macro, which the worker's own bootstrap holds.
             MacroFunction::Ready(function, None) => return Ok(function.id),
@@ -1545,13 +971,7 @@ impl CompiledMacro {
                 installed.lock().expect("installed macro").identity.0
             }
         };
-        let native = engine.has_native_bridge();
-        let cached = if native {
-            engine.cached_source_macro_function(key)
-        } else {
-            binding.foreign_macros.borrow().get(&key).copied()
-        };
-        if let Some(function) = cached {
+        if let Some(function) = binding.foreign_macros.borrow().get(&key).copied() {
             return Ok(function);
         }
         let parts;
@@ -1564,19 +984,12 @@ impl CompiledMacro {
                 (&parts.0, &parts.1)
             }
             MacroFunction::Ready(_, None) => unreachable!("bootstrap macros returned above"),
-            #[cfg(feature = "bbp-macros")]
-            MacroFunction::NativeJsObj(_) => unreachable!("native bootstrap returned above"),
-            #[cfg(feature = "bbp-macros")]
-            MacroFunction::NativeDefinition(..) => unreachable!("native bootstrap returned above"),
         };
+        binding.on_engine_entry(engine);
         crate::reader_registration::register(engine, tables).map_err(|e| e.to_string())?;
         let source = format!("rt => rt.core.macroReaderFunction(({})(rt))", unit);
-        let function = engine
-            .source_macro_function(key, &source)
-            .map_err(|e| e.to_string())?;
-        if !native {
-            binding.foreign_macros.borrow_mut().insert(key, function);
-        }
+        let function = engine.evaluate_unit(&source).map_err(|e| e.to_string())?;
+        binding.foreign_macros.borrow_mut().insert(key, function);
         Ok(function)
     }
     /// The `defmacro` form's place.
@@ -1711,67 +1124,26 @@ impl MacroHost {
             &name,
             crate::macro_host::SourceBindingKind::Macro,
         )?;
-        // On the Goose compiler path the declaration evaluates only into the
-        // Goose evaluator: no bootstrap is built or attached (light-cljs-778).
-        let bootstrap = if self.goose_path() {
-            None
-        } else {
+        if self.engine.bootstrap.is_none() {
+            self.engine.bootstrap = self
+                .session_handle()
+                .and_then(|session| session.bootstrap());
             if self.engine.bootstrap.is_none() {
-                self.engine.bootstrap = self
-                    .session_handle()
-                    .and_then(|session| session.bootstrap());
-                if self.engine.bootstrap.is_none() {
-                    self.engine.bootstrap = Some(build(self, true)?);
-                }
+                self.engine.bootstrap = Some(build(self, true)?);
             }
-            let bootstrap = self.engine.bootstrap.as_ref().unwrap().clone();
-            bootstrap.release_dropped();
-            if let Some(session) = self.session_handle() {
-                session.attach(&bootstrap, self)?;
-            }
-            Some(bootstrap)
-        };
+        }
+        let bootstrap = self.engine.bootstrap.as_ref().unwrap().clone();
+        bootstrap.release_dropped();
+        if let Some(session) = self.session_handle() {
+            session.attach(&bootstrap, self)?;
+        }
         let mut frame = self.macro_analysis_frame();
         let (mut program, _) =
             crate::analyzer::analyze_deferred_form(&function, &mut frame, &snapshot, engine)
                 .map_err(|e| e.to_string())?;
-        #[cfg(feature = "goose-macros")]
-        let goose = self.engine.goose.clone();
-        #[cfg(feature = "goose-macros")]
-        let engine = goose
-            .as_deref()
-            .map(|e| e as &dyn crate::evaluator::MacroEvaluator)
-            .or(engine);
-        let engine = match (engine, &bootstrap) {
-            (Some(engine), _) => engine,
-            (None, Some(bootstrap)) => bootstrap.evaluator.as_ref(),
-            (None, None) => {
-                return Err(goose_engine_error(
-                    "a macro declaration's engine",
-                    "a bootstrap engine",
-                ));
-            }
-        };
+        let engine = engine.unwrap_or(bootstrap.evaluator.as_ref());
         let environment_keys = source_environment_keys(&program).map(std::sync::Arc::from);
         let unit = crate::emitter::emit_deferred_unit(&program);
-        #[cfg(feature = "bbp-macros")]
-        let unit = if bootstrap.as_ref().is_some_and(|b| b.evaluator.native_forms()) || {
-            #[cfg(feature = "goose-macros")]
-            {
-                engine.source_only()
-            }
-            #[cfg(not(feature = "goose-macros"))]
-            {
-                false
-            }
-        } {
-            let replaced = self
-                .session_handle()
-                .map_or_else(Vec::new, |session| session.shared().native_replaced_core());
-            crate::emitter::emit_native_macro_unit(&program, true, &replaced)
-        } else {
-            unit
-        };
         if let Some(session) = self.session_handle()
             && session.capturing()
         {
@@ -1786,32 +1158,19 @@ impl MacroHost {
             );
         }
         let tables = crate::reader_registration::ReaderTables::take(&mut program);
+        self.engine.on_engine_entry(engine);
         crate::reader_registration::register(engine, &tables).map_err(|e| e.to_string())?;
-        let identity = CodeIdentity::next();
-        let source = format!("rt => rt.core.macroReaderFunction(({})(rt))", unit);
-        #[cfg(feature = "goose-macros")]
-        let prepared = if engine.source_only() {
-            engine.source_macro_function(identity.0, &source)
-        } else {
-            engine.evaluate_unit(&source)
-        };
-        #[cfg(not(feature = "goose-macros"))]
-        let prepared = engine.evaluate_unit(&source);
-        let function = prepared.map_err(|e| e.to_string())?;
-        // Without a bootstrap, as on the Goose compiler path, the owner
-        // releases nothing: the function goes with its engine, as one of
-        // another engine than the bootstrap's always has.
-        let function = std::sync::Arc::new(match &bootstrap {
-            Some(bootstrap) => bootstrap.own(engine, function),
-            None => MacroValue {
-                id: function,
-                dropped: None,
-            },
-        });
+        let function = engine
+            .evaluate_unit(&format!(
+                "rt => rt.core.macroReaderFunction(({})(rt))",
+                unit
+            ))
+            .map_err(|e| e.to_string())?;
+        let function = std::sync::Arc::new(bootstrap.own(engine, function));
         let code = std::sync::Arc::new(MacroCode {
             tables,
             unit,
-            identity,
+            identity: CodeIdentity::next(),
         });
         self.insert_javascript_macro(
             format!("{namespace}/{name}"),
@@ -1884,26 +1243,17 @@ impl MacroHost {
             .ok_or_else(|| format!("compile-time macro {key} is not declared"))?
             .clone();
         let (owner, member) = key.split_once('/').unwrap();
-        if self.native_macro_backend()
-            && self
-                .session_handle()
-                .is_some_and(|session| !session.shared().lanes().sees_here(owner))
-        {
-            return Err(format!(
-                "compile-time namespace outside require closure: {key} (add a require of {owner})"
-            ));
-        }
         if owner != namespace && self.source_binding_private(owner, member) {
             return Err(format!(
                 "{key} is private; macros can only be imported from public bindings"
             ));
         }
+        if self.engine.bootstrap.is_none() && self.engine.forbid_engine_boot.get() {
+            return Err(crate::macro_host::NEEDS_ENGINE_SENTINEL.into());
+        }
         // A macro installed from an artifact may be the compilation's first:
-        // its session starts as declaring one would have started it. The
-        // Goose compiler path's engine is the Goose evaluator alone
-        // (light-cljs-778).
+        // its session starts as declaring one would have started it.
         if self.engine.bootstrap.is_none()
-            && !self.goose_path()
             && matches!(
                 declaration.function,
                 MacroFunction::Installed(_) | MacroFunction::Published(_)
@@ -1921,46 +1271,35 @@ impl MacroHost {
                 session.attach(bootstrap, self)?;
             }
         }
-        let bootstrap = match &self.engine.bootstrap {
-            Some(bootstrap) => Some(bootstrap.clone()),
-            None if self.goose_path() => None,
-            None => return Err("macro session failed".into()),
-        };
+        let bootstrap = self
+            .engine
+            .bootstrap
+            .as_ref()
+            .ok_or("macro session failed")?
+            .clone();
         let (ns, name) = key.split_once('/').unwrap();
-        #[cfg(feature = "goose-macros")]
-        let goose = self.engine.goose.clone();
-        #[cfg(feature = "goose-macros")]
-        if let (Some(goose), Some(session)) = (&goose, self.session_handle()) {
-            session.prepare_goose(goose)?;
-        }
-        #[cfg(feature = "goose-macros")]
-        if let (Some(goose), Some(worker)) = (
-            &goose,
-            self.engine.worker.as_ref().and_then(std::rc::Weak::upgrade),
-        ) {
-            worker.prepare_goose(goose)?;
-        }
-        #[cfg(feature = "goose-macros")]
-        let engine = goose
-            .as_deref()
-            .map(|e| e as &dyn crate::evaluator::MacroEvaluator)
-            .or(engine);
-        let engine = match (engine, &bootstrap) {
-            (Some(engine), _) => engine,
-            (None, Some(bootstrap)) => bootstrap.evaluator.as_ref(),
-            (None, None) => return Err("macro session failed".into()),
-        };
+        let engine = engine.unwrap_or(bootstrap.evaluator.as_ref());
         let function = declaration.function(engine, &self.engine)?;
-        let view = self.reader_view(&declaration, env, engine);
+        let reader_view;
+        let (env, env_measured) = match self.reader_view(&declaration, env, engine) {
+            Some(view) => {
+                reader_view = view;
+                (&reader_view, true)
+            }
+            None => (env, false),
+        };
         let origin = ExpansionOrigin {
             macro_name: Name::new(Some(ns), name),
             call: call.span(),
             definition: Some(declaration.definition),
             helpers: vec![],
         };
-        match view {
-            Some(view) => self.expand_javascript_view(engine, function, call, &view, env, origin),
-            None => self.expand_javascript(engine, function, call, env, origin),
+        // `light.build/classify` answers for this caller while it runs.
+        let _classify = crate::macro_host::ClassifyScope::enter(self, namespace);
+        if env_measured {
+            self.expand_javascript_with_measured_env(engine, function, call, env, origin)
+        } else {
+            self.expand_javascript(engine, function, call, env, origin)
         }
     }
     /// The environment a source macro that reads only some keys of its
@@ -1973,16 +1312,12 @@ impl MacroHost {
     /// ([`source_environment_keys`]). `None` keeps `env`: when the macro may
     /// read all of it, when it would not fit the conversion budget whole, so
     /// that leaving the rest out cannot hide a conversion failure
-    /// ([`elidable_map_environment`]), or while the compilation measures
-    /// each expansion's conversions for the cache
-    /// ([`MacroHost::measures_work`]), whose work marks count what the whole
-    /// environment's conversion charged, or once the compilation registered
+    /// ([`elidable_map_environment`]), or once the compilation registered
     /// an extension bundle that converting the rest could demand or call
     /// ([`crate::compilation_session::reaches_environment_data`],
-    /// light-cljs-433). The engine imports the view knowing `env`
-    /// ([`crate::evaluator::MacroEvaluator::import_environment_view`]):
-    /// Goose, whose one budget covers the whole call and which refuses
-    /// data V8 converts, still checks and charges the rest (light-cljs-815).
+    /// light-cljs-433). When [`MacroHost::measures_work`] is active, the full
+    /// environment's sound node count is recorded before returning the
+    /// projected view, matching core-macro elision (light-cljs-1102).
     fn reader_view(
         &self,
         declaration: &CompiledMacro,
@@ -1995,17 +1330,17 @@ impl MacroHost {
         // frontier, or one compile-time code installed outside a
         // declaration; while environment data can reach neither, nothing it
         // does is observable.
-        if self.measures_work()
-            || self.engine.environment_bundles() != 0
+        if self.engine.environment_bundles() != 0
             || engine.environment_extensions().is_none_or(|tracking| {
                 tracking.get() != crate::evaluator::EnvironmentExtensions::None
             })
         {
             return None;
         }
-        // Half the node limit, as each conversion takes at most the limit
-        // ([`MacroHost::expand_javascript`]).
-        let mut remaining = self.limits.generated_nodes / 2;
+        // Half the conversion node limit, as each conversion takes at most
+        // that limit ([`MacroHost::expand_javascript`]).
+        let mut remaining = self.conversion_node_limit() / 2;
+        let budget = remaining;
         if !elidable_map_environment(
             env,
             &mut remaining,
@@ -2032,214 +1367,23 @@ impl MacroHost {
                 entries.push((key, value));
             }
         }
-        c.map(&entries).ok()
+        let view = c.map(&entries).ok()?;
+        // With less budget the full environment is converted instead, which
+        // can cost more, so a namespace needs the budget that elision needed:
+        // twice the full environment's nodes ([`crate::macro_host::WorkMarks`]).
+        if self.measures_work() {
+            let declared = crate::macro_host::WorkMarks::declared_elsewhere(env);
+            self.note_node_room(2 * (budget - remaining + declared));
+        }
+        Some(view)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "bbp-macros")]
-    #[test]
-    fn native_js_obj_bootstrap_uses_active_producer_context() {
-        use crate::evaluator::MacroEvaluator;
-        let runtime = crate::bbp_evaluator::BbpRuntime::new(&Default::default()).unwrap();
-        let owner = Rc::new(runtime.evaluator().unwrap());
-        let mut seed = MacroHost::new();
-        seed.use_native_macros();
-        let mut host = MacroHost::bind(seed.environment(), Some(owner.clone())).unwrap();
-        let producer = runtime.evaluator().unwrap();
-        assert_ne!(owner.heap(), producer.heap());
-        let call = host
-            .read_compiler_form(&Source::new(
-                "producer.cljs",
-                r#"(js-obj "a" 1 "b" 2 "c" 3 "d" 4 "e" 5 "f" 6 "g" 7 "h" 8 "i" 9)"#,
-            ))
-            .unwrap()
-            .unwrap();
-        let environment = DataBuilder.map(&[]).unwrap();
-        let expand = |host: &mut MacroHost, engine: Option<&dyn MacroEvaluator>| {
-            let _names = crate::generated_names::enter_namespace(7);
-            host.expand_core_javascript("js-obj", &call, &environment, engine)
-                .unwrap()
-        };
-        // The first demand happens in a producer, without entering the
-        // bootstrap's owner. Each task then retains its own callable handle.
-        let expected = expand(&mut host, Some(&producer));
-        let declaration = host.engine.bootstrap.as_ref().unwrap().functions["js-obj"].clone();
-        let MacroFunction::NativeJsObj(identity) = declaration.function else {
-            panic!("native bootstrap code identity");
-        };
-        assert!(owner.cached_source_macro_function(identity.0).is_none());
-        let before = runtime.helper_counts().units_evaluated;
-        let function = declaration.function(&producer, &host.engine).unwrap();
-        assert_eq!(function.session as usize, producer.heap());
-        assert_eq!(runtime.helper_counts().units_evaluated, before);
-        let own_function = declaration.function(owner.as_ref(), &host.engine).unwrap();
-        assert_ne!(own_function.session, function.session);
-        assert_eq!(runtime.helper_counts().units_evaluated, before + 1);
-        assert!(expand(&mut host, None).data().value_eq(&expected.data()));
-        for _ in 0..2 {
-            assert!(
-                expand(&mut host, Some(&producer))
-                    .data()
-                    .value_eq(&expected.data())
-            );
-            assert_eq!(
-                declaration.function(&producer, &host.engine).unwrap(),
-                function
-            );
-        }
-        // Lending preserves the task's cached function, while the host
-        // still carries the bootstrap bound to its original owner.
-        assert!(producer.park(Default::default()));
-        let (borrowed, state) = runtime.lent_evaluator().unwrap();
-        assert!(state.is_some());
-        let before = runtime.helper_counts().units_evaluated;
-        assert_eq!(
-            declaration.function(&borrowed, &host.engine).unwrap(),
-            function
-        );
-        assert_eq!(runtime.helper_counts().units_evaluated, before);
-        assert!(
-            expand(&mut host, Some(&borrowed))
-                .data()
-                .value_eq(&expected.data())
-        );
-    }
-
-    /// The Pants build runs `doseq`'s bootstrap definition where native
-    /// expansion declines a call, and the definition steps through its
-    /// bindings two at a time with `nnext` (light-cljs-611): a call it
-    /// expands gives the native expansion's data, in fresh scopes of
-    /// generated names alike (light-cljs-621).
-    #[cfg(feature = "bbp-macros")]
-    #[test]
-    fn native_doseq_definition_steps_bindings() {
-        let mut host = MacroHost::new();
-        host.use_native_macros();
-        assert!(host.native_macro_backend());
-        let environment = DataBuilder.map(&[]).unwrap();
-        for source in [
-            "(doseq [x xs y ys] (f x y))",
-            "(doseq [x xs :let [a 1] y ys :when a] (f x) (g y))",
-        ] {
-            let call = host
-                .read_compiler_form(&Source::new("doseq.cljs", source))
-                .unwrap()
-                .unwrap();
-            let definition = {
-                let _names = crate::generated_names::enter_namespace(7);
-                host.expand_core_javascript("doseq", &call, &environment, None)
-                    .unwrap_or_else(|error| panic!("{source}: {error}"))
-            };
-            let native = {
-                let _names = crate::generated_names::enter_namespace(7);
-                host.expand_core_native("doseq", &call, "user", ("doseq", &(0..1)), None)
-                    .unwrap()
-                    .unwrap()
-            };
-            assert!(
-                definition.data().value_eq(&native.data()),
-                "{source}: definition {:?}\nnative {:?}",
-                definition.data(),
-                native.data()
-            );
-        }
-    }
-
-    #[cfg(feature = "bbp-macros")]
-    #[test]
-    fn native_macro_cache_hits_skip_reader_registration() {
-        let mut host = crate::MacroHost::new();
-        host.use_native_macros();
-        let source = "(defmacro one [] 1)";
-        crate::analyze_with_macros(source, &crate::parse(source).unwrap(), &mut host).unwrap();
-        let declaration = &host.tables.javascript_macros["cljs.user/one"];
-        let MacroFunction::Ready(_, Some(code)) = &declaration.function else {
-            panic!("source declaration code");
-        };
-        let installed = CompiledMacro::installed(
-            crate::emitter::DeferredUnit::from_parts(
-                code.unit.clone(),
-                code.tables.namespaces.clone(),
-                code.tables.globals.clone(),
-                code.tables.reader_contexts.clone(),
-            ),
-            declaration.definition.clone(),
-            declaration.metadata.clone().unwrap(),
-            declaration.generation,
-        );
-        let runtime = crate::bbp_evaluator::BbpRuntime::new(&Default::default()).unwrap();
-        let evaluations = || {
-            let counts = runtime.helper_counts();
-            counts.units_evaluated + counts.units_shared
-        };
-        // Each fresh task materializes its own function once. Native tasks
-        // skip unused reader tables even on misses; hits also skip function
-        // construction and evaluation.
-        for declaration in [declaration, &installed] {
-            let mut functions = Vec::new();
-            for _ in 0..2 {
-                let engine = runtime.evaluator().unwrap();
-                let before = evaluations();
-                let function = declaration.function(&engine, &host.engine).unwrap();
-                assert_eq!(evaluations(), before + 1);
-                for _ in 0..4 {
-                    assert_eq!(
-                        declaration.function(&engine, &host.engine).unwrap(),
-                        function
-                    );
-                    assert_eq!(evaluations(), before + 1, "cache hit evaluated code");
-                }
-                functions.push(function);
-            }
-            assert_ne!(functions[0].session, functions[1].session);
-        }
-    }
-
-    #[cfg(feature = "bbp-macros")]
-    #[test]
-    fn native_source_macro_preserves_datum_identity_across_expansions() {
-        for (source, call_source) in [
-            (
-                "(defmacro same [x] x)",
-                "(same ^{:m 1} [9007199254740993 \\a])",
-            ),
-            (
-                "(defmacro same [x] (do (js/Math.max x 2) x))",
-                "(same 9007199254740993)",
-            ),
-        ] {
-            let mut host = crate::MacroHost::new();
-            host.use_native_macros();
-            crate::analyze_with_macros(source, &crate::parse(source).unwrap(), &mut host).unwrap();
-            let call = host
-                .read_compiler_form(&crate::compiler_data::Source::new(
-                    "source-identity.cljs",
-                    call_source,
-                ))
-                .unwrap()
-                .unwrap();
-            let original = call.children()[1].clone();
-            let environment =
-                crate::compiler_data::Datum::new(crate::compiler_data::DatumKind::Collection {
-                    kind: crate::CollectionKind::Map,
-                    children: Box::new([]),
-                });
-            for i in 0..2 {
-                let expanded = host
-                    .expand_source_javascript("cljs.user", "same", &call, &environment, None)
-                    .unwrap();
-                assert!(std::ptr::eq(expanded.data().kind(), original.data().kind()));
-                assert_eq!(expanded.span().bytes(), original.span().bytes());
-                assert_eq!(host.native_macro_calls()[i].exported, 0);
-                assert_eq!(host.native_macro_calls()[i].reused, 1);
-            }
-            assert_eq!(host.native_macro_calls()[1].imported, 0);
-        }
-    }
-
     use super::*;
+    #[cfg(light_v8)]
+    use crate::evaluator::Evaluator;
 
     fn collection(kind: crate::parser::CollectionKind, children: Vec<Datum>) -> Datum {
         Datum::new(crate::compiler_data::DatumKind::Collection {
@@ -2275,11 +1419,7 @@ mod tests {
     }
 
     fn control() -> crate::evaluator::ExecutionControl {
-        crate::evaluator::ExecutionControl::new(&crate::evaluator::EvaluatorOptions {
-            poll_budget: u64::MAX,
-            ..Default::default()
-        })
-        .unwrap()
+        crate::evaluator::ExecutionControl::new(&Default::default()).unwrap()
     }
 
     /// The elision check with kept collection sizes gives the complete
@@ -2296,6 +1436,14 @@ mod tests {
             }),
         ]);
         let shared = integers(40).with_metadata(environment(&[integers(5)]));
+        // Maps of many collections, the later ones sharing most entries
+        // with the earlier, whose entries' sizes are kept (light-cljs-994).
+        let entries = (0..80).map(|i| integers(i % 7)).collect::<Vec<_>>();
+        let inventory = |count: usize, extra: &Datum| {
+            let mut values = entries[..count].to_vec();
+            values.push(extra.clone());
+            environment(&values)
+        };
         let environments = [
             environment(&[shared.clone(), integers(3)]),
             environment(&[shared.clone(), nested.clone(), DataBuilder.nil()]),
@@ -2303,9 +1451,13 @@ mod tests {
             environment(&[nested.clone(), integers(2000)]),
             environment(&[]),
             vector(vec![shared.clone()]).with_metadata(environment(&[])),
+            environment(&[inventory(70, &integers(1)), integers(2)]),
+            environment(&[inventory(75, &nested), integers(2)]),
+            environment(&[inventory(80, &literal), integers(2)]),
+            environment(&[inventory(78, &integers(1)), integers(2)]),
         ];
         let control = control();
-        let sizes = std::cell::RefCell::new(Vec::new());
+        let sizes = ElidableSizes::default();
         for _ in 0..2 {
             for env in &environments {
                 for budget in [0, 1, 2, 5, 9, 40, 47, 48, 49, 60, 80, 2003, 2050, 4000] {
@@ -2322,6 +1474,7 @@ mod tests {
                 }
             }
         }
+        assert!(sizes.borrow().entries.len() >= ELIDABLE_ENTRIES);
         // A shared collection stays known while other ones come and go.
         let shared_identity = shared.identity();
         for i in 0..20 {
@@ -2330,6 +1483,7 @@ mod tests {
             assert!(
                 sizes
                     .borrow()
+                    .recent
                     .iter()
                     .any(|(data, _)| data.identity() == shared_identity)
             );
@@ -2343,33 +1497,12 @@ mod tests {
         let env = environment(&[integers(2048)]);
         let control = control();
         control.cancel();
-        let sizes = std::cell::RefCell::new(Vec::new());
+        let sizes = ElidableSizes::default();
         assert!(!elidable_environment(&env, &mut 2051, 128, &control));
         assert!(!elidable_map_environment(
             &env, &mut 2051, 128, &control, &sizes
         ));
-        assert!(sizes.borrow().is_empty());
-    }
-
-    /// Compiling the bootstrap units, as a process's first build does,
-    /// spends none of the build engine's poll budget (or deadline): the
-    /// engine is charged what installing them costs, as when another build
-    /// compiled them before (light-cljs-378). An interactive host's QuickJS
-    /// engine counts its polls deterministically.
-    #[cfg(light_quickjs)]
-    #[test]
-    fn compiling_the_units_charges_nothing_to_the_build_engine() {
-        let mut owner = MacroHost::new();
-        owner.tables.interactive = true;
-        let remaining = |cache| {
-            let bootstrap = build(&owner, cache).unwrap();
-            bootstrap.evaluator.control().remaining_polls()
-        };
-        // The first build may compile the units, the second installs them.
-        remaining(true);
-        let installed = remaining(true);
-        assert!(installed < owner.evaluator_options.poll_budget);
-        assert_eq!(remaining(false), installed);
+        assert!(sizes.borrow().recent.is_empty());
     }
 
     #[test]
@@ -2465,26 +1598,69 @@ mod tests {
         }
     }
 
+    #[cfg(light_v8)]
     #[test]
-    #[cfg(light_quickjs)]
-    fn unused_core_environment_keeps_conversion_limits_and_host_recovery() {
+    fn reader_view_projects_under_work_measurement_and_charges_full_env_budget() {
         let mut host = MacroHost::new();
-        host.limits.generated_nodes = 200;
-        let bindings = (0..20)
-            .map(|i| format!("x{i} {i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let source = format!("(let* [{bindings}] (doto 42))");
-        let error = crate::compile_with_macros(&source, &mut host)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("compiler input conversion limit"), "{error}");
-        assert!(error.contains("macro cljs.core/doto"), "{error}");
-        host.limits.generated_nodes = 100_000;
-        let js = crate::compile_with_macros("(doto 42)", &mut host).unwrap();
-        let evaluator = Evaluator::new(Default::default()).unwrap();
-        let value = evaluator.evaluate_js(&js).unwrap();
-        assert_eq!(evaluator.number(value).unwrap(), 42.0);
+        crate::compile_with_macros("(defmacro id [x] x)", &mut host).unwrap();
+        let declaration = host.tables.javascript_macros["cljs.user/id"].clone();
+        assert!(declaration.environment_keys.is_some());
+        let evaluator = host.engine.bootstrap.as_ref().unwrap().evaluator.clone();
+        if let Some(tracking) = evaluator.environment_extensions() {
+            tracking.set(crate::evaluator::EnvironmentExtensions::None);
+        }
+        let c = DataBuilder;
+        let locals: Vec<(Datum, Datum)> = (0..30)
+            .map(|i| (c.symbol(Name::new(None, &format!("x{i}"))), c.integer(i)))
+            .collect();
+        let macros: Vec<(Datum, Datum)> = (0..30)
+            .map(|i| {
+                (
+                    c.symbol(Name::new(Some("m"), &format!("f{i}"))),
+                    c.integer(i),
+                )
+            })
+            .collect();
+        let ns_key = c.keyword(Name::new(None, "ns"));
+        let rc_key = c.keyword(Name::new(Some("light-cljs"), "reader-context"));
+        let locals_key = c.keyword(Name::new(None, "locals"));
+        let macros_key = c.keyword(Name::new(Some("light-cljs"), "macros"));
+        let env = c
+            .map(&[
+                (ns_key.clone(), c.map(&[]).unwrap()),
+                (
+                    rc_key.clone(),
+                    c.map(&[(
+                        c.keyword(Name::new(None, "declared")),
+                        c.map(&[(c.keyword(Name::new(None, "from")), c.integer(7))])
+                            .unwrap(),
+                    )])
+                    .unwrap(),
+                ),
+                (locals_key.clone(), c.map(&locals).unwrap()),
+                (macros_key.clone(), c.map(&macros).unwrap()),
+            ])
+            .unwrap();
+        host.begin_namespace_work();
+        assert!(host.measures_work());
+        let before = host.engine.generated_nodes.get();
+        let view = host
+            .reader_view(&declaration, &env, evaluator.as_ref())
+            .expect("reader_view should project when measures_work() is true");
+        assert!(view.get(&ns_key).unwrap().is_some());
+        assert!(view.get(&rc_key).unwrap().is_some());
+        assert!(view.get(&locals_key).unwrap().is_none());
+        assert!(view.get(&macros_key).unwrap().is_none());
+        let expected_room = 2
+            * (crate::macro_host::WorkMarks::nodes(&env)
+                + crate::macro_host::WorkMarks::declared_elsewhere(&env));
+        assert!(
+            host.engine.work.node_peak.get() >= before + expected_room,
+            "node_peak {} < before {} + expected_room {}",
+            host.engine.work.node_peak.get(),
+            before,
+            expected_room
+        );
     }
 
     #[test]
@@ -2503,21 +1679,12 @@ mod tests {
             );
         };
         check(MacroHost::new());
-        // The Pants build expands `doto` natively and checks the
-        // environment's literals itself (light-cljs-611).
-        #[cfg(feature = "bbp-macros")]
-        {
-            let mut host = MacroHost::new();
-            host.use_native_macros();
-            check(host);
-        }
     }
 
     /// A function evaluated through the handle a callback receives, which is
     /// not the bootstrap's evaluator but the same heap, is owned too, and
     /// released only once its last owner is gone (light-cljs-381).
-    // These engines lend callback views of one value-handle heap; Pants callbacks own separate tasks.
-    #[cfg(any(feature = "quickjs", feature = "v8-macros"))]
+    #[cfg(light_v8)]
     #[test]
     fn a_function_evaluated_in_a_callback_is_released_after_its_last_owner() {
         let mut host = MacroHost::new();
@@ -2611,7 +1778,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(light_quickjs)]
+    #[cfg(light_v8)]
     fn asynchronous_bootstrap_cancellation_recovers_reused_host() {
         use std::time::Duration;
 
@@ -2619,15 +1786,10 @@ mod tests {
         // and expands its forms, the shape that produced the intermittent
         // engine crash (light-cljs-156).
         let mut host = MacroHost::new();
-        let evaluator = Evaluator::new(crate::evaluator::EvaluatorOptions {
-            poll_budget: u64::MAX,
-            ..crate::evaluator::EvaluatorOptions::default()
-        })
-        .unwrap();
+        let evaluator = Evaluator::new(Default::default()).unwrap();
         let control = evaluator.control();
         host.tables.interactive = true;
         host.engine.interactive_control = Some(control.clone());
-        host.evaluator_options.poll_budget = u64::MAX;
         host.evaluator_options.timeout = Duration::from_secs(10);
         let canceller = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
@@ -2654,8 +1816,7 @@ mod tests {
         assert_eq!(fresh.number(value).unwrap(), 42.0);
     }
 
-    // Tests inline JavaScript declaration transactions; Pants executes compiler-owned catalog units.
-    #[cfg(any(feature = "quickjs", feature = "v8-macros"))]
+    #[cfg(light_v8)]
     #[test]
     fn declaration_products_are_atomic_and_unfinished_value_reads_cycle() {
         let mut host = MacroHost::new();
@@ -2733,7 +1894,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(light_quickjs)]
+    #[cfg(light_v8)]
     fn regenerate_from_first_party_sources_and_collect_during_bootstrap() {
         let mut outputs = Vec::new();
         for collect in [false, true] {
@@ -2799,67 +1960,41 @@ mod tests {
         }
         assert_eq!(outputs, ["[12 [1 9]]", "[12 [1 9]]"]);
     }
-}
 
-/// How long the Pants build takes to run the `doseq` bootstrap definition
-/// through [`MacroHost::expand_core_javascript`] with raised limits, for
-/// `(doseq [x0 xs ... xN-1 xs] (f x0))` at each N of
-/// `LIGHT_CLJS_DOSEQ_BINDINGS` (default `4,5,6,7`): realizing the
-/// definition's result is linear in its size (light-cljs-622), so the time
-/// should about double per binding. A measurement, not a check:
-/// `cargo test --no-default-features --features bbp-macros --lib
-/// doseq_definition_timing -- --ignored --nocapture`.
-#[cfg(all(test, feature = "bbp-macros"))]
-mod doseq_timing {
-    use super::*;
-
+    /// A collection measured with the kept sizes of the entries it shares
+    /// with one measured before gives the walk's answer at every budget and
+    /// depth, and keeps the sizes of its own entries for the next.
     #[test]
-    #[ignore = "timing measurement"]
-    fn doseq_definition_timing() {
-        let counts = std::env::var("LIGHT_CLJS_DOSEQ_BINDINGS").unwrap_or("4,5,6,7".into());
-        for n in counts
-            .split(',')
-            .map(|n| n.trim().parse::<usize>().unwrap())
-        {
-            let mut host = MacroHost::new();
-            host.use_native_macros();
-            host.limits.generated_nodes = 100_000_000;
-            host.limits.expansions = 1 << 20;
-            host.evaluator_options.timeout = std::time::Duration::from_secs(3600);
-            host.evaluator_options.memory_limit = 4 << 30;
-            let bindings = (0..n).map(|i| format!("x{i} xs")).collect::<Vec<_>>();
-            let source = format!("(doseq [{}] (f x0))", bindings.join(" "));
-            let call = host
-                .read_compiler_form(&Source::new("doseq.cljs", &source))
-                .unwrap()
-                .unwrap();
-            let environment = DataBuilder.map(&[]).unwrap();
-            let _names = crate::generated_names::enter_namespace(7);
-            // Install the definition first, so the time is the call's.
-            let warm = host
-                .read_compiler_form(&Source::new("warm.cljs", "(doseq [x0 xs] (f x0))"))
-                .unwrap()
-                .unwrap();
-            host.expand_core_javascript("doseq", &warm, &environment, None)
-                .unwrap();
-            let start = std::time::Instant::now();
-            let expanded = host
-                .expand_core_javascript("doseq", &call, &environment, None)
-                .unwrap();
-            let elapsed = start.elapsed();
-            let nodes = crate::macro_host::WorkMarks::nodes(&expanded.data());
-            // A digest of the expansion, to compare builds' outputs.
-            let digest = {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                format!("{:?}", expanded.data()).hash(&mut hasher);
-                hasher.finish()
-            };
-            println!("doseq bindings={n} nodes={nodes} time={elapsed:.3?} digest={digest:016x}");
+    fn kept_entry_sizes_answer_as_the_walk_does() {
+        let control = control();
+        let entries = (0..80)
+            .map(|i| vector(vec![integers(i % 4)]))
+            .collect::<Vec<_>>();
+        let (first, second) = (environment(&entries[..70]), environment(&entries));
+        let mut kept = MeasuredSizes::new();
+        elidable_size_reusing(
+            &first,
+            usize::MAX,
+            64,
+            &control,
+            &MeasuredSizes::new(),
+            &mut kept,
+        )
+        .unwrap();
+        assert_eq!(kept.len(), 70);
+        let walked = elidable_size(&second, usize::MAX, 64, &control, &mut 0).unwrap();
+        for nodes in [0, 1, 50, walked.0 - 1, walked.0, walked.0 + 1, usize::MAX] {
+            for depth in [0, 1, 2, 3, walked.1 - 1, walked.1, walked.1 + 1] {
+                let mut next = MeasuredSizes::new();
+                assert_eq!(
+                    elidable_size_reusing(&second, nodes, depth, &control, &kept, &mut next),
+                    elidable_size(&second, nodes, depth, &control, &mut 0),
+                    "{nodes} nodes, depth {depth}"
+                );
+                if nodes == usize::MAX && depth > walked.1 {
+                    assert_eq!(next.len(), 80);
+                }
+            }
         }
     }
 }
-
-#[cfg(all(test, feature = "bbp-macros", any(light_v8, feature = "goose-macros")))]
-#[path = "goose/capture.rs"]
-pub(crate) mod goose_capture;

@@ -1,0 +1,10 @@
+{:source-paths ["src" "test"]
+ :builds
+ {:app {:target :esm
+        :modules {:main {:init-fn demo.main/init}}
+        :bundler :esbuild
+        :output-dir "out/release"
+        :dev {:output-dir "out/dev"}}
+  :test {:target :node-test
+         :output-dir "out/test"
+         :autorun true}}}

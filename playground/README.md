@@ -26,16 +26,23 @@ playground/
 
 `crate/src/lib.rs` exports `compile(paths, sources, entry, optimize,
 warnings, pseudo_names, size_report, esm)`. It feeds the files to
-`light_cljs::compiler::analyze_namespace_entry_with_provider` through an
-in-memory `SourceProvider` (namespace dots become directories, hyphens
-underscores, `.cljs` before `.cljc`), prepares the application at the chosen
-level and emits the JavaScript. Macros expand in the browser's own engine
-(below): the module embeds no JavaScript engine. `compile_chunks(paths, sources, entry,
-optimize, warnings, pseudo_names, size_report)` compiles the same way into a
-chunked build, the CLI's `--out-dir` ([docs/compiler.md, "Chunked
-builds"](../docs/compiler.md#chunked-builds)): its result holds the file
-names (`files`), their ES modules (`chunks`) and `chunks.json` (`manifest`)
-instead of `js`. The page does not call it yet.
+`light_cljs::compiler::analyze_namespace_entry_with_provider` through
+`light_cljs::source_provider::MemorySourceProvider`, which shares the CLI's
+namespace resolution rules: dots become directories, hyphens underscores;
+`.lcljs` resolves ahead of `.cljs`, then `.cljc` (`.clj` files are never
+read); duplicate virtual paths report an ambiguous namespace error; a `.lcljs`
+or `.cljs` runtime half pairs with a same-named `.cljc` compile-time half as a
+two-file namespace; and `.lcljs` and `.cljc` files allow reader conditionals
+selecting `:lcljs`, `:cljs`, and `:default` in source order. It then prepares
+the application at the chosen level and emits the JavaScript. Adding or
+renaming a file in `app.js` validates the path through `namespaceFromPath` and
+refuses extensions other than `.lcljs`, `.cljs`, and `.cljc`. Macros expand in
+the browser's own engine (below): the module embeds no JavaScript engine.
+`compile_chunks(paths, sources, entry, optimize, warnings, pseudo_names,
+size_report)` compiles the same way into a chunked build, the CLI's `--out-dir`
+([docs/compiler.md, "Chunked builds"](../docs/compiler.md#chunked-builds)):
+its result holds the file names (`files`), their ES modules (`chunks`) and
+`chunks.json` (`manifest`) instead of `js`. The page does not call it yet.
 
 The page never runs the compiler on its own thread. It compiles the wasm
 module once (`WebAssembly.compileStreaming`) and hands it to
@@ -54,10 +61,8 @@ Two things differ from the native build:
 - `std::time::Instant` does not exist on `wasm32-unknown-unknown`, so the
   evaluator's session clock (`src/evaluator.rs`, `host_clock`, which the
   crate's other wasm-reachable timing uses as `crate::evaluator::Instant`) reads a clock
-  the module imports, `__rquickjs_host_now_us` (named for the QuickJS wasm
-  shim, which shared it while the module embedded QuickJS). The crate defines
-  that symbol from `Date.now`, which resolves the import at link time, so the
-  module needs no `env` import object.
+  named `__light_cljs_host_now_us`. The crate defines that symbol from
+  `Date.now`, resolving the import at link time.
 - The emitted program runs in a web worker of its own: a fresh worker
   per run, `console.*` relayed to the page, terminated on completion or after
   10 seconds. Call `(enable-console-print!)` before printing, as in
@@ -67,20 +72,13 @@ Macros run in the compiler worker's own JavaScript engine: the crate hands
 `MacroHost::set_script_host` a host that calls
 `globalThis.lightCljsMacroHost`, which `macro-host.js` provides, and
 `serve_macro_host` is the way back in for the compiler services macros call.
-Until light-cljs-357 the module also embedded QuickJS, behind a "browser
-macros" checkbox; the output is the same, macro-heavy compiles are about three
-times faster, and the module is 1.2 MB (18%) smaller without it. The 10 s deadline
-is not checked inside the browser's JavaScript, so `compiler.js` keeps a
-watchdog: a compile with a macro still running after 10 s has its worker
-terminated and is replayed in a fresh one up to that macro call, which then
-fails with the located diagnostic QuickJS gives (the native compiler's), in
-about 11 s and without Stop. Interactive sessions and compiler data readers,
-which the page does not use, need QuickJS and report that this build has none.
-[docs/browser-macros.md](../docs/browser-macros.md) has the details, the
-isolation differences and the measurements. `check.mjs` compiles programs
-that stress macro semantics at every level and checks what each gives, which
-is what the embedded QuickJS gave, stops a spinning compile, and checks that
-spinning macros end on their own with QuickJS's located diagnostic.
+The playground gives its compiler a 10 s deadline (the command line has
+none), which the compiler checks at bridge boundaries. When a macro
+keeps running past it, `compiler.js` terminates
+its worker and replays the compile in a fresh one up to that macro call.
+It then reports the located deadline diagnostic. Interactive sessions and
+compiler data readers require a V8 build.
+[Browser macro implementation and measurements](../docs/browser-macros.md)
 
 The example dropdown replaces all files with one of the programs in
 `examples.js`, from a single namespace up to a calculator spread over several.
@@ -93,7 +91,12 @@ log the same lines, and that `compile_chunks` writes each as one file, its
 `compile_chunks` at every level, checks `manifest` against `files` and
 `chunks`, and runs the modules through the compiler tests' Node driver
 (`tests/support/chunked_execution.mjs`), which must print what the single
-file prints; a failed compilation must leave every output empty. Last it
+file prints; a failed compilation must leave every output empty. It also checks
+`.lcljs` resolution and shadowing over `.cljs`, two-file namespaces (`.cljc`
+compile-time half paired with `.cljs` or `.lcljs`, including cross-namespace
+macros, per-half warnings, conflict diagnostics, and chunked builds), `.clj`
+exclusion, duplicate-path ambiguity errors, and `namespaceFromPath` for
+`.lcljs`/`.cljs`/`.cljc`. Last it
 loads `compiler.js` and runs `compiler-worker.js` in a `worker_threads`
 worker: the worker's results must be the direct compile's, a superseded
 request must resolve `stale`, and a compile that spins in a macro, stopped
@@ -149,11 +152,8 @@ The page must be served over HTTP (modules and workers do not load from
 
 ## Notes
 
-- The module links no C. The root crate depends on `rquickjs` only off
-  wasm32 (`light_quickjs` in `build.rs`), and the playground crate depends on
-  light-cljs without V8 (`default-features = false`). `vendor/rquickjs-sys` still
-  carries the wasm support files (`wasm-shim/shim.c`, `vendor/wasi-libc`)
-  the module's QuickJS used before light-cljs-357, see its `PATCHES.md`.
+- The module links no C. The playground crate depends on light-cljs
+  with `default-features = false` and provides a `ScriptHost` for macros.
 - On macOS, rustup's `rust-lld` loads `libLLVM.dylib` through an rpath that
   rustup's layout does not satisfy (seen with Rust 1.99); the script sets
   `DYLD_LIBRARY_PATH` to the toolchain's `lib` for the build.
@@ -161,10 +161,7 @@ The page must be served over HTTP (modules and workers do not load from
   and `target/`, and `cargo build` at the root does not build it. The Pages
   workflow builds it and runs `check.mjs`. The root suite's
   `cli::playground_crate_checks_for_wasm32` runs `bb playground/build.bb lint`
-  (about 15 s cold, under a second warm) when the toolchain has the wasm32
-  target and skips otherwise: wasm32 is the one build of the library with
-  neither QuickJS nor V8, a cfg path no native build compiles, and until
-  light-cljs-396 a break there showed first in the Pages deploy.
+  when the toolchain has the wasm32 target.
 - `std::time::Instant::now` panics on wasm32-unknown-unknown ("time not
   implemented on this platform"), and `lint` cannot see that. Code the
   playground reaches reads `crate::evaluator::Instant`, the host clock there

@@ -1,0 +1,18 @@
+{:deps {:aliases [:shadow]},
+ :builds
+ {:keys {:target :node-script :main sorted.keys/main :output-to "out/shadow-keys.js"}
+  :bench
+  {:target :node-script,
+   :main sorted.probe/main,
+   :output-to "out/shadow.js",
+   :compiler-options
+   {:source-map false, :warnings {:invalid-arithmetic false}}},
+  :profile
+  {:target :node-script,
+   :main sorted.probe/main,
+   :output-to "out/shadow-profile.js",
+   :compiler-options
+   {:source-map false,
+    :warnings {:invalid-arithmetic false},
+    :pseudo-names true,
+    :pretty-print true}}}}

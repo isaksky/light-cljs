@@ -10,7 +10,9 @@ use crate::size_ratchet::thousands;
 use crate::temp_dir::TempDir;
 use light_cljs::analyzer::AnalysisOptions;
 use light_cljs::chunks::{ChunkId, ChunkPlan, ChunkedOutput, STARTUP, plan};
-use light_cljs::compiler::{analyze_namespace_entry, analyze_namespace_entry_with_provider};
+use light_cljs::compiler::{
+    EntryRecorders, analyze_module, analyze_namespace_entry_recorded_with_provider,
+};
 use light_cljs::source_provider::{LoadError, LoadRequest, SourceInput};
 use light_cljs::{
     ApplicationOptions, ExprId, ExprKind, MacroHost, OptimizationLevel, PreparedApplication,
@@ -20,12 +22,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The program of entry `app.main` whose sources are `files`, by path.
-fn analyze(files: &[(&str, &str)]) -> Program {
-    analyze_entry("app.main", files)
+fn start_module() -> light_cljs::module::Module {
+    light_cljs::module::Module {
+        exports: vec![("default".into(), "app.main/start".into())],
+        ..Default::default()
+    }
 }
 
-fn analyze_entry(entry: &str, files: &[(&str, &str)]) -> Program {
+/// The program of entry `app.main` whose sources are `files`, by path.
+fn analyze(files: &[(&str, &str)]) -> Program {
+    analyze_entry("app.main", files, Some(&start_module()))
+}
+
+fn analyze_entry(
+    entry: &str,
+    files: &[(&str, &str)],
+    module: Option<&light_cljs::module::Module>,
+) -> Program {
     let provider = |request: &LoadRequest| -> Result<Option<SourceInput>, LoadError> {
         let namespace = String::from_utf16_lossy(request.namespace.name());
         let path = format!("{}.cljs", namespace.replace('.', "/").replace('-', "_"));
@@ -34,12 +47,16 @@ fn analyze_entry(entry: &str, files: &[(&str, &str)]) -> Program {
             .find(|(file, _)| *file == path)
             .map(|(file, source)| SourceInput::new(*file, *source)))
     };
-    let program = analyze_namespace_entry_with_provider(
+    let (program, _) = analyze_namespace_entry_recorded_with_provider(
         entry,
         &provider,
         &mut MacroHost::new(),
         AnalysisOptions::default(),
         &mut Vec::new(),
+        EntryRecorders {
+            module,
+            ..Default::default()
+        },
     )
     .unwrap_or_else(|error| panic!("{error}"));
     // Mixing namespaces installed from artifacts with fresh ones emits the
@@ -237,8 +254,8 @@ fn same_membership(program: &Program) -> (Vec<String>, ChunkPlan) {
 
 #[test]
 fn the_features_example_plans_startup_and_one_chunk_per_feature() {
-    let program = analyze_namespace_entry(
-        "app.main",
+    let program = analyze_module(
+        &start_module(),
         &[PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/examples/features"
@@ -364,7 +381,7 @@ fn a_helper_two_features_require_is_one_shared_chunk() {
              (defn start [] (helper/shout \"reports\"))\n",
         ),
     ];
-    let program = analyze(DIAMOND);
+    let program = analyze_entry("app.main", DIAMOND, None);
     for (level, plan) in plans(&program) {
         if level.advanced() {
             // `shout` is inlined into both features, so the shared chunk
@@ -419,7 +436,7 @@ fn a_feature_that_loads_a_sub_feature_is_a_chain_whose_edges_point_up() {
              (defn check [] (str (text/greet) (editor/start)))\n",
         ),
     ];
-    let program = analyze(CHAIN);
+    let program = analyze_entry("app.main", CHAIN, None);
     let (membership, plan) = same_membership(&program);
     // The sub-feature requires the feature, so the feature's chunk is one
     // both roots reach: the sub-feature imports it, and it imports startup
@@ -465,7 +482,7 @@ fn a_lazy_target_that_requires_the_loading_namespace_leaves_it_in_startup() {
         ),
         ("app/text.cljs", "(ns app.text)\n(def greeting \"hi\")\n"),
     ];
-    let program = analyze(BACK);
+    let program = analyze_entry("app.main", BACK, None);
     let (membership, plan) = same_membership(&program);
     // app.util, which the entry requires, is a resident target: its root's
     // chunk is startup.
@@ -514,7 +531,7 @@ fn a_feature_assigning_a_startup_var_goes_through_the_owner_setter() {
                (binding [state/*depth* 1] [state/mode state/*depth* state/fixed edits]))\n",
         ),
     ];
-    let program = analyze(SETTERS);
+    let program = analyze_entry("app.main", SETTERS, None);
     for (level, plan) in plans(&program) {
         let setters = plan
             .chunks
@@ -570,7 +587,7 @@ fn a_global_read_imports_its_owner_without_a_require() {
             "(ns app.editor)\n(defn start [] (exists? missing.ns/value))\n",
         ),
     ];
-    let program = analyze(PROBE);
+    let program = analyze_entry("app.main", PROBE, None);
     let editor = program
         .namespaces
         .iter()
@@ -643,7 +660,7 @@ fn a_hashed_shared_name_does_not_collide_with_a_namespace() {
             .iter()
             .map(|(path, source)| (path.as_str(), source.as_str()))
             .collect::<Vec<_>>();
-        let program = analyze_entry(entry, &files);
+        let program = analyze_entry(entry, &files, None);
         plans(&program)
             .into_iter()
             .map(|(_, plan)| {
@@ -956,8 +973,7 @@ fn a_feature_rebinds_a_core_function_through_startup() {
              (defn bump [x] (inc x))\n\
              (defn start []\n\
                (-> (lazy/load editor)\n\
-                   (.then (fn [f] (js/console.log (f) (bump 1)) nil))))\n\
-             start\n",
+                   (.then (fn [f] (js/console.log (f) (bump 1)) nil))))\n",
         ),
         (
             "app/editor.cljs",
@@ -967,6 +983,170 @@ fn a_feature_rebinds_a_core_function_through_startup() {
     ];
     let (record, _) = chunk_files(&analyze(CORE));
     assert_eq!(record, printed("app.main.js", r"0 2\n"));
+}
+
+/// light-cljs-1052: startup extends a runtime class only a feature builds,
+/// so startup keeps the class for its prototype alone. The class's slots,
+/// which the feature's values need, still load with startup, before the
+/// extension writes onto the prototype: loaded with the feature, the
+/// native `-hash` slot would replace the extension's.
+#[test]
+fn a_class_startup_extends_and_a_feature_builds_keeps_the_extension() {
+    static EXTENDED: &[(&str, &str)] = &[
+        (
+            "app/main.cljs",
+            "(ns app.main (:require [light.lazy :as lazy]))\n\
+             (extend-type cljs.core/PersistentTreeSet IHash (-hash [_] 42))\n\
+             (def editor (lazy/loadable app.editor/start))\n\
+             (defn start []\n\
+               (-> (lazy/load editor)\n\
+                   (.then (fn [f] (js/console.log (f) (hash [1])) nil))))\n",
+        ),
+        (
+            "app/editor.cljs",
+            "(ns app.editor)\n\
+             (defn start [] (hash (sorted-set 1 2)))\n",
+        ),
+    ];
+    let (record, _) = chunk_files(&analyze(EXTENDED));
+    assert_eq!(record, printed("app.main.js", r"42 -1939225835\n"));
+}
+
+/// light-cljs-1206: startup extends `Var` alone (`RootUse::Extend`), while a
+/// lazy feature constructs Vars via `#'` and `->Var`. `Var.ctor` and
+/// `Var.prototype` still load with startup before `extend-type Var` runs, so
+/// the feature's Vars see the extension, invoke, and satisfy `instance? Var`.
+#[test]
+fn var_extended_in_startup_and_constructed_in_feature_keeps_extension() {
+    static EXTENDED_VAR: &[(&str, &str)] = &[
+        (
+            "app/main.cljs",
+            "(ns app.main (:require [light.lazy :as lazy]))\n\
+             (defprotocol P (m [x]))\n\
+             (extend-protocol P\n\
+               Var (m [v] [:var (v 3) (@v 4) (instance? Var v)])\n\
+               default (m [_] :other))\n\
+             (def editor (lazy/loadable app.editor/start))\n\
+             (defn start []\n\
+               (-> (lazy/load editor)\n\
+                   (.then (fn [f] (js/console.log (pr-str [(m :k) (f m)])) nil))))\n",
+        ),
+        (
+            "app/editor.cljs",
+            "(ns app.editor)\n\
+             (defn bump [n] (+ n 10))\n\
+             (defn start [call-m]\n\
+               [(call-m #'bump) (call-m (->Var (fn [] (fn [n] (* n 2))) 'app.editor/dbl {:k 1}))])\n",
+        ),
+    ];
+    let (record, _) = chunk_files(&analyze(EXTENDED_VAR));
+    assert_eq!(
+        record,
+        printed(
+            "app.main.js",
+            r"[:other [[:var 13 14 true] [:var 6 8 true]]]\n"
+        )
+    );
+}
+
+/// light-cljs-1205: startup calls 2-arity `filter`/`remove` over lists while a
+/// lazy feature builds a range and a 33-element vector and passes them back
+/// into startup's helpers. The shared slice selects `filterSeq.chunked` so
+/// chunked inputs keep chunked realization across chunks.
+#[test]
+fn filter_remove_in_startup_keeps_chunked_step_when_feature_builds_ranges() {
+    static CHUNKED_FILTER: &[(&str, &str)] = &[
+        (
+            "app/main.cljs",
+            "(ns app.main (:require [light.lazy :as lazy]))\n\
+             (defn keep-odd [xs] (filter odd? xs))\n\
+             (defn drop-odd [xs] (remove odd? xs))\n\
+             (def feature (lazy/loadable app.feature/run))\n\
+             (defn start []\n\
+               (-> (lazy/load feature)\n\
+                   (.then (fn [f] (js/console.log (pr-str [(first (keep-odd (quote (2 3 4)))) (first (drop-odd (quote (1 2 3)))) (f keep-odd drop-odd)])) nil))))\n",
+        ),
+        (
+            "app/feature.cljs",
+            "(ns app.feature)\n\
+             (defn run [ko do-fn]\n\
+               (let [r (range 40)\n\
+                     v (vec r)\n\
+                     fo (ko v)\n\
+                     re (do-fn r)]\n\
+                 [(chunked-seq? (seq fo)) (chunked-seq? (seq re)) (count fo) (count re)]))\n",
+        ),
+    ];
+    let (record, _) = chunk_files(&analyze(CHUNKED_FILTER));
+    assert_eq!(record, printed("app.main.js", r"[3 2 [true true 20 20]]\n"));
+}
+
+#[test]
+fn disj_and_with_meta_in_startup_work_on_types_constructed_in_lazy_feature() {
+    static LAZY_TYPES: &[(&str, &str)] = &[
+        (
+            "app/main.cljs",
+            "(ns app.main (:require [light.lazy :as lazy]))\n\
+             (defn drop-one [s k] (disj s k))\n\
+             (defn drop-many [s k1 k2 k3] (disj s k1 k2 k3))\n\
+             (defn tag [x m] (with-meta x m))\n\
+             (defn dup [x] (clone x))\n\
+             (def feature (lazy/loadable app.feature/run))\n\
+             (defn start []\n\
+               (-> (lazy/load feature)\n\
+                   (.then (fn [f]\n\
+                            (js/console.log\n\
+                              (pr-str [(drop-one nil :a)\n\
+                                       (drop-many nil :a :b :c)\n\
+                                       (f drop-one drop-many tag dup)]))\n\
+                            nil))))\n",
+        ),
+        (
+            "app/feature.cljs",
+            "(ns app.feature)\n\
+             (defn target-fn [n] (+ n 1))\n\
+             (defn run [drop-one drop-many tag dup]\n\
+               (let [hs (with-meta #{:a :b :c :d} {:h 1})\n\
+                     hs1 (drop-one hs :b)\n\
+                     hs3 (drop-many hs :a :c :z)\n\
+                     big (with-meta (set (range 12)) {:big true})\n\
+                     big3 (drop-many big 0 5 11)\n\
+                     ss (with-meta (sorted-set :a :b :c :d) {:s 2})\n\
+                     ss1 (drop-one ss :b)\n\
+                     ss3 (drop-many ss :a :c :z)\n\
+                     v (tag [1 2 3] {:v 1})\n\
+                     sv (tag (subvec [10 20 30 40] 1 3) {:sv 2})\n\
+                     am (tag {:x 1} {:am 3})\n\
+                     hm (tag (hash-map :k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8) {:hm 4})\n\
+                     sm (tag (sorted-map :b 2 :a 1) {:sm 5})\n\
+                     q (tag #queue [7 8] {:q 6})\n\
+                     vr (tag #'target-fn {:vr 7})\n\
+                     rf (tag (reify Object (toString [_] \"r\")) {:rf 8})\n\
+                     mf (tag (with-meta target-fn {:m0 0}) {:m1 9})]\n\
+                 [(count hs1) (contains? hs1 :b) (meta hs1)\n\
+                  (count hs3) (contains? hs3 :d) (meta hs3)\n\
+                  (count big3) (contains? big3 5) (meta big3)\n\
+                  (vec ss1) (meta ss1)\n\
+                  (vec ss3) (meta ss3)\n\
+                  (meta v) (meta (dup v)) (dup v)\n\
+                  (meta sv) (dup sv)\n\
+                  (meta am) (dup am)\n\
+                  (meta hm) (count (dup hm))\n\
+                  (meta sm) (vec (keys (dup sm)))\n\
+                  (meta q) (vec (dup q))\n\
+                  (meta vr) (@vr 4)\n\
+                  (meta rf) (str rf)\n\
+                  (meta mf) (mf 4)]))\n",
+        ),
+    ];
+    let (record, _) = chunk_files(&analyze(LAZY_TYPES));
+    assert_eq!(
+        record,
+        printed(
+            "app.main.js",
+            r#"[nil nil [3 false {:h 1} 2 true {:h 1} 9 false {:big true} [:a :c :d] {:s 2} [:b :d] {:s 2} {:v 1} {:v 1} [1 2 3] {:sv 2} [20 30] {:am 3} {:x 1} {:hm 4} 9 {:sm 5} [:a :b] {:q 6} [7 8] {:vr 7} 5 {:rf 8} \"r\" {:m1 9} 5]]\n"#
+        )
+    );
 }
 
 /// A feature probing a Var of a namespace without a source imports the
@@ -979,8 +1159,7 @@ fn a_feature_probes_a_var_startup_declares() {
             "(ns app.main (:require [light.lazy :as lazy]))\n\
              (def editor (lazy/loadable app.editor/start))\n\
              (defn start []\n\
-               (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+               (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/editor.cljs",
@@ -1005,8 +1184,7 @@ fn a_map_entry_from_startup_is_a_vector_where_a_feature_builds_vectors() {
              (def editor (lazy/loadable app.editor/start))\n\
              (def entry (aget (js/Array.from (if (js/Math.random) {:a 1} nil)) 0))\n\
              (defn start []\n\
-               (-> (lazy/load editor) (.then (fn [f] (js/console.log (f entry)) nil))))\n\
-             start\n",
+               (-> (lazy/load editor) (.then (fn [f] (js/console.log (f entry)) nil))))\n",
         ),
         (
             "app/editor.cljs",
@@ -1049,8 +1227,7 @@ fn raw_javascript_in_a_feature_keeps_names_consistent_across_chunks() {
                 (def editor (lazy/loadable app.editor/start))\n\
                 (def base 20)\n\
                 (defn start []\n\
-                  (-> (lazy/load editor) (.then (fn [f] (js/console.log (f 2)) nil))))\n\
-                start\n";
+                  (-> (lazy/load editor) (.then (fn [f] (js/console.log (f 2)) nil))))\n";
     for (raw, prefixed) in [("", false), ("(js* \"void '~{}'\" a)", true)] {
         let editor = format!(
             "(ns app.editor (:require [app.main :as main]))\n\
@@ -1085,7 +1262,7 @@ fn a_program_without_namespace_sources_runs_as_one_chunk() {
     let (record, files) = chunk_files(&program);
     assert_eq!(
         record,
-        r#"{"id":"cljs.user.js","outcome":{"status":"returned","value":3},"trace":[],"stdout":""}"#
+        r#"{"id":"cljs.user.js","outcome":{"status":"returned","value":{"$value":"undefined"}},"trace":[],"stdout":""}"#
     );
     assert_eq!(
         files,
@@ -1096,7 +1273,7 @@ fn a_program_without_namespace_sources_runs_as_one_chunk() {
 /// An entry without forms is nil, in startup, while a dependency of the
 /// entry holds a loadable of a namespace that only it reaches.
 #[test]
-fn an_entry_without_forms_returns_nil_from_startup() {
+fn an_entry_without_forms_exports_nothing() {
     static EMPTY: &[(&str, &str)] = &[
         ("app/main.cljs", "(ns app.main (:require [app.dep]))\n"),
         (
@@ -1105,8 +1282,11 @@ fn an_entry_without_forms_returns_nil_from_startup() {
         ),
         ("app/lib.cljs", "(ns app.lib)\n(def x 1)\n"),
     ];
-    let (record, files) = chunk_files(&analyze(EMPTY));
-    assert_eq!(record, printed("app.main.js", ""));
+    let (record, files) = chunk_files(&analyze_entry("app.main", EMPTY, None));
+    assert_eq!(
+        record,
+        r#"{"id":"app.main.js","outcome":{"status":"returned","value":{"$value":"undefined"}},"trace":[],"stdout":""}"#
+    );
     assert_eq!(
         files,
         [
@@ -1129,8 +1309,7 @@ fn a_feature_reaching_reflection_finds_every_namespace() {
              (def editor (lazy/loadable app.editor/start))\n\
              (def base 1)\n\
              (defn start []\n\
-               (-> (lazy/load editor) (.then (fn [f] (js/console.log (pr-str (f))) nil))))\n\
-             start\n",
+               (-> (lazy/load editor) (.then (fn [f] (js/console.log (pr-str (f))) nil))))\n",
         ),
         (
             "app/editor.cljs",
@@ -1169,8 +1348,7 @@ fn loading_one_target_marks_other_targets_in_the_same_chunk_loaded() {
                             (js/console.log (f) (lazy/loaded? stop) (lazy/loaded? editor-ns)\n\
                                             (@stop))\n\
                             (lazy/load stop)))\n\
-                   (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+                   (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/editor.cljs",
@@ -1214,8 +1392,7 @@ fn a_chunked_loadable_keeps_the_single_file_s_keys() {
                             (js/console.log (f) (keys-of editor) (lazy/loaded? editor)\n\
                                             (= f @editor))\n\
                             (lazy/load editor)))\n\
-                   (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+                   (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/editor.cljs",
@@ -1248,8 +1425,7 @@ fn a_loadable_made_after_its_chunk_loaded_reads_on_the_next_microtask() {
                             (let [p (lazy/load (lazy/loadable app.editor/value))]\n\
                               (js/queueMicrotask (fn [] (change! 2)))\n\
                               p)))\n\
-                   (.then (fn [v] (js/console.log v) nil))))\n\
-             start\n",
+                   (.then (fn [v] (js/console.log v) nil))))\n",
         ),
         (
             "app/editor.cljs",
@@ -1290,8 +1466,7 @@ fn a_failed_chunk_import_keeps_its_error_and_its_loadables_unloaded() {
                           (fn [e]\n\
                             (js/console.log \"again\" (identical? e state/boom)\n\
                                             (lazy/loaded? editor))\n\
-                            nil))))\n\
-             start\n",
+                            nil))))\n",
         ),
         (
             "app/state.cljs",
@@ -1512,10 +1687,12 @@ fn constants_go_to_the_chunks_of_their_readers() {
 
 /// Hoisted methods, map shapes and lazy cells are table entries placed as
 /// any other: the keyword both features' hoisted methods return and the key
-/// both features' map shapes hold go to a chunk of constants alone, which
-/// only `Advanced` has; the methods, each shape and the reports' lazy
-/// vector stay with their one reader. The chunks print what the single file
-/// prints at every level.
+/// both features' map literals hold go to a chunk of constants alone, which
+/// only `Advanced` has; the methods, the reports' hash map shape and its
+/// lazy vector stay with their one reader. A map literal of at most 8 keys
+/// has no shape since light-cljs-1080: each feature's site builds it of
+/// its keys and values (`rt$arrayMapOfLiteral`). The chunks print what the
+/// single file prints at every level.
 #[test]
 fn methods_shapes_and_lazy_cells_are_placed_by_their_readers() {
     let reports = format!(
@@ -1523,7 +1700,8 @@ fn methods_shapes_and_lazy_cells_are_placed_by_their_readers() {
          (def big [{} :big-key])\n\
          (defn start [n]\n\
            (let [g (fn ([] :in-method) ([x] (+ x (count big))))]\n\
-             (pr-str [(g) (g n) (nth big n) (peek big) {{:shape-key n}}])))\n",
+             (pr-str [(g) (g n) (nth big n) (peek big) {{:shape-key n}}\n\
+                     (count (identity {{:shape-key n :r1 1 :r2 2 :r3 3 :r4 4 :r5 5 :r6 6 :r7 7 :r8 8}}))])))\n",
         (0..1100)
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
@@ -1538,8 +1716,7 @@ fn methods_shapes_and_lazy_cells_are_placed_by_their_readers() {
              (defn start []\n\
                (-> (lazy/load editor)\n\
                    (.then (fn [f] (js/console.log (f 1)) (lazy/load reports)))\n\
-                   (.then (fn [f] (js/console.log (f 2)) nil))))\n\
-             start\n",
+                   (.then (fn [f] (js/console.log (f 2)) nil))))\n",
         ),
         (
             "app/editor.cljs",
@@ -1555,7 +1732,7 @@ fn methods_shapes_and_lazy_cells_are_placed_by_their_readers() {
         record,
         printed(
             "app.main.js",
-            r"[:in-method [1 :in-method :editor-method] {:shape-key 1, :other-key 2}]\n[:in-method 1103 2 :big-key {:shape-key 2}]\n"
+            r"[:in-method [1 :in-method :editor-method] {:shape-key 1, :other-key 2}]\n[:in-method 1103 2 :big-key {:shape-key 2} 9]\n"
         )
     );
     assert_eq!(files.len(), 3, "{files:?}");
@@ -1586,7 +1763,12 @@ fn methods_shapes_and_lazy_cells_are_placed_by_their_readers() {
         ("\"editor-method\"", &["app.editor.js"]),
         ("\"other-key\"", &["app.editor.js"]),
         ("\"big-key\"", &["app.reports.js"]),
-        ("rt$mapShape(", &["app.editor.js", "app.reports.js"]),
+        (
+            "rt$arrayMapOfLiteral([",
+            &["app.editor.js", "app.reports.js"],
+        ),
+        ("rt$hashMapShape(", &["app.reports.js"]),
+        ("rt$mapShape(", &[]),
         (" ??= ", &["app.reports.js"]),
     ] {
         assert_eq!(files_containing(&output, text), chunks, "{text}");
@@ -1617,6 +1799,7 @@ fn the_features_startup_declares_only_the_constants_it_reads() {
     };
     let output = prepare_application(&program, options).emit_chunks();
     let startup = &output.startup().source;
+    // A keyword constant carries no hash (light-cljs-1050).
     for keyword in ["editor", "reports"] {
         let declaration = format!("keyword(null, \"{keyword}\")");
         assert_eq!(files_containing(&output, &declaration), ["app.main.js"]);
@@ -1662,8 +1845,7 @@ fn definitions_move_with_their_constructors_and_setters() {
              (defn start []\n\
                (-> (lazy/load editor)\n\
                    (.then (fn [f] (js/console.log (f)) (js/console.log (f)) (lazy/load reports)))\n\
-                   (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+                   (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/shared.cljs",
@@ -1739,8 +1921,7 @@ fn multimethods_move_unless_their_hierarchy_or_dispatch_is_computed() {
             "(ns app.main (:require [app.shared] [light.lazy :as lazy]))\n\
              (derive :app/square :app/shape)\n\
              (def editor (lazy/loadable app.editor/start))\n\
-             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/shared.cljs",
@@ -1808,8 +1989,7 @@ fn a_multimethod_on_a_dynamic_core_var_stays_pinned() {
             "(ns app.main (:require [app.shared] [light.lazy :as lazy]))\n\
              (set-print-fn! (fn [_] :after))\n\
              (def editor (lazy/loadable app.editor/start))\n\
-             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/shared.cljs",
@@ -1852,8 +2032,7 @@ fn a_multimethod_on_a_replaced_core_function_stays_pinned() {
             "(ns app.main (:require [app.shared] [light.lazy :as lazy]))\n\
              (set! cljs.core/identity (fn [_] :after))\n\
              (def editor (lazy/loadable app.editor/start))\n\
-             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/shared.cljs",
@@ -1898,8 +2077,7 @@ fn definitions_reading_a_changeable_core_value_stay_pinned() {
              (set-print-fn! (fn [_] :after))\n\
              (set! cljs.core/inc (fn [_] :after))\n\
              (def editor (lazy/loadable app.editor/start))\n\
-             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/shared.cljs",
@@ -1955,8 +2133,7 @@ fn raw_type_bodies_stay_in_their_namespace() {
             "(ns app.main (:require [app.shared :as shared] [light.lazy :as lazy]))\n\
              (def editor (lazy/loadable app.editor/start))\n\
              (js/console.log \"menu\")\n\
-             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/shared.cljs",
@@ -1990,8 +2167,7 @@ fn explicit_exports_root_their_movable_dependencies() {
             "app/main.cljs",
             "(ns app.main (:require [app.shared :as shared] [light.lazy :as lazy]))\n\
              (def editor (lazy/loadable app.editor/start))\n\
-             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+             (defn start [] (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/shared.cljs",
@@ -2101,8 +2277,7 @@ const LOADS_BOTH: &str = "(ns app.main (:require [light.lazy :as lazy]))\n\
      (defn start []\n\
        (-> (lazy/load editor)\n\
            (.then (fn [f] (js/console.log (pr-str (f))) (lazy/load reports)))\n\
-           (.then (fn [f] (js/console.log (pr-str (f))) nil))))\n\
-     start\n";
+           (.then (fn [f] (js/console.log (pr-str (f))) nil))))\n";
 
 /// Each file's name with the definitions it holds of namespaces other
 /// chunks hold.
@@ -2303,8 +2478,7 @@ fn a_dropped_chunk_s_importers_import_its_imports() {
                (-> (lazy/load editor)\n\
                    (.then (fn [f] (js/console.log (f)) (lazy/load reports)))\n\
                    (.then (fn [f] (js/console.log (f)) (lazy/load settings)))\n\
-                   (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+                   (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/base.cljs",
@@ -2485,9 +2659,10 @@ fn a_program_reaching_reflection_keeps_a_chunk_of_no_code() {
     }
 }
 
-/// `args` with `--no-cache` after `--compile` when they compile namespaces
-/// and name no cache, so the default cache directory (`.light-cljs/cache`
-/// under the current directory) carries nothing from one test to the next.
+/// `args` with `--no-cache` after `compile`/`release` when they compile
+/// namespaces and name no cache, so the default cache directory
+/// (`.light-cljs/cache` under the current directory) carries nothing from one
+/// test to the next.
 fn uncached<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let mut args = args.to_vec();
     let named = args
@@ -2495,7 +2670,9 @@ fn uncached<'a>(args: &[&'a str]) -> Vec<&'a str> {
         .any(|arg| *arg == "--cache-dir" || *arg == "--no-cache");
     if args.contains(&"--entry")
         && !named
-        && let Some(at) = args.iter().position(|arg| *arg == "--compile")
+        && let Some(at) = args
+            .iter()
+            .position(|arg| *arg == "compile" || *arg == "release")
     {
         args.insert(at + 1, "--no-cache");
     }
@@ -2533,8 +2710,8 @@ fn listing(dir: &Path) -> Vec<String> {
 fn out_dir_writes_the_features_example_chunks_and_manifest_at_every_level() {
     let dir = TempDir::new("chunks-out-dir");
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/features");
-    let program = analyze_namespace_entry(
-        "app.main",
+    let program = analyze_module(
+        &start_module(),
         &[PathBuf::from(root)],
         &mut MacroHost::new(),
         AnalysisOptions::default(),
@@ -2551,12 +2728,14 @@ fn out_dir_writes_the_features_example_chunks_and_manifest_at_every_level() {
             fs::write(out.join("notes.txt"), "kept").unwrap();
         }
         let args = [
-            "--compile",
+            "release",
             "--optimize",
             level.name(),
-            "--entry",
-            "app.main",
-            "--source-root",
+            "--no-elide-asserts",
+            "--load-tests",
+            "--export",
+            "default=app.main/start",
+            "--source-paths",
             root,
             "--out-dir",
             out.to_str().unwrap(),
@@ -2633,13 +2812,15 @@ fn out_dir_of_a_program_without_loadables_is_its_esm_file() {
         let out = dir.join(level.name());
         let out = out.to_str().unwrap();
         let base = [
-            "--compile",
+            "release",
             "--optimize",
             level.name(),
+            "--no-elide-asserts",
+            "--load-tests",
             "--size-report",
             "--entry",
             "demo.main",
-            "--source-root",
+            "--source-paths",
             root,
         ];
         let (success, esm, report) = cli(&[&base[..], &["--esm"]].concat());
@@ -2692,12 +2873,12 @@ fn out_dir_refuses_the_source_map_flags() {
         &["--source-map-include-sources"],
     ] {
         let args = [
-            &["--compile"][..],
+            &["release"][..],
             flags,
             &[
                 "--entry",
                 "app.main",
-                "--source-root",
+                "--source-paths",
                 root,
                 "--out-dir",
                 out,
@@ -2714,8 +2895,11 @@ fn out_dir_refuses_the_source_map_flags() {
             "{flags:?}: {stderr}"
         );
     }
-    let (success, _, stderr) = cli(&["--compile", "--text", "1", "--out-dir", out]);
-    assert!(!success && stderr.contains("Usage:"), "{stderr}");
+    let (success, _, stderr) = cli(&["debug", "compile", "-e", "1", "--out-dir", out]);
+    assert!(
+        !success && stderr.contains("--out-dir is a namespace build flag; use compile --entry"),
+        "{stderr}"
+    );
     assert_eq!(listing(&dir), Vec::<String>::new());
 }
 
@@ -2778,8 +2962,7 @@ fn trie_hooks_work_after_loading_the_builder() {
              (defn start []\n\
                (js/console.log (menu :title) (menu :none \"dflt\") (.has #{:a} :a))\n\
                (-> (lazy/load editor)\n\
-                   (.then (fn [f] (js/console.log (pr-str (f))) nil))))\n\
-             start\n",
+                   (.then (fn [f] (js/console.log (pr-str (f))) nil))))\n",
         ),
         (
             "app/editor.cljs",
@@ -2869,7 +3052,8 @@ fn the_features_runtime_splits_by_signature() {
         "set",
         "isSet",
         "sort",
-        "filter",
+        "filterSeq",
+        "filterSeq.chunked",
         "mapv",
         "comp",
         "add",
@@ -2877,6 +3061,7 @@ fn the_features_runtime_splits_by_signature() {
     ] {
         assert_eq!(holding(&chunks, name), ["app.reports.js"], "{name}");
     }
+    assert!(holding(&chunks, "filter").is_empty(), "filter");
     for name in [
         "arraySetFromArray",
         "PersistentHashSetValue",
@@ -2904,25 +3089,22 @@ fn the_features_runtime_splits_by_signature() {
     let lower = prepare_application(&lower, ApplicationOptions::new(OptimizationLevel::Advanced))
         .retention();
     let manifest = light_cljs::runtime_manifest::RuntimeManifest::embedded();
-    // The wrappers of `lookup` and of structural equality (light-cljs-247),
-    // and of `get` behind its kinds' branches (light-cljs-358), which assign
-    // the binding startup declares.
-    let wrappers = [
-        ("get", "get.branches"),
-        ("lookup", "lookup.sets"),
-        ("lookup", "lookup.transients"),
-        ("lookup", "lookup.tree"),
-        ("structuralEqualPair", "structuralEqualPair.symbols"),
-    ]
-    .map(|(binding, name)| {
-        let wrapper = manifest.unit_named(name).unwrap();
-        assert!(
-            manifest
-                .sharers(manifest.unit_of(binding).unwrap())
-                .contains(&wrapper)
-        );
-        wrapper
-    });
+    // The wrappers of structural equality (light-cljs-247; of `lookup` too,
+    // which `get` no longer reaches since light-cljs-1066),
+    // which assign the binding startup declares, `get`'s slot-first wrapper
+    // (light-cljs-1009, none since light-cljs-1066, where `get` is one),
+    // and `=`'s slot-first wrapper (light-cljs-1014, none since
+    // light-cljs-1074, where `=` is one).
+    let wrappers =
+        [("structuralEqualPair", "structuralEqualPair.symbols")].map(|(binding, name)| {
+            let wrapper = manifest.unit_named(name).unwrap();
+            assert!(
+                manifest
+                    .sharers(manifest.unit_of(binding).unwrap())
+                    .contains(&wrapper)
+            );
+            wrapper
+        });
     assert!(
         manifest
             .sharers(manifest.unit_of("derefProtocol").unwrap())
@@ -2950,11 +3132,10 @@ fn the_features_runtime_splits_by_signature() {
 }
 
 /// The entry of [`LOADS_BOTH`] that also logs a `str` call when it loads.
+/// Its operands are two calls, so that `Advanced` keeps the call of `str`
+/// rather than joining their texts (light-cljs-1023).
 fn loads_both_calling_str() -> String {
-    LOADS_BOTH.replace(
-        "start\n",
-        "(js/console.log (str \"n\" (js/parseInt \"1\")))\nstart\n",
-    )
+    format!("{LOADS_BOTH}\n(js/console.log (str (js/String \"n\") (js/parseInt \"1\")))\n")
 }
 
 /// A core operation one feature uses as a value (`apply str`) and startup only
@@ -3086,9 +3267,98 @@ fn terse_chunks_write_their_runtime_units_at_module_level() {
     // light-cljs-291 adds `kindedStore` (about 500 bytes) to the startup chunk,
     // and light-cljs-358 the collections' kind branches (about 2.5 KB),
     // light-cljs-373 sets' `get` and the map entries' branches (78,320), and
-    // light-cljs-375 the collections' `first`, `rest` and `next` (79,331).
+    // light-cljs-375 the collections' `first`, `rest` and `next` (79,331),
+    // and light-cljs-1009 the vectors' keyed slots and the slot-first
+    // wrappers (82,959), and light-cljs-1010 the seqs' classes, their keyed
+    // slots and the slot-first wrappers of `first`, `rest`, `next` and `seq`
+    // (87,823; 88,981 with light-cljs-1025's key, four bytes more on each
+    // keyed name, and its registration), and light-cljs-1011 the keyword and
+    // symbol classes and each keyword constant's hash (90,263), and
+    // light-cljs-1029 the lazy seqs', chunked conses' and chunks' classes and
+    // keyed slots and the chunk operations' slot-first reads (94,448), and
+    // light-cljs-1026 the vectors', subvectors', map entries' and transient
+    // vectors' data as their own keyed fields, each read by its long keyed
+    // name (97,648), and light-cljs-1030 the lists', conses', ranges' and
+    // the other cells' classes, their keyed slots and getters (104,293), and light-cljs-1028 the protocol masks and markers
+    // of the vectors', subvectors', map entries' and transient vectors'
+    // prototypes and their keyed slots, and light-cljs-1012 the maps' and map
+    // transients' classes and the maps' keyed slots (112,031), and
+    // light-cljs-1034 the array maps' flat search and the hash maps' field
+    // paths (115,050), and light-cljs-1036 the map transients' own fields and
+    // their operations, and the older layers' and the printer's paths of the
+    // array and hash maps' fields (117,759), and light-cljs-1013 the sets',
+    // set transients', queues', reduced values', atoms', delays', UUIDs' and
+    // the other classes' tests and constructors (119,636), and light-cljs-1035
+    // the sorted map's red-black tree, its node class and seqs of its stack
+    // (about 124,000), and light-cljs-1038 the sorted sets on that tree, the
+    // vars', functions with metadata's and string writers' classes (124,627),
+    // and light-cljs-1014 the classes' own `-equiv` and `-hash` slots and the
+    // slot-first wrappers of `=` and `hash` (128,715),
+    // and light-cljs-1016 the call-site entries of the slot-first operations,
+    // which advanced output calls (129,749), and light-cljs-1018 the
+    // protocol marker value and the identity-hash table one per runtime key
+    // on the page (130,400), and light-cljs-1086 the compareKeys,
+    // treeMapConjSlot and editableTarget fast paths (131,813), and
+    // light-cljs-1108 + light-cljs-1084 transient vector edit tokens and
+    // fixed-arity function-value calls across reduce, transducers, core
+    // variadics, apply and sort-by (137,421), and light-cljs-1109 flat
+    // array-map builders (`makeMap.intoMap`, `mapConj` flat walk, rest-free
+    // `merge`, out-of-line `arrayMapPromote`, direct transient-map slots;
+    // 140,333), and light-cljs-1110 direct transient-set slots and iterative
+    // `hashNodeAssocTransient` (143,916), and light-cljs-1087 direct `List`
+    // pop, `ChunkedSeq` next, split `mapReduceSlot`, single-pass
+    // `hashNodeRemove`, and non-allocating `updateIn`/`assocIn` (144,888),
+    // and light-cljs-1116 direct metadata field propagation in
+    // `preserveMeta`/map updates and `equalPairOf` host/primitive fast path
+    // (145,479), and light-cljs-1115 fixed-shape `callable2`/`callable`
+    // wrappers, 2-fn `comp`, 1-arg `partial`, and fast protocol-miss dispatch
+    // (`protocolExternal`, `protocolState$LKEY`, `slotMask`, direct
+    // user-protocol single/multi-arity host `extendType`; 146,663), and
+    // light-cljs-1117 direct `cljs$lang$applyTo` via 2-arg `fnApplyTo` and
+    // `apply`/`applyDirect`/`applyFixed` fast paths for variadics, MultiFn,
+    // and seq tails (148,611), and light-cljs-1120 fast `arrayIndex`, unfrozen
+    // `vectorChunk` with copy-on-read public seq/chunk array getters, and
+    // direct `seq`/`LazySeq` fast paths (150,385), and light-cljs-1122
+    // own-field `first`/`rest`/`next` paths for `Cons`, `ChunkedCons`,
+    // `LazySeq`, `IndexedSeq`, and `ChunkedSeq` (154,682), and light-cljs-1268
+    // guarded vector appends in the shared chunk (157,293 total), and
+    // light-cljs-1266 array-map batch assoc and insertions (159,082 total).
     assert!(
-        total + 1_000 <= 73_207 + 2_944 + 600 + 2_500 + 1_000 + 1_000,
+        total + 1_000
+            <= 73_207
+                + 2_944
+                + 600
+                + 2_500
+                + 1_000
+                + 1_000
+                + 4_000
+                + 5_000
+                + 2_000
+                + 4_000
+                + 3_000
+                + 6_100
+                + 4_000
+                + 4_000
+                + 3_000
+                + 3_000
+                + 2_000
+                + 4_000
+                + 1_000
+                + 4_000
+                + 1_000
+                + 1_000
+                + 1_000
+                + 2_000
+                + 5_000
+                + 2_000
+                + 4_000
+                + 1_000
+                + 1_000
+                + 2_000
+                + 2_000
+                + 5_000
+                + 1_000
+                + 1_789,
         "{total} bytes\n{listing}"
     );
     // Startup's `lazy$` is 242 bytes since light-cljs-353 (687 before).
@@ -3180,7 +3450,8 @@ fn an_install_both_features_need_is_in_the_chunk_they_share() {
 
 /// `str` of a collection prints it through a hook (`str.collections`, an
 /// `effect:` unit of every collection constructor, `when: str`). Startup
-/// calls `str` on strings only and logs the features' strings as they are;
+/// calls `str` on strings only (two calls, which `Advanced` keeps a call of
+/// `str`, light-cljs-1023) and logs the features' strings as they are;
 /// one feature prints a vector and the other a map. The hook and the printer
 /// it needs are both features', in their shared chunk, and run before either
 /// feature's code: startup holds neither.
@@ -3193,8 +3464,7 @@ fn the_printer_of_collections_goes_with_the_collections() {
                   (-> (lazy/load editor)\n\
                       (.then (fn [f] (js/console.log (f)) (lazy/load reports)))\n\
                       (.then (fn [f] (js/console.log (f)) nil))))\n\
-                (js/console.log (str \"n\" (js/parseInt \"1\")))\n\
-                start\n";
+                (js/console.log (str (js/String \"n\") (js/parseInt \"1\")))\n";
     let program = analyze(&[
         ("app/main.cljs", main),
         (
@@ -3253,13 +3523,15 @@ fn the_size_report_lists_each_chunk_s_units() {
     let out = dir.join("out");
     let root = fixture_root("features");
     let (success, stdout, report) = cli(&[
-        "--compile",
+        "release",
         "--optimize",
         "advanced",
+        "--no-elide-asserts",
+        "--load-tests",
         "--size-report",
         "--entry",
         "app.main",
-        "--source-root",
+        "--source-paths",
         root.to_str().unwrap(),
         "--out-dir",
         out.to_str().unwrap(),
@@ -3555,8 +3827,7 @@ fn the_size_report_gives_a_part_the_earliest_read_of_its_composites() {
             "(ns app.main (:require [light.lazy :as lazy]))\n\
              (def feature (lazy/loadable app.feature/start))\n\
              (js/console.log [:token])\n\
-             (defn start [] (.then (lazy/load feature) (fn [f] (f))))\n\
-             start\n",
+             (defn start [] (.then (lazy/load feature) (fn [f] (f))))\n",
         ),
         (
             "app/feature.cljs",
@@ -3603,8 +3874,7 @@ fn the_size_report_names_each_definition_one_form_reads_at_its_reference() {
             "app/main.cljs",
             "(ns app.main (:require [light.lazy :as lazy]))\n\
              (def feature (lazy/loadable app.feature/start))\n\
-             (defn start [] (.then (lazy/load feature) (fn [f] (f))))\n\
-             start\n",
+             (defn start [] (.then (lazy/load feature) (fn [f] (f))))\n",
         ),
         ("app/feature.cljs", &feature),
     ]);
@@ -3648,8 +3918,7 @@ fn the_size_report_uses_the_earliest_reference_to_a_multi_global_definition() {
             "app/main.cljs",
             "(ns app.main (:require [light.lazy :as lazy]))\n\
              (def feature (lazy/loadable app.feature/start))\n\
-             (defn start [] (.then (lazy/load feature) (fn [f] (f))))\n\
-             start\n",
+             (defn start [] (.then (lazy/load feature) (fn [f] (f))))\n",
         ),
         (
             "app/shared.cljs",
@@ -3744,8 +4013,8 @@ fn fixture_root(name: &str) -> PathBuf {
 }
 
 fn fixture_program(name: &str) -> Program {
-    analyze_namespace_entry(
-        "app.main",
+    analyze_module(
+        &start_module(),
         &[fixture_root(name)],
         &mut MacroHost::new(),
         AnalysisOptions::default(),
@@ -4131,12 +4400,14 @@ fn matrix(name: &str) {
     let dir = TempDir::new("chunks-matrix");
     for level in OptimizationLevel::ALL {
         let base = [
-            "--compile",
+            "release",
             "--optimize",
             level.name(),
-            "--entry",
-            "app.main",
-            "--source-root",
+            "--no-elide-asserts",
+            "--load-tests",
+            "--export",
+            "default=app.main/start",
+            "--source-paths",
             root,
         ];
         let (success, single, stderr) = cli(&[&base[..], &["--esm"]].concat());
@@ -4214,8 +4485,7 @@ fn a_lazy_operation_works_on_a_startup_record() {
              (def editor (lazy/loadable app.editor/start))\n\
              (set! (.-saved js/globalThis) (->Box 7))\n\
              (defn start []\n\
-               (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n\
-             start\n",
+               (-> (lazy/load editor) (.then (fn [f] (js/console.log (f)) nil))))\n",
         ),
         (
             "app/editor.cljs",
@@ -4225,4 +4495,182 @@ fn a_lazy_operation_works_on_a_startup_record() {
     ];
     let (record, _) = chunk_files(&analyze(RECORD));
     assert_eq!(record, printed("app.main.js", r"7\n"));
+}
+
+/// Multi-chunk parallel release emission (`--jobs 4`) preserves chunk
+/// placement, canonical constant merging (including lazy cells, hoisted
+/// methods, shapes, and cross-chunk readers), reflection fallback, raw `js*`
+/// hygiene, and runtime results across every optimization level
+/// (light-cljs-1097).
+#[test]
+fn parallel_chunked_emission_matches_serial_runtime_and_placement() {
+    let slots4 = light_cljs::scheduler::Slots::new(4).unwrap();
+    let reports = format!(
+        "(ns app.reports)\n\
+         (def big [{} :big-key])\n\
+         (defn start [n]\n\
+           (let [g (fn ([] :in-method) ([x] (+ x (count big))))]\n\
+             (pr-str [(g) (g n) (nth big n) (peek big) {{:shape-key n}}\n\
+                     (count (identity {{:shape-key n :r1 1 :r2 2 :r3 3 :r4 4 :r5 5 :r6 6 :r7 7 :r8 8}}))])))\n",
+        (0..1100)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let large_startup = format!(
+        "(ns app.main (:require [light.lazy :as lazy]))\n\
+         {}\n\
+         (def editor (lazy/loadable app.editor/start))\n\
+         (def reports (lazy/loadable app.reports/start))\n\
+         (defn start []\n\
+           (-> (lazy/load editor)\n\
+               (.then (fn [f] (js/console.log (f (+ 1 (count s19)))) (lazy/load reports)))\n\
+               (.then (fn [f] (js/console.log (f 2)) nil))))\n",
+        (0..20)
+            .map(|i| format!("(def s{i} [:startup-k{i} :shared-startup {i}])"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let heavy_chunk_defns = |prefix: &str| -> String {
+        (0..36)
+            .map(|i| {
+                format!(
+                    "(defn {prefix}{i} [x]\n\
+                       (let [a (js* \"(~{{}} + 1)\" x)\n\
+                             b (+ a {i})\n\
+                             c (js/JSON.stringify\n\
+                                 (array\n\
+                                   (let [p (+ a 1) q (+ p 2) r (+ q 3) s (+ r 4)] (+ p q r s))\n\
+                                   (let [t (+ b 5) u (+ t 6) w (+ u 7) z (+ w 8)] (+ t u w z))\n\
+                                   (+ a b) (+ a 1) (+ b 2) (+ a 3) (+ b 4) (+ a 5) (+ b 6) (+ a 7)\n\
+                                   (+ b 8) (+ a 9) (+ b 10) (+ a 11) (+ b 12) (+ a 13) (+ b 14) (+ a 15)))\n\
+                             v [:{prefix}k{i} :shared-subdiv (count c) (+ a b)]]\n\
+                         (+ (count v) (nth v 2) (nth v 3))))"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let heavy_chunk_calls = |prefix: &str| -> String {
+        (0..36)
+            .map(|i| format!("({prefix}{i} {}) ({prefix}{i} {})", i + 1, i + 2))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let subdiv_main = format!(
+        "(ns app.main (:require [light.lazy :as lazy]))\n\
+         {}\n\
+         (def heavy-lazy (lazy/loadable app.heavy/run))\n\
+         (defn start []\n\
+           (let [startup-sum (+ {})]\n\
+             (-> (lazy/load heavy-lazy)\n\
+                 (.then (fn [f] (js/console.log (str startup-sum \":\" (f 3))) nil)))))\n",
+        heavy_chunk_defns("s"),
+        heavy_chunk_calls("s")
+    );
+    let subdiv_heavy = format!(
+        "(ns app.heavy)\n\
+         {}\n\
+         (defn run [base] (+ base {}))\n",
+        heavy_chunk_defns("h"),
+        heavy_chunk_calls("h")
+    );
+    let subdiv_program = analyze(&[
+        ("app/main.cljs", &subdiv_main),
+        ("app/heavy.cljs", &subdiv_heavy),
+    ]);
+    assert!(
+        subdiv_program.exprs.len() > 6000,
+        "expected subdivided startup+lazy program to exceed both 2048-expr thresholds, got {} exprs",
+        subdiv_program.exprs.len()
+    );
+    let programs = [
+        ("constants", fixture_program("constants")),
+        (
+            "methods-shapes-lazy",
+            analyze(&[
+                ("app/main.cljs", &large_startup),
+                (
+                    "app/editor.cljs",
+                    "(ns app.editor)\n\
+                     (defn start [n]\n\
+                       (let [f (fn ([] :in-method) ([x] [x :in-method :editor-method :shared-startup]))]\n\
+                         (pr-str [(f) (f n) {:shape-key n :other-key (inc n)}])))\n",
+                ),
+                ("app/reports.cljs", &reports),
+            ]),
+        ),
+        ("subdivided-startup-and-lazy", subdiv_program),
+        (
+            "reflection-and-raw-js",
+            analyze(&[
+                (
+                    "app/main.cljs",
+                    "(ns app.main (:require [light.lazy :as lazy]))\n\
+                     (def editor (lazy/loadable app.editor/start))\n\
+                     (defn start []\n\
+                       (-> (lazy/load editor)\n\
+                           (.then (fn [f] (js/console.log (str *ns* \":\" (f))) nil))))\n",
+                ),
+                (
+                    "app/editor.cljs",
+                    "(ns app.editor)\n\
+                     (defn start [] (let [x 41] (js* \"~{} = ~{} + 1\" x x) (str *ns* \"=\" x)))\n",
+                ),
+            ]),
+        ),
+    ];
+
+    for (label, program) in &programs {
+        for level in OptimizationLevel::ALL {
+            for pseudo_names in [false, true] {
+                if !level.advanced() && pseudo_names {
+                    continue;
+                }
+                let mut opts = ApplicationOptions::new(level);
+                opts.pseudo_names = pseudo_names;
+                let prepared = prepare_application(program, opts);
+                let serial = prepared.emit_chunks();
+                let parallel = prepared.emit_chunks_with_slots(slots4);
+                let parallel2 = prepared.emit_chunks_with_slots(slots4);
+
+                // Deterministic at a given slot count and identical chunk set.
+                assert_eq!(
+                    parallel.files.len(),
+                    serial.files.len(),
+                    "{label} {level} pseudo={pseudo_names}"
+                );
+                let serial_names: Vec<&str> =
+                    serial.files.iter().map(|f| f.name.as_str()).collect();
+                let parallel_names: Vec<&str> =
+                    parallel.files.iter().map(|f| f.name.as_str()).collect();
+                assert_eq!(
+                    parallel_names, serial_names,
+                    "{label} {level} pseudo={pseudo_names}"
+                );
+                for (a, b) in parallel.files.iter().zip(&parallel2.files) {
+                    assert_eq!(a.source, b.source, "{label} non-deterministic {}", a.name);
+                }
+
+                let serial_files: Vec<(&str, &str)> = serial
+                    .files
+                    .iter()
+                    .map(|f| (f.name.as_str(), f.source.as_str()))
+                    .collect();
+                let parallel_files: Vec<(&str, &str)> = parallel
+                    .files
+                    .iter()
+                    .map(|f| (f.name.as_str(), f.source.as_str()))
+                    .collect();
+                let expected = run_modules(&serial_files, &serial.startup().name)
+                    .unwrap_or_else(|e| panic!("serial {label} {level}: {e}"));
+                let actual = run_modules(&parallel_files, &parallel.startup().name)
+                    .unwrap_or_else(|e| panic!("parallel {label} {level}: {e}"));
+                assert_eq!(
+                    actual, expected,
+                    "runtime mismatch {label} {level} pseudo={pseudo_names}"
+                );
+            }
+        }
+    }
 }

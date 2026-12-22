@@ -1,5 +1,38 @@
 # Multi-threaded compilation: research and design
 
+## Parallel compilation
+
+`--jobs N` sets the number of work slots, including the coordinator. The
+default is one. Workers can read and parse sources and analyze deferred
+definition bodies. The coordinator handles top-level namespace analysis,
+merges results in source order and emits the build. Workers with V8 isolates
+can expand macros. Workers without isolates analyze only bodies that need no
+JavaScript macro expansion. The WebAssembly compiler runs on one thread.
+
+`--macro-memory-limit` covers the macro isolates' heaps and fixed-length buffer
+backing stores. The coordinator gets the first 64 MiB or the full limit if it
+is smaller. Each worker isolate needs another 64 MiB, so with the default
+limit of 64 MiB only the coordinator can run macros. Worker shares stay
+reserved during cache lookup. A fully cached build releases those unused shares.
+
+The coordinator and workers start separate V8 data-reader isolates on first
+use. Each starts with 16 MiB and can grow to the smaller of 64 MiB and
+`--macro-memory-limit` without drawing from the macro budget.
+Process peak memory also includes engine overhead and the compiler's own data.
+[Command-line usage](cli.md#parallel-compilation)
+
+## Historical research and design
+
+The notes below describe earlier implementations, experiments and proposals.
+QuickJS and the experimental Pants build were removed from light-cljs in
+November 2026.
+
+As of December 4, 2026 the expansion-count, node-count, deadline and
+poll-budget limits are removed; only the depth limits and the memory limit
+remain. Artifacts still record the counts, which nothing checks. The notes
+below that name `--macro-expansions`, `--macro-nodes`, `--macro-timeout-ms`
+or `--macro-poll-budget` describe the limits as they were.
+
 Status, October 19, 2026: stage A is built behind `--jobs N` and stays
 experimental with a default of 1, because the stage A gate was missed on
 Penpot (0.79x of `--jobs 1` at eight jobs, 1.8x peak RSS, and source maps
@@ -1140,7 +1173,7 @@ callback row and the `compiler_reader.rs` row above are resolved; the
   `CatalogView`. `CompilationSession` is the coordinator's view; a worker
   installs them with a view of its own. The catalog behind it is
   thread-safe since light-cljs-335 (below).
-- **V8 starts first.** `--compile` initializes the V8 platform at the start
+- **V8 starts first.** `compile`/`release` initializes the V8 platform at the start
   of `analyze_entry`, before the load pool's threads start
   (`v8_evaluator::initialize_platform`). An evaluator made elsewhere still
   initializes it on first use.
@@ -1238,8 +1271,9 @@ The engines are ready for concurrent use.
   queue; a worker constructs a local host bound to its own evaluator from
   transferable data.
 
-QuickJS remains for interactive sessions, and WebAssembly (whose embedder runs
-the macros since light-cljs-357) has no engine of its own; both stay serial.
+QuickJS remains for interactive sessions (at the time of this design), and
+WebAssembly (whose embedder runs the macros since light-cljs-357) has no
+engine of its own; both stay serial.
 Parsing and IR work must not come to require V8. (Since light-cljs-436 a
 QuickJS-only build has the pool too, with one QuickJS runtime per worker;
 see "As built (light-cljs-436)" under "Stage A".)
@@ -1554,7 +1588,7 @@ about the compiler:
 - *CLI.* `--jobs N` is parsed in `CompileFlags::accept` and is threaded to
   the compile entry as `EntryRecorders::slots` (and to
   `analyze_namespace_entry_cached`). It is accepted with every
-  `--compile` and defaults to 1. The parse queue is the first phase to use
+  `compile`/`release` and defaults to 1. The parse queue is the first phase to use
   more than one slot (light-cljs-337, under "Source discovery and
   readiness").
 
@@ -1601,7 +1635,9 @@ remain for the stage A pellets.
 - Reconstruct the DFS post-order deterministically from ordered require
   edges, independent of completion order. That order defines source indices,
   the entry's value, diagnostic order and initialization order.
-- Preserve the resolution rules: `.cljs` before `.cljc`, canonical duplicate
+- Preserve the resolution rules: `.lcljs`, then `.cljs`, then `.cljc` (with a
+  sibling `.cljc` loaded first as the compile-time half of a two-file
+  namespace), canonical duplicate
   handling and ambiguity errors, virtual core namespaces, first-party
   fallback, `clojure.*` rewriting, explicit sources over `goog.*` host
   namespaces, and `:as-alias` not loading a file. Keep whole-file parsing
@@ -1684,7 +1720,7 @@ warnings, the dependency manifest or the error (message, file, span, line
 and column) with the serial walk of a provider that does not opt in: a
 diamond; a static cycle and a missing source, each reported first when the
 walk meets it first; a parse error deep in the graph against a later one; a
-mismatched `ns` name; `.cljs` over `.cljc` and an ambiguity across roots;
+mismatched `ns` name; `.lcljs` over `.cljs` and `.cljc`, and an ambiguity across roots;
 `goog.*` host, explicit `goog.*` source, bundled `clojure.string` and the
 `clojure.*` rewrite; raw `require` forms after the `ns` form; and a lazy
 target that requires its requester, with a missing dependency in its
@@ -2512,8 +2548,8 @@ one worker however many slots it was given.
   not promised byte-identical across job counts ("Semantics and determinism", Limits),
   and the test now runs with a worker isolate, which it is about.
 
-*As built (light-cljs-436), a pool of QuickJS runtimes in QuickJS-only
-builds.* A build without V8 (`--no-default-features`) used to keep one
+*Historical implementation (light-cljs-436), a pool of QuickJS runtimes.*
+A QuickJS-only build used to keep one
 slot whatever `--jobs` said. It now has the parse queue and the unit pool
 of a V8 build, with a QuickJS runtime where a V8 build has an isolate:
 
@@ -3109,28 +3145,20 @@ output changes once, when stage A lands.
     other names than the ones hits captured from it. Stage C needs no
     canonical position to name a namespace either. Two namespaces of a
     build collide only if their digests do (about 2^-64 per pair).
-  - *Frozen initializer scopes (light-cljs-802):* an initializer, root or
-    bundle, runs once in each heap that demands its unit, and its `gensym`
-    numbers from one in a scope of its own, `D_K_i` (`G__D_K_iN`; the `i`
-    no count spells), whichever unit demands it first, on whichever slot's
-    engine, at any slot count. The catalog keeps each unit's prefix. On V8
-    and QuickJS `__lightCompileUnit` wraps the initializer in the runtime's
-    `gensymFrame`, which a unit compiled meanwhile suspends; Goose gets the
-    prefix with the helper's key and produces it in that scope, not the
-    demander's. An artifact records each unit's prefix, so a cache hit's
-    helpers name alike as in an uncached build.
-  - The heap is put back in the expanding unit's scope after a unit
+  - The heap is also put in the innermost scope before a compile-time
+    initializer bundle runs, so its `gensym`s number in the scope that
+    registered it, and back in the expanding unit's scope after a unit
     analyzed on demand returns (`RestoreGensymScope`), so a running macro
     that demanded it goes on in its own. A scope that ends is retired: the
     next `gensymScope` call drops its count from the runtime, so retained
     sessions do not accumulate them. A dev session's file load is a scope
     of its namespace and text, so a watch step names alike in a session
     that loaded the program and in one installed from the cache.
-  - *Decision (light-cljs-802):* a `gensym` that runs outside a macro
-    expansion and outside an initializer, once the scope the heap was last
-    put in has ended, fails with a named error on V8 and QuickJS, as it
-    faults on Goose, rather than number in that ended scope, whose count
-    would depend on what ran since. (The Pants runtime still numbers there.)
+  - *Open:* a `gensym` that runs outside a macro expansion and outside an
+    initializer, such as in a deferred unit's function called later at
+    compile time, numbers in the scope the heap was last put in: unique and
+    deterministic serially, but not tied to the unit that runs it.
+    Per-worker isolates (light-cljs-339) should keep it in mind.
     `READER_GENERATION` stays process-wide: it only tells compilations
     apart for a macro environment's reader, is compared for equality and
     never reaches output or artifacts.
@@ -3370,8 +3398,9 @@ output changes once, when stage A lands.
 | Driver | `std::thread::scope` pool, one mutex, two condvars, phase and per-worker deques, batch claims and stealing, critical-path priority, in-order merge, completion accounting, panic and shutdown handling; `--jobs N`, default 1 until the gates below pass |
 | Stage C | Program view over prefix and overlays, fragment relocation and interned-table canonicalization at commit, closure-based visibility (shared with cache Phase 2) |
 
-Interactive sessions, `--eval`/`--repl` and the WebAssembly playground stay
-single-threaded; QuickJS-only builds have the pool since light-cljs-436. `DevSession` reloads are a later consumer.
+Interactive sessions, scripts/`repl` and the WebAssembly playground stay
+single-threaded; QuickJS-only builds (before their removal) have the pool
+since light-cljs-436. `DevSession` reloads are a later consumer.
 
 ## Risks and unknowns
 
@@ -3607,7 +3636,7 @@ Validation that the prototype must cover:
 | Liveness | duplicate unit demands, cross-worker cycles, panic and cancellation during discovery and nested demand; small queue capacities with saturated workers |
 | Completion | empty queues mid-discovery do not end the build; successors register before completion checks; one-thread inline execution progresses |
 | Limits | shared expansion and node limits, no replay, no replenished budgets; aggregate memory budget; bounded backlog; stack behavior on pool threads |
-| Backends | native V8; QuickJS-only; wasm without threads; thread-affine custom providers |
+| Backends | native V8; QuickJS-only (historical); wasm without threads; thread-affine custom providers |
 | Performance | cold Penpot builds and small fixtures; wall, user, system, peak RSS; per-stage queue depth and wait, lock contention, steal counts, worker utilization, critical path and main-isolate time; isolate start-up and helper initialization; measured by light-cljs-343 with `benchmarks/jobs.bb` ("Gates and first steps", item 4) |
 
 Benchmark with the existing Babashka workflow: sequential, non-overlapping
@@ -3810,230 +3839,3 @@ Recorded SHA-256 identities of the artifacts at the time of writing:
 | `dag.bb` | `0468372d10e42761fc37eedd7ee7ea910e9572663380ef167cfe8f827dbfcf52` |
 | `instrumentation.patch` | `6b9bbf3debed7b810510acf8f64dcda95ae74bca47a6bf9d8d569f47915b90b8` |
 | `arc-experiment.patch` | `1494961534a815b2db1547704166773a2703812e590448a7eb4c41c0c2c00399` |
-
-### Native helper task boundaries
-
-The native backend has a compilation-owned `BbpRuntime`: one heap, immutable
-boot executable and aggregate execution control. Its tasks share imported native
-forms by Datum identity. An unavailable helper parks the VM before the compiler
-runs its producer using independent task state; completing a dependency only
-makes saved frames runnable. Helper factories retain shared executable code.
-Binding availability, factories and initializer outcomes are separate cells, and
-ready reads remain recorded dependencies. A successful initializer publishes its
-immutable value, or retains its mutable value locally and advertises per-task
-initialization to later consumers. Publication never speculatively reruns an
-initializer. The helper statistics count actual publication and initialization.
-
-The scheduler now exposes bounded helping with fresh nested slot state, urgent
-producer admission and depth counters. It cannot recursively borrow the active
-analyzer or evaluator. Its tests saturate all slots before demanding producers,
-including the one-slot inline path. Native evaluator tests separately run two
-real ClojureScript consumers on two OS threads, force collection while both wait
-for one compiler producer, and verify retained input identity and one execution
-of the code before the wait and in `finally`.
-
-The compiler's deferred-unit pool connects these mechanisms: native waits help
-analysis jobs proven safe by the existing snapshot-based macro-free classifier
-with fresh worker views, and owned bounded VM steps go to
-the urgent queue after the first helper wait. No thread-local analyzer callback
-crosses a worker boundary. Jobs that may demand another analysis remain for
-ordinary worker claims: nesting C below suspended A when C needs A would create
-an artificial Rust-stack wait. The classifier excludes nested definitions and
-deferred drains, lazy references, readers and engine services; ordinary Var reads
-resolve snapshot data without demanding initializers. Its existing runtime guard
-rejects engine entry. A deterministic pool test holds two consumers on one
-unprepared helper, requires unrelated analysis during their wait, and forces a
-saved continuation onto the other OS worker. A queued C that actually demands A
-runs only after an ordinary worker becomes available; the independent analysis
-still runs during the wait. Real namespace output agrees at
-one, two and four slots. Aggregate helper and task counters include all workers.
-The old per-isolate implementation above continues to describe legacy backends.
-
-### Effect lanes (light-cljs-480)
-
-On the native backend (`bbp-macros`), compile-time atom effects happen in
-the order `--jobs 1` gives them, at every `--jobs`, with no
-`--cache-blocker` declaration. The strategy is
-[shared-heap-compilation.md](shared-heap-compilation.md), "Compile-time
-state and determinism"; this is what was delivered.
-
-- **Atoms.** `atom`, `deref` (`@`), `swap!`, `reset!`,
-  `compare-and-set!` (by `=`, as cljs.core), `swap-vals!` and `reset-vals!`
-  in macro code are engine atoms (`__rt.atomNew`, `atomLoad`, `atomCas`,
-  `cljIsAtom`; big-boy-pants-js `docs/grammar.md`). An atom is shareable
-  without being immutable, so a Var whose initializer makes one publishes
-  it: one atom per Var, shared by every task. As in cljs.core, a swap's
-  function runs once and its result is stored whatever the atom then
-  holds (an identity compare-and-set that repeats only when another task
-  wrote in between, never running user code again; `src/bbp_runtime.js`). An atom holds shareable
-  values only: making one with, or setting one to, a mutable JavaScript
-  object fails the macro with the engine's `NotShareable` error, which no
-  handler catches (engine atom errors are not JavaScript exceptions). Atom
-  options (`:meta`, `:validator`) and watches are unsupported operations.
-- **Positions.** The coordinator reserves pass groups (`src/effect_lanes.rs`)
-  in `--jobs 1` order. A position has a group number and a local counter,
-  stored in the two halves of a `u128`. A namespace's top-level pass is a
-  segment, the units its dispatch schedules follow it in unit order, and
-  a drain moves only that thread's pass segment after its drained units.
-  An unstarted reservation is already a barrier, so later work cannot
-  overtake units that an earlier pass has yet to discover. Dropping a
-  reservation or finishing its pass removes the barrier; unfinished units
-  retain their positions. An ordered pending map supports insertion from
-  earlier groups, and insertion lowers cached home frontiers as needed.
-  A pass reserved with a known source may schedule only units of that
-  source, so its require closure bounds undiscovered work too. Mixed-source
-  batches must use an unknown source. Positions do not depend on slots or
-  scheduling, or on an estimate of how many forms a macro will introduce.
-  Production namespace passes still reserve and start inline; reservations
-  alone do not provide concurrent catalog admission or host publication.
-- **Declaration order.** Until pass reservations overlap, allocation IDs are
-  also declaration order; the serial compiler needs no per-unit key storage
-  or extra lock to advance a drain. Once reservations overlap, new units get
-  immutable keys: their pass group and a separate declaration counter. Keys
-  for the preceding serial units remain implicit ID order in an earlier group.
-  The catalog stores explicit keys separately, preserving Unit's layout.
-  Drains can move
-  the pass's effect segment without changing declaration order. Catalog IDs
-  remain storage addresses. Failure admission, drained-unit statistics and
-  coordinator help compare declaration order, so a later pass registering
-  first cannot exclude earlier work when it fails. The catalog creates an
-  ordered ID index only if registration is out of order; ordinary serial
-  registration keeps contiguous traversal.
-  Registration visibility, capture prefixes and worker host publication still
-  require a separate protocol before concurrent namespace execution is safe.
-- **Activities and inheritance.** What runs at a position is an activity:
-  a pass, a unit a pool slot, a dispatch or a rescue thread analyzes, a unit
-  demanded inside another activity (at the lower of the two positions), a
-  Var initializer and a helper's production (at the position of the
-  activity they run in). Each thread keeps a stack of them; a pool job,
-  including one a waiting worker helps with, starts a new root. An activity
-  also inherits the lowest position of any activity waiting for something
-  it owns: a unit it analyzes (catalog waits) or a dependency cell it
-  produces (initializer and helper waits). Waiters refresh their position
-  while they wait, so chains of waits converge.
-- **The lane rule.** Before a task reads or writes an atom that another
-  activity made, it asks the lanes (host effect 65532 with the atom's owner
-  token). The lane is open when every scheduled unit and pass segment
-  before the task's effective position has finished. Otherwise the task
-  needs a fresh lane cell (result kind 5) and parks before the access; the
-  lanes complete the cell when the lane opens, and the task's step is
-  queued like any woken step. Nothing is replayed. An activity's own atoms
-  need no lane; an atom made inside an initializer belongs to the
-  initializer, so the unit that ran the initializer waits for its lane
-  like any other (in the counter fixture, `main`'s top-level call creates
-  `counter` when it runs first and still waits for `dep`'s unit). With one
-  slot every lane is open when asked.
-- **What takes a lane.** Atom accesses (including a multimethod's tables,
-  which the port keeps in atoms), shared mutable fields, namespace registry
-  reads, `*ns*` reads, a `gensym` inside an initializer, a shared
-  initializer's caller selection and the first realization of a shared lazy
-  sequence or delay (the engine's realization gate: its thunk reads the
-  realizing task's bindings, gensym scope and other task state). A macro's
-  `binding` does not: its overlay is task-local, and other tasks see it only
-  through those last two (light-cljs-676; docs/native-macros.md).
-- **Per-namespace lanes (light-cljs-672).** On the Pants build a
-  namespace's compile-time code may touch only the state of its require
-  closure (the user's rule of 2026-10-23, light-cljs-446): itself and its
-  transitive requires, runtime and macro, as the loader resolved them;
-  `cljs.core` and host or package requires add nothing. Each namespace's
-  closure is a dense bitset of source indices, made once when the
-  namespace's turn comes in load order (`Lanes::register_namespace`). An
-  atom a Var initializer makes is *homed* in the initializer's namespace,
-  and so are the atoms that keep its bookkeeping (a multimethod's table
-  history); a shared Var initializer's caller selection is homed in the
-  initializer's namespace too, including an extension bundle's. Extension
-  bundles are admitted by their defining namespace before forcing them;
-  installed entries and activation obey the same closure filter, and cached
-  dispatch views are scoped to the consumer's own and inherited closures.
-  Source macro providers are admitted before execution using the actual
-  activity, so rebinding `*ns*` cannot widen admission. Unknown initializers
-  shadow an outer home and retain the conservative global lane, as does the
-  global hierarchy; bookkeeping atoms inherit their parent's ownership.
-  The source-order frontier remains an additional restriction. A
-  task touching homed state waits only for
-  earlier unfinished units and pass segments whose namespace's closure
-  contains the home, or whose closure is unknown; it skips the others
-  (`native.lanes.skipped` counts the accesses that went on, or parked
-  lanes that opened, only because of that). Everything else above still
-  waits for every earlier unit: atoms a unit or pass made directly, the
-  global hierarchy, shared mutable fields, registry and `*ns*` reads and
-  the realization gate.
-  The skip is sound because the rule is enforced where it matters: a task
-  that touches homed state, or selects the caller of a homed initializer,
-  fails with "N reached compile-time state of K, which it does not
-  require" when the namespace whose work the access counts as (the task's
-  own unit or pass, and the one at its effective position) does not
-  require K. So a namespace outside the closure never touches the state, at
-  any thread count, and its units cannot be ordered against it. The check
-  is the same at `--jobs 1`, so the error does not depend on N (fixture
-  `outside`, tests/fixtures/native-lanes). `find-ns`, `all-ns` and
-  `the-ns` see a namespace of the build's sources only from a unit or pass
-  whose namespace requires it (fixture `views`); other names (`cljs.user`,
-  `cljs.core`, `create-ns`) stay as they were, and the registry's lane
-  still waits for every earlier unit. Member views check the namespace being
-  enumerated before constructing members, including refers to an otherwise
-  visible Var and imports of JavaScript values. The per-consumer check stays
-  in cached helper IR and quoted macro expansions; application emission is
-  transparent. Namespace member views, resolution,
-  and global root reads and enumeration use the same closure; reader
-  aliases come from the consumer's own namespace snapshot. Protocol and
-  multimethod extension views intersect the source frontier with the
-  defining namespace's admission. The analyzer's resolution of qualified names
-  is unchanged; a temporary probe found no resolution leaving the closure
-  on Penpot `app.main` (V8 build, 922 namespaces), `app.render` and the
-  seed-42 200k project (Pants build), so no output changed.
-- **No deadlock by order.** An earlier activity never waits for a later
-  one parked on its lane: a demand lends the later one its position. The
-  test `an_earlier_unit_demanding_a_parked_initializer_lends_it_its_lane`
-  holds `inherit.app/x` and `s` until `t`, later, has parked inside the
-  shared `snapshot` initializer; `s` then demands it and the initializer
-  runs at `s`'s position (`native.lanes.inherited`).
-- **Rescue.** The pool's claim order can leave the earliest unfinished unit
-  queued behind workers that all wait for lanes (a fixed assignment, a
-  worker's own batch). After 30 ms a waiting lane has a thread of its own
-  analyze that unit, as a demand claims a unit; the pool's job then reuses
-  the analysis (`native.lanes.rescued`).
-- **Failures.** Once every unit before a failed unit has finished, lanes
-  after it stop ordering: the build reports that error or an earlier one.
-  Units before it still run in order, since one of them may fail first.
-  A cancelled build opens every lane.
-- **`--cache-blocker`.** It keeps its cache meaning and its affinity. On
-  this backend a blocker's consumer's top-level pass and kept units also
-  wait for their lane before they start, so all their effects, not only
-  atom accesses, come after every earlier unit.
-- **Registries.** `gensym` names come from the compiler's per-unit scopes
-  (`src/generated_names.rs`); the native runtime has no generated-symbol
-  service. The namespace reader context is compiler-owned Rust state that
-  reaches macros through `&env`; the native runtime's reader-namespace
-  services keep no state. The protocol-extension journal is the catalog's
-  bundle registration order with the frontier the compiler selects per
-  expansion, so it does not depend on tasks. The namespace registry that
-  `all-ns` and `find-ns` read is the compilation's: creations are recorded
-  at their activity's place without waiting, count at an earlier waiter's
-  place once it waits for the work that made them, and a read waits for its
-  lane and sees the creations before it in `--jobs 1` order (light-cljs-589,
-  docs/native-macros.md). Extensions that macro code runs outside a bundle,
-  mutable JavaScript objects held in Vars and a Namespace object's `obj`
-  and name metadata are per task, outside the guarantee, as host effects
-  such as `println` are outside lanes.
-- **Stats.** `--stats` prints `native.lanes.entered` (activities that
-  touched an atom another activity made or read the namespace registry),
-  `waits` (accesses that parked),
-  `inherited`, `wait-ms` (total), `longest-wait-ms` and `rescued`.
-- **Tests.** `tests/bbp_macros.rs`
-  `effect_lanes_keep_one_slot_atom_effects_under_seeded_scheduling_stress`
-  builds `tests/fixtures/native-lanes` at one, two, four and eight slots in
-  free, fixed and one-job modes per seed (`LIGHT_CLJS_STRESS_SEEDS`) and
-  compares JavaScript or error, source maps, warnings and helper counts
-  with the one-slot build: the counter with and without
-  `--cache-blocker counter.macros`, sibling namespaces taking values,
-  source-order macro generations appending to one log, `defonce` of an
-  atom, a definition and a declaration, a cached failed initializer, a
-  failure at the fourth unit in source order, a failure that later units
-  must not overtake, every atom operation with the legacy runtimes'
-  values (a swap whose function resets the same atom included), and a helper initializer
-  touching the shared atom that an earlier unit demands, across
-  namespaces and within one. The `macros.rs` fixtures themselves still
-  need native support outside this work (`zero?`, `false?`, `exists?`,
-  `resolve`, and macros expanded in a helper analyzed on demand,
-  light-cljs-500).

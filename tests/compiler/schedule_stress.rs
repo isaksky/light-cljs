@@ -19,8 +19,8 @@
 //! runs a longer stress.
 //!
 //! The hook exists in debug builds only (`main.rs` leaves this suite out
-//! of release test builds). QuickJS-only builds run it on their pool of
-//! QuickJS runtimes (light-cljs-436).
+//! of release test builds). embedded engine-only builds run it on their pool of
+//! embedded engine runtimes (light-cljs-436).
 use crate::macro_free_units::{Built, Sources, build_configured, execute};
 use light_cljs::MacroHost;
 use light_cljs::scheduler::{Limits, Perturbation};
@@ -628,7 +628,7 @@ fn a_cross_worker_cycle_fails_the_build_at_the_same_unit_under_any_schedule() {
             .unwrap_or((error, ""));
         let path = rest
             .split_once("compile dependency cycle: ")
-            // QuickJS follows a message with the JavaScript stack, on the
+            // embedded engine follows a message with the JavaScript stack, on the
             // next lines.
             .map_or("", |(_, path)| path.split([';', '\n']).next().unwrap_or(""));
         // A cycle met on one thread's stack is printed with the demands
@@ -651,24 +651,26 @@ fn a_cross_worker_cycle_fails_the_build_at_the_same_unit_under_any_schedule() {
     assert_several_workers("cycle");
 }
 
-// Retires a per-worker engine isolate; the Pants build shares one runtime.
-#[cfg(any(feature = "quickjs", feature = "v8-macros"))]
+// Retires a per-worker engine isolate.
+#[cfg(light_v8)]
 /// A Rust panic inside `__lightCompileUnit`, the callback a running
 /// macro's nested demand enters, fails the unit whose macro ran, in
 /// whichever isolate ran it: the build fails with the one-slot error at
 /// every slot count and schedule, and the isolate is retired, not reused.
 #[test]
 fn a_panic_in_a_nested_demand_callback_fails_the_build_the_same_way_and_retires_the_isolate() {
+    // Each sibling expands a trivial macro so it uses the worker's engine
+    // isolate (macro-free units run engine-less and never boot an isolate).
     let mut body = String::from(
         "(defn helper [x] (inc x))\n\
-         (defmacro bumped [x] (helper x))\n",
+         (defmacro ok [x] x) (defmacro bumped [x] (helper x))\n",
     );
     for k in 0..10 {
-        body.push_str(&format!("(defn f{k} [] (+ 1 {k}))\n"));
+        body.push_str(&format!("(defn f{k} [] (ok (+ 1 {k})))\n"));
     }
     body.push_str("(defn g [] (bumped 1))\n");
     for k in 10..14 {
-        body.push_str(&format!("(defn f{k} [] (+ 1 {k}))\n"));
+        body.push_str(&format!("(defn f{k} [] (ok (+ 1 {k})))\n"));
     }
     body.push_str("(js/console.log (g))");
     let fixture = Fixture::main(&body);
@@ -690,6 +692,7 @@ fn a_panic_in_a_nested_demand_callback_fails_the_build_the_same_way_and_retires_
 
 /// Whether, with one worker taking every unit in a seed's random order,
 /// some seed made a second isolate: a unit ran after the first failed.
+#[cfg(light_v8)]
 fn retired_for_some_seed(fixture: &Fixture, base: &Perturbation) {
     let isolates: Vec<_> = (1..=12)
         .map(|seed| {
@@ -706,10 +709,11 @@ fn retired_for_some_seed(fixture: &Fixture, base: &Perturbation) {
 }
 
 /// A macro that holds `mb` MiB of JavaScript heap while it runs.
+#[cfg(light_v8)]
 const HOG: &str = "(ns app.m) (defmacro hog [mb] (let [keep #js []] (dotimes [_ mb] (.push keep (.fill (js/Array. 131072) 1.5))) (.-length keep)))";
 
-// Retires a per-worker engine isolate; the Pants build shares one runtime.
-#[cfg(any(feature = "quickjs", feature = "v8-macros"))]
+// Retires a per-worker engine isolate.
+#[cfg(light_v8)]
 /// An isolate that runs out of memory is retired: the unit fails as with
 /// one slot, and a unit after it gets a new isolate.
 #[test]
@@ -830,7 +834,7 @@ fn a_panic_during_discovery_fails_the_build_the_same_way_under_any_schedule() {
             "(ns app.main (:require [app.b] [app.a] [app.c]))",
         );
     let provider = PanickingRoots(light_cljs::source_provider::FileSourceProvider::new(vec![
-        std::fs::canonicalize(sources.root()).unwrap(),
+        light_cljs::canonical_path::canonicalize(sources.root()).unwrap(),
     ]));
     let build = |slots: usize, perturbation: Option<Perturbation>| {
         light_cljs::compiler::analyze_namespace_entry_recorded_with_provider(
@@ -928,60 +932,4 @@ fn persistent_worker_isolates_match_a_fresh_isolate_per_unit_after_any_history()
         });
     }
     assert_several_workers("worker history");
-}
-
-/// Every generated-node limit up to what the build of the cache contract's
-/// overlap fixture needs fails at the same unit, with the same message, at
-/// two and four slots as at one, when every worker starts each job late:
-/// a unit kept on the coordinator then demands, from inside its recorded
-/// analysis, a pooled unit that no worker has started (`lib.a/f`'s
-/// expansion of `twice` needs `lib.macros/wrap`), which is still charged at
-/// its own drain point, never as part of the demanding unit's charges
-/// (light-cljs-442). With the default macro memory limit the workers have
-/// no engine; with four isolates' worth they have one.
-#[test]
-fn a_limit_crossed_after_a_demand_of_an_unstarted_pooled_unit_fails_at_the_same_unit() {
-    let sources = Sources::new();
-    for (path, source) in crate::cache_contract::OVERLAP {
-        sources.write(path, source);
-    }
-    let build = |memory: Option<usize>, nodes: usize, slots: usize, late: bool| {
-        let mut host = MacroHost::new();
-        host.limits.generated_nodes = nodes;
-        if let Some(memory) = memory {
-            host.evaluator_options.memory_limit = memory;
-        }
-        build_configured(&sources, "app.main", slots, false, host, &[], |r| {
-            r.perturbation = late.then(|| Perturbation {
-                start_delay: Some(Duration::from_millis(5)),
-                ..Default::default()
-            });
-        })
-    };
-    let peak = build(None, 100_000, 1, false).stats.peak_macro_nodes;
-    assert!(peak > 100, "{peak}");
-    // The late builds are compared on both sides of each limit where the
-    // one-slot outcome changes.
-    let (mut failed, mut compared) = (0, 0);
-    for memory in [None, Some(256 << 20)] {
-        let limits = (peak.saturating_sub(40)..=peak + 1).collect::<Vec<_>>();
-        let oracles = (limits.iter())
-            .map(|&nodes| build(memory, nodes, 1, false))
-            .collect::<Vec<_>>();
-        let changes = |at: usize| at > 0 && oracles[at].output != oracles[at - 1].output;
-        for (at, (&nodes, oracle)) in limits.iter().zip(&oracles).enumerate() {
-            failed += usize::from(oracle.output.is_err());
-            if !changes(at) && !(at + 1 < limits.len() && changes(at + 1)) {
-                continue;
-            }
-            compared += 1;
-            for slots in [2, 4] {
-                let built = build(memory, nodes, slots, true);
-                check(oracle, &built, &|| {
-                    format!("{nodes} nodes at {slots} slots, memory limit {memory:?}")
-                });
-            }
-        }
-    }
-    assert!(failed > 20 && compared > 6, "{failed} {compared}");
 }
