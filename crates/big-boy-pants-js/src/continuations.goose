@@ -56,7 +56,7 @@ let generator_state::Completed = 3;
 // an exception that reaches it rejects the promise and a return resolves it;
 // either way the frame ends delivering the promise. Await resolves its
 // operand to a promise (a promise as itself, any other value a promise
-// fulfilled with it; a thenable object is a named UnsupportedOperand),
+// resolved with it, reading then before returning to the caller),
 // detaches the activation (the promise's `activation`), registers a resume
 // reaction on that promise and delivers the async function's promise to the
 // frame below: the caller at the first await, nothing for an activation a
@@ -70,8 +70,7 @@ let generator_state::Completed = 3;
 // once. Resolving a promise with a promise queues a job that registers the
 // adoption (the specification's NewPromiseResolveThenableJob, so the job
 // order is QuickJS's); resolving a promise with itself rejects it with a
-// TypeError. The Promise constructor, its methods and thenable objects
-// belong to the promises area (light-cljs-768).
+// TypeError. promises.goose handles the constructor, methods and thenables.
 let promise_status::Pending = 0;
 let promise_status::Fulfilled = 1;
 let promise_status::Rejected = 2;
@@ -141,7 +140,7 @@ enum Cont { Activation { a: Activation }, Saved { h: SavedHandler }, Promise { p
 // A promise job (Job.queue): reaction `target`/`resume` with the settled
 // value, or, with `thenable` a promise row, the registration of target's
 // adoption of that promise.
-struct Task { target: u32, resume: bool = false, value: Value = js_undefined(), rejected: bool = false, thenable: u32 = 4294967295, callback: Value = js_undefined(), mode: u8 = reaction_mode::Then, position: u32 = 0, getter: bool = false }
+struct Task { target: u32, resume: bool = false, value: Value = js_undefined(), rejected: bool = false, thenable: u32 = 4294967295, callback: Value = js_undefined(), mode: u8 = reaction_mode::Then, position: u32 = 0 }
 
 // Exact bytes of rows with enum fields, for the differential tests'
 // comparisons (as source::plain_bytes for the other rows).
@@ -155,7 +154,7 @@ fn plain_bytes(c: Cont, out: u8[>..]&) {
         Frame x => { let f = x.f; out.push(4); out.append(bytes_of([f.function, f.pc, f.local_base, f.operand_base])); out.append(bytes_of([f.argument_count, f.index, native_code(f.native)])); plain_bytes(f.callee, out); plain_bytes(f.receiver, out); plain_bytes(f.input, out); plain_bytes(f.output, out); },
     }
 }
-fn plain_bytes(t: Task, out: u8[>..]&) { out.append(bytes_of([t.target, t.thenable])); out.push(if t.resume { 1 } else { 0 }); out.push(if t.rejected { 1 } else { 0 }); plain_bytes(t.value, out); plain_bytes(t.callback, out); out.push(t.mode); out.append(bytes_of([t.position])); out.push(if t.getter { 1 } else { 0 }); }
+fn plain_bytes(t: Task, out: u8[>..]&) { out.append(bytes_of([t.target, t.thenable])); out.push(if t.resume { 1 } else { 0 }); out.push(if t.rejected { 1 } else { 0 }); plain_bytes(t.value, out); plain_bytes(t.callback, out); out.push(t.mode); out.append(bytes_of([t.position])); }
 
 inline fn is_promise(heap: const Heap&, v: Value) -> bool { return v.is_object() && node(heap, v.id()).kind == node_kind::Promise; }
 
@@ -440,15 +439,6 @@ fn settle_promise(job: Job&, p: i64, value: Value, rejected: bool) {
     set_promise_state(heap, p, s);
     if rejected && !s.handled { job.rejections.push(p as u32); }
 }
-// Resolution of an async return or a forwarded reaction. An accessor can
-// run JavaScript and must use its own frame, clear of a detaching activation.
-fn resolve_promise(job: Job&, p: i64, v: Value) {
-    let then, getter = promise_lookup(job, object(p), v);
-    if job.heap.fault != Fault.None { return; }
-    if getter.is_object() {
-        queue_task(job, Task { target: p as u32, thenable: v.id(), callback: getter, getter: true });
-    } else { resolve_then(job, object(p), v, then); }
-}
 
 // ---------------------------------------------------------------- async functions
 
@@ -460,15 +450,21 @@ fn async_start(job: Job&, top: i64) {
     push_handler(job, top, HandlerKind.Async, job.frames[top].pc);
     if heap.fault == Fault.None { job.handlers[job.handlers.len - 1].value = p; }
 }
-// The async frame of Async handler h (its handlers above h already gone)
-// returns (rejected false) or throws `value`: its promise is settled and the
-// frame ends, delivering the promise.
-fn async_settle(job: Job&, h: Handler, value: Value, rejected: bool, frame: Frame) {
-    let heap .= job.heap; let p: i64 = h.value.id();
-    if rejected { settle_promise(job, p, value, true); } else { resolve_promise(job, p, value); }
-    if heap.fault != Fault.None { end_with_fault(job, frame); return; }
+// The Async handler and any nested handlers have already been popped.
+// Leave the async frame before starting a getter on the caller's stack.
+fn leave_async(job: Job&, h: Handler) {
     let f = job.frames[h.frame];
     job.frames.resize(h.frame); job.locals.resize(f.local_base); job.operands.resize(f.operand_base);
+}
+fn async_return(job: Job&, h: Handler, value: Value, frame: Frame) {
+    leave_async(job, h);
+    finish_resolution(job, h.value, value, job.operands.len, h.value);
+    if job.heap.fault != Fault.None { fail(job, job.heap.fault, frame); }
+}
+fn async_reject(job: Job&, h: Handler, value: Value, frame: Frame) {
+    settle_promise(job, h.value.id(), value, true);
+    if job.heap.fault != Fault.None { end_with_fault(job, frame); return; }
+    leave_async(job, h);
     deliver(job, h.value);
 }
 // The Async handler of the frame at `top`, or -1.
@@ -498,11 +494,11 @@ fn await_request(job: Job&, top: i64, p: Value, result: Value, at: i64) {
     let heap .= job.heap;
     if !is_promise(heap, p) { heap.fault = Fault.InvalidState; return; }
     let v = job.operands[job.operands.len - 1];
-    var q = v;
+    var q = v; var getter = js_undefined();
     if !is_promise(heap, v) {
         q = new_promise(heap);
         if heap.fault != Fault.None { return; }
-        resolve_promise(job, q.id(), v);
+        getter = resolve_or_get(job, q, v);
         if heap.fault != Fault.None { return; }
     }
     if !conts_fit(heap, 1) { memory(heap); return; }
@@ -516,7 +512,13 @@ fn await_request(job: Job&, top: i64, p: Value, result: Value, at: i64) {
     var s = promise_state(heap, p.id()); s.activation = row as u32; set_promise_state(heap, p.id(), s);
     add_reaction(job, q.id(), p.id(), true);
     if heap.fault != Fault.None { end_with_fault(job, frame_at_row(job, row, at)); return; }
-    deliver(job, result);
+    // The new q is private. Park the activation and install its reaction
+    // before running Get so the getter stays on the caller's stack. Its
+    // return or throw resolves q before the caller receives result.
+    if getter.is_object() {
+        promise_getter(job, q, v, getter, job.operands.len, result);
+        if heap.fault != Fault.None { fail(job, heap.fault, frame_at_row(job, row, at)); }
+    } else { deliver(job, result); }
 }
 // A location for a fault after the frame at `at` detached.
 fn frame_at_row(job: const Job&, row: i64, at: i64) -> Frame {
@@ -546,7 +548,7 @@ fn drain_step(job: Job&) {
     if job.queue_head == job.queue.len { job.queue.clear(); job.queue_head = 0; }
     if t.callback.is_object() { start_promise_job(job, t); }
     else if t.thenable != no_row() { add_reaction(job, t.thenable, t.target, false); }
-    else if !t.resume { if t.rejected { settle_promise(job, t.target, t.value, true); } else { resolve_promise(job, t.target, t.value); } }
+    else if !t.resume { if t.rejected { settle_promise(job, t.target, t.value, true); } else { finish_resolution(job, object(t.target), t.value, job.operands.len, js_undefined()); } }
     else if attach(job, promise_state(heap, t.target).activation) {
         if t.rejected { raise(job, t.value, job.frames[job.frames.len - 1]); } else { job.operands.push(t.value); }
     }

@@ -110,15 +110,21 @@ fn resolve_then(job: Job&, p: Value, v: Value, then: Value) {
 fn promise_getter(job: Job&, p: Value, value: Value, get: Value, base: i64, result: Value) {
     if promise_frame(job, Frame { function: -1, pc: promise_pc::Returned, local_base: job.locals.len, operand_base: base,
           callee: get, receiver: result, input: value, output: p, native: Native.Promise { which: Builtin.PromiseResolve } }) {
-        start_bound(job, get, value, [], base);
+        call_accessor(job, get, value, []);
     }
 }
-fn finish_resolution(job: Job&, p: Value, value: Value, base: i64, result: Value) {
+// Complete the data-property path in place. A getter or proxy hit must
+// run on this stack before returning to JS. Only resolve_then queues a call.
+fn resolve_or_get(job: Job&, p: Value, value: Value) -> Value {
     let then, get = promise_lookup(job, p, value);
+    if job.heap.fault == Fault.None && !get.is_object() { resolve_then(job, p, value, then); }
+    return get;
+}
+fn finish_resolution(job: Job&, p: Value, value: Value, base: i64, result: Value) {
+    let get = resolve_or_get(job, p, value);
     if job.heap.fault != Fault.None { return; }
     if get.is_object() { promise_getter(job, p, value, get, base, result); return; }
-    resolve_then(job, p, value, then);
-    if job.heap.fault == Fault.None { job.operands.resize(base); deliver(job, result); }
+    job.operands.resize(base); deliver(job, result);
 }
 
 fn start_promise(job: Job&, b: Builtin, receiver: Value, args: const Value[:], base: i64) {
@@ -191,7 +197,6 @@ fn start_promise_job(job: Job&, task: Task) {
     if task.mode >= reaction_mode::All { accept_combined(job, task); return; }
     let p = object(task.target);
     let base = job.operands.len;
-    if task.getter { promise_getter(job, p, object(task.thenable), task.callback, base, js_undefined()); return; }
     if task.thenable != no_row() { promise_executor(job, task.callback, object(task.thenable), p, base); return; }
     let b = if task.mode == reaction_mode::Finally { Builtin.PromiseFinally } else { Builtin.PromiseThen };
     if !promise_frame(job, Frame { function: -1, pc: promise_pc::Returned, local_base: job.locals.len, operand_base: base,
@@ -222,17 +227,24 @@ fn promise_step(job: Job&, frame: Frame, b: Builtin) {
     } else if b == Builtin.PromiseResolve {
         resolve_then(job, p, frame.input, value);
     } else if b == Builtin.PromiseThen || b == Builtin.PromiseTry {
-        resolve_promise(job, p.id(), value);
+        job.frames.pop();
+        finish_resolution(job, p, value, frame.operand_base, p);
+        return;
     } else if b == Builtin.PromiseFinally {
-        var wait = value;
+        var wait = value; var getter = js_undefined();
         if !is_promise(heap, value) {
             wait = new_promise(heap);
             if heap.fault != Fault.None { return; }
-            resolve_promise(job, wait.id(), value);
+            getter = resolve_or_get(job, wait, value);
         }
         if heap.fault == Fault.None {
             let mode = if frame.index != 0 { reaction_mode::PreserveError } else { reaction_mode::PreserveValue };
             add_reaction(job, wait.id(), p.id(), false, frame.input, js_undefined(), mode as u8);
+            if heap.fault == Fault.None && getter.is_object() {
+                job.frames.pop();
+                promise_getter(job, wait, value, getter, frame.operand_base, p);
+                return;
+            }
         }
     }
     if heap.fault == Fault.None { finish_native(job, frame, if b == Builtin.PromiseResolve { frame.receiver } else { p }); }
@@ -254,28 +266,32 @@ fn group_mode(b: Builtin) -> u8 {
     if b == Builtin.PromiseAny { return reaction_mode::Any; }
     return reaction_mode::All;
 }
-fn finish_group_item(job: Job&, target: Value, box: Value, mode: u8) {
+// Return the completed array to the caller. For an empty iterable the
+// combinator frame must leave before an inherited then getter can run.
+fn finish_group_item(job: Job&, target: Value, box: Value, mode: u8) -> Value {
     let heap .= job.heap;
     let state = node(heap, box.id());
-    if !state.namespace_value.is_number() || state.namespace_value.num() <= 0 { heap.fault = Fault.InvalidState; return; }
+    if !state.namespace_value.is_number() || state.namespace_value.num() <= 0 { heap.fault = Fault.InvalidState; return js_undefined(); }
     let count = state.namespace_value.num() - 1;
     node_mut(heap, box.id()).namespace_value = number(count);
-    if count > 0 { return; }
+    if count > 0 { return js_undefined(); }
     if mode == reaction_mode::Any {
         let e = error_object(heap, 0, 0, text(heap, "All promises were rejected"));
-        if heap.fault != Fault.None { return; }
+        if heap.fault != Fault.None { return js_undefined(); }
         let attrs = attr_writable() | attr_configurable();
         if !realm_value(heap, e.id(), "name", key_named(heap, "AggregateError"), attrs) ||
-            !realm_value(heap, e.id(), "errors", state.value, attrs) { return; }
+            !realm_value(heap, e.id(), "errors", state.value, attrs) { return js_undefined(); }
         settle_promise(job, target.id(), e, true);
-    } else { resolve_promise(job, target.id(), state.value); }
+        return js_undefined();
+    }
+    return state.value;
 }
 fn accept_combined(job: Job&, task: Task) {
     let heap .= job.heap;
     let box = task.callback; let p = object(task.target);
     if promise_state(heap, p.id()).state != promise_status::Pending { return; }
     if task.mode == reaction_mode::All && task.rejected { settle_promise(job, p.id(), task.value, true); return; }
-    if task.mode == reaction_mode::Any && !task.rejected { resolve_promise(job, p.id(), task.value); return; }
+    if task.mode == reaction_mode::Any && !task.rejected { finish_resolution(job, p, task.value, job.operands.len, js_undefined()); return; }
     let array = node(heap, box.id()).value;
     if !array.is_object() || node(heap, array.id()).kind != node_kind::Array || task.position >= node(heap, array.id()).length { heap.fault = Fault.InvalidState; return; }
     if !writable(job, box.id()) || !writable(job, array.id()) { image_write(job, js_undefined(), "a promise result"); return; }
@@ -287,7 +303,10 @@ fn accept_combined(job: Job&, task: Task) {
         if !result_property(heap, result, "status", status) ||
             !result_property(heap, result, if task.rejected { "reason" } else { "value" }, task.value) { return; }
     }
-    if set_element(heap, array, task.position, result) { finish_group_item(job, p, box, task.mode); }
+    if set_element(heap, array, task.position, result) {
+        let values = finish_group_item(job, p, box, task.mode);
+        if values.is_object() { finish_resolution(job, p, values, job.operands.len, js_undefined()); }
+    }
 }
 fn next_promise(job: Job&, at: i64) {
     let record = job.frames[at].callee;
@@ -320,7 +339,14 @@ fn combinator_step(job: Job&, frame: Frame, b: Builtin, value: Value) {
         if truthy(heap, item) {
             if !own(job, at, HandlerKind.Catch) { heap.fault = Fault.InvalidState; return; }
             job.handlers.pop();
-            if b != Builtin.PromiseRace { finish_group_item(job, frame.output, frame.receiver, group_mode(b)); }
+            if b != Builtin.PromiseRace {
+                let values = finish_group_item(job, frame.output, frame.receiver, group_mode(b));
+                if values.is_object() {
+                    job.frames.pop();
+                    finish_resolution(job, frame.output, values, frame.operand_base, frame.output);
+                    return;
+                }
+            }
             if heap.fault == Fault.None { finish_native(job, frame, frame.output); }
             return;
         }

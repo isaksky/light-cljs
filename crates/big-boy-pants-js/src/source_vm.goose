@@ -3339,7 +3339,7 @@ fn raise(job: Job&, value: Value, frame: Frame) {
         if !unwind_to(job, h) { terminate(job, Fault.InvalidState, frame); return; }
         // An async function's boundary: its promise is rejected and it
         // returns the promise (continuations.goose).
-        if h.kind == HandlerKind.Async { async_settle(job, h, value, true, frame); return; }
+        if h.kind == HandlerKind.Async { async_reject(job, h, value, frame); return; }
         if h.kind == HandlerKind.Catch { job.operands.push(value); }
         else { job.handlers.push(Handler { frame: h.frame, pc: h.pc, operands: h.operands, locals: h.locals, kind: HandlerKind.Throw, value: value }); }
         return;
@@ -3509,7 +3509,7 @@ fn return_value(job: Job&, top: i64, value: Value, at: i64) {
         }
         job.handlers.pop();
         // An async function returns its promise, resolved with the value.
-        if h.frame == top && h.kind == HandlerKind.Async { async_settle(job, h, value, false, frame_at(job, top, at)); return; }
+        if h.frame == top && h.kind == HandlerKind.Async { async_return(job, h, value, frame_at(job, top, at)); return; }
     }
     let lb = job.frames[top].local_base; let ob = job.frames[top].operand_base;
     // A constructed frame (new.target set) gives its new object unless it
