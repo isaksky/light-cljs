@@ -851,9 +851,8 @@ fn value_relocation() {
     e.values.resize(4, source::ValueBlock {});
     var rows: source::Value[>..] = [];
     for i in 195 { rows.push(source::number(i)); }
-    for i in [0, 1, 63, 64, 65, 127, 191] {
-        assert(source::retain_value(e.values[..], i));
-        assert(!source::retain_value(e.values[..], i));
+    for span in [[1, 5], [66, 68], [67, 69], [130, 131], [194, 195], [195, 195]] {
+        source::keep_run(e, span[0], span[1], false);
     }
     source::number(e.values);
     for i, dest in [0, 1, 2, 3, 4, 66, 67, 68, 130, 194, 195] {
@@ -862,6 +861,41 @@ fn value_relocation() {
     source::slide_values(e, rows);
     assert(rows.len == 10);
     for i, dest in [0, 1, 2, 3, 4, 66, 67, 68, 130, 194] { assert(rows[dest].num() == i); }
+}
+
+// A fixed slot can point past the first gap in the accessor table even
+// when its payload is below both the node and string floors.
+thread_fn mixed_relocation() {
+    defer { heap_program::finish(); }
+    var code = source::Code {}; snapshot_test::append(code, embed_file("../corpus/closure-captured.pants.gsp"));
+    var h = source::Heap { code: code }; assert(source::initialize(h));
+    let entry = source::closure(h, 0, []);
+    let fixed = source::add_values(h, [], 1);
+    var job = source::Job { heap: h }; assert(source::start(job, entry, []));
+    let floor = job.floor;
+    source::allocate(h, source::Node { kind: node_kind::Object });
+    let sym = source::new_symbol(h, source::js_undefined(), false);
+    let parent = source::allocate(h, source::Node { kind: node_kind::Object });
+    let obj = source::allocate(h, source::Node { kind: node_kind::Object, meta_link: source::compact_link(sym), parent_link: source::compact_link(parent) });
+    source::add_accessor(h, source::Pair {});
+    let pair = source::add_accessor(h, source::Pair { get: entry });
+    assert(pair < min(floor.nodes, floor.strings));
+    source::set_slot(h, fixed, source::accessor_value(pair));
+    // Overlapping runs cover a partial word, a whole word and one final slot.
+    let start = source::add_values(h, [], 129, source::js_hole());
+    source::set_slot(h, start + 63, obj);
+    source::set_slot(h, start + 128, source::number(42));
+    for offset in [63, 64] {
+        job.operands.push(source::allocate(h, source::Node { kind: node_kind::Array, start: (start + offset) as u32, count: 65, length: 65 }));
+    }
+    source::reclaim(job);
+    assert(h.reclaims == 1 && h.values.len == floor.values + 66);
+    assert(source::slot(h, fixed) == source::accessor_value(floor.accessors) && h.accessors[floor.accessors].get == entry);
+    let moved = source::slot(h, floor.values);
+    assert(moved.id() == floor.nodes + 2 && source::slot(h, floor.values + 65) == source::number(42));
+    assert(source::node(h, moved.id()).metadata() == source::symbol_at(floor.nodes));
+    assert(source::node(h, moved.id()).proto() == source::object(floor.nodes + 1));
+    assert(source::retire(job));
 }
 
 // A Latin-1 slice and a UTF-16 slice can share units with shorter
@@ -907,7 +941,7 @@ fn main() {
     if arguments.len == 2 && arguments[1] == "--array-runs" { array_run_validation(); return; }
     if arguments.len == 2 && arguments[1] == "--callable-direct-eval" { callable_direct_eval_relocation(); return; }
     assert(arguments.len == 1);
-    value_relocation(); text_relocation();
+    value_relocation(); text_relocation(); heap_program::join(thread_spawn(mixed_relocation));
     array_run_validation();
     callable_direct_eval_relocation();
     dormant_constants(); callable_publication(); heap_program::join(thread_spawn(traversal_flags)); heap_program::join(thread_spawn(form_flavors)); heap_program::join(thread_spawn(binding_modes)); heap_program::join(thread_spawn(struct_kinds)); finite_map_ownership(); assembly_ownership(); source_spans(); argument_ownership(); isolation(); wrappers_roundtrip(); bound_roundtrip(); integrity_roundtrip(); malformed(); stale_classification(); reused_destination(); truncated_image(); reused_layouts(); suspended_continuations(); collection_iteration_snapshots(); runtime_code(); runtime_eval_callable_publication(); regexp_saved_frames(); regexp_code_transport(); heap_program::join(thread_spawn(live_boundary));
