@@ -35,12 +35,12 @@ fn trace_key(h: const Heap&, key: Value) -> Value {
 }
 fn trace_field(h: const Heap&, o: i64, k: Value) -> Value {
     let n .= node(h, o);
-    if n.initialized {
-        if n.key_count > 4096 { return js_hole(); }
-        var i = n.key_count as i64;
+    if n.initialized() {
+        if n.key_count() > 4096 { return js_hole(); }
+        var i = n.key_count() as i64;
         while i > 0 { i -= 1; let p = dict_at(h, o, i); if p.key == k { return p.value; } }
     } else {
-        var s = n.shape;
+        var s = n.shape_id();
         while s != 0 {
             let item .= shape_row(h, s);
             if item.key == k { return slot_value(h, o, item.count - 1); }
@@ -53,7 +53,7 @@ fn trace_field(h: const Heap&, o: i64, k: Value) -> Value {
 // Remember every access by its actual owner and slot, independently of
 // the object through which it was read. Read-only rows fold to constants.
 fn member_slot(t: NumericTrace&, r: Recorder&, h: const Heap&, o: i64, key: Value, write: bool) -> i64 {
-    var s = node(h, o).shape;
+    var s = node(h, o).shape_id();
     while s != 0 {
         let item .= shape_row(h, s);
         if item.key == key {
@@ -82,10 +82,10 @@ fn inline_member(t: NumericTrace&, r: Recorder&, h: const Heap&, value: Value, n
         if !obj.is_object() { break; }
         let n .= node(h, obj.id());
         if n.kind != node_kind::Object && n.kind != node_kind::Closure && n.kind != node_kind::Builtin { break; }
-        if n.kind == node_kind::Object && n.count != 0 { break; }
+        if n.kind == node_kind::Object && n.run_count() != 0 { break; }
         if n.kind == node_kind::Closure && key != find_key(h, "call") { return false; }
         let field = trace_field(h, obj.id(), key);
-        if field.is_number() && n.kind == node_kind::Object && !n.initialized {
+        if field.is_number() && n.kind == node_kind::Object && !n.initialized() {
             let found = member_slot(t, r, h, obj.id(), key, false);
             if found < 0 { return false; }
             r.stack.push(t.members[found].reg); return true;
@@ -101,7 +101,7 @@ fn inline_store(t: NumericTrace&, r: Recorder&, job: const Job&, name: Value) ->
     if !obj.is_object() || obj.id() < job.floor.nodes || !writable(job, obj.id()) || obj == job.root_receiver ||
         r.types[src].kind != LoopType.Number { return false; }
     let n .= node(h, obj.id());
-    if n.kind != node_kind::Object || n.count != 0 || n.initialized { return false; }
+    if n.kind != node_kind::Object || n.run_count() != 0 || n.initialized() { return false; }
     let key = trace_key(h, name);
     if !key.is_string() { return false; }
     let found = member_slot(t, r, h, obj.id(), key, true);
@@ -113,7 +113,7 @@ fn inline_store(t: NumericTrace&, r: Recorder&, job: const Job&, name: Value) ->
 fn trace_cell(h: const Heap&, cell: Value) -> Value {
     if !cell.is_object() { return js_hole(); }
     let row .= node(h, cell.id());
-    if row.kind != node_kind::Binding || !row.initialized { return js_hole(); }
+    if row.kind != node_kind::Binding || !row.initialized() { return js_hole(); }
     return row.value;
 }
 fn inline_global(t: NumericTrace&, r: Recorder&, job: const Job&, name: Value) -> bool {
@@ -264,9 +264,9 @@ fn inline_index(t: NumericTrace&, r: Recorder&, job: Job&) -> bool {
 fn inline_view_length(t: NumericTrace&, r: Recorder&, h: const Heap&, v: Value, key: Value) -> bool {
     let n .= node(h, v.id());
     let name = trace_key(h, key);
-    if !typed(n) || !name.is_string() || name != find_key(h, "length") || n.initialized || !trace_field(h, v.id(), name).is_hole() { return false; }
+    if !typed(n) || !name.is_string() || name != find_key(h, "length") || n.initialized() || !trace_field(h, v.id(), name).is_hole() { return false; }
     let proto = view_prototype_row(n.function);
-    if prototype(h, v.id()) != object(proto) || node(h, proto).initialized || !trace_field(h, proto, name).is_hole() ||
+    if prototype(h, v.id()) != object(proto) || node(h, proto).initialized() || !trace_field(h, proto, name).is_hole() ||
         prototype(h, proto) != object(typed_prototype_row()) { return false; }
     let field = trace_field(h, typed_prototype_row(), name);
     if !field.is_accessor() || pair(h, field).get != object(realm_function_row(Builtin.TypedLength)) { return false; }
@@ -274,7 +274,7 @@ fn inline_view_length(t: NumericTrace&, r: Recorder&, h: const Heap&, v: Value, 
 }
 fn inline_array_member(t: NumericTrace&, r: Recorder&, h: const Heap&, value: Value, key: Value) -> bool {
     let row .= node(h, value.id());
-    if !row.proto().is_hole() || row.initialized { return false; }
+    if !row.proto().is_hole() || row.initialized() { return false; }
     let name = trace_key(h, key);
     if !name.is_string() { return false; }
     if name == find_key(h, "length") {

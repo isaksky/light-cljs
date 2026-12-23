@@ -625,7 +625,7 @@ fn split_capture(job: Job&, at: i64, b: Builtin) -> bool {
 fn sym_iterator(job: Job&, at: i64) {
     let heap .= job.heap; let f = job.frames[at];
     if !f.callee.is_object() || !f.input.is_string() { heap.fault = Fault.InvalidState; return; }
-    let it = allocate(heap, Node { kind: node_kind::Iterator, function: iteration::RegExpString, length: f.index as u32, value: f.callee, namespace_value: f.input, parent_link: object_link(regexp_string_iterator_prototype_row()) });
+    let it = allocate(heap, Node { kind: node_kind::Iterator, parent_link: object_link(regexp_string_iterator_prototype_row()), function: iteration::RegExpString, length: f.index as u32, value: f.callee, namespace_value: f.input });
     sym_answer(job, at, it);
 }
 

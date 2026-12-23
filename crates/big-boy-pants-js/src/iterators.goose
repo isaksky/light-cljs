@@ -86,7 +86,7 @@ fn is_cursor(heap: const Heap&, v: Value, strings: bool) -> bool {
 // A new cursor over `source`, a job row.
 fn new_cursor(job: Job&, source: Value, iteration: i64) -> Value {
     let proto = if iteration == iteration::CodePoints { string_iterator_prototype_row() } else { array_iterator_prototype_row() };
-    return allocate(job.heap, Node { kind: node_kind::Iterator, function: iteration as u32, value: source, parent_link: object_link(proto) });
+    return allocate(job.heap, Node { kind: node_kind::Iterator, parent_link: object_link(proto), function: iteration as u32, value: source });
 }
 
 // ---- Array.prototype.values, keys and entries
@@ -177,7 +177,7 @@ fn array_iteration_step(job: Job&, at: i64, constants: i64) -> ArrayStep {
     if i + 1 >= 4294967295 { return ArrayStep.Miss; }
     var value = number(i);
     if node(h, cursor.id()).function == iteration::Values {
-        if node(h, a.id()).initialized || i >= node(h, a.id()).count { return ArrayStep.Miss; }
+        if node(h, a.id()).initialized() || i >= node(h, a.id()).count { return ArrayStep.Miss; }
         value = slot(h, node(h, a.id()).start + i);
         if value.is_hole() || value.is_accessor() { return ArrayStep.Miss; }
     }
@@ -194,7 +194,7 @@ fn array_iteration_record(job: Job&, at: i64, constants: i64, base: i64) -> bool
     let h .= job.heap; let ins = h.code.ins[..];
     let a = job.operands[job.operands.len - 1];
     if !a.is_object() || node(h, a.id()).kind != node_kind::Array || a == job.root_receiver ||
-        a.id() < job.protected_nodes || node(h, a.id()).key_count != 0 ||
+        a.id() < job.protected_nodes || node(h, a.id()).key_count() != 0 ||
         prototype(h, a.id()) != object(array_prototype_row()) { return false; }
     let next_k: i64 = match ins[at + 2] { GetNamed g => g.k, _ => -1 };
     let next_s: i64 = match ins[at + 3] { Store s => s.slot, _ => -1 };

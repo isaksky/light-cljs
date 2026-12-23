@@ -46,14 +46,14 @@ inline fn field_index(pc: i64, shape: u32) -> i64 {
     return (mixed ^ (mixed >> 11)) & (field_sites - 1);
 }
 inline fn field_family(n: const Node&, name: Value, computed: bool) -> u32 {
-    let base = if n.kind == node_kind::Object { n.shape } else { n.shape ^ ((n.kind as u32) << 16) };
+    let base = if n.kind == node_kind::Object { n.shape_id() } else { n.shape_id() ^ ((n.kind as u32) << 16) };
     return if computed { base ^ name.sid() } else { base };
 }
 
 // Shapes do not distinguish an empty array from an ordinary object.
 // Even without an element run, its virtual length shadows deeper properties.
 inline fn plain_proto_node(h: Heap&, p: const Node&, name: Value) -> bool {
-    return p.count == 0 && (p.kind == node_kind::Object || p.kind == node_kind::Builtin ||
+    return p.run_count() == 0 && (p.kind == node_kind::Object || p.kind == node_kind::Builtin ||
         p.kind == node_kind::Array && !key_is(h, name, "length"));
 }
 
@@ -73,7 +73,7 @@ fn resolve_primitive_field(h: Heap&, site: FieldSite&, pc: i64, value: Value, na
     for hop in 4 {
         let row .= node(h, owner);
         if hop == 0 {
-            if row.kind != node_kind::Wrapper || row.count != 0 { return js_hole(); }
+            if row.kind != node_kind::Wrapper || row.run_count() != 0 { return js_hole(); }
         } else if !plain_proto_node(h, row, key) { return js_hole(); }
         watched.push(owner);
         let found = find_own(h, owner, key);
@@ -111,29 +111,29 @@ fn resolve_field(h: Heap&, site: FieldSite&, pc: i64, receiver: i64, name: Value
     let rec .= node(h, receiver);
     let rkind = rec.kind;
     if rkind == node_kind::Object {
-        if rec.count != 0 { return js_hole(); }
+        if rec.run_count() != 0 { return js_hole(); }
     } else if rkind == node_kind::Array {
         if key_is(h, name, "length") {
             site = FieldSite { site: spc, requested: name.sid(), mode: field_mode::ArrayLength, kind: node_kind::Array };
             return number(rec.length);
         }
-        if rec.initialized || index(h, name) >= 0 { return js_hole(); }
+        if rec.initialized() || index(h, name) >= 0 { return js_hole(); }
     } else if rkind == node_kind::Collection || rkind == node_kind::Date || rkind == node_kind::ArrayBuffer {
         // own_entry uses ordinary shape/dictionary lookup for every key.
     } else if rkind != node_kind::Closure && rkind != node_kind::Builtin { return js_hole(); }
     let key = intern(h, name);
     if !key.is_string() || h.fault != Fault.None { return js_hole(); }
-    let shape = rec.shape;
+    let shape = rec.shape_id();
     let found = find_own(h, receiver, key);
     if h.fault != Fault.None { return js_hole(); }
     if found.found {
         if found.value.is_accessor() { return js_hole(); }
         site = FieldSite { site: spc, shape: shape, requested: name.sid(), aux: found.index as u32,
-            aux2: key.sid(), mode: if rec.initialized { field_mode::OwnDict } else { field_mode::OwnShape }, kind: rkind };
+            aux2: key.sid(), mode: if rec.initialized() { field_mode::OwnDict } else { field_mode::OwnShape }, kind: rkind };
         return found.value;
     }
     // An absent key on a dictionary cannot be guarded by a shape.
-    if rec.initialized { return js_hole(); }
+    if rec.initialized() { return js_hole(); }
     let ptag = parent_tag(h, rec);
     var owner = receiver;
     var watched: i64[..3] = [];
@@ -218,18 +218,18 @@ inline fn read_field(h: Heap&, pc: i64, value: Value, name: Value, computed: boo
     if receiver.kind == node_kind::Proxy { return js_hole(); }
     let cache .= h.field_cache[field_index(pc, field_family(receiver, name, computed))];
     if cache.site == spc && cache.kind == receiver.kind && (!computed || cache.requested == name.sid()) {
-        if cache.mode == field_mode::OwnShape && !receiver.initialized && receiver.shape == cache.shape &&
-            (receiver.kind != node_kind::Object || receiver.count == 0) {
+        if cache.mode == field_mode::OwnShape && !receiver.initialized() && receiver.shape_id() == cache.shape &&
+            (receiver.kind != node_kind::Object || receiver.run_count() == 0) {
             let v = shaped_value(h, receiver, cache.aux);
             return if v.is_accessor() { js_hole() } else { v };
         }
-        if cache.mode == field_mode::ProtoValue && !receiver.initialized && receiver.shape == cache.shape &&
+        if cache.mode == field_mode::ProtoValue && !receiver.initialized() && receiver.shape_id() == cache.shape &&
             cache.aux2 == h.resolution.proto_epoch && cache.aux == parent_tag(h, receiver) &&
-            (receiver.kind != node_kind::Object || receiver.count == 0) {
+            (receiver.kind != node_kind::Object || receiver.run_count() == 0) {
             return cache.value;
         }
-        if cache.mode == field_mode::OwnDict && receiver.initialized && cache.aux < receiver.key_count &&
-            (receiver.kind != node_kind::Object || receiver.count == 0) {
+        if cache.mode == field_mode::OwnDict && receiver.initialized() && cache.aux < receiver.key_count() &&
+            (receiver.kind != node_kind::Object || receiver.run_count() == 0) {
             let entry = dict_at(h, o, cache.aux);
             if entry.key.is_string() && entry.key.sid() == cache.aux2 {
                 return if entry.value.is_accessor() { js_hole() } else { entry.value };
@@ -263,7 +263,7 @@ inline fn read_global(job: Job&, pc: i64, key: Value) -> Value {
         if h.fault != Fault.None || lexical_entry(job, canonical).found || h.fault != Fault.None { return js_hole(); }
     }
     let value = read_field(h, pc, h.global, key);
-    let hit .= h.field_cache[field_index(pc, node(h, h.global.id()).shape)];
+    let hit .= h.field_cache[field_index(pc, node(h, h.global.id()).shape_id())];
     return if hit.site == pc && !hit.absent { value } else { js_hole() };
 }
 
@@ -275,20 +275,20 @@ fn literal_field(job: Job&, pc: i64, key: Value, value: Value) {
     let h .= job.heap; let object = job.operands[job.operands.len - 1];
     if h.field_cache.len == 0 || !object.is_object() || !key.is_string() { define_field(job, key, value, 0); return; }
     let o = object.id(); let row .= node(h, o);
-    if row.kind != node_kind::Object || row.initialized || row.non_extensible || row.count != 0 ||
+    if row.kind != node_kind::Object || row.initialized() || row.non_extensible() || row.run_count() != 0 ||
         !writable(job, o) { define_field(job, key, value, 0); return; }
     let spc = pc as u32;
-    let before = row.shape;
+    let before = row.shape_id();
     let site .= h.field_cache[field_index(pc, before)];
     if site.site == spc && site.mode == field_mode::Literal && site.shape == before {
         append_field(h, o, site.aux, value);
         return;
     }
     define_field(job, key, value, 0);
-    if h.fault == Fault.None && !row.initialized && row.shape != before && row.shape != 0 {
-        let transition .= shape_row(h, row.shape);
+    if h.fault == Fault.None && !row.initialized() && row.shape_id() != before && row.shape_id() != 0 {
+        let transition .= shape_row(h, row.shape_id());
         if transition.parent == before && transition.attrs == attrs_data() && index(h, key) < 0 {
-            site = FieldSite { site: spc, shape: before, aux: row.shape, mode: field_mode::Literal };
+            site = FieldSite { site: spc, shape: before, aux: row.shape_id(), mode: field_mode::Literal };
         }
     }
 }
@@ -302,14 +302,14 @@ fn resolve_write_field(h: Heap&, site: FieldSite&, pc: i64, o: i64, name: Value,
     if h.fault != Fault.None { return false; }
     if found.found {
         if found.value.is_accessor() || (found.attrs & attr_writable()) == 0 || is_pending(found.value) { return false; }
-        let before = row.shape;
+        let before = row.shape_id();
         set_slot_value(h, o, found.index, value);
         if h.fault == Fault.None {
             site = FieldSite { site: spc, shape: before, aux: found.index as u32, mode: field_mode::WriteOwn, kind: node_kind::Object };
         }
         return true;
     }
-    if row.non_extensible || row.key_count >= shape_limit() || index(h, key) >= 0 || h.fault != Fault.None { return false; }
+    if row.non_extensible() || row.key_count() >= shape_limit() || index(h, key) >= 0 || h.fault != Fault.None { return false; }
     let ptag = parent_tag(h, row);
     if ptag == no_row() { return false; }
     var owner = o;
@@ -327,7 +327,7 @@ fn resolve_write_field(h: Heap&, site: FieldSite&, pc: i64, o: i64, name: Value,
         if h.fault != Fault.None || entry.found { return false; }
     }
     if !reached_null { return false; }
-    let before = row.shape;
+    let before = row.shape_id();
     let next_shape = transition(h, before, key, attrs_data());
     if next_shape < 0 || h.fault != Fault.None { return false; }
     if !append_field(h, o, next_shape, value) { return false; }
@@ -345,17 +345,17 @@ inline fn write_field(job: Job&, pc: i64, object: Value, name: Value, value: Val
     let h .= job.heap; let o = object.id();
     if !valid(h, object) || !key_valid(h, name) || !valid(h, value) { return false; }
     let row .= node(h, o);
-    if row.kind != node_kind::Object || row.initialized || row.count != 0 || !writable(job, o) { return false; }
+    if row.kind != node_kind::Object || row.initialized() || row.run_count() != 0 || !writable(job, o) { return false; }
     let spc = pc as u32;
-    let site .= h.field_cache[field_index(pc, row.shape)];
-    if site.site == spc && site.shape == row.shape {
+    let site .= h.field_cache[field_index(pc, row.shape_id())];
+    if site.site == spc && site.shape == row.shape_id() {
         if site.mode == field_mode::WriteOwn {
             let cur = shaped_value(h, row, site.aux);
             if !cur.is_accessor() && !is_pending(cur) {
                 set_slot_value(h, o, site.aux, value);
                 return true;
             }
-        } else if site.mode == field_mode::WriteTransition && !row.non_extensible &&
+        } else if site.mode == field_mode::WriteTransition && !row.non_extensible() &&
             site.aux2 == h.resolution.proto_epoch && site.requested == parent_tag(h, row) {
             return append_field(h, o, site.aux, value);
         }

@@ -32,7 +32,7 @@ fn child_kind(h: source::Heap&, kind: Reply, row: const source::Node&, i: i64) -
     if kind == Reply.Batch && i == 1 { return Reply.Forms; }
     if kind == Reply.Form {
         if i == 2 { return Reply.Form; }
-        if i == 3 && !row.initialized && row.count > 0 {
+        if i == 3 && !row.initialized() && row.count > 0 {
             let tag = source::slot(h, row.start);
             if source::key_is(h, tag, "list") || source::key_is(h, tag, "vector") ||
                 source::key_is(h, tag, "map") || source::key_is(h, tag, "set") { return Reply.Forms; }
@@ -211,7 +211,7 @@ recursive fn encode_value(heap: source::Heap&, v: source::Value, out: u8[>..]&, 
         Object => {
             let row .= source::node(heap, v.id());
             if row.kind != node_kind::Array { return false; }
-            if kind == Reply.Form && row.length == 5 && !row.initialized && row.count >= 5 && level < max_depth &&
+            if kind == Reply.Form && row.length == 5 && !row.initialized() && row.count >= 5 && level < max_depth &&
                 leaf_reference(heap, row.start, out, saved) { return out.len + saved <= max_bytes; }
             out.push('[');
             for i in row.length {

@@ -236,7 +236,7 @@ fn micro_has(job: Job&, m: Micro&, o: Value, k: i64) -> bool {
     let heap .= job.heap;
     let replayed, memo = micro_replay(job, m);
     if replayed { return truthy(heap, memo); }
-    if node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized {
+    if node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized() {
         let _, found = own_element(heap, o, k);
         if found { micro_record(job, m, boolean(true)); return true; }
     }
@@ -382,7 +382,7 @@ fn micro_move(job: Job&, m: Micro&, b: Builtin, o: Value, from: i64, to: i64) {
 // (see above). The scan is charged.
 fn mutator_dense(job: Job&, o: Value, len: i64) -> bool {
     let heap .= job.heap;
-    if len > mutator_fast_limit() || !dense(job, o) || !writable(job, o.id()) || node(heap, o.id()).initialized || node(heap, o.id()).length != len || node(heap, o.id()).count < len { return false; }
+    if len > mutator_fast_limit() || !dense(job, o) || !writable(job, o.id()) || node(heap, o.id()).initialized() || node(heap, o.id()).length != len || node(heap, o.id()).count < len { return false; }
     if !charge(heap, len) { return false; }
     let start: i64 = node(heap, o.id()).start;
     for i in len { if slot(heap, start + i).is_hole() { return false; } }
@@ -395,7 +395,7 @@ inline fn mutator_fast_limit() -> i64 { return 65536; }
 // Whether o is a dense array the job may write with length len, holes or
 // not: a fast path that only removes or overwrites present elements.
 inline fn mutator_writable(job: Job&, o: Value, len: i64) -> bool {
-    return len <= mutator_fast_limit() && dense(job, o) && writable(job, o.id()) && !node(job.heap, o.id()).initialized && node(job.heap, o.id()).length == len;
+    return len <= mutator_fast_limit() && dense(job, o) && writable(job, o.id()) && !node(job.heap, o.id()).initialized() && node(job.heap, o.id()).length == len;
 }
 // Whether a fast path may create an own element of a dense array without
 // asking its prototypes: Set of a new index consults the chain, where a

@@ -390,7 +390,7 @@ fn array_species_create(job: Job&, b: Builtin, o: Value, len: f64) -> Value {
     // A dense receiver whose element run holds len slots gets a result run of
     // len holes at once, so map's stores never copy a growing run. Any other
     // length (a generic array-like may claim 2^32 - 1) grows as stores come.
-    if len > 0 && node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized && len <= node(heap, o.id()).count && !element_room(heap, a.id(), (len as i64) - 1) { return js_undefined(); }
+    if len > 0 && node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized() && len <= node(heap, o.id()).count && !element_room(heap, a.id(), (len as i64) - 1) { return js_undefined(); }
     return a;
 }
 // CreateDataPropertyOrThrow(a, i, v) for the frame at `at`: true when
@@ -401,7 +401,7 @@ fn array_species_create(job: Job&, b: Builtin, o: Value, len: f64) -> Value {
 // run.
 fn array_store(job: Job&, at: i64, a: Value, i: i64, v: Value, wait: i64) -> bool {
     let heap .= job.heap;
-    if dense(job, a) && writable(job, a.id()) && !node(heap, a.id()).initialized { return set_element(heap, a, i, v); }
+    if dense(job, a) && writable(job, a.id()) && !node(heap, a.id()).initialized() { return set_element(heap, a, i, v); }
     let k = index_key(heap, i);
     if heap.fault != Fault.None { return false; }
     if is_proxy(heap, a) {
@@ -423,7 +423,7 @@ fn array_visit(job: Job&, at: i64, b: Builtin) {
     let heap .= job.heap;
     let k = job.frames[at].index; let o = job.frames[at].input;
     if k < 0 || k >= job.frames[at].argument_count { array_finish(job, at, b); return; }
-    if node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized {
+    if node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized() {
         let v, found = own_element(heap, o, k);
         if found { array_element(job, at, b, v); return; }
     }
@@ -556,7 +556,7 @@ fn flatten_visit(job: Job&, at: i64) {
         callbacks_advance(job, at, b);
         return;
     }
-    if node(heap, e.id()).kind == node_kind::Array && !node(heap, e.id()).initialized {
+    if node(heap, e.id()).kind == node_kind::Array && !node(heap, e.id()).initialized() {
         let v, found = own_element(heap, e, j);
         if found { flatten_element(job, at, v); return; }
     }

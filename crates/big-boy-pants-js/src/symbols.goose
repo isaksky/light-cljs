@@ -44,7 +44,7 @@ fn this_symbol(job: Job&, receiver: Value) -> Value {
 // A new symbol row with `description` (a string, or undefined when not
 // registered); a registered one joins the registry's chain.
 fn new_symbol(heap: Heap&, description: Value, registered: bool) -> Value {
-    let o = allocate(heap, Node { kind: node_kind::JsSymbol, value: description, initialized: registered, namespace_value: if registered { heap.registry } else { js_null() } });
+    let o = allocate(heap, Node { kind: node_kind::JsSymbol, flags: if registered { node_flag::Initialized } else { 0 }, value: description, namespace_value: if registered { heap.registry } else { js_null() } });
     if !o.is_object() { return js_undefined(); }
     let s = symbol_at(o.id());
     if registered { heap.registry = s; }

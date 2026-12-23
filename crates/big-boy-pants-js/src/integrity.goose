@@ -18,7 +18,7 @@ namespace source;
 // Pants engine's rust/src/vm/integrity.rs and QuickJS's
 // js_object_seal and JS_PreventExtensions.
 //
-// The state is the node's: [[Extensible]] cleared is Node.non_extensible
+// The state is the node's: [[Extensible]] cleared is Node.non_extensible()
 // (decision 2: state on the object row; no table, no link), which every
 // kind with own properties carries (integrity_kind) and which snapshot
 // validation, plain_bytes, in-job reclamation and the worker reset carry
@@ -82,7 +82,7 @@ fn is_extensible(heap: Heap&, object: Value) -> bool {
     let kind = node(heap, object.id()).kind;
     if kind == node_kind::Proxy { proxy_fault(heap, proxy_method::IsExtensible); return false; }
     if !integrity_kind(kind) { if heap.fault == Fault.None { heap.fault = Fault.UnsupportedOperand; } return false; }
-    return !node(heap, object.id()).non_extensible;
+    return !node(heap, object.id()).non_extensible();
 }
 // Fail built-in b by name for an object without [[Extensible]] here: a
 // proxy (`method`, its internal method) or a form. True when it has one.
@@ -98,19 +98,19 @@ fn integrity_target(job: Job&, b: Builtin, object: Value, method: i64) -> bool {
 fn prevent_extensions(job: Job&, b: Builtin, object: Value) -> bool {
     let heap .= job.heap; let o: i64 = object.id();
     if !integrity_target(job, b, object, proxy_method::PreventExtensions) { return false; }
-    if node(heap, o).non_extensible { return true; }
+    if node(heap, o).non_extensible() { return true; }
     if !writable(job, o) { image_write(job, js_undefined(), "extensibility"); return false; }
     // A lazy closure's properties come first (the Pants engine's function.rs).
     prepare_function(job, object, js_undefined(), true);
     if heap.fault != Fault.None { return false; }
-    node_mut(heap, o).non_extensible = true;
+    node_mut(heap, o).set_flag(node_flag::NonExtensible, true);
     note_proto_write(heap, o);
     return true;
 }
 // TestIntegrityLevel(object, sealed or frozen).
 fn test_integrity(job: Job&, b: Builtin, object: Value, frozen: bool) -> bool {
     let heap .= job.heap;
-    if !integrity_target(job, b, object, proxy_method::IsExtensible) || !node(heap, object.id()).non_extensible { return false; }
+    if !integrity_target(job, b, object, proxy_method::IsExtensible) || !node(heap, object.id()).non_extensible() { return false; }
     var keys: OwnKey[>..] = [];
     if !own_property_keys(heap, object, keys) { return false; }
     for e in keys { if e.attrs & attr_configurable() != 0 || frozen && e.attrs & attr_writable() != 0 { return false; } }
@@ -135,7 +135,7 @@ fn set_integrity(job: Job&, b: Builtin, object: Value, frozen: bool) -> bool {
     }
     if !prevent_extensions(job, b, object) { return false; }
     let kind = node(heap, o).kind;
-    if element_kind(kind) && node(heap, o).count > 0 {
+    if element_kind(kind) && node(heap, o).run_count() > 0 {
         // Freezing unmaps every mapped index first, keeping its value.
         if frozen {
             let n = mapped_count(heap, o);
@@ -160,13 +160,13 @@ fn set_integrity(job: Job&, b: Builtin, object: Value, frozen: bool) -> bool {
             if c >= 0 { node_mut(heap, c).namespace_value = k; }
         }
     }
-    if node(heap, o).initialized {
-        let count: i64 = node(heap, o).key_count;
+    if node(heap, o).initialized() {
+        let count: i64 = node(heap, o).key_count();
         if !charge(heap, count) { return false; }
         for i in count { var p = dict_at(heap, o, i); p.attrs = restricted(p.attrs, is_accessor(p.value), frozen); set_dict_at(heap, o, i, p); }
         if kind == node_kind::Array { node_mut(heap, o).function = node(heap, o).function | array_flag::Attributed; }
     } else {
-        if node(heap, o).key_count > 0 && !restrict_shape(heap, o, frozen) { if heap.fault == Fault.None { memory(heap); } return false; }
+        if node(heap, o).key_count() > 0 && !restrict_shape(heap, o, frozen) { if heap.fault == Fault.None { memory(heap); } return false; }
         if kind == node_kind::Array { node_mut(heap, o).function = node(heap, o).function | array_flag::Sealed | (if frozen { array_flag::Frozen } else { 0 }); }
     }
     if kind == node_kind::Array && frozen { node_mut(heap, o).function = node(heap, o).function | array_flag::ReadOnlyLength; }
@@ -200,7 +200,7 @@ fn integrity_builtin(job: Job&, b: Builtin, target: Value) -> Value {
     if !valid(heap, target) { return js_undefined(); }
     var ok = false;
     match b {
-        ObjectIsExtensible, ReflectIsExtensible => { if integrity_target(job, b, target, proxy_method::IsExtensible) { ok = !node(heap, target.id()).non_extensible; } },
+        ObjectIsExtensible, ReflectIsExtensible => { if integrity_target(job, b, target, proxy_method::IsExtensible) { ok = !node(heap, target.id()).non_extensible(); } },
         ObjectPreventExtensions, ReflectPreventExtensions => { ok = prevent_extensions(job, b, target); },
         ObjectSeal => { ok = set_integrity(job, b, target, false); },
         ObjectFreeze => { ok = set_integrity(job, b, target, true); },
@@ -290,7 +290,7 @@ fn integrity_key(heap: const Heap&, frame: Frame) -> Value { return property_row
 fn integrity_next(job: Job&, at: i64, b: Builtin) {
     let heap .= job.heap; let frame = job.frames[at];
     let i = frame.index;
-    if i >= node(heap, frame.callee.id()).key_count { finish_native(job, frame, if integrity_tests(b) { boolean(true) } else { frame.input }); return; }
+    if i >= node(heap, frame.callee.id()).key_count() { finish_native(job, frame, if integrity_tests(b) { boolean(true) } else { frame.input }); return; }
     if !charge(heap) { return; }
     job.frames[at].index = i + 1;
     let k = property_row(heap, node(heap, frame.callee.id()).keys + i).key;

@@ -103,7 +103,7 @@ fn plan_array(h: Heap&, p: ExportItem&, plan: ExportPlan&, kind: i64) -> bool {
     let k .= h.intrinsic_keys; let d .= k.descriptors;
     let vector = kind == runtime_class::Vector;
     let a = data_slot(h, p.value, if vector { d.tail } else { k.array });
-    if !a.is_object() || node(h, a.id()).kind != node_kind::Array || node(h, a.id()).initialized { return false; }
+    if !a.is_object() || node(h, a.id()).kind != node_kind::Array || node(h, a.id()).initialized() { return false; }
     let length: i64 = node(h, a.id()).length;
     if vector {
         let count = data_slot(h, p.value, k.count);
@@ -136,7 +136,7 @@ fn plan_indexed(h: Heap&, view: Value, depth: i64, plan: ExportPlan&) -> bool {
     let k .= h.intrinsic_keys; let c .= k.cells;
     let arr = data_slot(h, view, k.array);
     let i = number_index(data_slot(h, view, c.i));
-    if i < 0 || !arr.is_object() || node(h, arr.id()).kind != node_kind::Array || node(h, arr.id()).initialized ||
+    if i < 0 || !arr.is_object() || node(h, arr.id()).kind != node_kind::Array || node(h, arr.id()).initialized() ||
         !data_slot(h, view, c.vec).is_undefined() || !data_slot(h, view, k.cell).is_undefined() { return false; }
     let n: i64 = node(h, arr.id()).length;
     if i >= n { return true; }
@@ -293,7 +293,7 @@ fn emit_descriptors(h: Heap&, plan: ExportPlan&, unseen: Value, roots: const i64
 fn plan_pairs(h: Heap&, plan: ExportPlan&, entries: Value) -> bool {
     let k .= h.intrinsic_keys;
     let n .= node(h, entries.id());
-    if n.kind != node_kind::Array || n.initialized || !n.proto().is_hole() || n.length == 0 ||
+    if n.kind != node_kind::Array || n.initialized() || !n.proto().is_hole() || n.length == 0 ||
         n.length > n.count || n.length > 4096 ||
         find_own(h, entries.id(), symbol_value(well_known::Iterator)).found || !plain_spread(h, true) { return false; }
     // The synthetic first row carries no visit cost. Each key, value,

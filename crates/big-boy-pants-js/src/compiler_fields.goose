@@ -40,19 +40,19 @@ fn field_position(h: Heap&, example: Value, name: Value) -> FieldPosition {
     let p = find_own(h, example.id(), name);
     if !p.found { return FieldPosition { name: name }; }
     let n .= node(h, example.id());
-    return FieldPosition { name: name, shape: if n.initialized { 0 } else { n.shape }, offset: p.index };
+    return FieldPosition { name: name, shape: if n.initialized() { 0 } else { n.shape_id() }, offset: p.index };
 }
 
 fn prototype_field(h: Heap&, id: i64, name: Value, method: Builtin, example: Value = js_hole()) -> PrototypeField {
     let parent .= node(h, id);
-    if parent.initialized || parent.shape == 0 { return PrototypeField {}; }
+    if parent.initialized() || parent.shape_id() == 0 { return PrototypeField {}; }
     let p = find_own(h, id, name);
     if !p.found || !builtin_slot(h, p.value, method) { return PrototypeField {}; }
     var shape: u32 = 0;
-    if example.is_object() && !node(h, example.id()).initialized && !find_own(h, example.id(), name).found {
-        shape = node(h, example.id()).shape;
+    if example.is_object() && !node(h, example.id()).initialized() && !find_own(h, example.id(), name).found {
+        shape = node(h, example.id()).shape_id();
     }
-    return PrototypeField { owner: object(id), method: p.value, shape: parent.shape, offset: p.index, receiver_shape: shape };
+    return PrototypeField { owner: object(id), method: p.value, shape: parent.shape_id(), offset: p.index, receiver_shape: shape };
 }
 
 fn compiler_fields(h: Heap&) -> CompilerFields {
@@ -94,11 +94,11 @@ inline fn field_value(h: Heap&, obj: Value, site: const FieldPosition&) -> Value
     if obj.is_object() && site.offset >= 0 {
         let n .= node(h, obj.id());
         if field_kind_ok(n.kind) {
-            if site.shape != 0 && site.shape == n.shape && !n.initialized {
+            if site.shape != 0 && site.shape == n.shape_id() && !n.initialized() {
                 let v = shaped_value(h, n, site.offset);
                 return if v.is_accessor() { js_hole() } else { v };
             }
-            if n.initialized && site.offset < n.key_count {
+            if n.initialized() && site.offset < n.key_count() {
                 let p = dict_at(h, obj.id(), site.offset);
                 if p.key == site.name { return if p.value.is_accessor() { js_hole() } else { p.value }; }
             }
@@ -111,12 +111,12 @@ inline fn field_value(h: Heap&, obj: Value, site: const FieldPosition&) -> Value
 // proves there is no shadow. Verify the live prototype and its method too.
 inline fn live_method(h: const Heap&, field: const PrototypeField&) -> bool {
     let p .= node(h, field.owner.id());
-    return !p.initialized && p.shape == field.shape && shaped_value(h, p, field.offset) == field.method;
+    return !p.initialized() && p.shape_id() == field.shape && shaped_value(h, p, field.offset) == field.method;
 }
 inline fn plain_collection(h: const Heap&, v: Value, field: const PrototypeField&) -> bool {
     if !field.owner.is_object() || !v.is_object() { return false; }
     let n .= node(h, v.id());
-    return n.key_count == 0 && n.kind == node_kind::Collection && n.proto() == field.owner && live_method(h, field);
+    return n.key_count() == 0 && n.kind == node_kind::Collection && n.proto() == field.owner && live_method(h, field);
 }
 inline fn ordinary_set_has(h: Heap&, v: Value) -> bool {
     let k .= h.intrinsic_keys;
@@ -134,8 +134,8 @@ inline fn ordinary_call(h: Heap&, v: Value) -> bool {
     let k .= h.intrinsic_keys; let site .= k.fields.call;
     if v.is_object() && site.owner.is_object() {
         let n .= node(h, v.id());
-        if n.kind == node_kind::Closure && !n.initialized &&
-            (n.shape == 0 || (site.receiver_shape != 0 && n.shape == site.receiver_shape)) {
+        if n.kind == node_kind::Closure && !n.initialized() &&
+            (n.shape_id() == 0 || (site.receiver_shape != 0 && n.shape_id() == site.receiver_shape)) {
             let ordinary_proto = match n.parent_link {
                 Empty => h.global.is_object() && n.function < h.code.functions.len &&
                     !h.code.functions[n.function].generator && !h.code.functions[n.function].asynchronous,

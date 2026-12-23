@@ -28,7 +28,8 @@ struct Binding { id: i64, generation: i64, value: source::Value }
 // Older transfers used Array.from and cannot resume from that state.
 // Version 16 adds the async generator phase waiting for an inherited then getter.
 // Version 17 adds Promise[@@species], method phases and capability reactions.
-let VERSION: i64 = 17;
+// Version 18 packs node flags and property sizes and extends inline object storage.
+let VERSION: i64 = 18;
 struct Header {
     version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
     ends:    i64[28] = [0; 28], buffer_end: i64 = 0, limits: source::Limits = source::Limits {},
@@ -74,12 +75,14 @@ fn poll(c: Control&, n: i64 = 1) -> bool {
     c.visited += n; return true;
 }
 fn range(start: i64, count: i64, len: i64) -> bool { return start >= 0 && count >= 0 && start <= len && count <= len - start; }
-// Kinds whose start/count name a run of values: an ordinary object's or an
+// Nodes whose start/count name a run of values: an indexed object's or an
 // array's element run (light-cljs-804), captures, form children, arguments,
 // a deferred map's memo, a bound function's arguments (light-cljs-852) and
 // an arguments map's cells (light-cljs-860), and a Map's or Set's entries
 // and index (light-cljs-943).
-fn has_values(kind: i64) -> bool { return kind <= node_kind::Closure || kind >= node_kind::List && kind <= node_kind::Set || kind == node_kind::Concat || kind == node_kind::Arguments || kind == node_kind::LazySeq || kind == node_kind::BoundFunction || kind == node_kind::ArgumentMap || kind == node_kind::StructType || kind == node_kind::Struct || kind == node_kind::InitializerSlot || kind == node_kind::Collection; }
+inline fn has_values(n: const source::Node&) -> bool {
+    let kind = n.kind;
+    return n.indexed() || kind == node_kind::Array || kind == node_kind::Closure || kind >= node_kind::List && kind <= node_kind::Set || kind == node_kind::Concat || kind == node_kind::Arguments || kind == node_kind::LazySeq || kind == node_kind::BoundFunction || kind == node_kind::ArgumentMap || kind == node_kind::StructType || kind == node_kind::Struct || kind == node_kind::InitializerSlot || kind == node_kind::Collection; }
 fn map_row<S>(s: const S&, v: source::Value) -> bool { return v.is_object() && v.id() < s.nodes.len && s.nodes[v.id()].kind == node_kind::Map; }
 // Whether row n is a shareable regex value laid out as
 // regexp_object.goose's new_shared_regexp lays one out (light-cljs-935):
@@ -88,8 +91,8 @@ fn map_row<S>(s: const S&, v: source::Value) -> bool { return v.is_object() && v
 // program of the code's without `g` or `y`.
 fn shared_regexp_layout<S>(s: const S&, n: source::Node) -> bool {
     let t = source::regexp_template_row();
-    if n.kind != node_kind::RegExp || !n.immutable || !n.non_extensible || n.initialized || t >= s.nodes.len || n.function >= s.patterns.len { return false; }
-    return n.shape == s.nodes[t].shape && n.key_count == 1 && n.keys == 0 && n.key_capacity == 0 && source::same_bits(n.proto(), source::object(source::regexp_prototype_row())) && source::same_bits(n.namespace_value, source::number(0)) && n.metadata().is_undefined() && !source::stateful_pattern(s.patterns[n.function]);
+    if n.kind != node_kind::RegExp || !n.immutable() || !n.non_extensible() || n.initialized() || t >= s.nodes.len || n.function >= s.patterns.len { return false; }
+    return n.shape_id() == s.nodes[t].shape_id() && n.key_count() == 1 && n.keys == 0 && n.key_capacity() == 0 && source::same_bits(n.proto(), source::object(source::regexp_prototype_row())) && source::same_bits(n.namespace_value, source::number(0)) && n.metadata().is_undefined() && !source::stateful_pattern(s.patterns[n.function]);
 }
 // Whether struct row n (light-cljs-920) has a struct type of as many fields,
 // is immutable unless that type is Mutable, and has an extension map or
@@ -97,10 +100,10 @@ fn shared_regexp_layout<S>(s: const S&, n: source::Node) -> bool {
 fn struct_row<S>(s: const S&, n: source::Node) -> bool {
     if !n.value.is_object() || n.value.id() >= s.nodes.len { return false; }
     let t = s.nodes[n.value.id()];
-    if t.kind != node_kind::StructType || n.count != t.count / 2 || n.immutable == (t.length == type_flavor::Mutable) { return false; }
+    if t.kind != node_kind::StructType || n.count != t.count / 2 || n.immutable() == (t.length == type_flavor::Mutable) { return false; }
     let record = t.length == type_flavor::Record;
     if !n.namespace_value.is_null() && !(record && map_row(s, n.namespace_value)) || !n.metadata().is_undefined() && !(record && map_row(s, n.metadata())) { return false; }
-    return n.proto().is_hole() && n.keys == 0 && n.key_count == 0 && n.key_capacity == 0 && n.shape == 0 && n.function == 0 && n.length == 0 && !n.initialized && !n.non_extensible;
+    return n.proto().is_hole() && n.keys == 0 && n.key_count() == 0 && n.key_capacity() == 0 && n.shape_id() == 0 && n.function == 0 && n.length == 0 && !n.initialized() && !n.non_extensible();
 }
 // Whether map or set row n has no routes or a hash-ordered one's
 // (light-cljs-965, source_vm.goose "Routes"): a vector whose run holds an
@@ -116,7 +119,7 @@ fn routes_row<S>(s: const S&, n: source::Node, c: Control&) -> bool {
 }
 // An element run (an ordinary object's, an arguments object's or an array's)
 // is exclusive and may hold holes.
-fn elements(kind: i64) -> bool { return kind == node_kind::Object || kind == node_kind::Arguments || kind == node_kind::Array; }
+fn elements(n: const source::Node&) -> bool { return n.indexed() || n.kind == node_kind::Arguments || n.kind == node_kind::Array; }
 // All ranges have already passed bounds validation. Immutable views may share
 // slots, but an unrealized map owns its entire writable memo exclusively,
 // including the completed prefix. Charge both scratch initialization and each
@@ -149,17 +152,17 @@ fn memo_ranges<T>(s: const T&, c: Control&) -> bool {
         if !poll(c) { return false; }
         // A shape-mode object's overflow run is exclusive (light-cljs-787).
         if shaped(n) {
-            if !range(n.keys, n.key_capacity, s.values.len) { return reject(c, Error.Link); }
-            if !poll(c, n.key_capacity) { return false; }
-            for slot in n.keys..(n.keys + n.key_capacity) { if used[slot] != 0 { return reject(c, Error.Link); } used[slot] = 2; }
+            if !range(n.keys, n.key_capacity(), s.values.len) { return reject(c, Error.Link); }
+            if !poll(c, n.key_capacity()) { return false; }
+            for slot in n.keys..(n.keys + n.key_capacity()) { if used[slot] != 0 { return reject(c, Error.Link); } used[slot] = 2; }
         }
-        if !has_values(n.kind) { continue; }
+        if !has_values(n) { continue; }
         if !poll(c, n.count) { return false; }
         for slot in n.start..(n.start + n.count) {
             // A mutable struct's fields and an initializer slot's value
             // (light-cljs-920) are written in place: exclusive too, as a
             // collection's run is (light-cljs-943).
-            if n.kind == node_kind::LazySeq || elements(n.kind) || n.kind == node_kind::ArgumentMap || n.kind == node_kind::InitializerSlot || n.kind == node_kind::Struct && !n.immutable || n.kind == node_kind::Collection {
+            if n.kind == node_kind::LazySeq || elements(n) || n.kind == node_kind::ArgumentMap || n.kind == node_kind::InitializerSlot || n.kind == node_kind::Struct && !n.immutable() || n.kind == node_kind::Collection {
                 if used[slot] != 0 { return reject(c, Error.Link); }
                 used[slot] = 2;
             } else {
@@ -195,12 +198,12 @@ fn argument_links<T>(s: const T&, n: const source::Node&, row: i64, c: Control&)
         }
     }
     if n.kind == node_kind::ArgumentMap {
-        if !object_of(s, n.value, node_kind::Arguments) || !n.namespace_value.is_null() || n.function != 0 || n.length != 0 || n.initialized { return false; }
+        if !object_of(s, n.value, node_kind::Arguments) || !n.namespace_value.is_null() || n.function != 0 || n.length != 0 || n.initialized() { return false; }
         let o = s.nodes[n.value.id()];
         if !(o.namespace_value.is_object() && o.namespace_value.id() == row) { return false; }
     }
     if n.kind == node_kind::MappedBinding {
-        if !n.initialized || n.immutable || n.start != 0 || n.count != 0 || !object_of(s, n.value, node_kind::Arguments) { return false; }
+        if !n.initialized() || n.immutable() || n.start != 0 || n.count != 0 || !object_of(s, n.value, node_kind::Arguments) { return false; }
         let o = s.nodes[n.value.id()];
         if !object_of(s, o.namespace_value, node_kind::ArgumentMap) { return false; }
         let m = s.nodes[o.namespace_value.id()];
@@ -231,9 +234,9 @@ fn index_text<T>(s: const T&, k: source::Value, i: i64) -> bool {
 // bound functions and arguments objects (light-cljs-854).
 fn named(kind: i64) -> bool { return kind >= node_kind::Object && kind <= node_kind::Closure || kind == node_kind::Arguments || kind == node_kind::Builtin || kind == node_kind::Error || kind == node_kind::Generator || kind == node_kind::Promise || kind == node_kind::Wrapper || kind == node_kind::Iterator || kind == node_kind::RegExp || kind == node_kind::Collection || kind == node_kind::Date || kind == node_kind::BoundFunction || kind == node_kind::ArrayBuffer || kind == node_kind::BinaryView; }
 // A shape-mode object, dense array or closure: without `initialized`.
-fn shaped(n: const source::Node&) -> bool { return named(n.kind) && !n.initialized; }
+fn shaped(n: const source::Node&) -> bool { return named(n.kind) && !n.initialized(); }
 // A dictionary-mode object, a dictionary array or a closure's records.
-fn dictionary(n: const source::Node&) -> bool { return named(n.kind) && n.initialized; }
+fn dictionary(n: const source::Node&) -> bool { return named(n.kind) && n.initialized(); }
 // A run of property records: a dictionary's, or a key list's (node_kind::KeyList, the
 // keys a for-in walk or an object spread visits; source::Node).
 fn record_run(n: const source::Node&) -> bool { return dictionary(n) || n.kind == node_kind::KeyList || n.kind == node_kind::PrivateElements; }
@@ -254,26 +257,27 @@ fn key_runs<T>(s: const T&, c: Control&) -> bool {
     c.validation_peak = max(c.validation_peak, s.properties.len);
     var used: bool[>..] = []; used.resize(s.properties.len, false); var records: i64 = 0;
     for n in s.nodes {
-        if !poll(c, 1 + n.key_capacity) { return false; }
-        if n.key_count > n.key_capacity + (if shaped(n) { source::inline_slots(n.kind) } else { 0 }) { return reject(c, Error.Link); }
-        if !shaped(n) && n.shape != 0 { return reject(c, Error.Link); }
+        if !poll(c, 1 + n.key_capacity()) { return false; }
+        if n.key_count() > n.key_capacity() + (if shaped(n) { source::inline_slots(n) } else { 0 }) { return reject(c, Error.Link); }
+        if !shaped(n) && n.shape_id() != 0 { return reject(c, Error.Link); }
         if shaped(n) {
-            if n.key_count == 1 && source::inline_slots(n.kind) == 2 && !n.namespace_value.is_null() && !n.namespace_value.is_undefined() { return reject(c, Error.Link); }
-            if !range(n.keys, n.key_capacity, s.values.len) || n.shape != 0 && !range(n.shape, 1, s.shapes.len) || (if n.shape == 0 { 0 } else { s.shapes[n.shape].count }) != n.key_count { return reject(c, Error.Link); }
+            if n.key_count() > source::shape_limit() { return reject(c, Error.Link); }
+            if n.key_count() == 1 && source::inline_slots(n) >= 2 && !n.namespace_value.is_null() && !n.namespace_value.is_undefined() { return reject(c, Error.Link); }
+            if !range(n.keys, n.key_capacity(), s.values.len) || n.shape_id() != 0 && !range(n.shape_id(), 1, s.shapes.len) || (if n.shape_id() == 0 { 0 } else { s.shapes[n.shape_id()].count }) != n.key_count() { return reject(c, Error.Link); }
             continue;
         }
-        if !record_run(n) && (n.key_count != 0 || n.key_capacity != 0) { return reject(c, Error.Link); }
+        if !record_run(n) && (n.key_count() != 0 || n.key_capacity() != 0) { return reject(c, Error.Link); }
         if source::form_storage(n.kind) { continue; }
-        if !range(n.keys, n.key_capacity, s.properties.len) { return reject(c, Error.Link); }
-        for row in n.keys..(n.keys + n.key_capacity) { if used[row] { return reject(c, Error.Link); } used[row] = true; }
-        for row in n.keys..(n.keys + n.key_capacity) {
+        if !range(n.keys, n.key_capacity(), s.properties.len) { return reject(c, Error.Link); }
+        for row in n.keys..(n.keys + n.key_capacity()) { if used[row] { return reject(c, Error.Link); } used[row] = true; }
+        for row in n.keys..(n.keys + n.key_capacity()) {
             let p = s.properties[row];
             // A private element's key is a private name, a symbol row, and
             // its only attribute a field's writable bit (light-cljs-889).
             let private = n.kind == node_kind::PrivateElements && (source::symbol_node(p.key) < 0 || p.attrs > source::attr_writable() || p.attrs != 0 && source::is_accessor(p.value));
-            if (if row < n.keys + n.key_count { private || !key_value(s, p.key) || !slot_value(s, p.value) || p.attrs > 7 } else { !p.key.is_undefined() || !p.value.is_undefined() || p.attrs != 0 }) { return reject(c, Error.Link); }
+            if (if row < n.keys + n.key_count() { private || !key_value(s, p.key) || !slot_value(s, p.value) || p.attrs > 7 } else { !p.key.is_undefined() || !p.value.is_undefined() || p.attrs != 0 }) { return reject(c, Error.Link); }
         }
-        records += n.key_capacity;
+        records += n.key_capacity();
     }
     return if records <= s.header.property_rows { true } else { reject(c, Error.Allocator) };
 }
@@ -473,7 +477,7 @@ fn native_valid<T>(s: const T&, f: source::SavedFrame, control: Control&) -> boo
         // Reflect.getOwnPropertyDescriptor awaits a proxy's
         // [[GetOwnProperty]] of its key (light-cljs-895).
         Descriptor d => if f.pc == 6 { source::own_descriptor_reads(d.which) && object_of(s, f.input, node_kind::Proxy) && (f.output.is_string() || f.output.is_symbol()) } else if f.pc == 4 || f.pc == 5 { source::descriptor_native(d.which) && definition_frame_valid(s, f, d.which) } else { source::descriptor_native(d.which) && f.pc >= 0 && f.pc <= 3 && object_of(s, f.input, node_kind::None)
-            && (if d.which == source::Builtin.ObjectDefineProperties { f.pc != 0 && object_of(s, f.output, node_kind::KeyList) && f.argument_count >= 0 && f.argument_count < s.nodes[f.output.id()].key_count } else { if f.pc == 0 { f.output.is_undefined() } else { f.pc >= 2 && (f.output.is_string() || f.output.is_symbol()) } })
+            && (if d.which == source::Builtin.ObjectDefineProperties { f.pc != 0 && object_of(s, f.output, node_kind::KeyList) && f.argument_count >= 0 && f.argument_count < s.nodes[f.output.id()].key_count() } else { if f.pc == 0 { f.output.is_undefined() } else { f.pc >= 2 && (f.output.is_string() || f.output.is_symbol()) } })
             && (f.pc < 2 || f.index >= 0 && f.index < source::FIELD_NAMES.len && object_of(s, f.callee, node_kind::KeyList) && object_of(s, f.receiver, node_kind::None)) },
         // A Statics frame (light-cljs-884, object_statics.goose) awaits one
         // of its values for its built-in.
@@ -669,7 +673,7 @@ fn collection_key_hash<T>(s: const T&, k: source::Value) -> u32 {
         BigInt x => source::string_entry_hash(key_hash(s, s.strings[x.b])),
         Object x => {
             let n = s.nodes[x.o];
-            if n.kind != node_kind::Keyword || n.initialized || !n.value.is_string() || !n.namespace_value.is_null() && !n.namespace_value.is_string() { source::plain_entry_hash(k) } else {
+            if n.kind != node_kind::Keyword || n.initialized() || !n.value.is_string() || !n.namespace_value.is_null() && !n.namespace_value.is_string() { source::plain_entry_hash(k) } else {
                 source::keyword_entry_hash(key_hash(s, s.strings[n.value.sid()]), n.namespace_value.is_string(), if n.namespace_value.is_string() { key_hash(s, s.strings[n.namespace_value.sid()]) } else { 0 })
             }
         },
@@ -686,7 +690,7 @@ fn same_strings<T>(s: const T&, a: source::Value, b: source::Value) -> bool {
     return true;
 }
 // A keyword form row of a snapshot that compares by name (same_keyword).
-fn keyword_row<T>(s: const T&, o: i64) -> bool { let n = s.nodes[o]; return n.kind == node_kind::Keyword && !n.initialized && n.value.is_string() && (n.namespace_value.is_null() || n.namespace_value.is_string()); }
+fn keyword_row<T>(s: const T&, o: i64) -> bool { let n = s.nodes[o]; return n.kind == node_kind::Keyword && !n.initialized() && n.value.is_string() && (n.namespace_value.is_null() || n.namespace_value.is_string()); }
 // SameValueZero of two keys of a snapshot's collection (collections.goose
 // same_entry_key).
 fn same_collection_key<T>(s: const T&, a: source::Value, b: source::Value) -> bool {
@@ -794,7 +798,7 @@ fn symbols_frame_valid<T>(s: const T&, f: source::SavedFrame, which: source::Bui
 fn sum_frame_valid<T>(s: const T&, f: source::SavedFrame) -> bool {
     if f.pc < sum_pc::Iterable || f.pc > sum_pc::Closed || f.index < 0 || f.index > sum_layout::MaxElements || !object_of(s, f.output, node_kind::Array) { return false; }
     let sum = s.nodes[f.output.id()];
-    if sum.initialized || sum.count != sum_layout::Size || sum.length != sum_layout::Size || !range(sum.start, sum.count, s.values.len) || !source::sum_words_valid(s.values[sum.start..(sum.start + sum.count)]) { return false; }
+    if sum.initialized() || sum.count != sum_layout::Size || sum.length != sum_layout::Size || !range(sum.start, sum.count, s.values.len) || !source::sum_words_valid(s.values[sum.start..(sum.start + sum.count)]) { return false; }
     if f.pc <= sum_pc::Record { return f.callee.is_undefined(); }
     if !object_of(s, f.callee, node_kind::Object) { return false; }
     return f.pc != sum_pc::Done && f.pc != sum_pc::Item || object_of(s, f.input, node_kind::None);
@@ -809,7 +813,7 @@ fn copy_frame_valid<T>(s: const T&, f: source::SavedFrame) -> bool {
     if f.pc == copy_pc::Next || f.pc == copy_pc::Value { return object_of(s, f.callee, node_kind::KeyList); }
     if !object_of(s, f.input, node_kind::Proxy) { return false; }
     if f.pc == copy_pc::Keys { return f.callee.is_undefined() && object_of(s, f.output, node_kind::Object); }
-    if f.pc == copy_pc::Own { return object_of(s, f.callee, node_kind::KeyList) && f.index >= 1 && f.index <= s.nodes[f.callee.id()].key_count && object_of(s, f.output, node_kind::Object); }
+    if f.pc == copy_pc::Own { return object_of(s, f.callee, node_kind::KeyList) && f.index >= 1 && f.index <= s.nodes[f.callee.id()].key_count() && object_of(s, f.output, node_kind::Object); }
     if f.pc == copy_pc::RestKeys { return f.callee.is_undefined() && f.output.is_undefined(); }
     return f.pc == copy_pc::RestEnumerable && f.callee.is_undefined() && (f.output.is_string() || f.output.is_symbol());
 }
@@ -821,7 +825,7 @@ fn copy_frame_valid<T>(s: const T&, f: source::SavedFrame) -> bool {
 fn definition_frame_valid<T>(s: const T&, f: source::SavedFrame, which: source::Builtin) -> bool {
     if !object_of(s, f.input, if f.pc == 4 { node_kind::Proxy } else { node_kind::Array }) { return false; }
     if which != source::Builtin.ObjectDefineProperties { return (f.output.is_string() || f.pc == 4 && f.output.is_symbol()) && object_of(s, f.callee, node_kind::KeyList); }
-    if !object_of(s, f.output, node_kind::KeyList) || f.argument_count != s.nodes[f.output.id()].key_count || f.index < 0 || f.index >= f.argument_count { return false; }
+    if !object_of(s, f.output, node_kind::KeyList) || f.argument_count != s.nodes[f.output.id()].key_count() || f.index < 0 || f.index >= f.argument_count { return false; }
     let row: i64 = s.nodes[f.output.id()].keys + f.index;
     return f.pc == 4 || row < s.properties.len && object_of(s, s.properties[row].value, node_kind::KeyList);
 }
@@ -839,7 +843,7 @@ fn enumeration_frame_valid<T>(s: const T&, f: source::SavedFrame, method: i64) -
         if f.pc == 12 { return f.receiver.is_undefined(); }
         if f.argument_count < 0 || f.argument_count > 1 { return false; }
         if f.pc == 14 { return f.receiver.is_undefined(); }
-        return f.pc == 15 && object_of(s, f.receiver, node_kind::KeyList) && f.index >= 0 && f.index < s.nodes[f.receiver.id()].key_count;
+        return f.pc == 15 && object_of(s, f.receiver, node_kind::KeyList) && f.index >= 0 && f.index < s.nodes[f.receiver.id()].key_count();
     }
     // [[GetOwnProperty]] awaiting a proxy target's [[GetOwnProperty]] (pc
     // 6) holds its trap's result, undefined or an object; awaiting its
@@ -907,14 +911,14 @@ fn statics_frame_valid<T>(s: const T&, f: source::SavedFrame, b: source::Builtin
         if !object_of(s, f.input, node_kind::Proxy) || !f.output.is_undefined() { return false; }
         let tests = source::integrity_tests(b);
         if pc == statics_pc::Prevented || pc == statics_pc::Extensible || pc == statics_pc::List { return (pc != statics_pc::Prevented || !tests) && (pc != statics_pc::Extensible || tests) && f.callee.is_undefined() && f.index == 0; }
-        return (pc == statics_pc::Own && b != source::Builtin.ObjectSeal || pc == statics_pc::Defined && !tests) && object_of(s, f.callee, node_kind::KeyList) && f.index >= 1 && f.index <= s.nodes[f.callee.id()].key_count;
+        return (pc == statics_pc::Own && b != source::Builtin.ObjectSeal || pc == statics_pc::Defined && !tests) && object_of(s, f.callee, node_kind::KeyList) && f.index >= 1 && f.index <= s.nodes[f.callee.id()].key_count();
     }
     if source::statics_walks(b) || source::statics_names(b) {
         if !object_of(s, f.input, node_kind::None) || !object_of(s, f.output, node_kind::None) { return false; }
         if b == source::Builtin.ObjectAssign && (!object_of(s, f.receiver, node_kind::Array) || f.argument_count < 1) { return false; }
         if pc == statics_pc::List { return f.callee.is_undefined() && object_of(s, f.input, node_kind::Proxy) && f.index == 0; }
         if source::statics_names(b) { return false; }
-        return (pc == statics_pc::Own || pc == statics_pc::Value || pc == statics_pc::Set) && object_of(s, f.callee, node_kind::KeyList) && f.index >= 1 && f.index <= s.nodes[f.callee.id()].key_count
+        return (pc == statics_pc::Own || pc == statics_pc::Value || pc == statics_pc::Set) && object_of(s, f.callee, node_kind::KeyList) && f.index >= 1 && f.index <= s.nodes[f.callee.id()].key_count()
             && (pc != statics_pc::Own || object_of(s, f.input, node_kind::Proxy));
     }
     if source::statics_iterates(b) {
@@ -1102,7 +1106,7 @@ fn payload_bytes<T>(s: const T&) -> i64 {
 }
 fn footprint<T>(s: const T&) -> i64 { let empty: Snapshot[] = [Snapshot {}]; return bytes_of(empty).len + payload_bytes(s); }
 // Whether v is a symbol row Symbol.for registered (light-cljs-885).
-fn registered<T>(s: const T&, v: source::Value) -> bool { let r = source::symbol_node(v); return r >= 0 && r < s.nodes.len && s.nodes[r].kind == node_kind::JsSymbol && s.nodes[r].initialized; }
+fn registered<T>(s: const T&, v: source::Value) -> bool { let r = source::symbol_node(v); return r >= 0 && r < s.nodes.len && s.nodes[r].kind == node_kind::JsSymbol && s.nodes[r].initialized(); }
 // Validate the canonical sign and high digit before the VM can treat
 // a header as an integer. Code stores u16 runs and the live heap may
 // also store a run in its narrow table.
@@ -1347,6 +1351,7 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
     var owners: i64 = 0; var private_rows: i64 = 0; var end_of_buffers: i64 = 0;
     for n, row in s.nodes {
         if !poll(c) { return false; }
+        if !source::valid_flags(n) { return reject(c, Error.Link); }
         if n.kind < node_kind::Object || n.kind > node_kind::BinaryView { return reject(c, Error.Unsupported); }
         if n.kind == node_kind::ArrayBuffer {
             if n.start != end_of_buffers || n.function != 0 || n.count != 0 || !n.value.is_undefined() { return reject(c, Error.Link); }
@@ -1365,9 +1370,9 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
         // A RegExp (light-cljs-932, source::node_kind::RegExp) names a compiled
         // program of the code's and holds its pattern text, a string, and
         // no element run.
-        if n.kind == node_kind::RegExp && (n.function >= s.patterns.len || s.patterns[n.function].failure != regexp_failure::None || !n.value.is_string() || n.count != 0 || n.initialized && !n.namespace_value.is_undefined()) { return reject(c, Error.Link); }
+        if n.kind == node_kind::RegExp && (n.function >= s.patterns.len || s.patterns[n.function].failure != regexp_failure::None || !n.value.is_string() || n.count != 0 || n.initialized() && !n.namespace_value.is_undefined()) { return reject(c, Error.Link); }
         // A shareable regex value (light-cljs-935) keeps its layout.
-        if n.kind == node_kind::RegExp && n.immutable && !shared_regexp_layout(s, n) { return reject(c, Error.Link); }
+        if n.kind == node_kind::RegExp && n.immutable() && !shared_regexp_layout(s, n) { return reject(c, Error.Link); }
         // A struct type (light-cljs-920, source::node_kind::StructType) is
         // immutable and has a name, a run of field then member names
         // (strings, checked with its run below), a type_flavor and a key
@@ -1377,20 +1382,20 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
         // and is immutable unless its type is Mutable; an initializer slot
         // has a state, 0 to 3, its defined flag, its unit and name, and its
         // value as a run of one.
-        if n.kind == node_kind::StructType && (!n.value.is_string() || n.count % 2 != 0 || n.length > type_flavor::Mutable || n.function > n.count / 2 || n.function != 0 && n.length == type_flavor::Mutable || !n.namespace_value.is_null() || !n.metadata().is_undefined() || !n.proto().is_hole() || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || !n.immutable || n.non_extensible) { return reject(c, Error.Link); }
+        if n.kind == node_kind::StructType && (!n.value.is_string() || n.count % 2 != 0 || n.length > type_flavor::Mutable || n.function > n.count / 2 || n.function != 0 && n.length == type_flavor::Mutable || !n.namespace_value.is_null() || !n.metadata().is_undefined() || !n.proto().is_hole() || n.keys != 0 || n.key_count() != 0 || n.key_capacity() != 0 || n.shape_id() != 0 || !n.immutable() || n.non_extensible()) { return reject(c, Error.Link); }
         if n.kind == node_kind::Struct && !struct_row(s, n) { return reject(c, Error.Link); }
-        if n.kind == node_kind::InitializerSlot && (n.length > 3 || n.count != 1 || !n.metadata().is_undefined() || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.function != 0 || !n.proto().is_hole() || n.immutable || n.non_extensible) { return reject(c, Error.Link); }
+        if n.kind == node_kind::InitializerSlot && (n.length > 3 || n.count != 1 || !n.metadata().is_undefined() || n.keys != 0 || n.key_count() != 0 || n.key_capacity() != 0 || n.shape_id() != 0 || n.function != 0 || !n.proto().is_hole() || n.immutable() || n.non_extensible()) { return reject(c, Error.Link); }
         // A reduced marker (light-cljs-918) holds its value and nothing else.
-        if n.kind == node_kind::Reduced && (!n.namespace_value.is_null() || !n.metadata().is_undefined() || !n.proto().is_hole() || n.count != 0 || n.start != 0 || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.function != 0 || n.length != 0 || n.initialized || n.immutable || n.non_extensible) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Reduced && (!n.namespace_value.is_null() || !n.metadata().is_undefined() || !n.proto().is_hole() || n.count != 0 || n.start != 0 || n.keys != 0 || n.key_count() != 0 || n.key_capacity() != 0 || n.shape_id() != 0 || n.function != 0 || n.length != 0 || n.initialized() || n.immutable() || n.non_extensible()) { return reject(c, Error.Link); }
         // An object's private elements (light-cljs-889) are records
         // (record_run, key_runs) and nothing else; their one owner is
         // checked with its metadata below.
-        if n.kind == node_kind::PrivateElements && (!n.value.is_undefined() || !n.namespace_value.is_null() || !n.metadata().is_undefined() || !n.proto().is_hole() || n.count != 0 || n.start != 0 || n.shape != 0 || n.function != 0 || n.length != 0 || n.initialized || n.immutable || n.non_extensible) { return reject(c, Error.Link); }
+        if n.kind == node_kind::PrivateElements && (!n.value.is_undefined() || !n.namespace_value.is_null() || !n.metadata().is_undefined() || !n.proto().is_hole() || n.count != 0 || n.start != 0 || n.shape_id() != 0 || n.function != 0 || n.length != 0 || n.initialized() || n.immutable() || n.non_extensible()) { return reject(c, Error.Link); }
         // A symbol row (light-cljs-885) has a description, a string or (not
         // registered) undefined, and nothing else but, registered, a link to
         // the symbol registered before it, an earlier row.
-        if n.kind == node_kind::JsSymbol && (!n.value.is_string() && (n.initialized || !n.value.is_undefined()) || !n.namespace_value.is_null() && (!n.initialized || !registered(s, n.namespace_value) || source::symbol_node(n.namespace_value) >= row) || n.count != 0 || n.start != 0 || n.keys != 0 || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.function != 0 || n.length != 0 || !n.proto().is_hole() || !n.metadata().is_undefined() || n.non_extensible) { return reject(c, Error.Link); }
-        if n.kind == node_kind::JsSymbol && n.initialized { registrations += 1; }
+        if n.kind == node_kind::JsSymbol && (!n.value.is_string() && (n.initialized() || !n.value.is_undefined()) || !n.namespace_value.is_null() && (!n.initialized() || !registered(s, n.namespace_value) || source::symbol_node(n.namespace_value) >= row) || n.count != 0 || n.start != 0 || n.keys != 0 || n.key_count() != 0 || n.key_capacity() != 0 || n.shape_id() != 0 || n.function != 0 || n.length != 0 || !n.proto().is_hole() || !n.metadata().is_undefined() || n.non_extensible()) { return reject(c, Error.Link); }
+        if n.kind == node_kind::JsSymbol && n.initialized() { registrations += 1; }
         // A proxy (light-cljs-845, proxy.goose) holds an object target, an
         // earlier row, and an object handler, and nothing else but its
         // revoked flag (`initialized`, light-cljs-891).
@@ -1420,33 +1425,39 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
         if n.kind == node_kind::Atom && n.length > 1 || n.kind == node_kind::Cell && (n.length > 2 || !n.value.is_undefined() && (n.length != 2 || !n.value.is_object()) || n.function > 2147483647) || n.kind == node_kind::Delay && n.length != 0 || (n.kind == node_kind::Map || n.kind == node_kind::Set) && n.length > map_order::Hash || n.kind == node_kind::Concat && n.length > seq_flavor::IntegerRange || n.kind == node_kind::Vector && n.length > vector_flavor::MapEntry || n.kind == node_kind::List && n.length > list_flavor::Cons { return reject(c, Error.Link); }
         // A binding cell's mode (light-cljs-919, source::binding_mode): a
         // sealable cell is mutable, a sealed one initialized and immutable.
-        if n.kind == node_kind::Binding && (n.length > binding_mode::Sealed || n.length == binding_mode::Sealable && n.immutable || n.length == binding_mode::Sealed && (!n.immutable || !n.initialized)) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Binding && (n.length > binding_mode::Sealed || n.length == binding_mode::Sealable && n.immutable() || n.length == binding_mode::Sealed && (!n.immutable() || !n.initialized())) { return reject(c, Error.Link); }
         if n.kind == node_kind::Array && (n.length > l.values || n.length > 4294967295) { return reject(c, Error.Allocator); }
         // An array's `function` holds its attribute flags (light-cljs-881,
         // source::array_flag); only a dictionary array is Attributed, and
         // only a dense, non-extensible one Sealed, and Frozen only with
         // Sealed (light-cljs-882).
-        if n.kind == node_kind::Array && (n.function > (array_flag::ReadOnlyLength | array_flag::Attributed | array_flag::Sealed | array_flag::Frozen) || n.function & array_flag::Attributed != 0 && !n.initialized || n.function & (array_flag::Sealed | array_flag::Frozen) != 0 && (n.initialized || !n.non_extensible || n.function & array_flag::Sealed == 0)) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Array && (n.function > (array_flag::ReadOnlyLength | array_flag::Attributed | array_flag::Sealed | array_flag::Frozen) || n.function & array_flag::Attributed != 0 && !n.initialized() || n.function & (array_flag::Sealed | array_flag::Frozen) != 0 && (n.initialized() || !n.non_extensible() || n.function & array_flag::Sealed == 0)) { return reject(c, Error.Link); }
         // [[Extensible]] cleared (light-cljs-882): only on a kind with own
         // properties, and a closure's lazy properties made first.
-        if n.non_extensible && (!named(n.kind) || n.kind == node_kind::Closure && n.key_count == 0 && !n.initialized) { return reject(c, Error.Link); }
+        if n.non_extensible() && (!named(n.kind) || n.kind == node_kind::Closure && n.key_count() == 0 && !n.initialized()) { return reject(c, Error.Link); }
         // A key list (node_kind::KeyList): its walk position lies in its
         // records, and it walks an object or nothing.
-        if (n.kind == node_kind::Object || n.kind == node_kind::Arguments) && n.length != 0 || n.kind == node_kind::KeyList && (n.count != 0 || n.initialized || n.start > n.length || n.length > n.key_count || !n.value.is_undefined() && !n.value.is_object()) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Arguments && n.length != 0 || n.kind == node_kind::KeyList && (n.count != 0 || n.initialized() || n.start > n.length || n.length > n.key_count() || !n.value.is_undefined() && !n.value.is_object()) { return reject(c, Error.Link); }
         // Accessor rows are only valid in occupied property positions.
-        let local = if shaped(n) { min(source::inline_slots(n.kind), n.key_count) } else { 0 };
+        let local = if shaped(n) { min(source::inline_slots(n), n.key_count()) } else { 0 };
+        if n.kind == node_kind::Object {
+            if (if local >= 3 { !slot_value(s, source::inline_field(n, 2)) } else { n.function != 0 || n.length != 0 }) { return reject(c, Error.Link); }
+            if source::object_slots(n) {
+                if (if local >= 4 { !slot_value(s, source::inline_field(n, 3)) } else { n.start != 0 || n.count != 0 }) { return reject(c, Error.Link); }
+            }
+        }
         let first = local > 0 && n.kind != node_kind::RegExp;
         let second = local > 1 || local > 0 && n.kind == node_kind::RegExp;
         if !(if first { slot_value(s, n.value) } else { value(s, n.value) }) ||
             !(if second { slot_value(s, n.namespace_value) } else { value(s, n.namespace_value) }) || !value(s, n.metadata()) || n.site_row() != source::no_row() && n.site_row() >= s.locations.len || n.form_origin() > 2147483647 || !n.proto().is_hole() && !n.proto().is_null() && (!n.proto().is_object() || !value(s, n.proto())) { return reject(c, Error.Link); }
-        has_memo = has_memo || shaped(n) && n.key_capacity > 0 || n.kind == node_kind::ArgumentMap && n.count > 0 || n.kind == node_kind::Collection && n.count > 0;
+        has_memo = has_memo || shaped(n) && n.key_capacity() > 0 || n.kind == node_kind::ArgumentMap && n.count > 0 || n.kind == node_kind::Collection && n.count > 0;
         if !argument_links(s, n, row, c) { return reject(c, Error.Link); }
         // A closure's value is its home object (light-cljs-888), if any.
         if n.kind == node_kind::Closure && (!range(n.function, 1, s.functions.len) || n.count != s.functions[n.function].captures || !n.value.is_undefined() && !n.value.is_object()) { return reject(c, Error.Link); }
         // A class constructor makes its properties when it is made
         // (light-cljs-886): it is never a lazy closure.
-        if n.kind == node_kind::Closure && s.functions[n.function].kind >= constructor::BaseClass && n.key_count == 0 && !n.initialized { return reject(c, Error.Link); }
-        if has_values(n.kind) { if !range(n.start, n.count, s.values.len) || n.kind == node_kind::Map && n.count % 2 != 0 { return reject(c, Error.Link); } }
+        if n.kind == node_kind::Closure && s.functions[n.function].kind >= constructor::BaseClass && n.key_count() == 0 && !n.initialized() { return reject(c, Error.Link); }
+        if has_values(n) { if !range(n.start, n.count, s.values.len) || n.kind == node_kind::Map && n.count % 2 != 0 { return reject(c, Error.Link); } }
         if (n.kind == node_kind::Map || n.kind == node_kind::Set) && !routes_row(s, n, c) { return if c.error == Error.None { reject(c, Error.Link) } else { false }; }
         // A Map or Set (light-cljs-943): its run's layout (collection_holes),
         // whose holes are allowed, as an array's are.
@@ -1461,12 +1472,12 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
             if !poll(c, n.count) { return false; }
             for v in s.values[n.start..(n.start + n.count)] { if !v.is_string() { return reject(c, Error.Link); } }
         }
-        if elements(n.kind) {
+        if elements(n) {
             // A dictionary array (initialized) has records and no run; a dense
             // one has a run, and its named properties in a shape
             // (light-cljs-805, key_runs). An ordinary object's element run
             // (light-cljs-804) has no length.
-            if n.kind == node_kind::Array && n.initialized && n.count != 0 { return reject(c, Error.Link); }
+            if n.kind == node_kind::Array && n.initialized() && n.count != 0 { return reject(c, Error.Link); }
             has_memo = has_memo || n.count > 0;
             if !poll(c, n.count) { return false; }
             // Slots at or past an array's length are holes (source::array_length).
@@ -1492,7 +1503,7 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
         // and its symbol row have already been range checked.
         if application && n.metadata().is_symbol() {
             let brand = source::symbol_node(n.metadata());
-            if !source::private_holder(n.kind) || brand < 0 || s.nodes[brand].initialized { return reject(c, Error.Link); }
+            if !source::private_holder(n.kind) || brand < 0 || s.nodes[brand].initialized() { return reject(c, Error.Link); }
         } else if !n.metadata().is_undefined() && !n.metadata().is_null() && (!n.metadata().is_object() || s.nodes[n.metadata().id()].kind != node_kind::Map) {
             if !n.metadata().is_object() || s.nodes[n.metadata().id()].kind != node_kind::PrivateElements || !source::private_holder(n.kind) || n.metadata().id() <= row { return reject(c, Error.Link); }
             owners += 1;
@@ -1664,8 +1675,8 @@ fn truncate(twin: const Snapshot&, service: const i64[:], identity: i64, code: s
 // element run in values, light-cljs-804), as `from` has them.
 fn service_row(heap: source::Heap&, from: const Snapshot&, twin: const Snapshot&, r: i64) {
     heap.nodes[r] = from.nodes[r]; let n = twin.nodes[r];
-    for k in n.keys..(n.keys + n.key_capacity) { if shaped(n) { heap.values[k] = from.values[k]; } else { heap.properties[k] = from.properties[k]; } }
-    if n.kind == node_kind::Object { for k in n.start..(n.start + n.count) { heap.values[k] = from.values[k]; } }
+    for k in n.keys..(n.keys + n.key_capacity()) { if shaped(n) { heap.values[k] = from.values[k]; } else { heap.properties[k] = from.properties[k]; } }
+    if n.indexed() { for k in n.start..(n.start + n.count) { heap.values[k] = from.values[k]; } }
 }
 // The heap's state fields, as a restore of this header sets them.
 fn state(h: const Header&, identity: i64, heap: source::Heap&, keep_bindings: bool = false) {
@@ -1695,7 +1706,7 @@ fn same_bits(a: source::Limits, b: source::Limits) -> bool { let x: source::Limi
 fn over_image(s: const Snapshot&, twin: const Snapshot&, service: const i64[:]) -> bool {
     let a = ends(s); let b = ends(twin); for n, i in b { if a[i] < n { return false; } }
     var keys: i64[>..] = []; var slots: i64[>..] = [];
-    for r in service { let n = twin.nodes[r]; for k in n.keys..(n.keys + n.key_capacity) { if shaped(n) { slots.push(k); } else { keys.push(k); } } if n.kind == node_kind::Object { for k in n.start..(n.start + n.count) { slots.push(k); } } }
+    for r in service { let n = twin.nodes[r]; for k in n.keys..(n.keys + n.key_capacity()) { if shaped(n) { slots.push(k); } else { keys.push(k); } } if n.indexed() { for k in n.start..(n.start + n.count) { slots.push(k); } } }
     for row, i in twin.nodes { var skip = false; for r in service { if r == i { skip = true; } } if !skip && !same_rows(s.nodes[i..(i + 1)], twin.nodes[i..(i + 1)]) { return false; } }
     for row, i in twin.properties { var skip = false; for k in keys { if k == i { skip = true; } } if !skip && !same_rows(s.properties[i..(i + 1)], twin.properties[i..(i + 1)]) { return false; } }
     for row, i in twin.values { var skip = false; for k in slots { if k == i { skip = true; } } if !skip && !same_rows(s.values[i..(i + 1)], twin.values[i..(i + 1)]) { return false; } }

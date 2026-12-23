@@ -280,7 +280,7 @@ fn extensible(heap: Heap&, target: Value) -> bool { return target.is_object() &&
 fn construct_proxy(job: Job&, args: const Value[:]) -> Value {
     let target = arg(args, 0); let handler = arg(args, 1);
     if !target.is_object() || !handler.is_object() { return type_error(job, "Proxy: target and handler must be objects"); }
-    return allocate(job.heap, Node { kind: node_kind::Proxy, value: target, namespace_value: handler, parent_link: NodeLink.Null });
+    return allocate(job.heap, Node { kind: node_kind::Proxy, parent_link: NodeLink.Null, value: target, namespace_value: handler });
 }
 
 // ---- Descriptors
@@ -288,14 +288,14 @@ fn construct_proxy(job: Job&, args: const Value[:]) -> Value {
 fn new_descriptor(heap: Heap&) -> Value {
     let at = add_properties(heap, FIELD_NAMES.len);
     if at < 0 { return js_undefined(); }
-    return allocate(heap, Node { kind: node_kind::KeyList, keys: at as u32, key_capacity: FIELD_NAMES.len as u32 });
+    return allocate(heap, Node { kind: node_kind::KeyList, shape_or_capacity: FIELD_NAMES.len as u32, keys: at as u32 });
 }
 // Field f of descriptor d, and whether d has it.
 fn field_of(heap: Heap&, d: Value, f: i64) -> Value, bool {
     let k = key_named(heap, FIELD_NAMES[f].text);
     if heap.fault != Fault.None { return js_undefined(), false; }
     let n .= node(heap, d.id());
-    for i in n.key_count { let r .= property_row(heap, n.keys + i); if key_word(r.key) == key_word(k) { return r.value, true; } }
+    for i in n.key_count() { let r .= property_row(heap, n.keys + i); if key_word(r.key) == key_word(k) { return r.value, true; } }
     return js_undefined(), false;
 }
 fn has_field(heap: Heap&, d: Value, f: i64) -> bool { let v, found = field_of(heap, d, f); return found; }
@@ -304,11 +304,11 @@ fn flag_field(heap: Heap&, d: Value, f: i64) -> bool { let v, found = field_of(h
 fn set_field(heap: Heap&, d: Value, f: i64, v: Value) -> bool {
     let k = key_named(heap, FIELD_NAMES[f].text);
     if heap.fault != Fault.None { return false; }
-    let o: i64 = d.id(); let keys: i64 = node(heap, o).keys; let count: i64 = node(heap, o).key_count;
+    let o: i64 = d.id(); let keys: i64 = node(heap, o).keys; let count: i64 = node(heap, o).key_count();
     for i in count { if key_word(property_row(heap, keys + i).key) == key_word(k) { property_mut(heap, keys + i).value = v; return true; } }
-    if count >= node(heap, o).key_capacity { heap.fault = Fault.InvalidState; return false; }
+    if count >= node(heap, o).key_capacity() { heap.fault = Fault.InvalidState; return false; }
     set_property_row(heap, keys + count, Property { key: k, value: v });
-    node_mut(heap, o).key_count = (count + 1) as u32;
+    node_mut(heap, o).sizes = (count + 1) as u32;
     return true;
 }
 // A non-proxy target's own property k as a complete descriptor
@@ -656,7 +656,7 @@ fn own_keys_done(job: Job&, at: i64) {
 }
 // The sorted key words of key list `list` (the trap's keys).
 fn trap_words(heap: Heap&, list: Value, words: i64[>..]&) -> bool {
-    let l: i64 = list.id(); let n: i64 = node(heap, l).key_count;
+    let l: i64 = list.id(); let n: i64 = node(heap, l).key_count();
     if !charge(heap, n) { return false; }
     for i in n { words.push(key_word(property_row(heap, node(heap, l).keys + i).key)); }
     sort(words);
@@ -694,13 +694,13 @@ fn own_keys_target_next(job: Job&, at: i64) {
     let heap .= job.heap; let frame = job.frames[at];
     let list: i64 = frame.receiver.id(); let i = frame.index;
     let target = node(heap, frame.input.id()).value;
-    if i < node(heap, list).key_count {
+    if i < node(heap, list).key_count() {
         if !charge(heap) { return; }
         job.frames[at].pc = proxy_pc::TargetKey;
         proxy_start(job, proxy_method::GetOwnProperty, target, property_row(heap, node(heap, list).keys + i).key);
         return;
     }
-    let n: i64 = node(heap, list).key_count;
+    let n: i64 = node(heap, list).key_count();
     if !charge(heap, n) { return; }
     var keys: OwnKey[>..] = [];
     for j in n { let r = property_row(heap, node(heap, list).keys + j); keys.push(OwnKey { key: r.key, attrs: r.attrs }); }
@@ -1299,7 +1299,7 @@ fn proxy_revoke(job: Job&, f: Value) -> Value {
     if !p.is_object() { return js_undefined(); }
     if !is_proxy(heap, p) { heap.fault = Fault.InvalidState; return js_undefined(); }
     if !writable(job, f.id()) || !writable(job, p.id()) { image_write(job, js_undefined(), "a proxy's revocation"); return js_undefined(); }
-    node_mut(heap, p.id()).initialized = true;
+    node_mut(heap, p.id()).set_flag(node_flag::Initialized, true);
     note_proto_write(heap, p.id());
     node_mut(heap, f.id()).value = js_null();
     return js_undefined();
@@ -1313,7 +1313,7 @@ fn call_plain(job: Job&, f: Value, receiver: Value, args: const Value[:]) -> Val
     return call_builtin(job, node(job.heap, f.id()).function, receiver, args);
 }
 // Whether proxy p is revoked.
-inline fn revoked(heap: const Heap&, p: Value) -> bool { return node(heap, p.id()).initialized; }
+inline fn revoked(heap: const Heap&, p: Value) -> bool { return node(heap, p.id()).initialized(); }
 // IsArray(v) (7.2.2): an array, or a proxy whose target is one; a revoked
 // proxy on the way is a TypeError (false, with the fault).
 fn is_array_value(job: Job&, v: Value) -> bool {
@@ -1349,13 +1349,13 @@ fn for_in_step(job: Job&, frame: Frame) {
     // walks a proxy whose keys are pending (pc 1), whose key at `length - 1`
     // was just reached (pc 2), or whose keys are used up (pc 3).
     let n .= node(heap, o);
-    let walking = is_proxy(heap, n.value) && (if frame.pc == 1 { n.function == key_list::Pending } else if frame.pc == 2 { n.function == key_list::Listed && n.start < n.length && n.length <= n.key_count } else { n.function == key_list::Listed && n.length == n.key_count });
+    let walking = is_proxy(heap, n.value) && (if frame.pc == 1 { n.function == key_list::Pending } else if frame.pc == 2 { n.function == key_list::Listed && n.start < n.length && n.length <= n.key_count() } else { n.function == key_list::Listed && n.length == n.key_count() });
     if !walking { heap.fault = Fault.InvalidState; return; }
     match frame.pc {
         1 => {
             if !v.is_object() || node(heap, v.id()).kind != node_kind::KeyList { heap.fault = Fault.InvalidState; return; }
             var keys: OwnKey[>..] = [];
-            for i in node(heap, v.id()).key_count { keys.push(OwnKey { key: property_row(heap, node(heap, v.id()).keys + i).key, attrs: attr_enumerable() }); }
+            for i in node(heap, v.id()).key_count() { keys.push(OwnKey { key: property_row(heap, node(heap, v.id()).keys + i).key, attrs: attr_enumerable() }); }
             if !list_append(heap, o, keys, false) { return; }
             node_mut(heap, o).function = key_list::Listed;
         },

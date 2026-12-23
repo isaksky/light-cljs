@@ -107,7 +107,7 @@ fn pattern_failure(job: Job&, p: program::Pattern) {
 fn new_regexp(job: Job&, program: i64, source: Value, proto: Value) -> Value {
     let heap .= job.heap;
     let t .= node(heap, regexp_template_row());
-    return allocate(heap, Node { kind: node_kind::RegExp, function: program as u32, key_count: 1, value: source, namespace_value: number(0), shape: t.shape, parent_link: compact_link(proto) });
+    return allocate(heap, Node { kind: node_kind::RegExp, parent_link: compact_link(proto), shape_or_capacity: t.shape_id(), function: program as u32, sizes: 1, value: source, namespace_value: number(0) });
 }
 // RegExpLiteral (light-cljs-932) at instruction row `at`, whose constant
 // `encoded` is the literal's flags, NUL and pattern: a new RegExp of the
@@ -561,14 +561,14 @@ fn exec_step(job: Job&, frame: Frame, b: Builtin) {
     }
 }
 // The interned key "lastIndex": the RegExp template's one property's.
-fn last_index_key(heap: const Heap&) -> Value { return heap.shapes[node(heap, regexp_template_row()).shape].key; }
+fn last_index_key(heap: const Heap&) -> Value { return heap.shapes[node(heap, regexp_template_row()).shape_id()].key; }
 // Whether RegExp r's own properties are still laid out as the realm's
 // template made them: only lastIndex, writable, in its first inline slot,
 // which Get and Set then read and write in place (what lookup and
 // set_or_throw would find there, without a key's hashing).
 fn template_layout(heap: const Heap&, r: Value) -> bool {
     let n .= node(heap, r.id());
-    return n.kind == node_kind::RegExp && !n.initialized && n.shape == node(heap, regexp_template_row()).shape;
+    return n.kind == node_kind::RegExp && !n.initialized() && n.shape_id() == node(heap, regexp_template_row()).shape_id();
 }
 // Set(R, "lastIndex", n, true).
 fn set_last_index(job: Job&, b: Builtin, r: Value, n: i64) -> bool {
@@ -648,7 +648,7 @@ fn name_key(heap: Heap&, units: const u16[:]) -> Value {
 fn new_array(heap: Heap&, values: const Value[:]) -> Value {
     let start = add_values(heap, values);
     if start < 0 { if heap.fault == Fault.None { memory(heap); } return js_undefined(); }
-    return allocate(heap, Node { kind: node_kind::Array, start: start as u32, count: values.len as u32, length: values.len as u32 });
+    return allocate(heap, Node { kind: node_kind::Array, length: values.len as u32, start: start as u32, count: values.len as u32 });
 }
 // CreateDataProperty of a new key on a new object.
 fn result_property(heap: Heap&, o: Value, name: const u8[:], v: Value) -> bool {
@@ -754,7 +754,7 @@ fn match_array(job: Job&, s: Value, p: program::Pattern, caps: const i64[:]) -> 
 // name as any mutable JavaScript object does.
 
 // Whether node row n is a shareable regex value.
-inline fn shared_regexp_node(n: const Node&) -> bool { return n.kind == node_kind::RegExp && n.immutable; }
+inline fn shared_regexp_node(n: const Node&) -> bool { return n.kind == node_kind::RegExp && n.immutable(); }
 // Whether node row o is a shareable regex value.
 fn shared_regexp(heap: const Heap&, o: i64) -> bool { return o >= 0 && o < heap.nodes.len && shared_regexp_node(node(heap, o)); }
 // The unsupported writes' messages (the Pants engine's shared.rs and
@@ -791,7 +791,7 @@ fn define_shared_regexp(job: Job&, k: Value, d: PropertyDescriptor) -> bool {
 // `source`.
 fn new_shared_regexp(heap: Heap&, program: i64, source: Value) -> Value {
     let t .= node(heap, regexp_template_row());
-    return allocate(heap, Node { kind: node_kind::RegExp, function: program as u32, key_count: 1, immutable: true, non_extensible: true, value: source, namespace_value: number(0), shape: t.shape, parent_link: object_link(regexp_prototype_row()) });
+    return allocate(heap, Node { kind: node_kind::RegExp, flags: node_flag::Immutable | node_flag::NonExtensible, parent_link: object_link(regexp_prototype_row()), shape_or_capacity: t.shape_id(), function: program as u32, sizes: 1, value: source, namespace_value: number(0) });
 }
 // Whether program p matches statefully (`g` or `y`), as no shareable regex
 // value does.

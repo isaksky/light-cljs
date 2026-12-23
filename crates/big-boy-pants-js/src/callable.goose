@@ -14,9 +14,9 @@ fn fail(c: snapshot::Control&, e: snapshot::Error = snapshot::Error.Unsupported)
 fn same(a: source::Value, b: source::Value) -> bool { return source::same_bits(a, b); }
 // Field by field: an enum's unused payload bytes are not part of its value.
 fn same(a: source::Node, b: source::Node) -> bool {
-    return a.kind == b.kind && a.function == b.function && a.start == b.start && a.count == b.count && a.keys == b.keys && a.key_count == b.key_count && a.key_capacity == b.key_capacity && a.length == b.length && a.initialized == b.initialized && a.immutable == b.immutable && a.non_extensible == b.non_extensible
+    return a.kind == b.kind && a.function == b.function && a.start == b.start && a.count == b.count && a.keys == b.keys && a.key_count() == b.key_count() && a.key_capacity() == b.key_capacity() && a.length == b.length && a.flags == b.flags
         && same(a.value, b.value) && same(a.namespace_value, b.namespace_value) && same(a.metadata(), b.metadata())
-        && a.shape == b.shape && same(a.proto(), b.proto());
+        && a.shape_id() == b.shape_id() && same(a.proto(), b.proto());
 }
 fn code_prefix_head(p: const Publication&, bytes: const u8[:], functions: const source::Function[:], constants: const source::Value[:], children: const u32[:], ops_len: i64, units: const u16[:], strings: const source::Str[:], sites: const source::Site[:], site_sources: const source::SiteSource[:], site_records: const u8[:], patterns: const program::Pattern[:], pattern_ops: const program::PatternOp[:], c: snapshot::Control&) -> bool {
     let s .= p.image; let e = p.base.ends;
@@ -64,7 +64,7 @@ fn base_node<H>(p: const Publication&, heap: const H&, id: i64, c: snapshot::Con
     if id >= heap.nodes.len || !same(n, heap.nodes[id]) { return fail(c, snapshot::Error.Link); }
     // Base ranges and property indices retain their original locations. Check
     // both values and text, and follow referenced base nodes in graph().
-    if snapshot::has_values(n.kind) {
+    if snapshot::has_values(n) {
         if !snapshot::range(n.start, n.count, heap.values.len) { return fail(c, snapshot::Error.Link); }
         for i in n.count { if !snapshot::poll(c) { return false; } if !same(s.values[n.start + i], heap.values[n.start + i]) { return fail(c, snapshot::Error.Link); } }
     }
@@ -75,8 +75,8 @@ fn base_node<H>(p: const Publication&, heap: const H&, id: i64, c: snapshot::Con
         let spilled = source::overflow(n);
         if !snapshot::range(n.keys, spilled, heap.values.len) { return fail(c, snapshot::Error.Link); }
         for at in n.keys..(n.keys + spilled) { if !snapshot::poll(c) { return false; } if !same(s.values[at], heap.values[at]) || !same_pair(s, heap, s.values[at]) { return fail(c, snapshot::Error.Link); } }
-        for i in min(source::inline_slots(n.kind), n.key_count) { if !same_pair(s, heap, source::inline_field(n, i)) { return fail(c, snapshot::Error.Link); } }
-        var at: i64 = n.shape;
+        for i in min(source::inline_slots(n), n.key_count()) { if !same_pair(s, heap, source::inline_field(n, i)) { return fail(c, snapshot::Error.Link); } }
+        var at: i64 = n.shape_id();
         while at != 0 {
             if !snapshot::poll(c) { return false; }
             if at >= heap.shapes.len { return fail(c, snapshot::Error.Link); }
@@ -85,8 +85,8 @@ fn base_node<H>(p: const Publication&, heap: const H&, id: i64, c: snapshot::Con
             at = a.parent;
         }
     } else if snapshot::dictionary(n) {
-        if !snapshot::range(n.keys, n.key_count, heap.properties.len) { return fail(c, snapshot::Error.Link); }
-        for at in n.keys..(n.keys + n.key_count) {
+        if !snapshot::range(n.keys, n.key_count(), heap.properties.len) { return fail(c, snapshot::Error.Link); }
+        for at in n.keys..(n.keys + n.key_count()) {
             if !snapshot::poll(c) { return false; }
             let a = s.properties[at]; let b = heap.properties[at];
             if !same(a.key, b.key) || !same(a.value, b.value) || a.attrs != b.attrs || !same_pair(s, heap, a.value) { return fail(c, snapshot::Error.Link); }
@@ -99,16 +99,16 @@ fn same_pair<H>(s: const snapshot::Snapshot&, heap: const H&, v: source::Value) 
     return match v.parts() { Accessor x => x.a < heap.accessors.len && same(s.accessors[x.a].get, heap.accessors[x.a].get) && same(s.accessors[x.a].set, heap.accessors[x.a].set), _ => true };
 }
 fn edge_count(s: const snapshot::Snapshot&, n: source::Node, c: snapshot::Control&) -> i64 {
-    var count = 4 + (if snapshot::has_values(n.kind) { n.count } else { 0 });
-    if !snapshot::poll(c, n.key_count) { return -1; } return count + 2 * n.key_count;
+    var count = 4 + (if snapshot::has_values(n) { n.count } else { 0 });
+    if !snapshot::poll(c, n.key_count()) { return -1; } return count + 2 * n.key_count();
 }
 fn edge(s: const snapshot::Snapshot&, n: source::Node, i: i64, c: snapshot::Control&) -> source::Value {
     if i < 4 { return match i { 0 => n.value, 1 => n.namespace_value, 2 => n.proto(), _ => n.metadata() }; }
     var rest = i - 4;
-    if snapshot::has_values(n.kind) { if rest < n.count { return s.values[n.start + rest]; } rest -= n.count; }
+    if snapshot::has_values(n) { if rest < n.count { return s.values[n.start + rest]; } rest -= n.count; }
     // Each own property: its value, or an accessor's getter and setter.
     let k = rest / 2;
-    let v = if snapshot::dictionary(n) { s.properties[n.keys + k].value } else if k < source::inline_slots(n.kind) { source::inline_field(n, k) } else { s.values[n.keys + k - source::inline_slots(n.kind)] };
+    let v = if snapshot::dictionary(n) { s.properties[n.keys + k].value } else if k < source::inline_slots(n) { source::inline_field(n, k) } else { s.values[n.keys + k - source::inline_slots(n)] };
     return match v.parts() { Accessor x => if rest % 2 == 0 { s.accessors[x.a].get } else { s.accessors[x.a].set }, _ => if rest % 2 == 0 { v } else { source::js_undefined() } };
 }
 fn graph<H>(p: const Publication&, expected: snapshot::Header, heap: const H&, ids: i64[>..]&, slots: i64[>..]&, c: snapshot::Control&) -> bool {
@@ -147,7 +147,7 @@ fn graph<H>(p: const Publication&, expected: snapshot::Header, heap: const H&, i
                     if !base_node(p, heap, id, c) { return false; }
                     ids[id] = id; colors[id] = 2; stack.pop(); continue;
                 }
-                if n.kind == node_kind::Array || n.kind == node_kind::Binding && (!n.immutable || !n.initialized) || n.kind == node_kind::MappedBinding || n.kind == node_kind::ArgumentMap { return fail(c); }
+                if n.kind == node_kind::Array || n.kind == node_kind::Binding && (!n.immutable() || !n.initialized()) || n.kind == node_kind::MappedBinding || n.kind == node_kind::ArgumentMap { return fail(c); }
                 if !base_node(p, heap, id, c) { return false; } ids[id] = id;
             } else if snapshot::shared_regexp_layout(s, n) {
                 // A shareable regex value (light-cljs-935): its program is a
@@ -157,7 +157,7 @@ fn graph<H>(p: const Publication&, expected: snapshot::Header, heap: const H&, i
             } else {
                 // A cell reference (18) is shareable; an atom was made one
                 // before the publication (source::publish_cells).
-                if n.kind == node_kind::Object || n.kind == node_kind::Array || n.kind > node_kind::Concat && n.kind != node_kind::Cell && !source::shared_struct(n) || !source::bare_node(n) || n.kind == node_kind::Binding && (!n.immutable || !n.initialized) { return fail(c); }
+                if n.kind == node_kind::Object || n.kind == node_kind::Array || n.kind > node_kind::Concat && n.kind != node_kind::Cell && !source::shared_struct(n) || !source::bare_node(n) || n.kind == node_kind::Binding && (!n.immutable() || !n.initialized()) { return fail(c); }
                 ids[id] = heap.nodes.len + slots.len; slots.push(id);
             }
         }
@@ -248,7 +248,7 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
     for i in 6 { if lengths[i] + delta[i] > 8388608 { fail(c, snapshot::Error.Bytes); return source::js_undefined(); } }
     // The merged direct-eval site tables stay within a snapshot's lengths too.
     if s.sites.len - e[21] > 8388608 - code.sites.len || s.site_sources.len - e[22] > 8388608 - code.site_sources.len || s.site_records.len - e[23] > 8388608 - code.site_records.len || s.patterns.len - e[24] > 8388608 - code.patterns.len || s.pattern_ops.len - e[25] > 8388608 - code.pattern_ops.len { fail(c, snapshot::Error.Bytes); return source::js_undefined(); }
-    var count: i64 = 0; for id in slots { if snapshot::has_values(s.nodes[id].kind) { count += s.nodes[id].count; } }
+    var count: i64 = 0; for id in slots { if snapshot::has_values(s.nodes[id]) { count += s.nodes[id].count; } }
     if !source::nodes_fit(heap, slots.len) || !source::values_fit(heap, count) || !source::units_fit(heap, s.units.len + s.latin1.len) || s.strings.len > heap.limits.units - (heap.strings.len - heap.image.strings) || s.code_constants.len - e[2] > heap.limits.values - heap.constants.len || s.bytes.len > 8388608 - heap.source_bytes.len || s.sources.len > 1048576 - heap.source_ranges.len || s.locations.len > 8388608 - heap.locations.len || s.functions.len + delta[1] > 65536 || s.code_bytes.len + delta[0] > 8388608 { fail(c, snapshot::Error.Bytes); return source::js_undefined(); }
     // Cover existing destination + full decoded image + staging/mapping work.
     let empty: snapshot::Binding[] = [];
@@ -283,7 +283,7 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
         if n.kind == node_kind::Closure { n.function = shifted(n.function, e[1], delta[1]) as u32; }
         // A shareable regex value's program (light-cljs-935), a suffix row.
         if n.kind == node_kind::RegExp { n.function = shifted(n.function, e[24], patterns) as u32; }
-        if snapshot::has_values(n.kind) { n.start = heap.values.len as u32; for v in s.values[s.nodes[id].start..(s.nodes[id].start + n.count)] { source::add_values(heap, [relocated(v, ids, expected.ends[15], strings)]); } }
+        if snapshot::has_values(n) { n.start = heap.values.len as u32; for v in s.values[s.nodes[id].start..(s.nodes[id].start + n.count)] { source::add_values(heap, [relocated(v, ids, expected.ends[15], strings)]); } }
         if n.site_row() != source::no_row() { n.set_site_row(n.site_row() + locations as u32); } source::add_nodes(heap, [n]);
     }
     c.copied_bytes += snapshot::payload_bytes(s); return relocated(s.bindings[0].value, ids, expected.ends[15], strings);

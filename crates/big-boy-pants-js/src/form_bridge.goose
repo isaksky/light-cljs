@@ -561,9 +561,9 @@ fn import_graph(heap: source::Heap&, g: const Graph&, roots: source::Value[>..]&
             // new_shared_regexp lays one out, its compiler occurrence kept.
             let p = g.nodes[g.children[n.start]]; let payload = g.units[p.start..(p.start + p.count)];
             let shared = !source::stateful_pattern(heap.code.patterns[programs[i]]);
-            node.kind = node_kind::RegExp; node.function = programs[i] as u32; node.key_count = 1; node.value = source::import_text(heap, payload[payload_split(payload)..]);
-            node.shape = source::node(heap, source::regexp_template_row()).shape; node.parent_link = source::object_link(source::regexp_prototype_row()); node.namespace_value = source::number(0);
-            node.immutable = shared; node.non_extensible = shared;
+            node.kind = node_kind::RegExp; node.function = programs[i] as u32; node.sizes = 1; node.value = source::import_text(heap, payload[payload_split(payload)..]);
+            node.shape_or_capacity = source::node(heap, source::regexp_template_row()).shape_id(); node.parent_link = source::object_link(source::regexp_prototype_row()); node.namespace_value = source::number(0);
+            node.set_flag(node_flag::Immutable, shared); node.set_flag(node_flag::NonExtensible, shared);
         }
         else if named(n.tag) {
             node.kind = heap_kind(n.tag) as i8; node.value = source::import_text(heap, g.units[n.start..(n.start + n.count)]);

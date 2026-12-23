@@ -151,7 +151,7 @@ fn collection_accessor(b: Builtin) -> bool { return b == Builtin.MapPrototypeSiz
 // ---- Keys
 // A keyword form that compares by namespace and name (same_keyword):
 // not cljs.core/keyword's fresh one.
-inline fn keyword_key(heap: const Heap&, o: i64) -> bool { let n .= node(heap, o); return n.kind == node_kind::Keyword && !n.initialized; }
+inline fn keyword_key(heap: const Heap&, o: i64) -> bool { let n .= node(heap, o); return n.kind == node_kind::Keyword && !n.initialized(); }
 fn same_named_key(heap: const Heap&, a: i64, b: i64) -> bool {
     let x .= node(heap, a); let y .= node(heap, b);
     if !same_text(heap, x.value, y.value) || x.namespace_value.is_string() != y.namespace_value.is_string() { return false; }
@@ -372,7 +372,7 @@ fn clear_entries(heap: Heap&, o: i64) -> bool {
 }
 // A new, empty collection of `flavor` with prototype `proto`.
 fn new_collection(heap: Heap&, flavor: i64, proto: Value) -> Value {
-    return allocate(heap, Node { kind: node_kind::Collection, length: flavor as u32, value: number(0), namespace_value: number(0), parent_link: compact_link(proto) });
+    return allocate(heap, Node { kind: node_kind::Collection, parent_link: compact_link(proto), length: flavor as u32, value: number(0), namespace_value: number(0) });
 }
 // Whether the job may write collection o; otherwise its NativeBoundary.
 fn collection_writable(job: Job&, o: i64) -> bool {
@@ -458,7 +458,7 @@ fn collection_iterator(job: Job&, b: Builtin, receiver: Value) -> Value {
     let map = b == Builtin.MapPrototypeKeys || b == Builtin.MapPrototypeValues || b == Builtin.MapPrototypeEntries;
     if !is_collection(job.heap, receiver, if map { collection::Map } else { collection::Set }) { return type_error(job, if map { "not a Map" } else { "not a Set" }); }
     let kind = match b { MapPrototypeKeys => iteration::MapKeys, MapPrototypeValues => iteration::MapValues, MapPrototypeEntries => iteration::MapEntries, SetPrototypeEntries => iteration::SetEntries, _ => iteration::SetValues };
-    return allocate(job.heap, Node { kind: node_kind::Iterator, function: kind as u32, value: receiver, namespace_value: number(0), parent_link: object_link(if map { map_iterator_prototype_row() } else { set_iterator_prototype_row() }) });
+    return allocate(job.heap, Node { kind: node_kind::Iterator, parent_link: object_link(if map { map_iterator_prototype_row() } else { set_iterator_prototype_row() }), function: kind as u32, value: receiver, namespace_value: number(0) });
 }
 // %MapIteratorPrototype%.next / %SetIteratorPrototype%.next. A done
 // cursor releases its source. Each entry pair is a fresh two-element array.
@@ -657,7 +657,7 @@ fn direct_collection(job: Job&, callee: Value, allowance: i64, used: i64&) -> bo
     let iterable = job.operands[base + 1];
     if !builtin_is(heap, callee, b) || iterable == job.root_receiver || !fast_array(heap, iterable) { return false; }
     let a = node(heap, iterable.id());
-    if a.key_count != 0 { return false; }
+    if a.key_count() != 0 { return false; }
     let room = if allowance < 0 { reclaim_interval() } else { min(allowance - used, reclaim_interval()) };
     if room < 2 || a.length > 0 && room == 2 || heap.limits.steps - job.steps < room { return false; }
     let flavor = constructor_flavor(b);
@@ -730,7 +730,7 @@ inline fn entry_pairs(b: Builtin) -> bool { return b == Builtin.Map || b == Buil
 fn fast_source(heap: Heap&, v: Value) -> bool {
     if !v.is_object() || v.id() >= heap.nodes.len { return false; }
     let n .= node(heap, v.id());
-    if n.kind != node_kind::Array || n.initialized || !n.proto().is_hole() || n.key_count != 0 { return false; }
+    if n.kind != node_kind::Array || n.initialized() || !n.proto().is_hole() || n.key_count() != 0 { return false; }
     let values = own_entry(heap, object(array_prototype_row()), symbol_value(well_known::Iterator));
     if heap.fault != Fault.None || !values.found || !builtin_is(heap, values.value, Builtin.ArrayPrototypeValues) { return false; }
     let k = key_named(heap, "next");
@@ -742,14 +742,14 @@ fn fast_source(heap: Heap&, v: Value) -> bool {
 fn fast_array(heap: const Heap&, v: Value) -> bool {
     if !v.is_object() || v.id() >= heap.nodes.len { return false; }
     let n .= node(heap, v.id());
-    return n.kind == node_kind::Array && !n.initialized && n.proto().is_hole();
+    return n.kind == node_kind::Array && !n.initialized() && n.proto().is_hole();
 }
 // Whether item e is a Map entry the fast path reads directly: a dense
 // array whose own elements 0 and 1 are data.
 fn fast_pair(heap: const Heap&, e: Value) -> bool {
     if !e.is_object() || e.id() >= heap.nodes.len { return false; }
     let n .= node(heap, e.id());
-    return n.kind == node_kind::Array && !n.initialized && n.length >= 2 && n.count >= 2 && !slot(heap, n.start).is_hole() && !slot(heap, n.start + 1).is_hole();
+    return n.kind == node_kind::Array && !n.initialized() && n.length >= 2 && n.count >= 2 && !slot(heap, n.start).is_hole() && !slot(heap, n.start + 1).is_hole();
 }
 // One step of the Collection frame at the top (see Construction).
 fn collection_step(job: Job&, frame: Frame, b: Builtin) {

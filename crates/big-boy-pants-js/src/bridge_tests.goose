@@ -25,9 +25,9 @@ fn graph_init(g: bridge::Graph&) {
 thread_fn roundtrip() {
     defer { heap_program::finish(); }
     // The optional links are independent, including at the ends of their ranges.
-    let js = source::Node { kind: node_kind::Array, function: array_flag::ReadOnlyLength, keys: 77, start: 3, length: 44 };
+    let js = source::Node { kind: node_kind::Array, function: array_flag::ReadOnlyLength, length: 44, start: 3, keys: 77 };
     assert(js.form_origin() == -1 && js.site_row() == source::no_row());
-    for original in [source::Node { kind: node_kind::Vector, start: 3, length: vector_flavor::MapEntry }, source::Node { kind: node_kind::Scalar }, source::Node { kind: node_kind::Date, keys: 9 }, source::Node { kind: node_kind::RegExp, keys: 27, function: 5 }] {
+    for original in [source::Node { kind: node_kind::Vector, length: vector_flavor::MapEntry, start: 3 }, source::Node { kind: node_kind::Scalar }, source::Node { kind: node_kind::Date, keys: 9 }, source::Node { kind: node_kind::RegExp, function: 5, keys: 27 }] {
         var n = source::sourced(original, 2147483647, source::no_row() - 1);
         assert(n.form_origin() == 2147483647 && n.site_row() == source::no_row() - 1);
         n.set_form_origin(-1); assert(n.form_origin() == -1 && n.site_row() == source::no_row() - 1);
@@ -270,7 +270,7 @@ thread_fn regex_literals() {
     assert(bridge::import_graph(heap, g, roots, c, programs[..]));
     let v = source::node(heap, roots[0].id()); let a = source::slot(heap, v.start); let x = source::slot(heap, v.start + 1); let p = source::slot(heap, v.start + 2);
     assert(source::shared_regexp(heap, a.id()) && !source::shared_regexp(heap, x.id()) && source::is_regexp_object(heap, x) && source::shared_regexp(heap, p.id()));
-    assert(source::node(heap, a.id()).non_extensible && !source::node(heap, x.id()).non_extensible && source::node(heap, a.id()).form_origin() == 4);
+    assert(source::node(heap, a.id()).non_extensible() && !source::node(heap, x.id()).non_extensible() && source::node(heap, a.id()).form_origin() == 4);
     assert(source::regexp_program(heap, a.id()).flags == regexp_flag::Multiline | regexp_flag::DotAll && source::same_text(heap, source::node(heap, a.id()).value, source::text(heap, "a/b")));
     assert(source::same_text(heap, source::node(heap, p.id()).value, source::text(heap, "(?:a)")) && source::regexp_program(heap, p.id()).flags == 0);
     // Back to the compiler: the escaped source and its flags; a global one is refused.
@@ -307,9 +307,9 @@ thread_fn regex_literals() {
     let row = image.nodes[a.id()];
     for mutation in 4 {
         if mutation == 0 { image.nodes[a.id()].namespace_value = source::number(1); }
-        else if mutation == 1 { image.nodes[a.id()].non_extensible = false; }
+        else if mutation == 1 { image.nodes[a.id()].set_flag(node_flag::NonExtensible, false); }
         else if mutation == 2 { image.nodes[a.id()].function = programs[global] as u32; }
-        else { image.nodes[a.id()].key_count = 2; }
+        else { image.nodes[a.id()].sizes = 2; }
         var broken = snapshot::Control {}; assert(!snapshot::validate(image, broken) && broken.error == snapshot::Error.Link);
         image.nodes[a.id()] = row;
     }
@@ -348,8 +348,8 @@ thread_fn instant_literals() {
     // Back to the compiler: the time value; a fresh Date has no occurrence,
     // and a Date with an own property and another prototype still goes by
     // its time value, as the V8 build's intrinsic getTime reads it.
-    let fresh = source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(86400000), parent_link: source::object_link(source::date_prototype_row()) });
-    let odd = source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(-1000), parent_link: source::object_link(source::regexp_prototype_row()) });
+    let fresh = source::allocate(heap, source::Node { kind: node_kind::Date, parent_link: source::object_link(source::date_prototype_row()), value: source::number(86400000) });
+    let odd = source::allocate(heap, source::Node { kind: node_kind::Date, parent_link: source::object_link(source::regexp_prototype_row()), value: source::number(-1000) });
     assert(source::define_own(heap, odd.id(), source::key_named(heap, "x"), source::number(1), source::attr_writable() | source::attr_configurable()) && !source::intrinsic_date(source::node(heap, odd.id())));
     var made = bridge::Graph {}; var m = bridge::Control { spans: false }; assert(bridge::export_graph(heap, [a, fresh, odd, a], made, m));
     var bytes: u8[>..] = []; assert(bridge::encode(made, bytes, m)); var decoded = bridge::Graph {}; assert(bridge::decode(decoded, bytes, m));
@@ -359,7 +359,7 @@ thread_fn instant_literals() {
     assert(pa.tag == form_tag::Number && pa.number == 1577836800000 && pa.origin == -1 && pf.number == 86400000 && po.number == -1000);
     // Round trip: the exported instants import again as Dates of those time values.
     var again: source::Value[>..] = []; var r = bridge::Control {}; assert(bridge::import_graph(heap, decoded, again, r) && again.len == 4 && again[3] == again[0]);
-    assert(time_of(heap, again[0]) == 1577836800000 && time_of(heap, again[1]) == 86400000 && time_of(heap, again[2]) == -1000 && source::node(heap, again[2].id()).key_count == 0);
+    assert(time_of(heap, again[0]) == 1577836800000 && time_of(heap, again[1]) == 86400000 && time_of(heap, again[2]) == -1000 && source::node(heap, again[2].id()).key_count() == 0);
     // An invalid Date is refused, as the V8 build's "invalid instant", and
     // so is any Date in a cell value or publication.
     var invalid = bridge::Graph {}; var ic = bridge::Control { spans: false }; assert(!bridge::export_graph(heap, [roots[0]], invalid, ic) && ic.error == bridge::Error.Unsupported && invalid.nodes.len == 0);
@@ -398,7 +398,7 @@ thread_fn instant_literals() {
     var hc = bridge::Control {}; var hr: source::Value[>..] = []; assert(bridge::import_graph(heap, held, hr, hc));
     let first = source::slot(heap, source::node(heap, hr[0].id()).start); let tagged = source::slot(heap, source::node(heap, source::node(heap, hr[1].id()).metadata().id()).start + 1);
     assert(source::set_date_value(job, first, 0.0) && source::set_date_value(job, tagged, 0.0));
-    let made_date = source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(5.0), parent_link: source::object_link(source::date_prototype_row()) });
+    let made_date = source::allocate(heap, source::Node { kind: node_kind::Date, parent_link: source::object_link(source::date_prototype_row()), value: source::number(5.0) });
     let fresh_vector = source::allocate(heap, source::Node { kind: node_kind::Vector, start: source::add_values(heap, [made_date, hr[2]]) as u32, count: 2 });
     var back = bridge::Graph {}; var bc = bridge::Control { spans: false }; assert(bridge::export_graph(heap, [hr[0], hr[1], fresh_vector], back, bc));
     let b0 = back.nodes[back.roots[0]]; let b1 = back.nodes[back.roots[1]]; let b2 = back.nodes[back.roots[2]];
@@ -461,7 +461,7 @@ thread_fn instant_literals() {
 // with-meta keep them in step; an imported collection's Dates walk at the
 // time values they came with; snapshots validate and restore routes, and a
 // collection inside the job relinks them.
-fn date_at(heap: source::Heap&, time: f64) -> source::Value { return source::allocate(heap, source::Node { kind: node_kind::Date, value: source::number(time), parent_link: source::object_link(source::date_prototype_row()) }); }
+fn date_at(heap: source::Heap&, time: f64) -> source::Value { return source::allocate(heap, source::Node { kind: node_kind::Date, parent_link: source::object_link(source::date_prototype_row()), value: source::number(time) }); }
 // The place in its traversal order of the entry at run position `entry`.
 fn position(heap: source::Heap&, v: source::Value, entry: i64) -> i64 {
     var order: i64[>..] = []; assert(source::traversal_order(heap, source::node(heap, v.id()), order));
@@ -1039,7 +1039,7 @@ thread_fn plain_form_operations() {
     let map1 = source::form_collection(heap, node_kind::Map, [a, one]);
     let empty_list = source::form_collection(heap, node_kind::List, []); let empty_vector = source::form_collection(heap, node_kind::Vector, []);
     let object = source::allocate(heap, source::Node { kind: node_kind::Object });
-    let atom = source::allocate(heap, source::Node { kind: node_kind::Atom, value: one }); let volatile = source::allocate(heap, source::Node { kind: node_kind::Atom, value: one, length: 1 });
+    let atom = source::allocate(heap, source::Node { kind: node_kind::Atom, value: one }); let volatile = source::allocate(heap, source::Node { kind: node_kind::Atom, length: 1, value: one });
     let lazy = source::allocate(heap, source::Node { kind: node_kind::LazySeq });
     let hashed = source::form_ordered(heap, node_kind::Map, [a, one, b, two], true);
     assert(heap.fault == source::Fault.None);
@@ -1183,17 +1183,17 @@ thread_fn seal_operations() {
     let o = source::allocate(heap, source::Node { kind: node_kind::Object });
     let vector = source::form_collection(heap, node_kind::Vector, [source::number(1)]);
     let error = source::allocate(heap, source::Node { kind: node_kind::Error });
-    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, length: binding_mode::Sealable, initialized: true, value: source::number(1) });
+    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized, length: binding_mode::Sealable, value: source::number(1) });
     let intrinsic = source::object(source::array_prototype_row());
     assert(heap.fault == source::Fault.None);
-    assert(source::job_form_op(job, form_op::Seal, o).id() == o.id() && source::node(heap, o.id()).non_extensible && heap.fault == source::Fault.None);
-    assert(source::job_form_op(job, form_op::Seal, vector).id() == vector.id() && source::job_form_op(job, form_op::Seal, intrinsic).id() == intrinsic.id() && !source::node(heap, intrinsic.id()).non_extensible);
+    assert(source::job_form_op(job, form_op::Seal, o).id() == o.id() && source::node(heap, o.id()).non_extensible() && heap.fault == source::Fault.None);
+    assert(source::job_form_op(job, form_op::Seal, vector).id() == vector.id() && source::job_form_op(job, form_op::Seal, intrinsic).id() == intrinsic.id() && !source::node(heap, intrinsic.id()).non_extensible());
     assert(source::job_form_op(job, form_op::Seal, source::number(2)).num() == 2 && heap.fault == source::Fault.None);
     source::job_form_op(job, form_op::Seal, error); assert(heap.fault == source::Fault.TypeError); heap.fault = source::Fault.None; job.detail.clear();
     let limit = heap.limits.work; heap.limits.work = heap.work + 1;
     source::job_form_op(job, form_op::SealBindings, cell); assert(heap.fault == source::Fault.WorkLimit && source::node(heap, cell.id()).length == binding_mode::Sealable);
     heap.fault = source::Fault.None; heap.limits.work = limit;
-    assert(source::job_form_op(job, form_op::SealBindings, cell).num() == 1 && source::node(heap, cell.id()).length == binding_mode::Sealed && source::node(heap, cell.id()).immutable);
+    assert(source::job_form_op(job, form_op::SealBindings, cell).num() == 1 && source::node(heap, cell.id()).length == binding_mode::Sealed && source::node(heap, cell.id()).immutable());
     assert(source::job_form_op(job, form_op::SealReachable, cell).num() == 0 && heap.fault == source::Fault.None);
     print("seal operations: frozen objects, kept forms and intrinsics, refused errors, charged walks and sealed cells passed");
 }

@@ -33,8 +33,8 @@ fn ordinary_read(h: const Heap&, v: Value, name: Value) -> bool {
         let n .= node(h, current.id());
         if n.kind == node_kind::Closure || n.kind == node_kind::Builtin {
             if key != find_key(h, "call") { return false; }
-        } else if n.kind != node_kind::Object || n.count != 0 { return false; }
-        if n.initialized && n.key_count > 4096 { return false; }
+        } else if n.kind != node_kind::Object || n.run_count() != 0 { return false; }
+        if n.initialized() && n.key_count() > 4096 { return false; }
         let field = trace_field(h, current.id(), key);
         if !field.is_hole() { return !is_accessor(field); }
         current = prototype(h, current.id());

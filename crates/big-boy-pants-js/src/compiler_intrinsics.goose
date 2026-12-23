@@ -213,7 +213,7 @@ fn install_intrinsics(h: Heap&, table: Value) {
     bind_intrinsic(h, table, "arrayIndex", Intrinsic.ArrayIndex);
     let two = binding(h, table, "record2"); let three = binding(h, table, "record3");
     let witness = binding(h, table, "witness"); let storage = private_row(h, witness);
-    let identity = if storage >= 0 && node(h, storage).key_count == 1 { dict_at(h, storage, 0).key }
+    let identity = if storage >= 0 && node(h, storage).key_count() == 1 { dict_at(h, storage, 0).key }
         else if witness.is_object() { node(h, witness.id()).metadata() } else { js_hole() };
     h.intrinsic_keys = IntrinsicKeys {
         folds:       fold_keys(h, table),
@@ -268,17 +268,17 @@ checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
         let o = receiver.id(); let n .= node(h, o);
         // Wrapper absences belong to primitive_lacks, which starts at the
         // primitive prototype. They cannot authorize an object data read.
-        if !n.initialized && n.kind != node_kind::Wrapper && n.shape < 16777216 {
+        if !n.initialized() && n.kind != node_kind::Wrapper && n.shape_id() < 16777216 {
             let kw = key.sid(); let ptag = parent_tag(h, n);
-            let site .= h.proto_sites[proto_index(n.shape, ptag, kw)];
+            let site .= h.proto_sites[proto_index(n.shape_id(), ptag, kw)];
             if site.key == kw {
-                if site.shape_meta == proto_meta(n.shape, proto_mode::Own, n.kind) && site.epoch == h.resolution.cache_epoch {
+                if site.shape_meta == proto_meta(n.shape_id(), proto_mode::Own, n.kind) && site.epoch == h.resolution.cache_epoch {
                     let v = shaped_value(h, n, site.aux);
                     return if v.is_accessor() { js_hole() } else { v };
                 }
                 if site.epoch == h.resolution.proto_epoch && site.aux == ptag &&
-                    (site.shape_meta == proto_meta(n.shape, proto_mode::Inherited, n.kind) ||
-                     site.shape_meta == proto_meta(n.shape, proto_mode::Absent, n.kind)) {
+                    (site.shape_meta == proto_meta(n.shape_id(), proto_mode::Inherited, n.kind) ||
+                     site.shape_meta == proto_meta(n.shape_id(), proto_mode::Absent, n.kind)) {
                         return site.value;
                     }
             }
@@ -292,7 +292,7 @@ checkfree fn store_proto_site(h: Heap&, idx: i64, entry: ProtoSite) {
 checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value) -> Value {
     if !key.is_string() || !receiver.is_object() { return js_hole(); }
     let ro = receiver.id(); let rnode = node(h, ro);
-    let cacheable = !rnode.initialized && rnode.shape < 16777216 && h.proto_sites.len == proto_sites_len && h.fault == Fault.None;
+    let cacheable = !rnode.initialized() && rnode.shape_id() < 16777216 && h.proto_sites.len == proto_sites_len && h.fault == Fault.None;
     let kw = key.sid();
     let ptag = if cacheable { parent_tag(h, rnode) } else { no_row() };
     var v = receiver;
@@ -310,24 +310,24 @@ checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value) -> Value {
         if hop > 0 && !watch_proto(h, o) { watched = false; }
         // A data read needs just the current field value. Only the
         // unmetered application cache can bypass a full descriptor lookup.
-        if !n.initialized && h.shape_sites_cache.len == shape_sites && h.fault == Fault.None {
-            if n.shape != 0 {
+        if !n.initialized() && h.shape_sites_cache.len == shape_sites && h.fault == Fault.None {
+            if n.shape_id() != 0 {
                 let w: i64 = kw;
-                let site .= h.shape_sites_cache[shape_index(n.shape, w)];
+                let site .= h.shape_sites_cache[shape_index(n.shape_id(), w)];
                 var position: i64 = -1;
-                if site.shape == n.shape && site.key == w { position = (site.count as i64) - 1; }
-                else { let row, _ = shape_find(h, n.shape, key); position = row; }
+                if site.shape == n.shape_id() && site.key == w { position = (site.count as i64) - 1; }
+                else { let row, _ = shape_find(h, n.shape_id(), key); position = row; }
                 if position >= 0 {
                     let value = shaped_value(h, n, position);
                     if value.is_accessor() { return js_hole(); }
                     if cacheable {
                         if hop == 0 {
-                            store_proto_site(h, proto_index(rnode.shape, ptag, kw), ProtoSite {
-                                epoch: h.resolution.cache_epoch, shape_meta: proto_meta(rnode.shape, proto_mode::Own, rnode.kind),
+                            store_proto_site(h, proto_index(rnode.shape_id(), ptag, kw), ProtoSite {
+                                epoch: h.resolution.cache_epoch, shape_meta: proto_meta(rnode.shape_id(), proto_mode::Own, rnode.kind),
                                 key: kw, aux: position as u32 });
                         } else if watched && ptag != no_row() {
-                            store_proto_site(h, proto_index(rnode.shape, ptag, kw), ProtoSite {
-                                value: value, epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape, proto_mode::Inherited, rnode.kind),
+                            store_proto_site(h, proto_index(rnode.shape_id(), ptag, kw), ProtoSite {
+                                value: value, epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape_id(), proto_mode::Inherited, rnode.kind),
                                 key: kw, aux: ptag });
                         }
                     }
@@ -339,8 +339,8 @@ checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value) -> Value {
             if p.found {
                 if p.value.is_accessor() { return js_hole(); }
                 if cacheable && hop > 0 && watched && ptag != no_row() {
-                    store_proto_site(h, proto_index(rnode.shape, ptag, kw), ProtoSite {
-                        value: p.value, epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape, proto_mode::Inherited, rnode.kind),
+                    store_proto_site(h, proto_index(rnode.shape_id(), ptag, kw), ProtoSite {
+                        value: p.value, epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape_id(), proto_mode::Inherited, rnode.kind),
                         key: kw, aux: ptag });
                 }
                 return p.value;
@@ -355,8 +355,8 @@ checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value) -> Value {
         if !v.is_object() {
             if v.is_null() {
                 if cacheable && watched && ptag != no_row() {
-                    store_proto_site(h, proto_index(rnode.shape, ptag, kw), ProtoSite {
-                        value: js_undefined(), epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape, proto_mode::Absent, rnode.kind),
+                    store_proto_site(h, proto_index(rnode.shape_id(), ptag, kw), ProtoSite {
+                        value: js_undefined(), epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape_id(), proto_mode::Absent, rnode.kind),
                         key: kw, aux: ptag });
                 }
                 return js_undefined();
@@ -369,7 +369,7 @@ checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value) -> Value {
 inline fn dense_slot(h: const Heap&, a: Value, i: i64) -> Value {
     if !a.is_object() || i < 0 { return js_hole(); }
     let n .= node(h, a.id());
-    if n.kind != node_kind::Array || n.initialized || i >= n.count || i >= n.length { return js_hole(); }
+    if n.kind != node_kind::Array || n.initialized() || i >= n.count || i >= n.length { return js_hole(); }
     return slot(h, n.start + i);
 }
 inline fn builtin_slot(h: const Heap&, v: Value, b: Builtin) -> bool {
@@ -459,11 +459,11 @@ fn primitive_lacks(h: Heap&, value: Value, key: Value) -> bool {
     let po = p.id();
     let pn .= node(h, po);
     let kw = key.sid();
-    if h.proto_sites.len == proto_sites_len && h.fault == Fault.None && pn.kind == node_kind::Wrapper && !pn.initialized && pn.shape < 16777216 {
+    if h.proto_sites.len == proto_sites_len && h.fault == Fault.None && pn.kind == node_kind::Wrapper && !pn.initialized() && pn.shape_id() < 16777216 {
         let ptag = parent_tag(h, pn);
-        let idx = proto_index(pn.shape, ptag, kw);
+        let idx = proto_index(pn.shape_id(), ptag, kw);
         let site .= h.proto_sites[idx];
-        let meta = proto_meta(pn.shape, proto_mode::Absent, node_kind::Wrapper);
+        let meta = proto_meta(pn.shape_id(), proto_mode::Absent, node_kind::Wrapper);
         if site.key == kw && site.shape_meta == meta && site.epoch == h.resolution.proto_epoch && site.aux == ptag {
             return true;
         }
@@ -603,10 +603,10 @@ fn known_method_plan(job: Job&, op: Intrinsic, receiver: Value, key: Value, arit
     var rshape:    u32 = 0; var rkind: i8 = 0; var ptag: u32 = no_row();
     if h.method_sites.len == method_sites_len && compiler_watches_fit(h) && h.fault == Fault.None && receiver.is_object() && arity < 16 {
         let n .= node(h, receiver.id());
-        if !n.initialized {
+        if !n.initialized() {
             ptag = parent_tag(h, n);
             if ptag != no_row() {
-                rshape = n.shape; rkind = n.kind;
+                rshape = n.shape_id(); rkind = n.kind;
                 cache_idx = method_index(mop, key.id(), arity, rshape, ptag);
                 let site .= h.method_sites[cache_idx];
                 if site.epoch == h.resolution.proto_epoch && site.op == mop && site.key == key.id() &&
@@ -682,7 +682,7 @@ fn keyword_index(job: Job&, args: const Value[:]) -> Value {
     let arr = arg(args, 0); let key = arg(args, 1); let from = arg(args, 2);
     let i = if from.is_undefined() { 0 } else { number_index(from) };
     if i < 0 || !arr.is_object() || node(h, arr.id()).kind != node_kind::Array ||
-        node(h, arr.id()).initialized || !key.is_object() { return js_hole(); }
+        node(h, arr.id()).initialized() || !key.is_object() { return js_hole(); }
     let length: i64 = node(h, arr.id()).length;
     if length > 128 || length > node(h, arr.id()).count { return js_hole(); }
     return named_position(job, run(h, node(h, arr.id()).start, length), key, i);
@@ -780,7 +780,7 @@ recursive fn copy_reader_row(h: Heap&, v: Value, depth: i64) -> Value {
     if v.is_string() { return v; }
     if depth == 0 || !v.is_object() { return js_hole(); }
     let n = node(h, v.id());
-    if n.kind != node_kind::Array || n.initialized || n.length != n.count { return js_hole(); }
+    if n.kind != node_kind::Array || n.initialized() || n.length != n.count { return js_hole(); }
     let start = add_values(h, [], n.length);
     if start < 0 { return js_undefined(); }
     for i in n.length {
@@ -789,7 +789,7 @@ recursive fn copy_reader_row(h: Heap&, v: Value, depth: i64) -> Value {
         if copied.is_hole() || h.fault != Fault.None { return js_hole(); }
         set_slot(h, start + i, copied);
     }
-    return allocate(h, Node { kind: node_kind::Array, start: start as u32, count: n.length, length: n.length });
+    return allocate(h, Node { kind: node_kind::Array, length: n.length, start: start as u32, count: n.length });
 }
 fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     let h .= job.heap;
@@ -949,10 +949,10 @@ fn direct_lookup(job: Job&, args: const Value[:]) -> Value {
     var cache_idx: i64 = -1;
     var rshape:    u32 = 0; var ptag: u32 = no_row();
     let onode .= node(h, obj.id());
-    if h.method_sites.len == method_sites_len && compiler_watches_fit(h) && h.fault == Fault.None && !onode.initialized && resolved.is_object() {
+    if h.method_sites.len == method_sites_len && compiler_watches_fit(h) && h.fault == Fault.None && !onode.initialized() && resolved.is_object() {
         ptag = parent_tag(h, onode);
         if ptag != no_row() {
-            rshape = onode.shape;
+            rshape = onode.shape_id();
             cache_idx = method_index(method_op::DirectLookup, resolved.id(), args.len, rshape, ptag);
             let site .= h.method_sites[cache_idx];
             if site.epoch == h.resolution.proto_epoch && site.op == method_op::DirectLookup && site.key == resolved.id() &&

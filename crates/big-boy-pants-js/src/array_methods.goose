@@ -257,7 +257,7 @@ fn join_visit(job: Job&, at: i64) {
     let k = job.frames[at].index; let o = job.frames[at].input;
     if k >= job.frames[at].argument_count { join_finish(job, at); return; }
     if k > 0 && !join_piece(job, at, job.frames[at].receiver) { return; }
-    if node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized {
+    if node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized() {
         let v, found = own_element(heap, o, k);
         if found { join_element(job, at, v); return; }
     }

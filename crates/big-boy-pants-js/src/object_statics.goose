@@ -193,7 +193,7 @@ fn start_keys(job: Job&, b: Builtin, v: Value, base: i64) {
 // The names of key list `list` that built-in b lists, appended to array a.
 fn names_of(job: Job&, b: Builtin, list: Value, a: Value) -> Value {
     let heap .= job.heap; let l: i64 = list.id();
-    for i in node(heap, l).key_count {
+    for i in node(heap, l).key_count() {
         let k = property_row(heap, node(heap, l).keys + i).key;
         if b == Builtin.ObjectGetOwnPropertyNames && !k.is_string() || b == Builtin.ObjectGetOwnPropertySymbols && !k.is_symbol() { continue; }
         if !push_element(heap, a, k) { return js_undefined(); }
@@ -210,7 +210,7 @@ fn walk_keys(job: Job&, at: i64, b: Builtin) {
         let list = job.frames[at].callee;
         if !list.is_object() || node(heap, list.id()).kind != node_kind::KeyList { heap.fault = Fault.InvalidState; return; }
         let i = job.frames[at].index;
-        if i >= node(heap, list.id()).key_count {
+        if i >= node(heap, list.id()).key_count() {
             if b == Builtin.ObjectAssign { if !next_source(job, at) { return; } continue; }
             finish_native(job, job.frames[at], job.frames[at].output); return;
         }

@@ -56,7 +56,7 @@ fn import_stack(job: Job&, args: const Value[:]) -> bool {
 fn import_field(h: Heap&, a: Value, i: i64) -> Value {
     if !a.is_object() { return js_hole(); }
     let row .= node(h, a.id());
-    if row.kind != node_kind::Array || row.initialized { return js_hole(); }
+    if row.kind != node_kind::Array || row.initialized() { return js_hole(); }
     if i < row.length { return dense_slot(h, a, i); }
     return if row.proto().is_hole() { js_undefined() } else { js_hole() };
 }
@@ -68,7 +68,7 @@ fn expand_descriptor(h: Heap&, stack: i64, top: i64, tag: Value, meta: Value, pa
         same_text(h, tag, b.queue) || same_text(h, tag, b.js_array) || same_text(h, tag, b.js_object));
     var count: i64 = if one { 1 } else { 0 };
     if many {
-        if !payload.is_object() || node(h, payload.id()).kind != node_kind::Array || node(h, payload.id()).initialized { return false; }
+        if !payload.is_object() || node(h, payload.id()).kind != node_kind::Array || node(h, payload.id()).initialized() { return false; }
         count = node(h, payload.id()).length;
         if count > 16384 { return false; }
         for i in count { if dense_slot(h, payload, i).is_hole() { return false; } }

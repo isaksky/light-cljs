@@ -36,19 +36,19 @@ fn registry_keys(h: Heap&, t: Value) -> RegistryKeys {
 fn cache_root_view(h: Heap&, view: Value) {
     if !view.is_object() { return; }
     let n .= node(h, view.id());
-    if n.kind != node_kind::Object || n.initialized || n.shape == 0 || n.shape == h.resolution.root_view.shape { return; }
+    if n.kind != node_kind::Object || n.initialized() || n.shape_id() == 0 || n.shape_id() == h.resolution.root_view.shape { return; }
     let r .= h.intrinsic_keys.registry;
     let f_ov = find_own(h, view.id(), r.overlay); let f_cu = find_own(h, view.id(), r.cursor);
     let f_fr = find_own(h, view.id(), r.frontier); let f_rd = find_own(h, view.id(), r.reads);
     let f_ep = find_own(h, view.id(), r.epoch);
     if f_ov.found && f_cu.found && f_fr.found && f_rd.found && f_ep.found {
-        h.resolution.root_view = RootView { shape: n.shape, overlay: f_ov.index as i32, cursor: f_cu.index as i32,
+        h.resolution.root_view = RootView { shape: n.shape_id(), overlay: f_ov.index as i32, cursor: f_cu.index as i32,
             frontier: f_fr.index as i32, reads: f_rd.index as i32, epoch: f_ep.index as i32 };
     }
 }
 inline fn view_slot(h: Heap&, view: Value, slot_idx: i32, fallback: Value) -> Value {
     let n .= node(h, view.id());
-    if slot_idx >= 0 && !n.initialized && n.shape == h.resolution.root_view.shape {
+    if slot_idx >= 0 && !n.initialized() && n.shape_id() == h.resolution.root_view.shape {
         let v = shaped_value(h, n, slot_idx);
         return if v.is_accessor() { js_hole() } else { v };
     }
@@ -167,7 +167,7 @@ fn root_proxy_value(job: Job&, proxy: Value, name: Value) -> Value {
     let h .= job_view(job).heap; let k .= h.intrinsic_keys; let r .= k.registry;
     if !name.is_string() || !k.table.is_object() || h.fault != Fault.None ||
         job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack { return js_hole(); }
-    if h.root_sites.len == root_sites_len && !node(h, proxy.id()).initialized {
+    if h.root_sites.len == root_sites_len && !node(h, proxy.id()).initialized() {
         let kw = name.sid();
         let site .= h.root_sites[(kw ^ (kw >> 9)) & (root_sites_len - 1)];
         if site.epoch == h.resolution.root_epoch && site.key == kw && site.proxy == proxy.id() {
@@ -196,7 +196,7 @@ fn root_proxy_value(job: Job&, proxy: Value, name: Value) -> Value {
     if dense_slot(h, roots, 0) != proxy { return js_hole(); }
     let target = node(h, proxy.id()).value;
     if !target.is_object() || node(h, target.id()).kind != node_kind::Object ||
-        node(h, target.id()).key_count != 0 { return js_hole(); }
+        node(h, target.id()).key_count() != 0 { return js_hole(); }
     let handler = node(h, proxy.id()).namespace_value;
     if !handler.is_object() || node(h, handler.id()).kind != node_kind::Object ||
         data_slot(h, handler, k.get) != dense_slot(h, roots, 1) { return js_hole(); }

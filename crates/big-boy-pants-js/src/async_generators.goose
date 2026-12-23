@@ -24,7 +24,7 @@ fn async_generator_method(b: Builtin) -> bool {
 fn request_array(h: const Heap&, a: Value, len: i64) -> bool {
     if !a.is_object() { return false; }
     let n .= node(h, a.id());
-    return n.kind == node_kind::Array && !n.initialized && n.count == len && n.length == len;
+    return n.kind == node_kind::Array && !n.initialized() && n.count == len && n.length == len;
 }
 // While a result's then getter runs the following request may be
 // queued but not yet running. A parked await already owns its request.

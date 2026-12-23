@@ -29,22 +29,21 @@ root struct Emitter {
 
 // Prove the byte offsets against the current Goose layout before enabling
 // this tier. Read a prototype link's row only after its Object tag matches.
-let layout::Size = 62;
+let layout::Size = 56;
 let layout::Kind = 0;
-let layout::Function = 1;
-let layout::Start = 5;
-let layout::Count = 9;
-let layout::Keys = 13;
-let layout::KeyCount = 17;
+let layout::Flags = 1;
+let layout::Parent = 7;
+let layout::ParentRow = 8;
+let layout::Shape = 12;
+let layout::Function = 16;
+let layout::Length = 20;
+let layout::Start = 24;
+let layout::Count = 28;
+let layout::Keys = 32;
+let layout::KeyCount = 36;
+let layout::Value = 40;
+let layout::Namespace = 48;
 let layout::PropertySize = 17;
-let layout::Length = 25;
-let layout::Initialized = 29;
-let layout::NonExtensible = 31;
-let layout::Value = 32;
-let layout::Namespace = 40;
-let layout::Shape = 53;
-let layout::Parent = 57;
-let layout::ParentRow = 58;
 
 fn link_tag(link: source::NodeLink) -> u8 { return bytes_of([link])[0]; }
 
@@ -53,8 +52,7 @@ fn u32_at(b: const u8[:], at: i64, expected: u32) -> bool {
     return ok && v == expected;
 }
 fn layout_ok() -> bool {
-    let row = source::Node { kind: node_kind::Binding, function: 11, start: 22, count: 33,
-        keys: 44, key_count: 99, length: 144, initialized: true, non_extensible: true, value: source::object(55), namespace_value: source::string_value(66), shape: 77, parent_link: source::object_link(88) };
+    let row = source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::NonExtensible, parent_link: source::object_link(88), shape_or_capacity: 77, function: 11, length: 144, start: 22, count: 33, keys: 44, sizes: 99, value: source::object(55), namespace_value: source::string_value(66) };
     let property = [source::Property { key: row.namespace_value, value: row.value }];
     let key, key_ok = binary::read_u64le(bytes_of(property), 0);
     let data, data_ok = binary::read_u64le(bytes_of(property), 8);
@@ -65,13 +63,12 @@ fn layout_ok() -> bool {
     let value, ok = binary::read_u64le(b, layout::Value);
     let ns, valid = binary::read_u64le(b, layout::Namespace);
     return ok && valid && value == row.value.word && ns == row.namespace_value.word &&
-        b[layout::NonExtensible] == 1 && bytes_of(zero)[layout::NonExtensible] == 0 &&
-        b[layout::Kind] == node_kind::Binding && b[layout::Initialized] == 1 && bytes_of(zero)[layout::Initialized] == 0 &&
+        b[layout::Kind] == node_kind::Binding && b[layout::Flags] == row.flags && bytes_of(zero)[layout::Flags] == 0 &&
         u32_at(b, layout::Function, row.function) && u32_at(b, layout::Start, row.start) &&
         u32_at(b, layout::Count, row.count) && u32_at(b, layout::Keys, row.keys) &&
-        u32_at(b, layout::KeyCount, row.key_count) && u32_at(b, layout::Length, row.length) && u32_at(b, layout::Shape, row.shape) &&
+        u32_at(b, layout::KeyCount, row.sizes) && u32_at(b, layout::Length, row.length) && u32_at(b, layout::Shape, row.shape_or_capacity) &&
         b[layout::Parent] == link_tag(source::object_link(0)) && u32_at(b, layout::ParentRow, 88) &&
-        bytes_of(zero)[layout::Parent] == link_tag(source::NodeLink.Empty) && source::inline_slots(node_kind::Object) == 2;
+        bytes_of(zero)[layout::Parent] == link_tag(source::NodeLink.Empty) && source::inline_slots(node_kind::Object) == 4;
 }
 fn arm_constant(out: u8[>..]&, reg: i64, value: u64) {
     var first = true;
@@ -149,6 +146,18 @@ fn check_byte(e: Emitter&, at: i64, value: i64) {
     if e.arm { arm64::emit(e.bytes, 0x3940012a | (at << 10)); }
     else { e.bytes.append([0x44, 0x0f, 0xb6, 0x50, at as u8]); }
     check_u32(e, value);
+}
+// Test only the layout bits this load relies on. Binding immutability and
+// object extensibility in particular do not change the payload offsets.
+fn check_flags(e: Emitter&, mask: u8, expected: u8 = 0) {
+    if e.arm {
+        arm64::emit(e.bytes, 0x3940012a | (layout::Flags << 10));
+        arm_constant(e.bytes, 11, mask);
+        arm64::emit(e.bytes, 0x0a0b014a); // and w10,w10,w11
+    } else {
+        e.bytes.append([0x44, 0x0f, 0xb6, 0x50, layout::Flags, 0x41, 0x83, 0xe2, mask]);
+    }
+    check_u32(e, expected);
 }
 fn check_field(e: Emitter&, at: i64, value: i64, fail: i64 = arm64::ne) {
     if e.arm { arm64::emit(e.bytes, 0xb840012a | (at << 12)); } // ldur w10, [x9, #at]
@@ -235,7 +244,7 @@ fn indexed_element(e: Emitter&, index: i64) {
 // into the recorded position without changing the dictionary size.
 fn dictionary_value(e: Emitter&, pos: i64, constant: i64) {
     node_address(e, node_kind::Object);
-    check_byte(e, layout::Initialized, 1); check_field(e, layout::Count, 0);
+    check_flags(e, node_flag::Initialized | node_flag::Indexed, node_flag::Initialized);
     check_field(e, layout::KeyCount, pos, arm64::ls);
     load_u32(e, layout::Keys);
     if e.arm {
@@ -270,7 +279,7 @@ fn read(e: Emitter&, op: Step) -> bool {
     match op.action {
         FunctionParent => {
             node_address(e, node_kind::Closure);
-            check_byte(e, layout::Initialized, 0); check_field(e, layout::Shape, op.index);
+            check_flags(e, node_flag::Initialized); check_field(e, layout::Shape, op.index);
             check_byte(e, layout::Parent, link_tag(source::NodeLink.Empty));
             check_field(e, layout::Function, op.right);
             immediate(e, source::object(source::function_prototype_row()).word);
@@ -278,7 +287,7 @@ fn read(e: Emitter&, op: Step) -> bool {
         FunctionMember => {
             if op.right >= 4096 { return false; }
             node_address(e, node_kind::Builtin);
-            check_byte(e, layout::Initialized, 0); check_field(e, layout::Shape, op.index);
+            check_flags(e, node_flag::Initialized); check_field(e, layout::Shape, op.index);
             slot_value(e, layout::Keys, op.right);
         },
         CheckCall => {
@@ -298,7 +307,7 @@ fn read(e: Emitter&, op: Step) -> bool {
             slot_value(e, layout::Start, op.index);
         },
         Cell => {
-            node_address(e, node_kind::Binding); check_byte(e, layout::Initialized, 1);
+            node_address(e, node_kind::Binding); check_flags(e, node_flag::Initialized, node_flag::Initialized);
             inline_value(e, layout::Value);
         },
         Length => {
@@ -310,8 +319,8 @@ fn read(e: Emitter&, op: Step) -> bool {
         },
         Element, Indexed => {
             // Match dense_access. Other numeric reads may construct and intern a key.
-            node_address(e, node_kind::Array); check_byte(e, layout::Initialized, 0);
-            check_byte(e, layout::NonExtensible, 0); check_field(e, layout::Function, 0);
+            node_address(e, node_kind::Array); check_flags(e, node_flag::Initialized | node_flag::NonExtensible);
+            check_field(e, layout::Function, 0);
             check_byte(e, layout::Parent, link_tag(source::NodeLink.Empty));
             if op.action == Action.Indexed { indexed_element(e, op.right); }
             else {
@@ -326,7 +335,7 @@ fn read(e: Emitter&, op: Step) -> bool {
         },
         Field, Parent, DefaultParent, Absent => {
             node_address(e, node_kind::Object);
-            check_byte(e, layout::Initialized, 0); check_field(e, layout::Count, 0);
+            check_flags(e, node_flag::Initialized | node_flag::Indexed);
             check_field(e, layout::Shape, op.index);
             if op.action == Action.Absent {
                 check_byte(e, layout::Parent, link_tag(source::NodeLink.Null));
@@ -340,7 +349,9 @@ fn read(e: Emitter&, op: Step) -> bool {
                 if e.arm { arm64::emit(e.bytes, 0xaa0a0129); } else { e.bytes.append([0x4c, 0x09, 0xd0]); }
             } else if op.right == 0 { inline_value(e, layout::Value); }
             else if op.right == 1 { inline_value(e, layout::Namespace); }
-            else if op.right < 4096 { slot_value(e, layout::Keys, op.right - 2); }
+            else if op.right == 2 { inline_value(e, layout::Function); }
+            else if op.right == 3 { inline_value(e, layout::Start); }
+            else if op.right < 4096 { slot_value(e, layout::Keys, op.right - 4); }
             else { return false; }
         },
         _ => { return false; },

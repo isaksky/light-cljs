@@ -13,7 +13,7 @@ fn produce(base: const snapshot::Snapshot&, which: i64, c: artifact::Control&) -
     var code = source::Code {}; var heap = source::Heap { code: code }; var roots: snapshot::Binding[>..] = []; restored(base, code, heap, roots);
     var imports = artifact::Imports { base: base.header.checkpoint, session: heap.identity };
     let produced = snapshot_test::factory(heap, roots[which].value.num() as i64, roots[0].value); heap.producer_count += 1;
-    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, immutable: true, value: source::number(40 + which) });
+    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::Immutable, value: source::number(40 + which) });
     let closure = source::closure(heap, roots[4].value.num() as i64, [cell]);
     let x = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(1) }, 70));
     let y = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(1) }, 71));
@@ -155,14 +155,14 @@ thread_fn invalid(base: snapshot::Snapshot, a: artifact::Artifact) {
     // A rejection must not positively classify any earlier visited sibling.
     {
         var bad = copy(a); bad.definition = 99;
-        for &n in bad.nodes { if n.kind == node_kind::Binding { n.immutable = false; } }
+        for &n in bad.nodes { if n.kind == node_kind::Binding { n.set_flag(node_flag::Immutable, false); } }
         let before = state(heap, imports); var c = artifact::Control {}; artifact::import_graph(bad, base, heap, imports, c);
         assert(c.error == artifact::Error.Mutable && c.path.len == 3 && state(heap, imports) == before);
         var repaired = artifact::Control {}; artifact::import_graph(a, base, heap, imports, repaired); assert(repaired.error == artifact::Error.None);
         // The destination was already populated when the second rejection ran.
         reject_import(bad, base, heap, imports, artifact::Error.Mutable);
     }
-    let mutable = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, value: source::number(7) });
+    let mutable = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized, value: source::number(7) });
     let wrapped = source::allocate(heap, source::Node { kind: node_kind::Scalar, value: source::number(3) });
     let nested = source::form_collection(heap, node_kind::Vector, [wrapped, mutable]);
     let map = source::form_collection(heap, node_kind::Map, [source::number(1), nested]);
@@ -181,7 +181,7 @@ thread_fn invalid(base: snapshot::Snapshot, a: artifact::Artifact) {
         let definitions = imports.definitions.len; let before = state(heap, imports);
         var shaped = artifact::Control {}; let none = artifact::export_graph(heap, base, imports, owned, 34, 1, shaped);
         assert(shaped.error == artifact::Error.Mutable && shaped.path.len == 1 && none.nodes.len == 0 && imports.definitions.len == definitions && state(heap, imports) == before);
-        assert(source::delete_property(heap, owned, source::key_named(heap, "x")) && source::node(heap, owned.id()).initialized);
+        assert(source::delete_property(heap, owned, source::key_named(heap, "x")) && source::node(heap, owned.id()).initialized());
         var dictionary = artifact::Control {}; artifact::export_graph(heap, base, imports, owned, 35, 1, dictionary); assert(dictionary.error == artifact::Error.Mutable && imports.definitions.len == definitions);
     }
     // A bound function (light-cljs-852) always has own `length` and `name`,
@@ -317,7 +317,7 @@ thread_fn graphs(base: snapshot::Snapshot) {
     defer { heap_program::finish(); }
     var code = source::Code {}; var heap = source::Heap { code: code }; var roots: snapshot::Binding[>..] = []; restored(base, code, heap, roots);
     var imports = artifact::Imports { base: base.header.checkpoint, session: heap.identity };
-    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, immutable: true }); let closure = source::closure(heap, roots[4].value.num() as i64, [cell]); source::node_mut(heap, cell.id()).value = closure;
+    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::Immutable }); let closure = source::closure(heap, roots[4].value.num() as i64, [cell]); source::node_mut(heap, cell.id()).value = closure;
     var c = artifact::Control {}; let cycle = artifact::export_graph(heap, base, imports, closure, 40, 1, c); assert(c.error == artifact::Error.None && cycle.nodes.len == 2);
     var ic = artifact::Control {}; let relocated = artifact::import_graph(cycle, base, heap, imports, ic); assert(ic.error == artifact::Error.None);
     let result = snapshot_test::invoke(heap, relocated, []); assert(result.id() == relocated.id());
@@ -337,9 +337,9 @@ thread_fn overlapping_cycles(base: snapshot::Snapshot) {
     defer { heap_program::finish(); }
     var code = source::Code {}; var heap = source::Heap { code: code }; var roots: snapshot::Binding[>..] = []; restored(base, code, heap, roots);
     var imports = artifact::Imports { base: base.header.checkpoint, session: heap.identity };
-    let b = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, immutable: true });
-    let c = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, immutable: true });
-    let d = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, immutable: true, value: b });
+    let b = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::Immutable });
+    let c = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::Immutable });
+    let d = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::Immutable, value: b });
     let a = source::closure(heap, roots[4].value.num() as i64 + 1, [b, c]); source::node_mut(heap, b.id()).value = a; source::node_mut(heap, c.id()).value = d;
     // B's DFS frame finishes before C -> D -> B. All four nodes still
     // belong to the same callable SCC, including that completed sibling.

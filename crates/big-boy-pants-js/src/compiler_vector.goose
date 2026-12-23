@@ -73,7 +73,7 @@ fn vector_tail(job: Job&, value: Value) -> Value {
         data_slot(h, value, k.vectors.caller).is_hole() { return js_hole(); }
     let tail = data_slot(h, value, k.descriptors.tail);
     if !tail.is_object() || node(h, tail.id()).kind != node_kind::Array || node(h, tail.id()).length != count ||
-        node(h, tail.id()).initialized { return js_hole(); }
+        node(h, tail.id()).initialized() { return js_hole(); }
     return tail;
 }
 
@@ -224,7 +224,7 @@ fn append_vector(job: Job&, args: const Value[:]) -> Value {
     let shift = data_slot(h, v, p.shift); let root = data_slot(h, v, p.root);
     let tail = data_slot(h, v, k.descriptors.tail);
     if shift.is_hole() || root.is_hole() || !tail.is_object() || node(h, tail.id()).kind != node_kind::Array ||
-        node(h, tail.id()).initialized || node(h, tail.id()).length != (count & 31) || !clean_indices(h) ||
+        node(h, tail.id()).initialized() || node(h, tail.id()).length != (count & 31) || !clean_indices(h) ||
         lexical_entry(job, k.registry.array).found || field_value(h, h.global, k.fields.global_array) != object(array_constructor_row()) { return js_hole(); }
     let n = count & 31;
     if !nodes_fit(h, 2) || !values_fit(h, n + 5) { return js_hole(); }
@@ -350,7 +350,7 @@ fn push_tail(job: Job&, args: const Value[:]) -> Value {
     while shift > 0 {
         if !array.is_object() || !writable(job, array.id()) { return js_hole(); }
         let a .= node(h, array.id());
-        if a.kind != node_kind::Array || a.initialized || !a.proto().is_hole() || a.function != 0 || a.non_extensible ||
+        if a.kind != node_kind::Array || a.initialized() || !a.proto().is_hole() || a.function != 0 || a.non_extensible() ||
             data_slot(h, array, key) != args[4] { return js_hole(); }
         let index = ((count - 1) >> shift) & 31;
         if shift == 5 {
