@@ -34,7 +34,7 @@ fn map_cell_keys(h: Heap&, t: Value) -> MapCellKeys {
         if !p.found || p.index != i || p.attrs != attrs_data() || p.value.is_accessor() { return MapCellKeys {}; }
     }
     let storage = private_row(h, witness);
-    let identity = if storage >= 0 && node(h, storage).key_count() == 1 { dict_at(h, storage, 0).key } else { node(h, witness.id()).metadata() };
+    let identity = if storage >= 0 && node(h, storage).key_count() == 1 { dict_at(h, storage, 0).key } else { node(h, witness.id()).metadata(h.extras) };
     return MapCellKeys {
         ctor:     binding(h, t, "HashMapCell"), proto: prototype(h, example.id()),
         brand:    binding(h, t, "hashMapBrand"), parent: binding(h, t, "hashBrandParent"), instance: binding(h, t, "hashBrandProto"),
@@ -145,7 +145,7 @@ fn copied_level(h: Heap&, p: const TrieLevel&, shape: u32, edit: Value, item: Va
 fn ordinary_routing_slots(h: Heap&, a: Value) -> bool {
     if !a.is_object() { return false; }
     let n .= node(h, a.id()); let k .= h.intrinsic_keys;
-    return n.kind == node_kind::Array && !n.initialized() && n.proto().is_hole() && n.length <= 32 &&
+    return n.kind == node_kind::Array && !n.initialized() && n.implicit_parent() && n.length <= 32 &&
         data_slot(h, a, k.registry.ctor) == object(array_constructor_row()) &&
         builtin_slot(h, data_slot(h, a, k.imports.slice), Builtin.ArrayPrototypeSlice);
 }
@@ -162,7 +162,7 @@ fn descend(h: Heap&, walk: TrieWalk[..7]&, current: Value) -> bool {
     let kind = slot_value(h, current.id(), 0); let slots = slot_value(h, current.id(), 1);
     if !kind.is_string() || !(same_text(h, kind, k.trie.bitmap) || same_text(h, kind, k.trie.array)) || !slots.is_object() { return false; }
     let a .= node(h, slots.id());
-    if a.kind != node_kind::Array || a.initialized() || a.length > 32 || !a.proto().is_hole() ||
+    if a.kind != node_kind::Array || a.initialized() || a.length > 32 || !a.implicit_parent() ||
         a.function & array_flag::Attributed != 0 || find_own(h, slots.id(), symbol_value(well_known::Iterator)).found { return false; }
     walk.push(TrieWalk { slots: slots, length: a.length });
     return true;
@@ -321,7 +321,7 @@ fn edit_integer_map(job: Job&, args: const Value[:]) -> Value {
         let slots = data_slot(h, current, k.slots);
         if !slots.is_object() { return js_hole(); }
         let a .= node(h, slots.id());
-        if a.kind != node_kind::Array || a.initialized() || !a.proto().is_hole() || a.length > 32 { return js_hole(); }
+        if a.kind != node_kind::Array || a.initialized() || !a.implicit_parent() || a.length > 32 { return js_hole(); }
         let index = (bits >> (depth * 5)) & 31;
         let old = dense_slot(h, slots, index);
         if !old.is_hole() { current = old; continue; }

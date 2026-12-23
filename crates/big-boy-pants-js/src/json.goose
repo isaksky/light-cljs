@@ -256,7 +256,7 @@ fn start_json(job: Job&, b: Builtin, args: const Value[:], base: i64) {
         job.frames[at].pc = json_pc::FilterLength;
         job.frames[at].input = replacer;
         job.frames[at].callee = new_array(h, []);
-        job.frames[at].output = allocate(h, Node { kind: node_kind::Object, parent_link: NodeLink.Null });
+        job.frames[at].output = allocate(h, Node { kind: node_kind::Object }.with_parent(NodeLink.Null));
         if h.fault == Fault.None { json_get(job, replacer, key_named(h, "length")); }
     } else { json_space_value(job, at); }
 }

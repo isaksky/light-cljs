@@ -31,7 +31,7 @@ fn state(a: source::Job&) -> State {
     return State {
         thrown:     a.thrown, status: a.status, steps: a.steps, claimed: a.claimed, fault: a.fault, fault_pc: a.fault_pc, fault_function: a.fault_function,
         registered: a.registered, live_jobs: a.heap.live_jobs, result: source::plain_rows([a.result]), frames: source::plain_rows(a.frames), locals: source::plain_rows(a.locals), operands: source::plain_rows(a.operands), writes: source::plain_rows(a.writes),
-        nodes:      source::plain_rows(a.heap.nodes), values: source::plain_rows(a.heap.values), properties: source::plain_rows(a.heap.properties), units: copy(a.heap.units), latin1: copy(a.heap.latin1), identity: a.heap.identity, work: a.heap.work, heap_fault: a.heap.fault,
+        nodes:      source::plain_nodes(a.heap.nodes, a.heap.extras), values: source::plain_rows(a.heap.values), properties: source::plain_rows(a.heap.properties), units: copy(a.heap.units), latin1: copy(a.heap.latin1), identity: a.heap.identity, work: a.heap.work, heap_fault: a.heap.fault,
         shapes:     source::plain_rows(a.heap.shapes), accessors: source::plain_rows(a.heap.accessors), keys: str(bytes_of(a.heap.keys)),
         conts:      source::plain_rows(a.heap.conts), queue: source::plain_rows(a.queue[a.queue_head..]), draining: a.draining, entry: source::plain_rows([a.entry]), handlers: handler_rows(a.handlers),
         lexicals:   source::plain_rows([a.lexicals]), templates: str(bytes_of(a.templates)), random: a.heap.random,
@@ -802,20 +802,20 @@ thread_fn inline_slots() {
     let o = source::allocate(heap, source::Node { kind: node_kind::Object }); let rows = heap.properties.len; let slots = heap.values.len;
     let a = source::text(heap, "a"); let b = source::text(heap, "b"); let c = source::text(heap, "c");
     assert(source::put(heap, o, a, source::number(1)) && source::put(heap, o, b, source::number(2)));
-    assert(heap.properties.len == rows && heap.values.len == slots && source::node(heap, o.id()).key_count() == 2 && source::node(heap, o.id()).key_capacity() == 0);
+    assert(heap.properties.len == rows && heap.values.len == slots && source::node(heap, o.id()).key_count() == 2 && source::node(heap, o.id()).key_capacity(heap.extras) == 0);
     // Overwriting an inline value allocates nothing.
     let shapes = heap.shapes.len;
     assert(source::put(heap, o, a, source::number(10)) && heap.properties.len == rows && heap.shapes.len == shapes);
     assert(source::put(heap, o, c, source::number(3)));
     let n = source::node(heap, o.id());
-    assert(n.key_count() == 3 && n.key_capacity() == 0 && heap.properties.len == rows && heap.values.len == slots && source::overflow(n) == 0 && source::shape_row(heap, n.shape_id()).count == 3);
+    assert(n.key_count() == 3 && n.key_capacity(heap.extras) == 0 && heap.properties.len == rows && heap.values.len == slots && source::overflow(n) == 0 && source::shape_row(heap, n.shape_id()).count == 3);
     for k, i in [a, b, c] { let v, found = source::own_property(heap, o, k); assert(found && v.num() == [10.0, 2.0, 3.0][i]); }
     let none, missing = source::own_property(heap, o, source::text(heap, "d")); assert(!missing && none.is_undefined());
     // A sparse write turns an array into a dictionary array of records;
     // cutting its length clears the cut-off record.
     let array = source::allocate(heap, source::Node { kind: node_kind::Array }); let before = heap.properties.len;
     assert(source::set_element(heap, array, 0, source::number(5)) && source::set_element(heap, array, 5000, source::number(6)));
-    let d = source::node(heap, array.id()); assert(d.initialized() && d.key_count() == 2 && d.key_capacity() == 4 && heap.properties.len == before + 4);
+    let d = source::node(heap, array.id()); assert(d.initialized() && d.key_count() == 2 && d.key_capacity(heap.extras) == 4 && heap.properties.len == before + 4);
     assert(source::put(heap, array, source::text(heap, "length"), source::number(1)));
     let cut = source::node(heap, array.id()); assert(cut.key_count() == 1 && cut.length == 1 && source::dict_at(heap, array.id(), 1).key.is_undefined());
     let kept, present = source::own_element(heap, array, 0); assert(present && kept.num() == 5);
@@ -1544,7 +1544,7 @@ thread_fn push_receiver(bytes: u8[], receiver: i64, boundary: i64, n: i64) {
     var job = source::Job { heap: heap };
     if boundary == 0 { job.protected_nodes = end; } else if boundary == 1 { job.owned_nodes = end; } else if boundary == 2 { job.foreign.push(start as u32); job.foreign.push(end as u32); }
     assert(source::start(job, entry, [o, source::number(n)]));
-    let nodes = source::plain_rows(heap.nodes); let values = source::plain_rows(heap.values); let properties = source::plain_rows(heap.properties);
+    let nodes = source::plain_nodes(heap.nodes, heap.extras); let values = source::plain_rows(heap.values); let properties = source::plain_rows(heap.properties);
     let outcome = source::run(job, -1);
     if boundary == 3 {
         assert(outcome == tiny::Outcome.Complete && job.result.num() == length + n);
@@ -1554,7 +1554,7 @@ thread_fn push_receiver(bytes: u8[], receiver: i64, boundary: i64, n: i64) {
     }
     // The refusal is push's (its native frame, function -1), not a read's.
     assert(outcome == tiny::Outcome.Failed && job.fault == source::Fault.NativeBoundary && job.fault_function == -1);
-    assert(source::plain_rows(heap.nodes) == nodes && source::plain_rows(heap.values) == values && source::plain_rows(heap.properties) == properties);
+    assert(source::plain_nodes(heap.nodes, heap.extras) == nodes && source::plain_rows(heap.values) == values && source::plain_rows(heap.properties) == properties);
 }
 // The built-in array iterators over a source the job did not allocate
 // (builtin-iterator-receiver.js, light-cljs-844, decision 3): a dense array
@@ -1575,10 +1575,10 @@ thread_fn iterator_source(bytes: u8[], shape: i64, boundary: i64) {
     var job = source::Job { heap: heap };
     if boundary == 0 { job.protected_nodes = end; } else if boundary == 1 { job.owned_nodes = end; } else if boundary == 2 { job.foreign.push(start as u32); job.foreign.push(end as u32); }
     assert(source::start(job, entry, [o]));
-    let nodes = source::plain_rows(heap.nodes[..end]); let values = source::plain_rows(heap.values); let properties = source::plain_rows(heap.properties);
+    let nodes = source::plain_nodes(heap.nodes[..end], heap.extras); let values = source::plain_rows(heap.values); let properties = source::plain_rows(heap.properties);
     assert(source::run(job, -1) == tiny::Outcome.Complete);
     assert(source::key_is(heap, job.result, if shape == 0 { "120112" } else { "1201" }));
-    assert(source::plain_rows(heap.nodes[..end]) == nodes && source::plain_rows(heap.values)[..values.len] == values[..] && source::plain_rows(heap.properties)[..properties.len] == properties[..]);
+    assert(source::plain_nodes(heap.nodes[..end], heap.extras) == nodes && source::plain_rows(heap.values)[..values.len] == values[..] && source::plain_rows(heap.properties)[..properties.len] == properties[..]);
 }
 // Array.prototype.join's pieces (light-cljs-842): long Latin-1 and UTF-16
 // elements and separators, a null element. The uncut join gives the
@@ -2356,7 +2356,7 @@ thread_fn realm_model(bytes: u8[]) {
     defer { heap_program::finish(); }
     var code = source::Code {}; decode(code, bytes);
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
-    assert(heap.nodes.len == source::realm_nodes() && source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method));
+    assert(heap.nodes.len == source::realm_nodes() && source::realm_valid(heap.nodes, heap.extras, heap.values, heap.accessors, heap.global, heap.call_method));
     // Symbol's pending names are its own, not its neighbour's (light-cljs-806).
     let object_fn = source::get(heap, source::object(source::global_row()), source::text(heap, "Object"));
     let symbol_fn = source::get(heap, source::object(source::global_row()), source::text(heap, "Symbol"));
@@ -2398,7 +2398,7 @@ thread_fn realm_model(bytes: u8[]) {
     // A String object's `length` and indices are exotic own properties: read
     // from its string, listed first, refused to writes, definitions that
     // change them and deletes; its other keys are ordinary.
-    let s = source::allocate(heap, source::Node { kind: node_kind::Wrapper, parent_link: source::object_link(source::wrapper_prototype_row(1)), value: source::text(heap, "ab") });
+    let s = source::allocate(heap, source::Node { kind: node_kind::Wrapper, value: source::text(heap, "ab") }.with_parent(source::object_link(source::wrapper_prototype_row(1))));
     let length = source::own_entry(heap, s, key(heap, "length")); let second = source::own_entry(heap, s, key(heap, "1"));
     assert(length.found && length.attrs == 0 && length.value.num() == 2 && second.found && second.attrs == source::attr_enumerable() && source::key_is(heap, second.value, "b"));
     assert(!source::own_entry(heap, s, key(heap, "2")).found && source::has_property(heap, s, key(heap, "0")) && heap.fault == source::Fault.None);
@@ -2549,7 +2549,7 @@ thread_fn property_model() {
     assert(source::put(heap, c1, source::text(heap, "deep"), source::number(1)) && source::put(heap, c1, source::text(heap, "s"), source::number(1)) && source::put(heap, c2, source::text(heap, "s"), source::number(2)));
     assert(source::get(heap, c3, source::text(heap, "deep")).num() == 1 && source::get(heap, c3, source::text(heap, "s")).num() == 2 && source::has_property(heap, c3, key(heap, "deep")));
     assert(source::get(heap, c3, source::text(heap, "nothing")).is_undefined() && heap.fault == source::Fault.None);
-    assert(!source::set_prototype(heap, c1.id(), c3) && source::node(heap, c1.id()).proto().is_hole());
+    assert(!source::set_prototype(heap, c1.id(), c3) && source::node(heap, c1.id()).implicit_parent());
     // The chain ends at the realm's Object.prototype (light-cljs-788): its
     // built-in toString is found, and a name it defines but this VM does not
     // implement (a pending property) fails by name; under a null prototype
@@ -2617,7 +2617,7 @@ thread_fn named_model() {
     // Its names are JavaScript's to change: the realm stays valid after a
     // delete and an addition (snapshot validation).
     assert(source::delete_property(heap, unscopables, key(heap, "values")) && source::put(heap, unscopables, source::text(heap, "extra"), source::number(1)) && heap.fault == source::Fault.None);
-    assert(source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method));
+    assert(source::realm_valid(heap.nodes, heap.extras, heap.values, heap.accessors, heap.global, heap.call_method));
     assert(source::get(heap, b, source::symbol_value(well_known::Iterator)) == source::get(heap, b, source::text(heap, "values")) && heap.fault == source::Fault.None);
     assert(source::get(heap, b, source::text(heap, "other")).is_undefined() && heap.fault == source::Fault.None);
     // A closure (light-cljs-806): `length` and `name` come from its code row
@@ -2722,7 +2722,7 @@ thread_fn element_runs() {
     // A key list keeps string keys (or every key) as records.
     var keys: source::OwnKey[>..] = []; assert(source::own_property_keys(heap, o, keys));
     let list = source::key_list(heap, o, keys, false); let l = source::node(heap, list.id());
-    assert(l.kind == node_kind::KeyList && l.key_count() == 6 && l.key_capacity() >= 6 && l.start == 0 && l.length == 0 && source::dict_at(heap, list.id(), 0).attrs == source::attrs_accessor());
+    assert(l.kind == node_kind::KeyList && l.key_count() == 6 && l.key_capacity(heap.extras) >= 6 && l.start == 0 && l.length == 0 && source::dict_at(heap, list.id(), 0).attrs == source::attrs_accessor());
     assert(heap.fault == source::Fault.None);
 }
 // ForInNext against attributes (light-cljs-804): a non-enumerable own `x`
@@ -2950,10 +2950,10 @@ thread_fn array_length_cut(cut: i64) {
         var h = source::Heap { code: code }; assert(source::initialize(h));
         let a = source::allocate(h, source::Node { kind: node_kind::Array }); let k = source::text(h, "length");
         for i in 4 { assert(source::put(h, a, source::key(h, source::number(i)), source::number(i))); }
-        let nodes = copy(h.nodes); let properties = copy(h.properties); let values = copy(h.values);
+        let nodes = copy(h.nodes); let extras = copy(h.extras); let properties = copy(h.properties); let values = copy(h.values);
         h.limits.work = h.work + cut;
         let ok = source::put(h, a, k, source::number(2));
-        if !ok { assert(h.fault == source::Fault.WorkLimit && source::plain_rows(h.nodes) == source::plain_rows(nodes) && source::plain_rows(h.properties) == source::plain_rows(properties) && source::plain_rows(h.values) == source::plain_rows(values)); }
+        if !ok { assert(h.fault == source::Fault.WorkLimit && source::plain_nodes(h.nodes, h.extras) == source::plain_nodes(nodes, extras) && source::plain_rows(h.properties) == source::plain_rows(properties) && source::plain_rows(h.values) == source::plain_rows(values)); }
         else { assert(h.nodes[a.id()].length == 2); }
     }
 }
@@ -3031,7 +3031,7 @@ thread_fn failed_job_isolation(bytes: u8[]) {
     assert(bad.fault == source::Fault.StaleID && !bad.claimed);
     // So does one through a callable proxy (light-cljs-891), before any
     // argument array is made.
-    let p = source::allocate(heap, source::Node { kind: node_kind::Proxy, parent_link: source::NodeLink.Null, value: entry, namespace_value: entry });
+    let p = source::allocate(heap, source::Node { kind: node_kind::Proxy, value: entry, namespace_value: entry }.with_parent(source::NodeLink.Null));
     let rows = heap.nodes.len;
     var proxied = source::Job { heap: heap };
     assert(!source::start(proxied, p, [source::object(heap.nodes.len + 1)]));

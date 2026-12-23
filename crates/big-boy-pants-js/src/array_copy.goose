@@ -593,7 +593,7 @@ fn plain_slice(job: Job&, receiver: Value, args: const Value[:]) -> Value {
         job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + 64 >= h.limits.stack { return js_hole(); }
     let id = receiver.id();
     let source .= node(h, id);
-    if source.kind != node_kind::Array || source.initialized() || !source.proto().is_hole() || !clean_indices(h) { return js_hole(); }
+    if source.kind != node_kind::Array || source.initialized() || !source.implicit_parent() || !clean_indices(h) { return js_hole(); }
     let from = arg(args, 0); let to = arg(args, 1);
     if (!from.is_number() && !from.is_undefined()) || (!to.is_number() && !to.is_undefined()) { return js_hole(); }
     let len: i64 = source.length;

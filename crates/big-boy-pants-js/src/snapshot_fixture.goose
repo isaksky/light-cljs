@@ -102,7 +102,7 @@ fn verify(heap: source::Heap&, bindings: const snapshot::Binding[:], n: i64) -> 
     assert(x.id() == source::form_nth(heap, form, 2).id() && x.id() != y.id() && source::form_equal(heap, x, y));
     assert(source::node(heap, x.id()).form_origin() == 10 && heap.locations[source::node(heap, y.id()).site_row()].start == 4 && heap.source_bytes[..] == "one two");
     let text = source::form_value(heap, source::form_nth(heap, form, 3)); assert(source::utf16(heap, text) == [0xD83D as u16, 0xDE00, 0xD800]);
-    let named = source::node(heap, source::form_nth(heap, form, 4).id()); assert(named.kind == node_kind::Symbol && source::node(heap, named.metadata().id()).kind == node_kind::Map);
+    let named = source::node(heap, source::form_nth(heap, form, 4).id()); assert(named.kind == node_kind::Symbol && source::node(heap, named.metadata(heap.extras).id()).kind == node_kind::Map);
     assert(source::utf16(heap, named.namespace_value) == ['n' as u16, 's']);
     assert(source::utf16(heap, named.value)[0] == 'x');
     let first = source::node(heap, bindings[8].value.id()); let second = source::node(heap, bindings[9].value.id());

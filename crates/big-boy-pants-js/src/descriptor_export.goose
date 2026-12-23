@@ -156,7 +156,7 @@ fn plan_indexed(h: Heap&, view: Value, depth: i64, plan: ExportPlan&) -> bool {
 fn export_object(h: Heap&, v: Value) -> bool {
     if !v.is_object() || node(h, v.id()).kind != node_kind::Object { return false; }
     let brand = h.intrinsic_keys.brand_id;
-    if node(h, v.id()).metadata() == brand { return true; }
+    if node(h, v.id()).metadata(h.extras) == brand { return true; }
     // Singleton values such as the empty list are already stamped in the
     // boot image. Their private names live in a private-field dictionary.
     let at, _ = private_find(h, v, brand);
@@ -293,7 +293,7 @@ fn emit_descriptors(h: Heap&, plan: ExportPlan&, unseen: Value, roots: const i64
 fn plan_pairs(h: Heap&, plan: ExportPlan&, entries: Value) -> bool {
     let k .= h.intrinsic_keys;
     let n .= node(h, entries.id());
-    if n.kind != node_kind::Array || n.initialized() || !n.proto().is_hole() || n.length == 0 ||
+    if n.kind != node_kind::Array || n.initialized() || !n.implicit_parent() || n.length == 0 ||
         n.length > n.count || n.length > 4096 ||
         find_own(h, entries.id(), symbol_value(well_known::Iterator)).found || !plain_spread(h, true) { return false; }
     // The synthetic first row carries no visit cost. Each key, value,

@@ -1258,7 +1258,7 @@ fn pending_detail(job: Job&) {
 // other runtime kinds have none, and so does every node of a heap built
 // without initialize (hand-made test heaps, whose global is not set).
 fn prototype(heap: const Heap&, o: i64) -> Value {
-    let p = node(heap, o).proto();
+    let p = node(heap, o).proto(heap.extras);
     if !p.is_hole() { return p; }
     return kind_prototype(heap, o);
 }
@@ -1298,11 +1298,13 @@ fn error_prototype(heap: const Heap&, o: i64) -> bool {
 // REALM_FUNCTIONS entry, the pending pair at accessor row 0, the global at
 // row 0 and Function.prototype.call as the call method. Their properties are
 // validated with every other row's.
-fn realm_valid(nodes: const Node[:], values: const Value[:], accessors: const Pair[:], global: Value, call: Value) -> bool {
+fn realm_valid(nodes: const Node[:], extras: const NodeExtra[:], values: const Value[:], accessors: const Pair[:], global: Value, call: Value) -> bool {
     if nodes.len < realm_nodes() || accessors.len <= proto_pair() || !accessors[0].get.is_undefined() || !accessors[0].set.is_undefined() || !global.is_object() || global.id() != global_row() { return false; }
+    // The fixed realm is inspected before the polled walk of all rows.
+    for i in realm_nodes() { if !valid_storage(nodes[i], extras, i) { return false; } }
     let kinds: i64[] = [node_kind::Object, node_kind::Object, node_kind::Builtin, node_kind::Array];
     for k, o in kinds { if nodes[o].kind != k { return false; } }
-    if !nodes[object_prototype_row()].proto().is_null() || nodes[function_prototype_row()].function != code(Builtin.FunctionPrototype) { return false; }
+    if !nodes[object_prototype_row()].proto(extras).is_null() || nodes[function_prototype_row()].function != code(Builtin.FunctionPrototype) { return false; }
     for t in ERROR_NAMES.len {
         if nodes[error_prototype_row(t)].kind != node_kind::Object || nodes[error_constructor_row(t)].kind != node_kind::Builtin || nodes[error_constructor_row(t)].function != code(ERROR_BUILTINS[t]) { return false; }
     }
@@ -1311,62 +1313,62 @@ fn realm_valid(nodes: const Node[:], values: const Value[:], accessors: const Pa
     // The wrapper prototypes hold a primitive of their type.
     for b, t in WRAPPER_BUILTINS {
         let p .= nodes[wrapper_prototype_row(t)]; let c .= nodes[wrapper_constructor_row(t)];
-        if p.kind != node_kind::Wrapper || wrapper_type(p.value) != t || !p.proto().is_object() || p.proto().id() != object_prototype_row() || c.kind != node_kind::Builtin || c.function != code(b) { return false; }
+        if p.kind != node_kind::Wrapper || wrapper_type(p.value) != t || !p.proto(extras).is_object() || p.proto(extras).id() != object_prototype_row() || c.kind != node_kind::Builtin || c.function != code(b) { return false; }
     }
     // The iterator prototypes inherit %IteratorPrototype%.
     let iterator_prototypes: i64[] = [array_iterator_prototype_row(), string_iterator_prototype_row(), map_iterator_prototype_row(), set_iterator_prototype_row(), regexp_string_iterator_prototype_row()];
-    for o in iterator_prototypes { if nodes[o].kind != node_kind::Object || !nodes[o].proto().is_object() || nodes[o].proto().id() != iterator_prototype_row() { return false; } }
+    for o in iterator_prototypes { if nodes[o].kind != node_kind::Object || !nodes[o].proto(extras).is_object() || nodes[o].proto(extras).id() != iterator_prototype_row() { return false; } }
     // Symbol.prototype is an ordinary object (light-cljs-885).
-    if nodes[bigint_prototype_row()].kind != node_kind::Object || nodes[bigint_prototype_row()].proto() != object(object_prototype_row()) { return false; }
-    if nodes[symbol_prototype_row()].kind != node_kind::Object || !nodes[symbol_prototype_row()].proto().is_object() || nodes[symbol_prototype_row()].proto().id() != object_prototype_row() { return false; }
+    if nodes[bigint_prototype_row()].kind != node_kind::Object || nodes[bigint_prototype_row()].proto(extras) != object(object_prototype_row()) { return false; }
+    if nodes[symbol_prototype_row()].kind != node_kind::Object || !nodes[symbol_prototype_row()].proto(extras).is_object() || nodes[symbol_prototype_row()].proto(extras).id() != object_prototype_row() { return false; }
     // Reflect (light-cljs-851) and Math (light-cljs-901) are ordinary objects.
-    for o in [reflect_row(), math_row(), json_row()] { if nodes[o].kind != node_kind::Object || !nodes[o].proto().is_object() || nodes[o].proto().id() != object_prototype_row() { return false; } }
+    for o in [reflect_row(), math_row(), json_row()] { if nodes[o].kind != node_kind::Object || !nodes[o].proto(extras).is_object() || nodes[o].proto(extras).id() != object_prototype_row() { return false; } }
     // RegExp.prototype (light-cljs-932) is an ordinary object; the RegExp
     // template is shape-mode with `lastIndex` 0 alone, no elements and no
     // prototype, since every RegExp takes its shape (new_regexp).
     let rp .= nodes[regexp_prototype_row()]; let rt .= nodes[regexp_template_row()];
-    if rp.kind != node_kind::Object || !rp.proto().is_object() || rp.proto().id() != object_prototype_row() || rt.kind != node_kind::Object || rt.initialized() || rt.shape_id() == 0 || rt.key_count() != 1 || rt.count != 0 || !rt.proto().is_null() || !same_bits(rt.value, number(0)) { return false; }
+    if rp.kind != node_kind::Object || !rp.proto(extras).is_object() || rp.proto(extras).id() != object_prototype_row() || rt.kind != node_kind::Object || rt.initialized() || rt.shape_id() == 0 || rt.key_count() != 1 || rt.count != 0 || !rt.proto(extras).is_null() || !same_bits(rt.value, number(0)) { return false; }
     // %Map.prototype% and %Set.prototype% (light-cljs-943), and
     // %WeakMap.prototype% and %WeakSet.prototype% (light-cljs-945), and
     // %Date.prototype% (light-cljs-940), are ordinary objects.
-    for o in [map_prototype_row(), set_prototype_row(), weak_map_prototype_row(), weak_set_prototype_row(), date_prototype_row()] { if nodes[o].kind != node_kind::Object || !nodes[o].proto().is_object() || nodes[o].proto().id() != object_prototype_row() { return false; } }
+    for o in [map_prototype_row(), set_prototype_row(), weak_map_prototype_row(), weak_set_prototype_row(), date_prototype_row()] { if nodes[o].kind != node_kind::Object || !nodes[o].proto(extras).is_object() || nodes[o].proto(extras).id() != object_prototype_row() { return false; } }
     for i in (view_prototype_row(element_type::Count) - buffer_prototype_row()) {
         let o = buffer_prototype_row() + i;
         let p = if o <= view_prototype_row(element_type::Data) { object_prototype_row() } else { typed_prototype_row() };
-        if nodes[o].kind != node_kind::Object || !nodes[o].proto().is_object() || nodes[o].proto().id() != p { return false; }
+        if nodes[o].kind != node_kind::Object || !nodes[o].proto(extras).is_object() || nodes[o].proto(extras).id() != p { return false; }
     }
     // The arguments templates (light-cljs-854): shape-mode, three properties,
     // no elements, `length` 0 and @@iterator %Array.prototype.values%.
     for mapped in [false, true] {
         let t .= nodes[arguments_template_row(mapped)];
-        if t.kind != node_kind::Arguments || t.initialized() || t.shape_id() == 0 || t.key_count() != 3 || t.count != 0 || !t.proto().is_hole() || !same_bits(t.value, number(0)) || t.key_capacity() < 2 || t.keys + 2 > values.len || !values[t.keys].is_object() || values[t.keys].id() != realm_function_row(Builtin.ArrayPrototypeValues) { return false; }
+        if t.kind != node_kind::Arguments || t.initialized() || t.shape_id() == 0 || t.key_count() != 3 || t.count != 0 || !t.implicit_parent() || !same_bits(t.value, number(0)) || t.key_capacity(extras) < 2 || t.keys + 2 > values.len || !values[t.keys].is_object() || values[t.keys].id() != realm_function_row(Builtin.ArrayPrototypeValues) { return false; }
     }
     // Array.prototype[@@unscopables] (light-cljs-855): an ordinary object.
     // Its prototype and properties are JavaScript's to change (an unprotected
     // job may delete or add names), so only its kind is layout.
     if nodes[array_unscopables_row()].kind != node_kind::Object { return false; }
     if nodes[async_iterator_row()].kind != node_kind::Object ||
-        nodes[async_iterator_row()].proto() != object(object_prototype_row()) ||
+        nodes[async_iterator_row()].proto(extras) != object(object_prototype_row()) ||
         nodes[async_generator_row()].kind != node_kind::Object ||
-        nodes[async_generator_row()].proto() != object(async_iterator_row()) { return false; }
+        nodes[async_generator_row()].proto(extras) != object(async_iterator_row()) { return false; }
     // %GeneratorFunction.prototype% and its siblings (light-cljs-857).
-    for k in FUNCTION_KIND_TAGS.len { let n .= nodes[function_kind_prototype_row(k)]; if n.kind != node_kind::Object || !n.proto().is_object() || n.proto().id() != function_prototype_row() { return false; } }
+    for k in FUNCTION_KIND_TAGS.len { let n .= nodes[function_kind_prototype_row(k)]; if n.kind != node_kind::Object || !n.proto(extras).is_object() || n.proto(extras).id() != function_prototype_row() { return false; } }
     for m, j in REALM_FUNCTIONS { let o = fixed_rows() + j; if nodes[o].kind != node_kind::Builtin || !builtin_code_is(nodes[o].function, m.which) || m.which == Builtin.FunctionPrototypeCall && (!call.is_object() || call.id() != o) { return false; } }
     // Object.prototype's `__proto__` pair (light-cljs-883) holds its getter and setter.
     let pp .= accessors[proto_pair()]; let getter = realm_function_row(Builtin.ObjectPrototypeProtoGetter); let setter = realm_function_row(Builtin.ObjectPrototypeProtoSetter);
     if !pp.get.is_object() || pp.get.id() != getter || !pp.set.is_object() || pp.set.id() != setter { return false; }
     // ExceptionInfo.prototype (light-cljs-872) and the ExceptionInfo function (light-cljs-875).
     let e .= nodes[exception_info_prototype_row()];
-    if e.kind != node_kind::Object || !e.proto().is_object() || e.proto().id() != error_prototype_row(0) { return false; }
+    if e.kind != node_kind::Object || !e.proto(extras).is_object() || e.proto(extras).id() != error_prototype_row(0) { return false; }
     let f .= nodes[exception_info_constructor_row()];
-    if f.kind != node_kind::Builtin || f.function != code(Builtin.ExceptionInfo) || !f.proto().is_hole() { return false; }
+    if f.kind != node_kind::Builtin || f.function != code(Builtin.ExceptionInfo) || !f.implicit_parent() { return false; }
     let t .= nodes[exception_info_to_string_row()];
-    if t.kind != node_kind::Builtin || t.function != code(Builtin.ExceptionInfoPrototypeToString) || !t.proto().is_hole() { return false; }
+    if t.kind != node_kind::Builtin || t.function != code(Builtin.ExceptionInfoPrototypeToString) || !t.implicit_parent() { return false; }
     // The empty collection literals (light-cljs-878): no values, metadata,
     // properties or provenance, insertion-ordered.
     for k in node_kind::List..(node_kind::Set + 1) {
         let n .= nodes[empty_form_row(k)];
-        if n.kind != k || n.count != 0 || n.length != map_order::Insertion || !n.metadata().is_undefined() || n.key_count() != 0 || n.key_capacity() != 0 || n.shape_id() != 0 || n.initialized() || n.form_origin() != -1 || n.site_row() != no_row() { return false; }
+        if n.kind != k || n.count != 0 || n.length != map_order::Insertion || !n.metadata(extras).is_undefined() || n.key_count() != 0 || n.key_capacity(extras) != 0 || n.shape_id() != 0 || n.initialized() || n.form_origin() != -1 || n.site_row() != no_row() { return false; }
     }
     return true;
 }
@@ -1382,39 +1384,39 @@ fn build_realm(heap: Heap&) -> bool {
     if heap.fault != Fault.None { return false; }
     var rows: Node[>..] = [];
     rows.push(Node { kind: node_kind::Object });
-    rows.push(Node { kind: node_kind::Object, parent_link: NodeLink.Null });
-    rows.push(Node { kind: node_kind::Builtin, parent_link: object_link(object_prototype_row()), function: code(Builtin.FunctionPrototype) });
-    rows.push(Node { kind: node_kind::Array, parent_link: object_link(object_prototype_row()) });
-    for t in ERROR_NAMES.len { rows.push(Node { kind: node_kind::Object, parent_link: object_link(if t == 0 { object_prototype_row() } else { error_prototype_row(0) }) }); }
+    rows.push(Node { kind: node_kind::Object }.with_parent(NodeLink.Null));
+    rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.FunctionPrototype) }.with_parent(object_link(object_prototype_row())));
+    rows.push(Node { kind: node_kind::Array }.with_parent(object_link(object_prototype_row())));
+    for t in ERROR_NAMES.len { rows.push(Node { kind: node_kind::Object }.with_parent(object_link(if t == 0 { object_prototype_row() } else { error_prototype_row(0) }))); }
     rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.Object) }); rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.Function) }); rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.Array) });
-    for b, t in ERROR_BUILTINS { rows.push(if t == 0 { Node { kind: node_kind::Builtin, function: code(b) } } else { Node { kind: node_kind::Builtin, parent_link: object_link(error_constructor_row(0)), function: code(b) } }); }
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) }); rows.push(Node { kind: node_kind::Object, parent_link: object_link(iterator_prototype_row()) }); rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
+    for b, t in ERROR_BUILTINS { rows.push(if t == 0 { Node { kind: node_kind::Builtin, function: code(b) } } else { Node { kind: node_kind::Builtin, function: code(b) }.with_parent(object_link(error_constructor_row(0))) }); }
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row()))); rows.push(Node { kind: node_kind::Object }.with_parent(object_link(iterator_prototype_row()))); rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
     let wrapped: Value[3] = [number(0), empty, boolean(false)];
-    for v in wrapped { rows.push(Node { kind: node_kind::Wrapper, parent_link: object_link(object_prototype_row()), value: v }); }
+    for v in wrapped { rows.push(Node { kind: node_kind::Wrapper, value: v }.with_parent(object_link(object_prototype_row()))); }
     for b in WRAPPER_BUILTINS { rows.push(Node { kind: node_kind::Builtin, function: code(b) }); }
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(iterator_prototype_row()) }); rows.push(Node { kind: node_kind::Object, parent_link: object_link(iterator_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(iterator_prototype_row()))); rows.push(Node { kind: node_kind::Object }.with_parent(object_link(iterator_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
     rows.push(Node { kind: node_kind::Arguments }); rows.push(Node { kind: node_kind::Arguments });
-    rows.push(Node { kind: node_kind::Object, parent_link: NodeLink.Null });
-    for k in FUNCTION_KIND_TAGS.len { rows.push(Node { kind: node_kind::Object, parent_link: object_link(function_prototype_row()) }); }
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) }); rows.push(Node { kind: node_kind::Object, parent_link: NodeLink.Null });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) }); rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(iterator_prototype_row()) }); rows.push(Node { kind: node_kind::Object, parent_link: object_link(iterator_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) }); rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(iterator_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
-    for t in element_type::Count { rows.push(Node { kind: node_kind::Object, parent_link: object_link(if t == element_type::Data { object_prototype_row() } else { typed_prototype_row() }) }); }
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(async_iterator_row()) });
+    rows.push(Node { kind: node_kind::Object }.with_parent(NodeLink.Null));
+    for k in FUNCTION_KIND_TAGS.len { rows.push(Node { kind: node_kind::Object }.with_parent(object_link(function_prototype_row()))); }
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row()))); rows.push(Node { kind: node_kind::Object }.with_parent(NodeLink.Null));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row()))); rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(iterator_prototype_row()))); rows.push(Node { kind: node_kind::Object }.with_parent(object_link(iterator_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row()))); rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(iterator_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
+    for t in element_type::Count { rows.push(Node { kind: node_kind::Object }.with_parent(object_link(if t == element_type::Data { object_prototype_row() } else { typed_prototype_row() }))); }
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(object_prototype_row())));
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(async_iterator_row())));
     assert(rows.len == fixed_rows());
     for m in REALM_FUNCTIONS { rows.push(Node { kind: node_kind::Builtin, function: code(m.which) }); }
-    rows.push(Node { kind: node_kind::Object, parent_link: object_link(error_prototype_row(0)) });
+    rows.push(Node { kind: node_kind::Object }.with_parent(object_link(error_prototype_row(0))));
     rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.ExceptionInfo) });
     rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.ExceptionInfoPrototypeToString) });
     for k in node_kind::List..(node_kind::Set + 1) { rows.push(Node { kind: k as i8 }); }
@@ -1650,11 +1652,11 @@ fn compact_realm_slots(heap: Heap&) -> bool {
     var live: Value[>..] = [];
     for n, row in heap.nodes {
         assert(n.run_count() == 0);
-        if n.initialized() || n.key_capacity() == 0 { continue; }
+        if n.initialized() || n.key_capacity(heap.extras) == 0 { continue; }
         let start = live.len;
-        let kept: i64 = if row == global_row() { n.key_capacity() } else { overflow(n) };
+        let kept: i64 = if row == global_row() { n.key_capacity(heap.extras) } else { overflow(n) };
         live.append(heap.values[n.keys..(n.keys + kept)]);
-        node_mut(heap, row).keys = start as u32; node_mut(heap, row).sizes = shape_sizes(n.key_count(), kept);
+        node_mut(heap, row).keys = start as u32; set_capacity(heap, row, kept);
     }
     heap.values.clear(); heap.values.append(live);
     return true;
@@ -1711,7 +1713,9 @@ fn sized_object(heap: Heap&, fields: i64) -> Value {
     let spilled = max(fields - inline_slots(), 0);
     let at = add_values(heap, [], spilled);
     if at < 0 { return js_undefined(); }
-    return allocate(heap, Node { kind: node_kind::Object, keys: at as u32, sizes: shape_sizes(0, spilled) });
+    let v = allocate(heap, Node { kind: node_kind::Object, keys: at as u32 });
+    if v.is_object() { set_capacity(heap, v.id(), spilled); }
+    return v;
 }
 
 // The error type (ERROR_NAMES) a catchable fault raises.
@@ -1722,7 +1726,7 @@ fn fault_type(fault: Fault) -> i64 { return match fault { TypeError => 5, Refere
 // JavaScript's reach, for the report if it is rethrown uncaught
 // (source_vm.goose uncaught).
 fn error_object(heap: Heap&, t: i64, code: u32, message: Value) -> Value {
-    let e = allocate(heap, Node { kind: node_kind::Error, parent_link: object_link(error_prototype_row(t)), function: code, value: if code != 0 && message.is_string() { message } else { js_undefined() } });
+    let e = allocate(heap, Node { kind: node_kind::Error, function: code, value: if code != 0 && message.is_string() { message } else { js_undefined() } }.with_parent(object_link(error_prototype_row(t))));
     if heap.fault != Fault.None { return js_undefined(); }
     if message.is_string() && !add_own(heap, e.id(), key_named(heap, "message"), message, attr_writable() | attr_configurable()) { return js_undefined(); }
     return e;
@@ -1851,7 +1855,7 @@ fn to_object(job: Job&, v: Value) -> Value {
 }
 fn wrap(job: Job&, v: Value, proto: Value) -> Value {
     if wrapper_type(v) < 0 && !v.is_symbol() && !v.is_bigint() { return type_error(job, "cannot convert to object"); }
-    return allocate(job.heap, Node { kind: node_kind::Wrapper, parent_link: compact_link(proto), value: v });
+    return allocate(job.heap, Node { kind: node_kind::Wrapper, value: v }.with_parent(compact_link(proto)));
 }
 // thisNumberValue, thisStringValue and thisBooleanValue for built-in b: the
 // primitive of wrapper type t that `receiver` is or wraps; anything else is
@@ -2184,7 +2188,7 @@ fn exception_info(job: Job&, b: Builtin, fields: const Value[:], receiver: Value
 fn construct_exception_info(job: Job&, nt: Value, args: const Value[:], resolved: bool = false, prototype: Value = js_hole()) -> Value {
     let proto = if resolved { prototype } else { construct_prototype(job, nt) };
     if job.heap.fault != Fault.None { return js_undefined(); }
-    let o = allocate(job.heap, Node { kind: node_kind::Object, parent_link: compact_link(if proto.is_object() { proto } else { object(object_prototype_row()) }) });
+    let o = allocate(job.heap, Node { kind: node_kind::Object }.with_parent(compact_link(if proto.is_object() { proto } else { object(object_prototype_row()) })));
     if job.heap.fault != Fault.None { return js_undefined(); }
     let fields: Value[3] = [arg(args, 0), arg(args, 1), arg(args, 2)];
     return exception_info(job, Builtin.ExceptionInfo, fields, o);
@@ -2557,14 +2561,14 @@ fn start_error(job: Job&, b: Builtin, args: const Value[:], base: i64, proto: Va
     if !runs {
         let e = construct_error(job, b, t, args);
         if heap.fault != Fault.None { return; }
-        if proto.is_object() { node_mut(heap, e.id()).parent_link = compact_link(proto); }
+        if proto.is_object() { set_parent(heap, e.id(), compact_link(proto)); }
         job.operands.resize(base); deliver(job, e);
         return;
     }
     if job.frames.len >= heap.limits.frames { heap.fault = Fault.StackLimit; return; }
     let e = error_object(heap, t, 0, js_undefined());
     if heap.fault != Fault.None { return; }
-    if proto.is_object() { node_mut(heap, e.id()).parent_link = compact_link(proto); }
+    if proto.is_object() { set_parent(heap, e.id(), compact_link(proto)); }
     job.operands.resize(base);
     job.frames.push(Frame { function: -1, pc: 0, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: options, output: e, native: Native.ErrorConstruct { which: b } });
     if push_operand(job, m) { error_construct_step(job, job.frames[job.frames.len - 1], b); }

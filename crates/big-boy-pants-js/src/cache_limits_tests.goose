@@ -96,7 +96,7 @@ fn admission(h: source::Heap&) {
 fn wrapping(h: source::Heap&, value: i64) {
     application::enable_caches(h, spare);
     let p = source::allocate(h, source::Node { kind: node_kind::Object });
-    let o = source::allocate(h, source::Node { kind: node_kind::Object, parent_link: source::compact_link(p) });
+    let o = source::allocate(h, source::Node { kind: node_kind::Object }.with_parent(source::compact_link(p)));
     assert(source::install_field(h, p, "alpha", source::number(value)));
     let k = source::key_named(h, "alpha");
     assert(source::read_field(h, 12, o, k) == source::number(value));
@@ -193,7 +193,7 @@ fn compiler_guards(code: source::Code&) {
     assert(source::primitive_lacks(h, n, key));
     assert(source::data_slot(h, source::primitive_prototype(n), key).is_hole());
     let arr = source::allocate(h, source::Node { kind: node_kind::Array });
-    let child = source::allocate(h, source::Node { kind: node_kind::Object, parent_link: source::compact_link(arr) });
+    let child = source::allocate(h, source::Node { kind: node_kind::Object }.with_parent(source::compact_link(arr)));
     assert(source::data_slot(h, child, key).is_undefined());
     assert(!source::absent_or_null(h, child, key));
 
@@ -254,7 +254,7 @@ fn fork_cache(code: source::Code&) {
     h.intrinsic_keys.table = h.global;
     application::enable_caches(h, spare);
     let p = source::allocate(h, source::Node { kind: node_kind::Object });
-    let o = source::allocate(h, source::Node { kind: node_kind::Object, parent_link: source::compact_link(p) });
+    let o = source::allocate(h, source::Node { kind: node_kind::Object }.with_parent(source::compact_link(p)));
     assert(source::install_field(h, p, "alpha", source::number(41)));
     assert(source::install_field(h, h.global, "child", o));
     assert(source::read_field(h, 12, o, source::key_named(h, "alpha")) == source::number(41));
@@ -265,7 +265,7 @@ fn fork_cache(code: source::Code&) {
     var image: u8[>..] = [];
     assert(forks::encode(h, entry, lex, sites, base, limit, limit, image));
     let child = source::get(h, h.global, source::key_named(h, "child"));
-    let parent = source::node(h, child.id()).proto();
+    let parent = source::node(h, child.id()).proto(h.extras);
     let key = source::key_named(h, "alpha");
     assert(source::put(h, parent, key, source::number(77)));
     assert(source::read_field(h, 12, child, key) == source::number(77));
@@ -287,7 +287,7 @@ fn fork_cache(code: source::Code&) {
     assert(source::read_field(h, 12, restored, name) == source::number(41));
     assert(h.proto_watch.len > 0);
     h.resolution.proto_epoch = 4294967295;
-    assert(source::put(h, source::node(h, restored.id()).proto(), name, source::number(42)));
+    assert(source::put(h, source::node(h, restored.id()).proto(h.extras), name, source::number(42)));
     assert(h.resolution.proto_epoch == 1 && source::read_field(h, 12, restored, name) == source::number(42));
     source::clear_lookup_indexes(h);
     assert(table_bytes(code, h) == required);
@@ -325,7 +325,7 @@ fn spill_store(code: source::Code&, pc: i64, warm: bool) {
     var loops = source::LoopCache {}; var backend = source::Portable {};
     for i in 2 {
         if i == 0 && !warm { continue; }
-        let o = source::allocate(h, source::Node { kind: node_kind::Object, parent_link: source::NodeLink.Null });
+        let o = source::allocate(h, source::Node { kind: node_kind::Object }.with_parent(source::NodeLink.Null));
         for k in "abcd" { assert(source::put(h, o, source::key_named(h, [k]), source::number(0))); }
         var job = source::Job { heap: h, inline_calls: true };
         assert(source::start(job, source::closure(h, 1, []), [o]));

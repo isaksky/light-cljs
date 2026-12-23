@@ -28,31 +28,32 @@ root struct Emitter {
 }
 
 // Prove the byte offsets against the current Goose layout before enabling
-// this tier. Read a prototype link's row only after its Object tag matches.
-let layout::Size = 56;
+// this tier. Each prototype load guards the layout that determines its width.
+let layout::Size = 48;
 let layout::Kind = 0;
 let layout::Flags = 1;
-let layout::Parent = 7;
-let layout::ParentRow = 8;
-let layout::Shape = 12;
+let layout::ParentRow = 4;
+let layout::Shape = 8;
 let layout::Function = 16;
 let layout::Length = 20;
 let layout::Start = 24;
 let layout::Count = 28;
-let layout::Keys = 32;
-let layout::KeyCount = 36;
-let layout::Value = 40;
-let layout::Namespace = 48;
+let layout::Keys = 12;
+let layout::KeyCount = 8;
+let layout::Value = 32;
+let layout::Namespace = 40;
 let layout::PropertySize = 17;
-
-fn link_tag(link: source::NodeLink) -> u8 { return bytes_of([link])[0]; }
 
 fn u32_at(b: const u8[:], at: i64, expected: u32) -> bool {
     let v, ok = binary::read_u32le(b, at);
     return ok && v == expected;
 }
 fn layout_ok() -> bool {
-    let row = source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::NonExtensible, parent_link: source::object_link(88), shape_or_capacity: 77, function: 11, length: 144, start: 22, count: 33, keys: 44, sizes: 99, value: source::object(55), namespace_value: source::string_value(66) };
+    var pair = source::Node { kind: node_kind::Object };
+    var extras: source::NodeExtra[>..] = [];
+    source::write_links(pair, extras, 0, source::object_link(0xabcd), source::object_link(0x1234), 0);
+    if !pair.packed_pair() || !u32_at(bytes_of([pair]), layout::ParentRow, 0x1234abcd) { return false; }
+    let row = source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::NonExtensible, small: 99, shape_or_count: 77, keys: 44, function: 11, length: 144, start: 22, count: 33, value: source::object(55), namespace_value: source::string_value(66) }.with_parent(source::object_link(88));
     let property = [source::Property { key: row.namespace_value, value: row.value }];
     let key, key_ok = binary::read_u64le(bytes_of(property), 0);
     let data, data_ok = binary::read_u64le(bytes_of(property), 8);
@@ -66,9 +67,9 @@ fn layout_ok() -> bool {
         b[layout::Kind] == node_kind::Binding && b[layout::Flags] == row.flags && bytes_of(zero)[layout::Flags] == 0 &&
         u32_at(b, layout::Function, row.function) && u32_at(b, layout::Start, row.start) &&
         u32_at(b, layout::Count, row.count) && u32_at(b, layout::Keys, row.keys) &&
-        u32_at(b, layout::KeyCount, row.sizes) && u32_at(b, layout::Length, row.length) && u32_at(b, layout::Shape, row.shape_or_capacity) &&
-        b[layout::Parent] == link_tag(source::object_link(0)) && u32_at(b, layout::ParentRow, 88) &&
-        bytes_of(zero)[layout::Parent] == link_tag(source::NodeLink.Empty) && source::inline_slots(node_kind::Object) == 4;
+        u32_at(b, layout::KeyCount, row.key_count()) && u32_at(b, layout::Length, row.length) && u32_at(b, layout::Shape, row.shape_or_count) &&
+        b[layout::Flags] & parent_bits::Mask == parent_bits::Object && u32_at(b, layout::ParentRow, 88) &&
+        bytes_of(zero)[layout::Flags] & parent_bits::Mask == parent_bits::Implicit && source::inline_slots(node_kind::Object) == 4;
 }
 fn arm_constant(out: u8[>..]&, reg: i64, value: u64) {
     var first = true;
@@ -279,8 +280,7 @@ fn read(e: Emitter&, op: Step) -> bool {
     match op.action {
         FunctionParent => {
             node_address(e, node_kind::Closure);
-            check_flags(e, node_flag::Initialized); check_field(e, layout::Shape, op.index);
-            check_byte(e, layout::Parent, link_tag(source::NodeLink.Empty));
+            check_flags(e, node_flag::Initialized | parent_bits::Mask); check_field(e, layout::Shape, op.index);
             check_field(e, layout::Function, op.right);
             immediate(e, source::object(source::function_prototype_row()).word);
         },
@@ -319,9 +319,8 @@ fn read(e: Emitter&, op: Step) -> bool {
         },
         Element, Indexed => {
             // Match dense_access. Other numeric reads may construct and intern a key.
-            node_address(e, node_kind::Array); check_flags(e, node_flag::Initialized | node_flag::NonExtensible);
+            node_address(e, node_kind::Array); check_flags(e, node_flag::Initialized | node_flag::NonExtensible | parent_bits::Mask);
             check_field(e, layout::Function, 0);
-            check_byte(e, layout::Parent, link_tag(source::NodeLink.Empty));
             if op.action == Action.Indexed { indexed_element(e, op.right); }
             else {
                 check_field(e, layout::Count, op.index, arm64::ls);
@@ -333,19 +332,28 @@ fn read(e: Emitter&, op: Step) -> bool {
             if e.locals == 0 || op.index >= 4096 || op.right > 0x0fffffff { return false; }
             dictionary_value(e, op.index, op.right);
         },
-        Field, Parent, DefaultParent, Absent => {
+        Field, Parent, PackedParent, DefaultParent, Absent => {
             node_address(e, node_kind::Object);
-            check_flags(e, node_flag::Initialized | node_flag::Indexed);
+            let mask = node_flag::Initialized | node_flag::Indexed;
+            if op.action == Action.Field { check_flags(e, mask); }
+            else if op.action == Action.PackedParent {
+                // Object and Symbol share the high metadata bit. Neither
+                // a spill nor Extended with Null has it set.
+                check_flags(e, mask | parent_bits::Mask | meta_bits::Object, parent_bits::Extended | meta_bits::Object);
+            } else {
+                let tag = if op.action == Action.Absent { parent_bits::Null } else if op.action == Action.Parent { parent_bits::Object } else { parent_bits::Implicit };
+                check_flags(e, mask | parent_bits::Mask, tag);
+            }
             check_field(e, layout::Shape, op.index);
             if op.action == Action.Absent {
-                check_byte(e, layout::Parent, link_tag(source::NodeLink.Null));
                 immediate(e, source::js_undefined().word);
             } else if op.action == Action.DefaultParent {
-                check_byte(e, layout::Parent, link_tag(source::NodeLink.Empty));
                 immediate(e, source::object(source::object_prototype_row()).word);
-            } else if op.action == Action.Parent {
-                check_byte(e, layout::Parent, link_tag(source::object_link(0)));
-                load_u32(e, layout::ParentRow); immediate(e, source::object(0).word, true);
+            } else if op.action == Action.Parent || op.action == Action.PackedParent {
+                if op.action == Action.Parent { load_u32(e, layout::ParentRow); }
+                else if e.arm { arm64::emit(e.bytes, 0x78400129 | (layout::ParentRow << 12)); } // ldurh w9,[x9,#at]
+                else { e.bytes.append([0x0f, 0xb7, 0x40, layout::ParentRow]); } // movzx eax,word [rax+at]
+                immediate(e, source::object(0).word, true);
                 if e.arm { arm64::emit(e.bytes, 0xaa0a0129); } else { e.bytes.append([0x4c, 0x09, 0xd0]); }
             } else if op.right == 0 { inline_value(e, layout::Value); }
             else if op.right == 1 { inline_value(e, layout::Namespace); }
@@ -486,7 +494,7 @@ fn lower(e: Emitter&, p: const Plan&, capacity: i64) -> bool {
             CheckReference => { load(e, op.left); node_address(e, op.index); },
             CheckObject => { load(e, op.left); guard_object(e); },
             CheckNumber => { load(e, op.left); guard_number(e); },
-            FunctionMember, FunctionParent, CheckCall, CheckClosure, Cell, Capture, Field, Dictionary, Parent, DefaultParent, Absent, Length, Element, Indexed => { if !read(e, op) { return false; } },
+            FunctionMember, FunctionParent, CheckCall, CheckClosure, Cell, Capture, Field, Dictionary, Parent, PackedParent, DefaultParent, Absent, Length, Element, Indexed => { if !read(e, op) { return false; } },
             Identical => { load(e, op.left); load(e, op.right, true); compare(e); set_if(e, arm64::eq); save(e, op.out); },
             IsNumber => {
                 load(e, op.left); immediate(e, (high_word::First as u64) << 32, true);

@@ -15,7 +15,7 @@ enum Type { Any, Literal, Number, Boolean, Constant }
 struct Row { value: source::Value, kind: Type = Type.Any }
 enum Action {
     Literal, Constant, CheckNumber, CheckWord, CheckObject, CheckReference, CheckClosure, FunctionParent, FunctionMember, CheckCall,
-    Capture, Cell, Field, Dictionary, Parent, DefaultParent, Absent, Element, Indexed, Length, Identical, Nullish, Invert, Arithmetic, Compare, IsNumber, IsKind, CheckKind,
+    Capture, Cell, Field, Dictionary, Parent, PackedParent, DefaultParent, Absent, Element, Indexed, Length, Identical, Nullish, Invert, Arithmetic, Compare, IsNumber, IsKind, CheckKind,
 }
 struct Step {
     action: Action, out: i64 = -1, left: i64 = -1, right: i64 = -1,
@@ -119,7 +119,7 @@ fn push_frame(plan: Plan&, s: State&, h: const source::Heap&, callee: i64, recei
 // and the property on that prototype can each be replaced.
 fn call_member(plan: Plan&, h: const source::Heap&, a: i64, key: source::Value) -> i64 {
     let id = plan.rows[a].value.id(); let n .= source::node(h, id);
-    if n.initialized() || !n.proto().is_hole() || source::prototype(h, id) != source::object(source::function_prototype_row()) { return -1; }
+    if n.extended() || n.initialized() || !n.implicit_parent() || source::prototype(h, id) != source::object(source::function_prototype_row()) { return -1; }
     var shape = n.shape_id();
     while shape != 0 {
         let prop .= source::shape_row(h, shape);
@@ -154,7 +154,7 @@ fn call_member(plan: Plan&, h: const source::Heap&, a: i64, key: source::Value) 
 // because arrays and prototype links can change after recording.
 fn element(h: const source::Heap&, array: source::Value, index: i64) -> source::Value {
     let n .= source::node(h, array.id());
-    if n.non_extensible() || n.function != 0 || !n.proto().is_hole() { return source::js_hole(); }
+    if n.extended() || n.non_extensible() || n.function != 0 || !n.implicit_parent() { return source::js_hole(); }
     return source::dense_slot(h, array, index);
 }
 
@@ -219,14 +219,17 @@ fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Val
             }
             shape = entry.parent;
         }
-        if shape != 0 { return -1; }
-        if n.proto().is_null() {
+        // A packed pair carries its parent inline. An extension index
+        // requires a table that native calls cannot access.
+        if shape != 0 || n.indirect_parent() && !n.packed_pair() { return -1; }
+        if n.proto(h.extras).is_null() {
             plan.reads += 1;
             return emit(plan, source::js_undefined(), Type.Literal, Action.Absent, a, -1, n.shape_id());
         }
         let parent = source::prototype(h, object.id());
         if !parent.is_object() { return -1; }
-        a = emit(plan, parent, Type.Any, if n.proto().is_hole() { Action.DefaultParent } else { Action.Parent }, a, -1, n.shape_id());
+        let action = if n.implicit_parent() { Action.DefaultParent } else if n.packed_pair() { Action.PackedParent } else { Action.Parent };
+        a = emit(plan, parent, Type.Any, action, a, -1, n.shape_id());
     }
     return -1;
 }

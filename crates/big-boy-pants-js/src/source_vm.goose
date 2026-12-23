@@ -102,7 +102,15 @@ inline fn job_view(job: Job&) -> Job& { return job; }
 inline fn owner_ref<T>(owner: T&) -> T& { return owner; }
 checkfree inline fn node(h: const Heap&, o: i64) -> const Node& { let heap .= heap_view(h); if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } return heap.nodes[o]; }
 inline fn node_mut(heap: Heap&, o: i64) -> Node& { if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } return heap.nodes[o]; }
-fn set_node(heap: Heap&, o: i64, n: Node) { if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } heap.nodes[o] = n; }
+fn set_node(heap: Heap&, o: i64, n: Node) {
+    if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); }
+    let old .= heap.nodes[o];
+    if !old.extended() && !n.extended() { old = n; return; }
+    let p = n.parent_link(heap.extras); let m = compact_link(n.metadata(heap.extras)); let cap = n.key_capacity(heap.extras);
+    var row = n; row.flags &= node_flag::All;
+    if old.extended() { row.flags |= parent_bits::Extended; row.link = old.link; }
+    write_links(row, heap.extras, o, p, m, cap); old = row;
+}
 checkfree inline fn slot(h: const Heap&, row: i64) -> Value { let heap .= heap_view(h); if row < 0 || row >= heap.values.len { abort("row is not in table values"); } return heap.values[row]; }
 inline fn set_slot(heap: Heap&, row: i64, v: Value) { if row < 0 || row >= heap.values.len { abort("row is not in table values"); } heap.values[row] = v; }
 fn run(heap: const Heap&, start: i64, count: i64) -> const Value[:] { if start < 0 || count < 0 || start > heap.values.len || count > heap.values.len - start { abort("run is not in table values"); } return heap.values[start..(start + count)]; }
@@ -155,11 +163,12 @@ fn plain(v: Value) -> Plain {
 fn plain_bytes(v: Value, out: u8[>..]&) { out.append(bytes_of([plain(v)])); }
 // Bit-exact value identity: NaN equals itself, -0 differs from +0.
 inline fn same_bits(a: Value, b: Value) -> bool { return a.word == b.word; }
-fn plain_bytes(node: Node, out: u8[>..]&) {
+fn plain_nodes(rows: const Node[:], extras: const NodeExtra[:]) -> u8[>..] { var out: u8[>..] = []; for n in rows { plain_bytes(n, out, extras); } return out; }
+fn plain_bytes(node: Node, out: u8[>..]&, extras: const NodeExtra[:]) {
     // Keep the canonical fields independent of their in-memory representation.
     let n = sourced(node, -1);
-    out.append(bytes_of([n.kind as i64, n.function, n.start, n.count, n.keys, n.key_count(), n.key_capacity(), n.length, node.form_origin(), node.site_row(), n.shape_id()])); out.append(bytes_of([n.initialized(), n.immutable(), n.non_extensible(), n.indexed()]));
-    plain_bytes(n.value, out); plain_bytes(n.namespace_value, out); plain_bytes(n.metadata(), out); plain_bytes(n.proto(), out);
+    out.append(bytes_of([n.kind as i64, n.function, n.start, n.count, n.keys, n.key_count(), n.key_capacity(extras), n.length, node.form_origin(), node.site_row(), n.shape_id()])); out.append(bytes_of([n.initialized(), n.immutable(), n.non_extensible(), n.indexed()]));
+    plain_bytes(n.value, out); plain_bytes(n.namespace_value, out); plain_bytes(n.metadata(extras), out); plain_bytes(n.proto(extras), out);
 }
 let native_code_base::CollectionForEach = -15001;
 let native_code_base::Date = -16001;
@@ -676,17 +685,28 @@ checkfree inline fn unpack_link(link: NodeLink) -> Value {
         Object x => object(x.row), Symbol x => symbol_value(x.row),
     };
 }
-checkfree inline fn proto(n: const Node&) -> Value { return unpack_link(n.parent_link); }
-checkfree inline fn metadata(n: const Node&) -> Value { return unpack_link(n.meta_link); }
-
-// Keep the two full-width links independent. The final five pairs of
-// words include four naturally aligned inline loads on ordinary objects.
+// The upper nibble holds two independent link tags. A single payload
+// occupies the entire link word (zero is a valid object ID). Extended
+// with Object or Symbol metadata packs two u16s, parent low, metadata
+// high (including the symbol bias). Extended with Null is reserved.
+// Extended with Undefined indexes a sticky extension for a wide pair
+// or large capacity. Only this last case keeps the real tags in tail.
+let parent_bits::Implicit: u8 = 0;
+let parent_bits::Null: u8 = 16;
+let parent_bits::Object: u8 = 32;
+let parent_bits::Extended: u8 = 48;
+let parent_bits::Mask: u8 = 48;
+let meta_bits::Undefined: u8 = 0;
+let meta_bits::Null: u8 = 64;
+let meta_bits::Object: u8 = 128;
+let meta_bits::Symbol: u8 = 192;
+let meta_bits::Mask: u8 = 192;
+struct NodeExtra { owner: u32, parent: u32, meta: u32, capacity: u32 }
 struct Node {
-    kind:              i8, flags: u8 = 0, meta_link: NodeLink = NodeLink.Undefined, parent_link: NodeLink = NodeLink.Empty,
-    shape_or_capacity: u32           = 0,
-    function:          u32           = 0, length: u32 = 0, start: u32 = 0, count: u32 = 0,
-    keys:              u32           = 0, sizes: u32 = 0,
-    value:             Value         = js_undefined(), namespace_value: Value = js_null(),
+    kind:     i8, flags: u8 = 0, small: u8 = 0, tail: u8 = 0,
+    link:     u32           = 0, shape_or_count: u32 = 0, keys: u32 = 0,
+    function: u32           = 0, length: u32 = 0, start: u32 = 0, count: u32 = 0,
+    value:    Value         = js_undefined(), namespace_value: Value = js_null(),
 }
 let node_flag::Initialized: u8 = 1;
 let node_flag::Immutable: u8 = 2;
@@ -698,30 +718,146 @@ checkfree inline fn immutable(n: const Node&) -> bool { return n.flags & node_fl
 checkfree inline fn non_extensible(n: const Node&) -> bool { return n.flags & node_flag::NonExtensible != 0; }
 checkfree inline fn indexed(n: const Node&) -> bool { return n.flags & node_flag::Indexed != 0; }
 inline fn set_flag(n: Node&, bit: u8, on: bool) { n.flags = if on { n.flags | bit } else { n.flags & ~bit }; }
-inline fn valid_flags(n: const Node&) -> bool {
-    return n.flags & ~node_flag::All == 0 && (!n.indexed() || n.kind == node_kind::Object && n.count != 0);
+inline fn valid_flags(n: const Node&) -> bool { return !n.indexed() || n.kind == node_kind::Object && n.count != 0; }
+checkfree inline fn indirect_parent(n: const Node&) -> bool { return n.flags & parent_bits::Mask == parent_bits::Extended; }
+checkfree inline fn extended(n: const Node&) -> bool { return n.flags & ~node_flag::All == parent_bits::Extended; }
+checkfree inline fn packed_pair(n: const Node&) -> bool { return n.indirect_parent() && n.flags & meta_bits::Object != 0; }
+checkfree inline fn link_tags(n: const Node&) -> u8 {
+    if n.extended() { return n.tail; }
+    return if n.packed_pair() { parent_bits::Object | (n.flags & meta_bits::Mask) } else { n.flags & ~node_flag::All };
 }
-
-// Record runs have no shape and need two full-width sizes. A shape
-// has at most shape_limit() fields. Its count fits in the low byte,
-// leaving 24 bits for the overflow run (including reserved fields).
-// Keep the logical fields in digests and the dictionary count at its
-// own byte offset for native guards.
+checkfree inline fn parent_payload(n: const Node&, extras: const NodeExtra[:]) -> u32 {
+    if !n.indirect_parent() { return n.link; }
+    if n.packed_pair() { return n.link & 65535; }
+    let i = n.link; if i >= extras.len { abort("invalid node extension"); }
+    return extras[i].parent;
+}
+checkfree inline fn implicit_parent(n: const Node&) -> bool { return n.link_tags() & parent_bits::Mask == parent_bits::Implicit; }
+checkfree inline fn parent_link(n: const Node&, extras: const NodeExtra[:]) -> NodeLink {
+    let tag = n.link_tags() & parent_bits::Mask;
+    if tag == parent_bits::Object { return NodeLink.Object { row: n.parent_payload(extras) }; }
+    return if tag == parent_bits::Null { NodeLink.Null } else { NodeLink.Empty };
+}
+inline fn proto(n: const Node&, extras: const NodeExtra[:]) -> Value { return unpack_link(n.parent_link(extras)); }
+inline fn metadata(n: const Node&, extras: const NodeExtra[:]) -> Value {
+    let tag = n.link_tags() & meta_bits::Mask;
+    if tag == meta_bits::Undefined { return js_undefined(); }
+    if tag == meta_bits::Null { return js_null(); }
+    let payload = if n.extended() { extras[n.link].meta } else if n.packed_pair() { n.link >> 16 } else { n.link };
+    return if tag == meta_bits::Object { object(payload) } else { symbol_value(payload) };
+}
+// Dictionary count and shape ID share a full word. Shaped count is
+// independent of overflow capacity, even for an empty reserved shape.
 checkfree inline fn record_sizes(n: const Node&) -> bool {
     return n.initialized() || n.kind == node_kind::KeyList || n.kind == node_kind::PrivateElements;
 }
 checkfree inline fn key_count(n: const Node&) -> u32 {
-    return if record_sizes(n) { n.sizes } else { n.sizes & 255 };
+    return if record_sizes(n) { n.shape_or_count } else { n.small };
 }
-checkfree inline fn key_capacity(n: const Node&) -> u32 {
-    return if record_sizes(n) { n.shape_or_capacity } else { n.sizes >> 8 };
+inline fn key_capacity(n: const Node&, extras: const NodeExtra[:]) -> u32 {
+    if n.extended() { return extras[n.link].capacity; }
+    return if record_sizes(n) { ((n.tail as u32) << 8) | n.small } else { n.tail };
 }
-checkfree inline fn shape_id(n: const Node&) -> u32 {
-    return if record_sizes(n) { 0 } else { n.shape_or_capacity };
+checkfree inline fn shape_id(n: const Node&) -> u32 { return if record_sizes(n) { 0 } else { n.shape_or_count }; }
+
+// Validate ownership before decoding any external row. A unique back
+// link plus the escape count in validate rules out aliases and orphans.
+fn valid_storage(n: const Node&, extras: const NodeExtra[:], owner: i64) -> bool {
+    let tags = n.link_tags();
+    let parent = tags & parent_bits::Mask == parent_bits::Object;
+    let meta = tags & meta_bits::Object != 0;
+    if !n.record_sizes() && n.small > shape_limit() { return false; }
+    if tags & parent_bits::Mask == parent_bits::Extended { return false; }
+    if !n.extended() { return (parent && meta) == n.packed_pair() && (parent || meta || n.link == 0); }
+    if tags & node_flag::All != 0 || n.link >= extras.len { return false; }
+    let e .= extras[n.link];
+    return e.owner == owner && (parent || e.parent == 0) && (meta || e.meta == 0) && (if n.record_sizes() { n.small == 0 } else { e.capacity <= 0xffffff });
 }
-inline fn shape_sizes(count: i64, capacity: i64) -> u32 {
-    assert(count >= 0 && count <= shape_limit() && capacity >= 0 && capacity <= 0xffffff);
-    return ((capacity << 8) | count) as u32;
+inline fn encode_parent(p: NodeLink) -> u8, u32 {
+    match p {
+        Empty => { return parent_bits::Implicit, 0; },
+        Null => { return parent_bits::Null, 0; },
+        Object x => { return parent_bits::Object, x.row; },
+        _ => { abort("invalid prototype"); return 0, 0; },
+    }
+}
+inline fn encode_meta(m: NodeLink) -> u8, u32 {
+    match m {
+        Undefined => { return meta_bits::Undefined, 0; },
+        Null => { return meta_bits::Null, 0; },
+        Object x => { return meta_bits::Object, x.row; },
+        Symbol x => { return meta_bits::Symbol, x.row; },
+        _ => { abort("invalid metadata"); return 0, 0; },
+    }
+}
+// Detached single-link constructors. A second edge is installed only
+// after node admission, when a promoted row has a permanent owner.
+inline fn with_parent(row: Node, p: NodeLink) -> Node {
+    var n = row; let tag, payload = encode_parent(p);
+    assert(n.flags & ~node_flag::All == 0);
+    n.flags |= tag; n.link = payload; return n;
+}
+inline fn with_metadata(row: Node, m: NodeLink) -> Node {
+    var n = row; let tag, payload = encode_meta(m);
+    assert(n.flags & parent_bits::Mask == parent_bits::Implicit);
+    n.flags = (n.flags & node_flag::All) | tag; n.link = payload; return n;
+}
+fn write_links(n: Node&, extras: NodeExtra[>..]&, owner: i64, p: NodeLink, m: NodeLink, capacity: u32) {
+    let pt, parent = encode_parent(p); let mt, meta = encode_meta(m);
+    let record = n.record_sizes();
+    assert(record || capacity <= 0xffffff);
+    let pair = pt == parent_bits::Object && mt & meta_bits::Object != 0;
+    if n.extended() || pair && (parent | meta) > 65535 || capacity > (if record { 65535 } else { 255 }) {
+        let e = NodeExtra { owner as u32, parent, meta, capacity };
+        if n.extended() { assert(extras[n.link].owner == owner); extras[n.link] = e; }
+        else { n.link = extras.len as u32; extras.push(e); }
+        if record { n.small = 0; }
+        n.tail = pt | mt;
+        n.flags = (n.flags & node_flag::All) | parent_bits::Extended;
+    } else {
+        n.link = if pair { parent | (meta << 16) } else { parent | meta };
+        if record { n.small = (capacity & 255) as u8; n.tail = (capacity >> 8) as u8; }
+        else { n.tail = capacity as u8; }
+        n.flags = (n.flags & node_flag::All) | (if pair { parent_bits::Extended } else { pt }) | mt;
+    }
+}
+// Transfer accepts bare nodes or realm-layout shared regexps only.
+// Neither carries an overflow run. Never copy a producer's index.
+fn transfer_node(n: Node, extras: const NodeExtra[:], meta: Value) -> Node {
+    assert(n.key_capacity(extras) == 0);
+    var row = n; row.flags &= node_flag::All; row.tail = 0; row.link = 0;
+    if n.implicit_parent() { return row.with_metadata(compact_link(meta)); }
+    assert(meta.is_undefined()); return row.with_parent(n.parent_link(extras));
+}
+fn set_parent(h: Heap&, o: i64, p: NodeLink) {
+    let n .= node_mut(h, o);
+    if !n.extended() && n.flags & meta_bits::Object == 0 {
+        let tag, payload = encode_parent(p);
+        n.link = payload; n.flags = (n.flags & ~parent_bits::Mask) | tag; return;
+    }
+    write_links(n, h.extras, o, p, compact_link(n.metadata(h.extras)), n.key_capacity(h.extras));
+}
+fn set_metadata(h: Heap&, o: i64, m: NodeLink) {
+    let n .= node_mut(h, o);
+    if n.flags & parent_bits::Object == 0 {
+        let tag, payload = encode_meta(m);
+        n.link = payload; n.flags = (n.flags & ~meta_bits::Mask) | tag; return;
+    }
+    write_links(n, h.extras, o, n.parent_link(h.extras), m, n.key_capacity(h.extras));
+}
+fn set_capacity(h: Heap&, o: i64, capacity: i64) {
+    let n .= node_mut(h, o);
+    assert(capacity >= 0 && capacity <= 4294967295);
+    if !n.extended() {
+        if !n.record_sizes() && capacity <= 255 { n.tail = capacity as u8; return; }
+        if n.record_sizes() && capacity <= 65535 { n.small = (capacity & 255) as u8; n.tail = (capacity >> 8) as u8; return; }
+    }
+    write_links(n, h.extras, o, n.parent_link(h.extras), compact_link(n.metadata(h.extras)), capacity as u32);
+}
+fn make_records(h: Heap&, o: i64, start: i64, count: i64, capacity: i64) {
+    let n .= node_mut(h, o);
+    n.set_flag(node_flag::Initialized, true); n.keys = start as u32; n.shape_or_count = count as u32;
+    set_capacity(h, o, capacity);
 }
 // The form graph's identity and location are independent. A derived form
 // can forget its token while keeping its source span. Both links are
@@ -759,8 +895,8 @@ fn sourced(n: Node, origin: i64, row: u32 = 4294967295) -> Node {
 }
 
 // Transfer formats for closed values require no property storage or prototype.
-fn bare_node(n: const Node&) -> bool {
-    return (form_storage(n.kind) || n.keys == 0) && n.key_count() == 0 && n.key_capacity() == 0 && n.shape_id() == 0 && n.proto().is_hole();
+fn bare_node(n: const Node&, extras: const NodeExtra[:]) -> bool {
+    return (form_storage(n.kind) || n.keys == 0) && n.key_count() == 0 && n.key_capacity(extras) == 0 && n.shape_id() == 0 && n.implicit_parent();
 }
 
 // Imported forms alone need source spans. The immutable location table
@@ -863,7 +999,7 @@ checkfree inline fn proto_index(s: u32, p: u32, w: u32) -> i64 {
 // Encode receiver's prototype edge without calling kind_prototype.
 // Returns no_row() for uncacheable links (e.g. generator/async closure with Empty).
 checkfree inline fn parent_tag(h: const Heap&, n: const Node&) -> u32 {
-    return match n.parent_link {
+    return match n.parent_link(h.extras) {
         Object p => p.row,
         Null => 4294967294,
         Empty => {
@@ -1024,6 +1160,7 @@ root struct Heap {
     // suffix reads as zero and needs no physical storage.
     buffer_end: i64                        = 0, buffer_data: u8[>..] = [],
     code:       const Code&, identity: i64 = 0, limits: Limits = Limits {},
+    extras:     NodeExtra[>..]             = [],
     nodes:      Node[>..]                  = [], values: Value[>..] = [], properties: Property[>..] = [],
     // light-cljs-787: shapes, accessor pairs and the interned-key index, with
     // its occupied slot count. image_written: this job added a transition to
@@ -1940,8 +2077,22 @@ fn room(heap: Heap&, length: i64, top: i64, limit: i64, slack: i64&, count: i64)
 // `nodes` then `extra` copies of `fill`; returns the first row, or -1.
 fn add_nodes(heap: Heap&, nodes: const Node[:], extra: i64 = 0, fill: Node = Node { kind: node_kind::Object }) -> i64 {
     if extra < 0 || !room(heap, heap.nodes.len, heap.image.nodes, heap.limits.nodes, heap.slack.nodes, nodes.len + extra) { return -1; }
-    let at = heap.nodes.len; heap.nodes.append(nodes); for i in extra { heap.nodes.push(fill); }
+    let at = heap.nodes.len;
+    for n in nodes { append_node(heap, n); }
+    for i in extra { append_node(heap, fill); }
     return at;
+}
+// Copies within a heap must not share an extension. This also applies
+// to repeated fills. The caller has already reserved the logical rows.
+inline fn append_node(h: Heap&, n: Node) {
+    if !n.extended() { h.nodes.push(n); return; }
+    var row = n; var e = h.extras[n.link];
+    e.owner = h.nodes.len as u32; row.link = h.extras.len as u32;
+    h.extras.push(e); h.nodes.push(row);
+}
+fn allocate_meta(h: Heap&, n: Node, m: NodeLink) -> Value {
+    if !n.extended() && n.implicit_parent() { return allocate(h, n.with_metadata(m)); }
+    let v = allocate(h, n); if v.is_object() { set_metadata(h, v.id(), m); } return v;
 }
 fn allocate(heap: Heap&, node: Node) -> Value {
     if !charge(heap) { return js_undefined(); }
@@ -2076,7 +2227,7 @@ fn intern(heap: Heap&, k: Value) -> Value {
     return c;
 }
 fn initialize(heap: Heap&) -> bool {
-    if !heap.code.valid || heap.identity != 0 || heap.nodes.len != 0 || heap.units.len != 0 || heap.latin1.len != 0 || heap.strings.len != 0 || heap.constants.len != 0 { heap.fault = Fault.InvalidState; return false; }
+    if !heap.code.valid || heap.identity != 0 || heap.nodes.len != 0 || heap.extras.len != 0 || heap.units.len != 0 || heap.latin1.len != 0 || heap.strings.len != 0 || heap.constants.len != 0 { heap.fault = Fault.InvalidState; return false; }
     clear_indexes(heap);
     heap.identity = reserve_identity();
     if heap.identity == 0 { return memory(heap); }
@@ -2374,7 +2525,7 @@ fn first_elements(heap: Heap&, o: i64, i: i64) -> bool {
             set_slot(heap, n.keys + k, js_undefined());
         }
         row.keys = at as u32;
-        row.sizes = shape_sizes(n.key_count(), extra);
+        set_capacity(heap, o, extra);
     }
     row.start = (at + extra) as u32; row.count = capacity as u32; row.flags |= node_flag::Indexed;
     return true;
@@ -2457,7 +2608,7 @@ fn array_to_dictionary(heap: Heap&, array: Value) -> bool {
     if !charge(heap, count + named) { return false; }
     for row in start..(start + count) { set_slot(heap, row, js_undefined()); }
     for i in named { set_slot_value(heap, o, i, js_undefined()); }
-    node_mut(heap, o).keys = run as u32; node_mut(heap, o).sizes = built.len as u32; node_mut(heap, o).shape_or_capacity = capacity as u32; node_mut(heap, o).set_flag(node_flag::Initialized, true); node_mut(heap, o).count = 0;
+    make_records(heap, o, run, built.len, capacity); node_mut(heap, o).count = 0;
     if integrity != 0 { node_mut(heap, o).function = (node(heap, o).function & ~integrity) | array_flag::Attributed; }
     for p, i in built { set_dict_at(heap, o, i, p); }
     note_proto_write(heap, o);
@@ -2544,13 +2695,15 @@ inline fn shaped_object(h: Heap&, shape: u32, fields: const Value[:], parent: No
         start = add_values(h, fields[inline_slots()..]);
         if start < 0 { return js_undefined(); }
     }
-    var n = Node { kind: node_kind::Object, meta_link: meta, parent_link: parent, shape_or_capacity: shape,
-        keys: start as u32, sizes: shape_sizes(fields.len, tail) };
+    assert(fields.len <= shape_limit());
+    var n = Node { kind: node_kind::Object, small: fields.len as u8, tail: tail as u8, shape_or_count: shape, keys: start as u32 }.with_parent(parent);
     if fields.len > 0 { n.value = fields[0]; }
     if fields.len > 1 { n.namespace_value = fields[1]; }
     if fields.len > 2 { store_extra(n, 2, fields[2]); }
     if fields.len > 3 { store_extra(n, 3, fields[3]); }
-    return allocate(h, n);
+    let result = allocate(h, n);
+    if result.is_object() && meta != NodeLink.Undefined { set_metadata(h, result.id(), meta); }
+    return result;
 }
 checkfree inline fn inline_field(n: const Node&, i: i64) -> Value {
     if i == 2 { return joined_value(n.function, n.length); }
@@ -2739,14 +2892,14 @@ fn write_own(heap: Heap&, o: i64, i: i64, v: Value) {
 // charged: tables are append-only within a job. A rejection changes nothing.
 fn dict_append(heap: Heap&, o: i64, p: Property) -> bool {
     let count: i64 = node(heap, o).key_count();
-    if count == node(heap, o).key_capacity() {
+    if count == node(heap, o).key_capacity(heap.extras) {
         let start = node(heap, o).keys; let capacity = max(4, count * 2);
         let at = add_properties(heap, capacity);
         if at < 0 { return false; }
         for i in count { set_property_row(heap, at + i, property_row(heap, start + i)); set_property_row(heap, start + i, Property {}); }
-        node_mut(heap, o).keys = at as u32; node_mut(heap, o).shape_or_capacity = capacity as u32;
+        node_mut(heap, o).keys = at as u32; set_capacity(heap, o, capacity);
     }
-    set_dict_at(heap, o, count, p); node_mut(heap, o).sizes = (count + 1) as u32;
+    set_dict_at(heap, o, count, p); node_mut(heap, o).shape_or_count = (count + 1) as u32;
     return true;
 }
 // Add own property k, which the object does not have, with value v (Accessor
@@ -2764,24 +2917,24 @@ fn add_own(heap: Heap&, o: i64, k: Value, v: Value, attrs: u8) -> bool {
 fn append_field(heap: Heap&, o: i64, s: i64, v: Value) -> bool {
     let count: i64 = node(heap, o).key_count();
     let spilled = count - inline_slots(node(heap, o));
-    if spilled >= 0 && spilled == node(heap, o).key_capacity() {
+    if spilled >= 0 && spilled == node(heap, o).key_capacity(heap.extras) {
         let start = node(heap, o).keys;
         // A short object literal can grow its last run without a copy.
         if heap.shape_sites_cache.len == shape_sites && (spilled == 0 || start + spilled == heap.values.len) {
             let next = add_values(heap, [], 1);
             if next < 0 { return false; }
             if spilled == 0 { node_mut(heap, o).keys = next as u32; }
-            node_mut(heap, o).sizes = shape_sizes(count, spilled + 1);
+            set_capacity(heap, o, spilled + 1);
         } else {
             let capacity = max(4, spilled * 2);
             if !values_fit(heap, capacity) { return memory(heap); }
             let at = add_values(heap, run(heap, start, spilled), capacity - spilled);
             if at < 0 { return false; }
             for r in start..(start + spilled) { set_slot(heap, r, js_undefined()); }
-            node_mut(heap, o).keys = at as u32; node_mut(heap, o).sizes = shape_sizes(count, capacity);
+            node_mut(heap, o).keys = at as u32; set_capacity(heap, o, capacity);
         }
     }
-    node_mut(heap, o).shape_or_capacity = s as u32; node_mut(heap, o).sizes += 1; set_slot_value(heap, o, count, v);
+    node_mut(heap, o).shape_or_count = s as u32; node_mut(heap, o).small += 1; set_slot_value(heap, o, count, v);
     return true;
 }
 // Move a shape-mode object's properties into dictionary records, in order,
@@ -2802,7 +2955,7 @@ fn to_dictionary(heap: Heap&, o: i64) -> bool {
         store_extra(node_mut(heap, o), 2, number(0));
         if object_slots(node(heap, o)) { store_extra(node_mut(heap, o), 3, number(0)); }
     }
-    node_mut(heap, o).sizes = count as u32; node_mut(heap, o).set_flag(node_flag::Initialized, true); node_mut(heap, o).keys = at as u32; node_mut(heap, o).shape_or_capacity = capacity as u32;
+    make_records(heap, o, at, count, capacity);
     note_proto_write(heap, o);
     return true;
 }
@@ -2828,7 +2981,7 @@ fn restrict_shape(heap: Heap&, o: i64, frozen: bool) -> bool {
         at = transition(heap, at, e.key, restricted(e.attrs, is_accessor(slot_value(heap, o, e.count - 1)), frozen));
         if at < 0 { return false; }
     }
-    node_mut(heap, o).shape_or_capacity = at as u32;
+    node_mut(heap, o).shape_or_count = at as u32;
     note_proto_write(heap, o);
     return true;
 }
@@ -2929,7 +3082,7 @@ fn delete_own(heap: Heap&, o: i64, k: Value) -> bool {
     if !charge(heap, count - at) { return false; }
     if heap.initializers.len != 0 { heap.dictionary_revision += 1; }
     for i in (at + 1)..count { set_dict_at(heap, o, i - 1, dict_at(heap, o, i)); }
-    set_dict_at(heap, o, count - 1, Property {}); node_mut(heap, o).sizes = (count - 1) as u32;
+    set_dict_at(heap, o, count - 1, Property {}); node_mut(heap, o).shape_or_count = (count - 1) as u32;
     return true;
 }
 // Functions' own properties (light-cljs-805, light-cljs-806; the Pants
@@ -3044,7 +3197,7 @@ fn materialize_named(heap: Heap&, o: i64, n: Value) -> bool {
     if heap.fault != Fault.None { return false; }
     // An ordinary function's or a class's; otherwise a generator's.
     let kind = constructor_kind(heap, o); let ordinary = kind != constructor::None;
-    let p = allocate(heap, if ordinary { Node { kind: node_kind::Object } } else { Node { kind: node_kind::Object, parent_link: object_link(if heap.code.functions[node(heap, o).function].asynchronous { async_generator_row() } else { generator_prototype_row() }) } });
+    let p = allocate(heap, if ordinary { Node { kind: node_kind::Object } } else { Node { kind: node_kind::Object }.with_parent(object_link(if heap.code.functions[node(heap, o).function].asynchronous { async_generator_row() } else { generator_prototype_row() })) });
     if heap.fault != Fault.None || ordinary && !add_own(heap, p.id(), constructor, object(o), attr_writable() | attr_configurable()) { return false; }
     return add_own(heap, o, prototype, p, if kind >= constructor::BaseClass { 0 } else { attr_writable() });
 }
@@ -3215,7 +3368,7 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
             if key_is(heap, k, "length") { return js_undefined(), !read_only_length(heap, o) && array_length(heap, object, value); }
             let i = index(heap, k);
             if heap.fault != Fault.None { return js_undefined(), false; }
-            if i >= 0 && node(heap, o).function == 0 && !node(heap, o).non_extensible() && !node(heap, o).initialized() && node(heap, o).proto().is_hole() && clean_indices(heap) { return js_undefined(), set_element(heap, object, i, value); }
+            if i >= 0 && node(heap, o).function == 0 && !node(heap, o).non_extensible() && !node(heap, o).initialized() && node(heap, o).implicit_parent() && clean_indices(heap) { return js_undefined(), set_element(heap, object, i, value); }
             // An array a definition or an integrity level changed
             // (array_flag) or made non-extensible (light-cljs-882): its
             // element record or flags decide as an own property does, a
@@ -3237,7 +3390,7 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
                         write_own(heap, o, own.index, value); return js_undefined(), true;
                     }
                 }
-                if !node(heap, o).proto().is_hole() || !clean_indices(heap) {
+                if !node(heap, o).implicit_parent() || !clean_indices(heap) {
                     let decided, f, ok = inherited_assign(heap, o, k);
                     if decided { return f, ok; }
                 }
@@ -3577,7 +3730,7 @@ fn set_prototype(heap: Heap&, o: i64, proto: Value) -> bool {
     store_prototype(heap, o, proto); return true;
 }
 inline fn store_prototype(heap: Heap&, o: i64, proto: Value) {
-    node_mut(heap, o).parent_link = compact_link(if heap.global.is_object() && same_bits(kind_prototype(heap, o), proto) { js_hole() } else { proto });
+    set_parent(heap, o, compact_link(if heap.global.is_object() && same_bits(kind_prototype(heap, o), proto) { js_hole() } else { proto }));
     bump_proto_epoch(heap);
 }
 // Why [[SetPrototypeOf]] of node o to another prototype is refused, or
@@ -3751,7 +3904,7 @@ fn dictionary_length(heap: Heap&, object: Value, length: i64) -> bool {
         var kept: i64 = 0;
         for r in count { if indices[r] < target { set_dict_at(heap, o, kept, dict_at(heap, o, r)); kept += 1; } }
         for r in kept..count { set_dict_at(heap, o, r, Property {}); }
-        node_mut(heap, o).sizes = kept as u32;
+        node_mut(heap, o).shape_or_count = kept as u32;
     }
     node_mut(heap, object.id()).length = target as u32; note_proto_write(heap, object.id()); return target == length;
 }
@@ -4567,7 +4720,7 @@ recursive fn form_hash(heap: Heap&, v: Value, depth: i64 = 0, imported: bool = f
     // another Date does not hash here. An imported one hashes, `imported`,
     // as the intrinsic Date the import made did.
     if n.kind == node_kind::Date && imported && n.namespace_value.is_number() { return to_uint32(n.namespace_value.num()) as u32, true; }
-    if n.kind == node_kind::Date { return if intrinsic_date(n) { to_uint32(n.value.num()) as u32 } else { 0 }, intrinsic_date(n); }
+    if n.kind == node_kind::Date { return if intrinsic_date(heap, n) { to_uint32(n.value.num()) as u32 } else { 0 }, intrinsic_date(heap, n); }
     if n.kind == node_kind::Map {
         var sum: u32 = 0;
         for i in (n.count / 2) {
@@ -4892,7 +5045,7 @@ recursive fn form_equal(heap: Heap&, a: Value, b: Value, depth: i64 = 0) -> bool
     // so two others fail as a lazy sequence does.
     if n.kind == node_kind::Date || m.kind == node_kind::Date {
         if n.kind != m.kind { return false; }
-        if !intrinsic_date(n) || !intrinsic_date(m) { heap.fault = Fault.NativeBoundary; return false; }
+        if !intrinsic_date(heap, n) || !intrinsic_date(heap, m) { heap.fault = Fault.NativeBoundary; return false; }
         return n.value.num() == m.value.num();
     }
     if n.kind < node_kind::List || m.kind < node_kind::List || n.kind == node_kind::Error || m.kind == node_kind::Error || n.kind == node_kind::Arguments || m.kind == node_kind::Arguments || n.kind >= node_kind::Generator || m.kind >= node_kind::Generator { return x == y; }
@@ -5393,10 +5546,10 @@ fn form_op(heap: Heap&, op: i64, args: const Value[:]) -> Value {
         form_op::Equals => { return boolean(form_equal(heap, a, args[1])); },
         // A JavaScript object's `metadata` is its private elements
         // (light-cljs-889), not metadata.
-        form_op::Meta, form_op::CljMeta => { return if a.is_object() && !node(heap, a.id()).metadata().is_undefined() && !has_private(heap, a) { node(heap, a.id()).metadata() } else { nil() }; },
+        form_op::Meta, form_op::CljMeta => { return if a.is_object() && !node(heap, a.id()).metadata(heap.extras).is_undefined() && !has_private(heap, a) { node(heap, a.id()).metadata(heap.extras) } else { nil() }; },
         form_op::WithMeta, form_op::CljWithMeta => {
             if record_value(heap, a) { return record_with_meta(heap, form_value(heap, a), args[1]); }
-            let kind = form_kind(heap, a); let meta = form_value(heap, args[1]); if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || (meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map) { heap.fault = Fault.TypeError; return js_undefined(); } var n = node(heap, a.id()); n.meta_link = compact_link(if meta.tag() <= value_tag::Null { js_undefined() } else { args[1] }); if n.kind == node_kind::Map || n.kind == node_kind::Set { n.value = kept_routes(heap, n); if heap.fault != Fault.None { return js_undefined(); } } n.set_form_origin(-1); if n.kind == node_kind::Vector { n.length = vector_flavor::Plain; } return allocate(heap, n); },
+            let kind = form_kind(heap, a); let meta = form_value(heap, args[1]); if !(kind >= node_kind::List && kind <= node_kind::Symbol || kind == node_kind::Concat) || (meta.tag() > value_tag::Null && form_kind(heap, meta) != node_kind::Map) { heap.fault = Fault.TypeError; return js_undefined(); } var n = node(heap, a.id()); let link = compact_link(if meta.tag() <= value_tag::Null { js_undefined() } else { args[1] }); if n.kind == node_kind::Map || n.kind == node_kind::Set { n.value = kept_routes(heap, n); if heap.fault != Fault.None { return js_undefined(); } } n.set_form_origin(-1); if n.kind == node_kind::Vector { n.length = vector_flavor::Plain; } return allocate_meta(heap, n, link); },
         form_op::Value => { return form_value(heap, a); },
         form_op::CljTruth => { let v = form_value(heap, a); return boolean(v.tag() > value_tag::Null && !(v.is_bool() && !v.flag())); },
         form_op::CljSeq, form_op::CljRest, form_op::CljNext => {
@@ -6556,7 +6709,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 // (rust/src/vm/dispatch.rs, light-cljs-855); NewObjectLiteral an
                 // ordinary one.
                 NewObject n => {
-                    settle(job, ran, used); job.frames[top].pc = pc; let v = allocate(heap, if n.bare { Node { kind: node_kind::Object, parent_link: NodeLink.Null } } else { Node { kind: node_kind::Object } }); job.operands.push(v);
+                    settle(job, ran, used); job.frames[top].pc = pc; let v = allocate(heap, if n.bare { Node { kind: node_kind::Object }.with_parent(NodeLink.Null) } else { Node { kind: node_kind::Object } }); job.operands.push(v);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
@@ -7469,7 +7622,7 @@ fn construct_builtin(job: Job&, b: Builtin, f: Value, nt: Value, base: i64, prot
         // the argument.
         Object => {
             if same_value(heap, nt, f) { value = call_builtin(job, node(heap, f.id()).function, js_undefined(), job.operands[(base + 1)..]); }
-            else { value = allocate(heap, Node { kind: node_kind::Object, parent_link: compact_link(proto) }); }
+            else { value = allocate(heap, Node { kind: node_kind::Object }.with_parent(compact_link(proto))); }
         },
         // The Function constructor's DynamicFunction frame (light-cljs-857;
         // runtime_compile.goose) delivers the function at `base` and applies
@@ -7502,7 +7655,7 @@ fn construct_builtin(job: Job&, b: Builtin, f: Value, nt: Value, base: i64, prot
         _ => { unsupported_step(job, b, "construct"); return; },
     }
     if heap.fault != Fault.None { return; }
-    if proto.is_object() && b != Builtin.ExceptionInfo && b != Builtin.Object && value.is_object() { node_mut(heap, value.id()).parent_link = compact_link(proto); }
+    if proto.is_object() && b != Builtin.ExceptionInfo && b != Builtin.Object && value.is_object() { set_parent(heap, value.id(), compact_link(proto)); }
     job.operands.resize(base); job.operands.push(value);
 }
 // GetPrototypeFromConstructor(nt) for construct: the prototype (Empty, the
@@ -7548,7 +7701,7 @@ fn enter_constructor(job: Job&, f: Value, nt: Value, proto: Value, base: i64) {
             }
         }
     }
-    let o = allocate(heap, Node { kind: node_kind::Object, parent_link: compact_link(proto) });
+    let o = allocate(heap, Node { kind: node_kind::Object }.with_parent(compact_link(proto)));
     if heap.fault != Fault.None { return; }
     if push_frame(job, f, o, job.operands[(base + 1)..], false, base, nt) { job.operands.resize(base); }
 }
@@ -7630,8 +7783,8 @@ fn init_heritage(job: Job&) {
     let own = find_own(heap, class.id(), k);
     if heap.fault != Fault.None { return; }
     if !own.found || !own.value.is_object() || !writable(job, class.id()) || !writable(job, own.value.id()) { heap.fault = Fault.InvalidState; return; }
-    if parent.is_object() { node_mut(heap, class.id()).parent_link = compact_link(parent); note_proto_write(heap, class.id()); }
-    node_mut(heap, own.value.id()).parent_link = compact_link(if proto.is_object() { proto } else { js_null() }); note_proto_write(heap, own.value.id());
+    if parent.is_object() { set_parent(heap, class.id(), compact_link(parent)); note_proto_write(heap, class.id()); }
+    set_parent(heap, own.value.id(), compact_link(if proto.is_object() { proto } else { js_null() })); note_proto_write(heap, own.value.id());
 }
 // GetPrototypeFromConstructor(newTarget) for construct, Empty (the kind's
 // realm default) when it is not an object. Making a closure's lazy
@@ -7850,7 +8003,7 @@ fn new_arguments(heap: Heap&, args: const Value[:], callee: Value, mapped: bool)
     let offset = add_values(heap, args, 2, target);
     if offset < 0 { return js_undefined(); }
     set_slot(heap, offset + argc, iterator);
-    return allocate(heap, Node { kind: node_kind::Arguments, shape_or_capacity: shape, start: offset as u32, count: argc as u32, keys: (offset + argc) as u32, sizes: shape_sizes(3, 2), value: number(argc) });
+    return allocate(heap, Node { kind: node_kind::Arguments, small: 3, tail: 2, shape_or_count: shape, keys: (offset + argc) as u32, start: offset as u32, count: argc as u32, value: number(argc) });
 }
 // Strict, unmapped arguments have their own data properties for length
 // and each supplied argument. Nothing can have changed those properties
@@ -8339,7 +8492,7 @@ fn declare_lexical(job: Job&, key: Value, cell: Value, mutable: bool) {
     if heap.fault != Fault.None { return; }
     if prior.found { named_error(job, Fault.SyntaxError, "global lexical '", key, "' is already declared"); return; }
     if !job.lexicals.is_object() {
-        let record = allocate(heap, Node { kind: node_kind::Object, flags: node_flag::Initialized, parent_link: NodeLink.Null });
+        let record = allocate(heap, Node { kind: node_kind::Object, flags: node_flag::Initialized }.with_parent(NodeLink.Null));
         if heap.fault != Fault.None { return; }
         job.lexicals = record;
     }
@@ -8560,9 +8713,9 @@ fn install_foreign(job: Job&, start: i64) {
 fn clean_indices(h: Heap&) -> bool {
     if !h.global.is_object() { return true; }
     let arrays .= node(h, array_prototype_row());
-    if arrays.length != 0 || arrays.proto() != object(object_prototype_row()) { return false; }
+    if arrays.length != 0 || arrays.proto(h.extras) != object(object_prototype_row()) { return false; }
     let obj .= node(h, object_prototype_row());
-    if obj.run_count() != 0 || obj.initialized() || !obj.proto().is_null() { return false; }
+    if obj.run_count() != 0 || obj.initialized() || !obj.proto(h.extras).is_null() { return false; }
     if obj.shape_id() != h.clean_object_shape {
         var i = obj.shape_id();
         while i != 0 {
@@ -8589,7 +8742,7 @@ fn dense_access(job: Job&, value: Value) -> bool {
 // Defining an own array literal element never consults the prototype.
 fn dense(job: Job&, object: Value) -> bool {
     let heap .= job.heap;
-    if !object.is_object() || !valid(heap, object) || object.id() < job.protected_nodes || node(heap, object.id()).kind != node_kind::Array || node(heap, object.id()).non_extensible() || node(heap, object.id()).function != 0 || !node(heap, object.id()).proto().is_hole() { return false; }
+    if !object.is_object() || !valid(heap, object) || object.id() < job.protected_nodes || node(heap, object.id()).kind != node_kind::Array || node(heap, object.id()).non_extensible() || node(heap, object.id()).function != 0 || !node(heap, object.id()).implicit_parent() { return false; }
     return !(job.root_receiver.is_object() && object == job.root_receiver);
 }
 // Integer-indexed exotic objects stop lookup even for missing indices.
@@ -9259,16 +9412,16 @@ fn string_keys(heap: Heap&, s: Value, length: bool, out: OwnKey[>..]&) -> bool {
 fn list_append(heap: Heap&, o: i64, keys: const OwnKey[:], symbols: bool) -> bool {
     var count: i64 = 0; for e in keys { if symbols || e.key.is_string() { count += 1; } }
     let used: i64 = node(heap, o).key_count();
-    if used + count > node(heap, o).key_capacity() {
+    if used + count > node(heap, o).key_capacity(heap.extras) {
         let start = node(heap, o).keys; let capacity = max(4, 2 * (used + count));
         let at = add_properties(heap, capacity);
         if at < 0 { return false; }
         for i in used { set_property_row(heap, at + i, property_row(heap, start + i)); set_property_row(heap, start + i, Property {}); }
-        node_mut(heap, o).keys = at as u32; node_mut(heap, o).shape_or_capacity = capacity as u32;
+        node_mut(heap, o).keys = at as u32; set_capacity(heap, o, capacity);
     }
     var i = used;
     for e in keys { if symbols || e.key.is_string() { set_property_row(heap, node(heap, o).keys + i, Property { key: e.key, attrs: e.attrs }); i += 1; } }
-    node_mut(heap, o).sizes = i as u32;
+    node_mut(heap, o).shape_or_count = i as u32;
     return true;
 }
 fn key_list(heap: Heap&, object: Value, keys: const OwnKey[:], symbols: bool) -> Value {

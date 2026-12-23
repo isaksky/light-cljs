@@ -106,7 +106,7 @@ fn encode(s: const snapshot::Snapshot&, heights: const u32[:], out: u8[>..]&) {
     binary::write_u32le(out, packed.len as u32);
     out.append(packed);
     pack(out, s.code_units);
-    pack(out, s.nodes);
+    pack(out, s.nodes); pack(out, s.extras);
     pack(out, s.values);
     pack(out, s.properties);
     pack(out, s.units);
@@ -155,7 +155,13 @@ fn install(image: const u8[:], code: source::Code&, heap: source::Heap&, roots: 
     code.image.push(0); code.image.append(image[at..(at + size)]);
     at += size;
     if !read(image, at, n[5], code.units) { return false; }
-    if !read(image, at, n[6], heap.nodes) { return false; }
+    if header.extras < 0 || header.extras > n[6] || !read(image, at, n[6], heap.nodes) || !read(image, at, header.extras, heap.extras) { return false; }
+    var extended: i64 = 0;
+    for row, i in heap.nodes {
+        if !snapshot::storage_fits(row, heap.extras, i, n) { return false; }
+        if row.extended() { extended += 1; }
+    }
+    if extended != heap.extras.len { return false; }
     if !read(image, at, n[7], heap.values) { return false; }
     if !read(image, at, n[8], heap.properties) { return false; }
     if !read(image, at, n[9], heap.units) { return false; }

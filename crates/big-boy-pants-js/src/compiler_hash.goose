@@ -84,7 +84,7 @@ fn find_hash_entry(job: Job&, args: const Value[:]) -> Value {
         if !slots.is_object() || node(h, slots.id()).kind != node_kind::Array || node(h, slots.id()).initialized() { return js_hole(); }
         let entry = dense_slot(h, slots, (code >> (shift & 31)) & 31);
         if entry.is_hole() {
-            return if node(h, slots.id()).proto().is_hole() && clean_indices(h) { js_null() } else { js_hole() };
+            return if node(h, slots.id()).implicit_parent() && clean_indices(h) { js_null() } else { js_hole() };
         }
         if entry.is_null() || entry.is_undefined() { return js_null(); }
         let kind = data_slot(h, entry, k.hashing.entry_kind);

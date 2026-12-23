@@ -55,7 +55,7 @@ fn private_holder(kind: i64) -> bool { return kind == node_kind::Proxy || snapsh
 // holder).
 fn private_row(heap: const Heap&, v: Value) -> i64 {
     if !v.is_object() { return -1; }
-    let m = node(heap, v.id()).metadata();
+    let m = node(heap, v.id()).metadata(heap.extras);
     if !m.is_object() || !private_holder(node(heap, v.id()).kind) { return -1; }
     return if node(heap, m.id()).kind == node_kind::PrivateElements { m.id() } else { -1 };
 }
@@ -64,23 +64,23 @@ fn private_row(heap: const Heap&, v: Value) -> i64 {
 // holder. The collector already moves Symbols here. Promote on the first
 // write of a value or the definition of any other private element.
 fn has_private(heap: const Heap&, v: Value) -> bool {
-    return v.is_object() && (node(heap, v.id()).metadata().is_symbol() || private_row(heap, v) >= 0);
+    return v.is_object() && (node(heap, v.id()).metadata(heap.extras).is_symbol() || private_row(heap, v) >= 0);
 }
 fn private_storage(heap: Heap&, v: Value) -> i64 {
     let index = private_row(heap, v);
     if index >= 0 { return index; }
-    let name = node(heap, v.id()).metadata();
+    let name = node(heap, v.id()).metadata(heap.extras);
     let row = allocate(heap, Node { kind: node_kind::PrivateElements });
     if !row.is_object() { return -1; }
     if name.is_symbol() && !dict_append(heap, row.id(), Property { key: name, value: js_undefined(), attrs: attr_writable() }) { return -1; }
-    node_mut(heap, v.id()).meta_link = compact_link(row);
+    set_metadata(heap, v.id(), compact_link(row));
     return row.id();
 }
 // The record of private name `name` among v's private elements: its index
 // and the record, or -1. One work unit a record visited.
 fn private_find(heap: Heap&, v: Value, name: Value) -> i64, Property {
     if v.is_object() {
-        let inline_name = node(heap, v.id()).metadata();
+        let inline_name = node(heap, v.id()).metadata(heap.extras);
         if inline_name.is_symbol() {
             if charge(heap) && inline_name == name { return 0, Property { key: name, value: js_undefined(), attrs: attr_writable() }; }
             return -1, Property {};
@@ -145,7 +145,7 @@ fn put_private(job: Job&) {
     }
     if p.attrs & attr_writable() == 0 { private_error(job); return; }
     if !writable(job, object.id()) { image_write(job, js_undefined(), "a private field"); return; }
-    if !value.is_undefined() || !node(heap, object.id()).metadata().is_symbol() {
+    if !value.is_undefined() || !node(heap, object.id()).metadata(heap.extras).is_symbol() {
         let row = private_storage(heap, object);
         if row < 0 { return; }
         var q = p; q.value = value; set_dict_at(heap, row, i, q);
@@ -199,8 +199,8 @@ fn define_private(job: Job&, op: i64) {
         if a < 0 { return; }
         record.value = accessor_value(a as u32);
     }
-    if job.inline_calls && op == opcode::DefinePrivateField && value.is_undefined() && node(heap, object.id()).metadata().is_undefined() {
-        node_mut(heap, object.id()).meta_link = compact_link(name);
+    if job.inline_calls && op == opcode::DefinePrivateField && value.is_undefined() && node(heap, object.id()).metadata(heap.extras).is_undefined() {
+        set_metadata(heap, object.id(), compact_link(name));
         return;
     }
     let r = private_storage(heap, object);

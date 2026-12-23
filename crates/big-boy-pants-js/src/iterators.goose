@@ -86,7 +86,7 @@ fn is_cursor(heap: const Heap&, v: Value, strings: bool) -> bool {
 // A new cursor over `source`, a job row.
 fn new_cursor(job: Job&, source: Value, iteration: i64) -> Value {
     let proto = if iteration == iteration::CodePoints { string_iterator_prototype_row() } else { array_iterator_prototype_row() };
-    return allocate(job.heap, Node { kind: node_kind::Iterator, parent_link: object_link(proto), function: iteration as u32, value: source });
+    return allocate(job.heap, Node { kind: node_kind::Iterator, function: iteration as u32, value: source }.with_parent(object_link(proto)));
 }
 
 // ---- Array.prototype.values, keys and entries

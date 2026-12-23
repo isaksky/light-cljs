@@ -371,13 +371,13 @@ fn exported_meta(heap: Heap&, v: Value, m: Value) -> Value {
     let n = node(heap, x.id());
     let none = meta.tag() <= value_tag::Null;
     let entry = kind == node_kind::Vector && n.length == vector_flavor::MapEntry;
-    let same = if none { n.metadata().tag() <= value_tag::Null } else { n.metadata().is_object() && n.metadata().id() == meta.id() };
+    let same = if none { n.metadata(heap.extras).tag() <= value_tag::Null } else { n.metadata(heap.extras).is_object() && n.metadata(heap.extras).id() == meta.id() };
     if same && kind != node_kind::Symbol && !entry { return v; }
-    var made = n; made.meta_link = compact_link(if none { js_undefined() } else { m });
+    var made = n; let link = compact_link(if none { js_undefined() } else { m });
     if kind == node_kind::Map || kind == node_kind::Set { made.value = kept_routes(heap, n); if heap.fault != Fault.None { return js_undefined(); } }
     made.set_form_origin(-1);
     if kind == node_kind::Vector { made.length = vector_flavor::Plain; }
-    return allocate(heap, made);
+    return allocate_meta(heap, made, link);
 }
 
 // `formHash` (form.rs hash): form_hash as a signed 32-bit number, the
@@ -432,7 +432,7 @@ recursive fn compare_values(heap: Heap&, a: Value, b: Value, r: Rejected&, depth
         if yk != node_kind::Date { r.a = x; r.b = y; return 0, CoreError.CompareValues; }
         // Their valueOf calls are the intrinsic's only for Dates without own
         // properties or another prototype (intrinsic_date).
-        if !intrinsic_date(node(heap, x.id())) || !intrinsic_date(node(heap, y.id())) { return 0, CoreError.Boundary; }
+        if !intrinsic_date(heap, node(heap, x.id())) || !intrinsic_date(heap, node(heap, y.id())) { return 0, CoreError.Boundary; }
         let p = node(heap, x.id()).value.num(); let q = node(heap, y.id()).value.num();
         return (if p < q { -1 } else if p > q { 1 } else { 0 }), CoreError.None;
     }
@@ -783,7 +783,7 @@ fn make_struct(heap: Heap&, ty: Value, fields: const Value[:], meta: Value, ext:
     if !values_fit(heap, fields.len) || !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
     if !charge(heap, fields.len) { return js_undefined(); }
     for v in fields { if !valid(heap, v) { return js_undefined(); } }
-    let s = allocate(heap, Node { kind: node_kind::Struct, flags: if t.length != type_flavor::Mutable { node_flag::Immutable } else { 0 }, meta_link: compact_link(meta), start: heap.values.len as u32, count: fields.len as u32, value: ty, namespace_value: extension });
+    let s = allocate(heap, Node { kind: node_kind::Struct, flags: if t.length != type_flavor::Mutable { node_flag::Immutable } else { 0 }, start: heap.values.len as u32, count: fields.len as u32, value: ty, namespace_value: extension }.with_metadata(compact_link(meta)));
     if heap.fault != Fault.None { return js_undefined(); }
     add_values(heap, fields);
     return s;
@@ -986,7 +986,7 @@ fn record_like(heap: Heap&, x: Value, i: i64, v: Value, ext: Value) -> Value {
     let n = node(heap, x.id());
     var fields: Value[>..] = []; fields.append(run(heap, n.start, n.count));
     if i >= 0 { fields[i] = v; }
-    return record_copy(heap, x, fields, n.metadata(), ext);
+    return record_copy(heap, x, fields, n.metadata(heap.extras), ext);
 }
 // `(assoc r k v)` (the runtime's IAssociative/-assoc): a new record with
 // that field, or with that extension entry.
@@ -1007,7 +1007,7 @@ fn record_dissoc(heap: Heap&, x: Value, k: Value) -> Value {
     if i >= 0 {
         var m = record_as_map(heap, x);
         if heap.fault != Fault.None { return js_undefined(); }
-        if n.metadata().is_object() { var made = node(heap, m.id()); made.meta_link = n.meta_link; made.set_form_origin(-1); m = allocate(heap, made); }
+        if n.metadata(heap.extras).is_object() { var made = node(heap, m.id()); made.set_form_origin(-1); m = allocate_meta(heap, made, compact_link(n.metadata(heap.extras))); }
         if heap.fault != Fault.None { return js_undefined(); }
         return form_remove(heap, m, k, false);
     }
@@ -1099,7 +1099,7 @@ fn struct_member(heap: Heap&, o: i64, k: Value) -> Own {
     let n = node(heap, o); let t = node(heap, n.value.id()); let fields = type_fields(t);
     let attrs: u8 = if n.immutable() { attr_enumerable() } else { attr_writable() | attr_enumerable() };
     if t.length == type_flavor::Record {
-        if key_is(heap, k, "__meta") { return Own { found: true, value: if n.metadata().is_object() { n.metadata() } else { nil() }, attrs: attrs }; }
+        if key_is(heap, k, "__meta") { return Own { found: true, value: if n.metadata(heap.extras).is_object() { n.metadata(heap.extras) } else { nil() }, attrs: attrs }; }
         if key_is(heap, k, "__extmap") { return Own { found: true, value: n.namespace_value, attrs: attrs }; }
         if key_is(heap, k, "__hash") { return Own { found: true, value: nil(), attrs: attrs }; }
     }

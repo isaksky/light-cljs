@@ -23,7 +23,7 @@ fn produce(base: const snapshot::Snapshot&, which: i64, c: artifact::Control&) -
 fn state(heap: const source::Heap&, imports: const artifact::Imports&) -> u8[>..] {
     var out: u8[>..] = []; let empty: snapshot::Binding[] = []; let header = snapshot::heap_header(heap, empty, imports.base);
     to_bytes([header.ends], out); to_bytes([header.limits], out); to_bytes([header.version, header.allocator, header.base, header.checkpoint, header.work, header.boot, header.initializers, header.producers, header.property_rows, heap.identity], out); out.append(source::plain_rows([header.global, header.call_method]));
-    out.append(source::plain_rows(heap.nodes)); out.append(source::plain_rows(heap.values)); out.append(source::plain_rows(heap.properties)); to_bytes(heap.units, out); to_bytes(heap.latin1, out); to_bytes(heap.strings, out); out.append(source::plain_rows(heap.constants)); to_bytes(heap.source_bytes, out); to_bytes(heap.source_ranges, out); to_bytes(heap.locations, out);
+    out.append(source::plain_nodes(heap.nodes, heap.extras)); out.append(source::plain_rows(heap.values)); out.append(source::plain_rows(heap.properties)); to_bytes(heap.units, out); to_bytes(heap.latin1, out); to_bytes(heap.strings, out); out.append(source::plain_rows(heap.constants)); to_bytes(heap.source_bytes, out); to_bytes(heap.source_ranges, out); to_bytes(heap.locations, out);
     to_bytes([imports.base, imports.session], out); to_bytes(imports.entries, out); to_bytes(imports.definitions, out); to_bytes(imports.signatures, out); to_bytes(imports.deliveries, out); return out;
 }
 fn reject_import(a: const artifact::Artifact&, base: const snapshot::Snapshot&, heap: source::Heap&, imports: artifact::Imports&, error: artifact::Error) {
@@ -130,7 +130,7 @@ thread_fn invalid(base: snapshot::Snapshot, a: artifact::Artifact) {
             3 => { bad.values[bad.nodes[0].start] = bad.root; },
             4 => { bad.schema = 99; },
             5 => { bad.keys[1] = bad.keys[0]; },
-            6 => { bad.nodes[0].meta_link = source::object_link(bad.nodes.len); },
+            6 => { bad.nodes[0] = bad.nodes[0].with_metadata(source::object_link(bad.nodes.len)); },
             7 => { bad.nodes[0].start = 4294967295; },
             8 => { bad.nodes[0].set_site_row(bad.locations.len as u32); },
             9 => { bad.nodes[0].count = 4294967295; },
@@ -211,8 +211,8 @@ thread_fn invalid(base: snapshot::Snapshot, a: artifact::Artifact) {
         assert(nested_args.error == artifact::Error.Mutable && nested_args.path.len == 2 && imports.definitions.len == definitions);
     }
     // An occurrence is scalar-only, but its metadata still participates.
-    let metadata = source::form_collection(heap, node_kind::Map, [source::number(1), mutable]); source::node_mut(heap, wrapped.id()).meta_link = source::compact_link(metadata); var oc = artifact::Control {}; artifact::export_graph(heap, base, imports, wrapped, 33, 1, oc); assert(oc.error == artifact::Error.Mutable && oc.path.len >= 3);
-    source::node_mut(heap, wrapped.id()).meta_link = source::compact_link(source::nil());
+    let metadata = source::form_collection(heap, node_kind::Map, [source::number(1), mutable]); source::set_metadata(heap, wrapped.id(), source::compact_link(metadata)); var oc = artifact::Control {}; artifact::export_graph(heap, base, imports, wrapped, 33, 1, oc); assert(oc.error == artifact::Error.Mutable && oc.path.len >= 3);
+    source::set_metadata(heap, wrapped.id(), source::compact_link(source::nil()));
     {
         source::node_mut(heap, roots[5].value.id()).value = source::number(99);
         var changed_base = copy(a); changed_base.definition = 98; reject_import(changed_base, base, heap, imports, artifact::Error.Conflict);
@@ -290,7 +290,7 @@ thread_fn provenance_consumer(base: snapshot::Snapshot, a: artifact::Artifact, i
         assert(source::node(heap, x.id()).form_origin() == 10 && source::node(heap, y.id()).form_origin() == 11 && source::location(heap.locations, source::node(heap, y.id()).site_row()).start == 4);
         assert(source::location(heap.locations, source::node(heap, x.id()).site_row()).source == source::location(heap.locations, source::node(heap, y.id()).site_row()).source);
         let text = source::form_value(heap, source::form_nth(heap, v, 3)); assert(source::utf16(heap, text) == [0xD83D as u16, 0xDE00, 0xD800]);
-        let name = source::node(heap, source::form_nth(heap, v, 4).id()); assert(source::node(heap, name.metadata().id()).kind == node_kind::Map && source::utf16(heap, name.namespace_value) == ['n' as u16, 's']);
+        let name = source::node(heap, source::form_nth(heap, v, 4).id()); assert(source::node(heap, name.metadata(heap.extras).id()).kind == node_kind::Map && source::utf16(heap, name.namespace_value) == ['n' as u16, 's']);
         var bc = bridge::Control {}; assert(bridge::export_graph(heap, [v], result, bc));
     }
     var bc = bridge::Control {}; assert(bridge::validate(result, bc));
