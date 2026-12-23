@@ -43,6 +43,8 @@ impl Read for Replies {
             match self.input.read(bytes) {
                 Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                     self.control.poll().map_err(std::io::Error::other)?;
+                    crate::compilation_session::poll_earlier_units(&self.control, true)
+                        .map_err(std::io::Error::other)?;
                 }
                 other => return other,
             }
@@ -546,7 +548,9 @@ impl Bbp {
                 match replies.recv_timeout(Duration::from_millis(5)) {
                     Ok(reply) => break reply,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Err(e) = self.control.poll() {
+                        if let Err(e) = self.control.poll().and_then(|()| {
+                            crate::compilation_session::poll_earlier_units(&self.control, true)
+                        }) {
                             let _ = self.process.borrow_mut().kill();
                             return Err(e.0);
                         }
@@ -558,6 +562,13 @@ impl Bbp {
                     }
                 }
             };
+            if !self.worker
+                && let Err(error) =
+                    crate::compilation_session::poll_earlier_units(&self.control, false)
+            {
+                let _ = self.process.borrow_mut().kill();
+                return Err(error.0);
+            }
             if reply.tag != "DROP" {
                 break reply;
             }

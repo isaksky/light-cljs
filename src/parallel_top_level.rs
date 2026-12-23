@@ -153,6 +153,12 @@ pub(super) struct ParallelTopLevel {
 }
 
 impl ParallelTopLevel {
+    #[cfg(light_bbp)]
+    pub(super) fn keep_engine_passes_on_coordinator(&mut self) {
+        // The overlay still needs the real pool policy for deferred units.
+        self.max_in_flight_engine = 0;
+    }
+
     pub(super) fn new(pool_policy: PoolPolicy, slots: crate::scheduler::Slots) -> Self {
         let workers = pool_policy.workers.max(1);
         let max_in_flight = workers * 3;
@@ -307,7 +313,7 @@ impl ParallelTopLevel {
             }
             match outcome {
                 TopLevelOutcome::NeedsEngine => {
-                    if idx > current_index && self.pool_policy.engine_workers > 0 {
+                    if idx > current_index && self.max_in_flight_engine > 0 {
                         self.force_engine[idx] = true;
                         self.states[idx] = SlotState::Pending;
                     } else {
@@ -355,8 +361,7 @@ impl ParallelTopLevel {
             return;
         };
         let buffered_full = self.ready.len() >= MAX_BUFFERED;
-        let has_engine_room = self.pool_policy.engine_workers > 0
-            && self.in_flight_engine < self.max_in_flight_engine;
+        let has_engine_room = self.in_flight_engine < self.max_in_flight_engine;
         let end = if buffered_full && !has_engine_room {
             ordered.len().min(current_index + 1 + NEAR_LOOKAHEAD)
         } else {
@@ -402,9 +407,7 @@ impl ParallelTopLevel {
                 TopLevelClass::Plain => false,
             };
             if needs_engine {
-                if self.pool_policy.engine_workers == 0
-                    || self.in_flight_engine >= self.max_in_flight_engine
-                {
+                if self.in_flight_engine >= self.max_in_flight_engine {
                     continue;
                 }
             } else if buffered_full && j >= current_index + 1 + NEAR_LOOKAHEAD {

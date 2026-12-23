@@ -451,3 +451,76 @@ fn a_build_the_default_memory_limit_fits_at_one_slot_fits_at_every_slot_count() 
         }
     }
 }
+
+#[cfg(light_bbp)]
+#[test]
+fn earlier_deferred_error_interrupts_a_later_top_level_spin() {
+    check_deferred_error_before_spin(false);
+}
+
+#[cfg(light_bbp)]
+#[test]
+fn earlier_deferred_error_interrupts_a_kept_definition_in_the_same_dispatch() {
+    check_deferred_error_before_spin(true);
+}
+
+#[cfg(light_bbp)]
+fn check_deferred_error_before_spin(kept: bool) {
+    use std::time::{Duration, Instant};
+    if std::env::var("LIGHT_CLJS_BBP_BALANCE").as_deref() == Ok("0")
+        || std::env::var_os("LIGHT_CLJS_FRESH_UNIT_ISOLATES").is_some()
+    {
+        return;
+    }
+    // A definition carrying :test metadata must stay on the coordinator.
+    // Compare that wait with a top-level wait in an independent namespace.
+    let (in_a, in_b) = if kept {
+        ("\n(defn checked {:test (fn [] true)} [] (spin))", "0")
+    } else {
+        ("", "(spin)")
+    };
+    let sources = Sources::new();
+    sources
+        .write("marker.txt", "worker failure")
+        // Seed a declaration before the worker starts. The same earlier
+        // error must win if the worker inherited this macro from an image.
+        .write("app/seed.cljs", "(ns app.seed)\n(defmacro good [] 7)\n(good)")
+        .write(
+            "app/m.cljs",
+            r#"(ns app.m (:require [light.build :as b]))
+(defmacro bad [] (throw (js/Error. (b/resource "marker.txt"))))
+(defmacro spin [] (loop [] (recur)))"#,
+        )
+        .write(
+            "app/a.cljs",
+            &format!("(ns app.a (:require [app.m :refer [bad spin]] [app.seed :refer [good]]))\n(defn plain [] 1)\n(defn ok [] (good))\n(defn f [] (bad)){in_a}"),
+        )
+        .write(
+            "app/b.cljs",
+            &format!("(ns app.b (:require [app.m :refer [spin]]))\n{in_b}"),
+        )
+        .write(
+            "app/main.cljs",
+            "(ns app.main (:require [app.seed] [app.a] [app.b])) 0",
+        );
+    let run = |slots| {
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 128 << 20;
+        // A broken policy should fail this test even if a deadline also
+        // unblocks the drain and it eventually prints the right error.
+        host.evaluator_options.timeout = Duration::from_secs(20);
+        build_with(&sources, "app.main", slots, false, host)
+    };
+    let serial = run(1);
+    let error = serial.output.as_ref().unwrap_err();
+    assert!(
+        error.contains("worker failure") && error.contains("app/a.cljs:4:"),
+        "{error}"
+    );
+    let started = Instant::now();
+    let parallel = run(8);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(parallel.stats.deferred_units.pool_engine_workers, 1);
+    assert_eq!(parallel.output, serial.output);
+    assert_eq!(parallel.warnings, serial.warnings);
+}

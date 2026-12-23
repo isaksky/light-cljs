@@ -5051,6 +5051,20 @@ impl NamespaceAnalysis {
         self.pending.len()
     }
 
+    /// The previous dispatches in drain order, including macro-free units.
+    #[cfg(light_bbp)]
+    pub(crate) fn pending_unit_ids(&self) -> Vec<usize> {
+        self.pending
+            .iter()
+            .filter_map(|pending| match pending {
+                Pending::Analyzed(namespace) => Some(&namespace.dispatched),
+                Pending::Installed { .. } => None,
+            })
+            .flatten()
+            .map(|d| d.unit)
+            .collect()
+    }
+
     /// Take the warnings the namespace just analyzed reported out of the
     /// compilation's list, where later namespaces' warnings and earlier
     /// namespaces' merges would move them, until its drain point

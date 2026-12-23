@@ -898,6 +898,108 @@ enum Take {
 type BuildServer<'a> = &'a dyn Fn(&str, Vec<u32>) -> (String, Option<Box<BuildLog>>);
 /// What answering a forwarded `light.build` request recorded.
 type BuildLog = crate::dependency_manifest::ObservationLog;
+
+// Only the current namespace's coordinator owns this watch. Restore the
+// previous watch on scope exit and check ownership before acting.
+#[cfg(light_bbp)]
+struct EarlierUnits {
+    session: Rc<CompilationSession>,
+    build: crate::build_services::SharedBuild,
+    log: crate::build_services::SharedLog,
+    ids: RefCell<Vec<usize>>,
+    replies: Cell<u8>,
+}
+
+#[cfg(light_bbp)]
+impl EarlierUnits {
+    fn stopped(&self, catalog: &Catalog) -> bool {
+        if catalog.abandoned.is_some() {
+            return true;
+        }
+        // A later helper can fail before its caller, even on this thread.
+        // Only interrupt once no preceding producer can still demand it.
+        for &id in self.ids.borrow().iter() {
+            match &catalog.units[id].state {
+                AnalysisState::Analyzed(..) | AnalysisState::Prepared(..) => {}
+                AnalysisState::Unstarted | AnalysisState::Analyzing(_) => return false,
+                AnalysisState::Failed(..) => return true,
+            }
+        }
+        false
+    }
+}
+
+#[cfg(light_bbp)]
+thread_local! {
+    static EARLIER: RefCell<Option<Rc<EarlierUnits>>> = const { RefCell::new(None) };
+}
+
+#[cfg(light_bbp)]
+pub(crate) fn watch_earlier_units(host: &MacroHost, ids: Vec<usize>) -> impl Drop + use<> {
+    struct Restore(Option<Rc<EarlierUnits>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EARLIER.set(self.0.take());
+        }
+    }
+    let watch = Rc::new(EarlierUnits {
+        session: host.session_handle().expect("active unit pool"),
+        build: host.engine.build.clone(),
+        log: host.engine.dependency_log.clone(),
+        ids: RefCell::new(ids),
+        replies: Cell::new(0),
+    });
+    Restore(EARLIER.replace(Some(watch)))
+}
+
+/// An unbounded macro can leave the pipe idle or keep sending callbacks.
+/// A worker may need a forwarded request answered before it can finish.
+/// Never enter the resource provider with a TLS borrow or catalog lock held.
+#[cfg(light_bbp)]
+pub(crate) fn poll_earlier_units(
+    control: &crate::evaluator::ExecutionControl,
+    idle: bool,
+) -> Result<(), crate::evaluator::EvalError> {
+    let watch = EARLIER.with_borrow(|current| {
+        let watch = current.as_ref()?;
+        // Amortize catalog access when replies keep arriving.
+        if !idle {
+            watch.replies.set(watch.replies.get().wrapping_add(1));
+            if watch.replies.get() != 0 {
+                return None;
+            }
+        }
+        Some(watch.clone())
+    });
+    let Some(watch) = watch else { return Ok(()) };
+    let shared = &watch.session.shared;
+    if !shared
+        .resources()
+        .is_some_and(|r| control.linked_to(&r.control))
+    {
+        return Ok(());
+    }
+    let request = {
+        let mut catalog = shared.lock();
+        if watch.stopped(&catalog) {
+            // Invalidate just this realm. The ordinary failure drain
+            // skips its invalidated polls, charges the prefix and
+            // reports the original diagnostic before cancelling workers.
+            control.poll()?;
+            control.invalidate();
+            return control.poll();
+        }
+        catalog.requests.pop_front()
+    };
+    if let Some(request) = request {
+        watch
+            .session
+            .answer_request(request, &watch.build, &watch.log);
+        control.poll()?;
+    }
+    Ok(())
+}
+
 /// A thread's analyses: the units it analyzes, the innermost last, each
 /// demanded by the one below it, and the unit it waits for.
 #[derive(Default)]
@@ -1329,6 +1431,20 @@ impl SharedCatalog {
             // and the earlier failure, whose drain point comes first, is
             // the build's (light-cljs-395).
             let skipped = matches!(*state, AnalysisState::Unstarted) && !self.admits(id);
+            // A nested __lightCompileUnit callback may sleep here while a
+            // later worker loops. Pipe polls cannot run until it returns.
+            // Settle wakes registered waiters under this same predicate lock.
+            #[cfg(light_bbp)]
+            let skipped = skipped
+                || (waits
+                    && !queued
+                    && EARLIER.with_borrow(|current| {
+                        current.as_ref().is_some_and(|watch| {
+                            watch.session.thread == thread
+                                && std::ptr::eq(watch.session.shared.as_ref(), self)
+                                && watch.stopped(c)
+                        })
+                    }));
             if waits && (skipped || c.abandoned.is_some()) {
                 if c.threads[thread].waiting.take().is_some() {
                     c.waiting -= 1;
@@ -3821,7 +3937,21 @@ impl CompilationSession {
         if needs_sync {
             self.sync_catalog(None)?;
         }
+        #[cfg(light_bbp)]
+        self.watch_dispatch(dispatched_local_ids.iter().map(|&id| relocate(id, base)));
         Ok((base, pooled_pairs))
+    }
+    // Once IDs are canonical, include this batch before any kept unit
+    // starts. An unstarted or active kept unit itself stops the prefix scan.
+    #[cfg(light_bbp)]
+    fn watch_dispatch(&self, ids: impl Iterator<Item = usize>) {
+        EARLIER.with_borrow(|current| {
+            if let Some(watch) = current
+                && std::ptr::eq(watch.session.as_ref(), self)
+            {
+                watch.ids.borrow_mut().extend(ids);
+            }
+        });
     }
     /// Submit a parallel namespace top-level task to the build's unit pool.
     pub(crate) fn submit_namespace(
@@ -3837,6 +3967,32 @@ impl CompilationSession {
             }
             None => false,
         }
+    }
+    fn answer_request(
+        &self,
+        request: BuildRequest,
+        build: &crate::build_services::SharedBuild,
+        dependency_log: &crate::build_services::SharedLog,
+    ) {
+        let log = dependency_log.borrow().as_ref().map(|log| {
+            crate::dependency_manifest::ObservationLog {
+                window: request.analysis.first().copied().unwrap_or(log.window),
+                ..Default::default()
+            }
+        });
+        let log = Rc::new(RefCell::new(log));
+        let reply = crate::build_services::serve_request(
+            build,
+            &log,
+            &request.text,
+            |unit| self.shared.unit_source(unit),
+            request.analysis,
+        );
+        self.shared
+            .lock()
+            .replies
+            .push((request.ticket, reply, log.take().map(Box::new)));
+        self.shared.settled.notify_all();
     }
     /// Block the coordinator on `shared.settled` until `ready()` returns true,
     /// servicing any forwarded `light.build` requests from workers along the
@@ -3859,25 +4015,7 @@ impl CompilationSession {
                 c.requests.pop_front()
             };
             if let Some(request) = request {
-                let log = host.engine.dependency_log.borrow().as_ref().map(|log| {
-                    crate::dependency_manifest::ObservationLog {
-                        window: request.analysis.first().copied().unwrap_or(log.window),
-                        ..Default::default()
-                    }
-                });
-                let log = Rc::new(RefCell::new(log));
-                let reply = crate::build_services::serve_request(
-                    &host.engine.build,
-                    &log,
-                    &request.text,
-                    |unit| self.shared.unit_source(unit),
-                    request.analysis,
-                );
-                self.shared
-                    .lock()
-                    .replies
-                    .push((request.ticket, reply, log.take().map(Box::new)));
-                self.shared.settled.notify_all();
+                self.answer_request(request, &host.engine.build, &host.engine.dependency_log);
                 continue;
             }
             let guard = self.shared.lock();
@@ -4551,6 +4689,8 @@ impl CompilationSession {
         can_pool: bool,
     ) -> Vec<(usize, bool)> {
         let units: Vec<usize> = units.collect();
+        #[cfg(light_bbp)]
+        self.watch_dispatch(units.iter().copied());
         let mut c = self.shared.lock();
         let mut pooled = if can_pool {
             Vec::with_capacity(units.len())
@@ -7671,6 +7811,100 @@ mod worker_tests {
             units.insert(name, unit);
         }
         (session, units, host.environment())
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn a_failed_successor_cannot_interrupt_an_earlier_demand_or_another_realm() {
+        use crate::evaluator::ExecutionControl;
+
+        let (session, units, _) = registered("(defn before [] 1) (defn bad [] (if))");
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 128 << 20;
+        let session = Rc::new(session);
+        host.engine.session = Some(session.clone());
+        let options = &host.evaluator_options;
+        let build = session
+            .shared
+            .initialize_resources(options, 2, true)
+            .unwrap();
+        let main = ExecutionControl::linked(options, &build.control).unwrap();
+        let worker = ExecutionControl::linked(options, &build.workers).unwrap();
+        let other = ExecutionControl::new(options).unwrap();
+        let first = units["cljs.user/before"];
+        let bad = units["cljs.user/bad"];
+        let guard = watch_earlier_units(&host, vec![first, bad]);
+        session.shared.fail_unstarted(bad, "original error".into());
+        poll_earlier_units(&main, true).unwrap();
+        session.analyze(first, None).unwrap();
+        poll_earlier_units(&worker, true).unwrap();
+        poll_earlier_units(&other, true).unwrap();
+        assert!(poll_earlier_units(&main, true).is_err());
+        assert!(main.invalidated());
+        drop(guard);
+        let next = ExecutionControl::linked(options, &build.control).unwrap();
+        poll_earlier_units(&next, true).unwrap();
+        assert_eq!(
+            session.analyze_drained(bad, false).err().unwrap(),
+            "original error"
+        );
+        worker.poll().unwrap();
+        build.control.poll().unwrap();
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn a_nested_demand_stops_waiting_when_an_earlier_producer_fails() {
+        use std::{sync::mpsc, time::Duration};
+
+        let (session, units, _) = registered("(defn bad [] 0) (defn later [] 1)");
+        let (bad, later) = (units["cljs.user/bad"], units["cljs.user/later"]);
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.engine.session = Some(session.clone());
+        let shared = session.shared.clone();
+        let worker = shared.join();
+        let guard = watch_earlier_units(&host, Vec::new());
+        session.hold_and_poolable([bad, later].into_iter(), false);
+        assert!(matches!(
+            shared.claim(worker, later, false, None),
+            Ok(Claim::Analyze(..))
+        ));
+        let (waiting, registered) = mpsc::channel();
+        *shared.wait_registered.lock().unwrap() = Some(waiting);
+        let (released, done) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let catalog = shared.clone();
+            scope.spawn(move || {
+                if registered.recv_timeout(timeout) != Ok(later) {
+                    catalog.abandon("missing waiter".into());
+                    return;
+                }
+                catalog.fail_unstarted(bad, "earlier diagnostic".into());
+                if done.recv_timeout(timeout).is_err() {
+                    catalog.abandon("wait timed out".into());
+                }
+            });
+            let result = session.analyze(later, None);
+            let _ = released.send(());
+            assert_eq!(result.unwrap_err(), SKIPPED_AFTER_FAILURE);
+        });
+        drop(guard);
+        {
+            let c = shared.lock();
+            assert_eq!(c.waiting, 0);
+            assert!(c.threads[session.thread].waiting.is_none());
+            assert_eq!(c.units[later].waiters, 0);
+            assert!(
+                matches!(c.units[later].state, AnalysisState::Analyzing(owner) if owner == worker)
+            );
+        }
+        shared.settle(worker, later, None, 0, None, false);
+        assert_eq!(
+            session.analyze_drained(bad, false).err().unwrap(),
+            "earlier diagnostic"
+        );
     }
 
     #[test]

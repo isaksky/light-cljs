@@ -2483,6 +2483,8 @@ struct Loader<'a> {
     /// Where namespace sources come from: explicit roots on disk for the CLI
     /// (`FileSourceProvider`), or anything else the caller supplies.
     sources: &'a dyn SourceProvider,
+    #[cfg(light_bbp)]
+    from_roots: bool,
     entry: String,
     states: HashMap<String, LoadState>,
     stack: Vec<String>,
@@ -3300,7 +3302,7 @@ pub fn analyze_namespace_entry_recorded_with_provider(
     if let Some(stats) = recorders.stats.as_deref_mut() {
         *stats = CompileStats::default();
     }
-    analyze_entry(entry, sources, macros, options, warnings, recorders)
+    analyze_entry::<false>(entry, sources, macros, options, warnings, recorders)
 }
 
 fn analyze_from_roots(
@@ -3339,7 +3341,7 @@ fn analyze_from_roots(
             roots.push(canonical);
         }
     }
-    analyze_entry(
+    analyze_entry::<true>(
         entry,
         &FileSourceProvider::new(roots),
         macros,
@@ -3362,7 +3364,7 @@ pub fn analyze_namespace_entry_with_provider(
     options: AnalysisOptions,
     warnings: &mut Vec<AnalysisWarning>,
 ) -> Result<crate::Program, NamespaceCompileError> {
-    analyze_entry(
+    analyze_entry::<false>(
         entry,
         sources,
         macros,
@@ -3679,7 +3681,7 @@ mod bbp_forms;
 #[path = "parallel_top_level.rs"]
 mod parallel_top_level;
 
-fn analyze_entry(
+fn analyze_entry<const FROM_ROOTS: bool>(
     entry: &str,
     sources: &dyn SourceProvider,
     macros: &mut MacroHost,
@@ -3694,6 +3696,8 @@ fn analyze_entry(
     }
     let mut loader = Loader {
         sources,
+        #[cfg(light_bbp)]
+        from_roots: FROM_ROOTS,
         entry: entry.to_owned(),
         states: HashMap::new(),
         stack: Vec::new(),
@@ -3948,6 +3952,8 @@ fn analyze_entry_with_loader(
     let mut initial_environment = (analysis.unit_slots.get() > 1).then(|| macros.environment());
     let mut pool_started = false;
     let mut parallel_top: Option<parallel_top_level::ParallelTopLevel> = None;
+    #[cfg(light_bbp)]
+    let mut coordinator_passes = false;
     let parallel_recording = crate::macro_host::UnitRecording {
         observe: observations.is_some(),
         capture: capturing,
@@ -4021,6 +4027,26 @@ fn analyze_entry_with_loader(
                 {
                     let mut parallel =
                         parallel_top_level::ParallelTopLevel::new(policy, analysis.unit_slots);
+                    // Leave the sole BBP worker engine free for deferred definitions.
+                    // The coordinator can service worker requests during a pipe read
+                    // only with the built-in filesystem provider. An embedder's
+                    // resource callback could reenter Rust with the buffer borrowed.
+                    #[cfg(light_bbp)]
+                    if loader.from_roots
+                        && policy.engine_workers == 1
+                        && policy.engines == crate::compilation_session::PoolEngines::Persistent
+                        && !options.warning_mode
+                        && !capturing
+                        && reserve.is_none()
+                        && macros.data_reader_count() == 0
+                        && macros
+                            .session_handle()
+                            .is_some_and(|s| !s.shared().form_graphs())
+                        && std::env::var("LIGHT_CLJS_BBP_BALANCE").as_deref() != Ok("0")
+                    {
+                        parallel.keep_engine_passes_on_coordinator();
+                        coordinator_passes = true;
+                    }
                     let at: usize = $at_index;
                     for prev in 0..at {
                         parallel.note_published(prev, &loader.ordered[prev].name, false);
@@ -4433,6 +4459,14 @@ fn analyze_entry_with_loader(
                 } else {
                     None
                 };
+                // Either publication route can run kept units on this thread.
+                #[cfg(light_bbp)]
+                let _earlier = coordinator_passes.then(|| {
+                    crate::compilation_session::watch_earlier_units(
+                        macros,
+                        analysis.pending_unit_ids(),
+                    )
+                });
                 let (names_from, work, captured, globals_end) =
                     if let Some(parallel_top_level::ReadyNamespace {
                         mut publication,
