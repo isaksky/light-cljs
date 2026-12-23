@@ -89,10 +89,15 @@
   ;; overlapped any other child or the compiler at their respective peaks.
   (assoc m :peak-sum (+ compiler-bytes (* (or child-bytes 0) (or peak-children 0)))))
 
-(defn compile-once [{:keys [project flags stats-dir sample-tree-ms]} engine binary out jobs stats?]
-  (let [args (cond-> (into [binary] flags)
+(defn compile-once [{:keys [project flags stats-dir sample-tree-ms verify-trace]}
+                    engine binary out jobs stats?]
+  (let [trace (when (and stats? verify-trace)
+                (fs/create-dirs stats-dir)
+                (fs/absolutize (fs/path stats-dir (str (name engine) "-" jobs ".tsv"))))
+        args (cond-> (into [binary] flags)
                true (conj "--jobs" (str jobs))
-               stats? (conj "--stats"))
+               stats? (conj "--stats")
+               trace (conj "--stats-file" (str trace)))
         start (System/nanoTime)
         {:keys [err sampled-tree]} (command project {:out (fs/file out)
                                                    :sample-tree-ms (when stats? sample-tree-ms)} args)
@@ -106,6 +111,7 @@
         (cond-> (assoc (memory err)
                        :calls (counter err "macro-calls")
                        :namespaces (counter err "namespaces"))
+          trace (assoc :trace (verify-trace trace err))
           sampled-tree (assoc :sampled-tree sampled-tree)))
       (/ elapsed 1000000.0))))
 

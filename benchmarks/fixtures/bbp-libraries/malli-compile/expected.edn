@@ -1,0 +1,7 @@
+[[:ok {:id 42 :rush false :items [{:sku "A" :quantity 2} {:sku "B" :quantity 3}]}]
+ [:ok {:id 43 :items [{:sku "C" :quantity 1}]}]
+ [:errors [[[:items 1 :quantity] "many" nil]]]
+ [:errors [[[:items 0 :quantity] 0 nil]]]
+ [:errors [[[:items 1 :sku] nil :malli.core/missing-key]]]
+ [:errors [[[:items 0 :extra] 7 :malli.core/extra-key]]]
+ [:errors [[[:items] [] :malli.core/limits]]]]
