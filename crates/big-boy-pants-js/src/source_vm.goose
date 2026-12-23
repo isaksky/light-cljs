@@ -6806,7 +6806,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     if job.inline_calls && heap.field_cache.len != 0 && job.protected_nodes == 0 && !job.root_receiver.is_object() {
                         let last = job.operands.len - 1;
                         let value = job.operands[last]; let object = job.operands[last - 1];
-                        if write_field(job, at, object, name, value) {
+                        if write_field(job, at, object, name, value, allowance, ran, used, left) {
                             if heap.fault != Fault.None { break; }
                             job.operands.pop(); job.operands[last - 1] = value; continue;
                         }

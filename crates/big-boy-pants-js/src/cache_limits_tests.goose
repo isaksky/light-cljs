@@ -8,6 +8,7 @@ import .source_vm;
 import .property_cache;
 import .compiler_intrinsics;
 import .reclaim;
+import .export_schema;
 import .vm;
 
 let spare = 1048576;
@@ -252,7 +253,64 @@ fn fork_cache(code: source::Code&) {
     assert(table_bytes(code, h) == required);
     print("fork restore, cold sites, local bindings and watched mutation passed");
 }
+// A field site without shape hints takes two charged probes to reach x
+// behind y. Splitting just before the store settles the prefix separately.
+fn cold_store(code: source::Code&, pc: i64, limit: i64, split: bool) {
+    var h = source::Heap { code: code };
+    assert(source::initialize(h));
+    h.field_cache.resize(source::field_sites, source::FieldSite {});
+    let o = source::allocate(h, source::Node { kind: node_kind::Object });
+    assert(source::put(h, o, source::key_named(h, "x"), source::number(0)));
+    assert(source::put(h, o, source::key_named(h, "y"), source::number(0)));
+    var job = source::Job { heap: h, inline_calls: true };
+    assert(source::start(job, source::closure(h, 1, []), [o]));
+    h.work = 0; h.limits.work = limit;
+    var loops = source::LoopCache {}; var backend = source::Portable {};
+    if split { assert(source::execute(job, 2, loops, backend) == 2); }
+    source::execute(job, 64, loops, backend);
+    assert(h.work == limit && job.steps == (if limit == 6 { 4 } else { 3 }));
+    assert(source::slot_value(h, o.id(), 0) == source::number(if limit >= 5 { 1 } else { 0 }));
+    if limit < 6 {
+        assert(job.fault == source::Fault.WorkLimit && job.fault_function == 1);
+        assert(job.fault_pc == (if limit == 5 { pc + 1 } else { pc }));
+    } else { assert(job.status == tiny::Status.Complete && job.result == source::number(1)); }
+    assert(source::retire(job));
+}
+// Adding a fifth field crosses the soft value limit. Both the cold and
+// cached transition must leave the assignment result rooted before Return.
+fn spill_store(code: source::Code&, pc: i64, warm: bool) {
+    var h = source::Heap { code: code, limits: application::limits(67108864, 1048576) };
+    assert(source::initialize(h));
+    application::enable_caches(h, spare);
+    var loops = source::LoopCache {}; var backend = source::Portable {};
+    for i in 2 {
+        if i == 0 && !warm { continue; }
+        let o = source::allocate(h, source::Node { kind: node_kind::Object, parent_link: source::NodeLink.Null });
+        for k in "abcd" { assert(source::put(h, o, source::key_named(h, [k]), source::number(0))); }
+        var job = source::Job { heap: h, inline_calls: true };
+        assert(source::start(job, source::closure(h, 1, []), [o]));
+        if i == 1 {
+            let site = h.field_cache[source::field_index(pc, source::node(h, o.id()).shape_id())];
+            assert((site.mode == field_mode::WriteTransition) == warm);
+            h.slack.values = h.limits.values - (h.values.len - h.image.values);
+            assert(source::execute(job, 64, loops, backend) == 3 && h.reclaim && job.frames[0].pc == pc + 1);
+            assert(source::slot_value(h, o.id(), 4) == source::number(1));
+            assert(job.operands.len == 1 && job.operands[0] == source::number(1));
+        }
+        assert(source::run_application(job, 64, loops, backend) == tiny::Outcome.Complete);
+        assert(h.reclaims == i && job.result == source::number(1) && source::retire(job));
+    }
+}
+fn store_boundaries() {
+    var code = source::Code {}; var reason: u8[>..] = [];
+    assert(compile_source(code, "o=>o.x=1", reason) == 0);
+    let pc = code.functions[1].start + 2;
+    assert(source::op_code(code, pc) == opcode::PutFieldStrict && source::op_code(code, pc + 1) == opcode::Return);
+    for n in 3..7 { cold_store(code, pc, n, false); cold_store(code, pc, n, true); }
+    spill_store(code, pc, false); spill_store(code, pc, true);
+}
 fn main() {
+    store_boundaries();
     var code = source::Code {}; var reason: u8[>..] = [];
     assert(compile_source(code, "(()=>{const o={}; o.x=42; return 42;})()", reason) == 0);
     images(code);
