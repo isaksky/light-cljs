@@ -23,7 +23,8 @@ hit skips worker startup. An explicit limit sets the entire budget, so
 `67108864` leaves no worker engine on this path. Library hosts and V8
 retain the 64 MiB default.
 
-With one worker engine, the coordinator runs top-level JavaScript.
+Under balanced scheduling with one worker engine, the coordinator runs
+top-level JavaScript.
 With more, speculative top-level JavaScript can use all but one worker
 engine, leaving capacity for deferred definitions. The coordinator serves
 worker resource requests while waiting for macro replies. Once preceding
@@ -39,6 +40,19 @@ reserves the first 64 MiB or the full limit if smaller. Each additional
 worker engine needs another 64 MiB, up to three worker engines. Worker
 shares stay reserved during cache lookup. A fully cached build releases
 unused worker shares.
+
+`LIGHT_CLJS_BBP_PROJECT_FORK=1` lets persistent full JavaScript workers
+[restore a project snapshot](../src/compilation_session/project_image.rs).
+This is off by default and requires a worker engine within the macro budget.
+With one worker engine the coordinator can supply the snapshot. With more,
+a worker can supply it to other workers. Each build can share one image of
+eligible macro and helper closures. Each worker restores a private heap
+and resolves names on demand. The image excludes expansion results and
+JIT code.
+
+The image counts against the macro budget. At 128 MiB, up to 8 MiB of the
+worker's share can hold the image during setup. Set
+`LIGHT_CLJS_BBP_PROJECT_FORK_STATS=1` to trace capture and restore.
 
 The coordinator and workers start separate compiler data reader sessions
 on first use. Each has its own 64 MiB default allowance or the explicit `--macro-memory-limit`.
