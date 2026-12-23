@@ -58,6 +58,73 @@ fn key(js: &str) -> RuntimeKey {
 }
 
 #[test]
+fn terse_release_bytes_and_maps_are_independent_of_jobs() {
+    use light_cljs::scheduler::Slots;
+    use std::fmt::Write as _;
+
+    // Retain enough functions to cross the real slicing thresholds. Each
+    // initializer has a nested declaration and a truth test, so joins at
+    // slice boundaries and the position of the runtime factory both matter.
+    let mut source = String::new();
+    let mut roots = String::from("(array");
+    for i in 0..96 {
+        writeln!(
+            source,
+            "(def f{i} (fn [x] (if x (let [y (js/Math.abs x)] (array {}{i})) :missing)))",
+            "y ".repeat(40)
+        )
+        .unwrap();
+        write!(roots, " f{i}").unwrap();
+    }
+    source.push_str(&roots);
+    source.push_str(r#" (js* "globalThis.probe$LKEY") "🦊" "after-fox")"#);
+    let mut options = ApplicationOptions::new(OptimizationLevel::Advanced);
+    options.runtime_key = Some("across-jobs".into());
+    let prepared = prepare_application(&program(&source), options);
+    let js = prepared.emit_js();
+    let esm = prepared.emit_esm();
+    let whole = format!("probe${}", key(&js).key());
+    let names = prepared.short_names();
+    let (short, _) = names.iter().find(|(_, long)| long == &whole).unwrap();
+    assert!(js.contains(&format!("globalThis.{short}")));
+    assert_eq!(
+        execute(&format!(
+            "const xs = {js}; console.log(xs[0](-3)[0], xs[95](2)[40], xs[98]);"
+        )),
+        "3 95 after-fox\n"
+    );
+    let mapped = prepared.emit_js_mapped();
+    let module = prepared.emit_esm_mapped();
+    assert_eq!(mapped.0, js);
+    assert_eq!(module.0, esm);
+    for (code, map) in [&mapped, &module] {
+        let needle = r#""after-fox""#;
+        let before = &code[..code.find(needle).unwrap()];
+        let line = before.bytes().filter(|&b| b == b'\n').count() as u32;
+        let col = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+        assert_eq!(
+            map.original(line, col),
+            Some((0, source.find(needle).unwrap()))
+        );
+    }
+    for n in [2, 4, 8] {
+        let slots = Slots::new(n).unwrap();
+        assert_eq!(prepared.emit_js_with_slots(slots), js, "jobs={n}");
+        assert_eq!(prepared.emit_esm_with_slots(slots), esm, "jobs={n}");
+        assert_eq!(
+            prepared.emit_js_mapped_with_slots(slots),
+            mapped,
+            "jobs={n}"
+        );
+        assert_eq!(
+            prepared.emit_esm_mapped_with_slots(slots),
+            module,
+            "jobs={n}"
+        );
+    }
+}
+
+#[test]
 fn release_output_writes_its_own_key_for_the_placeholder() {
     let mut keys = Vec::new();
     for level in OptimizationLevel::ALL {
