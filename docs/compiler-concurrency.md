@@ -24,16 +24,24 @@ hit skips worker startup. An explicit limit sets the entire budget, so
 retain the 64 MiB default.
 
 Under balanced scheduling with one worker engine, the coordinator runs
-top-level JavaScript.
-With more, speculative top-level JavaScript can use all but one worker
-engine, leaving capacity for deferred definitions. The coordinator serves
-worker resource requests while waiting for macro replies. Once preceding
-definitions have succeeded, a failed definition can interrupt a later
-macro, a namespace wait or a cache observation. The normal drain reports
-the error in source order. This also works at two slots without lookahead.
+top-level JavaScript. With more, speculative top-level JavaScript can use
+all but one worker engine, leaving capacity for deferred definitions.
+The coordinator serves worker resource requests while waiting for macro
+replies. Once preceding definitions have succeeded, a failed definition
+can interrupt a later macro, a namespace wait or a cache observation.
+The normal drain reports the error in source order. This also works at
+two slots without lookahead.
 `LIGHT_CLJS_BBP_BALANCE` enables this scheduling when unset or set to
 `1`. Any other value disables it and the automatic share. Setting
 `LIGHT_CLJS_FRESH_UNIT_ISOLATES` also disables the share.
+
+When an uncached CLI build has one persistent BBP worker engine, the
+coordinator can help finish a namespace while it waits for an earlier
+definition. It takes a queued definition that no worker has started and
+uses its own JavaScript session. Results, warnings and errors still reach
+the compiler in source order. This requires balanced scheduling and is
+disabled during artifact capture and scheduler stress runs. Set
+`LIGHT_CLJS_BBP_ASSIST=0` to compare the same worker budget without help.
 
 For separate BBP application sessions and V8 isolates, the coordinator
 reserves the first 64 MiB or the full limit if smaller. Each additional

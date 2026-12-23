@@ -175,6 +175,52 @@ fn default_bbp_worker_keeps_serial_evaluator_limits_and_cache_keys() {
 
 #[cfg(light_bbp)]
 #[test]
+fn drain_assist_keeps_uncached_cli_output_and_worker_capacity() {
+    let project = Project::new(FIXTURE);
+    project.write("marker.txt", "assist-resource-17");
+    project.write(
+        "readers.cljs",
+        r#"(ns readers (:require [light.build :as b]))
+           (defmacro marker [] (b/resource "marker.txt"))"#,
+    );
+    let mut source = String::from(
+        "(ns entry (:require [macros :refer [shout twice]] [readers :refer [marker]]))\n",
+    );
+    for n in 0..16 {
+        source.push_str(&format!(
+            "(defn f{n} [] [(shout {n}) (twice {n}) (marker)])\n"
+        ));
+    }
+    source.push_str("(js/console.log (f0) (f15))");
+    project.write("entry.cljs", &source);
+    let run = |flags: &[&str], assist: bool| {
+        let mut command = project.command("entry", flags, false);
+        command
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES")
+            .env_remove("LIGHT_CLJS_CAPTURE_ARTIFACTS")
+            .env_remove("LIGHT_CLJS_BBP_ASSIST");
+        if !assist {
+            command.env("LIGHT_CLJS_BBP_ASSIST", "0");
+        }
+        Project::finish(command.output().unwrap())
+    };
+    let serial = run(&["--jobs", "1"], false);
+    assert!(serial.js.contains("assist-resource-17"));
+    for flags in [
+        &["--jobs", "2"][..],
+        &["--jobs", "4", "--macro-memory-limit", "134217728"][..],
+    ] {
+        for assist in [false, true] {
+            let build = run(flags, assist);
+            assert_eq!(build.stat("pool.engine-workers"), 1);
+            assert_eq!(build.js, serial.js);
+        }
+    }
+}
+
+#[cfg(light_bbp)]
+#[test]
 fn default_bbp_worker_requires_persistent_balanced_engines() {
     let project = Project::new(FIXTURE);
     let run = |balance: Option<&str>, fresh: bool| {

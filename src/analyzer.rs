@@ -5272,8 +5272,15 @@ impl NamespaceAnalysis {
                 drained.source_index,
                 None,
             );
-            let outcome =
-                self.drain_dispatched(session, &mut drained, (base, from), warnings, &mut kept);
+            let outcome = self.drain_dispatched(
+                session,
+                #[cfg(light_bbp)]
+                macro_host,
+                &mut drained,
+                (base, from),
+                warnings,
+                &mut kept,
+            );
             drop(traced);
             if let Some(time) = &mut self.deferred_time {
                 crate::compile_stats::add(time, timed);
@@ -5371,6 +5378,7 @@ impl NamespaceAnalysis {
     fn drain_dispatched(
         &mut self,
         session: &crate::compilation_session::CompilationSession,
+        #[cfg(light_bbp)] macro_host: &MacroHost,
         drained: &mut DrainedNamespace,
         (base, from): (usize, usize),
         warnings: &mut Vec<AnalysisWarning>,
@@ -5385,20 +5393,29 @@ impl NamespaceAnalysis {
             .min(warnings.len());
         let mut later = warnings.split_off(position).into_iter();
         let mut failure = None;
-        for DeferredUnit {
+        let mut units = units.into_iter();
+        // BBP borrows the unconsumed slice while draining the current unit.
+        #[cfg_attr(not(light_bbp), allow(clippy::while_let_on_iterator))]
+        while let Some(DeferredUnit {
             placeholder,
             unit,
             shared,
             warnings_at,
             half,
             ..
-        } in units
+        }) = units.next()
         {
             let at = warnings_at.map_or(usize::MAX, |at| base + at);
             warnings.extend(later.by_ref().take(at.saturating_sub(position)));
             position = position.max(at);
             kept.push((unit, warnings.len().saturating_sub(from)));
             let queued = pooled.next_if_eq(&unit).is_some();
+            // Help before releasing the head's hold or registering a wait.
+            // A nested demand can then use the real coordinator stack.
+            #[cfg(light_bbp)]
+            if queued && session.shared().drain_assist_enabled() {
+                session.assist_drain(macro_host, unit, units.as_slice().iter().map(|u| u.unit));
+            }
             let (program, unit_warnings, released) = match session.analyze_drained(unit, queued) {
                 Ok(analyzed) => analyzed,
                 Err(message) => {
