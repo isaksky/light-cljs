@@ -180,11 +180,25 @@ duplicates. The host checks for changes before reusing an immutable form.
 Conversion limits apply to the expanded reply. Direct application clients
 keep the JSON protocol by default, and `exportForm` always uses it.
 
-**Snapshot version 19.** Rebuild the compiler services image with the updated
-engine. The loader rejects older snapshots. Each heap node occupies 48 bytes
-and can hold four properties inline. Short prototype and metadata links share
-one word. Larger pairs and oversized property runs use a 16-byte extension
-owned by the node. The collector updates both links when it moves a node.
+**Snapshot version 20.** The loader rejects older snapshots. Rebuild the
+engine and compiler services image together. If you use a prebuilt runner,
+update `LIGHT_CLJS_BBP_BINARY` first. Regenerate base snapshots, deltas
+and application forks with the new engine.
+
+Each heap node occupies 48 bytes and can hold four properties inline.
+Short prototype and metadata links share one word. Larger pairs and
+oversized property runs use a 16-byte extension owned by the node.
+The collector updates both links when it moves a node.
+
+On application heaps with at least 131,072 nodes, the [collector](src/reclaim.goose)
+can compact short sparse arrays when the next collection threshold reaches
+the memory grant. For eligible arrays of 9 to 32 slots with at least four
+holes, it stores a bitmap and the present values. A hole remains distinct
+from an explicit `undefined`. Omitted slots still count toward the value
+limit and array operations still charge work for the logical slots they
+visit. Filling a hole can use extra storage until the next collection.
+Only validated [application forks](src/application_fork.goose) can carry
+this layout across workers.
 
 Before a compile starts, [the compiler](../../src/bbp_forms.rs) checks whether
 all source macros and helpers can use BBP's immutable form graph. If they can,
@@ -245,10 +259,21 @@ separate processes and needs Node and a QuickJS checkout with `qjs` built
 
 ```sh
 goose check --stacks crates/big-boy-pants-js/src/compiler_session.goose
-goose --offline --debug crates/big-boy-pants-js/src/node_layout_tests.goose
 bb crates/big-boy-pants-js/scripts/regenerate.bb --check
 bb crates/big-boy-pants-js/scripts/conformance.bb --list
 bb crates/big-boy-pants-js/scripts/conformance.bb --check
+```
+
+To check the heap layout separately, run these two debug tests from the
+repository root. The first checks node storage, collection and snapshots.
+The second compares plain and compact arrays, checks work and memory limits
+and rejects malformed forks. It uses Goose queues and needs a native build.
+
+```sh
+goose --offline --debug crates/big-boy-pants-js/src/node_layout_tests.goose
+mkdir -p target/bbp
+goose build crates/big-boy-pants-js/src/bitmap_array_tests.goose --offline --debug \
+  -o target/bbp/bitmap-array-tests && target/bbp/bitmap-array-tests
 ```
 
 The [generated project](../../benchmarks/generated-project/) measures
