@@ -6788,7 +6788,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 Jump j => {
                     pc = j.to;
                     if pc < at && !checked && stack.len == ob && left - ran >= 256 {
-                        let advanced, charged = loop_backedge(loops, job, lb, f, pc, left - ran, heap.limits.work - heap.work - ran);
+                        let advanced, charged = loop_backedge(loops, job, lb, f, pc, left - ran, heap.limits.work - heap.work - ran, memo.blocked < 0);
                         ran += advanced; heap.work += charged;
                         if loops.inline_ready { settle(job, ran, used); frames[top].pc = pc; return used; }
                         left = min(left, heap.limits.work - heap.work);
