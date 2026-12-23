@@ -6213,6 +6213,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
     let frames .= job.frames; let locals .= job.locals; let stack .= job.operands;
     let inline_calls = job.inline_calls; let metered = Metered();
     var memo = CallMemo {};
+    var previous_top = frames.len - 1;
     var used: i64 = 0;
     while job.status == tiny::Status.Ready && !job.effect_pending && frames.len > 0 && frames[frames.len - 1].function >= 0 && (allowance < 0 || used < allowance) {
         // Instructions only grow while a job runs: a function loaded from a
@@ -6220,6 +6221,9 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
         // entered after the load reaches through this view.
         let program = code.ins[..];
         let top = frames.len - 1;
+        // A loop can jump to f.start just as a slice ends. Only a new
+        // frame pushed in this dispatch has run no unguarded prefix.
+        let entered = top > previous_top; previous_top = top;
         let fid = frames[top].function; let lb = frames[top].local_base; let ob = frames[top].operand_base;
         var pc = frames[top].pc;
         let f .= code.functions[fid]; let end_pc = f.start + f.count;
@@ -6237,7 +6241,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
         // A fused Load or Dup already paid for the following GetNamed
         // probe. On a miss that row is next, with fuel and receiver.
         var named_miss = false;
-        if inline_calls && pc == f.start && !checked && left > 0 && stack.len == ob &&
+        if inline_calls && entered && pc == f.start && !checked && left > 0 && stack.len == ob &&
             (memo.active || top > 0 && frames[top - 1].function == fid) {
             let cached = reuse_call(memo, job, top, f);
             if !cached.is_hole() {

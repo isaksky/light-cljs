@@ -2,6 +2,7 @@ import std;
 import .source_vm;
 import .numeric_calls;
 import .realm;
+import .compiler_intrinsics;
 
 namespace source;
 
@@ -41,14 +42,19 @@ fn ordinary_read(h: const Heap&, v: Value, name: Value) -> bool {
     }
     return false;
 }
+// invoke_direct tries registered intrinsics even with zero room for prepared
+// calls. Their effects can bypass the bytecode checks below (e.g. atom reset).
+fn bytecode_only(h: const Heap&, closure: Value) -> bool {
+    return closure.id() >= h.intrinsics.len || h.intrinsics[closure.id()] == Intrinsic.None;
+}
 fn closure_call(job: const Job&, count: i64, method: bool) -> bool {
     let p = job.operands.len - count - 1; let callee = job.operands[p];
     if !callee.is_object() { return false; }
     let n .= node(job.heap, callee.id());
-    if n.kind == node_kind::Closure { return true; }
+    if n.kind == node_kind::Closure { return bytecode_only(job.heap, callee); }
     if method && n.kind == node_kind::Builtin && builtin_code_is(n.function, Builtin.FunctionPrototypeCall) {
         let target = job.operands[p - 1];
-        return target.is_object() && node(job.heap, target.id()).kind == node_kind::Closure;
+        return target.is_object() && node(job.heap, target.id()).kind == node_kind::Closure && bytecode_only(job.heap, target);
     }
     return false;
 }
