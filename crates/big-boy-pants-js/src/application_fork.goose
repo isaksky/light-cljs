@@ -13,6 +13,7 @@ namespace forks;
 // Every mutable table is copied, even below the original GC floor.
 struct Header {
     snapshot: snapshot::Header,
+    omitted:  i64, fills: i64, filled: i64,
     base:     i64[28], templates: i64, cold: i64,
 }
 struct Body { start: u32, cold: u32 }
@@ -43,8 +44,21 @@ fn collection_bytes(h: const source::Heap&, floor: source::Tops) -> i64 {
     // Weak runs are exclusive. A waiting value uses two u32s per five
     // slots. The prefix bitmap and list of weak owners include base rows.
     let weak = 8 * (t.values / 5) + floor.values + 4 * t.nodes;
+    // A growing bitmap run needs one sort record and at most its
+    // omitted rows while the old fill table is still charged. Count
+    // candidates before tracing, even if the owner will die.
+    var growth: i64 = 0;
+    if h.omitted > floor.omitted {
+        for n in h.nodes {
+            if !source::bitmap_array(n) || n.start < floor.values { continue; }
+            let header = h.values[n.start];
+            if n.count > 32 || source::fill_index(header) != 0 {
+                growth += bytes_of([source::ArrayGrowth {}]).len + 8 * (popcount(header.payload()) - 1);
+            }
+        }
+    }
     // Reindex copies occupied key slots. A dead token can add one DROP ID.
-    return maps + pending + weak + 8 * h.interned + bytes_of(h.tokens).len + scratch;
+    return maps + pending + weak + growth + 8 * h.interned + bytes_of(h.tokens).len + scratch;
 }
 
 // Give the normal weak fixed point and compactor precisely the roots of
@@ -62,7 +76,7 @@ fn collect(heap: source::Heap&, floor: source::Tops, entry: source::Value, lexic
     source::retire(job);
 }
 
-fn compatible(s: const snapshot::View&, prefix: const source::Ins[:], cold: const u32[:], sites: const source::TemplateSite[:], room: i64) -> bool {
+fn compatible(s: const snapshot::View&, prefix: const source::Ins[:], cold: const u32[:], sites: const source::TemplateSite[:], room: i64, base: i64[28]) -> bool {
     var control = snapshot::Control { bytes: room, work: 67108864 };
     // A job with pending reactions or detached execution cannot branch.
     // Settled promises (including the service's microtask helper) are data.
@@ -72,7 +86,7 @@ fn compatible(s: const snapshot::View&, prefix: const source::Ins[:], cold: cons
             Promise x => { if x.p.state == promise_status::Pending { return false; } },
         }
     }
-    if !snapshot::validate(s, control, cold, true, prefix) { return false; }
+    if !snapshot::validate(s, control, cold, true, prefix, base[6], base[7]) { return false; }
     if s.bindings.len != 2 || !snapshot::object_of(s, s.bindings[0].value, node_kind::Closure) { return false; }
     let lex = s.bindings[1].value;
     if !lex.is_undefined() && !snapshot::object_of(s, lex, node_kind::Object) { return false; }
@@ -100,8 +114,8 @@ fn encode(heap: const source::Heap&, entry: source::Value, lexicals: source::Val
     var ops: source::Op[>..] = [];
     source::export_ops(c, ops, base[4]);
     let s = snapshot::borrow(heap, ops, roots, checkpoint);
-    if !compatible(s, c.ins[..base[4]], c.cold, sites, grant) { return false; }
-    let header = Header { snapshot: s.header, base: base, templates: sites.len, cold: c.cold.len };
+    if !compatible(s, c.ins[..base[4]], c.cold, sites, grant, base) { return false; }
+    let header = Header { snapshot: s.header, omitted: h.omitted, fills: h.fills.len, filled: h.filled.len, base: base, templates: sites.len, cold: c.cold.len };
     var bodies: Body[>..] = [];
     for offset, id in c.cold { bodies.push(Body { start: c.functions[id].start, cold: offset }); }
     if !services::pack_bounded(out, [header], bound) || !services::pack_bounded(out, bodies, bound) || !services::pack_bounded(out, sites, bound) { return false; }
@@ -112,7 +126,7 @@ fn encode(heap: const source::Heap&, entry: source::Value, lexicals: source::Val
     if !services::pack_bounded(out, ops, bound) { return false; }
     if !services::pack_bounded(out, c.units[base[5]..], bound) { return false; }
     if !services::pack_bounded(out, h.nodes, bound) || !services::pack_bounded(out, h.extras, bound) { return false; }
-    if !services::pack_bounded(out, h.values, bound) { return false; }
+    if !services::pack_bounded(out, h.values, bound) || !services::pack_bounded(out, h.fills, bound) || !services::pack_bounded(out, h.filled, bound) { return false; }
     if !services::pack_bounded(out, h.properties, bound) { return false; }
     if !services::pack_bounded(out, h.units, bound) { return false; }
     if !services::pack_bounded(out, h.constants, bound) { return false; }
@@ -139,8 +153,8 @@ fn encode(heap: const source::Heap&, entry: source::Value, lexicals: source::Val
 // Restore replaces rows directly, bypassing source::room. Charge against
 // the receiver's allocator tops, which are independent of the GC floor.
 // Limits.code counts compilation by one job, not installed program rows.
-fn rows_fit(n: i64[28], top: source::Tops, limits: source::Limits) -> bool {
-    return n[6] - top.nodes <= limits.nodes && n[7] - top.values <= limits.values &&
+fn rows_fit(n: i64[28], top: source::Tops, limits: source::Limits, omitted: i64 = 0) -> bool {
+    return n[6] - top.nodes <= limits.nodes && n[7] + omitted - top.values - top.omitted <= limits.values &&
         n[8] - top.properties <= limits.properties && n[15] - top.strings <= limits.units &&
         n[9] - top.units + n[16] - top.latin1 <= limits.units &&
         n[17] - top.shapes + n[18] - top.accessors <= limits.shapes &&
@@ -167,7 +181,8 @@ fn install(data: const u8[:], c: source::Code&, h: source::Heap&, entry: source:
         !snapshot::same_bits(header.limits, h.limits) || n[13] != 2 ||
         header.buffer_end < n[26] || header.buffer_end > min(4294967295, h.limits.buffer_bytes) { return false; }
     for count, i in n { if count < base[i] || count > 8388608 { return false; } }
-    if !rows_fit(n, h.image, h.limits) { return false; }
+    if meta.omitted < 0 || meta.omitted > 8388608 - n[7] || meta.fills < 0 || meta.fills > n[6] ||
+        meta.filled < 0 || meta.filled > n[7] + meta.omitted || !rows_fit(n, h.image, h.limits, meta.omitted) { return false; }
     // Every transmitted row occupies at least its in-memory width on the
     // wire. Reserve even the old tables until replacement is complete.
     // Unwritten buffer tails and derived instructions are not on the wire.
@@ -213,7 +228,10 @@ fn install(data: const u8[:], c: source::Code&, h: source::Heap&, entry: source:
     var ops: source::Op[>..] = []; if !services::read(data, at, suffix, ops) { return false; }
     c.units.resize(base[5]); if !services::read(data, at, n[5], c.units, base[5]) { return false; }
     h.nodes.clear(); h.extras.clear(); if !services::read(data, at, n[6], h.nodes) || !services::read(data, at, header.extras, h.extras) { return false; }
+    h.omitted = meta.omitted;
     h.values.clear(); if !services::read(data, at, n[7], h.values) { return false; }
+    h.fills.clear(); h.filled.clear();
+    if !services::read(data, at, meta.fills, h.fills) || !services::read(data, at, meta.filled, h.filled) { return false; }
     h.properties.clear(); if !services::read(data, at, n[8], h.properties) { return false; }
     h.units.clear(); if !services::read(data, at, n[9], h.units) { return false; }
     h.constants.clear(); if !services::read(data, at, n[10], h.constants) { return false; }
@@ -238,7 +256,7 @@ fn install(data: const u8[:], c: source::Code&, h: source::Heap&, entry: source:
     h.latin1_spare = 0;
     for f in c.functions[base[1]..] { if f.start < base[4] { return false; } }
     var view = snapshot::borrow(h, ops, roots, header.checkpoint); view.header = header;
-    if !compatible(view, c.ins, c.cold, sites, room) { return false; }
+    if !compatible(view, c.ins, c.cold, sites, room, base) { return false; }
     var identity = source::reserve_identity();
     while identity == header.base || identity == header.checkpoint { identity = source::reserve_identity(); }
     if identity == 0 { return false; }

@@ -248,7 +248,7 @@ fn inline_index(t: NumericTrace&, r: Recorder&, job: Job&) -> bool {
     }
     // A present slot alone does not rule out key conversion and
     // interning. Recheck on each new recording after a safe point.
-    if !dense_access(job, ref) || !inline_array(r, t, ref.id()) { return false; }
+    if !dense_access(job, ref) || bitmap_array(row) || !inline_array(r, t, ref.id()) { return false; }
     let bound = min(row.length, row.count);
     let x = t.regs[k];
     if !(x >= 0 && x < bound) || x != trunc(x) { return false; }
@@ -292,7 +292,7 @@ fn inline_element_store(t: NumericTrace&, r: Recorder&, job: Job&) -> bool {
     if t.output >= 0 || r.stack.len < 3 { return false; }
     let src = r.stack.pop(); let index = r.stack.pop(); let dest = r.types[r.stack.pop()].object;
     if r.types[src].kind != LoopType.Number || r.types[index].kind != LoopType.Number ||
-        !dense_access(job, dest) || !writable(job, dest.id()) { return false; }
+        !dense_access(job, dest) || bitmap_array(node(job.heap, dest.id())) || !writable(job, dest.id()) { return false; }
     for id in r.arrays { if id == dest.id() { return false; } }
     t.output = dest.id(); t.append_reg = src; t.output_index = index;
     r.stack.push(src); return true;
@@ -307,7 +307,7 @@ fn inline_append(t: NumericTrace&, r: Recorder&, job: Job&) -> bool {
         !builtin_code_is(node(job.heap, method.id()).function, Builtin.ArrayPrototypePush) { return false; }
     let dest = r.types[r.stack[top - 3]].object;
     let item = r.stack[top - 1];
-    if !dense_access(job, dest) || !writable(job, dest.id()) || r.types[item].kind != LoopType.Number { return false; }
+    if !dense_access(job, dest) || bitmap_array(node(job.heap, dest.id())) || !writable(job, dest.id()) || r.types[item].kind != LoopType.Number { return false; }
     for id in r.arrays { if id == dest.id() { return false; } }
     t.output = dest.id(); t.append_reg = item; r.stack.resize(top - 3);
     return true;

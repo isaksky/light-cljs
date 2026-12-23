@@ -353,6 +353,7 @@ fn run_numeric_loop(t: NumericTrace&, job: Job&, fuel: i64, work: i64) -> i64, i
         // the original allocation pattern and all earlier slot offsets.
         if t.output >= 0 && (t.append_if < 0 || regs[t.append_if] != 0) {
             let h .= job.heap;
+            if bitmap_array(node(h, t.output)) { break; }
             let len = node(h, t.output).length as i64;
             var index = len;
             if t.output_index >= 0 {

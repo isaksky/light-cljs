@@ -178,7 +178,7 @@ fn array_iteration_step(job: Job&, at: i64, constants: i64) -> ArrayStep {
     var value = number(i);
     if node(h, cursor.id()).function == iteration::Values {
         if node(h, a.id()).initialized() || i >= node(h, a.id()).count { return ArrayStep.Miss; }
-        value = slot(h, node(h, a.id()).start + i);
+        value = array_slot(h, node(h, a.id()), i);
         if value.is_hole() || value.is_accessor() { return ArrayStep.Miss; }
     }
     node_mut(h, cursor.id()).length = (i + 1) as u32;

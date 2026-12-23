@@ -681,7 +681,7 @@ fn presized_capacity(count: i64) -> i64 {
 }
 // Fill the last run of heap.values. No callbacks or further allocations
 // occur until the entries, positions and index have been published.
-fn fill_presized_array(heap: Heap&, o: i64, a_start: i64, limit_i: i64, map: bool, cap: i64, stride: i64) {
+fn fill_presized_array(heap: Heap&, o: i64, a_start: i64, limit_i: i64, map: bool, cap: i64, stride: i64, bitmap: bool = false) {
     let total = cap * (stride + 2);
     if !charge(heap, total) { return; }
     let at = add_values(heap, [], total, js_hole());
@@ -692,9 +692,9 @@ fn fill_presized_array(heap: Heap&, o: i64, a_start: i64, limit_i: i64, map: boo
     let mask = 2 * cap - 1;
     var used: i64 = 0;
     for i in limit_i {
-        let item = slot(heap, a_start + i);
+        let item = if bitmap { bitmap_slot(heap.values, heap.fills, heap.filled, a_start, i) } else { slot(heap, a_start + i) };
         var k = item; var v = js_undefined();
-        if map { let en .= node(heap, item.id()); k = slot(heap, en.start); v = slot(heap, en.start + 1); }
+        if map { let en .= node(heap, item.id()); k = array_slot(heap, en, 0); v = array_slot(heap, en, 1); }
         if !valid(heap, k) || !charge(heap, key_work(heap, k)) {
             let w .= node_mut(heap, o); w.function = used as u32; w.value = number(used); w.namespace_value = number(used);
             return;
@@ -764,7 +764,7 @@ fn direct_collection(job: Job&, callee: Value, allowance: i64, used: i64&) -> bo
     let stop = min(min(len, a.count), room - 2);
     var count: i64 = 0;
     while count < stop {
-        let item = slot(heap, a.start + count);
+        let item = array_slot(heap, a, count);
         if item.is_hole() || map && !fast_pair(heap, item) { break; }
         count += 1;
     }
@@ -779,7 +779,7 @@ fn direct_collection(job: Job&, callee: Value, allowance: i64, used: i64&) -> bo
     if !charge(heap, steps) { return true; }
     used += steps; job.steps += steps;
     if count > 0 {
-        fill_presized_array(heap, c.id(), a.start, count, map, cap, stride);
+        fill_presized_array(heap, c.id(), a.start, count, map, cap, stride, bitmap_array(a));
         if heap.fault != Fault.None { return true; }
     }
     if count == len { job.operands.push(c); }
@@ -842,7 +842,7 @@ fn fast_array(heap: const Heap&, v: Value) -> bool {
 fn fast_pair(heap: const Heap&, e: Value) -> bool {
     if !e.is_object() || e.id() >= heap.nodes.len { return false; }
     let n .= node(heap, e.id());
-    return n.kind == node_kind::Array && !n.initialized() && n.length >= 2 && n.count >= 2 && !slot(heap, n.start).is_hole() && !slot(heap, n.start + 1).is_hole();
+    return n.kind == node_kind::Array && !n.initialized() && n.length >= 2 && n.count >= 2 && !array_slot(heap, n, 0).is_hole() && !array_slot(heap, n, 1).is_hole();
 }
 // One step of the Collection frame at the top (see Construction).
 fn collection_step(job: Job&, frame: Frame, b: Builtin) {
@@ -990,10 +990,10 @@ fn fast_step(job: Job&, at: i64, b: Builtin) {
     if !fast_array(heap, a) { leave_fast(job, at, b); return; }
     let n = node(heap, a.id());
     if i >= n.length { finish_native(job, frame, frame.receiver); return; }
-    let item = if i < n.count { slot(heap, n.start + i) } else { js_hole() };
+    let item = if i < n.count { array_slot(heap, n, i) } else { js_hole() };
     if item.is_hole() || entry_pairs(b) && !fast_pair(heap, item) { leave_fast(job, at, b); return; }
     var k = item; var v = js_undefined();
-    if entry_pairs(b) { let e = node(heap, item.id()); k = slot(heap, e.start); v = slot(heap, e.start + 1); }
+    if entry_pairs(b) { let e = node(heap, item.id()); k = array_slot(heap, e, 0); v = array_slot(heap, e, 1); }
     // A key a weak flavor cannot hold throws, which closes the iterator:
     // the protocol, from this element, reads its `return`.
     if weak_flavor(constructor_flavor(b)) && !held_weakly(heap, k) { leave_fast(job, at, b); return; }

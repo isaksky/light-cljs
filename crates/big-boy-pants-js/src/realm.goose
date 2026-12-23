@@ -1648,7 +1648,7 @@ fn build_realm(heap: Heap&) -> bool {
 // properties and observable values keep their identity; only these private
 // slot offsets and capacities change. Realm nodes have no element runs.
 fn compact_realm_slots(heap: Heap&) -> bool {
-    if !charge(heap, heap.nodes.len + heap.values.len) { return false; }
+    if !charge(heap, heap.nodes.len + heap.values.len + heap.omitted) { return false; }
     var live: Value[>..] = [];
     for n, row in heap.nodes {
         assert(n.run_count() == 0);

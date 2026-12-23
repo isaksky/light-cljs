@@ -35,7 +35,7 @@ fn child_kind(h: source::Heap&, kind: Reply, row: const source::Node&, i: i64) -
     if kind == Reply.Form || kind == Reply.Snapshot {
         if i == 2 { return kind; }
         if i == 3 && !row.initialized() && row.count > 0 {
-            let tag = source::slot(h, row.start);
+            let tag = source::array_slot(h, row, 0);
             if source::key_is(h, tag, "list") || source::key_is(h, tag, "vector") ||
                 source::key_is(h, tag, "map") || source::key_is(h, tag, "set") { return if kind == Reply.Snapshot { Reply.Snapshots } else { Reply.Forms }; }
         }
@@ -68,13 +68,13 @@ fn remember_leaf(heap: source::Heap&, fields: const source::Value[:]) {
 // mutations of earlier snapshots. Only a dense exact leaf may travel by
 // reference. No assumptions about the value's class or identity survive
 // the JS call. The enclosing reply is still charged its full ABI size.
-fn leaf_reference(heap: source::Heap&, start: i64, out: u8[>..]&, saved: i64&, cursor: i64&, snapshot: bool) -> bool {
-    let o = source::symbol_node(source::slot(heap, start + 1));
-    if o < 0 || !source::slot(heap, start + 2).is_null() { return false; }
+fn leaf_reference(heap: source::Heap&, row: const source::Node&, out: u8[>..]&, saved: i64&, cursor: i64&, snapshot: bool) -> bool {
+    let o = source::symbol_node(source::array_slot(heap, row, 1));
+    if o < 0 || !source::array_slot(heap, row, 2).is_null() { return false; }
     let token .= source::node(heap, o);
     if token.function == 0 || !token.namespace_value.is_string() { return false; }
-    let tag = source::slot(heap, start);
-    let a = source::slot(heap, start + 3); let b = source::slot(heap, start + 4);
+    let tag = source::array_slot(heap, row, 0);
+    let a = source::array_slot(heap, row, 3); let b = source::array_slot(heap, row, 4);
     let string = token.length == form_tag::String;
     if string {
         if !b.is_undefined() || !source::key_is(heap, tag, "string") { return false; }
@@ -216,10 +216,10 @@ fn scalar_tag(h: const source::Heap&, tag: source::Value, text: const u8[:]) -> 
 
 // Inspect only final data slots. Never infer a child, order or payload
 // from its parent. Unusual shapes retain the ordinary descriptor path.
-fn snapshot_code(h: source::Heap&, start: i64) -> u8 {
-    if !source::slot(h, start + 2).is_null() { return 0; }
-    let tag = source::slot(h, start);
-    let a = source::slot(h, start + 3); let b = source::slot(h, start + 4);
+fn snapshot_code(h: source::Heap&, row: const source::Node&) -> u8 {
+    if !source::array_slot(h, row, 2).is_null() { return 0; }
+    let tag = source::array_slot(h, row, 0);
+    let a = source::array_slot(h, row, 3); let b = source::array_slot(h, row, 4);
     if b.is_string() && (a.is_string() || a.is_null()) {
         if scalar_tag(h, tag, "keyword") { return 'K'; }
         if scalar_tag(h, tag, "symbol") { return 'Y'; }
@@ -269,23 +269,22 @@ recursive fn encode_value(heap: source::Heap&, v: source::Value, out: u8[>..]&, 
             let row .= source::node(heap, v.id());
             if row.kind != node_kind::Array { return false; }
             if (kind == Reply.Form || kind == Reply.Snapshot) && row.length == 5 && !row.initialized() && row.count >= 5 && level < max_depth {
-                let start: i64 = row.start;
-                if leaf_reference(heap, start, out, saved, cursor, kind == Reply.Snapshot) { return out.len + saved <= max_bytes; }
+                if leaf_reference(heap, row, out, saved, cursor, kind == Reply.Snapshot) { return out.len + saved <= max_bytes; }
                 if kind == Reply.Snapshot {
-                    let token = source::slot(heap, start + 1);
+                    let token = source::array_slot(heap, row, 1);
                     let o = source::symbol_node(token);
                     let id: i64 = if o < 0 { 0 } else { source::node(heap, o).function };
-                    let code = if id > 0 || token.is_null() { snapshot_code(heap, start) } else { 0 };
+                    let code = if id > 0 || token.is_null() { snapshot_code(heap, row) } else { 0 };
                     if code != 0 {
                         let before = out.len;
                         edge(out, cursor, id, code);
                         let width = if id == 0 { 4 } else { digits(id) };
-                        saved += "[\"\",,null,,]".len + source::str_len(heap, source::slot(heap, start)) + width - (out.len - before);
-                        let a = source::slot(heap, start + 3);
+                        saved += "[\"\",,null,,]".len + source::str_len(heap, source::array_slot(heap, row, 0)) + width - (out.len - before);
+                        let a = source::array_slot(heap, row, 3);
                         if code == 'N' || code == 'F' || code == 'T' { saved += if code == 'F' { 5 } else { 4 }; }
                         else if !encode_value(heap, a, out, level + 1, Reply.Snapshots, saved, cursor) { return false; }
                         if code == 'K' || code == 'Y' {
-                            if !quoted(heap, source::slot(heap, start + 4), out) { return false; }
+                            if !quoted(heap, source::array_slot(heap, row, 4), out) { return false; }
                         } else { saved += 4; }
                         return out.len + saved <= max_bytes;
                     }

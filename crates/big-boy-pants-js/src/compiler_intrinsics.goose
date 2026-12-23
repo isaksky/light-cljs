@@ -373,7 +373,7 @@ inline fn dense_slot(h: const Heap&, a: Value, i: i64) -> Value {
     if !a.is_object() || i < 0 { return js_hole(); }
     let n .= node(h, a.id());
     if n.kind != node_kind::Array || n.initialized() || i >= n.count || i >= n.length { return js_hole(); }
-    return slot(h, n.start + i);
+    return array_slot(h, n, i);
 }
 inline fn builtin_slot(h: const Heap&, v: Value, b: Builtin) -> bool {
     return v.is_object() && node(h, v.id()).kind == node_kind::Builtin && builtin_code_is(node(h, v.id()).function, b);
@@ -688,7 +688,13 @@ fn keyword_index(job: Job&, args: const Value[:]) -> Value {
         node(h, arr.id()).initialized() || !key.is_object() { return js_hole(); }
     let length: i64 = node(h, arr.id()).length;
     if length > 128 || length > node(h, arr.id()).count { return js_hole(); }
-    return named_position(job, run(h, node(h, arr.id()).start, length), key, i);
+    let row .= node(h, arr.id());
+    if bitmap_array(row) {
+        var items: Value[..128] = [];
+        for j in length { items.push(array_slot(h, row, j)); }
+        return named_position(job, items, key, i);
+    }
+    return named_position(job, run(h, row.start, length), key, i);
 }
 
 // arrayIndexOf uses equalPair for symbols. On an ordinary symbol the
@@ -787,7 +793,7 @@ recursive fn copy_reader_row(h: Heap&, v: Value, depth: i64) -> Value {
     let start = add_values(h, [], n.length);
     if start < 0 { return js_undefined(); }
     for i in n.length {
-        let item = slot(h, n.start + i);
+        let item = array_slot(h, n, i);
         let copied = if item.is_string() { item } else { copy_reader_row(h, item, depth - 1) };
         if copied.is_hole() || h.fault != Fault.None { return js_hole(); }
         set_slot(h, start + i, copied);

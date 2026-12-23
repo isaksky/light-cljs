@@ -30,7 +30,8 @@ struct Binding { id: i64, generation: i64, value: source::Value }
 // Version 17 adds Promise[@@species], method phases and capability reactions.
 // Version 18 packs node flags and property sizes and extends inline object storage.
 // Version 19 carries compact nodes and their owner-checked extensions.
-let VERSION: i64 = 19;
+// Version 20 permits bitmap storage only in validated application forks.
+let VERSION: i64 = 20;
 struct Header {
     version: i64     = VERSION, allocator: i64 = 1, base: i64 = 0, checkpoint: i64 = 1,
     ends:    i64[28] = [0; 28], extras: i64 = 0, buffer_end: i64 = 0, limits: source::Limits = source::Limits {},
@@ -55,7 +56,11 @@ struct Snapshot {
     patterns:   program::Pattern[]  = [], pattern_ops: program::PatternOp[] = [], buffer_data: u8[] = [],
 }
 // A borrowing counterpart lets capture validate before allocating a copy.
+struct ArrayImage {
+    omitted: i64 = 0, fills: const source::ArrayFill[:] = [], filled: const source::Value[:] = [],
+}
 struct View {
+    arrays:     ArrayImage = ArrayImage {},
     header:     Header,
     code_bytes: const u8[:], functions: const source::Function[:], code_constants: const source::Value[:],
     children:   const u32[:], ops: const source::Op[:], code_units: const u16[:], code_strings: const source::Str[:],
@@ -148,7 +153,7 @@ fn private_owners<T>(s: const T&, c: Control&, owners: i64, rows: i64) -> bool {
 }
 fn memo_ranges<T>(s: const T&, c: Control&) -> bool {
     if s.values.len > c.bytes - footprint(s) { return reject(c, Error.Bytes); }
-    if !poll(c, s.values.len) { return false; }
+    if !poll(c, s.values.len + array_image(s).omitted) { return false; }
     c.validation_peak = max(c.validation_peak, s.values.len);
     var used: u8[>..] = []; used.resize(s.values.len, 0);
     for n in s.nodes {
@@ -161,7 +166,7 @@ fn memo_ranges<T>(s: const T&, c: Control&) -> bool {
         }
         if !has_values(n) { continue; }
         if !poll(c, n.count) { return false; }
-        for slot in n.start..(n.start + n.count) {
+        for slot in n.start..(n.start + source::element_width(n, s.values)) {
             // A mutable struct's fields and an initializer slot's value
             // (light-cljs-920) are written in place: exclusive too, as a
             // collection's run is (light-cljs-943).
@@ -1101,8 +1106,14 @@ fn ends<T>(s: const T&) -> i64[28] {
             s.nodes.len, s.values.len, s.properties.len, s.units.len, s.constants.len, s.bytes.len, s.sources.len, s.bindings.len, s.code_strings.len, s.strings.len, s.latin1.len, s.shapes.len, s.accessors.len, s.keys.len, s.conts.len,
             s.sites.len, s.site_sources.len, s.site_records.len, s.patterns.len, s.pattern_ops.len, s.buffer_data.len, s.locations.len];
 }
+// Services, definitions, deltas and callable snapshots never run the
+// application collector. Only a borrowed fork view may carry fills.
+let no_fills: source::ArrayFill[0] = [];
+fn array_image(s: const Snapshot&) -> ArrayImage { return ArrayImage { fills: no_fills, filled: s.values[..0] }; }
+fn array_image(s: const View&) -> ArrayImage { return s.arrays; }
 fn payload_bytes<T>(s: const T&) -> i64 {
-    return bytes_of(s.code_bytes).len + bytes_of(s.functions).len + bytes_of(s.code_constants).len + bytes_of(s.children).len + bytes_of(s.ops).len + bytes_of(s.code_units).len
+    let a = array_image(s);
+    return bytes_of(a.fills).len + bytes_of(a.filled).len + bytes_of(s.code_bytes).len + bytes_of(s.functions).len + bytes_of(s.code_constants).len + bytes_of(s.children).len + bytes_of(s.ops).len + bytes_of(s.code_units).len
          + bytes_of(s.nodes).len + bytes_of(s.extras).len + bytes_of(s.values).len + bytes_of(s.properties).len + bytes_of(s.units).len + bytes_of(s.constants).len + bytes_of(s.bytes).len + bytes_of(s.sources).len + bytes_of(s.locations).len + bytes_of(s.bindings).len + bytes_of(s.latin1).len + bytes_of(s.code_strings).len + bytes_of(s.strings).len
          + bytes_of(s.shapes).len + bytes_of(s.accessors).len + bytes_of(s.keys).len + bytes_of(s.conts).len
          + bytes_of(s.sites).len + bytes_of(s.site_sources).len + bytes_of(s.site_records).len + bytes_of(s.patterns).len + bytes_of(s.pattern_ops).len + s.buffer_data.len;
@@ -1291,7 +1302,7 @@ fn effect<T>(s: const T&, f: source::Function, op: source::Op) -> i64, i64 {
     let captures = if e >= 0 && ((e >> 24) & 15) == count::Captures { s.functions[s.children[f.children + op.arg]].captures } else { 0 };
     return source::effect_word(e, op, captures);
 }
-fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: bool = false, prefix: const source::Ins[:] = []) -> bool {
+fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: bool = false, prefix: const source::Ins[:] = [], base_nodes: i64 = 0, base_values: i64 = 0) -> bool {
     if !poll(c) { return false; }
     if s.header.version != VERSION { return reject(c, Error.Version); }
     if s.header.allocator != 1 { return reject(c, Error.Allocator); }
@@ -1299,6 +1310,11 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
     var lengths = ends(s); lengths[4] += prefix.len;
     if lengths != s.header.ends || s.header.extras != s.extras.len || s.extras.len > s.nodes.len { return reject(c, Error.Length); }
     for n in lengths { if n < 0 || n > 8388608 { return reject(c, Error.Length); } }
+    let arrays = array_image(s);
+    if arrays.omitted < 0 || arrays.omitted > 8388608 - s.values.len || arrays.fills.len > s.nodes.len ||
+        arrays.filled.len > s.values.len + arrays.omitted || !application && arrays.omitted != 0 { return reject(c, Error.Length); }
+    var omitted:    i64 = 0;
+    var fill_count: i64 = 0;
     c.snapshot_bytes = footprint(s);
     if c.snapshot_bytes > c.bytes { return reject(c, Error.Bytes); }
     if !poll(c, s.code_bytes.len + s.code_units.len + s.units.len + s.latin1.len + s.bytes.len + s.buffer_data.len) { return false; }
@@ -1319,6 +1335,7 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
     }
     // Holes (Empty) may appear only inside array element runs, counted below.
     var holes: i64 = 0;
+    if !poll(c, arrays.omitted) { return false; }
     for v in s.values { if !poll(c) { return false; } if v.is_hole() { holes += 1; continue; } if !slot_value(s, v) { return reject(c, Error.Link); } }
     if s.constants.len != s.code_constants.len { return reject(c, Error.Length); }
     for v, i in s.constants {
@@ -1435,7 +1452,7 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
         // source::array_flag); only a dictionary array is Attributed, and
         // only a dense, non-extensible one Sealed, and Frozen only with
         // Sealed (light-cljs-882).
-        if n.kind == node_kind::Array && (n.function > (array_flag::ReadOnlyLength | array_flag::Attributed | array_flag::Sealed | array_flag::Frozen) || n.function & array_flag::Attributed != 0 && !n.initialized() || n.function & (array_flag::Sealed | array_flag::Frozen) != 0 && (n.initialized() || !n.non_extensible() || n.function & array_flag::Sealed == 0)) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Array && (source::array_flags(n) > (array_flag::ReadOnlyLength | array_flag::Attributed | array_flag::Sealed | array_flag::Frozen) || n.function & array_flag::Attributed != 0 && !n.initialized() || n.function & (array_flag::Sealed | array_flag::Frozen) != 0 && (n.initialized() || !n.non_extensible() || n.function & array_flag::Sealed == 0)) { return reject(c, Error.Link); }
         // [[Extensible]] cleared (light-cljs-882): only on a kind with own
         // properties, and a closure's lazy properties made first.
         if n.non_extensible() && (!named(n.kind) || n.kind == node_kind::Closure && n.key_count() == 0 && !n.initialized()) { return reject(c, Error.Link); }
@@ -1461,7 +1478,25 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
         // A class constructor makes its properties when it is made
         // (light-cljs-886): it is never a lazy closure.
         if n.kind == node_kind::Closure && s.functions[n.function].kind >= constructor::BaseClass && n.key_count() == 0 && !n.initialized() { return reject(c, Error.Link); }
-        if has_values(n) { if !range(n.start, n.count, s.values.len) || n.kind == node_kind::Map && n.count % 2 != 0 { return reject(c, Error.Link); } }
+        if source::bitmap_array(n) {
+            if !application || row < base_nodes || n.start < base_values || n.initialized() || n.count < 9 || n.count > 8388608 ||
+                n.start >= s.values.len { return reject(c, Error.Link); }
+            let header = s.values[n.start];
+            let mask = header.payload();
+            let count = popcount(mask);
+            if count < 4 || (mask as u64) >> min(n.count, 32) != 0 { return reject(c, Error.Link); }
+            omitted += count - 1;
+            let index = source::fill_index(header);
+            if index != 0 {
+                if index > arrays.fills.len { return reject(c, Error.Link); }
+                let fill = arrays.fills[index - 1];
+                let end = if index == arrays.fills.len { arrays.filled.len } else { arrays.fills[index].start };
+                if fill.owner != row || !range(fill.start, count, arrays.filled.len) || fill.start + count != end ||
+                    index == 1 && fill.start != 0 { return reject(c, Error.Link); }
+                fill_count += 1;
+            }
+        }
+        if has_values(n) { if !range(n.start, source::element_width(n, s.values), s.values.len) || n.kind == node_kind::Map && n.count % 2 != 0 { return reject(c, Error.Link); } }
         if (n.kind == node_kind::Map || n.kind == node_kind::Set) && !routes_row(s, n, c) { return if c.error == Error.None { reject(c, Error.Link) } else { false }; }
         // A Map or Set (light-cljs-943): its run's layout (collection_holes),
         // whose holes are allowed, as an array's are.
@@ -1485,7 +1520,19 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
             has_memo = has_memo || n.count > 0;
             if !poll(c, n.count) { return false; }
             // Slots at or past an array's length are holes (source::array_length).
-            for v, i in s.values[n.start..(n.start + n.count)] { if v.is_hole() { array_holes += 1; } else if n.kind == node_kind::Array && i >= n.length { return reject(c, Error.Link); } }
+            if source::bitmap_array(n) {
+                let header = s.values[n.start];
+                // Count primary holes separately. Missing positions and
+                // fill holes have no matching entry in the primary scan.
+                for i in n.count {
+                    let offset = source::bitmap_offset(header.payload(), i);
+                    let v = source::bitmap_slot(s.values, arrays.fills, arrays.filled, n.start, i);
+                    if v.is_hole() { if offset >= 0 { array_holes += 1; } }
+                    else if i >= n.length || !value(s, v) { return reject(c, Error.Link); }
+                }
+            } else {
+                for v, i in s.values[n.start..(n.start + n.count)] { if v.is_hole() { array_holes += 1; } else if n.kind == node_kind::Array && i >= n.length { return reject(c, Error.Link); } }
+            }
         }
         if n.kind == node_kind::LazySeq {
             has_memo = has_memo || n.count > 0;
@@ -1517,6 +1564,7 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
         }
         if n.kind == node_kind::PrivateElements { private_rows += 1; }
     }
+    if omitted != arrays.omitted || fill_count != arrays.fills.len || fill_count == 0 && arrays.filled.len != 0 { return reject(c, Error.Link); }
     if extensions != s.extras.len || end_of_buffers != s.header.buffer_end { return reject(c, Error.Link); }
     if private_rows > 0 && !private_owners(s, c, owners, private_rows) { return false; }
     // The registry (light-cljs-885) is a chain from the header through every
@@ -1556,14 +1604,14 @@ fn heap_payload_bytes(heap: const source::Heap&, bindings: const Binding[:]) -> 
     let code .= heap.code;
     let op_bytes = source::op_bytes();
     return bytes_of(code.source_bytes).len + bytes_of(code.functions).len + bytes_of(code.constants).len + bytes_of(code.children).len + code.ins.len * op_bytes + bytes_of(code.units).len
-         + bytes_of(heap.nodes).len + bytes_of(heap.extras).len + bytes_of(heap.values).len + bytes_of(heap.properties).len + bytes_of(heap.units).len + bytes_of(heap.constants).len + bytes_of(heap.source_bytes).len + bytes_of(heap.source_ranges).len + bytes_of(heap.locations).len + bytes_of(bindings).len + source::latin1_len(heap) + bytes_of(code.strings).len + bytes_of(heap.strings).len
+         + bytes_of(heap.nodes).len + bytes_of(heap.extras).len + bytes_of(heap.values).len + bytes_of(heap.fills).len + bytes_of(heap.filled).len + bytes_of(heap.properties).len + bytes_of(heap.units).len + bytes_of(heap.constants).len + bytes_of(heap.source_bytes).len + bytes_of(heap.source_ranges).len + bytes_of(heap.locations).len + bytes_of(bindings).len + source::latin1_len(heap) + bytes_of(code.strings).len + bytes_of(heap.strings).len
          + bytes_of(heap.shapes).len + bytes_of(heap.accessors).len + bytes_of(heap.keys).len + bytes_of(heap.conts).len
          + bytes_of(code.sites).len + bytes_of(code.site_sources).len + bytes_of(code.site_records).len + bytes_of(code.patterns).len + bytes_of(code.pattern_ops).len + heap.buffer_data.len;
 }
 fn heap_footprint(heap: const source::Heap&, bindings: const Binding[:]) -> i64 { let empty: Snapshot[] = [Snapshot {}]; return bytes_of(empty).len + heap_payload_bytes(heap, bindings); }
 fn borrow(heap: const source::Heap&, ops: const source::Op[:], bindings: const Binding[:], checkpoint: i64) -> View {
     let code .= heap.code;
-    return View { header: heap_header(heap, bindings, checkpoint),
+    return View { arrays: ArrayImage { omitted: heap.omitted, fills: heap.fills, filled: heap.filled }, header: heap_header(heap, bindings, checkpoint),
         code_bytes: code.source_bytes, functions: code.functions, code_constants: code.constants, children: code.children, ops: ops, code_units: code.units, code_strings: code.strings,
         extras:     heap.extras, nodes: heap.nodes, values: heap.values, properties: heap.properties, units: heap.units, strings: heap.strings, constants: heap.constants, bytes: heap.source_bytes, sources: heap.source_ranges, locations: heap.locations, bindings: bindings, latin1: heap.latin1[..source::latin1_len(heap)],
         shapes: heap.shapes, accessors: heap.accessors, keys: heap.keys, conts: heap.conts, sites: code.sites, site_sources: code.site_sources, site_records: code.site_records, patterns: code.patterns, pattern_ops: code.pattern_ops, buffer_data: heap.buffer_data };
@@ -1611,6 +1659,7 @@ fn capture(heap: const source::Heap&, bindings: const Binding[:], c: Control&, c
 fn reset(code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&) -> bool {
     if !(heap.code .== code) || heap.live_jobs != 0 { return false; }
     bindings.clear();
+    heap.fills.clear(); heap.filled.clear(); heap.omitted = 0;
     heap.buffer_data.clear(); heap.buffer_end = 0; heap.nodes.clear(); heap.extras.clear(); heap.values.clear(); heap.properties.clear(); heap.units.clear(); heap.latin1.clear(); heap.latin1_spare = 0; heap.strings.clear(); heap.constants.clear(); heap.source_bytes.clear(); heap.source_ranges.clear(); heap.locations.clear();
     source::clear_indexes(heap); heap.tokens.clear(); heap.released.clear(); heap.shapes.clear(); heap.accessors.clear(); heap.keys.clear(); heap.interned = 0; heap.image_written = false; heap.conts.clear();
     code.image.clear(); code.cold.clear();
@@ -1623,7 +1672,7 @@ fn reset(code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&) -> b
 }
 fn restore(s: const Snapshot&, code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&, identity: i64, c: Control&) -> bool {
     let started = clock_ns(); defer { c.restore_ns += clock_ns() - started; }
-    if !(heap.code .== code) || heap.identity != 0 || heap.live_jobs != 0 || heap.buffer_data.len != 0 || heap.nodes.len != 0 || heap.extras.len != 0 || heap.values.len != 0 || heap.properties.len != 0 || heap.units.len != 0 || heap.latin1.len != 0 || heap.strings.len != 0 || heap.constants.len != 0 || heap.source_bytes.len != 0 || heap.source_ranges.len != 0 || heap.locations.len != 0 || heap.shapes.len != 0 || heap.accessors.len != 0 || heap.keys.len != 0 || heap.conts.len != 0 || code.valid || code.image.len != 0 || code.cold.len != 0 || code.source_bytes.len != 0 || code.functions.len != 0 || code.constants.len != 0 || code.children.len != 0 || code.ins.len != 0 || code.depths.len != 0 || code.deep_depths.len != 0 || code.decoded != 0 || code.heights.len != 0 || code.spans.len != 0 || code.span_meta.len != 0 || code.units.len != 0 || code.strings.len != 0 || code.sites.len != 0 || code.site_sources.len != 0 || code.site_records.len != 0 || code.patterns.len != 0 || code.pattern_ops.len != 0 || bindings.len != 0 { return reject(c, Error.Destination); }
+    if !(heap.code .== code) || heap.identity != 0 || heap.omitted != 0 || heap.fills.len != 0 || heap.filled.len != 0 || heap.live_jobs != 0 || heap.buffer_data.len != 0 || heap.nodes.len != 0 || heap.extras.len != 0 || heap.values.len != 0 || heap.properties.len != 0 || heap.units.len != 0 || heap.latin1.len != 0 || heap.strings.len != 0 || heap.constants.len != 0 || heap.source_bytes.len != 0 || heap.source_ranges.len != 0 || heap.locations.len != 0 || heap.shapes.len != 0 || heap.accessors.len != 0 || heap.keys.len != 0 || heap.conts.len != 0 || code.valid || code.image.len != 0 || code.cold.len != 0 || code.source_bytes.len != 0 || code.functions.len != 0 || code.constants.len != 0 || code.children.len != 0 || code.ins.len != 0 || code.depths.len != 0 || code.deep_depths.len != 0 || code.decoded != 0 || code.heights.len != 0 || code.spans.len != 0 || code.span_meta.len != 0 || code.units.len != 0 || code.strings.len != 0 || code.sites.len != 0 || code.site_sources.len != 0 || code.site_records.len != 0 || code.patterns.len != 0 || code.pattern_ops.len != 0 || bindings.len != 0 { return reject(c, Error.Destination); }
     if identity <= 0 || identity > 2147483647 || identity == s.header.base || identity == s.header.checkpoint { return reject(c, Error.Identity); }
     if !validate(s, c) { return false; }
     // No initialization, producer, publication cache, claim or waiter code.
@@ -1665,7 +1714,7 @@ fn service_fits(twin: const Snapshot&, service: const i64[:]) -> bool {
     return true;
 }
 fn truncate(twin: const Snapshot&, service: const i64[:], identity: i64, code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&) -> bool {
-    if !(heap.code .== code) || heap.live_jobs != 0 || !code.valid || code.functions.len < twin.functions.len || heap.nodes.len < twin.nodes.len || !service_fits(twin, service) { return false; }
+    if !(heap.code .== code) || heap.live_jobs != 0 || !code.valid || code.functions.len < twin.functions.len || heap.omitted != 0 || heap.nodes.len < twin.nodes.len || !service_fits(twin, service) { return false; }
     code.source_bytes.resize(twin.code_bytes.len); code.functions.resize(twin.functions.len); code.constants.resize(twin.code_constants.len); code.children.resize(twin.children.len);
     code.units.resize(twin.code_units.len); code.strings.resize(twin.code_strings.len);
     code.sites.resize(twin.sites.len); code.site_sources.resize(twin.site_sources.len); code.site_records.resize(twin.site_records.len); code.patterns.resize(twin.patterns.len); code.pattern_ops.resize(twin.pattern_ops.len);
@@ -1707,7 +1756,7 @@ fn same_rows<T>(a: const T[:], b: const T[:]) -> bool { return a.len == b.len &&
 // byte (tests and BBP_RESET_CHECK=1).
 fn pristine(twin: const Snapshot&, identity: i64, code: const source::Code&, heap: const source::Heap&, bindings: const Binding[:]) -> bool {
     let h = twin.header;
-    if heap.identity != identity || !same_bits(heap.limits, h.limits) || heap.work != h.work || !source::same_bits(heap.global, h.global) || !source::same_bits(heap.call_method, h.call_method) || !source::same_bits(heap.registry, h.registry) || heap.random != h.random || heap.fault != source::Fault.None || heap.live_jobs != 0 { return false; }
+    if heap.omitted != 0 || heap.identity != identity || !same_bits(heap.limits, h.limits) || heap.work != h.work || !source::same_bits(heap.global, h.global) || !source::same_bits(heap.call_method, h.call_method) || !source::same_bits(heap.registry, h.registry) || heap.random != h.random || heap.fault != source::Fault.None || heap.live_jobs != 0 { return false; }
     if heap.boot_count != h.boot || heap.initializer_count != h.initializers || heap.producer_count != h.producers || heap.property_rows != h.property_rows || code.decoded != twin.functions.len || code.heights.len != twin.functions.len || code.ins.len != twin.ops.len { return false; }
     return same_rows(code.source_bytes, twin.code_bytes) && same_rows(code.functions, twin.functions) && same_rows(code.constants, twin.code_constants) && same_rows(code.children, twin.children) && source::ops_match(code, twin.ops, twin.functions.len) && same_rows(code.units, twin.code_units) && same_rows(code.strings, twin.code_strings)
         && same_rows(code.sites, twin.sites) && same_rows(code.site_sources, twin.site_sources) && same_rows(code.site_records, twin.site_records) && same_rows(code.patterns, twin.patterns) && same_rows(code.pattern_ops, twin.pattern_ops)
@@ -1755,7 +1804,7 @@ fn over_image(s: const Snapshot&, twin: const Snapshot&, service: const i64[:]) 
 // snapshot's state fields and the job's image tops at its lengths.
 fn extend(s: const Snapshot&, twin: const Snapshot&, service: const i64[:], code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&, identity: i64, c: Control&) -> bool {
     let started = clock_ns(); defer { c.restore_ns += clock_ns() - started; }
-    if !(heap.code .== code) || heap.live_jobs != 0 || heap.latin1_spare != 0 { return reject(c, Error.Destination); }
+    if !(heap.code .== code) || heap.live_jobs != 0 || heap.omitted != 0 || heap.latin1_spare != 0 { return reject(c, Error.Destination); }
     if heap.extras.len != twin.header.extras || heap_ends(heap, bindings) != twin.header.ends { return reject(c, Error.Destination); }
     if identity <= 0 || identity > 2147483647 || identity == s.header.base || identity == s.header.checkpoint { return reject(c, Error.Identity); }
     if !validate(s, c) { return false; }
@@ -1829,7 +1878,7 @@ fn patched<T>(image: const T[:], rows: const T[:], at: const u32[:], contents: c
 // Prepared deltas and the frozen service are internal images. Check
 // the packed links and ranges without rebuilding their entire base.
 fn storage_fits(n: const source::Node&, extras: const source::NodeExtra[:], id: i64, lengths: const i64[:]) -> bool {
-    if !source::valid_storage(n, extras, id) || !source::valid_flags(n) { return false; }
+    if source::bitmap_array(n) || !source::valid_storage(n, extras, id) || !source::valid_flags(n) { return false; }
     let parent = n.proto(extras); let meta = n.metadata(extras);
     if parent.is_object() && parent.id() >= lengths[6] || meta.is_object() && meta.id() >= lengths[6] ||
         meta.is_symbol() && (source::symbol_node(meta) < 0 || source::symbol_node(meta) >= lengths[6]) { return false; }
@@ -1911,7 +1960,7 @@ fn patch_rows<T>(table: T[>..]&, rows: const T[:], indices: const u32[:], replac
 fn install_definition(d: const Delta&, base: const Snapshot&, code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&, identity: i64, c: Control&) -> bool {
     let started = clock_ns(); defer { c.restore_ns += clock_ns() - started; }
     let a .= d.above;
-    if !(heap.code .== code) || heap.live_jobs != 0 || heap.latin1_spare != 0 || d.image != base.header.checkpoint { return reject(c, Error.Destination); }
+    if !(heap.code .== code) || heap.live_jobs != 0 || heap.omitted != 0 || heap.latin1_spare != 0 || d.image != base.header.checkpoint { return reject(c, Error.Destination); }
     if identity <= 0 || identity > 2147483647 || identity == a.header.checkpoint || identity == a.header.base { return reject(c, Error.Identity); }
     if heap_ends(heap, bindings) != base.header.ends || heap.extras.len != base.header.extras || !code.valid { return reject(c, Error.Destination); }
     if !valid_delta(d, base) { return reject(c, Error.Link); }

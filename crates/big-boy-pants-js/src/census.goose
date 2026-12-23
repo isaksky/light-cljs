@@ -39,13 +39,19 @@ fn take(heap: const source::Heap&, roots: const source::Value[:]) -> Census {
     var properties: bool[>..] = []; properties.resize(heap.properties.len, false);
     var units:      bool[>..] = []; units.resize(heap.units.len + source::latin1_len(heap), false);
     var work:       i64[>..<] = [];
+    var saved:      i64       = 0;
     for v in roots { mark(heap, v, nodes, units, work); }
     for v in heap.constants { mark(heap, v, nodes, units, work); }
     mark(heap, heap.global, nodes, units, work); mark(heap, heap.call_method, nodes, units, work);
     while work.len > 0 {
         let id = work.pop(); let n = source::node(heap, id);
         mark(heap, n.value, nodes, units, work); mark(heap, n.namespace_value, nodes, units, work); mark(heap, n.metadata(heap.extras), nodes, units, work);
-        if snapshot::has_values(n) {
+        if source::bitmap_array(n) {
+            let width = source::element_width(n, heap.values);
+            saved += n.count - width;
+            for i in width { values[n.start + i] = true; }
+            for i in n.count { mark(heap, source::array_slot(heap, n, i), nodes, units, work); }
+        } else if snapshot::has_values(n) {
             for row in n.start..(n.start + n.count) { if row < values.len { values[row] = true; mark(heap, source::slot(heap, row), nodes, units, work); } }
         }
         // Own properties (light-cljs-787): a shape-mode object's slots and
@@ -74,7 +80,8 @@ fn take(heap: const source::Heap&, roots: const source::Value[:]) -> Census {
         }
     }
     for s in heap.shapes { mark(heap, s.key, nodes, units, work); }
-    var c = Census { nodes: heap.nodes.len, values: heap.values.len, properties: heap.properties.len, units: heap.units.len + source::latin1_len(heap) };
+    var c = Census { nodes: heap.nodes.len, values: heap.values.len + heap.omitted, properties: heap.properties.len, units: heap.units.len + source::latin1_len(heap) };
+    c.dead_values = heap.omitted - saved;
     for live in nodes { if !live { c.dead_nodes += 1; } }
     for live in values { if !live { c.dead_values += 1; } }
     for live in properties { if !live { c.dead_properties += 1; } }
