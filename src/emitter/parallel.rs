@@ -1479,19 +1479,19 @@ mod tests {
         // spell the same names as the reads around them.
         let mut text = r#"["🦙k3_0", k3_0(), k3_1()(), /* k3_0 */ k3_2, end]"#.to_owned();
         let start = text.find("/*").unwrap();
-        let mut raw = [start..start + "/* k3_0 */".len()];
+        let mut raw = start..start + "/* k3_0 */".len();
         let mut marks = Marks::default();
         marks.position(text.find("end").unwrap(), 0, 0);
         rewrite_slice_body(
             &mut text,
-            &mut raw,
+            std::slice::from_mut(&mut raw),
             Some(&mut marks),
             3,
             &[25, 4, 0],
             &[(0, true), (1, false)],
         );
         assert_eq!(text, r#"["🦙k3_0", k25()(), k4(), /* k3_0 */ k0, end]"#);
-        assert_eq!(&text[raw[0].clone()], "/* k3_0 */");
+        assert_eq!(&text[raw], "/* k3_0 */");
         assert_eq!(marks.list[0].output, text.find("end").unwrap());
     }
 
