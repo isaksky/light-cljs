@@ -108,7 +108,10 @@ fn is_collection(heap: const Heap&, v: Value, flavor: i64) -> bool {
     return n.kind == node_kind::Collection && n.length == flavor;
 }
 // The entry capacity of collection row n's run.
-fn entry_capacity(n: const Node&) -> i64 { let count: i64 = n.count; let flavor: i64 = n.length; return count / (entry_stride(flavor) + 2); }
+inline fn entry_capacity(n: const Node&) -> i64 {
+    let count: i64 = n.count;
+    return if valued_flavor(n.length) { count / 5 } else { count >> 2 };
+}
 // Collection row n's size.
 inline fn collection_size(n: const Node&) -> i64 { return n.value.num() as i64; }
 // The flavor plain collection built-in b (collection_method) or collection
@@ -160,15 +163,25 @@ fn same_named_key(heap: const Heap&, a: i64, b: i64) -> bool {
 // SameValueZero of a stored key and a key, without running JavaScript or
 // charging work (the operation charged it). A tombstone (Empty) is no key.
 fn same_entry_key(heap: const Heap&, a: Value, b: Value) -> bool {
+    if a.word == b.word { return !a.is_hole() && !a.is_accessor(); }
     return match a.parts() {
         Number x => b.is_number() && (x.v == b.num() || x.v != x.v && b.num() != b.num()),
         String => b.is_string() && same_text(heap, a, b),
         BigInt => b.is_bigint() && same_text(heap, big_raw(a), big_raw(b)),
-        Object x => b.is_object() && (x.o == b.id() || keyword_key(heap, x.o) && keyword_key(heap, b.id()) && same_named_key(heap, x.o, b.id())),
-        Symbol x => b.is_symbol() && x.s == symbol_index(b),
-        Bool x => b.is_bool() && x.v == b.flag(),
-        Undefined => b.is_undefined(),
-        Null => b.is_null(),
+        Object x => b.is_object() && keyword_key(heap, b.id()) && keyword_key(heap, x.o) && same_named_key(heap, x.o, b.id()),
+        _ => false,
+    };
+}
+// Whether live key k matches a stored entry key iff their Value words are
+// identical. Stored keys never hold -0 (canonical_key) or sentinels, so
+// non-keyword Objects, Symbols, Booleans, Undefined, Null and non-NaN
+// non-(-0) Numbers compare by exact word without chasing nodes or calling
+// same_entry_key.
+inline fn exact_entry_key(heap: const Heap&, k: Value) -> bool {
+    return match k.parts() {
+        Number x => x.v == x.v && k.word != 0x8000000000000000,
+        Object x => !keyword_key(heap, x.o),
+        Symbol, Bool, Undefined, Null => true,
         _ => false,
     };
 }
@@ -187,26 +200,30 @@ fn number_entry_hash(x: f64) -> u32 {
     if x == trunc(x) && x >= -9007199254740991.0 && x <= 9007199254740991.0 { let i: i64 = x as i64; return mix_hash(i as! u64); }
     return mix_hash(f64_bits(x));
 }
-// The hash of key v (not a BigInt, Empty or Accessor), consistent with
+// The hash of a live key v (including BigInt), consistent with
 // same_entry_key: a string's code units whatever its header (key_hash,
 // FNV-1a), a keyword form's name and namespace the same way, any other
 // object's or symbol's row. It reads no JavaScript-visible state and
 // charges nothing, so in-job reclamation can rehash with it. Snapshot
 // validation hashes over a snapshot's tables with the same pieces
 // (snapshot.goose collection_key_hash).
-fn entry_hash(heap: const Heap&, v: Value) -> u32 {
+struct EntryKeyHash { hash: u32, exact: bool }
+fn entry_hash_exact(heap: const Heap&, v: Value) -> EntryKeyHash {
     return match v.parts() {
-        String x => string_entry_hash(key_hash(heap, header(heap, x.s))),
-        BigInt x => string_entry_hash(key_hash(heap, header(heap, x.b))),
+        String x => EntryKeyHash { hash: string_entry_hash(key_hash(heap, header(heap, x.s))), exact: false },
+        BigInt x => EntryKeyHash { hash: string_entry_hash(key_hash(heap, header(heap, x.b))), exact: false },
         Object x => {
-            if !keyword_key(heap, x.o) { plain_entry_hash(v) } else {
+            if !keyword_key(heap, x.o) { EntryKeyHash { hash: plain_entry_hash(v), exact: true } } else {
                 let n .= node(heap, x.o);
-                keyword_entry_hash(key_hash(heap, header(heap, n.value.sid())), n.namespace_value.is_string(), if n.namespace_value.is_string() { key_hash(heap, header(heap, n.namespace_value.sid())) } else { 0 })
+                EntryKeyHash { hash: keyword_entry_hash(key_hash(heap, header(heap, n.value.sid())), n.namespace_value.is_string(), if n.namespace_value.is_string() { key_hash(heap, header(heap, n.namespace_value.sid())) } else { 0 }), exact: false }
             }
         },
-        _ => plain_entry_hash(v),
+        Number x => EntryKeyHash { hash: number_entry_hash(x.v), exact: x.v == x.v && v.word != 0x8000000000000000 },
+        Undefined, Null, Bool, Symbol => EntryKeyHash { hash: plain_entry_hash(v), exact: true },
+        _ => EntryKeyHash { hash: 0, exact: false },
     };
 }
+fn entry_hash(heap: const Heap&, v: Value) -> u32 { return entry_hash_exact(heap, v).hash; }
 // The hash of a key that reads no table: undefined, null, a boolean, a
 // number, a symbol, or an object (not a keyword form) by its row.
 fn plain_entry_hash(v: Value) -> u32 {
@@ -227,23 +244,45 @@ fn keyword_entry_hash(name: u32, qualified: bool, space: u32) -> u32 { return mi
 inline fn canonical_key(k: Value) -> Value { return if k.is_number() && k.num() == 0 { number(0) } else { k }; }
 
 // ---- The run
+// Decode a non-negative integer index slot stored as a Number directly from
+// its IEEE 754 bits so the probe loop stays in integer registers with no
+// floating-point spills. Snapshot validation guarantees every non-hole index
+// slot holds an integer in 0..used.
+inline fn index_pos(s: Value) -> i64 {
+    let w = s.word;
+    if w == 0 { return 0; }
+    let exp = w >> 52;
+    return if exp >= 1023 && exp <= 1075 { (((w & 0x000fffffffffffff) | 0x0010000000000000) >> (1075 - exp)) as i64 } else { 0 };
+}
+inline fn find_entry_run(heap: const Heap&, n: const Node&, k: Value, h: u32, exact: bool) -> i64 {
+    if !exact && (k.is_hole() || k.is_accessor()) { return -1; }
+    let flavor: i64 = n.length; let stride = entry_stride(flavor); let capacity = entry_capacity(n);
+    let start:  i64 = n.start; let count: i64 = n.count;
+    let run = heap.values[start..(start + count)];
+    let index = capacity * stride; let mask = 2 * capacity - 1;
+    var j: i64 = h & mask;
+    let is_str = !exact && k.is_string();
+    for step in 2 * capacity {
+        let s = run[index + j];
+        if s.is_hole() { return -1; }
+        let p = index_pos(s);
+        let ek = run[p * stride];
+        if ek.word == k.word { return p; }
+        if !exact {
+            if is_str { if ek.is_string() && same_text(heap, ek, k) { return p; } }
+            else if !ek.is_hole() && same_entry_key(heap, ek, k) { return p; }
+        }
+        j = (j + 1) & mask;
+    }
+    return -1;
+}
 // The position of key k (hash h) in collection o, or -1. The probe stops
 // at an Empty slot; a slot's position names an entry of the run (snapshot
 // validation checks it), and at most 2 * capacity slots are visited.
 fn find_entry(heap: const Heap&, o: i64, k: Value, h: u32) -> i64 {
     let n .= node(heap, o);
-    if n.count == 0 { return -1; }
-    let flavor: i64 = n.length; let stride = entry_stride(flavor); let capacity = entry_capacity(n);
-    let start:  i64 = n.start; let index = start + capacity * stride; let mask = 2 * capacity - 1;
-    var j: i64 = h & mask;
-    for step in 2 * capacity {
-        let s = slot(heap, index + j);
-        if s.is_hole() { return -1; }
-        let p: i64 = s.num() as i64;
-        if same_entry_key(heap, slot(heap, start + p * stride), k) { return p; }
-        j = (j + 1) & mask;
-    }
-    return -1;
+    if n.count == 0 || n.value.word == 0 { return -1; }
+    return find_entry_run(heap, n, k, h, exact_entry_key(heap, k));
 }
 // Index position p (hash h) in the index of `slots` slots at `index`.
 fn index_entry(heap: Heap&, index: i64, slots: i64, h: u32, p: i64) {
@@ -342,11 +381,49 @@ fn append_entry(heap: Heap&, o: i64, k: Value, v: Value, h: u32) -> bool {
 // caller checked that the job may write o, that a weak flavor may hold k
 // (held_weakly) and charged the operation.
 fn put_entry(heap: Heap&, o: i64, k: Value, v: Value) -> bool {
-    let key = canonical_key(k); let h = entry_hash(heap, key);
-    let p = find_entry(heap, o, key, h);
-    if p < 0 { return append_entry(heap, o, key, v, h); }
-    let n .= node(heap, o); let flavor: i64 = n.length;
-    if valued_flavor(flavor) { let at: i64 = n.start + p * entry_stride(flavor) + 1; set_slot(heap, at, v); note_collection_write(heap, o); }
+    let key = canonical_key(k); let kh = entry_hash_exact(heap, key);
+    let n = node(heap, o);
+    if !kh.exact && (key.is_hole() || key.is_accessor()) { heap.fault = Fault.InvalidState; return false; }
+    if n.count == 0 { return append_entry(heap, o, key, v, kh.hash); }
+    let flavor: i64 = n.length; let stride = entry_stride(flavor); let capacity = entry_capacity(n);
+    let start:  i64 = n.start; let count: i64 = n.count;
+    var p: i64 = -1; var vacant: i64 = -1;
+    let exact = kh.exact;
+    let is_str = !exact && key.is_string();
+    {
+        let run = heap.values[start..(start + count)];
+        let index = capacity * stride; let mask = 2 * capacity - 1;
+        var j: i64 = kh.hash & mask;
+        for step in 2 * capacity {
+            let s = run[index + j];
+            if s.is_hole() { vacant = j; break; }
+            let pos = index_pos(s);
+            let ek = run[pos * stride];
+            if ek.word == key.word { p = pos; break; }
+            if !exact {
+                if is_str { if ek.is_string() && same_text(heap, ek, key) { p = pos; break; } }
+                else if !ek.is_hole() && same_entry_key(heap, ek, key) { p = pos; break; }
+            }
+            j = (j + 1) & mask;
+        }
+    }
+    if p < 0 {
+        let used: i64 = n.function;
+        let position = n.namespace_value.num();
+        if vacant >= 0 && used < capacity && position < collection_position_limit() {
+            set_slot(heap, start + used * stride, key);
+            if valued_flavor(flavor) { set_slot(heap, start + used * stride + 1, v); }
+            set_slot(heap, start + used * stride + stride - 1, number(position));
+            let f: f64 = used;
+            set_slot(heap, start + capacity * stride + vacant, number(f));
+            let size: f64 = collection_size(n) + 1;
+            let m .= node_mut(heap, o); m.function = (used + 1) as u32; m.value = number(size); m.namespace_value = number(position + 1);
+            note_collection_write(heap, o);
+            return true;
+        }
+        return append_entry(heap, o, key, v, kh.hash);
+    }
+    if valued_flavor(flavor) { set_slot(heap, start + p * stride + 1, v); note_collection_write(heap, o); }
     return true;
 }
 // Delete the entry at position p of collection o: a tombstone.
@@ -425,8 +502,12 @@ fn collection_builtin(job: Job&, b: Builtin, receiver: Value, args: const Value[
         if !collection_writable(job, o) || !put_entry(heap, o, k, arg(args, 1)) { return js_undefined(); }
         return receiver;
     }
-    let key = canonical_key(k);
-    let p = find_entry(heap, o, key, entry_hash(heap, key));
+    var p: i64 = -1;
+    if node(heap, o).count != 0 && node(heap, o).value.word != 0 {
+        let key = canonical_key(k);
+        let kh = entry_hash_exact(heap, key);
+        p = find_entry_run(heap, node(heap, o), key, kh.hash, kh.exact);
+    }
     if b == Builtin.MapPrototypeGet || b == Builtin.WeakMapPrototypeGet { return if p < 0 { js_undefined() } else { slot(heap, node(heap, o).start + p * entry_stride(flavor) + 1) }; }
     if b == Builtin.MapPrototypeHas || b == Builtin.SetPrototypeHas || b == Builtin.WeakMapPrototypeHas || b == Builtin.WeakSetPrototypeHas { return boolean(p >= 0); }
     if b == Builtin.MapPrototypeDelete || b == Builtin.SetPrototypeDelete || b == Builtin.WeakMapPrototypeDelete || b == Builtin.WeakSetPrototypeDelete {
