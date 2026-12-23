@@ -340,7 +340,7 @@ fn resolve_write_field(h: Heap&, site: FieldSite&, pc: i64, o: i64, name: Value,
     return true;
 }
 
-inline fn write_field(job: Job&, pc: i64, object: Value, name: Value, value: Value) -> bool {
+inline fn write_field(job: Job&, pc: i64, object: Value, name: Value, value: Value, allowance: i64, ran: i64&, used: i64&, left: i64&) -> bool {
     if job.heap.field_cache.len == 0 || !object.is_object() || !name.is_string() { return false; }
     let h .= job.heap; let o = object.id();
     if !valid(h, object) || !key_valid(h, name) || !valid(h, value) { return false; }
@@ -357,8 +357,16 @@ inline fn write_field(job: Job&, pc: i64, object: Value, name: Value, value: Val
             }
         } else if site.mode == field_mode::WriteTransition && !row.non_extensible() &&
             site.aux2 == h.resolution.proto_epoch && site.requested == parent_tag(h, row) {
-            return append_field(h, o, site.aux, value);
+            let written = append_field(h, o, site.aux, value);
+            // A cached transition can still grow the overflow slots.
+            if h.reclaim { left = ran; }
+            return written;
         }
     }
-    return resolve_write_field(h, site, pc, o, name, value);
+    // Only a miss can charge for lookup. Pay through the store before
+    // resolving it, then account for both lookup work and allocation.
+    settle(job, ran, used);
+    let written = resolve_write_field(h, site, pc, o, name, value);
+    left = fuel(job, allowance, used);
+    return written;
 }
