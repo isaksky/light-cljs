@@ -6186,7 +6186,11 @@ inline fn prepared_call(backend: Portable&, job: Job&, target: Value, receiver: 
 // A hit has already debited the extra helper work. Its instructions
 // are still pending, so clamp the remaining window before dispatch.
 inline fn enter_fragment_path<Backend>(backend: Backend&, job: Job&, top: i64, pc: i64&, left: i64&, metered: bool) -> i64 {
-    let ran = hot_fragment(backend, job, top, pc, left);
+    // Only the fragment probe needs an addressable PC. Keep its output
+    // separate from the interpreter cursor on the dispatch backedge.
+    var next = pc;
+    let ran = hot_fragment(backend, job, top, next, left);
+    pc = next;
     if metered && ran > 0 && left > job.heap.limits.work - job.heap.work { left = job.heap.limits.work - job.heap.work; }
     return ran;
 }
@@ -6204,65 +6208,73 @@ inline fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend
 }
 fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&) -> i64 {
     let heap .= job.heap; let code .= heap.code;
-    let metered = Metered();
+    // Borrow the stack owners once. Their lengths and contents remain live
+    // across calls and returns. No reference to a stack element survives a pop.
+    let frames .= job.frames; let locals .= job.locals; let stack .= job.operands;
+    let inline_calls = job.inline_calls; let metered = Metered();
     var memo = CallMemo {};
     var used: i64 = 0;
-    while job.status == tiny::Status.Ready && !job.effect_pending && job.frames.len > 0 && job.frames[job.frames.len - 1].function >= 0 && (allowance < 0 || used < allowance) {
+    while job.status == tiny::Status.Ready && !job.effect_pending && frames.len > 0 && frames[frames.len - 1].function >= 0 && (allowance < 0 || used < allowance) {
         // Instructions only grow while a job runs: a function loaded from a
         // cell appends its code (cells.goose decode_callable), which a frame
         // entered after the load reaches through this view.
         let program = code.ins[..];
-        let top = job.frames.len - 1;
-        let fid = job.frames[top].function; let lb = job.frames[top].local_base; let ob = job.frames[top].operand_base;
-        var pc = job.frames[top].pc;
-        let f .= code.functions[fid];
+        let top = frames.len - 1;
+        let fid = frames[top].function; let lb = frames[top].local_base; let ob = frames[top].operand_base;
+        var pc = frames[top].pc;
+        let f .= code.functions[fid]; let end_pc = f.start + f.count;
         // A running frame keeps its closure. Store the offset, never a
         // pointer into the growable value run. Reclamation, suspension
         // and frame changes all leave this loop and reload the offset.
-        let current_fn = job.frames[top].callee;
+        let current_fn = frames[top].callee;
         let captures = if f.captures != 0 && current_fn.is_object() { node(heap, current_fn.id()).start } else { 0 };
-        if pc < f.start || pc >= f.start + f.count || pc >= program.len { let here = job.frames[top]; fail(job, Fault.InvalidState, here); return used + 1; }
+        if pc < f.start || pc >= end_pc || pc >= program.len { let here = frames[top]; fail(job, Fault.InvalidState, here); return used + 1; }
         // Validated code keeps a frame's operand height at its pc's depth; a
         // frame entered at any other height takes the per-instruction checks.
         let depth = if pc == f.start { 0 } else { op_depth(code, pc) };
-        let checked = job.operands.len - ob != depth || job.locals.len + ob + code.heights[fid] > heap.limits.stack;
+        let checked = stack.len - ob != depth || locals.len + ob + code.heights[fid] > heap.limits.stack;
         var ran: i64 = 0; var left = fuel(job, allowance, used); var at = pc;
         // A fused Load or Dup already paid for the following GetNamed
         // probe. On a miss that row is next, with fuel and receiver.
         var named_miss = false;
-        if job.inline_calls && pc == f.start && !checked && left > 0 && job.operands.len == ob &&
-            (memo.active || top > 0 && job.frames[top - 1].function == fid) {
+        if inline_calls && pc == f.start && !checked && left > 0 && stack.len == ob &&
+            (memo.active || top > 0 && frames[top - 1].function == fid) {
             let cached = reuse_call(memo, job, top, f);
             if !cached.is_hole() {
                 ran = 1; settle(job, ran, used); return_value(job, top, cached, pc); continue;
             }
         }
+        // Only reuse_call can start a memo region. Inside this frame the
+        // read-only check can end it before the current instruction runs.
+        var guarded = checked || memo.active;
         // A fragment enters only at a settled frame boundary. A miss
         // returns zero and leaves pc and the complete frame untouched.
-        if job.inline_calls && !checked && !memo.active { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
+        if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
         // Each pass of this loop dispatches one instruction; it breaks when
         // the frame stops being the active one or a fault stops it.
         loop {
             if ran == left {
                 settle(job, ran, used);
-                if allowance >= 0 && used >= allowance || heap.reclaim { job.frames[top].pc = pc; return used; }
+                if allowance >= 0 && used >= allowance || heap.reclaim { frames[top].pc = pc; return used; }
                 if job.steps >= heap.limits.steps { heap.fault = Fault.InstructionLimit; } else if heap.work >= heap.limits.work { heap.fault = Fault.WorkLimit; }
-                if heap.fault != Fault.None { job.frames[top].pc = pc; used += 1; fail(job, heap.fault, frame_at(job, top, pc)); return used; }
+                if heap.fault != Fault.None { frames[top].pc = pc; used += 1; fail(job, heap.fault, frame_at(job, top, pc)); return used; }
                 left = fuel(job, allowance, used);
             }
             at = pc; ran += 1;
-            if checked {
-                // As before: the work unit and budget unit are spent, the step is not.
-                let oc, _, arg = op_parts(program[at]);
-                let pop, push = stack_effect_parts(code, f, oc, arg);
-                let bad = if job.operands.len - ob < pop { Fault.InvalidState } else if push - pop > heap.limits.stack - job.locals.len - job.operands.len { Fault.StackLimit } else { Fault.None };
-                if bad != Fault.None { settle(job, ran, used); job.steps -= 1; job.frames[top].pc = at; fail(job, bad, frame_at(job, top, at)); break; }
+            if guarded {
+                if checked {
+                    // As before: the work unit and budget unit are spent, the step is not.
+                    let oc, _, arg = op_parts(program[at]);
+                    let pop, push = stack_effect_parts(code, f, oc, arg);
+                    let bad = if stack.len - ob < pop { Fault.InvalidState } else if push - pop > heap.limits.stack - locals.len - stack.len { Fault.StackLimit } else { Fault.None };
+                    if bad != Fault.None { settle(job, ran, used); job.steps -= 1; frames[top].pc = at; fail(job, bad, frame_at(job, top, at)); break; }
+                }
+                if memo.active && !read_only_step(job, program[at], f, at) {
+                    memo.blocked = node(heap, memo.target.id()).function;
+                    memo.active = false; guarded = checked;
+                }
             }
             pc = at + 1;
-            if memo.active && !read_only_step(job, program[at], f, at) {
-                memo.blocked = node(heap, memo.target.id()).function;
-                memo.active = false;
-            }
             // An arm that runs a helper first settles the counts and writes
             // its continuation back, and afterwards continues in place only if
             // the frame is still the active one; an arm that may fault on its
@@ -6272,27 +6284,27 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     // A Symbol constant is a well-known symbol, the value
                     // Symbol's properties hold (an @@unscopables read in a
                     // `with` body, light-cljs-855).
-                    job.operands.push(heap.constants[f.constants + c.k]);
+                    stack.push(heap.constants[f.constants + c.k]);
                 },
                 ConstTest c => {
-                    if !checked && !memo.active && left - ran >= 3 {
-                        let x = job.operands[job.operands.len - 1];
+                    if !guarded && left - ran >= 3 {
+                        let x = stack[stack.len - 1];
                         if !x.is_bigint() {
                             let skip = if c.nullish { 3 } else { 2 };
-                            job.operands.pop(); ran += skip; pc += skip;
+                            stack.pop(); ran += skip; pc += skip;
                             if (x.is_null() || x.is_undefined()) == c.nullish {
                                 pc = match program[pc - 1] { JumpUnless j => j.to, _ => pc };
                             }
                             continue;
                         }
                     }
-                    job.operands.push(heap.constants[f.constants + c.k]);
+                    stack.push(heap.constants[f.constants + c.k]);
                 },
-                Undefined => { job.operands.push(js_undefined()); },
+                Undefined => { stack.push(js_undefined()); },
                 Load l => {
-                    let v = job.locals[lb + l.slot];
+                    let v = locals[lb + l.slot];
                     if !v.is_hole() {
-                        if job.inline_calls && !checked && !memo.active && left - ran >= 3 && pc < f.start + f.count {
+                        if inline_calls && !guarded && left - ran >= 3 && pc < end_pc {
                             match program[pc] {
                                 GetNamed g => {
                                     if metered || heap.field_cache.len == 0 { job.operands.push(v); continue; }
@@ -6314,12 +6326,12 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                                     }
                                 },
                                 JumpUnless j => { ran += 1; pc = if truthy(heap, v) { pc + 1 } else { j.to }; continue; },
-                                Load l2 => { let y = job.locals[lb + l2.slot]; if !y.is_hole() { job.operands.push(v); job.operands.push(y); pc += 1; ran += 1; continue; } },
-                                Const c => { job.operands.push(v); job.operands.push(heap.constants[f.constants + c.k]); pc += 1; ran += 1; continue; },
+                                Load l2 => { let y = locals[lb + l2.slot]; if !y.is_hole() { stack.append([v, y]); pc += 1; ran += 1; continue; } },
+                                Const c => { stack.append([v, heap.constants[f.constants + c.k]]); pc += 1; ran += 1; continue; },
                                 _ => {},
                             }
                         }
-                        job.operands.push(v);
+                        stack.push(v);
                     }
                     else {
                         let remaining = if checked { 0 } else { left - ran };
@@ -6336,16 +6348,16 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     }
                 },
                 Store s => {
-                    job.locals[lb + s.slot] = job.operands.pop();
-                    if loops.entries[pc & (loops.entries.len - 1)] == pc && !checked && job.operands.len == ob &&
+                    locals[lb + s.slot] = stack.pop();
+                    if loops.entries[pc & (loops.entries.len - 1)] == pc && !checked && stack.len == ob &&
                         !metered && left - ran >= 256 && start_inline(loops, job, lb, f, pc) {
-                        settle(job, ran, used); job.frames[top].pc = pc; return used;
+                        settle(job, ran, used); frames[top].pc = pc; return used;
                     }
                 },
-                Pop => { job.operands.pop(); },
+                Pop => { stack.pop(); },
                 Dup => {
-                    let v = job.operands[job.operands.len - 1];
-                    if job.inline_calls && !checked && !memo.active && ran < left && pc < f.start + f.count {
+                    let v = stack[stack.len - 1];
+                    if inline_calls && !guarded && ran < left && pc < end_pc {
                         match program[pc] {
                             GetNamed g => {
                                 if metered || heap.field_cache.len == 0 { job.operands.push(v); continue; }
@@ -6368,106 +6380,106 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                                 }
                             },
                             Store s => {
-                                if left - ran >= 2 && pc + 1 < f.start + f.count && (match program[pc + 1] { Pop => true, _ => false }) {
-                                    job.locals[lb + s.slot] = job.operands.pop();
+                                if left - ran >= 2 && pc + 1 < end_pc && (match program[pc + 1] { Pop => true, _ => false }) {
+                                    locals[lb + s.slot] = stack.pop();
                                     pc += 2; ran += 2; continue;
                                 }
                             },
                             _ => {},
                         }
                     }
-                    job.operands.push(v);
+                    stack.push(v);
                 },
                 DupAnd d => {
-                    let v = job.operands[job.operands.len - 1];
-                    if !checked && !memo.active && left - ran >= 5 {
+                    let v = stack[stack.len - 1];
+                    if !guarded && left - ran >= 5 {
                         ran += 1;
                         if !truthy(heap, v) { pc = d.to; }
                         else {
                             pc += 1;
-                            if pc < f.start + f.count && (match program[pc] { Pop => true, _ => false }) {
-                                job.operands.pop(); pc += 1; ran += 1;
+                            if pc < end_pc && (match program[pc] { Pop => true, _ => false }) {
+                                stack.pop(); pc += 1; ran += 1;
                             }
                         }
                         continue;
                     }
-                    job.operands.push(v);
+                    stack.push(v);
                 },
                 DupOr d => {
-                    let v = job.operands[job.operands.len - 1];
-                    if !checked && !memo.active && left - ran >= 5 {
+                    let v = stack[stack.len - 1];
+                    if !guarded && left - ran >= 5 {
                         ran += 2;
                         if truthy(heap, v) { pc = d.to; }
                         else {
                             pc += 2;
-                            if pc < f.start + f.count && (match program[pc] { Pop => true, _ => false }) {
-                                job.operands.pop(); pc += 1; ran += 1;
+                            if pc < end_pc && (match program[pc] { Pop => true, _ => false }) {
+                                stack.pop(); pc += 1; ran += 1;
                             }
                         }
                         continue;
                     }
-                    job.operands.push(v);
+                    stack.push(v);
                 },
                 DupPresent d => {
-                    let v = job.operands[job.operands.len - 1];
-                    if !checked && !memo.active && left - ran >= 5 && !v.is_bigint() {
+                    let v = stack[stack.len - 1];
+                    if !guarded && left - ran >= 5 && !v.is_bigint() {
                         ran += 3;
                         if !(v.is_null() || v.is_undefined()) { pc = d.to; }
                         else {
                             pc += 3;
-                            if pc < f.start + f.count && (match program[pc] { Pop => true, _ => false }) {
-                                job.operands.pop(); pc += 1; ran += 1;
+                            if pc < end_pc && (match program[pc] { Pop => true, _ => false }) {
+                                stack.pop(); pc += 1; ran += 1;
                             }
                         }
                         continue;
                     }
-                    job.operands.push(v);
+                    stack.push(v);
                 },
                 DupNullish d => {
-                    let v = job.operands[job.operands.len - 1];
-                    if !checked && !memo.active && left - ran >= 5 && !v.is_bigint() {
+                    let v = stack[stack.len - 1];
+                    if !guarded && left - ran >= 5 && !v.is_bigint() {
                         ran += 4;
                         if v.is_null() || v.is_undefined() { pc = d.to; }
                         else {
                             pc += 4;
-                            if pc < f.start + f.count && (match program[pc] { Pop => true, _ => false }) {
-                                job.operands.pop(); pc += 1; ran += 1;
+                            if pc < end_pc && (match program[pc] { Pop => true, _ => false }) {
+                                stack.pop(); pc += 1; ran += 1;
                             }
                         }
                         continue;
                     }
-                    job.operands.push(v);
+                    stack.push(v);
                 },
                 // a b → a b a b: a computed reference read before it is written.
                 Dup2 => { let n = job.operands.len; let a = job.operands[n - 2]; let b = job.operands[n - 1]; job.operands.push(a); job.operands.push(b); },
                 // a b c → a b c a b c: a super reference (receiver base key) read before it is written.
                 Dup3 => { let n = job.operands.len; let a = job.operands[n - 3]; let b = job.operands[n - 2]; let c = job.operands[n - 1]; job.operands.push(a); job.operands.push(b); job.operands.push(c); },
                 Binary b => {
-                    let y = job.operands.pop(); let x = job.operands.pop();
+                    let y = stack.pop(); let x = stack.pop();
                     // Strict equality never asks JavaScript to convert an
                     // operand. Keep the normal string and BigInt work charges
                     // and the exact step where a following branch may yield.
-                    if job.inline_calls && b.op == opcode::StrictEq {
+                    if inline_calls && b.op == opcode::StrictEq {
                         if metered { left -= ran; settle(job, ran, used); }
                         let yes = equal(heap, x, y);
                         if heap.fault != Fault.None { break; }
                         left = min(left, heap.limits.work - heap.work);
-                        if !checked && !memo.active && ran < left && pc < f.start + f.count {
+                        if !guarded && ran < left && pc < end_pc {
                             match program[pc] {
                                 JumpUnless j => { ran += 1; pc = if yes { pc + 1 } else { j.to }; continue; },
-                                Not => { pc += 1; ran += 1; job.operands.push(boolean(!yes)); continue; },
+                                Not => { pc += 1; ran += 1; stack.push(boolean(!yes)); continue; },
                                 NotBranch n => {
                                     pc += 1; ran += 1;
                                     if ran < left { pc = if yes { n.to } else { pc + 1 }; ran += 1; }
-                                    else { job.operands.push(boolean(!yes)); }
+                                    else { stack.push(boolean(!yes)); }
                                     continue;
                                 },
                                 _ => {},
                             }
                         }
-                        job.operands.push(boolean(yes));
+                        stack.push(boolean(yes));
                     }
-                    else if x.is_number() && y.is_number() { job.operands.push(arithmetic(b.op, x.num(), y.num())); }
+                    else if x.is_number() && y.is_number() { stack.push(arithmetic(b.op, x.num(), y.num())); }
                     // A comparison with null or undefined cannot coerce the
                     // other operand, even for loose equality. Keep validation
                     // and any required faults of the general operation.
@@ -6475,55 +6487,55 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                         (x.is_null() || x.is_undefined() || y.is_null() || y.is_undefined()) &&
                         !x.is_bigint() && !y.is_bigint() {
                         if b.op == opcode::StrictEq && (!valid(heap, x) || !valid(heap, y)) { break; }
-                        job.operands.push(boolean(if b.op == opcode::StrictEq { x.tag() == y.tag() }
+                        stack.push(boolean(if b.op == opcode::StrictEq { x.tag() == y.tag() }
                             else { (x.is_null() || x.is_undefined()) && (y.is_null() || y.is_undefined()) }));
                     }
                     else if (x.is_object() || y.is_object()) && binary_converts(heap, b.op, x, y) {
                         // An object operand: the operands go back and a
                         // Convert frame replaces them with primitives, then
                         // this instruction runs again (light-cljs-828).
-                        job.operands.push(x); job.operands.push(y);
-                        settle(job, ran, used); job.frames[top].pc = at; start_convert(job, binary_hint(b.op), false, 2, 2); in_place(job, top, at); break;
+                        stack.push(x); stack.push(y);
+                        settle(job, ran, used); frames[top].pc = at; start_convert(job, binary_hint(b.op), false, 2, 2); in_place(job, top, at); break;
                     } else {
-                        settle(job, ran, used); job.frames[top].pc = pc;
-                        let v = binary_value(heap, b.op, x, y); job.operands.push(v);
+                        settle(job, ran, used); frames[top].pc = pc;
+                        let v = binary_value(heap, b.op, x, y); stack.push(v);
                         if heap.fault == Fault.TypeError && b.op == opcode::Plus { symbol_detail(job, b.op, x, y); }
                         if !in_place(job, top, at) { break; }
                         left = fuel(job, allowance, used);
                     }
                 },
-                Not => { let v = job.operands.pop(); job.operands.push(boolean(!truthy(heap, v))); },
+                Not => { let v = stack.pop(); stack.push(boolean(!truthy(heap, v))); },
                 NotBranch n => {
-                    let v = job.operands.pop();
-                    if !checked && !memo.active && ran < left {
+                    let v = stack.pop();
+                    if !guarded && ran < left {
                         pc = if truthy(heap, v) { n.to } else { pc + 1 }; ran += 1;
-                    } else { job.operands.push(boolean(!truthy(heap, v))); }
+                    } else { stack.push(boolean(!truthy(heap, v))); }
                 },
                 Jump j => {
                     pc = j.to;
-                    if pc < at && !checked && job.operands.len == ob && left - ran >= 256 {
+                    if pc < at && !checked && stack.len == ob && left - ran >= 256 {
                         let advanced, charged = loop_backedge(loops, job, lb, f, pc, left - ran, heap.limits.work - heap.work - ran);
                         ran += advanced; heap.work += charged;
-                        if loops.inline_ready { settle(job, ran, used); job.frames[top].pc = pc; return used; }
+                        if loops.inline_ready { settle(job, ran, used); frames[top].pc = pc; return used; }
                         left = min(left, heap.limits.work - heap.work);
-                        if advanced == 0 && job.inline_calls {
+                        if advanced == 0 && inline_calls {
                             settle(job, ran, used);
                             left = fuel(job, allowance, used);
                             ran = enter_fragment_path(backend, job, top, pc, left, metered);
                         }
                     }
                 },
-                JumpUnless j => { let v = job.operands.pop(); if !truthy(heap, v) { pc = j.to; } },
+                JumpUnless j => { let v = stack.pop(); if !truthy(heap, v) { pc = j.to; } },
                 Return => {
                     settle(job, ran, used);
-                    let v = job.operands.pop();
+                    let v = stack.pop();
                     if memo.active { remember_result(memo, job, top, f, v); }
                     // The common bytecode return has no cleanup or constructor
                     // result conversion. Deliver it directly into the caller.
-                    if top > 0 && !job.frames[top].input.is_object() &&
+                    if top > 0 && !frames[top].input.is_object() &&
                         (job.handlers.len == 0 || job.handlers[job.handlers.len - 1].frame < top) {
-                        job.frames.pop(); job.locals.resize(lb); job.operands.resize(ob);
-                        job.operands.push(v);
+                        frames.pop(); locals.resize(lb); stack.resize(ob);
+                        stack.push(v);
                     } else { return_value(job, top, v, at); }
                     break;
                 },
@@ -6607,15 +6619,15 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     left = fuel(job, allowance, used);
                 },
                 Call c => {
-                    let room = if job.inline_calls && !checked && !memo.active { left - ran } else { 0 };
+                    let room = if inline_calls && !guarded { left - ran } else { 0 };
                     settle(job, ran, used);
                     if !invoke_direct(job, top, at, c.argc, false, backend, room, used) { break; }
                     left = fuel(job, allowance, used);
-                    if job.inline_calls && !checked && !memo.active { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
+                    if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
                 },
                 CallMethod c => {
-                    if c.argc == 0 && job.inline_calls && !checked && !memo.active && left - ran >= 6 &&
-                        at + 7 < f.start + f.count && (match program[pc] { RequireObject => true, _ => false }) {
+                    if c.argc == 0 && inline_calls && !guarded && left - ran >= 6 &&
+                        at + 7 < end_pc && (match program[pc] { RequireObject => true, _ => false }) {
                         let step = array_iteration_step(job, at, f.constants);
                         if step != ArrayStep.Miss {
                             if step == ArrayStep.Item { pc = at + 8; ran += 5; }
@@ -6623,11 +6635,11 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                             continue;
                         }
                     }
-                    let room = if job.inline_calls && !checked && !memo.active { left - ran } else { 0 };
+                    let room = if inline_calls && !guarded { left - ran } else { 0 };
                     settle(job, ran, used);
                     if !invoke_direct(job, top, at, c.argc, true, backend, room, used) { break; }
                     left = fuel(job, allowance, used);
-                    if job.inline_calls && !checked && !memo.active { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
+                    if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
                 },
                 Arguments => {
                     // Only the unmetered application can elide this allocation.
@@ -6654,7 +6666,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     // arguments directly. Nothing can observe the packed
                     // array used between these adjacent instructions.
                     let argc = job.frames[top].argument_count;
-                    if job.inline_calls && !checked && !memo.active && ran < left && pc < f.start + f.count &&
+                    if inline_calls && !guarded && ran < left && pc < f.start + f.count &&
                         r.forward && (match program[pc] { ConstructSuper cs => cs.spread, _ => false }) &&
                         argc <= heap.limits.stack - job.locals.len - job.operands.len {
                         let start = lb + f.locals;
@@ -6669,13 +6681,13 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
-                Callee => { job.operands.push(current_fn); },
+                Callee => { stack.push(current_fn); },
                 Capture c => {
                     let v = slot(heap, captures + c.slot);
                     // Fold an initialized binding read into the capture. A
                     // pending exception, mapped binding, step boundary or
                     // stack check must still run at the CellGet itself.
-                    if !checked && ran < left && pc < f.start + f.count &&
+                    if !checked && ran < left && pc < end_pc &&
                         (match program[pc] { ReadCell => true, _ => false }) && v.is_object() && v.id() < heap.nodes.len {
                         let binding .= node(heap, v.id());
                         if binding.kind == node_kind::Binding && binding.initialized() {
@@ -6683,42 +6695,42 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                             // together. Leave the Call itself in dispatch so
                             // direct eval, faults and budget edges stay live.
                             let x = binding.value; pc += 1; ran += 1;
-                            if job.inline_calls && !memo.active && ran < left && pc < f.start + f.count {
+                            if inline_calls && !guarded && ran < left && pc < end_pc {
                                 match program[pc] {
                                     Load l => {
-                                        let y = job.locals[lb + l.slot];
-                                        if !y.is_hole() && pc + 1 < f.start + f.count && (match program[pc + 1] { Call => true, _ => false }) {
-                                            job.operands.append([x, y]); pc += 1; ran += 1; continue;
+                                        let y = locals[lb + l.slot];
+                                        if !y.is_hole() && pc + 1 < end_pc && (match program[pc + 1] { Call => true, _ => false }) {
+                                            stack.append([x, y]); pc += 1; ran += 1; continue;
                                         }
                                     },
                                     Const c => {
-                                        job.operands.append([x, heap.constants[f.constants + c.k]]); pc += 1; ran += 1; continue;
+                                        stack.append([x, heap.constants[f.constants + c.k]]); pc += 1; ran += 1; continue;
                                     },
                                     _ => {},
                                 }
                             }
-                            job.operands.push(x); continue;
+                            stack.push(x); continue;
                         }
                     }
                     // Closure creation often gathers several captures from
                     // this same row. Leave a trailing binding load with its
                     // own CellGet so it can take the path above.
-                    if job.inline_calls && !checked && !memo.active && left - ran >= 2 && pc + 1 < f.start + f.count &&
+                    if inline_calls && !guarded && left - ran >= 2 && pc + 1 < end_pc &&
                         !(match program[pc + 1] { ReadCell => true, _ => false }) {
                         let first_cap: i64 = match program[pc] { Capture c2 => c2.slot, _ => -1 };
                         if first_cap >= 0 {
                             let y = slot(heap, captures + first_cap);
-                            job.operands.append([v, y]); pc += 1; ran += 1;
-                            while ran < left && pc + 1 < f.start + f.count && !(match program[pc + 1] { ReadCell => true, _ => false }) {
+                            stack.append([v, y]); pc += 1; ran += 1;
+                            while ran < left && pc + 1 < end_pc && !(match program[pc + 1] { ReadCell => true, _ => false }) {
                                 let next_cap: i64 = match program[pc] { Capture c2 => c2.slot, _ => -1 };
                                 if next_cap < 0 { break; }
-                                job.operands.push(slot(heap, captures + next_cap));
+                                stack.push(slot(heap, captures + next_cap));
                                 pc += 1; ran += 1;
                             }
                             continue;
                         }
                     }
-                    job.operands.push(v);
+                    stack.push(v);
                 },
                 NewCell c => {
                     settle(job, ran, used); job.frames[top].pc = pc; let v = allocate(heap, Node { kind: node_kind::Binding, flags: if c.immutable { node_flag::Immutable } else { 0 }, length: if c.sealable { binding_mode::Sealable } else { binding_mode::Ordinary } }); job.operands.push(v);
@@ -6786,7 +6798,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                         left = fuel(job, allowance, used);
                         // A numeric read that needs a property key ends a
                         // fragment. Resume only after lookup has completed.
-                        if i >= 0 && job.inline_calls && !checked && !memo.active { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
+                        if i >= 0 && inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
                     }
                 },
                 SetNamed s => {
@@ -6824,7 +6836,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     else { let k = key(heap, v); set_property(job, value, k, false, s.strict || f.strict); }
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
-                    if job.inline_calls && !checked && !memo.active { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
+                    if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
                 },
                 DefineIndexed d => {
                     if key_converts(heap, job.operands[job.operands.len - 3], job.operands[job.operands.len - 2]) { settle(job, ran, used); job.frames[top].pc = at; start_convert(job, Hint.String, false, 1, 2); in_place(job, top, at); break; }
@@ -6873,7 +6885,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 GetIterator gi => {
                     // Reserve the five following instructions AND allocation
                     // of the cursor. Uncached prototype walks can also charge.
-                    if job.inline_calls && !checked && !memo.active && at + 5 < f.start + f.count && left - ran >= 5 &&
+                    if inline_calls && !guarded && at + 5 < f.start + f.count && left - ran >= 5 &&
                         (!metered || heap.shape_sites_cache.len == shape_sites && heap.dictionary_sites.len == shape_sites &&
                             heap.limits.work - heap.work - ran >= 6) &&
                         !gi.asynchronous && array_iteration_record(job, at, f.constants, lb) {
