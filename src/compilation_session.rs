@@ -1290,13 +1290,14 @@ impl SharedCatalog {
         let mut c = self.lock();
         c.engine_tickets.remove(&id) && matches!(c.units[id].state, AnalysisState::Unstarted)
     }
-    /// Only the coordinator at a drain, before entering claim_help. Never
-    /// run a second producer under a suspended wait or a macro callback.
+    /// Only the idle coordinator, before registering a wait. A drain stops
+    /// as soon as its head settles. Before a namespace wait, the entire
+    /// published window precedes the pass, even if its first unit settled.
     #[cfg(light_bbp)]
     fn claim_drain_assist(
         &self,
         thread: usize,
-        head: usize,
+        head: Option<usize>,
         rest: impl Iterator<Item = usize>,
     ) -> Option<(usize, Claim)> {
         let mut c = self.lock();
@@ -1306,14 +1307,16 @@ impl SharedCatalog {
             || c.abandoned.is_some()
             || !c.requests.is_empty()
             || c.engine_tickets.is_empty()
-            || !matches!(
-                c.units[head].state,
-                AnalysisState::Unstarted | AnalysisState::Analyzing(_)
-            )
+            || head.is_some_and(|head| {
+                !matches!(
+                    c.units[head].state,
+                    AnalysisState::Unstarted | AnalysisState::Analyzing(_)
+                )
+            })
         {
             return None;
         }
-        for id in std::iter::once(head).chain(rest) {
+        for id in head.into_iter().chain(rest) {
             let unit = &c.units[id];
             match unit.state {
                 AnalysisState::Failed(..) => return None,
@@ -2030,7 +2033,15 @@ impl SharedCatalog {
         }
     }
     fn set_emitted(&self, id: usize) {
-        self.lock().units[id].emitted = true;
+        let mut catalog = self.lock();
+        let unit = &mut catalog.units[id];
+        #[cfg(light_bbp)]
+        if !unit.emitted
+            && let Some(fork) = self.project.get()
+        {
+            fork.note_demand();
+        }
+        unit.emitted = true;
     }
     #[allow(dead_code)]
     fn record_charges(&self, id: usize, charges: UnitCharges, time: std::time::Duration) {
@@ -4958,9 +4969,10 @@ impl CompilationSession {
             return false;
         }
         // The single engine worker can share this queue with the coordinator.
-        // Apply the same policy to private overlays and direct registration.
+        // A staged pool keeps its original bundle placement until admission.
+        // In particular, an older overlay still uses its one-worker policy.
         #[cfg(light_bbp)]
-        if !macro_free && self.shared.extended_assist() {
+        if !macro_free && self.shared.extended_assist() && !self.shared.late_project_image() {
             return true;
         }
         if let Some(overlay) = self.local_overlay.borrow().as_ref() {
@@ -5219,7 +5231,9 @@ impl CompilationSession {
     /// terminal local error must not be reported by those units' polls.
     #[cfg(light_bbp)]
     pub(crate) fn note_failed_pass(&self) {
-        if self.shared.extended_assist()
+        // A late fork keeps engine bundles on the coordinator during
+        // the prefix even when assistance is disabled.
+        if (self.shared.extended_assist() || self.shared.late_project_image())
             && let (Some(bootstrap), Some(resources)) = (self.bootstrap(), self.shared.resources())
         {
             let control = bootstrap.evaluator.control();
@@ -5238,6 +5252,31 @@ impl CompilationSession {
         host: &MacroHost,
         head: usize,
         rest: impl Iterator<Item = usize> + Clone,
+    ) -> bool {
+        self.assist_while(host, Some(head), rest, || true)
+    }
+
+    #[cfg(light_bbp)]
+    pub(crate) fn assist_namespace_wait(
+        &self,
+        host: &MacroHost,
+        pending: &[usize],
+        waiting: impl Fn() -> bool,
+    ) -> bool {
+        !pending.is_empty()
+            && self.shared.extended_assist()
+            && self.shared.late_project_image()
+            && self.shared.ordered_engine_claims.get().is_some()
+            && self.assist_while(host, None, pending.iter().copied(), waiting)
+    }
+
+    #[cfg(light_bbp)]
+    fn assist_while(
+        &self,
+        host: &MacroHost,
+        head: Option<usize>,
+        rest: impl Iterator<Item = usize> + Clone,
+        waiting: impl Fn() -> bool,
     ) -> bool {
         if !self.shared.drain_assist_enabled()
             || crate::macro_host::MacroFreeUnit::active()
@@ -5261,7 +5300,7 @@ impl CompilationSession {
         if !control.linked_to(&resources.control) {
             return false;
         }
-        while control.poll().is_ok() {
+        while waiting() && control.poll().is_ok() {
             let Some((id, claim)) = self
                 .shared
                 .claim_drain_assist(self.thread, head, rest.clone())
@@ -5270,7 +5309,8 @@ impl CompilationSession {
             };
             // Even an empty prefix services workers' forwarded requests.
             // Stop before our own unit, and disarm before the ordered take.
-            let prefix = std::iter::once(head)
+            let prefix = head
+                .into_iter()
                 .chain(rest.clone())
                 .take_while(|&u| u != id)
                 .collect();
@@ -5286,7 +5326,7 @@ impl CompilationSession {
                 self.shared.note_job(id);
                 return true;
             }
-            if id == head {
+            if Some(id) == head {
                 break;
             }
         }
@@ -5821,7 +5861,9 @@ fn analyze_unit(
     // A worker, the assisting coordinator or a nested demand can all
     // publish to a reader in a different realm before the ordered take.
     #[cfg(light_bbp)]
-    let check_restore = shared.extended_assist() && !macro_free && (on_worker || held || nested);
+    let check_restore = !macro_free
+        && (on_worker || held || nested)
+        && (shared.extended_assist() || shared.late_project_image());
     #[cfg(light_bbp)]
     let mut cleanup = Ok(());
     let (analysis, charges) = {
@@ -6756,9 +6798,8 @@ pub(crate) struct UnitPool {
     pub(crate) engines: PoolEngines,
     /// Its worker threads: the slots but the coordinator's.
     workers: usize,
-    /// Those of them with an engine: all of them, or with
-    /// [`PoolEngines::None`] none, or as many as the macro memory limit
-    /// leaves isolates for ([`isolate_count`]).
+    /// Currently admitted engine workers. During a staged start only
+    /// one serves engine jobs, so the coordinator still keeps JS bundles.
     engine_workers: usize,
     /// The coordinator's settings, from which it starts its own engine
     /// where a serial build would have ([`CompilationSession::start_main_engine`]).
@@ -7026,6 +7067,8 @@ impl UnitPool {
         let submitter = rx
             .recv()
             .map_err(|_| "compiler unit pool failed before ready".to_owned())?;
+        #[cfg(light_bbp)]
+        let engine_workers = shared.initial_engine_workers(engine_workers);
         Ok(Self {
             inbox,
             submitter,
@@ -7367,6 +7410,10 @@ fn serve_pool(
         config.limits.batch_jobs = 1;
     }
     if mixed {
+        // Restrict claims, never a worker that already took a job.
+        // Even the reserved slots can take plain work immediately.
+        #[cfg(light_bbp)]
+        let engine_workers = shared.initial_engine_workers(engine_workers);
         config.servers = vec![
             engine_workers,
             slots.workers(),
@@ -8145,9 +8192,97 @@ mod worker_tests {
             fixed: true,
             ..Default::default()
         });
+        session
+            .shared()
+            .plan_project_image(4, &MacroHost::new(), true);
+        assert!(!session.shared().late_project_image());
+        assert_eq!(session.shared().initial_engine_workers(3), 3);
         session.shared().enable_drain_assist(Default::default());
         assert!(!session.shared().drain_assist_enabled());
         assert!(!session.shared().extended_assist());
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_window_staged_assist_stops_at_bootstrap_and_namespace_completion() {
+        let (session, units, _) = registered(
+            "(defn done [] 0) (defn a [] 1) (defn b [] 2) (defn bundle [] 3) (defn tail [] 4)",
+        );
+        let ids = ["done", "a", "b", "bundle", "tail"].map(|n| units[&format!("cljs.user/{n}")]);
+        let [done, a, b, bundle, tail] = ids;
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 256 << 20;
+        host.engine.session = Some(session.clone());
+        let shared = session.shared();
+        shared.plan_project_image(4, &host, true);
+        session.plan_engine_pool(4);
+        session.start_dispatch_engine(&host).unwrap();
+        shared.enable_drain_assist(Default::default());
+        shared.lock().units[bundle].dispatch = crate::namespace_artifact::UnitDispatch::Bundle;
+        for id in ids {
+            session.set_pooled(id);
+            let jobs = session.hold_and_poolable([id].into_iter(), true);
+            let _queued = shared.unit_jobs(jobs, false);
+        }
+        // Namespace assistance requires ordered engine claims.
+        assert!(!session.assist_namespace_wait(&host, &ids, || true));
+        assert!(shared.take_engine_job(done));
+        session.analyze_held(done, None).unwrap();
+        shared.order_engine_claims();
+        let (one, two) = (shared.join(), shared.join());
+        assert!(shared.take_engine_job(a));
+        let first = shared.claim(one, a, false, None).unwrap();
+        assert!(shared.take_engine_job(b));
+        assert!(!session.assist_namespace_wait(&host, &ids, || true));
+        assert!(shared.lock().engine_tickets.contains(&bundle));
+        let second = shared.claim(two, b, false, None).unwrap();
+        // A settled drain head no longer warrants help, but a running pass
+        // does. Its result arrives while the coordinator analyzes the bundle.
+        assert!(!session.assist_drain(&host, done, ids[1..].iter().copied()));
+        *shared.on_claim.lock().unwrap() = Some(Arc::new(move |id| {
+            assert_eq!(id, bundle);
+            let watch = EARLIER.with_borrow(|w| w.clone().unwrap());
+            assert_eq!(*watch.ids.borrow(), [done, a, b]);
+        }));
+        let running = Cell::new(true);
+        assert!(!session.assist_namespace_wait(&host, &ids, || running.replace(false)));
+        *shared.on_claim.lock().unwrap() = None;
+        assert!(EARLIER.with_borrow(Option::is_none));
+        assert!(!shared.take_engine_job(bundle));
+        {
+            let c = shared.lock();
+            assert_eq!(c.units[bundle].analyses, 1);
+            assert!(c.units[bundle].held && c.units[bundle].charges.is_some());
+            assert!(c.engine_tickets.contains(&tail));
+        }
+        // A second wait claims the suffix. Its local exhaustion must return
+        // control to the ordered drain even if the pass never completes.
+        let control = session.bootstrap().unwrap().evaluator.control();
+        *shared.on_claim.lock().unwrap() = Some(Arc::new(move |id| {
+            assert_eq!(id, tail);
+            control.memory_exhausted();
+        }));
+        assert!(session.assist_namespace_wait(&host, &ids, || true));
+        *shared.on_claim.lock().unwrap() = None;
+        assert!(session.assisted_oom.get());
+        assert!(session.unit_failed(tail));
+        assert!(!shared.take_engine_job(tail));
+        shared.resources().unwrap().control.poll().unwrap();
+        for (worker, id, message) in [(two, b, "second"), (one, a, "first")] {
+            shared.settle(
+                worker,
+                id,
+                Some(AnalysisState::Failed(message.into(), None)),
+                0,
+                None,
+                true,
+            );
+        }
+        drop((first, second));
+        session.analyze_drained(done, true).unwrap();
+        assert_eq!(session.analyze_drained(a, true).unwrap_err(), "first");
+        assert_eq!(shared.lock().waiting, 0);
     }
 
     #[cfg(light_bbp)]
@@ -8250,6 +8385,58 @@ mod worker_tests {
         assert_eq!(session.analyze_drained(first, true).unwrap_err(), original);
         shared.resources().unwrap().control.poll().unwrap();
         assert!(main.out_of_memory());
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_window_late_kept_bundle_oom_preserves_worker_diagnostic_without_assist() {
+        for cleanup in [false, true] {
+            let (session, units, env) = registered("(defn a [] (recur 1)) (defn b [] 2)");
+            let (a, b) = (units["cljs.user/a"], units["cljs.user/b"]);
+            let session = Rc::new(session);
+            let mut host = MacroHost::new();
+            host.evaluator_options.memory_limit = 256 << 20;
+            host.engine.session = Some(session.clone());
+            let shared = session.shared();
+            shared.plan_project_image(4, &host, true);
+            shared.order_engine_claims();
+            session.plan_engine_pool(4);
+            session.start_dispatch_engine(&host).unwrap();
+            assert!(!shared.drain_assist_enabled());
+
+            // The prefix gives a to a plain worker and keeps b on main.
+            session.set_macro_free(a);
+            session.set_pooled(a);
+            shared.lock().units[b].dispatch = crate::namespace_artifact::UnitDispatch::Bundle;
+            let watch = watch_earlier_units(&host, Vec::new());
+            let jobs = session.hold_and_poolable([a, b].into_iter(), true);
+            assert_eq!(jobs, [(a, true)]);
+            let hook = if cleanup {
+                &shared.before_assist_cleanup
+            } else {
+                &shared.on_claim
+            };
+            let main = session.bootstrap().unwrap().evaluator.control();
+            let injected = main.clone();
+            *hook.lock().unwrap() = Some(Arc::new(move |id| {
+                assert_eq!(id, b);
+                injected.memory_exhausted();
+            }));
+            let later = session.analyze_held(b, None).unwrap_err();
+            *hook.lock().unwrap() = None;
+            drop(watch);
+            assert!(later.contains("memory limit"), "{later}");
+            assert!(session.unit_failed(b));
+            session.note_failed_pass();
+
+            // Main has already failed when the earlier worker finishes.
+            let worker = worker_view(shared, PoolEngines::None, &env, 2).unwrap();
+            let earlier = worker.analyze(a, None).unwrap_err();
+            assert!(earlier.contains("recur argument count"), "{earlier}");
+            assert_eq!(session.analyze_drained(a, true).unwrap_err(), earlier);
+            assert!(main.out_of_memory());
+            shared.resources().unwrap().control.poll().unwrap();
+        }
     }
 
     #[cfg(light_bbp)]
@@ -8369,7 +8556,7 @@ mod worker_tests {
         let jobs = session.hold_and_poolable([b, helper].into_iter(), true);
         let _queued = shared.unit_jobs(jobs, false);
         let (_, claim) = shared
-            .claim_drain_assist(session.thread, b, [helper].into_iter())
+            .claim_drain_assist(session.thread, Some(b), [helper].into_iter())
             .unwrap();
         let watch = watch_earlier_units(&host, Vec::new());
         let recording =
@@ -8498,7 +8685,7 @@ mod worker_tests {
         // Main wins the head. The worker skips it and starts the helper
         // before the head's macro asks for it.
         let (id, claim) = shared
-            .claim_drain_assist(session.thread, first, [helper].into_iter())
+            .claim_drain_assist(session.thread, Some(first), [helper].into_iter())
             .unwrap();
         assert_eq!(id, first);
         assert!(!shared.take_engine_job(first));
@@ -8555,7 +8742,8 @@ mod worker_tests {
         }
         let jobs = session.hold_and_poolable(ids.into_iter(), true);
         let _queued = shared.unit_jobs(jobs, false);
-        let next = || shared.claim_drain_assist(session.thread, ids[0], ids[1..].iter().copied());
+        let next =
+            || shared.claim_drain_assist(session.thread, Some(ids[0]), ids[1..].iter().copied());
         let worker = shared.join();
         assert!(shared.take_engine_job(ids[0]));
         // The worker owns the ticket even before it starts its realm.
@@ -8598,7 +8786,7 @@ mod worker_tests {
         session.set_pooled(a);
         let jobs = session.hold_and_poolable([a].into_iter(), true);
         let _queued = shared.unit_jobs(jobs, false);
-        let next = || shared.claim_drain_assist(session.thread, a, std::iter::empty());
+        let next = || shared.claim_drain_assist(session.thread, Some(a), std::iter::empty());
         shared.lock().units[a].dispatch = UnitDispatch::Coordinator;
         assert!(next().is_none());
         shared.lock().units[a].dispatch = UnitDispatch::Bundle;
@@ -8631,7 +8819,7 @@ mod worker_tests {
         session.set_pooled(a);
         session.set_pooled(b);
         let jobs = session.hold_and_poolable([a, b].into_iter(), true);
-        let next = || shared.claim_drain_assist(session.thread, a, std::iter::once(b));
+        let next = || shared.claim_drain_assist(session.thread, Some(a), std::iter::once(b));
         assert!(next().is_none());
         let _queued = shared.unit_jobs(jobs, true);
         for dispatch in [UnitDispatch::Bundle, UnitDispatch::Coordinator] {
@@ -8672,7 +8860,7 @@ mod worker_tests {
         let jobs = session.hold_and_poolable([a, b].into_iter(), true);
         let _queued = shared.unit_jobs(jobs, false);
         let (id, claim) = shared
-            .claim_drain_assist(session.thread, a, std::iter::once(b))
+            .claim_drain_assist(session.thread, Some(a), std::iter::once(b))
             .unwrap();
         assert_eq!(id, b);
         assert!(!shared.take_engine_job(b));

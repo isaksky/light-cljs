@@ -3969,6 +3969,8 @@ fn analyze_entry_with_loader(
         && isolates > 1
         && macros.engine.script_host.is_none()
         && !macros.tables.interactive;
+    #[cfg(light_bbp)]
+    let mut late_fork = None;
     #[cfg(light_native)]
     if can_pool_engines && let Some(session) = macros.session_handle() {
         // An engine can start before the first miss decides whether to start
@@ -3978,7 +3980,28 @@ fn analyze_entry_with_loader(
             && !session.shared().form_graphs()
             && std::env::var("LIGHT_CLJS_BBP_PROJECT_FORK").as_deref() == Ok("1")
         {
-            session.shared().plan_project_image(isolates, macros);
+            // One early engine, two fresh engines and dedicated plain
+            // capacity. Smaller pools keep their ordinary project donor.
+            let limit = if watch_earlier
+                && isolates == 4
+                && analysis.unit_slots.get() > isolates
+                && !capturing
+                && reserve.is_none()
+            {
+                crate::compilation_session::CompilationSession::late_fork_limit(
+                    loader.ordered.len(),
+                )
+            } else {
+                None
+            };
+            session
+                .shared()
+                .plan_project_image(isolates, macros, limit.is_some());
+            if let Some(limit) = limit
+                && session.shared().late_project_image()
+            {
+                late_fork = Some((session.clone(), limit, std::time::Instant::now()));
+            }
         }
         session.plan_engine_pool(isolates);
     }
@@ -4033,11 +4056,13 @@ fn analyze_entry_with_loader(
                     if watch_earlier && isolates > 2 {
                         session.shared().order_engine_claims();
                     }
-                    // Only help the single persistent engine worker. The watch
-                    // already excludes graphs, custom providers and readers.
+                    // Set the ticket policy once, before the first submission.
+                    // Late admission can widen a queue with jobs already in it.
                     #[cfg(light_bbp)]
                     if watch_earlier
-                        && isolates == 2
+                        && (isolates == 2
+                            || (session.shared().late_project_image()
+                                && !parallel_recording.observe))
                         && engines == PoolEngines::Persistent
                         && macros.tables.bbp_drain_assist
                         && !capturing
@@ -4078,7 +4103,7 @@ fn analyze_entry_with_loader(
                         parallel_top_level::ParallelTopLevel::new(policy, analysis.unit_slots);
                     #[cfg(light_bbp)]
                     if watch_earlier {
-                        parallel.reserve_engine_for_units();
+                        parallel.admit_engine_workers(policy.engine_workers);
                     }
                     let at: usize = $at_index;
                     for prev in 0..at {
@@ -4214,6 +4239,14 @@ fn analyze_entry_with_loader(
                 continue;
             }
             if let Some(parallel) = parallel_top.as_mut() {
+                #[cfg(light_bbp)]
+                if let Some((session, limit, start)) = &late_fork
+                    && let Some(admitted) =
+                        session.admit_late_workers(index, *limit, start.elapsed())
+                {
+                    parallel.admit_engine_workers(admitted);
+                    late_fork = None;
+                }
                 parallel.extend_graph(&loader.ordered);
                 let cache_ref = cache.as_deref();
                 parallel.dispatch_ready(
@@ -4499,12 +4532,22 @@ fn analyze_entry_with_loader(
                 // A speculative pass can already be looping on a worker.
                 // Keep watching through publication, including kept units.
                 #[cfg(light_bbp)]
-                let _earlier = watch_earlier.then(|| {
-                    crate::compilation_session::watch_earlier_units(
-                        macros,
-                        analysis.pending_unit_ids(),
-                    )
-                });
+                let _earlier = if watch_earlier {
+                    let ids = analysis.pending_unit_ids();
+                    // Help only before installing the pass watch. Each claim
+                    // needs its own shorter prefix, excluding the producer.
+                    if let Some(parallel) = parallel_top.as_ref()
+                        && let Some(session) = macros.session_handle()
+                        && session
+                            .assist_namespace_wait(macros, &ids, || parallel.can_assist_wait(index))
+                    {
+                        analysis.drain_window_failed = true;
+                        continue;
+                    }
+                    Some(crate::compilation_session::watch_earlier_units(macros, ids))
+                } else {
+                    None
+                };
                 let parallel_ready = if let Some(parallel) = parallel_top.as_mut() {
                     match parallel
                         .take_or_wait(index, file, &analysis, macros)

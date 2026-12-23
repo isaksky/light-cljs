@@ -1030,6 +1030,21 @@ impl<J: Job, O> Clone for Submitter<J, O> {
     }
 }
 impl<J: Job, O> Submitter<J, O> {
+    /// Widen an existing restricted phase without moving jobs or changing
+    /// their order. The pool stays mixed, including for wake filtering.
+    #[cfg(light_bbp)]
+    pub(crate) fn widen_phases(&self, phases: &[usize], count: usize) {
+        let mut state = self.0.lock();
+        assert!(count < state.local.len());
+        for &phase in phases {
+            assert!(state.servers[phase] <= count);
+            state.servers[phase] = count;
+        }
+        drop(state);
+        // Existing runnable work may have been waiting for its only server.
+        self.0.work.notify_all();
+    }
+
     pub fn push_urgent(&self, job: J) {
         self.0.submit_urgent(job);
     }

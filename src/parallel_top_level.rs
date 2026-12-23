@@ -154,11 +154,26 @@ pub(super) struct ParallelTopLevel {
 
 impl ParallelTopLevel {
     #[cfg(light_bbp)]
-    pub(super) fn reserve_engine_for_units(&mut self) {
+    pub(super) fn admit_engine_workers(&mut self, admitted: usize) {
+        // Already dispatched overlays keep their original placement.
+        self.pool_policy.engine_workers = admitted;
         // Count queued passes too. Even if every speculative JS pass
         // loops, a worker must be able to start the oldest definition.
-        // Deferred units still use the entire pool.
-        self.max_in_flight_engine = self.pool_policy.engine_workers.saturating_sub(1);
+        self.max_in_flight_engine = admitted.saturating_sub(1);
+    }
+
+    // Check again between claims. Never keep the completion lock across
+    // catalog access or engine entry. The late prefix only helps at drains.
+    #[cfg(light_bbp)]
+    pub(super) fn can_assist_wait(&self, index: usize) -> bool {
+        self.pool_policy.engine_workers > 1
+            && matches!(self.states.get(index), Some(SlotState::Running { .. }))
+            && !self
+                .completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(idx, _)| *idx == index)
     }
 
     pub(super) fn new(pool_policy: PoolPolicy, slots: crate::scheduler::Slots) -> Self {
@@ -774,10 +789,49 @@ fn watched_lookahead_keeps_spare_engines_available_for_javascript() {
             engine_workers,
         };
         let mut parallel = ParallelTopLevel::new(policy, slots);
-        parallel.reserve_engine_for_units();
+        parallel.admit_engine_workers(engine_workers);
         assert_eq!(parallel.max_in_flight_engine, engine_workers - 1);
         assert_eq!(parallel.pool_policy.engine_workers, engine_workers);
     }
+}
+
+#[cfg(all(test, light_bbp))]
+#[test]
+fn watched_lookahead_retries_plain_passes_after_admitting_the_pair() {
+    let slots = crate::scheduler::Slots::new(5).unwrap();
+    let policy = PoolPolicy {
+        engines: crate::compilation_session::PoolEngines::Persistent,
+        workers: slots.workers(),
+        engine_workers: 1,
+    };
+    let mut parallel = ParallelTopLevel::new(policy, slots);
+    parallel.admit_engine_workers(1);
+    parallel.states = vec![
+        SlotState::Running {
+            needs_engine: false
+        };
+        2
+    ];
+    parallel.force_engine = vec![false; 2];
+    parallel.in_flight = 2;
+    assert_eq!(parallel.max_in_flight_engine, 0);
+    assert!(!parallel.can_assist_wait(0));
+
+    // The same running pass can now be waited on with assistance.
+    // Completion stops claims even before the coordinator reaps it.
+    parallel.admit_engine_workers(3);
+    assert_eq!(parallel.max_in_flight_engine, 2);
+    assert!(parallel.can_assist_wait(1));
+    parallel
+        .completed
+        .lock()
+        .unwrap()
+        .push((1, TopLevelOutcome::NeedsEngine));
+    assert!(!parallel.can_assist_wait(1));
+    assert!(parallel.can_assist_wait(0));
+    parallel.reap_completed(0);
+    assert_eq!(parallel.states[1], SlotState::Pending);
+    assert!(parallel.force_engine[1]);
 }
 
 /// Fast static classifier predicting whether `file`'s top-level pass will
