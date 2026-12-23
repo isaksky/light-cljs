@@ -4,18 +4,28 @@
 use super::*;
 use crate::scheduler::Slots;
 
-/// Minimum total top-level expression weight before slicing a single-chunk
-/// release build across worker threads. Smaller programs stay on the inline
-/// serial path with zero pool overhead.
+/// Minimum total top-level expression weight before slicing a release
+/// chunk. Small single-file programs stay on the inline serial path.
 const PARALLEL_EXPR_THRESHOLD: u64 = 2048;
 
 /// Minimum number of non-trivial top-level forms before slicing.
 const PARALLEL_FORM_THRESHOLD: usize = 16;
 
-/// Target slices per CPU slot: `4 * slots` gives LPT scheduling room to smooth
-/// out heavy namespaces while keeping peak `Resolution` memory in `terse` to
-/// at most `slots / (4 * slots) = 25%` of the program.
-const SLICES_PER_SLOT: usize = 4;
+/// Slices are part of the output format. For example, terse declaration
+/// joining sees different neighbours inside a slice and at its boundaries.
+/// Keep both the choice of emitter and its boundaries independent of slots.
+///
+/// Start with the average weight per form at the slicing thresholds. On
+/// large inputs balance per-slice metadata against per-worker resolution
+/// scratch by growing both the slice count and target weight as sqrt(weight).
+/// Individual top-level forms are indivisible.
+pub(super) fn release_slice_count(weight: u64, active: usize) -> usize {
+    if weight < PARALLEL_EXPR_THRESHOLD || active < PARALLEL_FORM_THRESHOLD {
+        return 1;
+    }
+    let grain = PARALLEL_EXPR_THRESHOLD / PARALLEL_FORM_THRESHOLD as u64;
+    active.min(weight.div_ceil(grain).min(weight.isqrt()) as usize)
+}
 
 /// Emitted JavaScript text before [`crate::runtime_key::RuntimeKey`]
 /// substitution: either one string (serial or source-mapped) or
@@ -183,7 +193,10 @@ pub(super) fn partition_slices(
     if n == 0 {
         return Vec::new();
     }
-    let slices = target_slices.clamp(1, n);
+    // Discarded definitions still have source positions. Keep them in the
+    // ranges, but reserve a positive-weight item for every remaining slice.
+    let mut active = weights.iter().filter(|&&w| w != 0).count();
+    let slices = target_slices.clamp(1, active.max(1));
     if slices == 1 {
         return std::iter::once(0..n).collect();
     }
@@ -191,32 +204,25 @@ pub(super) fn partition_slices(
     let mut ranges = Vec::with_capacity(slices);
     let mut start = 0usize;
     for remaining_slices in (1..=slices).rev() {
-        if start >= n {
-            break;
-        }
         if remaining_slices == 1 {
             ranges.push(start..n);
             break;
         }
         let target = remaining_weight / remaining_slices as u64;
-        let limit = n - (remaining_slices - 1);
         let mut acc = 0u64;
         let mut end = start;
-        while end < limit {
+        while active >= remaining_slices {
             let w = weights[end];
             let next = acc + w;
-            if end > start && next > target && next - target > target.saturating_sub(acc) {
+            if acc > 0 && next > target && next - target > target.saturating_sub(acc) {
                 break;
             }
+            active -= usize::from(w != 0);
             acc = next;
             end += 1;
             if acc >= target && acc > 0 {
                 break;
             }
-        }
-        if end == start {
-            acc = weights[end];
-            end += 1;
         }
         ranges.push(start..end);
         remaining_weight = remaining_weight.saturating_sub(acc);
@@ -260,24 +266,68 @@ pub(super) fn remap_constant_key<'a>(key: &ConstantKey<'a>, remap: &[usize]) -> 
     }
 }
 
-/// Rewrite slice-local `k{slice_id}_{local}` references in `text` (outside
-/// `raw` segments) to their canonical `k{canon}` spellings.
+/// Rewrite slice-local reads to their canonical spellings. A small composite
+/// can be lazy when first declared inside a large literal, or eager on its
+/// own. Only the first declaration wins. `changed` lists local IDs in order
+/// whose reads must gain or lose the cell call before terse tokenization.
 pub(super) fn rewrite_slice_k_names(
     text: &str,
     raw: &[std::ops::Range<usize>],
     k_prefix: &str,
     remap: &[usize],
+    changed: &[(usize, bool)],
 ) -> (String, Vec<(usize, usize)>) {
-    crate::terse::rename_compiler_names(text, raw, |word| {
+    let mut output = String::with_capacity(text.len());
+    let mut anchors = Vec::new();
+    let mut at = 0;
+    for (range, word) in crate::terse::scanned_names(text, raw) {
         if let Some(rest) = word.strip_prefix(k_prefix)
             && let Ok(local) = rest.parse::<usize>()
             && let Some(&canon) = remap.get(local)
         {
-            format!("k{canon}")
-        } else {
-            word.to_owned()
+            output.push_str(&text[at..range.start]);
+            anchors.push((range.start, output.len()));
+            write!(output, "k{canon}").unwrap();
+            at = range.end;
+            if !changed.is_empty()
+                && let Ok(index) = changed.binary_search_by_key(&local, |&(id, _)| id)
+            {
+                if changed[index].1 {
+                    output.push_str("()");
+                } else {
+                    // Consume exactly the call emitted by constant_reference.
+                    debug_assert!(text[at..].starts_with("()"));
+                    anchors.push((at, output.len()));
+                    at += 2;
+                }
+            }
+            anchors.push((at, output.len()));
         }
-    })
+    }
+    output.push_str(&text[at..]);
+    (output, anchors)
+}
+
+/// Canonicalize a body before later passes read its raw regions or marks.
+pub(super) fn rewrite_slice_body(
+    text: &mut String,
+    raw: &mut [std::ops::Range<usize>],
+    marks: Option<&mut Marks>,
+    idx: usize,
+    remap: &[usize],
+    changed: &[(usize, bool)],
+) {
+    let (rewritten, anchors) =
+        rewrite_slice_k_names(text, raw, &format!("k{idx}_"), remap, changed);
+    for range in raw {
+        let len = range.len();
+        range.start = crate::terse::renamed_offset(&anchors, range.start);
+        range.end = range.start + len;
+    }
+    if let Some(marks) = marks {
+        marks.relocate(|offset| Some(crate::terse::renamed_offset(&anchors, offset)));
+    }
+    *text = rewritten;
 }
 
 /// One flattened top-level item of `program.root`.
@@ -332,8 +382,8 @@ struct SliceOutput<'a> {
 }
 
 /// Emit a prepared single-chunk application using `slots` CPU work slots
-/// (`--jobs N`). Keeps `Slots::ONE` and small programs on the inline serial
-/// path with zero pool overhead.
+/// (`--jobs N`). Small programs use the whole-program emitter. At one
+/// slot the scheduler executes the same plan inline without a worker pool.
 pub(crate) fn emit_application_with_slots(
     program: &Program,
     application: Application<'_>,
@@ -342,10 +392,6 @@ pub(crate) fn emit_application_with_slots(
     count_lkeys: bool,
     slots: Slots,
 ) -> (EmittedCode, EmittedRuntime, Option<SourceMapping>) {
-    if slots == Slots::ONE {
-        let (code, runtime, mapping) = emit_application(program, application, module, mapped);
-        return (EmittedCode::Single(code), runtime, mapping);
-    }
     emit_application_parallel(
         program,
         application,
@@ -378,6 +424,10 @@ fn emit_application_parallel<'a>(
 
     let mut items = Vec::new();
     flatten_top(program, program.root, ExprContext::Return, &mut items);
+    if !force && items.len() < PARALLEL_FORM_THRESHOLD {
+        let (code, runtime, mapping) = emit_application(program, application, module, mapped);
+        return (EmittedCode::Single(code), runtime, mapping);
+    }
 
     let mut memo = vec![0u32; program.exprs.len()];
     let mut stack = Vec::new();
@@ -417,18 +467,17 @@ fn emit_application_parallel<'a>(
     drop(memo);
     drop(stack);
 
-    if !force && (total_weight < PARALLEL_EXPR_THRESHOLD || active_items < PARALLEL_FORM_THRESHOLD)
-    {
+    let target_slices = if force {
+        active_items
+    } else {
+        release_slice_count(total_weight, active_items)
+    };
+    if target_slices <= 1 {
         let (code, runtime, mapping) = emit_application(program, application, module, mapped);
         return (EmittedCode::Single(code), runtime, mapping);
     }
 
-    let target_slices = (slots.get() * SLICES_PER_SLOT).min(active_items).max(1);
     let slice_ranges = partition_slices(&weights, target_slices);
-    if slice_ranges.len() <= 1 {
-        let (code, runtime, mapping) = emit_application(program, application, module, mapped);
-        return (EmittedCode::Single(code), runtime, mapping);
-    }
 
     let slice_costs: Vec<u64> = slice_ranges
         .iter()
@@ -537,6 +586,7 @@ fn emit_application_parallel<'a>(
     let mut merged_runtime = merge_runtime_and_app_roots(&slice_outputs);
     if slice && merged_runtime.reach_reflection() {
         register_namespaces = true;
+        drop(slice_outputs);
         slice_outputs = run_stage1(true);
         merged_runtime = merge_runtime_and_app_roots(&slice_outputs);
     }
@@ -557,7 +607,9 @@ fn emit_application_parallel<'a>(
     let mut needs_package = false;
     let mut truth_used = false;
     for s in &mut slice_outputs {
-        for &(name, initial) in &s.core_cells {
+        // Release per-slice lookup tables before allocating the terse tokens.
+        s.runtime = RuntimeRoots::default();
+        for (name, initial) in std::mem::take(&mut s.core_cells) {
             if !merged_core_cells
                 .iter()
                 .any(|(existing, _)| *existing == name)
@@ -586,12 +638,13 @@ fn emit_application_parallel<'a>(
     }
 
     // Ordered canonical merge of per-slice constant tables (`0..P`).
-    let mut canon_numbers: HashMap<(ConstantKey<'a>, bool), usize> = HashMap::new();
+    let mut canon_numbers: HashMap<ConstantKey<'a>, usize> = HashMap::new();
+    let mut call_changes = HashMap::new();
     let mut canon_lazy: Vec<bool> = Vec::new();
     let mut canon_composites = 0usize;
     let mut canon_functions = 0usize;
     let mut canon_declarations = String::new();
-    let mut canon_marks: Vec<Mark> = Vec::new();
+    let mut canon_marks = Marks::default();
     let mut canon_record_kit_sites: Vec<RecordKitSite> = Vec::new();
     let mut remaps: Vec<Vec<usize>> = Vec::with_capacity(slice_outputs.len());
 
@@ -599,11 +652,14 @@ fn emit_application_parallel<'a>(
         for (slice_idx, s) in slice_outputs.iter_mut().enumerate() {
             let mut entries = std::mem::take(&mut s.constants);
             let mut remap = Vec::with_capacity(entries.len());
+            let mut changed = Vec::new();
             let mut new_entries: Vec<(usize, usize)> = Vec::new();
             for (local_id, entry) in entries.iter().enumerate() {
-                let canon_key = remap_constant_key(&entry.key, &remap);
-                let dedup_key = (canon_key, entry.lazy);
+                let dedup_key = remap_constant_key(&entry.key, &remap);
                 if let Some(&cid) = canon_numbers.get(&dedup_key) {
+                    if canon_lazy[cid] != entry.lazy {
+                        changed.push((local_id, canon_lazy[cid]));
+                    }
                     remap.push(cid);
                 } else {
                     let cid = canon_lazy.len();
@@ -631,7 +687,7 @@ fn emit_application_parallel<'a>(
                 ) && entry.value.contains(&k_prefix);
                 if needs_rewrite {
                     let (rewritten, anchors) =
-                        rewrite_slice_k_names(&entry.value, &[], &k_prefix, &remap);
+                        rewrite_slice_k_names(&entry.value, &[], &k_prefix, &remap, &changed);
                     if mapped {
                         for mark in &mut entry.marks {
                             mark.output = crate::terse::renamed_offset(&anchors, mark.output);
@@ -649,11 +705,9 @@ fn emit_application_parallel<'a>(
                     format!("  const k{cid} = ")
                 };
                 let at = canon_declarations.len() + decl.len();
-                if mapped {
-                    canon_marks.extend(entry.marks.drain(..).map(|mark| Mark {
-                        output: mark.output + at,
-                        ..mark
-                    }));
+                if let Some(owner) = &s.marks {
+                    // A hoisted function's name belongs to its body slice.
+                    canon_marks.absorb_detached(owner, std::mem::take(&mut entry.marks), at);
                 }
                 for mut site in entry.record_kit_sites.drain(..) {
                     site.range.start += at;
@@ -661,6 +715,9 @@ fn emit_application_parallel<'a>(
                     canon_record_kit_sites.push(site);
                 }
                 writeln!(canon_declarations, "{decl}{};", entry.value).unwrap();
+            }
+            if !changed.is_empty() {
+                call_changes.insert(slice_idx, changed);
             }
             remaps.push(remap);
         }
@@ -690,13 +747,10 @@ fn emit_application_parallel<'a>(
                             continue;
                         }
                         let units: Vec<u16> = field.encode_utf16().collect();
-                        let dedup_key = (
-                            ConstantKey::Keyword {
-                                namespace: None,
-                                name: Cow::Owned(units),
-                            },
-                            false,
-                        );
+                        let dedup_key = ConstantKey::Keyword {
+                            namespace: None,
+                            name: Cow::Owned(units),
+                        };
                         let cid = if let Some(&number) = canon_numbers.get(&dedup_key) {
                             number
                         } else {
@@ -748,7 +802,7 @@ fn emit_application_parallel<'a>(
                     program,
                     &mut canon_declarations,
                     &mut [],
-                    (!canon_marks.is_empty()).then_some(canon_marks.as_mut_slice()),
+                    mapped.then_some(canon_marks.list.as_mut_slice()),
                     canon_record_kit_sites,
                     kits,
                     &field_keywords,
@@ -960,7 +1014,7 @@ fn emit_application_parallel<'a>(
 
     // Source-map marks for `H` and per-slice compiler-name original names.
     if let Some(marks) = &mut header_marks {
-        marks.place(&canon_marks, constants_at);
+        marks.absorb(canon_marks, constants_at);
         for at in [after_runtime, registration_at, after_registration] {
             marks.unmapped(at);
         }
@@ -974,6 +1028,31 @@ fn emit_application_parallel<'a>(
                 marks.named(range.start, None, name);
             }
         }
+    }
+    // Normally the terse lexer remaps IDs directly. Only slices whose
+    // cell calls change need rewriting before lexing. Record kits have
+    // already been spliced, so only raw ranges and marks still need moving.
+    if !call_changes.is_empty() {
+        let jobs = slice_outputs
+            .iter_mut()
+            .zip(&mut remaps)
+            .enumerate()
+            .filter_map(|(idx, (s, remap))| {
+                let changed = call_changes.remove(&idx)?;
+                Some((s.output.len() as u64, (idx, s, remap, changed)))
+            })
+            .collect();
+        crate::scheduler::map(slots, jobs, |(idx, s, remap, changed)| {
+            rewrite_slice_body(
+                &mut s.output,
+                &mut s.raw_segments,
+                s.marks.as_mut(),
+                idx,
+                remap,
+                &changed,
+            );
+            remap.clear();
+        });
     }
     if mapped {
         let name_jobs: Vec<(u64, SliceOutput<'a>)> = slice_outputs
@@ -1000,7 +1079,6 @@ fn emit_application_parallel<'a>(
         bytes: canon_declarations.len(),
     };
     drop(canon_declarations);
-    drop(canon_marks);
     drop(merged_declared_in_place);
 
     let package_imports_text = if module {
@@ -1182,7 +1260,7 @@ fn emit_application_parallel<'a>(
                 if !remap.is_empty() {
                     let k_prefix = format!("k{idx}_");
                     let (text, anchors) =
-                        rewrite_slice_k_names(&s.output, &s.raw_segments, &k_prefix, remap);
+                        rewrite_slice_k_names(&s.output, &s.raw_segments, &k_prefix, remap, &[]);
                     if let Some(marks) = s.marks.as_mut() {
                         marks.relocate(|offset| {
                             Some(crate::terse::renamed_offset(&anchors, offset))
@@ -1310,6 +1388,34 @@ fn record_application_roots_into(runtime: &mut RuntimeRoots, application: Applic
 mod tests {
     use super::*;
 
+    #[test]
+    fn release_plan_keeps_small_programs_whole_and_scales_past_32_slices() {
+        assert_eq!(release_slice_count(2047, 100), 1);
+        assert_eq!(release_slice_count(100_000, 15), 1);
+        assert!(release_slice_count(2048, 16) > 1);
+
+        let weights = [256; 256];
+        let count = release_slice_count(weights.iter().sum(), weights.len());
+        let ranges = partition_slices(&weights, count);
+        assert!(ranges.len() >= 64);
+        assert!(ranges.iter().all(|r| !r.is_empty()));
+        assert!(ranges.into_iter().flatten().eq(0..weights.len()));
+        // Increasing input size continues to expose parallel work without
+        // allocating a separate table for every tiny top-level form.
+        let many = release_slice_count(1_000_000, 1_000_000);
+        assert!(many > count && many < 1_000_000);
+
+        let sparse = [0, 0, 99_999, 0, 1, 0, 1, 0, 0];
+        let ranges = partition_slices(&sparse, 3);
+        assert_eq!(ranges.len(), 3);
+        assert!(
+            ranges
+                .iter()
+                .all(|r| sparse[r.clone()].iter().sum::<u64>() > 0)
+        );
+        assert!(ranges.into_iter().flatten().eq(0..sparse.len()));
+    }
+
     fn apply_emitted_key(
         prepared: &crate::PreparedApplication,
         emitted: EmittedCode,
@@ -1367,6 +1473,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sliced_constant_reads_only_change_the_cell_call() {
+        // The use site's own invocation remains. Raw text and strings can
+        // spell the same names as the reads around them.
+        let mut text = r#"["🦙k3_0", k3_0(), k3_1()(), /* k3_0 */ k3_2, end]"#.to_owned();
+        let start = text.find("/*").unwrap();
+        let mut raw = [start..start + "/* k3_0 */".len()];
+        let mut marks = Marks::default();
+        marks.position(text.find("end").unwrap(), 0, 0);
+        rewrite_slice_body(
+            &mut text,
+            &mut raw,
+            Some(&mut marks),
+            3,
+            &[25, 4, 0],
+            &[(0, true), (1, false)],
+        );
+        assert_eq!(text, r#"["🦙k3_0", k25()(), k4(), /* k3_0 */ k0, end]"#);
+        assert_eq!(&text[raw[0].clone()], "/* k3_0 */");
+        assert_eq!(marks.list[0].output, text.find("end").unwrap());
+    }
+
+    #[test]
+    fn sliced_initializers_match_whole_program_pooling() {
+        let big = format!("(defn big [] [[7 8 9] {}])", "1 ".repeat(1100));
+        let wrapper = "(defn wrapper [] [[7 8 9] 11])";
+        for (first, last) in [(big.as_str(), wrapper), (wrapper, big.as_str())] {
+            let source = format!("{first} {last} (count (list big wrapper))");
+            let program = crate::analyze(&source, &crate::parse(&source).unwrap()).unwrap();
+            let mut opts = crate::ApplicationOptions::new(crate::OptimizationLevel::Advanced);
+            opts.pseudo_names = true;
+            let prepared = crate::prepare_application(&program, opts);
+            let app = prepared.application_for_test();
+            let (whole, runtime, _) = emit_application(prepared.program(), app, false, true);
+            assert_eq!(runtime.constants.composites, 3);
+            let table = |text: &str| {
+                text.lines()
+                    .filter(|line| {
+                        line.contains(" = rt$vectorFromArray(")
+                            || line.contains(" ??= rt$vectorFromArray(")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let expected = table(&whole);
+            assert_eq!(expected.lines().count(), 3);
+            for slots in [Slots::ONE, Slots::new(4).unwrap()] {
+                let (js, rt, _) = emit_application_parallel(
+                    prepared.program(),
+                    app,
+                    false,
+                    true,
+                    false,
+                    slots,
+                    true,
+                );
+                let EmittedCode::Single(js) = js else {
+                    panic!("mapped output must be joined")
+                };
+                assert_eq!(rt.constants, runtime.constants);
+                assert_eq!(table(&js), expected);
+            }
+        }
+    }
+
     fn eval_node_js(js: &str) -> String {
         use std::io::Write as _;
         use std::process::Stdio;
@@ -1391,6 +1562,40 @@ mod tests {
             &js[..js.len().min(2000)]
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn sliced_maps_name_hoisted_methods_from_their_original_slice() {
+        // The first name in the constants header would otherwise be the
+        // parameter "x", not the local function whose methods moved there.
+        let source = "(def input (js/Math.abs -3))
+                      (let [hoistedChoice (fn ([] 1) ([x] (* 2 x)))]
+                        (+ (hoistedChoice) (hoistedChoice input)))";
+        let program = crate::analyze(source, &crate::parse(source).unwrap()).unwrap();
+        let prepared = crate::prepare_application(
+            &program,
+            crate::ApplicationOptions::new(crate::OptimizationLevel::Advanced),
+        );
+        for module in [false, true] {
+            for slots in [Slots::ONE, Slots::new(4).unwrap()] {
+                let (_, runtime, mapping) = emit_application_parallel(
+                    prepared.program(),
+                    prepared.application_for_test(),
+                    module,
+                    true,
+                    false,
+                    slots,
+                    true,
+                );
+                assert_eq!(runtime.constants.functions, 2);
+                let file = crate::source_map::SourceFile {
+                    url: "test.cljs",
+                    text: source,
+                };
+                let json = mapping.unwrap().to_json(None, &[file], false);
+                assert!(json.contains(r#""hoistedChoice""#), "{json}");
+            }
+        }
     }
 
     /// Force the parallel single-chunk release emitter onto small programs

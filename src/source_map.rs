@@ -117,11 +117,17 @@ impl Marks {
     }
 
     /// Add the marks of `other`, an output placed at `at` in this one.
-    pub(crate) fn absorb(&mut self, other: Marks, at: usize) {
-        for mark in other.list {
+    pub(crate) fn absorb(&mut self, mut other: Marks, at: usize) {
+        let list = std::mem::take(&mut other.list);
+        self.absorb_detached(&other, list, at);
+    }
+
+    /// Place marks detached from another output, translating its name indices.
+    pub(crate) fn absorb_detached(&mut self, owner: &Marks, list: Vec<Mark>, at: usize) {
+        for mark in list {
             match mark.name {
                 Some(name) => {
-                    self.named(mark.output + at, mark.origin, &other.names[name as usize]);
+                    self.named(mark.output + at, mark.origin, &owner.names[name as usize]);
                 }
                 None => self.list.push(Mark {
                     output: mark.output + at,

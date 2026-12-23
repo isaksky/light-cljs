@@ -2,9 +2,9 @@
 //! "Assignment across chunks" and "Phase 2"): one ES module per chunk of a
 //! [`ChunkPlan`], at every level.
 //!
-//! One [`Emitter`] writes every chunk's forms in plan order, so the constant
-//! table, the runtime roots and the `used` set are the program's, as in the
-//! single file. Each chunk's forms run in a function of their own, as the
+//! Each [`Emitter`] writes a range of one chunk's forms. The ordered merge
+//! combines their constants and runtime roots in plan order, then source
+//! order. Each chunk's forms run in a function of their own, as the
 //! single file's do, and what other chunks may read is declared at module
 //! level: the runtime (startup's whole runtime below `Advanced`; at
 //! `Advanced` each chunk's slice, "Phase 3", runtime units), startup's
@@ -278,56 +278,6 @@ impl Emitter<'_, '_> {
             None => self.output.push_str("() => null"),
         }
         self.output.push_str("))");
-    }
-
-    /// Write the forms of the chunk being written that `id`, a form of the
-    /// program's root in `context` and in the namespace of source index
-    /// `namespace`, holds, in program order: the top-level forms the plan
-    /// assigns it, and the entries of its namespaces, which switch `*ns*`
-    /// where the output registers namespaces.
-    fn chunk_forms(
-        &mut self,
-        id: ExprId,
-        context: ExprContext,
-        namespace: usize,
-        sources: &HashMap<&str, usize>,
-        forms: &[Option<ChunkId>],
-    ) {
-        let program = self.program;
-        let chunks = self.chunks.as_ref().expect("a chunked build");
-        let (plan, current) = (chunks.plan, chunks.current);
-        let namespace = program
-            .namespace_entries
-            .get(&id)
-            .map_or(namespace, |name| sources[name.as_str()]);
-        let ExprKind::Do(body) = &program.exprs[id.0].kind else {
-            if forms[id.0] == Some(current) {
-                debug_assert!(
-                    context != ExprContext::Return || current == STARTUP,
-                    "the program's value is startup's"
-                );
-                self.emit(id, context);
-            }
-            return;
-        };
-        if plan.namespace_chunks[namespace] == current {
-            let site = self.site.replace(id);
-            self.namespace_entry(id);
-            if body.is_empty() && context == ExprContext::Return {
-                debug_assert_eq!(current, STARTUP, "the program's value is startup's");
-                self.indentation();
-                self.output.push_str("return null;\n");
-            }
-            self.site = site;
-        }
-        for (index, &form) in body.iter().enumerate() {
-            let context = if index + 1 == body.len() {
-                context
-            } else {
-                ExprContext::Discard
-            };
-            self.chunk_forms(form, context, namespace, sources, forms);
-        }
     }
 }
 
@@ -633,8 +583,8 @@ pub(crate) fn emit_chunked_with_slots(
     // A form outside every namespace's body is the entry's.
     let entry = plan.roots[crate::chunks::STARTUP_ROOT].namespace;
 
-    // Stage 1: Emit all chunk bodies (serial inline on `Slots::ONE`, parallel
-    // across chunks and sub-slices of large chunks on `slots > Slots::ONE`).
+    // Plan once in chunk and source order. The scheduler runs the same tasks
+    // inline at one slot, including constant discovery and the ordered merge.
     let (
         bodies,
         mut merged_runtime,
@@ -647,76 +597,7 @@ pub(crate) fn emit_chunked_with_slots(
         raw_js,
         needs_runtime,
         register_namespaces,
-    ) = if slots == crate::scheduler::Slots::ONE {
-        let setup = Setup {
-            demand_roots: false,
-            application_roots: false,
-            module: true,
-            mapped: false,
-            application: Some(application),
-            direct,
-            function_names: None,
-            js_exposed_locals: None,
-            unit_root: None,
-            shared_tables: None,
-            constant_slice: None,
-        };
-        // As in the single file, `Advanced` output registers its namespaces only
-        // when the forms of all chunks reach reflection.
-        let write = |register_namespaces: bool| {
-            let mut emitter = Emitter::new(program, setup, register_namespaces);
-            emitter.chunks = Some(Chunks {
-                plan,
-                current: STARTUP,
-                loaded: &loaded,
-                task_mode: false,
-                constants: Vec::new(),
-                initializer: None,
-                runtime: vec![RuntimeRoots::default(); count],
-                targets: Vec::new(),
-                lazy: false,
-                constant_reads: 0,
-            });
-            let mut bodies = Vec::with_capacity(count);
-            for chunk in 0..count {
-                emitter.chunks.as_mut().unwrap().current = ChunkId(chunk);
-                emitter.imports = Some(Vec::new());
-                emitter.operand_scope(false, |emitter| {
-                    emitter.chunk_forms(program.root, ExprContext::Return, entry, &sources, &forms)
-                });
-                bodies.push((
-                    std::mem::take(&mut emitter.output),
-                    std::mem::take(&mut emitter.raw_segments),
-                    emitter.imports.take().unwrap_or_default(),
-                ));
-            }
-            emitter.record_application_roots(Some(application));
-            (emitter, bodies)
-        };
-        let mut register_namespaces = !slice || reflective;
-        let (mut emitter, mut bodies) = write(register_namespaces);
-        if slice && !reflective && emitter.runtime.reach_reflection() {
-            if plan.moves_definitions() || plan.drops_chunks() {
-                return None;
-            }
-            register_namespaces = true;
-            (emitter, bodies) = write(true);
-        }
-        let chunks = emitter.chunks.take().expect("a chunked build");
-        (
-            bodies,
-            emitter.runtime,
-            emitter.core_cells,
-            chunks.constants,
-            chunks.runtime,
-            chunks.targets,
-            chunks.lazy,
-            emitter.constants.map(|c| c.declarations),
-            emitter.has_raw_js,
-            emitter.needs_runtime,
-            register_namespaces,
-        )
-    } else {
+    ) = {
         // Pre-collect every chunk's forms in one linear walk of `program.root`.
         let mut chunk_items = vec![Vec::new(); count];
         ChunkCollector {
@@ -728,7 +609,7 @@ pub(crate) fn emit_chunked_with_slots(
         .collect(program.root, ExprContext::Return, entry, &mut chunk_items);
         // Split large chunks (such as `STARTUP`) into weight-balanced
         // sub-slices so a single large chunk cannot bottleneck the pool.
-        let tasks = plan_chunk_tasks(program, &chunk_items, slots);
+        let tasks = plan_chunk_tasks(program, &chunk_items);
 
         let shared_tables = super::parallel::SharedTables::new(program, direct);
         let run_tasks = |register_namespaces: bool| -> Vec<ChunkTaskOutput<'_>> {
@@ -889,6 +770,7 @@ pub(crate) fn emit_chunked_with_slots(
                 return None;
             }
             register_namespaces = true;
+            drop(task_outputs);
             task_outputs = run_tasks(true);
             (merged_runtime, chunks_runtime) = merge_runtime(&task_outputs);
         }
@@ -901,10 +783,10 @@ pub(crate) fn emit_chunked_with_slots(
         let mut lazy = false;
         let mut has_raw_js = false;
         let mut needs_runtime = false;
-        let mut canon_numbers: HashMap<(ConstantKey<'_>, bool), usize> = HashMap::new();
+        let mut canon_numbers: HashMap<ConstantKey<'_>, (usize, bool)> = HashMap::new();
         let mut canon_constants: Vec<Constant> = Vec::new();
         let mut canon_declarations = String::new();
-        let mut remaps: Vec<Vec<usize>> = Vec::with_capacity(task_outputs.len());
+        let mut remaps = Vec::with_capacity(task_outputs.len());
         let mut base_reads = 0usize;
 
         for (task_id, task) in task_outputs.iter_mut().enumerate() {
@@ -923,14 +805,17 @@ pub(crate) fn emit_chunked_with_slots(
                 let mut metas = std::mem::take(&mut task.local_chunk_constants);
                 debug_assert_eq!(entries.len(), metas.len());
                 let mut remap = Vec::with_capacity(entries.len());
+                let mut changed = Vec::new();
                 let mut new_entries: Vec<(usize, usize)> = Vec::new();
                 for (local_id, (entry, meta)) in entries.iter().zip(metas.iter_mut()).enumerate() {
-                    let canon_key = super::parallel::remap_constant_key(&entry.key, &remap);
-                    let dedup_key = (canon_key, entry.lazy);
+                    let dedup_key = super::parallel::remap_constant_key(&entry.key, &remap);
                     let adjusted_first = meta
                         .first
                         .map(|(seq, chunk, site)| (base_reads + seq, chunk, site));
-                    if let Some(&cid) = canon_numbers.get(&dedup_key) {
+                    if let Some(&(cid, lazy)) = canon_numbers.get(&dedup_key) {
+                        if lazy != entry.lazy {
+                            changed.push((local_id, lazy));
+                        }
                         remap.push(cid);
                         canon_constants[cid].readers.union(&meta.readers);
                         if canon_constants[cid].first.is_none() {
@@ -939,7 +824,7 @@ pub(crate) fn emit_chunked_with_slots(
                         canon_constants[cid].runtime.extend(&meta.runtime);
                     } else {
                         let cid = canon_constants.len();
-                        canon_numbers.insert(dedup_key, cid);
+                        canon_numbers.insert(dedup_key, (cid, entry.lazy));
                         remap.push(cid);
                         let remapped_parts = meta.parts.iter().map(|&p| remap[p]).collect();
                         canon_constants.push(Constant {
@@ -971,6 +856,7 @@ pub(crate) fn emit_chunked_with_slots(
                             &[],
                             &k_prefix,
                             &remap,
+                            &changed,
                         );
                         entry.value = rewritten;
                     }
@@ -983,9 +869,9 @@ pub(crate) fn emit_chunked_with_slots(
                     writeln!(canon_declarations, "{decl}{};", entry.value).unwrap();
                     canon_constants[cid].declaration = start..canon_declarations.len();
                 }
-                remaps.push(remap);
+                remaps.push((remap, changed));
             } else {
-                remaps.push(Vec::new());
+                remaps.push((Vec::new(), Vec::new()));
             }
             base_reads += task.constant_reads;
         }
@@ -1000,22 +886,16 @@ pub(crate) fn emit_chunked_with_slots(
                 .map(|(task_id, task)| (task.output.len() as u64, (task_id, task)))
                 .collect();
             crate::scheduler::map(slots, jobs, |(task_id, mut task)| {
-                let remap = &remaps[task_id];
+                let (remap, changed) = &remaps[task_id];
                 if !remap.is_empty() {
-                    let k_prefix = format!("k{task_id}_");
-                    let (text, anchors) = super::parallel::rewrite_slice_k_names(
-                        &task.output,
-                        &task.raw_segments,
-                        &k_prefix,
+                    super::parallel::rewrite_slice_body(
+                        &mut task.output,
+                        &mut task.raw_segments,
+                        None,
+                        task_id,
                         remap,
+                        changed,
                     );
-                    for range in &mut task.raw_segments {
-                        let len = range.end - range.start;
-                        let start = crate::terse::renamed_offset(&anchors, range.start);
-                        range.start = start;
-                        range.end = start + len;
-                    }
-                    task.output = text;
                 }
                 task
             })
@@ -1840,14 +1720,7 @@ struct ChunkTaskSpec {
     weight: u64,
 }
 
-const CHUNK_SUBSLICE_WEIGHT_THRESHOLD: u64 = 2048;
-const CHUNK_SUBSLICE_ITEM_THRESHOLD: usize = 16;
-
-fn plan_chunk_tasks(
-    program: &Program,
-    chunk_items: &[Vec<ChunkFormItem>],
-    slots: crate::scheduler::Slots,
-) -> Vec<ChunkTaskSpec> {
+fn plan_chunk_tasks(program: &Program, chunk_items: &[Vec<ChunkFormItem>]) -> Vec<ChunkTaskSpec> {
     let mut memo = vec![0u32; program.exprs.len()];
     let mut stack = Vec::new();
     let mut tasks = Vec::with_capacity(chunk_items.len());
@@ -1865,13 +1738,7 @@ fn plan_chunk_tasks(
             })
             .collect();
         let total_w: u64 = weights.iter().sum();
-        let sub_slices = if total_w >= CHUNK_SUBSLICE_WEIGHT_THRESHOLD
-            && items.len() >= CHUNK_SUBSLICE_ITEM_THRESHOLD
-        {
-            (slots.get() * 2).min(items.len())
-        } else {
-            1
-        };
+        let sub_slices = super::parallel::release_slice_count(total_w, items.len());
         for range in super::parallel::partition_slices(&weights, sub_slices) {
             let weight: u64 = weights[range.clone()].iter().sum();
             tasks.push(ChunkTaskSpec {
@@ -2038,8 +1905,7 @@ mod tests {
         }
         .collect(program.root, ExprContext::Return, entry, &mut chunk_items);
 
-        let slots = crate::scheduler::Slots::new(4).unwrap();
-        let tasks = plan_chunk_tasks(program, &chunk_items, slots);
+        let tasks = plan_chunk_tasks(program, &chunk_items);
         let summary: Vec<_> = (0..plan.chunks.len())
             .map(|c| {
                 let ts: Vec<_> = tasks.iter().filter(|t| t.chunk.0 == c).collect();

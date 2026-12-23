@@ -1685,6 +1685,42 @@ fn constants_go_to_the_chunks_of_their_readers() {
     }
 }
 
+#[test]
+fn startup_and_lazy_chunk_share_a_nested_constant() {
+    let main = format!(
+        "(ns app.main (:require [light.lazy :as lazy]))
+         (defn big [] [[7 8 9] {}])
+         (def feature (lazy/loadable app.feature/run))
+         (defn start []
+           (-> (lazy/load feature)
+               (.then (fn [f]
+                        (js/console.log (identical? (first (identity (big))) (f)))
+                        nil))))",
+        "1 ".repeat(1100)
+    );
+    let program = analyze(&[
+        ("app/main.cljs", &main),
+        ("app/feature.cljs", "(ns app.feature) (defn run [] [7 8 9])"),
+    ]);
+    let prepared = prepare_application(
+        &program,
+        ApplicationOptions::new(OptimizationLevel::Advanced),
+    );
+    let output = prepared.emit_chunks_with_slots(light_cljs::scheduler::Slots::new(4).unwrap());
+    assert!(output.files.len() > 1);
+    assert_eq!(output, prepared.emit_chunks());
+    let files = output
+        .files
+        .iter()
+        .map(|file| (file.name.as_str(), file.source.as_str()))
+        .collect::<Vec<_>>();
+    let startup = files[0].0;
+    assert_eq!(
+        run_modules(&files, startup).unwrap(),
+        printed(startup, r"true\n")
+    );
+}
+
 /// Hoisted methods, map shapes and lazy cells are table entries placed as
 /// any other: the keyword both features' hoisted methods return and the key
 /// both features' map literals hold go to a chunk of constants alone, which
@@ -4634,23 +4670,12 @@ fn parallel_chunked_emission_matches_serial_runtime_and_placement() {
                 let parallel = prepared.emit_chunks_with_slots(slots4);
                 let parallel2 = prepared.emit_chunks_with_slots(slots4);
 
-                // Deterministic at a given slot count and identical chunk set.
+                // Each file has identical bytes across slot counts and repeated runs.
+                assert_eq!(parallel, serial, "{label} {level} pseudo={pseudo_names}");
                 assert_eq!(
-                    parallel.files.len(),
-                    serial.files.len(),
-                    "{label} {level} pseudo={pseudo_names}"
+                    parallel, parallel2,
+                    "{label} repeated {level} pseudo={pseudo_names}"
                 );
-                let serial_names: Vec<&str> =
-                    serial.files.iter().map(|f| f.name.as_str()).collect();
-                let parallel_names: Vec<&str> =
-                    parallel.files.iter().map(|f| f.name.as_str()).collect();
-                assert_eq!(
-                    parallel_names, serial_names,
-                    "{label} {level} pseudo={pseudo_names}"
-                );
-                for (a, b) in parallel.files.iter().zip(&parallel2.files) {
-                    assert_eq!(a.source, b.source, "{label} non-deterministic {}", a.name);
-                }
 
                 let serial_files: Vec<(&str, &str)> = serial
                     .files
