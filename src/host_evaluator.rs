@@ -482,9 +482,17 @@ impl MacroEvaluator for HostEvaluator {
         self.evaluate_project_macro(identity, source)
     }
     fn compiler_frontier(&self, next: Option<usize>) -> Result<(), EvalError> {
-        let arguments = next.map_or_else(|| "[null]".into(), |next| format!("[{next}]"));
+        // Even an empty analysis can call user hooks on entry and exit.
+        // Keep both calls synchronous, with private storage on reentry.
+        let mut buf = [0; usize::MAX.ilog10() as usize + 3];
+        let arguments = match next {
+            Some(next) => {
+                std::str::from_utf8(frame_bytes(&mut buf, format_args!("[{next}]"))).unwrap()
+            }
+            None => "[null]",
+        };
         self.enter_recoverable(|| {
-            self.invoke_recoverable("compilerFrontier", &arguments)
+            self.invoke_recoverable("compilerFrontier", arguments)
                 .map(drop)
         })
     }
@@ -1384,6 +1392,14 @@ fn write_number(out: &mut String, value: f64) {
     }
 }
 
+// For decimal fields with a fixed maximum width, including delimiters.
+fn frame_bytes<'a>(buf: &'a mut [u8], args: std::fmt::Arguments<'_>) -> &'a [u8] {
+    let mut rest = &mut buf[..];
+    std::io::Write::write_fmt(&mut rest, args).unwrap();
+    let unused = rest.len();
+    &buf[..buf.len() - unused]
+}
+
 /// Write UTF-16 code units as a JSON string: printable ASCII as is, every
 /// other unit escaped, so unpaired surrogates survive.
 fn write_text(out: &mut String, units: impl IntoIterator<Item = u16>) {
@@ -1954,9 +1970,9 @@ mod tests {
         evaluator.release(f).unwrap();
     }
 
-    /// A host that records the units it is asked to evaluate.
+    /// A host that records the units and frontier transitions it receives.
     #[derive(Default)]
-    struct Recording(RefCell<Vec<String>>);
+    struct Recording(RefCell<Vec<String>>, RefCell<Vec<String>>);
     impl ScriptHost for Recording {
         fn engine(&self) -> String {
             "recording".into()
@@ -1965,7 +1981,9 @@ mod tests {
             Ok(())
         }
         fn call(&self, _: u64, name: &str, arguments: &str) -> Result<String, String> {
-            if name == "evaluate" {
+            if name == "compilerFrontier" {
+                self.1.borrow_mut().push(arguments.to_owned());
+            } else if name == "evaluate" {
                 self.0.borrow_mut().push(arguments.to_owned());
                 return Ok("1".into());
             }
@@ -1975,6 +1993,21 @@ mod tests {
             Ok(())
         }
         fn close(&self, _: u64) {}
+    }
+
+    #[test]
+    fn hosted_frontier_preserves_full_width_and_repeated_arguments() {
+        let host = Rc::new(Recording::default());
+        let evaluator =
+            HostEvaluator::with_host(host.clone(), &EvaluatorOptions::default()).unwrap();
+        for next in [Some(usize::MAX), Some(0), Some(0), None, None, None] {
+            evaluator.compiler_frontier(next).unwrap();
+        }
+        assert_eq!(host.1.borrow().len(), 6);
+        assert_eq!(
+            host.1.borrow().join(","),
+            format!("[{}],[0],[0],[null],[null],[null]", usize::MAX)
+        );
     }
 
     #[test]

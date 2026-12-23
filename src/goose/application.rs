@@ -503,25 +503,47 @@ fn quoted(text: &str) -> String {
 fn string(value: &Json) -> Result<String, EvalError> {
     Ok(String::from_utf16_lossy(value.text()?))
 }
-// Keep the small JSON envelope separate so common calls can borrow the
-// compiler's argument buffer right up to the write.
+
+// One per call, including reentrant calls. Only long or escaped service
+// names need heap storage. The compiler's argument buffer stays separate.
+#[derive(Default)]
+struct CallEnvelope {
+    head: [u8; 32],
+    tail: [u8; 12], // comma, up to ten u32 digits and closing bracket
+    escaped: String,
+}
+
 fn call_frame<'a>(
-    envelope: &'a mut String,
+    envelope: &'a mut CallEnvelope,
     name: &str,
     arguments: &'a str,
     trace: Option<u32>,
 ) -> [&'a [u8]; 3] {
-    envelope.clear();
-    envelope.reserve(name.len() + 24);
-    envelope.push_str("[\"call\",");
-    write_text(envelope, name.encode_utf16());
-    envelope.push(',');
-    let split = envelope.len();
-    if let Some(id) = trace {
-        write!(envelope, ",{id}").unwrap();
-    }
-    envelope.push(']');
-    let (head, tail) = envelope.as_bytes().split_at(split);
+    const PREFIX: &[u8] = b"[\"call\",\"";
+    let end = PREFIX.len() + name.len();
+    let head = if end + 2 <= envelope.head.len()
+        && name
+            .bytes()
+            .all(|b| matches!(b, b' '..=b'~') && b != b'"' && b != b'\\')
+    {
+        let head = &mut envelope.head[..end + 2];
+        head[..PREFIX.len()].copy_from_slice(PREFIX);
+        head[PREFIX.len()..end].copy_from_slice(name.as_bytes());
+        head[end..].copy_from_slice(b"\",");
+        &head[..]
+    } else {
+        let head = &mut envelope.escaped;
+        head.clear();
+        head.reserve(name.len() + 24);
+        head.push_str("[\"call\",");
+        write_text(head, name.encode_utf16());
+        head.push(',');
+        head.as_bytes()
+    };
+    let tail = match trace {
+        Some(id) => frame_bytes(&mut envelope.tail, format_args!(",{id}]")),
+        None => b"]",
+    };
     [head, arguments.as_bytes(), tail]
 }
 
@@ -915,7 +937,7 @@ impl ScriptHost for Bbp {
     fn call(&self, session: u64, name: &str, arguments: &str) -> Result<String, String> {
         // The bridge check runs in the child at the end of this call. A
         // nested compiler entry can change frames before the next request.
-        let mut envelope = String::new();
+        let mut envelope = CallEnvelope::default();
         let frame = if self.export_pending.replace(false) {
             if name != "exportForm" {
                 self.control.invalidate();
@@ -1861,10 +1883,42 @@ mod project_tests {
     }
 
     #[test]
+    fn call_frames_keep_plain_names_inline_and_reentrant_traces_separate() {
+        let mut outer = CallEnvelope::default();
+        let frame = call_frame(&mut outer, "outer", "[1]", Some(u32::MAX));
+        let args = "[2]";
+        for (name, inline) in [
+            ("", true),
+            (" !#[]~", true),
+            ("123456789012345678901", true),
+            ("1234567890123456789012", false),
+            ("\"", false),
+            ("\\", false),
+            ("\x1f", false),
+            ("\x7f", false),
+            ("雪🐦", false),
+        ] {
+            let mut inner = CallEnvelope::default();
+            for trace in [Some(u32::MAX), Some(0), None] {
+                let parts = call_frame(&mut inner, name, args, trace);
+                let head = format!("[\"call\",{},", quoted(name));
+                let tail = trace.map_or_else(|| "]".to_owned(), |id| format!(",{id}]"));
+                assert_eq!(parts, [head.as_bytes(), args.as_bytes(), tail.as_bytes()]);
+                assert_eq!(parts[1].as_ptr(), args.as_ptr());
+                let len = head.len() + args.len() + tail.len();
+                assert!(matches!(prepare_call(&parts, len + 1), Outgoing::Parts(_)));
+                assert!(matches!(prepare_call(&parts, len), Outgoing::Owned(_)));
+            }
+            assert_eq!(inner.escaped.capacity() == 0, inline);
+        }
+        assert_eq!(frame.concat(), br#"["call","outer",[1],4294967295]"#);
+    }
+
+    #[test]
     fn call_frames_preserve_escaping_and_boundaries() {
         let mut writer = BufWriter::with_capacity(64, Vec::new());
         let mut expected = String::new();
-        let mut envelope = String::new();
+        let mut envelope = CallEnvelope::default();
         for (name, args, trace) in [
             ("importSnapshot", "[]", None),
             ("x\"\\雪", "[42]", Some(u32::MAX)),
