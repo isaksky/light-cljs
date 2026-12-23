@@ -217,14 +217,69 @@ fn root_proxy_value(job: Job&, proxy: Value, name: Value) -> Value {
 // ?.has(typeName). A miss executes the original declarationDemand so a
 // newly registered or pending extension can run before dispatch.
 fn completed_demand(h: Heap&, entries: Value, protocol: Value, native: Value, type_name: Value) -> bool {
+    var selectors = js_hole(); var types = js_hole();
+    return completed_demand(h, entries, protocol, native, type_name, selectors, types);
+}
+fn completed_demand(h: Heap&, entries: Value, protocol: Value, native: Value, type_name: Value, selectors: Value&, types: Value&) -> bool {
     if !protocol.is_string() || !native.is_string() || type_name.is_hole() { return false; }
-    let types = cached_mapping(h, cached_mapping(h, entries, protocol), native);
+    selectors = cached_mapping(h, entries, protocol);
+    types = cached_mapping(h, selectors, native);
     return is_collection(h, types, collection::Set) &&
         ordinary_set_has(h, types) &&
         find_entry(h, types.id(), type_name, entry_hash(h, type_name)) >= 0;
 }
 
-fn known_selector(job: Job&, protocol: Value, receiver: Value) -> bool {
+// Object proofs require an inherited constructor. A shape fixes its
+// absence on the receiver, and data_slot watches the inherited path.
+// A primitive instead depends on its exact wrapper prototype's own slot.
+inline fn completion_index(h: const Heap&, receiver: Value, key: CompletedDemandSite&) -> i64 {
+    if receiver.is_object() {
+        let n .= node(h, receiver.id());
+        if n.kind != node_kind::Object || n.initialized() || n.indexed() { return -1; }
+        key.shape = n.shape_id(); key.parent = parent_tag(h, n);
+        if key.parent == no_row() { return -1; }
+    } else if receiver.is_number() || receiver.is_string() {
+        key.primitive = primitive_prototype(receiver).id();
+    } else { return -1; }
+    return proto_index(key.shape, key.parent ^ key.primitive, key.protocol) & (protocol_blocks - 1);
+}
+inline fn completion_ready(h: const Heap&) -> bool {
+    return h.name_sites.len == protocol_blocks && h.fault == Fault.None && unlimited_application(h) &&
+        compiler_watches_fit(h) && h.proto_sites.len == proto_sites_len && h.lexical_misses.len == lexical_misses_len &&
+        h.shape_sites_cache.len == shape_sites && h.dictionary_sites.len == shape_sites;
+}
+fn repeated_demand(job: Job&, protocol: Value, receiver: Value, gate: u32) -> bool {
+    let h .= job.heap;
+    // Admission is all-or-nothing. clear_lookup_indexes drops the
+    // generation with the tables. Limits and faults can change in place.
+    if h.resolution.completed_end == 0 || !completion_ready(h) { return false; }
+    var key = CompletedDemandSite { protocol: protocol.sid() };
+    let i = completion_index(h, receiver, key);
+    if i < 0 { return false; }
+    let hit .= h.name_sites[i].done;
+    return hit.epoch == h.resolution.completed_epoch && hit.protocol == key.protocol && hit.gate == gate &&
+        hit.parent == key.parent && hit.shape == key.shape && hit.primitive == key.primitive &&
+        !lexical_entry(job, h.intrinsic_keys.registry.array).found;
+}
+fn publish_demand(h: Heap&, protocol: Value, receiver: Value, gate: u32, registry: Value, entries: Value, selectors: Value, types: Value) -> u32 {
+    if !completion_ready(h) { return 0; }
+    let k .= h.intrinsic_keys;
+    var key = CompletedDemandSite { protocol: protocol.sid(), gate: gate };
+    let i = completion_index(h, receiver, key);
+    if i < 0 || receiver.is_object() && find_own(h, receiver.id(), k.registry.ctor).found { return 0; }
+    // Cover own reads, the dense registry pair, collection contents and
+    // the live prototype shortcuts in plain_collection. Inherited reads
+    // already participate in bump_proto_epoch, including WeakMap.get.
+    let rows = [gate, k.table.id(), registry.id(), k.registry.names.id(), h.global.id(), array_constructor_row() as u32,
+        entries.id(), selectors.id(), types.id(), map_prototype_row() as u32, set_prototype_row() as u32];
+    for row in rows { watch_completed(h, row); }
+    if key.primitive != no_row() { watch_completed(h, key.primitive); }
+    if h.resolution.completed_epoch == 0 { h.resolution.completed_epoch = 1; }
+    key.epoch = h.resolution.completed_epoch;
+    h.name_sites[i].done = key;
+    return key.epoch;
+}
+fn known_selector(job: Job&, protocol: Value, receiver: Value, gate: u32, completed: u32&) -> bool {
     let h .= job.heap; let k .= h.intrinsic_keys; let r .= k.registry;
     if !receiver.is_number() && !receiver.is_string() &&
         (!receiver.is_object() || node(h, receiver.id()).kind != node_kind::Object) { return false; }
@@ -235,8 +290,9 @@ fn known_selector(job: Job&, protocol: Value, receiver: Value) -> bool {
     if !demand.is_object() || demand != field_value(h, k.table, k.fields.demand_host) ||
         !is_collection(h, r.names, collection::WeakMap) ||
         !builtin_slot(h, data_slot(h, r.names, k.get), Builtin.WeakMapPrototypeGet) ||
-        lexical_entry(job, r.array).found ||
-        !builtin_slot(h, field_value(h, field_value(h, h.global, k.fields.global_array), k.fields.array_is_array), Builtin.ArrayIsArray) { return false; }
+        lexical_entry(job, r.array).found { return false; }
+    let array_ctor = field_value(h, h.global, k.fields.global_array);
+    if !builtin_slot(h, field_value(h, array_ctor, k.fields.array_is_array), Builtin.ArrayIsArray) { return false; }
     var ctor = js_hole();
     var tag = r.object_type;
     if receiver.is_object() { ctor = data_slot(h, receiver, r.ctor); }
@@ -249,5 +305,12 @@ fn known_selector(job: Job&, protocol: Value, receiver: Value) -> bool {
     if !ctor.is_object() { return false; }
     let row = find_entry(h, r.names.id(), ctor, entry_hash(h, ctor));
     let type_name = if row < 0 { js_undefined() } else { slot(h, node(h, r.names.id()).start + row * entry_stride(collection::WeakMap) + 1) };
-    return completed_demand(h, dense_slot(h, registry, 1), protocol, tag, type_name);
+    let entries = dense_slot(h, registry, 1);
+    var selectors = js_hole(); var types = js_hole();
+    if !completed_demand(h, entries, protocol, tag, type_name, selectors, types) { return false; }
+    if array_ctor == object(array_constructor_row()) && node(h, ctor.id()).kind != node_kind::Keyword &&
+        (type_name.is_string() || type_name.is_undefined()) {
+        completed = publish_demand(h, protocol, receiver, gate, registry, entries, selectors, types);
+    }
+    return true;
 }

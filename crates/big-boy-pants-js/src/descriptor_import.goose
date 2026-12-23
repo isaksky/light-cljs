@@ -76,6 +76,7 @@ fn expand_descriptor(h: Heap&, stack: i64, top: i64, tag: Value, meta: Value, pa
     let metadata = !meta.is_null() && !meta.is_undefined();
     let end = top + 2 * count + (if metadata { 2 } else { 0 });
     if end > node(h, stack).count && !element_room(h, stack, end - 1) { return false; }
+    note_completed_write(h, stack);
     write_array_slot(h, stack, top - 1, boolean(true));
     var pos = top;
     if metadata {
@@ -243,7 +244,7 @@ fn import_leaf(job: Job&, args: const Value[:], row: Value, tag: Value, payload:
     if reuse { return true; }
     if !put_entry(h, args[1].id(), row, value) { return false; }
     if slot_id.is_number() && !put_entry(h, args[7].id(), slot_id, value) { return false; }
-    if update.is_object() { write_array_slot(h, update.id(), 1, row); }
+    if update.is_object() { note_completed_write(h, update.id()); write_array_slot(h, update.id(), 1, row); }
     return true;
 }
 
@@ -266,6 +267,7 @@ fn decode_descriptors(job: Job&, args: const Value[:]) -> bool {
             continue;
         }
         if (!meta.is_null() && !meta.is_undefined()) || !import_leaf(job, args, row, tag, payload) { return false; }
+        note_completed_write(h, stack);
         write_array_slot(h, stack, top - 1, hole()); write_array_slot(h, stack, top - 2, hole());
         node_mut(h, stack).length = (top - 2) as u32;
     }
