@@ -7020,14 +7020,14 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     settle(job, ran, used);
                     let argc = spread_unpack(job, top, at, false, true);
                     if argc < 0 { if heap.fault == Fault.None { in_place(job, top, at); } break; }
-                    if !construct_at(job, top, at, argc) { break; }
+                    if !construct_at(job, top, at, argc, allowance, used) { break; }
                     left = fuel(job, allowance, used);
                 },
                 // A Delay constructs as its call (light-cljs-808, with its
                 // map demand); every other callee takes construct.
                 Construct c => {
                     settle(job, ran, used);
-                    if !construct_at(job, top, at, c.argc) { break; }
+                    if !construct_at(job, top, at, c.argc, allowance, used) { break; }
                     left = fuel(job, allowance, used);
                 },
                 NewTarget => { job.operands.push(job.frames[top].input); },
@@ -7133,7 +7133,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
 // Construct and ConstructSpread at `at`, with the instruction's counts
 // settled and f a1..an the top argc + 1 operands. Returns whether the frame
 // continues in place.
-inline fn construct_at(job: Job&, top: i64, at: i64, argc: i64) -> bool {
+inline fn construct_at(job: Job&, top: i64, at: i64, argc: i64, allowance: i64, used: i64&) -> bool {
     let heap .= job.heap;
     let callee = job.operands[job.operands.len - argc - 1];
     if constructible(heap, callee) { return invoke(job, top, at, argc, false); }
@@ -7142,6 +7142,7 @@ inline fn construct_at(job: Job&, top: i64, at: i64, argc: i64) -> bool {
     job.frames[top].pc = at + 1;
     let first = job.operands.len - argc;
     if coerces(heap, callee, js_undefined(), job.operands[first..], true) { start_coerce(job, callee, js_undefined(), job.operands[first..], first - 1, true, callee); return in_place(job, top, at); }
+    if argc == 1 && direct_collection(job, callee, allowance, used) { return in_place(job, top, at); }
     construct(job, argc);
     return in_place(job, top, at);
 }

@@ -587,6 +587,116 @@ let collection_pc::Return = 9;   // the iterator's `return` from its getter
 let collection_pc::Closed = 10;  // `return`'s result, or its exception
 let collection_pc::Fast = 11;    // the next element of a dense array, no protocol
 
+// The smallest power-of-two entry capacity holding `count` entries without rebuild.
+fn presized_capacity(count: i64) -> i64 {
+    var capacity = collection_minimum();
+    while capacity < count { capacity *= 2; }
+    return capacity;
+}
+// Fill the last run of heap.values. No callbacks or further allocations
+// occur until the entries, positions and index have been published.
+fn fill_presized_array(heap: Heap&, o: i64, a_start: i64, limit_i: i64, map: bool, cap: i64, stride: i64) {
+    let total = cap * (stride + 2);
+    if !charge(heap, total) { return; }
+    let at = add_values(heap, [], total, js_hole());
+    if at < 0 { return; }
+    let m .= node_mut(heap, o); m.start = at as u32; m.count = total as u32;
+    let index = at + cap * stride;
+    let mask = 2 * cap - 1;
+    var used: i64 = 0;
+    for i in limit_i {
+        let item = slot(heap, a_start + i);
+        var k = item; var v = js_undefined();
+        if map { let en .= node(heap, item.id()); k = slot(heap, en.start); v = slot(heap, en.start + 1); }
+        if !valid(heap, k) || !charge(heap, key_work(heap, k)) {
+            let w .= node_mut(heap, o); w.function = used as u32; w.value = number(used); w.namespace_value = number(used);
+            return;
+        }
+        let key = canonical_key(k); let h = entry_hash(heap, key);
+        var j: i64 = h & mask;
+        loop {
+            let s = slot(heap, index + j);
+            if s.is_hole() {
+                let off = at + used * stride;
+                set_slot(heap, off, key);
+                if map { set_slot(heap, off + 1, v); }
+                set_slot(heap, off + stride - 1, number(used));
+                set_slot(heap, index + j, number(used));
+                used += 1;
+                break;
+            }
+            let p: i64 = s.num() as i64;
+            if same_entry_key(heap, slot(heap, at + p * stride), key) {
+                if map { set_slot(heap, at + p * stride + 1, v); }
+                break;
+            }
+            j = (j + 1) & mask;
+        }
+    }
+    let w .= node_mut(heap, o); w.function = used as u32; w.value = number(used); w.namespace_value = number(used);
+    // A long input may contain only a handful of distinct keys. Keep
+    // exactly the run ordinary growth would leave, including in forks.
+    if used <= cap / 2 && cap > collection_minimum() {
+        let smaller = presized_capacity(used) * (stride + 2);
+        w.count = smaller as u32;
+        heap.values.resize(at + smaller);
+        reindex_run(heap, o);
+    }
+    note_collection_write(heap, o);
+}
+// Fuse the adder and a dense prefix of Fast steps for plain new Map(a)
+// and new Set(a). Only the realm constructors enter here, with themselves
+// as newTarget. Leave finite metering entirely on the ordinary path,
+// including empty arrays and failed guards. Never cross a dispatch slice.
+fn direct_collection(job: Job&, callee: Value, allowance: i64, used: i64&) -> bool {
+    let heap .= job.heap;
+    if !callee.is_object() || (callee.id() != map_row() && callee.id() != set_row()) || !unlimited_application(heap) || heap.reclaim || job.frames.len >= heap.limits.frames { return false; }
+    let map = callee.id() == map_row();
+    let b = if map { Builtin.Map } else { Builtin.Set };
+    let base = job.operands.len - 2;
+    let iterable = job.operands[base + 1];
+    if !builtin_is(heap, callee, b) || iterable == job.root_receiver || !fast_array(heap, iterable) { return false; }
+    let a = node(heap, iterable.id());
+    if a.key_count != 0 { return false; }
+    let room = if allowance < 0 { reclaim_interval() } else { min(allowance - used, reclaim_interval()) };
+    if room < 2 || a.length > 0 && room == 2 || heap.limits.steps - job.steps < room { return false; }
+    let flavor = constructor_flavor(b);
+    let proto = collection_prototype_row(flavor);
+    let key = find_key(heap, if map { "set" } else { "add" });
+    if !key.is_string() { return false; }
+    let adder = find_own(heap, proto, key);
+    if heap.fault != Fault.None || !adder.found || !realm_adder(heap, b, adder.value) || !fast_source(heap, iterable) { return heap.fault != Fault.None; }
+
+    let len: i64 = a.length;
+    let stop = min(min(len, a.count), room - 2);
+    var count: i64 = 0;
+    while count < stop {
+        let item = slot(heap, a.start + count);
+        if item.is_hole() || map && !fast_pair(heap, item) { break; }
+        count += 1;
+    }
+    let cap = presized_capacity(count);
+    let stride = entry_stride(flavor);
+    if len != 0 && (count == 0 || !values_fit(heap, cap * (stride + 2))) { return false; }
+    let c = new_collection(heap, flavor, object(proto));
+    if heap.fault != Fault.None { return true; }
+    job.operands.resize(base);
+    if heap.reclaim { count = 0; }
+    let steps = 1 + count + (if count == len { 1 } else { 0 });
+    if !charge(heap, steps) { return true; }
+    used += steps; job.steps += steps;
+    if count > 0 {
+        fill_presized_array(heap, c.id(), a.start, count, map, cap, stride);
+        if heap.fault != Fault.None { return true; }
+    }
+    if count == len { job.operands.push(c); }
+    else {
+        // Resume at the first unconsumed index. Fast handles holes, getters,
+        // iterator closing and changes to length after the next safe point.
+        job.frames.push(Frame { function: -1, pc: collection_pc::Fast, local_base: job.locals.len, operand_base: base, callee: iterable, receiver: c, output: adder.value, index: count, native: Native.Collection { which: b } });
+    }
+    return true;
+}
 // new Map(...), new Set(...), new WeakMap(...) or new WeakSet(...) (b), its
 // object's prototype `proto` (Empty: the realm's), its operand base `base`
 // (construct_builtin).
