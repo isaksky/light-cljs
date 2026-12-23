@@ -917,11 +917,9 @@ inline fn bytecode_only(h: const Heap&, closure: Value) -> bool {
     return closure.id() >= h.intrinsics.len || h.intrinsics[closure.id()] == Intrinsic.None;
 }
 let max_intrinsic_args = 9;
-inline fn try_intrinsic(job: Job&, callee: Value, receiver: Value, first: i64, base: i64) -> bool {
-    let h .= job.heap;
-    if callee.id() >= h.intrinsics.len { return false; }
-    let op = h.intrinsics[callee.id()];
-    if op == Intrinsic.None || !job.inline_calls || h.fault != Fault.None ||
+fn run_intrinsic(owner: Job&, op: Intrinsic, callee: Value, receiver: Value, first: i64, base: i64) -> bool {
+    let job .= owner_ref(owner); let h .= job.heap;
+    if !job.inline_calls || h.fault != Fault.None ||
         job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack ||
         job.operands.len - first > max_intrinsic_args { return false; }
     if op == Intrinsic.Seq || op == Intrinsic.First || op == Intrinsic.Rest || op == Intrinsic.Next {
@@ -941,6 +939,13 @@ inline fn try_intrinsic(job: Job&, callee: Value, receiver: Value, first: i64, b
     job.operands.resize(base);
     job.operands.push(result);
     return true;
+}
+inline fn try_intrinsic(job: Job&, callee: Value, receiver: Value, first: i64, base: i64) -> bool {
+    let h .= job.heap;
+    if callee.id() >= h.intrinsics.len { return false; }
+    let op = h.intrinsics[callee.id()];
+    if op == Intrinsic.None { return false; }
+    return run_intrinsic(job, op, callee, receiver, first, base);
 }
 
 // Record lookup functions are instantiated per type. Discover their

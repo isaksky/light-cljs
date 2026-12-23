@@ -365,7 +365,7 @@ fn string_concat(job: Job&, b: Builtin, s: Value, args: const Value[:]) -> Value
     return concat_pieces(job, pieces);
 }
 struct HtmlMethod { which: Builtin, tag: u8[..6], attribute: u8[..5] = "" }
-let HTML_METHODS: HtmlMethod[13] = [
+const HTML_METHODS: HtmlMethod[13] = [
     HtmlMethod { which: Builtin.StringPrototypeAnchor, tag: "a", attribute: "name" },
     HtmlMethod { which: Builtin.StringPrototypeBig, tag: "big" }, HtmlMethod { which: Builtin.StringPrototypeBlink, tag: "blink" },
     HtmlMethod { which: Builtin.StringPrototypeBold, tag: "b" }, HtmlMethod { which: Builtin.StringPrototypeFixed, tag: "tt" },

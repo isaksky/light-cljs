@@ -180,7 +180,7 @@ let plan::BigRadix: u8 = 19;
 let plan::BinaryView: u8 = 20;
 let plan::TypedSet: u8 = 21;
 let plan::BinaryBig: u8 = 22;
-let PLANS: Plan[23] = [
+const PLANS: Plan[23] = [
     Plan { this_step: ThisStep.None, steps: [Step.None, Step.None, Step.None, Step.None], rest: Step.None, construct: false },
     Plan { this_step: ThisStep.None, steps: [Step.Numeric, Step.None, Step.None, Step.None], rest: Step.None, construct: true },
     Plan { this_step: ThisStep.None, steps: [Step.String, Step.None, Step.None, Step.None], rest: Step.None, construct: true },

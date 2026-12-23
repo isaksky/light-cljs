@@ -4,7 +4,7 @@
 namespace regexp;
 enum Group { Binary, Category, Script, ScriptExtensions }
 struct Property { aliases: const u8[:], group: Group, start: u32, count: u32 }
-let PROPERTIES: Property[443] = [
+const PROPERTIES: Property[443] = [
     Property { aliases: "ASCII_Hex_Digit,AHex", group: Group.Binary, start: 0, count: 6 },
     Property { aliases: "Bidi_Control,Bidi_C", group: Group.Binary, start: 6, count: 8 },
     Property { aliases: "Dash", group: Group.Binary, start: 14, count: 48 },

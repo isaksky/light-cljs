@@ -57,12 +57,12 @@ let regexp_state::IsRegExp = 4;
 let regexp_state::Prototype = 8;
 struct FlagName { name: u8[..12], letter: u8 }
 // RegExp.prototype.flags's reads, in order (22.2.6.4), with their letters.
-let FLAG_NAMES: FlagName[8] = [
+const FLAG_NAMES: FlagName[8] = [
     FlagName { name: "hasIndices", letter: 'd' }, FlagName { name: "global", letter: 'g' }, FlagName { name: "ignoreCase", letter: 'i' }, FlagName { name: "multiline", letter: 'm' },
     FlagName { name: "dotAll", letter: 's' }, FlagName { name: "unicode", letter: 'u' }, FlagName { name: "unicodeSets", letter: 'v' }, FlagName { name: "sticky", letter: 'y' },
 ];
 // The flag getters in FLAG_NAMES order, each a regexp_flag:: bit.
-let FLAG_GETTERS: Builtin[8] = [Builtin.RegExpPrototypeHasIndices, Builtin.RegExpPrototypeGlobal, Builtin.RegExpPrototypeIgnoreCase, Builtin.RegExpPrototypeMultiline, Builtin.RegExpPrototypeDotAll, Builtin.RegExpPrototypeUnicode, Builtin.RegExpPrototypeUnicodeSets, Builtin.RegExpPrototypeSticky];
+const FLAG_GETTERS: Builtin[8] = [Builtin.RegExpPrototypeHasIndices, Builtin.RegExpPrototypeGlobal, Builtin.RegExpPrototypeIgnoreCase, Builtin.RegExpPrototypeMultiline, Builtin.RegExpPrototypeDotAll, Builtin.RegExpPrototypeUnicode, Builtin.RegExpPrototypeUnicodeSets, Builtin.RegExpPrototypeSticky];
 
 // Whether v is a RegExp object (has [[RegExpMatcher]]).
 fn is_regexp_object(heap: const Heap&, v: Value) -> bool { return v.is_object() && v.id() < heap.nodes.len && node(heap, v.id()).kind == node_kind::RegExp; }

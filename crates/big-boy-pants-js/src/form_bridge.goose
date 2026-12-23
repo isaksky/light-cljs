@@ -120,7 +120,9 @@ fn reject(c: Control&, error: Error = Error.Malformed) -> bool { if c.error == E
 fn range(start: i64, count: i64, len: i64) -> bool { return start >= 0 && count >= 0 && start <= len && count <= len - start; }
 // The graph's encoded size, with the rows its omission would add (not the
 // record's own words): the size of the graph the omission narrowed.
-fn footprint(g: const Graph&) -> i64 { let o = g.omitted; return 32 + (g.nodes.len + o.nodes) * 48 + (g.children.len + o.children) * 4 + (g.units.len + o.units) * 2 + g.sources.len * 12 + g.bytes.len + g.roots.len * 4; }
+inline fn graph_ref(g: Graph&) -> Graph& { return g; }
+inline fn graph_view(g: const Graph&) -> const Graph& { return g; }
+fn footprint(owner: const Graph&) -> i64 { let g .= graph_view(owner); let o = g.omitted; return 32 + (g.nodes.len + o.nodes) * 48 + (g.children.len + o.children) * 4 + (g.units.len + o.units) * 2 + g.sources.len * 12 + g.bytes.len + g.roots.len * 4; }
 // Whether omission `o` can describe entries left out of a graph of `nodes`
 // nodes: at least one node, at most one child slot and two string rows a
 // node, name units among its units, a string row for any unit, and a depth
@@ -150,7 +152,8 @@ struct Walk { id: i64, edge: i64 = -1 }
 fn validate(g: const Graph&, c: Control&) -> bool { var sets: i64[>..] = []; return validate_graph(g, c, sets, false); }
 // validate, and with `record` the graph's maps and sets in that postorder
 // (each after every map or set it reaches), for import_graph's merge.
-fn validate_graph(g: const Graph&, c: Control&, sets: i64[>..]&, record: bool) -> bool {
+fn validate_graph(owner: const Graph&, c: Control&, sets: i64[>..]&, record: bool) -> bool {
+    let g .= graph_view(owner);
     let o = g.omitted;
     if o.nodes != 0 && !omission_ok(o, g.nodes.len, c) { return reject(c); }
     if g.nodes.len + o.nodes > c.nodes { return reject(c, Error.Nodes); }
@@ -241,7 +244,8 @@ fn append_graph(out: Graph&, g: const Graph&) {
 // Version 2, or version 3: version 2 with an omission record (Omitted)
 // after the counts, whose rows count in the byte limit and polls as the
 // graph's own would.
-fn decode(out: Graph&, bytes: const u8[:], c: Control&) -> bool {
+fn decode(owner: Graph&, bytes: const u8[:], c: Control&) -> bool {
+    let out .= graph_ref(owner);
     let extended = bytes.len >= 56 && bytes[..4] == "GFB2" && word(bytes, 4) == 3;
     var o = Omitted {}; let header: i64 = if extended { 56 } else { 32 };
     if extended { o = Omitted { nodes: word(bytes, 32), children: word(bytes, 36), units: word(bytes, 40), strings: word(bytes, 44), names: word(bytes, 48), depth: word(bytes, 52) }; }
@@ -269,7 +273,8 @@ fn decode(out: Graph&, bytes: const u8[:], c: Control&) -> bool {
     if !validate(g, c) { return false; } append_graph(out, g); return true;
 }
 fn put_word(out: u8[>..]&, n: i64) { for i in 4 { out.push(((n >> (i * 8)) & 255) as u8); } }
-fn encode(g: const Graph&, out: u8[>..]&, c: Control&) -> bool {
+fn encode(owner: const Graph&, out: u8[>..]&, c: Control&) -> bool {
+    let g .= graph_view(owner);
     if !validate(g, c) { return false; }
     if !poll(c, footprint(g)) { return false; }
     let o = g.omitted; var bytes: u8[>..] = []; bytes.append("GFB2"); put_word(bytes, if o.nodes > 0 { 3 } else { 2 });
@@ -289,7 +294,8 @@ fn encode(g: const Graph&, out: u8[>..]&, c: Control&) -> bool {
 // A row's first use adds its source (its identity, or a fixture's text), so
 // an export carries only the sources its forms name, not every row the heap
 // holds (an installed helper's, say). `ids` maps heap rows to graph sources.
-fn graph_source(heap: const source::Heap&, row: u32, g: Graph&, ids: i64[>..]&, c: Control&) -> i64 {
+fn graph_source(heap: const source::Heap&, row: u32, owner: Graph&, ids: i64[>..]&, c: Control&) -> i64 {
+    let g .= graph_ref(owner);
     if row == source::no_row() { return -1; }
     if row >= ids.len { reject(c); return -1; }
     if ids[row] < 0 {

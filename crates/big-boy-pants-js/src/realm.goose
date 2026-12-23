@@ -246,7 +246,7 @@ enum Builtin {
 // A built-in's code (its position here, a node's `function`), its `name`,
 // its `length` and its conversion plan (coerce.goose; plan::None for none).
 struct BuiltinInfo { which: Builtin, name: u8[..32], length: u8 = 0, plan: u8 = 0 }
-let BUILTINS: BuiltinInfo[467] = [
+const BUILTINS: BuiltinInfo[467] = [
     BuiltinInfo { which: Builtin.MacroReaderFunction, name: "macroReaderFunction", length: 1 }, BuiltinInfo { which: Builtin.Inc, name: "inc", length: 1 },
     BuiltinInfo { which: Builtin.Mapv, name: "mapv", length: 2 }, BuiltinInfo { which: Builtin.Vec, name: "vec", length: 1 }, BuiltinInfo { which: Builtin.Into, name: "into", length: 2 },
     BuiltinInfo { which: Builtin.Gensym, name: "gensym" }, BuiltinInfo { which: Builtin.SharedIncrement, name: "sharedIncrement" }, BuiltinInfo { which: Builtin.SharedRead, name: "sharedRead" },
@@ -680,7 +680,7 @@ inline fn async_iterator_row() -> i64 { return view_prototype_row(element_type::
 inline fn async_generator_row() -> i64 { return async_iterator_row() + 1; }
 inline fn fixed_rows() -> i64 { return async_generator_row() + 1; }
 struct Name { text: u8[..24] }
-let FUNCTION_KIND_TAGS: Name[3] = [Name { text: "GeneratorFunction" }, Name { text: "AsyncFunction" }, Name { text: "AsyncGeneratorFunction" }];
+const FUNCTION_KIND_TAGS: Name[3] = [Name { text: "GeneratorFunction" }, Name { text: "AsyncFunction" }, Name { text: "AsyncGeneratorFunction" }];
 // The function_kind:: of closure o's code, -1 for an ordinary function.
 fn function_kind_of(heap: const Heap&, o: i64) -> i64 {
     let c: i64 = node(heap, o).function;
@@ -688,13 +688,13 @@ fn function_kind_of(heap: const Heap&, o: i64) -> i64 {
     let f .= heap.code.functions[c];
     return if f.generator { if f.asynchronous { function_kind::AsyncGenerator } else { function_kind::Generator } } else if f.asynchronous { function_kind::Async } else { -1 };
 }
-let UNSCOPABLE_NAMES: Name[16] = [
+const UNSCOPABLE_NAMES: Name[16] = [
     Name { text: "at" }, Name { text: "copyWithin" }, Name { text: "entries" }, Name { text: "fill" }, Name { text: "find" }, Name { text: "findIndex" }, Name { text: "findLast" }, Name { text: "findLastIndex" },
     Name { text: "flat" }, Name { text: "flatMap" }, Name { text: "includes" }, Name { text: "keys" }, Name { text: "toReversed" }, Name { text: "toSorted" }, Name { text: "toSpliced" }, Name { text: "values" },
 ];
-let WRAPPER_NAMES:    Name[3]    = [Name { text: "Number" }, Name { text: "String" }, Name { text: "Boolean" }];
-let WRAPPER_BUILTINS: Builtin[3] = [Builtin.Number, Builtin.String, Builtin.Boolean];
-let ERROR_NAMES:      Name[8]    = [Name { text: "Error" }, Name { text: "EvalError" }, Name { text: "RangeError" }, Name { text: "ReferenceError" }, Name { text: "SyntaxError" }, Name { text: "TypeError" }, Name { text: "URIError" }, Name { text: "InternalError" }];
+const WRAPPER_NAMES:    Name[3]    = [Name { text: "Number" }, Name { text: "String" }, Name { text: "Boolean" }];
+const WRAPPER_BUILTINS: Builtin[3] = [Builtin.Number, Builtin.String, Builtin.Boolean];
+const ERROR_NAMES:      Name[8]    = [Name { text: "Error" }, Name { text: "EvalError" }, Name { text: "RangeError" }, Name { text: "ReferenceError" }, Name { text: "SyntaxError" }, Name { text: "TypeError" }, Name { text: "URIError" }, Name { text: "InternalError" }];
 // Number's constants (light-cljs-900), in QuickJS's order.
 struct NumberConstant { name: Name, value: f64 }
 let NUMBER_CONSTANTS: NumberConstant[8] = [
@@ -705,13 +705,13 @@ let NUMBER_CONSTANTS: NumberConstant[8] = [
 ];
 // Math's value properties (light-cljs-901; ECMAScript 21.3.1), in QuickJS's
 // order: static data, as Number's are.
-let MATH_CONSTANTS: NumberConstant[8] = [
+const MATH_CONSTANTS: NumberConstant[8] = [
     NumberConstant { name: Name { text: "E" }, value: 2.718281828459045 }, NumberConstant { name: Name { text: "LN10" }, value: 2.302585092994046 },
     NumberConstant { name: Name { text: "LN2" }, value: 0.6931471805599453 }, NumberConstant { name: Name { text: "LOG2E" }, value: 1.4426950408889634 },
     NumberConstant { name: Name { text: "LOG10E" }, value: 0.4342944819032518 }, NumberConstant { name: Name { text: "PI" }, value: 3.141592653589793 },
     NumberConstant { name: Name { text: "SQRT1_2" }, value: 0.7071067811865476 }, NumberConstant { name: Name { text: "SQRT2" }, value: 1.4142135623730951 },
 ];
-let ERROR_BUILTINS: Builtin[8] = [Builtin.Error, Builtin.EvalError, Builtin.RangeError, Builtin.ReferenceError, Builtin.SyntaxError, Builtin.TypeError, Builtin.URIError, Builtin.InternalError];
+const ERROR_BUILTINS: Builtin[8] = [Builtin.Error, Builtin.EvalError, Builtin.RangeError, Builtin.ReferenceError, Builtin.SyntaxError, Builtin.TypeError, Builtin.URIError, Builtin.InternalError];
 // A built-in method: a property `name` (its BuiltinInfo name) of the fixed
 // row `holder`. A holder that is itself a REALM_FUNCTIONS row is named by its
 // row function (symbol_row, proxy_row), so a fixed row added before them
@@ -1157,11 +1157,11 @@ let PENDING: PendingName[44] = [
     PendingName { holder: weak_map_prototype_row(), key: "getOrInsert" }, PendingName { holder: weak_map_prototype_row(), key: "getOrInsertComputed" },
 ];
 // The type names `typeof` gives, interned with the realm.
-let TYPE_NAMES: Name[8] = [Name { text: "undefined" }, Name { text: "object" }, Name { text: "boolean" }, Name { text: "number" }, Name { text: "string" }, Name { text: "symbol" }, Name { text: "bigint" }, Name { text: "function" }];
+const TYPE_NAMES: Name[8] = [Name { text: "undefined" }, Name { text: "object" }, Name { text: "boolean" }, Name { text: "number" }, Name { text: "string" }, Name { text: "symbol" }, Name { text: "bigint" }, Name { text: "function" }];
 // The light-cljs runtime leaves boot_runtime installs on `rt` (core false)
 // or `rt.core`, in this order.
 struct Leaf { core: bool, key: u8[..24], which: Builtin }
-let RUNTIME_LEAVES: Leaf[50] = [
+const RUNTIME_LEAVES: Leaf[50] = [
     Leaf { core: true, key: "macroReaderFunction", which: Builtin.MacroReaderFunction }, Leaf { core: true, key: "inc", which: Builtin.Inc },
     Leaf { core: true, key: "mapv", which: Builtin.Mapv }, Leaf { core: true, key: "vec", which: Builtin.Vec }, Leaf { core: true, key: "into", which: Builtin.Into },
     Leaf { core: true, key: "sequence", which: Builtin.Sequence }, Leaf { core: true, key: "mapSeq", which: Builtin.MapSeq }, Leaf { core: true, key: "list", which: Builtin.List },
@@ -1783,7 +1783,8 @@ fn unsupported_step(job: Job&, b: Builtin, what: const u8[:]) -> Value {
     return js_undefined();
 }
 // A TypeError a built-in throws, with its message.
-fn type_error(job: Job&, message: const u8[:]) -> Value {
+fn type_error(owner: Job&, message: const u8[:]) -> Value {
+    let job .= owner_ref(owner);
     job.detail.clear(); for c in message { job.detail.push(c); }
     if job.heap.fault == Fault.None { job.heap.fault = Fault.TypeError; }
     return js_undefined();
@@ -2145,7 +2146,7 @@ fn ex_field(job: Job&, b: Builtin, v: Value) -> Value {
 // The fields the V8 build's ExceptionInfo copies from `new Error(message)`
 // after message, data and cause. An Error of this realm has none of them
 // own, so each is read from %Error.prototype% and its chain.
-let COPIED_ERROR_FIELDS: Name[7] = [Name { text: "name" }, Name { text: "description" }, Name { text: "number" }, Name { text: "fileName" }, Name { text: "lineNumber" }, Name { text: "columnNumber" }, Name { text: "stack" }];
+const COPIED_ERROR_FIELDS: Name[7] = [Name { text: "name" }, Name { text: "description" }, Name { text: "number" }, Name { text: "fileName" }, Name { text: "lineNumber" }, Name { text: "columnNumber" }, Name { text: "stack" }];
 // rt.core.exInfo(message, data, cause?) (cljs.core/ex-info): `new
 // ExceptionInfo(message, data, cause)` (construct_exception_info), cause
 // null unless given.

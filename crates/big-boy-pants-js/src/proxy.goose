@@ -184,13 +184,13 @@ let proxy_method::Construct = 9;
 let proxy_method::IsExtensible = 10;
 let proxy_method::PreventExtensions = 11;
 let proxy_method::SetPrototypeOf = 12;
-let PROXY_METHODS: Name[13] = [
+const PROXY_METHODS: Name[13] = [
     Name { text: "[[GetPrototypeOf]]" }, Name { text: "[[OwnPropertyKeys]]" }, Name { text: "[[GetOwnProperty]]" }, Name { text: "[[Get]]" }, Name { text: "[[Set]]" },
     Name { text: "[[HasProperty]]" }, Name { text: "[[Delete]]" }, Name { text: "[[DefineOwnProperty]]" }, Name { text: "[[Call]]" }, Name { text: "[[Construct]]" },
     Name { text: "[[IsExtensible]]" }, Name { text: "[[PreventExtensions]]" }, Name { text: "[[SetPrototypeOf]]" },
 ];
 // The trap of each method.
-let TRAP_NAMES: Name[13] = [
+const TRAP_NAMES: Name[13] = [
     Name { text: "getPrototypeOf" }, Name { text: "ownKeys" }, Name { text: "getOwnPropertyDescriptor" }, Name { text: "get" }, Name { text: "set" }, Name { text: "has" },
     Name { text: "deleteProperty" }, Name { text: "defineProperty" }, Name { text: "apply" }, Name { text: "construct" }, Name { text: "isExtensible" },
     Name { text: "preventExtensions" }, Name { text: "setPrototypeOf" },
@@ -222,7 +222,7 @@ let field::Value = 2;
 let field::Writable = 3;
 let field::Get = 4;
 let field::Set = 5;
-let FIELD_NAMES: Name[6] = [Name { text: "enumerable" }, Name { text: "configurable" }, Name { text: "value" }, Name { text: "writable" }, Name { text: "get" }, Name { text: "set" }];
+const FIELD_NAMES: Name[6] = [Name { text: "enumerable" }, Name { text: "configurable" }, Name { text: "value" }, Name { text: "writable" }, Name { text: "get" }, Name { text: "set" }];
 
 inline fn is_proxy(heap: const Heap&, v: Value) -> bool { return v.is_object() && node(heap, v.id()).kind == node_kind::Proxy; }
 // IsCallable of proxy v: its final target's (a target is an earlier row,
@@ -1130,7 +1130,7 @@ fn define_known(job: Job&, at: i64, ext: bool) {
 }
 // FromPropertyDescriptor(d): an ordinary object with d's fields, in the
 // specification's order, the descriptor a defineProperty trap receives.
-let FROM_ORDER: i64[6] = [field::Value, field::Writable, field::Get, field::Set, field::Enumerable, field::Configurable];
+const FROM_ORDER: i64[6] = [field::Value, field::Writable, field::Get, field::Set, field::Enumerable, field::Configurable];
 fn from_descriptor(job: Job&, d: Value) -> Value {
     let heap .= job.heap;
     let o = allocate(heap, Node { kind: node_kind::Object });

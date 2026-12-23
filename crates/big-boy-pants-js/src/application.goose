@@ -388,7 +388,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
             let allowance = 8192;
             let compiled = loops.inline_ready && loops.native_enabled && jit::advance(native, loops, job,
                 grant - table_bytes(code, heap) - bytes_of(job.templates).len);
-            let outcome = if compiled { tiny::Outcome.Yielded } else { source::run_application(job, allowance, loops, native) };
+            let outcome = if compiled { tiny::Outcome.Yielded } else { source::run_unlimited_application(job, allowance, loops, native) };
             if table_bytes(code, heap) + bytes_of(job.templates).len + jit::memory(native) > min(grant, next_collection) {
                 source::invalidate_loops(loops);
                 trim_setup_once(trimmed_setup, initial, growth_interval, next_collection);

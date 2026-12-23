@@ -190,27 +190,33 @@ root struct Evacuation {
     weak_maps:  u32[>..]          = [], weak_fixed: bool[>..] = [],
     waiting:    WaitingValue[>..] = [],
 }
+inline fn evac_view(e: const Evacuation&) -> const Evacuation& { return e; }
 // An object, symbol row (light-cljs-885) or string link (an accessor
 // pair's halves hold no accessor).
-inline fn mark_link(e: Evacuation&, heap: const Heap&, v: Value) {
-    match v.parts() {
-        Object x => { mark_object(e, x.o); },
-        Symbol => { let r = symbol_node(v); if r >= 0 { mark_object(e, r); } },
-        String x => { mark_string(e, heap, x.s); },
-        BigInt x => { mark_string(e, heap, x.b); },
-        _ => {},
-    }
+fn mark_link(evac: Evacuation&, h: const Heap&, v: Value) {
+    let e .= owner_ref(evac); let heap .= heap_view(h);
+    if v.is_object() { mark_object(e, v.payload()); return; }
+    if v.is_string() { mark_string(e, heap, v.payload()); return; }
+    if v.is_bigint() { mark_string(e, heap, v.payload()); return; }
+    if v.is_symbol() { let r = symbol_node(v); if r >= 0 { mark_object(e, r); } }
 }
-inline fn mark(e: Evacuation&, heap: const Heap&, v: Value) {
-    match v.parts() {
-        Accessor x => {
-            let i = x.a - e.floor.accessors;
-            if i >= 0 && e.accessors[i] == 0 { e.accessors[i] = 1; let p = accessor_row(heap, x.a); mark_link(e, heap, p.get); mark_link(e, heap, p.set); }
-        },
-        _ => { mark_link(e, heap, v); },
+fn mark_other(evac: Evacuation&, h: const Heap&, v: Value) {
+    let e .= owner_ref(evac); let heap .= heap_view(h);
+    if v.is_accessor() {
+        let a = v.payload();
+        let i = a - e.floor.accessors;
+        if i >= 0 && e.accessors[i] == 0 { e.accessors[i] = 1; let p = accessor_row(heap, a); mark_link(e, heap, p.get); mark_link(e, heap, p.set); }
+        return;
     }
+    mark_link(e, heap, v);
 }
-fn mark_string(e: Evacuation&, heap: const Heap&, s: i64) {
+inline fn mark(evac: Evacuation&, h: const Heap&, v: Value) {
+    let e .= owner_ref(evac); let heap .= heap_view(h);
+    if v.is_object() { mark_object(e, v.payload()); return; }
+    if v.is_string() || v.is_bigint() || v.is_symbol() || v.is_accessor() { mark_other(e, heap, v); }
+}
+fn mark_string(evac: Evacuation&, h: const Heap&, s: i64) {
+    let e .= owner_ref(evac); let heap .= heap_view(h);
     let i = s - e.floor.strings;
     if i < 0 || e.strings[i] != 0 { return; }
     e.strings[i] = 1;
@@ -220,7 +226,8 @@ fn mark_string(e: Evacuation&, heap: const Heap&, s: i64) {
     if r.wide { mark_text(e.units[..], first - floor, end - floor); }
     else { mark_text(e.latin1[..], first - floor, end - floor); }
 }
-inline fn mark_object(e: Evacuation&, row: i64) {
+inline fn mark_object(evac: Evacuation&, row: i64) {
+    let e .= owner_ref(evac);
     let i = row - e.floor.nodes;
     if i >= 0 && e.nodes[i] & 1 == 0 { e.nodes[i] |= 1; e.work.push(row); }
 }
@@ -435,7 +442,8 @@ fn reach(e: Evacuation&, heap: const Heap&, v: Value) {
 fn mark_frame(e: Evacuation&, heap: const Heap&, f: const Frame&) { mark(e, heap, f.callee); mark(e, heap, f.receiver); mark(e, heap, f.input); mark(e, heap, f.output); }
 // Node rows row..row + count, whole.
 fn mark_range(e: Evacuation&, row: i64, count: i64) { for r in max(row, e.floor.nodes)..(row + count) { mark_object(e, r); } }
-fn mark_roots(e: Evacuation&, job: const Job&) {
+fn mark_roots(evac: Evacuation&, owner: const Job&) {
+    let e .= owner_ref(evac); let job .= job_const_view(owner);
     let heap .= job.heap;
     for o in e.floor.nodes {
         if heap.omitted != 0 { prepare_array(e, heap, o, false); }
@@ -585,7 +593,8 @@ inline fn relink(e: const Evacuation&, v: Value&) -> bool {
     if v.payload() < e.stable && !v.is_accessor() { return false; }
     return relocate(e, v);
 }
-fn relocate(e: const Evacuation&, v: Value&) -> bool {
+fn relocate(evac: const Evacuation&, v: Value&) -> bool {
+    let e .= evac_view(evac);
     match v.parts() {
         Object x => { if x.o >= e.floor.nodes { let r = node_link(e, x.o); if r != x.o { v = object(r); return true; } } },
         Symbol => { let o = symbol_node(v); if o >= e.floor.nodes { let r = node_link(e, o as u32); if r != o { v = symbol_at(r); return true; } } },
@@ -722,7 +731,8 @@ fn reindex(e: const Evacuation&, heap: Heap&) {
     }
     heap.interned = count; heap.image_written = true;
 }
-fn rewrite_job(e: const Evacuation&, job: Job&) {
+fn rewrite_job(evac: const Evacuation&, owner: Job&) {
+    let e .= evac_view(evac); let job .= owner_ref(owner);
     let heap .= job.heap;
     relink(e, heap.global); relink(e, heap.call_method); relink(e, heap.pending); relink(e, heap.proxy_at); relink(e, heap.proxy_key); relink(e, heap.registry);
     for i in heap.shapes.len { relink(e, heap.shapes[i].key); }
