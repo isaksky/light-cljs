@@ -1,0 +1,10 @@
+[{:id 42 :rush false :items [{:sku "A" :quantity 2} {:sku "B" :quantity 3}]}
+ false
+ [true []]
+ true
+ [true []]
+ [false [[[:items 1 :quantity] "many" nil]]]
+ [false [[[:items 0 :quantity] 0 nil]]]
+ [false [[[:items 1 :sku] nil :malli.core/missing-key]]]
+ [false [[[:items 0 :extra] 7 :malli.core/extra-key]]]
+ [false [[[:items] [] :malli.core/limits]]]]

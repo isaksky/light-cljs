@@ -20,6 +20,36 @@ supplied shims replace matching vendor files. Each fixture's EDN report records
 alternating cold builds with default macro limits, output SHA-256 and separate
 `--stats` memory measurements. Node checks syntax outside the timer.
 
+[Compare HoneySQL and Malli builds](compare-bbp-libraries.bb) offline with
+the same binary order, job counts and pairs. Select any subset of the four cases.
+
+```sh
+bb benchmarks/compare-bbp-libraries.bb V8 BBP NEW-OUT-DIR 1,8 5 \
+  honeysql-runtime honeysql-compile malli-runtime malli-compile
+```
+
+HoneySQL uses the SHA-256 checked `com.github.seancorfield/honeysql` 2.8.85
+jar in `~/.m2/repository` or `HONEYSQL_JAR`. Malli uses six sources
+from the SHA-256 checked `metosin/malli` 0.20.2 jar in the Maven cache. The
+runner drops only the redundant `:require-macros` clause. Small shims supply
+`Math.round` and Malli's fallback for missing SCI. The date shim uses
+`Date.parse` and is outside the tested schemas.
+
+Each case gets a fresh temporary directory. To check the saved expectations
+without a compiler, run `bb benchmarks/compare-bbp-libraries.bb --oracle`
+followed by case names. Malli's Babashka oracle uses the unmodified jar and
+also needs `borkdude/dynaload` 0.3.5 in the Maven cache.
+
+Compare compilers within a case. The runtime cases format SQL or validate
+orders in Node. The compile-time cases format three queries or check seven
+order templates in macros. A separate BBP diagnostic run observed 0, 3, 1
+and 8 JavaScript macro calls respectively in the order above. Both Malli
+cases include one predicate registration macro. EDN `:calls` counts all
+expansions including native ones. Engine entries include bookkeeping.
+The untimed memory builds save stats and TSV traces and run each output in
+Node against the saved expectations. Every build must match the same output
+SHA-256 within a case. The timed samples measure compilation only.
+
 [The edit-to-reload loop](watch-vs-shadow.md) times `light-cljs watch` against
 `shadow-cljs watch` on TodoMVC and the generated 200k re-frame app: from a
 save to the output written, the reload message and the new code running in
