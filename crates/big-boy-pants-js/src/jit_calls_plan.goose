@@ -251,15 +251,19 @@ fn binary_step(plan: Plan&, h: const source::Heap&, code: u8, x: i64, y: i64) ->
             }
         }
         // A non-keyword object is strictly equal only to its own
-        // reference. The other operand need not have the same type.
+        // reference. On replay the unguarded operand may have become a
+        // keyword. The original identity guard still suffices on either side.
         if code == opcode::StrictEq && (a.value.is_object() || b.value.is_object()) {
-            let obj = if a.value.is_object() { x } else { y };
-            let id = plan.rows[obj].value.id();
-            if id >= h.nodes.len { return -1; }
-            let kind = source::node(h, id).kind;
-            if kind == node_kind::Keyword { return -1; }
-            plan.code.push(Step { action: Action.CheckReference, left: obj, index: kind });
-            return emit(plan, source::boolean(a.value == b.value), Type.Boolean, Action.Identical, x, y);
+            for obj in [x, y] {
+                let v = plan.rows[obj].value;
+                if !v.is_object() { continue; }
+                if v.id() >= h.nodes.len { return -1; }
+                let kind = source::node(h, v.id()).kind;
+                if kind == node_kind::Keyword { continue; }
+                plan.code.push(Step { action: Action.CheckReference, left: obj, index: kind });
+                return emit(plan, source::boolean(a.value == b.value), Type.Boolean, Action.Identical, x, y);
+            }
+            return -1;
         }
         if a.kind == Type.Boolean && b.kind == Type.Boolean {
             return emit(plan, source::boolean(a.value == b.value), Type.Boolean, Action.Identical, x, y);
