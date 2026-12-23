@@ -2,7 +2,7 @@
 use crate::{
     CollectionKind as C,
     compile_stats::{LIVE_BRIDGE_PAYLOADS, LIVE_ENGINE_HANDLES, Live},
-    compiler_data::{CompilerLiteralKind as L, Datum, DatumKind as D, Form},
+    compiler_data::{BridgeOccurrence, CompilerLiteralKind as L, Datum, DatumKind as D, Form},
     evaluator::{EvalError, ExecutionControl},
     form_bridge::ConversionLimits,
 };
@@ -93,7 +93,7 @@ pub(crate) fn put<'s>(
 struct BorrowedDatum {
     original: Datum,
     canonical: Option<Datum>,
-    form: Option<Form>,
+    form: BridgeOccurrence,
 }
 struct Provenance {
     payload: RefCell<BorrowedDatum>,
@@ -142,7 +142,7 @@ fn empty(_: &mut PinScope<'_, '_>, _: v8::FunctionCallbackArguments, _: v8::Retu
 type ChildImport<'s> = crate::environment_cache::ChildImport<Local<'s, v8::Array>>;
 #[derive(Default)]
 pub(crate) struct BridgeState {
-    pub forms: HashMap<usize, Form>,
+    pub forms: HashMap<usize, BridgeOccurrence>,
     pub importing_environment: bool,
     environments: crate::environment_cache::EnvironmentCache,
     constructor: Option<Root<v8::ObjectTemplate>>,
@@ -184,16 +184,7 @@ impl BridgeState {
         Ok(constructor)
     }
     pub(crate) fn retain(&mut self, form: &Form) {
-        self.forms.insert(form.data().identity(), form.clone());
-        for child in form.children() {
-            self.retain(&child);
-        }
-        if let Some(metadata) = form.metadata() {
-            self.retain(&metadata);
-        }
-        if let Some(payload) = form.node().compiler_payload.and_then(|id| form.at(id)) {
-            self.retain(&payload);
-        }
+        BridgeOccurrence::retain(&mut self.forms, form.view());
     }
     pub(crate) fn encode<'s>(
         &mut self,
@@ -338,7 +329,7 @@ impl BridgeState {
                 payload: RefCell::new(BorrowedDatum {
                     original: data.clone(),
                     canonical: None,
-                    form: self.forms.get(&data.identity()).map(Form::compact_leaf),
+                    form: BridgeOccurrence::for_token(self.forms.get(&data.identity())),
                 }),
             };
             let payload = unsafe {
@@ -678,8 +669,8 @@ impl BridgeState {
                 .is_some_and(|c| crate::form_bridge::exact(c, &canonical))
             {
                 value = borrowed.original.clone();
-                if !snapshot && let Some(form) = &borrowed.form {
-                    self.retain(form);
+                if !snapshot {
+                    borrowed.form.restore(&mut self.forms);
                 }
             }
         }
