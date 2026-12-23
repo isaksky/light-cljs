@@ -4691,6 +4691,15 @@ fn parallel_chunked_emission_matches_serial_runtime_and_placement() {
                     .unwrap_or_else(|e| panic!("serial {label} {level}: {e}"));
                 let actual = run_modules(&parallel_files, &parallel.startup().name)
                     .unwrap_or_else(|e| panic!("parallel {label} {level}: {e}"));
+                if *label == "subdivided-startup-and-lazy" {
+                    // The 72 calls sum to 8453 in each chunk. The lazy
+                    // entry also adds its base argument of 3.
+                    assert_eq!(
+                        actual,
+                        printed(&parallel.startup().name, r"8453:8456\n"),
+                        "{label} {level} pseudo={pseudo_names}"
+                    );
+                }
                 assert_eq!(
                     actual, expected,
                     "runtime mismatch {label} {level} pseudo={pseudo_names}"

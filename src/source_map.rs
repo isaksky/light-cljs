@@ -867,6 +867,33 @@ mod tests {
     type DecodedSegment = (u32, u32, Option<(usize, usize, usize)>);
 
     fn decode_mappings(mappings: &str) -> Vec<DecodedSegment> {
+        decode_segments(mappings)
+            .into_iter()
+            .map(|(segment, _)| segment)
+            .collect()
+    }
+
+    impl SourceMapping {
+        pub(crate) fn decoded_positions_for_name(
+            &self,
+            sources: &[SourceFile<'_>],
+            name: &str,
+        ) -> Vec<DecodedSegment> {
+            let json = self.to_json(None, sources, false);
+            let mappings = json
+                .split_once("\"mappings\":\"")
+                .unwrap()
+                .1
+                .strip_suffix("\"}\n")
+                .unwrap();
+            decode_segments(mappings)
+                .into_iter()
+                .filter_map(|(segment, index)| (self.names[index?] == name).then_some(segment))
+                .collect()
+        }
+    }
+
+    fn decode_segments(mappings: &str) -> Vec<(DecodedSegment, Option<usize>)> {
         let mut out = Vec::new();
         let mut state = [0i64; 5];
         for (line, row) in mappings.split(';').enumerate() {
@@ -884,7 +911,10 @@ mod tests {
                     state[2] as usize,
                     state[3] as usize,
                 ));
-                out.push((line as u32, state[0] as u32, origin));
+                // Name deltas carry across segments, but a missing fifth
+                // field leaves this segment unnamed.
+                let name = (deltas.len() == 5).then_some(state[4] as usize);
+                out.push(((line as u32, state[0] as u32, origin), name));
             }
         }
         out
