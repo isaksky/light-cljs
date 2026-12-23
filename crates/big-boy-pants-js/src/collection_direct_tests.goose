@@ -309,7 +309,7 @@ fn test_presizing_and_limits() {
 fn before_construct(job: source::Job&) {
     loop {
         let top = job.frames[job.frames.len - 1];
-        if top.function >= 0 && job.heap.code.ops[top.pc].code == opcode::Construct { return; }
+        if top.function >= 0 && source::op_code(job.heap.code, top.pc) == opcode::Construct { return; }
         assert(source::run(job, 1) == tiny::Outcome.Yielded);
     }
 }
@@ -348,12 +348,17 @@ fn test_fork() {
     add(s, "if (!globalThis.saved) {");
     add(s, "  let dead = {}, o = {}, sym = Symbol('k'); dead = null;");
     add(s, "  const a = []; for(let i=0;i<80;i++) a.push([i%2 ? o : sym,i]);");
-    add(s, "  globalThis.saved = [o,sym,new Map(a),new Set([o,sym,o])];");
+    add(s, "  const m = new Map(a), w = new WeakMap(), t = new WeakSet();");
+    add(s, "  m.set(-0,1).set(NaN,2).set(3,4); m.delete(3);");
+    add(s, "  w.set(o,10).set(sym,20); t.add(o).add(sym);");
+    add(s, "  globalThis.saved = [o,sym,m,new Set([o,sym,o]),w,t];");
     add(s, "} else if (globalThis.dirty) {");
+    add(s, "  globalThis.saved[2].set(0,99); globalThis.saved[4].delete(globalThis.saved[0]);");
     add(s, "  Set.prototype.add = function() { return this; };");
     add(s, "}");
-    add(s, "(() => { const [o,sym,m,t] = globalThis.saved;");
-    add(s, " if(m.size!==2 || m.get(o)!==79 || m.get(sym)!==78 || !t.has(o) || !t.has(sym)) return -1;");
+    add(s, "(() => { const [o,sym,m,t,w,ws] = globalThis.saved;");
+    add(s, " if(!globalThis.dirty && (m.get(0)!==1 || m.get(NaN)!==2 || m.has(3) || w.get(o)!==10 || w.get(sym)!==20 || !ws.has(o) || !ws.has(sym))) return -2;");
+    add(s, " if(m.size!==4 || m.get(o)!==79 || m.get(sym)!==78 || !t.has(o) || !t.has(sym)) return -1;");
     add(s, " return new Set([o,sym,o]).size; })();");
     var bytes: u8[>..] = []; compile_js(s, bytes);
     var code = source::Code {}; assert(source::load_bytes(code, bytes));
@@ -364,7 +369,7 @@ fn test_fork() {
     var lex = source::js_undefined();
     var sites: source::TemplateSite[>..] = [];
     let roots = forks::bindings(entry, lex);
-    let base = snapshot::borrow(h, roots, 0).header.ends;
+    let base = snapshot::heap_ends(h, roots);
     let floor = source::tops(h);
     var image: u8[>..] = [];
     var loops = source::LoopCache {}; var backend = source::Portable {};
