@@ -134,6 +134,11 @@ enum ControlLink {
 #[derive(Clone)]
 pub struct ExecutionControl(Arc<ControlState>);
 impl ExecutionControl {
+    #[cfg(light_bbp)]
+    pub(crate) fn linked_to(&self, parent: &Self) -> bool {
+        matches!(&self.0.link, Some(ControlLink::Build(build)) if Arc::ptr_eq(&build.0, &parent.0))
+    }
+
     /// A control whose deadline, if `options` sets one, starts now.
     pub(crate) fn new(options: &EvaluatorOptions) -> Result<Self, EvalError> {
         Ok(Self(Arc::new(ControlState {
