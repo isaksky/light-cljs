@@ -245,7 +245,11 @@ impl HostEvaluator {
             "importSnapshot" | "importEnvironment" | "macroArguments" | "exportForm"
         ) && self.0.bridge.borrow().managed_tokens
         {
-            return Json::parse_reply(text, true);
+            return if name == "exportForm" {
+                Json::parse_reply(text, true)
+            } else {
+                Json::parse_wire(text, true, true)
+            };
         }
         Json::parse(text)
     }
@@ -1109,6 +1113,76 @@ impl Bridge {
             return Err(error("compiler output conversion limit"));
         }
         *remaining -= 1;
+        // A compact snapshot still carries every edge. Only reuse the
+        // immutable collection when every canonical child is the very
+        // same Datum in the same slot. Check the parent token last, even
+        // on a miss, so aliases and invalid edges keep their write order.
+        if let Json::Branch(kind, id, items) = descriptor {
+            if !snapshot {
+                return Err(error("unexpected snapshot descriptor"));
+            }
+            return self.snapshot_collection(*kind, *id, items, control, depth, remaining);
+        }
+        self.decode_descriptor(descriptor, control, depth, remaining, snapshot)
+    }
+    fn snapshot_collection(
+        &mut self,
+        kind: C,
+        id: u32,
+        items: &[Json],
+        control: &ExecutionControl,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Result<(Datum, Datum), EvalError> {
+        let original = self.borrowed.get(&id).map(|b| b.original.clone());
+        let prior = original.as_ref().and_then(|d| match d.kind() {
+            D::Collection { kind: k, children }
+                if *k == kind && children.len() == items.len() && d.metadata().is_none() =>
+            {
+                Some(children.as_ref())
+            }
+            _ => None,
+        });
+        let mut changed = prior.is_none().then(|| Vec::with_capacity(items.len()));
+        for (i, item) in items.iter().enumerate() {
+            let (_, child) = self.decode_node(item, control, depth - 1, remaining, true)?;
+            if let Some(children) = &mut changed {
+                children.push(child);
+            } else if let Some(prior) = prior
+                && prior[i].identity() != child.identity()
+            {
+                let mut children = Vec::with_capacity(items.len());
+                children.extend_from_slice(&prior[..i]);
+                children.push(child);
+                changed = Some(children);
+            }
+        }
+        if kind == C::Map && !items.len().is_multiple_of(2) {
+            return Err(error("odd map descriptor"));
+        }
+        let canonical = match changed {
+            None => original.unwrap(),
+            Some(children) => Datum::new(D::Collection {
+                kind,
+                children: children.into(),
+            }),
+        };
+        if id != 0 {
+            self.borrowed
+                .get_mut(&id)
+                .ok_or_else(|| error("invalid compiler provenance"))?
+                .canonical = Some(canonical.clone());
+        }
+        Ok((canonical.clone(), canonical))
+    }
+    fn decode_descriptor(
+        &mut self,
+        descriptor: &Json,
+        control: &ExecutionControl,
+        depth: usize,
+        remaining: &mut usize,
+        snapshot: bool,
+    ) -> Result<(Datum, Datum), EvalError> {
         // BBP sends this only after comparing the complete returned leaf
         // to the immutable input. It says nothing about the most recent
         // snapshot, which can change on a subsequent macro argument.
@@ -1278,7 +1352,7 @@ impl Bridge {
             }
             canonical = canonical.with_metadata(canon);
         }
-        let mut value = if let Some(kind) = restored {
+        let value = if let Some(kind) = restored {
             let value = Datum::new(kind);
             match metadata {
                 Some(m) => value.with_metadata(m),
@@ -1287,6 +1361,15 @@ impl Bridge {
         } else {
             canonical.clone()
         };
+        self.finish_descriptor(descriptor, value, canonical, snapshot)
+    }
+    fn finish_descriptor(
+        &mut self,
+        descriptor: &Json,
+        mut value: Datum,
+        canonical: Datum,
+        snapshot: bool,
+    ) -> Result<(Datum, Datum), EvalError> {
         match descriptor.at(1) {
             Json::Null => {}
             Json::Number(id) => {
@@ -1354,6 +1437,7 @@ fn write_text(out: &mut String, units: impl IntoIterator<Item = u16>) {
 enum Json {
     Null,
     Leaf(u32),
+    Branch(C, u32, Vec<Json>),
     Boolean(bool),
     Number(f64),
     String(Vec<u16>),
@@ -1371,10 +1455,15 @@ impl Json {
         Self::parse_reply(text, false)
     }
     fn parse_reply(text: &str, references: bool) -> Result<Self, EvalError> {
+        Self::parse_wire(text, references, false)
+    }
+    fn parse_wire(text: &str, references: bool, snapshots: bool) -> Result<Self, EvalError> {
         let mut parser = Parser {
+            snapshots,
             bytes: text.as_bytes(),
             at: 0,
             references,
+            previous: 0,
         };
         let value = parser.value()?;
         parser.space();
@@ -1416,6 +1505,8 @@ struct Parser<'a> {
     bytes: &'a [u8],
     at: usize,
     references: bool,
+    snapshots: bool,
+    previous: u32,
 }
 
 impl Parser<'_> {
@@ -1438,8 +1529,134 @@ impl Parser<'_> {
         self.at += 1;
         Ok(())
     }
+    // Only the private snapshot encoder emits these prefixes. Consecutive
+    // provenance IDs are implicit. Null never changes the previous ID.
+    fn snapshot_prefix(&mut self) -> Result<(u32, u8), EvalError> {
+        let id = match self.bytes[self.at] {
+            b'!' => {
+                self.at += 1;
+                0
+            }
+            prefix => {
+                let delta = if prefix == b'~' {
+                    self.at += 1;
+                    let start = self.at;
+                    self.at += usize::from(self.bytes.get(start) == Some(&b'-'));
+                    while matches!(self.bytes.get(self.at), Some(b'0'..=b'9')) {
+                        self.at += 1;
+                    }
+                    let Some(delta) = std::str::from_utf8(&self.bytes[start..self.at])
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                    else {
+                        return self.fail();
+                    };
+                    delta
+                } else {
+                    1
+                };
+                let Some(id) = i64::from(self.previous)
+                    .checked_add(delta)
+                    .and_then(|id| u32::try_from(id).ok())
+                    .filter(|&id| id != 0)
+                else {
+                    return self.fail();
+                };
+                self.previous = id;
+                id
+            }
+        };
+        let Some(&code) = self.bytes.get(self.at) else {
+            return self.fail();
+        };
+        self.at += 1;
+        Ok((id, code))
+    }
+    fn snapshot_scalar(&mut self, id: u32, code: u8) -> Result<Json, EvalError> {
+        let tag = match code {
+            b'R' if id != 0 => return Ok(Json::Leaf(id)),
+            b'K' => "keyword",
+            b'Y' => "symbol",
+            b'U' => "string",
+            b'D' => "number",
+            b'T' | b'F' => "bool",
+            b'N' => "nil",
+            _ => return self.fail(),
+        };
+        let mut units = [0; SHORT_UNITS];
+        for (unit, byte) in units.iter_mut().zip(tag.bytes()) {
+            *unit = u16::from(byte);
+        }
+        let token = if id == 0 {
+            Json::Null
+        } else {
+            Json::Number(f64::from(id))
+        };
+        let a = match code {
+            b'T' | b'F' => Json::Boolean(code == b'T'),
+            b'N' => Json::Null,
+            _ => self.scalar()?,
+        };
+        let b = if matches!(code, b'K' | b'Y') {
+            self.scalar()?
+        } else {
+            Json::Null
+        };
+        Ok(Json::Array(vec![
+            Json::Short(tag.len() as u8, units),
+            token,
+            Json::Null,
+            a,
+            b,
+        ]))
+    }
     fn value(&mut self) -> Result<Json, EvalError> {
         self.space();
+        let branch = match self.bytes.get(self.at) {
+            Some(b'[') => None,
+            Some(b'!' | b'~' | b'A'..=b'Z') if self.snapshots => {
+                let (id, code) = self.snapshot_prefix()?;
+                let kind = match code {
+                    b'L' => C::List,
+                    b'V' => C::Vector,
+                    b'M' => C::Map,
+                    b'S' => C::Set,
+                    _ => return self.snapshot_scalar(id, code),
+                };
+                if self.bytes.get(self.at) != Some(&b'[') {
+                    return self.fail();
+                }
+                Some((kind, id))
+            }
+            _ => return self.scalar(),
+        };
+        self.at += 1;
+        // Most arrays beginning with a string are five-field ABI
+        // descriptors. Avoid a second allocation for the last field.
+        let mut items = if self.references && self.bytes.get(self.at) == Some(&b'"') {
+            Vec::with_capacity(5)
+        } else {
+            Vec::new()
+        };
+        self.space();
+        if self.bytes.get(self.at) != Some(&b']') {
+            loop {
+                items.push(self.value()?);
+                self.space();
+                match self.bytes.get(self.at) {
+                    Some(b',') => self.at += 1,
+                    Some(b']') => break,
+                    _ => return self.fail(),
+                }
+            }
+        }
+        self.at += 1;
+        Ok(match branch {
+            Some((kind, id)) => Json::Branch(kind, id, items),
+            None => Json::Array(items),
+        })
+    }
+    fn scalar(&mut self) -> Result<Json, EvalError> {
         match self.bytes.get(self.at) {
             Some(b'n') => self.word("null", Json::Null),
             Some(b't') => self.word("true", Json::Boolean(true)),
@@ -1451,33 +1668,6 @@ impl Parser<'_> {
                     return Ok(text);
                 }
                 Ok(Json::String(self.string()?))
-            }
-            Some(b'[') => {
-                self.at += 1;
-                // Most arrays beginning with a string are five-field ABI
-                // descriptors. Avoid a second allocation for the last field.
-                let mut items = if self.references && self.bytes.get(self.at) == Some(&b'"') {
-                    Vec::with_capacity(5)
-                } else {
-                    Vec::new()
-                };
-                self.space();
-                if self.bytes.get(self.at) == Some(&b']') {
-                    self.at += 1;
-                    return Ok(Json::Array(items));
-                }
-                loop {
-                    items.push(self.value()?);
-                    self.space();
-                    match self.bytes.get(self.at) {
-                        Some(b',') => self.at += 1,
-                        Some(b']') => {
-                            self.at += 1;
-                            return Ok(Json::Array(items));
-                        }
-                        _ => return self.fail(),
-                    }
-                }
             }
             Some(b'{') => {
                 // Only the private BBP transport can originate a leaf
@@ -1833,6 +2023,98 @@ mod tests {
             let message = |managed| Json::parse_reply(bad, managed).err().unwrap().0;
             assert_eq!(message(true), message(false));
         }
+    }
+
+    #[test]
+    fn snapshot_edges_preserve_order_ownership_and_limits() {
+        let parse = |text: &str| Json::parse_wire(text, true, true);
+        let limits = ConversionLimits { nodes: 3, depth: 2 };
+        let mut bridge = Bridge::default();
+        let a = Datum::new(D::String(vec![0xd800].into()));
+        let b = Datum::new(D::String(vec![0x62].into()));
+        let input = Datum::new(D::Collection {
+            kind: C::Vector,
+            children: vec![a.clone(), b.clone()].into(),
+        });
+        for (id, original) in [(1, input.clone()), (2, a.clone()), (3, b.clone())] {
+            bridge.borrowed.insert(
+                id,
+                Borrowed {
+                    #[cfg(light_bbp)]
+                    _live: crate::compile_stats::Live::new(
+                        &crate::compile_stats::LIVE_BRIDGE_PAYLOADS,
+                    ),
+                    original,
+                    canonical: None,
+                    form: None,
+                },
+            );
+        }
+        let decode = |bridge: &mut Bridge, text: &str, limits, snapshot| {
+            let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
+            bridge.decode(&parse(text).unwrap(), &control, limits, snapshot)
+        };
+        let exact = decode(&mut bridge, "V[R,R]", limits, true).unwrap();
+        assert_eq!(exact.identity(), input.identity());
+        let reversed = decode(&mut bridge, "V[~2R,~-1R]", limits, true).unwrap();
+        assert_ne!(reversed.identity(), input.identity());
+        let D::Collection { children, .. } = reversed.kind() else {
+            panic!()
+        };
+        assert_eq!(children[0].identity(), b.identity());
+        assert_eq!(children[1].identity(), a.identity());
+
+        // An old token later used for a changed value overwrites its snapshot.
+        // A subsequent $r must then lose the original source identity.
+        let changed = decode(&mut bridge, r#"V[R,~0U"other"]"#, limits, true).unwrap();
+        assert_ne!(changed.identity(), input.identity());
+        let exported = decode(&mut bridge, r#"{"$r":2}"#, limits, false).unwrap();
+        assert_ne!(exported.identity(), a.identity());
+        decode(&mut bridge, "~2R", limits, true).unwrap();
+        let exported = decode(&mut bridge, r#"{"$r":2}"#, limits, false).unwrap();
+        assert_eq!(exported.identity(), a.identity());
+
+        for small in [
+            ConversionLimits { nodes: 2, ..limits },
+            ConversionLimits { depth: 1, ..limits },
+        ] {
+            assert!(decode(&mut bridge, "V[R,R]", small, true).is_err());
+        }
+        for bad in ["!M[!N]", "V[2]", "~4R", "~4V[]", "V[R,~0R,~0R]"] {
+            assert!(decode(&mut bridge, bad, limits, true).is_err());
+        }
+        for bad in [
+            "!R",
+            "~0V[]",
+            "~-1R",
+            "~4294967296V[]",
+            "~9223372036854775807R",
+            "~2V[R,]",
+            "V[~4294967294R,R]",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+        assert!(Json::parse("V[R,R]").is_err());
+        assert!(Json::parse_reply("V[R,R]", true).is_err());
+    }
+
+    #[test]
+    fn snapshot_payloads_match_explicit_descriptors() {
+        let mut bridge = Bridge::default();
+        let compact = r#"!L[!D{"$n":"-0"},!D{"$n":"NaN"},!D{"$n":"Infinity"},!D{"$n":"-Infinity"},!T,!F,!N,!U"\ud800",!Knull"\udc00",!Y"ns""\u00e9",["vector",null,!M[],[!S[]],null]]"#;
+        let full = r#"["list",null,null,[["number",null,null,{"$n":"-0"}],["number",null,null,{"$n":"NaN"}],["number",null,null,{"$n":"Infinity"}],["number",null,null,{"$n":"-Infinity"}],["bool",null,null,true],["bool",null,null,false],["nil",null,null],["string",null,null,"\ud800"],["keyword",null,null,null,"\udc00"],["symbol",null,null,"ns","\u00e9"],["vector",null,["map",null,null,[]],[["set",null,null,[]]]]]]"#;
+        let mut decode = |text| {
+            let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
+            bridge
+                .decode(
+                    &Json::parse_wire(text, true, true).unwrap(),
+                    &control,
+                    ConversionLimits::default(),
+                    true,
+                )
+                .unwrap()
+        };
+        assert!(crate::form_bridge::exact(&decode(compact), &decode(full)));
     }
 
     struct FailingOnce {

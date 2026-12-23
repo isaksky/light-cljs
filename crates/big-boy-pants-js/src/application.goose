@@ -247,6 +247,9 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         if table_bytes(code, heap) > base { send("MEMORY", "Insufficient BBP build share"); return; }
         grant = base;
     }
+    // Only paired hosts understand compact snapshot replies.
+    var wire: u8[>..] = [];
+    let compact = env("BBP_SNAPSHOT_WIRE", wire) && wire == "1";
     var entry = roots[0].value; var lexicals = roots[1].value;
     if entry.is_object() && source::node(heap, entry.id()).kind == node_kind::Array {
         let api = source::dense_slot(heap, entry, 0);
@@ -349,7 +352,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
             if heap.fault == source::Fault.MemoryLimit { send("MEMORY", "JavaScript memory limit exceeded"); }
             return;
         }
-        let reply_kind = session_wire::reply_kind(heap, source::dense_slot(heap, v, 1));
+        let reply_kind = session_wire::reply_kind(heap, source::dense_slot(heap, v, 1), compact);
         if !source::start(job, entry, [v]) { message(job, reply); fail(reply); return; }
         job.floor = floor;
         // When a preceding call allocated a large backing store, recover
