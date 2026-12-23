@@ -25,6 +25,14 @@ and prefix it with `BBP_APP_MACRO_BYTES=134217728`. Both compilers receive
 `--macro-memory-limit` on every timed and `--stats` run at every job count.
 Reports record `:macro-memory-limit` in bytes (`nil` for defaults).
 
+Prefix the command with `BBP_APP_TRACE=1` to save `ENGINE-JOBS.tsv` beside
+each fixture's untimed stats. The runner checks namespace dependencies,
+source sizes and expansion counts across engines at each job count.
+Each memory run's `:trace` includes coordinator top-level and unit engine
+time and coordinator wait time in microseconds. These exclude worker time.
+Writing traces can change peak RSS. Compare memory only within the same
+trace setting. Timed builds never receive `--stats-file`.
+
 [Compare the Logseq browser frontend](logseq/README.md) from pinned sources.
 The main build covers startup and the editor in one ES module. Separate editor
 and outliner builds help locate costs. The default preserves runtime creation

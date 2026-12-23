@@ -2,6 +2,7 @@
 ;; Cold CLI builds of local application ports. No port setup.
 (ns benchmarks.compare-bbp-apps
   (:require [babashka.fs :as fs]
+            [clojure.java.io :as io]
             [clojure.string :as str]))
 
 (def here (fs/parent (fs/canonicalize *file*)))
@@ -63,6 +64,70 @@
           (c/expect digest prior engine)
           (reset! expected digest))))))
 
+(defn trace-work [entry file stats]
+  (with-open [reader (io/reader (fs/file file))]
+    (c/expect (.readLine reader) "light-cljs-trace\t2" (str file))
+    ;; Skip host-specific read and execute events before splitting the rows.
+    (let [rows (->> (line-seq reader)
+                    (filter #(re-find #"^(stage|namespace|unit)\t" %))
+                    (map (fn [line]
+                           (let [row (str/split line #"\t" -1)]
+                             (c/expect (count row) ({"namespace" 15 "unit" 17 "stage" 5} (first row))
+                                       [file (first row) "columns"])
+                             row)))
+                    (group-by first))
+          number (fn [s]
+                   (let [n (some-> s parse-long)]
+                     (when-not (nat-int? n)
+                       (throw (ex-info "Invalid trace count or duration" {:file file :value s})))
+                     n))
+          stage (fn [label column]
+                  (let [matches (filter #(= label (second %)) (rows "stage"))]
+                    (c/expect (count matches) 1 [file label])
+                    (number (get (first matches) column))))
+          namespaces (rows "namespace")
+          owners (into {} (map (juxt second #(nth % 2)) namespaces))
+          graph (into {} (for [[_ _ n bytes :as row] namespaces]
+                           [n [(number bytes) (set (str/split (row 14) #",")) (number (row 12))]]))
+          ;; Match unit work by source location, independent of IDs and completion order.
+          units (mapv (fn [[_ _ index _ line column :as row]]
+                        (c/expect (contains? owners index) true [file "unit namespace" index])
+                        [(owners index) line column (number (row 10))])
+                      (rows "unit"))
+          calls (+ (reduce + (map last (vals graph))) (reduce + (map last units)))
+          entries (stage "engine-outer" 4)
+          counters (frequencies (map #(first (str/split % #" " 2)) (str/split-lines stats)))]
+      (c/expect (count owners) (count namespaces) [file "distinct namespace indices"])
+      (c/expect (count graph) (count namespaces) [file "distinct namespace names"])
+      (c/expect (not-any? str/blank? (keys graph)) true [file "namespace names"])
+      (c/expect (contains? graph entry) true [file entry])
+      (doseq [[key value] {"namespaces" (count namespaces) "trace.units" (count units)
+                           "macro-calls" calls "trace.engine.entries" entries}]
+        (c/expect (counters key) 1 [file key "counter occurrences"])
+        (c/expect value (c/counter stats key) [file key]))
+      (when-not (= entry (get-in fixtures ["todo" 2]))
+        (c/expect (and (pos? calls) (pos? entries)) true [file "macro work"]))
+      {:graph graph :units (frequencies units)
+       :summary {:units (count units) :engine-entries entries
+                 :top-level-engine-us (stage "top-level" 3)
+                 :unit-engine-us (stage "unit" 3)
+                 :coordinator-wait-us (stage "wait" 2)}})))
+
+(defn verify-trace [entry]
+  ;; compare! writes v8-JOBS.tsv then bbp-JOBS.tsv for each job count.
+  (let [pending (atom {})]
+    (fn [file stats]
+      (let [[_ engine jobs] (re-matches #"(v8|bbp)-(\d+)\.tsv" (fs/file-name file))
+            {:keys [graph units summary]} (trace-work entry file stats)]
+        (case engine
+          "v8" (swap! pending assoc jobs [graph units])
+          "bbp"
+          (let [[expected-graph expected-units] (@pending jobs)]
+            (c/expect (= graph expected-graph) true [file "namespace graph and expansions"])
+            (c/expect (= units expected-units) true [file "unit expansions"])
+            (swap! pending dissoc jobs)))
+        summary))))
+
 (defn main [[v8 bbp out jobs pairs & cases]]
   (when-not (and (seq cases) (every? fixtures cases) (apply distinct? cases))
     (throw (ex-info "Usage: bb benchmarks/compare-bbp-apps.bb V8 BBP NEW-OUT-DIR JOBS PAIRS [todo|abnf|render|main]..." {})))
@@ -96,6 +161,8 @@
             :metadata {:fixture k :source (str source) :source-paths roots :binaries bins
                        :macro-memory-limit limit
                        :shadowed-vendor-files (if staged? @shadowed [])}
+            :verify-trace (when (= "1" (System/getenv "BBP_APP_TRACE")) (verify-trace entry))
             :verify (verify-output)}))))))
 
-(main *command-line-args*)
+(when (= (fs/absolutize *file*) (some-> (System/getProperty "babashka.file") fs/absolutize))
+  (main *command-line-args*))
