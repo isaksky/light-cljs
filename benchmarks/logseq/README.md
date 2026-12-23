@@ -80,6 +80,12 @@ generators and core.async state machines. The port uses smaller expanders
 for core.match patterns and `go` bodies. Promesa emits `fn*` directly for
 simple symbol bindings. Macro counts describe this port.
 
+The [spec resolver](validation/resolver.inc) builds the set of public
+`cljs.core` names once when the resolver initializes. Each lookup still
+uses the caller's aliases, locals and imports. Older stages rebuilt the
+set on every unqualified lookup that reached the core check. Restage
+both engines together and keep those earlier timings separate.
+
 The [calculator][calc] passes a nested resource macro to Instaparse's
 `defparser`, which emits code to build the parser at application runtime.
 The optional stress case passes a literal so Instaparse parses the grammar
