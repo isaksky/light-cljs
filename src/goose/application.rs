@@ -439,7 +439,9 @@ struct Bbp {
     _live: crate::compile_stats::LiveChild,
     embedded: bool,
     directory: std::path::PathBuf,
-    writer: RefCell<BufWriter<ChildStdin>>,
+    report_jit: bool,
+    writer_capacity: usize,
+    writer: Option<RefCell<BufWriter<ChildStdin>>>,
     #[cfg(unix)]
     replies: RefCell<BufReader<Replies>>,
     #[cfg(not(unix))]
@@ -449,12 +451,44 @@ struct Bbp {
 }
 impl Drop for Bbp {
     fn drop(&mut self) {
-        let process = self.process.get_mut();
-        let _ = process.kill();
-        let _ = process.wait();
+        close_application(
+            self.process.get_mut(),
+            self.writer.take().unwrap().into_inner(),
+            &self.control,
+            self.report_jit && !self.export_pending.get() && !std::thread::panicking(),
+            Duration::from_millis(250),
+        );
         let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
+
+// Only EOF lets the application run its deferred jit::close. Never send
+// another request, service callbacks or flush a partial frame during Drop.
+fn close_application(
+    process: &mut Child,
+    writer: BufWriter<ChildStdin>,
+    control: &ExecutionControl,
+    report: bool,
+    limit: Duration,
+) {
+    let (stdin, pending) = writer.into_parts();
+    if report && pending.is_ok_and(|bytes| bytes.is_empty()) && control.can_wait_for_exit() {
+        drop(stdin);
+        let started = std::time::Instant::now();
+        loop {
+            match process.try_wait() {
+                Ok(Some(_)) => return, // already reaped
+                Ok(None) if started.elapsed() < limit && control.can_wait_for_exit() => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                _ => break,
+            }
+        }
+    }
+    let _ = process.kill();
+    let _ = process.wait();
+}
+
 fn session(id: u64) -> Result<HostEvaluator, EvalError> {
     SESSIONS
         .with(|s| s.borrow().get(&id).and_then(Weak::upgrade))
@@ -526,6 +560,10 @@ fn write_frame(writer: &mut BufWriter<impl Write>, frame: Outgoing<'_>) -> Resul
 }
 
 impl Bbp {
+    fn writer(&self) -> &RefCell<BufWriter<ChildStdin>> {
+        self.writer.as_ref().expect("writer taken only in Drop")
+    }
+
     fn start(options: &EvaluatorOptions, control: ExecutionControl) -> Result<Self, EvalError> {
         Self::start_with_share(options, control, None)
     }
@@ -565,6 +603,7 @@ impl Bbp {
             .create(&directory)
             .map_err(|e| EvalError(format!("BBP session directory: {e}")))?;
         let live = crate::compile_stats::LiveChild::starting();
+        let report_jit = matches!(std::env::var("BBP_JIT").as_deref(), Ok("stats" | "verify"));
         let (mut process, embedded) = crate::goose_evaluator::runner_command(&directory)
             .and_then(|(mut command, embedded)| {
                 command.env("BBP_SNAPSHOT_WIRE", "1");
@@ -587,7 +626,7 @@ impl Bbp {
             })?;
         #[cfg(not(unix))]
         let mut reader = BufReader::new(process.stdout.take().unwrap());
-        let writer = RefCell::new(BufWriter::new(process.stdin.take().unwrap()));
+        let writer = BufWriter::new(process.stdin.take().unwrap());
         #[cfg(not(unix))]
         let (tx, replies) = mpsc::sync_channel(1);
         #[cfg(not(unix))]
@@ -606,7 +645,9 @@ impl Bbp {
             _live: live,
             embedded,
             directory,
-            writer,
+            report_jit,
+            writer_capacity: writer.capacity(),
+            writer: Some(RefCell::new(writer)),
             replies,
             control,
             share,
@@ -704,7 +745,7 @@ impl Bbp {
     // response timeout applies. Watch only this write and join before
     // returning. No extra copy of the payload or detached write remains.
     fn write_project(&self, prefix: &[u8], payload: &[u8]) -> std::io::Result<()> {
-        let mut writer = self.writer.borrow_mut();
+        let mut writer = self.writer().borrow_mut();
         let mut write_frame = || {
             writeln!(writer, "{}", prefix.len() + payload.len())?;
             writer.write_all(prefix)?;
@@ -800,7 +841,7 @@ impl Bbp {
         let evaluator = session(generation).map_err(|e| e.0)?;
         loop {
             self.control.poll().map_err(|e| e.0)?;
-            write_frame(&mut self.writer.borrow_mut(), frame)?;
+            write_frame(&mut self.writer().borrow_mut(), frame)?;
             let reply = self.receive(&evaluator)?;
             match reply.tag.as_str() {
                 "EXPORT" => {
@@ -889,7 +930,7 @@ impl ScriptHost for Bbp {
                 crate::compile_trace::frame(),
             )
         };
-        let outgoing = prepare_call(&frame, self.writer.borrow().capacity());
+        let outgoing = prepare_call(&frame, self.writer_capacity);
         let traced = crate::compile_trace::engine_enter();
         // A shared prefix has just three decimal counters and its tag.
         // Never reparse a speculative source batch as setup metadata.
@@ -1585,6 +1626,117 @@ impl crate::evaluator::SessionEvaluator for HostEvaluator {
 #[cfg(test)]
 mod project_tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_wait_does_not_charge_or_expire_a_session() {
+        let options = EvaluatorOptions::default();
+        let control = ExecutionControl::new(&options).unwrap();
+        control.cancel_after_checks(1);
+        assert!(control.can_wait_for_exit());
+        control.check().unwrap();
+        let worker = ExecutionControl::linked(&options, &control).unwrap();
+        let reader = ExecutionControl::for_data_reader(&options, Some(&worker), true).unwrap();
+        assert!(reader.can_wait_for_exit());
+        control.cancel();
+        assert!(!reader.can_wait_for_exit());
+
+        let expired = ExecutionControl::new(&EvaluatorOptions {
+            timeout: Duration::ZERO,
+            ..options.clone()
+        })
+        .unwrap();
+        assert!(!expired.can_wait_for_exit());
+        expired.begin(&options).unwrap();
+    }
+
+    #[test]
+    fn diagnostic_wait_follows_terminal_builds_and_interactive_deadlines() {
+        let options = EvaluatorOptions::default();
+        let expired = EvaluatorOptions {
+            timeout: Duration::ZERO,
+            ..options.clone()
+        };
+        let session = ExecutionControl::new(&options).unwrap();
+        let reader = ExecutionControl::for_data_reader(&expired, Some(&session), true).unwrap();
+        let worker = ExecutionControl::linked(&options, &reader).unwrap();
+        assert!(worker.can_wait_for_exit());
+        session.invalidate();
+        assert!(!worker.can_wait_for_exit());
+
+        let build = ExecutionControl::new(&options).unwrap();
+        let reader = ExecutionControl::for_data_reader(&options, Some(&build), false).unwrap();
+        build.memory_exhausted();
+        assert!(!reader.can_wait_for_exit());
+    }
+
+    #[test]
+    fn application_exit() {
+        // Run just this test as a pipe peer, with no shell or global env changes.
+        const MODE: &str = "LIGHT_CLJS_TEST_APPLICATION_EXIT";
+        if let Ok(mode) = std::env::var(MODE) {
+            std::io::stderr().write_all(b"ready\n").unwrap();
+            if mode == "eof" {
+                let mut bytes = Vec::new();
+                std::io::stdin().read_to_end(&mut bytes).unwrap();
+                assert!(bytes.is_empty());
+            } else if mode == "stuck" {
+                // The parent does not drain diagnostics during shutdown.
+                std::io::stderr().write_all(&vec![0; 2 << 20]).unwrap();
+            } else {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            return;
+        }
+        let run = |mode: &str, report: bool, limit: Duration| {
+            let module = module_path!().split_once("::").unwrap().1;
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{module}::application_exit"),
+                    "--nocapture",
+                ])
+                .env(MODE, mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stderr = BufReader::new(child.stderr.as_mut().unwrap());
+            assert!(stderr.lines().any(|line| line.unwrap() == "ready"));
+            let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
+            let mut writer = BufWriter::with_capacity(4 << 20, child.stdin.take().unwrap());
+            if mode == "partial" {
+                writer.write_all(&vec![0; 2 << 20]).unwrap();
+            }
+            if mode == "cancel" {
+                control.cancel();
+            }
+            let during = (mode == "during").then(|| {
+                let control = control.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    control.cancel();
+                })
+            });
+            let start = std::time::Instant::now();
+            close_application(&mut child, writer, &control, report, limit);
+            let elapsed = start.elapsed();
+            if let Some(thread) = during {
+                thread.join().unwrap();
+            }
+            assert_eq!(child.try_wait().unwrap().unwrap().success(), mode == "eof");
+            assert!(elapsed < Duration::from_secs(3), "{mode}: {elapsed:?}");
+            elapsed
+        };
+        let long = Duration::from_secs(5);
+        run("eof", true, long);
+        let short = Duration::from_millis(20);
+        assert!(run("stuck", true, short) >= short);
+        run("partial", true, long);
+        run("cancel", true, long);
+        run("during", true, long);
+        run("normal", false, long);
+    }
 
     #[test]
     fn reply_buffer_boundaries_preserve_order_and_byte_lengths() {

@@ -254,6 +254,33 @@ impl ExecutionControl {
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Relaxed);
     }
+    /// A diagnostic wait must not consume a check or make a deadline sticky.
+    #[cfg(light_bbp)]
+    pub(crate) fn can_wait_for_exit(&self) -> bool {
+        let mut state = &*self.0;
+        loop {
+            if state.cancelled.load(Ordering::Relaxed)
+                || state.terminal.load(Ordering::Relaxed) != 0
+            {
+                return false;
+            }
+            // Interactive readers follow their session's current deadline.
+            #[cfg(light_native)]
+            if let Some(ControlLink::Session(session)) = &state.link {
+                state = &session.0;
+                continue;
+            }
+            if state.clock_origin.elapsed().as_nanos()
+                >= u128::from(state.deadline_nanos.load(Ordering::Relaxed))
+            {
+                return false;
+            }
+            let Some(ControlLink::Build(build)) = &state.link else {
+                return true;
+            };
+            state = &build.0;
+        }
+    }
     /// Cancel at the check after the next `checks` [`Self::check`]s pass, as
     /// a cancellation arriving that far into compiler work would. Tests use
     /// it to stop work between two of its checks.
