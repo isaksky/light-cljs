@@ -59,6 +59,16 @@ fn verify_call(h: const Heap&, target: Value, receiver: Value, args: const Value
     if !calls::record(p, h, target, receiver, args) || p.cost != steps || p.work != work ||
         p.rows[p.result].value != result { abort("native JavaScript call diverged from the bytecode path"); }
 }
+inline fn call_jit_hot(cache: jit::Cache&, job: const Job&, fid: i64, argc: i64) -> bool {
+    let c .= owner_ref(cache);
+    if !c.calls_enabled || argc > calls::max_args || job.protected_nodes != 0 || job.root_receiver.is_object() { return false; }
+    if c.route.len == 0 { return true; }
+    let index = fid & (jit::route_count - 1);
+    let route = c.route[index];
+    if route == call_disabled { return false; }
+    if route < hot_call { c.route[index] += 1; return false; }
+    return true;
+}
 fn prepared_call(cache: jit::Cache&, owner: Job&, target: Value, receiver: Value, first: i64, base: i64, left: i64) -> i64 {
     let c .= owner_ref(cache); let job .= owner_ref(owner);
     if !c.calls_enabled || job.operands.len - first > calls::max_args || job.protected_nodes != 0 || job.root_receiver.is_object() { return 0; }

@@ -57,7 +57,7 @@ fn record_fragment(p: calls::Plan&, s: calls::State&, job: const Job&, fr: const
     s.frames.push(calls::Activation { callee: callee, receiver: receiver, row: f, pc: pc, base: 0, operands: 0, count: fr.argument_count });
     // The interpreter can defer materializing strict arguments until a
     // local read. That slot must stay on the interpreter path.
-    if f.strict && f.count >= 2 && (match h.code.ins[f.start] { Arguments => true, _ => false }) {
+    if f.strict && f.count >= 2 && (match h.code.ins[f.start] { Arguments, ArgumentsStore => true, _ => false }) {
         match h.code.ins[f.start + 1] { Store st => { s.frames[0].arguments = st.slot; }, _ => {} }
     }
     return calls::trace(p, h, s, mode, exit_pc, exit_steps);
@@ -146,6 +146,29 @@ inline fn hot_fragment(cache: jit::Cache&, job: Job&, top: i64, pc: i64&, left: 
         if route < fragment_warmup { c.sites[site] += 1; return 0; }
     }
     return invoke_fragment(c, job, top, pc, left, site);
+}
+
+fn run_fragment_slow(cache: jit::Cache&, owner: Job&, top: i64, pc: i64, allowance: i64, ran: i64, used: i64, site: i64) -> i64, i64, i64, i64 {
+    let c .= owner_ref(cache); let job .= owner_ref(owner);
+    var r = ran; var u = used;
+    settle(job, r, u);
+    var l = fuel(job, allowance, u);
+    var next = pc;
+    let got = invoke_fragment(c, job, top, next, l, site);
+    if got > 0 && l > job.heap.limits.work - job.heap.work { l = job.heap.limits.work - job.heap.work; }
+    return next, got, u, l;
+}
+
+inline fn maybe_fragment(cache: jit::Cache&, job: Job&, top: i64, pc: i64&, allowance: i64, ran: i64&, used: i64&, left: i64&) {
+    let c .= owner_ref(cache);
+    if !c.fragments_enabled || left - ran < min_fragment_steps { return; }
+    let site = (pc ^ (pc >> 14)) & (fragment_sites - 1);
+    if c.sites.len != 0 {
+        let route = c.sites[site];
+        if route == call_disabled { return; }
+        if route < fragment_warmup { c.sites[site] += 1; return; }
+    }
+    pc, ran, used, left = run_fragment_slow(c, job, top, pc, allowance, ran, used, site);
 }
 
 fn invoke_fragment(cache: jit::Cache&, owner: Job&, top: i64, pc: i64&, left: i64, site: i64) -> i64 {

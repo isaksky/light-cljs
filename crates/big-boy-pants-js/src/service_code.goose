@@ -51,6 +51,7 @@ fn thaw(c: Code&, id: i64) -> bool {
         if op.code == opcode::JumpIfFalse { record_branch(c, base, f.constants, c.ins.len - 1); }
         previous = start;
     }
+    fuse_function(c, f, base);
     while c.span_meta.len <= id { c.span_meta.push(SpanMeta {}); }
     flush_span(c.spans, spans); c.span_meta[id] = spans.meta;
     c.functions[id].start = base as u32;
