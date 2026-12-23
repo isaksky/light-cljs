@@ -1492,8 +1492,11 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
         // A built-in function's code names a Builtin (source::BUILTINS); an
         // error object's, the catchable fault it was raised for or 0, and
         // its value a fault's error's original message or undefined.
-        if n.kind == node_kind::Builtin && (n.function >= source::builtin_count() || n.function == 9) || n.kind == node_kind::Error && n.function > 5 { return reject(c, Error.Unsupported); }
-        if n.kind == node_kind::Error && !n.value.is_undefined() && (n.function == 0 || !n.value.is_string()) { return reject(c, Error.Link); }
+        if n.kind == node_kind::Builtin && (n.function >= source::builtin_count() || n.function == 9) { return reject(c, Error.Unsupported); }
+        if n.kind == node_kind::Error {
+            if n.function != 0 && source::error_fault(n.function) == source::Fault.InvalidState { return reject(c, Error.Unsupported); }
+            if !n.value.is_undefined() && (n.function == 0 || !n.value.is_string()) { return reject(c, Error.Link); }
+        }
         if (n.kind == node_kind::Symbol || n.kind == node_kind::Keyword) && (!n.value.is_string() || !n.namespace_value.is_null() && !n.namespace_value.is_string()) || n.kind == node_kind::Scalar && n.value.tag() > value_tag::String { return reject(c, Error.Link); }
         // Metadata is a form's map or, on an object that can hold them, its
         // private elements, a later row no other object names
