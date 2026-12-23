@@ -51,8 +51,11 @@ non-strict script. Use `execute FILE --outcome` for a typed result.
 
 ## Native loops and calls
 
-On ARM64 and x86-64 macOS and Linux, BBP can compile a hot numeric loop
-to machine code at run time. It first records a path through the bytecode.
+On ARM64 and x86-64 macOS and Linux, the JIT is on by default in BBP
+application sessions and the standalone runner. The runner compiles only
+numeric loops. Workers in the immutable form graph session use the interpreter.
+
+To compile a hot numeric loop, BBP first records a path through the bytecode.
 [The planner](src/jit_plan.goose) assigns registers and combines comparisons
 with branches. If loop inputs exceed the register budget, it retries with
 loads at first use for values that stay constant across iterations. [The ARM64](src/jit_arm64.goose) and [x86-64](src/jit_x64.goose)
@@ -84,15 +87,16 @@ that deny executable memory keep using the Goose interpreter.
 
 ### Ordinary JavaScript calls
 
-During compilation and `-e` evaluation, BBP also records hot paths through
+In application sessions, including full JavaScript macro expansion and
+`-e` evaluation, BBP records hot paths through
 [ordinary JavaScript functions](src/jit_calls_plan.goose). After 512
 observations it can compile a complete call, including nested calls through
 `Function.prototype.call`, captured bindings, branches, numeric expressions,
 primitive type tests, object identity, reads through prototypes, and some
 array reads. In `f.call(receiver, a)`, it checks for a shadowing property
 on `f` and reads the live method from the prototype before entering `f`.
-This tier specializes one observed path at a time. It cannot compile every
-JavaScript function.
+The whole-call planner accepts up to six arguments and six active frames.
+It skips async functions, generators and class constructors.
 
 [The emitter](src/jit_calls_emit.goose) generates a read-only path through
 the live heap and writes temporary values to a private scratch array. It
@@ -127,13 +131,16 @@ against the session's memory grant and can be discarded to free space.
 Code and scratch data stay out of snapshots.
 
 Use `BBP_JIT=stats` for per-session counters on stderr. `BBP_JIT=off`
-disables all native execution. `BBP_JIT_CALLS=off` disables whole calls and
-fragments. `BBP_JIT_FRAGMENTS=off` disables just fragments. `BBP_JIT=verify`
-compares compiled loop slices with the interpreter and successful native
-calls with the Goose path recorder. For fragments it checks the exit,
-work and every live local and operand on success, and checks that a miss
-preserves the incoming frame. The standalone runner keeps its instruction
-and work limits in every mode.
+disables all three JIT tiers. `BBP_JIT_CALLS=off` disables whole calls and
+fragments, leaving the numeric loop JIT enabled. `BBP_JIT_FRAGMENTS=off`
+disables just fragments. Whole calls and fragments also require a matching
+[heap layout](src/jit_calls_emit.goose).
+
+`BBP_JIT=verify` reports counters and compares compiled loop slices with
+the interpreter and successful native calls with the Goose path recorder.
+For a successful fragment it checks the exit, work and every live local
+and operand. On a miss it checks that the incoming frame stays intact.
+The standalone runner keeps its instruction and work limits in every mode.
 
 ```sh
 echo '(() => { let s=0; for(let i=0;i<10000;i++) s+=i; return s; })()' > target/bbp/loop.js
@@ -160,10 +167,9 @@ Workers use private heaps. Immutable snapshots and flat messages cross worker
 boundaries. The compiler retains ownership of source locations and of forms
 that outlive a worker.
 
-**Snapshot version 17.** Rebuild the compiler services image with the updated
-engine. The loader rejects version 16 images. The new realm includes the
-`Promise[Symbol.species]` getter, and saved continuations now distinguish
-Promise method calls and reactions that use a custom constructor.
+**Snapshot version 18.** Rebuild the compiler services image with the updated
+engine. Version 18 packs node flags and property sizes and adds a fourth
+inline property slot. The loader rejects older snapshots.
 
 Before a compile starts, [the compiler](../../src/bbp_forms.rs) checks whether
 all source macros and helpers can use BBP's immutable form graph. If they can,
@@ -171,6 +177,11 @@ it sends JavaScript and form graphs to [the compiler session](src/compiler_sessi
 Otherwise BBP runs the emitted JavaScript with the canonical light-cljs runtime
 in [application sessions](src/application.goose). This decision applies to
 the whole catalog. Retrying a macro could repeat user-visible effects.
+
+For full JavaScript, [eligible parallel CLI builds](../../docs/compiler-concurrency.md#parallel-compilation)
+default to 128 MiB for macros, split evenly between the coordinator and
+one worker. An explicit memory limit sets the total. Sharing a project
+snapshot between sessions is a separate opt-in.
 
 Converting a macro's local bindings can call user implementations of core
 protocols even when the macro never reads `&env`. The compiler checks both
@@ -198,10 +209,12 @@ path in the same engine. The compiler's hooks stay out of application output.
 
 BBP targets JavaScript used by the compiler and its applications. Some
 ECMAScript features are incomplete. The standalone tools accept scripts.
-They do not load modules. Date operations use UTC. Regular expression
-Unicode set syntax, legacy non-strict semantics and some
-subclass or species behavior still have gaps. See the [case inventory](conformance/)
-for the precise coverage measured by the harness.
+They do not load modules. Date operations use UTC. Regular expressions
+support lookbehind and [Unicode sets](src/regexp_sets.goose) with the `v`
+flag. The parser limits patterns to 1,048,576 UTF-16 code units and also
+bounds set expansion and compilation work. Legacy non-strict semantics
+and some subclass or species behavior still have gaps. See the
+[case inventory](conformance/) for the coverage measured by the harness.
 
 The [evaluator guide](../../docs/evaluator.md) describes process lifetime,
 memory limits and callbacks. A BBP executable cannot switch to V8. To compare
@@ -225,8 +238,9 @@ bb crates/big-boy-pants-js/scripts/conformance.bb --check
 The [generated project](../../benchmarks/generated-project/) measures
 full compilations. [compare-eval.bb](../../benchmarks/compare-eval.bb) times
 a fresh CLI for each expression, including compilation, startup and shutdown.
-Pass `--jit` for five ClojureScript loops of ten million iterations each or
-`--all` to include them alongside the ordinary and larger expressions. Each
+The default runs 11 expressions. Use `--large` for 10 larger expressions,
+`--jit` for six loops of ten million iterations each or `--all` for all 27.
+`--jit` selects workloads and leaves the JIT settings unchanged. Each
 invocation checks its answer. Separate runs measure compiler and worker
 peak memory.
 
