@@ -17,8 +17,13 @@ Choose job counts, pairs per count and one or more fixtures. TodoMVC and
 `none`. Set `TODOMVC_PORT` or `PENPOT_PORT` to override `research/todomvc-port`
 or `research/penpot-light`. Render and main use a temporary source copy where
 supplied shims replace matching vendor files. Each fixture's EDN report records
-alternating cold builds with default macro limits, output SHA-256 and separate
+alternating cold builds, output SHA-256 and separate
 `--stats` memory measurements. Node checks syntax outside the timer.
+Leave `BBP_APP_MACRO_BYTES` unset for compiler defaults. To compare with a
+matched aggregate limit, repeat the command with a fresh output directory
+and prefix it with `BBP_APP_MACRO_BYTES=134217728`. Both compilers receive
+`--macro-memory-limit` on every timed and `--stats` run at every job count.
+Reports record `:macro-memory-limit` in bytes (`nil` for defaults).
 
 [Compare the Logseq browser frontend](logseq/README.md) from pinned sources.
 The main build covers startup and the editor in one ES module. Separate editor

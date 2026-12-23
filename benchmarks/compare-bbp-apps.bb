@@ -1,5 +1,5 @@
 #!/usr/bin/env bb
-;; Cold CLI builds of local application ports. No port setup or limit overrides.
+;; Cold CLI builds of local application ports. No port setup.
 (ns benchmarks.compare-bbp-apps
   (:require [babashka.fs :as fs]
             [clojure.string :as str]))
@@ -36,9 +36,18 @@
       (fs/delete (fs/path vendor file)))
     (vec shadowed)))
 
-(defn flags [roots entry opt]
+(defn macro-memory-limit []
+  ;; Match count_flag in src/main.rs, including the unsigned half above Long/MAX_VALUE.
+  (when-let [raw (System/getenv "BBP_APP_MACRO_BYTES")]
+    (let [limit (when (re-matches #"\+?[0-9]+" raw) (biginteger raw))]
+      (when-not (and limit (<= 1 limit 18446744073709551615N))
+        (throw (ex-info "BBP_APP_MACRO_BYTES must be a positive u64 byte count" {})))
+      limit)))
+
+(defn flags [roots entry opt limit]
   (into ["compile" "--esm" "--no-cache" "--entry" entry "--optimize" opt]
-        (concat (mapcat #(vector "--source-paths" %) roots)
+        (concat (when limit ["--macro-memory-limit" (str limit)])
+                (mapcat #(vector "--source-paths" %) roots)
                 (when (= opt "advanced") ["--pseudo-names" "--elide-asserts"]))))
 
 (defn verify-output []
@@ -65,6 +74,7 @@
   (let [bins (update-vals {:v8 v8 :bbp bbp} #(str (fs/absolutize %)))
         jobs (mapv parse-long (str/split jobs #"," -1))
         rounds (parse-long pairs)
+        limit (macro-memory-limit)
         dest (fs/absolutize out)]
     (when-not (and (every? pos-int? jobs) (apply distinct? jobs) (pos-int? rounds))
       (throw (ex-info "Supply distinct positive job counts and a positive pair count" {})))
@@ -80,10 +90,11 @@
                       staged? (#{"render" "main"} k)]]
           (println "Comparing" k)
           (c/compare!
-           {:bins bins :project (if staged? tmp source) :flags (flags roots entry opt)
+           {:bins bins :project (if staged? tmp source) :flags (flags roots entry opt limit)
             :output (fs/path dest (str k ".edn")) :stats-dir (fs/path dest k)
             :jobs jobs :rounds rounds :sample-tree-ms 25
             :metadata {:fixture k :source (str source) :source-paths roots :binaries bins
+                       :macro-memory-limit limit
                        :shadowed-vendor-files (if staged? @shadowed [])}
             :verify (verify-output)}))))))
 
