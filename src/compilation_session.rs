@@ -4317,6 +4317,26 @@ impl CompilationSession {
     pub(crate) fn merged_ir(&self, id: usize) {
         self.shared.merged_ir(id);
     }
+    /// Once the namespace has copied its dispatched bodies, an expired
+    /// weak pointer still pins the allocation containing the inline Program.
+    /// Reuse the drain's (unit, warning count) list. A waiter or another
+    /// consumer may still own the program, so leave live handles alone.
+    pub(crate) fn reclaim_merged_programs(&self, kept: &[(usize, usize)]) {
+        const BATCH: usize = 64;
+        for batch in kept.chunks(BATCH) {
+            let mut expired = [const { std::sync::Weak::new() }; BATCH];
+            let mut catalog = self.shared.lock();
+            for (&(id, _), slot) in batch.iter().zip(&mut expired) {
+                if let AnalysisState::Prepared(program, ..) = &mut catalog.units[id].state
+                    && program.strong_count() == 0
+                {
+                    std::mem::swap(program, slot);
+                }
+            }
+            // Drop the weak pointers outside the catalog lock.
+            drop(catalog);
+        }
+    }
     /// Advance the failed-build count cutoff at a namespace drain point.
     /// Warning-mode units are prepared during the top-level pass and count
     /// when their namespace merges them, without [`Self::analyze_drained`].
@@ -7836,6 +7856,35 @@ mod retention_tests {
     use super::*;
 
     #[test]
+    fn namespace_merge_frees_expired_program_allocations_and_keeps_source() {
+        let mut source = String::from("(ns example)");
+        for i in 0..65 {
+            source.push_str(&format!(" (def x{i} {i})"));
+        }
+        let syntax = crate::parse(&source).unwrap();
+        let input = crate::analyzer::NamespaceInput {
+            name: "example",
+            source: &source,
+            syntax: &syntax,
+            aliases: &[],
+            requires: &[],
+        };
+        let mut host = MacroHost::new();
+        crate::analyzer::analyze_namespaces_with_macros(&[input], &mut host).unwrap();
+        let session = host.session_handle().unwrap();
+        let catalog = session.shared.lock();
+        assert_eq!(catalog.units.len(), 65);
+        for unit in &catalog.units {
+            let AnalysisState::Prepared(program, _, code) = &unit.state else {
+                panic!("expected prepared source");
+            };
+            // A failed upgrade alone would also pass with a pinned allocation.
+            assert!(program.ptr_eq(&std::sync::Weak::new()));
+            assert!(!code.code().is_empty());
+        }
+    }
+
+    #[test]
     fn a_new_interactive_operation_clears_the_recorded_unit_budget() {
         use crate::{EvalOptions, dev_session::DevSession, source_provider::SourceInput};
 
@@ -9451,6 +9500,7 @@ mod worker_tests {
                     assert_eq!(unit.waiters, 1);
                     assert_eq!(Arc::strong_count(unit.retained.as_ref().unwrap()), 1);
                 }
+                session.reclaim_merged_programs(&[(id, 0)]);
                 *transferred.0.lock().unwrap() = Some(id);
                 transferred.1.notify_all();
                 (waiter.join().unwrap(), code)
