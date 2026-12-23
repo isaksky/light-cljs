@@ -6,6 +6,7 @@ import .source_vm;
 import .export_schema;
 import .jit;
 import .js_lower;
+import .property_cache;
 
 // (f, x) => f(x) with x => x + 3 and 8. The caller spends four work
 // units on entry and three instructions reaching the callee. Give the
@@ -41,7 +42,42 @@ fn boundaries<Backend>(code: source::Code&, backend: Backend&) {
     check(code, backend, 6, 3); // yield before Return
 }
 
+// Reading a lazy closure's length pays six work units before the field
+// probe misses. Splitting just before GetNamed prevents fusion.
+fn named_miss(script: const u8[:], prefix: i64) {
+    var tree = js::Tree { inherited_strict: true }; var data: u8[>..] = [];
+    var code = source::Code {};
+    assert(js::compile(tree, script, data) && source::load_bytes(code, data));
+    let pc = code.functions[1].start + prefix;
+    assert(source::op_code(code, pc - 1) == (if prefix == 1 { opcode::GetLocal } else { opcode::Dup }));
+    assert(source::op_code(code, pc) == opcode::GetField);
+    for low in [false, true] {
+        var work: i64 = 0;
+        for split in [true, false] {
+            var h = source::Heap { code: code, limits: source::Limits { work: 0x7fffffffffffffff, steps: 0x7fffffffffffffff } };
+            assert(source::initialize(h));
+            h.field_cache.resize(source::field_sites, source::FieldSite {});
+            var job = source::Job { heap: h, inline_calls: true };
+            let f = source::closure(h, 1, []);
+            assert(source::start(job, f, [f]));
+            // Keep dispatch unmetered even when the key test cannot fit.
+            h.work = if low { h.limits.work - 5 } else { 0 };
+            var loops = source::LoopCache {}; var cache = jit::Cache {};
+            if split { assert(source::run_application(job, prefix, loops, cache) == tiny::Outcome.Yielded); }
+            let outcome = source::run_application(job, 512, loops, cache);
+            if low {
+                assert(outcome == tiny::Outcome.Failed && job.fault == source::Fault.WorkLimit);
+                assert(job.fault_function == 1 && job.fault_pc == pc && job.steps == prefix + 1);
+            } else { assert(outcome == tiny::Outcome.Complete && job.result == source::number(1)); }
+            if split { work = h.work; } else { assert(h.work == work); }
+            assert(source::retire(job));
+        }
+    }
+}
+
 fn main() {
+    named_miss("f=>f.length", 1);
+    named_miss("f=>f.length ||= 2", 2);
     var code = source::Code {};
     code.functions.push(source::Function { start: 0, count: 4, constants: 0, children: 0, params: 2, locals: 2, captures: 0, strict: true });
     code.functions.push(source::Function { start: 4, count: 4, constants: 0, children: 0, params: 1, locals: 1, captures: 0, strict: true });

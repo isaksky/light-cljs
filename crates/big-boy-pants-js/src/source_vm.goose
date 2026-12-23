@@ -6227,6 +6227,9 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
         let depth = if pc == f.start { 0 } else { op_depth(code, pc) };
         let checked = job.operands.len - ob != depth || job.locals.len + ob + code.heights[fid] > heap.limits.stack;
         var ran: i64 = 0; var left = fuel(job, allowance, used); var at = pc;
+        // A fused Load or Dup already paid for the following GetNamed
+        // probe. On a miss that row is next, with fuel and receiver.
+        var named_miss = false;
         if job.inline_calls && pc == f.start && !checked && left > 0 && job.operands.len == ob &&
             (memo.active || top > 0 && job.frames[top - 1].function == fid) {
             let cached = reuse_call(memo, job, top, f);
@@ -6295,8 +6298,9 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                                     if metered || heap.field_cache.len == 0 { job.operands.push(v); continue; }
                                     let name = heap.constants[f.constants + g.k];
                                     let value = read_named(job, pc, v, name);
-                                    if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
-                                    if !value.is_hole() {
+                                    if heap.fault != Fault.None { job.operands.push(v); at = pc; pc += 1; ran += 1; break; }
+                                    named_miss = value.is_hole();
+                                    if !named_miss {
                                         pc += 1; ran += 1;
                                         var stored = false;
                                         if pc < f.start + f.count && loops.entries[(pc + 1) & (loops.entries.len - 1)] != pc + 1 {
@@ -6347,8 +6351,9 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                                 if metered || heap.field_cache.len == 0 { job.operands.push(v); continue; }
                                 let name = heap.constants[f.constants + g.k];
                                 let value = read_named(job, pc, v, name);
-                                if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
-                                if !value.is_hole() {
+                                if heap.fault != Fault.None { job.operands.push(v); at = pc; pc += 1; ran += 1; break; }
+                                named_miss = value.is_hole();
+                                if !named_miss {
                                     pc += 1; ran += 1;
                                     if ran < left && pc + 1 < f.start + f.count && (match program[pc + 1] { CallMethod => true, _ => false }) {
                                         match program[pc] {
@@ -6737,7 +6742,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 },
                 GetNamed g => {
                     let name = heap.constants[f.constants + g.k];
-                    if job.inline_calls {
+                    if job.inline_calls && !named_miss {
                         let last = job.operands.len - 1;
                         if metered { settle(job, ran, used); }
                         let value = read_named(job, at, job.operands[last], name);
@@ -6745,6 +6750,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                         if heap.fault != Fault.None { break; }
                         if !value.is_hole() { job.operands[last] = value; continue; }
                     }
+                    named_miss = false;
                     settle(job, ran, used); job.frames[top].pc = pc; get_property(job, name, true);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
