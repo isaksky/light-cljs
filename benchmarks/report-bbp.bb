@@ -57,20 +57,55 @@
       (non-blank-str? file-label) file-label
       :else "unknown")))
 
+(defn- sha256-hex? [x]
+  (and (string? x) (boolean (re-matches #"[0-9a-fA-F]{64}" x))))
+
+(def ^:private positive-calls-fixtures
+  #{"abnf" "render" "main"
+    "logseq-main" "logseq-editor" "logseq-outliner"
+    "honeysql-compile" "malli-runtime" "malli-compile"})
+
+(def ^:private positive-calls-entries
+  #{"instaparse.abnf" "app.render" "app.main"
+    "frontend.core" "frontend.extensions.code" "logseq.outliner.op"})
+
+(defn- doc-entry [doc]
+  (or (when (non-blank-str? (:entry doc)) (:entry doc))
+      (when (sequential? (:flags doc))
+        (let [flags (vec (:flags doc))]
+          (some (fn [i]
+                  (let [f (nth flags i)
+                        v (cond
+                            (and (#{"--entry" "--init-fn"} f) (< (inc i) (count flags)))
+                            (nth flags (inc i))
+                            (and (string? f) (or (str/starts-with? f "--entry=")
+                                                 (str/starts-with? f "--init-fn=")))
+                            (second (str/split f #"=" 2)))]
+                    (when (non-blank-str? v)
+                      (first (str/split v #"/" 2)))))
+                (range (count flags)))))))
+
+(defn- requires-positive-calls? [doc workload]
+  (or (contains? positive-calls-fixtures workload)
+      (contains? positive-calls-entries (doc-entry doc))
+      (boolean (#{:application :literal-grammar} (:workload doc)))))
+
 (defn- check-sha256 [v8-run bbp-run]
   (let [v8 (:sha256 v8-run)
         bbp (:sha256 bbp-run)
-        v8-ok? (non-blank-str? v8)
-        bbp-ok? (non-blank-str? bbp)]
+        v8-bad? (and (some? v8) (not (sha256-hex? v8)))
+        bbp-bad? (and (some? bbp) (not (sha256-hex? bbp)))]
     (cond
-      (or (nil? v8-run) (nil? bbp-run)) {:status :missing :v8 v8 :bbp bbp}
-      (and (nil? v8) (nil? bbp)) {:status :missing}
-      (or (nil? v8) (nil? bbp)) {:status :missing :v8 v8 :bbp bbp}
-      (not (and v8-ok? bbp-ok?)) {:status :conflict :reason :invalid-output-sha256 :v8 v8 :bbp bbp}
-      (not= v8 bbp) {:status :conflict :reason :output-sha256-mismatch :v8 v8 :bbp bbp}
-      :else {:status :matched :v8 v8 :bbp bbp})))
+      (or v8-bad? bbp-bad?)
+      {:status :conflict :reason :invalid-output-sha256 :v8 v8 :bbp bbp}
+      (or (nil? v8-run) (nil? bbp-run) (nil? v8) (nil? bbp))
+      {:status :missing :v8 v8 :bbp bbp}
+      (not= (str/lower-case v8) (str/lower-case bbp))
+      {:status :conflict :reason :output-sha256-mismatch :v8 v8 :bbp bbp}
+      :else
+      {:status :matched :v8 (str/lower-case v8) :bbp (str/lower-case bbp)})))
 
-(defn- check-count [k v8-run bbp-run]
+(defn- check-count [k v8-run bbp-run {:keys [positive?]}]
   (let [v8 (get v8-run k)
         bbp (get bbp-run k)
         nm (name k)]
@@ -80,6 +115,8 @@
       (or (nil? v8) (nil? bbp)) {:status :conflict :reason (keyword (str "one-sided-" nm)) :v8 v8 :bbp bbp}
       (not (and (nat-int? v8) (nat-int? bbp)))
       {:status :conflict :reason (keyword (str "invalid-" nm)) :v8 v8 :bbp bbp}
+      (and positive? (or (zero? v8) (zero? bbp)))
+      {:status :conflict :reason (keyword (str "zero-" nm)) :v8 v8 :bbp bbp}
       (not= v8 bbp)
       {:status :conflict :reason (keyword (str nm "-mismatch")) :v8 v8 :bbp bbp}
       :else {:status :matched :v8 v8 :bbp bbp})))
@@ -103,6 +140,12 @@
           {:status :conflict :reason :trace-work-mismatch}
           {:status :matched})))))
 
+(defn- valid-sample-pair? [s]
+  (and (map? s)
+       (pos-finite? (:v8 s))
+       (pos-finite? (:bbp s))
+       (or (nil? (:first s)) (#{:v8 :bbp} (:first s)))))
+
 (defn- check-speed [{:keys [samples-ms median-ms]}]
   (cond
     (or (nil? samples-ms) (and (sequential? samples-ms) (empty? samples-ms)))
@@ -111,24 +154,28 @@
                             (and (some? (:v8 median-ms)) (not (pos-finite? (:v8 median-ms))))
                             (and (some? (:bbp median-ms)) (not (pos-finite? (:bbp median-ms))))))]
       (if bad-med?
-        {:status :conflict :reason :non-positive-duration :pairs 0}
-        {:status :missing :reason :missing-samples :pairs 0}))
+        {:status :conflict :reason :non-positive-duration :pairs 0 :sample-records 0}
+        {:status :missing :reason :missing-samples :pairs 0 :sample-records 0}))
 
     (not (sequential? samples-ms))
-    {:status :conflict :reason :invalid-samples :pairs 0}
+    {:status :conflict :reason :invalid-samples :pairs 0 :sample-records 0}
 
     :else
     (let [samples (vec samples-ms)
-          n (count samples)
+          sample-records (count samples)
+          pairs (count (filter valid-sample-pair? samples))
           bad-shape? (some #(or (not (map? %)) (nil? (:v8 %)) (nil? (:bbp %))) samples)
           bad-dur? (and (not bad-shape?)
                         (some #(or (not (pos-finite? (:v8 %))) (not (pos-finite? (:bbp %)))) samples))
-          firsts (keep :first samples)
+          firsts (keep #(when (map? %) (:first %)) samples)
           bad-first? (some #(not (#{:v8 :bbp} %)) firsts)]
       (cond
-        bad-shape? {:status :conflict :reason :incomplete-sample-pair :pairs n}
-        bad-dur? {:status :conflict :reason :non-positive-duration :pairs n}
-        bad-first? {:status :conflict :reason :invalid-sample-order :pairs n}
+        bad-shape? {:status :conflict :reason :incomplete-sample-pair
+                    :pairs pairs :sample-records sample-records}
+        bad-dur? {:status :conflict :reason :non-positive-duration
+                  :pairs pairs :sample-records sample-records}
+        bad-first? {:status :conflict :reason :invalid-sample-order
+                    :pairs pairs :sample-records sample-records}
         :else
         (let [v8-med (c/median (map :v8 samples))
               bbp-med (c/median (map :bbp samples))
@@ -143,18 +190,20 @@
                     (not (close? (:v8 median-ms) v8-med))
                     (not (close? (:bbp median-ms) bbp-med))))
               unbalanced?
-              (when (and (>= n 2) (seq firsts))
-                (or (not= (count firsts) n)
+              (when (and (>= pairs 2) (seq firsts))
+                (or (not= (count firsts) pairs)
                     (let [v8-f (count (filter #{:v8} firsts))
                           bbp-f (count (filter #{:bbp} firsts))]
                       (or (zero? v8-f) (zero? bbp-f) (> (Math/abs (- v8-f bbp-f)) 1)))))
               caveats (cond-> []
-                        (= n 1) (conj :single-pair)
+                        (= pairs 1) (conj :single-pair)
                         unbalanced? (conj :unbalanced-order))]
           (if med-conflict?
-            {:status :conflict :reason :median-mismatch :pairs n
+            {:status :conflict :reason :median-mismatch
+             :pairs pairs :sample-records sample-records
              :v8-ms v8-med :bbp-ms bbp-med :stored-median-ms median-ms :caveats caveats}
-            (merge {:status :ok :pairs n :v8-ms v8-med :bbp-ms bbp-med :caveats caveats}
+            (merge {:status :ok :pairs pairs :sample-records sample-records
+                    :v8-ms v8-med :bbp-ms bbp-med :caveats caveats}
                    (compare-values v8-med bbp-med))))))))
 
 (defn- extract-sampled-tree [engine run]
@@ -269,8 +318,8 @@
         v8-run (when (map? raw-v8) raw-v8)
         bbp-run (when (map? raw-bbp) raw-bbp)
         sha (check-sha256 v8-run bbp-run)
-        ns-check (check-count :namespaces v8-run bbp-run)
-        calls-check (check-count :calls v8-run bbp-run)
+        ns-check (check-count :namespaces v8-run bbp-run {:positive? true})
+        calls-check (check-count :calls v8-run bbp-run {:positive? (requires-positive-calls? doc workload)})
         trace-check (check-trace v8-run bbp-run)
         speed (check-speed meas)
         tree (check-sampled-tree v8-run bbp-run)
@@ -312,6 +361,7 @@
                       (concat (:caveats speed)
                               (when mem-disagree? [:memory-metrics-disagree]))))
         pairs (:pairs speed 0)
+        sample-records (:sample-records speed pairs)
         status (cond
                  (seq conflicts) :conflict
                  (seq missing) :incomplete
@@ -319,7 +369,7 @@
                  (let [winners [(:winner speed) (:winner tree) (:winner peak)]]
                    (cond
                      (every? #{:bbp} winners) (if (< pairs 2) :tentative-bbp :bbp-faster-and-leaner)
-                     (every? #{:v8} winners) :v8-faster-and-leaner
+                     (every? #{:v8} winners) (if (< pairs 2) :tentative-v8 :v8-faster-and-leaner)
                      (every? #{:tie} winners) :tie
                      :else :mixed)))]
     {:workload workload
@@ -329,6 +379,7 @@
                    (some? (:optimize doc)) (assoc :optimize (:optimize doc))
                    (some? (:macro-memory-limit doc)) (assoc :macro-memory-limit (:macro-memory-limit doc)))
      :pairs pairs
+     :sample-records sample-records
      :match {:sha256 sha :namespaces ns-check :calls calls-check :trace trace-check}
      :speed speed
      :sampled-tree tree
@@ -342,17 +393,17 @@
 (defn analyze-doc [doc file-label]
   (cond
     (not (map? doc))
-    [{:workload (or file-label "unknown") :jobs nil :qualifiers {} :pairs 0
+    [{:workload (or file-label "unknown") :jobs nil :qualifiers {} :pairs 0 :sample-records 0
       :conflicts [:invalid-document] :missing [] :absent [] :caveats []
       :status :conflict}]
 
     (or (nil? (:measurements doc)) (and (sequential? (:measurements doc)) (empty? (:measurements doc))))
-    [{:workload (workload-name doc nil file-label) :jobs nil :qualifiers {} :pairs 0
+    [{:workload (workload-name doc nil file-label) :jobs nil :qualifiers {} :pairs 0 :sample-records 0
       :conflicts [] :missing [:missing-measurements] :absent [] :caveats []
       :status :incomplete}]
 
     (not (sequential? (:measurements doc)))
-    [{:workload (workload-name doc nil file-label) :jobs nil :qualifiers {} :pairs 0
+    [{:workload (workload-name doc nil file-label) :jobs nil :qualifiers {} :pairs 0 :sample-records 0
       :conflicts [:invalid-measurements] :missing [] :absent [] :caveats []
       :status :conflict}]
 
@@ -362,7 +413,7 @@
           same-binary? (and (map? bin)
                             (non-blank-str? (:v8 bin))
                             (non-blank-str? (:bbp bin))
-                            (= (:v8 bin) (:bbp bin)))
+                            (= (str/lower-case (:v8 bin)) (str/lower-case (:bbp bin))))
           valid-maps (filter map? measurements)
           job-freqs (frequencies (keep (fn [m]
                                          (when (pos-int? (:jobs m))
@@ -371,8 +422,9 @@
           shas-by-workload (reduce (fn [acc m]
                                      (let [v8 (get-in m [:memory-runs :v8 :sha256])
                                            bbp (get-in m [:memory-runs :bbp :sha256])]
-                                       (if (and (non-blank-str? v8) (= v8 bbp))
-                                         (update acc (workload-name doc m file-label) (fnil conj #{}) v8)
+                                       (if (and (sha256-hex? v8) (sha256-hex? bbp)
+                                                (= (str/lower-case v8) (str/lower-case bbp)))
+                                         (update acc (workload-name doc m file-label) (fnil conj #{}) (str/lower-case v8))
                                          acc)))
                                    {}
                                    valid-maps)]
@@ -383,13 +435,13 @@
                                               :duplicate-jobs? (> (get job-freqs [w (:jobs m)] 0) 1)
                                               :same-binary? same-binary?
                                               :cross-job-sha256-mismatch? (> (count (get shas-by-workload w)) 1)}))
-                {:workload (workload-name doc nil file-label) :jobs nil :qualifiers {} :pairs 0
+                {:workload (workload-name doc nil file-label) :jobs nil :qualifiers {} :pairs 0 :sample-records 0
                  :conflicts [:invalid-measurement] :missing [] :absent [] :caveats []
                  :status :conflict}))
             measurements))))
 
 (def ^:private status-order
-  [:bbp-faster-and-leaner :tentative-bbp :mixed :v8-faster-and-leaner :tie :incomplete :conflict])
+  [:bbp-faster-and-leaner :tentative-bbp :mixed :v8-faster-and-leaner :tentative-v8 :tie :incomplete :conflict])
 
 (defn summarize [rows]
   (let [counts (merge (zipmap status-order (repeat 0))
@@ -424,13 +476,19 @@
   (let [sha-str (case (:status sha256)
                   :matched (str "sha256=" (subs (:v8 sha256) 0 (min 8 (count (:v8 sha256)))))
                   :missing "sha256=missing"
-                  "sha256=MISMATCH")
-        cnt-str (fn [label {:keys [status v8]}]
+                  (if (= :invalid-output-sha256 (:reason sha256))
+                    "sha256=INVALID"
+                    "sha256=MISMATCH"))
+        cnt-str (fn [label {:keys [status reason v8]}]
                   (str label "=" (case status
                                    :matched v8
                                    :absent "absent"
                                    :missing "missing"
-                                   "MISMATCH")))
+                                   (cond
+                                     (and reason (str/starts-with? (name reason) "zero-")) "ZERO"
+                                     (and reason (str/starts-with? (name reason) "invalid-")) "INVALID"
+                                     (and reason (str/starts-with? (name reason) "one-sided-")) "ONE-SIDED"
+                                     :else "MISMATCH"))))
         parts (cond-> [sha-str
                        (cnt-str "namespaces" namespaces)
                        (cnt-str "calls" calls)]
@@ -468,7 +526,7 @@
     :missing (str "missing (" (name (or reason :missing-peak-sum)) ")")
     (str "CONFLICT (" (name (or reason :peak-sum-conflict)) ")")))
 
-(defn format-row [{:keys [workload jobs qualifiers pairs match speed sampled-tree peak-sum
+(defn format-row [{:keys [workload jobs qualifiers pairs sample-records match speed sampled-tree peak-sum
                           conflicts missing caveats status]}]
   (let [q-parts (cond-> []
                   (some? (:workload qualifiers))
@@ -482,6 +540,8 @@
                     (when (seq q-parts) (str " [" (str/join ", " q-parts) "]"))
                     "  jobs=" (or jobs "n/a")
                     "  pairs=" pairs
+                    (when (and (some? sample-records) (not= pairs sample-records))
+                      (str "  samples=" sample-records))
                     "  status=" (name status)
                     (when (seq caveats)
                       (str "  [" (str/join "; " (map #(get caveat-labels % (name %)) caveats)) "]")))
