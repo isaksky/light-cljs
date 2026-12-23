@@ -39,7 +39,7 @@ fn context(heap: const source::Heap&, base: const snapshot::Snapshot&, imports: 
     if base.header.version != snapshot::VERSION || base.header.checkpoint <= 0 || heap.identity <= 0 || heap.nodes.len < base.nodes.len || imports.base != base.header.checkpoint || imports.session != heap.identity { return reject(c, Error.Context); }
     let code .= heap.code;
     if !poll(c, base.code_bytes.len + base.ops.len + base.functions.len + base.code_constants.len + base.children.len + base.code_units.len) { return false; }
-    if !code.valid || code.source_bytes != base.code_bytes || bytes_of(code.functions) != bytes_of(base.functions) || source::plain_rows(code.constants) != source::plain_rows(base.code_constants) || code.children != base.children || bytes_of(code.ops) != bytes_of(base.ops) || code.units != base.code_units || code.strings != base.code_strings || bytes_of(code.sites) != bytes_of(base.sites) || bytes_of(code.site_sources) != bytes_of(base.site_sources) || code.site_records != base.site_records || bytes_of(code.patterns) != bytes_of(base.patterns) || bytes_of(code.pattern_ops) != bytes_of(base.pattern_ops) { return reject(c, Error.Context); }
+    if !code.valid || code.source_bytes != base.code_bytes || bytes_of(code.functions) != bytes_of(base.functions) || source::plain_rows(code.constants) != source::plain_rows(base.code_constants) || code.children != base.children || !source::ops_match(code, base.ops, base.functions.len) || code.units != base.code_units || code.strings != base.code_strings || bytes_of(code.sites) != bytes_of(base.sites) || bytes_of(code.site_sources) != bytes_of(base.site_sources) || code.site_records != base.site_records || bytes_of(code.patterns) != bytes_of(base.patterns) || bytes_of(code.pattern_ops) != bytes_of(base.pattern_ops) { return reject(c, Error.Context); }
     return true;
 }
 fn origin(heap: const source::Heap&, base: const snapshot::Snapshot&, imports: const Imports&, slot: i64, c: Control&) -> Key {
@@ -298,7 +298,7 @@ fn import_graph(a: const Artifact&, base: const snapshot::Snapshot&, heap: sourc
         }
     }
     var mapping: i64[>..] = []; var added: Entry[>..] = []; var signatures: u8[>..] = [];
-    let empty: snapshot::Binding[] = []; let destination = snapshot::borrow(heap, empty, base.header.checkpoint);
+    let empty: snapshot::Binding[] = []; let no_ops: source::Op[] = []; let destination = snapshot::borrow(heap, no_ops, empty, base.header.checkpoint);
     var new_nodes: i64 = 0;
     for k, i in a.keys {
         if !poll(c) { return source::js_undefined(); }

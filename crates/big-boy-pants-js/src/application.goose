@@ -78,8 +78,8 @@ fn fail(msg: const u8[:]) { send("FAULT", msg); }
 fn message(job: source::Job&, out: u8[>..]&) {
     if !source::describe_uncaught(out, job) {
         source::describe_fault(out, job.heap.code, job);
-        if job.fault_pc >= 0 && job.fault_pc < job.heap.code.ops.len {
-            let op = job.heap.code.ops[job.fault_pc]; format(out, " at source bytes ", op.start, "..", op.end);
+        if job.fault_pc >= 0 && job.fault_pc < job.heap.code.ins.len {
+            let start, end = source::op_span(job.heap.code, job.fault_pc, job.fault_function); format(out, " at source bytes ", start, "..", end);
         }
     }
 }
@@ -277,7 +277,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
     // execution stack, but a tagged template keeps its per-site identity.
     var templates: source::TemplateSite[>..] = [];
     var pending = Export {};
-    let base = snapshot::borrow(heap, roots, 0).header.ends;
+    let base = snapshot::heap_ends(heap, roots);
     var available = grant - initial;
     var clean = true; var restored = false;
     loop {
@@ -319,7 +319,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
                 source::reset_loops(loops); jit::trim_cache(native); native.realm = -1;
                 // Retire the worker's optional tables before charging the install.
                 source::clear_indexes(heap, true);
-                let room = grant - bytes.len - forks::scratch - 12 * code.cold.len;
+                let room = grant - bytes.len - forks::scratch - 8 * code.cold.len;
                 if room < table_bytes(code, heap) + bytes_of(templates).len {
                     send("MEMORY", "Insufficient BBP restore share"); return;
                 }

@@ -57,8 +57,8 @@ fn record_fragment(p: calls::Plan&, s: calls::State&, job: const Job&, fr: const
     s.frames.push(calls::Activation { callee: callee, receiver: receiver, row: f, pc: pc, base: 0, operands: 0, count: fr.argument_count });
     // The interpreter can defer materializing strict arguments until a
     // local read. That slot must stay on the interpreter path.
-    if f.strict && f.count >= 2 && h.code.ops[f.start].code == opcode::NewArguments && h.code.ops[f.start + 1].code == opcode::SetLocal {
-        s.frames[0].arguments = h.code.ops[f.start + 1].arg;
+    if f.strict && f.count >= 2 && (match h.code.ins[f.start] { Arguments => true, _ => false }) {
+        match h.code.ins[f.start + 1] { Store st => { s.frames[0].arguments = st.slot; }, _ => {} }
     }
     return calls::trace(p, h, s, mode, exit_pc, exit_steps);
 }

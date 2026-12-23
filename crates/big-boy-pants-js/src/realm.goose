@@ -1745,7 +1745,7 @@ fn fault_message(job: Job&, fault: Fault, frame: Frame) -> Value {
     let heap .= job.heap;
     if job.detail.len > 0 { return string(heap, job.detail); }
     let code .= heap.code;
-    let op = if frame.function >= 0 && frame.pc >= 0 && frame.pc < code.ops.len { code.ops[frame.pc].code } else { -1 };
+    let op = if frame.function >= 0 { op_code(code, frame.pc) } else { -1 };
     return text(heap, fault_words(fault, op));
 }
 // fault_message's wording for a fault without Job.detail at opcode `op`

@@ -55,7 +55,7 @@ fn closure_call(job: const Job&, count: i64, method: bool) -> bool {
 fn read_only_step(job: const Job&, op: Ins, f: const Function&, at: i64) -> bool {
     let h .= job.heap; let n = job.operands.len;
     return match op {
-        Const, Undefined, Load, Store, Pop, Dup, Dup2, Dup3, Not, Callee, Capture, Global, Return => true,
+        Const, ConstTest, Undefined, Load, Store, Pop, Dup, DupAnd, DupOr, DupPresent, DupNullish, Dup2, Dup3, Not, NotBranch, Callee, Capture, Global, Return => true,
         Jump j => j.to > at,
         JumpUnless j => j.to > at,
         Binary, Numeric2 => scalar_input(job.operands[n - 1]) && scalar_input(job.operands[n - 2]),

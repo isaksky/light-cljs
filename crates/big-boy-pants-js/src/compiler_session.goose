@@ -292,7 +292,8 @@ fn helper_next(prefix: const u8[:]) -> i64 { return if prefix.len > 0 { 1 } else
 fn initialize(id: i64, code: source::Code&, heap: source::Heap&, callee: source::Value, args: const source::Value[:], protected: i64, report: u8[>..]&, prefix: const u8[:], next: i64&) -> source::Value, bool {
     var job = source::Job { heap: heap, protected_nodes: protected, writable_code: code }; defer { source::retire(job); } scope(job, prefix, next); defer { next = job.gensym_next; }
     if !source::start(job, callee, args) || source::run(job, -1) != tiny::Outcome.Complete {
-        let pc = job.fault_pc; let start = if pc >= 0 && pc < heap.code.ops.len { heap.code.ops[pc].start } else { -1 }; let end = if pc >= 0 && pc < heap.code.ops.len { heap.code.ops[pc].end } else { -1 };
+        let pc = job.fault_pc; var start: i64 = -1; var end: i64 = -1;
+        if pc >= 0 && pc < heap.code.ins.len { let s, e = source::op_span(heap.code, pc, job.fault_function); start = s; end = e; }
         var fault: u8[>..] = []; source::describe_fault(fault, heap.code, job);
         format(report, "ERROR ", id, " preparation-", fault, " function=", job.fault_function, " pc=", pc, " emitted-span=", start, ":", end);
         var described: u8[>..] = []; if source::describe_uncaught(described, job) { format(report, " uncaught=", described); }
@@ -409,7 +410,7 @@ fn save(job: source::Job&, rt: source::Value, call: source::Value, control: brid
 }
 fn fail(id: i64, heap: source::Heap&, job: source::Job&, address: i64 = 0, timing: i64[4] = [0; 4]) {
     let pc = job.fault_pc; var start: i64 = -1; var end: i64 = -1;
-    if pc >= 0 && pc < heap.code.ops.len { start = heap.code.ops[pc].start; end = heap.code.ops[pc].end; }
+    if pc >= 0 && pc < heap.code.ins.len { let s, e = source::op_span(heap.code, pc, job.fault_function); start = s; end = e; }
     var fault: u8[>..] = []; source::describe_fault(fault, heap.code, job);
     var text:  u8[>..] = []; format(text, fault, " function=", job.fault_function, " pc=", pc, " emitted-span=", start, ":", end, " writes=", job.writes.len);
     // An uncaught exception's description ends the line (light-cljs-874):
@@ -494,7 +495,7 @@ fn serve(work: const Work&, directory: const u8[:], setup: const Setup&, base: c
 // The bytes a worker's VM tables hold: the retirement measure.
 // FNV-1a over an image's table bytes: equal images, equal digests.
 fn mix(h: u64, bytes: const u8[:]) -> u64 { var x = h; for b in bytes { x = (x ^ b) * 1099511628211; } return x; }
-fn heap_digest(heap: const source::Heap&, bindings: const snapshot::Binding[:]) -> u64 { let v = snapshot::borrow(heap, bindings, 1); return digest(v); }
+fn heap_digest(heap: const source::Heap&, bindings: const snapshot::Binding[:]) -> u64 { var ops: source::Op[>..] = []; source::export_ops(heap.code, ops); let v = snapshot::borrow(heap, ops, bindings, 1); return digest(v); }
 fn digest<T>(s: const T&) -> u64 {
     var h: u64 = 14695981039346656037;
     h = mix(h, bytes_of(s.code_bytes)); h = mix(h, bytes_of(s.functions)); h = mix(h, bytes_of(s.code_constants)); h = mix(h, bytes_of(s.children)); h = mix(h, bytes_of(s.ops)); h = mix(h, bytes_of(s.code_units)); h = mix(h, bytes_of(s.code_strings));
@@ -651,8 +652,8 @@ fn execute(work: const Work&, directory: const u8[:], started: i64, setup: const
                 if stored.len > 0 { publish(Event { id: id, kind: 3, name: str("helper-", stored), address: address, timing: timing(work, started, sc) }); return; }
             }
             if !ok {
-                let function_id = if is_closure { source::node(heap, function.id()).function } else { entry }; let pc = code.functions[function_id].start; let op = code.ops[pc];
-                publish(Event { id: id, kind: 3, name: str("helper-", heap.fault, "-", control.error, "-", publication.error, " function=", function_id, " pc=", pc, " emitted-span=", op.start, ":", op.end), address: address, timing: timing(work, started, sc) }); return;
+                let function_id = if is_closure { source::node(heap, function.id()).function } else { entry }; let pc = code.functions[function_id].start; let start, end = source::op_span(code, pc, function_id);
+                publish(Event { id: id, kind: 3, name: str("helper-", heap.fault, "-", control.error, "-", publication.error, " function=", function_id, " pc=", pc, " emitted-span=", start, ":", end), address: address, timing: timing(work, started, sc) }); return;
             } costs[1] += clock_ns() - exporting; publish(Event { id: id, kind: 5, key: key, name: str(costs[0], " ", costs[1]), data: copy(bytes), metrics: str(sc.restore_ns, " 0 ", clock_ns() - worker_started, " ", storage(saved, heap, sc, bytes.len), " ", mode), callable: closure, address: address, census: rows(work, heap, job, bindings, function), timing: timing(work, started, sc) }); return;
         }
     } else { call = bindings[1].value; }

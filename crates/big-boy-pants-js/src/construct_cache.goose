@@ -54,22 +54,26 @@ fn plan_initializer(h: Heap&, site: Initializer&, id: i64, proto: Value) -> bool
     // A base class calls its instance-field initializer even when the
     // class defines only methods. Check the captured function on every
     // hit, since different evaluations can share a constructor body.
-    if f.kind == constructor::BaseClass && pc + 5 <= end && c.ops[pc].code == opcode::GetRawThis &&
-        c.ops[pc + 1].code == opcode::GetCapture && c.ops[pc + 2].code == opcode::CellGet &&
-        c.ops[pc + 3].code == opcode::CallMethod && c.ops[pc + 3].arg == 0 && c.ops[pc + 4].code == opcode::Pop {
-        site.initializer = c.ops[pc + 1].arg;
-        pc += 5;
+    let ins = c.ins[..];
+    if f.kind == constructor::BaseClass && pc + 5 <= end &&
+        (match ins[pc] { This t => !t.sloppy, _ => false }) &&
+        (match ins[pc + 2] { ReadCell => true, _ => false }) &&
+        (match ins[pc + 3] { CallMethod m => m.argc == 0, _ => false }) &&
+        (match ins[pc + 4] { Pop => true, _ => false }) {
+        match ins[pc + 1] { Capture cap => { site.initializer = cap.slot; pc += 5; }, _ => {} }
     }
-    while pc + 4 <= end && c.ops[pc].code == opcode::GetRawThis {
-        let put = c.ops[pc + 2];
-        if site.fields.len >= 8 || put.code != opcode::PutFieldStrict || c.ops[pc + 3].code != opcode::Pop { return false; }
-        let src = c.ops[pc + 1];
-        if src.code == opcode::GetLocal && src.arg < f.params {
-            site.fields.push(FieldInput.Argument { i: src.arg });
-        } else if src.code == opcode::Const {
-            site.fields.push(FieldInput.Constant { i: src.arg });
-        } else { return false; }
-        let name = h.constants[f.constants + put.arg];
+    while pc + 4 <= end && (match ins[pc] { This t => !t.sloppy, _ => false }) {
+        if site.fields.len >= 8 || !(match ins[pc + 3] { Pop => true, _ => false }) { return false; }
+        let put_k: i64 = match ins[pc + 2] { SetNamed s => if s.strict { s.k } else { -1 }, _ => -1 };
+        if put_k < 0 { return false; }
+        let ok_src = match ins[pc + 1] {
+            Load l => if l.slot < f.params { site.fields.push(FieldInput.Argument { i: l.slot }); true } else { false },
+            Const k => { site.fields.push(FieldInput.Constant { i: k.k }); true },
+            ConstTest k => { site.fields.push(FieldInput.Constant { i: k.k }); true },
+            _ => false,
+        };
+        if !ok_src { return false; }
+        let name = h.constants[f.constants + put_k];
         if !name.is_string() || index(h, name) >= 0 { return false; }
         let key = trace_key(h, name);
         if !key.is_string() || h.fault != Fault.None { return false; }
@@ -89,13 +93,14 @@ fn plan_initializer(h: Heap&, site: Initializer&, id: i64, proto: Value) -> bool
     }
     // The compiler's stamped classes add one private field at the end.
     // Revalidate the captured closure and the actual private class on a hit.
-    if pc + 7 == end && c.ops[pc].code == opcode::GetCapture &&
-        c.ops[pc + 1].code == opcode::CellGet && c.ops[pc + 2].code == opcode::GetRawThis &&
-        c.ops[pc + 3].code == opcode::Call && c.ops[pc + 3].arg == 1 && c.ops[pc + 4].code == opcode::Pop {
-        site.stamp = c.ops[pc].arg;
-        pc += 5;
+    if pc + 7 == end &&
+        (match ins[pc + 1] { ReadCell => true, _ => false }) &&
+        (match ins[pc + 2] { This t => !t.sloppy, _ => false }) &&
+        (match ins[pc + 3] { Call call => call.argc == 1, _ => false }) &&
+        (match ins[pc + 4] { Pop => true, _ => false }) {
+        match ins[pc] { Capture cap => { site.stamp = cap.slot; pc += 5; }, _ => {} }
     }
-    if shape == 0 || pc + 2 != end || c.ops[pc].code != opcode::Undefined || c.ops[pc + 1].code != opcode::Return { return false; }
+    if shape == 0 || pc + 2 != end || !(match ins[pc] { Undefined => true, _ => false }) || !(match ins[pc + 1] { Return => true, _ => false }) { return false; }
     site.shape = shape as u32;
     return true;
 }
@@ -135,7 +140,7 @@ fn construct_fields(job: Job&, site: const Initializer&, callee: Value, proto: V
         let id = node(h, fn_value.id()).function;
         let code .= h.code; let f .= code.functions[id];
         if id < code.cold.len && code.cold[id] != 0 || f.generator || f.asynchronous || f.kind >= constructor::BaseClass ||
-            f.count != 2 || code.ops[f.start].code != opcode::Undefined || code.ops[f.start + 1].code != opcode::Return ||
+            f.count != 2 || !(match code.ins[f.start] { Undefined => true, _ => false }) || !(match code.ins[f.start + 1] { Return => true, _ => false }) ||
             job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + f.locals + code.functions[site.function].locals + 8 >= h.limits.stack { return js_hole(); }
     }
     var brand = js_undefined();

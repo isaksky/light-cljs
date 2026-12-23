@@ -1128,31 +1128,59 @@ fn value<T>(s: const T&, v: source::Value, code: bool = false, constant: bool = 
         _ => true,
     };
 }
-fn code_valid<T>(s: const T&, c: Control&, cold: const u32[:]) -> bool {
+// Fork views keep the receiver's immutable, already validated instruction
+// prefix in place. Only suffix Op rows come from the donor. Indexed sites
+// still name absolute PCs across both parts of the program.
+fn opcode_at(prefix: const source::Ins[:], ops: const source::Op[:], pc: i64) -> u8 {
+    if pc >= prefix.len { return ops[pc - prefix.len].code; }
+    let op, _, _ = source::op_parts(prefix[pc]); return op;
+}
+fn direct_at(prefix: const source::Ins[:], ops: const source::Op[:], pc: i64) -> bool {
+    if pc >= prefix.len { return ops[pc - prefix.len].direct_eval; }
+    return match prefix[pc] { DirectEval => true, _ => false };
+}
+// The PC bitmap remains live during both scans. Site owners are u32s. A
+// Unicode set can have a member bitmap and a boolean evaluation stack
+// live at once. The two scans themselves never overlap.
+fn code_scratch(pcs: i64, sites: i64, pattern_ops: i64) -> i64 {
+    return pcs + max(if sites > 0 { 4 * pcs } else { 0 }, 2 * pattern_ops);
+}
+fn code_valid<T>(s: const T&, c: Control&, cold: const u32[:], prefix: const source::Ins[:]) -> bool {
+    let total = prefix.len + s.ops.len;
     if s.functions.len == 0 || s.functions.len > 65536 || s.code_bytes.len > 8388608 { return reject(c, Error.Code); }
     for r in s.code_strings { if !poll(c) { return false; } if !range(r.start, r.len, s.code_units.len) { return reject(c, Error.Code); } }
     for v in s.code_constants { if !poll(c) { return false; } if !value(s, v, true) { return reject(c, Error.Code); } }
     for id in s.children { if !poll(c) { return false; } if !range(id, 1, s.functions.len) { return reject(c, Error.Code); } }
     if !program::source_text(s.code_bytes) { return reject(c, Error.Code); }
-    if s.ops.len > c.bytes - footprint(s) { return reject(c, Error.Bytes); }
-    c.validation_peak = max(c.validation_peak, s.ops.len);
-    var used: bool[>..] = []; used.resize(s.ops.len, false);
+    let scratch = code_scratch(total, s.sites.len, s.pattern_ops.len);
+    if scratch > c.bytes - footprint(s) { return reject(c, Error.Bytes); }
+    c.validation_peak = max(c.validation_peak, scratch);
+    var used: bool[>..] = []; used.resize(total, false);
     var next: i64       = 0;
     for f, id in s.functions {
         if !poll(c) { return false; }
         // Only application forks supply cold offsets. These functions and their
         // packed bodies are still the receiver's validated embedded originals.
         if id < cold.len && cold[id] != 0 { continue; }
-        if f.count <= 0 || !range(f.start, f.count, s.ops.len) || !range(f.constants, 0, s.code_constants.len) || !range(f.children, 0, s.children.len) || f.params < 0 || f.params > f.locals || f.locals > 65535 || f.captures < 0 || f.captures > 65535 || f.kind < 0 || f.kind > constructor::DefaultDerivedClass || !range(f.name_start, f.name_len, s.code_units.len) || f.length > 65535 { return reject(c, Error.Code); }
+        if f.count <= 0 || !range(f.start, f.count, total) || !range(f.constants, 0, s.code_constants.len) || !range(f.children, 0, s.children.len) || f.params < 0 || f.params > f.locals || f.locals > 65535 || f.captures < 0 || f.captures > 65535 || f.kind < 0 || f.kind > constructor::DefaultDerivedClass || !range(f.name_start, f.name_len, s.code_units.len) || f.length > 65535 { return reject(c, Error.Code); }
         // Source text (light-cljs-853): a non-empty range of the code bytes on
         // UTF-8 boundaries, or none.
         if f.has_text && (f.text_start >= f.text_end || !range(f.text_start, f.text_end - f.text_start, s.code_bytes.len) || !program::boundary(s.code_bytes, f.text_start) || !program::boundary(s.code_bytes, f.text_end)) || !f.has_text && (f.text_start != 0 || f.text_end != 0) { return reject(c, Error.Code); }
-        if s.ops[f.start].depth != 0 { return reject(c, Error.Code); }
+        if f.start < prefix.len {
+            if !range(f.start, f.count, prefix.len) || !poll(c, f.count) { return reject(c, Error.Code); }
+            for pc in f.start..(f.start + f.count) {
+                if used[pc] { return reject(c, Error.Code); }
+                used[pc] = true;
+            }
+            next += f.count;
+            continue;
+        }
+        if s.ops[f.start - prefix.len].depth != 0 { return reject(c, Error.Code); }
         var offset: i64 = 0;
         for pc in f.start..(f.start + f.count) {
             if !poll(c) { return false; }
             if used[pc] { return reject(c, Error.Code); } used[pc] = true;
-            let op = s.ops[pc]; let descriptor = export_descriptor(op.code);
+            let op = s.ops[pc - prefix.len]; let descriptor = export_descriptor(op.code);
             if descriptor < 0 || op.direct_eval && !export_direct_eval_call(op.code) || op.offset != offset || op.end < op.start || !range(op.start, op.end - op.start, s.code_bytes.len) || op.depth < -1 || op.depth > 65536 { return reject(c, Error.Code); }
             if !program::boundary(s.code_bytes, op.start) || !program::boundary(s.code_bytes, op.end) { return reject(c, Error.Code); }
             let kind = (descriptor >> 8) & 255; let width = descriptor >> 16; offset += width + 1;
@@ -1170,29 +1198,30 @@ fn code_valid<T>(s: const T&, c: Control&, cold: const u32[:]) -> bool {
                     for edge in (if next_flow == flow::Branch || next_flow == flow::Catch { 2 } else { 1 }) {
                         let target = if next_flow != flow::Next && edge == 0 { op.arg } else { pc + 1 };
                         let extra = if next_flow == flow::Catch && edge == 0 { 1 } else { 0 };
-                        if !range(target as i64 - f.start, 1, f.count) || s.ops[target].depth != op.depth - pop + push + extra { return reject(c, Error.Code); }
+                        if !range(target as i64 - f.start, 1, f.count) || s.ops[target - prefix.len].depth != op.depth - pop + push + extra { return reject(c, Error.Code); }
                     }
                 }
             }
         }
         next += f.count;
     }
-    if next != s.ops.len { return reject(c, Error.Code); }
-    return sites_valid(s, c, cold) && patterns_valid(s, c);
+    if next != total { return reject(c, Error.Code); }
+    return sites_valid(s, c, cold, prefix) && patterns_valid(s, c, prefix);
 }
 // Direct-eval sites (light-cljs-858), as program::validate checks an image's:
 // one per marked call in ascending op order, source and record ranges tiling
 // their tables, sources in capture order with one receiver, and local and
 // capture indices within the calling function's.
-fn sites_valid<T>(s: const T&, c: Control&, cold: const u32[:]) -> bool {
+fn sites_valid<T>(s: const T&, c: Control&, cold: const u32[:], prefix: const source::Ins[:]) -> bool {
     var marked: i64 = 0; for op in s.ops { if op.direct_eval { marked += 1; } }
+    for ins in prefix { match ins { DirectEval => { marked += 1; }, _ => {} } }
     if marked != s.sites.len || !poll(c, s.sites.len + s.site_sources.len) { return reject(c, Error.Code); }
     if s.sites.len == 0 { return if s.site_sources.len == 0 && s.site_records.len == 0 { true } else { reject(c, Error.Code) }; }
-    var owner: u32[>..] = []; owner.resize(s.ops.len, 0);
+    var owner: u32[>..] = []; owner.resize(prefix.len + s.ops.len, 0);
     for f, id in s.functions { if id < cold.len && cold[id] != 0 { continue; } for pc in f.start..(f.start + f.count) { owner[pc] = id as u32; } }
     var sources: i64 = 0; var records: i64 = 0; var previous: i64 = -1;
     for site in s.sites {
-        if site.op as i64 <= previous || site.op >= s.ops.len || !s.ops[site.op].direct_eval || site.sources != sources || site.record != records || site.length == 0 || site.count > 65535 || !range(sources, site.count, s.site_sources.len) || !range(records, site.length, s.site_records.len) { return reject(c, Error.Code); }
+        if site.op as i64 <= previous || site.op >= owner.len || !direct_at(prefix, s.ops, site.op) || site.sources != sources || site.record != records || site.length == 0 || site.count > 65535 || !range(sources, site.count, s.site_sources.len) || !range(records, site.length, s.site_records.len) { return reject(c, Error.Code); }
         let f = s.functions[owner[site.op]];
         var last: i64 = -1; var receivers: i64 = 0;
         for x in s.site_sources[sources..(sources + site.count)] {
@@ -1213,12 +1242,15 @@ fn sites_valid<T>(s: const T&, c: Control&, cold: const u32[:]) -> bool {
 // run-time row's `op` at most the instruction count; each program's op rows
 // tiling the op table in order and its unit run within the code units, and
 // each program valid (program::pattern_valid).
-fn patterns_valid<T>(s: const T&, c: Control&) -> bool {
+fn patterns_valid<T>(s: const T&, c: Control&, prefix: const source::Ins[:]) -> bool {
+    let count = prefix.len + s.ops.len;
     if !poll(c, s.patterns.len + s.pattern_ops.len) { return false; }
-    var literals: i64 = 0; for op in s.ops { if op.code == opcode::RegExpLiteral { literals += 1; } }
-    var ops:      i64 = 0; var previous: i64 = -1; var last_literal: i64 = -1; var found: i64 = 0;
+    var literals: i64 = 0;
+    for ins in prefix { match ins { RegExpLiteral => { literals += 1; }, _ => {} } }
+    for op in s.ops { if op.code == opcode::RegExpLiteral { literals += 1; } }
+    var ops: i64 = 0; var previous: i64 = -1; var last_literal: i64 = -1; var found: i64 = 0;
     for p in s.patterns {
-        if p.op < previous || p.op > s.ops.len || p.literal && (p.op == s.ops.len || s.ops[p.op].code != opcode::RegExpLiteral || p.op <= last_literal) { return reject(c, Error.Code); }
+        if p.op < previous || p.op > count || p.literal && (p.op == count || opcode_at(prefix, s.ops, p.op) != opcode::RegExpLiteral || p.op <= last_literal) { return reject(c, Error.Code); }
         if p.literal { last_literal = p.op; found += 1; }
         previous = p.op;
         let total: i64 = p.instructions + p.members + p.names;
@@ -1252,12 +1284,12 @@ fn effect<T>(s: const T&, f: source::Function, op: source::Op) -> i64, i64 {
     let captures = if e >= 0 && ((e >> 24) & 15) == count::Captures { s.functions[s.children[f.children + op.arg]].captures } else { 0 };
     return source::effect_word(e, op, captures);
 }
-fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: bool = false) -> bool {
+fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: bool = false, prefix: const source::Ins[:] = []) -> bool {
     if !poll(c) { return false; }
     if s.header.version != VERSION { return reject(c, Error.Version); }
     if s.header.allocator != 1 { return reject(c, Error.Allocator); }
     if s.header.base <= 0 || s.header.base > 2147483647 || s.header.checkpoint <= 0 || s.header.checkpoint > 2147483647 || s.header.checkpoint == s.header.base { return reject(c, Error.Identity); }
-    let lengths = ends(s);
+    var lengths = ends(s); lengths[4] += prefix.len;
     if lengths != s.header.ends { return reject(c, Error.Length); }
     for n in lengths { if n < 0 || n > 8388608 { return reject(c, Error.Length); } }
     c.snapshot_bytes = footprint(s);
@@ -1266,7 +1298,7 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
     let l = s.header.limits;
     if s.header.buffer_end < s.buffer_data.len || s.header.buffer_end > min(4294967295, l.buffer_bytes) { return reject(c, Error.Length); }
     if l.nodes < 0 || l.values < 0 || l.units < 0 || l.properties < 0 || l.shapes < 0 || l.work < 0 || l.steps < 0 || l.frames < 0 || l.stack < 0 || s.header.work < 0 || s.header.work > l.work || s.header.property_rows < 0 || s.header.property_rows > s.properties.len || s.header.boot < 0 || s.header.boot > 1 || s.header.initializers < 0 || s.header.producers < 0 { return reject(c, Error.Allocator); }
-    if !code_valid(s, c, cold) { return false; }
+    if !code_valid(s, c, cold, prefix) { return false; }
     if !value(s, s.header.global) || !s.header.global.is_object() || s.nodes[s.header.global.id()].kind != node_kind::Object { return reject(c, Error.Link); }
     if !value(s, s.header.call_method) || !s.header.call_method.is_object() || s.nodes[s.header.call_method.id()].kind != node_kind::Builtin || s.nodes[s.header.call_method.id()].function != 14 { return reject(c, Error.Link); }
     if !source::realm_valid(s.nodes, s.values, s.accessors, s.header.global, s.header.call_method) { return reject(c, Error.Link); }
@@ -1492,13 +1524,47 @@ fn validate<T>(s: const T&, c: Control&, cold: const u32[:] = [], application: b
     }
     return true;
 }
-fn borrow(heap: const source::Heap&, bindings: const Binding[:], checkpoint: i64) -> View {
+fn heap_ends(heap: const source::Heap&, bindings: const Binding[:]) -> i64[28] {
     let code .= heap.code;
-    var v = View { header: Header { base: heap.identity, checkpoint: checkpoint, limits: heap.limits, work: heap.work, global: heap.global, call_method: heap.call_method, boot: heap.boot_count, initializers: heap.initializer_count, producers: heap.producer_count, property_rows: heap.property_rows, registry: heap.registry, random: heap.random, buffer_end: heap.buffer_end },
-        code_bytes: code.source_bytes, functions: code.functions, code_constants: code.constants, children: code.children, ops: code.ops, code_units: code.units, code_strings: code.strings,
+    return [code.source_bytes.len, code.functions.len, code.constants.len, code.children.len, code.ins.len, code.units.len,
+            heap.nodes.len, heap.values.len, heap.properties.len, heap.units.len, heap.constants.len, heap.source_bytes.len, heap.source_ranges.len, bindings.len, code.strings.len, heap.strings.len, source::latin1_len(heap), heap.shapes.len, heap.accessors.len, heap.keys.len, heap.conts.len,
+            code.sites.len, code.site_sources.len, code.site_records.len, code.patterns.len, code.pattern_ops.len, heap.buffer_data.len, heap.locations.len];
+}
+fn heap_header(heap: const source::Heap&, bindings: const Binding[:], checkpoint: i64) -> Header {
+    var h = Header { base: heap.identity, checkpoint: checkpoint, limits: heap.limits, work: heap.work, global: heap.global, call_method: heap.call_method, boot: heap.boot_count, initializers: heap.initializer_count, producers: heap.producer_count, property_rows: heap.property_rows, registry: heap.registry, random: heap.random, buffer_end: heap.buffer_end };
+    h.ends = heap_ends(heap, bindings); return h;
+}
+fn heap_payload_bytes(heap: const source::Heap&, bindings: const Binding[:]) -> i64 {
+    let code .= heap.code;
+    let op_bytes = source::op_bytes();
+    return bytes_of(code.source_bytes).len + bytes_of(code.functions).len + bytes_of(code.constants).len + bytes_of(code.children).len + code.ins.len * op_bytes + bytes_of(code.units).len
+         + bytes_of(heap.nodes).len + bytes_of(heap.values).len + bytes_of(heap.properties).len + bytes_of(heap.units).len + bytes_of(heap.constants).len + bytes_of(heap.source_bytes).len + bytes_of(heap.source_ranges).len + bytes_of(heap.locations).len + bytes_of(bindings).len + source::latin1_len(heap) + bytes_of(code.strings).len + bytes_of(heap.strings).len
+         + bytes_of(heap.shapes).len + bytes_of(heap.accessors).len + bytes_of(heap.keys).len + bytes_of(heap.conts).len
+         + bytes_of(code.sites).len + bytes_of(code.site_sources).len + bytes_of(code.site_records).len + bytes_of(code.patterns).len + bytes_of(code.pattern_ops).len + heap.buffer_data.len;
+}
+fn heap_footprint(heap: const source::Heap&, bindings: const Binding[:]) -> i64 { let empty: Snapshot[] = [Snapshot {}]; return bytes_of(empty).len + heap_payload_bytes(heap, bindings); }
+fn borrow(heap: const source::Heap&, ops: const source::Op[:], bindings: const Binding[:], checkpoint: i64) -> View {
+    let code .= heap.code;
+    return View { header: heap_header(heap, bindings, checkpoint),
+        code_bytes: code.source_bytes, functions: code.functions, code_constants: code.constants, children: code.children, ops: ops, code_units: code.units, code_strings: code.strings,
         nodes:      heap.nodes, values: heap.values, properties: heap.properties, units: heap.units, strings: heap.strings, constants: heap.constants, bytes: heap.source_bytes, sources: heap.source_ranges, locations: heap.locations, bindings: bindings, latin1: heap.latin1[..source::latin1_len(heap)],
         shapes: heap.shapes, accessors: heap.accessors, keys: heap.keys, conts: heap.conts, sites: code.sites, site_sources: code.site_sources, site_records: code.site_records, patterns: code.patterns, pattern_ops: code.pattern_ops, buffer_data: heap.buffer_data };
-    v.header.ends = ends(v); return v;
+}
+// Reconstructing the wire rows is part of the image budget. Reject a
+// short allowance before allocating or walking the instruction table.
+fn export_fits(heap: const source::Heap&, bindings: const Binding[:], c: Control&, copying: bool) -> bool {
+    c.snapshot_bytes = heap_footprint(heap, bindings);
+    // During validation the regenerated rows are already in footprint.
+    // During the final copy they coexist with the entire owned image.
+    let extra = if copying { source::op_bytes() * heap.code.ins.len } else { 0 };
+    if c.snapshot_bytes + extra > c.bytes { return reject(c, Error.Bytes); }
+    return poll(c, heap.code.ins.len);
+}
+fn validate_heap(heap: const source::Heap&, bindings: const Binding[:], c: Control&) -> bool {
+    if !export_fits(heap, bindings, c, false) { return false; }
+    var ops: source::Op[>..] = []; source::export_ops(heap.code, ops);
+    let view = borrow(heap, ops, bindings, if heap.identity == 1 { 2 } else { 1 });
+    return validate(view, c);
 }
 // `live`: the heap's one job is running a built-in that only reads it (a
 // function stored into a cell, cells.goose encode_callable), so its rows
@@ -1506,7 +1572,9 @@ fn borrow(heap: const source::Heap&, bindings: const Binding[:], checkpoint: i64
 fn capture(heap: const source::Heap&, bindings: const Binding[:], c: Control&, checkpoint: i64 = 0, live: bool = false) -> Snapshot {
     let started = clock_ns(); defer { c.capture_ns += clock_ns() - started; }
     if heap.code.cold.len != 0 || heap.live_jobs != 0 && !(live && heap.live_jobs == 1) || heap.fault != source::Fault.None || !heap.code.valid { reject(c, Error.Boundary); return Snapshot {}; }
-    var s = borrow(heap, bindings, if heap.identity == 1 { 2 } else { 1 });
+    if !export_fits(heap, bindings, c, true) { return Snapshot {}; }
+    var ops: source::Op[>..] = []; source::export_ops(heap.code, ops);
+    var s = borrow(heap, ops, bindings, if heap.identity == 1 { 2 } else { 1 });
     if !validate(s, c) { return Snapshot {}; }
     // Snapshot identities and private arena identities share the coordinator's
     // non-reusing namespace. The authority itself is never in the image.
@@ -1528,7 +1596,7 @@ fn reset(code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&) -> b
     heap.buffer_data.clear(); heap.buffer_end = 0; heap.nodes.clear(); heap.values.clear(); heap.properties.clear(); heap.units.clear(); heap.latin1.clear(); heap.latin1_spare = 0; heap.strings.clear(); heap.constants.clear(); heap.source_bytes.clear(); heap.source_ranges.clear(); heap.locations.clear();
     source::clear_indexes(heap); heap.tokens.clear(); heap.released.clear(); heap.shapes.clear(); heap.accessors.clear(); heap.keys.clear(); heap.interned = 0; heap.image_written = false; heap.conts.clear();
     code.image.clear(); code.cold.clear();
-    code.source_bytes.clear(); code.functions.clear(); code.constants.clear(); code.children.clear(); code.ops.clear(); code.units.clear(); code.strings.clear(); code.ins.clear(); code.heights.clear(); code.decoded = 0;
+    code.source_bytes.clear(); code.functions.clear(); code.constants.clear(); code.children.clear(); code.units.clear(); code.strings.clear(); code.ins.clear(); code.depths.clear(); code.deep_depths.clear(); code.spans.clear(); code.span_meta.clear(); code.heights.clear(); code.decoded = 0;
     code.sites.clear(); code.site_sources.clear(); code.site_records.clear(); code.patterns.clear(); code.pattern_ops.clear();
     code.valid = false; code.error = tiny::LoadError.None; code.error_pc = -1;
     heap.identity = 0; heap.limits = source::Limits {}; heap.work = 0; heap.fault = source::Fault.None; heap.global = source::js_undefined(); heap.call_method = source::js_undefined(); heap.registry = source::js_null(); heap.random = 0;
@@ -1537,12 +1605,12 @@ fn reset(code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&) -> b
 }
 fn restore(s: const Snapshot&, code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&, identity: i64, c: Control&) -> bool {
     let started = clock_ns(); defer { c.restore_ns += clock_ns() - started; }
-    if !(heap.code .== code) || heap.identity != 0 || heap.live_jobs != 0 || heap.buffer_data.len != 0 || heap.nodes.len != 0 || heap.values.len != 0 || heap.properties.len != 0 || heap.units.len != 0 || heap.latin1.len != 0 || heap.strings.len != 0 || heap.constants.len != 0 || heap.source_bytes.len != 0 || heap.source_ranges.len != 0 || heap.locations.len != 0 || heap.shapes.len != 0 || heap.accessors.len != 0 || heap.keys.len != 0 || heap.conts.len != 0 || code.valid || code.source_bytes.len != 0 || code.functions.len != 0 || code.constants.len != 0 || code.children.len != 0 || code.ops.len != 0 || code.units.len != 0 || code.strings.len != 0 || code.sites.len != 0 || code.site_sources.len != 0 || code.site_records.len != 0 || code.patterns.len != 0 || code.pattern_ops.len != 0 || bindings.len != 0 { return reject(c, Error.Destination); }
+    if !(heap.code .== code) || heap.identity != 0 || heap.live_jobs != 0 || heap.buffer_data.len != 0 || heap.nodes.len != 0 || heap.values.len != 0 || heap.properties.len != 0 || heap.units.len != 0 || heap.latin1.len != 0 || heap.strings.len != 0 || heap.constants.len != 0 || heap.source_bytes.len != 0 || heap.source_ranges.len != 0 || heap.locations.len != 0 || heap.shapes.len != 0 || heap.accessors.len != 0 || heap.keys.len != 0 || heap.conts.len != 0 || code.valid || code.image.len != 0 || code.cold.len != 0 || code.source_bytes.len != 0 || code.functions.len != 0 || code.constants.len != 0 || code.children.len != 0 || code.ins.len != 0 || code.depths.len != 0 || code.deep_depths.len != 0 || code.decoded != 0 || code.heights.len != 0 || code.spans.len != 0 || code.span_meta.len != 0 || code.units.len != 0 || code.strings.len != 0 || code.sites.len != 0 || code.site_sources.len != 0 || code.site_records.len != 0 || code.patterns.len != 0 || code.pattern_ops.len != 0 || bindings.len != 0 { return reject(c, Error.Destination); }
     if identity <= 0 || identity > 2147483647 || identity == s.header.base || identity == s.header.checkpoint { return reject(c, Error.Identity); }
     if !validate(s, c) { return false; }
     // No initialization, producer, publication cache, claim or waiter code.
-    code.source_bytes.append(s.code_bytes); code.functions.append(s.functions); code.constants.append(s.code_constants); code.children.append(s.children); code.ops.append(s.ops); code.units.append(s.code_units); code.strings.append(s.code_strings);
-    code.sites.append(s.sites); code.site_sources.append(s.site_sources); code.site_records.append(s.site_records); code.patterns.append(s.patterns); code.pattern_ops.append(s.pattern_ops); source::decode(code); code.valid = true;
+    code.source_bytes.append(s.code_bytes); code.functions.append(s.functions); code.constants.append(s.code_constants); code.children.append(s.children); code.units.append(s.code_units); code.strings.append(s.code_strings);
+    code.sites.append(s.sites); code.site_sources.append(s.site_sources); code.site_records.append(s.site_records); code.patterns.append(s.patterns); code.pattern_ops.append(s.pattern_ops); source::append_validated_ops(code, 0, s.ops); code.valid = true;
     state(s.header, identity, heap);
     // The image install, not an allocation: rows are copied verbatim into
     // empty tables (links count from each table's start, so the
@@ -1571,9 +1639,12 @@ fn restore(s: const Snapshot&, code: source::Code&, heap: source::Heap&, binding
 fn truncate(twin: const Snapshot&, service: const i64[:], identity: i64, code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&) -> bool {
     if !(heap.code .== code) || heap.live_jobs != 0 || !code.valid || code.functions.len < twin.functions.len || heap.nodes.len < twin.nodes.len { return false; }
     code.source_bytes.resize(twin.code_bytes.len); code.functions.resize(twin.functions.len); code.constants.resize(twin.code_constants.len); code.children.resize(twin.children.len);
-    code.ops.resize(twin.ops.len); code.units.resize(twin.code_units.len); code.strings.resize(twin.code_strings.len);
+    code.units.resize(twin.code_units.len); code.strings.resize(twin.code_strings.len);
     code.sites.resize(twin.sites.len); code.site_sources.resize(twin.site_sources.len); code.site_records.resize(twin.site_records.len); code.patterns.resize(twin.patterns.len); code.pattern_ops.resize(twin.pattern_ops.len);
-    code.ins.resize(twin.ops.len); code.heights.resize(twin.functions.len); code.decoded = twin.functions.len;
+    source::truncate_pcs(code, twin.ops.len);
+    if code.span_meta.len > twin.functions.len { code.spans.resize(code.span_meta[twin.functions.len].offset); }
+    code.span_meta.resize(twin.functions.len);
+    code.heights.resize(twin.functions.len); code.decoded = twin.functions.len;
     heap.nodes.resize(twin.nodes.len); heap.values.resize(twin.values.len); heap.properties.resize(twin.properties.len);
     heap.buffer_data.resize(twin.buffer_data.len); heap.units.resize(twin.units.len); heap.latin1.resize(twin.latin1.len); heap.latin1_spare = 0; heap.strings.resize(twin.strings.len); heap.constants.resize(twin.constants.len);
     heap.source_bytes.resize(twin.bytes.len); heap.source_ranges.resize(twin.sources.len); heap.locations.resize(twin.locations.len);
@@ -1610,7 +1681,7 @@ fn pristine(twin: const Snapshot&, identity: i64, code: const source::Code&, hea
     let h = twin.header;
     if heap.identity != identity || !same_bits(heap.limits, h.limits) || heap.work != h.work || !source::same_bits(heap.global, h.global) || !source::same_bits(heap.call_method, h.call_method) || !source::same_bits(heap.registry, h.registry) || heap.random != h.random || heap.fault != source::Fault.None || heap.live_jobs != 0 { return false; }
     if heap.boot_count != h.boot || heap.initializer_count != h.initializers || heap.producer_count != h.producers || heap.property_rows != h.property_rows || code.decoded != twin.functions.len || code.heights.len != twin.functions.len || code.ins.len != twin.ops.len { return false; }
-    return same_rows(code.source_bytes, twin.code_bytes) && same_rows(code.functions, twin.functions) && same_rows(code.constants, twin.code_constants) && same_rows(code.children, twin.children) && same_rows(code.ops, twin.ops) && same_rows(code.units, twin.code_units) && same_rows(code.strings, twin.code_strings)
+    return same_rows(code.source_bytes, twin.code_bytes) && same_rows(code.functions, twin.functions) && same_rows(code.constants, twin.code_constants) && same_rows(code.children, twin.children) && source::ops_match(code, twin.ops, twin.functions.len) && same_rows(code.units, twin.code_units) && same_rows(code.strings, twin.code_strings)
         && same_rows(code.sites, twin.sites) && same_rows(code.site_sources, twin.site_sources) && same_rows(code.site_records, twin.site_records) && same_rows(code.patterns, twin.patterns) && same_rows(code.pattern_ops, twin.pattern_ops)
         && heap.buffer_end == h.buffer_end && same_rows(heap.buffer_data, twin.buffer_data) && same_rows(heap.nodes, twin.nodes) && same_rows(heap.values, twin.values) && same_rows(heap.properties, twin.properties) && same_rows(heap.units, twin.units) && same_rows(heap.latin1, twin.latin1) && same_rows(heap.strings, twin.strings) && same_rows(heap.constants, twin.constants)
         && same_rows(heap.source_bytes, twin.bytes) && same_rows(heap.source_ranges, twin.sources) && same_rows(heap.locations, twin.locations) && same_rows(bindings, twin.bindings)
@@ -1645,13 +1716,13 @@ fn over_image(s: const Snapshot&, twin: const Snapshot&, service: const i64[:]) 
 fn extend(s: const Snapshot&, twin: const Snapshot&, service: const i64[:], code: source::Code&, heap: source::Heap&, bindings: Binding[>..]&, identity: i64, c: Control&) -> bool {
     let started = clock_ns(); defer { c.restore_ns += clock_ns() - started; }
     if !(heap.code .== code) || heap.live_jobs != 0 || heap.latin1_spare != 0 { return reject(c, Error.Destination); }
-    let current = borrow(heap, bindings, 1); if ends(current) != twin.header.ends { return reject(c, Error.Destination); }
+    if heap_ends(heap, bindings) != twin.header.ends { return reject(c, Error.Destination); }
     if identity <= 0 || identity > 2147483647 || identity == s.header.base || identity == s.header.checkpoint { return reject(c, Error.Identity); }
     if !validate(s, c) { return false; }
     let a = ends(s); let b = twin.header.ends; for n, i in b { if a[i] < n { return reject(c, Error.Destination); } }
     code.source_bytes.append(s.code_bytes[twin.code_bytes.len..]); code.functions.append(s.functions[twin.functions.len..]); code.constants.append(s.code_constants[twin.code_constants.len..]); code.children.append(s.children[twin.children.len..]);
-    code.ops.append(s.ops[twin.ops.len..]); code.units.append(s.code_units[twin.code_units.len..]); code.strings.append(s.code_strings[twin.code_strings.len..]);
-    code.sites.append(s.sites[twin.sites.len..]); code.site_sources.append(s.site_sources[twin.site_sources.len..]); code.site_records.append(s.site_records[twin.site_records.len..]); code.patterns.append(s.patterns[twin.patterns.len..]); code.pattern_ops.append(s.pattern_ops[twin.pattern_ops.len..]); source::decode(code);
+    code.units.append(s.code_units[twin.code_units.len..]); code.strings.append(s.code_strings[twin.code_strings.len..]);
+    code.sites.append(s.sites[twin.sites.len..]); code.site_sources.append(s.site_sources[twin.site_sources.len..]); code.site_records.append(s.site_records[twin.site_records.len..]); code.patterns.append(s.patterns[twin.patterns.len..]); code.pattern_ops.append(s.pattern_ops[twin.pattern_ops.len..]); source::append_validated_ops(code, twin.functions.len, s.ops[twin.ops.len..]);
     state(s.header, identity, heap);
     heap.nodes.append(s.nodes[twin.nodes.len..]); heap.values.append(s.values[twin.values.len..]); heap.properties.append(s.properties[twin.properties.len..]);
     heap.buffer_data.append(s.buffer_data[twin.buffer_data.len..]); heap.units.append(s.units[twin.units.len..]); heap.latin1.append(s.latin1[twin.latin1.len..]); heap.strings.append(s.strings[twin.strings.len..]); heap.constants.append(s.constants[twin.constants.len..]);
@@ -1748,10 +1819,9 @@ fn install_definition(d: const Delta&, base: const Snapshot&, code: source::Code
     let a .= d.above;
     if !(heap.code .== code) || heap.live_jobs != 0 || heap.latin1_spare != 0 || d.image != base.header.checkpoint { return reject(c, Error.Destination); }
     if identity <= 0 || identity > 2147483647 || identity == a.header.checkpoint || identity == a.header.base { return reject(c, Error.Identity); }
-    let current = borrow(heap, bindings, 1);
-    if ends(current) != base.header.ends || !code.valid { return reject(c, Error.Destination); }
+    if heap_ends(heap, bindings) != base.header.ends || !code.valid { return reject(c, Error.Destination); }
     code.source_bytes.append(a.code_bytes); code.functions.append(a.functions); code.constants.append(a.code_constants); code.children.append(a.children);
-    code.ops.append(a.ops); code.units.append(a.code_units); code.strings.append(a.code_strings);
+    code.units.append(a.code_units); code.strings.append(a.code_strings);
     code.sites.append(a.sites); code.site_sources.append(a.site_sources); code.site_records.append(a.site_records);
     code.patterns.append(a.patterns); code.pattern_ops.append(a.pattern_ops);
     if !patch_rows(heap.nodes, a.nodes, d.node_rows, d.nodes) || !patch_rows(heap.values, a.values, d.value_rows, d.values)
@@ -1761,9 +1831,9 @@ fn install_definition(d: const Delta&, base: const Snapshot&, code: source::Code
     heap.source_bytes.append(a.bytes); heap.source_ranges.append(a.sources); heap.locations.append(a.locations); heap.accessors.append(a.accessors); heap.conts.append(a.conts);
     heap.image_written = true; heap.interned = interned(heap);
     bindings.clear(); bindings.append(a.bindings);
-    let installed = borrow(heap, bindings, 1);
-    if ends(installed) != a.header.ends { return reject(c, Error.Length); }
-    source::decode(code); state(a.header, identity, heap); heap.image = source::tops(heap);
+    source::append_validated_ops(code, base.functions.len, a.ops);
+    if heap_ends(heap, bindings) != a.header.ends { return reject(c, Error.Length); }
+    state(a.header, identity, heap); heap.image = source::tops(heap);
     c.copied_bytes += payload_bytes(a) + bytes_of(d.nodes).len + bytes_of(d.values).len + bytes_of(d.properties).len + bytes_of(d.shapes).len + bytes_of(d.keys).len;
     return true;
 }

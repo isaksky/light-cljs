@@ -56,7 +56,7 @@ thread_fn worker(s: snapshot::Snapshot, request: Request) {
             }
             report.nodes = heap.nodes.len; report.work = heap.work;
             report.boot = heap.boot_count; report.initializers = heap.initializer_count; report.producers = heap.producer_count;
-            let v = snapshot::borrow(heap, bindings, 1); report.heap_bytes = snapshot::payload_bytes(v);
+            report.heap_bytes = snapshot::heap_payload_bytes(heap, bindings);
             assert(report.heap_bytes <= charge(s));
         }
     }

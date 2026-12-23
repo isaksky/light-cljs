@@ -240,6 +240,11 @@ fn record_loop(t: NumericTrace&, r: Recorder&, job: const Job&, lb: i64, f: cons
                 if reg < 0 { return false; }
                 r.stack.push(reg);
             },
+            ConstTest c => {
+                let reg = loop_value(t, r, h, h.constants[f.constants + c.k]);
+                if reg < 0 { return false; }
+                r.stack.push(reg);
+            },
             Load l => {
                 if l.slot >= f.locals { return false; }
                 if r.slots[l.slot] < 0 {
@@ -255,7 +260,7 @@ fn record_loop(t: NumericTrace&, r: Recorder&, job: const Job&, lb: i64, f: cons
                 if s.slot >= f.locals || r.stack.len == 0 { return false; }
                 r.slots[s.slot] = r.stack.pop();
             },
-            Dup => { if r.stack.len == 0 { return false; } let v = r.stack[r.stack.len - 1]; r.stack.push(v); },
+            Dup, DupAnd, DupOr, DupPresent, DupNullish => { if r.stack.len == 0 { return false; } let v = r.stack[r.stack.len - 1]; r.stack.push(v); },
             Pop => { if r.stack.len == 0 { return false; } r.stack.pop(); },
             Numeric2 => {
                 if r.stack.len < 2 || r.types[r.stack[r.stack.len - 1]].kind != LoopType.Number || r.types[r.stack[r.stack.len - 2]].kind != LoopType.Number { return false; }

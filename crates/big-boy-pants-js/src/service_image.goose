@@ -71,7 +71,7 @@ fn indexed_bodies(c: source::Code&, total: i64) -> bool {
         start += f.count;
         if (site >= c.sites.len || c.sites[site].op >= start) &&
             (pattern >= c.patterns.len || c.patterns[pattern].op >= start) { continue; }
-        let base = c.ops.len;
+        let base = c.ins.len;
         while site < c.sites.len && c.sites[site].op < start {
             c.sites[site].op = (base + (c.sites[site].op - f.start)) as u32; site += 1;
         }
@@ -82,7 +82,7 @@ fn indexed_bodies(c: source::Code&, total: i64) -> bool {
     }
     while pattern < c.patterns.len {
         if c.patterns[pattern].op != total || c.patterns[pattern].literal { return false; }
-        c.patterns[pattern].op = c.ops.len as u32;
+        c.patterns[pattern].op = c.ins.len as u32;
         pattern += 1;
     }
     return start == total && site == c.sites.len;
@@ -144,6 +144,7 @@ fn install(image: const u8[:], code: source::Code&, heap: source::Heap&, roots: 
     if !read(image, at, n[2], code.constants) { return false; }
     if !read(image, at, n[3], code.children) { return false; }
     if !read(image, at, n[1], code.cold) { return false; }
+    code.span_meta.resize(code.functions.len, source::SpanMeta {});
     let size, ok = binary::read_u32le(image, at);
     if !ok || size > image.len - at - 4 || image.len > 4294967295 { return false; }
     at += 4;

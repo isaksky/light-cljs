@@ -18,7 +18,7 @@ fn same(a: source::Node, b: source::Node) -> bool {
         && same(a.value, b.value) && same(a.namespace_value, b.namespace_value) && same(a.metadata(), b.metadata())
         && a.shape == b.shape && same(a.proto(), b.proto());
 }
-fn code_prefix(p: const Publication&, bytes: const u8[:], functions: const source::Function[:], constants: const source::Value[:], children: const u32[:], ops: const source::Op[:], units: const u16[:], strings: const source::Str[:], sites: const source::Site[:], site_sources: const source::SiteSource[:], site_records: const u8[:], patterns: const program::Pattern[:], pattern_ops: const program::PatternOp[:], c: snapshot::Control&) -> bool {
+fn code_prefix_head(p: const Publication&, bytes: const u8[:], functions: const source::Function[:], constants: const source::Value[:], children: const u32[:], ops_len: i64, units: const u16[:], strings: const source::Str[:], sites: const source::Site[:], site_sources: const source::SiteSource[:], site_records: const u8[:], patterns: const program::Pattern[:], pattern_ops: const program::PatternOp[:], c: snapshot::Control&) -> bool {
     let s .= p.image; let e = p.base.ends;
     // Regular expressions (light-cljs-932): the base's are shared; a suffix
     // program belongs to suffix code, with suffix op rows and units.
@@ -33,11 +33,11 @@ fn code_prefix(p: const Publication&, bytes: const u8[:], functions: const sourc
     if bytes_of(s.sites[..e[21]]) != bytes_of(sites[..e[21]]) || bytes_of(s.site_sources[..e[22]]) != bytes_of(site_sources[..e[22]]) || s.site_records[..e[23]] != site_records[..e[23]] { return fail(c, snapshot::Error.Code); }
     for x in s.sites[e[21]..] { if !snapshot::poll(c) { return false; } if x.op < e[4] || x.sources < e[22] || x.record < e[23] { return fail(c, snapshot::Error.Code); } }
     let lengths:     i64[6] = [s.code_bytes.len, s.functions.len, s.code_constants.len, s.children.len, s.ops.len, s.code_units.len];
-    let destination: i64[6] = [bytes.len, functions.len, constants.len, children.len, ops.len, units.len];
+    let destination: i64[6] = [bytes.len, functions.len, constants.len, children.len, ops_len, units.len];
     for i in 6 { if !snapshot::range(0, e[i], lengths[i]) || !snapshot::range(0, e[i], destination[i]) { return fail(c, snapshot::Error.Code); } }
     if !snapshot::range(0, e[14], s.code_strings.len) || !snapshot::range(0, e[14], strings.len) || bytes_of(s.code_strings[..e[14]]) != bytes_of(strings[..e[14]]) { return fail(c, snapshot::Error.Code); }
     if !snapshot::poll(c, e[0] + e[1] + e[2] + e[3] + e[4] + e[5]) { return false; }
-    if s.code_bytes[..e[0]] != bytes[..e[0]] || bytes_of(s.functions[..e[1]]) != bytes_of(functions[..e[1]]) || source::plain_rows(s.code_constants[..e[2]]) != source::plain_rows(constants[..e[2]]) || s.children[..e[3]] != children[..e[3]] || bytes_of(s.ops[..e[4]]) != bytes_of(ops[..e[4]]) || s.code_units[..e[5]] != units[..e[5]] { return fail(c, snapshot::Error.Code); }
+    if s.code_bytes[..e[0]] != bytes[..e[0]] || bytes_of(s.functions[..e[1]]) != bytes_of(functions[..e[1]]) || source::plain_rows(s.code_constants[..e[2]]) != source::plain_rows(constants[..e[2]]) || s.children[..e[3]] != children[..e[3]] || s.code_units[..e[5]] != units[..e[5]] { return fail(c, snapshot::Error.Code); }
     // Suffix owners are independently appendable; cross-owner ranges would
     // otherwise change meaning when the consumer already has macro/helper code.
     for f in s.functions[e[1]..] { if !snapshot::poll(c) { return false; } if f.start < e[4] || f.constants < e[2] || f.children < e[3] || f.name_len > 0 && f.name_start < e[5] || f.has_text && f.text_start < e[0] { return fail(c, snapshot::Error.Code); } }
@@ -50,9 +50,15 @@ fn code_prefix(p: const Publication&, bytes: const u8[:], functions: const sourc
 // code, or the frozen base snapshot itself (encode), so a producer's
 // self-check builds no second heap (light-cljs-794).
 fn code_matches(p: const Publication&, heap: const source::Heap&, c: snapshot::Control&) -> bool {
-    let code .= heap.code; return code_prefix(p, code.source_bytes, code.functions, code.constants, code.children, code.ops, code.units, code.strings, code.sites, code.site_sources, code.site_records, code.patterns, code.pattern_ops, c);
+    let code .= heap.code; let e = p.base.ends;
+    if !code_prefix_head(p, code.source_bytes, code.functions, code.constants, code.children, code.ins.len, code.units, code.strings, code.sites, code.site_sources, code.site_records, code.patterns, code.pattern_ops, c) { return false; }
+    return if source::ops_match(code, p.image.ops[..e[4]], e[1]) { true } else { fail(c, snapshot::Error.Code) };
 }
-fn code_matches(p: const Publication&, s: const snapshot::Snapshot&, c: snapshot::Control&) -> bool { return code_prefix(p, s.code_bytes, s.functions, s.code_constants, s.children, s.ops, s.code_units, s.code_strings, s.sites, s.site_sources, s.site_records, s.patterns, s.pattern_ops, c); }
+fn code_matches(p: const Publication&, s: const snapshot::Snapshot&, c: snapshot::Control&) -> bool {
+    let e = p.base.ends;
+    if !code_prefix_head(p, s.code_bytes, s.functions, s.code_constants, s.children, s.ops.len, s.code_units, s.code_strings, s.sites, s.site_sources, s.site_records, s.patterns, s.pattern_ops, c) { return false; }
+    return if bytes_of(p.image.ops[..e[4]]) == bytes_of(s.ops[..e[4]]) { true } else { fail(c, snapshot::Error.Code) };
+}
 fn base_node<H>(p: const Publication&, heap: const H&, id: i64, c: snapshot::Control&) -> bool {
     let s .= p.image; let n = s.nodes[id];
     if id >= heap.nodes.len || !same(n, heap.nodes[id]) { return fail(c, snapshot::Error.Link); }
@@ -178,8 +184,7 @@ fn encode(heap: const source::Heap&, base: const snapshot::Snapshot&, root: sour
 // places of the publication's objects, light-cljs-808).
 fn encode(heap: const source::Heap&, base: const snapshot::Snapshot&, root: source::Value, out: u8[>..]&, c: snapshot::Control&, checkpoint: i64, installed: i64[>..]&) -> bool {
     let bindings = [snapshot::Binding { id: 0, generation: 1, value: root }];
-    let view = snapshot::borrow(heap, bindings, checkpoint);
-    if 5 * snapshot::footprint(view) + 2 * snapshot::footprint(base) > c.bytes { return fail(c, snapshot::Error.Bytes); }
+    if 5 * snapshot::heap_footprint(heap, bindings) + 2 * snapshot::footprint(base) > c.bytes { return fail(c, snapshot::Error.Bytes); }
     let image = snapshot::capture(heap, [snapshot::Binding { id: 0, generation: 1, value: root }], c, checkpoint);
     if c.error != snapshot::Error.None { return false; }
     let p = Publication { base: base.header, image: copy(image) };
@@ -201,8 +206,7 @@ fn encode(heap: const source::Heap&, base: const snapshot::Snapshot&, root: sour
 // order, the root first.
 fn encode_cell(heap: const source::Heap&, base: snapshot::Header, root: source::Value, out: u8[>..]&, c: snapshot::Control&, installed: i64[>..]&) -> bool {
     let bindings = [snapshot::Binding { id: 0, generation: 1, value: root }];
-    let view = snapshot::borrow(heap, bindings, 1);
-    if 5 * snapshot::footprint(view) > c.bytes { return fail(c, snapshot::Error.Bytes); }
+    if 5 * snapshot::heap_footprint(heap, bindings) > c.bytes { return fail(c, snapshot::Error.Bytes); }
     let image = snapshot::capture(heap, bindings, c, if heap.identity == 1 { 2 } else { 1 }, true);
     if c.error != snapshot::Error.None { return false; }
     var p = Publication { base: base, image: copy(image) };
@@ -239,7 +243,7 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
     var ids: i64[>..] = []; var slots: i64[>..] = [];
     if !graph(p, expected, heap, ids, slots, c) { return source::js_undefined(); }
     let s .= p.image; let e = expected.ends;
-    let delta:   i64[6] = [code.source_bytes.len - e[0], code.functions.len - e[1], code.constants.len - e[2], code.children.len - e[3], code.ops.len - e[4], code.units.len - e[5]];
+    let delta:   i64[6] = [code.source_bytes.len - e[0], code.functions.len - e[1], code.constants.len - e[2], code.children.len - e[3], code.ins.len - e[4], code.units.len - e[5]];
     let lengths: i64[6] = [s.code_bytes.len, s.functions.len, s.code_constants.len, s.children.len, s.ops.len, s.code_units.len];
     for i in 6 { if lengths[i] + delta[i] > 8388608 { fail(c, snapshot::Error.Bytes); return source::js_undefined(); } }
     // The merged direct-eval site tables stay within a snapshot's lengths too.
@@ -247,13 +251,13 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
     var count: i64 = 0; for id in slots { if snapshot::has_values(s.nodes[id].kind) { count += s.nodes[id].count; } }
     if !source::nodes_fit(heap, slots.len) || !source::values_fit(heap, count) || !source::units_fit(heap, s.units.len + s.latin1.len) || s.strings.len > heap.limits.units - (heap.strings.len - heap.image.strings) || s.code_constants.len - e[2] > heap.limits.values - heap.constants.len || s.bytes.len > 8388608 - heap.source_bytes.len || s.sources.len > 1048576 - heap.source_ranges.len || s.locations.len > 8388608 - heap.locations.len || s.functions.len + delta[1] > 65536 || s.code_bytes.len + delta[0] > 8388608 { fail(c, snapshot::Error.Bytes); return source::js_undefined(); }
     // Cover existing destination + full decoded image + staging/mapping work.
-    let empty: snapshot::Binding[] = []; let view = snapshot::borrow(heap, empty, expected.checkpoint);
-    let cost = snapshot::footprint(view) + 2 * snapshot::footprint(s) + bytes_of(ids).len + bytes_of(slots).len;
+    let empty: snapshot::Binding[] = [];
+    let cost = snapshot::heap_footprint(heap, empty) + 2 * snapshot::footprint(s) + bytes_of(ids).len + bytes_of(slots).len;
     if cost > c.bytes || !snapshot::poll(c, snapshot::payload_bytes(s) + count + slots.len) { fail(c, snapshot::Error.Bytes); return source::js_undefined(); }
     let sources = heap.source_ranges.len; let locations = heap.locations.len;
+    let fn_from = code.functions.len;
     // Commit only after complete code/graph/context validation and all budgets.
     for f in s.functions[e[1]..] { var n = f; n.start += delta[4] as u32; n.constants += delta[2] as u32; n.children += delta[3] as u32; n.name_start += delta[5] as u32; if n.has_text { n.text_start += delta[0] as u32; n.text_end += delta[0] as u32; } code.functions.push(n); }
-    for op in s.ops[e[4]..] { var n = op; n.start += delta[0] as u32; n.end += delta[0] as u32; if source::branches(n.code) { n.arg += delta[4] as u32; } code.ops.push(n); }
     let code_strings = code.strings.len - e[14];
     for r in s.code_strings[e[14]..] { code.strings.push(source::Str { start: r.start + delta[5] as u32, len: r.len }); }
     for v in s.code_constants[e[2]..] { code.constants.push(source::shift_text(v, code_strings)); }
@@ -264,7 +268,7 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
     let pattern_ops = code.pattern_ops.len - e[25]; let patterns = code.patterns.len - e[24];
     for x in s.patterns[e[24]..] { var n = x; n.op += delta[4] as u32; n.start += pattern_ops as u32; n.units += delta[5] as u32; code.patterns.push(n); }
     code.pattern_ops.append(s.pattern_ops[e[25]..]);
-    code.units.append(s.code_units[e[5]..]); code.source_bytes.append(s.code_bytes[e[0]..]); source::decode(code);
+    code.units.append(s.code_units[e[5]..]); code.source_bytes.append(s.code_bytes[e[0]..]); source::append_validated_ops(code, fn_from, s.ops[e[4]..], delta[0], delta[4]);
     // Constants carry heap strings, not offsets into the separate Code owner.
     // The base prefix of strings is shared (checked in graph); the rest follow.
     let strings = heap.strings.len - expected.ends[15];
