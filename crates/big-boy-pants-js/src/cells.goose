@@ -214,7 +214,7 @@ fn form_unshareable(heap: Heap&, roots: const Value[:], atoms: i64[>..]&, functi
         else if n.kind == node_kind::LazySeq { return "an unrealized lazy sequence"; }
         // A struct type or struct (light-cljs-920) goes by the callable
         // transport, which carries any immutable row.
-        else if n.kind == node_kind::Struct && !n.immutable { return "a deftype instance with mutable fields"; }
+        else if n.kind == node_kind::Struct && !n.immutable() { return "a deftype instance with mutable fields"; }
         else if n.kind == node_kind::StructType || n.kind == node_kind::Struct { functions = true; return ""; }
         // A shareable regex value (light-cljs-935) too, which carries its
         // program, code rows a form graph has no place for.
@@ -241,7 +241,7 @@ fn callable_unshareable(heap: Heap&, roots: const Value[:], atoms: i64[>..]&, cl
         if !v.is_object() || marks[v.id()] { continue; }
         marks[v.id()] = true; let n = node(heap, v.id());
         if !charge(heap) { return "a value past the work limit"; }
-        if n.kind == node_kind::Binding && (!n.immutable || !n.initialized) || n.kind == node_kind::MappedBinding { return "a function that captures a variable it may assign"; }
+        if n.kind == node_kind::Binding && (!n.immutable() || !n.initialized()) || n.kind == node_kind::MappedBinding { return "a function that captures a variable it may assign"; }
         if v.id() < floor { if n.kind == node_kind::Array { return "a mutable JavaScript object"; } continue; }
         if n.kind == node_kind::LazySeq { return "an unrealized lazy sequence"; }
         if n.kind == node_kind::BoundFunction { return "a bound function (a function with properties, a mutable JavaScript object)"; }
@@ -249,7 +249,7 @@ fn callable_unshareable(heap: Heap&, roots: const Value[:], atoms: i64[>..]&, cl
         if n.kind == node_kind::Reduced { return "a reduced marker"; }
         // A struct type and an immutable struct (light-cljs-920) are
         // shareable; a Mutable type's struct and an initializer slot are not.
-        if n.kind == node_kind::Struct && !n.immutable { return "a deftype instance with mutable fields"; }
+        if n.kind == node_kind::Struct && !n.immutable() { return "a deftype instance with mutable fields"; }
         if n.kind == node_kind::InitializerSlot { return "a compiler initializer slot"; }
         // A shareable regex value (light-cljs-935) goes with its program;
         // its prototype and shape are the realm's.
@@ -259,7 +259,7 @@ fn callable_unshareable(heap: Heap&, roots: const Value[:], atoms: i64[>..]&, cl
         if n.kind == node_kind::Atom || n.kind == node_kind::Delay { atoms.push(v.id()); }
         if n.kind == node_kind::Closure { closures.push(v.id()); }
         work.push(n.value); work.push(n.namespace_value); work.push(n.metadata());
-        if snapshot::has_values(n.kind) { for i in n.count { work.push(slot(heap, n.start + i)); } }
+        if snapshot::has_values(n) { for i in n.count { work.push(slot(heap, n.start + i)); } }
     }
     return "";
 }
@@ -625,10 +625,11 @@ fn publish_cells(heap: Heap&, root: Value, floor: i64, thunks: bool&, initial: I
         // program (light-cljs-935), go by the callable transport only.
         if n.kind == node_kind::StructType || n.kind == node_kind::Struct || shared_regexp_node(n) { thunks = true; }
         var edges: Value[>..] = [n.value, n.namespace_value, n.metadata(), n.proto()];
-        if snapshot::has_values(n.kind) { for i in n.count { edges.push(slot(heap, n.start + i)); } }
+        if snapshot::has_values(n) { for i in n.count { edges.push(slot(heap, n.start + i)); } }
         if snapshot::shaped(n) {
+            if n.kind == node_kind::Object { for i in 2..min(inline_slots(n), n.key_count()) { edges.push(inline_field(n, i)); } }
             for row in n.keys..(n.keys + overflow(n)) { edges.push(slot(heap, row)); }
-        } else if snapshot::record_run(n) { for p in n.keys..(n.keys + n.key_count) { edges.push(property_row(heap, p).value); } }
+        } else if snapshot::record_run(n) { for p in n.keys..(n.keys + n.key_count()) { edges.push(property_row(heap, p).value); } }
         var accessors: Value[>..] = [];
         for e in edges { if e.is_accessor() { let p = pair(heap, e); accessors.push(p.get); accessors.push(p.set); } }
         edges.append(accessors);

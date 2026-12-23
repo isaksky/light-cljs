@@ -122,7 +122,7 @@ fn search_visit(job: Job&, at: i64, b: Builtin) {
         // The step charged the first index's work unit (native_step).
         if visited > 0 && !charge(heap) { return; }
         visited += 1;
-        if node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized {
+        if node(heap, o.id()).kind == node_kind::Array && !node(heap, o.id()).initialized() {
             let v, found = own_element(heap, o, k);
             if found { if search_element(job, at, b, v) { return; } continue; }
         }

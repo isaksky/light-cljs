@@ -58,11 +58,11 @@ struct TemplateSite { op: u32, object: u32 }
 // nothing, and a built-in that writes into one (CreateDataPropertyOrThrow,
 // a length update) throws TypeError. dense() keeps them off the element
 // fast paths.
-checkfree fn frozen(heap: const Heap&, o: i64) -> bool { let n .= node(heap, o); return n.kind == node_kind::Array && n.non_extensible && frozen_array(heap, o); }
+checkfree fn frozen(heap: const Heap&, o: i64) -> bool { let n .= node(heap, o); return n.kind == node_kind::Array && n.non_extensible() && frozen_array(heap, o); }
 // Freeze new template array o, whose named properties are already neither
 // writable nor configurable.
 fn freeze_template(heap: Heap&, o: i64) {
-    node_mut(heap, o).function = node(heap, o).function | array_flag::Sealed | array_flag::Frozen | array_flag::ReadOnlyLength; node_mut(heap, o).non_extensible = true;
+    node_mut(heap, o).function = node(heap, o).function | array_flag::Sealed | array_flag::Frozen | array_flag::ReadOnlyLength; node_mut(heap, o).set_flag(node_flag::NonExtensible, true);
 }
 
 // Run TemplateObject with `count` quasis for the instruction at row `at`
@@ -91,12 +91,12 @@ fn template_object(job: Job&, at: i64, count: i64) {
     if !charge(heap, 2 * count) { return; }
     let raw_start = add_values(heap, raw);
     if raw_start < 0 { return; }
-    let raw_array = allocate(heap, Node { kind: node_kind::Array, start: raw_start as u32, count: count as u32, length: count as u32 });
+    let raw_array = allocate(heap, Node { kind: node_kind::Array, length: count as u32, start: raw_start as u32, count: count as u32 });
     if !raw_array.is_object() { return; }
     freeze_template(heap, raw_array.id());
     let cooked_start = add_values(heap, cooked);
     if cooked_start < 0 { return; }
-    let template = allocate(heap, Node { kind: node_kind::Array, start: cooked_start as u32, count: count as u32, length: count as u32 });
+    let template = allocate(heap, Node { kind: node_kind::Array, length: count as u32, start: cooked_start as u32, count: count as u32 });
     if !template.is_object() { return; }
     let k = key_named(heap, "raw");
     if heap.fault != Fault.None || !add_own(heap, template.id(), k, raw_array, 0) { if heap.fault == Fault.None { memory(heap); } return; }

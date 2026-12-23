@@ -243,7 +243,7 @@ fn start_sum_precise(job: Job&, items: Value, base: i64) {
     let start = add_values(heap, [], sum_layout::Size, number(0));
     if start < 0 { if heap.fault == Fault.None { memory(heap); } return; }
     let count = sum_layout::Size;
-    let sum = allocate(heap, Node { kind: node_kind::Array, start: start as u32, count: count as u32, length: count as u32 });
+    let sum = allocate(heap, Node { kind: node_kind::Array, length: count as u32, start: start as u32, count: count as u32 });
     if heap.fault != Fault.None { return; }
     job.operands.resize(base);
     job.frames.push(Frame { function: -1, pc: sum_pc::Iterable, local_base: job.locals.len, operand_base: base, callee: js_undefined(), receiver: js_undefined(), output: sum, native: Native.SumPrecise });

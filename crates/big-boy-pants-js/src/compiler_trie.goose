@@ -26,15 +26,15 @@ fn map_cell_keys(h: Heap&, t: Value) -> MapCellKeys {
     let example = binding(h, t, "hashMapExample");
     if !witness.is_object() || !example.is_object() { return MapCellKeys {}; }
     let row .= node(h, example.id());
-    if row.kind != node_kind::Object || row.key_count != 4 || row.initialized || row.shape == 0 { return MapCellKeys {}; }
-    let shape = row.shape;
+    if row.kind != node_kind::Object || row.key_count() != 4 || row.initialized() || row.shape_id() == 0 { return MapCellKeys {}; }
+    let shape = row.shape_id();
     let nil_key = key_named(h, "nil$LKEY");
     for key, i in [k.count, k.vectors.root, nil_key, k.trie.literal] {
         let p = find_own(h, example.id(), key);
         if !p.found || p.index != i || p.attrs != attrs_data() || p.value.is_accessor() { return MapCellKeys {}; }
     }
     let storage = private_row(h, witness);
-    let identity = if storage >= 0 && node(h, storage).key_count == 1 { dict_at(h, storage, 0).key } else { node(h, witness.id()).metadata() };
+    let identity = if storage >= 0 && node(h, storage).key_count() == 1 { dict_at(h, storage, 0).key } else { node(h, witness.id()).metadata() };
     return MapCellKeys {
         ctor:     binding(h, t, "HashMapCell"), proto: prototype(h, example.id()),
         brand:    binding(h, t, "hashMapBrand"), parent: binding(h, t, "hashBrandParent"), instance: binding(h, t, "hashBrandProto"),
@@ -48,16 +48,13 @@ fn can_make_hash_cell(job: Job&, proto: Value) -> bool {
         job.frames.len + 10 < h.limits.frames && job.locals.len + job.operands.len + 256 < h.limits.stack &&
         prototype(h, m.brand.id()) == m.parent && data_slot(h, m.brand, k.prototype_name) == m.instance &&
         chunk_prototype(h, m.ctor, proto, [k.count, k.vectors.root, m.nil_key, k.trie.literal]) &&
-        can_stamp(h) && nodes_fit(h, 2) && values_fit(h, 2) &&
+        can_stamp(h) && nodes_fit(h, 2) &&
         h.properties.len - h.image.properties + 4 <= h.limits.properties && h.fault == Fault.None;
 }
 
 fn new_hash_cell(h: Heap&, args: const Value[:]) -> Value {
     let k .= h.intrinsic_keys; let m .= k.map_cell;
-    let start = add_values(h, [arg(args, 2), arg(args, 3)]);
-    if start < 0 { return js_undefined(); }
-    let v = allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 4, key_capacity: 2,
-         value: arg(args, 0), namespace_value: arg(args, 1), meta_link: compact_link(m.identity), shape: m.shape, parent_link: compact_link(m.proto) });
+    let v = shaped_object(h, m.shape, [arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3)], compact_link(m.proto), compact_link(m.identity));
     if !v.is_object() { return js_undefined(); }
     let storage = private_storage(h, v);
     if storage < 0 || !dict_append(h, storage, Property { key: k.brand_id, value: js_undefined(), attrs: attr_writable() }) { return js_undefined(); }
@@ -90,12 +87,12 @@ fn trie_layout(h: Heap&) -> u32 {
     let k .= h.intrinsic_keys; let t .= k.trie;
     if !t.example.is_object() { return 0; }
     let n .= node(h, t.example.id());
-    if n.kind != node_kind::Object || n.key_count != 5 || n.initialized || n.shape == 0 { return 0; }
+    if n.kind != node_kind::Object || n.key_count() != 5 || n.initialized() || n.shape_id() == 0 { return 0; }
     for key, i in [k.hashing.entry_kind, k.slots, t.edit, t.capacity, t.count] {
         let p = find_own(h, t.example.id(), key);
         if !p.found || p.index != i || p.attrs != attrs_data() || p.value.is_accessor() { return 0; }
     }
-    return n.shape;
+    return n.shape_id();
 }
 
 struct TrieLevel {
@@ -140,9 +137,7 @@ fn copied_level(h: Heap&, p: const TrieLevel&, shape: u32, edit: Value, item: Va
     items[p.index] = item;
     let slots = new_array(h, items[0..n]);
     if h.fault != Fault.None { return js_undefined(); }
-    let start = add_values(h, [edit, p.capacity, p.count]);
-    if start < 0 { return js_undefined(); }
-    return allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 5, key_capacity: 3, value: p.kind, namespace_value: slots, shape: shape });
+    return shaped_object(h, shape, [p.kind, slots, edit, p.capacity, p.count]);
 }
 
 // The plain Array#slice in hashNodeAssoc must have its ordinary constructor
@@ -150,7 +145,7 @@ fn copied_level(h: Heap&, p: const TrieLevel&, shape: u32, edit: Value, item: Va
 fn ordinary_routing_slots(h: Heap&, a: Value) -> bool {
     if !a.is_object() { return false; }
     let n .= node(h, a.id()); let k .= h.intrinsic_keys;
-    return n.kind == node_kind::Array && !n.initialized && n.proto().is_hole() && n.length <= 32 &&
+    return n.kind == node_kind::Array && !n.initialized() && n.proto().is_hole() && n.length <= 32 &&
         data_slot(h, a, k.registry.ctor) == object(array_constructor_row()) &&
         builtin_slot(h, data_slot(h, a, k.imports.slice), Builtin.ArrayPrototypeSlice);
 }
@@ -163,11 +158,11 @@ fn descend(h: Heap&, walk: TrieWalk[..7]&, current: Value) -> bool {
     let k .= h.intrinsic_keys;
     if !current.is_object() || walk.len >= 7 { return false; }
     let n .= node(h, current.id());
-    if n.kind != node_kind::Object || n.initialized || n.shape != k.routing_shape { return false; }
+    if n.kind != node_kind::Object || n.initialized() || n.shape_id() != k.routing_shape { return false; }
     let kind = slot_value(h, current.id(), 0); let slots = slot_value(h, current.id(), 1);
     if !kind.is_string() || !(same_text(h, kind, k.trie.bitmap) || same_text(h, kind, k.trie.array)) || !slots.is_object() { return false; }
     let a .= node(h, slots.id());
-    if a.kind != node_kind::Array || a.initialized || a.length > 32 || !a.proto().is_hole() ||
+    if a.kind != node_kind::Array || a.initialized() || a.length > 32 || !a.proto().is_hole() ||
         a.function & array_flag::Attributed != 0 || find_own(h, slots.id(), symbol_value(well_known::Iterator)).found { return false; }
     walk.push(TrieWalk { slots: slots, length: a.length });
     return true;
@@ -209,7 +204,7 @@ fn visit_trie(job: Job&, root: Value, ordered: Value) -> bool {
 fn owned_insert(job: Job&, current: Value, slots: Value, index: i64, entry: Value) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys;
     let row .= node(h, current.id());
-    if row.kind != node_kind::Object || row.initialized || row.shape != k.routing_shape ||
+    if row.kind != node_kind::Object || row.initialized() || row.shape_id() != k.routing_shape ||
         !writable(job, current.id()) || !dense(job, slots) || !writable(job, slots.id()) { return js_hole(); }
     let slot = dense_slot(h, slots, index);
     if !slot.is_hole() && !slot.is_null() && !slot.is_undefined() { return js_hole(); }
@@ -292,7 +287,7 @@ fn trie_assoc(job: Job&, args: const Value[:]) -> Value {
         current = if empty { js_null() } else { slot };
         shift += 5;
     }
-    if h.fault != Fault.None || !nodes_fit(h, 2 * levels.len) || !values_fit(h, 35 * levels.len) { return js_hole(); }
+    if h.fault != Fault.None || !nodes_fit(h, 2 * levels.len) || !values_fit(h, (32 + (5 - inline_slots())) * levels.len) { return js_hole(); }
     var i = levels.len; var value = entry;
     while i > 0 {
         i -= 1;
@@ -326,22 +321,19 @@ fn edit_integer_map(job: Job&, args: const Value[:]) -> Value {
         let slots = data_slot(h, current, k.slots);
         if !slots.is_object() { return js_hole(); }
         let a .= node(h, slots.id());
-        if a.kind != node_kind::Array || a.initialized || !a.proto().is_hole() || a.length > 32 { return js_hole(); }
+        if a.kind != node_kind::Array || a.initialized() || !a.proto().is_hole() || a.length > 32 { return js_hole(); }
         let index = (bits >> (depth * 5)) & 31;
         let old = dense_slot(h, slots, index);
         if !old.is_hole() { current = old; continue; }
         let kind = data_slot(h, current, k.hashing.entry_kind);
         let count = number_index(data_slot(h, current, t.count));
         if count < 1 || count >= 16 || !kind.is_string() || !same_text(h, kind, t.bitmap) ||
-            a.non_extensible || a.function != 0 || !writable(job, slots.id()) { return js_hole(); }
+            a.non_extensible() || a.function != 0 || !writable(job, slots.id()) { return js_hole(); }
         let size = trie_field(job, map, k.count); let cap = trie_field(job, current, t.capacity);
         let used = trie_field(job, current, t.count);
         if size < 0 || cap < 0 || used < 0 { return js_hole(); }
         let shape = leaf_layout(h); if shape == 0 { return js_hole(); }
-        let start = add_values(h, [number(signed32(bits))]);
-        if start < 0 { return js_undefined(); }
-        let entry = allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 3, key_capacity: 1,
-            value: args[1], namespace_value: args[2], shape: shape });
+        let entry = shaped_object(h, shape, [args[1], args[2], number(signed32(bits))]);
         if h.fault != Fault.None || !set_element(h, slots, index, entry) { return js_undefined(); }
         write_own(h, current.id(), cap, number(count + 1));
         write_own(h, current.id(), used, number(count + 1));
@@ -424,12 +416,12 @@ fn leaf_layout(h: Heap&) -> u32 {
     let k .= h.intrinsic_keys; let entry = k.trie.example_entry;
     if !entry.is_object() { return 0; }
     let n .= node(h, entry.id());
-    if n.kind != node_kind::Object || n.initialized || n.key_count != 3 || n.shape == 0 { return 0; }
+    if n.kind != node_kind::Object || n.initialized() || n.key_count() != 3 || n.shape_id() == 0 { return 0; }
     for key, i in [k.key, k.trie.value, k.vectors.hash] {
         let p = find_own(h, entry.id(), key);
         if !p.found || p.index != i || p.attrs != attrs_data() || p.value.is_accessor() { return 0; }
     }
-    return n.shape;
+    return n.shape_id();
 }
 
 fn build_trie(job: Job&, args: const Value[:]) -> Value {
@@ -471,8 +463,10 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
         if !insert_branch(job, pairs, routes, hashes, i) { return js_hole(); }
     }
     if items > 16 && !promote_routes(h, routes, hashes) { return js_hole(); }
-    var needed = items * 2;
-    for route in routes { needed += 3 + route.length; }
+    // The entries array owns one slot per leaf. Only the fifth field of
+    // a routing object spills in addition to its array of children.
+    var needed = items;
+    for route in routes { needed += (5 - inline_slots()) + route.length; }
     if h.fault != Fault.None || !nodes_fit(h, items + routes.len * 2) || !values_fit(h, needed) { return js_hole(); }
     // No user code or speculative exits after this point. Keep lit in
     // insertion order and share its fresh entry objects with the trie.
@@ -480,11 +474,8 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
     for i in items {
         let hash = number(signed32(hashes[i]));
         if stores[i] >= 0 { write_own(h, dense_slot(h, pairs, i * 2).id(), stores[i], hash); }
-        let start = add_values(h, [hash]);
-        if start < 0 { return js_undefined(); }
         let key = dense_slot(h, pairs, i * 2); let value = dense_slot(h, pairs, i * 2 + 1);
-        leaves.push(allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 3, key_capacity: 1,
-            value: key, namespace_value: value, shape: shape }));
+        leaves.push(shaped_object(h, shape, [key, value, hash]));
         if h.fault != Fault.None { return js_undefined(); }
     }
     for j in routes.len {
@@ -500,10 +491,7 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
         let slots = new_array(h, fields[..row.length]);
         if h.fault != Fault.None { return js_undefined(); }
         let capacity = if row.count > 16 { 0 } else { ((row.count + 3) / 4) * 4 };
-        let start = add_values(h, [edit, number(capacity), number(row.count)]);
-        if start < 0 { return js_undefined(); }
-        row.value = allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: 5, key_capacity: 3,
-            value: if row.count > 16 { t.array } else { t.bitmap }, namespace_value: slots, shape: k.routing_shape });
+        row.value = shaped_object(h, k.routing_shape, [if row.count > 16 { t.array } else { t.bitmap }, slots, edit, number(capacity), number(row.count)]);
         if h.fault != Fault.None { return js_undefined(); }
     }
     let start = add_values(h, leaves);

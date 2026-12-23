@@ -224,7 +224,7 @@ fn is_date(heap: const Heap&, v: Value) -> bool { return v.is_object() && v.id()
 // the realm's prototype. The form operations and the printer, which the V8
 // build runs through those methods and Goose runs without JavaScript, read
 // its slot only then; another Date fails by name there.
-fn intrinsic_date(n: const Node&) -> bool { return n.kind == node_kind::Date && n.key_count == 0 && !n.initialized && same_bits(n.proto(), object(date_prototype_row())); }
+fn intrinsic_date(n: const Node&) -> bool { return n.kind == node_kind::Date && n.key_count() == 0 && !n.initialized() && same_bits(n.proto(), object(date_prototype_row())); }
 // thisTimeValue(receiver): the time value of a Date, else a TypeError.
 fn this_time_value(job: Job&, receiver: Value) -> bool, f64 {
     if !is_date(job.heap, receiver) { type_error(job, "not a Date object"); return false, 0; }
@@ -232,7 +232,7 @@ fn this_time_value(job: Job&, receiver: Value) -> bool, f64 {
 }
 // A new Date of time value tv (TimeClipped) with prototype `proto`.
 fn new_date(job: Job&, tv: f64, proto: Value) -> Value {
-    return allocate(job.heap, Node { kind: node_kind::Date, value: number(tv), parent_link: compact_link(if proto.is_object() { proto } else { object(date_prototype_row()) }) });
+    return allocate(job.heap, Node { kind: node_kind::Date, parent_link: compact_link(if proto.is_object() { proto } else { object(date_prototype_row()) }), value: number(tv) });
 }
 // Set Date o's time value to tv (TimeClipped); false at an image row.
 fn set_date_value(job: Job&, o: Value, tv: f64) -> bool {

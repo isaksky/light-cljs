@@ -45,7 +45,7 @@ fn take(heap: const source::Heap&, roots: const source::Value[:]) -> Census {
     while work.len > 0 {
         let id = work.pop(); let n = source::node(heap, id);
         mark(heap, n.value, nodes, units, work); mark(heap, n.namespace_value, nodes, units, work); mark(heap, n.metadata(), nodes, units, work);
-        if snapshot::has_values(n.kind) {
+        if snapshot::has_values(n) {
             for row in n.start..(n.start + n.count) { if row < values.len { values[row] = true; mark(heap, source::slot(heap, row), nodes, units, work); } }
         }
         // Own properties (light-cljs-787): a shape-mode object's slots and
@@ -64,10 +64,10 @@ fn take(heap: const source::Heap&, roots: const source::Value[:]) -> Census {
             var at = s.first; while at != source::no_row() { let r = source::reaction(heap, at); mark(heap, source::object(r.target), nodes, units, work); at = r.next; }
         }
         if snapshot::shaped(n) {
-            for i in min(source::inline_slots(n.kind), n.key_count) { mark_slot(heap, source::inline_field(n, i), nodes, units, work); }
+            for i in min(source::inline_slots(n), n.key_count()) { mark_slot(heap, source::inline_field(n, i), nodes, units, work); }
             for row in n.keys..min(n.keys + source::overflow(n), values.len) { values[row] = true; mark_slot(heap, source::slot(heap, row), nodes, units, work); }
         } else if snapshot::record_run(n) {
-            for p in n.keys..min((n.keys + n.key_count) as i64, properties.len) {
+            for p in n.keys..min((n.keys + n.key_count()) as i64, properties.len) {
                 properties[p] = true; let record = source::property_row(heap, p);
                 mark(heap, record.key, nodes, units, work); mark_slot(heap, record.value, nodes, units, work);
             }

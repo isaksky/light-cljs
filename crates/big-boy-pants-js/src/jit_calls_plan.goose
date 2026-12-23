@@ -119,8 +119,8 @@ fn push_frame(plan: Plan&, s: State&, h: const source::Heap&, callee: i64, recei
 // and the property on that prototype can each be replaced.
 fn call_member(plan: Plan&, h: const source::Heap&, a: i64, key: source::Value) -> i64 {
     let id = plan.rows[a].value.id(); let n .= source::node(h, id);
-    if n.initialized || !n.proto().is_hole() || source::prototype(h, id) != source::object(source::function_prototype_row()) { return -1; }
-    var shape = n.shape;
+    if n.initialized() || !n.proto().is_hole() || source::prototype(h, id) != source::object(source::function_prototype_row()) { return -1; }
+    var shape = n.shape_id();
     while shape != 0 {
         let prop .= source::shape_row(h, shape);
         if prop.key == key { return -1; }
@@ -128,8 +128,8 @@ fn call_member(plan: Plan&, h: const source::Heap&, a: i64, key: source::Value) 
     }
     let fn_proto = source::object(source::function_prototype_row());
     let parent .= source::node(h, fn_proto.id());
-    if parent.initialized || parent.kind != node_kind::Builtin { return -1; }
-    shape = parent.shape;
+    if parent.initialized() || parent.kind != node_kind::Builtin { return -1; }
+    shape = parent.shape_id();
     while shape != 0 {
         let prop .= source::shape_row(h, shape);
         if prop.key == key {
@@ -140,9 +140,9 @@ fn call_member(plan: Plan&, h: const source::Heap&, a: i64, key: source::Value) 
             // 'name'. Its four-byte length matches 'call'. The guarded
             // shape determines key_count on a non-dictionary closure.
             if source::lazy_function(h, id) { plan.work += 4; }
-            let p = emit(plan, fn_proto, Type.Any, Action.FunctionParent, a, n.function, n.shape);
+            let p = emit(plan, fn_proto, Type.Any, Action.FunctionParent, a, n.function, n.shape_id());
             plan.reads += 1;
-            return emit(plan, v, Type.Any, Action.FunctionMember, p, pos, parent.shape);
+            return emit(plan, v, Type.Any, Action.FunctionMember, p, pos, parent.shape_id());
         }
         shape = prop.parent;
     }
@@ -154,7 +154,7 @@ fn call_member(plan: Plan&, h: const source::Heap&, a: i64, key: source::Value) 
 // because arrays and prototype links can change after recording.
 fn element(h: const source::Heap&, array: source::Value, index: i64) -> source::Value {
     let n .= source::node(h, array.id());
-    if n.non_extensible || n.function != 0 || !n.proto().is_hole() { return source::js_hole(); }
+    if n.non_extensible() || n.function != 0 || !n.proto().is_hole() { return source::js_hole(); }
     return source::dense_slot(h, array, index);
 }
 
@@ -189,13 +189,13 @@ fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Val
         let object = plan.rows[a].value;
         if !object.is_object() || object.id() >= h.nodes.len { return -1; }
         let n .= source::node(h, object.id());
-        if n.kind != node_kind::Object || n.count != 0 { return -1; }
-        if n.initialized {
+        if n.kind != node_kind::Object || n.run_count() != 0 { return -1; }
+        if n.initialized() {
             // Only a positive lookup can use a dictionary position. Load
             // the key from the live constant table after every collection.
             if constant < 0 || h.constants[constant] != key { return -1; }
             // A live run can grow past the encodable positions after recording.
-            var pos = min(n.key_count as i64, 4096);
+            var pos = min(n.key_count() as i64, 4096);
             while pos > 0 {
                 pos -= 1;
                 let entry = source::dict_at(h, object.id(), pos);
@@ -206,7 +206,7 @@ fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Val
             }
             return -1;
         }
-        var shape = n.shape;
+        var shape = n.shape_id();
         for _ in 128 {
             if shape == 0 { break; }
             let entry .= source::shape_row(h, shape);
@@ -215,18 +215,18 @@ fn field(plan: Plan&, h: const source::Heap&, source_row: i64, name: source::Val
                 let v = source::shaped_value(h, n, pos);
                 if v.is_hole() || v.is_accessor() { return -1; }
                 plan.reads += 1;
-                return emit(plan, v, Type.Any, Action.Field, a, pos, n.shape);
+                return emit(plan, v, Type.Any, Action.Field, a, pos, n.shape_id());
             }
             shape = entry.parent;
         }
         if shape != 0 { return -1; }
         if n.proto().is_null() {
             plan.reads += 1;
-            return emit(plan, source::js_undefined(), Type.Literal, Action.Absent, a, -1, n.shape);
+            return emit(plan, source::js_undefined(), Type.Literal, Action.Absent, a, -1, n.shape_id());
         }
         let parent = source::prototype(h, object.id());
         if !parent.is_object() { return -1; }
-        a = emit(plan, parent, Type.Any, if n.proto().is_hole() { Action.DefaultParent } else { Action.Parent }, a, -1, n.shape);
+        a = emit(plan, parent, Type.Any, if n.proto().is_hole() { Action.DefaultParent } else { Action.Parent }, a, -1, n.shape_id());
     }
     return -1;
 }
@@ -457,7 +457,7 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                 let x = s.stack.pop(); let binding = plan.rows[x].value;
                 if !binding.is_object() || binding.id() >= h.nodes.len { return false; }
                 let cell .= source::node(h, binding.id());
-                if cell.kind != node_kind::Binding || !cell.initialized || cell.value.is_hole() || cell.value.is_accessor() { return false; }
+                if cell.kind != node_kind::Binding || !cell.initialized() || cell.value.is_hole() || cell.value.is_accessor() { return false; }
                 s.stack.push(emit(plan, cell.value, Type.Any, Action.Cell, x));
             },
             opcode::GetField, opcode::GetElem => {

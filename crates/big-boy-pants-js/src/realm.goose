@@ -1325,7 +1325,7 @@ fn realm_valid(nodes: const Node[:], values: const Value[:], accessors: const Pa
     // template is shape-mode with `lastIndex` 0 alone, no elements and no
     // prototype, since every RegExp takes its shape (new_regexp).
     let rp .= nodes[regexp_prototype_row()]; let rt .= nodes[regexp_template_row()];
-    if rp.kind != node_kind::Object || !rp.proto().is_object() || rp.proto().id() != object_prototype_row() || rt.kind != node_kind::Object || rt.initialized || rt.shape == 0 || rt.key_count != 1 || rt.count != 0 || !rt.proto().is_null() || !same_bits(rt.value, number(0)) { return false; }
+    if rp.kind != node_kind::Object || !rp.proto().is_object() || rp.proto().id() != object_prototype_row() || rt.kind != node_kind::Object || rt.initialized() || rt.shape_id() == 0 || rt.key_count() != 1 || rt.count != 0 || !rt.proto().is_null() || !same_bits(rt.value, number(0)) { return false; }
     // %Map.prototype% and %Set.prototype% (light-cljs-943), and
     // %WeakMap.prototype% and %WeakSet.prototype% (light-cljs-945), and
     // %Date.prototype% (light-cljs-940), are ordinary objects.
@@ -1339,7 +1339,7 @@ fn realm_valid(nodes: const Node[:], values: const Value[:], accessors: const Pa
     // no elements, `length` 0 and @@iterator %Array.prototype.values%.
     for mapped in [false, true] {
         let t .= nodes[arguments_template_row(mapped)];
-        if t.kind != node_kind::Arguments || t.initialized || t.shape == 0 || t.key_count != 3 || t.count != 0 || !t.proto().is_hole() || !same_bits(t.value, number(0)) || t.key_capacity < 2 || t.keys + 2 > values.len || !values[t.keys].is_object() || values[t.keys].id() != realm_function_row(Builtin.ArrayPrototypeValues) { return false; }
+        if t.kind != node_kind::Arguments || t.initialized() || t.shape_id() == 0 || t.key_count() != 3 || t.count != 0 || !t.proto().is_hole() || !same_bits(t.value, number(0)) || t.key_capacity() < 2 || t.keys + 2 > values.len || !values[t.keys].is_object() || values[t.keys].id() != realm_function_row(Builtin.ArrayPrototypeValues) { return false; }
     }
     // Array.prototype[@@unscopables] (light-cljs-855): an ordinary object.
     // Its prototype and properties are JavaScript's to change (an unprotected
@@ -1366,7 +1366,7 @@ fn realm_valid(nodes: const Node[:], values: const Value[:], accessors: const Pa
     // properties or provenance, insertion-ordered.
     for k in node_kind::List..(node_kind::Set + 1) {
         let n .= nodes[empty_form_row(k)];
-        if n.kind != k || n.count != 0 || n.length != map_order::Insertion || !n.metadata().is_undefined() || n.key_count != 0 || n.key_capacity != 0 || n.shape != 0 || n.initialized || n.form_origin() != -1 || n.site_row() != no_row() { return false; }
+        if n.kind != k || n.count != 0 || n.length != map_order::Insertion || !n.metadata().is_undefined() || n.key_count() != 0 || n.key_capacity() != 0 || n.shape_id() != 0 || n.initialized() || n.form_origin() != -1 || n.site_row() != no_row() { return false; }
     }
     return true;
 }
@@ -1383,14 +1383,14 @@ fn build_realm(heap: Heap&) -> bool {
     var rows: Node[>..] = [];
     rows.push(Node { kind: node_kind::Object });
     rows.push(Node { kind: node_kind::Object, parent_link: NodeLink.Null });
-    rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.FunctionPrototype), parent_link: object_link(object_prototype_row()) });
+    rows.push(Node { kind: node_kind::Builtin, parent_link: object_link(object_prototype_row()), function: code(Builtin.FunctionPrototype) });
     rows.push(Node { kind: node_kind::Array, parent_link: object_link(object_prototype_row()) });
     for t in ERROR_NAMES.len { rows.push(Node { kind: node_kind::Object, parent_link: object_link(if t == 0 { object_prototype_row() } else { error_prototype_row(0) }) }); }
     rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.Object) }); rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.Function) }); rows.push(Node { kind: node_kind::Builtin, function: code(Builtin.Array) });
-    for b, t in ERROR_BUILTINS { rows.push(if t == 0 { Node { kind: node_kind::Builtin, function: code(b) } } else { Node { kind: node_kind::Builtin, function: code(b), parent_link: object_link(error_constructor_row(0)) } }); }
+    for b, t in ERROR_BUILTINS { rows.push(if t == 0 { Node { kind: node_kind::Builtin, function: code(b) } } else { Node { kind: node_kind::Builtin, parent_link: object_link(error_constructor_row(0)), function: code(b) } }); }
     rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) }); rows.push(Node { kind: node_kind::Object, parent_link: object_link(iterator_prototype_row()) }); rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
     let wrapped: Value[3] = [number(0), empty, boolean(false)];
-    for v in wrapped { rows.push(Node { kind: node_kind::Wrapper, value: v, parent_link: object_link(object_prototype_row()) }); }
+    for v in wrapped { rows.push(Node { kind: node_kind::Wrapper, parent_link: object_link(object_prototype_row()), value: v }); }
     for b in WRAPPER_BUILTINS { rows.push(Node { kind: node_kind::Builtin, function: code(b) }); }
     rows.push(Node { kind: node_kind::Object, parent_link: object_link(iterator_prototype_row()) }); rows.push(Node { kind: node_kind::Object, parent_link: object_link(iterator_prototype_row()) });
     rows.push(Node { kind: node_kind::Object, parent_link: object_link(object_prototype_row()) });
@@ -1649,12 +1649,12 @@ fn compact_realm_slots(heap: Heap&) -> bool {
     if !charge(heap, heap.nodes.len + heap.values.len) { return false; }
     var live: Value[>..] = [];
     for n, row in heap.nodes {
-        assert(n.count == 0);
-        if n.initialized || n.key_capacity == 0 { continue; }
+        assert(n.run_count() == 0);
+        if n.initialized() || n.key_capacity() == 0 { continue; }
         let start = live.len;
-        let kept: i64 = if row == global_row() { n.key_capacity } else { overflow(n) };
+        let kept: i64 = if row == global_row() { n.key_capacity() } else { overflow(n) };
         live.append(heap.values[n.keys..(n.keys + kept)]);
-        node_mut(heap, row).keys = start as u32; node_mut(heap, row).key_capacity = kept as u32;
+        node_mut(heap, row).keys = start as u32; node_mut(heap, row).sizes = shape_sizes(n.key_count(), kept);
     }
     heap.values.clear(); heap.values.append(live);
     return true;
@@ -1666,7 +1666,7 @@ fn builtin_metadata(heap: Heap&, o: i64) -> bool {
     let attrs = if info.which == Builtin.ThrowTypeError { 0 } else { attr_configurable() };
     if !realm_value(heap, o, "length", number(info.length), attrs) || !realm_value(heap, o, "name", key_named(heap, info.name), attrs) { return false; }
     // QuickJS seals %ThrowTypeError%: it is not extensible either (light-cljs-882).
-    if info.which == Builtin.ThrowTypeError { node_mut(heap, o).non_extensible = true; }
+    if info.which == Builtin.ThrowTypeError { node_mut(heap, o).set_flag(node_flag::NonExtensible, true); }
     return true;
 }
 fn realm_value(heap: Heap&, o: i64, name: const u8[:], v: Value, attrs: u8) -> bool {
@@ -1711,7 +1711,7 @@ fn sized_object(heap: Heap&, fields: i64) -> Value {
     let spilled = max(fields - inline_slots(), 0);
     let at = add_values(heap, [], spilled);
     if at < 0 { return js_undefined(); }
-    return allocate(heap, Node { kind: node_kind::Object, keys: at as u32, key_capacity: spilled as u32 });
+    return allocate(heap, Node { kind: node_kind::Object, keys: at as u32, sizes: shape_sizes(0, spilled) });
 }
 
 // The error type (ERROR_NAMES) a catchable fault raises.
@@ -1722,7 +1722,7 @@ fn fault_type(fault: Fault) -> i64 { return match fault { TypeError => 5, Refere
 // JavaScript's reach, for the report if it is rethrown uncaught
 // (source_vm.goose uncaught).
 fn error_object(heap: Heap&, t: i64, code: u32, message: Value) -> Value {
-    let e = allocate(heap, Node { kind: node_kind::Error, function: code, value: if code != 0 && message.is_string() { message } else { js_undefined() }, parent_link: object_link(error_prototype_row(t)) });
+    let e = allocate(heap, Node { kind: node_kind::Error, parent_link: object_link(error_prototype_row(t)), function: code, value: if code != 0 && message.is_string() { message } else { js_undefined() } });
     if heap.fault != Fault.None { return js_undefined(); }
     if message.is_string() && !add_own(heap, e.id(), key_named(heap, "message"), message, attr_writable() | attr_configurable()) { return js_undefined(); }
     return e;
@@ -1851,7 +1851,7 @@ fn to_object(job: Job&, v: Value) -> Value {
 }
 fn wrap(job: Job&, v: Value, proto: Value) -> Value {
     if wrapper_type(v) < 0 && !v.is_symbol() && !v.is_bigint() { return type_error(job, "cannot convert to object"); }
-    return allocate(job.heap, Node { kind: node_kind::Wrapper, value: v, parent_link: compact_link(proto) });
+    return allocate(job.heap, Node { kind: node_kind::Wrapper, parent_link: compact_link(proto), value: v });
 }
 // thisNumberValue, thisStringValue and thisBooleanValue for built-in b: the
 // primitive of wrapper type t that `receiver` is or wraps; anything else is
@@ -2318,7 +2318,7 @@ fn core_range(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     if !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
     let start = add_values(heap, values);
     let flavor = if range_integer(first) && range_integer(end) && range_integer(step) { seq_flavor::IntegerRange } else { seq_flavor::Sequence };
-    return allocate(heap, Node { kind: node_kind::Concat, start: start as u32, count: values.len as u32, length: flavor as u32 });
+    return allocate(heap, Node { kind: node_kind::Concat, length: flavor as u32, start: start as u32, count: values.len as u32 });
 }
 // Units of `[object Tag]`.
 fn object_tag(job: Job&, receiver: Value) -> Value {

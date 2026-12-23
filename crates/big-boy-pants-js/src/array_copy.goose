@@ -146,7 +146,7 @@ fn copier_plain(job: Job&, m: Micro&, b: Builtin, len: i64) -> Value {
 }
 // Whether result a takes the fast path's direct stores: a dense array the
 // job made, with the realm's prototype.
-inline fn copier_dense(job: Job&, a: Value) -> bool { return dense(job, a) && writable(job, a.id()) && !node(job.heap, a.id()).initialized; }
+inline fn copier_dense(job: Job&, a: Value) -> bool { return dense(job, a) && writable(job, a.id()) && !node(job.heap, a.id()).initialized(); }
 // The frame's species phases finished with the result in its output: the
 // units go on at stage Collect (array_mutator_step).
 
@@ -593,7 +593,7 @@ fn plain_slice(job: Job&, receiver: Value, args: const Value[:]) -> Value {
         job.frames.len + 2 >= h.limits.frames || job.locals.len + job.operands.len + 64 >= h.limits.stack { return js_hole(); }
     let id = receiver.id();
     let source .= node(h, id);
-    if source.kind != node_kind::Array || source.initialized || !source.proto().is_hole() || !clean_indices(h) { return js_hole(); }
+    if source.kind != node_kind::Array || source.initialized() || !source.proto().is_hole() || !clean_indices(h) { return js_hole(); }
     let from = arg(args, 0); let to = arg(args, 1);
     if (!from.is_number() && !from.is_undefined()) || (!to.is_number() && !to.is_undefined()) { return js_hole(); }
     let len: i64 = source.length;
@@ -611,5 +611,5 @@ fn plain_slice(job: Job&, receiver: Value, args: const Value[:]) -> Value {
     if !charge(h, stored) { return js_undefined(); }
     let base = add_values(h, run(h, at, stored));
     if base < 0 { return js_undefined(); }
-    return allocate(h, Node { kind: node_kind::Array, start: base as u32, count: stored as u32, length: count as u32 });
+    return allocate(h, Node { kind: node_kind::Array, length: count as u32, start: base as u32, count: stored as u32 });
 }

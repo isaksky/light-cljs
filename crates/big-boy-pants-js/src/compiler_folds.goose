@@ -64,7 +64,7 @@ fn fold_range(job: Job&, args: const Value[:]) -> Value {
     let h .= job.heap; let k .= h.intrinsic_keys; let c .= k.chunks; let f .= k.folds;
     let stages = args[1]; let a .= node(h, stages.id()); let depth: i64 = a.length;
     var count = number_index(args[4]);
-    if a.kind != node_kind::Array || a.initialized || depth < 1 || depth > 32 || count < 1 || count * depth > 4194304 ||
+    if a.kind != node_kind::Array || a.initialized() || depth < 1 || depth > 32 || count < 1 || count * depth > 4194304 ||
         !builtin_slot(h, data_slot(h, args[0], k.call_key), Builtin.FunctionPrototypeCall) { return js_hole(); }
     let rf = data_slot(h, args[0], k.vectors.arity_two);
     if !rf.is_object() || (rf != c.sum && rf != c.difference && rf != c.product && rf != c.quotient) ||

@@ -81,7 +81,7 @@ fn find_hash_entry(job: Job&, args: const Value[:]) -> Value {
     let code = to_uint32(args[2].num());
     for _ in 7 {
         let slots = data_slot(h, current, k.slots);
-        if !slots.is_object() || node(h, slots.id()).kind != node_kind::Array || node(h, slots.id()).initialized { return js_hole(); }
+        if !slots.is_object() || node(h, slots.id()).kind != node_kind::Array || node(h, slots.id()).initialized() { return js_hole(); }
         let entry = dense_slot(h, slots, (code >> (shift & 31)) & 31);
         if entry.is_hole() {
             return if node(h, slots.id()).proto().is_hole() && clean_indices(h) { js_null() } else { js_hole() };
@@ -131,10 +131,10 @@ fn protocol_test(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
     let mask_flag: u8 = if skip_mask { 1 } else { 0 };
     if h.method_sites.len == method_sites_len && compiler_watches_fit(h) && h.fault == Fault.None && receiver.is_object() && proto_arg.is_object() {
         let n .= node(h, receiver.id());
-        if !n.initialized {
+        if !n.initialized() {
             ptag = parent_tag(h, n);
             if ptag != no_row() {
-                rshape = n.shape; rkind = n.kind;
+                rshape = n.shape_id(); rkind = n.kind;
                 cache_idx = method_index(mop, proto_arg.id(), mask_flag, rshape, ptag);
                 let site .= h.method_sites[cache_idx];
                 if site.epoch == h.resolution.proto_epoch && site.op == mop && site.key == proto_arg.id() &&

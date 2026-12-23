@@ -11,14 +11,14 @@ fn main() {
     var code = source::Code {}; var heap = source::Heap { code: code };
     for u in "abcdef" { heap.units.push(u); }
     // 0: dictionary-mode object (light-cljs-787): records 3..6, the last -> closure 1.
-    heap.nodes.push(source::Node { kind: node_kind::Object, keys: 3, key_count: 3, key_capacity: 3, initialized: true });
+    heap.nodes.push(source::Node { kind: node_kind::Object, flags: node_flag::Initialized, shape_or_capacity: 3, keys: 3, sizes: 3 });
     // 1: closure whose slots 0..2 hold the cell and a string.
     heap.nodes.push(source::Node { kind: node_kind::Closure, start: 0, count: 2 });
     // 2: cell pointing back at the closure (a cycle).
     heap.nodes.push(source::Node { kind: node_kind::Binding, value: node(1) });
     // 3: disconnected dictionary-mode object with records 0..3;
     // 4: disconnected, empty.
-    heap.nodes.push(source::Node { kind: node_kind::Object, keys: 0, key_count: 3, key_capacity: 3, initialized: true });
+    heap.nodes.push(source::Node { kind: node_kind::Object, flags: node_flag::Initialized, shape_or_capacity: 3, keys: 0, sizes: 3 });
     heap.nodes.push(source::Node { kind: node_kind::Object });
     heap.values.push(node(2)); heap.values.push(text(heap, 0, 3)); heap.values.push(source::number(7));
     heap.properties.push(source::Property { key: text(heap, 3, 2), value: source::number(1) });
@@ -50,10 +50,10 @@ fn elements_and_key_lists() {
     var code = source::Code {}; var heap = source::Heap { code: code };
     for u in "xy" { heap.units.push(u); }
     // 0: ordinary object, element run values 0..3: hole, node 1, hole.
-    heap.nodes.push(source::Node { kind: node_kind::Object, start: 0, count: 3 });
+    heap.nodes.push(source::Node { kind: node_kind::Object, flags: node_flag::Indexed, start: 0, count: 3 });
     heap.nodes.push(source::Node { kind: node_kind::Object });
     // 2: key list walking node 3, one record keyed "x" in properties 0..2.
-    heap.nodes.push(source::Node { kind: node_kind::KeyList, keys: 0, key_count: 1, key_capacity: 2, value: node(3) });
+    heap.nodes.push(source::Node { kind: node_kind::KeyList, shape_or_capacity: 2, keys: 0, sizes: 1, value: node(3) });
     heap.nodes.push(source::Node { kind: node_kind::Object });
     // 4: unlinked; value 3 unowned.
     heap.nodes.push(source::Node { kind: node_kind::Object });
@@ -75,10 +75,10 @@ fn shaped() {
     let inline = source::allocate(heap, source::Node { kind: node_kind::Binding }); let spilled = source::allocate(heap, source::Node { kind: node_kind::Binding });
     let getter = source::allocate(heap, source::Node { kind: node_kind::Binding }); let setter = source::allocate(heap, source::Node { kind: node_kind::Binding });
     let unlinked = source::allocate(heap, source::Node { kind: node_kind::Binding });
-    assert(source::put(heap, root, source::text(heap, "a"), inline) && source::put(heap, root, source::text(heap, "b"), source::number(1)) && source::put(heap, root, source::text(heap, "c"), spilled));
+    assert(source::put(heap, root, source::text(heap, "a"), inline) && source::put(heap, root, source::text(heap, "b"), source::number(1)) && source::put(heap, root, source::text(heap, "c"), source::number(2)) && source::put(heap, root, source::text(heap, "d"), source::number(3)) && source::put(heap, root, source::text(heap, "e"), spilled));
     let g = source::key_named(heap, "g");
     assert(source::define_own(heap, root.id(), g, getter, source::attrs_accessor(), 1) && source::define_own(heap, root.id(), g, setter, source::attrs_accessor(), 2));
-    assert(source::set_prototype(heap, root.id(), proto) && !source::node(heap, root.id()).initialized && source::overflow(source::node(heap, root.id())) == 2);
+    assert(source::set_prototype(heap, root.id(), proto) && !source::node(heap, root.id()).initialized() && source::overflow(source::node(heap, root.id())) == 2);
     let c = census::take(heap, [root]);
     assert(c.nodes == 7 && c.dead_nodes == 1 && c.properties == 0);
     // The overflow run is live; no other value row is.

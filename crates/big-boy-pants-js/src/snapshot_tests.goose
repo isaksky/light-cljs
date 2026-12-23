@@ -43,10 +43,10 @@ thread_fn isolation_reset(saved: snapshot::Snapshot, old: source::Value) {
     var worker_code = source::Code {};
     worker_code.source_bytes.append(saved.code_bytes); worker_code.functions.append(saved.functions); worker_code.constants.append(saved.code_constants); worker_code.children.append(saved.children); worker_code.units.append(saved.code_units); worker_code.strings.append(saved.code_strings); source::install_ops(worker_code, saved.ops); worker_code.valid = true;
     var reset = source::Heap { code: worker_code }; assert(source::initialize(reset));
-    assert(reset.global.id() == 0 && !reset.nodes[0].immutable);
+    assert(reset.global.id() == 0 && !reset.nodes[0].immutable());
     // No session (light-cljs-785): the old handle names the fresh row 0, the
     // reset global, and inherits nothing from the old heap.
-    assert(source::valid(reset, old) && old == reset.global && !reset.nodes[old.id()].immutable);
+    assert(source::valid(reset, old) && old == reset.global && !reset.nodes[old.id()].immutable());
 }
 thread_fn isolation_parent() {
     defer { heap_program::finish(); }
@@ -94,7 +94,7 @@ thread_fn malformed_parent() {
     assert(heap.nodes.len == before_nodes && heap.work == before_work && heap.identity == before_identity && code.valid);
 }
 // The fixture's key list row (node_kind::KeyList).
-fn list_row(s: const snapshot::Snapshot&) -> i64 { for n, i in s.nodes { if n.kind == node_kind::KeyList { assert(n.key_count > 0); return i; } } abort("no key list"); return -1; }
+fn list_row(s: const snapshot::Snapshot&) -> i64 { for n, i in s.nodes { if n.kind == node_kind::KeyList { assert(n.key_count() > 0); return i; } } abort("no key list"); return -1; }
 thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
     defer { heap_program::finish(); }
     {
@@ -103,7 +103,7 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
             0 => { bad.header.version = 1; }, 1 => { bad.header.allocator = 0; }, 2 => { bad.header.ends[6] -= 1; },
             3 => { bad.header.base = 0; }, 4 => { bad.bindings[0].generation = 0; }, 5 => { bad.bindings[1].id = bad.bindings[0].id; },
             6 => { bad.values[0] = source::object(bad.nodes.len); }, 7 => { bad.nodes[bad.bindings[4].value.id()].function = bad.functions.len as u32; },
-            8 => { bad.nodes[bad.header.global.id()].key_count = bad.nodes[bad.header.global.id()].key_capacity + source::inline_slots() as u32 + 1; }, 9 => { let g = bad.header.global.id(); assert(source::overflow(bad.nodes[g]) > 0); bad.values[bad.nodes[g].keys] = source::object(bad.nodes.len); },
+            8 => { bad.nodes[bad.header.global.id()].sizes = bad.nodes[bad.header.global.id()].key_capacity() + source::inline_slots() as u32 + 1; }, 9 => { let g = bad.header.global.id(); assert(source::overflow(bad.nodes[g]) > 0); bad.values[bad.nodes[g].keys] = source::object(bad.nodes.len); },
             10 => { bad.nodes[bad.bindings[7].value.id()].count = 9999999; }, 11 => { bad.sources[0].count = 9999999; },
             12 => { bad.header.work = bad.header.limits.work + 1; }, 13 => { bad.children[0] = bad.functions.len as u32; },
             14 => { bad.ops[0].depth = 1; }, 15 => { bad.nodes[0].kind = node_kind::Error; }, 16 => { bad.header.ends[13] += 1; },
@@ -120,35 +120,35 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
             // shape-mode object's with an overflow run.
             28 => {
                 var t: i64 = bad.header.global.id();
-                if bad.nodes[t].initialized || bad.nodes[t].key_capacity == 0 { t = -1; for n, i in bad.nodes { if t < 0 && i > 1 && n.kind == node_kind::Object && !n.initialized && n.key_capacity > 0 { t = i; } } }
+                if bad.nodes[t].initialized() || bad.nodes[t].key_capacity() == 0 { t = -1; for n, i in bad.nodes { if t < 0 && i > 1 && n.kind == node_kind::Object && !n.initialized() && n.key_capacity() > 0 { t = i; } } }
                 assert(t >= 0); let o = if t == 1 { 0 } else { 1 };
-                assert(bad.nodes[o].kind == node_kind::Object && !bad.nodes[o].initialized || o == bad.header.global.id());
-                bad.nodes[o].keys = bad.nodes[t].keys; bad.nodes[o].key_capacity = bad.nodes[t].key_capacity;
+                assert(bad.nodes[o].kind == node_kind::Object && !bad.nodes[o].initialized() || o == bad.header.global.id());
+                bad.nodes[o].keys = bad.nodes[t].keys; bad.nodes[o].sizes = source::shape_sizes(bad.nodes[o].key_count(), bad.nodes[t].key_capacity());
             },
             // A shape-mode object has its shape's key count (light-cljs-787).
-            29 => { let g = bad.header.global.id(); assert(source::overflow(bad.nodes[g]) > 0); bad.nodes[g].key_count -= 1; },
+            29 => { let g = bad.header.global.id(); assert(source::overflow(bad.nodes[g]) > 0); bad.nodes[g].sizes -= 1; },
             // Strings keep a canonical encoding (light-cljs-800): a wide run
             // whose units all fit Latin-1, or a Latin-1 run past its table, is refused.
             30 => { var at: i64 = -1; for r, i in bad.strings { if r.wide && r.len > 0 { at = i; } } assert(at >= 0); let r = bad.strings[at]; for i in r.start..(r.start + r.len) { bad.units[i] = 97; } },
             31 => { var at: i64 = -1; for r, i in bad.strings { if !r.wide && r.len > 0 { at = i; } } assert(at >= 0); bad.strings[at].start = bad.latin1.len as u32; },
             // An inline slot past key_count must be cleared (light-cljs-800).
-            32 => { var at: i64 = -1; for n, i in bad.nodes { if n.key_count == 1 && n.kind == node_kind::Object && !n.initialized { at = i; } } assert(at >= 0); bad.nodes[at].namespace_value = source::number(1); },
+            32 => { var at: i64 = -1; for n, i in bad.nodes { if n.key_count() == 1 && n.kind == node_kind::Object && !n.initialized() { at = i; } } assert(at >= 0); bad.nodes[at].namespace_value = source::number(1); },
             // Shapes extend an earlier parent; the key index holds each key at
             // its hash's probe sequence; prototype chains end (light-cljs-787).
             33 => { assert(bad.shapes.len > 2); bad.shapes[1].parent = 2; },
             34 => { var at: i64 = -1; for e, i in bad.keys { if e.row != source::no_row() { at = i; } } assert(at >= 0); bad.keys[at].hash += 1; },
             35 => { let g = bad.header.global.id(); bad.nodes[g].parent_link = source::compact_link(bad.header.global); },
             // A shaped object's overflow run past the values table.
-            37 => { let g = bad.header.global.id(); assert(bad.nodes[g].key_capacity > 0); bad.nodes[g].keys = bad.values.len as u32; },
+            37 => { let g = bad.header.global.id(); assert(bad.nodes[g].key_capacity() > 0); bad.nodes[g].keys = bad.values.len as u32; },
             36 => { var at: i64 = -1; for r, i in bad.strings { if !r.key && r.len > 0 { at = i; } } assert(at >= 0); bad.strings[at].key = true; },
             // An ordinary object's element run (light-cljs-804) is exclusive
             // and holds holes only inside it; it has no length.
-            38 => { let o = bad.bindings[6].value.id(); let g = bad.header.global.id(); assert(bad.nodes[o].count > 0 && bad.nodes[g].key_capacity > 0); bad.nodes[o].start = bad.nodes[g].keys; },
+            38 => { let o = bad.bindings[6].value.id(); let g = bad.header.global.id(); assert(bad.nodes[o].count > 0 && bad.nodes[g].key_capacity() > 0); bad.nodes[o].start = bad.nodes[g].keys; },
             39 => { let o = bad.bindings[6].value.id(); assert(bad.nodes[o].count > 0); bad.nodes[o].count -= 1; },
-            40 => { let o = bad.bindings[6].value.id(); bad.nodes[o].length = 1; },
+            40 => { let o = bad.bindings[6].value.id(); source::store_extra(bad.nodes[o], 2, source::object(bad.nodes.len)); },
             // A key list's position lies in its records; it walks an object
             // or nothing, and its records are keyed.
-            41 => { let l = list_row(bad); bad.nodes[l].length = bad.nodes[l].key_count + 1; },
+            41 => { let l = list_row(bad); bad.nodes[l].length = bad.nodes[l].key_count() + 1; },
             42 => { let l = list_row(bad); bad.nodes[l].start = bad.nodes[l].length + 1; },
             43 => { let l = list_row(bad); bad.nodes[l].value = source::number(1); },
             44 => { let l = list_row(bad); bad.properties[bad.nodes[l].keys].key = source::number(1); },
@@ -253,11 +253,11 @@ thread_fn stale_old() {
     var past = source::js_undefined(); var past_text = source::js_undefined();
     {
         var old = source::Heap { code: code }; assert(source::initialize(old));
-        stale = source::allocate(old, source::Node { kind: node_kind::Binding, initialized: true, immutable: true, value: source::number(1) });
+        stale = source::allocate(old, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::Immutable, value: source::number(1) });
         stale_text = source::text(old, "old"); old_binding.value = stale;
         for i in 64 { source::allocate(old, source::Node { kind: node_kind::Object }); }
         past = source::object(old.nodes.len - 1); for i in 64 { source::text(old, "padding"); } past_text = source::text(old, "past");
-        assert(source::valid(old, stale) && old.nodes[stale.id()].immutable);
+        assert(source::valid(old, stale) && old.nodes[stale.id()].immutable());
     }
     assert(qput(Stale { stale: stale, stale_text: stale_text, old_binding: old_binding, past: past, past_text: past_text }));
 }
@@ -267,7 +267,7 @@ thread_fn stale_fresh(old: Stale) {
     var code = source::Code {}; snapshot_test::append(code, embed_file("../corpus/serial/calls.gsp"));
     var fresh = source::Heap { code: code }; assert(source::initialize(fresh));
     let replacement = source::allocate(fresh, source::Node { kind: node_kind::Object }); let new_text = source::text(fresh, "new");
-    assert(replacement == stale && new_text == stale_text && old_binding.value == replacement && !fresh.nodes[replacement.id()].immutable);
+    assert(replacement == stale && new_text == stale_text && old_binding.value == replacement && !fresh.nodes[replacement.id()].immutable());
     for value in [old.past, old.past_text] {
         assert(!source::valid(fresh, value) && fresh.fault == source::Fault.StaleID); fresh.fault = source::Fault.None;
     }
@@ -429,7 +429,7 @@ thread_fn truncated_worker(base: snapshot::Snapshot, derived: snapshot::Snapshot
     }
     // An image row other than a service row is not the image's; kept over
     // the base, it is a patch.
-    var changed = copy(derived); changed.nodes[0].immutable = !changed.nodes[0].immutable; assert(!snapshot::over_image(changed, base, rows));
+    var changed = copy(derived); changed.nodes[0].set_flag(node_flag::Immutable, !changed.nodes[0].immutable()); assert(!snapshot::over_image(changed, base, rows));
     let changed_kept = kept_over(changed, base); assert(changed_kept.node_rows.len == 1 && changed_kept.node_rows[0] == 0);
     print("reused worker image: install over the image equals restore, truncation and service rows restore the twin");
 }
@@ -470,8 +470,8 @@ thread_fn layout_worker(base: snapshot::Snapshot) {
         // new key extends it above the image, and the image shape gets a child.
         let p = source::allocate(heap, source::Node { kind: node_kind::Object });
         assert(source::put(heap, p, source::text(heap, "x"), source::number(3)) && source::put(heap, p, source::text(heap, "y"), source::number(4)));
-        assert(source::node(heap, p.id()).shape == source::node(heap, point.id()).shape && source::node(heap, p.id()).shape < image.shapes);
-        assert(source::put(heap, p, source::text(heap, "z"), source::number(5)) && source::node(heap, p.id()).shape >= image.shapes && heap.image_written);
+        assert(source::node(heap, p.id()).shape_id() == source::node(heap, point.id()).shape_id() && source::node(heap, p.id()).shape_id() < image.shapes);
+        assert(source::put(heap, p, source::text(heap, "z"), source::number(5)) && source::node(heap, p.id()).shape_id() >= image.shapes && heap.image_written);
         // Kept over the base (light-cljs-960), these tables patch the image
         // shape's new child and the key index's new slot.
         if run == 0 {
@@ -498,11 +498,11 @@ fn wrappers_roundtrip() {
 thread_fn wrappers_parent() {
     defer { heap_program::finish(); }
     var code = source::Code {}; var heap = source::Heap { code: code }; var bindings: snapshot::Binding[>..] = []; snapshot_test::prepare(code, heap, bindings);
-    let n = source::allocate(heap, source::Node { kind: node_kind::Wrapper, value: source::number(-0.0), parent_link: source::object_link(source::wrapper_prototype_row(0)) });
-    let b = source::allocate(heap, source::Node { kind: node_kind::Wrapper, value: source::boolean(true), parent_link: source::object_link(source::wrapper_prototype_row(2)) });
-    let s = source::allocate(heap, source::Node { kind: node_kind::Wrapper, value: source::string(heap, [0xD83D, 0xDE00, 'z']), parent_link: source::object_link(source::wrapper_prototype_row(1)) });
+    let n = source::allocate(heap, source::Node { kind: node_kind::Wrapper, parent_link: source::object_link(source::wrapper_prototype_row(0)), value: source::number(-0.0) });
+    let b = source::allocate(heap, source::Node { kind: node_kind::Wrapper, parent_link: source::object_link(source::wrapper_prototype_row(2)), value: source::boolean(true) });
+    let s = source::allocate(heap, source::Node { kind: node_kind::Wrapper, parent_link: source::object_link(source::wrapper_prototype_row(1)), value: source::string(heap, [0xD83D, 0xDE00, 'z']) });
     assert(source::put(heap, n, source::text(heap, "x"), source::number(1)) && source::put(heap, s, source::text(heap, "7"), n));
-    assert(source::put(heap, b, source::text(heap, "a"), source::number(2)) && source::put(heap, b, source::text(heap, "b"), s) && source::delete_property(heap, b, source::key_named(heap, "a")) && source::node(heap, b.id()).initialized);
+    assert(source::put(heap, b, source::text(heap, "a"), source::number(2)) && source::put(heap, b, source::text(heap, "b"), s) && source::delete_property(heap, b, source::key_named(heap, "a")) && source::node(heap, b.id()).initialized());
     for v, i in [n, b, s, s] { bindings.push(snapshot::Binding { id: 20 + i, generation: 1, value: v }); }
     var c = snapshot::Control {}; let saved = snapshot::capture(heap, bindings, c); assert(c.error == snapshot::Error.None);
     var encoded: u8[>..] = []; var enc = snapshot::Control {}; assert(snapshot::encode(saved, encoded, enc));
@@ -517,7 +517,7 @@ thread_fn wrappers_restored(saved: snapshot::Snapshot) {
     assert(roots[base + 3].value == s && source::get(heap, s, source::text(heap, "7")) == n && source::get(heap, b, source::text(heap, "b")) == s);
     for v, t in [n, s, b] { assert(source::node(heap, v.id()).kind == node_kind::Wrapper && source::prototype(heap, v.id()) == source::object(source::wrapper_prototype_row([0, 1, 2][t]))); }
     assert(source::same_bits(source::node(heap, n.id()).value, source::number(-0.0)) && source::node(heap, b.id()).value.flag() && source::get(heap, n, source::text(heap, "x")).num() == 1);
-    assert(source::node(heap, b.id()).initialized && !source::own_entry(heap, b, source::key_named(heap, "a")).found);
+    assert(source::node(heap, b.id()).initialized() && !source::own_entry(heap, b, source::key_named(heap, "a")).found);
     let length = source::own_entry(heap, s, source::key_named(heap, "length")); let high = source::own_entry(heap, s, source::key_named(heap, "0"));
     assert(length.found && length.attrs == 0 && length.value.num() == 3 && high.found && high.attrs == source::attr_enumerable() && source::unit(heap, high.value, 0) == 0xD83D);
     var keys: source::Value[>..] = []; assert(source::own_keys(heap, s, keys) && keys.len == 5);
@@ -537,7 +537,7 @@ fn bound_roundtrip() {
 }
 fn make_bound(heap: source::Heap&, target: source::Value, this_value: source::Value, args: const source::Value[:], name: const u8[:], length: f64) -> source::Value {
     let at = source::add_values(heap, args); assert(at >= 0);
-    let f = source::allocate(heap, source::Node { kind: node_kind::BoundFunction, start: at as u32, count: args.len as u32, value: target, namespace_value: this_value, parent_link: source::node(heap, target.id()).parent_link });
+    let f = source::allocate(heap, source::Node { kind: node_kind::BoundFunction, parent_link: source::node(heap, target.id()).parent_link, start: at as u32, count: args.len as u32, value: target, namespace_value: this_value });
     assert(source::add_own(heap, f.id(), source::key_named(heap, "length"), source::number(length), source::attr_configurable()));
     assert(source::add_own(heap, f.id(), source::key_named(heap, "name"), source::text(heap, name), source::attr_configurable()));
     return f;
@@ -649,7 +649,7 @@ thread_fn prototype_boundaries() {
     assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [a, p]) == a && source::node(heap, a.id()).kind == node_kind::Array && !source::dense(job, a));
     assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [a, source::object(source::array_prototype_row())]) == a && source::node(heap, a.id()).proto().is_hole() && source::dense(job, a));
     // A proxy and a form fail by name, uncatchable.
-    let x = source::allocate(heap, source::Node { kind: node_kind::Proxy, value: o, namespace_value: p, parent_link: source::NodeLink.Null });
+    let x = source::allocate(heap, source::Node { kind: node_kind::Proxy, parent_link: source::NodeLink.Null, value: o, namespace_value: p });
     heap.fault = source::Fault.None; heap.proxy_method = -1;
     source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [x, p]);
     assert(heap.fault == source::Fault.UnsupportedOperand && !source::catchable(heap.fault) && heap.proxy_method == proxy_method::SetPrototypeOf);
@@ -727,18 +727,18 @@ thread_fn integrity_boundaries() {
         heap.fault = source::Fault.None;
     }
     job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear();
-    let p = source::allocate(heap, source::Node { kind: node_kind::Proxy, value: o, namespace_value: frozen, parent_link: source::NodeLink.Null });
+    let p = source::allocate(heap, source::Node { kind: node_kind::Proxy, parent_link: source::NodeLink.Null, value: o, namespace_value: frozen });
     for b in [source::Builtin.ObjectIsExtensible, source::Builtin.ObjectPreventExtensions, source::Builtin.ObjectFreeze, source::Builtin.ObjectIsFrozen, source::Builtin.ReflectIsExtensible] {
         heap.fault = source::Fault.None; heap.proxy_method = -1;
         source::integrity_builtin(job, b, p);
         assert(heap.fault == source::Fault.UnsupportedOperand && !source::catchable(heap.fault) && (heap.proxy_method == proxy_method::IsExtensible || heap.proxy_method == proxy_method::PreventExtensions));
     }
-    heap.fault = source::Fault.None; assert(!source::node(heap, o.id()).non_extensible);
+    heap.fault = source::Fault.None; assert(!source::node(heap, o.id()).non_extensible());
     let form = source::allocate(heap, source::Node { kind: node_kind::Vector });
     for b in [source::Builtin.ObjectIsExtensible, source::Builtin.ObjectFreeze, source::Builtin.ObjectIsSealed] {
         heap.fault = source::Fault.None; job.detail.clear();
         source::integrity_builtin(job, b, form);
-        assert(heap.fault == source::Fault.UnsupportedOperand && !source::node(heap, form.id()).non_extensible && job.detail.len > 0);
+        assert(heap.fault == source::Fault.UnsupportedOperand && !source::node(heap, form.id()).non_extensible() && job.detail.len > 0);
     }
     print("integrity boundaries: protected, owned and foreign rows fault NativeBoundary unchanged unless already at the level; proxies and forms fail by name passed");
 }
@@ -794,10 +794,10 @@ thread_fn integrity_parent() {
     let s = source::allocate(heap, source::Node { kind: node_kind::Array }); let a = source::allocate(heap, source::Node { kind: node_kind::Array }); let d = source::allocate(heap, source::Node { kind: node_kind::Array });
     assert(source::put(heap, p, source::text(heap, "x"), source::number(1)) && source::put(heap, f, source::text(heap, "y"), source::number(2)) && source::put(heap, f, source::text(heap, "3"), source::number(3)));
     for v, i in [source::number(1), source::number(2)] { assert(source::set_element(heap, s, i, v) && source::set_element(heap, a, i, v)); }
-    assert(source::set_element(heap, d, 0, source::number(5)) && source::set_element(heap, d, 5000, source::number(6)) && source::node(heap, d.id()).initialized);
+    assert(source::set_element(heap, d, 0, source::number(5)) && source::set_element(heap, d, 5000, source::number(6)) && source::node(heap, d.id()).initialized());
     assert(source::integrity_builtin(job, source::Builtin.ObjectPreventExtensions, p) == p && source::integrity_builtin(job, source::Builtin.ObjectFreeze, f) == f);
     assert(source::integrity_builtin(job, source::Builtin.ObjectSeal, s) == s && source::integrity_builtin(job, source::Builtin.ObjectFreeze, a) == a && source::integrity_builtin(job, source::Builtin.ObjectFreeze, d) == d);
-    assert(heap.fault == source::Fault.None && source::node(heap, a.id()).function & array_flag::Frozen != 0 && !source::node(heap, a.id()).initialized);
+    assert(heap.fault == source::Fault.None && source::node(heap, a.id()).function & array_flag::Frozen != 0 && !source::node(heap, a.id()).initialized());
     for v, i in [p, f, s, a, d] { bindings.push(snapshot::Binding { id: 20 + i, generation: 1, value: v }); }
     var c = snapshot::Control {}; let saved = snapshot::capture(heap, bindings, c); assert(c.error == snapshot::Error.None);
     var encoded: u8[>..] = []; var enc = snapshot::Control {}; assert(snapshot::encode(saved, encoded, enc));
@@ -810,7 +810,7 @@ thread_fn integrity_restored(saved: snapshot::Snapshot) {
     assert(snapshot::restore(saved, code, heap, roots, source::reserve_identity(), r));
     var job = source::Job { heap: heap };
     let base = roots.len - 5; let p = roots[base].value; let f = roots[base + 1].value; let s = roots[base + 2].value; let a = roots[base + 3].value; let d = roots[base + 4].value;
-    for v in [p, f, s, a, d] { assert(source::node(heap, v.id()).non_extensible && source::integrity_builtin(job, source::Builtin.ObjectIsExtensible, v) == source::boolean(false)); }
+    for v in [p, f, s, a, d] { assert(source::node(heap, v.id()).non_extensible() && source::integrity_builtin(job, source::Builtin.ObjectIsExtensible, v) == source::boolean(false)); }
     for v in [f, a, d] { assert(source::integrity_builtin(job, source::Builtin.ObjectIsFrozen, v) == source::boolean(true)); }
     assert(source::integrity_builtin(job, source::Builtin.ObjectIsSealed, s) == source::boolean(true) && source::integrity_builtin(job, source::Builtin.ObjectIsFrozen, s) == source::boolean(false));
     assert(source::integrity_builtin(job, source::Builtin.ObjectIsSealed, p) == source::boolean(false));
@@ -835,9 +835,9 @@ thread_fn integrity_malformed(saved: snapshot::Snapshot, mode: i64) {
         for n, i in bad.nodes { if n.kind == node_kind::Array && n.function & array_flag::Sealed != 0 && sealed < 0 { sealed = i; } if n.kind == node_kind::Binding && cell < 0 { cell = i; } }
         assert(sealed >= 0 && cell >= 0);
         match mode {
-            0 => { bad.nodes[cell].non_extensible = true; },
-            1 => { bad.nodes[sealed].non_extensible = false; },
-            2 => { bad.nodes[sealed].initialized = true; bad.nodes[sealed].count = 0; },
+            0 => { bad.nodes[cell].set_flag(node_flag::NonExtensible, true); },
+            1 => { bad.nodes[sealed].set_flag(node_flag::NonExtensible, false); },
+            2 => { bad.nodes[sealed].set_flag(node_flag::Initialized, true); bad.nodes[sealed].count = 0; },
             _ => { bad.nodes[sealed].function = array_flag::Frozen; },
         }
         var dest = source::Code {}; var target = source::Heap { code: dest }; var roots: snapshot::Binding[>..] = []; var check = snapshot::Control {};
@@ -888,7 +888,7 @@ thread_fn mixed_relocation() {
     source::set_slot(h, start + 63, obj);
     source::set_slot(h, start + 128, source::number(42));
     for offset in [63, 64] {
-        job.operands.push(source::allocate(h, source::Node { kind: node_kind::Array, start: (start + offset) as u32, count: 65, length: 65 }));
+        job.operands.push(source::allocate(h, source::Node { kind: node_kind::Array, length: 65, start: (start + offset) as u32, count: 65 }));
     }
     source::reclaim(job);
     assert(h.reclaims == 1 && h.values.len == floor.values + 66);
@@ -1863,7 +1863,7 @@ thread_fn symbols_wait(bytes: u8[], save: bool) {
     var c = snapshot::Control {}; let image = snapshot::capture(heap, [], c); assert(c.error == snapshot::Error.None);
     assert(source::same_bits(image.header.registry, heap.registry));
     var unique: i64 = -1; var registered: i64 = -1;
-    for n, row in image.nodes { if n.kind == node_kind::JsSymbol { if n.initialized { registered = row; } else { unique = row; } } }
+    for n, row in image.nodes { if n.kind == node_kind::JsSymbol { if n.initialized() { registered = row; } else { unique = row; } } }
     assert(unique >= 0 && registered >= 0);
     var bad = copy(image); bad.header.registry = source::symbol_at(unique);
     var check = snapshot::Control {}; assert(!snapshot::validate(bad, check) && check.error == snapshot::Error.Link);
@@ -1898,8 +1898,8 @@ thread_fn classes_wait(bytes: u8[], save: bool) {
     var c = snapshot::Control {}; let image = snapshot::capture(heap, [], c); assert(c.error == snapshot::Error.None);
     var class_row: i64 = -1;
     for n, row in image.nodes { if n.kind == node_kind::Closure && image.functions[n.function].kind == constructor::BaseClass { class_row = row; } }
-    assert(class_row >= 0 && image.nodes[class_row].key_count == 5);
-    var bad = copy(image); bad.nodes[class_row].key_count = 0; bad.nodes[class_row].shape = 0; bad.nodes[class_row].keys = 0; bad.nodes[class_row].key_capacity = 0;
+    assert(class_row >= 0 && image.nodes[class_row].key_count() == 5);
+    var bad = copy(image); bad.nodes[class_row].sizes = 0; bad.nodes[class_row].shape_or_capacity = 0; bad.nodes[class_row].keys = 0;
     var check = snapshot::Control {}; assert(!snapshot::validate(bad, check) && check.error == snapshot::Error.Link);
     assert(qput(true));
     assert(qput(Waiting { image: copy(image), stack: stack as u32, steps: job.steps, kind: job.effect_kind, count: job.effect_count, frame: job.effect_frame, args: job.effect_args }));
@@ -1919,7 +1919,7 @@ thread_fn derived_wait(bytes: u8[], save: bool) {
     let constructing = match job.frames[1].native { Construct => true, _ => false };
     assert(constructing && source::node(heap, job.frames[1].callee.id()).kind == node_kind::Builtin);
     let cell = job.frames[3].receiver;
-    assert(cell.is_object() && source::node(heap, cell.id()).kind == node_kind::Binding && !source::node(heap, cell.id()).initialized);
+    assert(cell.is_object() && source::node(heap, cell.id()).kind == node_kind::Binding && !source::node(heap, cell.id()).initialized());
     if !save {
         assert(source::deliver_effect(job, source::text(heap, "D")) && source::run(job, -1) == tiny::Outcome.Complete && source::key_is(heap, job.result, "D:true"));
         assert(source::retire(job)); return;
@@ -2049,7 +2049,7 @@ thread_fn proxy_traps_wait(bytes: u8[], save: bool) {
         if method == -1 {
             var revoked: i64 = 0; var spent: i64 = 0;
             for n in heap.nodes {
-                if n.kind == node_kind::Proxy && n.initialized { revoked += 1; }
+                if n.kind == node_kind::Proxy && n.initialized() { revoked += 1; }
                 if n.kind == node_kind::Builtin && n.function == source::code(source::Builtin.ProxyRevoke) && n.value.is_null() { spent += 1; }
             }
             assert(revoked == 1 && spent == 1);
@@ -2571,7 +2571,7 @@ fn private_save(job: source::Job&, heap: source::Heap&) {
         if owner < 0 && n.metadata().is_object() && image.nodes[n.metadata().id()].kind == node_kind::PrivateElements { owner = row; elements = n.metadata().id(); }
     }
     for n, row in image.nodes { if other < 0 && row != owner && row < elements && n.kind == node_kind::Object && n.metadata().is_undefined() { other = row; } }
-    assert(owner >= 0 && other >= 0 && image.nodes[elements].key_count > 0);
+    assert(owner >= 0 && other >= 0 && image.nodes[elements].key_count() > 0);
     var orphaned = copy(image); orphaned.nodes[owner].meta_link = source::NodeLink.Undefined;
     var check = snapshot::Control {}; assert(!snapshot::validate(orphaned, check) && check.error == snapshot::Error.Link);
     var shared = copy(image); shared.nodes[other].meta_link = image.nodes[owner].meta_link;
@@ -2823,7 +2823,7 @@ thread_fn collection_wait(bytes: u8[], save: bool, flavor: i64) {
     // The registered symbol (the registry's newest) and an unregistered
     // symbol row the job made.
     let registered = image.header.registry; var plain = source::js_undefined();
-    for x, row in image.nodes { if x.kind == node_kind::JsSymbol && !x.initialized { plain = source::symbol_at(row); } }
+    for x, row in image.nodes { if x.kind == node_kind::JsSymbol && !x.initialized() { plain = source::symbol_at(row); } }
     assert(!weak || source::symbol_node(registered) >= 0 && plain.is_symbol());
     for mode in (if weak { 10 } else { 5 }) {
         var bad = copy(image); var changed = false;
@@ -3853,7 +3853,7 @@ thread_fn assembly_parent() {
     let grown = source::allocate(heap, source::Node { kind: node_kind::Array }); let sparse = source::allocate(heap, source::Node { kind: node_kind::Array });
     assert(source::put(heap, grown, source::key(heap, source::number(1)), a) && source::put(heap, grown, source::key(heap, source::number(6)), b));
     assert(source::put(heap, sparse, source::key(heap, source::number(2)), a) && source::put(heap, sparse, source::key(heap, source::number(100000)), b));
-    assert(source::node(heap, sparse.id()).initialized && !source::node(heap, grown.id()).initialized && source::node(heap, grown.id()).count == 8);
+    assert(source::node(heap, sparse.id()).initialized() && !source::node(heap, grown.id()).initialized() && source::node(heap, grown.id()).count == 8);
     { var check = snapshot::Control {}; let image = snapshot::capture(heap, [snapshot::Binding { id: 0, generation: 1, value: grown }], check); assert(check.error == snapshot::Error.None && image.nodes.len == heap.nodes.len); }
     let roots = [snapshot::Binding { id: 0, generation: 1, value: array }, snapshot::Binding { id: 1, generation: 1, value: array }, snapshot::Binding { id: 2, generation: 1, value: joined }];
     var c = snapshot::Control {}; let saved = snapshot::capture(heap, roots, c); assert(c.error == snapshot::Error.None);
@@ -3889,7 +3889,7 @@ thread_fn traversal_flags() {
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
     var pairs: source::Value[>..] = []; for i in 9 { pairs.push(source::number(i)); pairs.push(source::nil()); }
     let map = source::form_ordered(heap, node_kind::Map, pairs[..4], true); let set = source::form_ordered(heap, node_kind::Set, pairs[..], false);
-    let range = source::allocate(heap, source::Node { kind: node_kind::Concat, start: source::node(heap, set.id()).start, count: 2, length: seq_flavor::IntegerRange as u32 });
+    let range = source::allocate(heap, source::Node { kind: node_kind::Concat, length: seq_flavor::IntegerRange as u32, start: source::node(heap, set.id()).start, count: 2 });
     var c = snapshot::Control {}; let saved = snapshot::capture(heap, [snapshot::Binding { id: 0, generation: 1, value: map }, snapshot::Binding { id: 1, generation: 1, value: set }, snapshot::Binding { id: 2, generation: 1, value: range }], c); assert(c.error == snapshot::Error.None);
     {
         var dest = source::Code {}; var target = source::Heap { code: dest }; var roots: snapshot::Binding[>..] = []; var restore = snapshot::Control {};
@@ -3943,18 +3943,18 @@ thread_fn binding_modes() {
     defer { heap_program::finish(); }
     var code = source::Code {}; snapshot_test::append(code, embed_file("../corpus/serial/arguments.gsp"));
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
-    let sealable = source::allocate(heap, source::Node { kind: node_kind::Binding, length: binding_mode::Sealable, initialized: true, value: source::number(1) });
-    let sealed = source::allocate(heap, source::Node { kind: node_kind::Binding, length: binding_mode::Sealed, initialized: true, immutable: true, value: source::number(2) });
+    let sealable = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized, length: binding_mode::Sealable, value: source::number(1) });
+    let sealed = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::Immutable, length: binding_mode::Sealed, value: source::number(2) });
     assert(heap.fault == source::Fault.None);
     var c = snapshot::Control {}; let saved = snapshot::capture(heap, [snapshot::Binding { id: 0, generation: 1, value: sealable }, snapshot::Binding { id: 1, generation: 1, value: sealed }], c); assert(c.error == snapshot::Error.None);
     {
         var dest = source::Code {}; var target = source::Heap { code: dest }; var roots: snapshot::Binding[>..] = []; var restore = snapshot::Control {};
         assert(snapshot::restore(saved, dest, target, roots, source::reserve_identity(), restore));
-        assert(source::node(target, roots[0].value.id()).length == binding_mode::Sealable && source::node(target, roots[1].value.id()).length == binding_mode::Sealed && source::node(target, roots[1].value.id()).immutable);
+        assert(source::node(target, roots[0].value.id()).length == binding_mode::Sealable && source::node(target, roots[1].value.id()).length == binding_mode::Sealed && source::node(target, roots[1].value.id()).immutable());
     }
     for field in 4 {
         var bad = copy(saved);
-        if field == 0 { bad.nodes[sealable.id()].length = binding_mode::Sealed + 1; } else if field == 1 { bad.nodes[sealable.id()].immutable = true; } else if field == 2 { bad.nodes[sealed.id()].immutable = false; } else { bad.nodes[sealed.id()].initialized = false; }
+        if field == 0 { bad.nodes[sealable.id()].length = binding_mode::Sealed + 1; } else if field == 1 { bad.nodes[sealable.id()].set_flag(node_flag::Immutable, true); } else if field == 2 { bad.nodes[sealed.id()].set_flag(node_flag::Immutable, false); } else { bad.nodes[sealed.id()].set_flag(node_flag::Initialized, false); }
         var check = snapshot::Control {}; assert(!snapshot::validate(bad, check) && check.error == snapshot::Error.Link);
     }
     print("snapshot binding modes: sealable and sealed cells restore, malformed modes refused");
@@ -3976,11 +3976,11 @@ thread_fn struct_kinds() {
     let record = source::new_struct(heap, [rtype, source::number(1), source::number(2), source::nil(), ext]);
     let mtype = source::form_op(heap, form_op::MutableStructType, [source::text(heap, "t/M"), names, source::boolean(false), source::nil()]);
     let mutable = source::new_struct(heap, [mtype, source::number(4), source::number(5)]);
-    let slot = source::allocate(heap, source::Node { kind: node_kind::InitializerSlot, start: heap.values.len as u32, count: 1, length: 2, initialized: true, value: source::nil(), namespace_value: source::text(heap, "n") }); source::add_values(heap, [record]);
+    let slot = source::allocate(heap, source::Node { kind: node_kind::InitializerSlot, flags: node_flag::Initialized, length: 2, start: heap.values.len as u32, count: 1, value: source::nil(), namespace_value: source::text(heap, "n") }); source::add_values(heap, [record]);
     assert(heap.fault == source::Fault.None);
     // A declared type (rt.nativeType's) is one whose record copies take its
     // name's current definition: the flag restores with it.
-    { let declared .= source::node_mut(heap, rtype.id()); declared.initialized = true; }
+    { let declared .= source::node_mut(heap, rtype.id()); declared.set_flag(node_flag::Initialized, true); }
     source::set_slot(heap, source::node(heap, mutable.id()).start + 1, source::number(6));
     var c = snapshot::Control {}; let saved = snapshot::capture(heap, [snapshot::Binding { id: 0, generation: 1, value: record }, snapshot::Binding { id: 1, generation: 1, value: mutable }, snapshot::Binding { id: 2, generation: 1, value: slot }], c); assert(c.error == snapshot::Error.None);
     {
@@ -3989,15 +3989,15 @@ thread_fn struct_kinds() {
         let a = source::form_op(target, form_op::Keyword, [source::nil(), source::text(target, "a")]); let f = source::form_op(target, form_op::Keyword, [source::nil(), source::text(target, "e")]);
         let r = roots[0].value;
         assert(source::form_get(target, r, a, source::nil()).num() == 1 && source::form_get(target, r, f, source::nil()).num() == 3 && source::form_count(target, r) == 3 && source::record_value(target, r));
-        assert(source::node(target, source::node(target, r.id()).value.id()).initialized && !source::node(target, source::node(target, roots[1].value.id()).value.id()).initialized);
-        assert(source::struct_field(target, roots[1].value, source::text(target, "b")).num() == 6 && !source::node(target, roots[1].value.id()).immutable);
+        assert(source::node(target, source::node(target, r.id()).value.id()).initialized() && !source::node(target, source::node(target, roots[1].value.id()).value.id()).initialized());
+        assert(source::struct_field(target, roots[1].value, source::text(target, "b")).num() == 6 && !source::node(target, roots[1].value.id()).immutable());
         let s = source::node(target, roots[2].value.id());
-        assert(s.kind == node_kind::InitializerSlot && s.length == 2 && s.initialized && source::slot(target, s.start) == r && target.fault == source::Fault.None);
+        assert(s.kind == node_kind::InitializerSlot && s.length == 2 && s.initialized() && source::slot(target, s.start) == r && target.fault == source::Fault.None);
     }
     for field in 10 {
         var bad = copy(saved); let t = rtype.id(); let x = record.id();
         if field == 0 { bad.nodes[t].count = 3; } else if field == 1 { bad.nodes[t].function = 3; } else if field == 2 { bad.values[bad.nodes[t].start] = source::number(1); }
-        else if field == 3 { bad.nodes[x].count = 1; } else if field == 4 { bad.nodes[x].immutable = false; } else if field == 5 { bad.nodes[mutable.id()].namespace_value = ext; }
+        else if field == 3 { bad.nodes[x].count = 1; } else if field == 4 { bad.nodes[x].set_flag(node_flag::Immutable, false); } else if field == 5 { bad.nodes[mutable.id()].namespace_value = ext; }
         else if field == 6 { bad.nodes[x].value = source::number(1); } else if field == 7 { bad.nodes[x].meta_link = source::object_link(bad.nodes.len); } else if field == 8 { bad.nodes[slot.id()].length = 4; } else { bad.nodes[slot.id()].count = 0; }
         var check = snapshot::Control {}; assert(!snapshot::validate(bad, check) && check.error == snapshot::Error.Link);
     }
@@ -4124,7 +4124,7 @@ thread_fn callable_producer(base: snapshot::Snapshot, identity: bool) {
     assert(snapshot::restore(base, code, producer, bindings, source::reserve_identity(), restore));
     var extra = source::Code {}; extra_code(extra);
     let entry = source::append_code(code, extra);
-    let rt_cell = source::allocate(producer, source::Node { kind: node_kind::Binding, initialized: true, immutable: true, value: bindings[0].value });
+    let rt_cell = source::allocate(producer, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::Immutable, value: bindings[0].value });
     if identity { producer.source_ranges.push(source::SourceRange { start: 0, count: 3, identity: 77 }); } else { producer.source_bytes.append("a b"); producer.source_ranges.push(source::SourceRange { start: 0, count: 3 }); }
     let first = source::add_location(producer, source::Location { source: 0, start: 0, end: 1 });
     let second = source::add_location(producer, source::Location { source: 0, start: 2, end: 3 });
@@ -4133,9 +4133,9 @@ thread_fn callable_producer(base: snapshot::Snapshot, identity: bool) {
     let marked = source::form_op(producer, form_op::Keyword, [source::nil(), source::text(producer, "marked")]);
     let metadata = source::form_collection(producer, node_kind::Map, [marked, source::boolean(true)]); producer.nodes[one.id()].meta_link = source::compact_link(metadata); producer.nodes[two.id()].meta_link = source::compact_link(metadata);
     let forms = source::form_collection(producer, node_kind::Vector, [one, two, one]);
-    let cell = source::allocate(producer, source::Node { kind: node_kind::Binding, initialized: true, immutable: true, value: forms });
+    let cell = source::allocate(producer, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::Immutable, value: forms });
     let function = source::closure(producer, entry, [rt_cell, cell]);
-    producer.nodes[function.id()].immutable = true;
+    producer.nodes[function.id()].set_flag(node_flag::Immutable, true);
     var encoding = snapshot::Control {}; var wire: u8[>..] = []; assert(callable::encode(producer, base, function, wire, encoding, source::reserve_identity()));
     assert(qput(Published { wire: copy(wire), entry: entry, runtime: bindings[0].value, rt_cell: rt_cell, two: two, forms: forms, cell: cell, function: function }));
 }
@@ -4181,7 +4181,7 @@ thread_fn callable_mode(base: snapshot::Snapshot, original: callable::Publicatio
         match mode {
             0 => { bad.version += 1; }, 1 => { bad.base.checkpoint += 1; },
             2 => { bad.image.ops[bad.image.ops.len - 1].arg = 1; }, // unreachable return operand
-            3 => { bad.image.nodes[cell.id()].immutable = false; },
+            3 => { bad.image.nodes[cell.id()].set_flag(node_flag::Immutable, false); },
             4 => { bad.image.nodes[cell.id()].kind = node_kind::Object; },
             5 => { bad.image.values[bad.image.nodes[forms.id()].start] = bad.image.bindings[0].value; }, // form cycle
             6 => { bad.image.nodes[function.id()].function = bad.image.functions.len as u32; },
@@ -4191,7 +4191,7 @@ thread_fn callable_mode(base: snapshot::Snapshot, original: callable::Publicatio
             10 => { bad.image.functions[entry].start = 0; },
             11 => { bad.image.nodes[forms.id()].meta_link = source::compact_link(bad.image.bindings[0].value); },
             12 => { bad.image.nodes[function.id()].count += 1; },
-            13 => { bad.image.nodes[rt_cell.id()].initialized = false; },
+            13 => { bad.image.nodes[rt_cell.id()].set_flag(node_flag::Initialized, false); },
             14 => { bad.image.code_bytes[0] = 32; },
             15 => { bad.image.nodes[p.runtime.id()].length += 1; },
             16 => { bad.image.functions[entry].name_start = 0; }, // 16: a name in the base prefix
@@ -4207,7 +4207,7 @@ thread_fn callable_mode(base: snapshot::Snapshot, original: callable::Publicatio
             var left: u8[>..] = []; var right: u8[>..] = []; to_bytes([before], left); to_bytes([unchanged], right); assert(left == right);
         } else {
             assert(check.error == snapshot::Error.None && imported.is_object());
-            assert(target.nodes[imported.id()].function == entry + extra.functions.len && target.nodes[imported.id()].immutable);
+            assert(target.nodes[imported.id()].function == entry + extra.functions.len && target.nodes[imported.id()].immutable());
             // Its name is relocated behind the consumer's own code units.
             let named = target_code.functions[entry + extra.functions.len]; assert(named.name_len == 1 && target_code.units[named.name_start] == 102 && named.name_start >= extra.units.len);
             // So is its source text, behind the consumer's source bytes.
@@ -4266,7 +4266,7 @@ thread_fn array_run_parent() {
     var roots: snapshot::Binding[>..] = [];
     for v, i in [a, b, truncated, empty, before, after, form] { roots.push(snapshot::Binding { id: i, generation: 1, value: v }); }
     assert(before.id() < a.id() && after.id() > a.id());
-    for v in [a, b, truncated] { assert(source::node(heap, v.id()).count == 4 && !source::node(heap, v.id()).initialized); }
+    for v in [a, b, truncated] { assert(source::node(heap, v.id()).count == 4 && !source::node(heap, v.id()).initialized()); }
     var c = snapshot::Control {}; let saved = snapshot::capture(heap, roots, c); assert(c.error == snapshot::Error.None);
     assert(qput(Saved { image: copy(saved) }));
 }
@@ -4299,7 +4299,7 @@ thread_fn array_run_malformed(saved: snapshot::Snapshot, mode: i64) {
         // Even empty runs have checked heads; one-past-end is valid only
         // with zero count. A dictionary array must not retain a dense run.
         4 => { bad.nodes[empty].start = (bad.values.len + 1) as u32; },
-        5 => { bad.nodes[a].initialized = true; },
+        5 => { bad.nodes[a].set_flag(node_flag::Initialized, true); },
         // Exact and partial overlap, in either traversal order, without holes.
         6 => { bad.nodes[b].start = bad.nodes[a].start; },
         7 => { bad.nodes[b].start = bad.nodes[a].start + 3; bad.nodes[b].count = 1; bad.nodes[b].length = 1; },
@@ -4373,8 +4373,8 @@ thread_fn callable_direct_eval_producer(base: snapshot::Snapshot) {
     // Give this fixture the initialized immutable binding a publication
     // requires, as callable_producer does for its synthetic captures.
     let captured = heap.values[n.start]; assert(captured.is_object());
-    let binding .= heap.nodes[captured.id()]; assert(binding.kind == node_kind::Binding && binding.initialized && binding.value.is_number() && binding.value.num() == 40.0);
-    binding.immutable = true;
+    let binding .= heap.nodes[captured.id()]; assert(binding.kind == node_kind::Binding && binding.initialized() && binding.value.is_number() && binding.value.num() == 40.0);
+    binding.set_flag(node_flag::Immutable, true);
     assert(code.sites.len == base.sites.len + 1 && code.site_sources.len > base.site_sources.len && code.site_records.len > base.site_records.len);
     var c = snapshot::Control {}; var wire: u8[>..] = [];
     assert(callable::encode(heap, base, published, wire, c, source::reserve_identity()) && c.error == snapshot::Error.None);

@@ -93,7 +93,7 @@ fn form_name(heap: Heap&, v: Value, qualifier: bool) -> Value {
 fn new_named(heap: Heap&, kind: i64, ns: Value, name: Value) -> Value {
     if heap.fault != Fault.None { return js_undefined(); }
     if !named_supported(heap, ns, name) { if heap.fault == Fault.None { heap.fault = Fault.NativeBoundary; } return js_undefined(); }
-    return allocate(heap, Node { kind: kind as i8, initialized: kind == node_kind::Keyword, value: name, namespace_value: if ns.is_string() { ns } else { nil() } });
+    return allocate(heap, Node { kind: kind as i8, flags: if kind == node_kind::Keyword { node_flag::Initialized } else { 0 }, value: name, namespace_value: if ns.is_string() { ns } else { nil() } });
 }
 // The errors of the keyword and symbol constructors (the V8 build's
 // keywordCore and symbolCore): `(keyword ns name)` takes nil or a string
@@ -645,8 +645,8 @@ fn seal_reachable(job: Job&, v: Value, functions: bool) -> i64 {
     for r in rows {
         if e.nodes[r] == 0 || realm_row(heap, r) { continue; }
         let n = node(heap, r);
-        if n.kind == node_kind::Binding && n.length == binding_mode::Sealable && n.initialized && writable(job, r) {
-            let c .= node_mut(heap, r); c.length = binding_mode::Sealed; c.immutable = true; sealed += 1;
+        if n.kind == node_kind::Binding && n.length == binding_mode::Sealable && n.initialized() && writable(job, r) {
+            let c .= node_mut(heap, r); c.length = binding_mode::Sealed; c.set_flag(node_flag::Immutable, true); sealed += 1;
         }
     }
     if !functions { return sealed; }
@@ -760,7 +760,7 @@ fn struct_type(heap: Heap&, args: const Value[:], mutable: bool) -> Value {
     }
     let flavor = if mutable { type_flavor::Mutable } else if record.is_bool() && record.flag() { type_flavor::Record } else { type_flavor::Deftype };
     if !values_fit(heap, names.len) || !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
-    let t = allocate(heap, Node { kind: node_kind::StructType, function: key as u32, start: heap.values.len as u32, count: names.len as u32, length: flavor as u32, immutable: true, value: name });
+    let t = allocate(heap, Node { kind: node_kind::StructType, flags: node_flag::Immutable, function: key as u32, length: flavor as u32, start: heap.values.len as u32, count: names.len as u32, value: name });
     if heap.fault != Fault.None { return js_undefined(); }
     add_values(heap, names);
     return t;
@@ -783,7 +783,7 @@ fn make_struct(heap: Heap&, ty: Value, fields: const Value[:], meta: Value, ext:
     if !values_fit(heap, fields.len) || !nodes_fit(heap, 1) { memory(heap); return js_undefined(); }
     if !charge(heap, fields.len) { return js_undefined(); }
     for v in fields { if !valid(heap, v) { return js_undefined(); } }
-    let s = allocate(heap, Node { kind: node_kind::Struct, start: heap.values.len as u32, count: fields.len as u32, immutable: t.length != type_flavor::Mutable, value: ty, namespace_value: extension, meta_link: compact_link(meta) });
+    let s = allocate(heap, Node { kind: node_kind::Struct, flags: if t.length != type_flavor::Mutable { node_flag::Immutable } else { 0 }, meta_link: compact_link(meta), start: heap.values.len as u32, count: fields.len as u32, value: ty, namespace_value: extension });
     if heap.fault != Fault.None { return js_undefined(); }
     add_values(heap, fields);
     return s;
@@ -836,7 +836,7 @@ fn struct_field(heap: Heap&, s: Value, name: Value) -> Value {
 // value. Goose publishes no such struct, so never the Pants engine's 2.
 fn struct_state(heap: Heap&, v: Value) -> Value {
     let x = form_value(heap, v);
-    return number(if struct_value(heap, x) && !node(heap, x.id()).immutable { 1.0 } else { 0.0 });
+    return number(if struct_value(heap, x) && !node(heap, x.id()).immutable() { 1.0 } else { 0.0 });
 }
 // structSet(v, name, value) (form.rs struct_set): store a Mutable type's
 // field by its source name (its member's last field) and give the value. A
@@ -846,7 +846,7 @@ fn struct_set(job: Job&, args: const Value[:]) -> Value {
     let heap .= job.heap;
     let x = form_value(heap, args[0]); let k = form_value(heap, args[1]);
     if heap.fault != Fault.None || !valid(heap, args[2]) { return js_undefined(); }
-    if !struct_value(heap, x) || node(heap, x.id()).immutable || !k.is_string() { heap.fault = Fault.TypeError; return js_undefined(); }
+    if !struct_value(heap, x) || node(heap, x.id()).immutable() || !k.is_string() { heap.fault = Fault.TypeError; return js_undefined(); }
     let t = struct_type_node(heap, x); let i = field_named(heap, t, k);
     if heap.fault != Fault.None { return js_undefined(); }
     if i < 0 { heap.fault = Fault.TypeError; return js_undefined(); }
@@ -960,7 +960,7 @@ fn ext_index(heap: Heap&, ext: Value, k: Value) -> i64 {
 // otherwise ty itself, the definition the job reads. A root of that name
 // that is no struct type is a TypeError, as `new` of it is.
 fn copy_type(heap: Heap&, ty: Value) -> Value {
-    if !node(heap, ty.id()).initialized || !heap.global.is_object() { return ty; }
+    if !node(heap, ty.id()).initialized() || !heap.global.is_object() { return ty; }
     let roots, held = own_property(heap, heap.global, key_named(heap, "__lightCompilerRoots"));
     if heap.fault != Fault.None || !held || !roots.is_object() { return ty; }
     let current, found = own_property(heap, roots, node(heap, ty.id()).value);
@@ -1097,7 +1097,7 @@ recursive fn struct_hash(heap: Heap&, x: Value, depth: i64, imported: bool = fal
 fn struct_member(heap: Heap&, o: i64, k: Value) -> Own {
     if !k.is_string() { return Own {}; }
     let n = node(heap, o); let t = node(heap, n.value.id()); let fields = type_fields(t);
-    let attrs: u8 = if n.immutable { attr_enumerable() } else { attr_writable() | attr_enumerable() };
+    let attrs: u8 = if n.immutable() { attr_enumerable() } else { attr_writable() | attr_enumerable() };
     if t.length == type_flavor::Record {
         if key_is(heap, k, "__meta") { return Own { found: true, value: if n.metadata().is_object() { n.metadata() } else { nil() }, attrs: attrs }; }
         if key_is(heap, k, "__extmap") { return Own { found: true, value: n.namespace_value, attrs: attrs }; }
@@ -1112,7 +1112,7 @@ fn struct_member(heap: Heap&, o: i64, k: Value) -> Own {
 // first field's position, then a record's three slots.
 fn struct_keys(heap: Heap&, o: i64, out: OwnKey[>..]&) -> bool {
     let n = node(heap, o); let t = node(heap, n.value.id()); let fields = type_fields(t);
-    let attrs: u8 = if n.immutable { attr_enumerable() } else { attr_writable() | attr_enumerable() };
+    let attrs: u8 = if n.immutable() { attr_enumerable() } else { attr_writable() | attr_enumerable() };
     if !charge(heap, fields * fields + 3) { return false; }
     var names: Value[>..] = [];
     for i in fields {
@@ -1156,7 +1156,7 @@ fn initializer_slot(job: Job&, op: i64, args: const Value[:]) -> Value {
     if !s.is_object() || node(heap, s.id()).kind != node_kind::InitializerSlot || !f.is_number() || f.num() != trunc(f.num()) || f.num() < 0 || f.num() > 4 { heap.fault = Fault.TypeError; return js_undefined(); }
     let field = f.num() as i64; let n = node(heap, s.id());
     if op == form_op::InitializerSlotGet {
-        return match field { 0 => n.value, 1 => n.namespace_value, 2 => number(n.length), 3 => slot(heap, n.start), _ => boolean(n.initialized) };
+        return match field { 0 => n.value, 1 => n.namespace_value, 2 => number(n.length), 3 => slot(heap, n.start), _ => boolean(n.initialized()) };
     }
     let v = args[2];
     if !valid(heap, v) { return js_undefined(); }
@@ -1164,7 +1164,7 @@ fn initializer_slot(job: Job&, op: i64, args: const Value[:]) -> Value {
     if !writable(job, s.id()) { boundary(job, "a write of an initializer slot the job did not make"); return js_undefined(); }
     if field == 3 { set_slot(heap, n.start, v); return v; }
     let slot .= node_mut(heap, s.id());
-    if field == 2 { slot.length = v.num() as u32; } else { slot.initialized = v.flag(); }
+    if field == 2 { slot.length = v.num() as u32; } else { slot.set_flag(node_flag::Initialized, v.flag()); }
     return v;
 }
 // rt.nativeType(fields, specs, record, name, view, mutable, type, members)
@@ -1189,7 +1189,7 @@ fn native_type(job: Job&, b: Builtin, args: const Value[:]) -> Value {
     if truthy(heap, arg(args, 5)) { return unsupported_step(job, b, "a type whose instances are JavaScript objects (a record with mutable fields or a raw body)"); }
     // Declared: a copy of its record takes its name's current definition
     // (copy_type), as the V8 build's record has a currentConstructor.
-    var made = node(heap, ty.id()); made.initialized = true;
+    var made = node(heap, ty.id()); made.set_flag(node_flag::Initialized, true);
     return allocate(heap, made);
 }
 // globalThis.__lightCompilerProductTarget(name) (light-cljs-920): where a

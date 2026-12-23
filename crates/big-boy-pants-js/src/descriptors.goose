@@ -145,7 +145,7 @@ fn define_descriptor(job: Job&, object: Value, k: Value, d: PropertyDescriptor) 
     let accessor = accessor_descriptor(d);
     if !owned { if define_unchanged(heap, current, d) { return true; } image_write(job, k); return false; }
     if !current.found {
-        if node(heap, o).non_extensible { return false; }
+        if node(heap, o).non_extensible() { return false; }
         if accessor {
             let a = add_accessor(heap, Pair { get: d.get, set: d.set });
             if a < 0 { return false; }
@@ -337,7 +337,7 @@ fn visit_properties(job: Job&, at: i64, b: Builtin) {
     let list: i64 = job.frames[at].output.id();
     loop {
         let i = job.frames[at].argument_count;
-        if i >= node(heap, list).key_count { define_all(job, at); return; }
+        if i >= node(heap, list).key_count() { define_all(job, at); return; }
         if !charge(heap) { return; }
         let props = node(heap, list).value; let k = property_row(heap, node(heap, list).keys + i).key;
         let own = enumerable_entry(heap, props, k);
@@ -354,7 +354,7 @@ fn visit_properties(job: Job&, at: i64, b: Builtin) {
 // The descriptor just read is key `argument_count`'s.
 fn keep_descriptor(job: Job&, at: i64) -> bool {
     let heap .= job.heap; let list: i64 = job.frames[at].output.id(); let i = job.frames[at].argument_count;
-    if i >= node(heap, list).key_count { heap.fault = Fault.InvalidState; return false; }
+    if i >= node(heap, list).key_count() { heap.fault = Fault.InvalidState; return false; }
     property_mut(heap, node(heap, list).keys + i).value = job.frames[at].callee;
     job.frames[at].argument_count += 1; job.frames[at].callee = js_undefined(); job.frames[at].receiver = js_undefined(); job.frames[at].pc = 1;
     return true;
@@ -370,7 +370,7 @@ fn define_all(job: Job&, at: i64) {
 // (light-cljs-898).
 fn define_from(job: Job&, at: i64) {
     let heap .= job.heap; let frame = job.frames[at]; let list: i64 = frame.output.id();
-    for i in frame.index..node(heap, list).key_count {
+    for i in frame.index..node(heap, list).key_count() {
         let r = property_row(heap, node(heap, list).keys + i);
         if !r.value.is_object() { continue; }
         if is_proxy(heap, frame.input) { job.frames[at].index = i; job.frames[at].pc = 4; proxy_push(job, proxy_method::DefineOwnProperty, frame.input, r.key, js_undefined(), r.value, answer::Boolean, job.operands.len); return; }

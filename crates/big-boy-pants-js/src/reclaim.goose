@@ -265,6 +265,10 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
     // A private bridge token can remember a string for a shorter reply.
     // Equal imports may already keep another copy alive as a map key.
     if !weak_payload(n) { mark(e, heap, n.namespace_value); }
+    if n.kind == node_kind::Object && !n.initialized() && n.key_count() >= 3 {
+        mark(e, heap, inline_field(n, 2));
+        if !n.indexed() && n.key_count() >= 4 { mark(e, heap, inline_field(n, 3)); }
+    }
     mark(e, n.meta_link); mark(e, n.parent_link);
     if n.kind == node_kind::Collection && weak_flavor(n.length) && weak_owner(e, o) { trace_weak(e, heap, o); }
     else if n.kind == node_kind::Collection {
@@ -272,9 +276,9 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
         mark_values(e, heap, n.start, used);
         keep_run(e, n.start + used, n.start + n.count, true);
     }
-    else if snapshot::has_values(n.kind) { mark_values(e, heap, n.start, n.count); }
+    else if snapshot::has_values(n) { mark_values(e, heap, n.start, n.count); }
     if e.waiting.len != 0 { mark_waiting(e, heap, o); }
-    if snapshot::shaped(n) { mark_values(e, heap, n.keys, n.key_capacity); } else if snapshot::record_run(n) { mark_properties(e, heap, n.keys, n.key_capacity); }
+    if snapshot::shaped(n) { mark_values(e, heap, n.keys, n.key_capacity()); } else if snapshot::record_run(n) { mark_properties(e, heap, n.keys, n.key_capacity()); }
     if n.kind == node_kind::Generator || n.kind == node_kind::Promise { mark_cont(e, n.function); }
 }
 fn trace_cont(e: Evacuation&, heap: const Heap&, r: i64) {
@@ -370,11 +374,11 @@ fn cell_value(heap: const Heap&, c: i64) -> Value {
     var found = js_undefined(); var hit = false;
     if k.is_string() {
         let w = key_word(k);
-        if node(heap, o).initialized {
-            var r: i64 = node(heap, o).key_count;
+        if node(heap, o).initialized() {
+            var r: i64 = node(heap, o).key_count();
             while r > 0 && !hit { r -= 1; let p = dict_at(heap, o, r); if key_word(p.key) == w { found = p.value; hit = true; } }
         } else {
-            var at: i64 = node(heap, o).shape;
+            var at: i64 = node(heap, o).shape_id();
             while at != 0 && !hit { let s .= shape_row(heap, at); if key_word(s.key) == w { found = slot_value(heap, o, s.count - 1); hit = true; } at = s.parent; }
         }
     }
@@ -479,9 +483,15 @@ fn relink_weak(e: const Evacuation&, v: Value&) -> bool {
 }
 fn relink(e: const Evacuation&, n: Node&) -> bool {
     var changed = relink(e, n.value);
+    if n.kind == node_kind::Object && !n.initialized() && n.key_count() >= 3 {
+        for i in 2..min(inline_slots(n), n.key_count()) {
+            var v = inline_field(n, i);
+            if relink(e, v) { store_extra(n, i, v); changed = true; }
+        }
+    }
     let moved = if weak_payload(n) { relink_weak(e, n.namespace_value) } else { relink(e, n.namespace_value) };
     changed = moved || changed; changed = relink(e, n.meta_link) || changed; changed = relink(e, n.parent_link) || changed;
-    if snapshot::has_values(n.kind) { changed = reseat(n.start, moved_row(e.values[..], e.floor.values, n.start)) || changed; }
+    if snapshot::has_values(n) { changed = reseat(n.start, moved_row(e.values[..], e.floor.values, n.start)) || changed; }
     if snapshot::shaped(n) { changed = reseat(n.keys, moved_row(e.values[..], e.floor.values, n.keys)) || changed; } else if snapshot::record_run(n) { changed = reseat(n.keys, moved_row(e.properties[..], e.floor.properties, n.keys)) || changed; }
     if n.kind == node_kind::Generator || n.kind == node_kind::Promise { changed = reseat(n.function, cont_link(e, n.function)) || changed; }
     return changed;

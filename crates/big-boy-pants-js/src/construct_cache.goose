@@ -30,7 +30,7 @@ fn same_layout(h: const Heap&, site: const Initializer&, proto: Value) -> bool {
     for parent in site.ancestors {
         if !current.is_object() || current.id() != parent.row { return false; }
         let n .= node(h, parent.row);
-        if n.kind != node_kind::Object || n.shape != parent.shape || n.key_count != parent.count || n.initialized != parent.dictionary { return false; }
+        if n.kind != node_kind::Object || n.shape_id() != parent.shape || n.key_count() != parent.count || n.initialized() != parent.dictionary { return false; }
         current = prototype(h, parent.row);
     }
     return current.is_null();
@@ -44,7 +44,7 @@ fn plan_initializer(h: Heap&, site: Initializer&, id: i64, proto: Value) -> bool
         if site.ancestors.len >= 4 { return false; }
         let row = current.id(); let n .= node(h, row);
         if n.kind != node_kind::Object { return false; }
-        site.ancestors.push(ParentLayout { row: row, shape: n.shape, count: n.key_count, dictionary: n.initialized });
+        site.ancestors.push(ParentLayout { row: row, shape: n.shape_id(), count: n.key_count(), dictionary: n.initialized() });
         current = prototype(h, row);
     }
     if !current.is_null() { return false; }
@@ -185,8 +185,5 @@ fn initialized_object(h: Heap&, site: const Initializer&, proto: Value, args: co
     }
     let tail = max(0, count - inline_slots());
     if !nodes_fit(h, 1) || !values_fit(h, tail) { return js_hole(); }
-    var start: i64 = 0;
-    if tail > 0 { start = add_values(h, items[inline_slots()..count]); if start < 0 { return js_hole(); } }
-    return allocate(h, Node { kind: node_kind::Object, keys: start as u32, key_count: count as u32, key_capacity: tail as u32,
-         value: items[0], namespace_value: items[1], meta_link: compact_link(brand), shape: site.shape, parent_link: compact_link(proto) });
+    return shaped_object(h, site.shape, items[..count], compact_link(proto), compact_link(brand));
 }

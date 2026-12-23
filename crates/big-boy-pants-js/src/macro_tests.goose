@@ -98,8 +98,8 @@ thread_fn finite_map_reset() {
         let mapped = source::native_value(heap, 17, [source::builtin(heap, 1), input]);
         let entry = source::closure(heap, 0, []); var job = source::Job { heap: heap };
         assert(source::start(job, entry, []) && source::demand_map(job, mapped));
-        source::run(job, 2); assert(source::node(heap, mapped.id()).length == 1 && source::node(heap, mapped.id()).initialized);
-        assert(source::retire(job) && !source::node(heap, mapped.id()).initialized && source::reset(job));
+        source::run(job, 2); assert(source::node(heap, mapped.id()).length == 1 && source::node(heap, mapped.id()).initialized());
+        assert(source::retire(job) && !source::node(heap, mapped.id()).initialized() && source::reset(job));
         assert(source::start(job, entry, []) && source::demand_map(job, mapped));
         while job.frames.len > 1 { source::run(job, 1); }
         assert(job.steps == 5 && source::form_nth(heap, mapped, 2).num() == 4);

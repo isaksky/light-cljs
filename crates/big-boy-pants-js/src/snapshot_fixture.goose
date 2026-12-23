@@ -40,7 +40,7 @@ fn prepare(code: source::Code&, heap: source::Heap&, bindings: snapshot::Binding
     assert(source::install_field(heap, heap.global, "__lightCompilerRoots", definitions));
     assert(source::install_field(heap, definitions, "cljs.user/left-result", bindings[2].value));
     assert(source::install_field(heap, definitions, "cljs.user/right-result", bindings[3].value));
-    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, value: source::number(40) });
+    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized, value: source::number(40) });
     bindings.push(snapshot::Binding { id: 5, generation: 1, value: source::closure(heap, setter, [cell]) });
     bindings.push(snapshot::Binding { id: 6, generation: 1, value: cell });
     let object = source::allocate(heap, source::Node { kind: node_kind::Object });
@@ -69,8 +69,8 @@ fn prepare(code: source::Code&, heap: source::Heap&, bindings: snapshot::Binding
     let hidden = source::allocate(heap, source::Node { kind: node_kind::Object }); assert(source::install_field(heap, hidden, "payload", source::number(73)));
     // A deleted property leaves it in dictionary mode (light-cljs-787), so
     // the image has property records too.
-    assert(source::install_field(heap, hidden, "scratch", source::number(1)) && source::delete_property(heap, hidden, source::key_named(heap, "scratch")) && source::node(heap, hidden.id()).initialized);
-    let hidden_cell = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, value: hidden });
+    assert(source::install_field(heap, hidden, "scratch", source::number(1)) && source::delete_property(heap, hidden, source::key_named(heap, "scratch")) && source::node(heap, hidden.id()).initialized());
+    let hidden_cell = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized, value: hidden });
     bindings.push(snapshot::Binding { id: 9, generation: 1, value: source::closure(heap, setter, [hidden_cell]) });
     bindings.push(snapshot::Binding { id: 10, generation: 1, value: source::closure(heap, setter, [hidden_cell]) });
     assert(heap.live_jobs == 0 && heap.boot_count == 1 && heap.initializer_count == 2 && heap.producer_count == 2);

@@ -61,8 +61,8 @@ fn shape(a: const Artifact&, n: source::Node, base: const snapshot::Snapshot&, c
     // object, and so is a bound function, which always has them (light-cljs-852),
     // and an arguments object (light-cljs-854) with a mapped parameter's
     // cell and its map (light-cljs-860).
-    if n.kind == node_kind::MappedBinding || n.kind == node_kind::ArgumentMap || n.kind == node_kind::Object || n.kind == node_kind::Arguments || n.kind == node_kind::Array || n.kind == node_kind::Closure && (n.key_count != 0 || n.initialized) || n.kind == node_kind::BoundFunction || n.kind == node_kind::Binding && (!n.immutable || !n.initialized) { return reject(c, Error.Mutable); }
-    if n.kind < node_kind::Closure || n.kind > node_kind::Concat || !source::bare_node(n) { return reject(c, Error.Link); }
+    if n.kind == node_kind::MappedBinding || n.kind == node_kind::ArgumentMap || n.kind == node_kind::Object || n.kind == node_kind::Arguments || n.kind == node_kind::Array || n.kind == node_kind::Closure && (n.key_count() != 0 || n.initialized()) || n.kind == node_kind::BoundFunction || n.kind == node_kind::Binding && (!n.immutable() || !n.initialized()) { return reject(c, Error.Mutable); }
+    if !source::valid_flags(n) || n.kind < node_kind::Closure || n.kind > node_kind::Concat || !source::bare_node(n) { return reject(c, Error.Link); }
     if has_values(n) && !snapshot::range(n.start, n.count, a.values.len) || n.kind == node_kind::Map && n.count % 2 != 0 || (n.kind == node_kind::Map || n.kind == node_kind::Set) && n.length > map_order::Hash || n.kind == node_kind::Concat && n.length > seq_flavor::IntegerRange || n.kind == node_kind::Vector && n.length > vector_flavor::MapEntry || n.kind == node_kind::List && n.length > list_flavor::Cons { return reject(c, Error.Link); }
     if n.kind == node_kind::Closure && (!snapshot::range(n.function, 1, base.functions.len) || n.count != base.functions[n.function].captures) || n.kind == node_kind::Builtin && (n.function > 13 || n.function == 9) { return reject(c, Error.Link); }
     if !valid_value(a, n.value) || !valid_value(a, n.namespace_value) || !valid_value(a, n.metadata()) { return reject(c, Error.Link); }
@@ -230,7 +230,7 @@ struct NodeSig { kind: i64, function: i64, count: i64, keys: i64, key_count: i64
 fn node_sig(node: source::Node, site: source::Location) -> NodeSig {
     // Location rows move when the artifact is installed. Sign the resolved site.
     let n = source::sourced(node, -1);
-    return NodeSig { kind: n.kind, function: n.function, count: n.count, keys: n.keys, key_count: n.key_count, key_capacity: n.key_capacity, length: n.length, initialized: n.initialized, immutable: n.immutable, non_extensible: n.non_extensible, origin: node.form_origin(), source: if site.source == source::no_row() { -1 } else { 0 }, span_start: site.start, span_end: site.end };
+    return NodeSig { kind: n.kind, function: n.function, count: n.count, keys: n.keys, key_count: n.key_count(), key_capacity: n.key_capacity(), length: n.length, initialized: n.initialized(), immutable: n.immutable(), non_extensible: n.non_extensible(), origin: node.form_origin(), source: if site.source == source::no_row() { -1 } else { 0 }, span_start: site.start, span_end: site.end };
 }
 fn scalar_sig(v: source::Value, length: i64) -> ValueSig { return ValueSig { tag: v.tag(), number: v.num(), a: if v.flag() { 1 } else { 0 }, b: length }; }
 fn signature_value(a: const Artifact&, v: source::Value, out: u8[>..]&, c: Control&) -> bool {

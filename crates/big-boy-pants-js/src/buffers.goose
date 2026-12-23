@@ -96,7 +96,7 @@ fn link_buffers(h: Heap&) -> bool {
 fn new_buffer(h: Heap&, length: i64) -> Value {
     if length < 0 || length > 4294967295 { h.fault = Fault.RangeError; return js_undefined(); }
     if length > min(4294967295, h.limits.buffer_bytes) - h.buffer_end { memory(h); return js_undefined(); }
-    let v = allocate(h, Node { kind: node_kind::ArrayBuffer, start: h.buffer_end as u32, length: length as u32, parent_link: object_link(buffer_prototype_row()) });
+    let v = allocate(h, Node { kind: node_kind::ArrayBuffer, parent_link: object_link(buffer_prototype_row()), length: length as u32, start: h.buffer_end as u32 });
     if h.fault == Fault.None { h.buffer_end += length; }
     return v;
 }
@@ -106,7 +106,7 @@ fn new_view(h: Heap&, t: i64, buf: Value, offset: i64, size: i64) -> Value {
     if offset < 0 || size < 0 || offset % width != 0 || size % width != 0 || size + offset > node(h, buf.id()).length {
         h.fault = Fault.RangeError; return js_undefined();
     }
-    return allocate(h, Node { kind: node_kind::BinaryView, function: t as u32, start: offset as u32, length: size as u32, value: buf, parent_link: object_link(view_prototype_row(t)) });
+    return allocate(h, Node { kind: node_kind::BinaryView, parent_link: object_link(view_prototype_row(t)), function: t as u32, length: size as u32, start: offset as u32, value: buf });
 }
 fn view_at(h: const Heap&, n: const Node&, offset: i64) -> i64 {
     return (node(h, n.value.id()).start as i64) + n.start + offset;
@@ -415,7 +415,7 @@ fn view_set_step(job: Job&, f: Frame) {
     else if typed(node(h, f.input.id())) { v = view_load(h, node(h, f.input.id()), f.index); }
     else {
         var found = false;
-        if node(h, f.input.id()).kind == node_kind::Array && !node(h, f.input.id()).initialized {
+        if node(h, f.input.id()).kind == node_kind::Array && !node(h, f.input.id()).initialized() {
             v, found = own_element(h, f.input, f.index);
         }
         if !found {

@@ -89,7 +89,7 @@ fn private_find(heap: Heap&, v: Value, name: Value) -> i64, Property {
     let r = private_row(heap, v);
     if r < 0 { return -1, Property {}; }
     let w = key_word(name);
-    for i in node(heap, r).key_count {
+    for i in node(heap, r).key_count() {
         if !charge(heap) { return -1, Property {}; }
         let p = dict_at(heap, r, i);
         if key_word(p.key) == w { return i, p; }

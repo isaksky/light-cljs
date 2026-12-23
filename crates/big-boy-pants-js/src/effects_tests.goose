@@ -256,7 +256,7 @@ fn contracts(base: const snapshot::Snapshot&, entries: const i64[:]) {
 thread_fn mutable_capture(base: snapshot::Snapshot, entries: i64[]) {
     defer { heap_program::finish(); }
     var code = source::Code {}; var heap = source::Heap { code: code }; var roots: snapshot::Binding[>..] = []; var sc = snapshot::Control {}; assert(snapshot::restore(base, code, heap, roots, source::reserve_identity(), sc));
-    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, initialized: true, value: source::number(9) });
+    let cell = source::allocate(heap, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized, value: source::number(9) });
     let value = source::form_collection(heap, node_kind::Vector, [source::closure(heap, entries[7], [cell])]); var imports = artifact::Imports { base: base.header.checkpoint, session: heap.identity }; var c = artifact::Control {};
     artifact::export_graph(heap, base, imports, value, 100, 1, c);
     assert(c.error == artifact::Error.Mutable && c.path.len == 3);
