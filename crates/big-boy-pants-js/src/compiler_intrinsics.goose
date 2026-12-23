@@ -107,6 +107,7 @@ fn bind_intrinsic(h: Heap&, table: Value, name: const u8[:], op: Intrinsic) {
 }
 fn install_intrinsics(h: Heap&, table: Value) {
     if !table.is_object() || node(h, table.id()).kind != node_kind::Object { return; }
+    if h.resolution.completed_epoch != 0 { reset_completed(h); }
     h.intrinsics.resize(h.nodes.len, Intrinsic.None);
     bind_intrinsic(h, table, "isCounted", Intrinsic.TestCounted);
     bind_intrinsic(h, table, "isSequential", Intrinsic.TestSequential);
@@ -543,6 +544,13 @@ fn runtime_value(h: Heap&, op: Intrinsic, v: Value) -> Value {
 // completed selector applies to this receiver and frontier alone, so
 // leave set_row unset in that case.
 fn demand_absent(job: Job&, name: Value, receiver: Value, set_row: u32&) -> bool {
+    var ignored: u32 = 0;
+    return demand_absent(job, name, receiver, set_row, ignored);
+}
+// Only the successful selector path can issue a generation. Never
+// substitute that proof for absence or reuse it across receiver classes.
+fn demand_absent(job: Job&, name: Value, receiver: Value, set_row: u32&, completed: u32&) -> bool {
+    completed = 0;
     set_row = no_row();
     let h .= job_view(job).heap; let keys .= h.intrinsic_keys;
     let extended = field_value(h, keys.table, h.intrinsic_keys.fields.extended);
@@ -560,7 +568,11 @@ fn demand_absent(job: Job&, name: Value, receiver: Value, set_row: u32&) -> bool
             return true;
         }
     }
-    if find_entry(h, extended.id(), name, entry_hash(h, name)) >= 0 { return known_selector(job, name, receiver); }
+    if h.resolution.completed_end != 0 && repeated_demand(job, name, receiver, extended.id()) {
+        completed = h.resolution.completed_epoch;
+        return true;
+    }
+    if find_entry(h, extended.id(), name, entry_hash(h, name)) >= 0 { return known_selector(job, name, receiver, extended.id(), completed); }
     if h.demand_sites.len > 0 { h.demand_sites[index] = DemandSite { set: extended.id(), protocol: name.sid(), position: position }; }
     set_row = extended.id();
     return true;
@@ -573,15 +585,16 @@ fn protocol_key(h: Heap&, k: Value) -> Value {
     if !k.is_string() { return js_hole(); }
     // Only successful resolutions. A missing name can be installed by JS.
     // Text and interned header rows are immutable until compaction or reset.
-    let cached = h.name_sites.len > 0;
-    let index = k.sid() & (h.name_sites.len - 1);
-    if cached && h.name_sites[index].text == k.sid() { return string_value(h.name_sites[index].row); }
+    let cached = h.name_sites.len == protocol_blocks;
+    let index = (k.sid() >> 3) & (protocol_blocks - 1);
+    let lane = k.sid() & 7;
+    if cached && h.name_sites[index].names[lane].text == k.sid() { return string_value(h.name_sites[index].names[lane].row); }
     if str_len(h, k) < 5 || unit(h, k, 0) != 'c' { return js_hole(); }
     // All compiler slots start with cljs$. In particular these cannot be
     // length, name, prototype, or a numeric element.
     if unit(h, k, 1) != 'l' || unit(h, k, 2) != 'j' || unit(h, k, 3) != 's' || unit(h, k, 4) != '$' { return js_hole(); }
     let name = trace_key(h, k);
-    if cached && name.is_string() { h.name_sites[index] = NameSite { text: k.sid(), row: name.sid() }; }
+    if cached && name.is_string() { h.name_sites[index].names[lane] = NameSite { text: k.sid(), row: name.sid() }; }
     return name;
 }
 // Implements the compiler service's interpreterDispatch in build.rs. Its
@@ -596,6 +609,35 @@ inline fn known_ordinary_method(job: Job&, op: Intrinsic, receiver: Value, key: 
     let method = known_method_plan(job, op, receiver, key, arity, ordinary);
     if !method.is_object() { return js_hole(); }
     return if ordinary || ordinary_call(job.heap, method) { method } else { js_hole() };
+}
+// The caller already checked the live kind, shape, parent, cache and
+// watch range. The lexical environment can differ even in the same heap.
+fn completed_method(job: Job&, index: i64, op: u8, key: u32, arity: i64, shape: u32, parent: u32) -> Value {
+    let h .= job.heap;
+    if h.name_sites.len != protocol_blocks || h.resolution.completed_end == 0 { return js_hole(); }
+    let hit .= h.name_sites[index & (protocol_blocks - 1)].method;
+    if hit.epoch != h.resolution.completed_epoch || hit.key != key || hit.op != op || hit.arity != arity ||
+        hit.parent != parent || hit.shape != shape || !completion_ready(h) || lexical_entry(job, h.intrinsic_keys.registry.array).found { return js_hole(); }
+    return object(hit.result);
+}
+// Promote the selector only in the same uninterrupted, uncharged lookup.
+// Its watches outlive eviction of its hint. data_slot watches inherited
+// hops. The private words cover own fields, dense slots and Map contents.
+fn publish_method(h: Heap&, epoch: u32, index: i64, op: u8, key: Value, arity: i64, receiver: Value,
+    slots: Value, name: Value, method: Value, mask_name: Value, info: Value, mask: Value, names: Value) {
+    if epoch == 0 || epoch != h.resolution.completed_epoch || !completion_ready(h) || !method.is_object() ||
+        node(h, key.id()).kind != node_kind::Object { return; }
+    let n .= node(h, receiver.id());
+    if n.kind != node_kind::Object || n.initialized() || n.indexed() || find_own(h, receiver.id(), name).found ||
+        op == method_op::Extended && (!info.is_object() || !mask.is_object()) ||
+        op == method_op::DirectLookup && !names.is_object() ||
+        mask_name.is_string() && find_own(h, receiver.id(), mask_name).found { return; }
+    watch_completed(h, key.id()); watch_completed(h, slots.id());
+    if op == method_op::Extended { watch_completed(h, info.id()); watch_completed(h, mask.id()); }
+    if op == method_op::DirectLookup { watch_completed(h, names.id()); }
+    h.name_sites[index & (protocol_blocks - 1)].method = CompletedMethod {
+        epoch: epoch, key: key.id(), shape: n.shape_id(), parent: parent_tag(h, n),
+        result: method.id(), op: op, arity: arity as u16 };
 }
 fn known_method_plan(job: Job&, op: Intrinsic, receiver: Value, key: Value, arity: i64, ordinary: bool&) -> Value {
     ordinary = false;
@@ -619,6 +661,10 @@ fn known_method_plan(job: Job&, op: Intrinsic, receiver: Value, key: Value, arit
                         return site.result;
                     }
                 }
+                if h.resolution.completed_end != 0 && rkind == node_kind::Object && !n.indexed() {
+                    let hit = completed_method(job, cache_idx, mop, key.id(), arity, rshape, ptag);
+                    if hit.is_object() { return hit; }
+                }
             }
         }
     }
@@ -631,8 +677,9 @@ fn known_method_plan(job: Job&, op: Intrinsic, receiver: Value, key: Value, arit
         let bits = data_slot(h, receiver, mask_name);
         if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return js_hole(); }
     }
-    var dset: u32 = no_row();
-    if !demand_absent(job, field_value(h, key, h.intrinsic_keys.fields.demand), receiver, dset) { return js_hole(); }
+    var dset:      u32 = no_row();
+    var completed: u32 = 0;
+    if !demand_absent(job, field_value(h, key, h.intrinsic_keys.fields.demand), receiver, dset, completed) { return js_hole(); }
     let slots = field_value(h, key, h.intrinsic_keys.fields.slots);
     if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return js_hole(); }
     let name = protocol_key(h, object_element(h, slots.id(), arity));
@@ -656,6 +703,8 @@ fn known_method_plan(job: Job&, op: Intrinsic, receiver: Value, key: Value, arit
                     shape:  rshape, parent: ptag, arity: arity as u8,
                     op: mop, kind: rkind, flags: if ord { 1 } else { 0 } };
             }
+        } else if completed != 0 && cache_idx >= 0 {
+            publish_method(h, completed, cache_idx, mop, key, arity, receiver, slots, name, method, mask_name, info, mask, js_hole());
         }
         return method;
     }
@@ -973,6 +1022,9 @@ fn direct_lookup(job: Job&, args: const Value[:]) -> Value {
             if site.epoch == h.resolution.proto_epoch && site.op == method_op::DirectLookup && site.key == resolved.id() &&
                 site.arity == args.len && site.shape == rshape && site.kind == node_kind::Object && site.parent == ptag {
                 method = site.result;
+            } else if h.resolution.completed_end != 0 && !onode.indexed() {
+                method = completed_method(job, cache_idx, method_op::DirectLookup, resolved.id(), args.len, rshape, ptag);
+                if method.is_object() && !ordinary_call(h, method) { return js_hole(); }
             }
         }
     }
@@ -983,8 +1035,9 @@ fn direct_lookup(job: Job&, args: const Value[:]) -> Value {
         if !bits.is_number() || !bit.is_number() || (to_uint32(bits.num()) & to_uint32(bit.num())) == 0 { return js_hole(); }
         let names_map = field_value(h, k.table, k.fields.names);
         let protocol = cached_mapping(h, names_map, field_value(h, resolved, k.fields.key));
-        var dset: u32 = no_row();
-        if !demand_absent(job, protocol, obj, dset) { return js_hole(); }
+        var dset:      u32 = no_row();
+        var completed: u32 = 0;
+        if !demand_absent(job, protocol, obj, dset, completed) { return js_hole(); }
         let slots = field_value(h, resolved, h.intrinsic_keys.fields.slots);
         if !slots.is_object() || node(h, slots.id()).kind != node_kind::Object { return js_hole(); }
         let name = protocol_key(h, object_element(h, slots.id(), args.len));
@@ -1000,6 +1053,9 @@ fn direct_lookup(job: Job&, args: const Value[:]) -> Value {
                 result: method, epoch: h.resolution.proto_epoch, key: resolved.id(),
                 shape:  rshape, parent: ptag, arity: args.len as u8,
                 op: method_op::DirectLookup, kind: node_kind::Object, flags: 1 };
+        } else if completed != 0 && cache_idx >= 0 {
+            publish_method(h, completed, cache_idx, method_op::DirectLookup, resolved, args.len, obj,
+                slots, name, method, mask_name, js_hole(), js_hole(), names_map);
         }
     }
     var result = js_hole();

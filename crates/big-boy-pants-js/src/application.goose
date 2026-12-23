@@ -228,7 +228,7 @@ fn enable_caches(heap: source::Heap&, spare: i64) {
     if heap.limits.nodes < 0 || heap.limits.nodes > 8388608 { return; }
     let words = (max(heap.nodes.len, heap.image.nodes + heap.limits.nodes) + 63) / 64;
     let before = retained(heap);
-    heap.name_sites.resize(2048, source::NameSite {});
+    heap.name_sites.resize(source::protocol_blocks, source::NameBlock {});
     heap.demand_sites.resize(512, source::DemandSite {});
     heap.shape_sites_cache.resize(source::shape_sites, source::ShapeSite {});
     heap.proto_sites.resize(source::proto_sites_len, source::ProtoSite {});

@@ -964,6 +964,25 @@ fn clear_lookup_indexes(heap: Heap&) {
 }
 // Successful protocol-key resolutions. Invalidated with the shape cache.
 struct NameSite { text: u32 = 4294967295, row: u32 = 4294967295 }
+// Preserve the original 16 KiB allocation and owner. Each block has eight
+// spelling hints, two independently hashed proofs and two watch words.
+let protocol_blocks = 128;
+struct CompletedDemandSite {
+    epoch: u32 = 0, protocol: u32 = 0, gate: u32 = 0,
+    shape: u32 = 0, parent: u32 = 4294967295, primitive: u32 = 4294967295,
+}
+// Only an inherited object result for an ordinary shaped receiver.
+// Neither a negative answer nor the authority to call the result.
+struct CompletedMethod {
+    epoch:  u32 = 0, key: u32 = 0, shape: u32 = 0, parent: u32 = 0,
+    result: u32 = 0, op: u16 = 0, arity: u16 = 0,
+}
+struct NameBlock {
+    names:  NameSite[8]         = [NameSite {}; 8],
+    done:   CompletedDemandSite = CompletedDemandSite {},
+    method: CompletedMethod     = CompletedMethod {},
+    watch:  u64[2]              = [0; 2],
+}
 // A protocol absent at this insertion position of a particular Set.
 // Like name sites these index movable tables and own no roots.
 struct DemandSite { set: u32 = 4294967295, protocol: u32 = 4294967295, position: f64 = 0 }
@@ -1070,6 +1089,7 @@ let lexical_misses_len = 64;
 // A registry-only collection write need not flush protocol methods.
 struct ResolutionState {
     watch_words:       i64      = 0,
+    completed_epoch:   u32      = 0, completed_end: i64 = 0,
     proto_epoch:       u32      = 1, cache_epoch: u32 = 1, root_epoch: u32 = 1,
     spread_epoch_both: u32      = 0, spread_epoch_iter: u32 = 0,
     demand_watch:      i64      = -1, external_watch: i64 = -1, names_watch: i64 = -1,
@@ -1087,6 +1107,33 @@ checkfree fn mark_watch(bits: u64[>..]&, words: i64, o: i64) -> bool {
 checkfree inline fn watch_proto(heap: Heap&, o: i64) -> bool {
     return mark_watch(heap.proto_watch, heap.resolution.watch_words, o);
 }
+// The selector must not grow proto_watch or flush charged field sites.
+// Fold the same row bits on both sides. Aliases only shorten lifetimes.
+fn watch_completed(heap: Heap&, o: i64) {
+    heap.name_sites[(o >> 7) & (protocol_blocks - 1)].watch[(o >> 6) & 1] |= (1 as u64) << (o & 63);
+    heap.resolution.completed_end = max(heap.resolution.completed_end, o + 1);
+}
+fn reset_completed(heap: Heap&) {
+    for &bucket in heap.name_sites { bucket.done = CompletedDemandSite {}; bucket.method = CompletedMethod {}; bucket.watch = [0; 2]; }
+    heap.resolution.completed_epoch = 0; heap.resolution.completed_end = 0;
+}
+fn bump_completed(heap: Heap&) {
+    heap.resolution.completed_end = 0;
+    heap.resolution.completed_epoch += 1;
+    if heap.resolution.completed_epoch == 0 { reset_completed(heap); }
+}
+inline fn note_completed_write(heap: Heap&, o: i64) {
+    // A write above the highest covered row cannot invalidate a proof.
+    if o >= 0 && o < heap.resolution.completed_end { invalidate_completed(heap, o); }
+}
+fn invalidate_completed(heap: Heap&, o: i64) {
+    let word .= heap.name_sites[(o >> 7) & (protocol_blocks - 1)].watch[(o >> 6) & 1];
+    if word & ((1 as u64) << (o & 63)) != 0 {
+        // All proofs expire together. No survivor needs this word.
+        word = 0;
+        bump_completed(heap);
+    }
+}
 inline fn bump_root_epoch(heap: Heap&) {
     heap.resolution.root_epoch += 1;
     if heap.resolution.root_epoch == 0 {
@@ -1095,6 +1142,7 @@ inline fn bump_root_epoch(heap: Heap&) {
     }
 }
 fn bump_proto_epoch(heap: Heap&) {
+    if heap.resolution.completed_end != 0 { bump_completed(heap); }
     heap.resolution.proto_epoch = heap_view(heap).resolution.proto_epoch + 1;
     if heap.resolution.proto_epoch == 0 {
         heap.resolution.proto_epoch = 1;
@@ -1110,10 +1158,12 @@ inline fn note_proto_write(heap: Heap&, o: i64) {
     let word = o >> 6;
     if word >= 0 && word < heap.proto_watch.len && (heap.proto_watch[word] & ((1 as u64) << (o & 63))) != 0 {
         bump_proto_epoch(heap);
-    }
+    } else { note_completed_write(heap, o); }
 }
 inline fn note_collection_write(heap: Heap&, o: i64) {
     if o == heap.resolution.demand_watch || o == heap.resolution.external_watch || o == heap.resolution.names_watch { bump_proto_epoch(heap); return; }
+    // Root-only invalidation is independent of the selector proof.
+    note_completed_write(heap, o);
     let word = o >> 6;
     if word >= 0 && word < heap.proto_watch.len && (heap.proto_watch[word] & ((1 as u64) << (o & 63))) != 0 {
         bump_root_epoch(heap);
@@ -1154,7 +1204,7 @@ root struct Heap {
     clean_object_shape: u32              = 0,
     field_cache:        FieldSite[>..]   = [], resolution: ResolutionState = ResolutionState {},
     demand_sites:       DemandSite[>..]  = [],
-    name_sites:         NameSite[>..]    = [], shape_sites_cache: ShapeSite[>..] = [], dictionary_sites: u32[>..] = [],
+    name_sites:         NameBlock[>..]   = [], shape_sites_cache: ShapeSite[>..] = [], dictionary_sites: u32[>..] = [],
     proto_watch:        u64[>..]         = [], proto_sites: ProtoSite[>..] = [], method_sites: MethodSite[>..] = [], lexical_misses: LexicalMiss[>..] = [], root_sites: RootSite[>..] = [],
     transition_cache:   u32[>..]         = [],
     initializers:       Initializer[>..] = [], dictionary_revision: i64 = 0,

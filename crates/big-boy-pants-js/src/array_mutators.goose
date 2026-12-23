@@ -471,6 +471,8 @@ fn shift_unit(job: Job&, m: Micro&) {
             if fast {
                 let row .= node(heap, o.id());
                 let first = array_slot(heap, row, 0);
+                // The subsequent length change can fail after the move.
+                if len > 1 { note_completed_write(heap, o.id()); }
                 for i in 1..len { write_array_slot(heap, o.id(), i - 1, array_slot(heap, row, i)); }
                 if array_length(heap, o, number(len - 1)) { micro_finish(job, m, first); }
                 m.stop = true;

@@ -53,6 +53,7 @@ fn loop_scratch() {
     }
 }
 fn cold(h: const source::Heap&) {
+    assert(h.resolution.completed_epoch == 0 && h.resolution.completed_end == 0);
     assert(h.proto_watch.len == 0 && h.resolution.watch_words == 0 && h.field_cache.len == 0);
     assert(h.proto_sites.len == 0 && h.method_sites.len == 0 && h.root_sites.len == 0 && h.lexical_misses.len == 0);
     assert(h.shape_sites_cache.len == 0 && h.dictionary_sites.len == 0 && h.transition_cache.len == 0 && h.initializers.len == 0);
@@ -286,6 +287,10 @@ fn fork_cache(code: source::Code&) {
     source::reset_loops(loops);
     assert(loops.realm == -1 && loops.entries[0] == -1 && loops.scratch.len == 0);
     assert(!loops.inline_ready && !loops.active && loops.native_page == -1);
+    h.resolution.completed_epoch = 1;
+    h.name_sites[0].done = source::CompletedDemandSite { epoch: 1, gate: child.id() };
+    h.name_sites[0].method = source::CompletedMethod { epoch: 1, result: child.id() };
+    source::watch_completed(h, child.id());
     assert(forks::install(image, code, h, entry, lex, sites, base, limit));
     cold(h);
     assert(h.identity != prior && h.reclaims == 0 && h.intrinsics.len == floor.nodes && h.intrinsic_keys.table == h.global);
