@@ -5334,6 +5334,7 @@ impl NamespaceAnalysis {
                 );
                 placeholders.push((placeholder, root));
             }
+            session.reclaim_merged_programs(&kept);
         }
         // Appending restored the reader context of the units' snapshots.
         if drained.defines_macros {
