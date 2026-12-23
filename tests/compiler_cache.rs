@@ -221,6 +221,107 @@ fn drain_assist_keeps_uncached_cli_output_and_worker_capacity() {
 
 #[cfg(light_bbp)]
 #[test]
+fn drain_assist_pools_declaration_bodies_only_with_assist() {
+    let project = Project::new(FIXTURE);
+    project.write(
+        "methods.cljs",
+        r#"(ns methods (:require [macros :refer [twice]]))
+        (defmulti calc identity)
+        (defmethod calc 3 [x] (twice x))"#,
+    );
+    project.write(
+        "entry.cljs",
+        r#"(ns entry (:require [methods :as m] [macros :refer [shout]]))
+        (defn run [] [(m/calc 3) (shout 4)])
+        (js/console.log (run))"#,
+    );
+    let run = |jobs: &str, assist: Option<&str>, capture: bool| {
+        let mut command = project.command("entry", &["--jobs", jobs], false);
+        command
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES")
+            .env_remove("LIGHT_CLJS_CAPTURE_ARTIFACTS")
+            .env_remove("LIGHT_CLJS_BBP_ASSIST");
+        if let Some(value) = assist {
+            command.env("LIGHT_CLJS_BBP_ASSIST", value);
+        }
+        if capture {
+            command.env("LIGHT_CLJS_CAPTURE_ARTIFACTS", "1");
+        }
+        Project::finish(command.output().unwrap())
+    };
+    let serial = run("1", None, false);
+    let off = run("2", Some("0"), false);
+    let default = run("2", None, false);
+    let on = run("2", Some("1"), false);
+    let capture = run("2", None, true);
+    for build in [&off, &default, &on, &capture] {
+        assert_eq!(build.js, serial.js);
+        assert_eq!(build.stat("pool.engine-workers"), 1);
+    }
+    let key = "deferred-units.pooled";
+    assert_eq!(capture.stat(key), off.stat(key));
+    assert_eq!(default.stat(key), on.stat(key));
+    assert!(default.stat(key) > off.stat(key), "{}", default.stats);
+}
+
+#[cfg(light_bbp)]
+#[test]
+fn drain_window_reports_the_first_namespace_failure_like_serial() {
+    let project = Project::new(&[
+        ("note.txt", "earlier resource failure"),
+        (
+            "tools.cljs",
+            r#"(ns tools (:require [light.build :as b]))
+            (defmacro early [] (throw (js/Error. (b/resource "note.txt"))))
+            (defmacro late [] (throw (js/Error. "later failure")))"#,
+        ),
+        (
+            "alpha.cljs",
+            "(ns alpha (:require [tools :refer [early]]))\n(defn calc [] (early))",
+        ),
+        (
+            "entry.cljs",
+            "(ns entry (:require [alpha :as a] [tools :refer [late]]))\n(defn run [] (late))",
+        ),
+    ]);
+    let diagnostic = |jobs: &str, disabled: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+        command
+            .args([
+                "compile",
+                "--entry",
+                "entry",
+                "--no-cache",
+                "--jobs",
+                jobs,
+                "--source-paths",
+            ])
+            .arg(project.dir.join("src"))
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES")
+            .env_remove("LIGHT_CLJS_CAPTURE_ARTIFACTS")
+            .env_remove("LIGHT_CLJS_BBP_ASSIST");
+        if disabled {
+            command.env("LIGHT_CLJS_BBP_ASSIST", "0");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let serial = diagnostic("1", false);
+    assert!(
+        serial.contains("alpha.cljs:2:15") && serial.contains("earlier resource failure"),
+        "{serial}"
+    );
+    assert!(!serial.contains("later failure"));
+    assert_eq!(diagnostic("2", true), serial);
+    assert_eq!(diagnostic("2", false), serial);
+}
+
+#[cfg(light_bbp)]
+#[test]
 fn default_bbp_worker_requires_persistent_balanced_engines() {
     let project = Project::new(FIXTURE);
     let run = |balance: Option<&str>, fresh: bool| {

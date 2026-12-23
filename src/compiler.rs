@@ -4047,7 +4047,7 @@ fn analyze_entry_with_loader(
                             Ok("1") | Err(std::env::VarError::NotPresent)
                         )
                     {
-                        session.shared().enable_drain_assist();
+                        session.shared().enable_drain_assist(parallel_recording);
                     }
                     let started = session.start_pool(
                         analysis.unit_slots,
@@ -4202,7 +4202,12 @@ fn analyze_entry_with_loader(
         loop {
             // Past the last source, the namespaces still waiting reach
             // their drain points, whose lazy references may load more.
-            if index >= loader.ordered.len() {
+            let draining = index >= loader.ordered.len();
+            // The failure can be in a later pending namespace. Keep using
+            // the ordinary merge, including its warnings and lazy loads.
+            #[cfg(light_bbp)]
+            let draining = draining || analysis.drain_window_failed;
+            if draining {
                 if !drain_front!() {
                     break;
                 }
@@ -4768,6 +4773,12 @@ fn analyze_entry_with_loader(
     // (docs/compiler-concurrency.md, "As built (light-cljs-391)").
     let looped = match looped {
         Err(error) if !drain_failed => {
+            // An already analyzed helper can exhaust the coordinator on
+            // emission or registration in a *later* top-level pass.
+            #[cfg(light_bbp)]
+            if let Some(session) = macros.session_handle() {
+                session.note_failed_pass();
+            }
             let mut chosen = error;
             loop {
                 let mark = lazy_marks.pop_front().unwrap_or((usize::MAX, usize::MAX));

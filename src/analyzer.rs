@@ -4737,6 +4737,9 @@ pub(crate) struct NamespaceAnalysis {
     /// oldest first: after the next namespace's top-level pass, the
     /// caller merges each with [`Self::merge_front`].
     pending: std::collections::VecDeque<Pending>,
+    /// Stop lookahead until the pending failure reaches its ordered take.
+    #[cfg(light_bbp)]
+    pub(crate) drain_window_failed: bool,
     /// The namespaces the last namespace's lazy references name, in site
     /// order ([`Self::lazy_namespaces`]).
     last_lazy: Vec<(String, Span, SourceHalf)>,
@@ -4957,6 +4960,8 @@ impl NamespaceAnalysis {
             main_isolate: false,
             install_index: Default::default(),
             pending: Default::default(),
+            #[cfg(light_bbp)]
+            drain_window_failed: false,
             last_lazy: Vec::new(),
             members: Default::default(),
             record_layouts: Default::default(),
@@ -5054,6 +5059,11 @@ impl NamespaceAnalysis {
     /// The previous dispatches in drain order, including macro-free units.
     #[cfg(light_bbp)]
     pub(crate) fn pending_unit_ids(&self) -> Vec<usize> {
+        self.pending_dispatches().collect()
+    }
+
+    #[cfg(light_bbp)]
+    fn pending_dispatches(&self) -> impl Iterator<Item = usize> + Clone + '_ {
         self.pending
             .iter()
             .filter_map(|pending| match pending {
@@ -5062,7 +5072,6 @@ impl NamespaceAnalysis {
             })
             .flatten()
             .map(|d| d.unit)
-            .collect()
     }
 
     /// Take the warnings the namespace just analyzed reported out of the
@@ -5402,6 +5411,8 @@ impl NamespaceAnalysis {
             shared,
             warnings_at,
             half,
+            #[cfg(light_bbp)]
+            macro_free,
             ..
         }) = units.next()
         {
@@ -5414,7 +5425,19 @@ impl NamespaceAnalysis {
             // A nested demand can then use the real coordinator stack.
             #[cfg(light_bbp)]
             if queued && session.shared().drain_assist_enabled() {
-                session.assist_drain(macro_host, unit, units.as_slice().iter().map(|u| u.unit));
+                let rest = units.as_slice().iter().map(|u| u.unit);
+                // merge_front popped this namespace. Include every published
+                // predecessor, even kept and plain jobs, in the watch. Only
+                // cross while an engine head has a producer. An unstarted
+                // engine head either wins the claim itself or stops the scan.
+                if session.shared().extended_assist() && !macro_free {
+                    let prefix = rest.chain(self.pending_dispatches());
+                    if session.assist_drain(macro_host, unit, prefix) {
+                        self.drain_window_failed = true;
+                    }
+                } else {
+                    session.assist_drain(macro_host, unit, rest);
+                }
             }
             let (program, unit_warnings, released) = match session.analyze_drained(unit, queued) {
                 Ok(analyzed) => analyzed,
