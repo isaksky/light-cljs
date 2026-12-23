@@ -29,6 +29,15 @@
       (run! goose probe "--debug")
       (run! goose "build" probe "-o" executable)
       (run! executable))
+    (let [nodes (str (fs/path root "src/node_layout_tests.goose"))
+          arrays (str (fs/path root "src/bitmap_array_tests.goose"))]
+      (doseq [path [nodes arrays]]
+        (run! goose "format" "--check" path)
+        (run! goose "check" path))
+      (run! goose nodes "--debug")
+      ;; The array tests reach Goose queues even without starting workers.
+      (run! goose "build" arrays "--debug" "-o" executable)
+      (run! executable))
     (doseq [source ["dependency_tests.goose" "census_tests.goose"]]
       (let [path (str (fs/path root "src" source))]
         (run! goose "check" path)
