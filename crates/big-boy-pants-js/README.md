@@ -142,6 +142,12 @@ For a successful fragment it checks the exit, work and every live local
 and operand. On a miss it checks that the incoming frame stays intact.
 The standalone runner keeps its instruction and work limits in every mode.
 
+In `stats` and `verify` modes, light-cljs gives each application worker up
+to 250 ms at shutdown to print its final call and fragment counts. A
+cancelled build or an incomplete request can end without those lines.
+Macros handled entirely by the form graph interpreter produce no JIT
+counters. Leave both modes off when timing builds.
+
 ```sh
 echo '(() => { let s=0; for(let i=0;i<10000;i++) s+=i; return s; })()' > target/bbp/loop.js
 BBP_JIT=verify target/bbp/execute target/bbp/loop.js
