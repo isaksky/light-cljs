@@ -384,8 +384,8 @@ fn mutator_dense(job: Job&, o: Value, len: i64) -> bool {
     let heap .= job.heap;
     if len > mutator_fast_limit() || !dense(job, o) || !writable(job, o.id()) || node(heap, o.id()).initialized() || node(heap, o.id()).length != len || node(heap, o.id()).count < len { return false; }
     if !charge(heap, len) { return false; }
-    let start: i64 = node(heap, o.id()).start;
-    for i in len { if slot(heap, start + i).is_hole() { return false; } }
+    let row .= node(heap, o.id());
+    for i in len { if array_slot(heap, row, i).is_hole() { return false; } }
     return true;
 }
 // The longest array a fast path edits in one step: a longer one takes the
@@ -469,9 +469,9 @@ fn shift_unit(job: Job&, m: Micro&) {
             let fast = mutator_dense(job, o, len);
             if heap.fault != Fault.None { m.stop = true; return; }
             if fast {
-                let start: i64 = node(heap, o.id()).start;
-                let first = slot(heap, start);
-                for i in 1..len { set_slot(heap, start + i - 1, slot(heap, start + i)); }
+                let row .= node(heap, o.id());
+                let first = array_slot(heap, row, 0);
+                for i in 1..len { write_array_slot(heap, o.id(), i - 1, array_slot(heap, row, i)); }
                 if array_length(heap, o, number(len - 1)) { micro_finish(job, m, first); }
                 m.stop = true;
                 return;
@@ -557,8 +557,8 @@ fn reverse_unit(job: Job&, m: Micro&) {
         let fast = mutator_dense(job, o, len);
         if heap.fault != Fault.None { m.stop = true; return; }
         if fast {
-            let start: i64 = node(heap, o.id()).start;
-            for i in len / 2 { let low = slot(heap, start + i); set_slot(heap, start + i, slot(heap, start + len - 1 - i)); set_slot(heap, start + len - 1 - i, low); }
+            let row .= node(heap, o.id());
+            for i in len / 2 { let low = array_slot(heap, row, i); write_array_slot(heap, o.id(), i, array_slot(heap, row, len - 1 - i)); write_array_slot(heap, o.id(), len - 1 - i, low); }
             if len > 1 { note_proto_write(heap, o.id()); }
             micro_finish(job, m, o);
             return;
@@ -649,10 +649,10 @@ fn copy_within_unit(job: Job&, m: Micro&) {
         let fast = mutator_dense(job, o, len);
         if heap.fault != Fault.None { m.stop = true; return; }
         if fast {
-            let run_start: i64 = node(heap, o.id()).start;
+            let row .= node(heap, o.id());
             var moved: Value[>..] = [];
-            for i in n { moved.push(slot(heap, run_start + from + i)); }
-            for i in n { set_slot(heap, run_start + to + i, moved[i]); }
+            for i in n { moved.push(array_slot(heap, row, from + i)); }
+            for i in n { write_array_slot(heap, o.id(), to + i, moved[i]); }
             note_proto_write(heap, o.id());
             micro_finish(job, m, o);
             return;

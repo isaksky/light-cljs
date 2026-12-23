@@ -132,7 +132,7 @@ fn copied_level(h: Heap&, p: const TrieLevel&, shape: u32, edit: Value, item: Va
         let a .= node(h, p.slots.id());
         n = max(n, a.length);
         let live = min(a.length, a.count);
-        for i in live { items[i] = slot(h, a.start + i); }
+        for i in live { items[i] = array_slot(h, a, i); }
     }
     items[p.index] = item;
     let slots = new_array(h, items[0..n]);
@@ -192,8 +192,7 @@ fn visit_trie(job: Job&, root: Value, ordered: Value) -> bool {
     if h.fault != Fault.None || !values_fit(h, n + leaves.len) { return false; }
     if leaves.len == 0 { return true; }
     if !element_room(h, ordered.id(), n + leaves.len - 1) { return false; }
-    let start = node(h, ordered.id()).start + n;
-    for leaf, i in leaves { set_slot(h, start + i, leaf); }
+    for leaf, i in leaves { write_array_slot(h, ordered.id(), n + i, leaf); }
     node_mut(h, ordered.id()).length = (n + leaves.len) as u32; note_proto_write(h, ordered.id());
     return true;
 }
@@ -328,7 +327,7 @@ fn edit_integer_map(job: Job&, args: const Value[:]) -> Value {
         let kind = data_slot(h, current, k.hashing.entry_kind);
         let count = number_index(data_slot(h, current, t.count));
         if count < 1 || count >= 16 || !kind.is_string() || !same_text(h, kind, t.bitmap) ||
-            a.non_extensible() || a.function != 0 || !writable(job, slots.id()) { return js_hole(); }
+            a.non_extensible() || array_flags(a) != 0 || !writable(job, slots.id()) { return js_hole(); }
         let size = trie_field(job, map, k.count); let cap = trie_field(job, current, t.capacity);
         let used = trie_field(job, current, t.count);
         if size < 0 || cap < 0 || used < 0 { return js_hole(); }
@@ -497,6 +496,7 @@ fn build_trie(job: Job&, args: const Value[:]) -> Value {
     let start = add_values(h, leaves);
     if start < 0 { return js_undefined(); }
     let output .= node_mut(h, entries.id());
+    if bitmap_array(output) { drop_elements(h, entries.id()); }
     output.start = start as u32; output.count = items as u32; output.length = items as u32;
     return routes[0].value;
 }

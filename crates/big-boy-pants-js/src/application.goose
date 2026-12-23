@@ -370,6 +370,9 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         if heap.buffer_end > grant / 4 { heap.reclaim = true; }
         native.call_spare = grant - table_bytes(code, heap) - bytes_of(job.templates).len;
         loop {
+            // Only compact short arrays on large heaps near their grant.
+            // Use the existing collection schedule and safe points.
+            job.pack_arrays = heap.nodes.len >= 131072 && next_collection >= grant;
             let allowance = 8192;
             let compiled = loops.inline_ready && loops.native_enabled && jit::advance(native, loops, job,
                 grant - table_bytes(code, heap) - bytes_of(job.templates).len);

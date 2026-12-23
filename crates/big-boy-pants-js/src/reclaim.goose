@@ -94,7 +94,7 @@ fn margin(limit: i64, used: i64) -> i64 {
 }
 fn set_margins(heap: Heap&) {
     heap.slack = Slack {
-        nodes:      margin(heap.limits.nodes, heap.nodes.len - heap.image.nodes), values: margin(heap.limits.values, heap.values.len - heap.image.values),
+        nodes:      margin(heap.limits.nodes, heap.nodes.len - heap.image.nodes), values: margin(heap.limits.values, value_rows(heap)),
         properties: margin(heap.limits.properties, heap.properties.len - heap.image.properties), units: margin(heap.limits.units, unit_rows(heap)),
         strings:    margin(heap.limits.units, heap.strings.len - heap.image.strings), shapes: margin(heap.limits.shapes, heap.shapes.len + heap.accessors.len - heap.image.shapes - heap.image.accessors),
         conts:      margin(heap.limits.conts, heap.conts.len - heap.image.conts),
@@ -175,10 +175,12 @@ fn slide_values(e: const Evacuation&, rows: Value[>..]&) {
 // Marking a key preserves that head until trace_node runs. After number()
 // each entry counts the preceding live rows and the sentinel holds the total.
 root struct Evacuation {
-    floor: Tops            = Tops {},
-    nodes: u32[>..]        = [], values: ValueBlock[>..] = [], properties: u32[>..] = [], strings: u32[>..] = [],
-    units: ValueBlock[>..] = [], latin1: ValueBlock[>..] = [], accessors: u32[>..] = [], conts: u32[>..] = [],
-    work:  i64[>..<]       = [], pending: i64[>..<] = [],
+    growth:  ArrayGrowth[>..] = [],
+    omitted: i64              = 0,
+    floor:   Tops             = Tops {},
+    nodes:   u32[>..]         = [], values: ValueBlock[>..] = [], properties: u32[>..] = [], strings: u32[>..] = [],
+    units:   ValueBlock[>..]  = [], latin1: ValueBlock[>..] = [], accessors: u32[>..] = [], conts: u32[>..] = [],
+    work:    i64[>..<]        = [], pending: i64[>..<] = [],
     // Node and string rows below this bound stay put after numbering.
     stable: i64 = 0,
     // Mapped parameter cells above the floor (weak links, mark_cells) and
@@ -258,6 +260,122 @@ fn mark_conts(e: Evacuation&, first: u32, capacity: u32) {
     if capacity == 0 || first == no_row() { return; }
     for k in capacity { mark_cont(e, first + k); }
 }
+// Array runs are exclusive. Shrink them before marking. When the new
+// layout needs more space, keep the old run intact until after the slide.
+struct ArrayGrowth { start: u32 = 0, owner: u32 = 0, extra: i64 = 0 }
+fn prepare_array(e: Evacuation&, h: Heap&, o: i64, pack: bool) {
+    let n .= node_mut(h, o);
+    if n.kind != node_kind::Array || n.start < e.floor.values { return; }
+    let packed = bitmap_array(n);
+    if !packed && (!pack || n.function != 0 || n.initialized() || n.non_extensible() ||
+        n.count < 9 || n.count > 32 || n.count != n.length) { return; }
+    let width = element_width(n, h.values);
+    if n.count <= 32 {
+        if packed && fill_index(slot(h, n.start)) == 0 {
+            var dirty = false;
+            for i in 1..width { if slot(h, n.start + i).is_hole() { dirty = true; break; } }
+            if !dirty { return; }
+        }
+        var mask:  u32         = 0;
+        var items: Value[..32] = [];
+        for i in n.count {
+            let v = array_slot(h, n, i);
+            if v.is_hole() { mask |= (1 as u32) << i; } else { items.push(v); }
+        }
+        if items.len + 4 <= n.count {
+            if items.len + 1 <= width {
+                set_slot(h, n.start, bitmap_header(mask, 0));
+                for v, i in items { set_slot(h, n.start + 1 + i, v); }
+                n.function |= array_flag::Bitmap;
+            } else {
+                e.growth.push(ArrayGrowth { start: n.start, owner: o as u32, extra: items.len + 1 - width });
+            }
+            return;
+        }
+    }
+    if packed { e.growth.push(ArrayGrowth { start: n.start, owner: o as u32, extra: n.count - width }); }
+}
+
+// Growth is bounded by the logical rows already reserved. Restore space
+// from right to left so no unread row is overwritten and the same run
+// remains adjacent to the tail for the next metered append.
+fn expand_arrays(e: Evacuation&, h: Heap&) {
+    sort(e.growth) { a, b => a.start < b.start };
+    var extra: i64 = 0;
+    for i in e.growth.len { extra += e.growth[i].extra; e.growth[i].extra = extra; }
+    var end = h.values.len;
+    // Oversized private arenas can keep their split representation.
+    // No node or sentinel may acquire a truncated row index.
+    if extra > 4294967295 - end { e.growth.clear(); return; }
+    h.values.resize(end + extra, js_hole());
+    e.omitted -= extra;
+    var i = e.growth.len;
+    while i > 0 {
+        i -= 1;
+        let g = e.growth[i];
+        var n = node(h, g.owner);
+        let start = moved_row(e.values[..], e.floor.values, g.start);
+        n.start = start as u32;
+        let prefix = min(n.count, 32);
+        let header = slot(h, start);
+        let saved = popcount(header.payload()) - 1;
+        let after = start + prefix - saved;
+        // The suffix beyond bit 31 moves with the intervening runs.
+        h.values[(after + extra)..(end + extra)].move_from(h.values[after..end]);
+        end = start;
+        let before = if i == 0 { 0 } else { e.growth[i - 1].extra };
+        let plain = extra - before == saved;
+        extra = before;
+        let dest = start + before;
+        // Primary links slid with values. Only fill links still need fixing.
+        let index = fill_index(header);
+        if index != 0 {
+            let at = h.fills[index - 1].start;
+            for j in saved + 1 { relink(e, h.filled[at + j]); }
+        }
+        var mask:  u32         = 0;
+        var items: Value[..32] = [];
+        for j in prefix {
+            let v = array_slot(h, n, j);
+            if !plain && v.is_hole() { mask |= (1 as u32) << j; } else { items.push(v); }
+        }
+        if plain { node_mut(h, g.owner).function &= ~array_flag::Bitmap; }
+        else { set_slot(h, dest, bitmap_header(mask, 0)); }
+        let first = if plain { dest } else { dest + 1 };
+        for v, j in items { set_slot(h, first + j, v); }
+    }
+}
+
+// A growth affects every later run, including shape overflow and
+// activation slots. Zero-width runs can also point to the end sentinel.
+inline fn moved_value(e: const Evacuation&, r: i64) -> i64 {
+    let row = moved_row(e.values[..], e.floor.values, r);
+    if e.growth.len == 0 || r <= e.growth[0].start { return row; }
+    var lo: i64 = 0;
+    var hi = e.growth.len;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if e.growth[mid].start < r { lo = mid; } else { hi = mid; }
+    }
+    return row + e.growth[lo].extra;
+}
+fn trace_bitmap(e: Evacuation&, h: const Heap&, n: const Node&) {
+    let header = slot(h, n.start);
+    let saved = popcount(header.payload()) - 1;
+    if n.start >= e.floor.values { e.omitted += saved; }
+    let end = n.start + n.count - saved;
+    keep_run(e, n.start, end, false);
+    if fill_index(header) == 0 {
+        for r in max(e.floor.values, n.start + 1)..end { mark(e, h, slot(h, r)); }
+    } else {
+        // Preserve logical order across the two runs. Primary rows
+        // below the floor are already roots and are scanned separately.
+        for i in n.count {
+            let k = bitmap_offset(header.payload(), i);
+            if k < 0 || n.start + k >= e.floor.values { mark(e, h, array_slot(h, n, i)); }
+        }
+    }
+}
 fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
     let n .= node(heap, o);
     // A mapped cell's arguments object is a weak link (mark_cells).
@@ -278,6 +396,7 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
         mark_values(e, heap, n.start, used);
         keep_run(e, n.start + used, n.start + n.count, true);
     }
+    else if bitmap_array(n) { trace_bitmap(e, heap, n); }
     else if snapshot::has_values(n) { mark_values(e, heap, n.start, n.count); }
     if e.waiting.len != 0 { mark_waiting(e, heap, o); }
     if snapshot::shaped(n) { mark_values(e, heap, n.keys, n.key_capacity(heap.extras)); } else if snapshot::record_run(n) { mark_properties(e, heap, n.keys, n.key_capacity(heap.extras)); }
@@ -318,7 +437,10 @@ fn mark_frame(e: Evacuation&, heap: const Heap&, f: const Frame&) { mark(e, heap
 fn mark_range(e: Evacuation&, row: i64, count: i64) { for r in max(row, e.floor.nodes)..(row + count) { mark_object(e, r); } }
 fn mark_roots(e: Evacuation&, job: const Job&) {
     let heap .= job.heap;
-    for o in e.floor.nodes { trace_node(e, heap, o); }
+    for o in e.floor.nodes {
+        if heap.omitted != 0 { prepare_array(e, heap, o, false); }
+        trace_node(e, heap, o);
+    }
     for r in e.floor.values {
         if e.weak_fixed.len == 0 || !e.weak_fixed[r] { mark(e, heap, heap.values[r]); }
     }
@@ -513,8 +635,8 @@ fn relink(e: const Evacuation&, n: Node&, extras: NodeExtra[:]) -> bool {
             changed = true;
         }
     }
-    if snapshot::has_values(n) { changed = reseat(n.start, moved_row(e.values[..], e.floor.values, n.start)) || changed; }
-    if snapshot::shaped(n) { changed = reseat(n.keys, moved_row(e.values[..], e.floor.values, n.keys)) || changed; } else if snapshot::record_run(n) { changed = reseat(n.keys, moved_row(e.properties[..], e.floor.properties, n.keys)) || changed; }
+    if snapshot::has_values(n) { changed = reseat(n.start, moved_value(e, n.start)) || changed; }
+    if snapshot::shaped(n) { changed = reseat(n.keys, moved_value(e, n.keys)) || changed; } else if snapshot::record_run(n) { changed = reseat(n.keys, moved_row(e.properties[..], e.floor.properties, n.keys)) || changed; }
     if n.kind == node_kind::Generator || n.kind == node_kind::Promise { changed = reseat(n.function, cont_link(e, n.function)) || changed; }
     return changed;
 }
@@ -534,7 +656,7 @@ fn relink(e: const Evacuation&, c: Cont&) -> bool {
             var a = x.a;
             if a.frame_capacity > 0 { changed = reseat(a.frames, cont_link(e, a.frames)) || changed; }
             if a.handler_capacity > 0 { changed = reseat(a.handlers, cont_link(e, a.handlers)) || changed; }
-            changed = reseat(a.values, moved_row(e.values[..], e.floor.values, a.values)) || changed;
+            changed = reseat(a.values, moved_value(e, a.values)) || changed;
             Cont.Activation { a: a }
         },
         Saved x => { var h = x.h; changed = relink(e, h.value); Cont.Saved { h: h } },
@@ -680,12 +802,12 @@ fn compact_buffers(h: Heap&) {
 fn reclaim(job: Job&) {
     let heap .= job.heap; heap.reclaim = false;
     if !job.reclaimable || !job.registered || heap.live_jobs != 1 || heap.fault != Fault.None { return; }
-    var e = Evacuation { floor: job.floor, weak_floor: max(job.protected_nodes, job.owned_nodes) };
+    var e = Evacuation { omitted: min(job.floor.omitted, heap.omitted), floor: job.floor, weak_floor: max(job.protected_nodes, job.owned_nodes) };
     e.weak_foreign.append(job.foreign);
     // Rows below the write boundary are never the job's to move.
     e.floor.nodes = max(e.floor.nodes, max(job.owned_nodes, job.protected_nodes));
     let lengths = tops(heap);
-    e.floor = Tops { nodes: min(e.floor.nodes, lengths.nodes), values: min(e.floor.values, lengths.values), properties: min(e.floor.properties, lengths.properties), units: min(e.floor.units, lengths.units), strings: min(e.floor.strings, lengths.strings), latin1: min(e.floor.latin1, lengths.latin1), shapes: lengths.shapes, accessors: min(e.floor.accessors, lengths.accessors), conts: min(e.floor.conts, lengths.conts) };
+    e.floor = Tops { omitted: e.omitted, nodes: min(e.floor.nodes, lengths.nodes), values: min(e.floor.values, lengths.values), properties: min(e.floor.properties, lengths.properties), units: min(e.floor.units, lengths.units), strings: min(e.floor.strings, lengths.strings), latin1: min(e.floor.latin1, lengths.latin1), shapes: lengths.shapes, accessors: min(e.floor.accessors, lengths.accessors), conts: min(e.floor.conts, lengths.conts) };
     e.nodes.resize(lengths.nodes - e.floor.nodes + 1, 0); e.values.resize((lengths.values - e.floor.values) / 64 + 1, ValueBlock {}); e.properties.resize(lengths.properties - e.floor.properties + 1, 0);
     e.strings.resize(lengths.strings - e.floor.strings + 1, 0); e.units.resize((lengths.units - e.floor.units) / 64 + 1, ValueBlock {}); e.latin1.resize((lengths.latin1 - e.floor.latin1) / 64 + 1, ValueBlock {});
     e.accessors.resize(lengths.accessors - e.floor.accessors + 1, 0); e.conts.resize(lengths.conts - e.floor.conts + 1, 0);
@@ -693,7 +815,11 @@ fn reclaim(job: Job&) {
     var resolved: i64 = 0;
     while true {
         while e.work.len > 0 || e.pending.len > 0 {
-            while e.work.len > 0 { let o = e.work.pop(); trace_node(e, heap, o); }
+            while e.work.len > 0 {
+                let o = e.work.pop();
+                if job.pack_arrays || heap.omitted != 0 { prepare_array(e, heap, o, job.pack_arrays); }
+                trace_node(e, heap, o);
+            }
             while e.pending.len > 0 { let r = e.pending.pop(); trace_cont(e, heap, r); }
         }
         if resolved == e.cells.len { break; }
@@ -717,9 +843,12 @@ fn reclaim(job: Job&) {
     heap.tokens.resize(retained);
     // Every table keeps its rows' order, so a run whose rows are all kept
     // stays a run and an earlier row stays earlier.
+    slide_values(e, heap.values);
+    if e.growth.len != 0 { expand_arrays(e, heap); }
+    if heap.fills.len != 0 { slide_fills(e, heap); }
+    heap.omitted = e.omitted;
     slide_nodes(e, heap);
     if heap.buffer_end > 0 { compact_buffers(heap); }
-    slide_values(e, heap.values);
     heap.property_rows -= slide(e, heap.properties, e.properties[..], e.floor.properties, 0);
     slide(e, heap.accessors, e.accessors[..], e.floor.accessors, 0);
     slide(e, heap.conts, e.conts[..], e.floor.conts, 0);
@@ -733,6 +862,33 @@ fn reclaim(job: Job&) {
     rehash_collections(heap, max(job.owned_nodes, job.protected_nodes), moved);
     heap.reclaims += 1;
     set_margins(heap);
+}
+
+// Fixed runs and deferred expansions may still need a fill. Check
+// the weak owner and exact back-link before moving any nodes.
+fn slide_fills(e: const Evacuation&, h: Heap&) {
+    var entries: i64 = 0;
+    var slots:   i64 = 0;
+    for x, i in h.fills {
+        if x.owner >= h.nodes.len || !kept(e.nodes[..], e.floor.nodes, x.owner) { continue; }
+        let n .= node(h, x.owner);
+        if !bitmap_array(n) { continue; }
+        let start = moved_value(e, n.start);
+        let header = slot(h, start);
+        if fill_index(header) != i + 1 { continue; }
+        var used = false;
+        for j in popcount(header.payload()) { if !h.filled[x.start + j].is_hole() { used = true; break; } }
+        if !used { set_slot(h, start, bitmap_header(header.payload(), 0)); continue; }
+        h.fills[entries] = ArrayFill { owner: node_link(e, x.owner), start: slots as u32 };
+        entries += 1;
+        set_slot(h, start, bitmap_header(header.payload(), entries));
+        for j in popcount(header.payload()) {
+            h.filled[slots] = h.filled[x.start + j];
+            relink(e, h.filled[slots]);
+            slots += 1;
+        }
+    }
+    h.fills.resize(entries); h.filled.resize(slots);
 }
 
 // Extension allocation order can differ from node order. Keep old

@@ -583,7 +583,10 @@ let array_flag::ReadOnlyLength: u32 = 1;
 let array_flag::Attributed: u32 = 2;
 let array_flag::Sealed: u32 = 4;
 let array_flag::Frozen: u32 = 8;
-inline fn array_flags(n: const Node&) -> u32 { return if n.kind == node_kind::Array { n.function } else { 0 }; }
+// Private storage flag. Native element plans require a zero function word.
+let array_flag::Bitmap: u32 = 16;
+inline fn bitmap_array(n: const Node&) -> bool { return n.kind == node_kind::Array && n.function & array_flag::Bitmap != 0; }
+inline fn array_flags(n: const Node&) -> u32 { return if n.kind == node_kind::Array { n.function & ~array_flag::Bitmap } else { 0 }; }
 inline fn read_only_length(heap: const Heap&, o: i64) -> bool { return array_flags(node(heap, o)) & array_flag::ReadOnlyLength != 0; }
 // The attributes of a dense array's elements (array_flag).
 inline fn element_attrs(n: const Node&) -> u8 {
@@ -1141,8 +1144,12 @@ struct Pair { get: Value = js_undefined(), set: Value = js_undefined() }
 struct KeySlot { row: u32 = 4294967295, hash: u32 = 0 }
 // Table lengths when the heap became an image (restore); 0 for a heap built
 // by initialize. Allocation limits count rows above these tops.
-struct Tops { nodes: i64 = 0, values: i64 = 0, properties: i64 = 0, units: i64 = 0, strings: i64 = 0, latin1: i64 = 0, shapes: i64 = 0, accessors: i64 = 0, conts: i64 = 0 }
+// Physical addresses stay in values. Omitted counts logical rows
+// saved, including abandoned runs until evacuation.
+struct ArrayFill { owner: u32, start: u32 }
+struct Tops { omitted: i64 = 0, nodes: i64 = 0, values: i64 = 0, properties: i64 = 0, units: i64 = 0, strings: i64 = 0, latin1: i64 = 0, shapes: i64 = 0, accessors: i64 = 0, conts: i64 = 0 }
 root struct Heap {
+    omitted: i64 = 0, fills: ArrayFill[>..] = [], filled: Value[>..] = [],
     // Shape proved to contain no indexed keys on Object.prototype.
     clean_object_shape: u32              = 0,
     field_cache:        FieldSite[>..]   = [], resolution: ResolutionState = ResolutionState {},
@@ -1461,6 +1468,7 @@ root struct Job {
     floor: Tops = Tops {}, reclaimable: bool = false,
     // The host reads the write log's values (execute.goose's typed
     // outcome): a collection keeps them; otherwise they are weak.
+    pack_arrays:   bool = false,
     logged_values: bool = false,
     // The template objects of the tagged-template sites the job evaluated
     // (light-cljs-862; templates.goose, TemplateSite): job-local, saved with
@@ -2046,7 +2054,7 @@ fn site_at(code: const Code&, op: i64) -> i64 {
 }
 fn memory(heap: Heap&) -> bool { heap.fault = Fault.MemoryLimit; return false; }
 // The heap's table lengths, as the image tops a restore or reset sets.
-fn tops(heap: const Heap&) -> Tops { return Tops { nodes: heap.nodes.len, values: heap.values.len, properties: heap.properties.len, units: heap.units.len, strings: heap.strings.len, latin1: latin1_len(heap), shapes: heap.shapes.len, accessors: heap.accessors.len, conts: heap.conts.len }; }
+fn tops(heap: const Heap&) -> Tops { return Tops { omitted: heap.omitted, nodes: heap.nodes.len, values: heap.values.len, properties: heap.properties.len, units: heap.units.len, strings: heap.strings.len, latin1: latin1_len(heap), shapes: heap.shapes.len, accessors: heap.accessors.len, conts: heap.conts.len }; }
 // The Latin-1 table's rows: its bytes but a collection's leftovers (Heap.latin1_spare).
 inline fn latin1_len(heap: const Heap&) -> i64 { return heap.latin1.len - heap.latin1_spare; }
 fn valid(heap: Heap&, v: Value) -> bool {
@@ -2102,7 +2110,7 @@ fn allocate(heap: Heap&, node: Node) -> Value {
 // `values` then `extra` copies of `fill` (array spare capacity is holes);
 // returns the first row, or -1.
 fn add_values(heap: Heap&, values: const Value[:], extra: i64 = 0, fill: Value = js_undefined()) -> i64 {
-    if extra < 0 || !room(heap, heap.values.len, heap.image.values, heap.limits.values, heap.slack.values, values.len + extra) { return -1; }
+    if extra < 0 || !room(heap, heap.values.len + heap.omitted, heap.image.values + heap.image.omitted, heap.limits.values, heap.slack.values, values.len + extra) { return -1; }
     let at = heap.values.len; heap.values.append(values);
     if extra < 8 {
         for i in extra { heap.values.push(fill); }
@@ -2116,7 +2124,8 @@ fn add_values(heap: Heap&, values: const Value[:], extra: i64 = 0, fill: Value =
 }
 // Whether `count` more value rows fit, for preflights that must fail before
 // any other table changes.
-fn values_fit(heap: const Heap&, count: i64) -> bool { return count >= 0 && count <= heap.limits.values - (heap.values.len - heap.image.values); }
+inline fn value_rows(heap: const Heap&) -> i64 { return heap.values.len - heap.image.values + heap.omitted - heap.image.omitted; }
+fn values_fit(heap: const Heap&, count: i64) -> bool { return count >= 0 && count <= heap.limits.values - value_rows(heap); }
 fn nodes_fit(heap: const Heap&, count: i64) -> bool { return count >= 0 && count <= heap.limits.nodes - (heap.nodes.len - heap.image.nodes); }
 // Code-unit rows the heap added above its image, in both unit tables: the
 // unit limit counts them together.
@@ -2430,6 +2439,77 @@ fn number_index(v: Value) -> i64 {
 }
 // The interned key of array index i.
 fn index_key(heap: Heap&, i: i64) -> Value { let k = key(heap, number(i)); return if heap.fault == Fault.None { intern(heap, k) } else { js_undefined() }; }
+// Numeric control word followed by clear-bit elements in index order.
+// The high word is a one-based fill index. At most one fill per nine
+// logical slots, including abandoned runs, keeps the header finite
+// even for a u32-sized arena.
+inline fn bitmap_header(mask: u32, fill: i64) -> Value {
+    return Value { word: ((fill as u64) << 32) | mask };
+}
+inline fn fill_index(header: Value) -> i64 { return (header.word >> 32) as i64; }
+inline fn element_width(n: const Node&, values: const Value[:]) -> i64 {
+    return if bitmap_array(n) { n.count + 1 - popcount(values[n.start].payload()) } else { n.count };
+}
+// Omitted positions use -1-rank. Adjacent extensions past bit 31
+// always reside in the primary run.
+inline fn bitmap_offset(mask: u32, i: i64) -> i64 {
+    let bit = (1 as u64) << min(i, 32);
+    let rank = popcount(mask & (bit - 1));
+    return if mask & bit != 0 { -1 - rank } else { 1 + i - rank };
+}
+fn bitmap_slot(values: const Value[:], fills: const ArrayFill[:], filled: const Value[:], start: i64, i: i64) -> Value {
+    let header = values[start];
+    let offset = bitmap_offset(header.payload(), i);
+    if offset >= 0 { return values[start + offset]; }
+    let index = fill_index(header);
+    return if index == 0 { js_hole() } else { filled[fills[index - 1].start - offset - 1] };
+}
+inline fn array_slot(h: const Heap&, n: const Node&, i: i64) -> Value {
+    if !bitmap_array(n) { return slot(h, n.start + i); }
+    return bitmap_slot(h.values, h.fills, h.filled, n.start, i);
+}
+fn write_bitmap(h: Heap&, o: i64, start: i64, i: i64, v: Value) {
+    let header = slot(h, start);
+    let offset = bitmap_offset(header.payload(), i);
+    if offset >= 0 { set_slot(h, start + offset, v); return; }
+    var index = fill_index(header);
+    if index == 0 {
+        if v.is_hole() { return; }
+        // The logical slots were already reserved. Keep the last
+        // primary run adjacent even when another owner needs a fill.
+        h.fills.push(ArrayFill { owner: o as u32, start: h.filled.len as u32 });
+        h.filled.resize(h.filled.len + popcount(header.payload()), js_hole());
+        index = h.fills.len;
+        set_slot(h, start, bitmap_header(header.payload(), index));
+    }
+    h.filled[h.fills[index - 1].start - offset - 1] = v;
+}
+// Raw store for bulk operations which invalidate watches as a group.
+inline fn write_array_slot(h: Heap&, o: i64, i: i64, v: Value) {
+    let n .= node(h, o);
+    if bitmap_array(n) { write_bitmap(h, o, n.start, i, v); }
+    else { set_slot(h, n.start + i, v); }
+}
+fn drop_elements(h: Heap&, o: i64) {
+    let n .= node_mut(h, o);
+    let width = element_width(n, h.values);
+    if bitmap_array(n) {
+        let header = slot(h, n.start);
+        let index = fill_index(header);
+        if index != 0 {
+            let start = h.fills[index - 1].start;
+            for j in popcount(header.payload()) { h.filled[start + j] = js_undefined(); }
+        }
+        n.function &= ~array_flag::Bitmap;
+    }
+    for i in width { set_slot(h, n.start + i, js_undefined()); }
+}
+fn copy_elements(h: Heap&, n: const Node&, first: i64, count: i64, extra: i64 = 0) -> i64 {
+    if !bitmap_array(n) { return add_values(h, run(h, if count == 0 { 0 } else { n.start + first }, count), extra, hole()); }
+    let at = add_values(h, [], count + extra, hole());
+    if at >= 0 { for j in count { set_slot(h, at + j, array_slot(h, n, first + j)); } }
+    return at;
+}
 fn own_element(heap: Heap&, array: Value, i: i64) -> Value, bool {
     if node(heap, array.id()).initialized() {
         let k = index_key(heap, i);
@@ -2442,7 +2522,7 @@ fn own_element(heap: Heap&, array: Value, i: i64) -> Value, bool {
     }
     // Field reads: a whole Node copy would dominate an element access.
     if i >= node(heap, array.id()).length || i >= node(heap, array.id()).count { return js_undefined(), false; }
-    let v = slot(heap, node(heap, array.id()).start + i);
+    let v = array_slot(heap, node(heap, array.id()), i);
     if v.is_hole() { return js_undefined(), false; }
     return v, true;
 }
@@ -2458,6 +2538,17 @@ fn set_element(heap: Heap&, array: Value, i: i64, value: Value) -> bool {
         if !found || frozen_array(heap, array.id()) { heap.fault = Fault.TypeError; return false; }
     }
     if i >= heap.limits.values { return memory(heap); }
+    // A single adjacent append needs no gap or representation change.
+    // Install the final value as the fill. Growth and the write each
+    // invalidate watches, just as in element_room followed by store_element.
+    let n .= node_mut(heap, array.id());
+    if i == n.count && n.kind == node_kind::Array && n.function == 0 && !n.initialized() &&
+        heap.shape_sites_cache.len == shape_sites && (i == 0 || n.start + i == heap.values.len) {
+        if !extend_elements(heap, array.id(), i, 1, value) { return false; }
+        note_proto_write(heap, array.id());
+        if i >= n.length { n.length = (i + 1) as u32; }
+        return true;
+    }
     if !node(heap, array.id()).initialized() && sparse_write(node(heap, array.id()).count, i) && !array_to_dictionary(heap, array) { return false; }
     if node(heap, array.id()).initialized() {
         let k = index_key(heap, i);
@@ -2473,6 +2564,17 @@ fn set_element(heap: Heap&, array: Value, i: i64, value: Value) -> bool {
     if i >= node(heap, array.id()).length { node_mut(heap, array.id()).length = (i + 1) as u32; }
     return true;
 }
+// The run is empty or ends at the physical tail of the value table.
+inline fn extend_elements(heap: Heap&, o: i64, count: i64, extra: i64, fill: Value) -> bool {
+    if !charge(heap, extra) { return false; }
+    let at = add_values(heap, [], extra, fill);
+    if at < 0 { return false; }
+    let n .= node_mut(heap, o);
+    if count == 0 { n.start = at as u32; }
+    n.count = (count + extra) as u32;
+    note_proto_write(heap, o);
+    return true;
+}
 // Room for element i in node o's element run (an array's or an ordinary
 // object's), charged: a write past the capacity copies the elements into a
 // new, larger run at the end of the table, the new slots holes, and clears
@@ -2485,21 +2587,17 @@ fn element_room(heap: Heap&, o: i64, i: i64) -> bool {
     // In an application realm, adjacent literal elements usually arrive
     // back to back. Extend the current run in place until another owner
     // appends to the value table. Metered jobs keep their fixed charges.
-    if heap.shape_sites_cache.len == shape_sites && (count == 0 || old + count == heap.values.len) {
-        let extra = i + 1 - count;
-        if !charge(heap, extra) { return false; }
-        let at = add_values(heap, [], extra, hole());
-        if at < 0 { return false; }
-        if count == 0 { node_mut(heap, o).start = at as u32; }
-        node_mut(heap, o).count = (i + 1) as u32; note_proto_write(heap, o); return true;
+    if heap.shape_sites_cache.len == shape_sites && (count == 0 || old + element_width(node(heap, o), heap.values) == heap.values.len) {
+        return extend_elements(heap, o, count, i + 1 - count, hole());
     }
     var capacity = max(i + 1, max(count * 2, 4));
     if !values_fit(heap, capacity) { capacity = i + 1; }
     if !values_fit(heap, capacity) { return memory(heap); }
     if !charge(heap, capacity + count) { return false; }
-    let start = add_values(heap, run(heap, old, count), capacity - count, hole());
+    let start = copy_elements(heap, node(heap, o), 0, count, capacity - count);
+    if start < 0 { return false; }
     // No node owns the old run now: holes may live only in element runs.
-    for at in old..(old + count) { set_slot(heap, at, js_undefined()); }
+    drop_elements(heap, o);
     node_mut(heap, o).start = start as u32; node_mut(heap, o).count = capacity as u32;
     note_proto_write(heap, o);
     return true;
@@ -2566,7 +2664,7 @@ checkfree fn object_element(heap: const Heap&, o: i64, i: i64) -> Value {
 // In-place writes and deletes must invalidate watches even when the
 // element run, shape and length stay unchanged.
 inline fn store_element(heap: Heap&, o: i64, i: i64, value: Value) {
-    set_slot(heap, node(heap, o).start + i, value);
+    write_array_slot(heap, o, i, value);
     note_proto_write(heap, o);
 }
 // Add or replace element i of ordinary object o. A rejection changes nothing.
@@ -2585,18 +2683,18 @@ fn as_element(heap: const Heap&, o: i64, i: i64) -> bool { return i >= 0 && !spa
 // leaves the array as it was (records and keys built so far stay charged,
 // unowned).
 fn array_to_dictionary(heap: Heap&, array: Value) -> bool {
-    let o = array.id(); let start = node(heap, o).start; let count = node(heap, o).count; let end = min(node(heap, o).length, count);
+    let o = array.id(); let count = node(heap, o).count; let end = min(node(heap, o).length, count);
     // A sealed or frozen array's elements keep their attributes as records.
     let attrs = element_attrs(node(heap, o)); let integrity = node(heap, o).function & (array_flag::Sealed | array_flag::Frozen);
     let named: i64 = node(heap, o).key_count();
-    var records: i64 = 0; for i in end { if !slot(heap, start + i).is_hole() { records += 1; } }
+    var records: i64 = 0; for i in end { if !array_slot(heap, node(heap, o), i).is_hole() { records += 1; } }
     let capacity = max(4, records + named);
     let run = add_properties(heap, capacity);
     if run < 0 { return false; }
     // Records are built aside: the header changes only after every failure point.
     var built: Property[>..] = [];
     for i in end {
-        let v = slot(heap, start + i);
+        let v = array_slot(heap, node(heap, o), i);
         if v.is_hole() { continue; }
         let k = index_key(heap, i);
         if heap.fault != Fault.None { return false; }
@@ -2606,7 +2704,7 @@ fn array_to_dictionary(heap: Heap&, array: Value) -> bool {
     var s: i64 = node(heap, o).shape_id();
     while s != 0 { let e = shape_row(heap, s); built[base + e.count - 1] = Property { key: e.key, value: slot_value(heap, o, e.count - 1), attrs: e.attrs }; s = e.parent; }
     if !charge(heap, count + named) { return false; }
-    for row in start..(start + count) { set_slot(heap, row, js_undefined()); }
+    drop_elements(heap, o);
     for i in named { set_slot_value(heap, o, i, js_undefined()); }
     make_records(heap, o, run, built.len, capacity); node_mut(heap, o).count = 0;
     if integrity != 0 { node_mut(heap, o).function = (node(heap, o).function & ~integrity) | array_flag::Attributed; }
@@ -3368,7 +3466,7 @@ fn assign(heap: Heap&, object: Value, k: Value, value: Value) -> Value, bool {
             if key_is(heap, k, "length") { return js_undefined(), !read_only_length(heap, o) && array_length(heap, object, value); }
             let i = index(heap, k);
             if heap.fault != Fault.None { return js_undefined(), false; }
-            if i >= 0 && node(heap, o).function == 0 && !node(heap, o).non_extensible() && !node(heap, o).initialized() && node(heap, o).implicit_parent() && clean_indices(heap) { return js_undefined(), set_element(heap, object, i, value); }
+            if i >= 0 && array_flags(node(heap, o)) == 0 && !node(heap, o).non_extensible() && !node(heap, o).initialized() && node(heap, o).implicit_parent() && clean_indices(heap) { return js_undefined(), set_element(heap, object, i, value); }
             // An array a definition or an integrity level changed
             // (array_flag) or made non-extensible (light-cljs-882): its
             // element record or flags decide as an own property does, a
@@ -3652,7 +3750,7 @@ fn own_property_keys(heap: Heap&, object: Value, out: OwnKey[>..]&) -> bool {
     if kind == node_kind::Array && !node(heap, o).initialized() {
         let end = min(node(heap, o).length, node(heap, o).count);
         let attrs = element_attrs(node(heap, o));
-        for i in end { if !slot(heap, node(heap, o).start + i).is_hole() { keys.push(OwnKey { key: index_key(heap, i), attrs: attrs, index: i }); } }
+        for i in end { if !array_slot(heap, node(heap, o), i).is_hole() { keys.push(OwnKey { key: index_key(heap, i), attrs: attrs, index: i }); } }
     } else if element_kind(kind) {
         for i in node(heap, o).run_count() { if !slot(heap, node(heap, o).start + i).is_hole() { keys.push(OwnKey { key: index_key(heap, i), attrs: attrs_data(), index: i }); } }
     }
@@ -3870,14 +3968,14 @@ fn array_length(heap: Heap&, object: Value, value: Value) -> bool {
     if read_only_length(heap, object.id()) { heap.fault = Fault.TypeError; return false; }
     if length > heap.limits.values { return memory(heap); }
     if node(heap, object.id()).initialized() { return dictionary_length(heap, object, length); }
-    let start = node(heap, object.id()).start; let end = min(node(heap, object.id()).length, node(heap, object.id()).count);
+    let end = min(node(heap, object.id()).length, node(heap, object.id()).count);
     var target = length;
     if length < end {
         if !charge(heap, end - length) { return false; }
         // A sealed array's elements are not configurable (array_flag): the
         // length stops just past the last one, as dictionary_length's does.
-        if node(heap, object.id()).function & array_flag::Sealed != 0 { var last = end; while last > length && slot(heap, start + last - 1).is_hole() { last -= 1; } target = last; }
-        for i in target..end { set_slot(heap, start + i, hole()); }
+        if node(heap, object.id()).function & array_flag::Sealed != 0 { var last = end; while last > length && array_slot(heap, node(heap, object.id()), last - 1).is_hole() { last -= 1; } target = last; }
+        for i in target..end { write_array_slot(heap, object.id(), i, hole()); }
     }
     node_mut(heap, object.id()).length = target as u32; note_proto_write(heap, object.id()); return target == length;
 }
@@ -4482,7 +4580,7 @@ fn reset(job: Job&) -> bool {
     if job.claimed || job.registered || job.heap.live_jobs != 0 { return false; }
     job.frames.clear(); job.locals.clear(); job.operands.clear(); job.writes.clear(); job.handlers.clear();
     job.status = tiny::Status.Ready; job.result = js_undefined(); job.fault = Fault.None; job.fault_pc = -1; job.fault_function = -1; job.thrown = false;
-    job.steps = 0; job.effects_enabled = false; job.helpers_enabled = false; job.effect_pending = false; job.effect_kind = -1; job.cancelling = false;
+    job.pack_arrays = false; job.steps = 0; job.effects_enabled = false; job.helpers_enabled = false; job.effect_pending = false; job.effect_kind = -1; job.cancelling = false;
     job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear(); job.root_receiver = js_undefined(); job.gensym_prefix.clear(); job.gensym_next = 0; job.gensym_log.clear(); job.effect_args = [js_undefined(); 8]; job.effect_count = 0; job.detail.clear(); job.heap.proxy_method = -1; job.heap.proxy_at = js_undefined(); job.heap.proxy_key = js_undefined();
     job.effect_frame = Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: js_undefined(), receiver: js_undefined() };
     job.queue.clear(); job.queue_head = 0; job.draining = false; job.entry = js_undefined(); job.rejections.clear(); job.rejection_head = 0;
@@ -8742,7 +8840,7 @@ fn dense_access(job: Job&, value: Value) -> bool {
 // Defining an own array literal element never consults the prototype.
 fn dense(job: Job&, object: Value) -> bool {
     let heap .= job.heap;
-    if !object.is_object() || !valid(heap, object) || object.id() < job.protected_nodes || node(heap, object.id()).kind != node_kind::Array || node(heap, object.id()).non_extensible() || node(heap, object.id()).function != 0 || !node(heap, object.id()).implicit_parent() { return false; }
+    if !object.is_object() || !valid(heap, object) || object.id() < job.protected_nodes || node(heap, object.id()).kind != node_kind::Array || node(heap, object.id()).non_extensible() || array_flags(node(heap, object.id())) != 0 || !node(heap, object.id()).implicit_parent() { return false; }
     return !(job.root_receiver.is_object() && object == job.root_receiver);
 }
 // Integer-indexed exotic objects stop lookup even for missing indices.

@@ -607,9 +607,8 @@ fn plain_slice(job: Job&, receiver: Value, args: const Value[:]) -> Value {
     let ctor = if own.found { own } else { find_own(h, array_prototype_row(), key) };
     if !ctor.found || ctor.value != object(array_constructor_row()) || !intrinsic_species(h) { return js_hole(); }
     let stored = min(count, max(0, source.count - start));
-    let at = if stored > 0 { source.start + start } else { 0 };
     if !charge(h, stored) { return js_undefined(); }
-    let base = add_values(h, run(h, at, stored));
+    let base = copy_elements(h, source, start, stored);
     if base < 0 { return js_undefined(); }
     return allocate(h, Node { kind: node_kind::Array, length: count as u32, start: base as u32, count: stored as u32 });
 }
