@@ -20,6 +20,12 @@ supplied shims replace matching vendor files. Each fixture's EDN report records
 alternating cold builds with default macro limits, output SHA-256 and separate
 `--stats` memory measurements. Node checks syntax outside the timer.
 
+[Compare the Logseq browser frontend](logseq/README.md) from pinned sources.
+The main build covers startup and the editor in one ES module. Separate editor
+and outliner builds help locate costs. The default preserves runtime creation
+of the calculator parser. Use the optional literal grammar workload to measure
+that work during macro expansion. Keep those results separate.
+
 [Compare HoneySQL and Malli builds](compare-bbp-libraries.bb) offline with
 the same binary order, job counts and pairs. Select any subset of the four cases.
 

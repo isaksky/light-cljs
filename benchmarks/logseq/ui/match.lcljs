@@ -1,0 +1,86 @@
+(ns cljs.core.match)
+
+;; The one-input fragment used by Logseq. Keep actions in tail position,
+;; including the exporter's recur. Only the selected arm introduces names.
+(defmacro match [input & clauses]
+  (let [row? (vector? input)
+        subject (gensym "subject")
+        locals (:locals &env)]
+    (letfn [(reject [p]
+              (throw (js/Error. (str "Unsupported match pattern: " (pr-str p)))))
+            (with-bindings-form [bindings body]
+              (if (seq bindings) `(let [~@bindings] ~body) body))
+            (test-form [state expr]
+              (update state :tests conj expr))
+            (capture [state p x]
+              (cond
+                (or (= p '&) (namespace p)) (reject p)
+                (= p '_) state
+                (contains? (:seen state) p) (reject p)
+                :else
+                (let [s (update state :seen conj p)]
+                  (if (contains? locals p)
+                    (test-form s `(= ~p ~x))
+                    (update s :bindings conj p x)))))
+            (vector-plan [state p x]
+              (when (some #{:guard :when :as} p) (reject p))
+              (let [parts (take-while #(not= '& %) p)
+                    n (count parts)
+                    tail? (< n (count p))
+                    length (if tail? `(>= (count ~x) ~n) `(= (count ~x) ~n))
+                    base (test-form state `(and (vector? ~x) ~length))
+                    head (reduce (fn [s i] (plan s (nth p i) `(nth ~x ~i)))
+                                 base (range n))]
+                (if tail?
+                  (if (and (= (+ n 2) (count p)) (symbol? (last p)))
+                    (capture head (last p) `(subvec ~x ~n))
+                    (reject p))
+                  head)))
+            (map-plan [state p x]
+              (when (empty? p) (reject p))
+              (reduce (fn [s [k v]]
+                        (when-not (and (keyword? k) (or (string? v) (vector? v)))
+                          (reject p))
+                        (plan s v `(get ~x ~k :clojure.core.match/not-found)))
+                      (test-form state `(satisfies? cljs.core/ILookup ~x)) p))
+            (plan [state p x]
+              (cond
+                (symbol? p) (capture state p x)
+                (or (string? p) (keyword? p)) (test-form state `(= ~x ~p))
+                (or (vector? p) (map? p))
+                ;; Read a nested collection once, after its parent passed.
+                ;; A skipped projection is nil and must fail the shape test.
+                (let [nested? (not= subject x)
+                      value (if nested? (gensym "part") x)
+                      s (if nested?
+                          (-> state
+                              (update :temps conj value `(when (and ~@(:tests state)) ~x))
+                              (assoc :tests []))
+                          state)]
+                  (if (vector? p) (vector-plan s p value) (map-plan s p value)))
+                (and (seq? p) (= :or (first p)) (next p) (every? string? (rest p)))
+                (let [v (gensym "choice")]
+                  (test-form state `(let [~v ~x] (or ~@(map (fn [a] `(= ~v ~a)) (rest p))))))
+                (and (seq? p) (= 3 (count p)) (= '_ (first p)) (= :guard (second p))
+                     (or (seq? (last p)) (symbol? (last p))))
+                (test-form state (list (last p) x))
+                :else (reject p)))
+            (arm [otherwise [pattern action]]
+              (when (or (= pattern :else)
+                        (and row? (not (and (vector? pattern) (= 1 (count pattern))))))
+                (reject pattern))
+              (let [p (if row? (first pattern) pattern)
+                    s (plan {:temps [] :tests [] :bindings [] :seen #{}} p subject)]
+                (with-bindings-form (:temps s)
+                  `(if (and ~@(:tests s))
+                     ~(with-bindings-form (:bindings s) action)
+                     ~otherwise))))]
+      (when (or (and row? (not= 1 (count input))) (empty? clauses) (odd? (count clauses)))
+        (reject input))
+      (let [pairs (partition 2 clauses)
+            default? (= :else (first (last pairs)))
+            fallback (if default? (second (last pairs))
+                         `(throw (js/Error. (str "No matching clause: " ~subject))))
+            arms (if default? (butlast pairs) pairs)]
+        `(let [~subject ~(if row? (first input) input)]
+           ~(reduce arm fallback (reverse arms)))))))
