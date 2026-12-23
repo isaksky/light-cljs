@@ -244,6 +244,17 @@ fn enable_caches(heap: source::Heap&, spare: i64) {
     heap.resolution.watch_words = words;
 }
 
+// Once a full growth interval has survived a collection or restore,
+// give back cold setup and compiler scratch. Do this before the next
+// slide, while the nursery still occupies the pages it will reuse.
+// A partial OS refusal is harmless and must not cause repeated trims.
+inline fn trim_setup_once(trimmed: bool&, initial: i64, growth_interval: i64, next_collection: i64) {
+    if !trimmed && next_collection >= initial + 2 * growth_interval {
+        trimmed = true;
+        trim_memory();
+    }
+}
+
 fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Binding[:], limit: i64) {
     if roots.len != 2 || table_bytes(code, heap) > limit { send("MEMORY", "JavaScript memory limit exceeded"); return; }
     // A standalone evaluator owns its full limit. An isolate in a compiler
@@ -278,6 +289,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
     let initial = table_bytes(code, heap);
     let growth_interval = 6 * 1024 * 1024;
     var next_collection = initial + growth_interval;
+    var trimmed_setup = false;
     send("OK", "null", initial);
     // Field sites cache positions in the append-only code and shape tables.
     // Reuse their storage across requests in this realm. Every compaction
@@ -379,6 +391,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
             let outcome = if compiled { tiny::Outcome.Yielded } else { source::run_application(job, allowance, loops, native) };
             if table_bytes(code, heap) + bytes_of(job.templates).len + jit::memory(native) > min(grant, next_collection) {
                 source::invalidate_loops(loops);
+                trim_setup_once(trimmed_setup, initial, growth_interval, next_collection);
                 source::reclaim(job);
                 let live = table_bytes(code, heap) + bytes_of(job.templates).len;
                 // Code can always be recompiled. Retire it before growing
