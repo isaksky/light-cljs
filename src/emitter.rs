@@ -802,6 +802,54 @@ mod deferred_storage_tests {
     use super::*;
 
     #[test]
+    fn compiler_root_names_keep_value_escaping() {
+        let mut actual = String::from("prefix$L");
+        let mut expected = actual.clone();
+        for ns in ["", "a.b", "$LKEY", "👩\n\"\\"] {
+            for name in ["", "/", "$LHASH$LNAMES", "x$LKEY", "\0é\u{2028}🐧"] {
+                write_root_name(&mut actual, ns, name);
+                expected.push_str(&quoted(&format!("{ns}/{name}")));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn demand_reads_keep_runtime_spelling_and_roots() {
+        let program = crate::analyzer::empty_program();
+        let mut emitter = Emitter::new(
+            &program,
+            Setup {
+                demand_roots: true,
+                application_roots: false,
+                module: false,
+                mapped: false,
+                application: None,
+                direct: None,
+                function_names: None,
+                js_exposed_locals: None,
+                unit_root: None,
+                shared_tables: None,
+                constant_slice: None,
+            },
+            true,
+        );
+        let mut expected = String::new();
+        for (name, used) in [
+            (RuntimeName::core("inc"), NameUse::Value),
+            (RuntimeName::export("get"), NameUse::Call),
+            (RuntimeName::export("keyword"), NameUse::Value),
+            (RuntimeName::core("List"), NameUse::Extend),
+            (RuntimeName::core("inc"), NameUse::Value),
+        ] {
+            emitter.write_runtime_read(name, used);
+            assert!(emitter.runtime.contains(name.binding, name.member));
+            expected.push_str(&emitter.runtime_read(name, None, used));
+            assert_eq!(emitter.output, expected);
+        }
+    }
+
+    #[test]
     fn independently_emitted_reify_sites_keep_distinct_types_and_stable_factory_identity() {
         let host = crate::MacroHost::new();
         for deferred in [false, true] {
@@ -3878,8 +3926,24 @@ impl<'a, 's> Emitter<'a, 's> {
     /// `rt$add` at `Advanced`) and record it as a root of the runtime slice.
     /// All emitted runtime reads go through here.
     fn rt(&mut self, name: RuntimeName) {
-        let text = self.runtime_read(name, self.site, NameUse::Value);
-        self.output.push_str(&text);
+        self.write_runtime_read(name, NameUse::Value);
+    }
+
+    /// Canonical demand units use the name's ordinary spelling. Record the
+    /// same use as runtime_read and format directly into the unit. Keep the
+    /// live member lookup in the generated JavaScript on every evaluation.
+    fn write_runtime_read(&mut self, name: RuntimeName, used: NameUse) {
+        if self.demand_roots
+            && !self.native_forms
+            && !self.application_roots
+            && self.replaced_core.is_none()
+        {
+            self.runtime_root(name, self.site, used);
+            write!(self.output, "{name}").unwrap();
+        } else {
+            let text = self.runtime_read(name, self.site, used);
+            self.output.push_str(&text);
+        }
     }
 
     /// At `Advanced`, keep the unit declaring `binding` in the slice although
@@ -5248,11 +5312,7 @@ impl<'a, 's> Emitter<'a, 's> {
                     .push_str("globalThis[\"__lightCompilerRoots\"][");
             }
             let global = &self.program.globals[id.0];
-            self.string_units(
-                &format!("{}/{}", global.namespace, global.name)
-                    .encode_utf16()
-                    .collect::<Vec<_>>(),
-            );
+            write_root_name(&mut self.output, &global.namespace, &global.name);
             self.output
                 .push_str(if self.native_forms { "))" } else { "]" });
         } else {
@@ -5310,11 +5370,7 @@ impl<'a, 's> Emitter<'a, 's> {
             unreachable!()
         };
         let global = &self.program.globals[g.0];
-        self.string_units(
-            &format!("{}/{}", global.namespace, global.name)
-                .encode_utf16()
-                .collect::<Vec<_>>(),
-        );
+        write_root_name(&mut self.output, &global.namespace, &global.name);
     }
 
     /// An assignment of the binding `target` writes: `target = value`, or in
@@ -7057,9 +7113,8 @@ impl<'a, 's> Emitter<'a, 's> {
     /// other argument count keeps `.call`, whose arity error it throws.
     fn keyword_get(&mut self, keyword: ExprId, receiver: ExprId, not_found: Option<ExprId>) {
         let site = self.site.replace(keyword);
-        let text = self.runtime_read(RuntimeName::export("get"), self.site, NameUse::Call);
+        self.write_runtime_read(RuntimeName::export("get"), NameUse::Call);
         self.site = site;
-        self.output.push_str(&text);
         self.output.push('(');
         self.value(receiver);
         self.output.push_str(", ");
@@ -10596,9 +10651,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 } else {
                     NameUse::Value
                 };
-                let text =
-                    self.runtime_read(RuntimeName::core(core.runtime_name()), self.site, used);
-                self.output.push_str(&text);
+                self.write_runtime_read(RuntimeName::core(core.runtime_name()), used);
             }
             ExprKind::Local(local) => self.local_value(*local),
             ExprKind::Global(global) => self.global(*global),
@@ -12672,6 +12725,15 @@ fn quoted(text: &str) -> String {
     let mut out = String::new();
     write_string(&mut out, text.encode_utf16(), true);
     out
+}
+
+/// Quote the whole root key as a value without a joined String or UTF-16 buffer.
+fn write_root_name(out: &mut String, namespace: &str, name: &str) {
+    let units = namespace
+        .encode_utf16()
+        .chain([u16::from(b'/')])
+        .chain(name.encode_utf16());
+    write_string(out, units, true);
 }
 
 /// Append a JavaScript string literal of `units`; non-ASCII and controls
