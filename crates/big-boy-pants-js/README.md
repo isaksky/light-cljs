@@ -180,9 +180,11 @@ duplicates. The host checks for changes before reusing an immutable form.
 Conversion limits apply to the expanded reply. Direct application clients
 keep the JSON protocol by default, and `exportForm` always uses it.
 
-**Snapshot version 18.** Rebuild the compiler services image with the updated
-engine. Version 18 packs node flags and property sizes and adds a fourth
-inline property slot. The loader rejects older snapshots.
+**Snapshot version 19.** Rebuild the compiler services image with the updated
+engine. The loader rejects older snapshots. Each heap node occupies 48 bytes
+and can hold four properties inline. Short prototype and metadata links share
+one word. Larger pairs and oversized property runs use a 16-byte extension
+owned by the node. The collector updates both links when it moves a node.
 
 Before a compile starts, [the compiler](../../src/bbp_forms.rs) checks whether
 all source macros and helpers can use BBP's immutable form graph. If they can,
@@ -243,6 +245,7 @@ separate processes and needs Node and a QuickJS checkout with `qjs` built
 
 ```sh
 goose check --stacks crates/big-boy-pants-js/src/compiler_session.goose
+goose --offline --debug crates/big-boy-pants-js/src/node_layout_tests.goose
 bb crates/big-boy-pants-js/scripts/regenerate.bb --check
 bb crates/big-boy-pants-js/scripts/conformance.bb --list
 bb crates/big-boy-pants-js/scripts/conformance.bb --check
