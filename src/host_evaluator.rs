@@ -245,10 +245,10 @@ impl HostEvaluator {
             "importSnapshot" | "importEnvironment" | "macroArguments" | "exportForm"
         ) && self.0.bridge.borrow().managed_tokens
         {
-            return if name == "exportForm" {
-                Json::parse_reply(text, true)
-            } else {
-                Json::parse_wire(text, true, true)
+            return match name {
+                "exportForm" => Json::parse_reply(text, true),
+                "importSnapshot" => Json::parse_wire(text, true, WireSlot::SingleReply),
+                _ => Json::parse_wire(text, true, WireSlot::MultiReply),
             };
         }
         Json::parse(text)
@@ -1117,13 +1117,16 @@ impl Bridge {
         // immutable collection when every canonical child is the very
         // same Datum in the same slot. Check the parent token last, even
         // on a miss, so aliases and invalid edges keep their write order.
-        if let Json::Branch(kind, id, items) = descriptor {
-            if !snapshot {
-                return Err(error("unexpected snapshot descriptor"));
+        match descriptor {
+            Json::SnapshotScalar(id, value) if snapshot => self.finish_snapshot(*id, value.clone()),
+            Json::Branch(kind, id, items) if snapshot => {
+                self.snapshot_collection(*kind, *id, items, control, depth, remaining)
             }
-            return self.snapshot_collection(*kind, *id, items, control, depth, remaining);
+            Json::SnapshotScalar(..) | Json::Branch(..) => {
+                Err(error("unexpected snapshot descriptor"))
+            }
+            _ => self.decode_descriptor(descriptor, control, depth, remaining, snapshot),
         }
-        self.decode_descriptor(descriptor, control, depth, remaining, snapshot)
     }
     fn snapshot_collection(
         &mut self,
@@ -1167,6 +1170,9 @@ impl Bridge {
                 children: children.into(),
             }),
         };
+        self.finish_snapshot(id, canonical)
+    }
+    fn finish_snapshot(&mut self, id: u32, canonical: Datum) -> Result<(Datum, Datum), EvalError> {
         if id != 0 {
             self.borrowed
                 .get_mut(&id)
@@ -1243,36 +1249,6 @@ impl Bridge {
         // second node only on paths to a restored borrowed child.
         let mut restored = None;
         let canonical_kind = match tag {
-            "nil" => D::Nil,
-            "bool" => {
-                let Json::Boolean(value) = descriptor.at(3) else {
-                    return Err(error("invalid bool descriptor"));
-                };
-                D::Boolean(*value)
-            }
-            "number" => {
-                let Json::Number(value) = descriptor.at(3) else {
-                    return Err(error("Expected compiler Number"));
-                };
-                D::Double(*value)
-            }
-            "string" | "character" => {
-                let value = descriptor.at(3).text()?;
-                D::String(value.into())
-            }
-            "symbol" | "keyword" => {
-                let namespace = match descriptor.at(3) {
-                    Json::Null => None,
-                    namespace => Some(namespace.text()?),
-                };
-                let name =
-                    crate::compiler_data::Name::from_utf16(namespace, descriptor.at(4).text()?);
-                if tag == "symbol" {
-                    D::Symbol(name)
-                } else {
-                    D::Keyword(name)
-                }
-            }
             "list" | "vector" | "map" | "set" => {
                 let children = descriptor.at(3).items()?;
                 let mut values: Option<Vec<Datum>> = None;
@@ -1339,7 +1315,7 @@ impl Bridge {
                     payload: canonical,
                 }
             }
-            _ => return Err(error("unknown compiler output descriptor")),
+            _ => Json::scalar_kind(tag, descriptor.at(3), descriptor.at(4))?,
         };
         let mut canonical = Datum::new(canonical_kind);
         if let Some(canon) = canonical_metadata {
@@ -1437,6 +1413,7 @@ fn write_text(out: &mut String, units: impl IntoIterator<Item = u16>) {
 enum Json {
     Null,
     Leaf(u32),
+    SnapshotScalar(u32, Datum),
     Branch(C, u32, Vec<Json>),
     Boolean(bool),
     Number(f64),
@@ -1451,21 +1428,55 @@ const SHORT_UNITS: usize = 2 * size_of::<usize>() - 1;
 const NULL: Json = Json::Null;
 
 impl Json {
+    fn scalar_kind(tag: &str, a: &Json, b: &Json) -> Result<D, EvalError> {
+        Ok(match tag {
+            "nil" => D::Nil,
+            "bool" => {
+                let Json::Boolean(value) = a else {
+                    return Err(error("invalid bool descriptor"));
+                };
+                D::Boolean(*value)
+            }
+            "number" => {
+                let Json::Number(value) = a else {
+                    return Err(error("Expected compiler Number"));
+                };
+                D::Double(*value)
+            }
+            "string" | "character" => {
+                let value = a.text()?;
+                D::String(value.into())
+            }
+            "symbol" | "keyword" => {
+                let namespace = match a {
+                    Json::Null => None,
+                    namespace => Some(namespace.text()?),
+                };
+                let name = crate::compiler_data::Name::from_utf16(namespace, b.text()?);
+                if tag == "symbol" {
+                    D::Symbol(name)
+                } else {
+                    D::Keyword(name)
+                }
+            }
+            _ => return Err(error("unknown compiler output descriptor")),
+        })
+    }
     fn parse(text: &str) -> Result<Self, EvalError> {
         Self::parse_reply(text, false)
     }
     fn parse_reply(text: &str, references: bool) -> Result<Self, EvalError> {
-        Self::parse_wire(text, references, false)
+        Self::parse_wire(text, references, WireSlot::Ordinary)
     }
-    fn parse_wire(text: &str, references: bool, snapshots: bool) -> Result<Self, EvalError> {
+    fn parse_wire(text: &str, references: bool, slot: WireSlot) -> Result<Self, EvalError> {
         let mut parser = Parser {
-            snapshots,
+            snapshots: !matches!(slot, WireSlot::Ordinary),
             bytes: text.as_bytes(),
             at: 0,
             references,
             previous: 0,
         };
-        let value = parser.value()?;
+        let value = parser.value(slot)?;
         parser.space();
         if parser.at != parser.bytes.len() {
             return Err(error("invalid host answer: trailing text"));
@@ -1499,6 +1510,18 @@ impl Json {
             _ => Err(error("Expected a value ID")),
         }
     }
+}
+
+// Only a known descriptor position may elide the five-field array.
+// In particular the second field of a multi-snapshot reply must still
+// support items(), even when a malformed peer sends a scalar there.
+#[derive(Clone, Copy)]
+enum WireSlot {
+    Ordinary,
+    SingleReply,
+    MultiReply,
+    Snapshots,
+    Snapshot,
 }
 
 struct Parser<'a> {
@@ -1572,7 +1595,7 @@ impl Parser<'_> {
         self.at += 1;
         Ok((id, code))
     }
-    fn snapshot_scalar(&mut self, id: u32, code: u8) -> Result<Json, EvalError> {
+    fn snapshot_scalar(&mut self, id: u32, code: u8, slot: WireSlot) -> Result<Json, EvalError> {
         let tag = match code {
             b'R' if id != 0 => return Ok(Json::Leaf(id)),
             b'K' => "keyword",
@@ -1582,15 +1605,6 @@ impl Parser<'_> {
             b'T' | b'F' => "bool",
             b'N' => "nil",
             _ => return self.fail(),
-        };
-        let mut units = [0; SHORT_UNITS];
-        for (unit, byte) in units.iter_mut().zip(tag.bytes()) {
-            *unit = u16::from(byte);
-        }
-        let token = if id == 0 {
-            Json::Null
-        } else {
-            Json::Number(f64::from(id))
         };
         let a = match code {
             b'T' | b'F' => Json::Boolean(code == b'T'),
@@ -1602,6 +1616,27 @@ impl Parser<'_> {
         } else {
             Json::Null
         };
+        // Prepare the immutable scalar once. Only decode_node can update
+        // provenance, after syntax, polling and limit checks. Malformed
+        // payloads keep the ordinary path and its error order.
+        // Keep heap-backed text on the deferred path so its Arc copy
+        // follows the conversion poll and the drop of the wire reply.
+        if matches!(slot, WireSlot::Snapshot)
+            && !matches!(a, Json::String(_))
+            && !matches!(b, Json::String(_))
+            && let Ok(kind) = Json::scalar_kind(tag, &a, &b)
+        {
+            return Ok(Json::SnapshotScalar(id, Datum::new(kind)));
+        }
+        let mut units = [0; SHORT_UNITS];
+        for (unit, byte) in units.iter_mut().zip(tag.bytes()) {
+            *unit = u16::from(byte);
+        }
+        let token = if id == 0 {
+            Json::Null
+        } else {
+            Json::Number(f64::from(id))
+        };
         Ok(Json::Array(vec![
             Json::Short(tag.len() as u8, units),
             token,
@@ -1610,7 +1645,7 @@ impl Parser<'_> {
             b,
         ]))
     }
-    fn value(&mut self) -> Result<Json, EvalError> {
+    fn value(&mut self, slot: WireSlot) -> Result<Json, EvalError> {
         self.space();
         let branch = match self.bytes.get(self.at) {
             Some(b'[') => None,
@@ -1621,7 +1656,7 @@ impl Parser<'_> {
                     b'V' => C::Vector,
                     b'M' => C::Map,
                     b'S' => C::Set,
-                    _ => return self.snapshot_scalar(id, code),
+                    _ => return self.snapshot_scalar(id, code, slot),
                 };
                 if self.bytes.get(self.at) != Some(&b'[') {
                     return self.fail();
@@ -1641,7 +1676,14 @@ impl Parser<'_> {
         self.space();
         if self.bytes.get(self.at) != Some(&b']') {
             loop {
-                items.push(self.value()?);
+                let child = match slot {
+                    _ if branch.is_some() => WireSlot::Snapshot,
+                    WireSlot::Snapshots => WireSlot::Snapshot,
+                    WireSlot::SingleReply if items.len() == 1 => WireSlot::Snapshot,
+                    WireSlot::MultiReply if items.len() == 1 => WireSlot::Snapshots,
+                    _ => WireSlot::Ordinary,
+                };
+                items.push(self.value(child)?);
                 self.space();
                 match self.bytes.get(self.at) {
                     Some(b',') => self.at += 1,
@@ -2029,7 +2071,7 @@ mod tests {
 
     #[test]
     fn snapshot_edges_preserve_order_ownership_and_limits() {
-        let parse = |text: &str| Json::parse_wire(text, true, true);
+        let parse = |text: &str| Json::parse_wire(text, true, WireSlot::Snapshot);
         let limits = ConversionLimits { nodes: 3, depth: 2 };
         let mut bridge = Bridge::default();
         let a = Datum::new(D::String(vec![0xd800].into()));
@@ -2076,6 +2118,24 @@ mod tests {
         let exported = decode(&mut bridge, r#"{"$r":2}"#, limits, false).unwrap();
         assert_eq!(exported.identity(), a.identity());
 
+        // A later semantic failure retains earlier updates, but does not
+        // publish the parent. A syntax failure never reaches the bridge.
+        let prior = bridge.borrowed[&1].canonical.clone().unwrap();
+        let bad = r#"V[U"new",!Dnull]"#;
+        assert!(parse(&format!("{bad} trailing")).is_err());
+        assert_eq!(
+            decode(&mut bridge, bad, limits, true).unwrap_err().0,
+            "Expected compiler Number"
+        );
+        assert_ne!(
+            bridge.borrowed[&2].canonical.as_ref().unwrap().identity(),
+            a.identity()
+        );
+        assert_eq!(
+            bridge.borrowed[&1].canonical.as_ref().unwrap().identity(),
+            prior.identity()
+        );
+
         for small in [
             ConversionLimits { nodes: 2, ..limits },
             ConversionLimits { depth: 1, ..limits },
@@ -2101,6 +2161,36 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_scalar_positions() {
+        let one = Json::parse_wire("[7,!T]", true, WireSlot::SingleReply).unwrap();
+        assert!(matches!(one.at(1), Json::SnapshotScalar(0, _)));
+        let many = Json::parse_wire("[[7,8,9],[~3N,!F,D1]]", true, WireSlot::MultiReply).unwrap();
+        assert!(matches!(
+            many.at(1).items().unwrap(),
+            [
+                Json::SnapshotScalar(3, _),
+                Json::SnapshotScalar(0, _),
+                Json::SnapshotScalar(4, _)
+            ]
+        ));
+        let short = Json::parse_wire(r#"[7,!U"x"]"#, true, WireSlot::SingleReply).unwrap();
+        assert!(matches!(short.at(1), Json::SnapshotScalar(0, _)));
+        let long = "x".repeat(SHORT_UNITS + 1);
+        for leaf in [
+            format!(r#"!U"{long}""#),
+            format!(r#"!K"{long}""k""#),
+            format!(r#"!Ynull"{long}""#),
+        ] {
+            let reply = format!("[7,{leaf}]");
+            let tree = Json::parse_wire(&reply, true, WireSlot::SingleReply).unwrap();
+            assert_eq!(tree.at(1).items().unwrap().len(), 5);
+        }
+        // This invalid list still reaches the old descriptor diagnostics.
+        let bad = Json::parse_wire("[7,!T]", true, WireSlot::MultiReply).unwrap();
+        assert_eq!(bad.at(1).items().unwrap().len(), 5);
+    }
+
+    #[test]
     fn snapshot_payloads_match_explicit_descriptors() {
         let mut bridge = Bridge::default();
         let compact = r#"!L[!D{"$n":"-0"},!D{"$n":"NaN"},!D{"$n":"Infinity"},!D{"$n":"-Infinity"},!T,!F,!N,!U"\ud800",!Knull"\udc00",!Y"ns""\u00e9",["vector",null,!M[],[!S[]],null]]"#;
@@ -2109,7 +2199,7 @@ mod tests {
             let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
             bridge
                 .decode(
-                    &Json::parse_wire(text, true, true).unwrap(),
+                    &Json::parse_wire(text, true, WireSlot::Snapshot).unwrap(),
                     &control,
                     ConversionLimits::default(),
                     true,
