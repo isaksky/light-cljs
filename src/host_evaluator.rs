@@ -1144,7 +1144,7 @@ impl Bridge {
             }
             return Ok((original.clone(), original));
         }
-        let Json::String(tag) = descriptor.at(0) else {
+        let Ok(tag) = descriptor.at(0).text() else {
             return Err(error("invalid descriptor tag"));
         };
         // ABI tags are short ASCII tokens. Keep arbitrary UTF-16 in the
@@ -1357,9 +1357,13 @@ enum Json {
     Boolean(bool),
     Number(f64),
     String(Vec<u16>),
+    Short(u8, [u16; SHORT_UNITS]),
     Array(Vec<Json>),
 }
 
+// Fit the length, tag and UTF-16 units in the same four words as
+// the Vec variants. A typical BBP descriptor needs no tag allocation.
+const SHORT_UNITS: usize = 2 * size_of::<usize>() - 1;
 const NULL: Json = Json::Null;
 
 impl Json {
@@ -1396,6 +1400,7 @@ impl Json {
     fn text(&self) -> Result<&[u16], EvalError> {
         match self {
             Json::String(units) => Ok(units),
+            Json::Short(len, units) => Ok(&units[..usize::from(*len)]),
             _ => Err(error("Expected compiler string")),
         }
     }
@@ -1439,7 +1444,14 @@ impl Parser<'_> {
             Some(b'n') => self.word("null", Json::Null),
             Some(b't') => self.word("true", Json::Boolean(true)),
             Some(b'f') => self.word("false", Json::Boolean(false)),
-            Some(b'"') => Ok(Json::String(self.string()?)),
+            Some(b'"') => {
+                if self.references
+                    && let Some(text) = self.short_text()
+                {
+                    return Ok(text);
+                }
+                Ok(Json::String(self.string()?))
+            }
             Some(b'[') => {
                 self.at += 1;
                 // Most arrays beginning with a string are five-field ABI
@@ -1525,6 +1537,23 @@ impl Parser<'_> {
         }
         self.at += word.len();
         Ok(value)
+    }
+    // Only commit the cursor at a closing quote. The general decoder
+    // handles escapes, non-ASCII and diagnostics from the original offset.
+    fn short_text(&mut self) -> Option<Json> {
+        let mut units = [0; SHORT_UNITS];
+        for (len, &byte) in self.bytes[self.at + 1..].iter().enumerate() {
+            match byte {
+                b'"' => {
+                    self.at += len + 2;
+                    return Some(Json::Short(len as u8, units));
+                }
+                b'\\' => return None,
+                0x20..=0x7e => *units.get_mut(len)? = u16::from(byte),
+                _ => return None,
+            }
+        }
+        None
     }
     fn string(&mut self) -> Result<Vec<u16>, EvalError> {
         if self.bytes.get(self.at) != Some(&b'"') {
@@ -1787,6 +1816,23 @@ mod tests {
         assert_eq!(units, [0xe9, 0xd83d, 0xde00, 0xdc00]);
         assert!(Json::parse("[1,]").is_err());
         assert!(Json::parse("{\"x\":1}").is_err());
+    }
+
+    #[test]
+    fn managed_reply_strings_preserve_units_and_errors() {
+        let short = "a".repeat(SHORT_UNITS);
+        let text = format!(r#"["","list","{short}","{short}!","\\\"","\ud800","é😀"]"#);
+        let parsed = Json::parse_reply(&text, true).unwrap();
+        let plain = Json::parse(&text).unwrap();
+        assert!(matches!(parsed.at(2), Json::Short(..)));
+        assert!(matches!(parsed.at(3), Json::String(_)));
+        for i in 0..7 {
+            assert_eq!(parsed.at(i).text().unwrap(), plain.at(i).text().unwrap());
+        }
+        for bad in [r#"["list",]"#, r#""a\u123""#, r#""abc"#, r#""foo"X"#] {
+            let message = |managed| Json::parse_reply(bad, managed).err().unwrap().0;
+            assert_eq!(message(true), message(false));
+        }
     }
 
     struct FailingOnce {
