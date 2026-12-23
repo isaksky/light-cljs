@@ -525,6 +525,9 @@ pub fn analyze_with_slots(
         Some(_) => LocalFunctions::new(program, &scan),
         None => LocalFunctions::default(),
     };
+    // Local placement was the last reader of these scan tables. Free them
+    // before allocating the per-expression call slots and receiver cache.
+    drop((scan.parent, scan.order, scan.local_calls));
     let Scan {
         functions,
         closed,
@@ -560,7 +563,7 @@ pub fn analyze_with_slots(
         once: top_definitions,
     };
     let mut this = ReceiverCache {
-        methods: vec![None; count],
+        by_body: vec![None; count],
     };
     for (call, global, method) in resolved.into_iter().chain(name_resolved) {
         let (function, entry) = match shapes.functions[global.0] {
@@ -2762,10 +2765,10 @@ fn discarded(
     false
 }
 
-/// Whether each method of each function may read `this` in raw JavaScript,
-/// by the `fn` expression's `ExprId`, computed on first use.
+/// Whether a method may read `this` in raw JavaScript. Only its body
+/// matters, so cache one flag per body ID and scan only selected methods.
 struct ReceiverCache {
-    methods: Vec<Option<Vec<bool>>>,
+    by_body: Vec<Option<bool>>,
 }
 
 impl ReceiverCache {
@@ -2776,19 +2779,15 @@ impl ReceiverCache {
         method: usize,
         entry: Option<Entry>,
     ) -> DirectCall {
-        let methods = methods_of(program, function);
-        let receivers = self.methods[function.0].get_or_insert_with(|| {
-            methods
-                .iter()
-                .map(|method| raw_javascript(program, method.body))
-                .collect()
-        });
+        let selected = &methods_of(program, function)[method];
+        let receiver = *self.by_body[selected.body.0]
+            .get_or_insert_with(|| raw_javascript(program, selected.body));
         DirectCall {
             function,
             method,
             entry,
-            rest: methods[method].rest.map(|_| methods[method].params.len()),
-            receiver: receivers[method],
+            rest: selected.rest.map(|_| selected.params.len()),
+            receiver,
         }
     }
 }
@@ -2811,6 +2810,28 @@ fn raw_javascript(program: &Program, body: ExprId) -> bool {
 mod tests {
     use super::*;
     use crate::analyzer::{Expr, ExprContext};
+
+    #[test]
+    fn receiver_cache_distinguishes_method_bodies_and_stops_at_nested_functions() {
+        let source = r#"(fn* ([] (js* "this")) ([x] x) ([x y & more] (fn* [] (js* "this"))))"#;
+        let program = crate::analyze(source, &crate::parse(source).unwrap()).unwrap();
+        let function = (0..program.exprs.len())
+            .map(ExprId)
+            .find(|&id| methods_of(&program, id).len() == 3)
+            .unwrap();
+        let methods = methods_of(&program, function);
+        let mut cache = ReceiverCache {
+            by_body: vec![None; program.exprs.len()],
+        };
+
+        let nested = cache.direct(&program, function, 2, None);
+        assert_eq!(nested.rest, Some(2));
+        assert!(!nested.receiver);
+        assert_eq!(cache.by_body[methods[0].body.0], None);
+        assert!(cache.direct(&program, function, 0, None).receiver);
+        assert!(!cache.direct(&program, function, 1, None).receiver);
+        assert_eq!(cache.direct(&program, function, 2, None), nested);
+    }
 
     #[test]
     fn parallel_scan_preserves_nested_do_dfs_order() {
