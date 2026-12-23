@@ -20,22 +20,24 @@ fn word(s: const u8[:], at: i64&, w: const u8[:]) -> bool {
 // Keep references out of arbitrary result arrays (including a malformed
 // snapshot list produced by an overridden map). Only a position that the
 // compiler decodes as a descriptor accepts this private representation.
-enum Reply { Plain, Single, Batch, Forms, Form }
-fn reply_kind(h: source::Heap&, service: source::Value) -> Reply {
-    if source::key_is(h, service, "importSnapshot") { return Reply.Single; }
-    if source::key_is(h, service, "macroArguments") || source::key_is(h, service, "importEnvironment") { return Reply.Batch; }
+enum Reply { Plain, Single, Batch, LegacySingle, LegacyBatch, Snapshots, Snapshot, Forms, Form }
+fn reply_kind(h: source::Heap&, service: source::Value, compact: bool = false) -> Reply {
+    if source::key_is(h, service, "importSnapshot") { return if compact { Reply.Single } else { Reply.LegacySingle }; }
+    if source::key_is(h, service, "macroArguments") || source::key_is(h, service, "importEnvironment") { return if compact { Reply.Batch } else { Reply.LegacyBatch }; }
     if source::key_is(h, service, "exportForm") { return Reply.Form; }
     return Reply.Plain;
 }
 fn child_kind(h: source::Heap&, kind: Reply, row: const source::Node&, i: i64) -> Reply {
-    if kind == Reply.Forms || kind == Reply.Single && i == 1 { return Reply.Form; }
-    if kind == Reply.Batch && i == 1 { return Reply.Forms; }
-    if kind == Reply.Form {
-        if i == 2 { return Reply.Form; }
+    if kind == Reply.Snapshots || kind == Reply.Single && i == 1 { return Reply.Snapshot; }
+    if kind == Reply.Batch && i == 1 { return Reply.Snapshots; }
+    if kind == Reply.LegacyBatch && i == 1 { return Reply.Forms; }
+    if kind == Reply.Forms || kind == Reply.LegacySingle && i == 1 { return Reply.Form; }
+    if kind == Reply.Form || kind == Reply.Snapshot {
+        if i == 2 { return kind; }
         if i == 3 && !row.initialized() && row.count > 0 {
             let tag = source::slot(h, row.start);
             if source::key_is(h, tag, "list") || source::key_is(h, tag, "vector") ||
-                source::key_is(h, tag, "map") || source::key_is(h, tag, "set") { return Reply.Forms; }
+                source::key_is(h, tag, "map") || source::key_is(h, tag, "set") { return if kind == Reply.Snapshot { Reply.Snapshots } else { Reply.Forms }; }
         }
     }
     return Reply.Plain;
@@ -66,7 +68,7 @@ fn remember_leaf(heap: source::Heap&, fields: const source::Value[:]) {
 // mutations of earlier snapshots. Only a dense exact leaf may travel by
 // reference. No assumptions about the value's class or identity survive
 // the JS call. The enclosing reply is still charged its full ABI size.
-fn leaf_reference(heap: source::Heap&, start: i64, out: u8[>..]&, saved: i64&) -> bool {
+fn leaf_reference(heap: source::Heap&, start: i64, out: u8[>..]&, saved: i64&, cursor: i64&, snapshot: bool) -> bool {
     let o = source::symbol_node(source::slot(heap, start + 1));
     if o < 0 || !source::slot(heap, start + 2).is_null() { return false; }
     let token .= source::node(heap, o);
@@ -79,9 +81,10 @@ fn leaf_reference(heap: source::Heap&, start: i64, out: u8[>..]&, saved: i64&) -
     } else if !a.is_null() || !source::key_is(heap, tag, if token.length == form_tag::Symbol { "symbol" } else { "keyword" }) { return false; }
     let payload = if string { a } else { b };
     if !payload.is_string() || !source::same_text(heap, payload, token.namespace_value) { return false; }
-    let prefix = "{\"$r\":";
-    out.append(prefix); format(out, token.function); out.push('}');
-    saved += "[\"\",,null,null,\"\"]".len + source::str_len(heap, tag) - prefix.len - 1;
+    let before = out.len;
+    if snapshot { edge(out, cursor, token.function, 'R'); }
+    else { out.append("{\"$r\":"); format(out, token.function); out.push('}'); }
+    saved += "[\"\",,null,null,\"\"]".len + source::str_len(heap, tag) + digits(token.function) - (out.len - before);
     for i in source::str_len(heap, payload) {
         let c = source::unit(heap, payload, i);
         saved += if c < 32 || c >= 127 { 6 } else if c == '"' || c == '\\' { 2 } else { 1 };
@@ -185,11 +188,65 @@ fn quoted(heap: const source::Heap&, value: source::Value, out: u8[>..]&) -> boo
     }
     out.push('"'); return true;
 }
-fn encode(heap: source::Heap&, v: source::Value, out: u8[>..]&, kind: Reply = Reply.Plain) -> bool {
-    var saved: i64 = 0;
-    return encode_value(heap, v, out, 0, kind, saved) && out.len + saved <= max_bytes;
+// Private snapshot stream. The cursor counts only explicit compact edges
+// in this reply. Repeated, old and nonconsecutive IDs are signed deltas.
+// A null edge does not advance it. Charge the original decimal width.
+fn digits(n: i64) -> i64 {
+    var value = n; var width: i64 = 1;
+    while value >= 10 { value /= 10; width += 1; }
+    return width;
 }
-recursive fn encode_value(heap: source::Heap&, v: source::Value, out: u8[>..]&, level: i64, kind: Reply, saved: i64&) -> bool {
+fn edge(out: u8[>..]&, cursor: i64&, id: i64, code: u8) {
+    if id == 0 { out.push('!'); }
+    else {
+        if id != cursor + 1 { out.push('~'); format(out, id - cursor); }
+        cursor = id;
+    }
+    out.push(code);
+}
+
+// Scalar tags were just quoted on the old path. Inspecting them must
+// not consume extra VM work. Collections still use the same charged
+// checks as child_kind, in the same order.
+fn scalar_tag(h: const source::Heap&, tag: source::Value, text: const u8[:]) -> bool {
+    if source::str_len(h, tag) != text.len { return false; }
+    for byte, i in text { if source::unit(h, tag, i) != byte { return false; } }
+    return true;
+}
+
+// Inspect only final data slots. Never infer a child, order or payload
+// from its parent. Unusual shapes retain the ordinary descriptor path.
+fn snapshot_code(h: source::Heap&, start: i64) -> u8 {
+    if !source::slot(h, start + 2).is_null() { return 0; }
+    let tag = source::slot(h, start);
+    let a = source::slot(h, start + 3); let b = source::slot(h, start + 4);
+    if b.is_string() && (a.is_string() || a.is_null()) {
+        if scalar_tag(h, tag, "keyword") { return 'K'; }
+        if scalar_tag(h, tag, "symbol") { return 'Y'; }
+    }
+    if !b.is_undefined() && !b.is_null() { return 0; }
+    if a.is_object() && source::node(h, a.id()).kind == node_kind::Array {
+        // A malformed tag must fall through without charging twice.
+        if !scalar_tag(h, tag, "list") && !scalar_tag(h, tag, "vector") &&
+            !scalar_tag(h, tag, "map") && !scalar_tag(h, tag, "set") { return 0; }
+        if source::key_is(h, tag, "list") { return 'L'; }
+        if source::key_is(h, tag, "vector") { return 'V'; }
+        if source::key_is(h, tag, "map") { return 'M'; }
+        if source::key_is(h, tag, "set") { return 'S'; }
+    }
+    if a.is_number() && scalar_tag(h, tag, "number") { return 'D'; }
+    if a.is_string() && scalar_tag(h, tag, "string") { return 'U'; }
+    if a.is_bool() && scalar_tag(h, tag, "bool") { return if a.flag() { 'T' } else { 'F' }; }
+    if (a.is_undefined() || a.is_null()) && scalar_tag(h, tag, "nil") { return 'N'; }
+    return 0;
+}
+
+fn encode(heap: source::Heap&, v: source::Value, out: u8[>..]&, kind: Reply = Reply.Plain) -> bool {
+    var saved:  i64 = 0;
+    var cursor: i64 = 0;
+    return encode_value(heap, v, out, 0, kind, saved, cursor) && out.len + saved <= max_bytes;
+}
+recursive fn encode_value(heap: source::Heap&, v: source::Value, out: u8[>..]&, level: i64, kind: Reply, saved: i64&, cursor: i64&) -> bool {
     if out.len + saved >= max_bytes || level > max_depth || heap.fault != source::Fault.None { return false; }
     match v.parts() {
         Undefined, Null => { out.append("null"); },
@@ -211,14 +268,36 @@ recursive fn encode_value(heap: source::Heap&, v: source::Value, out: u8[>..]&, 
         Object => {
             let row .= source::node(heap, v.id());
             if row.kind != node_kind::Array { return false; }
-            if kind == Reply.Form && row.length == 5 && !row.initialized() && row.count >= 5 && level < max_depth &&
-                leaf_reference(heap, row.start, out, saved) { return out.len + saved <= max_bytes; }
+            if (kind == Reply.Form || kind == Reply.Snapshot) && row.length == 5 && !row.initialized() && row.count >= 5 && level < max_depth {
+                let start: i64 = row.start;
+                if leaf_reference(heap, start, out, saved, cursor, kind == Reply.Snapshot) { return out.len + saved <= max_bytes; }
+                if kind == Reply.Snapshot {
+                    let token = source::slot(heap, start + 1);
+                    let o = source::symbol_node(token);
+                    let id: i64 = if o < 0 { 0 } else { source::node(heap, o).function };
+                    let code = if id > 0 || token.is_null() { snapshot_code(heap, start) } else { 0 };
+                    if code != 0 {
+                        let before = out.len;
+                        edge(out, cursor, id, code);
+                        let width = if id == 0 { 4 } else { digits(id) };
+                        saved += "[\"\",,null,,]".len + source::str_len(heap, source::slot(heap, start)) + width - (out.len - before);
+                        let a = source::slot(heap, start + 3);
+                        if code == 'N' || code == 'F' || code == 'T' { saved += if code == 'F' { 5 } else { 4 }; }
+                        else if !encode_value(heap, a, out, level + 1, Reply.Snapshots, saved, cursor) { return false; }
+                        if code == 'K' || code == 'Y' {
+                            if !quoted(heap, source::slot(heap, start + 4), out) { return false; }
+                        } else { saved += 4; }
+                        return out.len + saved <= max_bytes;
+                    }
+                }
+            }
+
             out.push('[');
             for i in row.length {
                 if i > 0 { out.push(','); }
                 let element, found = source::own_element(heap, v, i);
                 let child = if element.is_object() { child_kind(heap, kind, row, i) } else { Reply.Plain };
-                if !found || !encode_value(heap, element, out, level + 1, child, saved) { return false; }
+                if !found || !encode_value(heap, element, out, level + 1, child, saved, cursor) { return false; }
             }
             out.push(']');
         },

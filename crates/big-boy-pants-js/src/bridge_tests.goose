@@ -706,6 +706,43 @@ thread_fn token_payloads() {
     var result: u8[>..] = [];
     assert(session_wire::encode(heap, kept, result, session_wire::Reply.Form));
     assert(result == "{\"$r\":2}");
+    // Snapshot edges are inspected after all mutations. Compare expanded
+    // size to the ordinary wire, including escaped UTF-16 and special numbers.
+    let nil = source::js_null(); let absent = source::js_undefined();
+    let children = source::new_array(heap, [kept, kept]);
+    let root = source::new_array(heap, [source::key_named(heap, "vector"), alias, nil, children, absent]);
+    let single = source::new_array(heap, [source::number(9), root]);
+    var plain: u8[>..] = []; assert(session_wire::encode(heap, single, plain));
+    var saved: i64     = 0; var cursor: i64 = 0; result.clear();
+    let service = source::key_named(heap, "importSnapshot");
+    assert(session_wire::encode(heap, single, result, session_wire::reply_kind(heap, service)));
+    assert(result == "[9,[\"vector\",1,null,[{\"$r\":2},{\"$r\":2}],null]]");
+    assert(session_wire::reply_kind(heap, service, true) == session_wire::Reply.Single);
+    result.clear();
+    assert(session_wire::encode_value(heap, single, result, 0, session_wire::Reply.Single, saved, cursor));
+    assert(result == "[9,V[R,~0R]]" && result.len + saved == plain.len);
+    // A descriptor captured by an earlier push can be rewritten or
+    // repeated. Do not trust its provenance alone, or a numeric child.
+    source::set_slot(heap, source::node(heap, kept.id()).start + 4, source::string(heap, [55296, 34, 92, 10]));
+    source::set_slot(heap, source::node(heap, children.id()).start + 1, source::number(2));
+    result.clear(); plain.clear(); saved = 0; cursor = 0;
+    assert(session_wire::encode(heap, single, plain));
+    assert(session_wire::encode_value(heap, single, result, 0, session_wire::Reply.Single, saved, cursor));
+    assert(result == "[9,V[Knull\"\\ud800\\\"\\\\\\u000a\",2]]" && result.len + saved == plain.len);
+    result.clear(); saved = 0; cursor = 0;
+    assert(!session_wire::encode_value(heap, single, result, session_wire::max_depth - 3, session_wire::Reply.Single, saved, cursor));
+    result.clear(); saved = 0; cursor = 0;
+    assert(session_wire::encode_value(heap, single, result, session_wire::max_depth - 4, session_wire::Reply.Single, saved, cursor));
+    let number = source::new_array(heap, [source::key_named(heap, "number"), nil, nil, source::number(-0.0), absent]);
+    let snapshots = source::new_array(heap, [kept, root, number]);
+    let batch = source::new_array(heap, [source::number(12), snapshots, source::boolean(true)]);
+    result.clear(); saved = 0; cursor = 0; plain.clear();
+    assert(session_wire::encode(heap, batch, plain));
+    assert(session_wire::encode_value(heap, batch, result, 0, session_wire::Reply.Batch, saved, cursor));
+    assert(result == "[12,[~2Knull\"\\ud800\\\"\\\\\\u000a\",~-1V[Knull\"\\ud800\\\"\\\\\\u000a\",2],!D{\"$n\":\"-0\"}],true]");
+    assert(result.len + saved == plain.len);
+    result.clear();
+    assert(session_wire::encode(heap, batch, result) && result == plain);
     source::retire(run);
 }
 // main builds no heap; each heap-building test is its own thread program.

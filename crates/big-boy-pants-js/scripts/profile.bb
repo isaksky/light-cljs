@@ -204,6 +204,7 @@
                        ;; Train the default dispatch paths even if the developer
                        ;; disabled a tier for a local diagnostic run.
                        {:extra-env {"LLVM_PROFILE_FILE" (str profile)
+                                    "BBP_SNAPSHOT_WIRE" "1"
                                     "BBP_JIT" "on" "BBP_JIT_CALLS" "on"
                                     "BBP_JIT_FRAGMENTS" "on"}
                         :in (training-input image)})]

@@ -167,6 +167,13 @@ Workers use private heaps. Immutable snapshots and flat messages cross worker
 boundaries. The compiler retains ownership of source locations and of forms
 that outlive a worker.
 
+The compiler sets `BBP_SNAPSHOT_WIRE=1` on its child process to compact
+input snapshots for `importSnapshot`, `importEnvironment` and
+`macroArguments`. The reply records every child in order, including
+duplicates. The host checks for changes before reusing an immutable form.
+Conversion limits apply to the expanded reply. Direct application clients
+keep the JSON protocol by default, and `exportForm` always uses it.
+
 **Snapshot version 18.** Rebuild the compiler services image with the updated
 engine. Version 18 packs node flags and property sizes and adds a fourth
 inline property slot. The loader rejects older snapshots.

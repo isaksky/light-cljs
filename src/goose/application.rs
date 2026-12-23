@@ -471,6 +471,7 @@ impl Bbp {
         let live = crate::compile_stats::LiveChild::starting();
         let (mut process, embedded) = crate::goose_evaluator::runner_command(&directory)
             .and_then(|(mut command, embedded)| {
+                command.env("BBP_SNAPSHOT_WIRE", "1");
                 command.env_remove("BBP_SESSION_SHARE");
                 if let Some(share) = &share {
                     command.env("BBP_SESSION_SHARE", share.grant().to_string());
