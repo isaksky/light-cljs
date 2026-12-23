@@ -305,9 +305,7 @@ struct Reply {
     bytes: i64,
     image: Option<Box<Transfer>>,
 }
-fn read_reply(reader: &mut impl BufRead, transfer: &Mutex<Option<Transfer>>) -> Option<Reply> {
-    let mut line = String::new();
-    reader.by_ref().take(128).read_line(&mut line).ok()?;
+fn reply_header(line: &str) -> Option<(String, usize, i64)> {
     if !line.ends_with('\n') {
         return None;
     }
@@ -318,6 +316,49 @@ fn read_reply(reader: &mut impl BufRead, transfer: &Mutex<Option<Transfer>>) -> 
     if len > MAX_FRAME || fields.next().is_some() {
         return None;
     }
+    Some((tag, len, bytes))
+}
+fn read_reply(reader: &mut impl BufRead, transfer: &Mutex<Option<Transfer>>) -> Option<Reply> {
+    // Borrow a complete header directly. If the text also fits, validate
+    // it in place and copy once. Never wait for more than this reply.
+    const HEADER: usize = 128;
+    let buf = loop {
+        match reader.fill_buf() {
+            Ok([]) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => break other.ok()?,
+        }
+    };
+    let (tag, len, bytes) = if let Some(end) = buf.iter().take(HEADER).position(|&b| b == b'\n') {
+        let start = end + 1;
+        let header = std::str::from_utf8(&buf[..start])
+            .ok()
+            .and_then(reply_header);
+        let Some((tag, len, bytes)) = header else {
+            reader.consume(start);
+            return None;
+        };
+        if tag != "FORK" && len <= buf.len() - start {
+            let text = std::str::from_utf8(&buf[start..start + len]).map(str::to_owned);
+            reader.consume(start + len);
+            return Some(Reply {
+                tag,
+                text: text.ok()?,
+                bytes,
+                image: None,
+            });
+        }
+        reader.consume(start);
+        (tag, len, bytes)
+    } else {
+        let mut line = String::new();
+        reader
+            .by_ref()
+            .take(HEADER as u64)
+            .read_line(&mut line)
+            .ok()?;
+        reply_header(&line)?
+    };
     if tag == "FORK" {
         // Cancellation must be able to clear the slot while the non-Unix
         // reader is blocked. The reader now owns the reservation until it
@@ -1500,6 +1541,74 @@ impl crate::evaluator::SessionEvaluator for HostEvaluator {
 #[cfg(test)]
 mod project_tests {
     use super::*;
+
+    #[test]
+    fn reply_buffer_boundaries_preserve_order_and_byte_lengths() {
+        let wire =
+            "DROP 4 0\n1 2 HOST 2 0\n[]EXPORT 2 20\n42OK 4 21\nnullGROW 0 99\nERROR 7 -1\nλ\n🐦";
+        let slot = Mutex::new(None);
+        for cap in 1..=wire.len() {
+            let mut reader = BufReader::with_capacity(cap, wire.as_bytes());
+            for (tag, bytes, text) in [
+                ("DROP", 0, "1 2 "),
+                ("HOST", 0, "[]"),
+                ("EXPORT", 20, "42"),
+                ("OK", 21, "null"),
+                ("GROW", 99, ""),
+                ("ERROR", -1, "λ\n🐦"),
+            ] {
+                let reply = read_reply(&mut reader, &slot).unwrap();
+                assert_eq!(
+                    (reply.tag.as_str(), reply.bytes, reply.text.as_str()),
+                    (tag, bytes, text)
+                );
+            }
+            assert!(read_reply(&mut reader, &slot).is_none());
+        }
+    }
+
+    #[test]
+    fn reply_header_limit_and_invalid_frames_match_on_split_reads() {
+        let slot = Mutex::new(None);
+        for cap in [1, 8, 128, 256] {
+            let valid = format!("OK 1 0{}\nx", " ".repeat(121));
+            let mut reader = BufReader::with_capacity(cap, valid.as_bytes());
+            assert_eq!(read_reply(&mut reader, &slot).unwrap().text, "x");
+            let long = format!("OK 1 0{}\nx", " ".repeat(122));
+            for wire in [
+                long.as_bytes(),
+                b"OK 0 0 extra\n",
+                b"OK 0 0",
+                b"OK 67108865 0\n",
+                b"OK 1 9223372036854775808\nx",
+                b"OK 2 0\nx",
+                b"OK 1 0\n\xff",
+                b"\xff 0 0\n",
+                b"FORK 1 0\nx",
+            ] {
+                let mut reader = BufReader::with_capacity(cap, wire);
+                assert!(read_reply(&mut reader, &slot).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_reply_read_retries_without_losing_the_header() {
+        struct InterruptOnce(bool);
+        impl Read for InterruptOnce {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                b"OK 4 0\nnull".as_slice().read(buf)
+            }
+        }
+        let mut reader = BufReader::new(InterruptOnce(true));
+        assert_eq!(
+            read_reply(&mut reader, &Mutex::new(None)).unwrap().text,
+            "null"
+        );
+    }
 
     #[test]
     fn project_pool_charges_retained_bytes_once() {

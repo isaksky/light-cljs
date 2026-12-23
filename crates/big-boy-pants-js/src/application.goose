@@ -56,7 +56,17 @@ fn outer_input(bytes: u8[>..]&, available: i64, heap: source::Heap&, native: jit
     return read_exact(bytes, n);
 }
 fn send(tag: const u8[:], data: const u8[:], used: i64 = 0) {
-    print(tag, " ", data.len, " ", used); write_stdout(data); flush_stdout();
+    // stdout is unbuffered. Keep the temporary copy local to this send,
+    // and never duplicate a project image or a large service result.
+    if data.len <= 4096 && tag != "FORK" {
+        var frame: u8[>..] = [];
+        format(frame, tag, " ", data.len, " ", used, "\n");
+        frame.append(data);
+        write_stdout(frame);
+    } else {
+        print(tag, " ", data.len, " ", used); write_stdout(data);
+    }
+    flush_stdout();
 }
 // Retire a batch at the next service boundary. Contiguous IDs are
 // common. Neither this report nor a grow request is a JS callback.
