@@ -208,7 +208,12 @@ fn number_entry_hash(x: f64) -> u32 {
 // validation hashes over a snapshot's tables with the same pieces
 // (snapshot.goose collection_key_hash).
 struct EntryKeyHash { hash: u32, exact: bool }
+// Keep the usual call boundary for lookups and rehashing. A presized
+// fill inlines the same classification once per input key.
 fn entry_hash_exact(heap: const Heap&, v: Value) -> EntryKeyHash {
+    return classify_entry_key(heap, v);
+}
+inline fn classify_entry_key(heap: const Heap&, v: Value) -> EntryKeyHash {
     return match v.parts() {
         String x => EntryKeyHash { hash: string_entry_hash(key_hash(heap, header(heap, x.s))), exact: false },
         BigInt x => EntryKeyHash { hash: string_entry_hash(key_hash(heap, header(heap, x.b))), exact: false },
@@ -682,7 +687,8 @@ fn fill_presized_array(heap: Heap&, o: i64, a_start: i64, limit_i: i64, map: boo
     let at = add_values(heap, [], total, js_hole());
     if at < 0 { return; }
     let m .= node_mut(heap, o); m.start = at as u32; m.count = total as u32;
-    let index = at + cap * stride;
+    let run = heap.values[at..(at + total)];
+    let index = cap * stride;
     let mask = 2 * cap - 1;
     var used: i64 = 0;
     for i in limit_i {
@@ -693,22 +699,28 @@ fn fill_presized_array(heap: Heap&, o: i64, a_start: i64, limit_i: i64, map: boo
             let w .= node_mut(heap, o); w.function = used as u32; w.value = number(used); w.namespace_value = number(used);
             return;
         }
-        let key = canonical_key(k); let h = entry_hash(heap, key);
-        var j: i64 = h & mask;
+        let key = canonical_key(k);
+        let is_str = key.is_string();
+        let kh = classify_entry_key(heap, key);
+        var j: i64 = kh.hash & mask;
         loop {
-            let s = slot(heap, index + j);
+            let s = run[index + j];
             if s.is_hole() {
-                let off = at + used * stride;
-                set_slot(heap, off, key);
-                if map { set_slot(heap, off + 1, v); }
-                set_slot(heap, off + stride - 1, number(used));
-                set_slot(heap, index + j, number(used));
+                let off = used * stride;
+                let pos = number(used);
+                run[off] = key;
+                if map { run[off + 1] = v; }
+                run[off + stride - 1] = pos;
+                run[index + j] = pos;
                 used += 1;
                 break;
             }
-            let p: i64 = s.num() as i64;
-            if same_entry_key(heap, slot(heap, at + p * stride), key) {
-                if map { set_slot(heap, at + p * stride + 1, v); }
+            let off = (s.num() as i64) * stride;
+            let ek = run[off];
+            // Both keys are live here. Only strings, BigInts, NaNs and
+            // interned keywords can match across different words.
+            if ek.word == key.word || !kh.exact && (if is_str { ek.is_string() && same_text(heap, ek, key) } else { same_entry_key(heap, ek, key) }) {
+                if map { run[off + 1] = v; }
                 break;
             }
             j = (j + 1) & mask;

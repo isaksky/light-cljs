@@ -40,6 +40,49 @@ fn probe_script() {
     for metered in [true, false] { assert(run_script(script, metered) == 1); }
 }
 
+fn probe_array_keys() {
+    let script = """
+        const obj = {}, sym = Symbol(), tail = 'b';
+        const keys = ['ab', '\u03b1b', obj, sym, NaN, -0, 9n, '9', 9,
+                      'a' + tail, '\u03b1' + tail, obj, sym, 0 / 0, 0, 10n - 1n];
+        const pairs = keys.map((key, i) => [key, i]);
+        const m = new Map(pairs), s = new Set(keys);
+        if (s.size !== 9 || m.size !== 9 || [...m.values()].join() !== '9,10,11,12,13,14,15,7,8')
+          throw 'duplicate or order';
+        let i = 0;
+        for (const k of s) {
+          if (!Object.is(k, [...m.keys()][i++]) || !m.has(k)) throw 'key';
+        }
+        if (!Object.is([...s][5], 0)) throw 'minus zero';
+        pairs[9][1] = 90;
+        keys[9] = 'new';
+        const later = new Map(pairs), again = new Set(keys);
+        for (let j = 0; j < 20; j++) { m.set(j, j); s.add(j); }
+        later !== m && later.get('ab') === 90 && m.get('ab') === 9 &&
+          again !== s && again.has('new') && !s.has('new') && s.has(sym) && m.get(obj) === 11 ? 1 : 0;
+        """;
+    for metered in [true, false] { assert(run_script(script, metered) == 1); }
+}
+
+// Stop after an equal string in a different row. A stale third key
+// faults before charging, a live third key would exceed the work limit.
+fn probe_fill_faults(stale: bool) {
+    var code = source::Code {};
+    var h = source::Heap { code: code };
+    let a = source::text(h, "ab"); let b = source::text(h, "ab");
+    assert(a.word != b.word);
+    let last = if stale { source::string_value(h.strings.len) } else { a };
+    let start = source::add_values(h, [a, b, last]);
+    let s = source::new_collection(h, collection::Set, source::js_hole());
+    h.limits.work = h.work + 16 + 6;
+    source::fill_presized_array(h, s.id(), start, 3, false, 4, 2);
+    assert(h.fault == (if stale { source::Fault.StaleID } else { source::Fault.WorkLimit }));
+    assert(h.work == h.limits.work);
+    let n = source::node(h, s.id());
+    assert(n.function == 1 && n.value.num() == 1 && n.namespace_value.num() == 1);
+    assert(source::slot(h, n.start).word == a.word);
+}
+
 fn probe_keyword(h: source::Heap&, fresh: bool) -> source::Value {
     return source::allocate(h, source::Node { kind: node_kind::Keyword, flags: if fresh { node_flag::Initialized } else { 0 }, value: source::text(h, "k"), namespace_value: source::text(h, "ns") });
 }
@@ -53,6 +96,12 @@ fn probe_keys(h: source::Heap&) {
     let nan2 = source::Value { word: 0x7ff8000000000002 };
     let stored = [neg, nan1, a, fresh, other];
     let queries = [neg, nan2, b, fresh, other];
+    let s = source::new_collection(h, collection::Set, source::object(source::set_prototype_row()));
+    let start = source::add_values(h, stored);
+    assert(source::add_values(h, queries) == start + stored.len);
+    source::fill_presized_array(h, s.id(), start, 10, false, 16, 2);
+    assert(source::collection_size(source::node(h, s.id())) == stored.len);
+    for k, i in queries { assert(source::find_entry(h, s.id(), k, source::entry_hash(h, k)) == i); }
     for k, i in stored { assert(source::put_entry(h, m.id(), k, source::number(i))); }
     assert(source::slot(h, source::node(h, m.id()).start) == source::number(0));
     for k, i in queries {
@@ -116,6 +165,9 @@ fn main() {
     }
     assert(source::index_pos(source::Value { word: 0x8000000000000000 }) == 0);
     probe_script();
+    probe_array_keys();
+    probe_fill_faults(false);
+    probe_fill_faults(true);
     var bytes: u8[>..] = []; compile_js("0;", bytes);
     var code = source::Code {}; assert(source::load_bytes(code, bytes));
     var h = source::Heap { code: code }; assert(source::initialize(h));
