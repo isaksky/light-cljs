@@ -4033,6 +4033,22 @@ fn analyze_entry_with_loader(
                     if watch_earlier && isolates > 2 {
                         session.shared().order_engine_claims();
                     }
+                    // Only help the single persistent engine worker. The watch
+                    // already excludes graphs, custom providers and readers.
+                    #[cfg(light_bbp)]
+                    if watch_earlier
+                        && isolates == 2
+                        && engines == PoolEngines::Persistent
+                        && macros.tables.bbp_drain_assist
+                        && !capturing
+                        && reserve.is_none()
+                        && matches!(
+                            std::env::var("LIGHT_CLJS_BBP_ASSIST").as_deref(),
+                            Ok("1") | Err(std::env::VarError::NotPresent)
+                        )
+                    {
+                        session.shared().enable_drain_assist();
+                    }
                     let started = session.start_pool(
                         analysis.unit_slots,
                         engines,

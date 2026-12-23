@@ -341,6 +341,10 @@ impl ExecutionControl {
     pub(crate) fn invalidated(&self) -> bool {
         self.0.terminal.load(Ordering::Relaxed) == 4
     }
+    #[cfg(light_bbp)]
+    pub(crate) fn out_of_memory(&self) -> bool {
+        self.0.terminal.load(Ordering::Relaxed) == 5
+    }
     pub(crate) fn invalidate(&self) {
         let _ = self
             .0

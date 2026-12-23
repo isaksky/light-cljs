@@ -816,6 +816,8 @@ impl MacroEnvironment {
 pub(crate) struct MacroTables {
     #[cfg(light_bbp)]
     pub(crate) default_bbp_worker: bool,
+    #[cfg(light_bbp)]
+    pub(crate) bbp_drain_assist: bool,
     #[cfg(all(test, light_bbp))]
     pub(crate) bbp_reference: bool,
     #[cfg(all(test, light_bbp))]
@@ -1746,6 +1748,13 @@ impl MacroHost {
     #[doc(hidden)]
     pub fn enable_default_bbp_worker(&mut self) {
         self.tables.default_bbp_worker = true;
+    }
+    /// Allow the CLI coordinator to help its worker at eligible drains,
+    /// independently of whether the CLI supplied an explicit memory limit.
+    #[cfg(light_bbp)]
+    #[doc(hidden)]
+    pub fn enable_bbp_drain_assist(&mut self) {
+        self.tables.bbp_drain_assist = true;
     }
 
     /// Run compiler macros in `host`'s engine instead of the built-in

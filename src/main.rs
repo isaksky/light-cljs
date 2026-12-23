@@ -400,8 +400,11 @@ impl CompileFlags {
         host.set_build_configuration(configuration);
         self.macro_limits.apply(&mut host.evaluator_options);
         #[cfg(light_bbp)]
-        if self.macro_limits.memory_limit.is_none() {
-            host.enable_default_bbp_worker();
+        {
+            host.enable_bbp_drain_assist();
+            if self.macro_limits.memory_limit.is_none() {
+                host.enable_default_bbp_worker();
+            }
         }
         host
     }
