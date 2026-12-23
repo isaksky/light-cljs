@@ -20,7 +20,8 @@ let min_fragment_steps = 8;
 // Pack small leaves into a page. Keep a byte copy only of the last page.
 // Publish a new RX mapping before retiring the previous mapping. No leaf
 // can be running while this session compiles or updates its entry points.
-fn publish_fragment(c: jit::Cache&, bytes: const u8[:], entry_bytes: i64) -> u64 {
+fn publish_fragment(cache: jit::Cache&, bytes: const u8[:], entry_bytes: i64) -> u64 {
+    let c .= owner_ref(cache);
     if bytes.len == 0 || bytes.len > c.page_size { return 0; }
     let aligned = (c.tail.len + 15) & ~15;
     let fresh = c.images.len == 0 || aligned + bytes.len > c.page_size;
@@ -47,7 +48,8 @@ fn publish_fragment(c: jit::Cache&, bytes: const u8[:], entry_bytes: i64) -> u64
 
 // Preserve the initial rows even if tracing fails. Verification uses them
 // to check that a guard miss left every live frame word intact.
-fn record_fragment(p: calls::Plan&, s: calls::State&, job: const Job&, fr: const Frame&, pc: i64, mode: calls::Trace, exit_pc: i64 = -1, exit_steps: i64 = -1) -> bool {
+fn record_fragment(p: calls::Plan&, s: calls::State&, owner: const Job&, fr: const Frame&, pc: i64, mode: calls::Trace, exit_pc: i64 = -1, exit_steps: i64 = -1) -> bool {
+    let job .= job_const_view(owner);
     let h .= job.heap; let f = h.code.functions[fr.function];
     let callee = calls::input(p, fr.callee);
     let receiver = calls::input(p, fr.receiver);
@@ -63,7 +65,8 @@ fn record_fragment(p: calls::Plan&, s: calls::State&, job: const Job&, fr: const
     return calls::trace(p, h, s, mode, exit_pc, exit_steps);
 }
 
-fn compile_fragment(c: jit::Cache&, job: const Job&, fr: const Frame&, pc: i64) -> i64 {
+fn compile_fragment(cache: jit::Cache&, owner: const Job&, fr: const Frame&, pc: i64) -> i64 {
+    let c .= owner_ref(cache); let job .= job_const_view(owner);
     if c.fragments.len >= fragment_limit { return -1; }
     let h .= job.heap; let f .= h.code.functions[fr.function];
     let depth = job.operands.len - fr.operand_base;
@@ -98,7 +101,8 @@ fn compile_fragment(c: jit::Cache&, job: const Job&, fr: const Frame&, pc: i64) 
     return c.fragments.len - 1;
 }
 
-fn run_fragment(c: jit::Cache&, job: Job&, fr: const Frame&, entry: const jit::Fragment&) -> bool {
+fn run_fragment(cache: jit::Cache&, owner: Job&, fr: const Frame&, entry: const jit::Fragment&) -> bool {
+    let c .= owner_ref(cache); let job .= owner_ref(owner);
     let h .= job.heap;
     let base = fr.operand_base; let saved = job.operands.len;
     // Supply an address even for an empty stack. Only the final commit
@@ -113,7 +117,8 @@ fn run_fragment(c: jit::Cache&, job: Job&, fr: const Frame&, entry: const jit::F
     return hit;
 }
 
-fn verify_fragment(c: jit::Cache&, job: Job&, fr: const Frame&, entry: const jit::Fragment&, work: i64) -> bool {
+fn verify_fragment(cache: jit::Cache&, owner: Job&, fr: const Frame&, entry: const jit::Fragment&, work: i64) -> bool {
+    let c .= owner_ref(cache); let job .= owner_ref(owner);
     var p = calls::Plan {}; var s = calls::State {};
     let valid = record_fragment(p, s, job, fr, entry.pc, calls::Trace.Inline, entry.next, entry.steps);
     let hit = run_fragment(c, job, fr, entry);
@@ -136,56 +141,36 @@ fn verify_fragment(c: jit::Cache&, job: Job&, fr: const Frame&, entry: const jit
 
 // Count visits before allocating code. A hash collision never establishes
 // identity. Both the PC and function must match on each native entry.
-inline fn hot_fragment(cache: jit::Cache&, job: Job&, top: i64, pc: i64&, left: i64) -> i64 {
+inline fn fragment_ready(cache: jit::Cache&, pc: i64, room: i64) -> i64 {
     let c .= owner_ref(cache);
-    if !c.fragments_enabled || left < min_fragment_steps { return 0; }
+    if !c.fragments_enabled || room < min_fragment_steps { return -1; }
     let site = (pc ^ (pc >> 14)) & (fragment_sites - 1);
     if c.sites.len != 0 {
         let route = c.sites[site];
-        if route == call_disabled { return 0; }
-        if route < fragment_warmup { c.sites[site] += 1; return 0; }
+        if route == call_disabled { return -1; }
+        if route < fragment_warmup { c.sites[site] = route + 1; return -1; }
     }
-    return invoke_fragment(c, job, top, pc, left, site);
+    return site;
 }
 
-fn run_fragment_slow(cache: jit::Cache&, owner: Job&, top: i64, pc: i64, allowance: i64, ran: i64, used: i64, site: i64) -> i64, i64, i64, i64 {
+fn invoke_fragment(cache: jit::Cache&, owner: Job&, top: i64, pc_in: i64, allowance: i64, ran_in: i64, used_in: i64, site: i64) -> i64, i64, i64, i64 {
     let c .= owner_ref(cache); let job .= owner_ref(owner);
-    var r = ran; var u = used;
-    settle(job, r, u);
-    var l = fuel(job, allowance, u);
-    var next = pc;
-    let got = invoke_fragment(c, job, top, next, l, site);
-    if got > 0 && l > job.heap.limits.work - job.heap.work { l = job.heap.limits.work - job.heap.work; }
-    return next, got, u, l;
-}
-
-inline fn maybe_fragment(cache: jit::Cache&, job: Job&, top: i64, pc: i64&, allowance: i64, ran: i64&, used: i64&, left: i64&) {
-    let c .= owner_ref(cache);
-    if !c.fragments_enabled || left - ran < min_fragment_steps { return; }
-    let site = (pc ^ (pc >> 14)) & (fragment_sites - 1);
-    if c.sites.len != 0 {
-        let route = c.sites[site];
-        if route == call_disabled { return; }
-        if route < fragment_warmup { c.sites[site] += 1; return; }
-    }
-    pc, ran, used, left = run_fragment_slow(c, job, top, pc, allowance, ran, used, site);
-}
-
-fn invoke_fragment(cache: jit::Cache&, owner: Job&, top: i64, pc: i64&, left: i64, site: i64) -> i64 {
-    let c .= owner_ref(cache); let job .= owner_ref(owner);
-    if job.protected_nodes != 0 || job.root_receiver.is_object() { return 0; }
+    var used = used_in;
+    if ran_in != 0 { job.steps += ran_in; job.heap.work += ran_in; used += ran_in; }
+    var left = fuel(job, allowance, used);
+    if left < min_fragment_steps || job.protected_nodes != 0 || job.root_receiver.is_object() { return pc_in, 0, used, left; }
     if c.sites.len == 0 {
-        if jit::memory(c) + fragment_sites * 2 + c.page_size > c.call_spare { return 0; }
-        c.sites.resize(fragment_sites, 0); return 0;
+        if jit::memory(c) + fragment_sites * 2 + c.page_size > c.call_spare { return pc_in, 0, used, left; }
+        c.sites.resize(fragment_sites, 0); return pc_in, 0, used, left;
     }
     let fr .= job.frames[top]; let h .= job.heap;
-    if !fr.callee.is_object() || fr.callee.id() >= h.nodes.len { return 0; }
+    if !fr.callee.is_object() || fr.callee.id() >= h.nodes.len { return pc_in, 0, used, left; }
     let n .= node(h, fr.callee.id());
-    if n.kind != node_kind::Closure || n.function != fr.function { return 0; }
+    if n.kind != node_kind::Closure || n.function != fr.function { return pc_in, 0, used, left; }
     var id = (c.sites[site] as i64) - fragment_warmup - 1;
     if id < 0 {
-        id = compile_fragment(c, job, fr, pc);
-        if id < 0 { c.sites[site] = call_disabled; c.fragment_rejected += 1; return 0; }
+        id = compile_fragment(c, job, fr, pc_in);
+        if id < 0 { c.sites[site] = call_disabled; c.fragment_rejected += 1; return pc_in, 0, used, left; }
         c.sites[site] = (fragment_warmup + 1 + id) as u16;
     }
     // Limit each site to two paths. The primary counts completed
@@ -194,20 +179,20 @@ fn invoke_fragment(cache: jit::Cache&, owner: Job&, top: i64, pc: i64&, left: i6
     let primary = id;
     loop {
         let entry .= c.fragments[id];
-        if entry.pc != pc || entry.function != fr.function || entry.steps > left || h.constants.len < entry.constants ||
+        if entry.pc != pc_in || entry.function != fr.function || entry.steps > left || h.constants.len < entry.constants ||
             h.constants.len == 0 || h.values.len == 0 || job.operands.len - fr.operand_base != entry.depth ||
-            fr.local_base + entry.locals > job.locals.len || n.count < h.code.functions[fr.function].captures { return 0; }
+            fr.local_base + entry.locals > job.locals.len || n.count < h.code.functions[fr.function].captures { return pc_in, 0, used, left; }
         if entry.nested > 0 && (job.frames.len + calls::max_frames >= h.limits.frames ||
-            job.operands.len + job.locals.len + 2 * calls::max_rows + calls::max_args * calls::max_frames >= h.limits.stack) { return 0; }
+            job.operands.len + job.locals.len + 2 * calls::max_rows + calls::max_args * calls::max_frames >= h.limits.stack) { return pc_in, 0, used, left; }
         var work = entry.work;
         if entry.types.count != 0 {
             let i = (entry.types.input as i64) - calls::frame_start;
             let v = if i < entry.locals { job.locals[fr.local_base + i] } else { job.operands[fr.operand_base + i - entry.locals] };
             let extra = calls::spelling_work(h, v);
-            if extra < 0 { return 0; }
+            if extra < 0 { return pc_in, 0, used, left; }
             work += extra * entry.types.count;
         }
-        if work > h.limits.work - h.work - entry.steps || entry.dense && !clean_indices(h) { return 0; }
+        if work > h.limits.work - h.work - entry.steps || entry.dense && !clean_indices(h) { return pc_in, 0, used, left; }
         c.arguments[calls::capture_base] = n.start;
         c.arguments[0] = fr.callee.word; c.arguments[1] = fr.receiver.word;
         let hit = if c.verify { verify_fragment(c, job, fr, entry, work) } else { run_fragment(c, job, fr, entry) };
@@ -221,7 +206,7 @@ fn invoke_fragment(cache: jit::Cache&, owner: Job&, top: i64, pc: i64&, left: i6
                     continue;
                 }
                 if entry.alternate == -1 && entry.misses >= 63 && entry.misses * 4 >= entry.hits {
-                    let other = compile_fragment(c, job, fr, pc);
+                    let other = compile_fragment(c, job, fr, pc_in);
                     c.fragments[primary].alternate = if other >= 0 { other } else { -2 };
                     if other >= 0 {
                         id = other;
@@ -232,12 +217,13 @@ fn invoke_fragment(cache: jit::Cache&, owner: Job&, top: i64, pc: i64&, left: i6
             let site_entry .= c.fragments[primary];
             site_entry.misses += 1;
             if site_entry.misses >= 192 && site_entry.misses > site_entry.hits { c.sites[site] = call_disabled; }
-            return 0;
+            return pc_in, 0, used, left;
         }
         // Dispatch resumes with the fragment's steps still unsettled.
         h.work += work;
         c.fragment_nested += entry.nested;
         c.fragments[primary].hits += 1; c.fragment_hits += 1; c.fragment_steps += entry.steps;
-        pc = entry.next; return entry.steps;
+        if left > h.limits.work - h.work { left = h.limits.work - h.work; }
+        return entry.next, entry.steps, used, left;
     }
 }
