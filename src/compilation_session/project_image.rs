@@ -12,13 +12,49 @@ const MAX_FUNCTIONS: usize = 96;
 const MAX_SOURCE: usize = 128 << 10;
 const MAX_IMAGE: usize = 16 << 20;
 
+impl CompilationSession {
+    // Leave at least two thirds of the initial graph for the fresh pair.
+    // Skip staging unless the prefix spans two drain windows. Lazy loads
+    // never move the limit.
+    pub(crate) fn late_fork_limit(initial: usize) -> Option<usize> {
+        let limit = initial / 3;
+        (limit >= 2 * crate::analyzer::DRAIN_LAG).then_some(limit)
+    }
+}
+
+// A full batch of distinct demands is a hint that useful closures may
+// exist. Count even unprepared or ineligible units here. Only Batch::select
+// decides what the donor can use. Sample time only at safe dispatch points.
+fn admission_reason(
+    demands: usize,
+    published: usize,
+    limit: usize,
+    elapsed: Duration,
+) -> Option<&'static str> {
+    if demands >= MAX_FUNCTIONS {
+        Some("demand")
+    } else if published >= limit {
+        Some("prefix")
+    } else if elapsed >= Duration::from_secs(1) {
+        Some("elapsed")
+    } else {
+        None
+    }
+}
+
 impl SharedCatalog {
-    pub(crate) fn plan_project_image(&self, isolates: usize, host: &MacroHost) {
+    pub(crate) fn plan_project_image(&self, isolates: usize, host: &MacroHost, late: bool) {
         if isolates > 1 && self.resources().is_none() && !self.form_graphs() {
+            // A fixed stress assignment must not change owners mid-build.
+            #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
+            let late = late && self.perturbation.get().is_none();
+            debug_assert!(!late || isolates == 4);
             let _ = self.project.set(Fork {
                 settings: settings(host),
                 state: Mutex::new(State {
-                    remaining: isolates - 1,
+                    // Slot one is outside the late transfer, including if
+                    // its first engine starts only after admission widens.
+                    remaining: isolates - 1 - usize::from(late),
                     ..State::default()
                 }),
                 ready: Condvar::new(),
@@ -27,8 +63,18 @@ impl SharedCatalog {
                 donor_hits: Arc::default(),
                 branch_hits: Arc::default(),
                 worker_donor: isolates > 2,
+                late,
+                demands: Default::default(),
             });
         }
+    }
+
+    pub(crate) fn late_project_image(&self) -> bool {
+        self.project.get().is_some_and(|fork| fork.late)
+    }
+
+    pub(super) fn initial_engine_workers(&self, funded: usize) -> usize {
+        if self.late_project_image() { 1 } else { funded }
     }
 }
 
@@ -93,6 +139,38 @@ fn initialize_macros(
 }
 
 impl CompilationSession {
+    /// Called by the coordinator before dispatching the next namespace.
+    /// Open both engine phases together, including already queued units.
+    /// No need to drain, start a realm or wait for a publication here.
+    pub(crate) fn admit_late_workers(
+        &self,
+        published: usize,
+        limit: usize,
+        elapsed: Duration,
+    ) -> Option<usize> {
+        let fork = self.shared.project.get()?;
+        let demands = fork.demands.load(Relaxed);
+        let reason = admission_reason(demands, published, limit, elapsed)?;
+        let mut pools = self.pool.borrow_mut();
+        let pool = pools.as_mut()?;
+        debug_assert!(fork.late && pool.mixed && pool.engines == PoolEngines::Persistent);
+        let admitted = self.shared.resources().unwrap().isolates - 1;
+        if fork.trace {
+            eprintln!(
+                "bbp-project late published={published} workers=1->{} cursor={} early_starts={} reason={reason} demands={demands} limit={limit} us={} assist={}",
+                admitted,
+                self.shared.journal_len.load(Relaxed),
+                self.shared.counters.isolates.load(Relaxed),
+                elapsed.as_micros(),
+                self.shared.extended_assist()
+            );
+        }
+        pool.submitter
+            .widen_phases(&[UNIT_ENGINE_PHASE, TOP_ENGINE_PHASE], admitted);
+        pool.engine_workers = admitted;
+        Some(admitted)
+    }
+
     // With a single worker the only possible donor is the coordinator.
     // Its setup can predate *every* project function. Try again at the
     // first actual emitted declaration, before its first reader effect.
@@ -148,7 +226,14 @@ impl CompilationSession {
         }
         if published {
             let bytes = row.factory.len() + row.source.len();
-            if state.macros.len() < MAX_FUNCTIONS && bytes <= MAX_SOURCE - state.macro_bytes {
+            // A long declaration prefix must leave capacity for helpers
+            // whose demand we only learn about later, at the donor.
+            let (count, limit) = if fork.late {
+                (MAX_FUNCTIONS / 2, MAX_SOURCE / 2)
+            } else {
+                (MAX_FUNCTIONS, MAX_SOURCE)
+            };
+            if state.macros.len() < count && bytes <= limit - state.macro_bytes {
                 state.macro_bytes += bytes;
                 state.macros.push(row);
             }
@@ -296,6 +381,8 @@ pub(super) struct Fork {
     donor_hits: Arc<ProjectHits>,
     branch_hits: Arc<ProjectHits>,
     worker_donor: bool,
+    late: bool,
+    demands: std::sync::atomic::AtomicUsize,
 }
 #[derive(Default)]
 struct State {
@@ -346,6 +433,14 @@ pub(super) enum Preparation {
     Discard,
 }
 impl Fork {
+    // Only the first shared emission of each unit, under the existing
+    // catalog lock. The coordinator samples this without taking either lock.
+    pub(super) fn note_demand(&self) {
+        if self.late && self.gathering() {
+            self.demands.fetch_add(1, Relaxed);
+        }
+    }
+
     // Stop inspecting new IR as soon as the batch is final or no receiver
     // remains. This is only a work-saving hint, never a publication fence.
     pub(super) fn gathering(&self) -> bool {
@@ -369,6 +464,11 @@ impl Fork {
         let control = evaluator.control();
         let poll = || control.poll().map_err(|e| e.to_string());
         poll()?;
+        // Never join a publication on the early engine, even on a cold
+        // restart racing with the donor. Its lease promotes as usual.
+        if self.late && slot == Some(1) {
+            return Ok(Preparation::Cold);
+        }
         let mut state = self.lock();
         // When there are multiple workers, prefer a later worker donor:
         // it can select functions already demanded by this compilation.
@@ -583,6 +683,10 @@ mod tests {
     use super::*;
 
     fn fixture(isolates: usize) -> (Rc<CompilationSession>, MacroEnvironment) {
+        project_fixture(isolates, false)
+    }
+
+    fn project_fixture(isolates: usize, late: bool) -> (Rc<CompilationSession>, MacroEnvironment) {
         let (mut session, ids, _) = worker_tests::registered(
             r#"(defn plus-one [x] (+ x 1))
                (defn run [x] (plus-one x))
@@ -594,7 +698,7 @@ mod tests {
         );
         let mut host = MacroHost::new();
         host.evaluator_options.memory_limit = isolates * (64 << 20);
-        session.shared.plan_project_image(isolates, &host);
+        session.shared.plan_project_image(isolates, &host, late);
         Arc::get_mut(&mut session.shared)
             .unwrap()
             .project
@@ -692,6 +796,149 @@ mod tests {
     }
 
     #[test]
+    fn project_late_admission_bounds_sparse_and_empty_workloads() {
+        let window = 2 * crate::analyzer::DRAIN_LAG;
+        let limit = CompilationSession::late_fork_limit;
+        assert_eq!(limit(0), None);
+        assert_eq!(limit(3 * window - 1), None);
+        assert_eq!(limit(3 * window), Some(window));
+        assert_eq!(limit(3 * window + 2), Some(window));
+        let reason = |demands, published, ms| {
+            admission_reason(demands, published, window, Duration::from_millis(ms))
+        };
+        assert_eq!(reason(MAX_FUNCTIONS - 1, window - 1, 999), None);
+        assert_eq!(reason(MAX_FUNCTIONS, 1, 0), Some("demand"));
+        assert_eq!(reason(0, window, 0), Some("prefix"));
+        assert_eq!(reason(1, window + 1, 0), Some("prefix"));
+        assert_eq!(reason(0, 1, 1000), Some("elapsed"));
+        assert_eq!(reason(MAX_FUNCTIONS, window, 1000), Some("demand"));
+    }
+
+    #[test]
+    fn project_late_admission_counts_distinct_shared_demands_only() {
+        for late in [false, true] {
+            let (session, _) = project_fixture(4, late);
+            let shared = session.shared();
+            let fork = shared.project.get().unwrap();
+            assert_eq!(fork.demands.load(Relaxed), 0);
+            for id in [0, 0, 1, 0, 1] {
+                shared.set_emitted(id);
+            }
+            assert_eq!(fork.demands.load(Relaxed), if late { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn project_late_admission_does_not_require_a_worker_start() {
+        let (session, environment) = project_fixture(4, true);
+        let limit = 2 * crate::analyzer::DRAIN_LAG;
+        assert_eq!(
+            session.admit_late_workers(limit, limit, Duration::ZERO),
+            None
+        );
+        session
+            .start_pool(
+                crate::scheduler::Slots::new(8).unwrap(),
+                PoolEngines::Persistent,
+                4,
+                environment,
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(session.pool_policy().unwrap().engine_workers, 1);
+        assert_eq!(session.admit_late_workers(0, limit, Duration::ZERO), None);
+        assert_eq!(
+            session.admit_late_workers(1, limit, Duration::from_secs(1)),
+            Some(3)
+        );
+        assert_eq!(session.pool_policy().unwrap().engine_workers, 3);
+        assert_eq!(session.shared.counters.isolates.load(Relaxed), 0);
+        session.finish_pool();
+    }
+
+    #[test]
+    fn project_late_admission_reuses_real_demands_in_a_fresh_sibling() {
+        check_late_admission(false);
+        check_late_admission(true);
+    }
+
+    fn check_late_admission(assist: bool) {
+        let (session, environment) = project_fixture(4, true);
+        let shared = session.shared();
+        let fork = shared.project.get().unwrap();
+        shared.order_engine_claims();
+        if assist {
+            shared.enable_drain_assist(Default::default());
+            assert!(shared.extended_assist());
+        }
+        session
+            .start_pool(
+                crate::scheduler::Slots::new(8).unwrap(),
+                PoolEngines::Persistent,
+                4,
+                environment,
+                Default::default(),
+            )
+            .unwrap();
+        // Keep each view busy after its demands so one fast worker cannot
+        // take all three jobs. No producer claim is held by these probes.
+        let timeout = Duration::from_secs(20);
+        let (done, received) = std::sync::mpsc::channel();
+        let submit = |index| {
+            let done = done.clone();
+            let (release, wait) = std::sync::mpsc::channel();
+            assert!(session.submit_namespace(
+                index,
+                true,
+                Box::new(move |ctx| {
+                    let view = ctx.unwrap().view;
+                    demand(view);
+                    done.send(view.restored_project.get()).unwrap();
+                    wait.recv_timeout(timeout).unwrap();
+                    false
+                })
+            ));
+            release
+        };
+        let early = submit(0);
+        assert!(!received.recv_timeout(timeout).unwrap());
+        assert!(!session.pools_bundle(false));
+        assert!(fork.gathering());
+        assert_eq!(fork.lock().remaining, 2);
+        assert_eq!(Batch::select(&shared.lock(), false, 0, 0).rows.len(), 2);
+        assert_eq!(fork.demands.load(Relaxed), 3); // includes the effectful initializer
+        let limit = 2 * crate::analyzer::DRAIN_LAG;
+        assert_eq!(session.admit_late_workers(1, limit, Duration::ZERO), None);
+        assert_eq!(session.pool_policy().unwrap().engine_workers, 1);
+        // Existing runnable jobs must wake the newly admitted slots even
+        // without another submission. Both start with a zero cursor, run
+        // the effect once locally and see no other realm's function mark.
+        let a = submit(1);
+        let b = submit(2);
+        assert_eq!(
+            session.admit_late_workers(limit, limit, Duration::ZERO),
+            Some(3)
+        );
+        assert!(session.pools_bundle(false));
+        assert_ne!(
+            received.recv_timeout(timeout).unwrap(),
+            received.recv_timeout(timeout).unwrap()
+        );
+        assert_eq!(fork.lock().restored, 1);
+        assert_eq!(fork.donor_hits.roots.load(Relaxed), 2);
+        assert_eq!(fork.branch_hits.roots.load(Relaxed), 2);
+        assert_eq!(shared.counters.isolates.load(Relaxed), 3);
+        assert_eq!(shared.resources().unwrap().memory.reserve_image(1), 0);
+        for worker in [early, a, b] {
+            worker.send(()).unwrap();
+        }
+        session.finish_pool();
+        let pool = &shared.resources().unwrap().memory;
+        assert_eq!(pool.reserve_image(1), 1);
+        pool.return_image(1);
+    }
+
+    #[test]
     fn project_waiters_each_take_the_same_image_and_release_its_charge() {
         let (session, environment) = fixture(4);
         let shared = session.shared.clone();
@@ -751,7 +998,12 @@ mod tests {
 
     #[test]
     fn project_wait_cancels_before_publication() {
-        let (session, environment) = fixture(3);
+        check_wait_cancellation(3, false, 1);
+        check_wait_cancellation(4, true, 3);
+    }
+
+    fn check_wait_cancellation(isolates: usize, late: bool, slot: usize) {
+        let (session, environment) = project_fixture(isolates, late);
         let shared = session.shared.clone();
         let fork = shared.project.get().unwrap();
         let (send, joined) = std::sync::mpsc::channel();
@@ -766,11 +1018,11 @@ mod tests {
                 outcome: Phase::Closed,
             };
             let waiter = scope.spawn(|| {
-                worker_view(&shared, PoolEngines::Persistent, &environment, 1)
+                worker_view(&shared, PoolEngines::Persistent, &environment, slot)
                     .err()
                     .expect("cancelled branch")
             });
-            joined.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(joined.recv_timeout(Duration::from_secs(20)).unwrap(), slot);
             shared.resources().unwrap().workers.cancel();
             assert!(waiter.join().unwrap().contains("cancelled"));
         });
@@ -793,7 +1045,9 @@ mod project_regressions {
         host.engine.session = Some(session.clone());
         session.plan_engine_pool(isolates);
         let shared = session.shared();
-        shared.plan_project_image(isolates, &host);
+        // The four-isolate case exercises the late pair after slot one
+        // has already evaluated the macro on the ordinary path.
+        shared.plan_project_image(isolates, &host, isolates == 4);
         shared
             .initialize_resources(&host.evaluator_options, isolates, true)
             .unwrap();
@@ -824,7 +1078,7 @@ mod project_regressions {
 
     #[test]
     fn project_source_macro_keeps_reader_and_foreign_cache_on_demand() {
-        for isolates in [2, 3] {
+        for isolates in [2, 3, 4] {
             let (session, mut host) = fixture("rt => 0", false, isolates);
             let (declarations, ids, _) = worker_tests::registered("(defn placeholder [] nil)");
             let snapshot = declarations.shared.lock().units[ids["cljs.user/placeholder"]]

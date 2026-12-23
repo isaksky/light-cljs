@@ -54,16 +54,35 @@ unused worker shares.
 
 `LIGHT_CLJS_BBP_PROJECT_FORK=1` lets persistent full JavaScript workers
 [restore a project snapshot](../src/compilation_session/project_image.rs).
-This is off by default and requires a worker engine within the macro budget.
-With one worker engine the coordinator can supply the snapshot. With more,
-a worker can supply it to other workers. Each build can share one image of
-eligible macro and helper closures. Each worker restores a private heap
-and resolves names on demand. The image excludes expansion results and
-JIT code.
+This is off by default and leaves form graphs unchanged. One image per build
+can carry initialized, compiler-proven inert helper and macro closures.
+Each receiver restores a private heap. Reader registration, name resolution
+and effectful initialization still happen on demand. Producer claims stay
+in the shared catalog. Expansion results and JIT code stay out of the image.
 
-The image counts against the macro budget. At 128 MiB, up to 8 MiB of the
-worker's share can hold the image during setup. Set
-`LIGHT_CLJS_BBP_PROJECT_FORK_STATS=1` to trace capture and restore.
+At 128 MiB the coordinator can seed one worker. At 192 MiB one worker can
+seed the other. Both schedules admit all workers immediately. Staged
+admission requires three worker engines (256 MiB or more), `--jobs` of at
+least five and a balanced uncached build. The first third of the initial
+namespace list must span two drain windows (currently 12 namespaces).
+Capture, external reservations and scheduler stress keep immediate admission.
+
+In a staged pool all workers can take plain jobs and one serves JavaScript.
+Before each namespace dispatch the coordinator checks for 96 distinct
+shared units demanded, publication of the first third (rounded down), or
+one second since planning. The first condition met admits both remaining
+engines. One can seed its sibling with demanded helpers and eligible macros.
+Two workers can now run speculative JavaScript. The coordinator can help at
+drains throughout and before namespace waits after admission. Recording a
+manifest or setting `LIGHT_CLJS_BBP_ASSIST=0` disables this assistance.
+
+The image uses the existing macro budget, including up to 8 MiB of worker
+setup credit at the minimum grant. Empty selection, insufficient credit or
+a stale image leaves the worker on the ordinary path.
+`pool.engine-workers` reports funded capacity throughout staging.
+`LIGHT_CLJS_BBP_PROJECT_FORK_STATS=1` traces admission, capture and restore.
+`branch_hits` and `macro_branch_hits` count actual helper and macro reuse
+in restored workers, separately from donor hits. A restore can have zero hits.
 
 The coordinator and workers start separate compiler data reader sessions
 on first use. Each has its own 64 MiB default allowance or the explicit `--macro-memory-limit`.

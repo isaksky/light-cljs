@@ -221,6 +221,78 @@ fn drain_assist_keeps_uncached_cli_output_and_worker_capacity() {
 
 #[cfg(light_bbp)]
 #[test]
+fn project_fork_stages_only_the_opted_in_mixed_four_isolate_pool() {
+    // Repeated demand for one foreign helper keeps the graph sparse.
+    // Include both deferred bodies and speculative top-level JS.
+    let project = Project::new(FIXTURE);
+    let mut deps = String::new();
+    for i in 0..40 {
+        deps.push_str(&format!(" [n{i}]"));
+        project.write(
+            &format!("n{i}.cljs"),
+            &format!(
+                "(ns n{i} (:require [macros :refer [shout]]))\n\
+                 (defn f [] (shout {i}))\n\
+                 (js/console.log (shout {i}))"
+            ),
+        );
+    }
+    project.write("entry.cljs", &format!("(ns entry (:require{deps}))"));
+    let run = |jobs: &str, limit: &str, fork: bool, assist: bool| {
+        let mut command = project.command(
+            "entry",
+            &["--jobs", jobs, "--macro-memory-limit", limit],
+            false,
+        );
+        command
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES")
+            .env_remove("LIGHT_CLJS_CAPTURE_ARTIFACTS")
+            .env_remove("LIGHT_CLJS_BBP_PROJECT_FORK")
+            .env_remove("LIGHT_CLJS_BBP_ASSIST")
+            .env("LIGHT_CLJS_BBP_PROJECT_FORK_STATS", "1");
+        if fork {
+            command.env("LIGHT_CLJS_BBP_PROJECT_FORK", "1");
+        }
+        if !assist {
+            command.env("LIGHT_CLJS_BBP_ASSIST", "0");
+        }
+        Project::finish(command.output().unwrap())
+    };
+    let serial = run("1", "268435456", false, false);
+    assert!(serial.js.contains("h39"));
+    for (jobs, limit, fork, assist, workers, staged) in [
+        ("5", "134217728", true, true, 1, false),
+        ("5", "201326592", true, true, 2, false),
+        ("4", "268435456", true, true, 3, false),
+        ("5", "268435456", false, true, 3, false),
+        ("5", "268435456", true, false, 3, true),
+        ("5", "268435456", true, true, 3, true),
+    ] {
+        let build = run(jobs, limit, fork, assist);
+        assert_eq!(build.stat("pool.engine-workers"), workers);
+        assert_eq!(
+            build.stats.contains("bbp-project restored="),
+            fork,
+            "{}",
+            build.stats
+        );
+        let mut admissions = build
+            .stats
+            .lines()
+            .filter(|s| s.starts_with("bbp-project late "));
+        if staged {
+            let line = admissions.next().expect("staged worker admission");
+            assert!(line.contains("workers=1->3"), "{line}");
+            assert!(line.contains(&format!("assist={assist}")), "{line}");
+        }
+        assert!(admissions.next().is_none(), "{}", build.stats);
+        assert_eq!(build.js, serial.js);
+    }
+}
+
+#[cfg(light_bbp)]
+#[test]
 fn drain_assist_pools_declaration_bodies_only_with_assist() {
     let project = Project::new(FIXTURE);
     project.write(
