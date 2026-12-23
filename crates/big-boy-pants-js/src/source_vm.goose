@@ -6840,36 +6840,6 @@ fn strict_eq_slow(owner: Job&, x: Value, y: Value, ran_in: i64, used_in: i64, le
     return yes, ran, used, left;
 }
 
-inline fn binary_fast_op(op: u8) -> bool {
-    return match op {
-        opcode::Add, opcode::Plus, opcode::Sub, opcode::Mul, opcode::Div, opcode::Rem,
-        opcode::Lt, opcode::Le, opcode::Gt, opcode::Ge,
-        opcode::CompareLt, opcode::CompareLe, opcode::CompareGt, opcode::CompareGe,
-        opcode::LooseEq => true,
-        _ => false,
-    };
-}
-
-inline fn arithmetic_fast(op: i64, x: f64, y: f64) -> Value {
-    return match op {
-        opcode::LooseEq => boolean(x == y),
-        opcode::Gt, opcode::CompareGt => boolean(x > y),
-        opcode::Le, opcode::CompareLe => boolean(x <= y),
-        opcode::Ge, opcode::CompareGe => boolean(x >= y),
-        opcode::Lt, opcode::CompareLt => boolean(x < y),
-        _ => {
-            let r: f64 = match op {
-                opcode::Add, opcode::Plus => x + y,
-                opcode::Sub => x - y,
-                opcode::Mul => x * y,
-                opcode::Div => x / y,
-                _ => x % y,
-            };
-            number(r)
-        },
-    };
-}
-
 // Outlined handler for cold opcodes and slow paths of hot opcodes.
 // Shared across all dispatch<Backend, Metered> instantiations so neither
 // Goose nor Clang inlines these ~70 cold arms into the hot dispatch loop.
@@ -6894,10 +6864,6 @@ fn dispatch_cold(owner: Job&, op: Ins, top: i64, lb: i64, f: const Function&, al
         },
         Binary b => {
             let y = job.operands.pop(); let x = job.operands.pop();
-            if x.is_number() && y.is_number() {
-                job.operands.push(arithmetic(b.op, x.num(), y.num()));
-                return ColdExit.Continue;
-            }
             if (x.is_object() || y.is_object()) && binary_converts(heap, b.op, x, y) {
                 // An object operand: the operands go back and a
                 // Convert frame replaces them with primitives, then
@@ -6914,10 +6880,6 @@ fn dispatch_cold(owner: Job&, op: Ins, top: i64, lb: i64, f: const Function&, al
         },
         Unary u => {
             let v = job.operands.pop();
-            if v.is_number() {
-                job.operands.push(number(unary_number(u.op, v.num())));
-                return ColdExit.Continue;
-            }
             if v.is_bigint() {
                 settle(job, ran, used); job.frames[top].pc = pc;
                 let value = big_unary(heap, u.op, v);
@@ -7765,8 +7727,8 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                 },
                 Binary b => {
                     let n = stack.len; let x = stack[n - 2]; let y = stack[n - 1];
-                    if x.is_number() && y.is_number() && binary_fast_op(b.op) {
-                        stack.pop(); stack[n - 2] = arithmetic_fast(b.op, x.num(), y.num()); continue;
+                    if x.is_number() && y.is_number() {
+                        stack.pop(); stack[n - 2] = arithmetic(b.op, x.num(), y.num()); continue;
                     }
                     if b.op == opcode::LooseEq &&
                         (x.is_null() || x.is_undefined() || y.is_null() || y.is_undefined()) &&
@@ -7778,10 +7740,8 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                 },
                 Unary u => {
                     let last = stack.len - 1; let v = stack[last];
-                    if v.is_number() && u.op != opcode::BitNot {
-                        let n = v.num();
-                        stack[last] = number(if u.op == opcode::Neg { -n } else if u.op == opcode::Inc { n + 1 } else if u.op == opcode::Dec { n - 1 } else { n });
-                        continue;
+                    if v.is_number() {
+                        stack[last] = number(unary_number(u.op, v.num())); continue;
                     }
                 },
                 Numeric2 => {
