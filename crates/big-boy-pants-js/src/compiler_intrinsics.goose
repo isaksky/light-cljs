@@ -264,37 +264,40 @@ inline fn compiler_watches_fit(h: const Heap&) -> bool {
 // Only non-indexed public names used by the compiler. No proxy, exotic
 // element, primitive boxing, lazy function property or accessor can pass.
 checkfree fn data_slot(h: Heap&, receiver: Value, key: Value) -> Value {
-    if key.is_string() && receiver.is_object() && h.proto_sites.len == proto_sites_len && h.fault == Fault.None {
-        let o = receiver.id(); let n .= node(h, o);
+    if !key.is_string() || !receiver.is_object() { return js_hole(); }
+    if h.proto_sites.len == proto_sites_len && h.fault == Fault.None {
+        let n .= node(h, receiver.id());
         // Wrapper absences belong to primitive_lacks, which starts at the
         // primitive prototype. They cannot authorize an object data read.
-        if !n.initialized() && n.kind != node_kind::Wrapper && n.shape_id() < 16777216 {
+        let shape = n.shape_id();
+        if !n.initialized() && n.kind != node_kind::Wrapper && shape < 16777216 {
             let kw = key.sid(); let ptag = parent_tag(h, n);
-            let site .= h.proto_sites[proto_index(n.shape_id(), ptag, kw)];
+            let idx = proto_index(shape, ptag, kw);
+            let site .= h.proto_sites[idx];
             if site.key == kw {
-                if site.shape_meta == proto_meta(n.shape_id(), proto_mode::Own, n.kind) && site.epoch == h.resolution.cache_epoch {
+                if site.shape_meta == proto_meta(shape, proto_mode::Own, n.kind) && site.epoch == h.resolution.cache_epoch {
                     let v = shaped_value(h, n, site.aux);
                     return if v.is_accessor() { js_hole() } else { v };
                 }
                 if site.epoch == h.resolution.proto_epoch && site.aux == ptag &&
-                    (site.shape_meta == proto_meta(n.shape_id(), proto_mode::Inherited, n.kind) ||
-                     site.shape_meta == proto_meta(n.shape_id(), proto_mode::Absent, n.kind)) {
+                    (site.shape_meta == proto_meta(shape, proto_mode::Inherited, n.kind) ||
+                     site.shape_meta == proto_meta(shape, proto_mode::Absent, n.kind)) {
                         return site.value;
                     }
             }
+            return data_slot_slow(h, receiver, key, idx, ptag);
         }
     }
-    return data_slot_slow(h, receiver, key);
+    return data_slot_slow(h, receiver, key, -1, no_row());
 }
 checkfree fn store_proto_site(h: Heap&, idx: i64, entry: ProtoSite) {
     if idx >= 0 && idx < h.proto_sites.len { h.proto_sites[idx] = entry; }
 }
-checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value) -> Value {
-    if !key.is_string() || !receiver.is_object() { return js_hole(); }
-    let ro = receiver.id(); let rnode = node(h, ro);
-    let cacheable = !rnode.initialized() && rnode.shape_id() < 16777216 && h.proto_sites.len == proto_sites_len && h.fault == Fault.None;
+// A negative index disables publication, including for metered reads.
+checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value, idx: i64, ptag: u32) -> Value {
+    let rnode .= node(h, receiver.id());
+    let cacheable = idx >= 0;
     let kw = key.sid();
-    let ptag = if cacheable { parent_tag(h, rnode) } else { no_row() };
     var v = receiver;
     var watched = true;
     for hop in 4 {
@@ -322,11 +325,11 @@ checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value) -> Value {
                     if value.is_accessor() { return js_hole(); }
                     if cacheable {
                         if hop == 0 {
-                            store_proto_site(h, proto_index(rnode.shape_id(), ptag, kw), ProtoSite {
+                            store_proto_site(h, idx, ProtoSite {
                                 epoch: h.resolution.cache_epoch, shape_meta: proto_meta(rnode.shape_id(), proto_mode::Own, rnode.kind),
                                 key: kw, aux: position as u32 });
                         } else if watched && ptag != no_row() {
-                            store_proto_site(h, proto_index(rnode.shape_id(), ptag, kw), ProtoSite {
+                            store_proto_site(h, idx, ProtoSite {
                                 value: value, epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape_id(), proto_mode::Inherited, rnode.kind),
                                 key: kw, aux: ptag });
                         }
@@ -339,7 +342,7 @@ checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value) -> Value {
             if p.found {
                 if p.value.is_accessor() { return js_hole(); }
                 if cacheable && hop > 0 && watched && ptag != no_row() {
-                    store_proto_site(h, proto_index(rnode.shape_id(), ptag, kw), ProtoSite {
+                    store_proto_site(h, idx, ProtoSite {
                         value: p.value, epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape_id(), proto_mode::Inherited, rnode.kind),
                         key: kw, aux: ptag });
                 }
@@ -355,7 +358,7 @@ checkfree fn data_slot_slow(h: Heap&, receiver: Value, key: Value) -> Value {
         if !v.is_object() {
             if v.is_null() {
                 if cacheable && watched && ptag != no_row() {
-                    store_proto_site(h, proto_index(rnode.shape_id(), ptag, kw), ProtoSite {
+                    store_proto_site(h, idx, ProtoSite {
                         value: js_undefined(), epoch: h.resolution.proto_epoch, shape_meta: proto_meta(rnode.shape_id(), proto_mode::Absent, rnode.kind),
                         key: kw, aux: ptag });
                 }

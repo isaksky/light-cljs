@@ -5,6 +5,7 @@ import .session_common;
 import .service_image;
 import .snapshot;
 import .source_vm;
+import .numeric_loop;
 import .property_cache;
 import .compiler_intrinsics;
 import .reclaim;
@@ -12,6 +13,45 @@ import .export_schema;
 import .vm;
 
 let spare = 1048576;
+// A rejected recording leaves a live prefix. Both an immediate retry and
+// the first attempt after invalidation must start from the same empty state.
+fn loop_scratch() {
+    var code = source::Code {};
+    code.ins.append([source::Ins.Load { slot: 0 }, source::Ins.Unary { op: opcode::Inc },
+        source::Ins.Store { slot: 0 }, source::Ins.Jump { to: 0 }]);
+    let f = source::Function { start: 0, count: 4, constants: 0, children: 0, params: 1, locals: 1, captures: 0, strict: true };
+    var h = source::Heap { code: code };
+    var job = source::Job { heap: h };
+    job.locals.push(source::number(7));
+    var loops = source::LoopCache {};
+    var other = source::LoopCache {};
+    source::prepare_loop(other);
+    other.scratch[0].trace.steps = 23;
+    for cold in [false, true] {
+        source::prepare_loop(loops);
+        code.ins[2] = source::Ins.Return;
+        let failed .= loops.scratch[0];
+        assert(!source::record_loop(failed.trace, failed.recorder, job, 0, f, 0));
+        assert(failed.trace.reads.len == 1 && failed.recorder.types.len == 2);
+        if cold {
+            source::invalidate_loops(loops);
+            assert(loops.scratch.len == 0);
+        }
+        source::prepare_loop(loops);
+        code.ins[2] = source::Ins.Store { slot: 0 };
+        let next .= loops.scratch[0];
+        assert(source::record_loop(next.trace, next.recorder, job, 0, f, 0));
+        let t .= next.trace;
+        assert(t.steps == 4 && t.reads.len == 1 && t.writes.len == 1 && t.cycles.len == 1);
+        assert(t.code.len == 1 && t.regs.len == 2 && t.regs[1] == 8);
+        assert(t.output == -1 && t.append_if == -1 && t.output_index == -1);
+        assert(next.recorder.slots.len == 1 && next.recorder.types.len == 2 && next.recorder.stack.len == 0);
+        let ran, cost = source::run_numeric_loop(t, job, 1024, 1024);
+        assert(ran == 1024 && cost == 0 && job.locals[0] == source::number(263));
+        job.locals[0] = source::number(7);
+        assert(other.scratch[0].trace.steps == 23);
+    }
+}
 fn cold(h: const source::Heap&) {
     assert(h.proto_watch.len == 0 && h.resolution.watch_words == 0 && h.field_cache.len == 0);
     assert(h.proto_sites.len == 0 && h.method_sites.len == 0 && h.root_sites.len == 0 && h.lexical_misses.len == 0);
@@ -310,6 +350,7 @@ fn store_boundaries() {
     spill_store(code, pc, false); spill_store(code, pc, true);
 }
 fn main() {
+    loop_scratch();
     store_boundaries();
     var code = source::Code {}; var reason: u8[>..] = [];
     assert(compile_source(code, "(()=>{const o={}; o.x=42; return 42;})()", reason) == 0);

@@ -159,6 +159,70 @@ fn probe_limits(h: source::Heap&) {
     assert(source::collection_size(source::node(h, t.id())) == 1);
 }
 
+fn probe_add_values(h: source::Heap&) {
+    let base = h.values.len;
+    let seed: source::Value[3] = [source::number(1.5), source::js_hole(), source::js_null()];
+    assert(source::add_values(h, [], -1, source::js_hole()) == -1 && h.values.len == base && h.fault == source::Fault.None);
+    assert(source::add_values(h, seed, -8, source::js_undefined()) == -1 && h.values.len == base && h.fault == source::Fault.None);
+    assert(source::add_values(h, [], 0, source::js_hole()) == base && h.values.len == base);
+    assert(source::add_values(h, seed, 0, source::js_hole()) == base && h.values.len == base + 3);
+
+    // Odd and even starting offsets, aliased prefix reads, and bulk/scalar threshold boundaries.
+    let extras: i64[14]          = [0, 1, 7, 8, 9, 15, 16, 17, 20, 31, 32, 33, 40, 80];
+    let fills:  source::Value[4] = [source::js_undefined(), source::js_hole(), source::number(-0.0), source::Value { word: 0xfff0000812345678 }];
+    for e, idx in extras {
+        let before = h.values.len;
+        let fill = fills[idx % 4];
+        let plen = if (idx & 1) == 0 { 0 } else { 3 };
+        let at = if plen > 0 { source::add_values(h, source::run(h, base, plen), e, fill) } else { source::add_values(h, [], e, fill) };
+        assert(at == before && h.values.len == before + plen + e);
+        for k in plen { assert(h.values[at + k].word == h.values[base + k].word); }
+        for k in e { assert(h.values[at + plen + k].word == fill.word); }
+    }
+
+    // Tight limit, slack/reclaim trigger, and exact-boundary refusal without partial growth.
+    let saved_limit = h.limits.values;
+    let saved_slack = h.slack.values;
+    let saved_reclaim = h.reclaim;
+    let used = h.values.len - h.image.values;
+    h.limits.values = used + 32;
+    h.slack.values = 16;
+    h.reclaim = false;
+    let len0 = h.values.len;
+    assert(source::add_values(h, [], 33, source::js_hole()) == -1 && h.fault == source::Fault.MemoryLimit && h.values.len == len0);
+    h.fault = source::Fault.None;
+    assert(source::add_values(h, source::run(h, base, 3), 29, source::js_undefined()) == len0);
+    assert(h.reclaim && h.slack.values == 0 && h.fault == source::Fault.None && h.values.len == len0 + 32);
+    assert(source::add_values(h, [], 0, source::js_hole()) == len0 + 32 && h.fault == source::Fault.None);
+    assert(source::add_values(h, [], 1, source::js_hole()) == -1 && h.fault == source::Fault.MemoryLimit && h.values.len == len0 + 32);
+    h.fault = source::Fault.None;
+    h.limits.values = saved_limit;
+    h.slack.values = saved_slack;
+    h.reclaim = saved_reclaim;
+
+    // Clear synthetic runs before snapshot validation (holes may live only in owned runs).
+    for i in base..h.values.len { h.values[i] = source::js_undefined(); }
+
+    // Exercise Map rebuild_run with tombstones past capacity 32 (total = 160) and array element_room growth with holes.
+    let m = source::new_collection(h, collection::Map, source::object(source::map_prototype_row()));
+    for i in 40 { assert(source::put_entry(h, m.id(), source::number(i), source::number(i * 3))); }
+    for i in 20 { source::remove_entry(h, m.id(), i * 2); }
+    for i in 40..100 { assert(source::put_entry(h, m.id(), source::number(i), source::number(i * 3))); }
+    assert(source::collection_size(source::node(h, m.id())) == 80);
+    for i in 40 {
+        let found = source::find_entry(h, m.id(), source::number(i), source::entry_hash(h, source::number(i)));
+        if (i & 1) == 0 { assert(found == -1); } else { assert(found >= 0); }
+    }
+    let arr = source::new_array(h, [source::number(1), source::number(2), source::number(3)]);
+    assert(source::element_room(h, arr.id(), 40));
+    let an = source::node(h, arr.id());
+    assert(an.count >= 41 && source::slot(h, an.start) == source::number(1) && source::slot(h, an.start + 2) == source::number(3));
+    for i in 3..an.count { assert(source::slot(h, an.start + i).is_hole()); }
+    var c = snapshot::Control {};
+    let snap = snapshot::capture(h, [], c);
+    assert(c.error == snapshot::Error.None && snapshot::validate(snap, c));
+}
+
 fn main() {
     for p in [0, 1, 2, 3, 7, 8, 255, 256, 65535, 65536, 536870911] {
         assert(source::index_pos(source::number(p)) == p);
@@ -171,6 +235,7 @@ fn main() {
     var bytes: u8[>..] = []; compile_js("0;", bytes);
     var code = source::Code {}; assert(source::load_bytes(code, bytes));
     var h = source::Heap { code: code }; assert(source::initialize(h));
+    probe_add_values(h);
     probe_keys(h);
     probe_limits(h);
     print("Collection probes passed");
