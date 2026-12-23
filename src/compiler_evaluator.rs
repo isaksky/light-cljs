@@ -10,7 +10,51 @@ pub(crate) type UnitService = Rc<dyn Fn(&dyn MacroEvaluator, u64) -> Result<Stri
 pub(crate) type StringService = Rc<dyn Fn(&str) -> String>;
 #[cfg(light_bbp)]
 pub(crate) type NamespaceProbe = Rc<dyn Fn() -> bool>;
+#[cfg(light_bbp)]
+pub(crate) use crate::host_evaluator::ProjectImage;
+// Kept on the Rust side of a single build. Each prepared evaluator is
+// bound to its donor or branch counters after the private seed is installed.
+#[cfg(light_bbp)]
+#[derive(Default)]
+pub(crate) struct ProjectHits {
+    pub(crate) roots: std::sync::atomic::AtomicUsize,
+    pub(crate) macros: std::sync::atomic::AtomicUsize,
+}
 pub(crate) trait CompilerEvaluator: MacroEvaluator {
+    /// Mark the end of compiler service setup, once per fresh realm.
+    #[cfg(light_bbp)]
+    fn project_prepared(&self) -> bool {
+        false
+    }
+    #[cfg(light_bbp)]
+    fn project_macro_boundary(&self) -> bool {
+        false
+    }
+    #[cfg(light_bbp)]
+    fn project_usage(&self, _keys: &[usize], _hits: std::sync::Arc<ProjectHits>) {}
+    /// Reclaim the worker's full base after dropping the setup image,
+    /// or before running donor code. Idempotent.
+    #[cfg(light_bbp)]
+    fn project_ready(&self) -> Result<(), EvalError> {
+        Ok(())
+    }
+    /// Capture at a quiescent boundary. None means the engine or its
+    /// current state cannot be copied within the available budget.
+    #[cfg(light_bbp)]
+    fn capture_project(
+        &self,
+        _max_bytes: usize,
+    ) -> Result<Option<std::sync::Arc<ProjectImage>>, EvalError> {
+        Ok(None)
+    }
+    /// Only the next operation on an identically prepared, unused worker
+    /// may restore an image from this build.
+    #[cfg(light_bbp)]
+    fn restore_project(&self, _image: &ProjectImage) -> Result<(), EvalError> {
+        Err(EvalError(
+            "project images require a BBP application worker".into(),
+        ))
+    }
     /// A data reader exports finite data without a macro call's provenance.
     fn export_data(
         &self,

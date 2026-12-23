@@ -212,7 +212,23 @@ fn main() {
             .trim_end()
             .strip_suffix(")()")
             .expect("compiler roots factory");
-        let registry = format!("{roots})(host.intrinsics)");
+        // Only BBP needs project hooks. Leave compiler_services.js and
+        // the registry evaluated by other engines byte-for-byte unchanged.
+        println!("cargo::rerun-if-changed=src/goose/project_evaluate.js");
+        println!("cargo::rerun-if-changed=src/goose/project_cursor.js");
+        let api = "return Object.freeze({\n                save,";
+        assert_eq!(services.matches(api).count(), 1);
+        services.insert_str(
+            services.find(api).unwrap(),
+            include_str!("src/goose/project_evaluate.js"),
+        );
+        let sync = "  globalThis.__lightSyncCatalog =";
+        assert_eq!(roots.matches(sync).count(), 1);
+        let mut registry = format!("{roots})(host.intrinsics)");
+        registry.insert_str(
+            registry.find(sync).unwrap(),
+            include_str!("src/goose/project_cursor.js"),
+        );
         let adapter = include_str!("src/goose/services.js");
         assert_eq!(adapter.matches("__LIGHT_COMPILER_REGISTRY__").count(), 1);
         services.push_str(&adapter.replace("__LIGHT_COMPILER_REGISTRY__", &registry));

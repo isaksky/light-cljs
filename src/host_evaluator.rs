@@ -143,6 +143,8 @@ pub struct HostEvaluator(Rc<State>);
 #[cfg(light_bbp)]
 #[path = "goose/application.rs"]
 mod application;
+#[cfg(light_bbp)]
+pub(crate) use application::ProjectImage;
 
 impl HostEvaluator {
     pub(crate) fn with_host(
@@ -468,6 +470,10 @@ impl MacroEvaluator for HostEvaluator {
             self.enter_recoverable(|| self.invoke_id_recoverable("evaluate", &arguments))?;
         Ok(self.value(index))
     }
+    #[cfg(light_bbp)]
+    fn source_macro_function(&self, identity: usize, source: &str) -> Result<ValueId, EvalError> {
+        self.evaluate_project_macro(identity, source)
+    }
     fn compiler_frontier(&self, next: Option<usize>) -> Result<(), EvalError> {
         let arguments = next.map_or_else(|| "[null]".into(), |next| format!("[{next}]"));
         self.enter_recoverable(|| {
@@ -659,6 +665,38 @@ impl MacroEvaluator for HostEvaluator {
 }
 
 impl CompilerEvaluator for HostEvaluator {
+    #[cfg(light_bbp)]
+    fn project_prepared(&self) -> bool {
+        self.0.application.prepared();
+        self.clean_project_boundary()
+    }
+    #[cfg(light_bbp)]
+    fn project_macro_boundary(&self) -> bool {
+        self.clean_macro_boundary()
+    }
+    #[cfg(light_bbp)]
+    fn project_usage(
+        &self,
+        keys: &[usize],
+        hits: std::sync::Arc<crate::compiler_evaluator::ProjectHits>,
+    ) {
+        self.0.application.set_project_usage(keys, hits);
+    }
+    #[cfg(light_bbp)]
+    fn project_ready(&self) -> Result<(), EvalError> {
+        self.finish_project_setup()
+    }
+    #[cfg(light_bbp)]
+    fn capture_project(
+        &self,
+        max_bytes: usize,
+    ) -> Result<Option<std::sync::Arc<ProjectImage>>, EvalError> {
+        self.capture_image(max_bytes)
+    }
+    #[cfg(light_bbp)]
+    fn restore_project(&self, image: &ProjectImage) -> Result<(), EvalError> {
+        self.restore_image(image)
+    }
     #[cfg(light_bbp)]
     fn headroom_held(&self) -> usize {
         self.0.application.headroom.get()

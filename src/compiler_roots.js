@@ -441,9 +441,33 @@
     view.declarationFrontier = slot.declarationFrontier;
     slot.state = 'initializing'; path.push(name);
     try {
-      const source = globalThis.__lightCompileUnit(slot.unit);
-      slot.code = (0, eval)(source);
-      slot.value = initialize(slot.unit, () => slot.code(__lightRuntimeForCompiler));
+      // Capture the actual argument without reading slot.unit an extra
+      // time. Even an internal slot may have acquired an accessor.
+      let requested;
+      const source = globalThis.__lightCompileUnit(requested = slot.unit);
+      const project = accelerator && accelerator.projectRoots;
+      const prepared = project && typeof requested === "number" && project.table[requested];
+      if (prepared && prepared.source === source) {
+        // The ordinary compile service above still registered reader rows,
+        // recorded dependency reads and checked the caller's catalog. Consume
+        // once even across overlay rollback. Observe replaced eval and runtime
+        // bindings exactly where the ordinary initializer would read them.
+        delete project.table[requested];
+        const evaluate = eval;
+        const original = evaluate === project.evaluate;
+        slot.code = original ? prepared.factory : evaluate(source);
+        slot.value = initialize(slot.unit, () => {
+          // Even compiler slot writes can encounter a prototype setter.
+          const code = slot.code, runtime = __lightRuntimeForCompiler;
+          if (!original || code !== prepared.factory || runtime !== project.runtime)
+            return project.apply(code, slot, [runtime]);
+          if (project.hit) project.hit(requested);
+          return prepared.value;
+        });
+      } else {
+        slot.code = (0, eval)(source);
+        slot.value = initialize(slot.unit, () => slot.code(__lightRuntimeForCompiler));
+      }
       slot.state = 'ready'; return slot.value;
     } catch (error) {
       if (error instanceof Error) error.message = slot.location + ': ' + name + ': ' + error.message;

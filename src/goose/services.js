@@ -4,6 +4,16 @@
 ((api, host) => {
   delete globalThis.__lightSessionHost;
   const apply = Reflect.apply;
+  // Define the private slot before user code can install prototype setters.
+  Object.defineProperty(host.intrinsics, "projectRoots", {value: null, writable: true});
+  const evaluateProject = host.intrinsics.evaluateProject;
+  function noteProjectHit(unit) {
+    // Bypass the public service wrapper. Its String conversion is replaceable.
+    // This telemetry-only request cannot change the namespace queue.
+    const saved = emptyNamespaces;
+    try { request(["projectHit", unit]); }
+    finally { emptyNamespaces = saved; }
+  }
   const ready = Promise.resolve();
   const then = Promise.prototype.then;
   const failedJobs = [];
@@ -40,7 +50,11 @@
   }
   // Compiled once into the image. Only the compiler service can supply
   // the private slot table. Each installation gets new lexical state.
+  Object.defineProperty(host.intrinsics, "resetProjectCursor", {value: null, writable: true});
+  let projectMacros = null;
   function installRegistry() {
+    projectMacros = null;
+    host.intrinsics.projectRoots = null;
     return (__LIGHT_COMPILER_REGISTRY__);
   }
   // This private dictionary is append-only. Publish all additions before
@@ -75,6 +89,57 @@
       finally { emptyNamespaces = -1; }
     }
     if (name === "installRegistry") return installRegistry();
+    // Private, single-use closures. No API handle, registration, or
+    // macroReaderFunction call until the ordinary host request arrives.
+    if (name === "syncCatalog" && args[2].length && args[2][0] === "\u0000projectMacros") {
+      const entries = args[2], table = Object.create(null);
+      if (projectMacros !== null || entries.length < 4 || entries.length % 3 !== 1)
+        throw new Error("invalid project macros");
+      const runtime = globalThis.__lightRuntimeForCompiler;
+      for (let i = 1; i < entries.length; i += 3) {
+        const key = entries[i], source = entries[i + 1];
+        // An ordinary parser rejection leaves this entry cold. Never
+        // stringify the exception, create a value ID or run the body.
+        let finish;
+        try { finish = (0, eval)(entries[i + 2])(runtime); }
+        catch (_) { continue; }
+        if (typeof finish === "function") table[key] = {source, finish, runtime};
+      }
+      projectMacros = table;
+      return null;
+    }
+    if (name === "syncCatalog" && args[2].length && args[2][0] === "\u0000projectReset") {
+      host.intrinsics.resetProjectCursor();
+      return null;
+    }
+    if (name === "evaluate" && args.length === 2) {
+      const source = args[0], key = args[1];
+      const entry = projectMacros && projectMacros[key];
+      if (entry) delete projectMacros[key];
+      if (!entry || entry.source !== source) return [api.evaluate(source), 0];
+      return evaluateProject(source, entry);
+    }
+    // Host-only message on a pristine registry. Keep this out of the public
+    // __lightSyncCatalog API. No reader registration, unit demand, visible
+    // root, value handle or call into a function body at this point.
+    if (name === "syncCatalog" && args[2].length && args[2][0] === "\u0000project") {
+      const entries = args[2], table = Object.create(null);
+      const runtime = globalThis.__lightRuntimeForCompiler;
+      if (host.intrinsics.projectRoots !== null || entries.length < 4 ||
+          entries.length % 2 || args[0] !== 0 || args[1] !== 0)
+        throw new Error("invalid project seed");
+      for (let i = 2; i < entries.length; i += 2) {
+        const id = entries[i], source = entries[i + 1];
+        const factory = (0, eval)(source);
+        const value = factory(runtime);
+        if (typeof value !== "function" || table[id] !== undefined)
+          throw new Error("invalid project function");
+        table[id] = {source, factory, value};
+      }
+      const hit = entries[1] === "1" ? noteProjectHit : null;
+      host.intrinsics.projectRoots = {table, runtime, evaluate: eval, apply, hit};
+      return null;
+    }
     // A single host request retires the temporary handles in the same
     // order they would have been retired by individual release calls.
     if (name === "releaseExpansion") {

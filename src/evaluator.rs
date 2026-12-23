@@ -364,6 +364,111 @@ pub(crate) struct MemoryPool {
     headroom: AtomicUsize,
     #[cfg(light_native)]
     reserved_workers: AtomicUsize,
+    #[cfg(light_bbp)]
+    setup: Option<std::sync::Mutex<WorkerSetup>>,
+}
+
+// In a tight project build each worker owns base - SETUP_CREDIT at
+// launch. The remaining credits are interchangeable ONLY within this
+// ledger. A single immutable transfer can occupy one of them, regardless
+// of how many receivers are currently reading it.
+#[cfg(light_bbp)]
+const SETUP_CREDIT: usize = 8 << 20;
+
+#[cfg(light_bbp)]
+#[derive(Debug, Default)]
+struct WorkerSetup {
+    slots: usize,
+    started: usize,
+    full: usize,
+    image: usize,
+    closed: bool,
+}
+
+#[cfg(light_bbp)]
+impl WorkerSetup {
+    // Only explicit pool elision can ever convert worker bases to general
+    // headroom. Even then wait for destruction (including detached readers)
+    // by deferring the refund, never by blocking the caller.
+    fn refund_if_unused(&self, pool: &MemoryPool) {
+        if self.closed && self.started == 0 && self.image == 0 {
+            pool.give(pool.reserved_workers.swap(0, Ordering::Relaxed));
+        }
+    }
+}
+
+#[cfg(light_bbp)]
+pub(crate) struct WorkerLease {
+    pool: Arc<MemoryPool>,
+    ready: std::cell::Cell<bool>,
+}
+
+#[cfg(light_bbp)]
+impl WorkerLease {
+    pub(crate) fn withheld(&self) -> usize {
+        if self.ready.get() { 0 } else { SETUP_CREDIT }
+    }
+
+    pub(crate) fn finish(&self) -> Result<(), EvalError> {
+        if !self.ready.get() {
+            let mut state = self.pool.setup.as_ref().unwrap().lock().unwrap();
+            if state.full + usize::from(state.image != 0) >= state.slots {
+                return Err(EvalError("BBP worker setup credit still in use".into()));
+            }
+            state.full += 1;
+            self.ready.set(true);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(light_bbp)]
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        let mut state = self.pool.setup.as_ref().unwrap().lock().unwrap();
+        state.started -= 1;
+        state.full -= usize::from(self.ready.get());
+        state.refund_if_unused(&self.pool);
+    }
+}
+
+#[cfg(light_bbp)]
+impl MemoryPool {
+    pub(crate) fn start_worker(self: &Arc<Self>) -> Result<Option<WorkerLease>, EvalError> {
+        let Some(setup) = &self.setup else {
+            return Ok(None);
+        };
+        let mut state = setup.lock().unwrap();
+        if state.closed || state.started == state.slots {
+            return Err(EvalError("no reserved BBP worker slot".into()));
+        }
+        state.started += 1;
+        Ok(Some(WorkerLease {
+            pool: self.clone(),
+            ready: std::cell::Cell::new(false),
+        }))
+    }
+
+    pub(crate) fn reserve_image(&self, cap: usize) -> usize {
+        let Some(setup) = &self.setup else {
+            return self.take(cap, 1);
+        };
+        let mut state = setup.lock().unwrap();
+        if state.closed || state.image != 0 || state.full == state.slots {
+            return 0;
+        }
+        state.image = cap.min(SETUP_CREDIT);
+        state.image
+    }
+
+    pub(crate) fn return_image(&self, bytes: usize) {
+        let Some(setup) = &self.setup else {
+            return self.give(bytes);
+        };
+        let mut state = setup.lock().unwrap();
+        state.image -= bytes;
+        state.refund_if_unused(self);
+    }
 }
 
 #[cfg_attr(not(light_v8), allow(dead_code))]
@@ -402,11 +507,20 @@ impl MemoryPool {
             }),
             #[cfg(light_native)]
             reserved_workers: AtomicUsize::new(if reserve_workers { workers } else { 0 }),
+            #[cfg(light_bbp)]
+            setup: None,
         })
     }
     /// The build was fully cached, so no worker will use these reservations.
     #[cfg(light_native)]
     pub(crate) fn release_unused_worker_shares(&self) {
+        #[cfg(light_bbp)]
+        if let Some(setup) = &self.setup {
+            let mut state = setup.lock().unwrap();
+            state.closed = true;
+            state.refund_if_unused(self);
+            return;
+        }
         self.give(self.reserved_workers.swap(0, Ordering::Relaxed));
     }
     /// The bytes each worker isolate is allowed before it takes headroom.
@@ -452,12 +566,33 @@ impl MemoryPool {
 #[derive(Clone)]
 #[cfg_attr(not(light_v8), allow(dead_code))]
 pub(crate) struct BuildResources {
+    #[cfg(light_bbp)]
+    pub(crate) project_images: bool,
     pub(crate) control: ExecutionControl,
     pub(crate) workers: ExecutionControl,
     pub(crate) memory: Arc<MemoryPool>,
     pub(crate) isolates: usize,
 }
 impl BuildResources {
+    #[cfg(light_bbp)]
+    pub(crate) fn new_with_project_images(
+        options: &EvaluatorOptions,
+        isolates: usize,
+        reserve_workers: bool,
+    ) -> Result<Self, EvalError> {
+        let mut build = Self::new(options, isolates, reserve_workers)?;
+        build.project_images = reserve_workers && isolates > 1 && build.memory.base >= WORKER_SHARE;
+        // Keep the ordinary plan, including its growth and retention
+        // policy. Prefer existing headroom when it can hold an image.
+        if build.project_images && build.memory.headroom.load(Ordering::Relaxed) < SETUP_CREDIT {
+            Arc::get_mut(&mut build.memory).unwrap().setup =
+                Some(std::sync::Mutex::new(WorkerSetup {
+                    slots: isolates - 1,
+                    ..WorkerSetup::default()
+                }));
+        }
+        Ok(build)
+    }
     /// The resources of a build with `options`, whose deadline starts now,
     /// for `isolates` planned isolates. Worker shares are reserved while
     /// the pool can still start.
@@ -468,6 +603,8 @@ impl BuildResources {
     ) -> Result<Self, EvalError> {
         let control = ExecutionControl::new(options)?;
         Ok(Self {
+            #[cfg(light_bbp)]
+            project_images: false,
             workers: ExecutionControl::linked(options, &control)?,
             control,
             memory: MemoryPool::with_worker_reservation(

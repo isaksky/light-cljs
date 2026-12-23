@@ -427,6 +427,9 @@ pub(crate) struct NamespaceRegistration {
 /// The application already owns the analyzed body. Retain executable source
 /// and only the immutable tables that lazy namespace registration reads.
 pub(crate) struct DeferredUnit {
+    // A proof from this compilation's IR. Never infer it from artifact text.
+    #[cfg(light_bbp)]
+    pub(crate) project_function: bool,
     source: String,
     tables: crate::reader_registration::ReaderTables,
 }
@@ -439,6 +442,8 @@ impl DeferredUnit {
 
     pub(crate) fn prepare_for(program: &Program, forms: bool) -> Self {
         Self {
+            #[cfg(light_bbp)]
+            project_function: false,
             source: emit_deferred_for(program, forms),
             tables: crate::reader_registration::ReaderTables::of(program),
         }
@@ -454,6 +459,8 @@ impl DeferredUnit {
         reader_contexts: crate::reader_registration::ReaderContexts,
     ) -> Self {
         Self {
+            #[cfg(light_bbp)]
+            project_function: false,
             source,
             tables: crate::reader_registration::ReaderTables {
                 namespaces,
@@ -461,6 +468,62 @@ impl DeferredUnit {
                 reader_contexts,
             },
         }
+    }
+
+    /// Only a single, fixed method creates a plain closure without installing
+    /// arity properties, reading runtime state, or evaluating user code. Check
+    /// the emitter's entire prelude too (no hoisted constants, host extension
+    /// flags, reify symbols or helpers). A raw template could escape the body.
+    #[cfg(light_bbp)]
+    pub(crate) fn check_project_function(&mut self, program: &Program) {
+        let mut id = program.root;
+        while let ExprKind::Do(items) = &program.exprs[id.0].kind {
+            let [only] = items.as_slice() else { return };
+            id = *only;
+        }
+        let ExprKind::Fn { methods, .. } = &program.exprs[id.0].kind else {
+            return;
+        };
+        if methods.len() != 1
+            || methods[0].rest.is_some()
+            || methods[0].asynchronous
+            || program.macro_functions.contains(&id)
+            || self.source.len() > 4096
+            || !self.source.starts_with(concat!(
+                "(__lightSessionRuntime) => (() => {\n",
+                "  const truth = (value) => value != null && value !== false;\n",
+                "  const rt = __lightSessionRuntime;\n",
+                "  return (function"
+            ))
+        {
+            return;
+        }
+        // Eval parses the body even though it will not run. Keep large or
+        // deeply nested code on the ordinary path: an engine nesting fault
+        // at speculative parse time would turn a dormant body into an error.
+        // Count even delimiters in strings, a conservative upper bound.
+        if self
+            .source
+            .bytes()
+            .filter(|&b| matches!(b, b'(' | b'[' | b'{' | b'?'))
+            .count()
+            > 64
+        {
+            return;
+        }
+        // Visit only this initializer's tree. Its resolution snapshot can
+        // also contain unrelated expressions from older definitions.
+        let mut pending = vec![(id, 0)];
+        let mut visited = 0;
+        while let Some((node, depth)) = pending.pop() {
+            let kind = &program.exprs[node.0].kind;
+            visited += 1;
+            if depth > 12 || visited > 96 || matches!(kind, ExprKind::JsTemplate { .. }) {
+                return;
+            }
+            visit_children(kind, |child| pending.push((child, depth + 1)));
+        }
+        self.project_function = true;
     }
 
     /// The reader contexts its registration names.
@@ -501,6 +564,137 @@ fn emit_deferred_for(program: &Program, _forms: bool) -> String {
         return emit_native_macro_unit(program, true, &[]);
     }
     emit_runtime_unit(program)
+}
+
+// The same unit feeds the ordinary macro path and the snapshot. Don't
+// evaluate the macroReaderFunction wrapper, read rt.core or touch arity
+// properties here. In particular, inherited setters can observe the latter.
+#[cfg(light_bbp)]
+pub(crate) fn project_macro_factory(program: &Program, unit: &str) -> Option<String> {
+    const PRELUDE: &str = concat!(
+        "(__lightSessionRuntime) => (() => {\n",
+        "  const truth = (value) => value != null && value !== false;\n",
+        "  const rt = __lightSessionRuntime;\n",
+        "  return "
+    );
+    let mut id = program.root;
+    while let ExprKind::Do(items) = &program.exprs[id.0].kind {
+        let [only] = items.as_slice() else {
+            return None;
+        };
+        id = *only;
+    }
+    let ExprKind::Fn {
+        name: Some(name),
+        methods,
+    } = &program.exprs[id.0].kind
+    else {
+        return None;
+    };
+    let [method] = methods.as_slice() else {
+        return None;
+    };
+    if method.asynchronous
+        || program.macro_functions.contains(&id)
+        || unit.len() > 4096
+        || !unit.starts_with(PRELUDE)
+        || unit
+            .bytes()
+            .filter(|&b| matches!(b, b'(' | b'[' | b'{' | b'?'))
+            .count()
+            > 64
+    {
+        return None;
+    }
+    let mut pending = vec![(id, 0)];
+    let mut visited = 0;
+    while let Some((node, depth)) = pending.pop() {
+        let kind = &program.exprs[node.0].kind;
+        visited += 1;
+        if depth > 12
+            || visited > 96
+            || matches!(
+                kind,
+                ExprKind::JsTemplate { .. }
+                    | ExprKind::ExtendType { .. }
+                    | ExprKind::DefProtocol { .. }
+                    | ExprKind::DefType { .. }
+                    | ExprKind::Reify { .. }
+            )
+        {
+            return None;
+        }
+        visit_children(kind, |child| pending.push((child, depth + 1)));
+    }
+    // Only the method and dispatcher *bodies* are opaque. Verify the
+    // signatures and each intervening byte, so an added initializer stays
+    // cold. Match braces with the existing emitted-output lexer, including
+    // strings, comments and regexes. Never use this as proof for artifacts.
+    fn after_body<'a>(text: &'a str, head: &str) -> Option<&'a str> {
+        let rest = text.strip_prefix(head)?;
+        let tokens = crate::js_syntax::lex_section(rest, 0..rest.len(), false).ok()?;
+        if tokens.first()?.text(rest) != "{" {
+            return None;
+        }
+        let end = crate::js_syntax::partners(rest, &tokens)[0] as usize;
+        rest.get(tokens.get(end)?.end as usize..)
+    }
+    let f = format!("l{}", name.0);
+    let params = method
+        .params
+        .iter()
+        .chain(&method.rest)
+        .map(|id| format!("l{}", id.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let code = unit.strip_prefix(PRELUDE)?;
+    if method.rest.is_none() {
+        let tail = after_body(code, &format!("(function {f}({params}) "))?;
+        if tail != ");\n})()\n" {
+            return None;
+        }
+        return Some(format!(
+            "runtime => {{ const fn = ({unit})(runtime); return () => fn; }}"
+        ));
+    }
+    let n = method.params.len();
+    let tail = after_body(
+        code,
+        &format!("(() => {{\n    const m0 = (function({params}) "),
+    )?;
+    let args = (0..=n)
+        .map(|i| format!("a{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tail = after_body(tail, &format!(");\n    const {f} = function({args}) "))?;
+    let finish = format!(
+        "    {f}.cljs$core$IFn$_invoke$arity$variadic = m0;\n    {f}.cljs$lang$maxFixedArity = {n};\n    {f}.cljs$lang$applyTo = rt.fnApplyTo(m0, {n});\n    return {f};\n"
+    );
+    let end = "  })();\n})()\n";
+    if tail.strip_prefix(";\n")?.strip_prefix(&finish)? != end {
+        return None;
+    }
+    let inert = unit.strip_suffix(end)?.strip_suffix(&finish)?;
+    Some(format!(
+        "{inert}    return () => {{\n{finish}    }};\n{end}"
+    ))
+}
+
+#[cfg(all(test, light_bbp))]
+#[test]
+fn project_macro_requires_only_closures_before_demand() {
+    for text in ["(fn sample [x] x)", "(fn sample [x & xs] xs)"] {
+        let program = crate::analyze(text, &crate::parse(text).unwrap()).unwrap();
+        let unit = emit_runtime_unit(&program);
+        assert!(project_macro_factory(&program, &unit).is_some(), "{unit}");
+        let changed = if text.contains('&') {
+            unit.replacen("    const l", "    observe();\n    const l", 1)
+        } else {
+            unit.replacen("  });\n})()", "  }), observe();\n})()", 1)
+        };
+        assert_ne!(changed, unit);
+        assert!(project_macro_factory(&program, &changed).is_none());
+    }
 }
 
 pub(crate) fn emit_macro_for(
