@@ -1,27 +1,24 @@
 //! Native transport for the same data and value services used by ScriptHost.
 //! The child owns the entire application heap. Only service requests, opaque
-//! value IDs and ABI 5 descriptors cross the pipes.
+//! value IDs, ABI 5 descriptors and bounded, opaque project images cross
+//! the pipes. Goose alone interprets and validates the image contents.
 use super::*;
 use crate::{
+    compiler_evaluator::ProjectHits,
     eval_session::{HostCallback, Input},
     evaluator::{BuildResources, HostArity, HostCall, MemoryPool},
 };
 use std::{
     borrow::Cow,
     cell::Cell,
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     process::{Child, ChildStdin, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
-#[cfg(not(unix))]
-use std::sync::mpsc;
 #[cfg(unix)]
-use std::{
-    io::Read,
-    os::{fd::OwnedFd, unix::net::UnixStream},
-};
+use std::os::{fd::OwnedFd, unix::net::UnixStream};
 
 // The parent and child may nest RPCs arbitrarily during macro callbacks.
 // Poll the operation control on an idle pipe *inside* a read. This keeps
@@ -31,6 +28,7 @@ use std::{
 struct Replies {
     input: UnixStream,
     control: ExecutionControl,
+    project: bool,
 }
 
 #[cfg(unix)]
@@ -38,6 +36,10 @@ impl Read for Replies {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         use std::io::ErrorKind;
         loop {
+            // A long image can keep arriving without any idle timeout.
+            if self.project {
+                self.control.poll().map_err(std::io::Error::other)?;
+            }
             match self.input.read(bytes) {
                 Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                     self.control.poll().map_err(std::io::Error::other)?;
@@ -59,6 +61,8 @@ struct Expansion {
 }
 #[derive(Default)]
 pub(super) struct Bindings {
+    // Installed only by new_for_build, never by a public ScriptHost.
+    native: std::cell::OnceCell<Weak<Bbp>>,
     callbacks: RefCell<Vec<Callback>>,
     expansion: RefCell<Option<Expansion>>,
     functions: RefCell<Vec<(String, HostArity, HostCallback)>>,
@@ -68,6 +72,7 @@ pub(super) struct Bindings {
     pub(super) builtin_registry: Cell<bool>,
     pub(super) namespace_probe: RefCell<Option<(usize, crate::compiler_evaluator::NamespaceProbe)>>,
     readers: RefCell<ReaderDictionary>,
+    project_usage: std::cell::OnceCell<(Vec<usize>, Arc<ProjectHits>)>,
 }
 
 // Every row carries fresh arrays, including for repeated full registrations.
@@ -171,6 +176,25 @@ struct ReaderDictionary {
     bytes: usize,
 }
 impl Bindings {
+    fn probe_index(&self) -> Option<usize> {
+        self.namespace_probe.borrow().as_ref().map(|p| p.0)
+    }
+
+    pub(super) fn set_project_usage(&self, keys: &[usize], hits: Arc<ProjectHits>) {
+        assert!(self.project_usage.set((keys.to_vec(), hits)).is_ok());
+    }
+    pub(super) fn prepared(&self) {
+        if let Some(host) = self.native.get().and_then(Weak::upgrade) {
+            host.stage.set(
+                if host.stage.get() == Stage::Setup && host.registry.get() && host.idle() {
+                    Stage::Fresh
+                } else {
+                    Stage::Disabled
+                },
+            );
+        }
+    }
+
     pub(super) fn reader_arguments(
         &self,
         registration: &crate::reader_registration::Registration<'_>,
@@ -202,16 +226,89 @@ impl ReaderDictionary {
 }
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;
+const RESTORE: &[u8] = b"RESTORE";
+const MAX_PROJECT: usize = MAX_FRAME - RESTORE.len();
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bbp-services.gsp"));
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Setup,
+    Fresh,
+    Prefix,
+    Active,
+    Disabled,
+}
+
+/// The reader owns the allocation while receiving FORK. The reservation
+/// follows the bytes even if a non-Unix reader outlives a cancelled call.
+struct Transfer {
+    data: Vec<u8>,
+    reservation: Reservation,
+}
+struct Reservation {
+    pool: Arc<MemoryPool>,
+    bytes: usize,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.pool.return_image(self.bytes);
+    }
+}
+impl Transfer {
+    fn reserve(pool: &Arc<MemoryPool>, cap: usize) -> Option<Self> {
+        let bytes = pool.reserve_image(cap.min(MAX_PROJECT));
+        (bytes != 0).then(|| Self {
+            data: Vec::new(),
+            reservation: Reservation {
+                pool: pool.clone(),
+                bytes,
+            },
+        })
+    }
+    fn receive(&mut self, input: &mut impl Read, len: usize) -> Option<()> {
+        if len == 0 || len > self.reservation.bytes || !self.data.is_empty() {
+            return None;
+        }
+        self.data.try_reserve_exact(len).ok()?;
+        self.data.resize(len, 0);
+        input.read_exact(&mut self.data).ok()?;
+        self.reservation
+            .pool
+            .return_image(self.reservation.bytes - len);
+        self.reservation.bytes = len;
+        Some(())
+    }
+}
+
+/// Compare the ordered setup calls, including the registry's position
+/// among installs, their indices and kinds, and the compiler preludes.
+/// The receiving evaluator keeps its own callbacks and generation.
+pub(crate) struct ProjectImage {
+    setup: Vec<(String, String)>,
+    embedded: bool,
+    limits: (usize, usize),
+    probe: Option<usize>,
+    extensions: crate::evaluator::EnvironmentExtensions,
+    transfer: Transfer,
+}
+impl ProjectImage {
+    pub(crate) fn len(&self) -> usize {
+        self.transfer.data.len()
+    }
+}
 
 struct Reply {
     tag: String,
     text: String,
     bytes: i64,
+    image: Option<Box<Transfer>>,
 }
-fn read_reply(reader: &mut impl BufRead) -> Option<Reply> {
+fn read_reply(reader: &mut impl BufRead, transfer: &Mutex<Option<Transfer>>) -> Option<Reply> {
     let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
+    reader.by_ref().take(128).read_line(&mut line).ok()?;
+    if !line.ends_with('\n') {
+        return None;
+    }
     let mut fields = line.split_ascii_whitespace();
     let tag = fields.next()?.to_owned();
     let len: usize = fields.next()?.parse().ok()?;
@@ -219,12 +316,26 @@ fn read_reply(reader: &mut impl BufRead) -> Option<Reply> {
     if len > MAX_FRAME || fields.next().is_some() {
         return None;
     }
+    if tag == "FORK" {
+        // Cancellation must be able to clear the slot while the non-Unix
+        // reader is blocked. The reader now owns the reservation until it
+        // either drops it or delivers it with this particular reply.
+        let mut image = transfer.lock().ok()?.take()?;
+        image.receive(reader, len)?;
+        return Some(Reply {
+            tag,
+            text: String::new(),
+            bytes,
+            image: Some(Box::new(image)),
+        });
+    }
     let mut raw = vec![0; len];
     reader.read_exact(&mut raw).ok()?;
     Some(Reply {
         tag,
         text: String::from_utf8(raw).ok()?,
         bytes,
+        image: None,
     })
 }
 // Each full compiler realm starts with its reserved share. The worker
@@ -233,16 +344,36 @@ fn read_reply(reader: &mut impl BufRead) -> Option<Reply> {
 struct Share {
     pool: Arc<MemoryPool>,
     base: usize,
+    lease: Option<crate::evaluator::WorkerLease>,
     extra: Cell<usize>,
 }
 impl Share {
+    fn new(pool: &Arc<MemoryPool>, main: bool) -> Result<Self, EvalError> {
+        Ok(Self {
+            pool: pool.clone(),
+            base: if main { pool.main_base() } else { pool.base() },
+            lease: if main { None } else { pool.start_worker()? },
+            extra: Cell::new(0),
+        })
+    }
+    fn grant(&self) -> usize {
+        self.base - self.lease.as_ref().map_or(0, |lease| lease.withheld()) + self.extra.get()
+    }
+    fn finish_setup(&self) -> Result<(), EvalError> {
+        if let Some(lease) = &self.lease {
+            lease.finish()?;
+        }
+        Ok(())
+    }
     fn grow(&self, used: usize) -> usize {
-        let required = used.saturating_sub(self.base + self.extra.get());
+        // A setup GROW cannot consume the transfer credit. Once ready,
+        // the first normal GROW offers the entire prepaid base for free.
+        let required = used.saturating_sub(self.grant());
         if required != 0 {
             let bytes = self.pool.take(required.max(4 << 20), required);
             self.extra.set(self.extra.get() + bytes);
         }
-        self.base + self.extra.get()
+        self.grant()
     }
 }
 impl Drop for Share {
@@ -251,6 +382,14 @@ impl Drop for Share {
     }
 }
 struct Bbp {
+    stage: Cell<Stage>,
+    limits: (usize, usize),
+    worker: bool,
+    registry: Cell<bool>,
+    setup: RefCell<Vec<(String, String)>>,
+    // Normal nested calls share this borrow. A snapshot needs exclusivity.
+    calls: RefCell<()>,
+    transfer: Arc<Mutex<Option<Transfer>>>,
     // The child emits EXPORT only for a completed top-level call.
     // Nested calls still return through the suspended JS request loop.
     export_pending: Cell<bool>,
@@ -262,7 +401,7 @@ struct Bbp {
     #[cfg(unix)]
     replies: RefCell<BufReader<Replies>>,
     #[cfg(not(unix))]
-    replies: mpsc::Receiver<Reply>,
+    replies: RefCell<Option<mpsc::Receiver<Reply>>>,
     control: ExecutionControl,
     share: Option<Share>,
 }
@@ -311,6 +450,7 @@ impl Bbp {
             let replies = RefCell::new(BufReader::new(Replies {
                 input,
                 control: control.clone(),
+                project: false,
             }));
             Ok((replies, Stdio::from(OwnedFd::from(output))))
         })()
@@ -331,7 +471,7 @@ impl Bbp {
             .and_then(|(mut command, embedded)| {
                 command.env_remove("BBP_SESSION_SHARE");
                 if let Some(share) = &share {
-                    command.env("BBP_SESSION_SHARE", share.base.to_string());
+                    command.env("BBP_SESSION_SHARE", share.grant().to_string());
                 }
                 command
                     .arg("--application")
@@ -351,7 +491,17 @@ impl Bbp {
         let writer = RefCell::new(BufWriter::new(process.stdin.take().unwrap()));
         #[cfg(not(unix))]
         let (tx, replies) = mpsc::sync_channel(1);
+        #[cfg(not(unix))]
+        let replies = RefCell::new(Some(replies));
+        let transfer = Arc::new(Mutex::new(None));
         let host = Self {
+            stage: Cell::new(Stage::Disabled),
+            limits: (options.memory_limit, options.stack_limit),
+            worker: false,
+            registry: Cell::new(false),
+            setup: RefCell::default(),
+            calls: RefCell::default(),
+            transfer: transfer.clone(),
             export_pending: Cell::new(false),
             process: RefCell::new(process),
             _live: live,
@@ -366,7 +516,7 @@ impl Bbp {
         std::thread::Builder::new()
             .name("bbp-session".into())
             .spawn(move || {
-                while let Some(reply) = read_reply(&mut reader) {
+                while let Some(reply) = read_reply(&mut reader, &transfer) {
                     if tx.send(reply).is_err() {
                         break;
                     }
@@ -375,9 +525,170 @@ impl Bbp {
             .map_err(|e| EvalError(e.to_string()))?;
         Ok(host)
     }
+    fn receive(&self, evaluator: &HostEvaluator) -> Result<Reply, String> {
+        #[cfg(not(unix))]
+        let channel = self.replies.borrow();
+        #[cfg(not(unix))]
+        let replies = channel.as_ref().ok_or("closed BBP session")?;
+        let reply = loop {
+            #[cfg(unix)]
+            let reply =
+                read_reply(&mut *self.replies.borrow_mut(), &self.transfer).ok_or_else(|| {
+                    let _ = self.process.borrow_mut().kill();
+                    if let Err(error) = self.control.poll() {
+                        return error.0;
+                    }
+                    self.control.invalidate();
+                    "BBP session ended unexpectedly".to_owned()
+                })?;
+            #[cfg(not(unix))]
+            let reply = loop {
+                match replies.recv_timeout(Duration::from_millis(5)) {
+                    Ok(reply) => break reply,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Err(e) = self.control.poll() {
+                            let _ = self.process.borrow_mut().kill();
+                            return Err(e.0);
+                        }
+                    }
+                    Err(_) => {
+                        self.control.poll().map_err(|e| e.0)?;
+                        self.control.invalidate();
+                        return Err("BBP session ended unexpectedly".into());
+                    }
+                }
+            };
+            if reply.tag != "DROP" {
+                break reply;
+            }
+            self.control.poll().map_err(|e| e.0)?;
+            // GC reports only opaque tokens that no live descriptor or
+            // primitive/weak provenance table still holds. No reply is due.
+            let mut bridge = evaluator.0.bridge.borrow_mut();
+            let mut ids = reply.text.split_ascii_whitespace().map(str::parse::<u32>);
+            while let Some(first) = ids.next() {
+                let Ok(first) = first else {
+                    return Err("invalid BBP token range".into());
+                };
+                let Some(Ok(last)) = ids.next() else {
+                    return Err("invalid BBP token range".into());
+                };
+                if first == 0 || first > last || last > bridge.next_token {
+                    return Err("invalid BBP token range".into());
+                }
+                for id in first..=last {
+                    if bridge.borrowed.remove(&id).is_none() {
+                        return Err("missing BBP token".into());
+                    }
+                }
+            }
+        };
+        if reply.bytes > 0 {
+            evaluator.0.application.bytes.set(reply.bytes);
+        }
+        Ok(reply)
+    }
+    fn idle(&self) -> bool {
+        !self.export_pending.get() && self.calls.try_borrow_mut().is_ok()
+    }
+
+    // A large RESTORE can block on a full stdin pipe before the ordinary
+    // response timeout applies. Watch only this write and join before
+    // returning. No extra copy of the payload or detached write remains.
+    fn write_project(&self, prefix: &[u8], payload: &[u8]) -> std::io::Result<()> {
+        let mut writer = self.writer.borrow_mut();
+        let mut write_frame = || {
+            writeln!(writer, "{}", prefix.len() + payload.len())?;
+            writer.write_all(prefix)?;
+            writer.write_all(payload)?;
+            writer.flush()
+        };
+        let mut process = self.process.borrow_mut();
+        let child = &mut *process;
+        let control = &self.control;
+        std::thread::scope(|scope| {
+            let (done, wait) = mpsc::channel::<()>();
+            std::thread::Builder::new()
+                .name("bbp-project-write".into())
+                .spawn_scoped(scope, move || {
+                    while let Err(mpsc::RecvTimeoutError::Timeout) =
+                        wait.recv_timeout(Duration::from_millis(5))
+                    {
+                        if control.poll().is_err() {
+                            let _ = child.kill();
+                            break;
+                        }
+                    }
+                })?;
+            let result = write_frame();
+            drop(done);
+            result
+        })
+    }
+
+    // This control protocol has no callback, expansion, export or growth
+    // continuation. A malformed reply cannot resume normal service.
+    fn project_exchange(
+        &self,
+        evaluator: &HostEvaluator,
+        prefix: &[u8],
+        payload: &[u8],
+    ) -> Result<Reply, EvalError> {
+        let _exclusive = self
+            .calls
+            .try_borrow_mut()
+            .map_err(|_| error("nested BBP project transfer"))?;
+        self.stage.set(Stage::Active);
+        let result = evaluator.enter(|| {
+            self.write_project(prefix, payload)
+                .map_err(|e| EvalError(format!("BBP project write: {e}")))?;
+            #[cfg(unix)]
+            {
+                self.replies.borrow_mut().get_mut().project = true;
+            }
+            let reply = self.receive(evaluator);
+            #[cfg(unix)]
+            {
+                self.replies.borrow_mut().get_mut().project = false;
+            }
+            let reply = reply.map_err(EvalError)?;
+            let share = self
+                .share
+                .as_ref()
+                .ok_or_else(|| error("BBP project without a memory share"))?;
+            match reply.tag.as_str() {
+                "FAULT" => return Err(EvalError(reply.text)),
+                "MEMORY" => {
+                    self.control.memory_exhausted();
+                    return Err(self.control.check().expect_err("terminal memory error"));
+                }
+                "REFUSE" if prefix != RESTORE => {}
+                "FORK" if prefix != RESTORE => {}
+                "OK" if prefix == RESTORE && reply.text == "null" => {}
+                _ => return Err(error("unexpected BBP project response")),
+            }
+            if reply.bytes <= 0 || reply.bytes as u64 > share.grant() as u64 {
+                return Err(error("invalid BBP project memory charge"));
+            }
+            Ok(reply)
+        });
+        if result.is_err() {
+            let _ = self.process.borrow_mut().kill();
+            // Drop a queued image or disconnect an in-flight delivery
+            // immediately, even if the invalid evaluator is retained.
+            #[cfg(not(unix))]
+            self.replies.take();
+        }
+        result
+    }
+
     // Do not hold either pipe's borrow across a callback. A callback may
     // itself invoke the child, then reply to the still-suspended operation.
     fn exchange(&self, generation: u64, mut frame: Cow<'_, [u8]>) -> Result<String, String> {
+        let _call = self.calls.borrow();
+        if matches!(self.stage.get(), Stage::Fresh | Stage::Prefix) {
+            self.stage.set(Stage::Active);
+        }
         let evaluator = session(generation).map_err(|e| e.0)?;
         loop {
             self.control.poll().map_err(|e| e.0)?;
@@ -391,59 +702,7 @@ impl Bbp {
                     .and_then(|_| writer.flush())
                     .map_err(|e| format!("BBP session write: {e}"))?;
             }
-            let reply = loop {
-                #[cfg(unix)]
-                let reply = read_reply(&mut *self.replies.borrow_mut()).ok_or_else(|| {
-                    let _ = self.process.borrow_mut().kill();
-                    if let Err(error) = self.control.poll() {
-                        return error.0;
-                    }
-                    self.control.invalidate();
-                    "BBP session ended unexpectedly".to_owned()
-                })?;
-                #[cfg(not(unix))]
-                let reply = loop {
-                    match self.replies.recv_timeout(Duration::from_millis(5)) {
-                        Ok(reply) => break reply,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Err(e) = self.control.poll() {
-                                let _ = self.process.borrow_mut().kill();
-                                return Err(e.0);
-                            }
-                        }
-                        Err(_) => {
-                            self.control.invalidate();
-                            return Err("BBP session ended unexpectedly".into());
-                        }
-                    }
-                };
-                if reply.tag != "DROP" {
-                    break reply;
-                }
-                // GC reports only opaque tokens that no live descriptor or
-                // primitive/weak provenance table still holds. No reply is due.
-                let mut bridge = evaluator.0.bridge.borrow_mut();
-                let mut ids = reply.text.split_ascii_whitespace().map(str::parse::<u32>);
-                while let Some(first) = ids.next() {
-                    let Ok(first) = first else {
-                        return Err("invalid BBP token range".into());
-                    };
-                    let Some(Ok(last)) = ids.next() else {
-                        return Err("invalid BBP token range".into());
-                    };
-                    if first == 0 || first > last || last > bridge.next_token {
-                        return Err("invalid BBP token range".into());
-                    }
-                    for id in first..=last {
-                        if bridge.borrowed.remove(&id).is_none() {
-                            return Err("missing BBP token".into());
-                        }
-                    }
-                }
-            };
-            if reply.bytes > 0 {
-                evaluator.0.application.bytes.set(reply.bytes);
-            }
+            let reply = self.receive(&evaluator)?;
             match reply.tag.as_str() {
                 "EXPORT" => {
                     self.export_pending.set(true);
@@ -468,7 +727,10 @@ impl Bbp {
                     self.control.invalidate();
                     return Err(reply.text);
                 }
-                "HOST" => {}
+                // Equal setup calls can still observe different host
+                // answers. Finish the callback normally, but never copy
+                // that result or overwrite a realm that observed one.
+                "HOST" => self.stage.set(Stage::Disabled),
                 _ => {
                     self.control.invalidate();
                     return Err("invalid BBP response".into());
@@ -532,7 +794,51 @@ impl ScriptHost for Bbp {
             Cow::Owned(text.into_bytes())
         };
         let traced = crate::compile_trace::engine_enter();
+        // A shared prefix has just three decimal counters and its tag.
+        // Never reparse a speculative source batch as setup metadata.
+        let first_sync = self.stage.get() == Stage::Fresh
+            && !self.worker
+            && name == "syncCatalog"
+            && arguments.len() <= 96;
         let result = self.exchange(session, frame);
+        if first_sync
+            && result.is_ok()
+            && self.stage.get() == Stage::Active
+            && self.idle()
+            && let Ok(args) = Json::parse(arguments)
+            && let Ok([Json::String(tag), Json::String(through)]) = args.at(2).items()
+            && tag.iter().copied().eq("\0shared".encode_utf16())
+            && !through.is_empty()
+            && through
+                .iter()
+                .all(|&c| (u16::from(b'0')..=u16::from(b'9')).contains(&c))
+        {
+            self.stage.set(Stage::Prefix);
+        }
+        match self.stage.get() {
+            Stage::Disabled => {}
+            Stage::Setup
+                if result.is_ok()
+                    && self.idle()
+                    && matches!(name, "install" | "evaluate" | "release" | "installRegistry")
+                    && (name != "installRegistry" || !self.registry.replace(true)) =>
+            {
+                self.setup
+                    .borrow_mut()
+                    .push((name.to_owned(), arguments.to_owned()));
+            }
+            // Small reader registrations bypass the slot dictionary, but
+            // still change the JS reader. GC installs also have no Rust ID.
+            Stage::Setup => self.stage.set(Stage::Disabled),
+            _ if matches!(
+                name,
+                "install" | "installRegistry" | "registerReaderRows" | "installGC"
+            ) =>
+            {
+                self.stage.set(Stage::Disabled);
+            }
+            _ => {}
+        }
         crate::compile_trace::engine_exit(traced, name);
         result
     }
@@ -547,11 +853,158 @@ impl ScriptHost for Bbp {
     fn close(&self, _: u64) {}
 }
 impl HostEvaluator {
+    pub(super) fn clean_project_boundary(&self) -> bool {
+        self.project_host().is_some_and(|host| {
+            host.stage.get() == Stage::Fresh && self.0.bridge.borrow().next_token == 0
+        })
+    }
+
+    // Exactly the compiler setup, optionally followed by one pure shared
+    // cursor sync. A nested request, registration, job or other JS entry
+    // permanently rules this donor out, even if it left no handles.
+    pub(super) fn clean_macro_boundary(&self) -> bool {
+        self.project_host().is_some_and(|host| {
+            !host.worker
+                && matches!(host.stage.get(), Stage::Fresh | Stage::Prefix)
+                && self.0.bridge.borrow().next_token == 0
+        })
+    }
+
+    pub(super) fn evaluate_project_macro(
+        &self,
+        key: usize,
+        source: &str,
+    ) -> Result<ValueId, EvalError> {
+        let Some((keys, hits)) = self.0.application.project_usage.get() else {
+            return self.evaluate_unit(source);
+        };
+        if !keys.contains(&key) {
+            return self.evaluate_unit(source);
+        }
+        use std::fmt::Write as _;
+        let mut args = String::from("[");
+        write_text(&mut args, source.encode_utf16());
+        write!(args, ",\"{key}\"]").unwrap();
+        let id = self.enter_recoverable(|| {
+            let reply = self.invoke_recoverable("evaluate", &args)?;
+            let id = reply.at(0).id().map_err(HostFailure::Fatal)?;
+            match reply.at(1).id().map_err(HostFailure::Fatal)? {
+                1 => {
+                    hits.macros
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                0 => {}
+                _ => return Err(HostFailure::Fatal(error("bad project macro reply"))),
+            }
+            Ok(id)
+        })?;
+        Ok(self.value(id))
+    }
+
+    pub(super) fn finish_project_setup(&self) -> Result<(), EvalError> {
+        if let Some(host) = self.0.application.native.get().and_then(Weak::upgrade)
+            && let Some(share) = &host.share
+        {
+            share.finish_setup()?;
+        }
+        Ok(())
+    }
+
+    fn project_host(&self) -> Option<Rc<Bbp>> {
+        let state = &self.0;
+        let bindings = &state.application;
+        let host = bindings.native.get()?.upgrade()?;
+        if host.share.is_none()
+            || !matches!(
+                host.stage.get(),
+                Stage::Fresh | Stage::Prefix | Stage::Active
+            )
+            || !host.idle()
+            || !state.handles.borrow().is_empty()
+            || !bindings.callbacks.borrow().is_empty()
+            || !bindings.inputs.borrow().is_empty()
+            || !bindings.functions.borrow().is_empty()
+            || bindings.expansion.borrow().is_some()
+            || !bindings.readers.borrow().slots.is_empty()
+        {
+            return None;
+        }
+        Some(host)
+    }
+    pub(super) fn capture_image(
+        &self,
+        max_bytes: usize,
+    ) -> Result<Option<Arc<ProjectImage>>, EvalError> {
+        self.0.control.poll()?;
+        let Some(host) = self.project_host() else {
+            return Ok(None);
+        };
+        let share = host.share.as_ref().unwrap();
+        // A worker donor must own its full base before reserving anything
+        // from a different worker's unclaimed setup credit.
+        share.finish_setup()?;
+        let Some(transfer) = Transfer::reserve(&share.pool, max_bytes) else {
+            return Ok(None);
+        };
+        let request = format!("FORK {}", transfer.reservation.bytes);
+        *host.transfer.lock().unwrap() = Some(transfer);
+        let result = host.project_exchange(self, request.as_bytes(), &[]);
+        // On refusal or an early error the reader never took the charge.
+        host.transfer.lock().unwrap().take();
+        let reply = result?;
+        if reply.tag == "REFUSE" || !self.0.bridge.borrow().borrowed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(ProjectImage {
+            setup: host.setup.borrow().clone(),
+            embedded: host.embedded,
+            limits: host.limits,
+            probe: self.0.application.probe_index(),
+            extensions: self.0.environment_extensions.get(),
+            transfer: *reply.image.ok_or_else(|| error("missing BBP image"))?,
+        })))
+    }
+    pub(super) fn restore_image(&self, image: &ProjectImage) -> Result<(), EvalError> {
+        self.0.control.poll()?;
+        let host = self
+            .project_host()
+            .ok_or_else(|| error("BBP project restore requires an idle prepared worker"))?;
+        let share = host.share.as_ref().unwrap();
+        if !host.worker
+            || host.stage.get() != Stage::Fresh
+            || !Arc::ptr_eq(&share.pool, &image.transfer.reservation.pool)
+            || host.embedded != image.embedded
+            || host.limits != image.limits
+            || *host.setup.borrow() != image.setup
+            || self.0.application.probe_index() != image.probe
+            || self.0.bridge.borrow().next_token != 0
+            || image.len() == 0
+            || image.len() > MAX_PROJECT
+        {
+            return Err(error("incompatible BBP project restore boundary"));
+        }
+        host.project_exchange(self, RESTORE, &image.transfer.data)?;
+        self.0.environment_extensions.set(image.extensions);
+        self.0.reader_namespaces.borrow_mut().forget();
+        Ok(())
+    }
+
     fn callback(&self, request: &Json) -> Result<String, EvalError> {
         let tag = string(request.at(0))?;
         let index = request.at(1).id()? as usize;
         let bindings = &self.0.application;
         match tag.as_str() {
+            // This private tag is never selected by the public root service.
+            // Count on the receiving evaluator, even across nested requests.
+            "projectHit" => {
+                let (_, hits) = bindings
+                    .project_usage
+                    .get()
+                    .ok_or_else(|| error("unexpected project hit"))?;
+                hits.roots
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok("null".into())
+            }
             "string" | "unit" => {
                 let value = serve(
                     self.0.generation,
@@ -697,25 +1150,19 @@ impl HostEvaluator {
                 &options,
                 if main { &build.control } else { &build.workers },
             )?;
-            let base = if main {
-                build.memory.main_base()
-            } else {
-                build.memory.base()
-            };
-            (
-                control,
-                Some(Share {
-                    pool: build.memory.clone(),
-                    base,
-                    extra: Cell::new(0),
-                }),
-            )
+            (control, Some(Share::new(&build.memory, main)?))
         };
-        Self::open(
-            Rc::new(Bbp::start_with_share(&options, control.clone(), share)?),
-            control,
-            false,
-        )
+        let mut host = Bbp::start_with_share(&options, control.clone(), share)?;
+        host.worker = !main;
+        if build.project_images {
+            host.stage.set(Stage::Setup);
+        }
+        let host = Rc::new(host);
+        let evaluator = Self::open(host.clone(), control, false)?;
+        if build.project_images {
+            let _ = evaluator.0.application.native.set(Rc::downgrade(&host));
+        }
+        Ok(evaluator)
     }
     pub(crate) fn new_data_reader(
         options: EvaluatorOptions,
@@ -1035,5 +1482,299 @@ impl crate::evaluator::SessionEvaluator for HostEvaluator {
     }
     fn memory_usage_bytes(&self) -> i64 {
         self.memory_usage_bytes()
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+
+    #[test]
+    fn project_pool_charges_retained_bytes_once() {
+        let options = EvaluatorOptions {
+            memory_limit: 128 << 20,
+            ..Default::default()
+        };
+        let ordinary = BuildResources::new(&options, 2, true).unwrap();
+        assert_eq!(ordinary.memory.headroom(), 0);
+        assert!(Transfer::reserve(&ordinary.memory, 10).is_none());
+        let build = BuildResources::new_with_project_images(&options, 2, true).unwrap();
+        assert!(build.project_images);
+        assert!(
+            !BuildResources::new_with_project_images(&options, 2, false)
+                .unwrap()
+                .project_images
+        );
+        assert!(
+            !BuildResources::new_with_project_images(&options, 1, true)
+                .unwrap()
+                .project_images
+        );
+        assert_eq!(build.memory.base(), ordinary.memory.base());
+        assert_eq!(build.memory.headroom(), 0);
+        let options = EvaluatorOptions {
+            memory_limit: 144 << 20,
+            ..options
+        };
+        let build = BuildResources::new_with_project_images(&options, 2, true).unwrap();
+        assert!(build.project_images);
+        let pool = &build.memory;
+        assert_eq!(
+            (pool.main_base(), pool.base(), pool.headroom()),
+            (64 << 20, 64 << 20, 16 << 20)
+        );
+        let spare = pool.headroom();
+        assert!(Transfer::reserve(pool, 0).is_none());
+        let slot = Mutex::new(Transfer::reserve(pool, usize::MAX));
+        assert_eq!(pool.headroom(), 0);
+        let mut input = b"FORK 3 123\n\xff\0\nOK 4 123\nnull".as_slice();
+        let reply = read_reply(&mut input, &slot).unwrap();
+        assert_eq!(reply.tag, "FORK");
+        assert!(slot.lock().unwrap().is_none());
+        let saved = Arc::new(*reply.image.unwrap());
+        assert_eq!(saved.data, b"\xff\0\n");
+        assert_eq!(read_reply(&mut input, &slot).unwrap().text, "null");
+        let worker = saved.clone();
+        drop(saved);
+        assert_eq!(pool.headroom(), spare - 3);
+        drop(worker);
+        assert_eq!(pool.headroom(), spare);
+        pool.release_unused_worker_shares();
+        assert_eq!(pool.headroom() + pool.main_base(), options.memory_limit);
+    }
+
+    #[test]
+    fn project_128_mib_charges_setup_then_restores_the_full_worker_base() {
+        let pool = tight_pool(2);
+        let main = Share::new(&pool, true).unwrap();
+        assert!(Transfer::reserve(&pool, 0).is_none());
+        let mut image = Transfer::reserve(&pool, MAX_PROJECT).unwrap();
+        assert_eq!(image.reservation.bytes, 8 << 20);
+        assert_eq!(main.grow(65 << 20), 64 << 20);
+        assert_eq!(pool.headroom(), 0);
+        image.receive(&mut b"abc".as_slice(), 3).unwrap();
+        assert_eq!(image.reservation.bytes, 3);
+        let receiver = Share::new(&pool, false).unwrap();
+        assert_eq!(receiver.grant(), 56 << 20);
+        assert!(Share::new(&pool, false).is_err());
+        assert!(Transfer::reserve(&pool, 1).is_none());
+        assert_eq!(receiver.grow(57 << 20), 56 << 20);
+        assert!(receiver.finish_setup().is_err());
+        assert_eq!(main.grow(65 << 20), 64 << 20);
+        drop(image);
+        receiver.finish_setup().unwrap();
+        receiver.finish_setup().unwrap();
+        assert_eq!(receiver.grow(57 << 20), 64 << 20);
+        assert_eq!(receiver.grow(65 << 20), 64 << 20);
+        assert_eq!(receiver.extra.get(), 0);
+        assert!(Transfer::reserve(&pool, 1).is_none());
+        assert_eq!(pool.headroom(), 0);
+    }
+
+    fn tight_pool(isolates: usize) -> Arc<MemoryPool> {
+        let options = EvaluatorOptions {
+            memory_limit: isolates * (64 << 20),
+            ..Default::default()
+        };
+        BuildResources::new_with_project_images(&options, isolates, true)
+            .unwrap()
+            .memory
+    }
+
+    #[test]
+    fn project_readers_handoff_credit_without_waiting_for_siblings() {
+        let pool = tight_pool(4);
+        let donor = Share::new(&pool, false).unwrap();
+        donor.finish_setup().unwrap();
+        let early = Share::new(&pool, false).unwrap();
+        let late = Share::new(&pool, false).unwrap();
+        let image = Arc::new(Transfer::reserve(&pool, MAX_PROJECT).unwrap());
+        let reader = image.clone();
+        drop(image);
+        early.finish_setup().unwrap();
+        assert_eq!(early.grow(60 << 20), 64 << 20);
+        assert_eq!(donor.grow(65 << 20), 64 << 20);
+        assert_eq!(late.grant(), 56 << 20);
+        assert!(Transfer::reserve(&pool, 1).is_none());
+        // Destroying and replacing a full worker must not release the
+        // stalled reader's bytes or make them available for another image.
+        std::thread::scope(|s| {
+            s.spawn(move || drop(early)).join().unwrap();
+            let replacement = Share::new(&pool, false).unwrap();
+            replacement.finish_setup().unwrap();
+            assert!(late.finish_setup().is_err());
+            assert!(Transfer::reserve(&pool, 1).is_none());
+            drop(reader);
+            late.finish_setup().unwrap();
+            assert_eq!(late.grant(), 64 << 20);
+            assert!(Transfer::reserve(&pool, 1).is_none());
+        });
+        assert_eq!(pool.headroom(), 0);
+    }
+
+    #[test]
+    fn project_cancelled_setup_and_unstarted_pool_release_only_on_elision() {
+        let pool = tight_pool(3);
+        let donor = Share::new(&pool, false).unwrap();
+        donor.finish_setup().unwrap();
+        let receiver = Share::new(&pool, false).unwrap();
+        let slot = Mutex::new(Transfer::reserve(&pool, 8));
+        assert!(read_reply(&mut b"FORK 8 1\nshort".as_slice(), &slot).is_none());
+        drop(receiver);
+        let image = Transfer::reserve(&pool, 8).unwrap();
+        assert_eq!(donor.grow(65 << 20), 64 << 20);
+        drop(image);
+        assert_eq!(pool.headroom(), 0);
+        let replacement = Share::new(&pool, false).unwrap();
+        replacement.finish_setup().unwrap();
+        assert_eq!(replacement.grant(), 64 << 20);
+
+        // Elision can race a detached reader that already took the
+        // reservation. It cannot double-spend those bytes, even briefly.
+        let unused = tight_pool(2);
+        let reader = Transfer::reserve(&unused, MAX_PROJECT).unwrap();
+        unused.release_unused_worker_shares();
+        assert_eq!(unused.headroom(), 0);
+        assert!(Share::new(&unused, false).is_err());
+        assert!(Transfer::reserve(&unused, 1).is_none());
+        drop(reader);
+        unused.release_unused_worker_shares();
+        assert_eq!(unused.headroom(), 64 << 20);
+        assert!(Transfer::reserve(&unused, 1).is_none());
+    }
+
+    #[test]
+    fn project_read_does_not_lock_out_cancellation() {
+        struct Interrupted<'a>(&'a Mutex<Option<Transfer>>);
+        impl Read for Interrupted<'_> {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.0.try_lock().unwrap().is_none());
+                Ok(0)
+            }
+        }
+        let pool = MemoryPool::new(192 << 20, 2);
+        let spare = pool.headroom();
+        let slot = Mutex::new(Transfer::reserve(&pool, 8));
+        let input = b"FORK 8 1\n".as_slice().chain(Interrupted(&slot));
+        assert!(read_reply(&mut BufReader::new(input), &slot).is_none());
+        assert_eq!(pool.headroom(), spare);
+    }
+
+    #[test]
+    fn project_frames_reject_unexpected_oversized_and_partial_images() {
+        let pool = MemoryPool::new(192 << 20, 2);
+        let spare = pool.headroom();
+        assert!(read_reply(&mut b"FORK 1 1\nx".as_slice(), &Mutex::new(None)).is_none());
+        for frame in [
+            "FORK 0 8\n",
+            "FORK 4 8\nxxxx",
+            "FORK 3 8\nxx",
+            "FORK 1 8 extra\nx",
+            "FORK 1 8",
+            "FORK 18446744073709551616 1\n",
+        ] {
+            let slot = Mutex::new(Transfer::reserve(&pool, 3));
+            assert!(read_reply(&mut frame.as_bytes(), &slot).is_none());
+            drop(slot);
+            assert_eq!(pool.headroom(), spare);
+        }
+    }
+
+    #[test]
+    fn project_restores_compiler_roots_with_private_services() {
+        let options = EvaluatorOptions {
+            memory_limit: 256 << 20,
+            ..Default::default()
+        };
+        let build = BuildResources::new_with_project_images(&options, 3, true).unwrap();
+        let prepare = |answer: &'static str| {
+            let engine =
+                Rc::new(HostEvaluator::new_for_build(options.clone(), &build, false).unwrap());
+            let weak = Rc::downgrade(&engine);
+            engine
+                .install_string_service(
+                    "__lightBuildService",
+                    Rc::new(move |_| {
+                        // Reentrant capture must not send FORK into a suspended callback.
+                        assert!(
+                            weak.upgrade()
+                                .unwrap()
+                                .capture_project(MAX_PROJECT)
+                                .unwrap()
+                                .is_none()
+                        );
+                        answer.to_owned()
+                    }),
+                )
+                .unwrap();
+            engine.install_registry().unwrap();
+            engine.project_prepared();
+            engine
+        };
+        let donor = prepare("donor");
+        let root = donor.evaluate_js(
+            r#"__lightDefineCompilerRoot("demo/helper", () => { const n = 41; return () => n + 1; }, false)"#
+        ).unwrap();
+        assert!(donor.capture_project(MAX_PROJECT).unwrap().is_none());
+        donor.release(root).unwrap();
+        let spare = build.memory.headroom();
+        assert!(donor.capture_project(1).unwrap().is_none());
+        assert_eq!(build.memory.headroom(), spare);
+        let mut image = donor
+            .capture_project(MAX_PROJECT)
+            .unwrap()
+            .expect("quiescent worker image");
+        assert_eq!(build.memory.headroom(), spare - image.len());
+        {
+            // The same string service installed after the registry does
+            // not provide the same binding during its initialization.
+            let other = HostEvaluator::new_for_build(options.clone(), &build, false).unwrap();
+            other.install_registry().unwrap();
+            other
+                .install_string_service("__lightBuildService", Rc::new(|_| String::new()))
+                .unwrap();
+            other.project_prepared();
+            assert!(other.restore_project(&image).is_err());
+            other.control().poll().unwrap();
+        }
+        {
+            let other = prepare("other");
+            other
+                .service("registerReaderRows", r#"[[["small",[],[]]]]"#)
+                .unwrap();
+            assert!(other.capture_project(MAX_PROJECT).unwrap().is_none());
+            assert!(other.restore_project(&image).is_err());
+            other.control().poll().unwrap();
+        }
+        let worker = prepare("worker");
+        assert_ne!(donor.heap(), worker.heap());
+        let metadata = Arc::get_mut(&mut image).unwrap();
+        metadata.embedded = !metadata.embedded;
+        assert!(worker.restore_project(metadata).is_err());
+        metadata.embedded = !metadata.embedded;
+        metadata.limits.1 ^= 1;
+        assert!(worker.restore_project(metadata).is_err());
+        metadata.limits.1 ^= 1;
+        worker.restore_project(&image).unwrap();
+        assert!(worker.restore_project(&image).is_err());
+        drop(image);
+        assert_eq!(build.memory.headroom(), spare);
+        let value = worker
+            .evaluate_js(r#"__lightCompilerRoots["demo/helper"]() + __lightBuildService("x")"#)
+            .unwrap();
+        assert_eq!(worker.string(value).unwrap(), "42worker");
+        worker.release(value).unwrap();
+        let changed = worker
+            .evaluate_js(r#"__lightDefineCompilerRoot("demo/helper", () => () => 9, false)"#)
+            .unwrap();
+        worker.release(changed).unwrap();
+        let original = donor
+            .evaluate_js(r#"__lightCompilerRoots["demo/helper"]() + __lightBuildService("x")"#)
+            .unwrap();
+        assert_eq!(donor.string(original).unwrap(), "42donor");
+        donor.release(original).unwrap();
+        assert!(donor.capture_project(MAX_PROJECT).unwrap().is_none());
+        donor.control().cancel();
+        assert!(donor.capture_project(MAX_PROJECT).is_err());
     }
 }

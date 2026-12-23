@@ -3935,6 +3935,14 @@ fn analyze_entry_with_loader(
     if can_pool_engines && let Some(session) = macros.session_handle() {
         // An engine can start before the first miss decides whether to start
         // the pool, so its memory budget must already include worker shares.
+        #[cfg(light_bbp)]
+        if !fresh_isolates
+            && std::env::var_os("LIGHT_CLJS_FRESH_UNIT_ISOLATES").is_none()
+            && !session.shared().form_graphs()
+            && std::env::var("LIGHT_CLJS_BBP_PROJECT_FORK").as_deref() == Ok("1")
+        {
+            session.shared().plan_project_image(isolates, macros);
+        }
         session.plan_engine_pool(isolates);
     }
     let mut initial_environment = (analysis.unit_slots.get() > 1).then(|| macros.environment());

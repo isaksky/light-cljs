@@ -24,6 +24,9 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
 };
 
+#[cfg(light_bbp)]
+mod project_image;
+
 pub(crate) struct DefinitionSnapshot {
     pub namespace: String,
     pub aliases: Vec<(String, String)>,
@@ -909,6 +912,8 @@ struct AnalysisThread {
 #[derive(Default)]
 pub(crate) struct SharedCatalog {
     #[cfg(light_bbp)]
+    project: std::sync::OnceLock<project_image::Fork>,
+    #[cfg(light_bbp)]
     goose: std::sync::OnceLock<
         Result<Arc<crate::goose_evaluator::GooseSession>, crate::evaluator::EvalError>,
     >,
@@ -1072,7 +1077,20 @@ impl SharedCatalog {
         let forms = self.form_graphs();
         #[cfg(not(light_bbp))]
         let forms = false;
-        Arc::new(crate::emitter::DeferredUnit::prepare_for(program, forms))
+        let prepared = crate::emitter::DeferredUnit::prepare_for(program, forms);
+        #[cfg(light_bbp)]
+        let prepared = if self
+            .project
+            .get()
+            .is_some_and(project_image::Fork::gathering)
+        {
+            let mut prepared = prepared;
+            prepared.check_project_function(program);
+            prepared
+        } else {
+            prepared
+        };
+        Arc::new(prepared)
     }
     #[cfg(light_bbp)]
     pub(crate) fn set_goose_workers(&self, workers: usize) {
@@ -1219,8 +1237,14 @@ impl SharedCatalog {
         let resources = match self.resources() {
             Some(resources) => resources,
             None => {
-                let resources =
-                    crate::evaluator::BuildResources::new(options, isolates, reserve_workers)?;
+                let new_resources = crate::evaluator::BuildResources::new;
+                #[cfg(light_bbp)]
+                let new_resources = if self.project.get().is_some() {
+                    crate::evaluator::BuildResources::new_with_project_images
+                } else {
+                    new_resources
+                };
+                let resources = new_resources(options, isolates, reserve_workers)?;
                 self.resources.get_or_init(|| resources)
             }
         };
@@ -3877,8 +3901,35 @@ impl CompilationSession {
         Rc::new(Self::default())
     }
     pub fn attach(self: &Rc<Self>, bootstrap: &Bootstrap, host: &MacroHost) -> Result<(), String> {
+        self.attach_engine(bootstrap, host, false).map(drop)
+    }
+
+    /// A speculative eval can terminate BBP even for an unused function.
+    /// Drop that engine before allocating a replacement against the same
+    /// budget. No session queues have been taken and no user code has run.
+    pub(crate) fn attach_fresh(
+        self: &Rc<Self>,
+        bootstrap: Bootstrap,
+        host: &MacroHost,
+    ) -> Result<Bootstrap, String> {
+        if self.attach_engine(&bootstrap, host, true)? {
+            return Ok(bootstrap);
+        }
+        drop(bootstrap);
+        let cold = crate::compiler_bootstrap::build(host, true)?;
+        self.attach(&cold, host)?;
+        Ok(cold)
+    }
+
+    /// False requests one cold start, only for a fresh speculative donor.
+    pub(crate) fn attach_engine(
+        self: &Rc<Self>,
+        bootstrap: &Bootstrap,
+        host: &MacroHost,
+        _fresh: bool,
+    ) -> Result<bool, String> {
         if self.engine.borrow().bootstrap.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         let evaluator = &bootstrap.evaluator;
         let view: std::rc::Weak<dyn CatalogView> = Rc::downgrade(self) as std::rc::Weak<Self>;
@@ -3886,7 +3937,21 @@ impl CompilationSession {
         #[cfg(light_bbp)]
         if evaluator.goose().is_some() {
             self.engine.borrow_mut().bootstrap = Some(bootstrap.clone());
-            return Ok(());
+            return Ok(true);
+        }
+        // Only a coordinator constructed here for its first dispatch can donate.
+        // An attached bootstrap may already hold project state or user effects.
+        #[cfg(light_bbp)]
+        if _fresh
+            && host.engine.catalog.is_none()
+            && self.local_overlay.borrow().is_none()
+            && let Some(fork) = self.shared.project.get()
+            && matches!(
+                fork.prepare(&self.shared, host, evaluator.as_ref(), None)?,
+                project_image::Preparation::Discard
+            )
+        {
+            return Ok(false);
         }
         // What installed namespaces reserved before the session started, and
         // the log capture reads.
@@ -3904,7 +3969,7 @@ impl CompilationSession {
             Self::take_namespaces_from(evaluator.as_ref(), false)?;
         }
         self.engine.borrow_mut().bootstrap = Some(bootstrap.clone());
-        self.sync_catalog(None)
+        self.sync_catalog(None).map(|()| true)
     }
     pub fn compilation_uses(&self) -> Vec<crate::analyzer::CompilationUse> {
         self.shared
@@ -4534,6 +4599,10 @@ impl CompilationSession {
         if !self.engine_pool_elided.replace(true)
             && let Some(resources) = self.shared.resources()
         {
+            #[cfg(light_bbp)]
+            if let Some(fork) = self.shared.project.get() {
+                fork.finish();
+            }
             resources.memory.release_unused_worker_shares();
         }
     }
@@ -4681,7 +4750,11 @@ impl CompilationSession {
         // An engine that failed to attach is not the session's: the
         // expansion that needs one starts it again, and fails as it would
         // have without this start.
-        let attached = self.attach(&bootstrap, host);
+        let attached = if host.engine.bootstrap.is_none() {
+            self.attach_fresh(bootstrap, host).map(drop)
+        } else {
+            self.attach(&bootstrap, host)
+        };
         if attached.is_err() {
             self.engine.borrow_mut().bootstrap = None;
         }
@@ -4714,8 +4787,7 @@ impl CompilationSession {
         {
             std::thread::sleep(delay);
         }
-        session.attach(&bootstrap, &host)?;
-        Ok(Some(bootstrap))
+        session.attach_fresh(bootstrap, &host).map(Some)
     }
     /// The build failed with an error the coordinator has chosen: what
     /// the pool has not started is not needed, and what its workers run is
@@ -5880,6 +5952,8 @@ impl CatalogView for CompilationSession {
 /// the roots it evaluates are its own engine's. Made, used and dropped on
 /// the worker's thread.
 pub(crate) struct WorkerView {
+    #[cfg(light_bbp)]
+    restored_project: Cell<bool>,
     shared: Arc<SharedCatalog>,
     thread: usize,
     /// The worker's host ([`MacroHost::bind`]), whose binding each unit's
@@ -5929,6 +6003,8 @@ impl WorkerView {
         let view = Rc::new_cyclic(|view| {
             host.engine.worker = Some(view.clone());
             Self {
+                #[cfg(light_bbp)]
+                restored_project: Cell::new(false),
                 shared,
                 thread,
                 host,
@@ -6582,7 +6658,12 @@ impl UnitPool {
         self.inbox.lock().closed = true;
         self.inbox.ready.notify_all();
         let thread = self.thread.take()?;
-        match thread.join() {
+        let result = thread.join();
+        #[cfg(light_bbp)]
+        if let Some(fork) = self.shared.project.get() {
+            fork.finish();
+        }
+        match result {
             Ok(Ok(())) => None,
             Ok(Err(message)) => Some(message),
             Err(_) => Some("the compiler's unit pool panicked".into()),
@@ -6604,6 +6685,7 @@ fn worker_view(
     shared: &Arc<SharedCatalog>,
     engines: PoolEngines,
     environment: &MacroEnvironment,
+    _slot: usize,
 ) -> Result<Rc<WorkerView>, String> {
     let started = std::time::Instant::now();
     let engine: Option<Rc<dyn crate::compiler_evaluator::CompilerEvaluator>> = match engines {
@@ -6639,6 +6721,27 @@ fn worker_view(
         MacroHost::bind(environment.clone(), engine)?,
     )?;
     view.forwards.set(true);
+    #[cfg(light_bbp)]
+    if let Some(fork) = shared.project.get()
+        && let Some(bootstrap) = &view.host.engine.bootstrap
+    {
+        let evaluator = bootstrap.evaluator.as_ref();
+        if engines == PoolEngines::Persistent {
+            match fork.prepare(shared, &view.host, evaluator, Some(_slot))? {
+                project_image::Preparation::Discard => {
+                    // This slot was counted and publication is now closed. The
+                    // replacement cannot donate or wait for another image.
+                    drop(view);
+                    return worker_view(shared, engines, environment, _slot);
+                }
+                project_image::Preparation::Restored => view.restored_project.set(true),
+                project_image::Preparation::Cold => {}
+            }
+        }
+        // prepare has dropped this receiver's Arc on every success path.
+        // Another reader or an unstarted slot can still back the image.
+        evaluator.project_ready().map_err(|e| e.to_string())?;
+    }
     if engine_view {
         let counters = &shared.counters;
         counters
@@ -6702,7 +6805,7 @@ fn execute_pool_job(
             };
             let view = match kept {
                 Some(view) => view,
-                None => match worker_view(shared, engines, environment) {
+                None => match worker_view(shared, engines, environment, worker.slot()) {
                     Ok(view) => view,
                     Err(_) => {
                         run(None);
@@ -6755,7 +6858,7 @@ fn execute_pool_job(
     // an idle one, or makes way for a view that boots one.
     let view = match kept {
         Some(view) => view,
-        None => match worker_view(shared, engines, environment) {
+        None => match worker_view(shared, engines, environment, worker.slot()) {
             Ok(view) => view,
             Err(error) => {
                 shared.fail_unstarted(id, error);
@@ -7535,7 +7638,9 @@ mod worker_tests {
 
     /// A coordinator's session whose catalog holds the units `source`
     /// registers, unanalyzed, by name, and the environment a worker binds.
-    fn registered(source: &str) -> (CompilationSession, HashMap<String, usize>, MacroEnvironment) {
+    pub(super) fn registered(
+        source: &str,
+    ) -> (CompilationSession, HashMap<String, usize>, MacroEnvironment) {
         registered_with_host(source, MacroHost::new())
     }
     fn registered_with_host(

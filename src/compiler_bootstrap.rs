@@ -1174,17 +1174,29 @@ impl MacroHost {
             &name,
             crate::macro_host::SourceBindingKind::Macro,
         )?;
+        let mut attached = false;
         if self.engine.bootstrap.is_none() {
             self.engine.bootstrap = self
                 .session_handle()
                 .and_then(|session| session.bootstrap());
             if self.engine.bootstrap.is_none() {
-                self.engine.bootstrap = Some(build(self, true)?);
+                let bootstrap = build(self, true)?;
+                self.engine.bootstrap = Some(
+                    if cfg!(light_bbp)
+                        && engine.is_none()
+                        && let Some(session) = self.session_handle()
+                    {
+                        attached = true;
+                        session.attach_fresh(bootstrap, self)?
+                    } else {
+                        bootstrap
+                    },
+                );
             }
         }
         let bootstrap = self.engine.bootstrap.as_ref().unwrap().clone();
         bootstrap.release_dropped();
-        if let Some(session) = self.session_handle() {
+        if !attached && let Some(session) = self.session_handle() {
             session.attach(&bootstrap, self)?;
         }
         let mut frame = self.macro_analysis_frame();
@@ -1207,9 +1219,16 @@ impl MacroHost {
                     .map(|c| (**c).clone()),
             );
         }
+        #[cfg(light_bbp)]
+        let identity = CodeIdentity::next();
+        #[cfg(light_bbp)]
+        if let Some(session) = self.session_handle() {
+            session.project_macro(self, engine, &program, identity.0, &unit, false)?;
+        }
         let tables = crate::reader_registration::ReaderTables::take(&mut program);
         self.engine.on_engine_entry(engine);
         crate::reader_registration::register(engine, &tables).map_err(|e| e.to_string())?;
+        #[cfg(not(light_bbp))]
         let identity = CodeIdentity::next();
         let function = engine
             .source_macro_function(
@@ -1218,6 +1237,10 @@ impl MacroHost {
             )
             .map_err(|e| e.to_string())?;
         let function = std::sync::Arc::new(bootstrap.own(engine, function));
+        #[cfg(light_bbp)]
+        if let Some(session) = self.session_handle() {
+            session.project_macro(self, engine, &program, identity.0, &unit, true)?;
+        }
         let code = std::sync::Arc::new(MacroCode {
             tables,
             unit,
