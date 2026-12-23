@@ -77,7 +77,8 @@ fn terse_release_bytes_and_maps_are_independent_of_jobs() {
         write!(roots, " f{i}").unwrap();
     }
     source.push_str(&roots);
-    source.push_str(r#" (js* "globalThis.probe$LKEY") "🦊" "after-fox")"#);
+    // A normal string literal would escape the fox as two ASCII surrogate escapes.
+    source.push_str(r#" (js* "globalThis.probe$LKEY") (js* "'🦊'") "after-fox")"#);
     let mut options = ApplicationOptions::new(OptimizationLevel::Advanced);
     options.runtime_key = Some("across-jobs".into());
     let prepared = prepare_application(&program(&source), options);
@@ -101,11 +102,16 @@ fn terse_release_bytes_and_maps_are_independent_of_jobs() {
         let needle = r#""after-fox""#;
         let before = &code[..code.find(needle).unwrap()];
         let line = before.bytes().filter(|&b| b == b'\n').count() as u32;
-        let col = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
-        assert_eq!(
-            map.original(line, col),
-            Some((0, source.find(needle).unwrap()))
+        let prefix = before.rsplit('\n').next().unwrap();
+        assert!(
+            prefix.contains('🦊'),
+            "expected a literal fox before {needle}"
         );
+        let col = prefix.encode_utf16().count() as u32;
+        let origin = Some((0, source.find(needle).unwrap()));
+        // original() also accepts a preceding segment. Pin the transition.
+        assert_ne!(map.original(line, col - 1), origin);
+        assert_eq!(map.original(line, col), origin);
     }
     for n in [2, 4, 8] {
         let slots = Slots::new(n).unwrap();

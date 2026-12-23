@@ -1564,6 +1564,14 @@ mod tests {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn line_col(text: &str, byte: usize) -> (u32, u32) {
+        let prefix = &text[..byte];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+        let tail = prefix.rsplit('\n').next().unwrap_or(prefix);
+        let col = tail.encode_utf16().count() as u32;
+        (line, col)
+    }
+
     #[test]
     fn sliced_maps_name_hoisted_methods_from_their_original_slice() {
         // The first name in the constants header would otherwise be the
@@ -1578,7 +1586,7 @@ mod tests {
         );
         for module in [false, true] {
             for slots in [Slots::ONE, Slots::new(4).unwrap()] {
-                let (_, runtime, mapping) = emit_application_parallel(
+                let (code, runtime, mapping) = emit_application_parallel(
                     prepared.program(),
                     prepared.application_for_test(),
                     module,
@@ -1592,8 +1600,28 @@ mod tests {
                     url: "test.cljs",
                     text: source,
                 };
-                let json = mapping.unwrap().to_json(None, &[file], false);
-                assert!(json.contains(r#""hoistedChoice""#), "{json}");
+                let EmittedCode::Single(js) = code else {
+                    panic!("mapped output must be joined")
+                };
+                // Both arities start at the same source fn, but each needs
+                // its own named segment precisely at its function keyword.
+                let (line, col) = line_col(source, source.find("(fn ").unwrap());
+                let origin = Some((0, line as usize, col as usize));
+                let expected = js
+                    .match_indices("function(")
+                    .map(|(at, _)| {
+                        let (line, col) = line_col(&js, at);
+                        (line, col, origin)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(expected.len(), 2, "{js}");
+                assert_eq!(
+                    mapping
+                        .unwrap()
+                        .decoded_positions_for_name(&[file], "hoistedChoice"),
+                    expected,
+                    "module={module}: {js}"
+                );
             }
         }
     }
@@ -1689,14 +1717,6 @@ mod tests {
                    (array (name k1) (name k2) v1 v2 from-let)"#,
             ),
         ];
-
-        let line_col = |text: &str, byte: usize| -> (u32, u32) {
-            let prefix = &text[..byte];
-            let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
-            let tail = prefix.rsplit('\n').next().unwrap_or(prefix);
-            let col = tail.encode_utf16().count() as u32;
-            (line, col)
-        };
 
         for &(label, source) in cases {
             let program = crate::analyze(source, &crate::parse(source).unwrap()).unwrap();
