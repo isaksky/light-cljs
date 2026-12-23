@@ -146,10 +146,83 @@ fn install_table(h: source::Heap&) -> source::Value {
     return table;
 }
 
+fn predicate_miss(h: source::Heap&, cache: jit::Cache&, run: source::Value, args: const source::Value[:], method: bool, prefix: i64, pc: i64, expected: CallMeter) {
+    var portable = source::Portable {}; let frames = h.limits.frames;
+    // With insufficient frame headroom the same installed closure
+    // must enter its body, even on the final instruction of a slice.
+    h.limits.frames = 16;
+    let miss = call_meter(h, portable, run, args, 256);
+    assert(miss.steps == expected.steps + 4 && miss.work == expected.work + 7);
+    var fallback = source::Job { heap: h, inline_calls: true }; var cold = source::LoopCache {};
+    assert(source::start(fallback, run, args)); h.work = 0;
+    assert(source::execute(fallback, prefix + 1, cold, cache) == prefix + 1);
+    assert(fallback.frames.len == 2 && fallback.frames[0].pc == pc + 1);
+    let frame = fallback.frames[1]; let body = h.code.functions[frame.function];
+    assert(frame.callee == args[0] && frame.pc == body.start && frame.argument_count == 2);
+    assert(frame.receiver == (if method { source::number(42) } else { source::js_undefined() }));
+    let first = frame.local_base + body.locals;
+    assert(fallback.locals[first].is_null() && fallback.locals[first + 1] == source::number(6));
+    assert(source::execute(fallback, 256, cold, cache) + prefix + 1 == miss.used);
+    assert(fallback.status == tiny::Status.Complete && fallback.result.is_undefined());
+    assert(fallback.steps == miss.steps && h.work == miss.work && source::retire(fallback));
+    h.limits.frames = frames;
+}
+
+fn method_limits(h: source::Heap&, cache: jit::Cache&, run: source::Value, args: const source::Value[:], start: i64) {
+    var portable = source::Portable {};
+    // Load, Dup, GetNamed and the four-unit lazy name probe.
+    // With a field cache Dup can fuse the same read.
+    for cached in [false, true] {
+        if cached { h.field_cache.resize(source::field_sites, source::FieldSite {}); }
+        let edge = call_meter(h, portable, run, args, 256, 7);
+        assert(edge.fault == source::Fault.WorkLimit && edge.steps == 3);
+        assert(edge.work == 7 && edge.used == 4 && edge.pc == start + 3);
+        assert(call_meter(h, cache, run, args, 256, 7) == edge);
+        // One unit short, the probe fails at GetNamed without debiting four.
+        let short = call_meter(h, portable, run, args, 256, 6);
+        assert(short.fault == source::Fault.WorkLimit && short.steps == 3);
+        assert(short.work == 3 && short.used == 3 && short.pc == start + 2);
+        assert(call_meter(h, cache, run, args, 256, 6) == short);
+    }
+    // A simultaneous slice cut wins over the next instruction fault.
+    var job = source::Job { heap: h, inline_calls: true }; var loops = source::LoopCache {};
+    h.work = 0; assert(source::start(job, run, args));
+    h.work = h.limits.work - 7;
+    assert(source::run_application(job, 3, loops, cache) == tiny::Outcome.Yielded);
+    assert(job.steps == 3 && h.work == h.limits.work && job.frames[0].pc == start + 3);
+    assert(source::run_application(job, 1, loops, cache) == tiny::Outcome.Failed);
+    assert(job.fault == source::Fault.WorkLimit && job.fault_pc == start + 3 && job.steps == 3);
+    assert(source::retire(job));
+    h.field_cache.clear();
+}
+
+// Both backends share numeric recording. Finite limits disable call loops.
+fn numeric_predicate(h: source::Heap&, repeat: source::Value, f: source::Value, trace: bool) {
+    let full = h.limits;
+    var portable = source::Portable {};
+    var steps: i64 = 0; var work: i64 = 0;
+    for unlimited in [false, true] {
+        h.limits = if unlimited { full } else { source::Limits {} };
+        var job = source::Job { heap: h, inline_calls: true }; var loops = source::LoopCache {};
+        assert(source::start(job, repeat, [f])); h.work = 0;
+        assert(source::run_application(job, 4096, loops, portable) == tiny::Outcome.Complete);
+        assert(job.result == source::number(12));
+        var recorded = false;
+        for header in loops.entries { if header >= 0 { recorded = true; } }
+        assert(recorded == (unlimited && trace));
+        if unlimited { assert(job.steps == steps && h.work == work); }
+        else { steps = job.steps; work = h.work; }
+        assert(source::retire(job));
+    }
+}
+
 fn installed_calls(method: bool) {
     let call = if method { "f.call(42,null,g(1)+2+3)" } else { "f(null,g(1)+2+3)" };
+    // Exactly nine actuals after forwarding can still take the intrinsic.
+    let probe = if method { "f.call(42,null,1,2,3,4,5,6,7,8)" } else { "f(null)" };
     let script = str("({run:(f,g)=>", call, ",outer:(run,f,g)=>run(f,g),id:x=>x,cellOf:v=>void v,",
-        "repeat:f=>{let i=0;while(i<12){f(null);i++}return i}})");
+        "repeat:f=>{let i=0;while(i<12){", probe, ";i++}return i},",
+        "wide:f=>{let i=0;while(i<12){f.call(42,null,1,2,3,4,5,6,7,8,9);i++}return i}})");
     var tree = js::Tree { inherited_strict: true }; var data: u8[>..] = [];
     var code = source::Code {};
     assert(js::compile(tree, script, data) && source::load_bytes(code, data));
@@ -199,49 +272,9 @@ fn installed_calls(method: bool) {
                 let cut = call_meter(h, portable, run, args, prefix + 1);
                 assert(cut.fault == source::Fault.Cancelled && cut.function == fid && cut.pc == pc + 1);
                 assert(call_meter(h, cache, run, args, prefix + 1) == cut);
-                // With insufficient frame headroom the same installed closure
-                // must enter its body, even on the final instruction of a slice.
-                h.limits.frames = 16;
-                let miss = call_meter(h, portable, run, args, 256);
-                assert(miss.steps == expected.steps + 4 && miss.work == expected.work + 7);
-                var fallback = source::Job { heap: h, inline_calls: true }; var cold = source::LoopCache {};
-                assert(source::start(fallback, run, args)); h.work = 0;
-                assert(source::execute(fallback, prefix + 1, cold, cache) == prefix + 1);
-                assert(fallback.frames.len == 2 && fallback.frames[0].pc == pc + 1);
-                let frame = fallback.frames[1]; let body = code.functions[frame.function];
-                assert(frame.callee == f && frame.pc == body.start && frame.argument_count == 2);
-                assert(frame.receiver == (if method { source::number(42) } else { source::js_undefined() }));
-                let first = frame.local_base + body.locals;
-                assert(fallback.locals[first].is_null() && fallback.locals[first + 1] == source::number(6));
-                assert(source::execute(fallback, 256, cold, cache) + prefix + 1 == miss.used);
-                assert(fallback.status == tiny::Status.Complete && fallback.result.is_undefined());
-                assert(fallback.steps == miss.steps && h.work == miss.work && source::retire(fallback));
-                h.limits = full;
+                predicate_miss(h, cache, run, args, method, prefix, pc, expected);
                 if method {
-                    // Load, Dup, GetNamed and the four-unit lazy name probe.
-                    // With a field cache Dup can fuse the same read.
-                    for cached in [false, true] {
-                        if cached { h.field_cache.resize(source::field_sites, source::FieldSite {}); }
-                        let edge = call_meter(h, portable, run, args, 256, 7);
-                        assert(edge.fault == source::Fault.WorkLimit && edge.steps == 3);
-                        assert(edge.work == 7 && edge.used == 4 && edge.pc == row.start + 3);
-                        assert(call_meter(h, cache, run, args, 256, 7) == edge);
-                        // One unit short, the probe fails at GetNamed without debiting four.
-                        let short = call_meter(h, portable, run, args, 256, 6);
-                        assert(short.fault == source::Fault.WorkLimit && short.steps == 3);
-                        assert(short.work == 3 && short.used == 3 && short.pc == row.start + 2);
-                        assert(call_meter(h, cache, run, args, 256, 6) == short);
-                    }
-                    // A simultaneous slice cut wins over the next instruction fault.
-                    var job = source::Job { heap: h, inline_calls: true }; var loops = source::LoopCache {};
-                    h.work = 0; assert(source::start(job, run, args));
-                    h.work = full.work - 7;
-                    assert(source::run_application(job, 3, loops, cache) == tiny::Outcome.Yielded);
-                    assert(job.steps == 3 && h.work == full.work && job.frames[0].pc == row.start + 3);
-                    assert(source::run_application(job, 1, loops, cache) == tiny::Outcome.Failed);
-                    assert(job.fault == source::Fault.WorkLimit && job.fault_pc == row.start + 3 && job.steps == 3);
-                    assert(source::retire(job));
-                    h.field_cache.clear();
+                    method_limits(h, cache, run, args, row.start);
                 } else {
                     // Work fits the prefix exactly. Dispatch must stop before Call.
                     let low = call_meter(h, portable, run, args, 256, prefix + 2);
@@ -253,21 +286,9 @@ fn installed_calls(method: bool) {
             }
         }
     }
-    if method { return; }
-    // Both backends share numeric recording. Finite limits disable call loops.
     h.work = 0;
-    let repeat = source::binding(h, table, "repeat");
-    var steps: i64 = 0; var work: i64 = 0;
-    for unlimited in [false, true] {
-        h.limits = if unlimited { full } else { source::Limits {} };
-        var job = source::Job { heap: h, inline_calls: true }; var loops = source::LoopCache {};
-        assert(source::start(job, repeat, [f])); h.work = 0;
-        assert(source::run_application(job, 4096, loops, portable) == tiny::Outcome.Complete);
-        assert(job.result == source::number(12));
-        if unlimited { assert(job.steps == steps && h.work == work); }
-        else { steps = job.steps; work = h.work; }
-        assert(source::retire(job));
-    }
+    numeric_predicate(h, source::binding(h, table, "repeat"), f, false);
+    if method { numeric_predicate(h, source::binding(h, table, "wide"), f, true); }
 }
 
 fn main() {
