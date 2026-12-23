@@ -1,0 +1,10 @@
+#?(:lcljs
+   (defn- literal-value [x]
+     ;; Only the all-literal strategy uses this. Never evaluate arbitrary forms.
+     (cond
+       (vector? x) (mapv literal-value x)
+       (map? x) (into {} (map (fn [[k v]] [(literal-value k) (literal-value v)]) x))
+       (set? x) (into #{} (map literal-value x))
+       (and (seq? x) (= 'quote (first x)) (= 2 (count x))) (second x)
+       (or (and (seq? x) (seq x)) (symbol? x)) (throw (ex-info "Expected literal HTML data" {:form x}))
+       :else x)))

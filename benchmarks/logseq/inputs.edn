@@ -1,0 +1,298 @@
+;; Browser source inputs. License evidence comes from POMs or the named archive files.
+{:logseq
+ {:version "fa4ec18f5647fafaa75709f6d9c6fc12eb1d5988"
+  :url "https://codeload.github.com/logseq/logseq/tar.gz/fa4ec18f5647fafaa75709f6d9c6fc12eb1d5988"
+  :sha256 "b4fde2082ebac6645373bf5a786bcd4d9538f60ebcaf809419fc9f1891fb97c0"
+  :hook-sha256 "1bfb181ae31be5dc9600fbc61635755f6621bdf5bc55a88379c36dc2f9579be0"
+  :licenses [["AGPL-3.0" "LICENSE.md"]]}
+ :original-sha256 "4b2dfccbc313c81c3566871fae57ca246e95ac01c88544236e67c4599855cca2"
+ :manifest-sha256 "6996dc9bd58fd351b5d56eee9ac1fdf2c8d33cdcde916fd867e75ecab6d94ab4"
+ ;; Exclude build and JVM dependencies. Only reitit-frontend and reitit-core
+ ;; supply sources from metosin/reitit 0.10.1. Root pins win conflicts.
+ :excluded
+ [adzerk/boot-test
+  borkdude/graal.locking
+  clojure-future-spec/clojure-future-spec
+  com.cognitect/transit-clj
+  commons-codec/commons-codec
+  crisptrutski/boot-cljs-test
+  org.babashka/sci.impl.types
+  org.clojure/clojure
+  org.clojure/clojurescript
+  org.clojure/tools.analyzer.jvm
+  org.clojure/tools.logging
+  org.clojure/tools.namespace
+  org.jsoup/jsoup
+  thheller/shadow-cljs]
+ :edge-exclusions
+ [["deps.edn" metosin/reitit-frontend [metosin/malli]]
+  ["deps/db-sync/deps.edn" datascript-transit/datascript-transit [datascript/datascript]]
+  ["deps/db-sync/deps.edn" metosin/reitit [metosin/malli]]
+  ["deps/db/deps.edn" datascript-transit/datascript-transit [datascript/datascript]]
+  [tick/tick com.widdindustries/time-literals [com.widdindustries/cljs.java-time]]]
+ :resolutions {org.clojure/tools.reader "1.5.2"}
+ :libraries
+ {borkdude/dynaload
+  {:version "0.3.5"
+   :url "https://repo.clojars.org/borkdude/dynaload/0.3.5/dynaload-0.3.5.jar"
+   :sha256 "0887c0cdb9afcecd7c496ea258a32e43aa72e766f3f0632e1bd0f5245ca8c24c"
+   :licenses [["Eclipse Public License 1.0" "http://opensource.org/licenses/eclipse-1.0.php"]]}
+  borkdude/edamame
+  {:version "1.5.37"
+   :url "https://repo.clojars.org/borkdude/edamame/1.5.37/edamame-1.5.37.jar"
+   :sha256 "4ee6060d5252d0b94a70839dbd0cbaf7d7cc4e81d9c277d2b3552f280b97c5a8"
+   :licenses [["Eclipse Public License 1.0" "http://opensource.org/licenses/eclipse-1.0.php"]]}
+  borkdude/rewrite-edn
+  {:version "0.5.9"
+   :url "https://repo.clojars.org/borkdude/rewrite-edn/0.5.9/rewrite-edn-0.5.9.jar"
+   :sha256 "629f515a4bb77296fe0eafc0de77cda1206c705cea7a0eb6cca50e8a1d9308bc"
+   :licenses [["Eclipse Public License 1.0" "http://opensource.org/licenses/eclipse-1.0.php"]]}
+  camel-snake-kebab/camel-snake-kebab
+  {:version "0.4.3"
+   :url "https://repo.clojars.org/camel-snake-kebab/camel-snake-kebab/0.4.3/camel-snake-kebab-0.4.3.jar"
+   :sha256 "8191f335776310d7857a40ad33254be66adb363806b18136d8843196923ac2c8"
+   :licenses [["Eclipse Public License 1.0" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  cljs-bean/cljs-bean
+  {:version "1.9.0"
+   :url "https://repo.clojars.org/cljs-bean/cljs-bean/1.9.0/cljs-bean-1.9.0.jar"
+   :sha256 "f809c669c4ebc87a1ac61b87df2712ae7372cefb33fa1b3cb922f58117dd2b89"
+   :licenses [["Eclipse Public License 1.0 (EPL-1.0)" "https://opensource.org/licenses/EPL-1.0"]]}
+  cljs-drag-n-drop/cljs-drag-n-drop
+  {:version "0.1.0"
+   :url "https://repo.clojars.org/cljs-drag-n-drop/cljs-drag-n-drop/0.1.0/cljs-drag-n-drop-0.1.0.jar"
+   :sha256 "d8983e4c605f6172c1c6619136a296bade77a34e005868f03f90ca382c4b585e"
+   :licenses [["Eclipse" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  cljs-http/cljs-http
+  {:version "0.1.49"
+   :url "https://repo.clojars.org/cljs-http/cljs-http/0.1.49/cljs-http-0.1.49.jar"
+   :sha256 "19f1e4dc0b2b865ec89f16ab1224c33c5b3fe10cc7a3267dff27a1849ce75017"
+   :licenses [["Eclipse Public License" "https://www.eclipse.org/legal/epl-v10.html"]]}
+  com.andrewmcveigh/cljs-time
+  {:version "5704fbf48d3478eedcf24d458c8964b3c2fd59a9"
+   :prefixes ["cljs-time-5704fbf48d3478eedcf24d458c8964b3c2fd59a9/src/"]
+   :url "https://codeload.github.com/logseq/cljs-time/zip/5704fbf48d3478eedcf24d458c8964b3c2fd59a9"
+   :sha256 "ba843610315687919570759e68f3ffee22b1085c59ef99fc4d2b145e79806fdf"
+   :licenses [["Eclipse Public License (unspecified version)" "README.md"]]}
+  com.cognitect/transit-cljs
+  {:version "0.8.280"
+   :url "https://repo.maven.apache.org/maven2/com/cognitect/transit-cljs/0.8.280/transit-cljs-0.8.280.jar"
+   :sha256 "157ad4c30e416214c29997baf26ded277d05c4b43219677d2b1003c801681c1a"
+   :licenses [["The Apache Software License, Version 2.0" "https://www.apache.org/licenses/LICENSE-2.0.txt"]]}
+  com.cognitect/transit-js
+  {:version "0.8.874"
+   :url "https://repo.maven.apache.org/maven2/com/cognitect/transit-js/0.8.874/transit-js-0.8.874.jar"
+   :sha256 "ad6e4bd2d695565da79eb58020c9665d22850d6b39cb86f8330bb6da3bbf0909"
+   :licenses [["The Apache Software License, Version 2.0" "http://www.apache.org/licenses/LICENSE-2.0.txt"]]}
+  com.lambdaisland/glogi
+  {:version "30328a045141717aadbbb693465aed55f0904976"
+   :prefixes ["glogi-30328a045141717aadbbb693465aed55f0904976/src/" "glogi-30328a045141717aadbbb693465aed55f0904976/resources/"]
+   :url "https://codeload.github.com/lambdaisland/glogi/zip/30328a045141717aadbbb693465aed55f0904976"
+   :sha256 "1ee6332bbd04787c9a5ddbc622f81f30a78503e287f0bf86d9303d4b7a596ec5"
+   :licenses [["MPL-2.0" "LICENSE.txt"]]}
+  com.widdindustries/cljc.java-time
+  {:version "0.1.21"
+   :url "https://repo.clojars.org/com/widdindustries/cljc.java-time/0.1.21/cljc.java-time-0.1.21.jar"
+   :sha256 "957b49b0e5574117ae42d026ecf682e842de4d765c9fbda5ef941012ee9eac43"
+   :licenses [["MIT" "http://opensource.org/licenses/MIT"]]}
+  com.widdindustries/cljs.java-time
+  {:version "0.1.20"
+   :url "https://repo.clojars.org/com/widdindustries/cljs.java-time/0.1.20/cljs.java-time-0.1.20.jar"
+   :sha256 "fa58711c29c04b71381bbe4375bd39b6bde837b2116387eeb748db43c5d18b93"
+   :licenses [["MIT" "http://opensource.org/licenses/MIT"]]}
+  com.widdindustries/time-literals
+  {:version "0.1.10"
+   :url "https://repo.clojars.org/com/widdindustries/time-literals/0.1.10/time-literals-0.1.10.jar"
+   :sha256 "51bc05ce1db5aff90f95532a345f94bea55b0ee94457e3ae5d59127cfef049e4"
+   :licenses [["MIT" "http://opensource.org/licenses/MIT"]]}
+  datascript/datascript
+  {:version "b08f3a38a7fa519571f488821ac14e1fd4f71b40"
+   :prefixes ["datascript-b08f3a38a7fa519571f488821ac14e1fd4f71b40/src/"]
+   :url "https://codeload.github.com/logseq/datascript/zip/b08f3a38a7fa519571f488821ac14e1fd4f71b40"
+   :sha256 "317952cd30aba19a041e12b747c77b6d22962ae8b872e331e1316205e4398ba3"
+   :licenses [["EPL-1.0" "LICENSE"]]}
+  datascript-transit/datascript-transit
+  {:version "0.3.0"
+   :url "https://repo.clojars.org/datascript-transit/datascript-transit/0.3.0/datascript-transit-0.3.0.jar"
+   :sha256 "b8c8df984fa6e7917bf6e4224731946ac3ac7294f67d3f857df0367189a5c0e2"
+   :licenses [["Eclipse" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  expound/expound
+  {:version "0.9.0"
+   :url "https://repo.clojars.org/expound/expound/0.9.0/expound-0.9.0.jar"
+   :sha256 "d6a372609918e0351bfa6a8bd693d18bc199e8ba7aafaec11e895afae018f95c"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  fipp/fipp
+  {:version "0.6.29"
+   :url "https://repo.clojars.org/fipp/fipp/0.6.29/fipp-0.6.29.jar"
+   :sha256 "db6789a035c013ce11a991eb3818882d68d47fa6a9eee4627b2e0d9e1bef05f2"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  funcool/promesa
+  {:version "11.0.678"
+   :url "https://repo.clojars.org/funcool/promesa/11.0.678/promesa-11.0.678.jar"
+   :sha256 "ead72b0e61ca32b58c0e7c01ff1d50bb526765f5877c67cae390ddd5b8452ef2"
+   :licenses [["BSD-2-Clause" "https://opensource.org/licenses/BSD-2-Clause"]]}
+  hiccups/hiccups
+  {:version "0.3.0"
+   :url "https://repo.clojars.org/hiccups/hiccups/0.3.0/hiccups-0.3.0.jar"
+   :sha256 "37c970c54ddee95080f9391832ca6ed418cc2eb6a1aff06fa75ccd8913ddff24"
+   :licenses [["Eclipse Public License - v 1.0" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  instaparse/instaparse
+  {:version "1.5.0"
+   :url "https://repo.clojars.org/instaparse/instaparse/1.5.0/instaparse-1.5.0.jar"
+   :sha256 "c2bcd6f3a74d1a114973e6ac71e3536f6b035f29f769e9d1ec528ffe5e56cc27"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  io.factorhouse/hsx
+  {:version "21615ffa2aa530cc830e3464b793a53ef4fdd18c"
+   :prefixes ["hsx-21615ffa2aa530cc830e3464b793a53ef4fdd18c/src/"]
+   :url "https://codeload.github.com/logseq/hsx/zip/21615ffa2aa530cc830e3464b793a53ef4fdd18c"
+   :sha256 "afc815735923622b48e28e09c726bb4bd029d7273069820fa8290ae321b988dd"
+   :licenses [["Apache-2.0" "LICENSE"]]}
+  io.github.logseq/rfx
+  {:version "d37aaceb37fcaf969c5cd04646dfdb985d65d3c2"
+   :prefixes ["rfx-d37aaceb37fcaf969c5cd04646dfdb985d65d3c2/modules/rfx/src/" "rfx-d37aaceb37fcaf969c5cd04646dfdb985d65d3c2/modules/re-frame-bridge/src/"]
+   :url "https://codeload.github.com/logseq/rfx/zip/d37aaceb37fcaf969c5cd04646dfdb985d65d3c2"
+   :sha256 "dfbf466d5db47501e6cfe580d64ac321f3fdcaec6224f6ae7437e8f89fc24d00"
+   :licenses [["Apache-2.0" "LICENSE"]]}
+  io.github.open-spaced-repetition/cljc-fsrs
+  {:version "eeef3520df664e51c3d0ba2031ec2ba071635442"
+   :prefixes ["cljc-fsrs-eeef3520df664e51c3d0ba2031ec2ba071635442/src/" "cljc-fsrs-eeef3520df664e51c3d0ba2031ec2ba071635442/resources/"]
+   :url "https://codeload.github.com/open-spaced-repetition/cljc-fsrs/zip/eeef3520df664e51c3d0ba2031ec2ba071635442"
+   :sha256 "5dfb15ee8d6a6a5e92b5bf40e46879091ad2cfe77472e8dac5e0385560b7ee2b"
+   :licenses [["MIT" "LICENSE"]]}
+  io.github.tonsky/extend-clj
+  {:version "0.1.0"
+   :url "https://repo.clojars.org/io/github/tonsky/extend-clj/0.1.0/extend-clj-0.1.0.jar"
+   :sha256 "5a7e067e14d10d1a762f5bcb0ab4dc02c4eee4f4ae898e6d387ba70e5c1eb8d2"
+   :licenses [["MIT" "https://github.com/tonsky/extend-clj/blob/master/LICENSE"]]}
+  logseq/clj-fractional-indexing
+  {:version "1087f0fb18aa8e25ee3bbbb0db983b7a29bce270"
+   :prefixes ["clj-fractional-indexing-1087f0fb18aa8e25ee3bbbb0db983b7a29bce270/src/" "clj-fractional-indexing-1087f0fb18aa8e25ee3bbbb0db983b7a29bce270/resources/"]
+   :url "https://codeload.github.com/logseq/clj-fractional-indexing/zip/1087f0fb18aa8e25ee3bbbb0db983b7a29bce270"
+   :sha256 "bb41c9f19e08869f385849a514aa0182062b4cd2b77d9772c606d124d834bbdc"
+   :licenses [["EPL-1.0" "LICENSE"]]}
+  logseq/logseq-schema
+  {:version "6eeb51cd6d80bbffa0873c1e79790dc1f4ff68cf"
+   :prefixes ["logseq-schema-6eeb51cd6d80bbffa0873c1e79790dc1f4ff68cf/src/"]
+   :url "https://codeload.github.com/logseq/logseq-schema/zip/6eeb51cd6d80bbffa0873c1e79790dc1f4ff68cf"
+   :sha256 "0b33a75049e20543c0cd63c16ffd3250cd3cbbeb3e6fe8e3b91ecaa7418a2663"
+   :licenses [["Unknown (no declaration found in pinned archive)" nil]]}
+  medley/medley
+  {:version "1.4.0"
+   :url "https://repo.clojars.org/medley/medley/1.4.0/medley-1.4.0.jar"
+   :sha256 "4cf21169bbdcb46b99e77d409beeb7bfd1aa366088528757424cb997d496f355"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  meta-merge/meta-merge
+  {:version "1.0.0"
+   :url "https://repo.clojars.org/meta-merge/meta-merge/1.0.0/meta-merge-1.0.0.jar"
+   :sha256 "d7fee2e3e3d706e0e54562e72aa3712108d70186a12cbc090e10680582eb02c7"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  metosin/malli
+  {:version "52ea58a36ff5172b38dfc526ca638afa7226a4a0"
+   :prefixes ["malli-52ea58a36ff5172b38dfc526ca638afa7226a4a0/src/" "malli-52ea58a36ff5172b38dfc526ca638afa7226a4a0/resources/"]
+   :url "https://codeload.github.com/metosin/malli/zip/52ea58a36ff5172b38dfc526ca638afa7226a4a0"
+   :sha256 "dbf785859dc211e094859a9aff307e6c02cbbb1a46fcba57965960f79294bba5"
+   :licenses [["EPL-2.0" "LICENSE"]]}
+  metosin/reitit-core
+  {:version "0.10.1"
+   :url "https://repo.clojars.org/metosin/reitit-core/0.10.1/reitit-core-0.10.1.jar"
+   :sha256 "ee0061424c1ed9997354efff196b1235eab53bdc9d966f5a037975f377aaaeb5"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  metosin/reitit-frontend
+  {:version "0.10.1"
+   :url "https://repo.clojars.org/metosin/reitit-frontend/0.10.1/reitit-frontend-0.10.1.jar"
+   :sha256 "48b352eca012ceb017a133e58c7e000092b8bca567a5f2718c50c5cccf4e4d5a"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  mvxcvi/arrangement
+  {:version "2.1.0"
+   :url "https://repo.clojars.org/mvxcvi/arrangement/2.1.0/arrangement-2.1.0.jar"
+   :sha256 "f37251385d220df8951e68d5255abb5197adbcbd8fc6b3d3fca872a2339f39c8"
+   :licenses [["Public Domain" "http://unlicense.org/"]]}
+  noencore/noencore
+  {:version "0.3.8"
+   :url "https://repo.clojars.org/noencore/noencore/0.3.8/noencore-0.3.8.jar"
+   :sha256 "eb4e4592cfe9627fcb095de2639390588564bb651dd475bad48a3187bc6f27dd"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  org.babashka/cli
+  {:version "0.8.67"
+   :url "https://repo.clojars.org/org/babashka/cli/0.8.67/cli-0.8.67.jar"
+   :sha256 "1adb9bbf658e075b66025bb2bc52368b18d462a7df653a452eceb98315e97598"
+   :licenses [["MIT License" "https://opensource.org/license/mit/"]]}
+  org.babashka/sci
+  {:version "0.12.51"
+   :url "https://repo.clojars.org/org/babashka/sci/0.12.51/sci-0.12.51.jar"
+   :sha256 "8830395a5c576be77caae4c53b0ccfd3746c0c27d06c5e2df0deec655db27443"
+   :licenses [["Eclipse Public License 1.0" "http://opensource.org/licenses/eclipse-1.0.php"]]}
+  org.clj-commons/hickory
+  {:version "0.7.7"
+   :url "https://repo.clojars.org/org/clj-commons/hickory/0.7.7/hickory-0.7.7.jar"
+   :sha256 "5e01d94531cb1480715bce5a5b08dc8840b67f687d02b4ea163fa0188eeb381e"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  org.clj-commons/humanize
+  {:version "1.2"
+   :url "https://repo.clojars.org/org/clj-commons/humanize/1.2/humanize-1.2.jar"
+   :sha256 "cb4fbad4ac30d03c547310ab0ffd1ce3de4b23cc2df731ada1def06a9b2e27a7"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  org.clojars.mmb90/cljs-cache
+  {:version "0.1.4"
+   :url "https://repo.clojars.org/org/clojars/mmb90/cljs-cache/0.1.4/cljs-cache-0.1.4.jar"
+   :sha256 "673205c0465661b943fbc33293c68c6637d8169b239f0211696d8301cf7d88e5"
+   :licenses [["Eclipse Public License 1.0" "http://opensource.org/licenses/eclipse-1.0.php"]]}
+  org.clojars.tiensonqin/persistent-sorted-set
+  {:version "0.1.2"
+   :url "https://repo.clojars.org/org/clojars/tiensonqin/persistent-sorted-set/0.1.2/persistent-sorted-set-0.1.2.jar"
+   :sha256 "9c3766b64f4b2675cabf886c5ca46fae8fead7a8c2ea9d5caff67f0b1cf250b2"
+   :licenses [["MIT" nil]]}
+  org.clojure/core.async
+  {:version "1.8.741"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/core.async/1.8.741/core.async-1.8.741.jar"
+   :sha256 "288489a4f0e580f43e1913cba842b32959ef01e2d1bc3a01db2e97c79c9c655a"
+   :licenses [["EPL-1.0" "cljs/core/async/impl/ioc_macros.clj"]]}
+  org.clojure/core.match
+  {:version "1.1.0"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/core.match/1.1.0/core.match-1.1.0.jar"
+   :sha256 "d7457ab6310859a7bd7139843382045fa3cdec0d13f7ba921297f2f3fb998f53"
+   :licenses [["Eclipse Public License 1.0" "http://opensource.org/licenses/eclipse-1.0.php"]]}
+  org.clojure/core.rrb-vector
+  {:version "0.1.2"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/core.rrb-vector/0.1.2/core.rrb-vector-0.1.2.jar"
+   :sha256 "51f98eba7b2cd42ee30f3826925dcde8791167f76f712329ae51b88244e8138e"
+   :licenses [["Eclipse Public License 1.0" "http://opensource.org/licenses/eclipse-1.0.php"]]}
+  org.clojure/test.check
+  {:version "1.1.3"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/test.check/1.1.3/test.check-1.1.3.jar"
+   :sha256 "8b0637b13982734742fb3f4d129f0a9d9e3d752b1aec0c6f65ced4555f72b649"
+   :licenses [["Eclipse Public License 1.0" "https://opensource.org/license/epl-1-0/"]]}
+  org.clojure/tools.reader
+  {:version "1.5.2"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/tools.reader/1.5.2/tools.reader-1.5.2.jar"
+   :sha256 "cb96ed0efdf0b8bc362632cb74067ef225f6b03f3f478c8ba44182f6a17a37b6"
+   :licenses [["Eclipse Public License 1.0" "https://opensource.org/license/epl-1-0/"]]}
+  org.flatland/ordered
+  {:version "1.15.12"
+   :url "https://repo.clojars.org/org/flatland/ordered/1.15.12/ordered-1.15.12.jar"
+   :sha256 "3700fd3739dd0928f94918b71045a5f88c43f95afe67e1a355eb863e2f9925e0"
+   :licenses [["Eclipse Public License - v 1.0" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  prismatic/dommy
+  {:version "1.1.0"
+   :url "https://repo.clojars.org/prismatic/dommy/1.1.0/dommy-1.1.0.jar"
+   :sha256 "70dc7f10817cccc133511a777e75615a43c962a817edad8b3ed6dbd77aebd294"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  rewrite-clj/rewrite-clj
+  {:version "1.1.49"
+   :url "https://repo.clojars.org/rewrite-clj/rewrite-clj/1.1.49/rewrite-clj-1.1.49.jar"
+   :sha256 "bb4df7e533fc4ffdf849341fa424a5aebf25a7745b1dab2d045cf0062a616f87"
+   :licenses [["The MIT License" "http://opensource.org/licenses/MIT"]]}
+  tailrecursion/cljs-priority-map
+  {:version "1.2.1"
+   :url "https://repo.clojars.org/tailrecursion/cljs-priority-map/1.2.1/cljs-priority-map-1.2.1.jar"
+   :sha256 "7f94349649ffbce5a15774f63cb01f7d69b266f99c72c94c89cd7af65eee822d"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}
+  tick/tick
+  {:version "1.0"
+   :url "https://repo.clojars.org/tick/tick/1.0/tick-1.0.jar"
+   :sha256 "4b5dcb0d958669ecc62245700d6bbaee65d8f5ff3fbd2ff9ad1a8cc938dd3e52"
+   :licenses [["MIT" "http://opensource.org/licenses/MIT"]]}
+  tongue/tongue
+  {:version "0.4.4"
+   :url "https://repo.clojars.org/tongue/tongue/0.4.4/tongue-0.4.4.jar"
+   :sha256 "60939ed8d07d0a6ea4b42f91b203501bc67a73497d8c06ddf6cf8b2d48d69057"
+   :licenses [["Eclipse Public License" "http://www.eclipse.org/legal/epl-v10.html"]]}}}
