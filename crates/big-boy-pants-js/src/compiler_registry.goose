@@ -167,7 +167,10 @@ fn root_proxy_value(job: Job&, proxy: Value, name: Value) -> Value {
     let h .= job_view(job).heap; let k .= h.intrinsic_keys; let r .= k.registry;
     if !name.is_string() || !k.table.is_object() || h.fault != Fault.None ||
         job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack { return js_hole(); }
-    if h.root_sites.len == root_sites_len && !node(h, proxy.id()).initialized() {
+    // Revocation leaves the target and handler in place. Neither a hit
+    // nor a fresh lookup may bypass the ordinary proxy TypeError.
+    if node(h, proxy.id()).initialized() { return js_hole(); }
+    if h.root_sites.len == root_sites_len {
         let kw = name.sid();
         let site .= h.root_sites[(kw ^ (kw >> 9)) & (root_sites_len - 1)];
         if site.epoch == h.resolution.root_epoch && site.key == kw && site.proxy == proxy.id() {
