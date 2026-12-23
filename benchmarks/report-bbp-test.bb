@@ -92,18 +92,39 @@
     (is (= 83.0 (get-in (first rows) [:speed :bbp-ms])))))
 
 (deftest single-pair-never-definitive
-  (let [doc (make-doc
-             {:fixture "one-pair-win"}
-             [(make-meas {:jobs 8
-                          :samples [{:first :v8 :v8 100.0 :bbp 70.0}]
-                          :median-ms {:v8 100.0 :bbp 70.0}})])
-        [row] (report/analyze-doc doc "one-pair-win")
-        summary (report/summarize [row])]
-    (is (= :tentative-bbp (:status row)))
-    (is (some #{:single-pair} (:caveats row)))
-    (is (= :not-met (:overall summary)))
-    (is (= 0 (get-in summary [:counts :bbp-faster-and-leaner])))
-    (is (= 1 (get-in summary [:counts :tentative-bbp])))))
+  (testing "Single-pair BBP win is tentative"
+    (let [doc (make-doc
+               {:fixture "one-pair-win"}
+               [(make-meas {:jobs 8
+                            :samples [{:first :v8 :v8 100.0 :bbp 70.0}]
+                            :median-ms {:v8 100.0 :bbp 70.0}})])
+          [row] (report/analyze-doc doc "one-pair-win")
+          summary (report/summarize [row])]
+      (is (= :tentative-bbp (:status row)))
+      (is (some #{:single-pair} (:caveats row)))
+      (is (= :not-met (:overall summary)))
+      (is (= 0 (get-in summary [:counts :bbp-faster-and-leaner])))
+      (is (= 1 (get-in summary [:counts :tentative-bbp])))))
+
+  (testing "Single-pair V8 win is tentative"
+    (let [doc (make-doc
+               {:fixture "one-pair-v8-win"}
+               [(make-meas {:jobs 8
+                            :v8 (v8-run {:compiler-bytes 60000000 :tree-bytes 55000000})
+                            :bbp (bbp-run {:compiler-bytes 50000000 :child-bytes 20000000
+                                           :peak-children 2 :tree-bytes 70000000})
+                            :samples [{:first :v8 :v8 50.0 :bbp 80.0}]
+                            :median-ms {:v8 50.0 :bbp 80.0}})])
+          [row] (report/analyze-doc doc "one-pair-v8-win")
+          summary (report/summarize [row])
+          text (report/format-report [row])]
+      (is (= :tentative-v8 (:status row)))
+      (is (some #{:single-pair} (:caveats row)))
+      (is (= :not-met (:overall summary)))
+      (is (= 0 (get-in summary [:counts :v8-faster-and-leaner])))
+      (is (= 1 (get-in summary [:counts :tentative-v8])))
+      (is (str/includes? text "status=tentative-v8"))
+      (is (str/includes? text "1 tentative-v8")))))
 
 (deftest mixed-and-memory-disagreement
   (testing "ABNF-shaped counterexample: sampled tree favors BBP while peak sum favors V8"
@@ -227,12 +248,31 @@
       (is (some #{:missing-measurements} (:missing row))))))
 
 (deftest mismatched-and-conflicting-evidence
-  (testing "Output SHA-256 mismatch"
-    (let [[row] (report/analyze-doc
-                 (make-doc [(make-meas {:bbp (bbp-run {:sha256 sha-b})})])
-                 "sha-mismatch")]
-      (is (= :conflict (:status row)))
-      (is (some #{:output-sha256-mismatch} (:conflicts row)))))
+  (testing "Output SHA-256 mismatch and invalid SHA-256 format"
+    (let [[mismatch] (report/analyze-doc
+                      (make-doc [(make-meas {:bbp (bbp-run {:sha256 sha-b})})])
+                      "sha-mismatch")
+          [unknown] (report/analyze-doc
+                     (make-doc [(make-meas {:v8 (v8-run {:sha256 "unknown"})
+                                            :bbp (bbp-run {:sha256 "unknown"})})])
+                     "sha-unknown")
+          [non-hex] (report/analyze-doc
+                     (make-doc [(make-meas {:v8 (v8-run {:sha256 (apply str (repeat 64 "g"))})
+                                            :bbp (bbp-run {:sha256 (apply str (repeat 64 "g"))})})])
+                     "sha-non-hex")
+          [upper-ok] (report/analyze-doc
+                      (make-doc [(make-meas {:v8 (v8-run {:sha256 (str/upper-case sha-a)})
+                                             :bbp (bbp-run {:sha256 sha-a})})])
+                      "sha-case")
+          unknown-text (report/format-report [unknown])]
+      (is (= :conflict (:status mismatch)))
+      (is (some #{:output-sha256-mismatch} (:conflicts mismatch)))
+      (is (= :conflict (:status unknown)))
+      (is (some #{:invalid-output-sha256} (:conflicts unknown)))
+      (is (str/includes? unknown-text "sha256=INVALID"))
+      (is (= :conflict (:status non-hex)))
+      (is (some #{:invalid-output-sha256} (:conflicts non-hex)))
+      (is (= :bbp-faster-and-leaner (:status upper-ok)))))
 
   (testing "Cross-job output SHA-256 mismatch within one file"
     (let [rows (report/analyze-doc
@@ -282,15 +322,38 @@
           [half-pair] (report/analyze-doc
                        (make-doc [(make-meas {:samples [{:first :v8 :v8 10.0}]})])
                        "half")
+          [partial-pair] (report/analyze-doc
+                          (make-doc [(make-meas {:samples [{:first :v8 :v8 10.0 :bbp 8.0}
+                                                           {:first :bbp :bbp 8.0}]})])
+                          "partial")
+          [bad-order] (report/analyze-doc
+                       (make-doc [(make-meas {:samples [{:first :other :v8 10.0 :bbp 5.0}]})])
+                       "bad-order")
           [bad-med] (report/analyze-doc
                      (make-doc [(make-meas {:median-ms {:v8 103.0 :bbp 999.0}})])
                      "bad-med")
           [half-med] (report/analyze-doc
                       (make-doc [(make-meas {:median-ms {:v8 103.0}})])
-                      "half-med")]
+                      "half-med")
+          half-text (report/format-report [half-pair])]
       (is (some #{:non-positive-duration} (:conflicts zero-dur)))
+      (is (= 1 (:pairs zero-dur)))
+      (is (= 2 (:sample-records zero-dur)))
       (is (some #{:non-positive-duration} (:conflicts neg-dur)))
+      (is (= 1 (:pairs neg-dur)))
+      (is (= 2 (:sample-records neg-dur)))
       (is (some #{:incomplete-sample-pair} (:conflicts half-pair)))
+      (is (= 0 (:pairs half-pair)))
+      (is (= 1 (:sample-records half-pair)))
+      (is (str/includes? half-text "pairs=0"))
+      (is (str/includes? half-text "samples=1"))
+      (is (not (str/includes? half-text "pairs=1")))
+      (is (some #{:incomplete-sample-pair} (:conflicts partial-pair)))
+      (is (= 1 (:pairs partial-pair)))
+      (is (= 2 (:sample-records partial-pair)))
+      (is (some #{:invalid-sample-order} (:conflicts bad-order)))
+      (is (= 0 (:pairs bad-order)))
+      (is (= 1 (:sample-records bad-order)))
       (is (some #{:median-mismatch} (:conflicts bad-med)))
       (is (some #{:median-mismatch} (:conflicts half-med)))))
 
@@ -328,6 +391,66 @@
       (is (some #{:unbalanced-order} (:caveats unbalanced)))
       (is (= :conflict (:status bad-mem)))
       (is (some #{:invalid-memory-runs} (:conflicts bad-mem))))))
+
+(deftest zero-work-and-legitimate-zero-calls
+  (testing "Zero namespaces and zero macro calls on ABNF cannot establish a win"
+    (let [[abnf-zero] (report/analyze-doc
+                       (make-doc {:fixture "abnf"}
+                                 [(make-meas {:v8 (v8-run {:namespaces 0 :calls 0})
+                                              :bbp (bbp-run {:namespaces 0 :calls 0})})])
+                       "abnf")
+          [abnf-zero-calls] (report/analyze-doc
+                             (make-doc {:fixture "abnf"}
+                                       [(make-meas {:v8 (v8-run {:namespaces 21 :calls 0})
+                                                    :bbp (bbp-run {:namespaces 21 :calls 0})})])
+                             "abnf")
+          [entry-abnf] (report/analyze-doc
+                        (make-doc {:fixture "custom"
+                                   :flags ["compile" "--entry" "instaparse.abnf"]}
+                                  [(make-meas {:v8 (v8-run {:namespaces 21 :calls 0})
+                                               :bbp (bbp-run {:namespaces 21 :calls 0})})])
+                        "custom")
+          [logseq-zero] (report/analyze-doc
+                         (make-doc {:fixture "logseq-main"}
+                                   [(make-meas {:v8 (v8-run {:namespaces 394 :calls 0})
+                                                :bbp (bbp-run {:namespaces 394 :calls 0})})])
+                         "logseq-main")
+          [malli-zero] (report/analyze-doc
+                        (make-doc {:fixture "malli-compile"}
+                                  [(make-meas {:v8 (v8-run {:namespaces 10 :calls 0})
+                                               :bbp (bbp-run {:namespaces 10 :calls 0})})])
+                        "malli-compile")
+          [todo-zero-ns] (report/analyze-doc
+                          (make-doc {:fixture "todo"}
+                                    [(make-meas {:v8 (v8-run {:namespaces 0 :calls 0})
+                                                 :bbp (bbp-run {:namespaces 0 :calls 0})})])
+                          "todo")]
+      (is (= :conflict (:status abnf-zero)))
+      (is (some #{:zero-namespaces} (:conflicts abnf-zero)))
+      (is (some #{:zero-calls} (:conflicts abnf-zero)))
+      (is (= :not-met (:overall (report/summarize [abnf-zero]))))
+      (is (= :conflict (:status abnf-zero-calls)))
+      (is (some #{:zero-calls} (:conflicts abnf-zero-calls)))
+      (is (= :conflict (:status entry-abnf)))
+      (is (some #{:zero-calls} (:conflicts entry-abnf)))
+      (is (= :conflict (:status logseq-zero)))
+      (is (some #{:zero-calls} (:conflicts logseq-zero)))
+      (is (= :conflict (:status malli-zero)))
+      (is (some #{:zero-calls} (:conflicts malli-zero)))
+      (is (= :conflict (:status todo-zero-ns)))
+      (is (some #{:zero-namespaces} (:conflicts todo-zero-ns)))
+      (is (not (some #{:zero-calls} (:conflicts todo-zero-ns))))))
+
+  (testing "Legitimate zero-call fixtures with positive namespaces are preserved"
+    (doseq [fixture ["todo" "honeysql-runtime" "no-macros"]]
+      (let [[row] (report/analyze-doc
+                   (make-doc {:fixture fixture}
+                             [(make-meas {:v8 (v8-run {:namespaces 5 :calls 0})
+                                          :bbp (bbp-run {:namespaces 5 :calls 0})})])
+                   fixture)]
+        (is (= :bbp-faster-and-leaner (:status row)) fixture)
+        (is (= :matched (get-in row [:match :calls :status])) fixture)
+        (is (= 0 (get-in row [:match :calls :v8])) fixture)))))
 
 (deftest cli-and-logseq-format
   (fs/with-temp-dir [dir {:prefix "report-bbp-test-"}]
