@@ -26,7 +26,8 @@ inline fn prepare_dispatch(c: jit::Cache&, job: const Job&, unlimited: bool) {
     }
     c.string_floor = job.floor.strings;
 }
-fn compile_call(c: jit::Cache&, heap: const Heap&, fid: i64, target: Value, receiver: Value, args: const Value[:]) -> i64 {
+fn compile_call(cache: jit::Cache&, heap_owner: const Heap&, fid: i64, target: Value, receiver: Value, args: const Value[:]) -> i64 {
+    let c .= owner_ref(cache); let heap .= heap_view(heap_owner);
     if c.functions.len >= jit::call_entries { return -1; }
     var p = calls::Plan {};
     if !calls::record(p, heap, target, receiver, args) || p.required_strings > c.string_floor || p.cost < 3 { return -1; }
@@ -54,7 +55,8 @@ fn compile_call(c: jit::Cache&, heap: const Heap&, fid: i64, target: Value, rece
     entry.address = address; c.functions.push(entry);
     c.call_compiled += 1; return c.functions.len - 1;
 }
-fn verify_call(h: const Heap&, target: Value, receiver: Value, args: const Value[:], result: Value, steps: i64, work: i64) {
+fn verify_call(heap_owner: const Heap&, target: Value, receiver: Value, args: const Value[:], result: Value, steps: i64, work: i64) {
+    let h .= heap_view(heap_owner);
     var p = calls::Plan {};
     if !calls::record(p, h, target, receiver, args) || p.cost != steps || p.work != work ||
         p.rows[p.result].value != result { abort("native JavaScript call diverged from the bytecode path"); }
@@ -69,6 +71,22 @@ inline fn call_jit_hot(cache: jit::Cache&, job: const Job&, fid: i64, argc: i64)
     if route < hot_call { c.route[index] += 1; return false; }
     return true;
 }
+fn run_prepared_call(cache: jit::Cache&, owner: Job&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran_in: i64, used_in: i64) -> bool, i64, i64, i64 {
+    let c .= owner_ref(cache); let job .= owner_ref(owner);
+    var used = used_in;
+    if ran_in != 0 { job.steps += ran_in; job.heap.work += ran_in; used += ran_in; }
+    var left = fuel(job, allowance, used);
+    if left <= 0 { return false, 0, used, left; }
+    job.frames[top].pc = pc;
+    let steps = prepared_call(c, job, target, receiver, first, base, left);
+    if steps > 0 {
+        job.steps += steps; job.heap.work += steps; used += steps;
+        left = fuel(job, allowance, used);
+        return true, 0, used, left;
+    }
+    return false, 0, used, left;
+}
+
 fn prepared_call(cache: jit::Cache&, owner: Job&, target: Value, receiver: Value, first: i64, base: i64, left: i64) -> i64 {
     let c .= owner_ref(cache); let job .= owner_ref(owner);
     if !c.calls_enabled || job.operands.len - first > calls::max_args || job.protected_nodes != 0 || job.root_receiver.is_object() { return 0; }

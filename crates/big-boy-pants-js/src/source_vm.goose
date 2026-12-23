@@ -6723,21 +6723,10 @@ inline fn arithmetic(op: i64, x: f64, y: f64) -> Value {
 struct Portable {}
 struct UnlimitedOnly {}
 struct AnyLimit {}
-inline fn hot_fragment(backend: Portable&, job: Job&, top: i64, pc: i64&, left: i64) -> i64 { return 0; }
-inline fn maybe_fragment(backend: Portable&, job: Job&, top: i64, pc: i64&, allowance: i64, ran: i64&, used: i64&, left: i64&) {}
+inline fn fragment_ready(backend: Portable&, pc: i64, room: i64) -> i64 { return -1; }
+inline fn invoke_fragment(backend: Portable&, job: Job&, top: i64, pc: i64, allowance: i64, ran: i64, used: i64, site: i64) -> i64, i64, i64, i64 { return pc, ran, used, 0; }
 inline fn call_jit_hot(backend: Portable&, job: const Job&, fid: i64, argc: i64) -> bool { return false; }
-inline fn prepared_call(backend: Portable&, job: Job&, target: Value, receiver: Value, first: i64, base: i64, left: i64) -> i64 { return 0; }
-// A hit has already debited the extra helper work. Its instructions
-// are still pending, so clamp the remaining window before dispatch.
-inline fn enter_fragment_path<Backend>(backend: Backend&, job: Job&, top: i64, pc: i64&, left: i64&) -> i64 {
-    // Only the fragment probe needs an addressable PC. Keep its output
-    // separate from the interpreter cursor on the dispatch backedge.
-    var next = pc;
-    let ran = hot_fragment(backend, job, top, next, left);
-    pc = next;
-    if ran > 0 && left > job.heap.limits.work - job.heap.work { left = job.heap.limits.work - job.heap.work; }
-    return ran;
-}
+inline fn run_prepared_call(backend: Portable&, job: Job&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
 // Even at maximal limits, a helper can spend the work backing this
 // window. Recheck before each deferred probe, including fused reads.
 // In units of 2^32 work a shape or dictionary walk costs at most one
@@ -6828,6 +6817,18 @@ fn return_slow(owner: Job&, memo_owner: CallMemo&, top: i64, at: i64, lb: i64, o
         job.operands.push(v);
     } else { return_value(job, top, v, at); }
     return ran, used;
+}
+
+inline fn strict_eq_fast(heap: const Heap&, x: Value, y: Value) -> i64 {
+    if x.is_number() && y.is_number() { return if x.num() == y.num() { 1 } else { 0 }; }
+    if (x.is_null() || x.is_undefined() || x.is_bool()) && (y.is_null() || y.is_undefined() || y.is_bool()) { return if x.word == y.word { 1 } else { 0 }; }
+    if x.is_object() && x.id() < heap.nodes.len {
+        if y.word == x.word { return 1; }
+        if y.is_null() || y.is_undefined() || y.is_bool() || y.is_number() { return 0; }
+    } else if y.is_object() && y.id() < heap.nodes.len && (x.is_null() || x.is_undefined() || x.is_bool() || x.is_number()) {
+        return 0;
+    }
+    return -1;
 }
 
 fn strict_eq_slow(owner: Job&, x: Value, y: Value, ran_in: i64, used_in: i64, left_in: i64, metered: bool) -> bool, i64, i64, i64 {
@@ -7477,20 +7478,23 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
             (memo.active || top > 0 && frames[top - 1].function == init_fid) {
             let cached = reuse_call(memo, job, top, f);
             if !cached.is_hole() {
-                ran = 1; settle(job, ran, used); return_value(job, top, cached, pc); continue;
+                job.steps += 1; heap.work += 1; used += 1; return_value(job, top, cached, pc); continue;
             }
         }
         // Only reuse_call can start a memo region. Inside this frame the
         // read-only check can end it before the current instruction runs.
         var guarded = checked || memo.active;
+        // Count how many consecutive unchecked frames were pushed inside
+        // this inner loop so fast-path Return can skip op_depth/heights.
+        var fast_depth: i64 = 0;
         // A fragment enters only at a settled frame boundary. A miss
         // returns zero and leaves pc and the complete frame untouched.
-        if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left); }
+        if inline_calls && !guarded { let site = fragment_ready(backend, pc, left); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, 0, used, site); } }
         // Each pass of this loop dispatches one instruction; fast-path JS
         // closure calls and returns transition frames in place without
         // leaving the inner loop.
         loop {
-            if ran == left {
+            if ran >= left {
                 var ok = false;
                 ok, ran, used, left = refill_fuel(job, top, pc, allowance, ran, used);
                 if !ok { return used; }
@@ -7504,11 +7508,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
             }
             pc = at + 1;
             // Hot arms `continue` directly to the top of the loop.
-            // Shared tails below handle Call/CallMethod (1), StrictEq* (2),
-            // and all cold opcodes / slow paths (0) via one dispatch_cold call.
-            var tail = 0;
-            var call_argc: i64 = 0; var call_method = false;
-            var eq_mode = 0; var eq_to: i64 = 0;
+            // Any cold opcode or slow path falls through to one dispatch_cold call.
             match op {
                 Const c => { stack.push(heap.constants[f.constants + c.k]); continue; },
                 ConstTest c => {
@@ -7532,9 +7532,9 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                 },
                 LoadGetNamed l => {
                     let v = locals[lb + l.slot];
+                    let name = heap.constants[f.constants + l.k];
                     if !v.is_hole() {
                         if inline_calls && !guarded && ran < left && !metered && heap.field_cache.len != 0 && !meter_probe(heap, left) {
-                            let name = heap.constants[f.constants + l.k];
                             let value = read_named(job, pc, v, name);
                             if heap.fault != Fault.None { stack.push(v); at = pc; pc += 1; ran += 1; break; }
                             named_miss = value.is_hole();
@@ -7542,12 +7542,17 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                         }
                         stack.push(v); continue;
                     }
+                    if !checked && ran < left && step_name(heap, name, "length") && heap.limits.work - heap.work - ran >= 7 {
+                        stack.push(number(frames[top].argument_count)); pc += 1; ran += 1; heap.work += 6;
+                        if left > heap.limits.work - heap.work { left = heap.limits.work - heap.work; }
+                        continue;
+                    }
                 },
                 LoadGetNamedStore l => {
                     let v = locals[lb + l.slot];
+                    let name = heap.constants[f.constants + l.k];
                     if !v.is_hole() {
                         if inline_calls && !guarded && ran < left && !metered && heap.field_cache.len != 0 && !meter_probe(heap, left) {
-                            let name = heap.constants[f.constants + l.k];
                             let value = read_named(job, pc, v, name);
                             if heap.fault != Fault.None { stack.push(v); at = pc; pc += 1; ran += 1; break; }
                             named_miss = value.is_hole();
@@ -7560,6 +7565,15 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                             }
                         }
                         stack.push(v); continue;
+                    }
+                    if !checked && ran < left && step_name(heap, name, "length") && heap.limits.work - heap.work - ran >= 7 {
+                        let n = number(frames[top].argument_count);
+                        pc += 1; ran += 1; heap.work += 6;
+                        if left > heap.limits.work - heap.work { left = heap.limits.work - heap.work; }
+                        if inline_calls && !guarded && ran < left && loops.entries[(pc + 1) & (loops.entries.len - 1)] != pc + 1 {
+                            locals[lb + l.dst] = n; pc += 1; ran += 1; continue;
+                        }
+                        stack.push(n); continue;
                     }
                 },
                 LoadJumpUnless l => {
@@ -7582,6 +7596,12 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                         }
                         stack.push(v); continue;
                     }
+                    if !checked && left - ran >= 2 && pc + 1 < f.start + f.count && (match program[pc + 1] { GetIndexed => true, _ => false }) {
+                        let index = number_index(locals[lb + l.b]);
+                        if index >= 0 && index < frames[top].argument_count {
+                            stack.push(locals[lb + f.locals + index]); pc += 2; ran += 2; continue;
+                        }
+                    }
                 },
                 LoadConst l => {
                     let v = locals[lb + l.slot];
@@ -7591,13 +7611,19 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                         }
                         stack.push(v); continue;
                     }
+                    if !checked && left - ran >= 2 && pc + 1 < f.start + f.count && (match program[pc + 1] { GetIndexed => true, _ => false }) {
+                        let index = number_index(heap.constants[f.constants + l.k]);
+                        if index >= 0 && index < frames[top].argument_count {
+                            stack.push(locals[lb + f.locals + index]); pc += 2; ran += 2; continue;
+                        }
+                    }
                 },
                 Store s => {
                     locals[lb + s.slot] = stack.pop();
                     // Entering a warm loop here ends dispatch and loses its memo state.
                     if loops.entries[pc & (loops.entries.len - 1)] == pc && !guarded && memo.blocked < 0 && stack.len == ob &&
                         !metered && left - ran >= 256 && start_inline(loops, job, lb, f, pc) {
-                        settle(job, ran, used); frames[top].pc = pc; return used;
+                        job.steps += ran; heap.work += ran; used += ran; frames[top].pc = pc; return used;
                     }
                     continue;
                 },
@@ -7700,10 +7726,43 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                 },
                 Dup2 => { let n = stack.len; let a = stack[n - 2]; let b = stack[n - 1]; stack.push(a); stack.push(b); continue; },
                 Dup3 => { let n = stack.len; let a = stack[n - 3]; let b = stack[n - 2]; let c = stack[n - 1]; stack.push(a); stack.push(b); stack.push(c); continue; },
-                StrictEq => { eq_mode = 0; tail = 2; },
-                StrictEqJumpUnless j => { eq_mode = 1; eq_to = j.to; tail = 2; },
-                StrictEqNot => { eq_mode = 2; tail = 2; },
-                StrictEqNotBranch n => { eq_mode = 3; eq_to = n.to; tail = 2; },
+                StrictEq => {
+                    let y = stack.pop(); let x = stack.pop();
+                    let r = strict_eq_fast(heap, x, y);
+                    var yes = r == 1;
+                    if r < 0 { yes, ran, used, left = strict_eq_slow(job, x, y, ran, used, left, metered); if heap.fault != Fault.None { break; } }
+                    stack.push(boolean(yes)); continue;
+                },
+                StrictEqJumpUnless j => {
+                    let y = stack.pop(); let x = stack.pop();
+                    let r = strict_eq_fast(heap, x, y);
+                    var yes = r == 1;
+                    if r < 0 { yes, ran, used, left = strict_eq_slow(job, x, y, ran, used, left, metered); if heap.fault != Fault.None { break; } }
+                    if inline_calls && !guarded && ran < left { ran += 1; pc = if yes { pc + 1 } else { j.to }; }
+                    else { stack.push(boolean(yes)); }
+                    continue;
+                },
+                StrictEqNot => {
+                    let y = stack.pop(); let x = stack.pop();
+                    let r = strict_eq_fast(heap, x, y);
+                    var yes = r == 1;
+                    if r < 0 { yes, ran, used, left = strict_eq_slow(job, x, y, ran, used, left, metered); if heap.fault != Fault.None { break; } }
+                    if inline_calls && !guarded && ran < left { pc += 1; ran += 1; stack.push(boolean(!yes)); }
+                    else { stack.push(boolean(yes)); }
+                    continue;
+                },
+                StrictEqNotBranch n => {
+                    let y = stack.pop(); let x = stack.pop();
+                    let r = strict_eq_fast(heap, x, y);
+                    var yes = r == 1;
+                    if r < 0 { yes, ran, used, left = strict_eq_slow(job, x, y, ran, used, left, metered); if heap.fault != Fault.None { break; } }
+                    if inline_calls && !guarded && ran < left {
+                        pc += 1; ran += 1;
+                        if ran < left { pc = if yes { n.to } else { pc + 1 }; ran += 1; }
+                        else { stack.push(boolean(!yes)); }
+                    } else { stack.push(boolean(yes)); }
+                    continue;
+                },
                 Binary b => {
                     let n = stack.len; let x = stack[n - 2]; let y = stack[n - 1];
                     if x.is_number() && y.is_number() && binary_fast_op(b.op) {
@@ -7742,10 +7801,11 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                     if pc < at && !checked && stack.len == ob && left - ran >= 256 {
                         let advanced, charged = loop_backedge(loops, job, lb, f, pc, left - ran, heap.limits.work - heap.work - ran, memo.blocked < 0);
                         ran += advanced; heap.work += charged;
-                        if loops.inline_ready { settle(job, ran, used); frames[top].pc = pc; return used; }
+                        if loops.inline_ready { job.steps += ran; heap.work += ran; used += ran; frames[top].pc = pc; return used; }
                         left = min(left, heap.limits.work - heap.work);
                         if advanced == 0 && inline_calls && !guarded {
-                            maybe_fragment(backend, job, top, pc, allowance, ran, used, left);
+                            let site = fragment_ready(backend, pc, left - ran);
+                            if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
                         }
                     }
                     continue;
@@ -7753,42 +7813,166 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                 JumpUnless j => { let v = stack.pop(); if !truthy(heap, v) { pc = j.to; } continue; },
                 Return => {
                     let v = stack.pop();
-                    if top > 0 && !memo.active && !frames[top].input.is_object() &&
+                    if fast_depth > 0 && !memo.active &&
                         (job.handlers.len == 0 || job.handlers[job.handlers.len - 1].frame < top) {
-                        var caller_fid: i64 = -1;
-                        var caller_pc:  i64 = 0;
-                        var caller_lb:  i64 = 0;
-                        var caller_ob:  i64 = 0;
+                        var caller_fid: i64 = 0; var caller_pc: i64 = 0; var caller_lb: i64 = 0; var caller_ob: i64 = 0;
                         var caller_fn = js_undefined();
                         {
                             let caller .= frames[top - 1];
-                            caller_fid = caller.function;
-                            caller_pc = caller.pc;
-                            caller_lb = caller.local_base;
-                            caller_ob = caller.operand_base;
-                            caller_fn = caller.callee;
+                            caller_fid = caller.function; caller_pc = caller.pc;
+                            caller_lb = caller.local_base; caller_ob = caller.operand_base; caller_fn = caller.callee;
                         }
-                        if caller_fid >= 0 {
-                            let cf .= code.functions[caller_fid];
-                            if caller_pc >= cf.start && caller_pc < cf.start + cf.count && caller_pc < program.len &&
-                                lb + caller_ob + code.heights[caller_fid] <= heap.limits.stack &&
-                                ob + 1 - caller_ob == (if caller_pc == cf.start { 0 } else { op_depth(code, caller_pc) }) {
-                                frames.pop(); locals.resize(lb); stack.resize(ob); stack.push(v);
-                                top -= 1;
-                                lb = caller_lb; ob = caller_ob; pc = caller_pc;
-                                f .= cf;
-                                captures = if cf.captures != 0 && caller_fn.is_object() { node(heap, caller_fn.id()).start } else { 0 };
-                                checked = false; guarded = false; named_miss = false;
-                                if inline_calls { maybe_fragment(backend, job, top, pc, allowance, ran, used, left); }
-                                continue;
-                            }
-                        }
+                        frames.pop(); locals.resize(lb); stack.resize(ob); stack.push(v);
+                        top -= 1; fast_depth -= 1;
+                        lb = caller_lb; ob = caller_ob; pc = caller_pc;
+                        f .= code.functions[caller_fid];
+                        captures = if f.captures != 0 && caller_fn.is_object() { node(heap, caller_fn.id()).start } else { 0 };
+                        named_miss = false;
+                        if inline_calls { let site = fragment_ready(backend, pc, left - ran); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); } }
+                        continue;
                     }
                     ran, used = return_slow(job, memo, top, at, lb, ob, f, v, ran, used);
                     break;
                 },
-                Call c => { call_argc = c.argc; call_method = false; tail = 1; },
-                CallMethod c => { call_argc = c.argc; call_method = true; tail = 1; },
+                Call c => {
+                    let argc: i64 = c.argc;
+                    let base = stack.len - argc - 1;
+                    if !guarded {
+                        let target = stack[base];
+                        if target.is_object() {
+                            let tid: i64 = target.id();
+                            if tid < heap.nodes.len {
+                                let tnode .= node(heap, tid);
+                                if tnode.kind == node_kind::Closure &&
+                                    (tid >= heap.intrinsics.len || heap.intrinsics[tid] == Intrinsic.None) {
+                                    let callee_fid: i64 = tnode.function;
+                                    let first = base + 1;
+                                    if inline_calls && left - ran > 0 && call_jit_hot(backend, job, callee_fid, argc) {
+                                        var hit = false;
+                                        hit, ran, used, left = run_prepared_call(backend, job, top, pc, target, js_undefined(), first, base, allowance, ran, used);
+                                        if hit {
+                                            let site = fragment_ready(backend, pc, left - ran);
+                                            if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
+                                            continue;
+                                        }
+                                    }
+                                    let may_memo = inline_calls && target == frames[top].callee &&
+                                        callee_fid != memo.blocked && argc <= 4 && (argc == 0 || scalar_input(stack[first]));
+                                    if !may_memo && (callee_fid >= code.cold.len || code.cold[callee_fid] == 0) &&
+                                        frames.len < heap.limits.frames {
+                                        let nf .= code.functions[callee_fid];
+                                        let cost = nf.locals + argc;
+                                        if nf.kind < constructor::BaseClass && nf.count > 0 && nf.start + nf.count <= program.len &&
+                                            cost + code.heights[callee_fid] <= heap.limits.stack - locals.len - base &&
+                                            cost <= heap.limits.work - heap.work - ran {
+                                            let new_captures: i64 = if nf.captures != 0 { tnode.start } else { 0 };
+                                            frames[top].pc = pc;
+                                            heap.work += cost;
+                                            let wrem = heap.limits.work - heap.work;
+                                            if left > wrem { left = wrem; }
+                                            let new_lb = locals.len;
+                                            let supplied = min(argc, nf.params);
+                                            if supplied == 1 { locals.push(stack[first]); }
+                                            else if supplied > 1 { locals.append(stack[first..(first + supplied)]); }
+                                            if nf.locals > supplied { locals.resize(new_lb + nf.locals, js_undefined()); }
+                                            if argc == 1 { locals.push(stack[first]); }
+                                            else if argc > 1 { locals.append(stack[first..]); }
+                                            stack.resize(base);
+                                            frames.push(Frame { function: callee_fid, pc: nf.start, local_base: new_lb, operand_base: base, callee: target, receiver: js_undefined(), argument_count: argc, input: js_undefined() });
+                                            top += 1; fast_depth += 1;
+                                            lb = new_lb; ob = base;
+                                            f .= nf; pc = nf.start;
+                                            captures = new_captures; named_miss = false;
+                                            if inline_calls { let site = fragment_ready(backend, pc, left - ran); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); } }
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    job.steps += ran; heap.work += ran; used += ran; ran = 0;
+                    if !invoke(job, top, at, argc, false) { break; }
+                    left = fuel(job, allowance, used);
+                    if inline_calls && !guarded { let site = fragment_ready(backend, pc, left); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, 0, used, site); } }
+                    continue;
+                },
+                CallMethod c => {
+                    let argc: i64 = c.argc;
+                    let base = stack.len - argc - 2;
+                    if !guarded {
+                        var target = stack[base + 1];
+                        var receiver = stack[base];
+                        var first = base + 2;
+                        if target.is_object() {
+                            let cid: i64 = target.id();
+                            if cid < heap.nodes.len {
+                                let cn .= node(heap, cid);
+                                if cn.kind == node_kind::Builtin && builtin_code_is(cn.function, Builtin.FunctionPrototypeCall) {
+                                    target = receiver;
+                                    receiver = if argc > 0 { stack[base + 2] } else { js_undefined() };
+                                    first = min(base + 3, stack.len);
+                                }
+                            }
+                        }
+                        if target.is_object() {
+                            let tid: i64 = target.id();
+                            if tid < heap.nodes.len {
+                                let tnode .= node(heap, tid);
+                                if tnode.kind == node_kind::Closure &&
+                                    (tid >= heap.intrinsics.len || heap.intrinsics[tid] == Intrinsic.None) {
+                                    let callee_fid: i64 = tnode.function;
+                                    let n_argc = stack.len - first;
+                                    if inline_calls && left - ran > 0 && call_jit_hot(backend, job, callee_fid, n_argc) {
+                                        var hit = false;
+                                        hit, ran, used, left = run_prepared_call(backend, job, top, pc, target, receiver, first, base, allowance, ran, used);
+                                        if hit {
+                                            let site = fragment_ready(backend, pc, left - ran);
+                                            if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
+                                            continue;
+                                        }
+                                    }
+                                    let may_memo = inline_calls && target == frames[top].callee &&
+                                        callee_fid != memo.blocked && n_argc <= 4 && (n_argc == 0 || scalar_input(stack[first]));
+                                    if !may_memo && (callee_fid >= code.cold.len || code.cold[callee_fid] == 0) &&
+                                        frames.len < heap.limits.frames {
+                                        let nf .= code.functions[callee_fid];
+                                        let cost = nf.locals + n_argc;
+                                        if nf.kind < constructor::BaseClass && nf.count > 0 && nf.start + nf.count <= program.len &&
+                                            cost + code.heights[callee_fid] <= heap.limits.stack - locals.len - base &&
+                                            cost <= heap.limits.work - heap.work - ran {
+                                            let new_captures: i64 = if nf.captures != 0 { tnode.start } else { 0 };
+                                            frames[top].pc = pc;
+                                            heap.work += cost;
+                                            let wrem = heap.limits.work - heap.work;
+                                            if left > wrem { left = wrem; }
+                                            let new_lb = locals.len;
+                                            let supplied = min(n_argc, nf.params);
+                                            if supplied == 1 { locals.push(stack[first]); }
+                                            else if supplied > 1 { locals.append(stack[first..(first + supplied)]); }
+                                            if nf.locals > supplied { locals.resize(new_lb + nf.locals, js_undefined()); }
+                                            if n_argc == 1 { locals.push(stack[first]); }
+                                            else if n_argc > 1 { locals.append(stack[first..]); }
+                                            stack.resize(base);
+                                            frames.push(Frame { function: callee_fid, pc: nf.start, local_base: new_lb, operand_base: base, callee: target, receiver: receiver, argument_count: n_argc, input: js_undefined() });
+                                            top += 1; fast_depth += 1;
+                                            lb = new_lb; ob = base;
+                                            f .= nf; pc = nf.start;
+                                            captures = new_captures; named_miss = false;
+                                            if inline_calls { let site = fragment_ready(backend, pc, left - ran); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); } }
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    job.steps += ran; heap.work += ran; used += ran; ran = 0;
+                    if !invoke(job, top, at, argc, true) { break; }
+                    left = fuel(job, allowance, used);
+                    if inline_calls && !guarded { let site = fragment_ready(backend, pc, left); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, 0, used, site); } }
+                    continue;
+                },
                 CallIterNext ci => {
                     if inline_calls && !guarded && left - ran >= 6 {
                         let step = array_iteration_step_fast(job);
@@ -7798,7 +7982,11 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                             continue;
                         }
                     }
-                    call_argc = 0; call_method = true; tail = 1;
+                    job.steps += ran; heap.work += ran; used += ran; ran = 0;
+                    if !invoke(job, top, at, 0, true) { break; }
+                    left = fuel(job, allowance, used);
+                    if inline_calls && !guarded { let site = fragment_ready(backend, pc, left); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, 0, used, site); } }
+                    continue;
                 },
                 ArgumentsStore s => {
                     if inline_calls && !checked && ran < left {
@@ -7867,7 +8055,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                     if inline_calls && !named_miss {
                         let last = stack.len - 1;
                         let exact = metered || meter_probe(heap, left);
-                        if exact { settle(job, ran, used); }
+                        if exact { job.steps += ran; heap.work += ran; used += ran; ran = 0; }
                         let value = read_named(job, at, stack[last], name);
                         if exact { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
@@ -7880,7 +8068,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                     let v = stack[last]; let object = stack[last - 1];
                     if inline_calls && v.is_string() {
                         let exact = metered || meter_probe(heap, left);
-                        if exact { settle(job, ran, used); }
+                        if exact { job.steps += ran; heap.work += ran; used += ran; ran = 0; }
                         let result = read_field(heap, at, object, v, true);
                         if exact { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
@@ -7914,7 +8102,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                     let k = heap.constants[f.constants + g.k];
                     if inline_calls {
                         let exact = metered || meter_probe(heap, left);
-                        if exact { settle(job, ran, used); }
+                        if exact { job.steps += ran; heap.work += ran; used += ran; ran = 0; }
                         let value = read_global(job, at, k);
                         if exact { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
@@ -7923,105 +8111,11 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                 },
                 _ => {},
             }
-            if tail == 1 {
-                let base = stack.len - call_argc - (if call_method { 2 } else { 1 });
-                if !guarded {
-                    var target = stack[base + (if call_method { 1 } else { 0 })];
-                    var receiver = if call_method { stack[base] } else { js_undefined() };
-                    var first = stack.len - call_argc;
-                    if call_method && target.is_object() {
-                        let cid: i64 = target.id();
-                        if cid < heap.nodes.len {
-                            let cn .= node(heap, cid);
-                            if cn.kind == node_kind::Builtin && builtin_code_is(cn.function, Builtin.FunctionPrototypeCall) {
-                                target = receiver;
-                                receiver = if call_argc > 0 { stack[base + 2] } else { js_undefined() };
-                                first = min(base + 3, stack.len);
-                            }
-                        }
-                    }
-                    if target.is_object() {
-                        let tid: i64 = target.id();
-                        if tid < heap.nodes.len {
-                            let tnode .= node(heap, tid);
-                            if tnode.kind == node_kind::Closure &&
-                                (tid >= heap.intrinsics.len || heap.intrinsics[tid] == Intrinsic.None) {
-                                let callee_fid: i64 = tnode.function;
-                                let n_argc = stack.len - first;
-                                let jit_hot = inline_calls && left - ran > 0 && call_jit_hot(backend, job, callee_fid, n_argc);
-                                let may_memo = inline_calls && target == frames[top].callee &&
-                                    callee_fid != memo.blocked && n_argc <= 4 && (n_argc == 0 || scalar_input(stack[first]));
-                                if !jit_hot && !may_memo && (callee_fid >= code.cold.len || code.cold[callee_fid] == 0) &&
-                                    frames.len < heap.limits.frames {
-                                    let nf .= code.functions[callee_fid];
-                                    let cost = nf.locals + n_argc;
-                                    if nf.kind < constructor::BaseClass && nf.count > 0 && nf.start + nf.count <= program.len &&
-                                        cost + code.heights[callee_fid] <= heap.limits.stack - locals.len - base &&
-                                        cost <= heap.limits.work - heap.work - ran {
-                                        let new_captures: i64 = if nf.captures != 0 { tnode.start } else { 0 };
-                                        frames[top].pc = pc;
-                                        heap.work += cost;
-                                        let wrem = heap.limits.work - heap.work;
-                                        if left > wrem { left = wrem; }
-                                        let new_lb = locals.len;
-                                        let supplied = min(n_argc, nf.params);
-                                        if supplied == 1 { locals.push(stack[first]); }
-                                        else if supplied > 1 { locals.append(stack[first..(first + supplied)]); }
-                                        if nf.locals > supplied { locals.resize(new_lb + nf.locals, js_undefined()); }
-                                        if n_argc == 1 { locals.push(stack[first]); }
-                                        else if n_argc > 1 { locals.append(stack[first..]); }
-                                        stack.resize(base);
-                                        frames.push(Frame { function: callee_fid, pc: nf.start, local_base: new_lb, operand_base: base, callee: target, receiver: receiver, argument_count: n_argc, input: js_undefined() });
-                                        top += 1;
-                                        lb = new_lb; ob = base;
-                                        f .= nf; pc = nf.start;
-                                        captures = new_captures; named_miss = false;
-                                        if inline_calls { maybe_fragment(backend, job, top, pc, allowance, ran, used, left); }
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let room = if inline_calls && !guarded { left - ran } else { 0 };
-                settle(job, ran, used);
-                var u = used;
-                let stayed = invoke_direct(job, top, at, call_argc, call_method, backend, room, u);
-                used = u;
-                if !stayed { break; }
-                left = fuel(job, allowance, used);
-                if inline_calls && !guarded { maybe_fragment(backend, job, top, pc, allowance, ran, used, left); }
-                continue;
-            }
-            if tail == 2 {
-                let y = stack.pop(); let x = stack.pop();
-                var yes = false;
-                if x.is_number() && y.is_number() { yes = x.num() == y.num(); }
-                else if (x.is_null() || x.is_undefined() || x.is_bool()) && (y.is_null() || y.is_undefined() || y.is_bool()) { yes = x.word == y.word; }
-                else if x.is_object() && x.id() < heap.nodes.len && y.word == x.word { yes = true; }
-                else if x.is_object() && x.id() < heap.nodes.len && (y.is_null() || y.is_undefined() || y.is_bool() || y.is_number()) { yes = false; }
-                else if y.is_object() && y.id() < heap.nodes.len && (x.is_null() || x.is_undefined() || x.is_bool() || x.is_number()) { yes = false; }
-                else {
-                    yes, ran, used, left = strict_eq_slow(job, x, y, ran, used, left, metered);
-                    if heap.fault != Fault.None { break; }
-                }
-                if eq_mode != 0 && inline_calls && !guarded && ran < left {
-                    if eq_mode == 1 { ran += 1; pc = if yes { pc + 1 } else { eq_to }; continue; }
-                    if eq_mode == 2 { pc += 1; ran += 1; stack.push(boolean(!yes)); continue; }
-                    pc += 1; ran += 1;
-                    if ran < left { pc = if yes { eq_to } else { pc + 1 }; ran += 1; }
-                    else { stack.push(boolean(!yes)); }
-                    continue;
-                }
-                stack.push(boolean(yes));
-                continue;
-            }
             var cur = ColdCursor { at: at, pc: pc, ran: ran, used: used, left: left };
             let exit = dispatch_cold(job, op, top, lb, f, allowance, cur, checked, guarded, metered);
             at = cur.at; pc = cur.pc; ran = cur.ran; used = cur.used; left = cur.left;
             if exit == ColdExit.Break { break; }
-            if exit == ColdExit.ResumeFragment && inline_calls && !guarded { maybe_fragment(backend, job, top, pc, allowance, ran, used, left); }
+            if exit == ColdExit.ResumeFragment && inline_calls && !guarded { let site = fragment_ready(backend, pc, left - ran); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); } }
         }
         previous_top = top;
         if heap.fault != Fault.None || memo.active && frames.len < memo.floor { memo.active = false; }
@@ -8421,21 +8515,12 @@ fn prototype_from_constructor(job: Job&, callee: Value, fallback: Value, what: c
 // place.
 fn invoke(owner: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool {
     let job .= owner_ref(owner);
-    var backend = Portable {}; var unused: i64 = 0;
-    return invoke_direct(job, top, at, argc, method, backend, 0, unused);
-}
-fn invoke_direct<Backend>(owner: Job&, top: i64, at: i64, argc: i64, method: bool, backend: Backend&, left: i64, used: i64&) -> bool {
-    let job .= owner_ref(owner);
     let base = job.operands.len - argc - (if method { 2 } else { 1 });
     let callee = job.operands[base + (if method { 1 } else { 0 })];
     if callee.is_object() && node(job.heap, callee.id()).kind == node_kind::Closure {
         job.frames[top].pc = at + 1;
         let receiver = if method { job.operands[base] } else { js_undefined() };
         if try_intrinsic(job, callee, receiver, job.operands.len - argc, base) { return in_place(job, top, at); }
-        if left > 0 {
-            var steps = prepared_call(backend, job, callee, receiver, job.operands.len - argc, base, left);
-            if steps > 0 { settle(job, steps, used); return true; }
-        }
         if enter_closure(job, callee, receiver, job.operands[(job.operands.len - argc)..], false, base) { job.operands.resize(base); }
         return in_place(job, top, at);
     }
@@ -8449,10 +8534,6 @@ fn invoke_direct<Backend>(owner: Job&, top: i64, at: i64, argc: i64, method: boo
             let this = if argc > 0 { job.operands[base + 2] } else { js_undefined() };
             let first = min(base + 3, job.operands.len);
             if try_intrinsic(job, target, this, first, base) { return in_place(job, top, at); }
-            if left > 0 {
-                var steps = prepared_call(backend, job, target, this, first, base, left);
-                if steps > 0 { settle(job, steps, used); return true; }
-            }
             if enter_closure(job, target, this, job.operands[first..], false, base) { job.operands.resize(base); }
             return in_place(job, top, at);
         }
