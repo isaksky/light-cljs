@@ -48,6 +48,9 @@ fn check_ins_roundtrip() {
         source::shift_ins(source::Ins.DupOr { to: 16 }, 50),
         source::shift_ins(source::Ins.DupPresent { to: 17 }, 50),
         source::shift_ins(source::Ins.DupNullish { to: 18 }, 50),
+        source::shift_ins(source::Ins.StrictEqJumpUnless { to: 19 }, 50),
+        source::shift_ins(source::Ins.StrictEqNotBranch { to: 20 }, 50),
+        source::shift_ins(source::Ins.CallIterNext { done_to: 21 }, 50),
     ];
     let ok0 = match shifted[0] { Jump j => j.to == 60, _ => false }; assert(ok0);
     let ok1 = match shifted[1] { JumpUnless j => j.to == 61, _ => false }; assert(ok1);
@@ -58,6 +61,9 @@ fn check_ins_roundtrip() {
     let ok6 = match shifted[6] { DupOr j => j.to == 66, _ => false }; assert(ok6);
     let ok7 = match shifted[7] { DupPresent j => j.to == 67, _ => false }; assert(ok7);
     let ok8 = match shifted[8] { DupNullish j => j.to == 68, _ => false }; assert(ok8);
+    let ok9 = match shifted[9] { StrictEqJumpUnless j => j.to == 69, _ => false }; assert(ok9);
+    let ok10 = match shifted[10] { StrictEqNotBranch j => j.to == 70, _ => false }; assert(ok10);
+    let ok11 = match shifted[11] { CallIterNext j => j.done_to == 71, _ => false }; assert(ok11);
 }
 
 fn check_spans_and_deep_depths() {
@@ -303,11 +309,58 @@ fn check_wide_image() {
     assert(!source::load_bytes(bad, overflow) && bad.error == tiny::LoadError.Limits);
 }
 
+fn check_superinstructions_and_inloop_calls() {
+    let src = "(function() { 'use strict'; const capA = 10, capB = 20; function add(a, b) { return a + b; } function sumArgs(k) { let s = arguments.length; for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s + arguments[0] + k; } function walk(node) { if (node === null) return 0; const v = node.v; if (v !== 0 && !node.leaf) return v + walk(node.next); return v; } function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } const obj = { base: 3, m(x) { return this.base + x + capA + capB; }, run(xs) { let t = 0; for (const x of xs) t += this.m(x); return t; } }; const list = { v: 1, leaf: false, next: { v: 2, leaf: false, next: { v: 4, leaf: true, next: null } } }; const a = add(5, 7); const b = add.call(null, 8, 9); const c = obj.run([1, 2, 3]); const d = sumArgs(4, 5, 6); const e = walk(list); const f = fib(10); let g = 0; try { (function() { try { return 1; } finally { g += 100; } })(); } finally { g += 23; } return a * 100000 + b * 10000 + c * 100 + d + e + f + g; })();";
+    let gsp = compile_gsp(src);
+    var code = source::Code {};
+    assert(source::load_bytes(code, gsp));
+    var saw_load_named = false; var saw_load_load = false; var saw_load_const = false;
+    var saw_dup_named = false; var saw_strict_branch = false; var saw_cap_read = false;
+    var saw_args_store = false; var saw_iter_next = false;
+    for ins in code.ins {
+        match ins {
+            LoadGetNamed, LoadGetNamedStore => { saw_load_named = true; },
+            LoadLoad => { saw_load_load = true; },
+            LoadConst => { saw_load_const = true; },
+            DupGetNamed, DupGetNamedLoad => { saw_dup_named = true; },
+            StrictEqJumpUnless, StrictEqNotBranch => { saw_strict_branch = true; },
+            CaptureRead, CaptureReadLoad, CaptureReadConst => { saw_cap_read = true; },
+            ArgumentsStore => { saw_args_store = true; },
+            CallIterNext => { saw_iter_next = true; },
+            _ => {},
+        }
+    }
+    assert(saw_load_named && saw_load_load && saw_load_const && saw_dup_named && saw_strict_branch && saw_cap_read && saw_args_store && saw_iter_next);
+
+    // Run both metered and unmetered (inline_calls) and verify identical results.
+    var metered_val = source::js_undefined();
+    {
+        var heap = source::Heap { code: code };
+        assert(source::initialize(heap));
+        var job = source::Job { heap: heap };
+        assert(source::start(job, source::closure(heap, 0, []), []));
+        defer { source::retire(job); }
+        assert(source::run(job, -1) == tiny::Outcome.Complete && job.fault == source::Fault.None);
+        metered_val = job.result;
+    }
+    {
+        var heap = source::Heap { code: code, limits: source::Limits { work: 0x7fffffffffffffff, steps: 0x7fffffffffffffff } };
+        assert(source::initialize(heap));
+        heap.field_cache.resize(source::field_sites, source::FieldSite {});
+        var job = source::Job { heap: heap, inline_calls: true };
+        assert(source::start(job, source::closure(heap, 0, []), []));
+        defer { source::retire(job); }
+        assert(source::run(job, -1) == tiny::Outcome.Complete && job.fault == source::Fault.None);
+        assert(job.result.is_number() && metered_val.is_number() && job.result.num() == metered_val.num());
+    }
+}
+
 fn main() {
     check_wide_image();
     check_ins_roundtrip();
     check_bad_images();
     check_spans_and_deep_depths();
     check_js_snapshot_and_thaw();
+    check_superinstructions_and_inloop_calls();
     print("packed code checks passed");
 }

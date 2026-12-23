@@ -58,20 +58,21 @@ fn plan_initializer(h: Heap&, site: Initializer&, id: i64, proto: Value) -> bool
     if f.kind == constructor::BaseClass && pc + 5 <= end &&
         (match ins[pc] { This t => !t.sloppy, _ => false }) &&
         (match ins[pc + 2] { ReadCell => true, _ => false }) &&
-        (match ins[pc + 3] { CallMethod m => m.argc == 0, _ => false }) &&
+        (match ins[pc + 3] { CallMethod m => m.argc == 0, CallIterNext => true, _ => false }) &&
         (match ins[pc + 4] { Pop => true, _ => false }) {
-        match ins[pc + 1] { Capture cap => { site.initializer = cap.slot; pc += 5; }, _ => {} }
+        let oc, _, cap_slot = op_parts(ins[pc + 1]);
+        if oc == opcode::GetCapture { site.initializer = cap_slot; pc += 5; }
     }
     while pc + 4 <= end && (match ins[pc] { This t => !t.sloppy, _ => false }) {
         if site.fields.len >= 8 || !(match ins[pc + 3] { Pop => true, _ => false }) { return false; }
         let put_k: i64 = match ins[pc + 2] { SetNamed s => if s.strict { s.k } else { -1 }, _ => -1 };
         if put_k < 0 { return false; }
-        let ok_src = match ins[pc + 1] {
-            Load l => if l.slot < f.params { site.fields.push(FieldInput.Argument { i: l.slot }); true } else { false },
-            Const k => { site.fields.push(FieldInput.Constant { i: k.k }); true },
-            ConstTest k => { site.fields.push(FieldInput.Constant { i: k.k }); true },
-            _ => false,
-        };
+        let src_oc, _, src_arg = op_parts(ins[pc + 1]);
+        let ok_src = if src_oc == opcode::GetLocal {
+            if src_arg < f.params { site.fields.push(FieldInput.Argument { i: src_arg as u16 }); true } else { false }
+        } else if src_oc == opcode::Const {
+            site.fields.push(FieldInput.Constant { i: src_arg as u16 }); true
+        } else { false };
         if !ok_src { return false; }
         let name = h.constants[f.constants + put_k];
         if !name.is_string() || index(h, name) >= 0 { return false; }
@@ -98,7 +99,8 @@ fn plan_initializer(h: Heap&, site: Initializer&, id: i64, proto: Value) -> bool
         (match ins[pc + 2] { This t => !t.sloppy, _ => false }) &&
         (match ins[pc + 3] { Call call => call.argc == 1, _ => false }) &&
         (match ins[pc + 4] { Pop => true, _ => false }) {
-        match ins[pc] { Capture cap => { site.stamp = cap.slot; pc += 5; }, _ => {} }
+        let oc, _, cap_slot = op_parts(ins[pc]);
+        if oc == opcode::GetCapture { site.stamp = cap_slot; pc += 5; }
     }
     if shape == 0 || pc + 2 != end || !(match ins[pc] { Undefined => true, _ => false }) || !(match ins[pc + 1] { Return => true, _ => false }) { return false; }
     site.shape = shape as u32;

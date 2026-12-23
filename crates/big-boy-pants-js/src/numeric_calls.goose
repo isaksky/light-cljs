@@ -328,8 +328,9 @@ fn append_branch(h: const Heap&, start: i64, end: i64) -> bool {
     var depth: i64 = 0;
     for pc in start..(end - 2) {
         match h.code.ins[pc] {
-            Const, ConstTest, Load, Capture => { depth += 1; },
-            Dup, DupAnd, DupOr, DupPresent, DupNullish => { if depth == 0 { return false; } depth += 1; },
+            Const, ConstTest, Load, LoadGetNamed, LoadGetNamedStore, LoadJumpUnless, LoadLoad, LoadConst,
+            Capture, CaptureRead, CaptureReadLoad, CaptureReadConst, CapturePair => { depth += 1; },
+            Dup, DupGetNamed, DupGetNamedLoad, DupStorePop, DupAnd, DupOr, DupPresent, DupNullish => { if depth == 0 { return false; } depth += 1; },
             ReadCell, GetNamed => { if depth == 0 { return false; } },
             _ => { return false; },
         }
@@ -346,11 +347,11 @@ fn assignment_branch(h: const Heap&, start: i64, end: i64) -> bool {
     var depth: i64 = 0; var stored = false;
     for pc in start..end {
         match h.code.ins[pc] {
-            Const, ConstTest, Load => { depth += 1; },
-            Dup, DupAnd, DupOr, DupPresent, DupNullish => { if depth == 0 { return false; } depth += 1; },
+            Const, ConstTest, Load, LoadGetNamed, LoadGetNamedStore, LoadJumpUnless, LoadLoad, LoadConst => { depth += 1; },
+            Dup, DupGetNamed, DupGetNamedLoad, DupStorePop, DupAnd, DupOr, DupPresent, DupNullish => { if depth == 0 { return false; } depth += 1; },
             Unary, Not, NotBranch => { if depth == 0 { return false; } },
             Numeric2 => { if depth < 2 { return false; } },
-            Binary => { if depth < 2 { return false; } depth -= 1; },
+            Binary, StrictEq, StrictEqJumpUnless, StrictEqNot, StrictEqNotBranch => { if depth < 2 { return false; } depth -= 1; },
             Pop => { depth -= 1; },
             Store => { stored = true; depth -= 1; },
             _ => { return false; },
@@ -388,8 +389,9 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
             Const c => { if !inline_push(t, r, h.constants[row.constants + c.k]) { return false; } },
             ConstTest c => { if !inline_push(t, r, h.constants[row.constants + c.k]) { return false; } },
             Undefined => { if !inline_push(t, r, js_undefined()) { return false; } },
-            Load l => {
-                let index = frame.base + l.slot;
+            Load, LoadGetNamed, LoadGetNamedStore, LoadJumpUnless, LoadLoad, LoadConst => {
+                let _, _, slot_u32 = op_parts(ins);
+                let index = frame.base + slot_u32;
                 if r.slots[index] < 0 {
                     if top != 0 { return false; }
                     let v = job.locals[lb + index];
@@ -419,11 +421,12 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
                 t.code.push(LoopIns { op: LoopOp.Select, a: src, b: old, bound: condition, out: merged });
                 r.slots[index] = merged;
             },
-            Capture c => {
+            Capture, CaptureRead, CaptureReadLoad, CaptureReadConst, CapturePair => {
+                let _, _, cslot = op_parts(ins);
                 if !frame.callee.is_object() { return false; }
                 let closure .= node(h, frame.callee.id());
-                if closure.kind != node_kind::Closure || c.slot >= closure.count ||
-                    !inline_push(t, r, slot(h, closure.start + c.slot)) { return false; }
+                if closure.kind != node_kind::Closure || cslot >= closure.count ||
+                    !inline_push(t, r, slot(h, closure.start + cslot)) { return false; }
             },
             ReadCell => {
                 let cell = r.types[r.stack.pop()].object;
@@ -431,7 +434,7 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
             },
             GetGlobal g => { if !inline_global(t, r, job, h.constants[row.constants + g.k]) { return false; } },
             Global => { if !inline_push(t, r, h.global) { return false; } },
-            Arguments => {
+            Arguments, ArgumentsStore => {
                 // Only the interpreter's deferred strict slot avoids
                 // materialization. Reserve the checked operand height too.
                 if top == 0 || !row.strict || pc != row.start || row.count < 2 ||
@@ -457,9 +460,10 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
             GetIndexed => { if !inline_index(t, r, job) { return false; } },
             SetIndexed => { if !inline_element_store(t, r, job) { return false; } },
             SetNamed s => { if !inline_store(t, r, job, h.constants[row.constants + s.k]) { return false; } },
-            Dup, DupAnd, DupOr, DupPresent, DupNullish => { let a = r.stack[r.stack.len - 1]; r.stack.push(a); },
+            Dup, DupGetNamed, DupGetNamedLoad, DupStorePop, DupAnd, DupOr, DupPresent, DupNullish => { let a = r.stack[r.stack.len - 1]; r.stack.push(a); },
             Pop => { r.stack.pop(); },
             Binary b => { if !trace_comparison(t, r, b.op) { return false; } },
+            StrictEq, StrictEqJumpUnless, StrictEqNot, StrictEqNotBranch => { if !trace_comparison(t, r, opcode::StrictEq) { return false; } },
             Unary u => { if !record_unary(t, r, u.op) { return false; } },
             // A type guard on a number or boolean cannot invoke user
             // code, and recording already requires that precise type.
@@ -469,7 +473,7 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
                 let constant = match h.code.ins[pc + 1] {
                     Const c => h.constants[row.constants + c.k], ConstTest c => h.constants[row.constants + c.k], _ => js_undefined(),
                 };
-                let eq = match h.code.ins[pc + 2] { Binary b => b.op == opcode::StrictEq, _ => false };
+                let eq = op_code(h.code, pc + 2) == opcode::StrictEq;
                 if !eq || !constant.is_string() { return false; }
                 let actual: const u8[:] = if value.kind == LoopType.Number { "number" }
                     else if value.kind == LoopType.Bool { "boolean" }
@@ -519,6 +523,9 @@ fn record_calls(t: NumericTrace&, r: Recorder&, job: Job&, lb: i64, f: const Fun
                 if c.argc == 1 && unused && inline_append(t, r, job) {
                     frames[top].pc += 1; t.steps += 1;
                 } else if pc == predicated_call || !inline_enter(t, r, h, frames, c.argc, true) { return false; }
+            },
+            CallIterNext => {
+                if pc == predicated_call || !inline_enter(t, r, h, frames, 0, true) { return false; }
             },
             Return => {
                 if top == 0 || r.stack.len != frame.operands + 1 || r.types[r.stack[r.stack.len - 1]].kind == LoopType.Arguments { return false; }

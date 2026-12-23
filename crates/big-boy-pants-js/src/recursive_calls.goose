@@ -56,13 +56,15 @@ fn closure_call(job: const Job&, count: i64, method: bool) -> bool {
 fn read_only_step(job: const Job&, op: Ins, f: const Function&, at: i64) -> bool {
     let h .= job.heap; let n = job.operands.len;
     return match op {
-        Const, ConstTest, Undefined, Load, Store, Pop, Dup, DupAnd, DupOr, DupPresent, DupNullish, Dup2, Dup3, Not, NotBranch, Callee, Capture, Global, Return => true,
+        Const, ConstTest, Undefined, Load, LoadGetNamed, LoadGetNamedStore, LoadJumpUnless, LoadLoad, LoadConst, Store, Pop,
+        Dup, DupGetNamed, DupGetNamedLoad, DupStorePop, DupAnd, DupOr, DupPresent, DupNullish, Dup2, Dup3, Not, NotBranch,
+        Callee, Capture, CaptureRead, CaptureReadLoad, CaptureReadConst, CapturePair, Global, Return => true,
         Jump j => j.to > at,
         JumpUnless j => j.to > at,
-        Binary, Numeric2 => scalar_input(job.operands[n - 1]) && scalar_input(job.operands[n - 2]),
+        Binary, StrictEq, StrictEqJumpUnless, StrictEqNot, StrictEqNotBranch, Numeric2 => scalar_input(job.operands[n - 1]) && scalar_input(job.operands[n - 2]),
         Unary => scalar_input(job.operands[n - 1]),
         ReadCell => !trace_cell(h, job.operands[n - 1]).is_hole(),
-        Arguments => f.strict && at == f.start,
+        Arguments, ArgumentsStore => f.strict && at == f.start,
         GetNamed g => ordinary_read(h, job.operands[n - 1], h.constants[f.constants + g.k]),
         GetIndexed => ordinary_read(h, job.operands[n - 2], job.operands[n - 1]),
         GetGlobal g => {
@@ -76,6 +78,7 @@ fn read_only_step(job: const Job&, op: Ins, f: const Function&, at: i64) -> bool
         },
         Call c => closure_call(job, c.argc, false),
         CallMethod c => closure_call(job, c.argc, true),
+        CallIterNext => closure_call(job, 0, true),
         _ => false,
     };
 }
@@ -83,7 +86,8 @@ fn read_only_step(job: const Job&, op: Ins, f: const Function&, at: i64) -> bool
 inline fn can_start_memo(h: const Heap&, argc: i64) -> bool {
     return argc <= 4 && unlimited_application(h);
 }
-fn reuse_call(m: CallMemo&, job: const Job&, top: i64, f: const Function&) -> Value {
+fn reuse_call(owner: CallMemo&, job: const Job&, top: i64, f: const Function&) -> Value {
+    let m .= owner_ref(owner);
     let frame .= job.frames[top];
     if !m.active {
         if top == 0 || frame.function == m.blocked || job.frames[top - 1].callee != frame.callee ||
@@ -108,7 +112,8 @@ fn reuse_call(m: CallMemo&, job: const Job&, top: i64, f: const Function&) -> Va
     }
     return js_hole();
 }
-fn remember_result(m: CallMemo&, job: const Job&, top: i64, f: const Function&, result: Value) {
+fn remember_result(owner: CallMemo&, job: const Job&, top: i64, f: const Function&, result: Value) {
+    let m .= owner_ref(owner);
     if top < m.floor { m.active = false; return; }
     let frame .= job.frames[top];
     if frame.callee != m.target || m.rows.len >= 64 || !scalar_input(result) || frame.argument_count > 4 { return; }

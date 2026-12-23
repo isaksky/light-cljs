@@ -149,23 +149,15 @@ fn step_name(h: const Heap&, v: Value, name: const u8[:]) -> bool {
     let s = header(h, v.sid());
     return !s.wide && narrow_run(h, s) == name;
 }
-fn array_iteration_step(job: Job&, at: i64, constants: i64) -> ArrayStep {
-    let h .= job.heap; let ins = h.code.ins[..];
+fn array_iteration_step_fast(owner: Job&) -> ArrayStep {
+    let job .= owner_ref(owner);
+    let h .= job.heap;
     let base = job.operands.len - 2;
     let cursor = job.operands[base]; let next = job.operands[base + 1];
     if !next.is_object() || node(h, next.id()).kind != node_kind::Builtin ||
         !builtin_code_is(node(h, next.id()).function, Builtin.ArrayIteratorPrototypeNext) ||
         !is_cursor(h, cursor, false) || !writable(job, cursor.id()) ||
         node(h, cursor.id()).function == iteration::Entries { return ArrayStep.Miss; }
-    let done_k: i64 = match ins[at + 3] { GetNamed g => g.k, _ => -1 };
-    let val_k:  i64 = match ins[at + 7] { GetNamed g => g.k, _ => -1 };
-    if done_k < 0 || val_k < 0 ||
-        !(match ins[at + 2] { Dup, DupAnd, DupOr, DupPresent, DupNullish => true, _ => false }) ||
-        !(match ins[at + 4] { JumpUnless j => j.to == at + 7, _ => false }) ||
-        !(match ins[at + 5] { Pop => true, _ => false }) ||
-        !(match ins[at + 6] { Jump => true, _ => false }) ||
-        !step_name(h, h.constants[constants + done_k], "done") ||
-        !step_name(h, h.constants[constants + val_k], "value") { return ArrayStep.Miss; }
     let a = node(h, cursor.id()).value;
     let i: i64 = node(h, cursor.id()).length;
     if !a.is_undefined() && (!a.is_object() || node(h, a.id()).kind != node_kind::Array) { return ArrayStep.Miss; }
@@ -186,6 +178,20 @@ fn array_iteration_step(job: Job&, at: i64, constants: i64) -> ArrayStep {
     return ArrayStep.Item;
 }
 
+fn array_iteration_step(job: Job&, at: i64, constants: i64) -> ArrayStep {
+    let h .= job.heap; let ins = h.code.ins[..];
+    let done_k: i64 = match ins[at + 3] { GetNamed g => g.k, _ => -1 };
+    let val_k:  i64 = match ins[at + 7] { GetNamed g => g.k, _ => -1 };
+    if done_k < 0 || val_k < 0 ||
+        op_code(h.code, at + 2) != opcode::Dup ||
+        !(match ins[at + 4] { JumpUnless j => j.to == at + 7, _ => false }) ||
+        !(match ins[at + 5] { Pop => true, _ => false }) ||
+        !(match ins[at + 6] { Jump => true, _ => false }) ||
+        !step_name(h, h.constants[constants + done_k], "done") ||
+        !step_name(h, h.constants[constants + val_k], "value") { return ArrayStep.Miss; }
+    return array_iteration_step_fast(job);
+}
+
 // GetIterator normally materializes an internal {iterator, next} pair.
 // When both fields go directly into locals, keep only the real cursor.
 // Re-read @@iterator and next for every new loop. A cursor can escape
@@ -201,7 +207,7 @@ fn array_iteration_record(job: Job&, at: i64, constants: i64, base: i64) -> bool
     let iter_k: i64 = match ins[at + 4] { GetNamed g => g.k, _ => -1 };
     let iter_s: i64 = match ins[at + 5] { Store s => s.slot, _ => -1 };
     if next_k < 0 || next_s < 0 || iter_k < 0 || iter_s < 0 ||
-        !(match ins[at + 1] { Dup, DupAnd, DupOr, DupPresent, DupNullish => true, _ => false }) { return false; }
+        op_code(h.code, at + 1) != opcode::Dup { return false; }
     let key = h.constants[constants + next_k];
     if !step_name(h, key, "next") || !step_name(h, h.constants[constants + iter_k], "iterator") { return false; }
     let symbol = find_own(h, array_prototype_row(), symbol_value(well_known::Iterator));

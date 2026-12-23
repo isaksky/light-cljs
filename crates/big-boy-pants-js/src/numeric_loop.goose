@@ -260,16 +260,29 @@ fn record_loop(t: NumericTrace&, r: Recorder&, job: const Job&, lb: i64, f: cons
                 }
                 r.stack.push(r.slots[l.slot]);
             },
+            LoadGetNamed, LoadGetNamedStore, LoadJumpUnless, LoadLoad, LoadConst => {
+                let _, _, slot_u32 = op_parts(op); let slot: i64 = slot_u32;
+                if slot >= f.locals { return false; }
+                if r.slots[slot] < 0 {
+                    let v = job.locals[lb + slot];
+                    let reg = loop_value(t, r, h, v);
+                    if reg < 0 { return false; }
+                    t.reads.push(LoopRead { slot: lb + slot, reg: reg, original: v });
+                    r.slots[slot] = reg; r.initial[slot] = reg;
+                }
+                r.stack.push(r.slots[slot]);
+            },
             Store s => {
                 if s.slot >= f.locals || r.stack.len == 0 { return false; }
                 r.slots[s.slot] = r.stack.pop();
             },
-            Dup, DupAnd, DupOr, DupPresent, DupNullish => { if r.stack.len == 0 { return false; } let v = r.stack[r.stack.len - 1]; r.stack.push(v); },
+            Dup, DupGetNamed, DupGetNamedLoad, DupStorePop, DupAnd, DupOr, DupPresent, DupNullish => { if r.stack.len == 0 { return false; } let v = r.stack[r.stack.len - 1]; r.stack.push(v); },
             Pop => { if r.stack.len == 0 { return false; } r.stack.pop(); },
             Numeric2 => {
                 if r.stack.len < 2 || r.types[r.stack[r.stack.len - 1]].kind != LoopType.Number || r.types[r.stack[r.stack.len - 2]].kind != LoopType.Number { return false; }
             },
             Binary b => { if !record_binary(t, r, b.op, false) { return false; } },
+            StrictEq, StrictEqJumpUnless, StrictEqNot, StrictEqNotBranch => { if !record_binary(t, r, opcode::StrictEq, false) { return false; } },
             Unary u => { if !record_unary(t, r, u.op) { return false; } },
             Form x => { if !record_form(t, r, h, x.op) { return false; } },
             JumpUnless j => {
