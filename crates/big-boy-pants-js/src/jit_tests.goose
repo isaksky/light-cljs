@@ -75,7 +75,43 @@ fn named_miss(script: const u8[:], prefix: i64) {
     }
 }
 
+// A right-hand object guard survives a number becoming a keyword on
+// the left. Two distinct keyword rows require the charged text comparison.
+fn keyword_identity() {
+    var tree = js::Tree { inherited_strict: true }; var data: u8[>..] = [];
+    var code = source::Code {};
+    assert(js::compile(tree, "[(f,x,y)=>f(x,y)===true,(x,y)=>x===y]", data) && source::load_bytes(code, data));
+    var h = source::Heap { code: code };
+    assert(source::initialize(h));
+    let caller = source::closure(h, 1, []); let eq = source::closure(h, 2, []);
+    let obj = source::allocate(h, source::Node { kind: node_kind::Object });
+    let row = source::Node { kind: node_kind::Keyword, value: source::key_named(h, "abc"), namespace_value: source::js_null() };
+    let kw = source::allocate(h, row); let other = source::allocate(h, row);
+    for fragments in [false, true] {
+        var cache = jit::Cache {};
+        jit::open(cache); cache.report = false; cache.verify = true; cache.call_spare = 1048576;
+        defer { jit::close(cache); }
+        if !cache.calls_enabled || fragments && !cache.fragments_enabled { continue; }
+        if fragments { cache.sites.resize(source::fragment_sites, source::fragment_warmup); }
+        else { cache.route.resize(jit::route_count, source::hot_call); }
+        for pair, i in [[source::number(1), obj], [kw, obj], [obj, obj], [kw, other]] {
+            var job = source::Job { heap: h, inline_calls: true };
+            var loops = source::LoopCache {};
+            assert(source::start(job, caller, [eq, pair[0], pair[1]]));
+            let start = h.work;
+            assert(source::run_application(job, 512, loops, cache) == tiny::Outcome.Complete);
+            assert(job.result == source::boolean(i >= 2));
+            assert(job.steps == code.functions[1].count + code.functions[2].count);
+            // The call saves two arguments and initializes two locals.
+            assert(h.work - start == job.steps + 4 + (if i == 3 { 3 } else { 0 }));
+            assert((if fragments { cache.fragment_hits } else { cache.call_hits }) == min(i + 1, 3));
+            assert(source::retire(job));
+        }
+    }
+}
+
 fn main() {
+    keyword_identity();
     named_miss("f=>f.length", 1);
     named_miss("f=>f.length ||= 2", 2);
     var code = source::Code {};
