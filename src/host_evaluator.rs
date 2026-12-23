@@ -1865,7 +1865,9 @@ mod tests {
             panic!("expected a vector");
         };
         assert_eq!(children.len(), 1);
-        assert!(matches!(children[0].kind(), D::Integer(42)));
+        // The callback's borrowed 41 retains its integer provenance. The
+        // microtask creates a new JavaScript Number before the export job.
+        assert!(matches!(children[0].kind(), D::Double(42.0)), "{data:?}");
         assert_eq!(evaluator.0.handles.borrow().len(), handles);
 
         // A failed export invalidates this noninteractive session.
