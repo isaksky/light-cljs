@@ -203,6 +203,11 @@ visit. Filling a hole can use extra storage until the next collection.
 Only validated [application forks](src/application_fork.goose) can carry
 this layout across workers.
 
+Once an application session has retained at least 6 MiB above its initial
+charge after collection or restore, it asks Goose to release unused pages
+just before the next collection. This happens at most once per session.
+The heap grant and collection schedule stay the same.
+
 Before a compile starts, [the compiler](../../src/bbp_forms.rs) checks whether
 all source macros and helpers can use BBP's immutable form graph. If they can,
 it sends JavaScript and form graphs to [the compiler session](src/compiler_session.goose).

@@ -123,6 +123,16 @@ fn relocate(h: source::Heap&) {
     assert(source::watch_collection(h, h.resolution.names_watch, gone.id()));
     h.resolution.root_view.shape = 2; h.dictionary_sites[0] = 7;
     let work = h.work;
+    // Keep a borrowed row and the registered job live across the trim.
+    // The collection below must still move the result and clear the sites.
+    let charge = table_bytes(h.code, h);
+    let row .= source::node(h, live.id());
+    var trimmed = false;
+    application::trim_setup_once(trimmed, charge, spare, charge + 2 * spare - 1);
+    assert(!trimmed);
+    application::trim_setup_once(trimmed, charge, spare, charge + 2 * spare);
+    assert(trimmed && row.kind == node_kind::Object && job.result == live);
+    assert(table_bytes(h.code, h) == charge && h.root_sites[0].value == gone);
     source::reclaim(job);
     assert(job.result == gone && h.nodes.len == live.id() && h.work == work);
     assert(h.proto_watch.len == 0 && h.resolution.root_view.shape == 0 && h.resolution.names_watch == -1 && h.dictionary_sites[0] == 0);
