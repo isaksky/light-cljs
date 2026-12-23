@@ -74,28 +74,16 @@ fn guard_truth(plan: Plan&, i: i64) -> bool {
     if r.value.is_object() { plan.code.push(Step { action: Action.CheckObject, left: i }); return true; }
     return false;
 }
-inline fn closure(h: const source::Heap&, v: source::Value, nested: bool = false) -> i64 {
+inline fn closure(h: const source::Heap&, v: source::Value) -> i64 {
     if !v.is_object() || v.id() >= h.nodes.len { return -1; }
     let n .= source::node(h, v.id());
-    if n.kind != node_kind::Closure { return -1; }
-    if v.id() < h.intrinsics.len {
-        // These predicates have ordinary bytecode definitions. A nested
-        // call may follow that definition with an identity guard. Never
-        // follow a service stub whose implementation is a host operation.
-        // With finite meters the interpreter's intrinsic may complete in
-        // the Call itself, without entering its bytecode body.
-        match h.intrinsics[v.id()] {
-            None => {},
-            KeywordOf, SymbolOf, MapOf, HoldsVector, VectorStore, IsCell, CellOf, IsLazy, LazyOf, IsView, ViewOf => {
-                if !nested || h.limits.work != 0x7fffffffffffffff || h.limits.steps != 0x7fffffffffffffff { return -1; }
-            },
-            _ => { return -1; },
-        }
-    }
+    // Even with both limits maximal, a slice can end at this call.
+    // Leave installed targets to dispatch, including any JS fallback.
+    if n.kind != node_kind::Closure || !source::bytecode_only(h, v) { return -1; }
     return n.function;
 }
 fn push_frame(plan: Plan&, s: State&, h: const source::Heap&, callee: i64, receiver: i64, args: const i64[:], depth: i64) -> bool {
-    let fid = closure(h, plan.rows[callee].value, s.frames.len > 0);
+    let fid = closure(h, plan.rows[callee].value);
     if fid < 0 || fid >= h.code.functions.len || fid < h.code.cold.len && h.code.cold[fid] != 0 || s.frames.len >= max_frames { return false; }
     let row = h.code.functions[fid];
     if row.asynchronous || row.generator || row.kind >= constructor::BaseClass || row.eval || row.locals + s.slots.len > max_rows { return false; }
@@ -103,6 +91,10 @@ fn push_frame(plan: Plan&, s: State&, h: const source::Heap&, callee: i64, recei
     // The native stack reservation covers max_rows virtual operands.
     if depth + h.code.heights[fid] > max_rows && row.count > 0 && source::op_code(h.code, row.start) == opcode::NewArguments { return false; }
     if s.frames.len > 0 {
+        // A page trained on distinct closures can later see a self-call.
+        // Stop before committing any part of a possible memo entry.
+        let caller = plan.rows[s.frames[s.frames.len - 1].callee].value;
+        if source::node(h, caller.id()).function == fid && source::can_start_memo(h, args.len) { return false; }
         // The same bytecode can belong to many closures. Check the
         // function ID and the identity of any service binding.
         let id = plan.rows[callee].value.id();

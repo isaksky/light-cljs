@@ -5,6 +5,7 @@ import .numeric_loop;
 import .buffers;
 import .export_schema;
 import .realm;
+import .compiler_intrinsics;
 
 namespace source;
 
@@ -206,6 +207,9 @@ fn inline_enter(t: NumericTrace&, r: Recorder&, h: const Heap&, frames: InlineCa
     if !target.is_object() { return false; }
     if node(h, target.id()).kind == node_kind::Builtin { return inline_builtin(t, r, h, target, base, first); }
     if node(h, target.id()).kind != node_kind::Closure { return false; }
+    if r.stack.len - first <= max_intrinsic_args && !bytecode_only(h, target) { return false; }
+    // Unlike reusable call pages, this trace fixes the closure itself.
+    if frames[frames.len - 1].callee == target && can_start_memo(h, r.stack.len - first) { return false; }
     let id = node(h, target.id()).function;
     // Recording must never cause a code install or follow an unmapped PC.
     if id < h.code.cold.len && h.code.cold[id] != 0 { return false; }

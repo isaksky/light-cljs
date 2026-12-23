@@ -15,7 +15,7 @@ let hot_call = 512;
 let call_disabled = 65535;
 
 // A host may reuse a backend across slices. Never take a page that
-// folded a service body or an uncharged lookup under different limits,
+// assumed no recursive reuse or an uncharged lookup under different limits,
 // or that depended on another realm's constants and shapes.
 inline fn prepare_dispatch(c: jit::Cache&, job: const Job&, unlimited: bool) {
     let h .= job.heap;
@@ -73,6 +73,8 @@ fn prepared_call(cache: jit::Cache&, owner: Job&, target: Value, receiver: Value
     let route = c.route[index];
     if route == call_disabled { return 0; }
     if route < hot_call { c.route[index] += 1; return 0; }
+    // Even a page for a nonrecursive leaf can start result reuse in its caller.
+    if job.frames[job.frames.len - 1].callee == target && can_start_memo(h, job.operands.len - first) { return 0; }
     var page = (route as i64) - hot_call - 1;
     if page < 0 {
         page = compile_call(c, h, fid, target, receiver, job.operands[first..]);
