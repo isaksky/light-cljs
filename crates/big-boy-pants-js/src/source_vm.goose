@@ -1952,7 +1952,15 @@ fn allocate(heap: Heap&, node: Node) -> Value {
 // returns the first row, or -1.
 fn add_values(heap: Heap&, values: const Value[:], extra: i64 = 0, fill: Value = js_undefined()) -> i64 {
     if extra < 0 || !room(heap, heap.values.len, heap.image.values, heap.limits.values, heap.slack.values, values.len + extra) { return -1; }
-    let at = heap.values.len; heap.values.append(values); for i in extra { heap.values.push(fill); }
+    let at = heap.values.len; heap.values.append(values);
+    if extra < 8 {
+        for i in extra { heap.values.push(fill); }
+        return at;
+    }
+    let chunk: Value[16] = [fill; 16];
+    var rem = extra;
+    while rem >= 16 { heap.values.append(chunk); rem -= 16; }
+    if rem > 0 { heap.values.append(chunk[..rem]); }
     return at;
 }
 // Whether `count` more value rows fit, for preflights that must fail before

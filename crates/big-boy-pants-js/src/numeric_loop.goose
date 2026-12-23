@@ -50,12 +50,16 @@ struct Recorder {
 }
 
 // A plan may die every few iterations (for example at the end of a
-// short array). Allocate its bounded work arrays once per job that
-// actually records. Only their live prefixes contain VM references.
+// short array). Allocate only on demand and reuse the bounded work
+// arrays until invalidation. Only live prefixes contain VM references.
 struct LoopScratch { trace: NumericTrace = NumericTrace {}, recorder: Recorder = Recorder {} }
+
+// Append one immutable default on first use. Rebuilding the nested bounded
+// arrays here clears and copies several large temporaries after each effect.
+const EMPTY_LOOP_SCRATCH: LoopScratch[1] = [LoopScratch {}];
 fn prepare_loop(cache: LoopCache&) {
     cache.active = false; cache.native_attempted = false; cache.native_page = -1;
-    if cache.scratch.len == 0 { cache.scratch.push(LoopScratch {}); return; }
+    if cache.scratch.len == 0 { cache.scratch.append(EMPTY_LOOP_SCRATCH); return; }
     let t .= cache.scratch[0].trace;
     t.calls = false; t.steps = 0; t.extra = 0; t.committed = 0;
     t.reads.clear(); t.writes.clear(); t.cycles.clear(); t.code.clear();
