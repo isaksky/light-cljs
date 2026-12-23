@@ -69,6 +69,23 @@ The untimed memory builds save stats and TSV traces and run each output in
 Node against the saved expectations. Every build must match the same output
 SHA-256 within a case. The timed samples measure compilation only.
 
+[Summarize existing V8/BBP benchmark EDN files offline](report-bbp.bb) with
+`bb benchmarks/report-bbp.bb REPORT.edn...` (self-test:
+`bb benchmarks/report-bbp-test.bb`). It reads saved `compare-compilers.bb`
+reports from the application, Logseq and library runners without invoking any
+compiler. Each workload and job count is reported separately with output
+SHA-256 and available namespace/macro count checks, paired sample counts,
+positive durations, recomputed median elapsed time, concurrent sampled
+process-tree RSS (`tree`), and conservative `peak-sum` (`compiler +
+peak-children * child`) separately so child memory is never added twice.
+Measurement limitations: one paired sample is never definitive; sampled tree
+RSS can miss brief peaks or short-lived children and counts shared pages per
+process; `peak-sum` assumes the compiler and all peak children peaked together
+and can disagree with sampled tree RSS (for example on `abnf`); compare memory
+only within matching `--stats-file` trace settings and `--macro-memory-limit`
+values; ties, missing evidence, conflicts and mixed rows never collapse into a
+BBP win.
+
 [The edit-to-reload loop](watch-vs-shadow.md) times `light-cljs watch` against
 `shadow-cljs watch` on TodoMVC and the generated 200k re-frame app: from a
 save to the output written, the reload message and the new code running in
