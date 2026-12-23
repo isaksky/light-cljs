@@ -42,11 +42,6 @@ fn ordinary_read(h: const Heap&, v: Value, name: Value) -> bool {
     }
     return false;
 }
-// invoke_direct tries registered intrinsics even with zero room for prepared
-// calls. Their effects can bypass the bytecode checks below (e.g. atom reset).
-fn bytecode_only(h: const Heap&, closure: Value) -> bool {
-    return closure.id() >= h.intrinsics.len || h.intrinsics[closure.id()] == Intrinsic.None;
-}
 fn closure_call(job: const Job&, count: i64, method: bool) -> bool {
     let p = job.operands.len - count - 1; let callee = job.operands[p];
     if !callee.is_object() { return false; }
@@ -84,12 +79,15 @@ fn read_only_step(job: const Job&, op: Ins, f: const Function&, at: i64) -> bool
         _ => false,
     };
 }
+// A virtual self-call must leave this decision to the live frame.
+inline fn can_start_memo(h: const Heap&, argc: i64) -> bool {
+    return argc <= 4 && unlimited_application(h);
+}
 fn reuse_call(m: CallMemo&, job: const Job&, top: i64, f: const Function&) -> Value {
     let frame .= job.frames[top];
     if !m.active {
         if top == 0 || frame.function == m.blocked || job.frames[top - 1].callee != frame.callee ||
-          job.heap.limits.steps != 0x7fffffffffffffff || job.heap.limits.work != 0x7fffffffffffffff ||
-          job.protected_nodes != 0 || frame.argument_count > 4 { return js_hole(); }
+          job.protected_nodes != 0 || !can_start_memo(job.heap, frame.argument_count) { return js_hole(); }
         let args = frame.local_base + f.locals;
         for i in frame.argument_count { if !scalar_input(job.locals[args + i]) { return js_hole(); } }
         m.active = true; m.floor = top; m.target = frame.callee; m.rows.clear();

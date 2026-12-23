@@ -862,13 +862,19 @@ fn intrinsic_result(job: Job&, op: Intrinsic, args: const Value[:]) -> Value {
         MapCall, VectorCall, Lookup, SwapAtom, CoreMethod, NthPath, CountPath, ConjPath, None => js_hole(),
     };
 }
+// A call can finish inside invoke_direct even at the end of a slice.
+// Only unregistered closures always pay for a bytecode activation.
+inline fn bytecode_only(h: const Heap&, closure: Value) -> bool {
+    return closure.id() >= h.intrinsics.len || h.intrinsics[closure.id()] == Intrinsic.None;
+}
+let max_intrinsic_args = 9;
 inline fn try_intrinsic(job: Job&, callee: Value, receiver: Value, first: i64, base: i64) -> bool {
     let h .= job.heap;
     if callee.id() >= h.intrinsics.len { return false; }
     let op = h.intrinsics[callee.id()];
     if op == Intrinsic.None || !job.inline_calls || h.fault != Fault.None ||
         job.frames.len + 16 >= h.limits.frames || job.locals.len + job.operands.len + 1024 >= h.limits.stack ||
-        job.operands.len - first > 9 { return false; }
+        job.operands.len - first > max_intrinsic_args { return false; }
     if op == Intrinsic.Seq || op == Intrinsic.First || op == Intrinsic.Rest || op == Intrinsic.Next {
         return invoke_sequence(job, op, first, base);
     }

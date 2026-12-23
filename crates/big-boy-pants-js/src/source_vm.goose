@@ -6444,17 +6444,27 @@ inline fn hot_fragment(backend: Portable&, job: Job&, top: i64, pc: i64&, left: 
 inline fn prepared_call(backend: Portable&, job: Job&, target: Value, receiver: Value, first: i64, base: i64, left: i64) -> i64 { return 0; }
 // A hit has already debited the extra helper work. Its instructions
 // are still pending, so clamp the remaining window before dispatch.
-inline fn enter_fragment_path<Backend>(backend: Backend&, job: Job&, top: i64, pc: i64&, left: i64&, metered: bool) -> i64 {
+inline fn enter_fragment_path<Backend>(backend: Backend&, job: Job&, top: i64, pc: i64&, left: i64&) -> i64 {
     // Only the fragment probe needs an addressable PC. Keep its output
     // separate from the interpreter cursor on the dispatch backedge.
     var next = pc;
     let ran = hot_fragment(backend, job, top, next, left);
     pc = next;
-    if metered && ran > 0 && left > job.heap.limits.work - job.heap.work { left = job.heap.limits.work - job.heap.work; }
+    if ran > 0 && left > job.heap.limits.work - job.heap.work { left = job.heap.limits.work - job.heap.work; }
     return ran;
 }
-// Specialize settlement once per slice. Both paths account for helper
-// work. Only a finite budget needs the balance at every fused read.
+// Even at maximal limits, a helper can spend the work backing this
+// window. Recheck before each deferred probe, including fused reads.
+// In units of 2^32 work a shape or dictionary walk costs at most one
+// (u32 rows), equality two lengths, interning one hash plus up to four
+// for index growth (doubling a half-full table of u32 string IDs).
+// The largest compound probe, root_proxy_value including ready_root,
+// has fewer than 128 field reads of at most four owners each. Allow
+// 2^16 units for one probe, including short key tests and cursor setup.
+// Helpers with unbounded charges must always settle first.
+inline fn meter_probe(heap: const Heap&, left: i64) -> bool {
+    return heap.limits.work - heap.work - left < (1 << 48);
+}
 inline fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&) -> i64 {
     const if same<Backend, Portable> {
         return dispatch(job, allowance, loops, backend) { true };
@@ -6512,7 +6522,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
         var guarded = checked || memo.active;
         // A fragment enters only at a settled frame boundary. A miss
         // returns zero and leaves pc and the complete frame untouched.
-        if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
+        if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left); }
         // Each pass of this loop dispatches one instruction; it breaks when
         // the frame stops being the active one or a fault stops it.
         loop {
@@ -6570,7 +6580,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                         if inline_calls && !guarded && left - ran >= 3 && pc < end_pc {
                             match program[pc] {
                                 GetNamed g => {
-                                    if metered || heap.field_cache.len == 0 { job.operands.push(v); continue; }
+                                    if metered || heap.field_cache.len == 0 || meter_probe(heap, left) { job.operands.push(v); continue; }
                                     let name = heap.constants[f.constants + g.k];
                                     let value = read_named(job, pc, v, name);
                                     if heap.fault != Fault.None { job.operands.push(v); at = pc; pc += 1; ran += 1; break; }
@@ -6612,7 +6622,8 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 },
                 Store s => {
                     locals[lb + s.slot] = stack.pop();
-                    if loops.entries[pc & (loops.entries.len - 1)] == pc && !checked && stack.len == ob &&
+                    // Entering a warm loop here ends dispatch and loses its memo state.
+                    if loops.entries[pc & (loops.entries.len - 1)] == pc && !guarded && memo.blocked < 0 && stack.len == ob &&
                         !metered && left - ran >= 256 && start_inline(loops, job, lb, f, pc) {
                         settle(job, ran, used); frames[top].pc = pc; return used;
                     }
@@ -6623,7 +6634,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     if inline_calls && !guarded && ran < left && pc < end_pc {
                         match program[pc] {
                             GetNamed g => {
-                                if metered || heap.field_cache.len == 0 { job.operands.push(v); continue; }
+                                if metered || heap.field_cache.len == 0 || meter_probe(heap, left) { job.operands.push(v); continue; }
                                 let name = heap.constants[f.constants + g.k];
                                 let value = read_named(job, pc, v, name);
                                 if heap.fault != Fault.None { job.operands.push(v); at = pc; pc += 1; ran += 1; break; }
@@ -6723,7 +6734,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     // operand. Keep the normal string and BigInt work charges
                     // and the exact step where a following branch may yield.
                     if inline_calls && b.op == opcode::StrictEq {
-                        if metered { left -= ran; settle(job, ran, used); }
+                        if metered || meter_probe(heap, left) { left -= ran; settle(job, ran, used); }
                         let yes = equal(heap, x, y);
                         if heap.fault != Fault.None { break; }
                         left = min(left, heap.limits.work - heap.work);
@@ -6784,7 +6795,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                         if advanced == 0 && inline_calls {
                             settle(job, ran, used);
                             left = fuel(job, allowance, used);
-                            ran = enter_fragment_path(backend, job, top, pc, left, metered);
+                            ran = enter_fragment_path(backend, job, top, pc, left);
                         }
                     }
                 },
@@ -6886,7 +6897,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     settle(job, ran, used);
                     if !invoke_direct(job, top, at, c.argc, false, backend, room, used) { break; }
                     left = fuel(job, allowance, used);
-                    if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
+                    if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left); }
                 },
                 CallMethod c => {
                     if c.argc == 0 && inline_calls && !guarded && left - ran >= 6 &&
@@ -6902,7 +6913,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     settle(job, ran, used);
                     if !invoke_direct(job, top, at, c.argc, true, backend, room, used) { break; }
                     left = fuel(job, allowance, used);
-                    if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
+                    if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left); }
                 },
                 Arguments => {
                     // Only the unmetered application can elide this allocation.
@@ -7001,27 +7012,31 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     left = fuel(job, allowance, used);
                 },
                 InitCell => {
-                    if metered { settle(job, ran, used); }
+                    let exact = metered || meter_probe(heap, left);
+                    if exact { settle(job, ran, used); }
                     cell(job, opcode::CellInit); if heap.fault != Fault.None { break; }
-                    if metered { left = fuel(job, allowance, used); }
+                    if exact { left = fuel(job, allowance, used); }
                 },
                 ReadCell => {
-                    if metered { settle(job, ran, used); }
+                    let exact = metered || meter_probe(heap, left);
+                    if exact { settle(job, ran, used); }
                     cell(job, opcode::CellGet); if heap.fault != Fault.None { break; }
-                    if metered { left = fuel(job, allowance, used); }
+                    if exact { left = fuel(job, allowance, used); }
                 },
                 WriteCell => {
-                    if metered { settle(job, ran, used); }
+                    let exact = metered || meter_probe(heap, left);
+                    if exact { settle(job, ran, used); }
                     cell(job, opcode::CellSet); if heap.fault != Fault.None { break; }
-                    if metered { left = fuel(job, allowance, used); }
+                    if exact { left = fuel(job, allowance, used); }
                 },
                 GetNamed g => {
                     let name = heap.constants[f.constants + g.k];
                     if job.inline_calls && !named_miss {
                         let last = job.operands.len - 1;
-                        if metered { settle(job, ran, used); }
+                        let exact = metered || meter_probe(heap, left);
+                        if exact { settle(job, ran, used); }
                         let value = read_named(job, at, job.operands[last], name);
-                        if metered { left = fuel(job, allowance, used); }
+                        if exact { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
                         if !value.is_hole() { job.operands[last] = value; continue; }
                     }
@@ -7034,9 +7049,10 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     let last = job.operands.len - 1;
                     let v = job.operands[last]; let object = job.operands[last - 1];
                     if job.inline_calls && v.is_string() {
-                        if metered { settle(job, ran, used); }
+                        let exact = metered || meter_probe(heap, left);
+                        if exact { settle(job, ran, used); }
                         let result = read_field(heap, at, object, v, true);
-                        if metered { left = fuel(job, allowance, used); }
+                        if exact { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
                         if !result.is_hole() { job.operands.pop(); job.operands[last - 1] = result; continue; }
                     }
@@ -7061,7 +7077,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                         left = fuel(job, allowance, used);
                         // A numeric read that needs a property key ends a
                         // fragment. Resume only after lookup has completed.
-                        if i >= 0 && inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
+                        if i >= 0 && inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left); }
                     }
                 },
                 SetNamed s => {
@@ -7099,7 +7115,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     else { let k = key(heap, v); set_property(job, value, k, false, s.strict || f.strict); }
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
-                    if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left, metered); }
+                    if inline_calls && !guarded { ran = enter_fragment_path(backend, job, top, pc, left); }
                 },
                 DefineIndexed d => {
                     if key_converts(heap, job.operands[job.operands.len - 3], job.operands[job.operands.len - 2]) { settle(job, ran, used); job.frames[top].pc = at; start_convert(job, Hint.String, false, 1, 2); in_place(job, top, at); break; }
@@ -7146,15 +7162,16 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 // A getter or the @@iterator method runs above a GetIterator
                 // native frame, which delivers the record.
                 GetIterator gi => {
+                    let exact = metered || meter_probe(heap, left);
                     // Reserve the five following instructions AND allocation
                     // of the cursor. Uncached prototype walks can also charge.
                     if inline_calls && !guarded && at + 5 < f.start + f.count && left - ran >= 5 &&
-                        (!metered || heap.shape_sites_cache.len == shape_sites && heap.dictionary_sites.len == shape_sites &&
+                        (!exact || heap.shape_sites_cache.len == shape_sites && heap.dictionary_sites.len == shape_sites &&
                             heap.limits.work - heap.work - ran >= 6) &&
                         !gi.asynchronous && array_iteration_record(job, at, f.constants, lb) {
                         if heap.fault != Fault.None { break; }
                         pc += 5; ran += 5;
-                        if metered { left = min(left, heap.limits.work - heap.work); }
+                        if exact { left = min(left, heap.limits.work - heap.work); }
                         if heap.reclaim { left = ran; }
                         continue;
                     }
@@ -7227,9 +7244,10 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 GetGlobal g => {
                     let k = heap.constants[f.constants + g.k];
                     if job.inline_calls {
-                        if metered { settle(job, ran, used); }
+                        let exact = metered || meter_probe(heap, left);
+                        if exact { settle(job, ran, used); }
                         let value = read_global(job, at, k);
-                        if metered { left = fuel(job, allowance, used); }
+                        if exact { left = fuel(job, allowance, used); }
                         if heap.fault != Fault.None { break; }
                         if !value.is_hole() { job.operands.push(value); continue; }
                     }
