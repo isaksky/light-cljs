@@ -18,8 +18,8 @@
 use crate::{
     CollectionKind as C,
     compiler_data::{
-        CompilerLiteralKind as L, Datum, DatumKind as D, ExpansionOrigin, Form, FormView,
-        ProvenanceIdentityHasher,
+        BridgeOccurrence, CompilerLiteralKind as L, Datum, DatumKind as D, ExpansionOrigin, Form,
+        FormView, ProvenanceIdentityHasher,
     },
     compiler_evaluator::{CompilerEvaluator, StringService, UnitService},
     environment_cache::{ChildImport, EnvironmentCache},
@@ -807,14 +807,15 @@ struct Borrowed {
     _live: crate::compile_stats::Live,
     original: Datum,
     canonical: Option<Datum>,
-    form: Option<Form>,
+    form: BridgeOccurrence,
 }
 
 #[derive(Default)]
 struct Bridge {
     importing_environment: bool,
     environments: EnvironmentCache,
-    forms: HashMap<usize, Form, std::hash::BuildHasherDefault<ProvenanceIdentityHasher>>,
+    forms:
+        HashMap<usize, BridgeOccurrence, std::hash::BuildHasherDefault<ProvenanceIdentityHasher>>,
     // IDs never repeat, even after the collector has retired an entry.
     managed_tokens: bool,
     next_token: u32,
@@ -822,19 +823,8 @@ struct Bridge {
 }
 
 impl Bridge {
-    // All tokens for a shared Datum take the last occurrence in this walk.
-    // Encoding visits metadata first, so a positional zip would change spans.
     fn retain(&mut self, form: FormView<'_>) {
-        self.forms.insert(form.data().identity(), form.to_form());
-        for child in form.children() {
-            self.retain(child);
-        }
-        if let Some(metadata) = form.node().metadata.and_then(|id| form.at(id)) {
-            self.retain(metadata);
-        }
-        if let Some(payload) = form.node().compiler_payload.and_then(|id| form.at(id)) {
-            self.retain(payload);
-        }
+        BridgeOccurrence::retain(&mut self.forms, form);
     }
     fn encode(
         &mut self,
@@ -973,7 +963,7 @@ impl Bridge {
                     ),
                     original: data.clone(),
                     canonical: None,
-                    form: self.forms.get(&data.identity()).map(Form::compact_leaf),
+                    form: BridgeOccurrence::for_token(self.forms.get(&data.identity())),
                 },
             );
             Some(id)
@@ -1221,9 +1211,7 @@ impl Bridge {
                 .as_ref()
                 .is_some_and(|c| crate::form_bridge::exact(c, &original))
             {
-                if let Some(form) = borrowed.form.clone() {
-                    self.retain(form.view());
-                }
+                borrowed.form.restore(&mut self.forms);
             } else {
                 // Prevent span lookup by the input identity when a macro
                 // changed a leaf before snapshot and later changed it back.
@@ -1369,9 +1357,7 @@ impl Bridge {
                     .is_some_and(|c| crate::form_bridge::exact(c, &canonical))
                 {
                     value = borrowed.original.clone();
-                    if let Some(form) = borrowed.form.clone() {
-                        self.retain(form.view());
-                    }
+                    borrowed.form.restore(&mut self.forms);
                 }
             }
             _ => return Err(error("invalid compiler provenance")),
@@ -2079,7 +2065,7 @@ mod tests {
 
     #[test]
     fn encoded_occurrences_keep_last_span_and_distinct_tokens() {
-        use crate::compiler_data::{FormId, FormKind, FormNode, Origin, Source};
+        use crate::compiler_data::{BridgeProvenance, FormId, FormKind, FormNode, Origin, Source};
         let source = Source::new("input.cljs", "abc");
         let text = Datum::new(D::String(vec![0xd800].into()));
         let literal = Datum::new(D::CompilerLiteral {
@@ -2130,7 +2116,89 @@ mod tests {
         for id in [2, 3] {
             let token = &bridge.borrowed[&id];
             assert_eq!(token.original.identity(), text.identity());
-            assert_eq!(token.form.as_ref().unwrap().span().bytes(), 1..2);
+            let (span, _) = token.form.provenance().unwrap();
+            assert_eq!(span.bytes(), 1..2);
+        }
+    }
+
+    #[test]
+    fn export_replays_tree_and_detached_occurrences_in_reply_order() {
+        use crate::compiler_data::{DataBuilder, Name, Origin, Source};
+        let text = DataBuilder.string([0xd800]);
+        let source = Source::new("a.cljs", "ab");
+        let parent = Form::from_data(
+            DataBuilder.vector(std::slice::from_ref(&text)).unwrap(),
+            source.span(0..1).unwrap(),
+            Origin::Quote,
+        );
+        let leaf = Form::from_data(text.clone(), source.span(1..2).unwrap(), Origin::Deref);
+        let mut bridge = Bridge {
+            managed_tokens: true,
+            ..Default::default()
+        };
+        let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
+        let limits = ConversionLimits::default();
+        for input in [&parent, &leaf] {
+            bridge.retain(input.view());
+            bridge
+                .encode(&mut String::new(), input.view().data(), &control, limits)
+                .unwrap();
+        }
+        let snapshot = |bridge: &mut Bridge, wire| {
+            let json = Json::parse_wire(wire, true, WireSlot::Snapshot).unwrap();
+            bridge.decode(&json, &control, limits, true)
+        };
+        let export = |bridge: &mut Bridge, wire: &str| {
+            bridge
+                .decode(
+                    &Json::parse_reply(wire, true).unwrap(),
+                    &control,
+                    limits,
+                    false,
+                )
+                .unwrap()
+        };
+        snapshot(&mut bridge, "V[R]").unwrap();
+        snapshot(&mut bridge, "~3R").unwrap();
+        assert!(bridge.forms.is_empty());
+        // The parent has no child token in the reply. Restoring the parent
+        // must nevertheless overwrite any earlier attribution of its child.
+        let tree = r#"["vector",1,null,[["string",null,null,"\ud800"]]]"#;
+        let reference = r#"{"$r":3}"#;
+        let full = r#"["string",3,null,"\ud800"]"#;
+        for (first, second, span, origin) in [
+            (reference, tree, 0..1, Origin::Quote),
+            (tree, reference, 1..2, Origin::Deref),
+            (tree, full, 1..2, Origin::Deref),
+        ] {
+            let wire = format!(r#"["list",null,null,[{first},{second}]]"#);
+            let data = export(&mut bridge, &wire);
+            let result = Form::from_bridge_expansion(
+                data,
+                &parent,
+                ExpansionOrigin {
+                    macro_name: Name::new(None, "expand"),
+                    call: parent.span(),
+                    definition: None,
+                    helpers: vec![],
+                },
+                &bridge.forms,
+            );
+            assert_eq!(result.children().len(), 2);
+            for item in result.children() {
+                let value = item.children().pop().unwrap_or(item);
+                assert_eq!(value.data().identity(), text.identity());
+                assert_eq!(value.span().bytes(), span);
+                assert_eq!(value.node().origin, origin);
+            }
+        }
+        // Even a failed snapshot publishes earlier child writes. Neither
+        // export path may grant the old identity based on the token alone.
+        let error = snapshot(&mut bridge, r#"V[~2U"changed",!Dnull]"#).unwrap_err();
+        assert_eq!(error.0, "Expected compiler Number");
+        for wire in [reference, full] {
+            assert_ne!(export(&mut bridge, wire).identity(), text.identity());
+            assert!(bridge.forms.is_empty());
         }
     }
 
@@ -2155,7 +2223,7 @@ mod tests {
                     ),
                     original,
                     canonical: None,
-                    form: None,
+                    form: BridgeOccurrence::Detached(None),
                 },
             );
         }
