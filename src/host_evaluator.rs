@@ -17,7 +17,10 @@
 //! [`MacroHost::set_script_host`]: crate::macro_host::MacroHost::set_script_host
 use crate::{
     CollectionKind as C,
-    compiler_data::{CompilerLiteralKind as L, Datum, DatumKind as D, ExpansionOrigin, Form},
+    compiler_data::{
+        CompilerLiteralKind as L, Datum, DatumKind as D, ExpansionOrigin, Form, FormView,
+        ProvenanceIdentityHasher,
+    },
     compiler_evaluator::{CompilerEvaluator, StringService, UnitService},
     environment_cache::{ChildImport, EnvironmentCache},
     evaluator::{
@@ -502,16 +505,16 @@ impl MacroEvaluator for HostEvaluator {
         crate::evaluator::export_macro_result(self, value, args, call, origin, limits)
     }
     fn import_form(&self, form: &Form, limits: ConversionLimits) -> Result<ValueId, EvalError> {
-        self.0.bridge.borrow_mut().retain(form);
-        self.import(&form.data(), limits, "importForm")
+        self.0.bridge.borrow_mut().retain(form.view());
+        self.import(form.view().data(), limits, "importForm")
     }
     fn import_macro_form(
         &self,
         form: &Form,
         limits: ConversionLimits,
     ) -> Result<ValueId, EvalError> {
-        self.0.bridge.borrow_mut().retain(form);
-        self.import(&form.data(), limits, "importMacroForm")
+        self.0.bridge.borrow_mut().retain(form.view());
+        self.import(form.view().data(), limits, "importMacroForm")
     }
     fn import_environment(
         &self,
@@ -811,7 +814,7 @@ struct Borrowed {
 struct Bridge {
     importing_environment: bool,
     environments: EnvironmentCache,
-    forms: HashMap<usize, Form>,
+    forms: HashMap<usize, Form, std::hash::BuildHasherDefault<ProvenanceIdentityHasher>>,
     // IDs never repeat, even after the collector has retired an entry.
     managed_tokens: bool,
     next_token: u32,
@@ -819,16 +822,18 @@ struct Bridge {
 }
 
 impl Bridge {
-    fn retain(&mut self, form: &Form) {
-        self.forms.insert(form.data().identity(), form.clone());
+    // All tokens for a shared Datum take the last occurrence in this walk.
+    // Encoding visits metadata first, so a positional zip would change spans.
+    fn retain(&mut self, form: FormView<'_>) {
+        self.forms.insert(form.data().identity(), form.to_form());
         for child in form.children() {
-            self.retain(&child);
+            self.retain(child);
         }
-        if let Some(metadata) = form.metadata() {
-            self.retain(&metadata);
+        if let Some(metadata) = form.node().metadata.and_then(|id| form.at(id)) {
+            self.retain(metadata);
         }
         if let Some(payload) = form.node().compiler_payload.and_then(|id| form.at(id)) {
-            self.retain(&payload);
+            self.retain(payload);
         }
     }
     fn encode(
@@ -953,7 +958,7 @@ impl Bridge {
                 L::BigInteger => unreachable!(),
             },
         };
-        if provenance {
+        let token = if provenance {
             self.next_token = self
                 .next_token
                 .checked_add(1)
@@ -971,13 +976,16 @@ impl Bridge {
                     form: self.forms.get(&data.identity()).map(Form::compact_leaf),
                 },
             );
-            if self.managed_tokens {
-                write!(out, "[\"{tag}\",{{\"$p\":{id}}},").unwrap();
-            } else {
-                write!(out, "[\"{tag}\",{id},").unwrap();
-            }
+            Some(id)
         } else {
-            write!(out, "[\"{tag}\",null,").unwrap();
+            None
+        };
+        out.push_str("[\"");
+        out.push_str(tag);
+        match token {
+            Some(id) if self.managed_tokens => write!(out, "\",{{\"$p\":{id}}},").unwrap(),
+            Some(id) => write!(out, "\",{id},").unwrap(),
+            None => out.push_str("\",null,"),
         }
         match data.metadata() {
             Some(meta) => self.encode_node(
@@ -1214,7 +1222,7 @@ impl Bridge {
                 .is_some_and(|c| crate::form_bridge::exact(c, &original))
             {
                 if let Some(form) = borrowed.form.clone() {
-                    self.retain(&form);
+                    self.retain(form.view());
                 }
             } else {
                 // Prevent span lookup by the input identity when a macro
@@ -1362,7 +1370,7 @@ impl Bridge {
                 {
                     value = borrowed.original.clone();
                     if let Some(form) = borrowed.form.clone() {
-                        self.retain(&form);
+                        self.retain(form.view());
                     }
                 }
             }
@@ -2066,6 +2074,63 @@ mod tests {
         for bad in [r#"["list",]"#, r#""a\u123""#, r#""abc"#, r#""foo"X"#] {
             let message = |managed| Json::parse_reply(bad, managed).err().unwrap().0;
             assert_eq!(message(true), message(false));
+        }
+    }
+
+    #[test]
+    fn encoded_occurrences_keep_last_span_and_distinct_tokens() {
+        use crate::compiler_data::{FormId, FormKind, FormNode, Origin, Source};
+        let source = Source::new("input.cljs", "abc");
+        let text = Datum::new(D::String(vec![0xd800].into()));
+        let literal = Datum::new(D::CompilerLiteral {
+            kind: L::Regex,
+            payload: text.clone(),
+        })
+        .with_metadata(text.clone());
+        let leaf = FormNode {
+            kind: FormKind::Scalar,
+            metadata: None,
+            compiler_payload: None,
+            origin: Origin::Source,
+        };
+        let form = Form::from_parts(
+            vec![
+                leaf.clone(),
+                leaf.clone(),
+                FormNode {
+                    metadata: Some(FormId(0)),
+                    compiler_payload: Some(FormId(1)),
+                    ..leaf
+                },
+            ],
+            vec![text.clone(), text.clone(), literal],
+            (0..3).map(|i| source.span(i..i + 1).unwrap()).collect(),
+            FormId(2),
+        );
+        let control = ExecutionControl::new(&EvaluatorOptions::default()).unwrap();
+        let mut bridge = Bridge {
+            managed_tokens: true,
+            ..Default::default()
+        };
+        let mut out = String::new();
+        bridge.retain(form.view());
+        bridge
+            .encode(
+                &mut out,
+                form.view().data(),
+                &control,
+                ConversionLimits { nodes: 3, depth: 2 },
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            r#"["regex",{"$p":1},["string",{"$p":2},null,"\ud800"],["string",{"$p":3},null,"\ud800"]]"#
+        );
+        assert!(bridge.forms.is_empty());
+        for id in [2, 3] {
+            let token = &bridge.borrowed[&id];
+            assert_eq!(token.original.identity(), text.identity());
+            assert_eq!(token.form.as_ref().unwrap().span().bytes(), 1..2);
         }
     }
 

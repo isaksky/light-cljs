@@ -9,7 +9,6 @@ use crate::{
     evaluator::{BuildResources, HostArity, HostCall, MemoryPool},
 };
 use std::{
-    borrow::Cow,
     cell::Cell,
     io::{BufRead, BufReader, BufWriter, Read, Write},
     process::{Child, ChildStdin, Stdio},
@@ -470,6 +469,62 @@ fn quoted(text: &str) -> String {
 fn string(value: &Json) -> Result<String, EvalError> {
     Ok(String::from_utf16_lossy(value.text()?))
 }
+// Keep the small JSON envelope separate so common calls can borrow the
+// compiler's argument buffer right up to the write.
+fn call_frame<'a>(
+    envelope: &'a mut String,
+    name: &str,
+    arguments: &'a str,
+    trace: Option<u32>,
+) -> [&'a [u8]; 3] {
+    envelope.clear();
+    envelope.reserve(name.len() + 24);
+    envelope.push_str("[\"call\",");
+    write_text(envelope, name.encode_utf16());
+    envelope.push(',');
+    let split = envelope.len();
+    if let Some(id) = trace {
+        write!(envelope, ",{id}").unwrap();
+    }
+    envelope.push(']');
+    let (head, tail) = envelope.as_bytes().split_at(split);
+    [head, arguments.as_bytes(), tail]
+}
+
+enum Outgoing<'a> {
+    Parts(&'a [&'a [u8]]),
+    Owned(Vec<u8>),
+}
+
+fn prepare_call<'a>(parts: &'a [&'a [u8]], capacity: usize) -> Outgoing<'a> {
+    // Assemble large calls before engine timing and the final pre-send
+    // poll. Leave errors to write_frame so cancellation still wins.
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    if len >= capacity && len <= MAX_FRAME {
+        Outgoing::Owned(parts.concat())
+    } else {
+        Outgoing::Parts(parts)
+    }
+}
+
+fn write_frame(writer: &mut BufWriter<impl Write>, frame: Outgoing<'_>) -> Result<(), String> {
+    let parts = match &frame {
+        Outgoing::Parts(parts) => *parts,
+        Outgoing::Owned(bytes) => &[bytes.as_slice()][..],
+    };
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    if len > MAX_FRAME {
+        return Err("BBP session frame limit exceeded".into());
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    writeln!(writer, "{len}")
+        .and_then(|_| parts.iter().try_for_each(|part| writer.write_all(part)))
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("BBP session write: {e}"))
+}
+
 impl Bbp {
     fn start(options: &EvaluatorOptions, control: ExecutionControl) -> Result<Self, EvalError> {
         Self::start_with_share(options, control, None)
@@ -737,7 +792,7 @@ impl Bbp {
 
     // Do not hold either pipe's borrow across a callback. A callback may
     // itself invoke the child, then reply to the still-suspended operation.
-    fn exchange(&self, generation: u64, mut frame: Cow<'_, [u8]>) -> Result<String, String> {
+    fn exchange(&self, generation: u64, mut frame: Outgoing<'_>) -> Result<String, String> {
         let _call = self.calls.borrow();
         if matches!(self.stage.get(), Stage::Fresh | Stage::Prefix) {
             self.stage.set(Stage::Active);
@@ -745,16 +800,7 @@ impl Bbp {
         let evaluator = session(generation).map_err(|e| e.0)?;
         loop {
             self.control.poll().map_err(|e| e.0)?;
-            if frame.len() > MAX_FRAME {
-                return Err("BBP session frame limit exceeded".into());
-            }
-            if !frame.is_empty() {
-                let mut writer = self.writer.borrow_mut();
-                writeln!(writer, "{}", frame.len())
-                    .and_then(|_| writer.write_all(&frame))
-                    .and_then(|_| writer.flush())
-                    .map_err(|e| format!("BBP session write: {e}"))?;
-            }
+            write_frame(&mut self.writer.borrow_mut(), frame)?;
             let reply = self.receive(&evaluator)?;
             match reply.tag.as_str() {
                 "EXPORT" => {
@@ -768,7 +814,7 @@ impl Bbp {
                     let used = usize::try_from(reply.bytes).map_err(|_| "invalid BBP heap size")?;
                     let granted = share.grow(used);
                     evaluator.0.application.headroom.set(share.extra.get());
-                    frame = Cow::Owned(granted.to_string().into_bytes());
+                    frame = Outgoing::Owned(granted.to_string().into_bytes());
                     continue;
                 }
                 "MEMORY" => {
@@ -804,13 +850,11 @@ impl Bbp {
             {
                 return Err(string(request.at(1)).unwrap_or_else(|e| e.0));
             }
-            frame = Cow::Owned(
-                match evaluator.callback(&request) {
-                    Ok(data) => format!("[\"ok\",{data}]"),
-                    Err(e) => format!("[\"error\",{}]", quoted(&e.0)),
-                }
-                .into_bytes(),
-            );
+            let response = match evaluator.callback(&request) {
+                Ok(data) => format!("[\"ok\",{data}]"),
+                Err(e) => format!("[\"error\",{}]", quoted(&e.0)),
+            };
+            frame = Outgoing::Owned(response.into_bytes());
         }
     }
 }
@@ -824,28 +868,28 @@ impl ScriptHost for Bbp {
         let current = self::session(session).map_err(|e| e.0)?;
         current.0.bridge.borrow_mut().managed_tokens = true;
         current.0.application.builtin_registry.set(true);
-        self.exchange(
-            session,
-            Cow::Borrowed(if self.embedded { &[] } else { IMAGE }),
-        )
-        .map(drop)
+        let image = if self.embedded { &[][..] } else { IMAGE };
+        self.exchange(session, Outgoing::Parts(&[image])).map(drop)
     }
     fn call(&self, session: u64, name: &str, arguments: &str) -> Result<String, String> {
         // The bridge check runs in the child at the end of this call. A
         // nested compiler entry can change frames before the next request.
+        let mut envelope = String::new();
         let frame = if self.export_pending.replace(false) {
             if name != "exportForm" {
                 self.control.invalidate();
                 return Err("BBP export continuation out of order".into());
             }
-            Cow::Borrowed(&[][..])
+            [&[][..]; 3]
         } else {
-            let text = match crate::compile_trace::frame() {
-                Some(id) => format!("[\"call\",{},{arguments},{id}]", quoted(name)),
-                None => format!("[\"call\",{},{arguments}]", quoted(name)),
-            };
-            Cow::Owned(text.into_bytes())
+            call_frame(
+                &mut envelope,
+                name,
+                arguments,
+                crate::compile_trace::frame(),
+            )
         };
+        let outgoing = prepare_call(&frame, self.writer.borrow().capacity());
         let traced = crate::compile_trace::engine_enter();
         // A shared prefix has just three decimal counters and its tag.
         // Never reparse a speculative source batch as setup metadata.
@@ -853,7 +897,7 @@ impl ScriptHost for Bbp {
             && !self.worker
             && name == "syncCatalog"
             && arguments.len() <= 96;
-        let result = self.exchange(session, frame);
+        let result = self.exchange(session, outgoing);
         if first_sync
             && result.is_ok()
             && self.stage.get() == Stage::Active
@@ -1662,6 +1706,35 @@ mod project_tests {
         assert_eq!(pool.headroom(), spare);
         pool.release_unused_worker_shares();
         assert_eq!(pool.headroom() + pool.main_base(), options.memory_limit);
+    }
+
+    #[test]
+    fn call_frames_preserve_escaping_and_boundaries() {
+        let mut writer = BufWriter::with_capacity(64, Vec::new());
+        let mut expected = String::new();
+        let mut envelope = String::new();
+        for (name, args, trace) in [
+            ("importSnapshot", "[]", None),
+            ("x\"\\雪", "[42]", Some(u32::MAX)),
+            (
+                "evaluate",
+                "[\"a longer argument that crosses the buffer boundary\"]",
+                Some(0),
+            ),
+        ] {
+            let frame = call_frame(&mut envelope, name, args, trace);
+            assert_eq!(frame[1].as_ptr(), args.as_ptr());
+            let outgoing = prepare_call(&frame, writer.capacity());
+            assert_eq!(matches!(&outgoing, Outgoing::Owned(_)), name == "evaluate");
+            write_frame(&mut writer, outgoing).unwrap();
+            let suffix = trace.map(|id| format!(",{id}")).unwrap_or_default();
+            let body = format!("[\"call\",{},{args}{suffix}]", quoted(name));
+            write!(expected, "{}\n{body}", body.len()).unwrap();
+        }
+        write_frame(&mut writer, Outgoing::Parts(&[b"", b"", b""])).unwrap();
+        write_frame(&mut writer, Outgoing::Parts(&[b"123"])).unwrap();
+        expected.push_str("3\n123");
+        assert_eq!(writer.get_ref(), expected.as_bytes());
     }
 
     #[test]
