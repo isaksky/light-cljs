@@ -136,20 +136,38 @@ fn encode(heap: const source::Heap&, entry: source::Value, lexicals: source::Val
     return true;
 }
 
+// Restore replaces rows directly, bypassing source::room. Charge against
+// the receiver's allocator tops, which are independent of the GC floor.
+// Limits.code counts compilation by one job, not installed program rows.
+fn rows_fit(n: i64[28], top: source::Tops, limits: source::Limits) -> bool {
+    return n[6] - top.nodes <= limits.nodes && n[7] - top.values <= limits.values &&
+        n[8] - top.properties <= limits.properties && n[15] - top.strings <= limits.units &&
+        n[9] - top.units + n[16] - top.latin1 <= limits.units &&
+        n[17] - top.shapes + n[18] - top.accessors <= limits.shapes &&
+        n[20] - top.conts <= limits.conts;
+}
+
 // Destructive only on a disposable worker. Rejecting any field retires
 // this child. No restored value is used for execution until validation.
 fn install(data: const u8[:], c: source::Code&, h: source::Heap&, entry: source::Value, lexicals: source::Value&,
-           sites: source::TemplateSite[>..]&, base: i64[28], room: i64) -> bool {
+           sites: source::TemplateSite[>..]&, base: i64[28], grant: i64) -> bool {
+    // The input frame stays live through decoding. Reserve the codec
+    // block and the temporary bootstrap body map before reading a header.
+    let room = grant - "RESTORE".len - data.len - scratch - 8 * c.cold.len;
+    let spare = room - table_bytes(c, h) - bytes_of(sites).len;
+    if spare < 0 { return source::memory(h); }
     var at:      i64         = 0;
     var headers: Header[>..] = [];
     if !services::read(data, at, 1, headers) { return false; }
     let meta = headers[0]; let header = meta.snapshot; let n = header.ends;
     // The session limit bounds a valid buffer. Charge its unwritten tail
     // against the worker share below, with the other restore costs.
-    if header.version != snapshot::VERSION || meta.base != base || meta.cold != c.cold.len ||
+    if header.version != snapshot::VERSION || header.allocator != 1 || meta.base != base || meta.cold != c.cold.len ||
+        meta.templates < 0 || meta.templates > n[4] || n[1] > 65536 ||
         !snapshot::same_bits(header.limits, h.limits) || n[13] != 2 ||
         header.buffer_end < n[26] || header.buffer_end > min(4294967295, h.limits.buffer_bytes) { return false; }
     for count, i in n { if count < base[i] || count > 8388608 { return false; } }
+    if !rows_fit(n, h.image, h.limits) { return false; }
     // Every transmitted row occupies at least its in-memory width on the
     // wire. Reserve even the old tables until replacement is complete.
     // Unwritten buffer tails and derived instructions are not on the wire.
@@ -162,7 +180,7 @@ fn install(data: const u8[:], c: source::Code&, h: source::Heap&, entry: source:
     let per_pc = bytes_of([source::Ins.Pop]).len + 1 + bytes_of([source::DeepDepth {}]).len + 8;
     let decoded = per_pc * suffix + (4 + bytes_of([source::SpanMeta {}]).len) * (n[1] - base[1]);
     let extra = data.len + (header.buffer_end - n[26]) + max(decoded, validation_bytes(n));
-    if extra > room - table_bytes(c, h) - bytes_of(sites).len { return source::memory(h); }
+    if extra > spare { return source::memory(h); }
     // A prepared receiver can have appended code or thawed service
     // bodies since boot. Span streams follow append order, not IDs.
     var span_end = c.spans.len;
@@ -186,7 +204,7 @@ fn install(data: const u8[:], c: source::Code&, h: source::Heap&, entry: source:
         c.functions[id].start = b.start;
     }
     sites.clear();
-    if meta.templates < 0 || meta.templates > n[4] || !services::read(data, at, meta.templates, sites) { return false; }
+    if !services::read(data, at, meta.templates, sites) { return false; }
     var roots: snapshot::Binding[>..] = [];
     c.source_bytes.resize(base[0]); if !services::read(data, at, n[0], c.source_bytes, base[0]) { return false; }
     c.functions.resize(base[1]); if !services::read(data, at, n[1], c.functions, base[1]) { return false; }
@@ -230,6 +248,7 @@ fn install(data: const u8[:], c: source::Code&, h: source::Heap&, entry: source:
     h.proxy_at = source::js_undefined(); h.proxy_key = source::js_undefined();
     h.reclaims = 0; h.rehashes = 0;
     source::append_validated_ops(c, base[1], ops);
+    if table_bytes(c, h) + bytes_of(sites).len > room { return source::memory(h); }
     lexicals = roots[1].value;
     return true;
 }
