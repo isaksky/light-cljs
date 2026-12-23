@@ -153,6 +153,18 @@ fn parser_acceptance_does_not_hide_contextual_reader_errors_or_numeric_duplicate
         ("#unknown/tag 1", "UnknownTag", "#unknown/tag 1", None),
         ("^:x 1", "InvalidMetadataTarget", "1", Some("^:x 1")),
         ("#(%3/2)", "InvalidAnonymousArgument", "%3/2", None),
+        (
+            "[{:x 0} #_{1/2 :a 2/4 :b} {}]",
+            "DuplicateMapKey",
+            "2/4",
+            Some("1/2"),
+        ),
+        (
+            "[{:x 0} #_{1/2 :a 0.5 :b} {1 :a 2/2 :b}]",
+            "DuplicateMapKey",
+            "2/2",
+            Some("1"),
+        ),
         ("{1 :a 1N :b}", "DuplicateMapKey", "1N", Some("1")),
         ("{1 :a 2/2 :b}", "DuplicateMapKey", "2/2", Some("1")),
         ("{1.0 :a 1e0 :b}", "DuplicateMapKey", "1e0", Some("1.0")),

@@ -360,6 +360,11 @@ struct Lowerer<'a> {
 }
 impl Lowerer<'_> {
     fn non_integral_ratio_text(&self, id: FormId) -> Option<&str> {
+        // number() rejects non-integral ratios outside discards. Avoid
+        // searching the whole syntax tree for every ordinary map key.
+        if self.discard_depth == 0 {
+            return None;
+        }
         let bytes = self.spans[id.0].bytes();
         let text = self.spans[id.0].text();
         self.syntax.nodes().iter().find_map(|node| {
