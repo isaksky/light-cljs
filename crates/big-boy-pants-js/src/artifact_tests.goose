@@ -21,8 +21,8 @@ fn produce(base: const snapshot::Snapshot&, which: i64, c: artifact::Control&) -
     let a = artifact::export_graph(heap, base, imports, root, which, 1, c); assert(c.error == artifact::Error.None); return copy(a);
 }
 fn state(heap: const source::Heap&, imports: const artifact::Imports&) -> u8[>..] {
-    var out: u8[>..] = []; let empty: snapshot::Binding[] = []; let view = snapshot::borrow(heap, empty, imports.base);
-    let header = view.header; to_bytes([header.ends], out); to_bytes([header.limits], out); to_bytes([header.version, header.allocator, header.base, header.checkpoint, header.work, header.boot, header.initializers, header.producers, header.property_rows, heap.identity], out); out.append(source::plain_rows([view.header.global, view.header.call_method]));
+    var out: u8[>..] = []; let empty: snapshot::Binding[] = []; let header = snapshot::heap_header(heap, empty, imports.base);
+    to_bytes([header.ends], out); to_bytes([header.limits], out); to_bytes([header.version, header.allocator, header.base, header.checkpoint, header.work, header.boot, header.initializers, header.producers, header.property_rows, heap.identity], out); out.append(source::plain_rows([header.global, header.call_method]));
     out.append(source::plain_rows(heap.nodes)); out.append(source::plain_rows(heap.values)); out.append(source::plain_rows(heap.properties)); to_bytes(heap.units, out); to_bytes(heap.latin1, out); to_bytes(heap.strings, out); out.append(source::plain_rows(heap.constants)); to_bytes(heap.source_bytes, out); to_bytes(heap.source_ranges, out); to_bytes(heap.locations, out);
     to_bytes([imports.base, imports.session], out); to_bytes(imports.entries, out); to_bytes(imports.definitions, out); to_bytes(imports.signatures, out); to_bytes(imports.deliveries, out); return out;
 }
@@ -426,7 +426,8 @@ thread_fn base_image() {
     // Synthetic capture getter tests relocation/cycles separately from the
     // unchanged compiler-emitted producer/consumer bodies above.
     var getter = source::Code {}; getter.functions.push(source::Function { start: 0, count: 3, constants: 0, children: 0, params: 0, locals: 0, captures: 1, strict: true });
-    for op, i in [opcode::GetCapture, opcode::CellGet, opcode::Return] { getter.ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); } getter.valid = true; let read = source::append_code(code, getter);
+    var ops: source::Op[>..] = [];
+    for op, i in [opcode::GetCapture, opcode::CellGet, opcode::Return] { ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); } source::install_ops(getter, ops); getter.valid = true; let read = source::append_code(code, getter);
     getter.functions[0].captures = 2; assert(source::append_code(code, getter) == read + 1);
     assert(source::initialize(heap)); let rt = source::boot_runtime(heap); let shared = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(9) }, 90));
     let named = source::allocate(heap, source::sourced(source::Node { kind: node_kind::Scalar, value: source::text(heap, "x") }, 91));

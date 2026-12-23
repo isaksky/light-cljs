@@ -63,7 +63,7 @@ fn main() {
         if outcome != tiny::Outcome.Complete {
             var fault: u8[>..] = []; source::describe_fault(fault, code, job);
             print("exception:", fault, ":function=", job.fault_function, ":pc=", job.fault_pc);
-            if job.fault_pc >= 0 { let op = code.ops[job.fault_pc]; print("source-bytes:", op.start, "..", op.end); }
+            if job.fault_pc >= 0 && job.fault_pc < code.ins.len { let start, end = source::op_span(code, job.fault_pc, job.fault_function); print("source-bytes:", start, "..", end); }
             error(); return;
         }
         result = job.result;

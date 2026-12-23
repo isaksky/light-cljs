@@ -45,7 +45,7 @@ fn compile_code(job: Job&, what: const u8[:], units: const u16[:], mode: js::Mod
     if !load_bytes(part, out) { var why: u8[>..] = []; format(why, "the run-time compiler's image fails its flow check (", part.error, ")"); return runtime_unsupported(job, what, why); }
     // Its regular-expression programs' rows count as its instructions do
     // (light-cljs-932).
-    let rows = part.ops.len + part.pattern_ops.len;
+    let rows = part.ins.len + part.pattern_ops.len;
     if rows > heap.limits.code - job.compiled_ops { heap.fault = Fault.MemoryLimit; return -1; }
     // Every code table stays within what a snapshot of it admits
     // (snapshot::code_valid: 65,536 functions, 8 MiB of source), so a
@@ -152,7 +152,7 @@ fn compile_units(job: Job&, units: u16[>..]&, flag_units: i64) -> i64 {
     let start = code.pattern_ops.len; let text = code.units.len;
     for i in rows { code.pattern_ops.push(program::pattern_op(out, pl, i)); }
     for i in p.unit_count { code.units.push(program::unit(out, pl.units, i) as u16); }
-    p.op = code.ops.len as u32; p.literal = false; p.start = start as u32; p.units = text as u32;
+    p.op = code.ins.len as u32; p.literal = false; p.start = start as u32; p.units = text as u32;
     code.patterns.push(p);
     if cache >= 0 {
         heap.pattern_cache[cache] = PatternSite { row: code.patterns.len as u32, flags: flag_units as u32,

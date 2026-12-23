@@ -171,7 +171,7 @@ thread_fn check_run(bytes: u8[], expected: u8[], fault: source::Fault, setup: i6
     } else if fault == source::Fault.Unsupported {
         // The fault names the unimplemented opcode it stopped at.
         var text: u8[>..] = []; source::describe_fault(text, code, job); assert(text[..] == expected);
-        assert(job.fault_opcode == code.ops[job.fault_pc].code && !job.thrown);
+        assert(job.fault_opcode == source::op_code(code, job.fault_pc) && !job.thrown);
     } else if expected.len > 0 {
         // A named built-in step an UnsupportedOperand did not implement.
         var text: u8[>..] = []; source::describe_fault(text, code, job); assert(text[..] == expected);
@@ -337,7 +337,7 @@ fn survey(bytes: const u8[:], setup: i64, steps: i64, every: bool) -> Cuts {
 fn resume_key(code: const source::Code&, job: const source::Job&) -> i64 {
     if job.frames.len == 0 { return -1; }
     let f = job.frames[job.frames.len - 1];
-    return if f.function < 0 || f.pc < 0 || f.pc >= code.ops.len { -1 } else { code.ops[f.pc].code };
+    return if f.function < 0 { -1 } else { source::op_code(code, f.pc) };
 }
 fn sampled_cut(seen: dictionary<i64, bool>&, stride: i64, cut: i64, steps: i64, previous: i64, next: i64, moved: bool) -> bool {
     if next < 0 { return true; }
@@ -790,7 +790,7 @@ fn mapped_arguments_links(heap: source::Heap&) {
 fn image_valid_quiet(heap: const source::Heap&) -> bool {
     var c = snapshot::Control { bytes: 1 << 40, work: 1 << 40 };
     let none: snapshot::Binding[] = [];
-    let view = snapshot::borrow(heap, none, if heap.identity == 1 { 2 } else { 1 }); return snapshot::validate(view, c);
+    return snapshot::validate_heap(heap, none, c);
 }
 // Small objects keep their first two property values in the header's
 // inline slots; the third spills into an overflow run of values, and the keys
@@ -1125,7 +1125,7 @@ fn main() {
 fn image_valid(heap: const source::Heap&) -> bool {
     var c = snapshot::Control { bytes: 1 << 40, work: 1 << 40 };
     let none: snapshot::Binding[] = [];
-    let view = snapshot::borrow(heap, none, if heap.identity == 1 { 2 } else { 1 }); let ok = snapshot::validate(view, c);
+    let ok = snapshot::validate_heap(heap, none, c);
     if !ok { print("reclaimed heap does not validate: ", c.error); }
     return ok;
 }
@@ -2377,8 +2377,9 @@ thread_fn to_object_opcode(which: i64) {
     defer { heap_program::finish(); }
     var synthetic = source::Code {};
     synthetic.functions.push(source::Function { start: 0, count: 3, constants: 0, children: 0, params: 1, locals: 1, captures: 0, strict: true });
-    for op, i in [opcode::GetLocal, opcode::ToObject, opcode::Return] { synthetic.ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); }
-    synthetic.valid = true;
+    var ops: source::Op[>..] = [];
+    for op, i in [opcode::GetLocal, opcode::ToObject, opcode::Return] { ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); }
+    source::install_ops(synthetic, ops); synthetic.valid = true;
     var code = source::Code {}; let f = source::append_code(code, synthetic);
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
     let input = match which { 0 => source::text(heap, "ab"), 1 => source::number(5), 2 => source::object(source::global_row()), _ => source::js_null() };
@@ -2406,8 +2407,9 @@ thread_fn environment_opcodes(cell: bool, which: i64) {
     var synthetic = source::Code {};
     synthetic.functions.push(source::Function { start: 0, count: 3, constants: 0, children: 0, params: 1, locals: 1, captures: 0, strict: true });
     let test = if cell { opcode::IsCell } else { opcode::IsObject };
-    for op, i in [opcode::GetLocal, test, opcode::Return] { synthetic.ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); }
-    synthetic.valid = true;
+    var ops: source::Op[>..] = [];
+    for op, i in [opcode::GetLocal, test, opcode::Return] { ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); }
+    source::install_ops(synthetic, ops); synthetic.valid = true;
     var code = source::Code {}; let f = source::append_code(code, synthetic);
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
     let input: source::Value = match which {
@@ -2826,7 +2828,7 @@ thread_fn eval_source_limit(bytes: u8[]) {
     var heap = source::Heap { code: code, limits: source::Limits { units: 1 << 26, work: 1 << 40, steps: 1 << 40 } }; assert(source::initialize(heap));
     var job = source::Job { heap: heap, writable_code: code }; assert(source::start(job, source::closure(heap, 0, []), []));
     assert(source::run(job, -1) == tiny::Outcome.Failed && job.fault == source::Fault.MemoryLimit && !job.thrown);
-    assert(code.source_bytes.len <= 8388608 && code.source_bytes.len > 8388608 - 524300 && code.ops.len == code.ins.len);
+    assert(code.source_bytes.len <= 8388608 && code.source_bytes.len > 8388608 - 524300 && code.depths.len == code.ins.len);
     assert(source::retire(job));
 }
 // PendingThrow, PendingException and PendingCancel read the frame's
@@ -2940,7 +2942,7 @@ thread_fn argument_limit(bytes: u8[], op: i64, limit: i64) {
         var function: i64 = -1;
         for f, i in code.functions {
             if f.captures != 0 { continue; }
-            for instruction in code.ops[f.start..(f.start + f.count)] { if instruction.code == op { function = i; break; } }
+            for pc in f.start..(f.start + f.count) { if source::op_code(code, pc) == op { function = i; break; } }
             if function >= 0 { break; }
         }
         assert(function >= 0);
@@ -3081,9 +3083,10 @@ fn set_unit(bytes: u8[:], at: i64, n: i64) { bytes[at] = (n & 255) as u8; bytes[
 fn direct_eval_decode(bytes: const u8[:]) {
     var code = source::Code {}; decode(code, bytes);
     var marked: i64 = 0;
-    for op, i in code.ops {
-        if op.direct_eval {
-            marked += 1; assert(op.code == opcode::CallSpread);
+    for ins, i in code.ins {
+        let oc, de, _ = source::op_parts(ins);
+        if de {
+            marked += 1; assert(oc == opcode::CallSpread);
             let spread = match code.ins[i] { DirectEval d => d.spread && !d.method, _ => false }; assert(spread);
         }
     }
@@ -3135,16 +3138,17 @@ fn bigint_constants(bytes: const u8[:]) {
 fn flow_errors(bytes: const u8[:]) {
     let l = program::layout(bytes); let start = program::word(bytes, l.functions); let count = program::word(bytes, l.functions + 4);
     var original = source::Code {}; decode(original, bytes);
-    var end: i64 = -1; for i in start..(start + count) { if original.ops[i].code == opcode::Return && original.ops[i].depth >= 0 { end = l.instructions + i * 20; break; } }
+    var orig_ops: source::Op[>..] = []; source::export_ops(original, orig_ops);
+    var end:      i64             = -1; for i in start..(start + count) { if orig_ops[i].code == opcode::Return && orig_ops[i].depth >= 0 { end = l.instructions + i * 20; break; } }
     assert(end >= 0);
-    var bad: u8[>..] = []; bad.append(bytes); for i in start..(start + count) { if original.ops[i].code == opcode::Return { set_word(bad[..], l.instructions + i * 20, export_descriptor(opcode::Pop)); } }
+    var bad: u8[>..] = []; bad.append(bytes); for i in start..(start + count) { if orig_ops[i].code == opcode::Return { set_word(bad[..], l.instructions + i * 20, export_descriptor(opcode::Pop)); } }
     var image = program::Image {}; assert(program::install(image, bad) == program::Error.None);
     var falling = source::Code {}; assert(!source::load(falling, image) && falling.error == tiny::LoadError.Fallthrough);
     bad.clear(); bad.append(bytes);
     var changed = false;
     for i in count {
         let at = l.instructions + (start + i) * 20;
-        if (program::word(bytes, at) & 255) == opcode::JumpIfFalse { assert(original.ops[start + i + 2].depth == 1); set_word(bad[..], at + 4, original.ops[start + i + 2].offset); changed = true; break; }
+        if (program::word(bytes, at) & 255) == opcode::JumpIfFalse { assert(orig_ops[start + i + 2].depth == 1); set_word(bad[..], at + 4, orig_ops[start + i + 2].offset); changed = true; break; }
     }
     assert(changed && program::install(image, bad) == program::Error.None);
     var joined = source::Code {}; let accepted = source::load(joined, image); assert(!accepted && joined.error == tiny::LoadError.Join);

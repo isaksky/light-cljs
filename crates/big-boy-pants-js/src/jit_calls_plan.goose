@@ -101,7 +101,7 @@ fn push_frame(plan: Plan&, s: State&, h: const source::Heap&, callee: i64, recei
     if row.asynchronous || row.generator || row.kind >= constructor::BaseClass || row.eval || row.locals + s.slots.len > max_rows { return false; }
     // A checked frame materializes arguments even on a shallow path.
     // The native stack reservation covers max_rows virtual operands.
-    if depth + h.code.heights[fid] > max_rows && row.count > 0 && h.code.ops[row.start].code == opcode::NewArguments { return false; }
+    if depth + h.code.heights[fid] > max_rows && row.count > 0 && source::op_code(h.code, row.start) == opcode::NewArguments { return false; }
     if s.frames.len > 0 {
         // The same bytecode can belong to many closures. Check the
         // function ID and the identity of any service binding.
@@ -380,13 +380,13 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
         let top = s.frames.len - 1;
         let frame = s.frames[top]; let f = frame.row; let pc = frame.pc;
         if pc < f.start || pc >= f.start + f.count { return false; }
-        let ins = h.code.ops[pc]; let a = ins.arg;
-        if ins.depth != s.stack.len - frame.operands { return false; }
+        let op_code, direct_eval, a = source::op_parts(h.code.ins[pc]);
+        if source::op_depth(h.code, pc) != s.stack.len - frame.operands { return false; }
         let root = mode != Trace.Whole && top == 0;
         // During verification the original exit may now be inlineable.
         if root && (pc == exit_pc && (exit_steps < 0 || plan.cost == exit_steps) || crossed && pc >= origin) { return true; }
         s.frames[top].pc += 1; plan.cost += 1;
-        match ins.code {
+        match op_code {
             opcode::Const => {
                 let at = f.constants + a;
                 let v = h.constants[at];
@@ -411,13 +411,13 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
             opcode::GetRawThis => { s.stack.push(frame.receiver); },
             opcode::NewArguments => {
                 if !f.strict || pc != f.start || pc + 1 >= f.start + f.count { return false; }
-                let next = h.code.ops[pc + 1];
-                if next.code != opcode::SetLocal { return false; }
-                s.frames[top].arguments = next.arg;
+                let next_code, _, next_arg = source::op_parts(h.code.ins[pc + 1]);
+                if next_code != opcode::SetLocal { return false; }
+                s.frames[top].arguments = next_arg;
                 if root {
                     // Match the interpreter's deferred strict arguments
                     // slot. Reads and reassignment remain unsupported.
-                    s.slots[next.arg] = emit(plan, source::js_hole(), Type.Literal, Action.Literal, -1, -1, 0, source::js_hole().word);
+                    s.slots[next_arg] = emit(plan, source::js_hole(), Type.Literal, Action.Literal, -1, -1, 0, source::js_hole().word);
                 }
                 s.frames[top].pc += 1; plan.cost += 1;
             },
@@ -425,8 +425,8 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                 if root && (frame.arguments == a || plan.rows[s.slots[a]].value.is_hole()) { return false; }
                 if frame.arguments == a {
                     if pc + 1 >= f.start + f.count { return false; }
-                    let next = h.code.ops[pc + 1];
-                    if next.code != opcode::GetField || narrow(h, h.constants[f.constants + next.arg]) != "length" { return false; }
+                    let next_code, _, next_arg = source::op_parts(h.code.ins[pc + 1]);
+                    if next_code != opcode::GetField || narrow(h, h.constants[f.constants + next_arg]) != "length" { return false; }
                     plan.work += 6; // read_arguments tests length
                     s.stack.push(literal(plan, source::number(frame.count)));
                     s.frames[top].pc += 1; plan.cost += 1;
@@ -438,9 +438,9 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
             },
             opcode::Typeof => {
                 if pc + 2 >= f.start + f.count { return false; }
-                let next = h.code.ops[pc + 1];
-                if next.code != opcode::Const || h.code.ops[pc + 2].code != opcode::StrictEq { return false; }
-                let n = type_test(plan, h, s.stack.pop(), h.constants[f.constants + next.arg], s.missing);
+                let next_code, _, next_arg = source::op_parts(h.code.ins[pc + 1]);
+                if next_code != opcode::Const || source::op_code(h.code, pc + 2) != opcode::StrictEq { return false; }
+                let n = type_test(plan, h, s.stack.pop(), h.constants[f.constants + next_arg], s.missing);
                 if n < 0 { return false; }
                 s.stack.push(n); s.frames[top].pc += 2; plan.cost += 2;
             },
@@ -463,7 +463,7 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
             opcode::GetField, opcode::GetElem => {
                 var name = source::js_undefined();
                 var index: i64 = -1;
-                if ins.code == opcode::GetField { name = h.constants[f.constants + a]; }
+                if op_code == opcode::GetField { name = h.constants[f.constants + a]; }
                 else {
                     let slot = s.stack.pop(); let key = plan.rows[slot];
                     if key.value.is_number() {
@@ -486,7 +486,7 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                 }
                 // Only fragments receive the live property table. A computed
                 // key has no guaranteed name constant at this instruction.
-                let constant = if mode != Trace.Whole && ins.code == opcode::GetField { f.constants + a } else { -1 };
+                let constant = if mode != Trace.Whole && op_code == opcode::GetField { f.constants + a } else { -1 };
                 let id = field(plan, h, object, name, constant);
                 if id < 0 { return false; }
                 s.stack.push(id);
@@ -495,7 +495,7 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                 if !root { return false; }
                 let x = s.stack.pop();
                 let one = literal(plan, source::number(1));
-                let z = binary_step(plan, h, if ins.code == opcode::Inc { opcode::Add } else { opcode::Sub }, x, one);
+                let z = binary_step(plan, h, if op_code == opcode::Inc { opcode::Add } else { opcode::Sub }, x, one);
                 if z < 0 { return false; }
                 s.stack.push(z);
             },
@@ -507,7 +507,7 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
             opcode::StrictEq, opcode::LooseEq, opcode::Lt, opcode::Le, opcode::Gt, opcode::Ge,
             opcode::CompareLt, opcode::CompareLe, opcode::CompareGt, opcode::CompareGe => {
                 let y = s.stack.pop(); let x = s.stack.pop();
-                let z = binary_step(plan, h, ins.code, x, y);
+                let z = binary_step(plan, h, op_code, x, y);
                 if z < 0 { return false; }
                 s.stack.push(z);
             },
@@ -535,8 +535,8 @@ fn trace(plan: Plan&, h: const source::Heap&, s: State&, mode: Trace, exit_pc: i
                 s.frames[top].pc = a;
             },
             opcode::Call, opcode::CallMethod => {
-                if ins.direct_eval || a > max_args { return stop_before(plan, s, root); }
-                let first = s.stack.len - a; let method = ins.code == opcode::CallMethod;
+                if direct_eval || a > max_args { return stop_before(plan, s, root); }
+                let first = s.stack.len - a; let method = op_code == opcode::CallMethod;
                 let base = first - (if method { 2 } else { 1 });
                 if base < frame.operands { return false; }
                 let target_row = s.stack[first - 1];

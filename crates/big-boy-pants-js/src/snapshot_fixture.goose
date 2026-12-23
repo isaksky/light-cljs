@@ -26,10 +26,11 @@ fn prepare(code: source::Code&, heap: source::Heap&, bindings: snapshot::Binding
     // compiler-emitted macro/helper bodies above remain unchanged.
     var synthetic = source::Code {};
     synthetic.functions.push(source::Function { start: 0, count: 6, constants: 0, children: 0, params: 1, locals: 1, captures: 1, strict: true });
+    var ops: source::Op[>..] = [];
     for op, i in [opcode::GetCapture, opcode::GetLocal, opcode::CellSet, opcode::GetCapture, opcode::CellGet, opcode::Return] {
-        synthetic.ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 6, 7, 10, 11][i] as u32, start: 0, end: 0, depth: [0, 1, 2, 0, 1, 1][i] as i32 });
+        ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 6, 7, 10, 11][i] as u32, start: 0, end: 0, depth: [0, 1, 2, 0, 1, 1][i] as i32 });
     }
-    synthetic.valid = true; let setter = source::append_code(code, synthetic);
+    source::install_ops(synthetic, ops); synthetic.valid = true; let setter = source::append_code(code, synthetic);
     assert(source::initialize(heap)); let rt = source::boot_runtime(heap);
     bindings.push(snapshot::Binding { id: 1, generation: 7, value: factory(heap, churn, rt) }); heap.initializer_count += 1;
     bindings.push(snapshot::Binding { id: 2, generation: 9, value: factory(heap, closure, rt) }); heap.initializer_count += 1;

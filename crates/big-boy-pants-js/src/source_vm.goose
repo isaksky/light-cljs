@@ -202,7 +202,7 @@ struct Function { start: u32, count: u32, constants: u32, children: u32, params:
 // (-1 for unreachable code, at most 65536 otherwise).
 struct Op { code: u8, direct_eval: bool = false, arg: u32, offset: u32, start: u32, end: u32, depth: i32 = -1 }
 // A direct-eval site (light-cljs-858; GSP version 6, program::Layout): the
-// row of its marked call in Code.ops, its capture sources
+// row of its marked call in Code.ins, its capture sources
 // Code.site_sources[sources..sources + count] in the eval closure's capture
 // order, and its scope as the opaque record
 // Code.site_records[record..record + length], which only the run-time
@@ -219,20 +219,19 @@ struct SiteSource { kind: u8, role: u8, cell: bool, index: u32 }
 // instruction indices. `Op` rows remain the validation and provenance record
 // (source spans, byte offsets, the opcode a fault names). An opcode this VM
 // does not implement decodes to `Unsupported` and fails by name when it runs.
-enum ShortCircuit { Plain, And, Or, Present, Nullish }
 enum Ins {
-    Const { k: u32, test: ShortCircuit = ShortCircuit.Plain }, Undefined, Load { slot: u32 }, Store { slot: u32 }, Pop,
-    Dup { to: u32 = 0, test: ShortCircuit = ShortCircuit.Plain }, Dup2, Dup3, Binary { op: u8 }, Not { to: u32 = 0, branch: bool = false },
+    Const { k: u16 }, ConstTest { k: u16, nullish: bool }, Undefined, Load { slot: u16 }, Store { slot: u16 }, Pop,
+    Dup, DupAnd { to: u32 }, DupOr { to: u32 }, DupPresent { to: u32 }, DupNullish { to: u32 }, Dup2, Dup3, Binary { op: u8 }, Not, NotBranch { to: u32 },
     Jump { to: u32 }, JumpUnless { to: u32 }, Return, NewObject { bare: bool }, NewArray, Try { to: u32 }, Throw, EndTry,
-    Unary { op: u8 }, Numeric2, Closure { child: u32, home: bool }, Call { argc: u32 }, CallMethod { argc: u32 },
-    Arguments, MappedArguments, Rest { skip: u32 }, Callee, Capture { slot: u32 }, NewCell { immutable: bool, sealable: bool },
-    InitCell, ReadCell, WriteCell, GetNamed { k: u32 }, GetIndexed, SetNamed { k: u32, strict: bool }, DefineNamed { k: u32, half: u8 },
-    SetIndexed { strict: bool }, DefineIndexed { half: u8 }, SetProto, Delete { strict: bool }, In, Append, ResolveThis, This { sloppy: bool }, Global, GetGlobal { k: u32, throws: bool },
-    Literal { kind: u8, count: u32 }, Form { op: u32 }, ToString, Unsupported { opcode: u8 },
+    Unary { op: u8 }, Numeric2, Closure { child: u16, home: bool }, Call { argc: u16 }, CallMethod { argc: u16 },
+    Arguments, MappedArguments, Rest { skip: u16, forward: bool = false }, Callee, Capture { slot: u16 }, NewCell { immutable: bool, sealable: bool },
+    InitCell, ReadCell, WriteCell, GetNamed { k: u16 }, GetIndexed, SetNamed { k: u16, strict: bool }, DefineNamed { k: u16, half: u8 },
+    SetIndexed { strict: bool }, DefineIndexed { half: u8 }, SetProto, Delete { strict: bool }, In, Append, ResolveThis, This { sloppy: bool }, Global, GetGlobal { k: u16, throws: bool },
+    Literal { kind: u8, count: u16 }, Form { op: u16 }, ToString, Unsupported { opcode: u8, arg: u16 = 0 },
     // new f(...) (94; light-cljs-831, construct): an ordinary function's
     // [[Construct]] and the realm's constructors. NewTarget (GetNewTarget,
     // 154) reads the frame's new.target.
-    Construct { argc: u32 }, NewTarget,
+    Construct { argc: u16 }, NewTarget,
     // Finally blocks and completion records (light-cljs-786): the Pants
     // opcodes, with their stack contracts in rust/src/vm/instr.rs. Pending
     // is PendingThrow, PendingException or PendingCancel.
@@ -249,7 +248,7 @@ enum Ins {
     // The iteration protocol (light-cljs-843): GetIterator (116) iterable →
     // record, an object with own `iterator` and `next` (get_iterator_op);
     // RequireObject (117) v → v, a TypeError unless v is an object.
-    GetIterator, RequireObject,
+    GetIterator { asynchronous: bool = false }, RequireObject,
     // AppendHole (89; light-cljs-844) arr → arr: an array literal's elided
     // element, the length one more and no element (a hole).
     AppendHole,
@@ -261,12 +260,12 @@ enum Ins {
     IsCell, IsObject,
     // SetComputedName (135) key f → key f: a computed-key literal
     // function's `name` (set_computed_name), `k` the prefix constant.
-    ComputedName { k: u32 },
+    ComputedName { k: u16 },
     // Generators and async functions (light-cljs-790, continuations.goose):
     // GeneratorStart only marks code; GeneratorInitialYield, GeneratorYield,
     // AsyncStart and Await detach and settle activations.
     // GeneratorYieldStar hands the delegate result directly to Resume.
-    GeneratorStart, GeneratorInitialYield, GeneratorYield, AsyncStart, Await,
+    GeneratorStart { asynchronous: bool = false }, GeneratorInitialYield, GeneratorYield { star: bool = false }, AsyncStart, Await,
     // The Call, CallMethod, CallSpread or CallMethodSpread of a direct-eval
     // site (light-cljs-823): when its callee is the realm's %eval% it is a
     // direct eval in the caller's scope (light-cljs-858, start_direct_eval);
@@ -274,7 +273,7 @@ enum Ins {
     // (CheckSloppyThis, 146) v → this: eval code's read of a sloppy caller's
     // receiver, an object unchanged, undefined or null the global object,
     // any other primitive boxed.
-    DirectEval { argc: u32, method: bool, spread: bool }, SloppyThis,
+    DirectEval { argc: u16, method: bool, spread: bool }, SloppyThis,
     // Spread arguments (light-cljs-850; rust/src/vm/dispatch.rs
     // spread_arguments and call_spread): CheckSpread (CheckSpreadArguments)
     // args → args, a RangeError above 65,535 packed elements; CallSpread
@@ -290,10 +289,10 @@ enum Ins {
     // CheckGlobalFunction, DeleteGlobal, DeclareGlobalConstValue and
     // CheckGlobalLexicalConflict. ThrowError: the compiler's static throw of
     // ThrowKind `kind` (a throw_kind:: selector).
-    GlobalOp { op: u8, k: u32 }, ThrowError { kind: u8 },
+    GlobalOp { op: u8, k: u16 }, ThrowError { kind: u8 },
     // TemplateObject (111; light-cljs-862, templates.goose): `count` cooked
     // and raw string pairs → the site's template object.
-    TemplateObject { count: u32 },
+    TemplateObject { count: u16 },
     // DefineClassMethod, DefineClassGetter and DefineClassSetter (147-149;
     // light-cljs-886): obj k f → obj, a class element on its home object
     // (the prototype or the constructor), `half` a data method (0), getter
@@ -308,9 +307,9 @@ enum Ins {
     // [[Construct]] with the shared newTarget; BindThis (160) cell result →
     // result, a derived constructor's `this` initialized once.
     // ForwardArguments (162) → args, the frame's arguments in a packed
-    // array, decodes to Rest { skip: 0 }: no observable iteration.
+    // array, decodes to Rest { skip: 0, forward: true }: no observable iteration.
     // ResolveThis (161) v → v reads a derived constructor's `this` cell.
-    CheckHeritage, InitHeritage, SuperConstructor, ConstructSuper { argc: u32, spread: bool }, BindThis,
+    CheckHeritage, InitHeritage, SuperConstructor, ConstructSuper { argc: u16, spread: bool }, BindThis,
     // Super property access (light-cljs-888; the Pants engine's
     // property_step): SuperBase (GetSuperBase, 163) f → f's home object's
     // current [[Prototype]]; GetSuper (GetSuperElem, 164) receiver base key
@@ -325,21 +324,30 @@ enum Ins {
     // (185) receiver name value → value; PrivateIn (190) name receiver →
     // bool; DefinePrivate (186-189, `op` the opcode) receiver name value →
     // receiver.
-    NewPrivate { k: u32 }, GetPrivate, PutPrivate, PrivateIn, DefinePrivate { op: u8 },
+    NewPrivate { k: u16 }, GetPrivate, PutPrivate, PrivateIn, DefinePrivate { op: u8 },
     // RegExpLiteral (115; light-cljs-932, regexp_object.goose): → a new
     // RegExp of the literal's compiled program (Code.patterns), `k` its
     // flags-NUL-pattern constant.
-    RegExpLiteral { k: u32 },
+    RegExpLiteral { k: u16 },
 }
 // Only the validator needs a table of stack effects. Keep it in scratch
 // storage so every executable program can release it after validation.
 struct Effect { pop: i32, push: i32 }
+// Cold per-function source span stream metadata: `offset` into `Code.spans`,
+// and `base` the first instruction's source byte start so relocation in
+// append_code only shifts `base` without re-encoding `spans`.
+struct SpanMeta { offset: u32 = 0, base: u32 = 0 }
+// Sparse overflow for validated operand depths >= 254 (rare; 0 rows in
+// typical programs). Kept in ascending `pc` order for binary search.
+struct DeepDepth { pc: u32 = 0, depth: i32 = 0 }
 root struct Code {
     source_bytes: u8[>..]         = [],
     functions:    Function[>..]   = [], constants: Value[>..] = [], children: u32[>..] = [],
-    ops:          Op[>..]         = [], units: u16[>..] = [], strings: Str[>..] = [], valid: bool = false,
+    units:        u16[>..]        = [], strings: Str[>..] = [], valid: bool = false,
     error:        tiny::LoadError = tiny::LoadError.None, error_pc: i64 = -1,
     ins:          Ins[>..]        = [], decoded: i64 = 0,
+    depths:       u8[>..]         = [], deep_depths: DeepDepth[>..] = [],
+    spans:        u8[>..]         = [], span_meta: SpanMeta[>..] = [],
     // Only the CLI has a link-time service image. A nonzero entry points
     // into immutable image bytes until the function first gets a frame.
     image: u8[>..] = [], cold: u32[>..] = [],
@@ -1298,80 +1306,347 @@ fn reject(code: Code&, error: tiny::LoadError, pc: i64) -> bool { code.error = e
 // registry table (export_stack_effect, light-cljs-783); there is no
 // hand-written opcode list. `captures` is the child function's capture count,
 // read only when the effect's multiplied count is that (count::Captures).
-fn effect_word(e: i64, op: Op, captures: i64) -> i64, i64 {
+fn effect_word_parts(e: i64, arg: i64, captures: i64) -> i64, i64 {
     if e < 0 { return -1, -1; }
-    let n = match (e >> 24) & 15 { count::Operand => op.arg, count::Captures => captures, count::FormArity => export_form_arity(op.arg), _ => 0 };
+    let n = match (e >> 24) & 15 { count::Operand => arg, count::Captures => captures, count::FormArity => export_form_arity(arg), _ => 0 };
     if n < 0 { return -1, -1; }
     return (e & 255) + ((e >> 16) & 255) * n, (e >> 8) & 255;
 }
-fn stack_effect(code: const Code&, f: Function, op: Op) -> i64, i64 {
-    let e = export_stack_effect(op.code);
-    let captures = if e >= 0 && ((e >> 24) & 15) == count::Captures { code.functions[code.children[f.children + op.arg]].captures } else { 0 };
-    return effect_word(e, op, captures);
+fn effect_word(e: i64, op: Op, captures: i64) -> i64, i64 { return effect_word_parts(e, op.arg, captures); }
+fn stack_effect_parts(code: const Code&, f: Function, op_code: i64, op_arg: i64) -> i64, i64 {
+    let e = export_stack_effect(op_code);
+    let captures = if e >= 0 && ((e >> 24) & 15) == count::Captures { code.functions[code.children[f.children + op_arg]].captures } else { 0 };
+    return effect_word_parts(e, op_arg, captures);
 }
+fn stack_effect(code: const Code&, f: Function, op: Op) -> i64, i64 { return stack_effect_parts(code, f, op.code, op.arg); }
 // Flow (flow::): Next, Jump, Branch, Catch (the target starts with the
 // exception pushed) or End. Branching opcodes carry a byte-offset target
 // operand (operand::Target).
 fn flow(code: i64) -> i64 { return export_stack_effect(code) >> 28; }
 fn branches(code: i64) -> bool { return ((export_descriptor(code) >> 8) & 255) == operand::Target; }
-fn target(code: const Code&, f: Function, offset: i64) -> i64 {
-    var lo = f.start; var hi = f.start + f.count;
-    while lo < hi { let mid = lo + (hi - lo) / 2; if code.ops[mid].offset < offset { lo = mid + 1; } else { hi = mid; } }
-    return lo;
+fn branch_target(bytes: const u8[:], base: i64, count: i64, start: i64, offset: i64) -> i64 {
+    var lo: i64 = 0; var hi = count;
+    while lo < hi { let mid = lo + (hi - lo) / 2; if program::word(bytes, base + mid * 20 + 16) < offset { lo = mid + 1; } else { hi = mid; } }
+    return start + lo;
 }
 fn instruction(op: Op) -> Ins {
     let a = op.arg;
     return match op.code {
-        opcode::Const => Ins.Const { k: a }, opcode::Undefined => Ins.Undefined, opcode::GetLocal => Ins.Load { slot: a }, opcode::SetLocal => Ins.Store { slot: a },
-        opcode::Pop => Ins.Pop, opcode::Dup => Ins.Dup {}, opcode::Dup2 => Ins.Dup2, opcode::Dup3 => Ins.Dup3,
+        opcode::Const => Ins.Const { k: a as u16 }, opcode::Undefined => Ins.Undefined, opcode::GetLocal => Ins.Load { slot: a as u16 }, opcode::SetLocal => Ins.Store { slot: a as u16 },
+        opcode::Pop => Ins.Pop, opcode::Dup => Ins.Dup, opcode::Dup2 => Ins.Dup2, opcode::Dup3 => Ins.Dup3,
         opcode::Add, opcode::Sub, opcode::Mul, opcode::Lt, opcode::StrictEq, opcode::Div, opcode::Rem, opcode::Gt, opcode::Le, opcode::Ge, opcode::LooseEq, opcode::Plus, opcode::CompareLt, opcode::CompareGt, opcode::CompareLe, opcode::CompareGe => Ins.Binary { op: op.code },
         opcode::BitAnd, opcode::BitOr, opcode::BitXor, opcode::Shl, opcode::Sar, opcode::UShr, opcode::Pow => Ins.Binary { op: op.code },
-        opcode::Not => Ins.Not {}, opcode::Jump => Ins.Jump { to: a }, opcode::JumpIfFalse => Ins.JumpUnless { to: a }, opcode::Return => Ins.Return,
+        opcode::Not => Ins.Not, opcode::Jump => Ins.Jump { to: a }, opcode::JumpIfFalse => Ins.JumpUnless { to: a }, opcode::Return => Ins.Return,
         opcode::NewObject => Ins.NewObject { bare: true }, opcode::NewObjectLiteral => Ins.NewObject { bare: false }, opcode::NewArray => Ins.NewArray, opcode::PushCatch => Ins.Try { to: a }, opcode::Throw => Ins.Throw, opcode::PopCatch => Ins.EndTry,
         opcode::Neg, opcode::ToNumber, opcode::ToNumeric, opcode::Inc, opcode::Dec, opcode::BitNot => Ins.Unary { op: op.code }, opcode::ToNumberPair => Ins.Numeric2,
         // Method, an object literal's or a class's method, getter or
         // setter: obj c1..cn → obj f, a closure like Function's whose home
         // object (light-cljs-888) is obj, the operand below the captures.
-        opcode::Function => Ins.Closure { child: a, home: false }, opcode::Method => Ins.Closure { child: a, home: true }, opcode::Construct => Ins.Construct { argc: a },
-        opcode::Call => if op.direct_eval { Ins.DirectEval { argc: a, method: false, spread: false } } else { Ins.Call { argc: a } },
-        opcode::CallMethod => if op.direct_eval { Ins.DirectEval { argc: a, method: true, spread: false } } else { Ins.CallMethod { argc: a } },
+        opcode::Function => Ins.Closure { child: a as u16, home: false }, opcode::Method => Ins.Closure { child: a as u16, home: true }, opcode::Construct => Ins.Construct { argc: a as u16 },
+        opcode::Call => if op.direct_eval { Ins.DirectEval { argc: a as u16, method: false, spread: false } } else { Ins.Call { argc: a as u16 } },
+        opcode::CallMethod => if op.direct_eval { Ins.DirectEval { argc: a as u16, method: true, spread: false } } else { Ins.CallMethod { argc: a as u16 } },
         opcode::CallSpread, opcode::CallMethodSpread => if op.direct_eval { Ins.DirectEval { argc: 0, method: op.code == opcode::CallMethodSpread, spread: true } } else { Ins.CallSpread { method: op.code == opcode::CallMethodSpread } },
         opcode::ConstructSpread => Ins.ConstructSpread, opcode::CheckSpreadArguments => Ins.CheckSpread,
-        opcode::NewArguments => Ins.Arguments, opcode::NewMappedArguments => Ins.MappedArguments, opcode::Rest => Ins.Rest { skip: a }, opcode::CurrentFunction => Ins.Callee, opcode::GetCapture => Ins.Capture { slot: a },
+        opcode::NewArguments => Ins.Arguments, opcode::NewMappedArguments => Ins.MappedArguments, opcode::Rest => Ins.Rest { skip: a as u16, forward: false }, opcode::CurrentFunction => Ins.Callee, opcode::GetCapture => Ins.Capture { slot: a as u16 },
         opcode::NewCell => Ins.NewCell { immutable: false, sealable: false }, opcode::NewSealableCell => Ins.NewCell { immutable: false, sealable: true }, opcode::NewFixedCell => Ins.NewCell { immutable: true, sealable: false },
         opcode::CellInit => Ins.InitCell, opcode::CellGet => Ins.ReadCell, opcode::CellSet => Ins.WriteCell,
-        opcode::GetField => Ins.GetNamed { k: a }, opcode::GetElem => Ins.GetIndexed,
-        opcode::PutField => Ins.SetNamed { k: a, strict: false }, opcode::PutFieldStrict => Ins.SetNamed { k: a, strict: true }, opcode::PutElem => Ins.SetIndexed { strict: false }, opcode::PutElemStrict => Ins.SetIndexed { strict: true }, opcode::AppendElement => Ins.Append,
-        opcode::DefineField => Ins.DefineNamed { k: a, half: 0 }, opcode::DefineGetter => Ins.DefineNamed { k: a, half: 1 }, opcode::DefineSetter => Ins.DefineNamed { k: a, half: 2 },
+        opcode::GetField => Ins.GetNamed { k: a as u16 }, opcode::GetElem => Ins.GetIndexed,
+        opcode::PutField => Ins.SetNamed { k: a as u16, strict: false }, opcode::PutFieldStrict => Ins.SetNamed { k: a as u16, strict: true }, opcode::PutElem => Ins.SetIndexed { strict: false }, opcode::PutElemStrict => Ins.SetIndexed { strict: true }, opcode::AppendElement => Ins.Append,
+        opcode::DefineField => Ins.DefineNamed { k: a as u16, half: 0 }, opcode::DefineGetter => Ins.DefineNamed { k: a as u16, half: 1 }, opcode::DefineSetter => Ins.DefineNamed { k: a as u16, half: 2 },
         opcode::DefineElem => Ins.DefineIndexed { half: 0 }, opcode::DefineGetterElem => Ins.DefineIndexed { half: 1 }, opcode::DefineSetterElem => Ins.DefineIndexed { half: 2 },
         opcode::SetProto => Ins.SetProto, opcode::Delete => Ins.Delete { strict: false }, opcode::DeleteStrict => Ins.Delete { strict: true }, opcode::In => Ins.In,
         opcode::ResolveThis => Ins.ResolveThis, opcode::GetThis => Ins.This { sloppy: true }, opcode::GetRawThis => Ins.This { sloppy: false }, opcode::GetGlobalObject => Ins.Global,
-        opcode::GetGlobal => Ins.GetGlobal { k: a, throws: true }, opcode::GetGlobalOrUndefined => Ins.GetGlobal { k: a, throws: false },
-        opcode::PutGlobal, opcode::DeclareGlobalVar, opcode::DeclareGlobalFunction, opcode::DeclareGlobalLet, opcode::DeclareGlobalConst, opcode::InitGlobalLexical, opcode::CheckGlobalVar, opcode::CheckGlobalFunction, opcode::DeleteGlobal, opcode::DeclareGlobalConstValue, opcode::CheckGlobalLexicalConflict, opcode::PutGlobalStrict => Ins.GlobalOp { op: op.code, k: a },
+        opcode::GetGlobal => Ins.GetGlobal { k: a as u16, throws: true }, opcode::GetGlobalOrUndefined => Ins.GetGlobal { k: a as u16, throws: false },
+        opcode::PutGlobal, opcode::DeclareGlobalVar, opcode::DeclareGlobalFunction, opcode::DeclareGlobalLet, opcode::DeclareGlobalConst, opcode::InitGlobalLexical, opcode::CheckGlobalVar, opcode::CheckGlobalFunction, opcode::DeleteGlobal, opcode::DeclareGlobalConstValue, opcode::CheckGlobalLexicalConflict, opcode::PutGlobalStrict => Ins.GlobalOp { op: op.code, k: a as u16 },
         opcode::ThrowError => Ins.ThrowError { kind: if op.arg < export_selector_count(opcode::ThrowError) { op.arg as u8 } else { 255 } },
-        opcode::NewFormList => Ins.Literal { kind: node_kind::List, count: a }, opcode::NewFormVector => Ins.Literal { kind: node_kind::Vector, count: a },
-        opcode::NewFormMap => Ins.Literal { kind: node_kind::Map, count: a * 2 }, opcode::NewFormSet => Ins.Literal { kind: node_kind::Set, count: a },
+        opcode::NewFormList => Ins.Literal { kind: node_kind::List, count: a as u16 }, opcode::NewFormVector => Ins.Literal { kind: node_kind::Vector, count: a as u16 },
+        opcode::NewFormMap => Ins.Literal { kind: node_kind::Map, count: a as u16 }, opcode::NewFormSet => Ins.Literal { kind: node_kind::Set, count: a as u16 },
         // structNew(type, v1, …) (light-cljs-920): its operands are the type and the values.
-        opcode::NewStruct => Ins.Literal { kind: node_kind::Struct, count: a },
-        opcode::FormOp => Ins.Form { op: a },
+        opcode::NewStruct => Ins.Literal { kind: node_kind::Struct, count: a as u16 },
+        opcode::FormOp => Ins.Form { op: a as u16 },
         opcode::PushFinally => Ins.PushFinally { to: a }, opcode::PopFinally => Ins.PopFinally, opcode::EndFinally => Ins.EndFinally, opcode::CallFinally => Ins.CallFinally, opcode::DropCompletion => Ins.DropCompletion,
         opcode::PendingThrow, opcode::PendingException, opcode::PendingCancel => Ins.Pending { what: op.code },
         opcode::Typeof => Ins.TypeOf, opcode::ToString => Ins.ToString, opcode::ForInStart => Ins.ForInStart, opcode::ForInNext => Ins.ForInNext, opcode::OwnKeys => Ins.OwnKeys, opcode::IsEnumerable => Ins.IsEnumerable, opcode::CopyDataProperties => Ins.CopyData, opcode::ToPropertyKey => Ins.ToPropertyKey, opcode::RequireCoercible => Ins.RequireCoercible,
-        opcode::GeneratorStart, opcode::AsyncGeneratorStart => Ins.GeneratorStart, opcode::GeneratorInitialYield => Ins.GeneratorInitialYield, opcode::GeneratorYield, opcode::GeneratorYieldStar => Ins.GeneratorYield, opcode::AsyncStart => Ins.AsyncStart, opcode::Await => Ins.Await,
+        opcode::GeneratorStart => Ins.GeneratorStart { asynchronous: false }, opcode::AsyncGeneratorStart => Ins.GeneratorStart { asynchronous: true }, opcode::GeneratorInitialYield => Ins.GeneratorInitialYield, opcode::GeneratorYield => Ins.GeneratorYield { star: false }, opcode::GeneratorYieldStar => Ins.GeneratorYield { star: true }, opcode::AsyncStart => Ins.AsyncStart, opcode::Await => Ins.Await,
         opcode::GetNewTarget => Ins.NewTarget, opcode::ToObject => Ins.ToObject, opcode::Instanceof => Ins.Instanceof,
-        opcode::GetIterator, opcode::GetAsyncIterator => Ins.GetIterator, opcode::RequireObject => Ins.RequireObject, opcode::AppendHole => Ins.AppendHole,
-        opcode::IsCell => Ins.IsCell, opcode::IsObject => Ins.IsObject, opcode::CheckSloppyThis => Ins.SloppyThis, opcode::SetComputedName => Ins.ComputedName { k: a },
-        opcode::TemplateObject => Ins.TemplateObject { count: a }, opcode::RegExpLiteral => Ins.RegExpLiteral { k: a },
+        opcode::GetIterator => Ins.GetIterator { asynchronous: false }, opcode::GetAsyncIterator => Ins.GetIterator { asynchronous: true }, opcode::RequireObject => Ins.RequireObject, opcode::AppendHole => Ins.AppendHole,
+        opcode::IsCell => Ins.IsCell, opcode::IsObject => Ins.IsObject, opcode::CheckSloppyThis => Ins.SloppyThis, opcode::SetComputedName => Ins.ComputedName { k: a as u16 },
+        opcode::TemplateObject => Ins.TemplateObject { count: a as u16 }, opcode::RegExpLiteral => Ins.RegExpLiteral { k: a as u16 },
         opcode::DefineClassMethod => Ins.DefineClass { half: 0 }, opcode::DefineClassGetter => Ins.DefineClass { half: 1 }, opcode::DefineClassSetter => Ins.DefineClass { half: 2 },
         opcode::CheckHeritage => Ins.CheckHeritage, opcode::InitHeritage => Ins.InitHeritage, opcode::GetSuperConstructor => Ins.SuperConstructor,
-        opcode::ConstructSuper => Ins.ConstructSuper { argc: a, spread: false }, opcode::ConstructSuperSpread => Ins.ConstructSuper { argc: 0, spread: true },
-        opcode::BindThis => Ins.BindThis, opcode::ForwardArguments => Ins.Rest { skip: 0 },
+        opcode::ConstructSuper => Ins.ConstructSuper { argc: a as u16, spread: false }, opcode::ConstructSuperSpread => Ins.ConstructSuper { argc: 0, spread: true },
+        opcode::BindThis => Ins.BindThis, opcode::ForwardArguments => Ins.Rest { skip: 0, forward: true },
         opcode::GetSuperBase => Ins.SuperBase, opcode::GetSuperElem => Ins.GetSuper, opcode::ToSuperKey => Ins.SuperKey,
         opcode::PutSuperElem => Ins.SetSuper { strict: false }, opcode::PutSuperElemStrict => Ins.SetSuper { strict: true },
-        opcode::NewPrivateName => Ins.NewPrivate { k: a }, opcode::GetPrivate => Ins.GetPrivate, opcode::PutPrivate => Ins.PutPrivate, opcode::PrivateIn => Ins.PrivateIn,
+        opcode::NewPrivateName => Ins.NewPrivate { k: a as u16 }, opcode::GetPrivate => Ins.GetPrivate, opcode::PutPrivate => Ins.PutPrivate, opcode::PrivateIn => Ins.PrivateIn,
         opcode::DefinePrivateField, opcode::DefinePrivateMethod, opcode::DefinePrivateGetter, opcode::DefinePrivateSetter => Ins.DefinePrivate { op: op.code },
-        _ => Ins.Unsupported { opcode: op.code },
+        _ => Ins.Unsupported { opcode: op.code, arg: a as u16 },
     };
+}
+// Lossless reconstruction of (opcode, direct_eval, arg) from a decoded Ins.
+fn op_parts(ins: Ins) -> u8, bool, u32 {
+    match ins {
+        Const c => { return opcode::Const, false, c.k; },
+        ConstTest c => { return opcode::Const, false, c.k; },
+        Undefined => { return opcode::Undefined, false, 0; },
+        Load l => { return opcode::GetLocal, false, l.slot; },
+        Store s => { return opcode::SetLocal, false, s.slot; },
+        Pop => { return opcode::Pop, false, 0; },
+        Dup, DupAnd, DupOr, DupPresent, DupNullish => { return opcode::Dup, false, 0; },
+        Dup2 => { return opcode::Dup2, false, 0; },
+        Dup3 => { return opcode::Dup3, false, 0; },
+        Binary b => { return b.op, false, 0; },
+        Not, NotBranch => { return opcode::Not, false, 0; },
+        Jump j => { return opcode::Jump, false, j.to; },
+        JumpUnless j => { return opcode::JumpIfFalse, false, j.to; },
+        Return => { return opcode::Return, false, 0; },
+        NewObject n => { return if n.bare { opcode::NewObject } else { opcode::NewObjectLiteral }, false, 0; },
+        NewArray => { return opcode::NewArray, false, 0; },
+        Try t => { return opcode::PushCatch, false, t.to; },
+        Throw => { return opcode::Throw, false, 0; },
+        EndTry => { return opcode::PopCatch, false, 0; },
+        Unary u => { return u.op, false, 0; },
+        Numeric2 => { return opcode::ToNumberPair, false, 0; },
+        Closure c => { return if c.home { opcode::Method } else { opcode::Function }, false, c.child; },
+        Call c => { return opcode::Call, false, c.argc; },
+        CallMethod c => { return opcode::CallMethod, false, c.argc; },
+        DirectEval c => { return if c.spread { if c.method { opcode::CallMethodSpread } else { opcode::CallSpread } } else if c.method { opcode::CallMethod } else { opcode::Call }, true, c.argc; },
+        CallSpread c => { return if c.method { opcode::CallMethodSpread } else { opcode::CallSpread }, false, 0; },
+        Construct c => { return opcode::Construct, false, c.argc; },
+        ConstructSpread => { return opcode::ConstructSpread, false, 0; },
+        CheckSpread => { return opcode::CheckSpreadArguments, false, 0; },
+        Arguments => { return opcode::NewArguments, false, 0; },
+        MappedArguments => { return opcode::NewMappedArguments, false, 0; },
+        Rest r => { return if r.forward { opcode::ForwardArguments } else { opcode::Rest }, false, r.skip; },
+        Callee => { return opcode::CurrentFunction, false, 0; },
+        Capture c => { return opcode::GetCapture, false, c.slot; },
+        NewCell c => { return if c.immutable { opcode::NewFixedCell } else if c.sealable { opcode::NewSealableCell } else { opcode::NewCell }, false, 0; },
+        InitCell => { return opcode::CellInit, false, 0; },
+        ReadCell => { return opcode::CellGet, false, 0; },
+        WriteCell => { return opcode::CellSet, false, 0; },
+        GetNamed g => { return opcode::GetField, false, g.k; },
+        GetIndexed => { return opcode::GetElem, false, 0; },
+        SetNamed s => { return if s.strict { opcode::PutFieldStrict } else { opcode::PutField }, false, s.k; },
+        DefineNamed d => { return match d.half { 0 => opcode::DefineField, 1 => opcode::DefineGetter, _ => opcode::DefineSetter }, false, d.k; },
+        SetIndexed s => { return if s.strict { opcode::PutElemStrict } else { opcode::PutElem }, false, 0; },
+        DefineIndexed d => { return match d.half { 0 => opcode::DefineElem, 1 => opcode::DefineGetterElem, _ => opcode::DefineSetterElem }, false, 0; },
+        SetProto => { return opcode::SetProto, false, 0; },
+        Delete d => { return if d.strict { opcode::DeleteStrict } else { opcode::Delete }, false, 0; },
+        In => { return opcode::In, false, 0; },
+        Append => { return opcode::AppendElement, false, 0; },
+        AppendHole => { return opcode::AppendHole, false, 0; },
+        ResolveThis => { return opcode::ResolveThis, false, 0; },
+        This t => { return if t.sloppy { opcode::GetThis } else { opcode::GetRawThis }, false, 0; },
+        Global => { return opcode::GetGlobalObject, false, 0; },
+        GetGlobal g => { return if g.throws { opcode::GetGlobal } else { opcode::GetGlobalOrUndefined }, false, g.k; },
+        GlobalOp g => { return g.op, false, g.k; },
+        ThrowError t => { return opcode::ThrowError, false, t.kind; },
+        Literal l => { return match l.kind { node_kind::List => opcode::NewFormList, node_kind::Vector => opcode::NewFormVector, node_kind::Map => opcode::NewFormMap, node_kind::Set => opcode::NewFormSet, _ => opcode::NewStruct }, false, l.count; },
+        Form f => { return opcode::FormOp, false, f.op; },
+        ToString => { return opcode::ToString, false, 0; },
+        Unsupported u => { return u.opcode, false, u.arg; },
+        NewTarget => { return opcode::GetNewTarget, false, 0; },
+        PushFinally t => { return opcode::PushFinally, false, t.to; },
+        PopFinally => { return opcode::PopFinally, false, 0; },
+        EndFinally => { return opcode::EndFinally, false, 0; },
+        CallFinally => { return opcode::CallFinally, false, 0; },
+        DropCompletion => { return opcode::DropCompletion, false, 0; },
+        Pending p => { return p.what, false, 0; },
+        ForInStart => { return opcode::ForInStart, false, 0; },
+        ForInNext => { return opcode::ForInNext, false, 0; },
+        OwnKeys => { return opcode::OwnKeys, false, 0; },
+        IsEnumerable => { return opcode::IsEnumerable, false, 0; },
+        CopyData => { return opcode::CopyDataProperties, false, 0; },
+        ToPropertyKey => { return opcode::ToPropertyKey, false, 0; },
+        RequireCoercible => { return opcode::RequireCoercible, false, 0; },
+        TypeOf => { return opcode::Typeof, false, 0; },
+        ToObject => { return opcode::ToObject, false, 0; },
+        Instanceof => { return opcode::Instanceof, false, 0; },
+        GetIterator g => { return if g.asynchronous { opcode::GetAsyncIterator } else { opcode::GetIterator }, false, 0; },
+        RequireObject => { return opcode::RequireObject, false, 0; },
+        IsCell => { return opcode::IsCell, false, 0; },
+        IsObject => { return opcode::IsObject, false, 0; },
+        ComputedName c => { return opcode::SetComputedName, false, c.k; },
+        GeneratorStart g => { return if g.asynchronous { opcode::AsyncGeneratorStart } else { opcode::GeneratorStart }, false, 0; },
+        GeneratorInitialYield => { return opcode::GeneratorInitialYield, false, 0; },
+        GeneratorYield y => { return if y.star { opcode::GeneratorYieldStar } else { opcode::GeneratorYield }, false, 0; },
+        AsyncStart => { return opcode::AsyncStart, false, 0; },
+        Await => { return opcode::Await, false, 0; },
+        SloppyThis => { return opcode::CheckSloppyThis, false, 0; },
+        TemplateObject t => { return opcode::TemplateObject, false, t.count; },
+        DefineClass d => { return match d.half { 0 => opcode::DefineClassMethod, 1 => opcode::DefineClassGetter, _ => opcode::DefineClassSetter }, false, 0; },
+        CheckHeritage => { return opcode::CheckHeritage, false, 0; },
+        InitHeritage => { return opcode::InitHeritage, false, 0; },
+        SuperConstructor => { return opcode::GetSuperConstructor, false, 0; },
+        ConstructSuper c => { return if c.spread { opcode::ConstructSuperSpread } else { opcode::ConstructSuper }, false, c.argc; },
+        BindThis => { return opcode::BindThis, false, 0; },
+        SuperBase => { return opcode::GetSuperBase, false, 0; },
+        GetSuper => { return opcode::GetSuperElem, false, 0; },
+        SetSuper s => { return if s.strict { opcode::PutSuperElemStrict } else { opcode::PutSuperElem }, false, 0; },
+        SuperKey => { return opcode::ToSuperKey, false, 0; },
+        NewPrivate p => { return opcode::NewPrivateName, false, p.k; },
+        GetPrivate => { return opcode::GetPrivate, false, 0; },
+        PutPrivate => { return opcode::PutPrivate, false, 0; },
+        PrivateIn => { return opcode::PrivateIn, false, 0; },
+        DefinePrivate d => { return d.op, false, 0; },
+        RegExpLiteral r => { return opcode::RegExpLiteral, false, r.k; },
+    }
+    abort("Unknown decoded instruction");
+}
+fn op_code(code: const Code&, pc: i64) -> i64 {
+    if pc < 0 || pc >= code.ins.len { return -1; }
+    let c, _, _ = op_parts(code.ins[pc]); return c;
+}
+fn shift_ins(ins: Ins, delta: u32) -> Ins {
+    return match ins {
+        Jump j => Ins.Jump { to: j.to + delta },
+        JumpUnless j => Ins.JumpUnless { to: j.to + delta },
+        Try t => Ins.Try { to: t.to + delta },
+        PushFinally t => Ins.PushFinally { to: t.to + delta },
+        NotBranch n => Ins.NotBranch { to: n.to + delta },
+        DupAnd d => Ins.DupAnd { to: d.to + delta },
+        DupOr d => Ins.DupOr { to: d.to + delta },
+        DupPresent d => Ins.DupPresent { to: d.to + delta },
+        DupNullish d => Ins.DupNullish { to: d.to + delta },
+        _ => ins,
+    };
+}
+fn truncate_pcs(code: Code&, count: i64) {
+    code.ins.resize(count); code.depths.resize(count);
+    while code.deep_depths.len > 0 && code.deep_depths[code.deep_depths.len - 1].pc >= count { code.deep_depths.pop(); }
+}
+fn set_depth(code: Code&, pc: i64, depth: i64) {
+    if depth < 0 { code.depths[pc] = 0; }
+    else if depth < 254 { code.depths[pc] = (depth + 1) as u8; }
+    else { code.depths[pc] = 255; code.deep_depths.push(DeepDepth { pc: pc as u32, depth: depth as i32 }); }
+}
+fn push_depth(code: Code&, pc: i64, depth: i64) {
+    if depth < 0 { code.depths.push(0); }
+    else if depth < 254 { code.depths.push((depth + 1) as u8); }
+    else { code.depths.push(255); code.deep_depths.push(DeepDepth { pc: pc as u32, depth: depth as i32 }); }
+}
+fn sort_deep_depths(code: Code&) { sort(code.deep_depths) { x, y => x.pc < y.pc }; }
+fn deep_depth_at(code: const Code&, pc: i64) -> i64 {
+    var lo: i64 = 0; var hi = code.deep_depths.len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if code.deep_depths[mid].pc < pc { lo = mid + 1; } else { hi = mid; }
+    }
+    return if lo < code.deep_depths.len && code.deep_depths[lo].pc == pc { code.deep_depths[lo].depth } else { -1 };
+}
+inline fn op_depth(code: const Code&, pc: i64) -> i64 {
+    let b = code.depths[pc];
+    if b < 255 { return (b as i64) - 1; }
+    return deep_depth_at(code, pc);
+}
+fn write_uvar(out: u8[>..]&, value: i64) {
+    var w = value;
+    while w >= 128 { out.push(((w & 127) | 128) as u8); w >>= 7; }
+    out.push(w as u8);
+}
+fn read_uvar(data: const u8[:], at: i64&) -> i64 {
+    var w: i64 = 0; var shift: i64 = 0;
+    while at < data.len && shift < 63 {
+        let b = data[at]; at += 1;
+        w |= ((b & 127) as i64) << shift;
+        if b < 128 { return w; }
+        shift += 7;
+    }
+    return -1;
+}
+// Emit one run at a time. Neither loading nor restoring needs a second
+// per-instruction table of source coordinates, even for one large body.
+struct SpanWriter { meta: SpanMeta = SpanMeta {}, previous: i64 = 0, start: u32 = 0, end: u32 = 0, count: i64 = 0 }
+fn flush_span(out: u8[>..]&, w: SpanWriter&) {
+    if w.count == 0 { return; }
+    let delta = w.start - w.previous;
+    let zigzag = if delta < 0 { -2 * delta - 1 } else { 2 * delta };
+    write_uvar(out, 2 * zigzag + (if w.count > 1 { 1 } else { 0 }));
+    write_uvar(out, w.end - w.start);
+    if w.count > 1 { write_uvar(out, w.count - 1); }
+    w.previous = w.start;
+}
+fn add_span(out: u8[>..]&, w: SpanWriter&, start: u32, end: u32) {
+    if w.count == 0 {
+        w.meta = SpanMeta { offset: out.len as u32, base: start };
+        w.previous = start;
+    } else if start == w.start && end == w.end { w.count += 1; return; }
+    else { flush_span(out, w); }
+    w.start = start; w.end = end; w.count = 1;
+}
+struct SpanReader { at: i64, start: i64, end: i64 = 0, until: i64 = 0 }
+fn span_reader(m: SpanMeta) -> SpanReader { return SpanReader { at: m.offset, start: m.base }; }
+fn seek_span(bytes: const u8[:], r: SpanReader&, index: i64) -> bool {
+    while r.until <= index {
+        let tag = read_uvar(bytes, r.at); let width = read_uvar(bytes, r.at);
+        if tag < 0 || width < 0 { return false; }
+        let repeat = if (tag & 1) != 0 { read_uvar(bytes, r.at) } else { 0 };
+        if repeat < 0 { return false; }
+        let zigzag = tag >> 1;
+        r.start += if (zigzag & 1) == 0 { zigzag / 2 } else { -1 - zigzag / 2 };
+        r.end = r.start + width;
+        r.until += repeat + 1;
+    }
+    return true;
+}
+fn find_function(code: const Code&, pc: i64) -> i64 {
+    if pc < 0 || pc >= code.ins.len { return -1; }
+    for f, id in code.functions {
+        if id < code.cold.len && code.cold[id] != 0 { continue; }
+        if pc >= f.start && pc < f.start + f.count { return id; }
+    }
+    return -1;
+}
+fn op_span(code: const Code&, pc: i64, fid: i64 = -1) -> u32, u32 {
+    if pc < 0 || pc >= code.ins.len { return 0, 0; }
+    var id = fid;
+    if id < 0 || id >= code.functions.len || id < code.cold.len && code.cold[id] != 0 || pc < code.functions[id].start || pc >= code.functions[id].start + code.functions[id].count {
+        id = find_function(code, pc);
+    }
+    if id < 0 || id >= code.span_meta.len { return 0, 0; }
+    var reader = span_reader(code.span_meta[id]);
+    if !seek_span(code.spans, reader, pc - code.functions[id].start) { return 0, 0; }
+    return reader.start as u32, reader.end as u32;
+}
+fn op_bytes() -> i64 { return bytes_of([Op { code: opcode::Pop, arg: 0, offset: 0, start: 0, end: 0 }]).len; }
+// Forks serialize only the suffix after the immutable bootstrap PCs.
+// Functions can be out of PC order, particularly after a lazy thaw.
+fn export_ops(code: const Code&, out: Op[>..]&, first: i64 = 0) {
+    out.clear();
+    out.resize(code.ins.len - first, Op { code: opcode::Pop, arg: 0, offset: 0, start: 0, end: 0 });
+    for f, fid in code.functions {
+        if f.start < first || fid < code.cold.len && code.cold[fid] != 0 { continue; }
+        var reader = span_reader(code.span_meta[fid]);
+        var offset: i64 = 0;
+        for j in f.count {
+            let pc = f.start + j;
+            let c, de, a = op_parts(code.ins[pc]);
+            assert(seek_span(code.spans, reader, j));
+            out[pc - first] = Op { code: c, direct_eval: de, arg: a, offset: offset as u32, start: reader.start as u32, end: reader.end as u32, depth: op_depth(code, pc) as i32 };
+            offset += 1 + (export_descriptor(c) >> 16);
+        }
+    }
+}
+fn ops_match(code: const Code&, expected: const Op[:], fn_count: i64) -> bool {
+    if fn_count < 0 || fn_count > code.functions.len || expected.len > code.ins.len { return false; }
+    var checked: i64 = 0;
+    for fid in fn_count {
+        if fid < code.cold.len && code.cold[fid] != 0 { return false; }
+        let f = code.functions[fid];
+        if f.start + f.count > expected.len { return false; }
+        var reader = span_reader(code.span_meta[fid]);
+        var offset: i64 = 0;
+        for j in f.count {
+            let pc = f.start + j;
+            let c, de, a = op_parts(code.ins[pc]);
+            let want = expected[pc];
+            if !seek_span(code.spans, reader, j) { return false; }
+            if want.code != c || want.direct_eval != de || want.arg != a || want.offset != offset as u32 || want.start != reader.start || want.end != reader.end || want.depth != op_depth(code, pc) as i32 { return false; }
+            offset += 1 + (export_descriptor(c) >> 16);
+        }
+        checked += f.count;
+    }
+    return checked == expected.len;
 }
 // Record a conditional on the instruction that begins it. Keep every
 // interior dispatch row: other branches and budget boundaries can enter
@@ -1379,49 +1654,62 @@ fn instruction(op: Op) -> Ins {
 // or stack effects enter validated images.
 fn record_branch(c: Code&, start: i64, constants: i64, pc: i64) {
     if pc <= start { return; }
-    let target = c.ops[pc].arg;
-    let inverted = c.ops[pc - 1].code == opcode::Not;
+    let target: u32 = match c.ins[pc] { JumpUnless j => j.to, _ => return };
+    let inverted = match c.ins[pc - 1] { Not => true, _ => false };
     var at = pc - 1;
     if inverted {
-        c.ins[at] = Ins.Not { to: target, branch: true };
+        c.ins[at] = Ins.NotBranch { to: target };
         at -= 1;
     }
     if at < start { return; }
-    var test = if inverted { ShortCircuit.Or } else { ShortCircuit.And };
-    if at > start && c.ops[at].code == opcode::LooseEq && c.ops[at - 1].code == opcode::Const {
-        let k = c.ops[at - 1].arg;
-        if constants + k >= c.constants.len || !c.constants[constants + k].is_null() { return; }
-        test = if inverted { ShortCircuit.Nullish } else { ShortCircuit.Present };
-        c.ins[at - 1] = Ins.Const { k: k, test: test };
+    var nil = false;
+    if at > start && (match c.ins[at] { Binary b => b.op == opcode::LooseEq, _ => false }) {
+        let k: i64 = match c.ins[at - 1] { Const x => x.k, _ => -1 };
+        if k < 0 || constants + k >= c.constants.len || !c.constants[constants + k].is_null() { return; }
+        nil = true;
+        c.ins[at - 1] = Ins.ConstTest { k: k as u16, nullish: inverted };
         at -= 2;
     }
-    if at >= start && c.ops[at].code == opcode::Dup {
-        c.ins[at] = Ins.Dup { to: target, test: test };
+    if at >= start && (match c.ins[at] { Dup => true, _ => false }) {
+        c.ins[at] = if nil {
+            if inverted { Ins.DupNullish { to: target } } else { Ins.DupPresent { to: target } }
+        } else {
+            if inverted { Ins.DupOr { to: target } } else { Ins.DupAnd { to: target } }
+        };
     }
 }
-// Decode every function appended since the last call; earlier rows are
-// immutable, so this is idempotent. Every Code owner calls it after it appends
-// validated rows (load, append_code, snapshot restore, callable install).
-fn decode(code: Code&, original: const u32[:] = []) {
-    // heights[i] is function i's: a Code reset (snapshot::reset) clears it
-    // with the functions it describes.
-    assert(code.heights.len == code.decoded);
-    while code.ins.len < code.ops.len { code.ins.push(Ins.Pop); }
-    for i in code.decoded..code.functions.len {
-        // A restored application rebuilds decoded instructions for warm
-        // functions. Unopened service bodies retain their embedded heights.
-        if i < code.cold.len && code.cold[i] != 0 { code.heights.push(original[i]); continue; }
-        let f = code.functions[i]; var height: i64 = 0;
-        for pc in f.start..(f.start + f.count) {
-            let op = code.ops[pc]; let pop, push = stack_effect(code, f, op);
+// Ordinary installs append new functions. On fork restore an existing
+// cold function may also acquire a body in the suffix. Preserve its ID
+// and leave unopened functions' precomputed heights in place.
+fn append_validated_ops(code: Code&, fn_from: i64, ops: const Op[:], byte_delta: i64 = 0, op_delta: i64 = 0) {
+    assert(code.heights.len == fn_from && code.decoded == fn_from);
+    let base_pc = code.ins.len;
+    while code.ins.len < base_pc + ops.len { code.ins.push(Ins.Pop); }
+    while code.span_meta.len < code.functions.len { code.span_meta.push(SpanMeta {}); }
+    while code.heights.len < code.functions.len { code.heights.push(0); }
+    for op, i in ops { push_depth(code, base_pc + i, op.depth); }
+    let first = if code.cold.len > 0 { 0 } else { fn_from };
+    for fid in first..code.functions.len {
+        let f = code.functions[fid];
+        if fid < code.cold.len && code.cold[fid] != 0 || f.start < base_pc { continue; }
+        var height: i64 = 0;
+        var spans = SpanWriter {};
+        for j in f.count {
+            let pc = f.start + j;
+            var op = ops[pc - base_pc];
+            if branches(op.code) { op.arg += op_delta as u32; }
+            let pop, push = stack_effect(code, f, op);
             code.ins[pc] = instruction(op);
+            add_span(code.spans, spans, op.start + byte_delta as u32, op.end + byte_delta as u32);
             if op.code == opcode::JumpIfFalse { record_branch(code, f.start, f.constants, pc); }
             if op.depth >= 0 { height = max(height, max(op.depth as i64, op.depth - pop + push)); }
         }
-        code.heights.push(height as u32);
+        flush_span(code.spans, spans); code.span_meta[fid] = spans.meta;
+        code.heights[fid] = height as u32;
     }
     code.decoded = code.functions.len;
 }
+fn install_ops(code: Code&, ops: const Op[:]) { append_validated_ops(code, code.decoded, ops); }
 // GSP validation precedes decoding; flow is independently checked here for
 // every function, including unreachable child functions. No source fallback.
 fn load(code: Code&, image: const program::Image&) -> bool {
@@ -1459,10 +1747,6 @@ fn load_bytes(code: Code&, bytes: const u8[:]) -> bool {
         code.constants.push(value);
     }
     for i in program::word(bytes, 20) { code.children.push(program::word(bytes, l.children + i * 4) as u32); }
-    for i in program::word(bytes, 24) {
-        let at = l.instructions + i * 20;
-        code.ops.push(Op { code: (program::word(bytes, at) & 255) as u8, direct_eval: (program::word(bytes, at) >> 24) == 1, arg: program::word(bytes, at + 4) as u32, offset: program::word(bytes, at + 16) as u32, start: program::word(bytes, at + 8) as u32, end: program::word(bytes, at + 12) as u32 });
-    }
     for i in program::word(bytes, 28) { let at = l.units + i * 2; code.units.push(bytes[at] | ((bytes[at + 1] as u16) << 8)); }
     for i in program::word(bytes, l.tail) {
         let at = l.sites + i * 20;
@@ -1479,42 +1763,62 @@ fn load_bytes(code: Code&, bytes: const u8[:]) -> bool {
     for i in program::word(bytes, pl.counts + 4) { code.pattern_ops.push(program::pattern_op(bytes, pl, i)); }
     for r in program::word(bytes, pl.counts) { var p = program::pattern_at(bytes, pl, r); p.units += text as u32; code.patterns.push(p); }
     for i in program::word(bytes, pl.counts + 8) { code.units.push(program::unit(bytes, pl.units, i) as u16); }
-    // Store the stack effect and dispatch row while verifying the
-    // operands. The control-flow pass can reuse those effects directly.
-    var effects: Effect[>..<] = [];
-    effects.resize(code.ops.len, Effect { pop: -1, push: -1 });
-    code.ins.resize(code.ops.len, Ins.Pop);
-    var work: i64[>..<] = [];
-    for f in code.functions {
+    // Validate and decode one function at a time so transient flow scratch
+    // scales with the largest function, not the whole program.
+    let ni = program::word(bytes, 24);
+    code.ins.resize(ni, Ins.Pop);
+    code.depths.resize(ni, 0);
+    code.span_meta.resize(code.functions.len, SpanMeta {});
+    var fn_code:   u8[>..<]     = [];
+    var fn_arg:    u32[>..<]    = [];
+    var effects:   Effect[>..<] = [];
+    var fn_depths: i32[>..<]    = [];
+    var work:      i64[>..<]    = [];
+    for f, fid in code.functions {
         var height: i64 = 0;
-        for i in f.start..(f.start + f.count) {
-            let op = code.ops[i]; let pop, push = stack_effect(code, f, op);
-            if pop < 0 || push < 0 { return reject(code, tiny::LoadError.Unknown, i); }
-            if branches(op.code) { code.ops[i].arg = target(code, f, op.arg) as u32; }
-            effects[i] = Effect { pop: pop as i32, push: push as i32 };
-            code.ins[i] = instruction(code.ops[i]);
-            if op.code == opcode::JumpIfFalse { record_branch(code, f.start, f.constants, i); }
+        fn_code.clear(); fn_arg.clear(); effects.clear(); fn_depths.clear(); work.clear();
+        var spans = SpanWriter {};
+        let fbase = l.instructions + f.start * 20;
+        for j in f.count {
+            let pc = f.start + j; let at = fbase + j * 20;
+            let raw = program::word(bytes, at);
+            let oc = (raw & 255) as u8; let de = (raw >> 24) == 1;
+            var arg = program::word(bytes, at + 4) as u32;
+            let pop, push = stack_effect_parts(code, f, oc, arg);
+            if pop < 0 || push < 0 { return reject(code, tiny::LoadError.Unknown, pc); }
+            if branches(oc) { arg = branch_target(bytes, fbase, f.count, f.start, arg) as u32; }
+            fn_code.push(oc); fn_arg.push(arg);
+            effects.push(Effect { pop: pop as i32, push: push as i32 });
+            fn_depths.push(-1);
+            add_span(code.spans, spans, program::word(bytes, at + 8) as u32, program::word(bytes, at + 12) as u32);
+            code.ins[pc] = instruction(Op { code: oc, direct_eval: de, arg: arg, offset: 0, start: 0, end: 0 });
+            if oc == opcode::JumpIfFalse { record_branch(code, f.start, f.constants, pc); }
         }
-        work.push(f.start); code.ops[f.start].depth = 0;
+        work.push(0); fn_depths[0] = 0;
         while work.len > 0 {
-            let pc = work.pop(); let op = code.ops[pc]; let effect = effects[pc]; let pop: i64 = effect.pop; let push: i64 = effect.push;
-            if op.depth < pop { return reject(code, tiny::LoadError.Underflow, pc); }
-            let after = op.depth - pop + push;
+            let rel = work.pop(); let pc = f.start + rel; let d: i64 = fn_depths[rel];
+            let effect = effects[rel]; let pop: i64 = effect.pop; let push: i64 = effect.push;
+            if d < pop { return reject(code, tiny::LoadError.Underflow, pc); }
+            let after = d - pop + push;
             if after > 65536 { return reject(code, tiny::LoadError.Limits, pc); }
-            height = max(height, max(op.depth as i64, after));
-            let next_flow = flow(op.code);
+            height = max(height, max(d, after));
+            let next_flow = flow(fn_code[rel]);
             if next_flow == flow::End { continue; }
             for edge in (if next_flow == flow::Branch || next_flow == flow::Catch { 2 } else { 1 }) {
-                let next = if next_flow != flow::Next && edge == 0 { op.arg } else { pc + 1 };
+                let next = if next_flow != flow::Next && edge == 0 { fn_arg[rel] as i64 } else { pc + 1 };
                 let expected = after + (if next_flow == flow::Catch && edge == 0 { 1 } else { 0 });
+                if expected > 65536 { return reject(code, tiny::LoadError.Limits, pc); }
                 if next < f.start || next >= f.start + f.count { return reject(code, tiny::LoadError.Fallthrough, pc); }
-                let depth = code.ops[next].depth;
-                if depth >= 0 && depth != expected { return reject(code, tiny::LoadError.Join, next); }
-                if depth < 0 { code.ops[next].depth = expected as i32; work.push(next); }
+                let nrel = next - f.start; let nd = fn_depths[nrel];
+                if nd >= 0 && nd != expected { return reject(code, tiny::LoadError.Join, next); }
+                if nd < 0 { fn_depths[nrel] = expected as i32; work.push(nrel); }
             }
         }
+        for j in f.count { set_depth(code, f.start + j, fn_depths[j]); }
+        flush_span(code.spans, spans); code.span_meta[fid] = spans.meta;
         code.heights.push(height as u32);
     }
+    if code.deep_depths.len > 1 { sort_deep_depths(code); }
     code.decoded = code.functions.len; code.valid = true; return true;
 }
 checkfree fn charge(h: Heap&, count: i64 = 1) -> bool {
@@ -1528,10 +1832,16 @@ checkfree fn charge(h: Heap&, count: i64 = 1) -> bool {
 // within the concatenated source owner. No executable work happens here.
 fn append_code(out: Code&, other: const Code&) -> i64 {
     assert(other.valid);
-    let functions = out.functions.len; let ops = out.ops.len; let constants = out.constants.len;
+    let functions = out.functions.len; let ops = out.ins.len; let constants = out.constants.len;
     let children = out.children.len; let units = out.units.len; let bytes = out.source_bytes.len;
+    let span_off = out.spans.len;
     for f in other.functions { var n = f; n.start += ops as u32; n.constants += constants as u32; n.children += children as u32; n.name_start += units as u32; if n.has_text { n.text_start += bytes as u32; n.text_end += bytes as u32; } out.functions.push(n); }
-    for op in other.ops { var n = op; n.start += bytes as u32; n.end += bytes as u32; if branches(n.code) { n.arg += ops as u32; } out.ops.push(n); }
+    for x in other.ins { out.ins.push(shift_ins(x, ops as u32)); }
+    out.depths.append(other.depths);
+    for d in other.deep_depths { out.deep_depths.push(DeepDepth { pc: d.pc + ops as u32, depth: d.depth }); }
+    out.spans.append(other.spans);
+    for m in other.span_meta { out.span_meta.push(SpanMeta { offset: m.offset + span_off as u32, base: m.base + bytes as u32 }); }
+    out.heights.append(other.heights);
     let strings = out.strings.len;
     for s in other.strings { out.strings.push(Str { start: s.start + units as u32, len: s.len }); }
     for v in other.constants { out.constants.push(shift_text(v, strings)); }
@@ -1544,7 +1854,8 @@ fn append_code(out: Code&, other: const Code&) -> i64 {
     let pattern_ops = out.pattern_ops.len;
     for p in other.patterns { var n = p; n.op += ops as u32; n.start += pattern_ops as u32; n.units += units as u32; out.patterns.push(n); }
     out.pattern_ops.append(other.pattern_ops);
-    out.units.append(other.units); out.source_bytes.append(other.source_bytes); decode(out); out.valid = true;
+    out.units.append(other.units); out.source_bytes.append(other.source_bytes);
+    out.decoded = out.functions.len; out.valid = true;
     return functions;
 }
 // The direct-eval site of instruction row `op` (Code.sites, ascending), or -1.
@@ -3385,7 +3696,7 @@ fn terminate(job: Job&, reason: Fault, frame: Frame) {
     if fault == Fault.NativeBoundary && job.detail.len == 0 { boundary_detail(job, frame); }
     job.status = tiny::Status.Failed; job.fault = fault; job.fault_function = frame.function; job.fault_pc = frame.pc;
     let code .= job.heap.code;
-    job.fault_opcode = if fault == Fault.Unsupported && frame.function >= 0 && frame.pc >= 0 && frame.pc < code.ops.len { code.ops[frame.pc].code } else { -1 };
+    job.fault_opcode = if fault == Fault.Unsupported && frame.function >= 0 { op_code(code, frame.pc) } else { -1 };
 }
 // A fault at `frame`'s instruction. A catchable one some handler would see
 // is raised as an error object of its type with its message (Job.detail, or
@@ -3436,10 +3747,10 @@ fn boundary_detail(job: Job&, frame: Frame) {
     let code .= job.heap.code;
     job.detail.clear();
     if frame.function < 0 { var text: u8[>..] = []; format(text, "in native frame ", frame.native); for c in text { job.detail.push(c); } return; }
-    if frame.pc < 0 || frame.pc >= code.ops.len { return; }
-    let op = code.ops[frame.pc];
-    if op.code == opcode::FormOp { for c in "form operation " { job.detail.push(c); } for c in export_form_op_name(op.arg) { job.detail.push(c); } return; }
-    for c in "at " { job.detail.push(c); } for c in export_opcode_name(op.code) { job.detail.push(c); }
+    if frame.pc < 0 || frame.pc >= code.ins.len { return; }
+    let oc, _, arg = op_parts(code.ins[frame.pc]);
+    if oc == opcode::FormOp { for c in "form operation " { job.detail.push(c); } for c in export_form_op_name(arg) { job.detail.push(c); } return; }
+    for c in "at " { job.detail.push(c); } for c in export_opcode_name(oc) { job.detail.push(c); }
 }
 fn boundary(job: Job&, what: const u8[:]) {
     job.detail.clear(); for c in what { job.detail.push(c); }
@@ -3510,7 +3821,8 @@ fn unsupported_operation(out: u8[>..]&, code: const Code&, job: const Job&) {
     if job.fault != Fault.Unsupported || job.fault_opcode < 0 { return; }
     out.append(export_opcode_name(job.fault_opcode));
     if job.fault_opcode == opcode::Const {
-        let c = code.constants[code.functions[job.fault_function].constants + code.ops[job.fault_pc].arg];
+        let _, _, arg = op_parts(code.ins[job.fault_pc]);
+        let c = code.constants[code.functions[job.fault_function].constants + arg];
         out.append(if c.is_symbol() { "(Symbol)" } else if c.is_bigint() { "(BigInt)" } else { "" });
     }
 }
@@ -3580,7 +3892,7 @@ fn describe_uncaught(out: u8[>..]&, job: Job&) -> bool {
         if job.detail.len > 0 { message.append(job.detail[..]); }
         else {
             let code .= job.heap.code;
-            let op = if job.fault_function >= 0 && job.fault_pc >= 0 && job.fault_pc < code.ops.len { code.ops[job.fault_pc].code } else { -1 };
+            let op = if job.fault_function >= 0 { op_code(code, job.fault_pc) } else { -1 };
             for c in fault_words(job.fault, op) { message.push(c); }
         }
         if message.len > 0 { units.push(58); units.push(32); units.append(message[..]); }
@@ -5795,7 +6107,8 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
         if pc < f.start || pc >= f.start + f.count || pc >= program.len { let here = job.frames[top]; fail(job, Fault.InvalidState, here); return used + 1; }
         // Validated code keeps a frame's operand height at its pc's depth; a
         // frame entered at any other height takes the per-instruction checks.
-        let checked = job.operands.len - ob != code.ops[pc].depth || job.locals.len + ob + code.heights[fid] > heap.limits.stack;
+        let depth = if pc == f.start { 0 } else { op_depth(code, pc) };
+        let checked = job.operands.len - ob != depth || job.locals.len + ob + code.heights[fid] > heap.limits.stack;
         var ran: i64 = 0; var left = fuel(job, allowance, used); var at = pc;
         if job.inline_calls && pc == f.start && !checked && left > 0 && job.operands.len == ob &&
             (memo.active || top > 0 && job.frames[top - 1].function == fid) {
@@ -5820,7 +6133,8 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
             at = pc; ran += 1;
             if checked {
                 // As before: the work unit and budget unit are spent, the step is not.
-                let pop, push = stack_effect(code, f, code.ops[at]);
+                let oc, _, arg = op_parts(program[at]);
+                let pop, push = stack_effect_parts(code, f, oc, arg);
                 let bad = if job.operands.len - ob < pop { Fault.InvalidState } else if push - pop > heap.limits.stack - job.locals.len - job.operands.len { Fault.StackLimit } else { Fault.None };
                 if bad != Fault.None { settle(job, ran, used); job.steps -= 1; job.frames[top].pc = at; fail(job, bad, frame_at(job, top, at)); break; }
             }
@@ -5835,21 +6149,24 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
             // own breaks with heap.fault set.
             match program[at] {
                 Const c => {
-                    let v = heap.constants[f.constants + c.k];
-                    if c.test != ShortCircuit.Plain && !checked && !memo.active && left - ran >= 3 {
-                        let x = job.operands[job.operands.len - 1];
-                        if !x.is_bigint() {
-                            let inverted = c.test == ShortCircuit.Nullish;
-                            let skip = if inverted { 3 } else { 2 };
-                            job.operands.pop(); ran += skip; pc += skip;
-                            if (x.is_null() || x.is_undefined()) == inverted { pc = code.ops[pc - 1].arg; }
-                            continue;
-                        }
-                    }
                     // A Symbol constant is a well-known symbol, the value
                     // Symbol's properties hold (an @@unscopables read in a
                     // `with` body, light-cljs-855).
-                    job.operands.push(v);
+                    job.operands.push(heap.constants[f.constants + c.k]);
+                },
+                ConstTest c => {
+                    if !checked && !memo.active && left - ran >= 3 {
+                        let x = job.operands[job.operands.len - 1];
+                        if !x.is_bigint() {
+                            let skip = if c.nullish { 3 } else { 2 };
+                            job.operands.pop(); ran += skip; pc += skip;
+                            if (x.is_null() || x.is_undefined()) == c.nullish {
+                                pc = match program[pc - 1] { JumpUnless j => j.to, _ => pc };
+                            }
+                            continue;
+                        }
+                    }
+                    job.operands.push(heap.constants[f.constants + c.k]);
                 },
                 Undefined => { job.operands.push(js_undefined()); },
                 Load l => {
@@ -5864,15 +6181,20 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                                     if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
                                     if !value.is_hole() {
                                         pc += 1; ran += 1;
-                                        if pc < f.start + f.count && code.ops[pc].code == opcode::SetLocal && loops.entries[(pc + 1) & (loops.entries.len - 1)] != pc + 1 {
-                                            job.locals[lb + code.ops[pc].arg] = value; pc += 1; ran += 1;
-                                        } else { job.operands.push(value); }
+                                        var stored = false;
+                                        if pc < f.start + f.count && loops.entries[(pc + 1) & (loops.entries.len - 1)] != pc + 1 {
+                                            match program[pc] {
+                                                Store s => { job.locals[lb + s.slot] = value; pc += 1; ran += 1; stored = true; },
+                                                _ => {},
+                                            }
+                                        }
+                                        if !stored { job.operands.push(value); }
                                         continue;
                                     }
                                 },
                                 JumpUnless j => { ran += 1; pc = if truthy(heap, v) { pc + 1 } else { j.to }; continue; },
                                 Load l2 => { let y = job.locals[lb + l2.slot]; if !y.is_hole() { job.operands.push(v); job.operands.push(y); pc += 1; ran += 1; continue; } },
-                                Const c => { if c.test == ShortCircuit.Plain { job.operands.push(v); job.operands.push(heap.constants[f.constants + c.k]); pc += 1; ran += 1; continue; } },
+                                Const c => { job.operands.push(v); job.operands.push(heap.constants[f.constants + c.k]); pc += 1; ran += 1; continue; },
                                 _ => {},
                             }
                         }
@@ -5900,7 +6222,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     }
                 },
                 Pop => { job.operands.pop(); },
-                Dup d => {
+                Dup => {
                     let v = job.operands[job.operands.len - 1];
                     if job.inline_calls && !checked && !memo.active && ran < left && pc < f.start + f.count {
                         match program[pc] {
@@ -5911,16 +6233,20 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                                 if heap.fault != Fault.None { job.operands.push(v); pc += 1; ran += 1; break; }
                                 if !value.is_hole() {
                                     pc += 1; ran += 1;
-                                    if ran < left && pc + 1 < f.start + f.count && code.ops[pc + 1].code == opcode::CallMethod &&
-                                        code.ops[pc].code == opcode::GetLocal {
-                                        let first = job.locals[lb + code.ops[pc].arg];
-                                        if !first.is_hole() { job.operands.append([value, first]); pc += 1; ran += 1; continue; }
+                                    if ran < left && pc + 1 < f.start + f.count && (match program[pc + 1] { CallMethod => true, _ => false }) {
+                                        match program[pc] {
+                                            Load l2 => {
+                                                let first = job.locals[lb + l2.slot];
+                                                if !first.is_hole() { job.operands.append([value, first]); pc += 1; ran += 1; continue; }
+                                            },
+                                            _ => {},
+                                        }
                                     }
                                     job.operands.push(value); continue;
                                 }
                             },
                             Store s => {
-                                if left - ran >= 2 && pc + 1 < f.start + f.count && code.ops[pc + 1].code == opcode::Pop {
+                                if left - ran >= 2 && pc + 1 < f.start + f.count && (match program[pc + 1] { Pop => true, _ => false }) {
                                     job.locals[lb + s.slot] = job.operands.pop();
                                     pc += 2; ran += 2; continue;
                                 }
@@ -5928,22 +6254,65 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                             _ => {},
                         }
                     }
-                    if d.test != ShortCircuit.Plain && !checked && !memo.active && left - ran >= 5 {
-                        let nil = d.test == ShortCircuit.Present || d.test == ShortCircuit.Nullish;
-                        if !nil || !v.is_bigint() {
-                            let inverse = d.test == ShortCircuit.Or || d.test == ShortCircuit.Nullish;
-                            let skip = (if nil { 3 } else { 1 }) + (if inverse { 1 } else { 0 });
-                            let condition = if nil { v.is_null() || v.is_undefined() } else { truthy(heap, v) };
-                            ran += skip;
-                            if condition == inverse { pc = d.to; }
-                            else {
-                                pc += skip;
-                                if pc < f.start + f.count && code.ops[pc].code == opcode::Pop {
-                                    job.operands.pop(); pc += 1; ran += 1;
-                                }
+                    job.operands.push(v);
+                },
+                DupAnd d => {
+                    let v = job.operands[job.operands.len - 1];
+                    if !checked && !memo.active && left - ran >= 5 {
+                        ran += 1;
+                        if !truthy(heap, v) { pc = d.to; }
+                        else {
+                            pc += 1;
+                            if pc < f.start + f.count && (match program[pc] { Pop => true, _ => false }) {
+                                job.operands.pop(); pc += 1; ran += 1;
                             }
-                            continue;
                         }
+                        continue;
+                    }
+                    job.operands.push(v);
+                },
+                DupOr d => {
+                    let v = job.operands[job.operands.len - 1];
+                    if !checked && !memo.active && left - ran >= 5 {
+                        ran += 2;
+                        if truthy(heap, v) { pc = d.to; }
+                        else {
+                            pc += 2;
+                            if pc < f.start + f.count && (match program[pc] { Pop => true, _ => false }) {
+                                job.operands.pop(); pc += 1; ran += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    job.operands.push(v);
+                },
+                DupPresent d => {
+                    let v = job.operands[job.operands.len - 1];
+                    if !checked && !memo.active && left - ran >= 5 && !v.is_bigint() {
+                        ran += 3;
+                        if !(v.is_null() || v.is_undefined()) { pc = d.to; }
+                        else {
+                            pc += 3;
+                            if pc < f.start + f.count && (match program[pc] { Pop => true, _ => false }) {
+                                job.operands.pop(); pc += 1; ran += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    job.operands.push(v);
+                },
+                DupNullish d => {
+                    let v = job.operands[job.operands.len - 1];
+                    if !checked && !memo.active && left - ran >= 5 && !v.is_bigint() {
+                        ran += 4;
+                        if v.is_null() || v.is_undefined() { pc = d.to; }
+                        else {
+                            pc += 4;
+                            if pc < f.start + f.count && (match program[pc] { Pop => true, _ => false }) {
+                                job.operands.pop(); pc += 1; ran += 1;
+                            }
+                        }
+                        continue;
                     }
                     job.operands.push(v);
                 },
@@ -5964,9 +6333,10 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                         if !checked && !memo.active && ran < left && pc < f.start + f.count {
                             match program[pc] {
                                 JumpUnless j => { ran += 1; pc = if yes { pc + 1 } else { j.to }; continue; },
-                                Not n => {
+                                Not => { pc += 1; ran += 1; job.operands.push(boolean(!yes)); continue; },
+                                NotBranch n => {
                                     pc += 1; ran += 1;
-                                    if n.branch && ran < left { pc = if yes { n.to } else { pc + 1 }; ran += 1; }
+                                    if ran < left { pc = if yes { n.to } else { pc + 1 }; ran += 1; }
                                     else { job.operands.push(boolean(!yes)); }
                                     continue;
                                 },
@@ -6000,9 +6370,10 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                         left = fuel(job, allowance, used);
                     }
                 },
-                Not n => {
+                Not => { let v = job.operands.pop(); job.operands.push(boolean(!truthy(heap, v))); },
+                NotBranch n => {
                     let v = job.operands.pop();
-                    if n.branch && !checked && !memo.active && ran < left {
+                    if !checked && !memo.active && ran < left {
                         pc = if truthy(heap, v) { n.to } else { pc + 1 }; ran += 1;
                     } else { job.operands.push(boolean(!truthy(heap, v))); }
                 },
@@ -6122,11 +6493,11 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 },
                 CallMethod c => {
                     if c.argc == 0 && job.inline_calls && !checked && !memo.active && left - ran >= 6 &&
-                        at + 7 < f.start + f.count && code.ops[pc].code == opcode::RequireObject {
+                        at + 7 < f.start + f.count && (match program[pc] { RequireObject => true, _ => false }) {
                         let step = array_iteration_step(job, at, f.constants);
                         if step != ArrayStep.Miss {
                             if step == ArrayStep.Item { pc = at + 8; ran += 5; }
-                            else { pc = code.ops[at + 6].arg; ran += 6; }
+                            else { pc = match program[at + 6] { Jump j => j.to, _ => pc }; ran += 6; }
                             continue;
                         }
                     }
@@ -6162,7 +6533,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     // array used between these adjacent instructions.
                     let argc = job.frames[top].argument_count;
                     if job.inline_calls && !checked && !memo.active && ran < left && pc < f.start + f.count &&
-                        code.ops[at].code == opcode::ForwardArguments && code.ops[pc].code == opcode::ConstructSuperSpread &&
+                        r.forward && (match program[pc] { ConstructSuper cs => cs.spread, _ => false }) &&
                         argc <= heap.limits.stack - job.locals.len - job.operands.len {
                         let start = lb + f.locals;
                         job.operands.append(job.locals[start..(start + argc)]);
@@ -6183,7 +6554,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     // pending exception, mapped binding, step boundary or
                     // stack check must still run at the CellGet itself.
                     if !checked && ran < left && pc < f.start + f.count &&
-                        code.ops[pc].code == opcode::CellGet && v.is_object() && v.id() < heap.nodes.len {
+                        (match program[pc] { ReadCell => true, _ => false }) && v.is_object() && v.id() < heap.nodes.len {
                         let binding .= node(heap, v.id());
                         if binding.kind == node_kind::Binding && binding.initialized {
                             // Keep the loaded callee and a ready argument
@@ -6194,12 +6565,12 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                                 match program[pc] {
                                     Load l => {
                                         let y = job.locals[lb + l.slot];
-                                        if !y.is_hole() && pc + 1 < f.start + f.count && code.ops[pc + 1].code == opcode::Call {
+                                        if !y.is_hole() && pc + 1 < f.start + f.count && (match program[pc + 1] { Call => true, _ => false }) {
                                             job.operands.append([x, y]); pc += 1; ran += 1; continue;
                                         }
                                     },
                                     Const c => {
-                                        if c.test == ShortCircuit.Plain { job.operands.append([x, heap.constants[f.constants + c.k]]); pc += 1; ran += 1; continue; }
+                                        job.operands.append([x, heap.constants[f.constants + c.k]]); pc += 1; ran += 1; continue;
                                     },
                                     _ => {},
                                 }
@@ -6211,15 +6582,19 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     // this same row. Leave a trailing binding load with its
                     // own CellGet so it can take the path above.
                     if job.inline_calls && !checked && !memo.active && left - ran >= 2 && pc + 1 < f.start + f.count &&
-                        code.ops[pc].code == opcode::GetCapture && code.ops[pc + 1].code != opcode::CellGet {
-                        let y = slot(heap, captures + code.ops[pc].arg);
-                        job.operands.append([v, y]); pc += 1; ran += 1;
-                        while ran < left && pc + 1 < f.start + f.count && code.ops[pc].code == opcode::GetCapture &&
-                            code.ops[pc + 1].code != opcode::CellGet {
-                            job.operands.push(slot(heap, captures + code.ops[pc].arg));
-                            pc += 1; ran += 1;
+                        !(match program[pc + 1] { ReadCell => true, _ => false }) {
+                        let first_cap: i64 = match program[pc] { Capture c2 => c2.slot, _ => -1 };
+                        if first_cap >= 0 {
+                            let y = slot(heap, captures + first_cap);
+                            job.operands.append([v, y]); pc += 1; ran += 1;
+                            while ran < left && pc + 1 < f.start + f.count && !(match program[pc + 1] { ReadCell => true, _ => false }) {
+                                let next_cap: i64 = match program[pc] { Capture c2 => c2.slot, _ => -1 };
+                                if next_cap < 0 { break; }
+                                job.operands.push(slot(heap, captures + next_cap));
+                                pc += 1; ran += 1;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     job.operands.push(v);
                 },
@@ -6372,20 +6747,20 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 },
                 // A getter or the @@iterator method runs above a GetIterator
                 // native frame, which delivers the record.
-                GetIterator => {
+                GetIterator gi => {
                     // Reserve the five following instructions AND allocation
                     // of the cursor. Uncached prototype walks can also charge.
                     if job.inline_calls && !checked && !memo.active && at + 5 < f.start + f.count && left - ran >= 5 &&
                         (!metered || heap.shape_sites_cache.len == shape_sites && heap.dictionary_sites.len == shape_sites &&
                             heap.limits.work - heap.work - ran >= 6) &&
-                        code.ops[at].code == opcode::GetIterator && array_iteration_record(job, at, f.constants, lb) {
+                        !gi.asynchronous && array_iteration_record(job, at, f.constants, lb) {
                         if heap.fault != Fault.None { break; }
                         pc += 5; ran += 5;
                         if metered { left = min(left, heap.limits.work - heap.work); }
                         if heap.reclaim { left = ran; }
                         continue;
                     }
-                    settle(job, ran, used); job.frames[top].pc = pc; get_iterator_op(job, code.ops[at].code == opcode::GetAsyncIterator);
+                    settle(job, ran, used); job.frames[top].pc = pc; get_iterator_op(job, gi.asynchronous);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
@@ -6498,7 +6873,8 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 },
                 Literal l => {
                     settle(job, ran, used); job.frames[top].pc = pc;
-                    let base = job.operands.len - (l.count);
+                    let n: i64 = if l.kind == node_kind::Map { (l.count as i64) * 2 } else { l.count as i64 };
+                    let base = job.operands.len - n;
                     let value = if l.kind == node_kind::Struct { new_struct(heap, job.operands[base..]) } else if l.count == 0 && l.kind != node_kind::Map { empty_literal(heap, l.kind) } else { form_ordered(heap, l.kind, job.operands[base..], l.kind == node_kind::Map) }; job.operands.resize(base); job.operands.push(value);
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
@@ -6579,7 +6955,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                 GeneratorStart => {},
                 AsyncStart => { settle(job, ran, used); job.frames[top].pc = pc; async_start(job, top); if heap.fault != Fault.None { break; } left = fuel(job, allowance, used); },
                 GeneratorInitialYield => { settle(job, ran, used); job.frames[top].pc = pc; initial_yield(job, top, at); break; },
-                GeneratorYield => { settle(job, ran, used); job.frames[top].pc = pc; generator_yield(job, top, at, code.ops[at].code == opcode::GeneratorYieldStar); break; },
+                GeneratorYield y => { settle(job, ran, used); job.frames[top].pc = pc; generator_yield(job, top, at, y.star); break; },
                 Await => { settle(job, ran, used); job.frames[top].pc = pc; await_value(job, top, at); break; },
                 Unsupported => { heap.fault = Fault.Unsupported; break; },
                 GlobalOp x => {
@@ -6587,7 +6963,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
                     if !in_place(job, top, at) { break; }
                     left = fuel(job, allowance, used);
                 },
-                ThrowError t => { throw_error(job, t.kind, at); break; },
+                ThrowError t => { throw_error(job, t.kind, at, fid); break; },
                 TemplateObject t => {
                     settle(job, ran, used); job.frames[top].pc = pc; template_object(job, at, t.count);
                     if !in_place(job, top, at) { break; }
@@ -7017,9 +7393,9 @@ fn enter_constructor(job: Job&, f: Value, nt: Value, proto: Value, base: i64) {
         if body.kind == constructor::Ordinary && !body.generator && !body.asynchronous && body.count >= 2 &&
             (id >= code.cold.len || code.cold[id] == 0) && job.frames.len < heap.limits.frames &&
             body.locals + argc + code.heights[id] <= heap.limits.stack - job.locals.len - base &&
-            code.ops[body.start].code == opcode::GetLocal && code.ops[body.start + 1].code == opcode::Return {
-            let i = code.ops[body.start].arg;
-            if i < body.params && i < argc && job.operands[base + 1 + i].is_object() {
+            (match code.ins[body.start + 1] { Return => true, _ => false }) {
+            let i: i64 = match code.ins[body.start] { Load l => l.slot, _ => -1 };
+            if i >= 0 && i < body.params && i < argc && job.operands[base + 1 + i].is_object() {
                 job.operands[base] = job.operands[base + 1 + i]; job.operands.resize(base + 1); return;
             }
         }
@@ -7354,6 +7730,7 @@ fn read_arguments(job: Job&, top: i64, local: i64, f: const Function&, pc: i64, 
             let index = match ops[pc] {
                 Load l => number_index(job.locals[frame.local_base + l.slot]),
                 Const c => number_index(h.constants[f.constants + c.k]),
+                ConstTest c => number_index(h.constants[f.constants + c.k]),
                 _ => -1,
             };
             if index >= 0 && index < frame.argument_count {
@@ -7952,12 +8329,12 @@ fn append_utf8(out: u16[>..]&, bytes: const u8[:]) -> bool {
 // catchable error with the Pants engine's message (throw_message), naming
 // the binding by the instruction's source text, as throw_message does (the
 // generic wording only for a span that is not a source range).
-fn throw_error(job: Job&, kind: u8, at: i64) {
+fn throw_error(job: Job&, kind: u8, at: i64, fid: i64 = -1) {
     let heap .= job.heap; let code .= heap.code;
     var name: u16[>..] = []; var named = false;
-    if at >= 0 && at < code.ops.len {
-        let op = code.ops[at];
-        named = op.start <= op.end && op.end <= code.source_bytes.len && append_utf8(name, code.source_bytes[op.start..op.end]);
+    if at >= 0 && at < code.ins.len {
+        let start, end = op_span(code, at, fid);
+        named = start <= end && end <= code.source_bytes.len && append_utf8(name, code.source_bytes[start..end]);
     }
     job.detail.clear();
     let words: const u8[:] = match kind {

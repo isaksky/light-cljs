@@ -45,10 +45,11 @@ fn main() {
     var code = source::Code {};
     code.functions.push(source::Function { start: 0, count: 4, constants: 0, children: 0, params: 2, locals: 2, captures: 0, strict: true });
     code.functions.push(source::Function { start: 4, count: 4, constants: 0, children: 0, params: 1, locals: 1, captures: 0, strict: true });
+    var ops: source::Op[>..] = [];
     for op, i in [opcode::GetLocal, opcode::GetLocal, opcode::Call, opcode::Return, opcode::GetLocal, opcode::Const, opcode::Add, opcode::Return] {
-        code.ops.push(source::Op { code: op as u8, arg: [0, 1, 1, 0, 0, 0, 0, 0][i] as u32, offset: 0, start: 0, end: 0, depth: [0, 1, 2, 1][i % 4] as i32 });
+        ops.push(source::Op { code: op as u8, arg: [0, 1, 1, 0, 0, 0, 0, 0][i] as u32, offset: 0, start: 0, end: 0, depth: [0, 1, 2, 1][i % 4] as i32 });
     }
-    source::decode(code);
+    source::install_ops(code, ops);
     var portable = source::Portable {};
     boundaries(code, portable);
     var cache = jit::Cache {};

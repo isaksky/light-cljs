@@ -207,7 +207,7 @@ fn fork_cache(code: source::Code&) {
     var lex = source::js_undefined();
     var sites: source::TemplateSite[>..] = [];
     let roots = forks::bindings(entry, lex);
-    let base = snapshot::borrow(h, roots, 0).header.ends;
+    let base = snapshot::heap_ends(h, roots);
     let floor = source::tops(h);
     h.intrinsics.resize(h.nodes.len, source::Intrinsic.None);
     h.intrinsic_keys.table = h.global;

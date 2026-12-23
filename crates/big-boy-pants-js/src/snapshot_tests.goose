@@ -41,7 +41,7 @@ thread_fn isolation_reset(saved: snapshot::Snapshot, old: source::Value) {
     defer { heap_program::finish(); }
     // The worker's code exactly as restore installs it, without its heap.
     var worker_code = source::Code {};
-    worker_code.source_bytes.append(saved.code_bytes); worker_code.functions.append(saved.functions); worker_code.constants.append(saved.code_constants); worker_code.children.append(saved.children); worker_code.ops.append(saved.ops); worker_code.units.append(saved.code_units); worker_code.strings.append(saved.code_strings); source::decode(worker_code); worker_code.valid = true;
+    worker_code.source_bytes.append(saved.code_bytes); worker_code.functions.append(saved.functions); worker_code.constants.append(saved.code_constants); worker_code.children.append(saved.children); worker_code.units.append(saved.code_units); worker_code.strings.append(saved.code_strings); source::install_ops(worker_code, saved.ops); worker_code.valid = true;
     var reset = source::Heap { code: worker_code }; assert(source::initialize(reset));
     assert(reset.global.id() == 0 && !reset.nodes[0].immutable);
     // No session (light-cljs-785): the old handle names the fresh row 0, the
@@ -166,7 +166,7 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
         var wire: u8[>..] = []; to_bytes([bad], wire); var decode = snapshot::Control {};
         let rejected = snapshot::decode(wire, decode); assert(rejected.len == 0 && decode.error != snapshot::Error.None);
         assert(!snapshot::restore(bad, dest, target, roots, source::reserve_identity(), check));
-        assert(check.error != snapshot::Error.None && !dest.valid && dest.ops.len == 0 && target.identity == 0 && target.nodes.len == 0 && roots.len == 0);
+        assert(check.error != snapshot::Error.None && !dest.valid && dest.ins.len == 0 && target.identity == 0 && target.nodes.len == 0 && roots.len == 0);
     }
 }
 thread_fn malformed_budget(original: snapshot::Snapshot, mode: i64) {
@@ -205,7 +205,8 @@ thread_fn live_boundary() {
     // our checkpoint boundary explicitly refuses to copy any live Job.
     var code = source::Code {};
     code.functions.push(source::Function { start: 0, count: 4, constants: 0, children: 0, params: 0, locals: 1, captures: 0, strict: true });
-    for op, i in [opcode::NewObject, opcode::SetLocal, opcode::GetLocal, opcode::Return] { code.ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 1, 4, 7][i] as u32, start: 0, end: 0, depth: [0, 1, 0, 1][i] as i32 }); } source::decode(code); code.valid = true;
+    var ops: source::Op[>..] = [];
+    for op, i in [opcode::NewObject, opcode::SetLocal, opcode::GetLocal, opcode::Return] { ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 1, 4, 7][i] as u32, start: 0, end: 0, depth: [0, 1, 0, 1][i] as i32 }); } source::install_ops(code, ops); code.valid = true;
     var heap = source::Heap { code: code }; assert(source::initialize(heap)); let entry = source::closure(heap, 0, []);
     var job = source::Job { heap: heap }; assert(source::start(job, entry, []));
     assert(source::claim(job) && !source::retire(job) && job.registered && heap.live_jobs == 1);
@@ -320,7 +321,7 @@ thread_fn reused_target(saved: snapshot::Snapshot) {
     for n in [3, 20, 1, 50, 3, 20] {
         var restore = snapshot::Control {}; assert(snapshot::restore(saved, code, heap, roots, source::reserve_identity(), restore));
         // One decoded height a function: a reset leaves none of the last restore's.
-        assert(code.heights.len == code.functions.len && code.ins.len == code.ops.len);
+        assert(code.heights.len == code.functions.len && code.ins.len == code.depths.len);
         if !stale.is_undefined() { assert(!source::valid(heap, stale) && heap.fault == source::Fault.StaleID); heap.fault = source::Fault.None; }
         assert(source::start(job, roots[0].value, [source::nil(), source::nil(), source::number(n)]));
         assert(!source::reset(job) && !snapshot::reset(code, heap, roots));
@@ -334,7 +335,7 @@ thread_fn reused_target(saved: snapshot::Snapshot) {
         assert(job.frames.len == 0 && job.locals.len == 0 && job.operands.len == 0 && job.writes.len == 0 && job.handlers.len == 0);
         assert(job.result.is_undefined() && job.steps == 0 && job.status == tiny::Status.Ready && !job.registered && !job.effect_pending && job.effect_count == 0);
         assert(snapshot::reset(code, heap, roots));
-        assert(heap.identity == 0 && heap.global.is_undefined() && heap.live_jobs == 0 && heap.nodes.len == 0 && heap.work == 0 && roots.len == 0 && !code.valid && code.ops.len == 0 && code.heights.len == 0);
+        assert(heap.identity == 0 && heap.global.is_undefined() && heap.live_jobs == 0 && heap.nodes.len == 0 && heap.work == 0 && roots.len == 0 && !code.valid && code.ins.len == 0 && code.heights.len == 0);
         var wrong = snapshot::Control {}; assert(!snapshot::restore(saved, code, heap, roots, saved.header.base, wrong) && wrong.error == snapshot::Error.Identity && heap.identity == 0);
     }
     var corrupt = copy(saved); corrupt.nodes[0].kind = node_kind::None; var invalid = snapshot::Control {};
@@ -3195,8 +3196,8 @@ thread_fn runtime_code_worker(base: snapshot::Snapshot, sites: i64) {
         // Its function is a job row above the image's, the root of the
         // eval code below it, which is marked as eval code.
         let f = source::node(heap, bump.id()).function as i64;
-        assert(f > base.functions.len && code.functions.len > base.functions.len && code.ops.len > base.ops.len);
-        assert(code.functions[base.functions.len].eval && !code.functions[f].eval && job.compiled_ops == code.ops.len - base.ops.len);
+        assert(f > base.functions.len && code.functions.len > base.functions.len && code.ins.len > base.ops.len);
+        assert(code.functions[base.functions.len].eval && !code.functions[f].eval && job.compiled_ops == code.ins.len - base.ops.len);
         // The outer eval code's own direct-eval site joined the image's.
         assert(code.sites.len == 2 * sites && (sites == 0 || code.sites[1].op as i64 >= base.ops.len));
         assert(source::retire(job));
@@ -3210,7 +3211,7 @@ thread_fn runtime_code_worker(base: snapshot::Snapshot, sites: i64) {
             assert(bump.id() == first_row && f == first_function);
         }
         assert(snapshot::truncate(base, rows, identity, code, heap, bindings) && snapshot::pristine(base, identity, code, heap, bindings));
-        assert(code.functions.len == base.functions.len && code.ops.len == base.ops.len && code.ins.len == base.ops.len && heap.constants.len == base.code_constants.len);
+        assert(code.functions.len == base.functions.len && code.depths.len == base.ops.len && code.ins.len == base.ops.len && heap.constants.len == base.code_constants.len);
         assert(code.sites.len == sites && code.site_records.len == base.site_records.len);
     }
 }
@@ -3296,7 +3297,7 @@ thread_fn runtime_eval_producer(base: snapshot::Snapshot) {
     assert(encoding.error == snapshot::Error.None);
     // The worker's reset cuts the eval code and the closure away.
     assert(snapshot::truncate(base, rows, identity, code, heap, bindings) && snapshot::pristine(base, identity, code, heap, bindings));
-    assert(code.functions.len == base.functions.len && code.ops.len == base.ops.len && heap.nodes.len == base.nodes.len);
+    assert(code.functions.len == base.functions.len && code.ins.len == base.ops.len && heap.nodes.len == base.nodes.len);
     assert(qput(Published { wire: copy(wire), entry: f, runtime: bindings[0].value, rt_cell: source::js_undefined(), two: source::js_undefined(), forms: source::js_undefined(), cell: source::js_undefined(), function: plus }));
 }
 thread_fn runtime_eval_consumer(base: snapshot::Snapshot, wire: u8[]) {
@@ -3310,7 +3311,7 @@ thread_fn runtime_eval_consumer(base: snapshot::Snapshot, wire: u8[]) {
     // The eval code's root, still marked as eval code, and the closure's
     // function sit behind the consumer's own code.
     let f = source::node(heap, imported.id()).function as i64;
-    assert(code.functions[suffix].eval && f > suffix && !code.functions[f].eval && code.functions[f].start >= base.ops.len + extra.ops.len);
+    assert(code.functions[suffix].eval && f > suffix && !code.functions[f].eval && code.functions[f].start >= base.ops.len + extra.ins.len);
     let result = snapshot_test::invoke(heap, imported, [source::number(1)]);
     assert(result.is_number() && result.num() == 42.0);
     var valid = snapshot::Control {}; let finished = snapshot::capture(heap, roots, valid); assert(valid.error == snapshot::Error.None);
@@ -3650,7 +3651,7 @@ thread_fn regexp_transport_consumer(base: snapshot::Snapshot, wire: u8[]) {
     var literals: i64 = 0; var compiled: i64 = 0;
     for x in code.patterns[base.patterns.len..] { if x.literal { literals += 1; } else { compiled += 1; } }
     assert(literals > 0 && compiled > 0);
-    let ops = code.ops.len; let patterns = code.patterns.len; let pattern_ops = code.pattern_ops.len; let code_units = code.units.len; let nodes = heap.nodes.len;
+    let ops = code.ins.len; let patterns = code.patterns.len; let pattern_ops = code.pattern_ops.len; let code_units = code.units.len; let nodes = heap.nodes.len;
     // Malformed suffix programs install nothing: one whose op row (0),
     // pattern op rows (1) or name units (2) lie in the base's code, a
     // literal row without its mark (3), and a base program that differs
@@ -3673,7 +3674,7 @@ thread_fn regexp_transport_consumer(base: snapshot::Snapshot, wire: u8[]) {
             assert(changed);
             var encoded: u8[>..] = []; to_bytes([bad], encoded);
             var check = snapshot::Control {}; callable::decode_install(encoded, base.header, code, heap, check);
-            assert(check.error == snapshot::Error.Code && code.patterns.len == patterns && code.pattern_ops.len == pattern_ops && code.ops.len == ops && code.units.len == code_units && heap.nodes.len == nodes);
+            assert(check.error == snapshot::Error.Code && code.patterns.len == patterns && code.pattern_ops.len == pattern_ops && code.ins.len == ops && code.units.len == code_units && heap.nodes.len == nodes);
         }
     }
     var check = snapshot::Control {}; let imported = callable::decode_install(wire, base.header, code, heap, check);
@@ -3692,7 +3693,7 @@ thread_fn regexp_transport_consumer(base: snapshot::Snapshot, wire: u8[]) {
             assert(x.op == y.op + ops - e[4] && to == from + pattern_ops - e[25] && (x.unit_count == 0 || x.units == y.units + code_units - e[5]));
             assert(bytes_of(code.pattern_ops[to..(to + total)]) == bytes_of(s.pattern_ops[from..(from + total)]));
             let a: i64 = x.units; let b: i64 = y.units; let n: i64 = y.unit_count; assert(code.units[a..(a + n)] == s.code_units[b..(b + n)]);
-            if x.literal { assert(code.ops[x.op].code == opcode::RegExpLiteral); }
+            if x.literal { assert(source::op_code(code, x.op) == opcode::RegExpLiteral); }
         }
     }
     let result = regexp_call(code, heap, imported, [source::text(heap, "k+")]);
@@ -3825,8 +3826,7 @@ thread_fn finite_map_malformed(parent: FiniteMap, mode: i64) {
         assert(snapshot::decode(wire, decode).len == 0 && decode.error == snapshot::Error.Link);
         var dest = source::Code {}; var target = source::Heap { code: dest }; var roots: snapshot::Binding[>..] = []; var restore = snapshot::Control {};
         assert(!snapshot::restore(bad, dest, target, roots, source::reserve_identity(), restore) && restore.error == snapshot::Error.Link && restore.copied_bytes == 0);
-        let empty = snapshot::borrow(target, roots, 1);
-        assert(snapshot::ends(empty) == [0; 28] && target.identity == 0 && !dest.valid && target.fault == source::Fault.None);
+        assert(snapshot::heap_ends(target, roots) == [0; 28] && target.identity == 0 && !dest.valid && target.fault == source::Fault.None);
         var retry = snapshot::Control {}; assert(snapshot::restore(saved, dest, target, roots, source::reserve_identity(), retry));
     }
 }
@@ -4015,7 +4015,7 @@ thread_fn argument_parent() {
     var keeper: i64 = -1;
     for f, id in code.functions {
         var args = false; var closure = false;
-        for op in code.ops[f.start..(f.start + f.count)] { args = args || op.code == opcode::NewArguments; closure = closure || op.code == opcode::Function; }
+        for pc in f.start..(f.start + f.count) { let oc = source::op_code(code, pc); args = args || oc == opcode::NewArguments; closure = closure || oc == opcode::Function; }
         if f.captures == 0 && args && closure { keeper = id; break; }
     }
     assert(keeper >= 0);
@@ -4088,11 +4088,13 @@ fn extra_code(extra: source::Code&) {
     // Its name, "f", is a run of its own code units (light-cljs-806), its
     // source text its own code byte (light-cljs-853).
     extra.units.push(102);
+    var ops: source::Op[>..] = [];
     extra.functions.push(source::Function { start: 0, count: 3, constants: 0, children: 0, params: 0, locals: 0, captures: 2, strict: true, name_start: 0, name_len: 1, has_text: true, text_start: 0, text_end: 1 });
-    for op, i in [opcode::GetCapture, opcode::CellGet, opcode::Return] { extra.ops.push(source::Op { code: op as u8, arg: if i == 0 { 1 } else { 0 }, offset: [0, 3, 4][i] as u32, start: 0, end: 1, depth: [0, 1, 1][i] as i32 }); }
+    for op, i in [opcode::GetCapture, opcode::CellGet, opcode::Return] { ops.push(source::Op { code: op as u8, arg: if i == 0 { 1 } else { 0 }, offset: [0, 3, 4][i] as u32, start: 0, end: 1, depth: [0, 1, 1][i] as i32 }); }
     // A second unreachable function must still be validated on publication.
     extra.functions.push(source::Function { start: 3, count: 2, constants: 0, children: 0, params: 0, locals: 0, captures: 0, strict: true });
-    for op, i in [opcode::Undefined, opcode::Return] { extra.ops.push(source::Op { code: op as u8, arg: 0, offset: i as u32, start: 0, end: 1, depth: i as i32 }); } extra.valid = true;
+    for op, i in [opcode::Undefined, opcode::Return] { ops.push(source::Op { code: op as u8, arg: 0, offset: i as u32, start: 0, end: 1, depth: i as i32 }); }
+    source::install_ops(extra, ops); extra.valid = true;
 }
 fn callable_publication() {
     heap_program::join(thread_spawn(callable_base)); let saved = qget<Saved>(); let base .= saved.image;
@@ -4241,9 +4243,7 @@ thread_fn array_run_parent() {
     defer { heap_program::finish(); }
     var code = source::Code {};
     code.functions.push(source::Function { start: 0, count: 2, constants: 0, children: 0, params: 0, locals: 0, captures: 1, strict: true });
-    code.ops.push(source::Op { code: opcode::GetCapture, arg: 0, offset: 0, start: 0, end: 0, depth: 0 });
-    code.ops.push(source::Op { code: opcode::Return, arg: 0, offset: 3, start: 0, end: 0, depth: 1 });
-    source::decode(code); code.valid = true;
+    source::install_ops(code, [source::Op { code: opcode::GetCapture as u8, arg: 0, offset: 0, start: 0, end: 0, depth: 0 }, source::Op { code: opcode::Return as u8, arg: 0, offset: 3, start: 0, end: 0, depth: 1 }]); code.valid = true;
     var heap = source::Heap { code: code }; assert(source::initialize(heap));
     let before = source::closure(heap, 0, [source::number(41)]);
     let a = source::allocate(heap, source::Node { kind: node_kind::Array });
@@ -4323,12 +4323,12 @@ thread_fn array_run_malformed(saved: snapshot::Snapshot, mode: i64) {
     var wire: u8[>..] = []; to_bytes([bad], wire); var dec = snapshot::Control {};
     let rejected = snapshot::decode(wire, dec); assert(rejected.len == 0 && dec.error == snapshot::Error.Link);
     var code = source::Code {}; var heap = source::Heap { code: code }; var roots: snapshot::Binding[>..] = [];
-    var initial: u8[>..] = []; to_bytes([snapshot::borrow(heap, roots, 1).header], initial);
+    var initial: u8[>..] = []; to_bytes([snapshot::heap_header(heap, roots, 1)], initial);
     var restore = snapshot::Control {};
     assert(!snapshot::restore(bad, code, heap, roots, source::reserve_identity(), restore) && restore.error == snapshot::Error.Link && restore.copied_bytes == 0);
-    let unchanged = snapshot::borrow(heap, roots, 1);
-    var actual: u8[>..] = []; to_bytes([unchanged.header], actual);
-    assert(snapshot::ends(unchanged) == [0; 28] && actual == initial);
+    let unchanged = snapshot::heap_header(heap, roots, 1);
+    var actual: u8[>..] = []; to_bytes([unchanged], actual);
+    assert(unchanged.ends == [0; 28] && actual == initial);
     assert(!code.valid && code.ins.len == 0 && code.heights.len == 0 && code.decoded == 0 && code.error == tiny::LoadError.None && code.error_pc == -1);
     assert(roots.len == 0 && heap.fault == source::Fault.None && heap.live_jobs == 0 && !heap.image_written);
 }
@@ -4387,7 +4387,7 @@ thread_fn callable_direct_eval_consumer(base: snapshot::Snapshot, wire: u8[]) {
     // Two sites using a local, unlike the producer's captured binding. This
     // makes every suffix delta nonzero and the source runs distinguishable.
     let unrelated = callable_direct_eval_script(heap, code, "(function unrelatedEval() { 'use strict'; const local = 900; return eval('local + 1') + eval('local + 2'); })");
-    let ops = code.ops.len; let sites = code.sites.len; let sources = code.site_sources.len; let records = code.site_records.len;
+    let ops = code.ins.len; let sites = code.sites.len; let sources = code.site_sources.len; let records = code.site_records.len;
     assert(sites == base.sites.len + 2 && sources > base.site_sources.len && records > base.site_records.len);
     var before_control = snapshot::Control {}; let before = snapshot::capture(heap, roots, before_control); assert(before_control.error == snapshot::Error.None);
     let publications, parsed = from_bytes<callable::Publication[>..]>(wire); assert(parsed && publications.len == 1);

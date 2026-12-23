@@ -45,9 +45,10 @@ fn infrastructure(reason: const u8[:], detail: const u8[:] = "") {
 }
 fn located(out: u8[>..]&, status: const u8[:], heap: const source::Heap&, job: const source::Job&) {
     format(out, "{:status :", status, " :fault \"", job.fault, "\" :function ", job.fault_function, " :pc ", job.fault_pc);
-    if job.fault_pc >= 0 && job.fault_pc < heap.code.ops.len {
-        let op = heap.code.ops[job.fault_pc];
-        format(out, " :opcode ", op.code, " :span [", op.start, " ", op.end, "]");
+    if job.fault_pc >= 0 && job.fault_pc < heap.code.ins.len {
+        let oc = source::op_code(heap.code, job.fault_pc);
+        let start, end = source::op_span(heap.code, job.fault_pc, job.fault_function);
+        format(out, " :opcode ", oc, " :span [", start, " ", end, "]");
     }
     if job.fault == source::Fault.Unsupported { out.append(" :operation \""); source::unsupported_operation(out, heap.code, job); out.push('"'); }
     if job.detail.len > 0 { out.append(" :detail \""); for u in job.detail { out.push(u as u8); } out.push('"'); }

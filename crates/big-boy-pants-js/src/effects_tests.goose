@@ -18,21 +18,24 @@ fn fixture(code: source::Code&, kinds: const i64[:], fail: bool = false) -> i64 
     for name in names { let at = part.units.len; for byte in name { part.units.push(byte); } part.strings.push(source::Str { start: at as u32, len: name.len as u32 }); part.constants.push(source::string_value((part.strings.len - 1) as u32)); }
     let count = kinds.len * 3 + (if fail { 2 } else { 0 });
     part.functions.push(source::Function { start: 0, count: count as u32, constants: 0, children: 0, params: 0, locals: 0, captures: 0, strict: true });
+    var ops: source::Op[>..] = [];
     for kind, i in kinds {
-        for op, j in [opcode::GetGlobal, opcode::Call, if i == kinds.len - 1 && !fail { opcode::Return } else { opcode::Pop }] { part.ops.push(source::Op { code: op as u8, arg: if j == 0 { kind as u32 } else { 0 }, offset: part.ops.len as u32, start: 0, end: 0, depth: if j == 0 { 0 } else { 1 } }); }
+        for op, j in [opcode::GetGlobal, opcode::Call, if i == kinds.len - 1 && !fail { opcode::Return } else { opcode::Pop }] { ops.push(source::Op { code: op as u8, arg: if j == 0 { kind as u32 } else { 0 }, offset: ops.len as u32, start: 0, end: 0, depth: if j == 0 { 0 } else { 1 } }); }
     }
-    if fail { part.ops.push(source::Op { code: opcode::GetGlobal, arg: 9, offset: part.ops.len as u32, start: 0, end: 0, depth: 0 }); part.ops.push(source::Op { code: opcode::Return, arg: 0, offset: part.ops.len as u32, start: 0, end: 0, depth: 1 }); }
-    var offset: i64 = 0; for &op in part.ops { op.offset = offset as u32; offset += 1 + (export_descriptor(op.code) >> 16); }
-    part.valid = true; return source::append_code(code, part);
+    if fail { ops.push(source::Op { code: opcode::GetGlobal, arg: 9, offset: ops.len as u32, start: 0, end: 0, depth: 0 }); ops.push(source::Op { code: opcode::Return, arg: 0, offset: ops.len as u32, start: 0, end: 0, depth: 1 }); }
+    var offset: i64 = 0; for &op in ops { op.offset = offset as u32; offset += 1 + (export_descriptor(op.code) >> 16); }
+    source::install_ops(part, ops); part.valid = true; return source::append_code(code, part);
 }
 fn prepare(code: source::Code&, heap: source::Heap&, roots: snapshot::Binding[>..]&, entries: i64[>..]&) {
     entries.push(fixture(code, [6])); entries.push(fixture(code, [7])); entries.push(fixture(code, [8])); entries.push(fixture(code, [6, 6, 7])); entries.push(fixture(code, [6], true));
     entries.push(snapshot_test::append(code, embed_file("../corpus/serial/mutations.gsp")));
     entries.push(snapshot_test::append(code, embed_file("../corpus/effect-announce.pants.gsp")));
     var captured = source::Code {}; captured.functions.push(source::Function { start: 0, count: 3, constants: 0, children: 0, params: 0, locals: 0, captures: 1, strict: true });
-    for op, i in [opcode::GetCapture, opcode::CellGet, opcode::Return] { captured.ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); } captured.valid = true; entries.push(source::append_code(code, captured));
+    var cap_ops: source::Op[>..] = [];
+    for op, i in [opcode::GetCapture, opcode::CellGet, opcode::Return] { cap_ops.push(source::Op { code: op as u8, arg: 0, offset: [0, 3, 4][i] as u32, start: 0, end: 0, depth: [0, 1, 1][i] as i32 }); } source::install_ops(captured, cap_ops); captured.valid = true; entries.push(source::append_code(code, captured));
     var mapped = source::Code {}; mapped.functions.push(source::Function { start: 0, count: 5, constants: 0, children: 0, params: 3, locals: 3, captures: 0, strict: true });
-    for op, i in [opcode::GetLocal, opcode::GetLocal, opcode::GetLocal, opcode::Call, opcode::Return] { mapped.ops.push(source::Op { code: op as u8, arg: [0, 1, 2, 2, 0][i] as u32, offset: [0, 3, 6, 9, 12][i] as u32, start: 0, end: 0, depth: [0, 1, 2, 3, 1][i] as i32 }); } mapped.valid = true; entries.push(source::append_code(code, mapped));
+    var map_ops: source::Op[>..] = [];
+    for op, i in [opcode::GetLocal, opcode::GetLocal, opcode::GetLocal, opcode::Call, opcode::Return] { map_ops.push(source::Op { code: op as u8, arg: [0, 1, 2, 2, 0][i] as u32, offset: [0, 3, 6, 9, 12][i] as u32, start: 0, end: 0, depth: [0, 1, 2, 3, 1][i] as i32 }); } source::install_ops(mapped, map_ops); mapped.valid = true; entries.push(source::append_code(code, mapped));
     assert(source::initialize(heap)); let rt = source::boot_runtime(heap); roots.push(snapshot::Binding { id: 1, generation: 1, value: rt });
     for kind, i in [6, 7, 8] { let leaf = source::builtin(heap, kind); assert(source::install_field(heap, heap.global, ["sharedIncrement", "sharedRead", "external"][i], leaf)); }
 }
@@ -165,8 +168,8 @@ thread_fn caught_error(fault: source::Fault, limited: bool) {
     {
         var code = source::Code {}; code.constants.push(source::nil());
         code.functions.push(source::Function { start: 0, count: 7, constants: 0, children: 0, params: 0, locals: 1, captures: 0, strict: true });
-        var offset: i64 = 0;
-        for op, i in [opcode::Undefined, opcode::Return, opcode::SetLocal, opcode::GetLocal, opcode::Const, opcode::StrictEq, opcode::Return] { code.ops.push(source::Op { code: op as u8, arg: 0, offset: offset as u32, start: 0, end: 0, depth: [0, 1, 1, 0, 1, 2, 1][i] as i32 }); offset += 1 + (export_descriptor(op) >> 16); } source::decode(code); code.valid = true;
+        var offset: i64 = 0; var ops: source::Op[>..] = [];
+        for op, i in [opcode::Undefined, opcode::Return, opcode::SetLocal, opcode::GetLocal, opcode::Const, opcode::StrictEq, opcode::Return] { ops.push(source::Op { code: op as u8, arg: 0, offset: offset as u32, start: 0, end: 0, depth: [0, 1, 1, 0, 1, 2, 1][i] as i32 }); offset += 1 + (export_descriptor(op) >> 16); } source::install_ops(code, ops); code.valid = true;
         var heap = source::Heap { code: code }; assert(source::initialize(heap));
         var job = source::Job { heap: heap }; assert(source::start(job, source::closure(heap, 0, []), []));
         job.handlers.push(source::Handler { frame: 0, pc: 2, operands: 0, locals: 1 });

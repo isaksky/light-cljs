@@ -27,6 +27,6 @@ fn compile_source(code: source::Code&, input: const u8[:], reason: u8[>..]&) -> 
 }
 
 fn table_bytes(code: const source::Code&, heap: const source::Heap&) -> i64 {
-    return code.image.len + bytes_of(code.cold).len + bytes_of(code.source_bytes).len + bytes_of(code.functions).len + bytes_of(code.constants).len + bytes_of(code.children).len + bytes_of(code.ops).len + bytes_of(code.units).len + bytes_of(code.strings).len + bytes_of(code.ins).len + bytes_of(code.heights).len
+    return code.image.len + bytes_of(code.cold).len + bytes_of(code.source_bytes).len + bytes_of(code.functions).len + bytes_of(code.constants).len + bytes_of(code.children).len + bytes_of(code.ins).len + code.depths.len + bytes_of(code.deep_depths).len + code.spans.len + bytes_of(code.span_meta).len + bytes_of(code.units).len + bytes_of(code.strings).len + bytes_of(code.heights).len
          + bytes_of(code.sites).len + bytes_of(code.site_sources).len + code.site_records.len + bytes_of(code.patterns).len + bytes_of(code.pattern_ops).len + retained(heap) + bytes_of(heap.strings).len;
 }

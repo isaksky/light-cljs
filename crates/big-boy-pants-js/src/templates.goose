@@ -21,7 +21,7 @@ namespace source;
 // local to a compiler job or an interactive realm. Job.templates contains
 // one TemplateSite per evaluated site. Persistent application sessions
 // transfer it at completion (including exceptions). An entry names
-// the site by its TemplateObject row of Code.ops and the object by
+// the site by its TemplateObject row of Code.ins and the object by
 // its node row. Code rows are never reused within a job, so a row is a
 // site: eval code and Function bodies compiled at run time
 // (runtime_compile.goose) append fresh rows, so each compilation's sites are
