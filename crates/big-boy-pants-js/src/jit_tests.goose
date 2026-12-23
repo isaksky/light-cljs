@@ -489,6 +489,9 @@ fn probes(calls: bool, fragments: bool) {
     // Warm the loop outside recursion. Its next entry must preserve the
     // read-only check that blocks further reuse at the backward jump.
     recursive_loop("(()=>{let id=x=>x;function r(n){if(n===2){r(1);r(0);return r(0)}var i=0;while(i<n){id(i);i++}return 1}r(3);return r(2)})()", true);
+    // The first backedge blocks reuse. Recording on the second would
+    // leave dispatch and let the second r(0) skip its body.
+    recursive_loop("(()=>{let id=x=>x;function r(n){if(n===4){r(3);r(0);return r(0)}var i=0;while(i<n){id(i);i++}return 1}return r(4)})()", false);
     var loops = source::LoopCache {};
     var cache = jit::Cache {};
     assert(realm_read("({a:11,b:22}).a", loops, cache) == source::number(11));

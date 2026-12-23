@@ -390,7 +390,9 @@ fn start_inline(cache: LoopCache&, job: Job&, lb: i64, f: const Function&, heade
 // Keep the plan over the dispatcher's short safe-point slices. Only the
 // second backedge attempts to record, at most once for any stretch of
 // identical backedges. An untraceable loop keeps running without recording.
-fn loop_backedge(cache: LoopCache&, job: Job&, lb: i64, f: const Function&, header: i64, fuel: i64, work: i64) -> i64, i64 {
+// An inline trace leaves dispatch and loses its blocked recursive
+// function. Arithmetic traces can still run in place in that case.
+fn loop_backedge(cache: LoopCache&, job: Job&, lb: i64, f: const Function&, header: i64, fuel: i64, work: i64, allow_exit: bool) -> i64, i64 {
     if cache.header != header || cache.base != lb {
         cache.header = header; cache.base = lb; cache.visited = false;
         cache.active = false; return 0, 0;
@@ -400,10 +402,8 @@ fn loop_backedge(cache: LoopCache&, job: Job&, lb: i64, f: const Function&, head
         prepare_loop(cache);
         let scratch .= cache.scratch[0];
         cache.active = record_loop(scratch.trace, scratch.recorder, job, lb, f, header);
-        if !cache.active {
-            if job.inline_calls && job.heap.limits.steps == 0x7fffffffffffffff && job.heap.limits.work == 0x7fffffffffffffff {
-                if start_inline(cache, job, lb, f, header) { return 0, 0; }
-            }
+        if !cache.active && allow_exit && job.inline_calls && unlimited_application(job.heap) {
+            if start_inline(cache, job, lb, f, header) { return 0, 0; }
         }
     }
     if !cache.active { return 0, 0; }
@@ -411,7 +411,7 @@ fn loop_backedge(cache: LoopCache&, job: Job&, lb: i64, f: const Function&, head
     let ran, extra = run_numeric_loop(trace, job, fuel, work);
     // A sustained arithmetic loop can use the same safe point as an
     // inlined trace. Metered sessions still check both budgets.
-    if cache.native_enabled && ran >= 1024 && fuel - ran < trace.steps {
+    if allow_exit && cache.native_enabled && ran >= 1024 && fuel - ran < trace.steps {
         // An Index into a map has a different lookup charge at each
         // position. Keep that data-dependent budget in run_numeric_loop.
         for cell in trace.data { if cell.cost != 0 { return ran, extra; } }
