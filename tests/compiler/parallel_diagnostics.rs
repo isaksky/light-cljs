@@ -454,6 +454,52 @@ fn a_build_the_default_memory_limit_fits_at_one_slot_fits_at_every_slot_count() 
 
 #[cfg(light_bbp)]
 #[test]
+fn automatic_bbp_worker_requires_builtin_roots_without_readers_or_warning_mode() {
+    use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded_with_provider};
+    use light_cljs::source_provider::FileSourceProvider;
+
+    let sources = Sources::new();
+    sources.write("app/main.cljs", "(ns app.main) (defn plain [] 42) (plain)");
+    let host = || {
+        let mut host = MacroHost::new();
+        host.enable_default_bbp_worker();
+        host
+    };
+    // Even an identical filesystem provider supplied by an embedder must
+    // not opt the build into reentrant resource service during pipe reads.
+    let mut stats = light_cljs::CompileStats::new();
+    analyze_namespace_entry_recorded_with_provider(
+        "app.main",
+        &FileSourceProvider::new(vec![sources.root().clone()]),
+        &mut host(),
+        Default::default(),
+        &mut Vec::new(),
+        EntryRecorders {
+            stats: Some(&mut stats),
+            slots: light_cljs::scheduler::Slots::new(4).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stats.deferred_units.pool_workers, 3);
+    assert_eq!(stats.deferred_units.pool_engine_workers, 0);
+
+    let mut reader = host();
+    reader
+        .register_compiler_default_data_reader("(fn [tag value] value)")
+        .unwrap();
+    for built in [
+        build_with(&sources, "app.main", 4, false, reader),
+        build_with(&sources, "app.main", 4, true, host()),
+    ] {
+        built.output.unwrap();
+        assert_eq!(built.stats.deferred_units.pool_workers, 3);
+        assert_eq!(built.stats.deferred_units.pool_engine_workers, 0);
+    }
+}
+
+#[cfg(light_bbp)]
+#[test]
 fn earlier_deferred_error_interrupts_a_later_top_level_spin() {
     check_deferred_error_before_spin(false);
 }
@@ -465,13 +511,59 @@ fn earlier_deferred_error_interrupts_a_kept_definition_in_the_same_dispatch() {
 }
 
 #[cfg(light_bbp)]
-fn check_deferred_error_before_spin(kept: bool) {
-    use std::time::{Duration, Instant};
-    if std::env::var("LIGHT_CLJS_BBP_BALANCE").as_deref() == Ok("0")
-        || std::env::var_os("LIGHT_CLJS_FRESH_UNIT_ISOLATES").is_some()
-    {
-        return;
+#[test]
+fn earlier_deferred_error_interrupts_a_dependent_entry_spin() {
+    let sources = Sources::new();
+    sources
+        .write(
+            "app/m.cljs",
+            r#"(ns app.m)
+(defmacro bad [] (throw (js/Error. "first diagnostic")))
+(defmacro spin [] (loop [] (recur)))"#,
+        )
+        .write(
+            "app/a.cljs",
+            "(ns app.a (:require [app.m :refer [bad]]))\n(defn broken [] (bad))",
+        )
+        .write(
+            "app/main.cljs",
+            "(ns app.main (:require [app.a] [app.m :refer [spin]]))\n(spin)",
+        );
+    check_spin_diagnostic(&sources, "first diagnostic", "app/a.cljs:2:17:");
+}
+
+#[cfg(light_bbp)]
+#[test]
+fn earlier_deferred_error_interrupts_multiple_independent_spins() {
+    let sources = Sources::new();
+    sources
+        .write("marker.txt", "first diagnostic")
+        .write(
+            "app/m.cljs",
+            r#"(ns app.m (:require [light.build :as b]))
+(defmacro bad [] (throw (js/Error. (b/resource "marker.txt"))))
+(defmacro spin [] (loop [] (recur)))"#,
+        )
+        .write(
+            "app/a.cljs",
+            "(ns app.a (:require [app.m :refer [bad]]))\n(defn broken [] (bad))",
+        )
+        .write(
+            "app/main.cljs",
+            "(ns app.main (:require [app.a] [app.b] [app.c] [app.d])) 0",
+        );
+    // All three are ready for speculative JS before app.a dispatches.
+    for ns in ["b", "c", "d"] {
+        sources.write(
+            &format!("app/{ns}.cljs"),
+            &format!("(ns app.{ns} (:require [app.m :refer [spin]]))\n(spin)"),
+        );
     }
+    check_spin_diagnostic(&sources, "first diagnostic", "app/a.cljs:2:17:");
+}
+
+#[cfg(light_bbp)]
+fn check_deferred_error_before_spin(kept: bool) {
     // A definition carrying :test metadata must stay on the coordinator.
     // Compare that wait with a top-level wait in an independent namespace.
     let (in_a, in_b) = if kept {
@@ -503,24 +595,101 @@ fn check_deferred_error_before_spin(kept: bool) {
             "app/main.cljs",
             "(ns app.main (:require [app.seed] [app.a] [app.b])) 0",
         );
-    let run = |slots| {
+    check_spin_diagnostic(&sources, "worker failure", "app/a.cljs:4:");
+}
+
+#[cfg(light_bbp)]
+fn check_spin_diagnostic(sources: &Sources, message: &str, site: &str) {
+    use light_cljs::compile_cache::{CacheOptions, CompileCache};
+    use light_cljs::compiler::{EntryRecorders, analyze_namespace_entry_recorded};
+    use std::time::{Duration, Instant};
+
+    if !matches!(
+        std::env::var("LIGHT_CLJS_BBP_BALANCE").as_deref(),
+        Ok("1") | Err(std::env::VarError::NotPresent)
+    ) || std::env::var_os("LIGHT_CLJS_FRESH_UNIT_ISOLATES").is_some()
+    {
+        return;
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        Uncached,
+        Cached,
+        Capture,
+    }
+    let run = |slots, mode, budget: Option<usize>| {
         let mut host = MacroHost::new();
-        host.evaluator_options.memory_limit = 128 << 20;
+        if let Some(mib) = budget {
+            host.evaluator_options.memory_limit = mib << 20;
+        } else {
+            host.enable_default_bbp_worker();
+        }
         // A broken policy should fail this test even if a deadline also
         // unblocks the drain and it eventually prints the right error.
         host.evaluator_options.timeout = Duration::from_secs(20);
-        build_with(&sources, "app.main", slots, false, host)
+        let options = light_cljs::analyzer::AnalysisOptions::default();
+        let mut cache = matches!(mode, Mode::Cached).then(|| {
+            CompileCache::open(
+                &CacheOptions {
+                    dir: sources.root().join(format!("cache-{slots}-{budget:?}")),
+                    ..Default::default()
+                },
+                &host,
+                options,
+                "app.main",
+            )
+        });
+        let mut stats = light_cljs::CompileStats::new();
+        let mut warnings = Vec::new();
+        let mut sink = |_| {};
+        let started = Instant::now();
+        let error = analyze_namespace_entry_recorded(
+            "app.main",
+            std::slice::from_ref(sources.root()),
+            &mut host,
+            options,
+            &mut warnings,
+            EntryRecorders {
+                slots: light_cljs::scheduler::Slots::new(slots).unwrap(),
+                stats: Some(&mut stats),
+                cache: cache.as_mut(),
+                capture: if matches!(mode, Mode::Capture) {
+                    Some(&mut sink)
+                } else {
+                    None
+                },
+                ..Default::default()
+            },
+        )
+        .expect_err("expected a worker failure")
+        .to_string();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{slots} jobs, {mode:?}, {budget:?} MiB"
+        );
+        if slots > 1 {
+            let engines = (budget.unwrap_or(128) / 64 - 1).min(slots - 1);
+            assert_eq!(stats.deferred_units.pool_engine_workers, engines);
+            assert!((1..=engines).contains(&stats.deferred_units.pool_engine_participants));
+        }
+        (error, warnings)
     };
-    let serial = run(1);
-    let error = serial.output.as_ref().unwrap_err();
-    assert!(
-        error.contains("worker failure") && error.contains("app/a.cljs:4:"),
-        "{error}"
-    );
-    let started = Instant::now();
-    let parallel = run(8);
-    assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(parallel.stats.deferred_units.pool_engine_workers, 1);
-    assert_eq!(parallel.output, serial.output);
-    assert_eq!(parallel.warnings, serial.warnings);
+    let serial = run(1, Mode::Uncached, Some(128));
+    let error = &serial.0;
+    assert!(error.contains(message) && error.contains(site), "{error}");
+    assert_eq!(run(8, Mode::Uncached, Some(128)), serial);
+    // No lookahead at two slots. A cold cache starts the pool lazily and
+    // captures each miss. Also cover capture without a persistent store.
+    for (budget, jobs) in [
+        (None, [2, 4]),
+        (Some(128), [2, 4]),
+        (Some(192), [3, 4]),
+        (Some(256), [4, 8]),
+    ] {
+        for slots in jobs {
+            assert_eq!(run(slots, Mode::Uncached, budget), serial);
+            assert_eq!(run(slots, Mode::Cached, budget), serial);
+        }
+        assert_eq!(run(4, Mode::Capture, budget), serial);
+    }
 }

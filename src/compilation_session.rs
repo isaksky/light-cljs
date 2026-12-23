@@ -1021,6 +1021,10 @@ pub(crate) struct SharedCatalog {
     >,
     #[cfg(light_bbp)]
     goose_workers: std::sync::OnceLock<usize>,
+    #[cfg(light_bbp)]
+    pool_options: std::sync::OnceLock<crate::evaluator::EvaluatorOptions>,
+    #[cfg(light_bbp)]
+    ordered_engine_claims: std::sync::OnceLock<()>,
     catalog: Mutex<Catalog>,
     /// Notified when a unit stops being analyzed.
     settled: Condvar,
@@ -1276,6 +1280,20 @@ impl SharedCatalog {
         let _c = self.lock();
         self.settled.notify_all();
     }
+    #[cfg(light_bbp)]
+    pub(crate) fn order_engine_claims(&self) {
+        let _ = self.ordered_engine_claims.set(());
+    }
+    #[cfg(light_bbp)]
+    fn watched_failure(&self, thread: usize, catalog: &Catalog) -> bool {
+        EARLIER.with_borrow(|current| {
+            current.as_ref().is_some_and(|watch| {
+                watch.session.thread == thread
+                    && std::ptr::eq(watch.session.shared.as_ref(), self)
+                    && watch.stopped(catalog)
+            })
+        })
+    }
     /// The pool jobs of `(id, macro_free)` pairs: with `mixed`, in a pool whose
     /// workers past the first ones have no engine, a unit not found macro-free
     /// is for the ones with an engine only ([`UNIT_ENGINE_PHASE`]); macro-free
@@ -1330,6 +1348,24 @@ impl SharedCatalog {
     pub(crate) fn resources(&self) -> Option<&crate::evaluator::BuildResources> {
         self.resources.get()
     }
+    // Only the aggregate pool gets the extra share. Individual realms and
+    // readers keep their original limit, including after a full cache hit.
+    #[cfg(light_bbp)]
+    pub(crate) fn plan_default_bbp_worker(
+        &self,
+        options: &crate::evaluator::EvaluatorOptions,
+        slots: crate::scheduler::Slots,
+    ) -> usize {
+        let pool = self
+            .pool_options
+            .get_or_init(|| crate::evaluator::EvaluatorOptions {
+                memory_limit: crate::evaluator::DEFAULT_MEMORY_LIMIT
+                    + crate::evaluator::WORKER_SHARE,
+                ..options.clone()
+            });
+        pool_isolate_count(pool.memory_limit, slots)
+    }
+
     pub(crate) fn initialize_resources(
         &self,
         options: &crate::evaluator::EvaluatorOptions,
@@ -1346,6 +1382,8 @@ impl SharedCatalog {
                 } else {
                     new_resources
                 };
+                #[cfg(light_bbp)]
+                let options = self.pool_options.get().unwrap_or(options);
                 let resources = new_resources(options, isolates, reserve_workers)?;
                 self.resources.get_or_init(|| resources)
             }
@@ -1409,16 +1447,6 @@ impl SharedCatalog {
         // This thread's wait for the unit, which its analysis inherits.
         let mut guard = self.lock();
         loop {
-            if let Some(serve) = server
-                && let Some(request) = guard.requests.pop_front()
-            {
-                drop(guard);
-                let (reply, log) = serve(&request.text, request.analysis);
-                guard = self.lock();
-                guard.replies.push((request.ticket, reply, log));
-                self.settled.notify_all();
-                continue;
-            }
             let c = &mut *guard;
             let state = &c.units.get(id).ok_or("unknown compilation unit")?.state;
             let waits = match *state {
@@ -1431,20 +1459,29 @@ impl SharedCatalog {
             // and the earlier failure, whose drain point comes first, is
             // the build's (light-cljs-395).
             let skipped = matches!(*state, AnalysisState::Unstarted) && !self.admits(id);
-            // A nested __lightCompileUnit callback may sleep here while a
-            // later worker loops. Pipe polls cannot run until it returns.
-            // Settle wakes registered waiters under this same predicate lock.
+            // A nested __lightCompileUnit callback or a cache observation
+            // can wait here while a later worker loops. Settle wakes waiters
+            // under this same lock. The ordered drain runs outside the watch.
             #[cfg(light_bbp)]
-            let skipped = skipped
-                || (waits
-                    && !queued
-                    && EARLIER.with_borrow(|current| {
-                        current.as_ref().is_some_and(|watch| {
-                            watch.session.thread == thread
-                                && std::ptr::eq(watch.session.shared.as_ref(), self)
-                                && watch.stopped(c)
-                        })
-                    }));
+            let skipped = skipped || (waits && self.watched_failure(thread, c));
+            // Several workers can keep the request queue nonempty.
+            // Recheck the target and prefix between replies, including at
+            // drain where the failed target itself is already available.
+            #[cfg(light_bbp)]
+            let serve_first = self.ordered_engine_claims.get().is_none();
+            #[cfg(not(light_bbp))]
+            let serve_first = true;
+            if let Some(serve) = server
+                && (serve_first || (waits && !skipped && c.abandoned.is_none()))
+                && let Some(request) = c.requests.pop_front()
+            {
+                drop(guard);
+                let (reply, log) = serve(&request.text, request.analysis);
+                guard = self.lock();
+                guard.replies.push((request.ticket, reply, log));
+                self.settled.notify_all();
+                continue;
+            }
             if waits && (skipped || c.abandoned.is_some()) {
                 if c.threads[thread].waiting.take().is_some() {
                     c.waiting -= 1;
@@ -4012,6 +4049,13 @@ impl CompilationSession {
                 if let Some(abandoned) = &c.abandoned {
                     return Err(abandoned.clone());
                 }
+                // Check before every request, even if callbacks never stop.
+                // The timed wait below also covers failures that wake only
+                // registered unit waiters. Leave worker cancellation to drain.
+                #[cfg(light_bbp)]
+                if self.shared.watched_failure(self.thread, &c) {
+                    return Err(SKIPPED_AFTER_FAILURE.into());
+                }
                 c.requests.pop_front()
             };
             if let Some(request) = request {
@@ -6556,7 +6600,7 @@ pub(crate) fn release_definition_test(host: &MacroHost, unit: usize) {
 /// V8 isolate). The main isolate reserves what
 /// a serial build with the default limit has, or the whole limit when it
 /// is lower, so that a build the default limit fits at `--jobs 1` fits
-/// at every `--jobs` (light-cljs-437): the default 64 MiB leaves no room
+/// at every `--jobs` (light-cljs-437): a 64 MiB limit leaves no room
 /// for a worker isolate. They share the limit as one budget
 /// ([`crate::evaluator::MemoryPool`], docs/compiler-concurrency.md, "As
 /// built (light-cljs-341)"); the slots beyond them run workers without an
@@ -7052,6 +7096,14 @@ fn serve_pool(
     // every worker, and top-level phases take priority over deferred units.
     let mixed = engine_workers > 0 && engine_workers < slots.workers();
     let mut config = Config::new(slots, if mixed { 4 } else { 2 });
+    // A worker can switch phases with an older unit still in its local
+    // batch. If it starts speculative JS and a peer takes a later looping
+    // definition from the shared queue, neither can reach that older unit.
+    // Keep unstarted work in the shared FIFO on watched multi-engine builds.
+    #[cfg(light_bbp)]
+    if shared.ordered_engine_claims.get().is_some() {
+        config.limits.batch_jobs = 1;
+    }
     if mixed {
         config.servers = vec![
             engine_workers,
@@ -7854,7 +7906,50 @@ mod worker_tests {
 
     #[cfg(light_bbp)]
     #[test]
+    fn a_failed_prefix_interrupts_a_namespace_wait_before_more_worker_requests() {
+        let (session, units, _) = registered("(defn bad [] 0)");
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.engine.session = Some(session.clone());
+        let bad = units["cljs.user/bad"];
+        let shared = &session.shared;
+        shared.order_engine_claims();
+        let guard = watch_earlier_units(&host, vec![bad]);
+        shared.fail_unstarted(bad, "first diagnostic".into());
+        shared.lock().requests.push_back(BuildRequest {
+            ticket: 1,
+            text: String::new(),
+            analysis: Vec::new(),
+        });
+        // Simulate a worker that never publishes. Bound a broken wait.
+        let mut polls = 0;
+        let result = session.wait_for_namespace_ready(&host, || {
+            polls += 1;
+            polls > 4
+        });
+        assert_eq!(result.unwrap_err(), SKIPPED_AFTER_FAILURE);
+        drop(guard);
+        assert_eq!(
+            session.analyze_drained(bad, false).unwrap_err(),
+            "first diagnostic"
+        );
+        assert_eq!(shared.lock().requests.len(), 1);
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
     fn a_nested_demand_stops_waiting_when_an_earlier_producer_fails() {
+        check_interrupted_wait(false);
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn a_cache_observation_stops_waiting_when_an_earlier_producer_fails() {
+        check_interrupted_wait(true);
+    }
+
+    #[cfg(light_bbp)]
+    fn check_interrupted_wait(observe: bool) {
         use std::{sync::mpsc, time::Duration};
 
         let (session, units, _) = registered("(defn bad [] 0) (defn later [] 1)");
@@ -7886,7 +7981,11 @@ mod worker_tests {
                     catalog.abandon("wait timed out".into());
                 }
             });
-            let result = session.analyze(later, None);
+            let result = if observe {
+                session.observe_pooled(later, true)
+            } else {
+                session.analyze(later, None).map(drop)
+            };
             let _ = released.send(());
             assert_eq!(result.unwrap_err(), SKIPPED_AFTER_FAILURE);
         });

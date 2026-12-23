@@ -904,6 +904,36 @@ fn release_omits_deftests_unless_load_tests_is_true() {
     ]));
 }
 
+#[cfg(light_bbp)]
+#[test]
+fn parallel_release_respects_an_explicit_default_sized_macro_limit() {
+    let (_dir, project) = copy("config-bbp-worker", FIXTURE);
+    let release = ["release", "app", "--stats", "--jobs", "3", "--no-cache"];
+    // app.macros is a configured blocker even with --no-cache.
+    let implicit = succeeds(&project, &release);
+    assert!(
+        implicit.lines().any(|line| line == "pool.engine-workers 0"),
+        "{implicit}"
+    );
+    let larger = ["--macro-memory-limit", "134217728"];
+    let requested = succeeds(&project, &[&release[..], &larger].concat());
+    assert!(
+        requested
+            .lines()
+            .any(|line| line == "pool.engine-workers 1"),
+        "{requested}"
+    );
+    let limit = [
+        "--config-merge",
+        "{:compiler-options {:macro-memory-limit 67108864}}",
+    ];
+    let explicit = succeeds(&project, &[&release[..], &limit].concat());
+    assert!(
+        explicit.lines().any(|line| line == "pool.engine-workers 0"),
+        "{explicit}"
+    );
+}
+
 /// The compiler options of a build, given here by `--config-merge` (or
 /// `LIGHT_CLJS` for the top-level `:compile-threads`), reach the build
 /// exactly as their flags do, and a flag after the command wins.
