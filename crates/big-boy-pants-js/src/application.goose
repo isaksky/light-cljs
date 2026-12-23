@@ -281,6 +281,10 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
     var available = grant - initial;
     var clean = true; var restored = false;
     loop {
+        // Neither the previous response nor job-local loop scratch should
+        // overlap a RESTORE frame admitted against the idle grant.
+        reply.clear();
+        source::invalidate_loops(loops);
         // Only this outer loop accepts fork controls. A nested callback
         // still requires a data frame. A pending automatic export always
         // runs before the next input is read.
@@ -296,12 +300,10 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
                     if !idle || !valid || cap <= 0 {
                         send("REFUSE", "Invalid fork boundary or capacity", table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native)); continue;
                     }
-                    reply.clear();
                     let before = table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native);
                     if forks::collection_bytes(heap, floor) + bytes_of(templates).len > grant - before {
                         send("REFUSE", "Insufficient BBP fork collection share", before); continue;
                     }
-                    source::invalidate_loops(loops);
                     forks::collect(heap, floor, entry, lexicals, templates);
                     release_handles(heap, bytes);
                     let used = table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native);
@@ -319,16 +321,11 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
                 source::reset_loops(loops); jit::trim_cache(native); native.realm = -1;
                 // Retire the worker's optional tables before charging the install.
                 source::clear_indexes(heap, true);
-                let room = grant - bytes.len - forks::scratch - 8 * code.cold.len;
-                if room < table_bytes(code, heap) + bytes_of(templates).len {
-                    send("MEMORY", "Insufficient BBP restore share"); return;
-                }
-                if !forks::install(bytes[7..], code, heap, entry, lexicals, templates, base, room) {
+                if !forks::install(bytes[7..], code, heap, entry, lexicals, templates, base, grant) {
                     if heap.fault == source::Fault.MemoryLimit { send("MEMORY", "Insufficient BBP restore share"); return; }
                     fail("Invalid BBP project snapshot"); return;
                 }
                 let required = table_bytes(code, heap) + bytes_of(templates).len;
-                if required > room { send("MEMORY", "Insufficient BBP restore share"); return; }
                 // The frame and validation scratch are dead. Admit optional
                 // tables against the ordinary grant, as at initial dispatch.
                 bytes.clear();
@@ -341,7 +338,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
             }
         }
 
-        heap.work = 0; heap.fault = source::Fault.None; reply.clear();
+        heap.work = 0; heap.fault = source::Fault.None;
         var job = source::Job { heap: heap, lexicals: lexicals, effects_enabled: true, writable_code: code };
         job.rejection_observer = entry;
         job.inline_calls = true;
@@ -358,7 +355,6 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         // When a preceding call allocated a large backing store, recover
         // unreachable buffers before a new request can consume its budget.
         if heap.buffer_end > grant / 4 { heap.reclaim = true; }
-        source::invalidate_loops(loops);
         native.call_spare = grant - table_bytes(code, heap) - bytes_of(job.templates).len;
         loop {
             let allowance = 8192;
