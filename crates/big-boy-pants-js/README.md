@@ -20,10 +20,13 @@ on an installed Goose compiler or a V8 runtime.
 Native release builds on macOS and Linux can use Clang's profile-guided
 optimization. With Clang, Babashka and a matching `llvm-profdata` available,
 [the trainer](scripts/profile.bb) builds a temporary copy of the engine.
-It repeatedly expands a synthetic macro, including environment reuse,
-form conversion and garbage collection. Training uses the default JIT
-settings even if you disabled a tier for debugging. Cargo uses the
-profile to compile the engine it ships and discards the training binary.
+It installs a synthetic compiler registry, registers reader namespaces
+and repeatedly expands a macro that uses records, collections, strings
+and regular expressions. Training also exercises environment reuse,
+form conversion and garbage collection. The trainer uses its own memory
+limit and the default JIT settings even if you disabled a tier for debugging.
+Cargo uses the profile to compile the engine it ships and discards the
+training binary.
 This adds a second C compilation to a clean release build. Training runs
 locally and reads no application sources.
 

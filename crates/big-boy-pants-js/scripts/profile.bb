@@ -14,12 +14,16 @@
       (throw (ex-info (str (first cmd) " failed\n" err) {:exit exit})))
     out))
 
+;; Bind the runtime and an empty synthetic root service before installing the
+;; compiler registry so protocol demand and root-proxy fast paths train too.
+(def setup-registry
+  "rt => { globalThis.__lightRuntimeForCompiler = rt; globalThis.__lightRootService = () => ''; return null; }")
+
 ;; A synthetic macro traverses forms, looks up local names and returns a
 ;; quoted expansion. Keep this independent of projects and benchmarks.
 (def exercise
   "rt => {
   const c = rt.core;
-  rt.setDeclarationDemand(() => {}, new Set());
   const kw = (ns, n) => rt.keyword(ns, n);
   const sym = (ns, n) => rt.symbol(ns, n);
   const kName = kw(null, 'name'), kTag = kw(null, 'tag'), kMeta = kw(null, 'meta'),
@@ -30,6 +34,15 @@
         symFn = sym('demo.core', 'fn');
   const fields = Array.from({length: 14}, (_, i) => kw('demo', 'k' + i));
   const state = c.atom(rt.mapFromArray([kCount, 0]));
+  const roots = globalThis.__lightCompilerRoots;
+  globalThis.__lightDefineCompilerRoot('demo$add', () => (x, y) => c.add(x, y), false);
+  globalThis.__lightDefineCompilerRoot('demo$let', () => symLet, false);
+  globalThis.__lightDefineCompilerRoot('demo$key', () => kName, false);
+  const boxProxy = new Proxy({v: 1}, {get(t, k) { return t[k]; }});
+  const Rec = rt.makeType(['name', 'line', 'tag'], [], true, null, 'demo/Rec', null, function (a, b, d) {
+    this.name = a; this.line = b; this.tag = d; this.__meta = null; this.__extmap = null; this.__hash = null;
+  });
+  const splitRx = /[:./]+/, repRx = /[0-9]+/g;
   function walk(node, env, depth) {
     if (node == null || depth > 6) return node;
     if (c.isSymbol(node)) {
@@ -95,21 +108,54 @@
     const gen = c.gensym('syn__');
     c.swap(state, m => c.assoc(m, kCount, c.add(c.get(m, kCount, 0), 1)));
     const seen = c.get(c.deref(state), kCount, 0);
+    globalThis.__lightDefineCompilerRoot('demo$dyn', () => line, false);
+    const rec = new Rec(baseNs, line, kTag);
+    let extra = roots.demo$add(roots.demo$dyn, boxProxy.v) + c.get(rec, kLine, 0);
+    let sv = rt.vectorFromArray([line, baseNs, kTag]);
+    for (let i = 0; i < 4; ++i) {
+      extra += roots.demo$add(roots.demo$dyn, boxProxy.v);
+      const rn = c.get(rec, kName), rtTag = c.get(rec, kTag, kFlag);
+      sv = c.conj(sv, i);
+      const cv = rt.vectorFromArray([i, rn, rtTag]);
+      const la = c.atom(i);
+      c.swap(la, x => x + 1);
+      extra += c.deref(la)
+        + (row.call(null, kLine) === line ? 1 : 0)
+        + (fmeta != null && fmeta.call(null, kLine) === line ? 1 : 0)
+        + (wide.call(null, kTag, null) != null ? 1 : 0)
+        + (cv.call(null, 0) === i ? 1 : 0);
+      const raw = ('Demo:Item/' + line + '.' + i).toLowerCase();
+      const parts = raw.split(splitRx);
+      const norm = raw.replace(repRx, '#');
+      const joined = parts.slice(1).concat([norm]);
+      extra += c.count(norm) + (joined.includes(norm) ? 1 : 0)
+        + String(gen).length + Number('' + i) + (Boolean(roots.demo$key) ? 1 : 0);
+    }
+    const dynMatch = new RegExp('item/' + (line % 5), 'i').exec('demo:item/' + line);
+    const symHash = c.hash(sym('demo', 'h' + line)) + (dynMatch != null ? 1 : 0);
     const summary = rt.mapFromArray([
       kName, gen, kCount, seen, kHash, c.hash(wide), kItems, walkedBody, kFlag, eqCheck, kMeta, fmeta
     ]);
-    const out = c.list(symLet, bindingVec, c.list(symDo, symFn, rt.vector(gen, total, summary, wide)));
+    const out = c.list(roots.demo$let, bindingVec, c.list(symDo, symFn, rt.vector(gen, total + extra + symHash, summary, wide)));
     return fmeta != null ? c.withMeta(out, fmeta) : out;
   };
 }")
 
 (def training-rounds 600)
 (def collect-interval 150)
+(def reader-interval 5)
+(def registry-protocols
+  ["ISeq" "ILookup" "ICounted" "IHash" "IDeref" "IEquiv"
+   "ISeqable" "INext" "IAssociative" "ICollection" "IIndexed" "IMeta" "IWithMeta"])
+(def reader-seed
+  [["demo.r0" ["a" "b" "c"] [["al" "demo.alias"]]]
+   ["demo.r1" ["d" "e" "f"] [["al" "demo.alias"] ["b" "demo.base"]] [["r" "demo.ref" "x"]] ["ex"]]])
+(def reader-reuse [0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1])
 
 (defn training-input [image]
   (let [out (java.io.ByteArrayOutputStream.)
-        ;; The initial evaluation publishes the macro as handle 1. Source
-        ;; tokens have a separate lifetime and can be retired by a DROP.
+        ;; Setup releases handle 1 before the macro takes handle 2.
+        ;; Source tokens have a separate lifetime and can be retired by a DROP.
         next-leaf (atom 0)]
     (letfn [(frame [bytes]
               (.write out (.getBytes (str (alength bytes) "\n") "UTF-8"))
@@ -133,6 +179,11 @@
             (d-map [pairs] ["map" nil nil (vec pairs)])
             (d-set [xs] ["set" nil nil (vec xs)])]
       (frame (fs/read-all-bytes image))
+      (invoke "evaluate" setup-registry)
+      (invoke "release" 1)
+      (invoke "installRegistry")
+      (invoke "syncCatalog" 1 1 registry-protocols)
+      (invoke "registerReaderRows" [0 1] 0 reader-seed)
       (invoke "evaluate" exercise)
       (dotimes [n training-rounds]
         (let [line (inc (mod n 97))
@@ -173,22 +224,29 @@
                                  (d-vec (mapv d-num (range (+ 4 (mod n 29)))))
                                  (d-map [(d-kw "nested") (d-list nil [(d-sym "v1") (d-nil) (d-bool true)])])])
               macro-form (d-list (metadata) [(d-sym "demo.core" "expand") bind-vec opts-map body-form])
-              ;; The input form, environment, three arguments and result each
-              ;; consume one consecutive handle, starting after the macro.
-              form-id (+ 2 (* 6 n))
+              ;; Reserve six consecutive handles for the input, environment,
+              ;; three arguments and result. The macro occupies handle 2.
+              form-id (+ 3 (* 6 n))
               args (vec (range form-id (+ form-id 5)))]
           (invoke "importSnapshot" macro-form true 10000 128)
           (invoke "importEnvironment" env-desc 10000 128)
           (invoke "macroArguments" form-id 10000 128)
-          (invoke "call" 1 args -1 10000 128)
+          (invoke "call" 2 args -1 10000 128)
           (apply invoke "releaseExpansion" (conj args (+ form-id 5)))
+          (when (and (pos? n) (zero? (mod n reader-interval)))
+            (invoke "registerReaderRows" reader-reuse 2 []))
           (when (and (pos? n) (zero? (mod n collect-interval)))
             (invoke "collect"))))
       (java.io.ByteArrayInputStream. (.toByteArray out)))))
 
 (let [[out & compiler] *command-line-args*
-      ;; Startup, evaluation, five commands per round, and explicit collections.
-      expected-oks (+ 2 (* 5 training-rounds) (quot (dec training-rounds) collect-interval))
+      ;; Startup, registry setup, macro evaluation, five commands per round,
+      ;; periodic reader-row refreshes, and explicit collections.
+      reader-refreshes (quot (dec training-rounds) reader-interval)
+      expected-oks (+ 7
+                      (* 5 training-rounds)
+                      reader-refreshes
+                      (quot (dec training-rounds) collect-interval))
       profdata (or (fs/which "llvm-profdata")
                    (when (fs/which "xcrun")
                      (str/trim (run ["xcrun" "--find" "llvm-profdata"] {}))))]
@@ -201,15 +259,18 @@
       (run [runner "--export" (fs/path out "bbp-services.js") image]
            {:extra-env {"LLVM_PROFILE_FILE" (str (fs/path tmp "export.profraw"))}})
       (let [reply (run [runner "--application" 67108864 1048576]
-                       ;; Train the default dispatch paths even if the developer
-                       ;; disabled a tier for a local diagnostic run.
-                       {:extra-env {"LLVM_PROFILE_FILE" (str profile)
+                       ;; The standalone trainer uses the full limit. An inherited
+                       ;; BBP_SESSION_SHARE could make it ask stdin for a grant.
+                       {:env (dissoc (into {} (System/getenv)) "BBP_SESSION_SHARE")
+                        :extra-env {"LLVM_PROFILE_FILE" (str profile)
                                     "BBP_SNAPSHOT_WIRE" "1"
                                     "BBP_JIT" "on" "BBP_JIT_CALLS" "on"
                                     "BBP_JIT_FRAGMENTS" "on"}
                         :in (training-input image)})]
         (assert (and (zero? (count (re-seq #"FAULT " reply)))
                      (= expected-oks (count (re-seq #"OK \d+ \d+\n" reply)))
+                     ;; An OK frame can also carry a declined registration.
+                     (= (inc reader-refreshes) (count (re-seq #"OK 4 \d+\ntrue" reply)))
                      (= training-rounds (count (re-seq #"EXPORT \d+ \d+\n" reply)))
                      (str/ends-with? reply "\nnull"))
                 "Unexpected BBP training result"))
