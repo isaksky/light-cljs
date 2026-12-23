@@ -180,7 +180,6 @@ impl NamespaceJob {
         } else {
             Ok(())
         };
-        let trace_rows = crate::compile_trace::take_worker_rows();
         let mut gensyms = if logs_capture {
             let logged = crate::generated_names::stop_log();
             started_gensyms.map(|()| logged)
@@ -231,7 +230,6 @@ impl NamespaceJob {
             input.name,
             gensyms.unwrap_or_default(),
             namespaces,
-            trace_rows,
         );
         let (root, drained) = outcome?;
         let changed_globals = self

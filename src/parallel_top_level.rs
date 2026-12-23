@@ -546,27 +546,34 @@ impl ParallelTopLevel {
                     // `defers_source_units() == true` just like the coordinator.
                     worker_host.tables.bootstrap_seed = false;
 
-                    let outcome_res =
-                        prepare_source(&mut worker_host, &file_clone).and_then(|resolution| {
-                            let input = NamespaceInput {
-                                name: &file_clone.name,
-                                source: &file_clone.source,
-                                syntax: &file_clone.syntax,
-                                aliases: &file_clone.aliases,
-                                requires: &file_clone.requires,
-                            };
-                            let captured_resolution = resolution.clone();
-                            job.analyze_overlay(
-                                &input,
-                                file_clone.compile_half_input(),
-                                resolution,
-                                is_entry,
-                                &mut worker_host,
-                                options,
-                                recording_cfg,
-                            )
-                            .map(|publication| (publication, captured_resolution))
-                        });
+                    let prepared = {
+                        let _trace = crate::compile_trace::enter(
+                            crate::compile_trace::Stage::PrepareSource,
+                            j,
+                            None,
+                        );
+                        prepare_source(&mut worker_host, &file_clone)
+                    };
+                    let outcome_res = prepared.and_then(|resolution| {
+                        let input = NamespaceInput {
+                            name: &file_clone.name,
+                            source: &file_clone.source,
+                            syntax: &file_clone.syntax,
+                            aliases: &file_clone.aliases,
+                            requires: &file_clone.requires,
+                        };
+                        let captured_resolution = resolution.clone();
+                        job.analyze_overlay(
+                            &input,
+                            file_clone.compile_half_input(),
+                            resolution,
+                            is_entry,
+                            &mut worker_host,
+                            options,
+                            recording_cfg,
+                        )
+                        .map(|publication| (publication, captured_resolution))
+                    });
 
                     let entered_engine = worker_host.engine.entered_engine.get();
                     let reflected_namespaces =
@@ -574,7 +581,7 @@ impl ParallelTopLevel {
                     let data_readers_after = worker_host.data_reader_count();
                     let clear_ok = ns_session.clear_engine_overlay().is_ok();
                     drop(_view_guard);
-                    let overlay = ns_session.take_namespace_overlay();
+                    let overlay = ns_session.take_namespace_overlay(j);
                     let retire = overlay.touched_local_in_engine || !clear_ok;
 
                     let outcome = if overlay.reflected_in_engine {

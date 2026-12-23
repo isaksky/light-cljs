@@ -176,7 +176,6 @@ impl UnitCharges {
         name: &str,
         gensyms: Vec<Vec<u16>>,
         namespaces: Vec<crate::namespace_artifact::RegistryEntry>,
-        trace: Option<Box<crate::compile_trace::WorkerRows>>,
     ) -> Self {
         Self {
             events: recorded.events,
@@ -189,7 +188,8 @@ impl UnitCharges {
             gensyms,
             namespaces,
             emitted: recorded.emitted,
-            trace,
+            // Namespace rows travel with the overlay until IDs are assigned.
+            trace: None,
         }
     }
     pub(crate) fn absent_namespaces(&self) -> impl Iterator<Item = &str> + '_ {
@@ -2335,6 +2335,7 @@ struct NamespaceOverlay {
 /// Output extracted from a completed worker [`NamespaceOverlay`] for canonical
 /// publication into the coordinator's [`SharedCatalog`].
 pub(crate) struct NamespaceOverlayOutput {
+    trace: Option<Box<crate::compile_trace::NamespaceRows>>,
     units: Vec<LocalUnit>,
     registrations: Vec<Registration>,
     captured_macros: Vec<CapturedMacro>,
@@ -3526,13 +3527,14 @@ impl CompilationSession {
         }
     }
     /// Extract the completed overlay for canonical publication on the coordinator.
-    pub(crate) fn take_namespace_overlay(&self) -> NamespaceOverlayOutput {
+    pub(crate) fn take_namespace_overlay(&self, source_index: usize) -> NamespaceOverlayOutput {
         let overlay = self
             .local_overlay
             .borrow_mut()
             .take()
             .expect("namespace overlay session");
         NamespaceOverlayOutput {
+            trace: crate::compile_trace::take_namespace_rows(source_index),
             units: overlay.units,
             registrations: overlay.registrations,
             captured_macros: overlay.captured_macros,
@@ -3784,7 +3786,7 @@ impl CompilationSession {
         worker_frame: &EngineBinding,
     ) -> Result<(Arc<Program>, Vec<AnalysisWarning>), String> {
         let local_idx = id - LOCAL_UNIT_BASE;
-        let inputs = {
+        let (inputs, depth) = {
             let shared_depth = self.shared.lock().threads[self.thread].stack.len();
             let mut overlay_ref = self.local_overlay.borrow_mut();
             let overlay = overlay_ref.as_mut().expect("namespace overlay");
@@ -3821,7 +3823,7 @@ impl CompilationSession {
                     }
                     unit.state = AnalysisState::Analyzing(self.thread);
                     unit.analyses += 1;
-                    inputs
+                    (inputs, depth)
                 }
             }
         };
@@ -3841,6 +3843,17 @@ impl CompilationSession {
         }
         let mut host =
             MacroHost::from_parts(environment, worker_frame.frame()).macro_analysis_frame();
+        let _traced = crate::compile_trace::enter_unit(
+            || crate::compile_trace::UnitInfo {
+                id,
+                source: snapshot.source_index as u32,
+                // Publication supplies the name at the canonical unit ID.
+                name: String::new(),
+                span: form.span(),
+                depth,
+            },
+            &host,
+        );
         if host.engine.bootstrap.is_none() {
             host.engine.bootstrap = self.bootstrap();
         }
@@ -3920,6 +3933,7 @@ impl CompilationSession {
         let register = |tables: &crate::reader_registration::ReaderTables| {
             crate::reader_registration::register(active, tables).map_err(|e| e.to_string())
         };
+        crate::compile_trace::executed(id, prepared.is_some());
         crate::reader_registration::in_callback(active, || {
             if let Some(prepared) = prepared {
                 self.local_overlay.borrow_mut().as_mut().unwrap().units[local_idx].emitted = true;
@@ -3954,7 +3968,7 @@ impl CompilationSession {
                 id
             }
         };
-        let (base, pooled_pairs, needs_sync, unit_count) = {
+        let (base, pooled_pairs, needs_sync, resolved_names) = {
             let mut c = self.shared.lock();
             let c = &mut *c;
             let base = c.units.len();
@@ -4058,8 +4072,13 @@ impl CompilationSession {
                     }
                 }
             }
-            (base, pooled_pairs, needs_sync, unit_count)
+            (base, pooled_pairs, needs_sync, resolved_names)
         };
+        let unit_count = resolved_names.len();
+        if let Some(trace) = output.trace {
+            trace.publish(base, &resolved_names);
+        }
+        drop(resolved_names);
         if unit_count > 0 {
             let mut bindings = self.unit_bindings.borrow_mut();
             if bindings.len() < base + unit_count {
@@ -5370,7 +5389,7 @@ impl CompilationSession {
 
     pub(crate) fn charge_namespace(
         &self,
-        mut charges: UnitCharges,
+        charges: UnitCharges,
         host: &MacroHost,
     ) -> Result<(), crate::AnalysisError> {
         let binding = &host.engine;
@@ -5383,9 +5402,6 @@ impl CompilationSession {
             self.start_main_engine(binding)
                 .map(|b| b.map(|b| b.evaluator.control()))
         };
-        if let Some(rows) = charges.trace.take() {
-            crate::compile_trace::replay(*rows, 0);
-        }
         let before = (
             binding.expansions.get() + binding.exempt_expansions.get(),
             binding.generated_nodes.get() + binding.exempt_nodes.get(),
@@ -5791,9 +5807,6 @@ fn analyze_unit(
         }
         Claim::Analyze(inputs, depth, name, macro_free) => (inputs, depth, name, macro_free),
     };
-    let deferred_rows = pooled_help
-        .then(|| crate::compile_trace::defer_unit_rows(depth + HELP_DEPTH.get()))
-        .flatten();
     // Its atom effects keep its `--jobs 1` place (light-cljs-480); declared
     // before the guard, so it ends after the unit settles.
     // From here on, however the analysis ends, even by unwinding, the unit
@@ -5842,6 +5855,12 @@ fn analyze_unit(
     // it when a worker started it before the demand (light-cljs-442).
     let nested = crate::macro_host::MacroFreeUnit::active();
     let own = nested && (held || (on_worker && shared.dispatched(id)));
+    // An earlier dispatched unit has its own drain point even if the
+    // speculative namespace that first demanded it is discarded.
+    let deferred_rows = (pooled_help
+        || (own && on_worker && crate::compile_trace::in_worker_namespace()))
+    .then(|| crate::compile_trace::defer_unit_rows(depth + HELP_DEPTH.get()))
+    .flatten();
     let records = own || (!nested && (macro_free || on_worker || held));
     if records || (nested && !on_worker) {
         // Counted where the unit is charged ([`UnitCharges`]), from what
