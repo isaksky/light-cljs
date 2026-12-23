@@ -20,7 +20,7 @@ extern fn peak_memory() -> i64 = "goose_measure_peak_rss";
 extern fn resident_memory() -> i64 = "goose_measure_resident";
 extern fn observe(bytes: const u8&, count: i64) -> i64 = "goose_measure_observe";
 fn consume<T>(values: const T[:]) -> i64 { let bytes = bytes_of(values); return if bytes.len == 0 { 0 } else { observe(bytes[0], bytes.len) }; }
-fn consume(s: const snapshot::Snapshot&) -> i64 { return s.header.work + consume(s.code_bytes) + consume(s.functions) + consume(s.code_constants) + consume(s.children) + consume(s.ops) + consume(s.code_units) + consume(s.nodes) + consume(s.values) + consume(s.properties) + consume(s.units) + consume(s.constants) + consume(s.bytes) + consume(s.sources) + consume(s.bindings) + consume(s.code_strings) + consume(s.strings) + consume(s.latin1) + consume(s.shapes) + consume(s.accessors) + consume(s.keys); }
+fn consume(s: const snapshot::Snapshot&) -> i64 { return s.header.work + consume(s.code_bytes) + consume(s.functions) + consume(s.code_constants) + consume(s.children) + consume(s.ops) + consume(s.code_units) + consume(s.nodes) + consume(s.extras) + consume(s.values) + consume(s.properties) + consume(s.units) + consume(s.constants) + consume(s.bytes) + consume(s.sources) + consume(s.bindings) + consume(s.code_strings) + consume(s.strings) + consume(s.latin1) + consume(s.shapes) + consume(s.accessors) + consume(s.keys); }
 
 // GCS2 (light-cljs-784, light-cljs-795; docs/javascript-coverage.md,
 // decision 3): one input thread, the coordinator, up to `limit + retention` reapers
@@ -500,7 +500,7 @@ fn digest<T>(s: const T&) -> u64 {
     var h: u64 = 14695981039346656037;
     h = mix(h, bytes_of(s.code_bytes)); h = mix(h, bytes_of(s.functions)); h = mix(h, bytes_of(s.code_constants)); h = mix(h, bytes_of(s.children)); h = mix(h, bytes_of(s.ops)); h = mix(h, bytes_of(s.code_units)); h = mix(h, bytes_of(s.code_strings));
     h = mix(h, bytes_of(s.sites)); h = mix(h, bytes_of(s.site_sources)); h = mix(h, s.site_records); h = mix(h, bytes_of(s.patterns)); h = mix(h, bytes_of(s.pattern_ops));
-    h = mix(h, bytes_of(s.nodes)); h = mix(h, bytes_of(s.values)); h = mix(h, bytes_of(s.properties)); h = mix(h, bytes_of(s.units)); h = mix(h, bytes_of(s.strings)); h = mix(h, bytes_of(s.constants)); h = mix(h, bytes_of(s.bytes)); h = mix(h, bytes_of(s.sources)); h = mix(h, bytes_of(s.latin1)); h = mix(h, bytes_of(s.shapes)); h = mix(h, bytes_of(s.accessors)); h = mix(h, bytes_of(s.keys));
+    h = mix(h, bytes_of(s.nodes)); h = mix(h, bytes_of(s.extras)); h = mix(h, bytes_of(s.values)); h = mix(h, bytes_of(s.properties)); h = mix(h, bytes_of(s.units)); h = mix(h, bytes_of(s.strings)); h = mix(h, bytes_of(s.constants)); h = mix(h, bytes_of(s.bytes)); h = mix(h, bytes_of(s.sources)); h = mix(h, bytes_of(s.latin1)); h = mix(h, bytes_of(s.shapes)); h = mix(h, bytes_of(s.accessors)); h = mix(h, bytes_of(s.keys));
     return h;
 }
 // The execution slots can all be waiting for a helper at once. Lease a

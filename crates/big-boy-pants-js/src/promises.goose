@@ -97,7 +97,7 @@ fn construct_promise(job: Job&, executor: Value, base: i64, proto: Value) {
     if !is_callable(job.heap, executor) { type_error(job, "Promise resolver is not a function"); return; }
     let p = new_promise(job.heap);
     if job.heap.fault != Fault.None { return; }
-    if proto.is_object() { node_mut(job.heap, p.id()).parent_link = compact_link(proto); }
+    if proto.is_object() { set_parent(job.heap, p.id(), compact_link(proto)); }
     promise_executor(job, executor, js_undefined(), p, base);
 }
 

@@ -294,7 +294,7 @@ fn dynamic_function_step(job: Job&, frame: Frame) {
         let p = job.operands.pop();
         if !valid(heap, p) { return; }
         if job.operands.len != base + n || !frame.output.is_object() { heap.fault = Fault.InvalidState; return; }
-        if p.is_object() { node_mut(heap, frame.output.id()).parent_link = compact_link(p); }
+        if p.is_object() { set_parent(heap, frame.output.id(), compact_link(p)); }
         finish_native(job, frame, frame.output);
         return;
     }
@@ -335,7 +335,7 @@ fn dynamic_function_step(job: Job&, frame: Frame) {
         let proto, getter = closure_prototype(job, frame.receiver);
         if heap.fault != Fault.None { return; }
         if getter.is_object() { job.frames[at].output = f; job.frames[at].pc = 1; call_accessor(job, getter, frame.receiver, []); return; }
-        if proto.is_object() { node_mut(heap, f.id()).parent_link = compact_link(proto); }
+        if proto.is_object() { set_parent(heap, f.id(), compact_link(proto)); }
     }
     finish_native(job, frame, f);
 }

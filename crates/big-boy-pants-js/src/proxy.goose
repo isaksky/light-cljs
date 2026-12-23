@@ -280,7 +280,7 @@ fn extensible(heap: Heap&, target: Value) -> bool { return target.is_object() &&
 fn construct_proxy(job: Job&, args: const Value[:]) -> Value {
     let target = arg(args, 0); let handler = arg(args, 1);
     if !target.is_object() || !handler.is_object() { return type_error(job, "Proxy: target and handler must be objects"); }
-    return allocate(job.heap, Node { kind: node_kind::Proxy, parent_link: NodeLink.Null, value: target, namespace_value: handler });
+    return allocate(job.heap, Node { kind: node_kind::Proxy, value: target, namespace_value: handler }.with_parent(NodeLink.Null));
 }
 
 // ---- Descriptors
@@ -288,7 +288,9 @@ fn construct_proxy(job: Job&, args: const Value[:]) -> Value {
 fn new_descriptor(heap: Heap&) -> Value {
     let at = add_properties(heap, FIELD_NAMES.len);
     if at < 0 { return js_undefined(); }
-    return allocate(heap, Node { kind: node_kind::KeyList, shape_or_capacity: FIELD_NAMES.len as u32, keys: at as u32 });
+    let v = allocate(heap, Node { kind: node_kind::KeyList, keys: at as u32 });
+    if v.is_object() { set_capacity(heap, v.id(), FIELD_NAMES.len); }
+    return v;
 }
 // Field f of descriptor d, and whether d has it.
 fn field_of(heap: Heap&, d: Value, f: i64) -> Value, bool {
@@ -306,9 +308,9 @@ fn set_field(heap: Heap&, d: Value, f: i64, v: Value) -> bool {
     if heap.fault != Fault.None { return false; }
     let o: i64 = d.id(); let keys: i64 = node(heap, o).keys; let count: i64 = node(heap, o).key_count();
     for i in count { if key_word(property_row(heap, keys + i).key) == key_word(k) { property_mut(heap, keys + i).value = v; return true; } }
-    if count >= node(heap, o).key_capacity() { heap.fault = Fault.InvalidState; return false; }
+    if count >= node(heap, o).key_capacity(heap.extras) { heap.fault = Fault.InvalidState; return false; }
     set_property_row(heap, keys + count, Property { key: k, value: v });
-    node_mut(heap, o).sizes = (count + 1) as u32;
+    node_mut(heap, o).shape_or_count = (count + 1) as u32;
     return true;
 }
 // A non-proxy target's own property k as a complete descriptor

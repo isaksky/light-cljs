@@ -107,7 +107,7 @@ fn pattern_failure(job: Job&, p: program::Pattern) {
 fn new_regexp(job: Job&, program: i64, source: Value, proto: Value) -> Value {
     let heap .= job.heap;
     let t .= node(heap, regexp_template_row());
-    return allocate(heap, Node { kind: node_kind::RegExp, parent_link: compact_link(proto), shape_or_capacity: t.shape_id(), function: program as u32, sizes: 1, value: source, namespace_value: number(0) });
+    return allocate(heap, Node { kind: node_kind::RegExp, small: 1, shape_or_count: t.shape_id(), function: program as u32, value: source, namespace_value: number(0) }.with_parent(compact_link(proto)));
 }
 // RegExpLiteral (light-cljs-932) at instruction row `at`, whose constant
 // `encoded` is the literal's flags, NUL and pattern: a new RegExp of the
@@ -170,7 +170,7 @@ fn escape_units(heap: Heap&, pattern: Value, out: u16[>..]&) -> bool {
 // program's: its own properties and prototype are still its template's,
 // so those reads reach %RegExp.prototype%'s getters, which no job changes
 // (decision 3). A shareable regex value's always are.
-fn intrinsic_reads(heap: const Heap&, o: Value) -> bool { return is_regexp_object(heap, o) && template_layout(heap, o) && same_bits(node(heap, o.id()).proto(), object(regexp_prototype_row())); }
+fn intrinsic_reads(heap: const Heap&, o: Value) -> bool { return is_regexp_object(heap, o) && template_layout(heap, o) && same_bits(node(heap, o.id()).proto(heap.extras), object(regexp_prototype_row())); }
 // RegExp.prototype.toString of `o` without running JavaScript (the str
 // leaf, printer.goose emit_object_string; light-cljs-935): a RegExp whose
 // own properties and prototype are still its template's reads
@@ -708,7 +708,7 @@ fn match_array(job: Job&, s: Value, p: program::Pattern, caps: const i64[:]) -> 
     var group_object = js_undefined(); var pair_groups = js_undefined();
     let has_names = keys.len > 0;
     if has_names {
-        group_object = allocate(heap, Node { kind: node_kind::Object, parent_link: NodeLink.Null });
+        group_object = allocate(heap, Node { kind: node_kind::Object }.with_parent(NodeLink.Null));
         if heap.fault != Fault.None { return js_undefined(); }
         for k, j in keys { if !add_own(heap, group_object.id(), k, named[j], attrs_data()) { return js_undefined(); } }
     }
@@ -717,7 +717,7 @@ fn match_array(job: Job&, s: Value, p: program::Pattern, caps: const i64[:]) -> 
         let pa = new_array(heap, pairs);
         if heap.fault != Fault.None { return js_undefined(); }
         if has_names {
-            pair_groups = allocate(heap, Node { kind: node_kind::Object, parent_link: NodeLink.Null });
+            pair_groups = allocate(heap, Node { kind: node_kind::Object }.with_parent(NodeLink.Null));
             if heap.fault != Fault.None { return js_undefined(); }
             for k, j in keys { if !add_own(heap, pair_groups.id(), k, named_pairs[j], attrs_data()) { return js_undefined(); } }
         }
@@ -791,7 +791,7 @@ fn define_shared_regexp(job: Job&, k: Value, d: PropertyDescriptor) -> bool {
 // `source`.
 fn new_shared_regexp(heap: Heap&, program: i64, source: Value) -> Value {
     let t .= node(heap, regexp_template_row());
-    return allocate(heap, Node { kind: node_kind::RegExp, flags: node_flag::Immutable | node_flag::NonExtensible, parent_link: object_link(regexp_prototype_row()), shape_or_capacity: t.shape_id(), function: program as u32, sizes: 1, value: source, namespace_value: number(0) });
+    return allocate(heap, Node { kind: node_kind::RegExp, flags: node_flag::Immutable | node_flag::NonExtensible, small: 1, shape_or_count: t.shape_id(), function: program as u32, value: source, namespace_value: number(0) }.with_parent(object_link(regexp_prototype_row())));
 }
 // Whether program p matches statefully (`g` or `y`), as no shareable regex
 // value does.

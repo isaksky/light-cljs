@@ -95,6 +95,16 @@ thread_fn malformed_parent() {
 }
 // The fixture's key list row (node_kind::KeyList).
 fn list_row(s: const snapshot::Snapshot&) -> i64 { for n, i in s.nodes { if n.kind == node_kind::KeyList { assert(n.key_count() > 0); return i; } } abort("no key list"); return -1; }
+fn corrupt_links(s: snapshot::Snapshot&, id: i64, p: source::NodeLink, m: source::NodeLink, cap: u32) {
+    var extras: source::NodeExtra[>..] = []; extras.append(s.extras);
+    source::write_links(s.nodes[id], extras, id, p, m, cap);
+    // The fixture is frozen. A conflict requiring promotion is itself
+    // a malformed index into its original extension table.
+    for i in s.extras.len { s.extras[i] = extras[i]; }
+}
+fn corrupt_meta(s: snapshot::Snapshot&, id: i64, meta: source::NodeLink) {
+    let n .= s.nodes[id]; corrupt_links(s, id, n.parent_link(s.extras), meta, n.key_capacity(s.extras));
+}
 thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
     defer { heap_program::finish(); }
     {
@@ -103,14 +113,15 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
             0 => { bad.header.version = 1; }, 1 => { bad.header.allocator = 0; }, 2 => { bad.header.ends[6] -= 1; },
             3 => { bad.header.base = 0; }, 4 => { bad.bindings[0].generation = 0; }, 5 => { bad.bindings[1].id = bad.bindings[0].id; },
             6 => { bad.values[0] = source::object(bad.nodes.len); }, 7 => { bad.nodes[bad.bindings[4].value.id()].function = bad.functions.len as u32; },
-            8 => { bad.nodes[bad.header.global.id()].sizes = bad.nodes[bad.header.global.id()].key_capacity() + source::inline_slots() as u32 + 1; }, 9 => { let g = bad.header.global.id(); assert(source::overflow(bad.nodes[g]) > 0); bad.values[bad.nodes[g].keys] = source::object(bad.nodes.len); },
+            8 => { let g = bad.header.global.id(); let invalid = bad.nodes[g].key_capacity(bad.extras) + source::inline_slots() as u32 + 1;
+                if bad.nodes[g].record_sizes() { bad.nodes[g].shape_or_count = invalid; } else { bad.nodes[g].small = invalid as u8; } }, 9 => { let g = bad.header.global.id(); assert(source::overflow(bad.nodes[g]) > 0); bad.values[bad.nodes[g].keys] = source::object(bad.nodes.len); },
             10 => { bad.nodes[bad.bindings[7].value.id()].count = 9999999; }, 11 => { bad.sources[0].count = 9999999; },
             12 => { bad.header.work = bad.header.limits.work + 1; }, 13 => { bad.children[0] = bad.functions.len as u32; },
             14 => { bad.ops[0].depth = 1; }, 15 => { bad.nodes[0].kind = node_kind::Error; }, 16 => { bad.header.ends[13] += 1; },
             17 => { bad.header.base = 2147483648; },
             18 => { bad.code_bytes[0] = 255; }, 19 => { bad.nodes[bad.bindings[7].value.id()].set_site_row(bad.locations.len as u32); },
             20 => { bad.ops[0].arg = 4294967295; }, 21 => { bad.values[0] = source::symbol_value(99); }, 22 => { bad.header.checkpoint = 0; },
-            23 => { bad.header.limits.nodes = -1; }, 24 => { bad.nodes[0].meta_link = source::compact_link(bad.bindings[5].value); }, 25 => { bad.nodes[bad.header.global.id()].keys = 4294967295; },
+            23 => { bad.header.limits.nodes = -1; }, 24 => { corrupt_meta(bad, 0, source::compact_link(bad.bindings[5].value)); }, 25 => { bad.nodes[bad.header.global.id()].keys = 4294967295; },
             26 => { bad.header.call_method = source::object(bad.nodes.len); }, 27 => { bad.header.call_method = bad.header.global; },
             // Key runs are exclusive over their whole capacity: another node
             // claiming a shape-mode object's run, even only its spare rows, is
@@ -120,13 +131,13 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
             // shape-mode object's with an overflow run.
             28 => {
                 var t: i64 = bad.header.global.id();
-                if bad.nodes[t].initialized() || bad.nodes[t].key_capacity() == 0 { t = -1; for n, i in bad.nodes { if t < 0 && i > 1 && n.kind == node_kind::Object && !n.initialized() && n.key_capacity() > 0 { t = i; } } }
+                if bad.nodes[t].initialized() || bad.nodes[t].key_capacity(bad.extras) == 0 { t = -1; for n, i in bad.nodes { if t < 0 && i > 1 && n.kind == node_kind::Object && !n.initialized() && n.key_capacity(bad.extras) > 0 { t = i; } } }
                 assert(t >= 0); let o = if t == 1 { 0 } else { 1 };
                 assert(bad.nodes[o].kind == node_kind::Object && !bad.nodes[o].initialized() || o == bad.header.global.id());
-                bad.nodes[o].keys = bad.nodes[t].keys; bad.nodes[o].sizes = source::shape_sizes(bad.nodes[o].key_count(), bad.nodes[t].key_capacity());
+                bad.nodes[o].keys = bad.nodes[t].keys; let cap = bad.nodes[t].key_capacity(bad.extras); let n .= bad.nodes[o]; corrupt_links(bad, o, n.parent_link(bad.extras), source::compact_link(n.metadata(bad.extras)), cap);
             },
             // A shape-mode object has its shape's key count (light-cljs-787).
-            29 => { let g = bad.header.global.id(); assert(source::overflow(bad.nodes[g]) > 0); bad.nodes[g].sizes -= 1; },
+            29 => { let g = bad.header.global.id(); assert(source::overflow(bad.nodes[g]) > 0); if bad.nodes[g].record_sizes() { bad.nodes[g].shape_or_count -= 1; } else { bad.nodes[g].small -= 1; } },
             // Strings keep a canonical encoding (light-cljs-800): a wide run
             // whose units all fit Latin-1, or a Latin-1 run past its table, is refused.
             30 => { var at: i64 = -1; for r, i in bad.strings { if r.wide && r.len > 0 { at = i; } } assert(at >= 0); let r = bad.strings[at]; for i in r.start..(r.start + r.len) { bad.units[i] = 97; } },
@@ -137,13 +148,13 @@ thread_fn malformed_target(original: snapshot::Snapshot, mode: i64) {
             // its hash's probe sequence; prototype chains end (light-cljs-787).
             33 => { assert(bad.shapes.len > 2); bad.shapes[1].parent = 2; },
             34 => { var at: i64 = -1; for e, i in bad.keys { if e.row != source::no_row() { at = i; } } assert(at >= 0); bad.keys[at].hash += 1; },
-            35 => { let g = bad.header.global.id(); bad.nodes[g].parent_link = source::compact_link(bad.header.global); },
+            35 => { let g = bad.header.global.id(); let n .= bad.nodes[g]; corrupt_links(bad, g, source::compact_link(bad.header.global), source::compact_link(n.metadata(bad.extras)), n.key_capacity(bad.extras)); },
             // A shaped object's overflow run past the values table.
-            37 => { let g = bad.header.global.id(); assert(bad.nodes[g].key_capacity() > 0); bad.nodes[g].keys = bad.values.len as u32; },
+            37 => { let g = bad.header.global.id(); assert(bad.nodes[g].key_capacity(bad.extras) > 0); bad.nodes[g].keys = bad.values.len as u32; },
             36 => { var at: i64 = -1; for r, i in bad.strings { if !r.key && r.len > 0 { at = i; } } assert(at >= 0); bad.strings[at].key = true; },
             // An ordinary object's element run (light-cljs-804) is exclusive
             // and holds holes only inside it; it has no length.
-            38 => { let o = bad.bindings[6].value.id(); let g = bad.header.global.id(); assert(bad.nodes[o].count > 0 && bad.nodes[g].key_capacity() > 0); bad.nodes[o].start = bad.nodes[g].keys; },
+            38 => { let o = bad.bindings[6].value.id(); let g = bad.header.global.id(); assert(bad.nodes[o].count > 0 && bad.nodes[g].key_capacity(bad.extras) > 0); bad.nodes[o].start = bad.nodes[g].keys; },
             39 => { let o = bad.bindings[6].value.id(); assert(bad.nodes[o].count > 0); bad.nodes[o].count -= 1; },
             40 => { let o = bad.bindings[6].value.id(); source::store_extra(bad.nodes[o], 2, source::object(bad.nodes.len)); },
             // A key list's position lies in its records; it walks an object
@@ -406,7 +417,7 @@ thread_fn truncated_worker(base: snapshot::Snapshot, derived: snapshot::Snapshot
         let installed = if n == 20 { snapshot::extend(rebuilt, base, rows, code, heap, bindings, job_identity, c) } else { snapshot::extend(derived, base, rows, code, heap, bindings, job_identity, c) };
         assert(installed);
         assert(snapshot::pristine(derived, job_identity, code, heap, bindings) && heap.image.nodes == derived.nodes.len);
-        assert(c.copied_bytes == snapshot::payload_bytes(derived) - snapshot::payload_bytes(base));
+        assert(c.copied_bytes == snapshot::payload_bytes(derived) - snapshot::payload_bytes(base) + bytes_of(base.extras).len);
         // A destination not at the image refuses another install.
         var twice = snapshot::Control {}; assert(!snapshot::extend(derived, base, rows, code, heap, bindings, source::reserve_identity(), twice) && twice.error == snapshot::Error.Destination);
         // A job's garbage and a compiler service's write into an image row.
@@ -498,9 +509,9 @@ fn wrappers_roundtrip() {
 thread_fn wrappers_parent() {
     defer { heap_program::finish(); }
     var code = source::Code {}; var heap = source::Heap { code: code }; var bindings: snapshot::Binding[>..] = []; snapshot_test::prepare(code, heap, bindings);
-    let n = source::allocate(heap, source::Node { kind: node_kind::Wrapper, parent_link: source::object_link(source::wrapper_prototype_row(0)), value: source::number(-0.0) });
-    let b = source::allocate(heap, source::Node { kind: node_kind::Wrapper, parent_link: source::object_link(source::wrapper_prototype_row(2)), value: source::boolean(true) });
-    let s = source::allocate(heap, source::Node { kind: node_kind::Wrapper, parent_link: source::object_link(source::wrapper_prototype_row(1)), value: source::string(heap, [0xD83D, 0xDE00, 'z']) });
+    let n = source::allocate(heap, source::Node { kind: node_kind::Wrapper, value: source::number(-0.0) }.with_parent(source::object_link(source::wrapper_prototype_row(0))));
+    let b = source::allocate(heap, source::Node { kind: node_kind::Wrapper, value: source::boolean(true) }.with_parent(source::object_link(source::wrapper_prototype_row(2))));
+    let s = source::allocate(heap, source::Node { kind: node_kind::Wrapper, value: source::string(heap, [0xD83D, 0xDE00, 'z']) }.with_parent(source::object_link(source::wrapper_prototype_row(1))));
     assert(source::put(heap, n, source::text(heap, "x"), source::number(1)) && source::put(heap, s, source::text(heap, "7"), n));
     assert(source::put(heap, b, source::text(heap, "a"), source::number(2)) && source::put(heap, b, source::text(heap, "b"), s) && source::delete_property(heap, b, source::key_named(heap, "a")) && source::node(heap, b.id()).initialized());
     for v, i in [n, b, s, s] { bindings.push(snapshot::Binding { id: 20 + i, generation: 1, value: v }); }
@@ -537,7 +548,7 @@ fn bound_roundtrip() {
 }
 fn make_bound(heap: source::Heap&, target: source::Value, this_value: source::Value, args: const source::Value[:], name: const u8[:], length: f64) -> source::Value {
     let at = source::add_values(heap, args); assert(at >= 0);
-    let f = source::allocate(heap, source::Node { kind: node_kind::BoundFunction, parent_link: source::node(heap, target.id()).parent_link, start: at as u32, count: args.len as u32, value: target, namespace_value: this_value });
+    let f = source::allocate(heap, source::Node { kind: node_kind::BoundFunction, start: at as u32, count: args.len as u32, value: target, namespace_value: this_value }.with_parent(source::node(heap, target.id()).parent_link(heap.extras)));
     assert(source::add_own(heap, f.id(), source::key_named(heap, "length"), source::number(length), source::attr_configurable()));
     assert(source::add_own(heap, f.id(), source::key_named(heap, "name"), source::text(heap, name), source::attr_configurable()));
     return f;
@@ -613,17 +624,17 @@ thread_fn prototype_boundaries() {
     var code = source::Code {}; var heap = source::Heap { code: code }; var bindings: snapshot::Binding[>..] = []; snapshot_test::prepare(code, heap, bindings);
     var job = source::Job { heap: heap };
     let o = source::allocate(heap, source::Node { kind: node_kind::Object }); let p = source::allocate(heap, source::Node { kind: node_kind::Object });
-    let before = source::plain_rows(heap.nodes[o.id()..(o.id() + 1)]);
+    let before = source::plain_nodes(heap.nodes[o.id()..(o.id() + 1)], heap.extras);
     let setter = source::object(source::realm_function_row(source::Builtin.ObjectPrototypeProtoSetter));
     for limit in 3 {
         job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear();
         if limit == 0 { job.protected_nodes = heap.nodes.len; } else if limit == 1 { job.owned_nodes = heap.nodes.len; } else { job.foreign.push(o.id()); job.foreign.push(o.id() + 1); }
         heap.fault = source::Fault.None;
         source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [o, p]);
-        assert(heap.fault == source::Fault.NativeBoundary && source::plain_rows(heap.nodes[o.id()..(o.id() + 1)]) == before);
+        assert(heap.fault == source::Fault.NativeBoundary && source::plain_nodes(heap.nodes[o.id()..(o.id() + 1)], heap.extras) == before);
         heap.fault = source::Fault.None;
         source::prototype_builtin(job, source::Builtin.ObjectPrototypeProtoSetter, o, [p]);
-        assert(heap.fault == source::Fault.NativeBoundary && source::plain_rows(heap.nodes[o.id()..(o.id() + 1)]) == before);
+        assert(heap.fault == source::Fault.NativeBoundary && source::plain_nodes(heap.nodes[o.id()..(o.id() + 1)], heap.extras) == before);
         // The prototype it has already: nothing would change, so nothing faults.
         heap.fault = source::Fault.None;
         let proto = source::object(source::object_prototype_row());
@@ -631,25 +642,25 @@ thread_fn prototype_boundaries() {
     }
     job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear();
     // A realm row keeps its prototype even where the job may write it.
-    let ap = source::array_prototype_row(); let realm_before = source::plain_rows(heap.nodes[ap..(ap + 1)]);
+    let ap = source::array_prototype_row(); let realm_before = source::plain_nodes(heap.nodes[ap..(ap + 1)], heap.extras);
     heap.fault = source::Fault.None;
     source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::js_undefined(), [source::object(ap), p]);
-    assert(heap.fault == source::Fault.NativeBoundary && source::plain_rows(heap.nodes[ap..(ap + 1)]) == realm_before);
+    assert(heap.fault == source::Fault.NativeBoundary && source::plain_nodes(heap.nodes[ap..(ap + 1)], heap.extras) == realm_before);
     // %Object.prototype% is immutable even where its row may be written.
     heap.fault = source::Fault.None;
     assert(source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::js_undefined(), [source::object(source::object_prototype_row()), p]) == source::boolean(false) && heap.fault == source::Fault.None);
     source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [source::object(source::object_prototype_row()), p]);
-    assert(heap.fault == source::Fault.TypeError && source::node(heap, source::object_prototype_row()).proto().is_null());
+    assert(heap.fault == source::Fault.TypeError && source::node(heap, source::object_prototype_row()).proto(heap.extras).is_null());
     // Another prototype is a link; the realm's again is Empty; a cycle is refused.
     heap.fault = source::Fault.None;
-    assert(source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::js_undefined(), [o, p]) == source::boolean(true) && source::node(heap, o.id()).proto() == p);
+    assert(source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::js_undefined(), [o, p]) == source::boolean(true) && source::node(heap, o.id()).proto(heap.extras) == p);
     assert(source::prototype_builtin(job, source::Builtin.ReflectSetPrototypeOf, source::js_undefined(), [p, o]) == source::boolean(false) && heap.fault == source::Fault.None);
-    assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [o, source::object(source::object_prototype_row())]) == o && source::node(heap, o.id()).proto().is_hole());
+    assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [o, source::object(source::object_prototype_row())]) == o && source::node(heap, o.id()).implicit_parent());
     let a = source::allocate(heap, source::Node { kind: node_kind::Array });
     assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [a, p]) == a && source::node(heap, a.id()).kind == node_kind::Array && !source::dense(job, a));
-    assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [a, source::object(source::array_prototype_row())]) == a && source::node(heap, a.id()).proto().is_hole() && source::dense(job, a));
+    assert(source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [a, source::object(source::array_prototype_row())]) == a && source::node(heap, a.id()).implicit_parent() && source::dense(job, a));
     // A proxy and a form fail by name, uncatchable.
-    let x = source::allocate(heap, source::Node { kind: node_kind::Proxy, parent_link: source::NodeLink.Null, value: o, namespace_value: p });
+    let x = source::allocate(heap, source::Node { kind: node_kind::Proxy, value: o, namespace_value: p }.with_parent(source::NodeLink.Null));
     heap.fault = source::Fault.None; heap.proxy_method = -1;
     source::prototype_builtin(job, source::Builtin.ObjectSetPrototypeOf, source::js_undefined(), [x, p]);
     assert(heap.fault == source::Fault.UnsupportedOperand && !source::catchable(heap.fault) && heap.proxy_method == proxy_method::SetPrototypeOf);
@@ -660,12 +671,12 @@ thread_fn prototype_boundaries() {
     for b in [source::Builtin.ObjectSetPrototypeOf, source::Builtin.ReflectGetPrototypeOf] {
         heap.fault = source::Fault.None; job.detail.clear();
         source::prototype_builtin(job, b, source::js_undefined(), [form, p]);
-        assert(heap.fault == source::Fault.UnsupportedOperand && !source::catchable(heap.fault) && job.detail.len > 0 && source::node(heap, form.id()).proto().is_hole());
+        assert(heap.fault == source::Fault.UnsupportedOperand && !source::catchable(heap.fault) && job.detail.len > 0 && source::node(heap, form.id()).implicit_parent());
     }
     // isPrototypeOf fails by name on a form argument, on a chain that
     // reaches a form, and on a proxy on the chain, even for a primitive this.
-    heap.fault = source::Fault.None; let heir = source::allocate(heap, source::Node { kind: node_kind::Object, parent_link: source::compact_link(form) });
-    let viaproxy = source::allocate(heap, source::Node { kind: node_kind::Object, parent_link: source::compact_link(x) });
+    heap.fault = source::Fault.None; let heir = source::allocate(heap, source::Node { kind: node_kind::Object }.with_parent(source::compact_link(form)));
+    let viaproxy = source::allocate(heap, source::Node { kind: node_kind::Object }.with_parent(source::compact_link(x)));
     for c in [[source::object(source::object_prototype_row()), form], [source::object(source::object_prototype_row()), heir], [source::number(1), viaproxy]] {
         heap.fault = source::Fault.None; job.detail.clear(); heap.proxy_method = -1;
         source::prototype_builtin(job, source::Builtin.ObjectPrototypeIsPrototypeOf, c[0], [c[1]]);
@@ -673,9 +684,9 @@ thread_fn prototype_boundaries() {
     }
     // The realm's `__proto__` pair.
     heap.fault = source::Fault.None;
-    assert(source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method) && heap.accessors[source::proto_pair()].set == setter);
+    assert(source::realm_valid(heap.nodes, heap.extras, heap.values, heap.accessors, heap.global, heap.call_method) && heap.accessors[source::proto_pair()].set == setter);
     heap.accessors[source::proto_pair()].set = source::js_undefined();
-    assert(!source::realm_valid(heap.nodes, heap.values, heap.accessors, heap.global, heap.call_method));
+    assert(!source::realm_valid(heap.nodes, heap.extras, heap.values, heap.accessors, heap.global, heap.call_method));
     print("prototype boundaries: protected, owned and foreign rows fault NativeBoundary unchanged unless the prototype is the same; Object.prototype immutable; Empty kept; proxies and forms fail by name; the __proto__ pair validated passed");
 }
 // The fault contracts (decision 3, light-cljs-891, forms): a row the job
@@ -691,14 +702,14 @@ thread_fn integrity_boundaries() {
     let o = source::allocate(heap, source::Node { kind: node_kind::Object }); let frozen = source::allocate(heap, source::Node { kind: node_kind::Object });
     assert(source::put(heap, o, source::text(heap, "x"), source::number(1)) && source::put(heap, frozen, source::text(heap, "y"), source::number(2)));
     assert(source::integrity_builtin(job, source::Builtin.ObjectFreeze, frozen) == frozen && heap.fault == source::Fault.None);
-    let before = source::plain_rows(heap.nodes[o.id()..(o.id() + 1)]); let shape = heap.shapes.len;
+    let before = source::plain_nodes(heap.nodes[o.id()..(o.id() + 1)], heap.extras); let shape = heap.shapes.len;
     for limit in 3 {
         job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear();
         if limit == 0 { job.protected_nodes = heap.nodes.len; } else if limit == 1 { job.owned_nodes = heap.nodes.len; } else { job.foreign.push(o.id()); job.foreign.push(frozen.id() + 1); }
         for b in [source::Builtin.ObjectPreventExtensions, source::Builtin.ObjectSeal, source::Builtin.ObjectFreeze, source::Builtin.ReflectPreventExtensions] {
             heap.fault = source::Fault.None;
             source::integrity_builtin(job, b, o);
-            assert(heap.fault == source::Fault.NativeBoundary && source::plain_rows(heap.nodes[o.id()..(o.id() + 1)]) == before && heap.shapes.len == shape);
+            assert(heap.fault == source::Fault.NativeBoundary && source::plain_nodes(heap.nodes[o.id()..(o.id() + 1)], heap.extras) == before && heap.shapes.len == shape);
         }
         // Already at the level asked: nothing would change, so nothing faults.
         heap.fault = source::Fault.None;
@@ -712,7 +723,7 @@ thread_fn integrity_boundaries() {
         let kx = source::key_named(heap, "x"); let ky = source::key_named(heap, "y");
         let sealing = source::PropertyDescriptor { has_configurable: true }; let freezing = source::PropertyDescriptor { has_configurable: true, has_writable: true };
         let same = source::PropertyDescriptor { value: source::number(2), has_value: true }; let open = source::PropertyDescriptor { has_configurable: true, configurable: true, has_enumerable: true, enumerable: true, has_writable: true, writable: true };
-        let fixed = source::plain_rows(heap.nodes[frozen.id()..(frozen.id() + 1)]);
+        let fixed = source::plain_nodes(heap.nodes[frozen.id()..(frozen.id() + 1)], heap.extras);
         if limit > 0 {
             heap.fault = source::Fault.None;
             assert(source::define_descriptor(job, frozen, ky, sealing) && source::define_descriptor(job, frozen, ky, freezing) && source::define_descriptor(job, frozen, ky, same) && source::define_descriptor(job, o, kx, open) && heap.fault == source::Fault.None);
@@ -723,11 +734,11 @@ thread_fn integrity_boundaries() {
             let k = if i < 2 { ky } else if i == 2 { kx } else { source::key_named(heap, "z") };
             assert(!source::define_descriptor(job, target, k, d) && heap.fault == source::Fault.NativeBoundary);
         }
-        assert(source::plain_rows(heap.nodes[o.id()..(o.id() + 1)]) == before && source::plain_rows(heap.nodes[frozen.id()..(frozen.id() + 1)]) == fixed && heap.shapes.len == shape);
+        assert(source::plain_nodes(heap.nodes[o.id()..(o.id() + 1)], heap.extras) == before && source::plain_nodes(heap.nodes[frozen.id()..(frozen.id() + 1)], heap.extras) == fixed && heap.shapes.len == shape);
         heap.fault = source::Fault.None;
     }
     job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear();
-    let p = source::allocate(heap, source::Node { kind: node_kind::Proxy, parent_link: source::NodeLink.Null, value: o, namespace_value: frozen });
+    let p = source::allocate(heap, source::Node { kind: node_kind::Proxy, value: o, namespace_value: frozen }.with_parent(source::NodeLink.Null));
     for b in [source::Builtin.ObjectIsExtensible, source::Builtin.ObjectPreventExtensions, source::Builtin.ObjectFreeze, source::Builtin.ObjectIsFrozen, source::Builtin.ReflectIsExtensible] {
         heap.fault = source::Fault.None; heap.proxy_method = -1;
         source::integrity_builtin(job, b, p);
@@ -758,8 +769,8 @@ thread_fn private_boundaries() {
     job.operands.push(o); job.operands.push(x); job.operands.push(source::number(1));
     source::define_private(job, opcode::DefinePrivateField);
     assert(heap.fault == source::Fault.None && job.operands.len == 1 && job.operands.pop() == o);
-    let elements = source::node(heap, o.id()).metadata(); assert(elements.is_object() && source::node(heap, elements.id()).kind == node_kind::PrivateElements);
-    let before = source::plain_rows(heap.nodes[o.id()..]); let records = source::plain_rows(heap.properties[..]);
+    let elements = source::node(heap, o.id()).metadata(heap.extras); assert(elements.is_object() && source::node(heap, elements.id()).kind == node_kind::PrivateElements);
+    let before = source::plain_nodes(heap.nodes[o.id()..], heap.extras); let records = source::plain_rows(heap.properties[..]);
     let nodes = heap.nodes.len; let properties = heap.properties.len; let accessors = heap.accessors.len;
     for limit in 3 {
         job.protected_nodes = 0; job.owned_nodes = 0; job.foreign.clear();
@@ -776,7 +787,7 @@ thread_fn private_boundaries() {
                 assert(heap.fault == source::Fault.NativeBoundary);
             }
         }
-        assert(source::plain_rows(heap.nodes[o.id()..]) == before && source::plain_rows(heap.properties[..]) == records && heap.nodes.len == nodes && heap.properties.len == properties && heap.accessors.len == accessors);
+        assert(source::plain_nodes(heap.nodes[o.id()..], heap.extras) == before && source::plain_rows(heap.properties[..]) == records && heap.nodes.len == nodes && heap.properties.len == properties && heap.accessors.len == accessors);
         // Reads and brand checks change nothing and still answer.
         heap.fault = source::Fault.None; job.operands.clear();
         job.operands.push(o); job.operands.push(x); source::get_private(job);
@@ -878,7 +889,7 @@ thread_fn mixed_relocation() {
     source::allocate(h, source::Node { kind: node_kind::Object });
     let sym = source::new_symbol(h, source::js_undefined(), false);
     let parent = source::allocate(h, source::Node { kind: node_kind::Object });
-    let obj = source::allocate(h, source::Node { kind: node_kind::Object, meta_link: source::compact_link(sym), parent_link: source::compact_link(parent) });
+    let obj = source::allocate_meta(h, source::Node { kind: node_kind::Object }.with_parent(source::compact_link(parent)), source::compact_link(sym));
     source::add_accessor(h, source::Pair {});
     let pair = source::add_accessor(h, source::Pair { get: entry });
     assert(pair < min(floor.nodes, floor.strings));
@@ -895,8 +906,8 @@ thread_fn mixed_relocation() {
     assert(source::slot(h, fixed) == source::accessor_value(floor.accessors) && h.accessors[floor.accessors].get == entry);
     let moved = source::slot(h, floor.values);
     assert(moved.id() == floor.nodes + 2 && source::slot(h, floor.values + 65) == source::number(42));
-    assert(source::node(h, moved.id()).metadata() == source::symbol_at(floor.nodes));
-    assert(source::node(h, moved.id()).proto() == source::object(floor.nodes + 1));
+    assert(source::node(h, moved.id()).metadata(h.extras) == source::symbol_at(floor.nodes));
+    assert(source::node(h, moved.id()).proto(h.extras) == source::object(floor.nodes + 1));
     assert(source::retire(job));
 }
 
@@ -1899,7 +1910,7 @@ thread_fn classes_wait(bytes: u8[], save: bool) {
     var class_row: i64 = -1;
     for n, row in image.nodes { if n.kind == node_kind::Closure && image.functions[n.function].kind == constructor::BaseClass { class_row = row; } }
     assert(class_row >= 0 && image.nodes[class_row].key_count() == 5);
-    var bad = copy(image); bad.nodes[class_row].sizes = 0; bad.nodes[class_row].shape_or_capacity = 0; bad.nodes[class_row].keys = 0;
+    var bad = copy(image); bad.nodes[class_row].small = 0; bad.nodes[class_row].shape_or_count = 0; bad.nodes[class_row].keys = 0;
     var check = snapshot::Control {}; assert(!snapshot::validate(bad, check) && check.error == snapshot::Error.Link);
     assert(qput(true));
     assert(qput(Waiting { image: copy(image), stack: stack as u32, steps: job.steps, kind: job.effect_kind, count: job.effect_count, frame: job.effect_frame, args: job.effect_args }));
@@ -2568,13 +2579,13 @@ fn private_save(job: source::Job&, heap: source::Heap&) {
     // earlier ordinary object without any.
     var owner: i64 = -1; var elements: i64 = -1; var other: i64 = -1;
     for n, row in image.nodes {
-        if owner < 0 && n.metadata().is_object() && image.nodes[n.metadata().id()].kind == node_kind::PrivateElements { owner = row; elements = n.metadata().id(); }
+        if owner < 0 && n.metadata(image.extras).is_object() && image.nodes[n.metadata(image.extras).id()].kind == node_kind::PrivateElements { owner = row; elements = n.metadata(image.extras).id(); }
     }
-    for n, row in image.nodes { if other < 0 && row != owner && row < elements && n.kind == node_kind::Object && n.metadata().is_undefined() { other = row; } }
+    for n, row in image.nodes { if other < 0 && row != owner && row < elements && n.kind == node_kind::Object && n.metadata(image.extras).is_undefined() { other = row; } }
     assert(owner >= 0 && other >= 0 && image.nodes[elements].key_count() > 0);
-    var orphaned = copy(image); orphaned.nodes[owner].meta_link = source::NodeLink.Undefined;
+    var orphaned = copy(image); corrupt_meta(orphaned, owner, source::NodeLink.Undefined);
     var check = snapshot::Control {}; assert(!snapshot::validate(orphaned, check) && check.error == snapshot::Error.Link);
-    var shared = copy(image); shared.nodes[other].meta_link = image.nodes[owner].meta_link;
+    var shared = copy(image); corrupt_meta(shared, other, source::compact_link(image.nodes[owner].metadata(image.extras)));
     var check2 = snapshot::Control {}; assert(!snapshot::validate(shared, check2) && check2.error == snapshot::Error.Link);
     var public = copy(image); public.properties[image.nodes[elements].keys].key = source::symbol_value(well_known::Iterator as u32);
     var check3 = snapshot::Control {}; assert(!snapshot::validate(public, check3) && check3.error == snapshot::Error.Link);
@@ -3998,7 +4009,7 @@ thread_fn struct_kinds() {
         var bad = copy(saved); let t = rtype.id(); let x = record.id();
         if field == 0 { bad.nodes[t].count = 3; } else if field == 1 { bad.nodes[t].function = 3; } else if field == 2 { bad.values[bad.nodes[t].start] = source::number(1); }
         else if field == 3 { bad.nodes[x].count = 1; } else if field == 4 { bad.nodes[x].set_flag(node_flag::Immutable, false); } else if field == 5 { bad.nodes[mutable.id()].namespace_value = ext; }
-        else if field == 6 { bad.nodes[x].value = source::number(1); } else if field == 7 { bad.nodes[x].meta_link = source::object_link(bad.nodes.len); } else if field == 8 { bad.nodes[slot.id()].length = 4; } else { bad.nodes[slot.id()].count = 0; }
+        else if field == 6 { bad.nodes[x].value = source::number(1); } else if field == 7 { corrupt_meta(bad, x, source::object_link(bad.nodes.len)); } else if field == 8 { bad.nodes[slot.id()].length = 4; } else { bad.nodes[slot.id()].count = 0; }
         var check = snapshot::Control {}; assert(!snapshot::validate(bad, check) && check.error == snapshot::Error.Link);
     }
     print("snapshot struct kinds: types, records, mutable structs and initializer slots restore, malformed ones refused");
@@ -4131,7 +4142,7 @@ thread_fn callable_producer(base: snapshot::Snapshot, identity: bool) {
     let one = source::allocate(producer, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(7) }, 1, first));
     let two = source::allocate(producer, source::sourced(source::Node { kind: node_kind::Scalar, value: source::number(7) }, 2, second));
     let marked = source::form_op(producer, form_op::Keyword, [source::nil(), source::text(producer, "marked")]);
-    let metadata = source::form_collection(producer, node_kind::Map, [marked, source::boolean(true)]); producer.nodes[one.id()].meta_link = source::compact_link(metadata); producer.nodes[two.id()].meta_link = source::compact_link(metadata);
+    let metadata = source::form_collection(producer, node_kind::Map, [marked, source::boolean(true)]); source::set_metadata(producer, one.id(), source::compact_link(metadata)); source::set_metadata(producer, two.id(), source::compact_link(metadata));
     let forms = source::form_collection(producer, node_kind::Vector, [one, two, one]);
     let cell = source::allocate(producer, source::Node { kind: node_kind::Binding, flags: node_flag::Initialized | node_flag::Immutable, value: forms });
     let function = source::closure(producer, entry, [rt_cell, cell]);
@@ -4189,7 +4200,7 @@ thread_fn callable_mode(base: snapshot::Snapshot, original: callable::Publicatio
             8 => { bad.image.latin1[0] = 255; },
             9 => { bad.image.locations[bad.image.nodes[two.id()].site_row()].start = 4; },
             10 => { bad.image.functions[entry].start = 0; },
-            11 => { bad.image.nodes[forms.id()].meta_link = source::compact_link(bad.image.bindings[0].value); },
+            11 => { corrupt_meta(bad.image, forms.id(), source::compact_link(bad.image.bindings[0].value)); },
             12 => { bad.image.nodes[function.id()].count += 1; },
             13 => { bad.image.nodes[rt_cell.id()].set_flag(node_flag::Initialized, false); },
             14 => { bad.image.code_bytes[0] = 32; },
@@ -4217,7 +4228,7 @@ thread_fn callable_mode(base: snapshot::Snapshot, original: callable::Publicatio
             let result = snapshot_test::invoke(target, imported, []); let x = source::form_nth(target, result, 0); let y = source::form_nth(target, result, 1);
             assert(x.id() != y.id() && x.id() == source::form_nth(target, result, 2).id() && source::form_equal(target, x, y));
             assert(target.locations[target.nodes[x.id()].site_row()].start == 0 && target.locations[target.nodes[y.id()].site_row()].start == 2);
-            assert(target.nodes[x.id()].metadata().id() == target.nodes[y.id()].metadata().id() && target.nodes[target.nodes[x.id()].metadata().id()].kind == node_kind::Map);
+            assert(target.nodes[x.id()].metadata(target.extras).id() == target.nodes[y.id()].metadata(target.extras).id() && target.nodes[target.nodes[x.id()].metadata(target.extras).id()].kind == node_kind::Map);
             var valid = snapshot::Control {}; let finished = snapshot::capture(target, roots, valid); assert(valid.error == snapshot::Error.None);
         }
     }

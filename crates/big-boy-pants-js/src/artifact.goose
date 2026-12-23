@@ -49,8 +49,8 @@ fn origin(heap: const source::Heap&, base: const snapshot::Snapshot&, imports: c
 }
 fn has_values(n: source::Node) -> bool { return n.kind == node_kind::Closure || n.kind >= node_kind::List && n.kind <= node_kind::Set || n.kind == node_kind::Concat; }
 fn edge_count(n: source::Node) -> i64 { return 3 + (if has_values(n) { n.count } else { 0 }); }
-fn edge<T>(a: const T&, n: source::Node, i: i64) -> source::Value {
-    return match i { 0 => n.value, 1 => n.namespace_value, 2 => n.metadata(), _ => a.values[n.start + i - 3] };
+fn edge<T>(a: const T&, n: source::Node, i: i64, extras: const source::NodeExtra[:] = []) -> source::Value {
+    return match i { 0 => n.value, 1 => n.namespace_value, 2 => n.metadata(extras), _ => a.values[n.start + i - 3] };
 }
 fn valid_value(a: const Artifact&, v: source::Value) -> bool {
     if !v.valid_encoding() { return false; }
@@ -62,11 +62,11 @@ fn shape(a: const Artifact&, n: source::Node, base: const snapshot::Snapshot&, c
     // and an arguments object (light-cljs-854) with a mapped parameter's
     // cell and its map (light-cljs-860).
     if n.kind == node_kind::MappedBinding || n.kind == node_kind::ArgumentMap || n.kind == node_kind::Object || n.kind == node_kind::Arguments || n.kind == node_kind::Array || n.kind == node_kind::Closure && (n.key_count() != 0 || n.initialized()) || n.kind == node_kind::BoundFunction || n.kind == node_kind::Binding && (!n.immutable() || !n.initialized()) { return reject(c, Error.Mutable); }
-    if !source::valid_flags(n) || n.kind < node_kind::Closure || n.kind > node_kind::Concat || !source::bare_node(n) { return reject(c, Error.Link); }
+    if !source::valid_flags(n) || !source::valid_storage(n, [], -1) || n.kind < node_kind::Closure || n.kind > node_kind::Concat || !source::bare_node(n, []) { return reject(c, Error.Link); }
     if has_values(n) && !snapshot::range(n.start, n.count, a.values.len) || n.kind == node_kind::Map && n.count % 2 != 0 || (n.kind == node_kind::Map || n.kind == node_kind::Set) && n.length > map_order::Hash || n.kind == node_kind::Concat && n.length > seq_flavor::IntegerRange || n.kind == node_kind::Vector && n.length > vector_flavor::MapEntry || n.kind == node_kind::List && n.length > list_flavor::Cons { return reject(c, Error.Link); }
     if n.kind == node_kind::Closure && (!snapshot::range(n.function, 1, base.functions.len) || n.count != base.functions[n.function].captures) || n.kind == node_kind::Builtin && (n.function > 13 || n.function == 9) { return reject(c, Error.Link); }
-    if !valid_value(a, n.value) || !valid_value(a, n.namespace_value) || !valid_value(a, n.metadata()) { return reject(c, Error.Link); }
-    if n.metadata().tag() > value_tag::Null && (!n.metadata().is_object() || a.nodes[n.metadata().id()].kind != node_kind::Map) { return reject(c, Error.Link); }
+    if !valid_value(a, n.value) || !valid_value(a, n.namespace_value) || !valid_value(a, n.metadata([])) { return reject(c, Error.Link); }
+    if n.metadata([]).tag() > value_tag::Null && (!n.metadata([]).is_object() || a.nodes[n.metadata([]).id()].kind != node_kind::Map) { return reject(c, Error.Link); }
     if (n.kind == node_kind::Symbol || n.kind == node_kind::Keyword) && (!n.value.is_string() || !n.namespace_value.is_null() && !n.namespace_value.is_string()) || n.kind == node_kind::Scalar && n.value.tag() > value_tag::String { return reject(c, Error.Link); }
     if n.site_row() != source::no_row() && n.site_row() >= a.locations.len || n.form_origin() > 2147483647 { return reject(c, Error.Link); }
     return true;
@@ -177,7 +177,8 @@ fn export_graph(heap: const source::Heap&, base: const snapshot::Snapshot&, impo
         if !poll(c) { break; } let slot = slots[cursor]; var n = source::node(heap, slot);
         // Never read private property graphs; shape() rejects their owners.
         keys.push(origin(heap, base, imports, slot, c));
-        n.value = export_value(heap, n.value, ids, slots, units, strings, c); n.namespace_value = export_value(heap, n.namespace_value, ids, slots, units, strings, c); n.meta_link = source::compact_link(export_value(heap, n.metadata(), ids, slots, units, strings, c));
+        n.value = export_value(heap, n.value, ids, slots, units, strings, c); n.namespace_value = export_value(heap, n.namespace_value, ids, slots, units, strings, c); let meta = export_value(heap, n.metadata(heap.extras), ids, slots, units, strings, c);
+        if source::bare_node(n, heap.extras) { n = source::transfer_node(n, heap.extras, meta); }
         if has_values(n) {
             if !snapshot::range(n.start, n.count, heap.values.len) || !poll(c, n.count) { reject(c, Error.Link); break; }
             let old = n.start; n.start = values.len as u32;
@@ -227,10 +228,10 @@ fn signature_bytes<T>(values: const T[:], out: u8[>..]&, c: Control&) -> bool {
 // with bytes_of directly.
 struct ValueSig { tag: i64, number: f64 = 0, a: i64 = 0, b: i64 = 0 }
 struct NodeSig { kind: i64, function: i64, count: i64, keys: i64, key_count: i64, key_capacity: i64, length: i64, initialized: bool, immutable: bool, non_extensible: bool, origin: i64, source: i64, span_start: i64, span_end: i64 }
-fn node_sig(node: source::Node, site: source::Location) -> NodeSig {
+fn node_sig(node: source::Node, site: source::Location, extras: const source::NodeExtra[:] = []) -> NodeSig {
     // Location rows move when the artifact is installed. Sign the resolved site.
     let n = source::sourced(node, -1);
-    return NodeSig { kind: n.kind, function: n.function, count: n.count, keys: n.keys, key_count: n.key_count(), key_capacity: n.key_capacity(), length: n.length, initialized: n.initialized(), immutable: n.immutable(), non_extensible: n.non_extensible(), origin: node.form_origin(), source: if site.source == source::no_row() { -1 } else { 0 }, span_start: site.start, span_end: site.end };
+    return NodeSig { kind: n.kind, function: n.function, count: n.count, keys: n.keys, key_count: n.key_count(), key_capacity: n.key_capacity(extras), length: n.length, initialized: n.initialized(), immutable: n.immutable(), non_extensible: n.non_extensible(), origin: node.form_origin(), source: if site.source == source::no_row() { -1 } else { 0 }, span_start: site.start, span_end: site.end };
 }
 fn scalar_sig(v: source::Value, length: i64) -> ValueSig { return ValueSig { tag: v.tag(), number: v.num(), a: if v.flag() { 1 } else { 0 }, b: length }; }
 fn signature_value(a: const Artifact&, v: source::Value, out: u8[>..]&, c: Control&) -> bool {
@@ -260,13 +261,13 @@ fn relocated(v: source::Value, mapping: const i64[:], string_start: i64) -> sour
 // The base map is implicit and checked against both the frozen snapshot and
 // the destination. This examines one record's edges, never rewalks its DAG.
 fn base_signature<T>(s: const T&, slot: i64, checkpoint: i64, out: u8[>..]&, c: Control&) -> bool {
-    let original = s.nodes[slot];
+    let original = s.nodes[slot]; if !source::valid_storage(original, s.extras, slot) { return reject(c, Error.Link); }
     if original.site_row() != source::no_row() && original.site_row() >= s.locations.len { return reject(c, Error.Link); }
     let site = source::location(s.locations, original.site_row());
-    if !signature_bytes([node_sig(original, site)], out, c) { return false; }
+    if !signature_bytes([node_sig(original, site, s.extras)], out, c) { return false; }
     if has_values(original) && !snapshot::range(original.start, original.count, s.values.len) { return reject(c, Error.Link); }
     for i in edge_count(original) {
-        if !poll(c) { return false; } let v = edge(s, original, i);
+        if !poll(c) { return false; } let v = edge(s, original, i, s.extras);
         if v.is_object() { if !signature_bytes([ValueSig { tag: value_tag::Object, a: v.id(), b: checkpoint }], out, c) { return false; } }
         else if v.is_string() {
             if !snapshot::range(v.sid(), 1, s.strings.len) { return reject(c, Error.Link); }
@@ -333,7 +334,7 @@ fn import_graph(a: const Artifact&, base: const snapshot::Snapshot&, heap: sourc
     for site in a.locations { var rebased = site; rebased.source += source_start as u32; source::add_location(heap, rebased); }
     for n, i in a.nodes {
         if mapping[i] < heap.nodes.len { continue; } assert(mapping[i] == heap.nodes.len);
-        var out = n; out.value = relocated(n.value, mapping, string_start); out.namespace_value = relocated(n.namespace_value, mapping, string_start); out.meta_link = source::compact_link(relocated(n.metadata(), mapping, string_start));
+        var out = n; out.value = relocated(n.value, mapping, string_start); out.namespace_value = relocated(n.namespace_value, mapping, string_start); out = out.with_metadata(source::compact_link(relocated(n.metadata([]), mapping, string_start)));
         if has_values(n) { out.start += value_start as u32; } if n.site_row() != source::no_row() { out.set_site_row(n.site_row() + location_start as u32); } source::add_nodes(heap, [out]);
     }
     imports.signatures.append(signatures); imports.entries.append(added);

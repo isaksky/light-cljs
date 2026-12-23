@@ -11,14 +11,14 @@ fn main() {
     var code = source::Code {}; var heap = source::Heap { code: code };
     for u in "abcdef" { heap.units.push(u); }
     // 0: dictionary-mode object (light-cljs-787): records 3..6, the last -> closure 1.
-    heap.nodes.push(source::Node { kind: node_kind::Object, flags: node_flag::Initialized, shape_or_capacity: 3, keys: 3, sizes: 3 });
+    heap.nodes.push(source::Node { kind: node_kind::Object, flags: node_flag::Initialized, small: 3, shape_or_count: 3, keys: 3 });
     // 1: closure whose slots 0..2 hold the cell and a string.
     heap.nodes.push(source::Node { kind: node_kind::Closure, start: 0, count: 2 });
     // 2: cell pointing back at the closure (a cycle).
     heap.nodes.push(source::Node { kind: node_kind::Binding, value: node(1) });
     // 3: disconnected dictionary-mode object with records 0..3;
     // 4: disconnected, empty.
-    heap.nodes.push(source::Node { kind: node_kind::Object, flags: node_flag::Initialized, shape_or_capacity: 3, keys: 0, sizes: 3 });
+    heap.nodes.push(source::Node { kind: node_kind::Object, flags: node_flag::Initialized, small: 3, shape_or_count: 3, keys: 0 });
     heap.nodes.push(source::Node { kind: node_kind::Object });
     heap.values.push(node(2)); heap.values.push(text(heap, 0, 3)); heap.values.push(source::number(7));
     heap.properties.push(source::Property { key: text(heap, 3, 2), value: source::number(1) });
@@ -53,7 +53,7 @@ fn elements_and_key_lists() {
     heap.nodes.push(source::Node { kind: node_kind::Object, flags: node_flag::Indexed, start: 0, count: 3 });
     heap.nodes.push(source::Node { kind: node_kind::Object });
     // 2: key list walking node 3, one record keyed "x" in properties 0..2.
-    heap.nodes.push(source::Node { kind: node_kind::KeyList, shape_or_capacity: 2, keys: 0, sizes: 1, value: node(3) });
+    heap.nodes.push(source::Node { kind: node_kind::KeyList, small: 2, shape_or_count: 1, keys: 0, value: node(3) });
     heap.nodes.push(source::Node { kind: node_kind::Object });
     // 4: unlinked; value 3 unowned.
     heap.nodes.push(source::Node { kind: node_kind::Object });

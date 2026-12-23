@@ -44,7 +44,7 @@ fn take(heap: const source::Heap&, roots: const source::Value[:]) -> Census {
     mark(heap, heap.global, nodes, units, work); mark(heap, heap.call_method, nodes, units, work);
     while work.len > 0 {
         let id = work.pop(); let n = source::node(heap, id);
-        mark(heap, n.value, nodes, units, work); mark(heap, n.namespace_value, nodes, units, work); mark(heap, n.metadata(), nodes, units, work);
+        mark(heap, n.value, nodes, units, work); mark(heap, n.namespace_value, nodes, units, work); mark(heap, n.metadata(heap.extras), nodes, units, work);
         if snapshot::has_values(n) {
             for row in n.start..(n.start + n.count) { if row < values.len { values[row] = true; mark(heap, source::slot(heap, row), nodes, units, work); } }
         }
@@ -52,7 +52,7 @@ fn take(heap: const source::Heap&, roots: const source::Value[:]) -> Census {
         // overflow run, a dictionary's records, accessors' functions, and
         // the prototype. Every shape's key is live. A key list's records
         // (node_kind::KeyList) are a dictionary's; element runs are value runs.
-        mark(heap, n.proto(), nodes, units, work);
+        mark(heap, n.proto(heap.extras), nodes, units, work);
         // A generator's activation or a promise's state (light-cljs-790):
         // the activation's slot run and handlers, the promise's result,
         // reactions' promises and an async function's activation.

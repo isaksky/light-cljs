@@ -548,21 +548,21 @@ fn import_graph(heap: source::Heap&, g: const Graph&, roots: source::Value[>..]&
         if n.source >= 0 {
             location = source::add_location(heap, source::Location { source: (sources + n.source) as u32, start: n.span_start as u32, end: n.span_end as u32 });
         }
-        if n.metadata >= 0 { node.meta_link = source::compact_link(imported_link(heap, g, base, n.metadata, c)); }
+        let meta = if n.metadata >= 0 { imported_link(heap, g, base, n.metadata, c) } else { source::js_undefined() };
         if collection(n.tag) { node.kind = heap_kind(n.tag) as i8; node.start = (children + n.start) as u32; node.count = n.count as u32; if m.start.len > 0 && m.start[i] >= 0 { node.start = (children + g.children.len + m.start[i]) as u32; node.count = m.count[i] as u32; } if c.cells && n.number == 1 && n.tag == form_tag::List { node.kind = node_kind::Concat; node.length = seq_flavor::IntegerRange; } else if c.cells && n.number == 1 && n.tag == form_tag::Vector { node.length = vector_flavor::MapEntry; } else if c.cells && n.number == 1 || !c.cells && (decoded_hash_ordered(n) || n.tag == form_tag::Set && node.count > 8) { node.length = map_order::Hash; } }
         else if n.tag == form_tag::Cell { node = source::Node { kind: node_kind::Cell, function: n.number as u32, length: n.count as u32 }; }
         else if n.tag == form_tag::Literal && n.number == literal_tag::Instant {
             // An instant: a Date, as date.goose new_date makes one, its
             // compiler occurrence kept with the time value it names.
-            node.kind = node_kind::Date; node.value = source::number(instant_time(g, n)); node.namespace_value = node.value; node.parent_link = source::object_link(source::date_prototype_row());
+            node.kind = node_kind::Date; node.value = source::number(instant_time(g, n)); node.namespace_value = node.value; node = node.with_parent(source::object_link(source::date_prototype_row()));
         }
         else if n.tag == form_tag::Literal {
             // A regex: a RegExp laid out as regexp_object.goose's
             // new_shared_regexp lays one out, its compiler occurrence kept.
             let p = g.nodes[g.children[n.start]]; let payload = g.units[p.start..(p.start + p.count)];
             let shared = !source::stateful_pattern(heap.code.patterns[programs[i]]);
-            node.kind = node_kind::RegExp; node.function = programs[i] as u32; node.sizes = 1; node.value = source::import_text(heap, payload[payload_split(payload)..]);
-            node.shape_or_capacity = source::node(heap, source::regexp_template_row()).shape_id(); node.parent_link = source::object_link(source::regexp_prototype_row()); node.namespace_value = source::number(0);
+            node.kind = node_kind::RegExp; node.function = programs[i] as u32; node.small = 1; node.value = source::import_text(heap, payload[payload_split(payload)..]);
+            node.shape_or_count = source::node(heap, source::regexp_template_row()).shape_id(); node = node.with_parent(source::object_link(source::regexp_prototype_row())); node.namespace_value = source::number(0);
             node.set_flag(node_flag::Immutable, shared); node.set_flag(node_flag::NonExtensible, shared);
         }
         else if named(n.tag) {
@@ -571,6 +571,7 @@ fn import_graph(heap: source::Heap&, g: const Graph&, roots: source::Value[>..]&
         } else { node.value = if n.tag == form_tag::Nil { source::nil() } else if n.tag == form_tag::Boolean { source::boolean(n.number != 0) } else if n.tag == form_tag::Number { source::number(n.number) } else { source::import_text(heap, g.units[n.start..(n.start + n.count)]) }; }
         if node.kind != node_kind::Cell { node = source::sourced(node, n.origin, location); }
         source::set_node(heap, base + i, node);
+        if n.metadata >= 0 && node.kind != node_kind::Cell { source::set_metadata(heap, base + i, source::compact_link(meta)); }
     }
     for id in g.roots { roots.push(imported_link(heap, g, base, id, c)); }
     return true;
@@ -611,7 +612,7 @@ fn export_rows(heap: source::Heap&, roots: const source::Value[:], out: Graph&, 
         if n.kind >= node_kind::List && n.kind <= node_kind::Set || n.kind == node_kind::Concat { retained_bytes += n.count * 4; }
         if retained_bytes > c.bytes { return reject(c, Error.Bytes); }
         if n.kind == node_kind::Scalar && n.form_origin() >= 0 && retained.argument { origins.push(v); }
-        if !n.metadata().is_undefined() { pending.push(Retain { value: n.metadata(), depth: retained.depth + 1, argument: retained.argument }); }
+        if !n.metadata(heap.extras).is_undefined() { pending.push(Retain { value: n.metadata(heap.extras), depth: retained.depth + 1, argument: retained.argument }); }
         if n.kind >= node_kind::List && n.kind <= node_kind::Set || n.kind == node_kind::Concat {
             if !range(n.start, n.count, heap.values.len) || !poll(c, n.count) { return reject(c); }
             for i in n.count { let at = n.count - i - 1; pending.push(Retain { value: source::slot(heap, n.start + at), depth: retained.depth + 1, argument: retained.argument || retained.depth == 1 && at >= 1 }); }
@@ -724,7 +725,7 @@ fn export_rows(heap: source::Heap&, roots: const source::Value[:], out: Graph&, 
                     g.units.append(payload[..]);
                 }
             }
-            if !node.metadata().is_undefined() { queue.push(Edge { value: node.metadata(), parent: id, field: -1 }); }
+            if !node.metadata(heap.extras).is_undefined() { queue.push(Edge { value: node.metadata(heap.extras), parent: id, field: -1 }); }
             if footprint(g) > c.bytes { return reject(c, Error.Bytes); }
         }
         if edge.parent < 0 { g.roots[edge.field] = id; } else if edge.field < 0 { g.nodes[edge.parent].metadata = id; } else { g.children[edge.field] = id; }

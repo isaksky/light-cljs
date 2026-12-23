@@ -13,10 +13,10 @@ struct Visit { id: i64, next: i64 = 0 }
 fn fail(c: snapshot::Control&, e: snapshot::Error = snapshot::Error.Unsupported) -> bool { return snapshot::reject(c, e); }
 fn same(a: source::Value, b: source::Value) -> bool { return source::same_bits(a, b); }
 // Field by field: an enum's unused payload bytes are not part of its value.
-fn same(a: source::Node, b: source::Node) -> bool {
-    return a.kind == b.kind && a.function == b.function && a.start == b.start && a.count == b.count && a.keys == b.keys && a.key_count() == b.key_count() && a.key_capacity() == b.key_capacity() && a.length == b.length && a.flags == b.flags
-        && same(a.value, b.value) && same(a.namespace_value, b.namespace_value) && same(a.metadata(), b.metadata())
-        && a.shape_id() == b.shape_id() && same(a.proto(), b.proto());
+fn same(a: source::Node, b: source::Node, left: const source::NodeExtra[:], right: const source::NodeExtra[:]) -> bool {
+    return a.kind == b.kind && a.function == b.function && a.start == b.start && a.count == b.count && a.keys == b.keys && a.key_count() == b.key_count() && a.key_capacity(left) == b.key_capacity(right) && a.length == b.length && (a.flags & node_flag::All) == (b.flags & node_flag::All)
+        && same(a.value, b.value) && same(a.namespace_value, b.namespace_value) && same(a.metadata(left), b.metadata(right))
+        && a.shape_id() == b.shape_id() && same(a.proto(left), b.proto(right));
 }
 fn code_prefix_head(p: const Publication&, bytes: const u8[:], functions: const source::Function[:], constants: const source::Value[:], children: const u32[:], ops_len: i64, units: const u16[:], strings: const source::Str[:], sites: const source::Site[:], site_sources: const source::SiteSource[:], site_records: const u8[:], patterns: const program::Pattern[:], pattern_ops: const program::PatternOp[:], c: snapshot::Control&) -> bool {
     let s .= p.image; let e = p.base.ends;
@@ -61,7 +61,7 @@ fn code_matches(p: const Publication&, s: const snapshot::Snapshot&, c: snapshot
 }
 fn base_node<H>(p: const Publication&, heap: const H&, id: i64, c: snapshot::Control&) -> bool {
     let s .= p.image; let n = s.nodes[id];
-    if id >= heap.nodes.len || !same(n, heap.nodes[id]) { return fail(c, snapshot::Error.Link); }
+    if id >= heap.nodes.len || !source::valid_storage(n, s.extras, id) || !source::valid_storage(heap.nodes[id], heap.extras, id) || !same(n, heap.nodes[id], s.extras, heap.extras) { return fail(c, snapshot::Error.Link); }
     // Base ranges and property indices retain their original locations. Check
     // both values and text, and follow referenced base nodes in graph().
     if snapshot::has_values(n) {
@@ -103,7 +103,7 @@ fn edge_count(s: const snapshot::Snapshot&, n: source::Node, c: snapshot::Contro
     if !snapshot::poll(c, n.key_count()) { return -1; } return count + 2 * n.key_count();
 }
 fn edge(s: const snapshot::Snapshot&, n: source::Node, i: i64, c: snapshot::Control&) -> source::Value {
-    if i < 4 { return match i { 0 => n.value, 1 => n.namespace_value, 2 => n.proto(), _ => n.metadata() }; }
+    if i < 4 { return match i { 0 => n.value, 1 => n.namespace_value, 2 => n.proto(s.extras), _ => n.metadata(s.extras) }; }
     var rest = i - 4;
     if snapshot::has_values(n) { if rest < n.count { return s.values[n.start + rest]; } rest -= n.count; }
     // Each own property: its value, or an accessor's getter and setter.
@@ -157,7 +157,7 @@ fn graph<H>(p: const Publication&, expected: snapshot::Header, heap: const H&, i
             } else {
                 // A cell reference (18) is shareable; an atom was made one
                 // before the publication (source::publish_cells).
-                if n.kind == node_kind::Object || n.kind == node_kind::Array || n.kind > node_kind::Concat && n.kind != node_kind::Cell && !source::shared_struct(n) || !source::bare_node(n) || n.kind == node_kind::Binding && (!n.immutable() || !n.initialized()) { return fail(c); }
+                if n.kind == node_kind::Object || n.kind == node_kind::Array || n.kind > node_kind::Concat && n.kind != node_kind::Cell && !source::shared_struct(n) || !source::bare_node(n, s.extras) || n.kind == node_kind::Binding && (!n.immutable() || !n.initialized()) { return fail(c); }
                 ids[id] = heap.nodes.len + slots.len; slots.push(id);
             }
         }
@@ -279,7 +279,7 @@ fn install(p: const Publication&, expected: snapshot::Header, code: source::Code
     for r in s.sources { source::add_source_range(heap, source::shifted_source(r, bytes)); }
     for site in s.locations { var rebased = site; rebased.source += sources as u32; source::add_location(heap, rebased); }
     for id in slots {
-        var n = s.nodes[id]; n.value = relocated(n.value, ids, expected.ends[15], strings); n.namespace_value = relocated(n.namespace_value, ids, expected.ends[15], strings); n.meta_link = source::compact_link(relocated(n.metadata(), ids, expected.ends[15], strings));
+        var n = s.nodes[id]; n.value = relocated(n.value, ids, expected.ends[15], strings); n.namespace_value = relocated(n.namespace_value, ids, expected.ends[15], strings); n = source::transfer_node(n, s.extras, relocated(n.metadata(s.extras), ids, expected.ends[15], strings));
         if n.kind == node_kind::Closure { n.function = shifted(n.function, e[1], delta[1]) as u32; }
         // A shareable regex value's program (light-cljs-935), a suffix row.
         if n.kind == node_kind::RegExp { n.function = shifted(n.function, e[24], patterns) as u32; }

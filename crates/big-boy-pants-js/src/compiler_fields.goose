@@ -116,7 +116,7 @@ inline fn live_method(h: const Heap&, field: const PrototypeField&) -> bool {
 inline fn plain_collection(h: const Heap&, v: Value, field: const PrototypeField&) -> bool {
     if !field.owner.is_object() || !v.is_object() { return false; }
     let n .= node(h, v.id());
-    return n.key_count() == 0 && n.kind == node_kind::Collection && n.proto() == field.owner && live_method(h, field);
+    return n.key_count() == 0 && n.kind == node_kind::Collection && n.proto(h.extras) == field.owner && live_method(h, field);
 }
 inline fn ordinary_set_has(h: Heap&, v: Value) -> bool {
     let k .= h.intrinsic_keys;
@@ -136,7 +136,7 @@ inline fn ordinary_call(h: Heap&, v: Value) -> bool {
         let n .= node(h, v.id());
         if n.kind == node_kind::Closure && !n.initialized() &&
             (n.shape_id() == 0 || (site.receiver_shape != 0 && n.shape_id() == site.receiver_shape)) {
-            let ordinary_proto = match n.parent_link {
+            let ordinary_proto = match n.parent_link(h.extras) {
                 Empty => h.global.is_object() && n.function < h.code.functions.len &&
                     !h.code.functions[n.function].generator && !h.code.functions[n.function].asynchronous,
                 Object p => p.row == site.owner.id(),

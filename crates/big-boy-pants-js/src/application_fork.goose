@@ -111,7 +111,7 @@ fn encode(heap: const source::Heap&, entry: source::Value, lexicals: source::Val
     if !services::pack_bounded(out, c.children[base[3]..], bound) { return false; }
     if !services::pack_bounded(out, ops, bound) { return false; }
     if !services::pack_bounded(out, c.units[base[5]..], bound) { return false; }
-    if !services::pack_bounded(out, h.nodes, bound) { return false; }
+    if !services::pack_bounded(out, h.nodes, bound) || !services::pack_bounded(out, h.extras, bound) { return false; }
     if !services::pack_bounded(out, h.values, bound) { return false; }
     if !services::pack_bounded(out, h.properties, bound) { return false; }
     if !services::pack_bounded(out, h.units, bound) { return false; }
@@ -162,7 +162,7 @@ fn install(data: const u8[:], c: source::Code&, h: source::Heap&, entry: source:
     let meta = headers[0]; let header = meta.snapshot; let n = header.ends;
     // The session limit bounds a valid buffer. Charge its unwritten tail
     // against the worker share below, with the other restore costs.
-    if header.version != snapshot::VERSION || header.allocator != 1 || meta.base != base || meta.cold != c.cold.len ||
+    if header.version != snapshot::VERSION || header.extras < 0 || header.extras > n[6] || header.allocator != 1 || meta.base != base || meta.cold != c.cold.len ||
         meta.templates < 0 || meta.templates > n[4] || n[1] > 65536 ||
         !snapshot::same_bits(header.limits, h.limits) || n[13] != 2 ||
         header.buffer_end < n[26] || header.buffer_end > min(4294967295, h.limits.buffer_bytes) { return false; }
@@ -212,7 +212,7 @@ fn install(data: const u8[:], c: source::Code&, h: source::Heap&, entry: source:
     c.children.resize(base[3]); if !services::read(data, at, n[3], c.children, base[3]) { return false; }
     var ops: source::Op[>..] = []; if !services::read(data, at, suffix, ops) { return false; }
     c.units.resize(base[5]); if !services::read(data, at, n[5], c.units, base[5]) { return false; }
-    h.nodes.clear(); if !services::read(data, at, n[6], h.nodes) { return false; }
+    h.nodes.clear(); h.extras.clear(); if !services::read(data, at, n[6], h.nodes) || !services::read(data, at, header.extras, h.extras) { return false; }
     h.values.clear(); if !services::read(data, at, n[7], h.values) { return false; }
     h.properties.clear(); if !services::read(data, at, n[8], h.properties) { return false; }
     h.units.clear(); if !services::read(data, at, n[9], h.units) { return false; }

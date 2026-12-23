@@ -5,7 +5,7 @@ import .realm;
 import .proxy;
 
 fn plain(h: source::Heap&, parent: source::Value = source::js_null()) -> source::Value {
-    return source::allocate(h, source::Node { kind: node_kind::Object, parent_link: source::compact_link(parent) });
+    return source::allocate(h, source::Node { kind: node_kind::Object }.with_parent(source::compact_link(parent)));
 }
 fn put(h: source::Heap&, o: source::Value, k: source::Value, v: source::Value) {
     assert(source::define_own(h, o.id(), k, v, source::attrs_data(), half::Complete));

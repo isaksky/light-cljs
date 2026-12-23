@@ -269,7 +269,9 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
         mark(e, heap, inline_field(n, 2));
         if !n.indexed() && n.key_count() >= 4 { mark(e, heap, inline_field(n, 3)); }
     }
-    mark(e, n.meta_link); mark(e, n.parent_link);
+    let tags = n.link_tags();
+    if tags & meta_bits::Object != 0 { mark_link(e, heap, n.metadata(heap.extras)); }
+    if tags & parent_bits::Mask == parent_bits::Object { mark_object(e, n.parent_payload(heap.extras)); }
     if n.kind == node_kind::Collection && weak_flavor(n.length) && weak_owner(e, o) { trace_weak(e, heap, o); }
     else if n.kind == node_kind::Collection {
         let used = n.function * entry_stride(n.length);
@@ -278,7 +280,7 @@ fn trace_node(e: Evacuation&, heap: const Heap&, o: i64) {
     }
     else if snapshot::has_values(n) { mark_values(e, heap, n.start, n.count); }
     if e.waiting.len != 0 { mark_waiting(e, heap, o); }
-    if snapshot::shaped(n) { mark_values(e, heap, n.keys, n.key_capacity()); } else if snapshot::record_run(n) { mark_properties(e, heap, n.keys, n.key_capacity()); }
+    if snapshot::shaped(n) { mark_values(e, heap, n.keys, n.key_capacity(heap.extras)); } else if snapshot::record_run(n) { mark_properties(e, heap, n.keys, n.key_capacity(heap.extras)); }
     if n.kind == node_kind::Generator || n.kind == node_kind::Promise { mark_cont(e, n.function); }
 }
 fn trace_cont(e: Evacuation&, heap: const Heap&, r: i64) {
@@ -481,7 +483,7 @@ fn relink_weak(e: const Evacuation&, v: Value&) -> bool {
     if dead { v = js_undefined(); return true; }
     return relink(e, v);
 }
-fn relink(e: const Evacuation&, n: Node&) -> bool {
+fn relink(e: const Evacuation&, n: Node&, extras: NodeExtra[:]) -> bool {
     var changed = relink(e, n.value);
     if n.kind == node_kind::Object && !n.initialized() && n.key_count() >= 3 {
         for i in 2..min(inline_slots(n), n.key_count()) {
@@ -490,7 +492,27 @@ fn relink(e: const Evacuation&, n: Node&) -> bool {
         }
     }
     let moved = if weak_payload(n) { relink_weak(e, n.namespace_value) } else { relink(e, n.namespace_value) };
-    changed = moved || changed; changed = relink(e, n.meta_link) || changed; changed = relink(e, n.parent_link) || changed;
+    changed = moved || changed;
+    // Relocation cannot change either tag. Rewrite just the payloads.
+    let tags = n.link_tags();
+    if n.packed_pair() {
+        // The slide only moves rows down. Both payloads still fit, even
+        // after restoring the bias of a relocated symbol.
+        let parent = node_link(e, n.link & 65535);
+        var meta = n.metadata(extras);
+        relink(e, meta);
+        changed = reseat(n.link, parent | (meta.payload() << 16)) || changed;
+    } else if tags & parent_bits::Mask == parent_bits::Object {
+        if n.extended() { let p .= extras[n.link].parent; changed = reseat(p, node_link(e, p)) || changed; }
+        else { changed = reseat(n.link, node_link(e, n.link)) || changed; }
+    }
+    if !n.packed_pair() && tags & meta_bits::Object != 0 {
+        var v = n.metadata(extras);
+        if relink(e, v) {
+            if n.extended() { extras[n.link].meta = v.payload(); } else { n.link = v.payload(); }
+            changed = true;
+        }
+    }
     if snapshot::has_values(n) { changed = reseat(n.start, moved_row(e.values[..], e.floor.values, n.start)) || changed; }
     if snapshot::shaped(n) { changed = reseat(n.keys, moved_row(e.values[..], e.floor.values, n.keys)) || changed; } else if snapshot::record_run(n) { changed = reseat(n.keys, moved_row(e.properties[..], e.floor.properties, n.keys)) || changed; }
     if n.kind == node_kind::Generator || n.kind == node_kind::Promise { changed = reseat(n.function, cont_link(e, n.function)) || changed; }
@@ -695,7 +717,7 @@ fn reclaim(job: Job&) {
     heap.tokens.resize(retained);
     // Every table keeps its rows' order, so a run whose rows are all kept
     // stays a run and an earlier row stays earlier.
-    slide(e, heap.nodes, e.nodes[..], e.floor.nodes, 0);
+    slide_nodes(e, heap);
     if heap.buffer_end > 0 { compact_buffers(heap); }
     slide_values(e, heap.values);
     heap.property_rows -= slide(e, heap.properties, e.properties[..], e.floor.properties, 0);
@@ -713,24 +735,26 @@ fn reclaim(job: Job&) {
     set_margins(heap);
 }
 
-inline fn relink(e: const Evacuation&, link: NodeLink&) -> bool {
-    match link {
-        Object x => {
-            let row = node_link(e, x.row);
-            if row != x.row { link = object_link(row); return true; }
-        },
-        Symbol x => {
-            var v = symbol_value(x.row);
-            if relink(e, v) { link = compact_link(v); return true; }
-        },
-        _ => {},
+// Extension allocation order can differ from node order. Keep old
+// owners through the node slide, then compact extensions in their own
+// order and repair both directions. The owner is never a marking edge.
+fn slide_nodes(e: const Evacuation&, h: Heap&) {
+    let floor = e.floor.nodes; let marks = e.nodes[..];
+    for r in floor { relink(e, h.nodes[r], h.extras); }
+    for r in floor..h.nodes.len {
+        if !kept(marks, floor, r) { continue; }
+        let to = moved_row(marks, floor, r);
+        if to != r { h.nodes[to] = h.nodes[r]; }
+        relink(e, h.nodes[to], h.extras);
     }
-    return false;
-}
-inline fn mark(e: Evacuation&, link: NodeLink) {
-    match link {
-        Object x => { mark_object(e, x.row); },
-        Symbol x => { let o = symbol_node(symbol_value(x.row)); if o >= 0 { mark_object(e, o); } },
-        _ => {},
+    h.nodes.resize(moved_row(marks, floor, h.nodes.len));
+    var dest: i64 = 0;
+    for i in h.extras.len {
+        var x = h.extras[i];
+        if !kept(marks, floor, x.owner) { continue; }
+        x.owner = moved_row(marks, floor, x.owner) as u32;
+        let n .= h.nodes[x.owner]; assert(n.extended() && n.link == i);
+        h.extras[dest] = x; n.link = dest as u32; dest += 1;
     }
+    h.extras.resize(dest);
 }

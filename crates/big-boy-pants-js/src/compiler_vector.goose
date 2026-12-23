@@ -350,7 +350,7 @@ fn push_tail(job: Job&, args: const Value[:]) -> Value {
     while shift > 0 {
         if !array.is_object() || !writable(job, array.id()) { return js_hole(); }
         let a .= node(h, array.id());
-        if a.kind != node_kind::Array || a.initialized() || !a.proto().is_hole() || a.function != 0 || a.non_extensible() ||
+        if a.kind != node_kind::Array || a.initialized() || !a.implicit_parent() || a.function != 0 || a.non_extensible() ||
             data_slot(h, array, key) != args[4] { return js_hole(); }
         let index = ((count - 1) >> shift) & 31;
         if shift == 5 {
