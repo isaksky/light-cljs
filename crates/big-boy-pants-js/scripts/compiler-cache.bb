@@ -214,6 +214,34 @@
      try { eq(c.countProtocol(v), 2); } finally { Array.prototype[Symbol.iterator] = iter; }
      eq(spreads > 0, true);"]
 
+   ["revoked registry proxy refuses warmed reads"
+    "const roots = __lightCompilerRoots;
+     __lightSyncCatalog(1, 0, []);
+     __lightDefineCompilerRoot('x', () => 12, false);
+     warm(() => eq(roots.x, 12));
+     revokeRegistry(roots);
+     const rejected = read => {
+       let threw = false;
+       try { read(); } catch (e) { threw = e instanceof TypeError; }
+       eq(threw, true);
+     };
+     rejected(() => roots.x);
+     __lightBindCompilerRoot('x', 13);
+     rejected(() => roots.x);"
+    (str "rt => { (" setup ")(rt);
+       const P = Proxy, revokers = new WeakMap();
+       globalThis.Proxy = function(target, handler) {
+         const pair = P.revocable(target, handler);
+         revokers.set(pair.proxy, pair.revoke);
+         return pair.proxy;
+       };
+       globalThis.revokeRegistry = proxy => {
+         globalThis.Proxy = P;
+         revokers.get(proxy)();
+       };
+       return null;
+     }")]
+
    ["declaration frontier and stash"
     "__lightSyncCatalog(1, 0, []);
      const roots = __lightCompilerRoots;
@@ -282,10 +310,10 @@
     eq(result, false);
     eq(hits, 1);")])
 
-(defn request [image body]
+(defn request [image body prepare]
   (let [out (java.io.ByteArrayOutputStream.)
         calls [["call" "installGC" ["collectNow"]]
-               ["call" "evaluate" [setup]]
+               ["call" "evaluate" [prepare]]
                ["call" "installRegistry" []]
                ["call" "evaluate" [(program body)]]
                ["call" "print" [2]]]]
@@ -294,8 +322,8 @@
       (.write out bytes))
     (java.io.ByteArrayInputStream. (.toByteArray out))))
 
-(defn run-case [runner image [label body]]
-  (let [{:keys [exit out err]} (process/shell {:in (request image body)
+(defn run-case [runner image [label body prepare]]
+  (let [{:keys [exit out err]} (process/shell {:in (request image body (or prepare setup))
                                               :out :string :err :string :continue true}
                                              runner "--application" "67108864" "1048576")
         expected (json/generate-string (json/generate-string "passed"))
