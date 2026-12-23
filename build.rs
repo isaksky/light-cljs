@@ -313,6 +313,54 @@ fn link_bbp() -> bool {
 
 const BBP_PROFILER: &str = "crates/big-boy-pants-js/scripts/profile.bb";
 
+fn parse_depfile(path: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut logical = String::new();
+    for line in text.lines() {
+        let trimmed = line.strip_suffix('\\');
+        if let Some(prefix) = trimmed {
+            logical.push_str(prefix);
+            logical.push(' ');
+        } else {
+            logical.push_str(line);
+            break;
+        }
+    }
+    let (_, rhs) = logical.split_once(": ")?;
+    let mut deps = Vec::new();
+    let mut cur = String::new();
+    let mut chars = rhs.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&next) = chars.peek() {
+                if next == ' ' || next == '\\' {
+                    cur.push(chars.next().unwrap());
+                    continue;
+                }
+            }
+        }
+        if c.is_ascii_whitespace() {
+            if !cur.is_empty() {
+                deps.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        deps.push(cur);
+    }
+    if deps.is_empty() {
+        return None;
+    }
+    deps.sort();
+    deps.dedup();
+    if deps.iter().any(|p| !Path::new(p).is_file()) {
+        return None;
+    }
+    Some(deps)
+}
+
 fn compile_bbp_object(
     mut build: cc::Build,
     goose: &std::ffi::OsStr,
@@ -320,13 +368,16 @@ fn compile_bbp_object(
     out: &Path,
     object: &Path,
     runner: &Path,
+    depfile: &Path,
     profiling: &str,
 ) {
     let header = out.join("bbp.h");
     let program = out.join("bbp.c");
     let result = std::process::Command::new(goose)
         .env("GOOSE_HOME", out.join("goose"))
-        .args(["--offline", "--standalone", "--header"])
+        .args(["--offline", "--standalone", "--depfile"])
+        .arg(depfile)
+        .arg("--header")
         .arg(&header)
         .arg("-o")
         .arg(&program)
@@ -425,24 +476,27 @@ fn build_bbp() -> [u8; 32] {
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let runner = out.join("bbp-runner");
     let src = "crates/big-boy-pants-js/src";
-    println!("cargo::rerun-if-changed={src}");
-    let mut inputs = Vec::new();
-    collect_files(Path::new(src), &mut inputs);
-    inputs.sort();
-    let mut fingerprint = sha256::Fingerprint::new("big-boy-pants-js compiler session");
-    for header in ["src/goose/telemetry.h", "src/goose/jit.h"] {
+    let headers = ["src/goose/telemetry.h", "src/goose/jit.h"];
+    for header in headers {
         println!("cargo::rerun-if-changed={header}");
-        fingerprint.bytes(&fs::read(header).expect("read BBP host adapter"));
-    }
-    for file in inputs {
-        if file.ends_with(".goose") || file.ends_with(".build") || file.ends_with(".h") {
-            fingerprint
-                .text(&file)
-                .bytes(&fs::read(&file).expect("read BBP source"));
-        }
     }
     let stamp = out.join("bbp-build-id");
     if let Some(binary) = env::var_os("LIGHT_CLJS_BBP_BINARY") {
+        println!("cargo::rerun-if-changed={src}");
+        let mut inputs = Vec::new();
+        collect_files(Path::new(src), &mut inputs);
+        inputs.sort();
+        let mut fingerprint = sha256::Fingerprint::new("big-boy-pants-js compiler session");
+        for header in headers {
+            fingerprint.bytes(&fs::read(header).expect("read BBP host adapter"));
+        }
+        for file in inputs {
+            if file.ends_with(".goose") || file.ends_with(".build") || file.ends_with(".h") {
+                fingerprint
+                    .text(&file)
+                    .bytes(&fs::read(&file).expect("read BBP source"));
+            }
+        }
         let binary = Path::new(&binary);
         println!("cargo::rerun-if-changed={}", binary.display());
         let bytes = fs::read(binary).expect("read LIGHT_CLJS_BBP_BINARY");
@@ -462,8 +516,6 @@ fn build_bbp() -> [u8; 32] {
         .output()
         .expect("BBP requires the Goose compiler on PATH or in GOOSE. Run bb crates/big-boy-pants-js/scripts/build-goose.bb and add target/bbp-tools/bin to PATH");
     assert!(version.status.success(), "goose version failed");
-    fingerprint.bytes(&version.stdout).bytes(&version.stderr);
-    fingerprint.flag(link_bbp());
     println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_PGO");
     let profiling = env::var("LIGHT_CLJS_BBP_PGO").unwrap_or_else(|_| {
         if env::var("PROFILE").as_deref() == Ok("release") {
@@ -477,10 +529,10 @@ fn build_bbp() -> [u8; 32] {
         matches!(profiling.as_str(), "auto" | "on" | "off"),
         "LIGHT_CLJS_BBP_PGO must be auto, on or off"
     );
-    // Cargo can rerun this script with a different CC or CFLAGS while
-    // preserving OUT_DIR. Check the actual command before reusing the object.
-    let mut build = cc::Build::new();
     if link_bbp() {
+        // Cargo can rerun this script with a different CC or CFLAGS while
+        // preserving OUT_DIR. Check the actual command before reusing the object.
+        let mut build = cc::Build::new();
         build
             .include(src)
             .warnings(false)
@@ -489,30 +541,68 @@ fn build_bbp() -> [u8; 32] {
             .flag("-fno-strict-aliasing")
             .debug(false);
         let command = build.get_compiler().to_command();
-        fingerprint.bytes(include_bytes!("build.rs"));
-        fingerprint.bytes(command.get_program().as_encoded_bytes());
-        for arg in command.get_args() {
-            fingerprint.bytes(arg.as_encoded_bytes());
-        }
-        fingerprint.text(&profiling);
         if profiling != "off" {
             println!("cargo::rerun-if-changed={BBP_PROFILER}");
-            fingerprint.bytes(include_bytes!("crates/big-boy-pants-js/scripts/profile.bb"));
-            fingerprint.bytes(
-                &fs::read(out.join("bbp-services.js")).expect("read BBP training image source"),
-            );
         }
-    }
-    let key = fingerprint.finish();
-    let hex = sha256::hex(&key);
-    if link_bbp() {
+        let compute_key = |deps: &[String]| -> [u8; 32] {
+            let mut fingerprint = sha256::Fingerprint::new("big-boy-pants-js compiler session");
+            for header in headers {
+                fingerprint.bytes(&fs::read(header).expect("read BBP host adapter"));
+            }
+            for file in deps {
+                let label = if file.starts_with(src) {
+                    file.as_str()
+                } else {
+                    Path::new(file)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(file.as_str())
+                };
+                fingerprint
+                    .text(label)
+                    .bytes(&fs::read(file).expect("read BBP dependency"));
+            }
+            fingerprint.bytes(&version.stdout).bytes(&version.stderr);
+            fingerprint.flag(true);
+            fingerprint.bytes(include_bytes!("build.rs"));
+            fingerprint.bytes(command.get_program().as_encoded_bytes());
+            for arg in command.get_args() {
+                fingerprint.bytes(arg.as_encoded_bytes());
+            }
+            fingerprint.text(&profiling);
+            if profiling != "off" {
+                fingerprint.bytes(include_bytes!("crates/big-boy-pants-js/scripts/profile.bb"));
+                fingerprint.bytes(
+                    &fs::read(out.join("bbp-services.js")).expect("read BBP training image source"),
+                );
+            }
+            fingerprint.finish()
+        };
         let object = out.join("bbp-session.o");
-        if !object.is_file()
-            || !runner.is_file()
-            || fs::read_to_string(&stamp).ok().as_ref() != Some(&hex)
-        {
-            compile_bbp_object(build, &goose, src, &out, &object, &runner, &profiling);
-            fs::write(&stamp, hex).expect("write BBP build identity");
+        let depfile = out.join("bbp.d");
+        let cached = if object.is_file() && runner.is_file() {
+            parse_depfile(&depfile).and_then(|deps| {
+                let key = compute_key(&deps);
+                let hex = sha256::hex(&key);
+                (fs::read_to_string(&stamp).ok().as_ref() == Some(&hex)).then_some((key, deps))
+            })
+        } else {
+            None
+        };
+        let (key, deps) = match cached {
+            Some(hit) => hit,
+            None => {
+                compile_bbp_object(
+                    build, &goose, src, &out, &object, &runner, &depfile, &profiling,
+                );
+                let deps = parse_depfile(&depfile).expect("read Goose depfile");
+                let key = compute_key(&deps);
+                fs::write(&stamp, sha256::hex(&key)).expect("write BBP build identity");
+                (key, deps)
+            }
+        };
+        for file in &deps {
+            println!("cargo::rerun-if-changed={file}");
         }
         cc::Build::new().object(&object).compile("bbp_session");
         println!("cargo::rustc-cfg=light_bbp_linked");
@@ -521,6 +611,25 @@ fn build_bbp() -> [u8; 32] {
         }
         return key;
     }
+    println!("cargo::rerun-if-changed={src}");
+    let mut inputs = Vec::new();
+    collect_files(Path::new(src), &mut inputs);
+    inputs.sort();
+    let mut fingerprint = sha256::Fingerprint::new("big-boy-pants-js compiler session");
+    for header in headers {
+        fingerprint.bytes(&fs::read(header).expect("read BBP host adapter"));
+    }
+    for file in inputs {
+        if file.ends_with(".goose") || file.ends_with(".build") || file.ends_with(".h") {
+            fingerprint
+                .text(&file)
+                .bytes(&fs::read(&file).expect("read BBP source"));
+        }
+    }
+    fingerprint.bytes(&version.stdout).bytes(&version.stderr);
+    fingerprint.flag(false);
+    let key = fingerprint.finish();
+    let hex = sha256::hex(&key);
     if !runner.is_file() || fs::read_to_string(&stamp).ok().as_ref() != Some(&hex) {
         let file = out.join(format!("compiler-session{}", env::consts::EXE_SUFFIX));
         let build = std::process::Command::new(goose)

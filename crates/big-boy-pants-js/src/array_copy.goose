@@ -73,7 +73,7 @@ fn array_copier(b: Builtin) -> bool {
 inline fn copier_static(b: Builtin) -> bool { return b == Builtin.ArrayPrototypeConcat || b == Builtin.ArrayOf || b == Builtin.ArrayFrom; }
 // The copiers whose result ArraySpeciesCreate makes.
 inline fn copier_species(b: Builtin) -> bool { return b == Builtin.ArrayPrototypeSlice || b == Builtin.ArrayPrototypeConcat || b == Builtin.ArrayPrototypeFlat || b == Builtin.ArrayPrototypeSplice; }
-fn range_error(job: Job&, message: const u8[:]) { job.detail.clear(); for c in message { job.detail.push(c); } job.heap.fault = Fault.RangeError; }
+fn range_error(owner: Job&, message: const u8[:]) { let job .= owner_ref(owner); job.detail.clear(); for c in message { job.detail.push(c); } job.heap.fault = Fault.RangeError; }
 // Argument i of the frame m walks, undefined when not passed.
 inline fn copier_arg(job: const Job&, m: const Micro&, i: i64) -> Value { return if i < job.frames[m.at].index { job.operands[m.base + mutate_slot::Args + i] } else { js_undefined() }; }
 

@@ -177,7 +177,8 @@ fn resolve_field(h: Heap&, site: FieldSite&, pc: i64, receiver: i64, name: Value
     return js_hole();
 }
 
-inline fn read_field(h: Heap&, pc: i64, value: Value, name: Value, computed: bool = false) -> Value {
+fn read_field(owner: Heap&, pc: i64, value: Value, name: Value, computed: bool = false) -> Value {
+    let h .= owner_ref(owner);
     if !name.is_string() { return js_hole(); }
     // The numeric recorder and native calls account for the lazy key
     // probes on every access, including a warm Function.prototype.call.
@@ -243,7 +244,8 @@ inline fn read_field(h: Heap&, pc: i64, value: Value, name: Value, computed: boo
     return resolve_field(h, cache, pc, o, name);
 }
 
-inline fn read_named(job: Job&, pc: i64, receiver: Value, name: Value) -> Value {
+fn read_named(owner: Job&, pc: i64, receiver: Value, name: Value) -> Value {
+    let job .= owner_ref(owner);
     let h .= job.heap;
     let value = read_field(h, pc, receiver, name);
     if value.is_hole() && h.fault == Fault.None && h.proto_sites.len != 0 && receiver.is_object() &&
@@ -255,7 +257,8 @@ inline fn read_named(job: Job&, pc: i64, receiver: Value, name: Value) -> Value 
 
 // The global object can be shared by jobs with different lexical records.
 // Reuse the record-aware miss cache before consulting the global field.
-inline fn read_global(job: Job&, pc: i64, key: Value) -> Value {
+fn read_global(owner: Job&, pc: i64, key: Value) -> Value {
+    let job .= owner_ref(owner);
     let h .= job.heap;
     if h.field_cache.len == 0 || !h.global.is_object() || !key.is_string() { return js_hole(); }
     if job.lexicals.is_object() {
@@ -340,7 +343,8 @@ fn resolve_write_field(h: Heap&, site: FieldSite&, pc: i64, o: i64, name: Value,
     return true;
 }
 
-inline fn write_field(job: Job&, pc: i64, object: Value, name: Value, value: Value, allowance: i64, ran: i64&, used: i64&, left: i64&) -> bool {
+fn write_field(owner: Job&, pc: i64, object: Value, name: Value, value: Value, allowance: i64, ran: i64&, used: i64&, left: i64&) -> bool {
+    let job .= owner_ref(owner);
     if job.heap.field_cache.len == 0 || !object.is_object() || !name.is_string() { return false; }
     let h .= job.heap; let o = object.id();
     if !valid(h, object) || !key_valid(h, name) || !valid(h, value) { return false; }

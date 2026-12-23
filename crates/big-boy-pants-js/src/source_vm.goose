@@ -99,10 +99,12 @@ fn append_descriptive(heap: const Heap&, v: Value, out: u16[>..]&) { for c in "S
 // or job into dozens of C arguments at each non-inlined call site.
 inline fn heap_view(h: const Heap&) -> const Heap& { return h; }
 inline fn job_view(job: Job&) -> Job& { return job; }
+inline fn job_const_view(job: const Job&) -> const Job& { return job; }
 inline fn owner_ref<T>(owner: T&) -> T& { return owner; }
 checkfree inline fn node(h: const Heap&, o: i64) -> const Node& { let heap .= heap_view(h); if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } return heap.nodes[o]; }
-inline fn node_mut(heap: Heap&, o: i64) -> Node& { if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } return heap.nodes[o]; }
-fn set_node(heap: Heap&, o: i64, n: Node) {
+inline fn node_mut(h: Heap&, o: i64) -> Node& { let heap .= owner_ref(h); if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); } return heap.nodes[o]; }
+fn set_node(h: Heap&, o: i64, n: Node) {
+    let heap .= owner_ref(h);
     if o < 0 || o >= heap.nodes.len { abort("row is not in table nodes"); }
     let old .= heap.nodes[o];
     if !old.extended() && !n.extended() { old = n; return; }
@@ -112,12 +114,12 @@ fn set_node(heap: Heap&, o: i64, n: Node) {
     write_links(row, heap.extras, o, p, m, cap); old = row;
 }
 checkfree inline fn slot(h: const Heap&, row: i64) -> Value { let heap .= heap_view(h); if row < 0 || row >= heap.values.len { abort("row is not in table values"); } return heap.values[row]; }
-inline fn set_slot(heap: Heap&, row: i64, v: Value) { if row < 0 || row >= heap.values.len { abort("row is not in table values"); } heap.values[row] = v; }
-fn run(heap: const Heap&, start: i64, count: i64) -> const Value[:] { if start < 0 || count < 0 || start > heap.values.len || count > heap.values.len - start { abort("run is not in table values"); } return heap.values[start..(start + count)]; }
-checkfree fn property_row(heap: const Heap&, row: i64) -> const Property& { if row < 0 || row >= heap.properties.len { abort("row is not in table properties"); } return heap.properties[row]; }
-fn property_mut(heap: Heap&, row: i64) -> Property& { if row < 0 || row >= heap.properties.len { abort("row is not in table properties"); } return heap.properties[row]; }
-fn set_property_row(heap: Heap&, row: i64, p: Property) { if row < 0 || row >= heap.properties.len { abort("row is not in table properties"); } heap.properties[row] = p; }
-fn header(heap: const Heap&, s: i64) -> Str { if s < 0 || s >= heap.strings.len { abort("row is not in table strings"); } return heap.strings[s]; }
+inline fn set_slot(h: Heap&, row: i64, v: Value) { let heap .= owner_ref(h); if row < 0 || row >= heap.values.len { abort("row is not in table values"); } heap.values[row] = v; }
+fn run(h: const Heap&, start: i64, count: i64) -> const Value[:] { let heap .= heap_view(h); if start < 0 || count < 0 || start > heap.values.len || count > heap.values.len - start { abort("run is not in table values"); } return heap.values[start..(start + count)]; }
+checkfree fn property_row(h: const Heap&, row: i64) -> const Property& { let heap .= heap_view(h); if row < 0 || row >= heap.properties.len { abort("row is not in table properties"); } return heap.properties[row]; }
+fn property_mut(h: Heap&, row: i64) -> Property& { let heap .= owner_ref(h); if row < 0 || row >= heap.properties.len { abort("row is not in table properties"); } return heap.properties[row]; }
+fn set_property_row(h: Heap&, row: i64, p: Property) { let heap .= owner_ref(h); if row < 0 || row >= heap.properties.len { abort("row is not in table properties"); } heap.properties[row] = p; }
+fn header(h: const Heap&, s: i64) -> Str { let heap .= heap_view(h); if s < 0 || s >= heap.strings.len { abort("row is not in table strings"); } return heap.strings[s]; }
 fn constant(heap: const Heap&, f: const Function&, k: i64) -> Value { let row = f.constants + k; if row < 0 || row >= heap.constants.len { abort("row is not in table constants"); } return heap.constants[row]; }
 fn source_range(heap: const Heap&, r: i64) -> SourceRange { if r < 0 || r >= heap.source_ranges.len { abort("row is not in table source_ranges"); } return heap.source_ranges[r]; }
 fn str_len(heap: const Heap&, v: Value) -> i64 { return if !v.is_string() { 0 } else { header(heap, v.sid()).len }; }
@@ -946,7 +948,8 @@ struct Shape { parent: u32 = 0, key: Value = js_undefined(), attrs: u8 = 0, coun
 // Program rows in the application heap's immutable pattern table. A
 // nonempty cache entry stores row + 1 and an exact UTF-16 key.
 struct PatternSite { row: u32 = 0, flags: u32 = 0, offset: u32 = 0, length: u32 = 0 }
-fn clear_indexes(heap: Heap&, keep_bindings: bool = false) {
+fn clear_indexes(h: Heap&, keep_bindings: bool = false) {
+    let heap .= owner_ref(h);
     clear_lookup_indexes(heap);
     heap.pattern_cache.clear(); heap.pattern_chars.clear();
     // A full application fork retains only the receiving worker's immutable
@@ -957,7 +960,8 @@ fn clear_indexes(heap: Heap&, keep_bindings: bool = false) {
 inline fn unlimited_application(heap: const Heap&) -> bool {
     return heap.limits.work == 0x7fffffffffffffff && heap.limits.steps == 0x7fffffffffffffff;
 }
-fn clear_lookup_indexes(heap: Heap&) {
+fn clear_lookup_indexes(h: Heap&) {
+    let heap .= owner_ref(h);
     heap.demand_sites.clear(); heap.name_sites.clear(); heap.shape_sites_cache.clear(); heap.dictionary_sites.clear(); heap.initializers.clear(); heap.transition_cache.clear();
     heap.field_cache.clear(); heap.dictionary_revision = 0; heap.resolution = ResolutionState {};
     heap.proto_watch.clear(); heap.proto_sites.clear(); heap.method_sites.clear(); heap.lexical_misses.clear(); heap.root_sites.clear();
@@ -4115,7 +4119,8 @@ fn catches(job: const Job&) -> bool {
 // cleanup, an uncaught exception, a limit or any other fault, as the Pants
 // engine's terminal cleanup does; its thrown value is no result. A
 // NativeBoundary no step named is named by its instruction (boundary_detail).
-fn terminate(job: Job&, reason: Fault, frame: Frame) {
+fn terminate(owner: Job&, reason: Fault, frame: Frame) {
+    let job .= owner_ref(owner);
     unwind_natives(job, 0);
     let fault = if job.cancelling { Fault.Cancelled } else { reason };
     if job.cancelling { job.thrown = false; job.result = js_undefined(); }
@@ -4169,10 +4174,58 @@ fn fail(owner: Job&, fault: Fault, frame: Frame) {
 // A step that knows what it lacks sets Job.detail itself (these helpers);
 // boundary_detail names the instruction of any other when the fault ends
 // the job (terminate).
-fn boundary_detail(job: Job&, frame: Frame) {
+fn format_native(out: u8[>..]&, n: Native) {
+    var prefix: const u8[:] = "";
+    var which = Builtin.Retired;
+    var has_construct = false;
+    var construct = false;
+    match n {
+        None => { out.append("Native.None"); return; },
+        Mapv => { out.append("Native.Mapv"); return; },
+        MapSeq => { out.append("Native.MapSeq"); return; },
+        Setter => { out.append("Native.Setter"); return; },
+        CopyData => { out.append("Native.CopyData"); return; },
+        Convert x => { format(out, "Convert { ", x.hint, ", ", x.finish, ", ", x.count, ", ", x.method, " }"); return; },
+        ArrayCallbacks x => { prefix = "ArrayCallbacks { "; which = x.which; },
+        Swap x => { prefix = "Swap { "; which = x.which; },
+        Force x => { prefix = "Force { "; which = x.which; },
+        Resume x => { format(out, "Resume { ", x.kind, " }"); return; },
+        HasInstance => { out.append("Native.HasInstance"); return; },
+        ArrayMethod x => { prefix = "ArrayMethod { "; which = x.which; },
+        GetIterator => { out.append("Native.GetIterator"); return; },
+        BuiltinIterator x => { prefix = "BuiltinIterator { "; which = x.which; },
+        ForIn => { out.append("Native.ForIn"); return; },
+        Proxy x => { format(out, "Proxy { ", x.method, " }"); return; },
+        Forward x => { format(out, "Forward { ", x.construct, " }"); return; },
+        Bind => { out.append("Native.Bind"); return; },
+        FunctionText => { out.append("Native.FunctionText"); return; },
+        DynamicFunction => { out.append("Native.DynamicFunction"); return; },
+        ErrorConstruct x => { prefix = "ErrorConstruct { "; which = x.which; },
+        ErrorText => { out.append("Native.ErrorText"); return; },
+        Descriptor x => { prefix = "Descriptor { "; which = x.which; },
+        Statics x => { prefix = "Statics { "; which = x.which; },
+        Construct => { out.append("Native.Construct"); return; },
+        Coerce x => { prefix = "Coerce { "; which = x.which; has_construct = true; construct = x.construct; },
+        SumPrecise => { out.append("Native.SumPrecise"); return; },
+        RegExp x => { prefix = "RegExp { "; which = x.which; },
+        Collection x => { prefix = "Collection { "; which = x.which; },
+        StringMethod x => { prefix = "StringMethod { "; which = x.which; },
+        CollectionForEach x => { prefix = "CollectionForEach { "; which = x.which; },
+        Date x => { prefix = "Date { "; which = x.which; },
+        Json x => { prefix = "Json { "; which = x.which; },
+        Promise x => { prefix = "Promise { "; which = x.which; },
+        Binary x => { prefix = "Binary { "; which = x.which; },
+    }
+    out.append(prefix);
+    format(out, which);
+    if has_construct { format(out, ", ", construct); }
+    out.append(" }");
+}
+fn boundary_detail(owner: Job&, frame: Frame) {
+    let job .= owner_ref(owner);
     let code .= job.heap.code;
     job.detail.clear();
-    if frame.function < 0 { var text: u8[>..] = []; format(text, "in native frame ", frame.native); for c in text { job.detail.push(c); } return; }
+    if frame.function < 0 { var text: u8[>..] = []; text.append("in native frame "); format_native(text, frame.native); for c in text { job.detail.push(c); } return; }
     if frame.pc < 0 || frame.pc >= code.ins.len { return; }
     let oc, _, arg = op_parts(code.ins[frame.pc]);
     if oc == opcode::FormOp { for c in "form operation " { job.detail.push(c); } for c in export_form_op_name(arg) { job.detail.push(c); } return; }
@@ -4575,7 +4628,7 @@ fn push_frame(owner: Job&, callee: Value, receiver: Value, arguments: const Valu
 // Invoke already tested the tag. Inline the ordinary entry to keep the
 // frame and operand pointers local to the interpreter dispatch loop. The
 // validation, resource checks and exact arguments layout stay shared.
-inline fn enter_closure(owner: Job&, callee: Value, receiver: Value, arguments: const Value[:], checked: bool, operands: i64, new_target: Value = js_undefined()) -> bool {
+fn enter_closure(owner: Job&, callee: Value, receiver: Value, arguments: const Value[:], checked: bool, operands: i64, new_target: Value = js_undefined()) -> bool {
     let job .= owner_ref(owner); let heap .= job.heap;
     let id = node(heap, callee.id()).function;
     if id < heap.code.cold.len && heap.code.cold[id] != 0 {
@@ -4603,7 +4656,8 @@ inline fn enter_closure(owner: Job&, callee: Value, receiver: Value, arguments: 
     job.frames.push(Frame { function: id, pc: f.start, local_base: base, operand_base: operands, callee: callee, receiver: receiver, argument_count: arguments.len, input: new_target });
     return true;
 }
-fn start(job: Job&, callee: Value, arguments: const Value[:], receiver: Value = js_undefined()) -> bool {
+fn start(owner: Job&, callee: Value, arguments: const Value[:], receiver: Value = js_undefined()) -> bool {
+    let job .= owner_ref(owner);
     if job.registered || job.status != tiny::Status.Ready { return false; }
     assert(job.frames.len == 0 && job.locals.len == 0 && job.operands.len == 0 && job.steps == 0);
     arm(job);
@@ -4614,7 +4668,8 @@ fn start(job: Job&, callee: Value, arguments: const Value[:], receiver: Value = 
 // capture of a helper continuation preserves active iterators for relocation;
 // ordinary abandonment releases their realization markers for later retry.
 // Scope exit alone is not observable; a forgotten owner keeps capture closed.
-fn retire(job: Job&, suspending: bool = false) -> bool {
+fn retire(owner: Job&, suspending: bool = false) -> bool {
+    let job .= owner_ref(owner);
     if job.claimed { return false; }
     if suspending && (!job.effect_pending || job.status != tiny::Status.Ready) { return false; }
     if !suspending { unwind_natives(job, 0); }
@@ -4626,7 +4681,8 @@ fn retire(job: Job&, suspending: bool = false) -> bool {
 // Only a retired, unclaimed job can release its logical tables. Values are
 // integer handles, so no Goose references into these arrays escape the job.
 // Data-stack pages remain available for the next dispatch until thread exit.
-fn reset(job: Job&) -> bool {
+fn reset(owner: Job&) -> bool {
+    let job .= owner_ref(owner);
     if job.claimed || job.registered || job.heap.live_jobs != 0 { return false; }
     job.frames.clear(); job.locals.clear(); job.operands.clear(); job.writes.clear(); job.handlers.clear();
     job.status = tiny::Status.Ready; job.result = js_undefined(); job.fault = Fault.None; job.fault_pc = -1; job.fault_function = -1; job.thrown = false;
@@ -6490,6 +6546,8 @@ inline fn arithmetic(op: i64, x: f64, y: f64) -> Value {
 // Metered workers run portable bytecode. Interactive callers pass their
 // own backend without putting executable state in a job or a snapshot.
 struct Portable {}
+struct UnlimitedOnly {}
+struct AnyLimit {}
 inline fn hot_fragment(backend: Portable&, job: Job&, top: i64, pc: i64&, left: i64) -> i64 { return 0; }
 inline fn prepared_call(backend: Portable&, job: Job&, target: Value, receiver: Value, first: i64, base: i64, left: i64) -> i64 { return 0; }
 // A hit has already debited the extra helper work. Its instructions
@@ -6515,17 +6573,27 @@ inline fn enter_fragment_path<Backend>(backend: Backend&, job: Job&, top: i64, p
 inline fn meter_probe(heap: const Heap&, left: i64) -> bool {
     return heap.limits.work - heap.work - left < (1 << 48);
 }
-inline fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&) -> i64 {
+inline fn execute<Backend, Mode>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&, mode: Mode) -> i64 {
     const if same<Backend, Portable> {
         return dispatch(job, allowance, loops, backend) { true };
     } else {
-        let unlimited = unlimited_application(job.heap);
-        prepare_dispatch(backend, job, unlimited);
-        if unlimited { return dispatch(job, allowance, loops, backend) { false }; }
-        return dispatch(job, allowance, loops, backend) { true };
+        const if same<Mode, UnlimitedOnly> {
+            assert(unlimited_application(job.heap));
+            prepare_dispatch(backend, job, true);
+            return dispatch(job, allowance, loops, backend) { false };
+        } else {
+            let unlimited = unlimited_application(job.heap);
+            prepare_dispatch(backend, job, unlimited);
+            if unlimited { return dispatch(job, allowance, loops, backend) { false }; }
+            return dispatch(job, allowance, loops, backend) { true };
+        }
     }
 }
-fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&) -> i64 {
+inline fn execute<Backend>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&) -> i64 {
+    return execute(job, allowance, loops, backend, AnyLimit {});
+}
+fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&, backend: Backend&) -> i64 {
+    let loops .= owner_ref(loop_owner);
     let heap .= job.heap; let code .= heap.code;
     // Borrow the stack owners once. Their lengths and contents remain live
     // across calls and returns. No reference to a stack element survives a pop.
@@ -7599,7 +7667,8 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loops: LoopCache&, back
 // Construct and ConstructSpread at `at`, with the instruction's counts
 // settled and f a1..an the top argc + 1 operands. Returns whether the frame
 // continues in place.
-inline fn construct_at(job: Job&, top: i64, at: i64, argc: i64, allowance: i64, used: i64&) -> bool {
+fn construct_at(owner: Job&, top: i64, at: i64, argc: i64, allowance: i64, used: i64&) -> bool {
+    let job .= owner_ref(owner);
     let heap .= job.heap;
     let callee = job.operands[job.operands.len - argc - 1];
     if constructible(heap, callee) { return invoke(job, top, at, argc, false); }
@@ -7983,11 +8052,13 @@ fn prototype_from_constructor(job: Job&, callee: Value, fallback: Value, what: c
 // call runs with its continuation written back. A closure callee has no
 // demand and takes the direct path. Returns whether the frame continues in
 // place.
-inline fn invoke(job: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool {
+fn invoke(owner: Job&, top: i64, at: i64, argc: i64, method: bool) -> bool {
+    let job .= owner_ref(owner);
     var backend = Portable {}; var unused: i64 = 0;
     return invoke_direct(job, top, at, argc, method, backend, 0, unused);
 }
-inline fn invoke_direct<Backend>(job: Job&, top: i64, at: i64, argc: i64, method: bool, backend: Backend&, left: i64, used: i64&) -> bool {
+fn invoke_direct<Backend>(owner: Job&, top: i64, at: i64, argc: i64, method: bool, backend: Backend&, left: i64, used: i64&) -> bool {
+    let job .= owner_ref(owner);
     let base = job.operands.len - argc - (if method { 2 } else { 1 });
     let callee = job.operands[base + (if method { 1 } else { 0 })];
     if callee.is_object() && node(job.heap, callee.id()).kind == node_kind::Closure {
@@ -9890,14 +9961,15 @@ fn to_property_key(job: Job&) {
     let i = index(heap, k);
     if heap.fault == Fault.None { job.operands.push(if i >= 0 { number(i) } else { k }); }
 }
-fn claim(job: Job&) -> bool { if job.claimed || job.effect_pending || job.status != tiny::Status.Ready { return false; } job.claimed = true; return true; }
+fn claim(owner: Job&) -> bool { let job .= owner_ref(owner); if job.claimed || job.effect_pending || job.status != tiny::Status.Ready { return false; } job.claimed = true; return true; }
 fn run_claimed(job: Job&, budget: i64) -> tiny::Outcome {
     var loops = LoopCache {}; var backend = Portable {};
     return run_slice(job, budget, loops, backend);
 }
 // Loop traces are job-local. Field positions survive host effects unless
 // the callback collected and moved rows while the job was suspended.
-fn invalidate_loops(loops: LoopCache&) {
+fn invalidate_loops(owner: LoopCache&) {
+    let loops .= owner_ref(owner);
     loops.header = -1; loops.inline_ready = false;
     loops.active = false; loops.scratch.clear();
     loops.base = -1; loops.visited = false;
@@ -9916,11 +9988,25 @@ fn run_application<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: 
         if loops.realm != job.heap.identity { reset_loops(loops); } else { invalidate_loops(loops); }
         loops.realm = job.heap.identity; loops.reclaims = job.heap.reclaims;
     }
-    let state = run_slice(job, budget, loops, backend);
+    let state = run_slice(job, budget, loops, backend, AnyLimit {});
     if job.effect_pending { invalidate_loops(loops); }
     return state;
 }
-fn run_slice<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&) -> tiny::Outcome {
+fn run_unlimited_application<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&) -> tiny::Outcome {
+    if !unlimited_application(job.heap) {
+        if !claim(job) { return tiny::Outcome.Busy; }
+        return run_claimed(job, budget);
+    }
+    if !claim(job) { return tiny::Outcome.Busy; }
+    if loops.realm != job.heap.identity || loops.reclaims != job.heap.reclaims {
+        if loops.realm != job.heap.identity { reset_loops(loops); } else { invalidate_loops(loops); }
+        loops.realm = job.heap.identity; loops.reclaims = job.heap.reclaims;
+    }
+    let state = run_slice(job, budget, loops, backend, UnlimitedOnly {});
+    if job.effect_pending { invalidate_loops(loops); }
+    return state;
+}
+fn run_slice<Backend, Mode>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&, mode: Mode) -> tiny::Outcome {
     if !job.claimed { return tiny::Outcome.Busy; }
     defer { job.claimed = false; }
     // A host changing budgets between slices must not inherit uncharged lookups.
@@ -9950,9 +10036,12 @@ fn run_slice<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backen
         // (continuations.goose).
         if job.frames.len == 0 && job.draining { drain_step(job); used += 1; }
         else if job.frames.len == 0 || job.frames[job.frames.len - 1].function < 0 { native_step(job); used += 1; }
-        else { used += execute(job, if budget < 0 { reclaim_interval() } else { min(budget - used, reclaim_interval()) }, loops, backend); }
+        else { used += execute(job, if budget < 0 { reclaim_interval() } else { min(budget - used, reclaim_interval()) }, loops, backend, mode); }
     }
     return match job.status { Ready => tiny::Outcome.Yielded, Complete => tiny::Outcome.Complete, Failed => tiny::Outcome.Failed };
+}
+fn run_slice<Backend>(job: Job&, budget: i64, loops: LoopCache&, backend: Backend&) -> tiny::Outcome {
+    return run_slice(job, budget, loops, backend, AnyLimit {});
 }
 fn run(job: Job&, budget: i64) -> tiny::Outcome {
     if job.claimed { return tiny::Outcome.Busy; }

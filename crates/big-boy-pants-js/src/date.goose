@@ -110,9 +110,9 @@ let date_pc::JsonMethod = 4;    // toJSON: Get(O, "toISOString") from its getter
 let date_pc::JsonResult = 5;    // toJSON: the toISOString call's result
 let date_pc::Ordinary = 6;      // @@toPrimitive: OrdinaryToPrimitive's result, in place
 
-let MS_PER_DAY:   f64     = 86400000.0;
-let MONTH_DAYS:   i64[12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-let BEFORE_MONTH: i64[12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+let MS_PER_DAY: f64 = 86400000.0;
+const MONTH_DAYS:   i64[12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const BEFORE_MONTH: i64[12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
 
 // The fields of a time value, in MakeDay and MakeTime order, and its weekday.
 struct DateFields { year: i64 = 1970, month: i64 = 0, date: i64 = 1, hours: i64 = 0, minutes: i64 = 0, seconds: i64 = 0, ms: i64 = 0, weekday: i64 = 4 }

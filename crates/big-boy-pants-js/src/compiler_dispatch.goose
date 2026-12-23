@@ -78,7 +78,8 @@ fn plain_spread(h: Heap&, array: bool) -> bool {
     }
     return true;
 }
-fn dispatch_key(job: Job&, wrapper: Value, argc: i64) -> Value {
+fn dispatch_key(owner: Job&, wrapper: Value, argc: i64) -> Value {
+    let job .= owner_ref(owner);
     let h .= job.heap; let k .= h.intrinsic_keys; let d .= k.dispatch;
     let arities = bound_value(h, wrapper, d.arities);
     if !dense_access(job, arities) || !plain_spread(h, true) { return js_hole(); }
