@@ -14,6 +14,26 @@ when the build qualifies for [immutable form graphs](../crates/big-boy-pants-js/
 With multiple slots, that session can run macro jobs in parallel under the
 default `--macro-memory-limit` of 64 MiB.
 
+For CLI namespace builds with at least two slots and separate persistent
+BBP application sessions, the default budget includes one extra 64 MiB
+worker share (128 MiB total). Each session retains its 64 MiB cap. This
+requires filesystem roots, no cache blockers, no compiler data readers and
+warning mode off. Cache misses and artifact capture qualify. A full cache
+hit skips worker startup. An explicit limit sets the entire budget, so
+`67108864` leaves no worker engine on this path. Library hosts and V8
+retain the 64 MiB default.
+
+With one worker engine, the coordinator runs top-level JavaScript.
+With more, speculative top-level JavaScript can use all but one worker
+engine, leaving capacity for deferred definitions. The coordinator serves
+worker resource requests while waiting for macro replies. Once preceding
+definitions have succeeded, a failed definition can interrupt a later
+macro, a namespace wait or a cache observation. The normal drain reports
+the error in source order. This also works at two slots without lookahead.
+`LIGHT_CLJS_BBP_BALANCE` enables this scheduling when unset or set to
+`1`. Any other value disables it and the automatic share. Setting
+`LIGHT_CLJS_FRESH_UNIT_ISOLATES` also disables the share.
+
 For separate BBP application sessions and V8 isolates, the coordinator
 reserves the first 64 MiB or the full limit if smaller. Each additional
 worker engine needs another 64 MiB, up to three worker engines. Worker
@@ -21,7 +41,7 @@ shares stay reserved during cache lookup. A fully cached build releases
 unused worker shares.
 
 The coordinator and workers start separate compiler data reader sessions
-on first use. Each has its own allowance up to `--macro-memory-limit`.
+on first use. Each has its own 64 MiB default allowance or the explicit `--macro-memory-limit`.
 See [native engines](evaluator.md#native-engines) for what the limit counts.
 See [command-line usage](cli.md#parallel-compilation) for `--jobs` options.
 

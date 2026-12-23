@@ -475,6 +475,14 @@ only in the file, the commands and messages.
 | `:closure-defines` | as the build key | `{}` |
 | `:macro-memory-limit` | Positive integer in bytes. BBP counts VM data. V8 counts heaps and buffer storage and needs at least 16 MiB to start. Each compiler data reader session has a separate allowance up to this limit. | 67108864 |
 
+`--print-config` omits the built-in 64 MiB evaluator limit unless overridden.
+With the setting omitted, a CLI namespace build using multiple slots and
+separate persistent BBP sessions gets one extra 64 MiB worker share
+(128 MiB total) under [balanced scheduling](compiler-concurrency.md#parallel-compilation).
+Cache misses qualify. Warning mode, cache blockers and compiler data
+readers disable the extra share. An explicit value, including `67108864`,
+sets the total.
+
 `:macro-memory-limit` is the only macro limit a build can set. A build has no deadline and no cap on macro expansions or the forms they generate; the fixed nesting depth limits remain. The keys `:macro-expansions`, `:macro-nodes`, `:macro-timeout-ms` and `:macro-poll-budget` were removed, and a file that sets one is an error that says to remove the key. The same memory rules apply with `:compile-threads` and `--jobs`.
 [Parallel compilation](compiler-concurrency.md#parallel-compilation)
 

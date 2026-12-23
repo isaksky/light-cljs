@@ -154,9 +154,11 @@ pub(super) struct ParallelTopLevel {
 
 impl ParallelTopLevel {
     #[cfg(light_bbp)]
-    pub(super) fn keep_engine_passes_on_coordinator(&mut self) {
-        // The overlay still needs the real pool policy for deferred units.
-        self.max_in_flight_engine = 0;
+    pub(super) fn reserve_engine_for_units(&mut self) {
+        // Count queued passes too. Even if every speculative JS pass
+        // loops, a worker must be able to start the oldest definition.
+        // Deferred units still use the entire pool.
+        self.max_in_flight_engine = self.pool_policy.engine_workers.saturating_sub(1);
     }
 
     pub(super) fn new(pool_policy: PoolPolicy, slots: crate::scheduler::Slots) -> Self {
@@ -758,6 +760,23 @@ impl ParallelTopLevel {
                 self.unmet_deps[dep] = self.unmet_deps[dep].saturating_sub(1);
             }
         }
+    }
+}
+
+#[cfg(all(test, light_bbp))]
+#[test]
+fn watched_lookahead_keeps_spare_engines_available_for_javascript() {
+    let slots = crate::scheduler::Slots::new(4).unwrap();
+    for engine_workers in 1..=3 {
+        let policy = PoolPolicy {
+            engines: crate::compilation_session::PoolEngines::Persistent,
+            workers: slots.workers(),
+            engine_workers,
+        };
+        let mut parallel = ParallelTopLevel::new(policy, slots);
+        parallel.reserve_engine_for_units();
+        assert_eq!(parallel.max_in_flight_engine, engine_workers - 1);
+        assert_eq!(parallel.pool_policy.engine_workers, engine_workers);
     }
 }
 

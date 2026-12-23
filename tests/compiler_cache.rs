@@ -148,6 +148,70 @@ const FIXTURE: &[(&str, &str)] = &[
     ),
 ];
 
+#[cfg(light_bbp)]
+#[test]
+fn default_bbp_worker_keeps_serial_evaluator_limits_and_cache_keys() {
+    // A helper from another namespace requires the full JavaScript engine.
+    let project = Project::new(FIXTURE);
+    let parallel = Project::finish(
+        project
+            .command("main", &["--jobs", "4"], true)
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(parallel.stat("pool.engine-workers"), 1);
+    let warm = project.cached("main", &[]);
+    assert_eq!(warm.stat("cache.hits"), FIXTURE.len() as u64);
+    assert_eq!(warm.js, parallel.js);
+
+    let flags = ["--jobs", "4", "--macro-memory-limit", "67108864"];
+    let explicit = Project::finish(project.command("main", &flags, false).output().unwrap());
+    assert_eq!(explicit.stat("pool.workers"), 3);
+    assert_eq!(explicit.stat("pool.engine-workers"), 0);
+    assert_eq!(explicit.js, parallel.js);
+}
+
+#[cfg(light_bbp)]
+#[test]
+fn default_bbp_worker_requires_persistent_balanced_engines() {
+    let project = Project::new(FIXTURE);
+    let run = |balance: Option<&str>, fresh: bool| {
+        let mut command = project.command("main", &["--jobs", "2"], false);
+        command
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES");
+        if let Some(value) = balance {
+            command.env("LIGHT_CLJS_BBP_BALANCE", value);
+        }
+        if fresh {
+            // Presence selects fresh engines even for the string "0".
+            command.env("LIGHT_CLJS_FRESH_UNIT_ISOLATES", "0");
+        }
+        let build = Project::finish(command.output().unwrap());
+        assert_eq!(build.stat("pool.workers"), 1, "{}", build.stats);
+        build
+    };
+    let implicit = run(None, false);
+    assert_eq!(implicit.stat("pool.engine-workers"), 1);
+    for excluded in [
+        run(Some("0"), false),
+        run(Some("unexpected"), false),
+        run(Some("1"), true),
+    ] {
+        assert!(
+            excluded
+                .stats
+                .lines()
+                .any(|line| line == "pool.engine-workers 0"),
+            "{}",
+            excluded.stats
+        );
+        assert_eq!(excluded.js, implicit.js);
+    }
+}
+
 #[test]
 fn warm_fresh_process_build() {
     let project = Project::new(FIXTURE);

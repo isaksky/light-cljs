@@ -814,6 +814,8 @@ impl MacroEnvironment {
 /// refuses.
 #[derive(Clone, Default)]
 pub(crate) struct MacroTables {
+    #[cfg(light_bbp)]
+    pub(crate) default_bbp_worker: bool,
     #[cfg(all(test, light_bbp))]
     pub(crate) bbp_reference: bool,
     #[cfg(all(test, light_bbp))]
@@ -1739,6 +1741,13 @@ impl MacroHost {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Only the CLI knows whether the user omitted the aggregate limit.
+    #[cfg(light_bbp)]
+    #[doc(hidden)]
+    pub fn enable_default_bbp_worker(&mut self) {
+        self.tables.default_bbp_worker = true;
+    }
+
     /// Run compiler macros in `host`'s engine instead of the built-in
     /// JavaScript engine (used by the browser playground and Scittle runner;
     /// docs/browser-macros.md). Compiler data readers require a native engine.
