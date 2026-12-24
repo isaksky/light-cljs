@@ -1129,11 +1129,14 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldr_x(out, 11, 11, 8);
         cmp_x(out, 9, 11); miss_hs.push(emit_b_placeholder(out));
         emit_node_ptr(out, 9, 0, 11);
-        // Check dense array: kind == Array && !(flags & Initialized)
+        // Check dense non-bitmap array: kind == Array && !(flags & Initialized) && !(function & Bitmap)
         ldrsb_w(out, 11, 9, 0);
         cmp_w_imm(out, 11, node_kind::Array); miss_ne.push(emit_b_placeholder(out));
         ldrb(out, 11, 9, 1);
         movz_w(out, 12, node_flag::Initialized);
+        tst_w(out, 11, 12); miss_ne.push(emit_b_placeholder(out));
+        ldr_w(out, 11, 9, 16);
+        movz_w(out, 12, array_flag::Bitmap);
         tst_w(out, 11, 12); miss_ne.push(emit_b_placeholder(out));
         // Check w10 < length && w10 < count
         ldr_w(out, 11, 9, 20); cmp_w(out, 10, 11);
@@ -2180,9 +2183,12 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldr_w(out, 15, 10, 20);
         cmp_w(out, 13, 15);
         let now_done = emit_b_placeholder(out);
-        // Check !a.initialized() && i < a.count
+        // Check !a.initialized() && !(a.function & Bitmap) && i < a.count
         ldrb(out, 15, 10, 1);
         movz_w(out, 16, node_flag::Initialized);
+        tst_w(out, 15, 16); miss_ne.push(emit_b_placeholder(out));
+        ldr_w(out, 15, 10, 16);
+        movz_w(out, 16, array_flag::Bitmap);
         tst_w(out, 15, 16); miss_ne.push(emit_b_placeholder(out));
         ldr_w(out, 15, 10, 28);
         cmp_w(out, 13, 15); miss_hs.push(emit_b_placeholder(out));
@@ -2876,7 +2882,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     let slow_ai = out.len;
                     patch_b_cond(out, not_h, cond::NE, slow_ai);
                     patch_b_cond(out, oob_a, cond::LS, slow_ai);
-                    emit_materialize_args_if_hole(out, b, deferred_slot, i + 1, d, throw_fixups);
+                    emit_materialize_args_if_hole(out, b, deferred_slot, i, d, throw_fixups);
                     load_loc(out, 0, deferred_slot);
                     emit_const(out, code, b, 1, arg_ck);
                     emit_safepoint(out, i + 3, d);
@@ -2928,7 +2934,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 patch_b_cond(out, not_numl, cond::HS, slow_ail);
                 patch_b_cond(out, not_intl, cond::NE, slow_ail);
                 patch_b_cond(out, oob_al, cond::HS, slow_ail);
-                emit_materialize_args_if_hole(out, b, deferred_slot, i + 1, d, throw_fixups);
+                emit_materialize_args_if_hole(out, b, deferred_slot, i, d, throw_fixups);
                 load_loc(out, 0, deferred_slot);
                 load_loc(out, 1, arg_lidx);
                 emit_safepoint(out, i + 3, d);
@@ -3488,27 +3494,27 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             ConstTest c => { emit_const(out, code, b, 0, c.k); store_op(out, 0, d); next_x0 = d; },
             Undefined => { imm64(out, 0, source::js_undefined().word); store_op(out, 0, d); next_x0 = d; },
             Load l => {
-                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
+                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i, d, throw_fixups); }
                 load_loc(out, 0, l.slot); store_op(out, 0, d); next_x0 = d;
             },
             LoadGetNamed l => {
-                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
+                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i, d, throw_fixups); }
                 load_loc(out, 0, l.slot); store_op(out, 0, d); next_x0 = d;
             },
             LoadGetNamedStore l => {
-                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
+                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i, d, throw_fixups); }
                 load_loc(out, 0, l.slot); store_op(out, 0, d); next_x0 = d;
             },
             LoadJumpUnless l => {
-                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
+                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i, d, throw_fixups); }
                 load_loc(out, 0, l.slot); store_op(out, 0, d); next_x0 = d;
             },
             LoadLoad l => {
-                if deferred_slot == l.a { emit_materialize_args_if_hole(out, b, l.a, i + 1, d, throw_fixups); }
+                if deferred_slot == l.a { emit_materialize_args_if_hole(out, b, l.a, i, d, throw_fixups); }
                 load_loc(out, 0, l.a); store_op(out, 0, d); next_x0 = d;
             },
             LoadConst l => {
-                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
+                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i, d, throw_fixups); }
                 load_loc(out, 0, l.slot); store_op(out, 0, d); next_x0 = d;
             },
             Store st => { if x0_slot != d - 1 { load_op(out, 0, d - 1); } store_loc(out, 0, st.slot); },

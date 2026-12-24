@@ -8,7 +8,7 @@ import .jit;
 import .jit_method;
 import .property_cache;
 
-fn run_script(script: const u8[:], use_method_jit: bool, force_gc_every: i64 = 0) -> source::Value, i64, i64 {
+fn run_script(script: const u8[:], use_method_jit: bool, force_gc_every: i64 = 0, pack_arrays: bool = false) -> source::Value, i64, i64 {
     var tree = js::Tree { inherited_strict: true };
     var data: u8[>..] = [];
     var code = source::Code {};
@@ -19,7 +19,7 @@ fn run_script(script: const u8[:], use_method_jit: bool, force_gc_every: i64 = 0
     h.shape_sites_cache.resize(source::shape_sites, source::ShapeSite {});
     h.dictionary_sites.resize(source::shape_sites, 0);
 
-    var job = source::Job { heap: h, writable_code: code, inline_calls: true };
+    var job = source::Job { heap: h, writable_code: code, inline_calls: true, pack_arrays: pack_arrays };
     var loops = source::LoopCache {};
     var cache = jit::Cache {};
     jit::open(cache);
@@ -120,6 +120,16 @@ fn main() {
         assert(interp.is_number() && native.is_number() && interp.num() == native.num());
         assert(compiled >= 2); // Both `fn` (call) AND `runOnce` (OSR!) must compile!
         write_stderr(str("PASS osr_single_call_hot_loop = ", native.num(), " (compiled=", compiled, " deopts=", deopts, ")\n"));
+    }
+
+    // Bitmap-packed sparse arrays (pack_arrays=true during GC reclaim): both GetIndexed and for-of CallIterNext must respect array_flag::Bitmap!
+    {
+        let script = "const a = new Array(16); a[2] = 10; a[5] = 20; a[11] = 30; a[15] = 40; function readAll(arr){let s=0; for(let i=0;i<arr.length;i++){const v=arr[i]; s+=(v===undefined?1:v);} for(const v of arr){s+=(v===undefined?2:v*3);} return s;} let total=0; for(let k=0;k<40;k++){total+=readAll(a);} total;";
+        let interp, _, _ = run_script(script, false, 60, true);
+        let native, compiled, deopts = run_script(script, true, 60, true);
+        assert(interp.is_number() && native.is_number() && interp.num() == native.num());
+        assert(compiled > 0);
+        write_stderr(str("PASS bitmap_packed_array_get_and_iter = ", native.num(), " (compiled=", compiled, " deopts=", deopts, ")\n"));
     }
 
     // MemoryLimit enforcement under inline bump-pointer allocation
