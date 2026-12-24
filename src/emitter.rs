@@ -1360,6 +1360,39 @@ mod deferred_storage_tests {
         "##;
         assert_eq!(eval_macro_pr_str(source), "[1 1 1 1 1 2]");
     }
+
+    #[test]
+    fn compile_time_unit_short_circuit_preserves_reify_captures() {
+        let emitted_source = r#"(fn []
+          (if (let [t true] (if t (reify Object (toString [_] "x")) t)) 1 2))"#;
+        let program =
+            crate::analyze(emitted_source, &crate::parse(emitted_source).unwrap()).unwrap();
+        let unit = emit_runtime_unit(&program);
+        assert!(
+            unit.contains("let l0;") || unit.contains("let l0 ="),
+            "short_circuit_condition must not drop a temporary captured by reify:\n{unit}"
+        );
+
+        let source = r##"
+        (defmacro exercise []
+          (let [a (if (let [t true] (if t (reify Object (toString [_] "x")) t)) 1 2)
+                b (if (let [t false] (if t t (reify Object (toString [_] "x")))) 1 2)
+                c (if (let [t true]
+                        (if t
+                          (let [f (fn [] (reify Object (toString [_] "x")))] (f))
+                          t))
+                    1 2)
+                d (if (let [t false] (if t (reify Object (toString [_] "x")) t)) 1 2)
+                e (if (let [t true]
+                        (if t
+                          (let [t "shadowed"] (reify Object (toString [_] t)))
+                          t))
+                    1 2)]
+            (list 'quote [a b c d e])))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(eval_macro_pr_str(source), "[1 1 1 2 1]");
+    }
 }
 
 // This generated binding participates in the same raw-JavaScript hygiene as
@@ -5969,8 +6002,9 @@ impl<'a, 's> Emitter<'a, 's> {
     /// `(and a b)` or `(or a b)` directly in condition position of a compile-time
     /// unit: `truth((let [t a] (if t b t)))` equals `truth(a) && truth(b)` and
     /// `truth((let [t a] (if t t b)))` equals `truth(a) || truth(b)` for every JS
-    /// value whenever `t` is unused in `other`, `other` does not recur outward,
-    /// and removing the scope changes no `arguments`, `this` or raw `js*`.
+    /// value whenever `t` is unused in `other` (including implicit `reify`
+    /// captures), `other` does not recur outward, and removing the scope changes
+    /// no `arguments`, `this` or raw `js*`.
     fn short_circuit_condition(&mut self, id: ExprId) -> Option<(ExprId, ExprId, bool)> {
         let ExprKind::Let { bindings, body } = &self.program.exprs[id.0].kind else {
             return None;
@@ -5984,6 +6018,7 @@ impl<'a, 's> Emitter<'a, 's> {
         while let Some(node) = pending.pop() {
             match &self.program.exprs[node.0].kind {
                 ExprKind::Local(local) if *local == temporary => return None,
+                ExprKind::Reify { captures, .. } if captures.contains(&temporary) => return None,
                 kind => visit_children(kind, |child| pending.push(child)),
             }
         }
