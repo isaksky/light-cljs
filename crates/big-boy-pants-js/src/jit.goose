@@ -141,15 +141,16 @@ fn open(c: Cache&) {
         else { c.verify = mode == "verify"; c.report = c.verify || mode == "stats"; }
     }
     c.enabled = !jit_off && jit_capable;
+    // Opt-in via BBP_METHOD_JIT=on|stats: under matched PGO=on release builds, build-time
+    // AOT (top300) beats Method JIT on Penpot/Malli/HoneySQL because of coroutine yields
+    // on compiler intrinsics/builtins and per-worker JIT compilation/code-cache overhead.
     mode.clear();
     var m_explicit_on = false;
-    var m_explicit_off = false;
     if env("BBP_METHOD_JIT", mode) {
-        if mode == "off" { m_explicit_off = true; }
-        else if mode == "on" { m_explicit_on = true; }
+        if mode == "on" { m_explicit_on = true; }
         else if mode == "stats" { m_explicit_on = true; c.method_report = true; }
     }
-    c.method_enabled = jit_capable && c.arm && !m_explicit_off && (m_explicit_on || (!jit_off && !c.verify));
+    c.method_enabled = jit_capable && c.arm && m_explicit_on;
     mode.clear();
     var calls_explicit_on = false;
     var calls_explicit_off = false;
