@@ -1225,6 +1225,12 @@ fn code(b: Builtin) -> u32 {
 }
 // The image already stores the index. Check it before reading the table.
 inline fn builtin_code_is(c: u32, b: Builtin) -> bool { return c < BUILTINS.len && BUILTINS[c].which == b; }
+fn builtin_code_of(b: Builtin) -> u32 {
+    for row, i in BUILTINS {
+        if row.which == b { return i as u32; }
+    }
+    return 4294967295;
+}
 inline fn builtin_count() -> i64 { return BUILTINS.len; }
 // The Builtin of built-in function object o (node_kind::Builtin); its code was checked
 // when the row was made or restored (snapshot::validate).
