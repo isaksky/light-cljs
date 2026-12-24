@@ -12,6 +12,8 @@ import .jit_fragments;
 import .jit_calls_emit;
 import .jit_arm64;
 import .jit_x64;
+import .jit_method;
+import .jit_method_rt;
 import .aot_services;
 
 namespace jit;
@@ -24,6 +26,7 @@ extern fn is_arm() -> bool = "bbp_jit_arm64";
 extern fn publish(bytes: const u8&, count: i64, capacity: i64) -> u64 = "bbp_jit_publish";
 extern fn enter(address: u64, data: f64&, limit: i64) -> i64 = "bbp_jit_enter";
 extern fn drop_page(address: u64, capacity: i64) = "bbp_jit_drop";
+extern fn drop_stack(base: u64, size: i64) = "bbp_jit_stack_free";
 
 struct Page { address: u64, start: i64, size: i64 }
 // One call cache per interactive realm. The route is a hint. The
@@ -86,6 +89,23 @@ root struct Cache {
     aot_tail_operands:  source::Value[>..]         = [],
     aot_tail_handlers:  source::Handler[>..]       = [],
     aot_tail_lb:        i64                        = 0, aot_tail_ob: i64 = 0, aot_tail_frame: i64 = 0,
+    // Whole-function ARM64 Baseline/Method JIT state (session-local, never in snapshots)
+    method_enabled:        bool                      = false, method_report: bool = false, method_ready: bool = false,
+    method_realm:          i64                       = -1, method_code_len: i64 = 0, method_str_reclaims: i64 = -1,
+    method_chunks:         Page[>..]                 = [],
+    method_fallback_pages: Page[>..]                 = [],
+    method_stack:          u64                       = 0,
+    method_fn_ptrs:        u64[>..]                  = [],
+    method_hot:            u16[>..]                  = [],
+    method_ics:            method_jit::MethodIC[>..] = [],
+    method_ic_used:        i64                       = 0,
+    method_ctx:            method_jit::MethodCtx     = method_jit::MethodCtx {},
+    method_stubs:          method_jit::StubOffsets   = method_jit::StubOffsets {},
+    method_stubs_addr:     u64                       = 0,
+    method_compiled:       i64                       = 0, method_rejected: i64 = 0,
+    method_entries:        i64                       = 0, method_yields: i64 = 0,
+    method_deopts:         i64                       = 0, method_throws: i64 = 0,
+    method_bytes:          i64                       = 0,
 }
 fn open(c: Cache&) {
     var mode: u8[>..] = [];
@@ -105,6 +125,35 @@ fn open(c: Cache&) {
     c.calls_enabled = c.enabled && (!env("BBP_JIT_CALLS", mode) || mode != "off") && calls::layout_ok();
     mode.clear();
     c.fragments_enabled = c.calls_enabled && (!env("BBP_JIT_FRAGMENTS", mode) || mode != "off");
+    mode.clear();
+    var m_explicit_on = false;
+    var m_explicit_off = false;
+    if env("BBP_METHOD_JIT", mode) {
+        if mode == "off" { m_explicit_off = true; }
+        else if mode == "on" { m_explicit_on = true; }
+        else if mode == "stats" { m_explicit_on = true; c.method_report = true; }
+    }
+    c.method_enabled = c.enabled && c.arm && !m_explicit_off && (!c.verify || m_explicit_on);
+}
+fn drop_method(c: Cache&) {
+    for ch in c.method_chunks { drop_page(ch.address, ch.size); }
+    c.method_chunks.clear();
+    for pg in c.method_fallback_pages { drop_page(pg.address, pg.size); }
+    c.method_fallback_pages.clear();
+    if c.method_stack != 0 {
+        drop_stack(c.method_stack, method_jit::method_stack_size);
+        c.method_stack = 0;
+    }
+    c.method_fn_ptrs.clear();
+    c.method_hot.clear();
+    c.method_ics.clear();
+    c.method_ic_used = 0;
+    c.method_stubs_addr = 0;
+    c.method_realm = -1;
+    c.method_code_len = 0;
+    c.method_str_reclaims = -1;
+    c.method_ready = false;
+    c.method_ctx = method_jit::MethodCtx {};
 }
 fn discard(c: Cache&) {
     for page in c.pages { drop_page(page.address, c.page_size); }
@@ -119,6 +168,7 @@ fn drop_calls(c: Cache&) {
 }
 fn trim_cache(c: Cache&) {
     drop_calls(c);
+    if c.method_ctx.depth == 0 { drop_method(c); }
     discard(c); c.bank.clear(); c.buffer.clear();
     c.aot_prop_ic.clear(); c.aot_ic_realm = -1;
 }
@@ -135,6 +185,12 @@ fn close(c: Cache&) {
         write_stderr(str("BBP AOT entries=", c.aot_entries, " direct=", c.aot_direct_calls, " slow=", c.aot_slow_calls,
             " deopts=", c.aot_deopts, " throws=", c.aot_throws, "\n"));
     }
+    if (c.report || c.method_report) && (c.method_compiled > 0 || c.method_entries > 0) {
+        write_stderr(str("BBP method compiled=", c.method_compiled, " rejected=", c.method_rejected,
+            " entries=", c.method_entries, " yields=", c.method_yields, " deopts=", c.method_deopts,
+            " throws=", c.method_throws, " bytes=", c.method_bytes, " ics=", c.method_ic_used,
+            " chunks=", c.method_chunks.len, "\n"));
+    }
     if c.report && (c.fragments_enabled || c.fragment_compiled > 0) {
         write_stderr(str("BBP fragments compiled=", c.fragment_compiled, " hits=", c.fragment_hits, " steps=", c.fragment_steps,
             " nested=", c.fragment_nested, " misses=", c.fragment_misses, " rejected=", c.fragment_rejected, " pages=", c.images.len, "\n"));
@@ -143,13 +199,17 @@ fn close(c: Cache&) {
         write_stderr(str("BBP JS compiled=", c.call_compiled, " shared=", c.call_reused, " calls=", c.call_hits, " steps=", c.call_steps,
             " nested=", c.call_inlined, " fields=", c.call_reads, " misses=", c.call_misses, " rejected=", c.call_rejected, "\n"));
     }
-    report(c, true); discard(c); drop_calls(c); c.aot_prop_ic.clear(); c.aot_ic_realm = -1; c.aot_memo.rows.clear();
+    report(c, true); discard(c); drop_calls(c); drop_method(c); c.aot_prop_ic.clear(); c.aot_ic_realm = -1; c.aot_memo.rows.clear();
 }
 fn memory(c: const Cache&) -> i64 {
-    return c.page_size * (c.pages.len + c.call_pages.len + c.images.len) +
+    var method_code_mem: i64 = 0;
+    for ch in c.method_chunks { method_code_mem += ch.size; }
+    for pg in c.method_fallback_pages { method_code_mem += pg.size; }
+    let method_stack_mem = if c.method_stack != 0 { method_jit::method_stack_size } else { 0 };
+    return c.page_size * (c.pages.len + c.call_pages.len + c.images.len) + method_code_mem + method_stack_mem +
         bytes_of(c.sites).len + bytes_of(c.fragments).len + bytes_of(c.images).len + c.tail.len +
         bytes_of(c.functions).len + c.call_keys.len + bytes_of(c.route).len + c.keys.len + c.buffer.len + bytes_of(c.bank).len +
-        bytes_of(c.aot_prop_ic).len;
+        bytes_of(c.aot_prop_ic).len + bytes_of(c.method_fn_ptrs).len + bytes_of(c.method_hot).len + bytes_of(c.method_ics).len;
 }
 // The trace disallows array writes. No JS, callback, or collection can
 // intervene between slices of one activation. Copy each distinct run just

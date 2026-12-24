@@ -636,7 +636,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
             // Only compact short arrays on large heaps near their grant.
             // Use the existing collection schedule and safe points.
             job.pack_arrays = heap.nodes.len >= 131072 && next_collection >= grant;
-            let allowance = if code.aot_enabled && native.aot_enabled { 65536 } else { 8192 };
+            let allowance = if (code.aot_enabled && native.aot_enabled) || native.method_enabled { 65536 } else { 8192 };
             let compiled = loops.inline_ready && loops.native_enabled && jit::advance(native, loops, job,
                 grant - table_bytes(code, heap) - bytes_of(job.templates).len);
             let outcome = if compiled { tiny::Outcome.Yielded } else { source::run_unlimited_application(job, allowance, loops, native) };
