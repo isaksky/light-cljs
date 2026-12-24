@@ -12,6 +12,7 @@ import .jit_fragments;
 import .jit_calls_emit;
 import .jit_arm64;
 import .jit_x64;
+import .aot_services;
 
 namespace jit;
 
@@ -43,25 +44,45 @@ struct Fragment {
     hits:    i64 = 0, misses: i64 = 0, alternate: i64 = -1,
 }
 root struct Cache {
-    realm:             i64              = -1, string_floor: i64 = 0, unlimited: bool = false, cached: bool = false,
-    fragments_enabled: bool             = false, sites: u16[>..] = [], fragments: Fragment[>..] = [],
-    images:            u64[>..]         = [], tail: u8[>..] = [], tail_first: i64 = 0,
-    fragment_compiled: i64              = 0, fragment_steps: i64 = 0, fragment_hits: i64 = 0,
-    fragment_misses:   i64              = 0, fragment_rejected: i64 = 0, fragment_nested: i64 = 0,
-    calls_enabled:     bool             = false, call_spare: i64 = 0,
-    route:             u16[>..]         = [], functions: CallPage[>..] = [], call_pages: Page[..24] = [],
-    call_keys:         u8[>..]          = [], call_reused: i64 = 0, arguments: u64[128] = [0; 128],
-    call_compiled:     i64              = 0, call_steps: i64 = 0, call_hits: i64 = 0, call_misses: i64 = 0,
-    call_inlined:      i64              = 0, call_reads: i64 = 0, call_rejected: i64 = 0,
-    word_inputs:       WordInput[..128] = [], integer_plans: i64 = 0,
-    page_size:         i64              = 0, arm: bool = false, enabled: bool = false,
-    bank:              f64[>..]         = [], pages: Page[..8] = [],
-    keys:              u8[>..]          = [], buffer: u8[>..] = [],
-    verify:            bool             = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
-    iterations:        i64              = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
+    realm:              i64                        = -1, string_floor: i64 = 0, unlimited: bool = false, cached: bool = false,
+    fragments_enabled:  bool                       = false, sites: u16[>..] = [], fragments: Fragment[>..] = [],
+    images:             u64[>..]                   = [], tail: u8[>..] = [], tail_first: i64 = 0,
+    fragment_compiled:  i64                        = 0, fragment_steps: i64 = 0, fragment_hits: i64 = 0,
+    fragment_misses:    i64                        = 0, fragment_rejected: i64 = 0, fragment_nested: i64 = 0,
+    calls_enabled:      bool                       = false, call_spare: i64 = 0,
+    route:              u16[>..]                   = [], functions: CallPage[>..] = [], call_pages: Page[..24] = [],
+    call_keys:          u8[>..]                    = [], call_reused: i64 = 0, arguments: u64[128] = [0; 128],
+    call_compiled:      i64                        = 0, call_steps: i64 = 0, call_hits: i64 = 0, call_misses: i64 = 0,
+    call_inlined:       i64                        = 0, call_reads: i64 = 0, call_rejected: i64 = 0,
+    word_inputs:        WordInput[..128]           = [], integer_plans: i64 = 0,
+    page_size:          i64                        = 0, arm: bool = false, enabled: bool = false,
+    bank:               f64[>..]                   = [], pages: Page[..8] = [],
+    keys:               u8[>..]                    = [], buffer: u8[>..] = [],
+    verify:             bool                       = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
+    iterations:         i64                        = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
+    aot_enabled:        bool                       = false, aot_report: bool = false,
+    aot_depth:          i64                        = 0, aot_steps_left: i64 = 0, aot_steps_used: i64 = 0,
+    aot_status:         i64                        = 0, aot_exc: source::Value = source::js_undefined(),
+    aot_entries:        i64                        = 0, aot_direct_calls: i64 = 0, aot_slow_calls: i64 = 0,
+    aot_deopts:         i64                        = 0, aot_throws: i64 = 0,
+    aot_args:           source::Value[>..<]        = [],
+    aot_deopt_frames:   source::AotDeoptFrame[>..] = [],
+    aot_deopt_vals:     source::Value[>..]         = [],
+    aot_deopt_handlers: source::Handler[>..]       = [],
+    aot_tail_frames:    source::Frame[>..]         = [],
+    aot_tail_locals:    source::Value[>..]         = [],
+    aot_tail_operands:  source::Value[>..]         = [],
+    aot_tail_handlers:  source::Handler[>..]       = [],
+    aot_tail_lb:        i64                        = 0, aot_tail_ob: i64 = 0, aot_tail_frame: i64 = 0,
 }
 fn open(c: Cache&) {
     var mode: u8[>..] = [];
+    c.aot_enabled = true;
+    if env("BBP_AOT", mode) {
+        if mode == "off" { c.aot_enabled = false; }
+        else if mode == "stats" { c.aot_report = true; }
+    }
+    mode.clear();
     if env("BBP_JIT", mode) {
         if mode == "off" { return; }
         c.verify = mode == "verify"; c.report = c.verify || mode == "stats";
@@ -97,6 +118,10 @@ fn report(c: Cache&, last: bool = false) {
         " exits=", c.exits, " skipped=", c.skipped, " retries=", c.retries, " integer=", c.integer_plans, "\n"));
 }
 fn close(c: Cache&) {
+    if (c.report || c.aot_report) && (c.aot_entries > 0 || c.aot_direct_calls > 0) {
+        write_stderr(str("BBP AOT entries=", c.aot_entries, " direct=", c.aot_direct_calls, " slow=", c.aot_slow_calls,
+            " deopts=", c.aot_deopts, " throws=", c.aot_throws, "\n"));
+    }
     if c.report && (c.fragments_enabled || c.fragment_compiled > 0) {
         write_stderr(str("BBP fragments compiled=", c.fragment_compiled, " hits=", c.fragment_hits, " steps=", c.fragment_steps,
             " nested=", c.fragment_nested, " misses=", c.fragment_misses, " rejected=", c.fragment_rejected, " pages=", c.images.len, "\n"));

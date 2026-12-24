@@ -370,6 +370,9 @@ root struct Code {
     // Only the CLI has a link-time service image. A nonzero entry points
     // into immutable image bytes until the function first gets a frame.
     image: u8[>..] = [], cold: u32[>..] = [],
+    // True only when this Code was installed from the binary's own embedded
+    // bbp-services.img and matches the build-time AOT-compiled service table.
+    aot_enabled: bool = false,
     // Each decoded function's deepest operand height, from the validated
     // depths: a frame with that much stack room skips the per-instruction
     // stack checks (light-cljs-801).
@@ -1489,6 +1492,15 @@ struct Write { object: Value, key: Value, value: Value }
 // stack, saves its frames' handlers (Cont.Saved).
 enum HandlerKind { Catch, Finally, Normal, Return, Throw, Cancel, Jump, Async }
 struct Handler { frame: i64, pc: i64, operands: i64, locals: i64, kind: HandlerKind = HandlerKind.Catch, value: Value = js_undefined() }
+struct AotDeoptFrame {
+    fid:            i64, rel_pc: i64,
+    callee:         Value, receiver: Value,
+    argc:           i64,
+    locals_start:   i64, locals_len: i64,
+    args_start:     i64, args_len: i64,
+    ops_start:      i64, ops_len: i64,
+    handlers_start: i64, handlers_len: i64,
+}
 root struct Job {
     heap:     Heap&, frames: Frame[>..<] = [], locals: Value[>..<] = [], operands: Value[>..<] = [],
     writes:   Write[>..]                 = [], status: tiny::Status = tiny::Status.Ready, result: Value = js_undefined(),
@@ -1561,6 +1573,9 @@ root struct Job {
     // (light-cljs-862; templates.goose, TemplateSite): job-local, saved with
     // its continuation, a reclamation root, cleared by reset.
     templates: TemplateSite[>..] = [],
+    // Nested AOT call boundary: exceptions raised above aot_floor stop here
+    // and return to the AOT caller via aot_exc.
+    aot_floor: i64 = 0, aot_exc: Value = js_hole(),
 }
 // A row a job holds that names a process-wide cell (a cell reference) or
 // has a process-wide identity (a value loaded from or stored in a cell, or
@@ -4423,7 +4438,7 @@ fn fail(owner: Job&, fault: Fault, frame: Frame) {
     if fault == Fault.UnsupportedOperand && job.detail.len == 0 && job.heap.proxy_method >= 0 { proxy_detail(job); }
     job.heap.pending = js_undefined(); job.heap.proxy_method = -1; job.heap.proxy_at = js_undefined(); job.heap.proxy_key = js_undefined();
     var reported = fault;
-    if catchable(fault) && catches(job) {
+    if catchable(fault) && (catches(job) || job.aot_floor > 0) {
         let message = fault_message(job, fault, frame);
         let error = if job.heap.fault == Fault.None { error_object(job.heap, fault_type(fault), error_code(fault), message) } else { js_undefined() };
         job.detail.clear();
@@ -4597,6 +4612,12 @@ fn unsupported_operation(out: u8[>..]&, code: const Code&, job: const Job&) {
 // recurses, whatever the number of frames.
 fn raise(job: Job&, value: Value, frame: Frame) {
     while job.handlers.len > 0 {
+        if job.aot_floor > 0 && job.handlers[job.handlers.len - 1].frame < job.aot_floor {
+            unwind_natives(job, job.aot_floor);
+            job.frames.resize(job.aot_floor);
+            job.aot_exc = value;
+            return;
+        }
         let h = job.handlers.pop();
         if h.kind == HandlerKind.Cancel { terminate(job, Fault.Cancelled, frame); return; }
         if h.kind != HandlerKind.Catch && h.kind != HandlerKind.Finally && h.kind != HandlerKind.Async { continue; }
@@ -4606,6 +4627,12 @@ fn raise(job: Job&, value: Value, frame: Frame) {
         if h.kind == HandlerKind.Async { async_reject(job, h, value, frame); return; }
         if h.kind == HandlerKind.Catch { job.operands.push(value); }
         else { job.handlers.push(Handler { frame: h.frame, pc: h.pc, operands: h.operands, locals: h.locals, kind: HandlerKind.Throw, value: value }); }
+        return;
+    }
+    if job.aot_floor > 0 {
+        unwind_natives(job, job.aot_floor);
+        job.frames.resize(job.aot_floor);
+        job.aot_exc = value;
         return;
     }
     uncaught(job, value, frame);
@@ -6849,6 +6876,8 @@ inline fn fragment_ready(backend: Portable&, pc: i64, room: i64) -> i64 { return
 inline fn invoke_fragment(backend: Portable&, job: Job&, top: i64, pc: i64, allowance: i64, ran: i64, used: i64, site: i64) -> i64, i64, i64, i64 { return pc, ran, used, 0; }
 inline fn call_jit_hot(backend: Portable&, job: const Job&, fid: i64, argc: i64) -> bool { return false; }
 inline fn run_prepared_call(backend: Portable&, job: Job&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
+inline fn aot_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, memo: CallMemo&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
+inline fn aot_try_call(backend: Portable&, job: Job&, loops: LoopCache&, memo: CallMemo&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
 // Even at maximal limits, a helper can spend the work backing this
 // window. Recheck before each deferred probe, including fused reads.
 // In units of 2^32 work a shape or dictionary walk costs at most one
@@ -7523,16 +7552,19 @@ fn dispatch_cold(owner: Job&, op: Ins, top: i64, lb: i64, f: const Function&, al
 }
 
 fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&, backend: Backend&) -> i64 {
+    var memo = CallMemo {};
+    return dispatch_from(job, allowance, loop_owner, backend, memo, 0) { Metered() };
+}
+recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&, backend: Backend&, memo: CallMemo&, floor_frame: i64) -> i64 {
     let loops .= owner_ref(loop_owner);
     let heap .= job.heap; let code .= heap.code;
     // Borrow the stack owners once. Their lengths and contents remain live
     // across calls and returns. No reference to a stack element survives a pop.
     let frames .= job.frames; let locals .= job.locals; let stack .= job.operands;
     let inline_calls = job.inline_calls; let metered = Metered();
-    var memo = CallMemo {};
     var previous_top = frames.len - 1;
     var used: i64 = 0;
-    while job.status == tiny::Status.Ready && !job.effect_pending && frames.len > 0 && frames[frames.len - 1].function >= 0 && (allowance < 0 || used < allowance) {
+    while job.status == tiny::Status.Ready && !job.effect_pending && frames.len > floor_frame && frames[frames.len - 1].function >= 0 && (allowance < 0 || used < allowance) && job.aot_exc.is_hole() {
         // Instructions only grow while a job runs: a function loaded from a
         // cell appends its code (cells.goose decode_callable), which a frame
         // entered after the load reaches through this view.
@@ -7571,6 +7603,13 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
         // Count how many consecutive unchecked frames were pushed inside
         // this inner loop so fast-path Return can skip op_depth/heights.
         var fast_depth: i64 = 0;
+        const if !same<Backend, Portable> {
+            if !metered && inline_calls && !guarded && code.aot_enabled && pc == f.start &&
+                frames[top].input.is_undefined() && job.protected_nodes == 0 && !job.root_receiver.is_object() {
+                let aot_ok, aot_used = aot_try_enter(backend, job, loops, memo, top, init_fid, allowance, used);
+                if aot_ok { used = aot_used; continue; }
+            }
+        }
         // A fragment enters only at a settled frame boundary. A miss
         // returns zero and leaves pc and the complete frame untouched.
         if inline_calls && !guarded { let site = fragment_ready(backend, pc, left); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, 0, used, site); } }
@@ -7929,6 +7968,17 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                                     (tid >= heap.intrinsics.len || heap.intrinsics[tid] == Intrinsic.None) {
                                     let callee_fid: i64 = tnode.function;
                                     let first = base + 1;
+                                    const if !same<Backend, Portable> {
+                                        if !metered && inline_calls && code.aot_enabled && left - ran > 0 &&
+                                            job.protected_nodes == 0 && !job.root_receiver.is_object() {
+                                            var aot_hit = false;
+                                            aot_hit, ran, used, left = aot_try_call(backend, job, loops, memo, top, pc, target, js_undefined(), first, base, allowance, ran, used);
+                                            if aot_hit {
+                                                if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     if inline_calls && left - ran > 0 && call_jit_hot(backend, job, callee_fid, argc) {
                                         var hit = false;
                                         hit, ran, used, left = run_prepared_call(backend, job, top, pc, target, js_undefined(), first, base, allowance, ran, used);
@@ -8005,6 +8055,17 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                                     (tid >= heap.intrinsics.len || heap.intrinsics[tid] == Intrinsic.None) {
                                     let callee_fid: i64 = tnode.function;
                                     let n_argc = stack.len - first;
+                                    const if !same<Backend, Portable> {
+                                        if !metered && inline_calls && code.aot_enabled && left - ran > 0 &&
+                                            job.protected_nodes == 0 && !job.root_receiver.is_object() {
+                                            var aot_hit = false;
+                                            aot_hit, ran, used, left = aot_try_call(backend, job, loops, memo, top, pc, target, receiver, first, base, allowance, ran, used);
+                                            if aot_hit {
+                                                if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     if inline_calls && left - ran > 0 && call_jit_hot(backend, job, callee_fid, n_argc) {
                                         var hit = false;
                                         hit, ran, used, left = run_prepared_call(backend, job, top, pc, target, receiver, first, base, allowance, ran, used);
@@ -10564,7 +10625,10 @@ fn run_slice<Backend, Mode>(job: Job&, budget: i64, loops: LoopCache&, backend: 
         // (continuations.goose).
         if job.frames.len == 0 && job.draining { drain_step(job); used += 1; }
         else if job.frames.len == 0 || job.frames[job.frames.len - 1].function < 0 { native_step(job); used += 1; }
-        else { used += execute(job, if budget < 0 { reclaim_interval() } else { min(budget - used, reclaim_interval()) }, loops, backend, mode); }
+        else {
+            let cap = if job.heap.code.aot_enabled && unlimited_application(job.heap) { 65536 } else { reclaim_interval() };
+            used += execute(job, if budget < 0 { cap } else { min(budget - used, cap) }, loops, backend, mode);
+        }
     }
     return match job.status { Ready => tiny::Outcome.Yielded, Complete => tiny::Outcome.Complete, Failed => tiny::Outcome.Failed };
 }

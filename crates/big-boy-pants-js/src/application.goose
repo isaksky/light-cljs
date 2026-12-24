@@ -13,6 +13,7 @@ import .compiler_intrinsics;
 import .templates;
 import .regexp_object;
 import .jit;
+import .aot_services;
 import .application_fork;
 
 namespace application;
@@ -337,6 +338,7 @@ fn embedded(image: const u8[:], limit: i64, stack_limit: i64) {
     var code = source::Code {}; var heap = source::Heap { code: code };
     var roots: snapshot::Binding[>..] = [];
     if !services::install(image, code, heap, roots) { fail("Invalid embedded BBP services", 0, bin_wire); return; }
+    code.aot_enabled = source::aot_image_hash() != 0;
     heap.limits = limits(limit, stack_limit);
     dispatch(code, heap, roots, limit);
 }
@@ -438,6 +440,7 @@ fn embedded_inprocess(chan: u64) {
     if !install_inprocess(chan, code, heap, roots) {
         fail("Invalid embedded BBP services", chan); return;
     }
+    code.aot_enabled = source::aot_image_hash() != 0;
     trim_memory();
     heap.limits = limits(limit, stack_limit);
     dispatch(code, heap, roots, limit, chan, share_grant, wire_mode);
@@ -619,7 +622,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
             // Only compact short arrays on large heaps near their grant.
             // Use the existing collection schedule and safe points.
             job.pack_arrays = heap.nodes.len >= 131072 && next_collection >= grant;
-            let allowance = 8192;
+            let allowance = if code.aot_enabled && native.aot_enabled { 65536 } else { 8192 };
             let compiled = loops.inline_ready && loops.native_enabled && jit::advance(native, loops, job,
                 grant - table_bytes(code, heap) - bytes_of(job.templates).len);
             let outcome = if compiled { tiny::Outcome.Yielded } else { source::run_unlimited_application(job, allowance, loops, native) };
