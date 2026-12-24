@@ -357,13 +357,20 @@ fn stage_aot_goose_sources(out: &Path, src: &str, aot_mode: &str) -> (std::path:
             continue;
         }
         let dst = stage.join(&name);
-        if dst.exists() || dst.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&dst);
-        }
         #[cfg(unix)]
-        std::os::unix::fs::symlink(entry.path(), &dst).expect("symlink BBP source");
+        {
+            if fs::read_link(&dst).ok().as_deref() != Some(entry.path().as_path()) {
+                if dst.exists() || dst.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&dst);
+                }
+                std::os::unix::fs::symlink(entry.path(), &dst).expect("symlink BBP source");
+            }
+        }
         #[cfg(not(unix))]
-        fs::copy(entry.path(), &dst).expect("copy BBP source");
+        {
+            let _ = fs::remove_file(&dst);
+            fs::copy(entry.path(), &dst).expect("copy BBP source");
+        }
     }
     let build_cfg = format!(
         "c_headers = [\"{}\", \"{}\", \"{}\"];\n",
@@ -371,7 +378,10 @@ fn stage_aot_goose_sources(out: &Path, src: &str, aot_mode: &str) -> (std::path:
         manifest.join("src/goose/jit.h").display(),
         manifest.join("src/goose/channel.h").display(),
     );
-    fs::write(stage.join("compiler_session.build"), &build_cfg).expect("write staged .build");
+    let build_cfg_path = stage.join("compiler_session.build");
+    if fs::read_to_string(&build_cfg_path).ok().as_deref() != Some(&build_cfg) {
+        fs::write(&build_cfg_path, &build_cfg).expect("write staged .build");
+    }
 
     let gsp_bytes = fs::read(out.join("bbp-services.gsp")).expect("read bbp-services.gsp");
     let ranks: Option<Vec<usize>> = env::var_os("LIGHT_CLJS_BBP_AOT_RANKS").map(|p| {
@@ -382,7 +392,10 @@ fn stage_aot_goose_sources(out: &Path, src: &str, aot_mode: &str) -> (std::path:
             .collect()
     });
     let (generated, _stats) = aot_codegen::generate(&gsp_bytes, aot_mode, ranks.as_deref());
-    fs::write(stage.join("aot_services.goose"), &generated).expect("write generated aot_services.goose");
+    let aot_path = stage.join("aot_services.goose");
+    if fs::read_to_string(&aot_path).ok().as_deref() != Some(&generated) {
+        fs::write(&aot_path, &generated).expect("write generated aot_services.goose");
+    }
     (stage, generated)
 }
 

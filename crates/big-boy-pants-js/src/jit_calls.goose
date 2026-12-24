@@ -26,11 +26,21 @@ inline fn prepare_dispatch(c: jit::Cache&, job: const Job&, unlimited: bool) {
     }
     c.string_floor = job.floor.strings;
 }
-fn compile_call(cache: jit::Cache&, heap_owner: const Heap&, fid: i64, target: Value, receiver: Value, args: const Value[:]) -> i64 {
-    let c .= owner_ref(cache); let heap .= heap_view(heap_owner);
+fn compile_call(cache: jit::Cache&, owner: Job&, fid: i64, target: Value, receiver: Value, args: const Value[:]) -> i64 {
+    let c .= owner_ref(cache); let job .= owner_ref(owner); let heap .= job.heap;
     if c.functions.len >= jit::call_entries { return -1; }
     var p = calls::Plan {};
-    if !calls::record(p, heap, target, receiver, args) || p.required_strings > c.string_floor || p.cost < 3 { return -1; }
+    var ok = false;
+    for _ in calls::max_frames + 1 {
+        p = calls::Plan {};
+        ok = calls::record(p, heap, target, receiver, args);
+        if !ok && p.cold_callee >= 0 {
+            let wc = job.writable_code;
+            if wc && thaw(wc, p.cold_callee) { continue; }
+        }
+        break;
+    }
+    if !ok || p.required_strings > c.string_floor || p.cost < 3 { return -1; }
     var e = calls::Emitter { arm: c.arm };
     if !calls::lower(e, p, min(c.page_size, 4096)) { return -1; }
     // Separate guards and machine bytes from per-function accounting.
@@ -105,7 +115,7 @@ fn prepared_call(cache: jit::Cache&, owner: Job&, target: Value, receiver: Value
     if job.frames[job.frames.len - 1].callee == target && can_start_memo(h, job.operands.len - first) { return 0; }
     var page = (route as i64) - hot_call - 1;
     if page < 0 {
-        page = compile_call(c, h, fid, target, receiver, job.operands[first..]);
+        page = compile_call(c, job, fid, target, receiver, job.operands[first..]);
         if page < 0 { c.route[index] = call_disabled; c.call_rejected += 1; return 0; }
         c.route[index] = (hot_call + 1 + page) as u16;
     }

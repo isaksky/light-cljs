@@ -29,9 +29,10 @@ let max_frames = 6;
 // spelling determines both the intern probe and comparison work.
 struct TypeWork { input: u8 = 0, count: u8 = 0 }
 struct Plan {
-    types:  TypeWork   = TypeWork {}, variable_work: i64 = 0,
-    rows:   Row[..128] = [], code: Step[..192] = [],
-    result: i64        = -1, cost: i64 = 0, work: i64 = 0, calls: i64 = 0, reads: i64 = 0, dense: bool = false, required_strings: i64 = 0,
+    types:       TypeWork   = TypeWork {}, variable_work: i64 = 0,
+    rows:        Row[..128] = [], code: Step[..192] = [],
+    result:      i64        = -1, cost: i64 = 0, work: i64 = 0, calls: i64 = 0, reads: i64 = 0, dense: bool = false, required_strings: i64 = 0,
+    cold_callee: i64        = -1,
 }
 struct Activation {
     callee: i64, receiver: i64, row: source::Function,
@@ -84,7 +85,11 @@ inline fn closure(h: const source::Heap&, v: source::Value) -> i64 {
 }
 fn push_frame(plan: Plan&, s: State&, h: const source::Heap&, callee: i64, receiver: i64, args: const i64[:], depth: i64) -> bool {
     let fid = closure(h, plan.rows[callee].value);
-    if fid < 0 || fid >= h.code.functions.len || fid < h.code.cold.len && h.code.cold[fid] != 0 || s.frames.len >= max_frames { return false; }
+    if fid < 0 || fid >= h.code.functions.len || s.frames.len >= max_frames { return false; }
+    if fid < h.code.cold.len && h.code.cold[fid] != 0 {
+        plan.cold_callee = fid;
+        return false;
+    }
     let row = h.code.functions[fid];
     if row.asynchronous || row.generator || row.kind >= constructor::BaseClass || row.eval || row.locals + s.slots.len > max_rows { return false; }
     // A checked frame materializes arguments even on a shallow path.

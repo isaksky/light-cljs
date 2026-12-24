@@ -65,22 +65,32 @@ fn record_fragment(p: calls::Plan&, s: calls::State&, owner: const Job&, fr: con
     return calls::trace(p, h, s, mode, exit_pc, exit_steps);
 }
 
-fn compile_fragment(cache: jit::Cache&, owner: const Job&, fr: const Frame&, pc: i64) -> i64 {
-    let c .= owner_ref(cache); let job .= job_const_view(owner);
+fn compile_fragment(cache: jit::Cache&, owner: Job&, fr_in: Frame, pc: i64) -> i64 {
+    let c .= owner_ref(cache); let job .= owner_ref(owner);
     if c.fragments.len >= fragment_limit { return -1; }
-    let h .= job.heap; let f .= h.code.functions[fr.function];
-    let depth = job.operands.len - fr.operand_base;
+    let h .= job.heap; let f .= h.code.functions[fr_in.function];
+    let depth = job.operands.len - fr_in.operand_base;
     if f.eval || f.generator || f.asynchronous || f.kind >= constructor::BaseClass || f.locals == 0 ||
-        fr.local_base + f.locals > job.locals.len || depth < 0 || calls::frame_start + f.locals + depth + 1 > calls::capture_base { return -1; }
+        fr_in.local_base + f.locals > job.locals.len || depth < 0 || calls::frame_start + f.locals + depth + 1 > calls::capture_base { return -1; }
     var p = calls::Plan {}; var s = calls::State {};
-    if !record_fragment(p, s, job, fr, pc, calls::Trace.Inline) {
+    var ok = false;
+    for _ in calls::max_frames + 1 {
+        p = calls::Plan {}; s = calls::State {};
+        ok = record_fragment(p, s, job, fr_in, pc, calls::Trace.Inline);
+        if p.cold_callee >= 0 {
+            let wc = job.writable_code;
+            if wc && thaw(wc, p.cold_callee) { continue; }
+        }
+        break;
+    }
+    if !ok {
         // The failed instruction may already have popped values or entered
         // a callee. Rebuild from the original frame, stopping before
         // the root instruction that started it. Never reuse partial IR.
         let stop = s.frames[0].pc - 1;
         if stop <= pc { return -1; }
         p = calls::Plan {}; s = calls::State {};
-        if !record_fragment(p, s, job, fr, pc, calls::Trace.Inline, stop) || s.frames[0].pc != stop { return -1; }
+        if !record_fragment(p, s, job, fr_in, pc, calls::Trace.Inline, stop) || s.frames[0].pc != stop { return -1; }
     }
     if p.required_strings > job.floor.strings || p.cost < min_fragment_steps || p.rows.len > calls::capture_base || s.stack.len + f.locals > calls::max_rows { return -1; }
     var e = calls::Emitter { arm: c.arm, locals: f.locals, depth: depth };
@@ -93,7 +103,7 @@ fn compile_fragment(cache: jit::Cache&, owner: const Job&, fr: const Frame&, pc:
         if i >= depth || r != calls::frame_start + f.locals + i { e.writes.push(calls::FrameWrite { row: r, index: i, operand: true }); }
     }
     if !calls::lower(e, p, min(c.page_size, 4096)) { return -1; }
-    var entry = jit::Fragment { function: fr.function, pc: pc, next: s.frames[0].pc, steps: p.cost, work: p.work - p.variable_work,
+    var entry = jit::Fragment { function: fr_in.function, pc: pc, next: s.frames[0].pc, steps: p.cost, work: p.work - p.variable_work,
         nested: p.calls, constants: h.constants.len, locals: f.locals, depth: depth, end: s.stack.len, dense: p.dense, types: p.types };
     entry.address = publish_fragment(c, e.bytes, bytes_of([entry]).len);
     if entry.address == 0 { return -1; }
