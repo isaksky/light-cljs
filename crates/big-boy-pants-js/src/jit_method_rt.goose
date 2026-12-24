@@ -24,7 +24,8 @@ extern fn method_start_trampoline(ctx: u64&) -> i64 = "bbp_jit_method_start";
 extern fn method_resume_trampoline(ctx: u64&) -> i64 = "bbp_jit_method_resume";
 extern fn method_yield_addr() -> u64 = "bbp_jit_method_yield_addr";
 
-let method_ic_capacity:     i64 = 65536;
+let method_ic_initial:      i64 = 256;   // 8 KiB upfront (grows lazily on demand)
+let method_ic_capacity:     i64 = 65536; // 2 MiB max
 let method_code_budget_max: i64 = 8388608; // 8 MiB max executable code
 
 fn method_find_builtin(which: Builtin) -> u64 {
@@ -96,7 +97,7 @@ fn method_ensure_init(cache: jit::Cache&, h: Heap&) -> bool {
         }
     }
     if !c.method_ready {
-        let min_need = method_jit::method_stack_size + method_jit::method_chunk_size + method_ic_capacity * 32;
+        let min_need = method_jit::method_stack_size + method_jit::method_chunk_size + method_ic_initial * 32;
         if c.call_spare <= 0 || jit::memory(c) + min_need > c.call_spare { return false; }
         if !method_jit::layout_ok() { c.method_enabled = false; return false; }
         let stk = method_stack_alloc(method_jit::method_stack_size, c.page_size);
@@ -114,7 +115,7 @@ fn method_ensure_init(cache: jit::Cache&, h: Heap&) -> bool {
         }
         c.method_stubs = stubs;
         c.method_stubs_addr = addr;
-        c.method_ics.resize(method_ic_capacity, method_jit::MethodIC {});
+        c.method_ics.resize(method_ic_initial, method_jit::MethodIC {});
         c.method_ic_used = 0;
         c.method_realm = h.identity;
         c.method_str_reclaims = -1;
@@ -250,10 +251,10 @@ fn method_sync_ctx(cache: jit::Cache&, owner: Job&) {
 }
 
 // Fast incremental sync used on BOTH method_run_loop entry and yield resume.
+// Avoids out-of-line clean_indices(h) calls unless Array.prototype/Object.prototype changed.
 inline fn method_sync_fast(c: jit::Cache&, job: Job&, force_full: bool) {
     let h .= job.heap;
     c.method_ctx.strings_len = h.strings.len;
-    c.method_ctx.clean_indices = if clean_indices(h) { 1 } else { 0 };
     let cur_lex_sig: u64 = if !job.lexicals.is_object() { 0 }
         else { ((job.lexicals.id() as u64) << 32) | node(h, job.lexicals.id()).key_count() };
     let base_w = max(max(job.protected_nodes, job.owned_nodes), h.resolution.completed_end);
@@ -271,12 +272,23 @@ inline fn method_sync_fast(c: jit::Cache&, job: Job&, force_full: bool) {
             (c.method_ctx.proto_watch_base == 0 && h.proto_watch.len > 0)));
     if need_full {
         method_sync_ctx(c, job);
-    } else if h.omitted != c.method_sync_omit || h.reclaim || h.fault != Fault.None {
-        c.method_sync_omit = h.omitted;
-        let n_lim = h.image.nodes + h.limits.nodes - h.slack.nodes;
-        c.method_ctx.nodes_bump_limit = if c.method_sync_nodes_ok && h.fault == Fault.None && !h.reclaim && n_lim > 0 { n_lim } else { 0 };
-        let v_lim = h.image.values + h.limits.values - h.slack.values - (h.omitted - h.image.omitted);
-        c.method_ctx.values_bump_limit = if c.method_sync_vals_ok && h.fault == Fault.None && !h.reclaim && v_lim > 0 { v_lim } else { 0 };
+    } else {
+        if c.method_ctx.clean_indices == 0 {
+            c.method_ctx.clean_indices = if clean_indices(h) { 1 } else { 0 };
+        } else if h.global.is_object() {
+            let ap .= node(h, array_prototype_row());
+            let op .= node(h, object_prototype_row());
+            if ap.length != 0 || op.shape_id() != h.clean_object_shape || op.run_count() != 0 || op.initialized() {
+                c.method_ctx.clean_indices = if clean_indices(h) { 1 } else { 0 };
+            }
+        }
+        if h.omitted != c.method_sync_omit || h.reclaim || h.fault != Fault.None {
+            c.method_sync_omit = h.omitted;
+            let n_lim = h.image.nodes + h.limits.nodes - h.slack.nodes;
+            c.method_ctx.nodes_bump_limit = if c.method_sync_nodes_ok && h.fault == Fault.None && !h.reclaim && n_lim > 0 { n_lim } else { 0 };
+            let v_lim = h.image.values + h.limits.values - h.slack.values - (h.omitted - h.image.omitted);
+            c.method_ctx.values_bump_limit = if c.method_sync_vals_ok && h.fault == Fault.None && !h.reclaim && v_lim > 0 { v_lim } else { 0 };
+        }
     }
 }
 
@@ -305,12 +317,26 @@ fn method_compile_fn(cache: jit::Cache&, owner: Job&, fid: i64) -> u64 {
         }
     }
     c.buffer.clear();
-    let ok, next_ic, osr_off = method_jit::compile_function(h.code, fid, c.buffer, c.method_ic_used, c.method_ics.len);
+    let spare_bytes = max(0, c.call_spare - jit::memory(c));
+    let ic_cap = min(method_ic_capacity, c.method_ics.len + spare_bytes / 32);
+    let ok, next_ic, osr_off = method_jit::compile_function(h.code, fid, c.buffer, c.method_ic_used, ic_cap);
     if !ok || c.buffer.len == 0 {
         c.buffer.clear();
         c.method_fn_ptrs[fid] = 1;
         c.method_rejected += 1;
         return 1;
+    }
+    if next_ic > c.method_ics.len {
+        let grow = min(ic_cap, max(next_ic, c.method_ics.len * 2));
+        let target_len = if jit::memory(c) + (grow - c.method_ics.len) * 32 <= c.call_spare { grow } else { next_ic };
+        if jit::memory(c) + (target_len - c.method_ics.len) * 32 > c.call_spare {
+            c.buffer.clear();
+            c.method_fn_ptrs[fid] = 1;
+            c.method_rejected += 1;
+            return 1;
+        }
+        c.method_ics.resize(target_len, method_jit::MethodIC {});
+        c.method_ctx.ic_base = method_ptr_u8(bytes_of(c.method_ics)[0]);
     }
     let addr = method_publish(c, c.buffer[..]);
     c.buffer.clear();

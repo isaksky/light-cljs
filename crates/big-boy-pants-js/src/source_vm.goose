@@ -8002,7 +8002,7 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                                 var aot_hit = false;
                                                 aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used);
                                                 if aot_hit {
-                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 || frames[top].pc != pc || stack.len != base + 1 { break; }
                                                     let site = fragment_ready(backend, pc, left - ran);
                                                     if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
                                                     continue;
@@ -8012,7 +8012,7 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                                 var mj_hit = false;
                                                 mj_hit, ran, used, left = method_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used, left);
                                                 if mj_hit {
-                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 || frames[top].pc != pc || stack.len != base + 1 { break; }
                                                     let site = fragment_ready(backend, pc, left - ran);
                                                     if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
                                                     continue;
@@ -8103,7 +8103,7 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                                 var aot_hit = false;
                                                 aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used);
                                                 if aot_hit {
-                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 || frames[top].pc != pc || stack.len != base + 1 { break; }
                                                     let site = fragment_ready(backend, pc, left - ran);
                                                     if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
                                                     continue;
@@ -8113,7 +8113,7 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                                 var mj_hit = false;
                                                 mj_hit, ran, used, left = method_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used, left);
                                                 if mj_hit {
-                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 || frames[top].pc != pc || stack.len != base + 1 { break; }
                                                     let site = fragment_ready(backend, pc, left - ran);
                                                     if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
                                                     continue;

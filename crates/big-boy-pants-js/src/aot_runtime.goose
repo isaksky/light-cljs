@@ -66,6 +66,7 @@ fn aot_capture_fault(owner: Job&, cache: jit::Cache&) {
 recursive fn aot_drain_nested(
     owner:       Job&, loops: LoopCache&, cache: jit::Cache&,
     orig_frames: i64, orig_ob: i64, orig_lb: i64, orig_h: i64,
+    reexec:      bool = false,
 ) -> bool {
     let job .= owner_ref(owner);
     let c .= owner_ref(cache);
@@ -138,6 +139,7 @@ recursive fn aot_drain_nested(
         job.locals.resize(orig_lb);
         job.operands.resize(orig_ob);
         job.handlers.resize(orig_h);
+        c.aot_deopt_reexec = reexec;
         c.aot_status = aot_status::Deopt;
         c.aot_deopts += 1;
         return false;
@@ -162,7 +164,7 @@ recursive fn aot_settle_op(
         return js_undefined();
     }
     if job.frames.len > orig_frames {
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) {
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) {
             return js_undefined();
         }
     }
@@ -304,7 +306,7 @@ recursive fn aot_binary(
             job.operands.resize(orig_ob);
             return js_undefined();
         }
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) {
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) {
             return js_undefined();
         }
         a = job.operands[orig_ob];
@@ -339,7 +341,7 @@ recursive fn aot_unary(
         job.operands.push(v);
         start_convert(job, Hint.Number, true, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) { return js_undefined(); }
         v = job.operands[orig_ob];
         job.operands.resize(orig_ob);
         if v.is_number() { return number(unary_number(op, v.num())); }
@@ -371,7 +373,7 @@ recursive fn aot_numeric2(
         job.operands.push(a); job.operands.push(b);
         start_convert(job, Hint.Number, true, 2, 2);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(), js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(), js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) { return js_undefined(), js_undefined(); }
         a = job.operands[orig_ob]; b = job.operands[orig_ob + 1];
         job.operands.resize(orig_ob);
     }
@@ -477,11 +479,11 @@ recursive fn aot_get_elem(
     let orig_h = job.handlers.len;
     var kv = index_val;
     if key_converts(h, object, kv) {
-        job.operands.push(kv);
+        job.operands.push(object); job.operands.push(kv);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
-        kv = job.operands[orig_ob];
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) { return js_undefined(); }
+        kv = job.operands[orig_ob + 1];
         job.operands.resize(orig_ob);
     }
     if object.tag() <= value_tag::Null {
@@ -508,11 +510,11 @@ recursive fn aot_set_elem(
     let orig_h = job.handlers.len;
     var kv = index_val;
     if key_converts(h, object, kv) {
-        job.operands.push(kv);
-        start_convert(job, Hint.String, false, 1, 1);
+        job.operands.push(object); job.operands.push(kv); job.operands.push(value);
+        start_convert(job, Hint.String, false, 1, 2);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
-        kv = job.operands[orig_ob];
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) { return js_undefined(); }
+        kv = job.operands[orig_ob + 1];
         job.operands.resize(orig_ob);
     }
     let i = number_index(kv);
@@ -690,11 +692,11 @@ recursive fn aot_define_elem(
     let orig_h = job.handlers.len;
     var kv = key_in;
     if key_converts(h, obj, kv) {
-        job.operands.push(kv);
-        start_convert(job, Hint.String, false, 1, 1);
+        job.operands.push(obj); job.operands.push(kv); job.operands.push(val);
+        start_convert(job, Hint.String, false, 1, 2);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
-        kv = job.operands[orig_ob];
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) { return js_undefined(); }
+        kv = job.operands[orig_ob + 1];
         job.operands.resize(orig_ob);
     }
     let k = key(h, kv);
@@ -734,7 +736,7 @@ recursive fn aot_to_string(
         job.operands.push(v);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) { return js_undefined(); }
         v = job.operands[orig_ob];
         job.operands.resize(orig_ob);
         if v.is_string() { return v; }
@@ -811,10 +813,10 @@ recursive fn aot_in(
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     var kv = k_in;
     if obj.is_object() && convertible(h, kv) {
-        job.operands.push(kv);
-        start_convert(job, Hint.String, false, 1, 1);
+        job.operands.push(kv); job.operands.push(obj);
+        start_convert(job, Hint.String, false, 1, 2);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) { return js_undefined(); }
         kv = job.operands[orig_ob];
         job.operands.resize(orig_ob);
     }
@@ -831,11 +833,11 @@ recursive fn aot_delete(
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     var kv = k_in;
     if key_converts(h, obj, kv) {
-        job.operands.push(kv);
+        job.operands.push(obj); job.operands.push(kv);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
-        kv = job.operands[orig_ob];
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) { return js_undefined(); }
+        kv = job.operands[orig_ob + 1];
         job.operands.resize(orig_ob);
     }
     job.operands.push(obj); job.operands.push(kv);
@@ -962,16 +964,19 @@ recursive fn aot_to_property_key(owner: Job&, loops: LoopCache&, cache: jit::Cac
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     var kv = k_in;
     if key_converts(h, obj, kv) {
-        job.operands.push(kv);
+        job.operands.push(obj); job.operands.push(kv);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
-        kv = job.operands[orig_ob];
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) { return js_undefined(); }
+        kv = job.operands[orig_ob + 1];
         job.operands.resize(orig_ob);
     }
+    job.operands.push(obj);
     job.operands.push(kv);
     to_property_key(job);
-    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
+    let res = aot_settle_op(job, loops, cache, orig_frames, orig_ob + 1, orig_lb, orig_h, true);
+    job.operands.resize(orig_ob);
+    return res;
 }
 
 recursive fn aot_own_keys(owner: Job&, loops: LoopCache&, cache: jit::Cache&, obj: Value) -> Value {
@@ -1216,8 +1221,9 @@ fn aot_finish_deopt(owner: Job&, cache: jit::Cache&) {
         for i in df.args_len { job.locals.push(c.aot_deopt_vals[df.args_start + i]); }
         for i in df.ops_len { job.operands.push(c.aot_deopt_vals[df.ops_start + i]); }
         let frame_idx = job.frames.len;
+        let rel = if k == n - 1 && c.aot_deopt_reexec && df.rel_pc > 0 { df.rel_pc - 1 } else { df.rel_pc };
         job.frames.push(Frame {
-            function:       df.fid, pc: f.start + df.rel_pc,
+            function:       df.fid, pc: f.start + rel,
             local_base:     lb, operand_base: ob,
             callee:         df.callee, receiver: df.receiver,
             argument_count: df.argc, input: js_undefined(),
@@ -1263,5 +1269,6 @@ fn aot_finish_deopt(owner: Job&, cache: jit::Cache&) {
     c.aot_deopt_frames.clear();
     c.aot_deopt_vals.clear();
     c.aot_deopt_handlers.clear();
+    c.aot_deopt_reexec = false;
     c.aot_status = aot_status::Ok;
 }
