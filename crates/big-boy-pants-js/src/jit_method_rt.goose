@@ -82,19 +82,10 @@ fn method_publish(cache: jit::Cache&, bytes: const u8[:]) -> u64 {
 fn method_ensure_init(cache: jit::Cache&, h: Heap&) -> bool {
     let c .= owner_ref(cache);
     if !c.method_enabled || !c.arm || c.page_size <= 0 { return false; }
-    // Reset tables if Code shrunk/replaced (new realm with different Code)
+    // Reset tables if Code shrunk/replaced or realm changed (a new realm may have different Code of >= length).
     if c.method_ready && (h.code.functions.len < c.method_code_len || c.method_realm != h.identity) {
-        if c.method_ctx.depth == 0 {
-            if h.code.functions.len < c.method_code_len {
-                jit::drop_method(c);
-            } else {
-                // Same Code, new realm: clear ICs & typeof string cache
-                for i in c.method_ic_used { c.method_ics[i] = method_jit::MethodIC {}; }
-                c.method_realm = h.identity;
-                c.method_str_reclaims = -1;
-                c.method_sync_valid = false;
-            }
-        }
+        if c.method_ctx.depth != 0 { return false; }
+        jit::drop_method(c);
     }
     if !c.method_ready {
         let min_need = method_jit::method_stack_size + method_jit::method_chunk_size + method_ic_initial * 32;
@@ -621,7 +612,7 @@ recursive fn method_run_form_op(owner: Job&, loops: LoopCache&, cache: jit::Cach
             let demanded = demand_maps(job, job.operands[orig_ob..], op_id == form_op::CljConcatAll);
             if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
             if !demanded { break; }
-            if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+            if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) { return js_undefined(); }
         }
     }
     if op_id == form_op::CljReadRoot && job.helpers_enabled {
@@ -686,6 +677,7 @@ recursive fn method_run_loop(
     let prev_aot_left = c.aot_steps_left;
     let prev_aot_used = c.aot_steps_used;
     let prev_aot_status = c.aot_status;
+    let prev_aot_exc = c.aot_exc;
 
     let stack_top = c.method_stack + (method_jit::method_stack_size as u64);
     let start_sp = if prev_jit_sp == 0 { stack_top } else { (prev_jit_sp - 16) & (~15 as u64) };
@@ -1037,6 +1029,7 @@ recursive fn method_run_loop(
             c.aot_steps_left = prev_aot_left;
             c.aot_steps_used = prev_aot_used;
             c.aot_status = prev_aot_status;
+            c.aot_exc = prev_aot_exc;
             return aot_status::Deopt, js_undefined(), js_undefined(), total_steps;
         }
 
@@ -1081,6 +1074,7 @@ recursive fn method_run_loop(
     c.aot_steps_left = prev_aot_left;
     c.aot_steps_used = prev_aot_used;
     c.aot_status = prev_aot_status;
+    c.aot_exc = prev_aot_exc;
 
     return final_status, final_val, final_exc, total_steps;
 }

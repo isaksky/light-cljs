@@ -34,7 +34,7 @@ recursive fn aot_try_enter(
 recursive fn aot_try_call(
     cache:     jit::Cache&, owner: Job&, loops: LoopCache&,
     top:       i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64,
-    allowance: i64, ran: i64, used: i64,
+    allowance: i64, ran: i64, used: i64, left: i64,
 ) -> bool, i64, i64, i64 {
-    return false, ran, used, 0;
+    return false, ran, used, left;
 }

@@ -6880,7 +6880,7 @@ inline fn invoke_fragment(backend: Portable&, job: Job&, top: i64, pc: i64, allo
 inline fn call_jit_hot(backend: Portable&, job: const Job&, fid: i64, argc: i64) -> bool { return false; }
 inline fn run_prepared_call(backend: Portable&, job: Job&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
 inline fn aot_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
-inline fn aot_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
+inline fn aot_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64, left: i64) -> bool, i64, i64, i64 { return false, ran, used, left; }
 inline fn method_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
 inline fn method_try_osr(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, rel_pc: i64, allowance: i64, ran: i64, used: i64, left: i64) -> bool, i64, i64, i64 { return false, ran, used, left; }
 inline fn method_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64, left: i64) -> bool, i64, i64, i64 { return false, ran, used, left; }
@@ -8000,7 +8000,7 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                             job.protected_nodes == 0 && !job.root_receiver.is_object() {
                                             if code.aot_enabled {
                                                 var aot_hit = false;
-                                                aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used);
+                                                aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used, left);
                                                 if aot_hit {
                                                     if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 || frames[top].pc != pc || stack.len != base + 1 { break; }
                                                     let site = fragment_ready(backend, pc, left - ran);
@@ -8101,7 +8101,7 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                             job.protected_nodes == 0 && !job.root_receiver.is_object() {
                                             if code.aot_enabled {
                                                 var aot_hit = false;
-                                                aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used);
+                                                aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used, left);
                                                 if aot_hit {
                                                     if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 || frames[top].pc != pc || stack.len != base + 1 { break; }
                                                     let site = fragment_ready(backend, pc, left - ran);
