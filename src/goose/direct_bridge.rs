@@ -430,6 +430,7 @@ impl Bridge {
         control: &ExecutionControl,
         limits: ConversionLimits,
     ) -> Result<Value, EvalError> {
+        control.poll()?;
         let result = self.encode_node_direct(
             heap,
             data,
@@ -521,7 +522,9 @@ impl Bridge {
         remaining: &mut usize,
         (provenance, root, mut sharing): (bool, bool, Option<&mut ChildImport<()>>),
     ) -> Result<Value, EvalError> {
-        control.poll()?;
+        if (*remaining & 63) == 0 {
+            control.poll()?;
+        }
         if depth == 0 || *remaining == 0 {
             control.invalidate();
             return Err(error("compiler input conversion limit"));
@@ -766,9 +769,30 @@ impl Bridge {
         limits: ConversionLimits,
         snapshot: bool,
     ) -> Result<Datum, EvalError> {
+        control.poll()?;
         self.forms.clear();
         let mut scratch = Vec::new();
         let mut ns_scratch = Vec::new();
+        if heap.direct_export_valid && value::is_null(descriptor) {
+            heap.direct_export_valid = false;
+            let res = if heap.direct_export_plan.items.is_empty() {
+                Err(error("invalid direct export plan"))
+            } else {
+                self.decode_export_plan_item(
+                    heap,
+                    0,
+                    control,
+                    limits.depth,
+                    &mut limits.nodes.clone(),
+                    snapshot,
+                    &mut scratch,
+                    &mut ns_scratch,
+                )
+                .map(|(value, _)| value)
+            };
+            heap.direct_export_plan.items.clear();
+            return res;
+        }
         self.decode_bbp_node(
             heap,
             descriptor,
@@ -783,6 +807,289 @@ impl Bridge {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn decode_export_plan_item(
+        &mut self,
+        heap: &Heap,
+        idx: usize,
+        control: &ExecutionControl,
+        depth: usize,
+        remaining: &mut usize,
+        snapshot: bool,
+        scratch: &mut Vec<u16>,
+        ns_scratch: &mut Vec<u16>,
+    ) -> Result<(Datum, Datum), EvalError> {
+        if (*remaining & 63) == 0 {
+            control.poll()?;
+        }
+        if depth == 0 || *remaining == 0 {
+            control.invalidate();
+            return Err(error("compiler output conversion limit"));
+        }
+        *remaining -= 1;
+
+        let items = &heap.direct_export_plan.items[..];
+        let row = items[idx];
+        let keys = &heap.intrinsic_keys;
+
+        // Fast path: verified unchanged interned leaf (string / unqualified symbol / keyword).
+        if row.metadata < 0
+            && self.managed_tokens
+            && value::is_symbol(row.token)
+            && let Some(id) = {
+                let o = source_vm::symbol_node(row.token);
+                if o >= 0 {
+                    let token = source_vm::node(heap, o);
+                    if token.function != 0 && value::is_string(token.namespace_value) {
+                        if token.length == 3u32
+                            && row.tag == keys.descriptors.string_tag
+                            && value::is_string(row.a)
+                            && source_vm::same_text(heap, row.a, token.namespace_value)
+                        {
+                            Some(token.function)
+                        } else if ((token.length == 4u32 && row.tag == keys.symbol)
+                            || (token.length == 5u32 && row.tag == keys.keyword))
+                            && value::is_null(row.a)
+                            && value::is_string(row.b)
+                            && source_vm::same_text(heap, row.b, token.namespace_value)
+                        {
+                            Some(token.function)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        {
+            let borrowed = self
+                .borrowed
+                .get_mut(&id)
+                .filter(|b| {
+                    b.original.metadata().is_none()
+                        && match b.original.kind() {
+                            D::String(_) => true,
+                            D::Symbol(n) | D::Keyword(n) => n.namespace().is_none(),
+                            _ => false,
+                        }
+                })
+                .ok_or_else(|| error("invalid compiler provenance"))?;
+            let original = borrowed.original.clone();
+            if snapshot {
+                borrowed.canonical = Some(original.clone());
+            } else if borrowed
+                .canonical
+                .as_ref()
+                .is_some_and(|c| crate::form_bridge::exact(c, &original))
+            {
+                borrowed.form.restore(&mut self.forms);
+            } else {
+                let fresh = Datum::new(original.kind().clone());
+                return Ok((fresh.clone(), fresh));
+            }
+            return Ok((original.clone(), original));
+        }
+
+        // Fast path for snapshots of collections without metadata.
+        if snapshot && row.metadata < 0 && row.count >= 0 {
+            let kind = if row.tag == keys.descriptors.list {
+                C::List
+            } else if row.tag == keys.descriptors.vector {
+                C::Vector
+            } else if row.tag == keys.descriptors.map {
+                C::Map
+            } else {
+                return Err(error("unknown compiler output descriptor"));
+            };
+            let clen = row.count as usize;
+            let cstart = row.start as usize;
+            let id = read_provenance_token(heap, row.token)?.unwrap_or(0);
+            let original = if id != 0 {
+                self.borrowed.get(&id).map(|b| b.original.clone())
+            } else {
+                None
+            };
+            let prior = original.as_ref().and_then(|d| match d.kind() {
+                D::Collection { kind: k, children }
+                    if *k == kind && children.len() == clen && d.metadata().is_none() =>
+                {
+                    Some(children.as_ref())
+                }
+                _ => None,
+            });
+            let mut changed = prior.is_none().then(|| Vec::with_capacity(clen));
+            for i in 0..clen {
+                let (_, child) = self.decode_export_plan_item(
+                    heap,
+                    cstart + i,
+                    control,
+                    depth - 1,
+                    remaining,
+                    true,
+                    scratch,
+                    ns_scratch,
+                )?;
+                if let Some(children) = &mut changed {
+                    children.push(child);
+                } else if let Some(prior) = prior
+                    && prior[i].identity() != child.identity()
+                {
+                    let mut children = Vec::with_capacity(clen);
+                    children.extend_from_slice(&prior[..i]);
+                    children.push(child);
+                    changed = Some(children);
+                }
+            }
+            if kind == C::Map && !clen.is_multiple_of(2) {
+                return Err(error("odd map descriptor"));
+            }
+            let canonical = match changed {
+                None => original.unwrap(),
+                Some(children) => Datum::new(D::Collection {
+                    kind,
+                    children: children.into(),
+                }),
+            };
+            return self.finish_snapshot(id, canonical);
+        }
+
+        let (metadata, canonical_metadata) = if row.metadata < 0 {
+            (None, None)
+        } else {
+            let (value, canonical) = self.decode_export_plan_item(
+                heap,
+                row.metadata as usize,
+                control,
+                depth - 1,
+                remaining,
+                snapshot,
+                scratch,
+                ns_scratch,
+            )?;
+            (Some(value), Some(canonical))
+        };
+
+        let mut restored = None;
+        let canonical_kind = if row.count >= 0 {
+            let kind = if row.tag == keys.descriptors.list {
+                C::List
+            } else if row.tag == keys.descriptors.vector {
+                C::Vector
+            } else if row.tag == keys.descriptors.map {
+                C::Map
+            } else {
+                return Err(error("unknown compiler output descriptor"));
+            };
+            let clen = row.count as usize;
+            let cstart = row.start as usize;
+            let mut values: Option<Vec<Datum>> = None;
+            let mut canonical = Vec::with_capacity(clen);
+            for i in 0..clen {
+                let (value, canon) = self.decode_export_plan_item(
+                    heap,
+                    cstart + i,
+                    control,
+                    depth - 1,
+                    remaining,
+                    snapshot,
+                    scratch,
+                    ns_scratch,
+                )?;
+                if values.is_none() && value.identity() != canon.identity() {
+                    let mut prior = Vec::with_capacity(clen);
+                    prior.extend_from_slice(&canonical);
+                    values = Some(prior);
+                }
+                if let Some(values) = &mut values {
+                    values.push(value);
+                }
+                canonical.push(canon);
+            }
+            if kind == C::Map && !clen.is_multiple_of(2) {
+                return Err(error("odd map descriptor"));
+            }
+            restored = values.map(|values| D::Collection {
+                kind,
+                children: values.into(),
+            });
+            D::Collection {
+                kind,
+                children: canonical.into(),
+            }
+        } else if row.tag == keys.symbol || row.tag == keys.keyword {
+            let namespace = if value::is_null(row.a) || value::is_undefined(row.a) {
+                None
+            } else {
+                Some(read_str_utf16_into(heap, row.a, ns_scratch)?)
+            };
+            let name_units = read_str_utf16_into(heap, row.b, scratch)?;
+            let name = crate::compiler_data::Name::from_utf16(namespace, name_units);
+            if row.tag == keys.symbol {
+                D::Symbol(name)
+            } else {
+                D::Keyword(name)
+            }
+        } else if row.tag == keys.descriptors.string_tag {
+            D::String(read_str_arc_utf16(heap, row.a)?)
+        } else if row.tag == keys.descriptors.nil {
+            D::Nil
+        } else if row.tag == keys.descriptors.boolean_tag {
+            if !value::is_bool(row.a) {
+                return Err(error("invalid bool descriptor"));
+            }
+            D::Boolean(value::flag(row.a))
+        } else if row.tag == keys.descriptors.number_tag {
+            if !value::is_number(row.a) {
+                return Err(error("Expected compiler Number"));
+            }
+            D::Double(value::num(row.a))
+        } else {
+            return Err(error("unknown compiler output descriptor"));
+        };
+
+        let mut canonical = Datum::new(canonical_kind);
+        if let Some(canon) = canonical_metadata {
+            if restored.is_none()
+                && metadata
+                    .as_ref()
+                    .is_some_and(|m| m.identity() != canon.identity())
+            {
+                restored = Some(canonical.kind().clone());
+            }
+            canonical = canonical.with_metadata(canon);
+        }
+        let mut value = if let Some(kind) = restored {
+            let value = Datum::new(kind);
+            match metadata {
+                Some(m) => value.with_metadata(m),
+                None => value,
+            }
+        } else {
+            canonical.clone()
+        };
+
+        if let Some(id) = read_provenance_token(heap, row.token)? {
+            let borrowed = self
+                .borrowed
+                .get_mut(&id)
+                .ok_or_else(|| error("invalid compiler provenance"))?;
+            if snapshot {
+                borrowed.canonical = Some(canonical.clone());
+            } else if borrowed
+                .canonical
+                .as_ref()
+                .is_some_and(|c| crate::form_bridge::exact(c, &canonical))
+            {
+                value = borrowed.original.clone();
+                borrowed.form.restore(&mut self.forms);
+            }
+        }
+        Ok((value, canonical))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn decode_bbp_node(
         &mut self,
         heap: &mut Heap,
@@ -794,7 +1101,9 @@ impl Bridge {
         scratch: &mut Vec<u16>,
         ns_scratch: &mut Vec<u16>,
     ) -> Result<(Datum, Datum), EvalError> {
-        control.poll()?;
+        if (*remaining & 63) == 0 {
+            control.poll()?;
+        }
         if depth == 0 || *remaining == 0 {
             control.invalidate();
             return Err(error("compiler output conversion limit"));

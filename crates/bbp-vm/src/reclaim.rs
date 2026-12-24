@@ -302,6 +302,17 @@ pub fn mark_roots(evac: &mut Evacuation, owner: &mut crate::source_vm::Job<'_>) 
         { let _a3 = p.get; mark_link(evac, &*(owner.heap), _a3) };
         { let _a4 = p.set; mark_link(evac, &*(owner.heap), _a4) };
     }
+    if owner.heap.direct_export_valid {
+        let n = owner.heap.direct_export_plan.items.len();
+        for i in 0..n {
+            let item = owner.heap.direct_export_plan.items[i];
+            mark(evac, &*(owner.heap), item.value);
+            mark(evac, &*(owner.heap), item.tag);
+            mark(evac, &*(owner.heap), item.token);
+            mark(evac, &*(owner.heap), item.a);
+            mark(evac, &*(owner.heap), item.b);
+        }
+    }
     for r in 0i64..(evac.floor.conts) {
         trace_cont(evac, &*(owner.heap), r);
     }
@@ -1588,6 +1599,16 @@ pub fn rewrite_job(evac: &Evacuation, owner: &mut crate::source_vm::Job<'_>) {
     relink__cref_Evacuation_ref_Value(e, &mut owner.heap.proxy_at);
     relink__cref_Evacuation_ref_Value(e, &mut owner.heap.proxy_key);
     relink__cref_Evacuation_ref_Value(e, &mut owner.heap.registry);
+    if owner.heap.direct_export_valid {
+        let n = owner.heap.direct_export_plan.items.len();
+        for i in 0..n {
+            relink__cref_Evacuation_ref_Value(e, &mut owner.heap.direct_export_plan.items[i].value);
+            relink__cref_Evacuation_ref_Value(e, &mut owner.heap.direct_export_plan.items[i].tag);
+            relink__cref_Evacuation_ref_Value(e, &mut owner.heap.direct_export_plan.items[i].token);
+            relink__cref_Evacuation_ref_Value(e, &mut owner.heap.direct_export_plan.items[i].a);
+            relink__cref_Evacuation_ref_Value(e, &mut owner.heap.direct_export_plan.items[i].b);
+        }
+    }
     for i in 0i64..(((owner.heap.shapes).len() as i64)) {
         relink__cref_Evacuation_ref_Value(e, &mut owner.heap.shapes[(i) as usize].key);
     }

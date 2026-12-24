@@ -229,6 +229,14 @@ pub fn method_ensure_init(cache: &mut crate::jit::Cache, h: &mut crate::source_v
         cache.method_ctx.ic_hits = bbp_method_direct_builtin as *const () as usize as i64;
         cache.method_ctx.ic_misses = bbp_method_direct_get_elem as *const () as usize as i64;
         cache.method_ctx.inline_allocs = bbp_method_direct_get_named as *const () as usize as i64;
+        cache.method_ctx.direct_binary = bbp_method_direct_binary as *const () as usize as u64;
+        cache.method_ctx.direct_set_named = bbp_method_direct_set_named as *const () as usize as u64;
+        cache.method_ctx.direct_set_elem = bbp_method_direct_set_elem as *const () as usize as u64;
+        cache.method_ctx.direct_define_named = bbp_method_direct_define_named as *const () as usize as u64;
+        cache.method_ctx.direct_construct = bbp_method_direct_construct as *const () as usize as u64;
+        cache.method_ctx.direct_make_args = bbp_method_direct_make_args as *const () as usize as u64;
+        cache.method_ctx.direct_in = bbp_method_direct_in as *const () as usize as u64;
+        cache.method_ctx.direct_get_iter = bbp_method_direct_get_iter as *const () as usize as u64;
         cache.method_ctx.stub_get_named = (addr).wrapping_add(((stubs.get_named) as u64));
         cache.method_ctx.stub_set_named = (addr).wrapping_add(((stubs.set_named) as u64));
         cache.method_ctx.stub_get_global = (addr).wrapping_add(((stubs.get_global) as u64));
@@ -249,6 +257,7 @@ pub fn method_ensure_init(cache: &mut crate::jit::Cache, h: &mut crate::source_v
         cache.method_ctx.bid_array_pop = method_find_builtin(crate::realm::Builtin::ArrayPrototypePop);
         cache.method_ctx.bid_str_char_code_at = method_find_builtin(crate::realm::Builtin::StringPrototypeCharCodeAt);
         cache.method_ctx.bid_array_iter_next = method_find_builtin(crate::realm::Builtin::ArrayIteratorPrototypeNext);
+        cache.method_ctx.bid_fn_apply = method_find_builtin(crate::realm::Builtin::FunctionPrototypeApply);
         cache.method_ctx.stack_limit = bbp_rt::externs::bbp_jit_stack_limit();
         cache.method_ctx.max_depth = 96i64;
         let mut nf0: i64 = ((h.code.functions).len() as i64);
@@ -652,6 +661,75 @@ pub extern "C" fn bbp_method_direct_builtin(
     res.word
 }
 
+#[inline]
+fn method_direct_read_plain_prop(
+    heap: &mut crate::source_vm::Heap,
+    object: crate::value::Value,
+    name: crate::value::Value,
+) -> crate::value::Value {
+    if !crate::value::is_object(object) || !crate::value::is_string(name) {
+        return crate::value::js_hole();
+    }
+    let o = crate::value::id(object) as i64;
+    if o >= (heap.nodes.len() as i64) {
+        return crate::value::js_hole();
+    }
+    let rec = *crate::source_vm::node(&*(heap), o);
+    if rec.kind == 24i8 || (rec.kind == 0i8 && crate::source_vm::run_count(&rec) != 0u32) {
+        return crate::value::js_hole();
+    }
+    if rec.kind != 0i8 && rec.kind != 2i8 && rec.kind != 4i8 && rec.kind != 1i8 && rec.kind != 35i8 && rec.kind != 36i8 && rec.kind != 37i8 {
+        return crate::value::js_hole();
+    }
+    if crate::source_vm::lazy_function(&*(heap), o)
+        && (crate::source_vm::key_is(heap, name, b"length")
+            || crate::source_vm::key_is(heap, name, b"name")
+            || crate::source_vm::key_is(heap, name, b"prototype"))
+    {
+        return crate::value::js_hole();
+    }
+    if rec.kind == 1i8 {
+        if crate::source_vm::key_is(heap, name, b"length") {
+            return crate::value::number(rec.length as f64);
+        }
+        if crate::source_vm::index(heap, name) >= 0i64 {
+            return crate::value::js_hole();
+        }
+    }
+    let key = crate::source_vm::intern(heap, name);
+    if !crate::value::is_string(key) || heap.fault != crate::source_vm::Fault::None {
+        return crate::value::js_hole();
+    }
+    let mut cur = o;
+    for hop in 0i64..6i64 {
+        if hop > 0i64 {
+            let row = *crate::source_vm::node(&*(heap), cur);
+            if !crate::property_cache::plain_proto_node(heap, &row, key) {
+                return crate::value::js_hole();
+            }
+        }
+        let found = crate::source_vm::find_own(heap, cur, key);
+        if heap.fault != crate::source_vm::Fault::None {
+            return crate::value::js_hole();
+        }
+        if found.found {
+            if crate::value::is_accessor(found.value) {
+                return crate::value::js_hole();
+            }
+            return found.value;
+        }
+        let next = crate::realm::prototype(&*(heap), cur);
+        if crate::value::is_null(next) {
+            return crate::value::js_undefined();
+        }
+        if !crate::value::is_object(next) {
+            return crate::value::js_hole();
+        }
+        cur = crate::value::id(next) as i64;
+    }
+    crate::value::js_hole()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn bbp_method_direct_get_elem(
     ctx: *mut crate::jit_method::MethodCtx,
@@ -676,10 +754,23 @@ pub extern "C" fn bbp_method_direct_get_elem(
         }
     }
     let i = crate::source_vm::number_index(index_val);
-    if i >= 0i64 && crate::source_vm::dense_access(owner, object) {
-        let (e, _) = crate::source_vm::own_element(owner.heap, object, i);
-        method_sync_if_dirty(cache, owner);
-        return e.word;
+    if i >= 0i64 {
+        if crate::source_vm::dense_access(owner, object) {
+            let (e, _) = crate::source_vm::own_element(owner.heap, object, i);
+            method_sync_if_dirty(cache, owner);
+            return e.word;
+        }
+        if crate::value::is_string(object) {
+            let slen = crate::source_vm::str_len(&*(owner.heap), object);
+            if i < slen {
+                let r = crate::source_vm::unit_string(owner.heap, object, i);
+                if owner.heap.fault != crate::source_vm::Fault::None {
+                    return method_direct_capture_fault(cache, owner);
+                }
+                method_sync_if_dirty(cache, owner);
+                return r.word;
+            }
+        }
     }
     if crate::source_vm::object_hit(&*(owner), object, i) {
         let start = crate::source_vm::node(&*(owner.heap), crate::value::id(object) as i64).start as i64;
@@ -693,6 +784,24 @@ pub extern "C" fn bbp_method_direct_get_elem(
             crate::value::js_undefined()
         };
         return r.word;
+    }
+    if crate::value::is_string(index_val) && crate::value::is_object(object) {
+        let p = method_direct_read_plain_prop(owner.heap, object, index_val);
+        if owner.heap.fault != crate::source_vm::Fault::None {
+            return method_direct_capture_fault(cache, owner);
+        }
+        if !crate::value::is_hole(p) {
+            method_sync_if_dirty(cache, owner);
+            return p.word;
+        }
+        if crate::source_vm::dense_access(owner, object) {
+            let si = crate::source_vm::index(owner.heap, index_val);
+            if si >= 0i64 {
+                let (e, _) = crate::source_vm::own_element(owner.heap, object, si);
+                method_sync_if_dirty(cache, owner);
+                return e.word;
+            }
+        }
     }
     crate::value::js_hole().word
 }
@@ -709,23 +818,554 @@ pub extern "C" fn bbp_method_direct_get_named(
     let frame = unsafe { &mut *frame_ptr };
     let cache = unsafe { &mut *frame.cache };
     let owner = unsafe { &mut *frame.owner };
-    if owner.heap.field_cache.is_empty() {
-        return crate::value::js_hole().word;
-    }
     let recv = crate::value::Value { word: recv_w };
     let name = crate::value::Value { word: name_w };
-    let v = crate::property_cache::read_named(owner, spc, recv, name);
+    if !owner.heap.field_cache.is_empty() {
+        let v = crate::property_cache::read_named(owner, spc, recv, name);
+        if owner.heap.fault != crate::source_vm::Fault::None {
+            return method_direct_capture_fault(cache, owner);
+        }
+        if !crate::value::is_hole(v) {
+            if ic_id >= 0i64 {
+                method_populate_get_ic(cache, &*(owner.heap), ic_id, spc, recv, name);
+            }
+            method_sync_if_dirty(cache, owner);
+            return v.word;
+        }
+    }
+    let p = method_direct_read_plain_prop(owner.heap, recv, name);
     if owner.heap.fault != crate::source_vm::Fault::None {
         return method_direct_capture_fault(cache, owner);
     }
-    if !crate::value::is_hole(v) {
-        if ic_id >= 0i64 {
-            method_populate_get_ic(cache, &*(owner.heap), ic_id, spc, recv, name);
-        }
+    if !crate::value::is_hole(p) {
         method_sync_if_dirty(cache, owner);
-        return v.word;
+        return p.word;
     }
     crate::value::js_hole().word
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bbp_method_direct_binary(
+    ctx: *mut crate::jit_method::MethodCtx,
+    x_w: u64,
+    y_w: u64,
+    op_raw: u64,
+) -> u64 {
+    let frame_ptr = unsafe { (*ctx).nodes_stk as *mut MethodDirectFrame };
+    let frame = unsafe { &mut *frame_ptr };
+    let cache = unsafe { &mut *frame.cache };
+    let owner = unsafe { &mut *frame.owner };
+    let op = (op_raw & 255u64) as u8;
+    let x = crate::value::Value { word: x_w };
+    let y = crate::value::Value { word: y_w };
+    if crate::value::is_number(x) && crate::value::is_number(y) {
+        return crate::source_vm::arithmetic(op as i64, crate::value::num(x), crate::value::num(y)).word;
+    }
+    if op == 41u8
+        && (crate::value::is_null(x)
+            || crate::value::is_undefined(x)
+            || crate::value::is_null(y)
+            || crate::value::is_undefined(y))
+        && !crate::value::is_bigint(x)
+        && !crate::value::is_bigint(y)
+    {
+        return crate::value::boolean(
+            (crate::value::is_null(x) || crate::value::is_undefined(x))
+                && (crate::value::is_null(y) || crate::value::is_undefined(y)),
+        )
+        .word;
+    }
+    if (crate::value::is_object(x) || crate::value::is_object(y))
+        && crate::source_vm::binary_converts(&*(owner.heap), op as i64, x, y)
+    {
+        return crate::value::js_hole().word;
+    }
+    let v = crate::source_vm::binary_value(owner.heap, op as i64, x, y);
+    if owner.heap.fault == crate::source_vm::Fault::TypeError && op == 73u8 {
+        crate::source_vm::symbol_detail(owner, op as i64, x, y);
+    }
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        return method_direct_capture_fault(cache, owner);
+    }
+    method_sync_if_dirty(cache, owner);
+    v.word
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bbp_method_direct_set_named(
+    ctx: *mut crate::jit_method::MethodCtx,
+    obj_w: u64,
+    val_w: u64,
+    ic_id: i64,
+    spc: i64,
+    name_w: u64,
+    _strict: u64,
+) -> u64 {
+    let frame_ptr = unsafe { (*ctx).nodes_stk as *mut MethodDirectFrame };
+    let frame = unsafe { &mut *frame_ptr };
+    let cache = unsafe { &mut *frame.cache };
+    let owner = unsafe { &mut *frame.owner };
+    if owner.heap.field_cache.is_empty()
+        || owner.protected_nodes != 0i64
+        || crate::value::is_object(owner.root_receiver)
+    {
+        return crate::value::js_hole().word;
+    }
+    let obj = crate::value::Value { word: obj_w };
+    let val = crate::value::Value { word: val_w };
+    let name = crate::value::Value { word: name_w };
+    let mut wr = 0i64;
+    let mut wu = 0i64;
+    let mut wl = 1000000i64;
+    let wrote = crate::property_cache::write_field(owner, spc, obj, name, val, -1i64, &mut wr, &mut wu, &mut wl);
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        return method_direct_capture_fault(cache, owner);
+    }
+    if wrote {
+        if ic_id >= 0i64 {
+            method_populate_set_ic(cache, &*(owner.heap), ic_id, spc, obj);
+        }
+        method_sync_if_dirty(cache, owner);
+        return val.word;
+    }
+    crate::value::js_hole().word
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bbp_method_direct_set_elem(
+    ctx: *mut crate::jit_method::MethodCtx,
+    obj_w: u64,
+    idx_w: u64,
+    val_w: u64,
+    _strict: u64,
+) -> u64 {
+    let frame_ptr = unsafe { (*ctx).nodes_stk as *mut MethodDirectFrame };
+    let frame = unsafe { &mut *frame_ptr };
+    let cache = unsafe { &mut *frame.cache };
+    let owner = unsafe { &mut *frame.owner };
+    let object = crate::value::Value { word: obj_w };
+    let kv = crate::value::Value { word: idx_w };
+    let value = crate::value::Value { word: val_w };
+    if crate::source_vm::key_converts(&*(owner.heap), object, kv) {
+        return crate::value::js_hole().word;
+    }
+    let i = crate::source_vm::number_index(kv);
+    if i >= 0i64 && crate::source_vm::dense_access(owner, object) && crate::source_vm::writable(&*(owner), crate::value::id(object) as i64) {
+        if crate::source_vm::valid(owner.heap, value) {
+            crate::source_vm::set_element(owner.heap, object, i, value);
+        }
+        if owner.heap.fault != crate::source_vm::Fault::None {
+            return method_direct_capture_fault(cache, owner);
+        }
+        method_sync_if_dirty(cache, owner);
+        return value.word;
+    }
+    if crate::source_vm::object_hit(&*(owner), object, i) && crate::source_vm::writable(&*(owner), crate::value::id(object) as i64) {
+        if crate::source_vm::valid(owner.heap, value) {
+            crate::source_vm::store_element(owner.heap, crate::value::id(object) as i64, i, value);
+        }
+        if owner.heap.fault != crate::source_vm::Fault::None {
+            return method_direct_capture_fault(cache, owner);
+        }
+        method_sync_if_dirty(cache, owner);
+        return value.word;
+    }
+    if i >= 0i64
+        && crate::value::is_number(value)
+        && crate::source_vm::direct_number_view(&*(owner), object)
+        && crate::source_vm::writable(&*(owner), crate::value::id(object) as i64)
+        && crate::source_vm::writable(
+            &*(owner),
+            crate::value::id(crate::source_vm::node(&*(owner.heap), crate::value::id(object) as i64).value) as i64,
+        )
+    {
+        let view = *crate::source_vm::node(&*(owner.heap), crate::value::id(object) as i64);
+        crate::buffers::view_store(owner.heap, view, i, value);
+        if owner.heap.fault != crate::source_vm::Fault::None {
+            return method_direct_capture_fault(cache, owner);
+        }
+        method_sync_if_dirty(cache, owner);
+        return value.word;
+    }
+    crate::value::js_hole().word
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bbp_method_direct_define_named(
+    ctx: *mut crate::jit_method::MethodCtx,
+    obj_w: u64,
+    val_w: u64,
+    spc: i64,
+    key_w: u64,
+    half_raw: u64,
+) -> u64 {
+    let frame_ptr = unsafe { (*ctx).nodes_stk as *mut MethodDirectFrame };
+    let frame = unsafe { &mut *frame_ptr };
+    let cache = unsafe { &mut *frame.cache };
+    let owner = unsafe { &mut *frame.owner };
+    let half = (half_raw & 255u64) as u8;
+    let obj = crate::value::Value { word: obj_w };
+    let val = crate::value::Value { word: val_w };
+    let key = crate::value::Value { word: key_w };
+    if half != 0u8 || !crate::value::is_object(obj) || !crate::value::is_string(key) {
+        return crate::value::js_hole().word;
+    }
+    let o = crate::value::id(obj) as i64;
+    if o >= (owner.heap.nodes.len() as i64) || !crate::source_vm::writable(&*(owner), o) {
+        return crate::value::js_hole().word;
+    }
+    let row = *crate::source_vm::node(&*(owner.heap), o);
+    if row.kind != 0i8 || crate::source_vm::non_extensible(&row) || crate::source_vm::run_count(&row) != 0u32 {
+        return crate::value::js_hole().word;
+    }
+    let orig_ob = owner.operands.len();
+    owner.operands.push(obj);
+    crate::property_cache::literal_field(owner, spc, key, val);
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        owner.operands.truncate_checked(orig_ob);
+        return method_direct_capture_fault(cache, owner);
+    }
+    let res = if owner.operands.len() > orig_ob {
+        owner.operands[orig_ob]
+    } else {
+        obj
+    };
+    owner.operands.truncate_checked(orig_ob);
+    method_sync_if_dirty(cache, owner);
+    res.word
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bbp_method_direct_construct(
+    ctx: *mut crate::jit_method::MethodCtx,
+    callee_w: u64,
+    argc: i64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    extra_ptr: u64,
+) -> u64 {
+    let frame_ptr = unsafe { (*ctx).nodes_stk as *mut MethodDirectFrame };
+    let frame = unsafe { &mut *frame_ptr };
+    let cache = unsafe { &mut *frame.cache };
+    let owner = unsafe { &mut *frame.owner };
+    let callee = crate::value::Value { word: callee_w };
+    if owner.inline_calls
+        && !owner.heap.initializers.is_empty()
+        && crate::value::is_object(callee)
+        && ((crate::value::id(callee) as i64) < (owner.heap.nodes.len() as i64))
+    {
+        let cid = crate::value::id(callee) as i64;
+        if crate::source_vm::node(&*(owner.heap), cid).kind == 2i8
+            && !crate::source_vm::lazy_function(&*(owner.heap), cid)
+        {
+            let p = crate::source_vm::find_own(owner.heap, cid, owner.heap.intrinsic_keys.prototype_name);
+            if p.found
+                && !crate::value::is_accessor(p.value)
+                && !crate::realm::is_pending(p.value)
+                && crate::value::is_object(p.value)
+            {
+                let id = crate::source_vm::node(&*(owner.heap), cid).function as i64;
+                let body = *(&owner.heap.code.functions[id as usize]);
+                if body.strict
+                    && (body.kind == 1i64 || body.kind == 2i64)
+                    && !body.generator
+                    && !body.asynchronous
+                    && body.count >= 4u32
+                    && body.count <= 64u32
+                    && (id >= (owner.heap.code.cold.len() as i64)
+                        || bbp_rt::idx_nobc(&(owner.heap.code.cold)[..], id as usize) == 0u32)
+                    && ((owner.frames.len() as i64) < owner.heap.limits.frames)
+                    && (((body.locals as i64)
+                        .wrapping_add(argc)
+                        .wrapping_add(owner.heap.code.heights[id as usize] as i64))
+                        <= (owner.heap.limits.stack)
+                            .wrapping_sub(owner.locals.len() as i64)
+                            .wrapping_sub(owner.operands.len() as i64))
+                {
+                    let orig_ob = owner.operands.len() as i64;
+                    owner.operands.push(callee);
+                    if argc > 0i64 {
+                        owner.operands.push(crate::value::Value { word: a0 });
+                    }
+                    if argc > 1i64 {
+                        owner.operands.push(crate::value::Value { word: a1 });
+                    }
+                    if argc > 2i64 {
+                        owner.operands.push(crate::value::Value { word: a2 });
+                    }
+                    if argc > 3i64 {
+                        owner.operands.push(crate::value::Value { word: a3 });
+                    }
+                    for j in 4i64..argc {
+                        owner.operands.push(crate::value::Value {
+                            word: method_read_u64(extra_ptr, j.wrapping_sub(4i64)),
+                        });
+                    }
+                    let ok = crate::construct_cache::initialize_fields(owner, callee, p.value, orig_ob, id);
+                    if ok && owner.heap.fault == crate::source_vm::Fault::None {
+                        let res = owner.operands[orig_ob as usize];
+                        owner.operands.truncate_checked(orig_ob as usize);
+                        method_sync_if_dirty(cache, owner);
+                        return res.word;
+                    }
+                    owner.operands.truncate_checked(orig_ob as usize);
+                    if owner.heap.fault != crate::source_vm::Fault::None {
+                        return method_direct_capture_fault(cache, owner);
+                    }
+                }
+            }
+        } else if crate::source_vm::node(&*(owner.heap), cid).kind == 4i8 {
+            let bid = crate::source_vm::node(&*(owner.heap), cid).function as i64;
+            if bid >= 0i64 && bid < 467i64 {
+                let bw = crate::realm::BUILTINS[bid as usize].which;
+                match bw {
+                    crate::realm::Builtin::Map
+                    | crate::realm::Builtin::Set
+                    | crate::realm::Builtin::WeakMap
+                    | crate::realm::Builtin::WeakSet => {
+                        let a0_v = crate::value::Value { word: a0 };
+                        if argc == 0i64 || (argc == 1i64 && (crate::value::is_undefined(a0_v) || crate::value::is_null(a0_v))) {
+                            let p = crate::source_vm::find_own(owner.heap, cid, owner.heap.intrinsic_keys.prototype_name);
+                            if !p.found || (!crate::value::is_accessor(p.value) && !crate::realm::is_pending(p.value)) {
+                                let flavor = crate::collections::constructor_flavor(bw);
+                                let proto = if p.found && crate::value::is_object(p.value) {
+                                    p.value
+                                } else {
+                                    crate::value::object(crate::collections::collection_prototype_row(flavor))
+                                };
+                                let res = crate::collections::new_collection(owner.heap, flavor, proto);
+                                if owner.heap.fault != crate::source_vm::Fault::None {
+                                    return method_direct_capture_fault(cache, owner);
+                                }
+                                method_sync_if_dirty(cache, owner);
+                                return res.word;
+                            }
+                        }
+                    }
+                    crate::realm::Builtin::Array => {
+                        if argc == 0i64 && cid == crate::realm::array_constructor_row() {
+                            let p = crate::source_vm::find_own(owner.heap, cid, owner.heap.intrinsic_keys.prototype_name);
+                            if p.found && p.value == crate::value::object(crate::realm::array_prototype_row()) {
+                                let res = crate::regexp_object::new_array(owner.heap, &[]);
+                                if owner.heap.fault != crate::source_vm::Fault::None {
+                                    return method_direct_capture_fault(cache, owner);
+                                }
+                                method_sync_if_dirty(cache, owner);
+                                return res.word;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    crate::value::js_hole().word
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bbp_method_direct_make_args(
+    ctx: *mut crate::jit_method::MethodCtx,
+    fid_m: i64,
+    flags: u64,
+    fp: u64,
+) -> u64 {
+    let frame_ptr = unsafe { (*ctx).nodes_stk as *mut MethodDirectFrame };
+    let frame = unsafe { &mut *frame_ptr };
+    let cache = unsafe { &mut *frame.cache };
+    let owner = unsafe { &mut *frame.owner };
+    let rest = (flags & 1u64) != 0u64;
+    let skip = (flags >> 1) as i64;
+    let meta = method_read_u64(fp, 5i64);
+    let argc_m = (meta >> 32) as i64;
+    let cal_m = crate::value::Value { word: method_read_u64(fp, 6i64) };
+    let ex_m = method_read_u64(fp, 8i64);
+    let m0 = crate::value::Value { word: method_read_u64(fp, 10i64) };
+    let m1 = crate::value::Value { word: method_read_u64(fp, 11i64) };
+    let m2 = crate::value::Value { word: method_read_u64(fp, 12i64) };
+    let m3 = crate::value::Value { word: method_read_u64(fp, 13i64) };
+    let orig_lb = owner.locals.len() as i64;
+    let orig_ob = owner.operands.len() as i64;
+    let f = *(&owner.heap.code.functions[fid_m as usize]);
+    let fake_lb = orig_lb.wrapping_sub(f.locals as i64);
+    if argc_m > 0i64 {
+        owner.locals.push(m0);
+    }
+    if argc_m > 1i64 {
+        owner.locals.push(m1);
+    }
+    if argc_m > 2i64 {
+        owner.locals.push(m2);
+    }
+    if argc_m > 3i64 {
+        owner.locals.push(m3);
+    }
+    for j in 4i64..argc_m {
+        owner.locals.push(crate::value::Value {
+            word: method_read_u64(ex_m, j.wrapping_sub(4i64)),
+        });
+    }
+    let here = crate::source_vm::Frame {
+        function: fid_m,
+        pc: f.start as i64,
+        local_base: fake_lb,
+        operand_base: orig_ob,
+        callee: cal_m,
+        receiver: crate::value::js_undefined(),
+        argument_count: argc_m,
+        input: crate::value::js_undefined(),
+        output: crate::value::js_undefined(),
+        index: 0i64,
+        native: crate::source_vm::Native::None,
+    };
+    crate::source_vm::arguments(owner, here, &f, rest, skip);
+    owner.locals.truncate_checked(orig_lb as usize);
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        owner.operands.truncate_checked(orig_ob as usize);
+        return method_direct_capture_fault(cache, owner);
+    }
+    let res = owner.operands[orig_ob as usize];
+    owner.operands.truncate_checked(orig_ob as usize);
+    method_sync_if_dirty(cache, owner);
+    res.word
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bbp_method_direct_in(
+    ctx: *mut crate::jit_method::MethodCtx,
+    key_w: u64,
+    obj_w: u64,
+) -> u64 {
+    let frame_ptr = unsafe { (*ctx).nodes_stk as *mut MethodDirectFrame };
+    let frame = unsafe { &mut *frame_ptr };
+    let cache = unsafe { &mut *frame.cache };
+    let owner = unsafe { &mut *frame.owner };
+    let kv = crate::value::Value { word: key_w };
+    let object = crate::value::Value { word: obj_w };
+    if !crate::value::is_object(object) {
+        owner.heap.fault = crate::source_vm::Fault::TypeError;
+        return method_direct_capture_fault(cache, owner);
+    }
+    if crate::source_vm::convertible(&*(owner.heap), kv) {
+        return crate::value::js_hole().word;
+    }
+    if !crate::source_vm::valid(owner.heap, object) || !crate::source_vm::key_valid(owner.heap, kv) {
+        return method_direct_capture_fault(cache, owner);
+    }
+    let k = crate::source_vm::key(owner.heap, kv);
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        return method_direct_capture_fault(cache, owner);
+    }
+    let key = crate::source_vm::intern(owner.heap, k);
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        return method_direct_capture_fault(cache, owner);
+    }
+    let found = crate::source_vm::has_property(owner.heap, object, key);
+    if crate::proxy::proxy_pending(&*(owner.heap), 5i64) {
+        owner.heap.proxy_method = -1i64;
+        return crate::value::js_hole().word;
+    }
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        return method_direct_capture_fault(cache, owner);
+    }
+    method_sync_if_dirty(cache, owner);
+    crate::value::boolean(found).word
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bbp_method_direct_get_iter(
+    ctx: *mut crate::jit_method::MethodCtx,
+    val_w: u64,
+) -> u64 {
+    let frame_ptr = unsafe { (*ctx).nodes_stk as *mut MethodDirectFrame };
+    let frame = unsafe { &mut *frame_ptr };
+    let cache = unsafe { &mut *frame.cache };
+    let owner = unsafe { &mut *frame.owner };
+    let raw = crate::value::Value { word: val_w };
+    if !crate::source_vm::valid(owner.heap, raw) {
+        return method_direct_capture_fault(cache, owner);
+    }
+    let v = crate::source_vm::form_value(owner.heap, raw);
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        return method_direct_capture_fault(cache, owner);
+    }
+    if crate::value::tag(v) <= 1i64 {
+        return crate::value::js_hole().word;
+    }
+    if crate::value::is_object(v) && crate::source_vm::node(&*(owner.heap), crate::value::id(v) as i64).kind == 24i8 {
+        return crate::value::js_hole().word;
+    }
+    if !crate::source_vm::iteration_object(owner, v, b"the iterable") {
+        return method_direct_capture_fault(cache, owner);
+    }
+    let (m, getter) = crate::source_vm::read(owner.heap, v, crate::value::symbol_value(0i64));
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        if owner.heap.fault == crate::source_vm::Fault::UnsupportedOperand {
+            crate::source_vm::primitive_gap(owner, v);
+        }
+        return method_direct_capture_fault(cache, owner);
+    }
+    if crate::value::is_object(getter) || !crate::value::is_object(m) {
+        return crate::value::js_hole().word;
+    }
+    let mid = crate::value::id(m) as i64;
+    if crate::source_vm::node(&*(owner.heap), mid).kind != 4i8 {
+        return crate::value::js_hole().word;
+    }
+    let b = crate::realm::builtin_of(&*(owner.heap), mid);
+    let pure_iter = b == crate::realm::Builtin::ArrayPrototypeValues
+        || b == crate::realm::Builtin::StringPrototypeIterator
+        || b == crate::realm::Builtin::MapPrototypeEntries
+        || b == crate::realm::Builtin::MapPrototypeKeys
+        || b == crate::realm::Builtin::MapPrototypeValues
+        || b == crate::realm::Builtin::SetPrototypeValues
+        || b == crate::realm::Builtin::IteratorPrototypeIterator;
+    if !pure_iter {
+        return crate::value::js_hole().word;
+    }
+    let it = if b == crate::realm::Builtin::IteratorPrototypeIterator {
+        v
+    } else if b == crate::realm::Builtin::StringPrototypeIterator && crate::value::is_string(v) {
+        crate::iterators::string_cursor(owner, b, v)
+    } else {
+        crate::proxy::call_plain(owner, m, v, &[])
+    };
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        return method_direct_capture_fault(cache, owner);
+    }
+    let it = crate::source_vm::form_value(owner.heap, it);
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        return method_direct_capture_fault(cache, owner);
+    }
+    if !crate::value::is_object(it) || !crate::source_vm::iteration_object(owner, it, b"the iterator") {
+        if owner.heap.fault == crate::source_vm::Fault::None {
+            crate::realm::type_error(owner, b"iterator must be an object");
+        }
+        return method_direct_capture_fault(cache, owner);
+    }
+    let k = crate::source_vm::key_named(owner.heap, b"next");
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        return method_direct_capture_fault(cache, owner);
+    }
+    let (next, next_getter) = crate::source_vm::lookup(owner.heap, it, k);
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        return method_direct_capture_fault(cache, owner);
+    }
+    if crate::value::is_object(next_getter) {
+        return crate::value::js_hole().word;
+    }
+    let orig_ob = owner.operands.len();
+    crate::source_vm::get_iterator_done(owner, -1i64, it, next);
+    if owner.heap.fault != crate::source_vm::Fault::None {
+        owner.operands.truncate_checked(orig_ob);
+        return method_direct_capture_fault(cache, owner);
+    }
+    let res = owner.operands[orig_ob];
+    owner.operands.truncate_checked(orig_ob);
+    method_sync_if_dirty(cache, owner);
+    res.word
 }
 
 #[repr(C)]
@@ -1245,6 +1885,14 @@ pub fn method_run_loop(cache: &mut crate::jit::Cache, owner: &mut crate::source_
     cache.method_ctx.ic_hits = bbp_method_direct_builtin as *const () as usize as i64;
     cache.method_ctx.ic_misses = bbp_method_direct_get_elem as *const () as usize as i64;
     cache.method_ctx.inline_allocs = bbp_method_direct_get_named as *const () as usize as i64;
+    cache.method_ctx.direct_binary = bbp_method_direct_binary as *const () as usize as u64;
+    cache.method_ctx.direct_set_named = bbp_method_direct_set_named as *const () as usize as u64;
+    cache.method_ctx.direct_set_elem = bbp_method_direct_set_elem as *const () as usize as u64;
+    cache.method_ctx.direct_define_named = bbp_method_direct_define_named as *const () as usize as u64;
+    cache.method_ctx.direct_construct = bbp_method_direct_construct as *const () as usize as u64;
+    cache.method_ctx.direct_make_args = bbp_method_direct_make_args as *const () as usize as u64;
+    cache.method_ctx.direct_in = bbp_method_direct_in as *const () as usize as u64;
+    cache.method_ctx.direct_get_iter = bbp_method_direct_get_iter as *const () as usize as u64;
     cache.aot_steps_left = left;
     cache.aot_steps_used = 0i64;
     cache.aot_status = 0i64;
@@ -1330,7 +1978,11 @@ pub fn method_sync_fast(c: &mut crate::jit::Cache, job: &mut crate::source_vm::J
     let mut cur_lex_sig: u64 = if !(crate::value::is_object(job.lexicals)) {
         0u64
     } else { ((((crate::value::id(job.lexicals)) as u64)).wrapping_shl((32i64) as u32) | ((crate::source_vm::key_count({ let _a0 = ((crate::value::id(job.lexicals)) as i64); crate::source_vm::node(&*(job.heap), _a0) })) as u64)) };
-    let mut base_w: i64 = crate::gs_std_std::max__i64(crate::gs_std_std::max__i64(job.protected_nodes, job.owned_nodes), job.heap.resolution.completed_end);
+    let mut cell_w: i64 = crate::gs_std_std::max__i64(job.protected_nodes, job.owned_nodes);
+    c.method_ctx.cell_min_writable = if (((job.foreign).len() as i64) == 0i64) {
+        cell_w
+    } else { 9223372036854775807i64 };
+    let mut base_w: i64 = crate::gs_std_std::max__i64(cell_w, job.heap.resolution.completed_end);
     let mut cur_minw: i64 = if (((job.foreign).len() as i64) == 0i64) {
         base_w
     } else { 9223372036854775807i64 };
@@ -1450,7 +2102,11 @@ pub fn method_sync_ctx(cache: &mut crate::jit::Cache, owner: &mut crate::source_
     cache.method_ctx.clean_indices = if crate::source_vm::clean_indices(owner.heap) {
         1u64
     } else { 0u64 };
-    let mut base_w: i64 = crate::gs_std_std::max__i64(crate::gs_std_std::max__i64(owner.protected_nodes, owner.owned_nodes), owner.heap.resolution.completed_end);
+    let mut cell_w: i64 = crate::gs_std_std::max__i64(owner.protected_nodes, owner.owned_nodes);
+    cache.method_ctx.cell_min_writable = if (((owner.foreign).len() as i64) == 0i64) {
+        cell_w
+    } else { 9223372036854775807i64 };
+    let mut base_w: i64 = crate::gs_std_std::max__i64(cell_w, owner.heap.resolution.completed_end);
     cache.method_ctx.min_writable = if (((owner.foreign).len() as i64) == 0i64) {
         base_w
     } else { 9223372036854775807i64 };

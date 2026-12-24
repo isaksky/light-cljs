@@ -121,6 +121,16 @@ pub struct MethodCtx {
     pub bid_array_pop: u64,
     pub bid_str_char_code_at: u64,
     pub bid_array_iter_next: u64,
+    pub direct_binary: u64,
+    pub direct_set_named: u64,
+    pub direct_set_elem: u64,
+    pub direct_define_named: u64,
+    pub direct_construct: u64,
+    pub direct_make_args: u64,
+    pub direct_in: u64,
+    pub direct_get_iter: u64,
+    pub cell_min_writable: i64,
+    pub bid_fn_apply: u64,
 }
 unsafe impl bbp_rt::Pod for MethodCtx {}
 impl Default for MethodCtx {
@@ -211,6 +221,16 @@ impl Default for MethodCtx {
             bid_array_pop: 0u64,
             bid_str_char_code_at: 0u64,
             bid_array_iter_next: 0u64,
+            direct_binary: 0u64,
+            direct_set_named: 0u64,
+            direct_set_elem: 0u64,
+            direct_define_named: 0u64,
+            direct_construct: 0u64,
+            direct_make_args: 0u64,
+            direct_in: 0u64,
+            direct_get_iter: 0u64,
+            cell_min_writable: 0i64,
+            bid_fn_apply: 0u64,
         }
     }
 }
@@ -510,7 +530,7 @@ pub fn layout_ok() -> bool {
     if (((bbp_rt::bytes_of(&([MethodIC { val: 0u64, shape: 0u32, aux: 0u32, aux2: 0u32, reclaim: 0u32, mode: 0u8, kind: 0i8, parent: 0u8, pad0: 0u8, pad1: 0u32, }])[..])).len() as i64) != 32i64) {
         return false;
     }
-    if (((bbp_rt::bytes_of(&([MethodCtx { host_sp: 0u64, jit_sp: 0u64, jit_fp: 0u64, entry_code: 0u64, nodes_base: 0u64, values_base: 0u64, constants_base: 0u64, ic_base: 0u64, fn_table_base: 0u64, fn_table_len: 0i64, hot_base: 0u64, nodes_hdr: 0u64, nodes_stk: 0u64, nodes_bump_limit: 0i64, values_hdr: 0u64, values_stk: 0u64, values_bump_limit: 0i64, constants_len: 0i64, intrinsics_base: 0u64, intrinsics_len: 0i64, reclaims: 0u64, proto_epoch: 0u64, call_method: 0u64, global_id: 0i64, min_writable: 0i64, proto_watch_base: 0u64, proto_watch_bits: 0i64, stack_limit: 0u64, steps_left: 0i64, steps_initial: 0i64, depth: 0i64, max_depth: 0i64, status: 0i64, exc_val: 0u64, yield_op: 0i64, arg0: 0u64, arg1: 0u64, arg2: 0u64, arg3: 0u64, arg4: 0u64, arg5: 0u64, arg6: 0u64, arg7: 0u64, ret_val: 0u64, ret_val2: 0u64, yield_fn: 0u64, stub_get_named: 0u64, stub_set_named: 0u64, stub_get_global: 0u64, stub_get_elem: 0u64, stub_set_elem: 0u64, stub_call: 0u64, stub_call_method: 0u64, stub_alloc_node: 0u64, stub_alloc_clos: 0u64, stub_strict_eq: 0u64, stub_truthy: 0u64, stub_typeof: 0u64, stub_binary_slow: 0u64, str_undefined: 0u64, str_object: 0u64, str_boolean: 0u64, str_number: 0u64, str_string: 0u64, str_symbol: 0u64, str_bigint: 0u64, str_function: 0u64, direct_calls: 0i64, ic_hits: 0i64, ic_misses: 0i64, inline_allocs: 0i64, yield_count: 0i64, properties_base: 0u64, strings_base: 0u64, strings_len: 0i64, narrow_base: 0u64, lexicals_sig: 0u64, clean_indices: 0u64, stub_append: 0u64, stub_array_iter_step: 0u64, bid_array_is_array: 0u64, bid_array_push: 0u64, bid_array_pop: 0u64, bid_str_char_code_at: 0u64, bid_array_iter_next: 0u64, }])[..])).len() as i64) != 680i64) {
+    if (((bbp_rt::bytes_of(&([MethodCtx::default()])[..])).len() as i64) != 760i64) {
         return false;
     }
     if (((bbp_rt::bytes_of(&([crate::compiler_intrinsics::Intrinsic::None])[..])).len() as i64) != 1i64) {
@@ -926,7 +946,23 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         stp_x(out, 0i64, 1i64, 19i64, 280i64);
         stp_x(out, 2i64, 3i64, 19i64, 296i64);
         stp_x(out, 4i64, 5i64, 19i64, 312i64);
+        mov_x(out, 6i64, 5i64);
+        mov_x(out, 5i64, 4i64);
+        mov_x(out, 4i64, 3i64);
+        mov_x(out, 3i64, 2i64);
+        mov_x(out, 2i64, 1i64);
+        mov_x(out, 1i64, 0i64);
+        mov_x(out, 0i64, 19i64);
+        ldr_x(out, 16i64, 19i64, 688i64);
+        blr_x(out, 16i64);
+        ldp_x(out, 20i64, 21i64, 19i64, 32i64);
+        ldp_x(out, 22i64, 23i64, 19i64, 48i64);
+        lsr_x_imm(out, 9i64, 0i64, 32i64);
+        imm32(out, 10i64, 4293918722i64);
+        cmp_w(out, 9i64, 10i64);
+        let mut sn_ok: i64 = emit_b_placeholder(out);
         emit_yield_call(out, 2i64);
+        { let _a_sn = ((out).len() as i64); patch_b_cond(out, sn_ok, 1i64, _a_sn) };
         ldp_post(out, 29i64, 30i64, 31i64, 16i64);
         ret_ins(out);
     }
@@ -1249,7 +1285,21 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         stp_pre(out, 29i64, 30i64, 31i64, -16i64);
         stp_x(out, 0i64, 1i64, 19i64, 280i64);
         stp_x(out, 2i64, 3i64, 19i64, 296i64);
+        mov_x(out, 4i64, 3i64);
+        mov_x(out, 3i64, 2i64);
+        mov_x(out, 2i64, 1i64);
+        mov_x(out, 1i64, 0i64);
+        mov_x(out, 0i64, 19i64);
+        ldr_x(out, 16i64, 19i64, 696i64);
+        blr_x(out, 16i64);
+        ldp_x(out, 20i64, 21i64, 19i64, 32i64);
+        ldp_x(out, 22i64, 23i64, 19i64, 48i64);
+        lsr_x_imm(out, 9i64, 0i64, 32i64);
+        imm32(out, 10i64, 4293918722i64);
+        cmp_w(out, 9i64, 10i64);
+        let mut se_ok: i64 = emit_b_placeholder(out);
         emit_yield_call(out, 5i64);
+        { let _a_se = ((out).len() as i64); patch_b_cond(out, se_ok, 1i64, _a_se) };
         ldp_post(out, 29i64, 30i64, 31i64, 16i64);
         ret_ins(out);
     }
@@ -1444,7 +1494,12 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         imm32(out, 10i64, 4293918722i64);
         cmp_w(out, 9i64, 10i64);
         let mut c_intr_ok: i64 = emit_b_placeholder(out);
-        emit_yield_call(out, 53i64);
+        ldp_x(out, 0i64, 1i64, 19i64, 280i64);
+        ldp_x(out, 2i64, 3i64, 19i64, 296i64);
+        ldp_x(out, 4i64, 5i64, 19i64, 312i64);
+        ldp_x(out, 6i64, 7i64, 19i64, 328i64);
+        ldp_post(out, 29i64, 30i64, 31i64, 16i64);
+        { let _a_cfb = b_uncond((after_intr).wrapping_sub(((out).len() as i64))); w32(out, _a_cfb) };
         { let _a_ci = ((out).len() as i64); patch_b_cond(out, c_intr_ok, 1i64, _a_ci) };
         ldp_post(out, 29i64, 30i64, 31i64, 16i64);
         ret_ins(out);
@@ -1677,7 +1732,12 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         imm32(out, 10i64, 4293918722i64);
         cmp_w(out, 9i64, 10i64);
         let mut m_intr_ok: i64 = emit_b_placeholder(out);
-        emit_yield_call(out, 54i64);
+        ldp_x(out, 0i64, 1i64, 19i64, 280i64);
+        ldp_x(out, 2i64, 3i64, 19i64, 296i64);
+        ldp_x(out, 4i64, 5i64, 19i64, 312i64);
+        ldp_x(out, 6i64, 7i64, 19i64, 328i64);
+        ldp_post(out, 29i64, 30i64, 31i64, 16i64);
+        { let _a_mfb = b_uncond((m_after_intr).wrapping_sub(((out).len() as i64))); w32(out, _a_mfb) };
         { let _a_mi = ((out).len() as i64); patch_b_cond(out, m_intr_ok, 1i64, _a_mi) };
         ldp_post(out, 29i64, 30i64, 31i64, 16i64);
         ret_ins(out);
@@ -1690,11 +1750,140 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         cmp_w_imm(out, 10i64, 4i64);
         { let _pv148 = emit_b_placeholder(out); (slow_ne).push(_pv148) };
         ldr_w(out, 10i64, 9i64, 16i64);
+        let mut bi_ne: bbp_rt::ArenaVec<i64> = bbp_rt::ArenaVec::new();
+        let mut bi_hs: bbp_rt::ArenaVec<i64> = bbp_rt::ArenaVec::new();
+        let mut bi_hi: bbp_rt::ArenaVec<i64> = bbp_rt::ArenaVec::new();
+        let mut bi_eq: bbp_rt::ArenaVec<i64> = bbp_rt::ArenaVec::new();
+        ldr_w(out, 11i64, 19i64, 752i64);
+        cmp_w(out, 10i64, 11i64);
+        let mut not_apply: i64 = emit_b_placeholder(out);
+        lsr_x_imm(out, 11i64, 1i64, 32i64);
+        imm32(out, 12i64, 4293918728i64);
+        cmp_w(out, 11i64, 12i64);
+        { let _p = emit_b_placeholder(out); (bi_ne).push(_p) };
+        mov_w(out, 11i64, 1i64);
+        ldr_x(out, 12i64, 19i64, 88i64);
+        ldr_w(out, 12i64, 12i64, 8i64);
+        cmp_x(out, 11i64, 12i64);
+        { let _p = emit_b_placeholder(out); (bi_hs).push(_p) };
+        emit_node_ptr(out, 11i64, 1i64, 12i64);
+        ldrsb_w(out, 12i64, 11i64, 0i64);
+        cmp_w_imm(out, 12i64, 2i64);
+        { let _p = emit_b_placeholder(out); (bi_ne).push(_p) };
+        cmp_imm(out, 2i64, 2i64);
+        let mut ap_argc_ne2: i64 = emit_b_placeholder(out);
+        lsr_x_imm(out, 11i64, 4i64, 32i64);
+        imm32(out, 12i64, 4293918723i64);
+        cmp_w(out, 11i64, 12i64);
+        let mut ap_empty_a: i64 = emit_b_placeholder(out);
+        imm32(out, 12i64, 4293918724i64);
+        cmp_w(out, 11i64, 12i64);
+        let mut ap_empty_b: i64 = emit_b_placeholder(out);
+        imm32(out, 12i64, 4293918728i64);
+        cmp_w(out, 11i64, 12i64);
+        { let _p = emit_b_placeholder(out); (bi_ne).push(_p) };
+        mov_w(out, 11i64, 4i64);
+        ldr_x(out, 12i64, 19i64, 88i64);
+        ldr_w(out, 12i64, 12i64, 8i64);
+        cmp_x(out, 11i64, 12i64);
+        { let _p = emit_b_placeholder(out); (bi_hs).push(_p) };
+        emit_node_ptr(out, 11i64, 4i64, 12i64);
+        ldrsb_w(out, 12i64, 11i64, 0i64);
+        cmp_w_imm(out, 12i64, 1i64);
+        { let _p = emit_b_placeholder(out); (bi_ne).push(_p) };
+        ldrb(out, 12i64, 11i64, 1i64);
+        movz_w(out, 13i64, 1i64, 0i64);
+        tst_w(out, 12i64, 13i64);
+        { let _p = emit_b_placeholder(out); (bi_ne).push(_p) };
+        ldr_w(out, 12i64, 11i64, 16i64);
+        movz_w(out, 13i64, 16i64, 0i64);
+        tst_w(out, 12i64, 13i64);
+        { let _p = emit_b_placeholder(out); (bi_ne).push(_p) };
+        ldr_w(out, 12i64, 11i64, 20i64);
+        cmp_w_imm(out, 12i64, 4i64);
+        { let _p = emit_b_placeholder(out); (bi_hi).push(_p) };
+        ldr_w(out, 13i64, 11i64, 28i64);
+        cmp_w(out, 12i64, 13i64);
+        { let _p = emit_b_placeholder(out); (bi_hi).push(_p) };
+        ldr_w(out, 13i64, 11i64, 24i64);
+        add_x(out, 11i64, 21i64, 13i64, 3i64);
+        let mut ap_eq0: i64 = emit_b_placeholder(out);
+        ldr_x(out, 13i64, 11i64, 0i64);
+        lsr_x_imm(out, 9i64, 13i64, 32i64);
+        imm32(out, 17i64, 4293918721i64);
+        cmp_w(out, 9i64, 17i64);
+        { let _p = emit_b_placeholder(out); (bi_eq).push(_p) };
+        imm32(out, 17i64, 4293918722i64);
+        cmp_w(out, 9i64, 17i64);
+        { let _p = emit_b_placeholder(out); (bi_eq).push(_p) };
+        cmp_w_imm(out, 12i64, 1i64);
+        let mut ap_done1: i64 = emit_b_placeholder(out);
+        ldr_x(out, 14i64, 11i64, 8i64);
+        lsr_x_imm(out, 9i64, 14i64, 32i64);
+        imm32(out, 17i64, 4293918721i64);
+        cmp_w(out, 9i64, 17i64);
+        { let _p = emit_b_placeholder(out); (bi_eq).push(_p) };
+        imm32(out, 17i64, 4293918722i64);
+        cmp_w(out, 9i64, 17i64);
+        { let _p = emit_b_placeholder(out); (bi_eq).push(_p) };
+        cmp_w_imm(out, 12i64, 2i64);
+        let mut ap_done2: i64 = emit_b_placeholder(out);
+        ldr_x(out, 15i64, 11i64, 16i64);
+        lsr_x_imm(out, 9i64, 15i64, 32i64);
+        imm32(out, 17i64, 4293918721i64);
+        cmp_w(out, 9i64, 17i64);
+        { let _p = emit_b_placeholder(out); (bi_eq).push(_p) };
+        imm32(out, 17i64, 4293918722i64);
+        cmp_w(out, 9i64, 17i64);
+        { let _p = emit_b_placeholder(out); (bi_eq).push(_p) };
+        cmp_w_imm(out, 12i64, 3i64);
+        let mut ap_done3: i64 = emit_b_placeholder(out);
+        ldr_x(out, 16i64, 11i64, 24i64);
+        lsr_x_imm(out, 9i64, 16i64, 32i64);
+        imm32(out, 17i64, 4293918721i64);
+        cmp_w(out, 9i64, 17i64);
+        { let _p = emit_b_placeholder(out); (bi_eq).push(_p) };
+        imm32(out, 17i64, 4293918722i64);
+        cmp_w(out, 9i64, 17i64);
+        { let _p = emit_b_placeholder(out); (bi_eq).push(_p) };
+        let mut ap_go: i64 = ((out).len() as i64);
+        patch_b_cond(out, ap_done1, 0i64, ap_go);
+        patch_b_cond(out, ap_done2, 0i64, ap_go);
+        patch_b_cond(out, ap_done3, 0i64, ap_go);
+        mov_x(out, 0i64, 1i64);
+        mov_x(out, 1i64, 3i64);
+        mov_w(out, 2i64, 12i64);
+        mov_x(out, 3i64, 13i64);
+        mov_x(out, 4i64, 14i64);
+        mov_x(out, 5i64, 15i64);
+        mov_x(out, 6i64, 16i64);
+        movz_x(out, 7i64, 0i64, 0i64);
+        { let _a_ap = b_uncond((method_dispatch).wrapping_sub(((out).len() as i64))); w32(out, _a_ap) };
+        { let _a_ane2 = ((out).len() as i64); patch_b_cond(out, ap_argc_ne2, 1i64, _a_ane2) };
+        cmp_imm(out, 2i64, 1i64);
+        { let _p = emit_b_placeholder(out); (bi_hi).push(_p) };
+        let mut ap_argc_is1: i64 = emit_b_placeholder(out);
+        mov_x(out, 0i64, 1i64);
+        { let _a_au = crate::value::js_undefined().word; imm64(out, 1i64, _a_au) };
+        movz_x(out, 2i64, 0i64, 0i64);
+        movz_x(out, 7i64, 0i64, 0i64);
+        { let _a_ap0 = b_uncond((method_dispatch).wrapping_sub(((out).len() as i64))); w32(out, _a_ap0) };
+        let mut ap_zero_this: i64 = ((out).len() as i64);
+        patch_b_cond(out, ap_argc_is1, 0i64, ap_zero_this);
+        patch_b_cond(out, ap_empty_a, 0i64, ap_zero_this);
+        patch_b_cond(out, ap_empty_b, 0i64, ap_zero_this);
+        patch_cbz_w(out, ap_eq0, 12i64, ap_zero_this);
+        mov_x(out, 0i64, 1i64);
+        mov_x(out, 1i64, 3i64);
+        movz_x(out, 2i64, 0i64, 0i64);
+        movz_x(out, 7i64, 0i64, 0i64);
+        { let _a_ap1 = b_uncond((method_dispatch).wrapping_sub(((out).len() as i64))); w32(out, _a_ap1) };
+        { let _a_na = ((out).len() as i64); patch_b_cond(out, not_apply, 1i64, _a_na) };
         ldr_w(out, 11i64, 19i64, 648i64);
         cmp_w(out, 10i64, 11i64);
         let mut not_push: i64 = emit_b_placeholder(out);
         cmp_imm(out, 2i64, 1i64);
-        { let _pv149 = emit_b_placeholder(out); (slow_ne).push(_pv149) };
+        { let _pv149 = emit_b_placeholder(out); (bi_ne).push(_pv149) };
         lsr_x_imm(out, 11i64, 1i64, 32i64);
         imm32(out, 12i64, 4293918728i64);
         cmp_w(out, 11i64, 12i64);
@@ -1772,7 +1961,7 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         cmp_w(out, 10i64, 11i64);
         let mut not_pop: i64 = emit_b_placeholder(out);
         cmp_imm(out, 2i64, 0i64);
-        { let _pv161 = emit_b_placeholder(out); (slow_ne).push(_pv161) };
+        { let _pv161 = emit_b_placeholder(out); (bi_ne).push(_pv161) };
         lsr_x_imm(out, 11i64, 1i64, 32i64);
         imm32(out, 12i64, 4293918728i64);
         cmp_w(out, 11i64, 12i64);
@@ -1840,22 +2029,22 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         cmp_w(out, 10i64, 11i64);
         let mut m_not_cca: i64 = emit_b_placeholder(out);
         cmp_imm(out, 2i64, 1i64);
-        { let _pv178 = emit_b_placeholder(out); (slow_ne).push(_pv178) };
+        { let _pv178 = emit_b_placeholder(out); (bi_ne).push(_pv178) };
         lsr_x_imm(out, 11i64, 1i64, 32i64);
         imm32(out, 12i64, 4293918727i64);
         cmp_w(out, 11i64, 12i64);
-        { let _pv179 = emit_b_placeholder(out); (slow_ne).push(_pv179) };
+        { let _pv179 = emit_b_placeholder(out); (bi_ne).push(_pv179) };
         cmp_x(out, 3i64, 27i64);
-        { let _pv180 = emit_b_placeholder(out); (slow_hs).push(_pv180) };
+        { let _pv180 = emit_b_placeholder(out); (bi_hs).push(_pv180) };
         fmov_d_x(out, 0i64, 3i64);
         fcvtzs_w_d(out, 13i64, 0i64);
         ucvtf_d_w(out, 1i64, 13i64);
         fcmp_d(out, 0i64, 1i64);
-        { let _pv181 = emit_b_placeholder(out); (slow_ne).push(_pv181) };
+        { let _pv181 = emit_b_placeholder(out); (bi_ne).push(_pv181) };
         mov_w(out, 11i64, 1i64);
         ldr_x(out, 12i64, 19i64, 592i64);
         cmp_x(out, 11i64, 12i64);
-        { let _pv182 = emit_b_placeholder(out); (slow_hs).push(_pv182) };
+        { let _pv182 = emit_b_placeholder(out); (bi_hs).push(_pv182) };
         add_x(out, 11i64, 11i64, 11i64, 1i64);
         ldr_x(out, 12i64, 19i64, 584i64);
         add_x(out, 11i64, 12i64, 11i64, 2i64);
@@ -1863,7 +2052,7 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         let mut cca_wide: i64 = emit_b_placeholder(out);
         ldr_w(out, 12i64, 11i64, 4i64);
         cmp_w(out, 13i64, 12i64);
-        { let _pv183 = emit_b_placeholder(out); (slow_hs).push(_pv183) };
+        { let _pv183 = emit_b_placeholder(out); (bi_hs).push(_pv183) };
         ldr_w(out, 12i64, 11i64, 0i64);
         add_x(out, 12i64, 12i64, 13i64, 0i64);
         ldr_x(out, 11i64, 19i64, 600i64);
@@ -1871,7 +2060,23 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         ucvtf_d_w(out, 0i64, 12i64);
         fmov_x_d(out, 0i64, 0i64);
         ret_ins(out);
-        { let _a_ncca = ((out).len() as i64); patch_b_cond(out, m_not_cca, 1i64, _a_ncca) };
+        let mut m_direct_bi: i64 = ((out).len() as i64);
+        patch_b_cond(out, m_not_cca, 1i64, m_direct_bi);
+        patch_cbnz_w(out, p_not_fresh, 14i64, m_direct_bi);
+        patch_b_cond(out, p_vlim, 8i64, m_direct_bi);
+        patch_cbnz_w(out, cca_wide, 12i64, m_direct_bi);
+        for &p in (bi_ne)[..].iter() {
+            patch_b_cond(out, p, 1i64, m_direct_bi);
+        }
+        for &p in (bi_hs)[..].iter() {
+            patch_b_cond(out, p, 2i64, m_direct_bi);
+        }
+        for &p in (bi_hi)[..].iter() {
+            patch_b_cond(out, p, 8i64, m_direct_bi);
+        }
+        for &p in (bi_eq)[..].iter() {
+            patch_b_cond(out, p, 0i64, m_direct_bi);
+        }
         cmp_imm(out, 2i64, 5i64);
         { let _pv177 = emit_b_placeholder(out); (slow_hs).push(_pv177) };
         stp_pre(out, 29i64, 30i64, 31i64, -16i64);
@@ -1897,10 +2102,7 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         ret_ins(out);
         let mut slow: i64 = ((out).len() as i64);
         patch_b_cond(out, push_ro, 11i64, slow);
-        patch_cbnz_w(out, p_not_fresh, 14i64, slow);
-        patch_b_cond(out, p_vlim, 8i64, slow);
         patch_b_cond(out, pop_ro, 11i64, slow);
-        patch_cbnz_w(out, cca_wide, 12i64, slow);
         patch_b_cond(out, below_warm, 3i64, slow);
         for &p in (slow_ne)[..].iter() {
             patch_b_cond(out, p, 1i64, slow);
@@ -2177,7 +2379,20 @@ pub fn emit_stubs(out: &mut bbp_rt::ArenaVec<u8>) -> StubOffsets {
         stp_pre(out, 29i64, 30i64, 31i64, -16i64);
         stp_x(out, 0i64, 1i64, 19i64, 280i64);
         str_x(out, 2i64, 19i64, 296i64);
+        mov_x(out, 3i64, 2i64);
+        mov_x(out, 2i64, 1i64);
+        mov_x(out, 1i64, 0i64);
+        mov_x(out, 0i64, 19i64);
+        ldr_x(out, 16i64, 19i64, 680i64);
+        blr_x(out, 16i64);
+        ldp_x(out, 20i64, 21i64, 19i64, 32i64);
+        ldp_x(out, 22i64, 23i64, 19i64, 48i64);
+        lsr_x_imm(out, 9i64, 0i64, 32i64);
+        imm32(out, 10i64, 4293918722i64);
+        cmp_w(out, 9i64, 10i64);
+        let mut bs_ok: i64 = emit_b_placeholder(out);
         emit_yield_call(out, 14i64);
+        { let _a_bs = ((out).len() as i64); patch_b_cond(out, bs_ok, 1i64, _a_bs) };
         ldp_post(out, 29i64, 30i64, 31i64, 16i64);
         ret_ins(out);
     }
@@ -4376,7 +4591,23 @@ pub fn compile_function(code: &crate::source_vm::Code, fid: i64, out: &mut bbp_r
                     stp_x(out, 0i64, 1i64, 19i64, 280i64);
                     stp_x(out, 2i64, 3i64, 19i64, 296i64);
                     str_x(out, 4i64, 19i64, 312i64);
-                    emit_helper_yield(out, 20i64, &mut throw_fixups, true);
+                    mov_x(out, 5i64, 4i64);
+                    mov_x(out, 4i64, 3i64);
+                    mov_x(out, 3i64, 2i64);
+                    mov_x(out, 2i64, 1i64);
+                    mov_x(out, 1i64, 0i64);
+                    mov_x(out, 0i64, 19i64);
+                    ldr_x(out, 16i64, 19i64, 704i64);
+                    blr_x(out, 16i64);
+                    ldp_x(out, 20i64, 21i64, 19i64, 32i64);
+                    ldp_x(out, 22i64, 23i64, 19i64, 48i64);
+                    lsr_x_imm(out, 9i64, 0i64, 32i64);
+                    imm32(out, 10i64, 4293918722i64);
+                    cmp_w(out, 9i64, 10i64);
+                    let mut dn_ok: i64 = emit_b_placeholder(out);
+                    emit_yield_call(out, 20i64);
+                    { let _a_dn = ((out).len() as i64); patch_b_cond(out, dn_ok, 1i64, _a_dn) };
+                    emit_status_check(out, &mut throw_fixups);
                     { let _a290 = (d).wrapping_sub(2i64); store_op(out, 0i64, _a290) };
                 }
             },
@@ -4593,7 +4824,19 @@ pub fn compile_function(code: &crate::source_vm::Code, fid: i64, out: &mut bbp_r
                     stp_x(out, 2i64, 3i64, 19i64, 296i64);
                     stp_x(out, 4i64, 5i64, 19i64, 312i64);
                     stp_x(out, 6i64, 7i64, 19i64, 328i64);
-                    emit_helper_yield(out, 31i64, &mut throw_fixups, true);
+                    mov_x(out, 1i64, 0i64);
+                    mov_x(out, 0i64, 19i64);
+                    ldr_x(out, 16i64, 19i64, 712i64);
+                    blr_x(out, 16i64);
+                    ldp_x(out, 20i64, 21i64, 19i64, 32i64);
+                    ldp_x(out, 22i64, 23i64, 19i64, 48i64);
+                    lsr_x_imm(out, 9i64, 0i64, 32i64);
+                    imm32(out, 10i64, 4293918722i64);
+                    cmp_w(out, 9i64, 10i64);
+                    let mut cs_ok: i64 = emit_b_placeholder(out);
+                    emit_yield_call(out, 31i64);
+                    { let _a_cs = ((out).len() as i64); patch_b_cond(out, cs_ok, 1i64, _a_cs) };
+                    emit_status_check(out, &mut throw_fixups);
                     store_op(out, 0i64, base);
                 }
             },
@@ -4617,9 +4860,102 @@ pub fn compile_function(code: &crate::source_vm::Code, fid: i64, out: &mut bbp_r
                         1i64
                     } else { 0i64 }; movz_w(out, 3i64, _a349, 0i64) };
                     { let _a350 = (i).wrapping_add(1i64); emit_safepoint(out, _a350, base) };
+                    let mut sp_ne: bbp_rt::ArenaVec<i64> = bbp_rt::ArenaVec::new();
+                    let mut sp_hs: bbp_rt::ArenaVec<i64> = bbp_rt::ArenaVec::new();
+                    let mut sp_hi: bbp_rt::ArenaVec<i64> = bbp_rt::ArenaVec::new();
+                    let mut sp_eq: bbp_rt::ArenaVec<i64> = bbp_rt::ArenaVec::new();
+                    lsr_x_imm(out, 9i64, 2i64, 32i64);
+                    imm32(out, 10i64, 4293918728i64);
+                    cmp_w(out, 9i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_ne).push(_p) };
+                    mov_w(out, 9i64, 2i64);
+                    ldr_x(out, 10i64, 19i64, 88i64);
+                    ldr_w(out, 10i64, 10i64, 8i64);
+                    cmp_x(out, 9i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_hs).push(_p) };
+                    emit_node_ptr(out, 11i64, 2i64, 10i64);
+                    ldrsb_w(out, 10i64, 11i64, 0i64);
+                    cmp_w_imm(out, 10i64, 1i64);
+                    { let _p = emit_b_placeholder(out); (sp_ne).push(_p) };
+                    ldrb(out, 10i64, 11i64, 1i64);
+                    movz_w(out, 12i64, 1i64, 0i64);
+                    tst_w(out, 10i64, 12i64);
+                    { let _p = emit_b_placeholder(out); (sp_ne).push(_p) };
+                    ldr_w(out, 10i64, 11i64, 16i64);
+                    movz_w(out, 12i64, 16i64, 0i64);
+                    tst_w(out, 10i64, 12i64);
+                    { let _p = emit_b_placeholder(out); (sp_ne).push(_p) };
+                    ldr_w(out, 12i64, 11i64, 20i64);
+                    cmp_w_imm(out, 12i64, 4i64);
+                    { let _p = emit_b_placeholder(out); (sp_hi).push(_p) };
+                    ldr_w(out, 10i64, 11i64, 28i64);
+                    cmp_w(out, 12i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_hi).push(_p) };
+                    ldr_w(out, 10i64, 11i64, 24i64);
+                    add_x(out, 11i64, 21i64, 10i64, 3i64);
+                    let mut sp_len0: i64 = emit_b_placeholder(out);
+                    ldr_x(out, 13i64, 11i64, 0i64);
+                    lsr_x_imm(out, 9i64, 13i64, 32i64);
+                    imm32(out, 10i64, 4293918721i64);
+                    cmp_w(out, 9i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_eq).push(_p) };
+                    imm32(out, 10i64, 4293918722i64);
+                    cmp_w(out, 9i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_eq).push(_p) };
+                    cmp_w_imm(out, 12i64, 1i64);
+                    let mut sp_len1: i64 = emit_b_placeholder(out);
+                    ldr_x(out, 14i64, 11i64, 8i64);
+                    lsr_x_imm(out, 9i64, 14i64, 32i64);
+                    imm32(out, 10i64, 4293918721i64);
+                    cmp_w(out, 9i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_eq).push(_p) };
+                    imm32(out, 10i64, 4293918722i64);
+                    cmp_w(out, 9i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_eq).push(_p) };
+                    cmp_w_imm(out, 12i64, 2i64);
+                    let mut sp_len2: i64 = emit_b_placeholder(out);
+                    ldr_x(out, 15i64, 11i64, 16i64);
+                    lsr_x_imm(out, 9i64, 15i64, 32i64);
+                    imm32(out, 10i64, 4293918721i64);
+                    cmp_w(out, 9i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_eq).push(_p) };
+                    imm32(out, 10i64, 4293918722i64);
+                    cmp_w(out, 9i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_eq).push(_p) };
+                    cmp_w_imm(out, 12i64, 3i64);
+                    let mut sp_len3: i64 = emit_b_placeholder(out);
+                    ldr_x(out, 16i64, 11i64, 24i64);
+                    lsr_x_imm(out, 9i64, 16i64, 32i64);
+                    imm32(out, 10i64, 4293918721i64);
+                    cmp_w(out, 9i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_eq).push(_p) };
+                    imm32(out, 10i64, 4293918722i64);
+                    cmp_w(out, 9i64, 10i64);
+                    { let _p = emit_b_placeholder(out); (sp_eq).push(_p) };
+                    let mut sp_fast: i64 = ((out).len() as i64);
+                    patch_cbz_w(out, sp_len0, 12i64, sp_fast);
+                    patch_b_cond(out, sp_len1, 0i64, sp_fast);
+                    patch_b_cond(out, sp_len2, 0i64, sp_fast);
+                    patch_b_cond(out, sp_len3, 0i64, sp_fast);
+                    mov_w(out, 2i64, 12i64);
+                    mov_x(out, 3i64, 13i64);
+                    mov_x(out, 4i64, 14i64);
+                    mov_x(out, 5i64, 15i64);
+                    mov_x(out, 6i64, 16i64);
+                    movz_x(out, 7i64, 0i64, 0i64);
+                    ldr_x(out, 16i64, 19i64, if cs.method { 416i64 } else { 408i64 });
+                    blr_x(out, 16i64);
+                    let mut sp_done: i64 = emit_b_placeholder(out);
+                    let mut sp_slow: i64 = ((out).len() as i64);
+                    for &p in (sp_ne)[..].iter() { patch_b_cond(out, p, 1i64, sp_slow); }
+                    for &p in (sp_hs)[..].iter() { patch_b_cond(out, p, 2i64, sp_slow); }
+                    for &p in (sp_hi)[..].iter() { patch_b_cond(out, p, 8i64, sp_slow); }
+                    for &p in (sp_eq)[..].iter() { patch_b_cond(out, p, 0i64, sp_slow); }
                     stp_x(out, 0i64, 1i64, 19i64, 280i64);
                     stp_x(out, 2i64, 3i64, 19i64, 296i64);
-                    emit_helper_yield(out, 32i64, &mut throw_fixups, true);
+                    emit_yield_call(out, 32i64);
+                    { let _a_spd = ((out).len() as i64); patch_b(out, sp_done, _a_spd) };
+                    emit_status_check(out, &mut throw_fixups);
                     store_op(out, 0i64, base);
                 }
             },
@@ -4681,7 +5017,20 @@ pub fn compile_function(code: &crate::source_vm::Code, fid: i64, out: &mut bbp_r
                 { let _a375 = (d).wrapping_sub(1i64); load_op(out, 1i64, _a375) };
                 { let _a376 = (i).wrapping_add(1i64); let _a377 = (d).wrapping_sub(2i64); emit_safepoint(out, _a376, _a377) };
                 stp_x(out, 0i64, 1i64, 19i64, 280i64);
-                emit_helper_yield(out, 26i64, &mut throw_fixups, true);
+                mov_x(out, 2i64, 1i64);
+                mov_x(out, 1i64, 0i64);
+                mov_x(out, 0i64, 19i64);
+                ldr_x(out, 16i64, 19i64, 728i64);
+                blr_x(out, 16i64);
+                ldp_x(out, 20i64, 21i64, 19i64, 32i64);
+                ldp_x(out, 22i64, 23i64, 19i64, 48i64);
+                lsr_x_imm(out, 9i64, 0i64, 32i64);
+                imm32(out, 10i64, 4293918722i64);
+                cmp_w(out, 9i64, 10i64);
+                let mut in_ok: i64 = emit_b_placeholder(out);
+                emit_yield_call(out, 26i64);
+                { let _a_in = ((out).len() as i64); patch_b_cond(out, in_ok, 1i64, _a_in) };
+                emit_status_check(out, &mut throw_fixups);
                 { let _a378 = (d).wrapping_sub(2i64); store_op(out, 0i64, _a378) };
             },
             crate::source_vm::Ins::Instanceof => {
@@ -4740,10 +5089,15 @@ pub fn compile_function(code: &crate::source_vm::Code, fid: i64, out: &mut bbp_r
             },
             crate::source_vm::Ins::Arguments | crate::source_vm::Ins::ArgumentsStore { .. } => {
                 { let _a396 = (i).wrapping_add(1i64); emit_safepoint(out, _a396, d) };
-                imm32(out, 9i64, fid);
-                movz_x(out, 10i64, 0i64, 0i64);
-                stp_x(out, 9i64, 10i64, 19i64, 280i64);
-                emit_helper_yield(out, 33i64, &mut throw_fixups, true);
+                mov_x(out, 0i64, 19i64);
+                imm32(out, 1i64, fid);
+                movz_x(out, 2i64, 0i64, 0i64);
+                mov_x(out, 3i64, 29i64);
+                ldr_x(out, 16i64, 19i64, 720i64);
+                blr_x(out, 16i64);
+                ldp_x(out, 20i64, 21i64, 19i64, 32i64);
+                ldp_x(out, 22i64, 23i64, 19i64, 48i64);
+                emit_status_check(out, &mut throw_fixups);
                 store_op(out, 0i64, d);
             },
             crate::source_vm::Ins::Rest { skip: rs__skip, forward: rs__forward, } => {
@@ -4751,10 +5105,15 @@ pub fn compile_function(code: &crate::source_vm::Code, fid: i64, out: &mut bbp_r
                 let rs = _Payload { skip: rs__skip, forward: rs__forward, };
                 {
                     { let _a397 = (i).wrapping_add(1i64); emit_safepoint(out, _a397, d) };
-                    imm32(out, 9i64, fid);
-                    { let _a398 = (1u64 | (((rs.skip) as u64)).wrapping_shl((1i64) as u32)); imm64(out, 10i64, _a398) };
-                    stp_x(out, 9i64, 10i64, 19i64, 280i64);
-                    emit_helper_yield(out, 33i64, &mut throw_fixups, true);
+                    mov_x(out, 0i64, 19i64);
+                    imm32(out, 1i64, fid);
+                    { let _a398 = (1u64 | (((rs.skip) as u64)).wrapping_shl((1i64) as u32)); imm64(out, 2i64, _a398) };
+                    mov_x(out, 3i64, 29i64);
+                    ldr_x(out, 16i64, 19i64, 720i64);
+                    blr_x(out, 16i64);
+                    ldp_x(out, 20i64, 21i64, 19i64, 32i64);
+                    ldp_x(out, 22i64, 23i64, 19i64, 48i64);
+                    emit_status_check(out, &mut throw_fixups);
                     store_op(out, 0i64, d);
                 }
             },
@@ -4776,7 +5135,19 @@ pub fn compile_function(code: &crate::source_vm::Code, fid: i64, out: &mut bbp_r
                 { let _a402 = (d).wrapping_sub(1i64); load_op(out, 0i64, _a402) };
                 { let _a403 = (i).wrapping_add(1i64); let _a404 = (d).wrapping_sub(1i64); emit_safepoint(out, _a403, _a404) };
                 str_x(out, 0i64, 19i64, 280i64);
-                emit_helper_yield(out, 36i64, &mut throw_fixups, true);
+                mov_x(out, 1i64, 0i64);
+                mov_x(out, 0i64, 19i64);
+                ldr_x(out, 16i64, 19i64, 736i64);
+                blr_x(out, 16i64);
+                ldp_x(out, 20i64, 21i64, 19i64, 32i64);
+                ldp_x(out, 22i64, 23i64, 19i64, 48i64);
+                lsr_x_imm(out, 9i64, 0i64, 32i64);
+                imm32(out, 10i64, 4293918722i64);
+                cmp_w(out, 9i64, 10i64);
+                let mut gi_ok: i64 = emit_b_placeholder(out);
+                emit_yield_call(out, 36i64);
+                { let _a_gi = ((out).len() as i64); patch_b_cond(out, gi_ok, 1i64, _a_gi) };
+                emit_status_check(out, &mut throw_fixups);
                 { let _a405 = (d).wrapping_sub(1i64); store_op(out, 0i64, _a405) };
             },
             crate::source_vm::Ins::RequireObject => {
@@ -4807,9 +5178,31 @@ pub fn compile_function(code: &crate::source_vm::Code, fid: i64, out: &mut bbp_r
             },
             crate::source_vm::Ins::CheckSpread => {
                 { let _a415 = (d).wrapping_sub(1i64); load_op(out, 0i64, _a415) };
+                lsr_x_imm(out, 9i64, 0i64, 32i64);
+                imm32(out, 10i64, 4293918728i64);
+                cmp_w(out, 9i64, 10i64);
+                let mut cs_slow1: i64 = emit_b_placeholder(out);
+                mov_w(out, 9i64, 0i64);
+                ldr_x(out, 10i64, 19i64, 88i64);
+                ldr_w(out, 10i64, 10i64, 8i64);
+                cmp_x(out, 9i64, 10i64);
+                let mut cs_slow2: i64 = emit_b_placeholder(out);
+                emit_node_ptr(out, 9i64, 0i64, 10i64);
+                ldrsb_w(out, 10i64, 9i64, 0i64);
+                cmp_w_imm(out, 10i64, 1i64);
+                let mut cs_slow3: i64 = emit_b_placeholder(out);
+                ldr_w(out, 10i64, 9i64, 20i64);
+                imm32(out, 11i64, 65535i64);
+                cmp_w(out, 10i64, 11i64);
+                let mut cs_ok: i64 = emit_b_placeholder(out);
+                let mut cs_slow: i64 = ((out).len() as i64);
+                patch_b_cond(out, cs_slow1, 1i64, cs_slow);
+                patch_b_cond(out, cs_slow2, 2i64, cs_slow);
+                patch_b_cond(out, cs_slow3, 1i64, cs_slow);
                 { let _a416 = (i).wrapping_add(1i64); let _a417 = (d).wrapping_sub(1i64); emit_safepoint(out, _a416, _a417) };
                 str_x(out, 0i64, 19i64, 280i64);
                 emit_helper_yield(out, 39i64, &mut throw_fixups, true);
+                { let _a_csok = ((out).len() as i64); patch_b_cond(out, cs_ok, 9i64, _a_csok) };
             },
             crate::source_vm::Ins::ForInStart => {
                 { let _a418 = (d).wrapping_sub(1i64); load_op(out, 0i64, _a418) };
@@ -5269,7 +5662,7 @@ pub fn eligible(code: &crate::source_vm::Code, fid: i64) -> bool {
         return false;
     }
     let f: crate::source_vm::Function = *(&code.functions[(fid) as usize]);
-    if (((((((f.generator || f.asynchronous) || f.eval) || (f.kind >= 2i64)) || (f.count == 0u32)) || (f.count > 4096u32)) || (f.locals > 128u32)) || (bbp_rt::idx_nobc(&(code.heights)[..], (fid) as usize) > 56u32)) {
+    if (((((((f.generator || f.asynchronous) || f.eval) || (f.kind >= 2i64)) || (f.count == 0u32)) || (f.count > 8192u32)) || (f.locals > 256u32)) || (bbp_rt::idx_nobc(&(code.heights)[..], (fid) as usize) > 96u32)) {
         return false;
     }
     let mut start: i64 = ((f.start) as i64);
@@ -5398,10 +5791,15 @@ pub fn emit_materialize_args_if_hole(out: &mut bbp_rt::ArenaVec<u8>, b: &FnBuild
     cmp_x(out, 0i64, 14i64);
     let mut ok: i64 = emit_b_placeholder(out);
     emit_safepoint(out, rel_pc, live_ops);
-    { let _a1 = b.fid; imm32(out, 9i64, _a1) };
-    movz_x(out, 10i64, 0i64, 0i64);
-    stp_x(out, 9i64, 10i64, 19i64, 280i64);
-    emit_helper_yield(out, 33i64, throw_fixups, true);
+    mov_x(out, 0i64, 19i64);
+    { let _a1 = b.fid; imm32(out, 1i64, _a1) };
+    movz_x(out, 2i64, 0i64, 0i64);
+    mov_x(out, 3i64, 29i64);
+    ldr_x(out, 16i64, 19i64, 720i64);
+    blr_x(out, 16i64);
+    ldp_x(out, 20i64, 21i64, 19i64, 32i64);
+    ldp_x(out, 22i64, 23i64, 19i64, 48i64);
+    emit_status_check(out, throw_fixups);
     store_loc(out, 0i64, slot);
     { let _a2 = ((out).len() as i64); patch_b_cond(out, ok, 1i64, _a2) };
 }
@@ -5652,7 +6050,7 @@ pub fn emit_init_cell(out: &mut bbp_rt::ArenaVec<u8>, rel_pc: i64, live_ops: i64
     cmp_w(out, 9i64, 10i64);
     let mut s1: i64 = emit_b_placeholder(out);
     mov_w(out, 9i64, 0i64);
-    ldr_x(out, 10i64, 19i64, 192i64);
+    ldr_x(out, 10i64, 19i64, 744i64);
     cmp_x(out, 9i64, 10i64);
     let mut s2: i64 = emit_b_placeholder(out);
     ldr_x(out, 10i64, 19i64, 88i64);
@@ -5694,7 +6092,7 @@ pub fn emit_write_cell(out: &mut bbp_rt::ArenaVec<u8>, rel_pc: i64, live_ops: i6
     cmp_w(out, 9i64, 10i64);
     let mut s1: i64 = emit_b_placeholder(out);
     mov_w(out, 9i64, 0i64);
-    ldr_x(out, 10i64, 19i64, 192i64);
+    ldr_x(out, 10i64, 19i64, 744i64);
     cmp_x(out, 9i64, 10i64);
     let mut s2: i64 = emit_b_placeholder(out);
     ldr_x(out, 10i64, 19i64, 88i64);

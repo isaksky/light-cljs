@@ -258,6 +258,10 @@ fn default_heap() -> Heap {
         dict_buckets: ArenaVec::new(),
         proto_watch: ArenaVec::new(),
         proto_sites: ArenaVec::new(),
+        runtime_kind_cache: ArenaVec::new(),
+        direct_export_enabled: false,
+        direct_export_valid: false,
+        direct_export_plan: crate::descriptor_export::ExportPlan::default(),
         method_sites: ArenaVec::new(),
         lexical_misses: ArenaVec::new(),
         root_sites: ArenaVec::new(),
@@ -1025,7 +1029,12 @@ impl DirectSession {
                 let job = sj.into_job(&mut self.heap);
                 self.core.run_job_ticks(job, max_ticks)
             }
-            SessionState::ExportContinuation => self.start_and_run(&[], true, max_ticks),
+            SessionState::ExportContinuation => {
+                self.heap.direct_export_enabled = true;
+                self.heap.direct_export_valid = false;
+                self.heap.direct_export_plan.items.clear();
+                self.start_and_run(&[], true, max_ticks)
+            },
             SessionState::Closed => DirectReplyMeta {
                 tag: TAG_EXITED,
                 used: 0,
