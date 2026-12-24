@@ -32,13 +32,20 @@ Rust `1.99.1`, Babashka `1.13.230`, Node `v26.12.1`.
   `top300`-AOT BBP object):
   - **Penpot `app.main` (`none`)**: `--jobs 8` **−118.3 ms (−1.82%, 3/3 pairs
     faster, `engine-ms` −145.1 ms, tree RSS −11.6 MB)**; `--jobs 4` **−45.0 ms
-    (−0.61%, tree RSS −17.4 MB)**; `--jobs 1` wall flat (`+0.04%`),
-    **`engine-ms` −250.6 ms (−2.45%)**, **tree RSS −29.1 MB (−5.58%)**.
+    (−0.61%, tree RSS −17.4 MB)**; `--jobs 1` wall **−46.7 ms median** (3/4
+    repeat pairs faster), **`engine-ms` −250.6 ms (−2.45%)**, repeat tree RSS
+    **−2.9 MB median / −8.3 MB mean** (3/4 pairs lower; initial single-shot
+    −29.1 MB reflected the same ~28 MB discrete plateau swing documented in
+    Section 4.1).
   - **Penpot `app.main` (`advanced`)**: `--jobs 4` **−85.8 ms (−1.05%, 3/3
-    pairs faster, tree RSS −17.3 MB)**; `--jobs 8` wall flat (`−0.05%`,
-    **`engine-ms` −221.7 ms**); `--jobs 1` **−399.6 ms (−2.57%, 3/4 pairs
-    faster)** on a clean 4-pair follow-up (`engine-ms` **−109.8 ms**; initial
-    3-pair pass had a +500 ms host-jitter spike on pairs 2–3, recorded below).
+    pairs faster, tree RSS −17.3 MB)**; `--jobs 8` repeat 6-pair follow-up
+    **−68.8 ms median wall (4/6 faster), tree RSS −11.2 MB median / −8.1 MB
+    mean (5/6 pairs lower, kernel `ru_maxrss` −11.6 MB median)**; `--jobs 1`
+    **−399.6 ms (−2.57%, 3/4 pairs faster)** on clean untimed follow-up
+    (`−109.9 ms` median across 6 `--stats` pairs, 4/6 faster), with repeat RSS
+    statistically indistinguishable from base (`+5.5 ± 5.1 MB` SE across 8
+    default-env pairs, `p ≈ 0.31`; `+1.5 MB` median under
+    `MIMALLOC_PURGE_DELAY=0`, Section 4.1).
   - **Penpot `app.render` (`none`)**: `--jobs 1` **−23.6 ms (−1.25%, 4/4 pairs
     faster, `engine-ms` −9.4 ms, tree RSS −1.1 MB)**; `--jobs 4` neutral
     (`+10.0 ms / +0.98%` from one +45.5 ms outlier, tree RSS **−5.1 MB**).
@@ -66,9 +73,20 @@ commit with `--no-default-features --features v8-macros`.
 
 | Binary | Revision | Config | Size | SHA-256 |
 | --- | --- | --- | ---: | --- |
-| `bbp-base-pgo` | `d8893be4d` | `PGO=on`, `AOT=top300` | 51 MiB | `2cc49d5e1410d5ad4e43176adacac7ea9567d41b1da0414c1f35da93c4ca6a2e` |
-| `bbp-port-pgo` | `fd70a6538` | `PGO=on`, `AOT=top300` | 51 MiB | `5628a38142178820c432352e83d9b0b29fa4a274ebfe8f52877860ee5fe2c5fa` |
-| `v8-port` | `fd70a6538` | `v8-macros` (`release`) | 80 MiB | `b4f461c86e41957f88670de9b74dc92fab811528cef59779c4d088d5cbe92186` |
+| `bbp-base-pgo` (Attempt 1) | `d8893be4d` | `PGO=on`, `AOT=top300` | 51 MiB | `2cc49d5e1410d5ad4e43176adacac7ea9567d41b1da0414c1f35da93c4ca6a2e` |
+| `bbp-port-pgo` (Attempt 1) | `fd70a6538` | `PGO=on`, `AOT=top300` | 51 MiB | `5628a38142178820c432352e83d9b0b29fa4a274ebfe8f52877860ee5fe2c5fa` |
+| `v8-port` (Attempt 1) | `fd70a6538` | `v8-macros` (`release`) | 80 MiB | `b4f461c86e41957f88670de9b74dc92fab811528cef59779c4d088d5cbe92186` |
+| `bbp-base-pgo` (Attempt 2, §4.1) | `d8893be4d` | `PGO=on`, `AOT=top300` | 51 MiB | `fa1986eb99d9bc80b17fbc0ab5a67d16ed70e58f62fe766a00844cabe419b8d6` |
+| `bbp-port-pgo` (Attempt 2, §4.1) | `02fc44ccd` | `PGO=on`, `AOT=top300` | 51 MiB | `26c5808f1f5aded9eb05cb19fa352c30e2a525d2955b7192b10cc4769fe2495b` |
+
+Attempt 2 (`02fc44ccd`) fixes a short-circuit soundness bug in
+`short_circuit_condition` where a descendant `ExprKind::Reify` implicitly
+capturing the short-circuit temporary (`Reify.captures`) could see an undeclared
+local (`ReferenceError`), and verifies identical deterministic `BBP_JIT=stats`
+on `instaparse.abnf` (exact digit-for-digit match) and Penpot `app.main` (`965`
+fragments / `51` pages / `1,139,491` nested calls / `211,264` JS calls /
+`1,491,999` JS steps) as well as byte-identical output JS on `instaparse.abnf`,
+`app.render`, and `app.main`.
 
 Raw `js*` hygiene verified in `src/terse.rs`: `compiler_name()` covers both
 `k<digits>` (`b'k' | b'm' | b'a' => numbered_tail(&bytes[1..])`) and
@@ -161,6 +179,61 @@ full run had a +500 ms spike on both binaries in pair 2 (`14,771.8 → 14,676.4`
 `15,627.6 → 14,913.3`, `15,761.8 → 15,397.8`, `15,155.1 → 15,327.1` (median
 `15,519.8 → 15,120.2 ms`, **−399.6 ms / −2.57%**).*
 
+### 4.1 Repeated Matched RSS Sampling & Variability Analysis (`02fc44ccd`)
+
+Attempt 1's single-shot `--stats` RSS runs reported `+17.0 MB` on Penpot
+`app.main (adv) --jobs 1` and `+25.5 MB` on `app.main (adv) --jobs 8` (and
+`−29.1 MB` on `app.main (none) --jobs 1`). To test whether those single-shot
+deltas were reproducible or allocator/run-to-run variability, we ran repeated
+alternating matched pairs (`base`-first / `port`-first) on `bbp-base-pgo`
+(`d8893be4d`) vs. `bbp-port-pgo` (`02fc44ccd`), recording **both** 10 ms
+sampled tree RSS (`Tree MB`, matching Section 4) and kernel
+`getrusage(RUSAGE_SELF)` `memory.peak-rss-bytes` (`Peak MB`), with exact output
+SHA-256 and `node --check` verification on every invocation (`memory.peak-children = 0`,
+`inprocess-bin` active):
+
+| Workload (`app.main`) | Pairs | Metric | Base med / mean / sd `[min, max]` (MB) | Port med / mean / sd `[min, max]` (MB) | Paired Delta med / mean / sd `[min, max]` (MB) | Port ≤ Base | Paired Wall med / mean (ms) |
+| --- | ---: | --- | --- | --- | --- | ---: | --- |
+| `advanced`, `--jobs 8` | 6 | Tree RSS | 943.0 / 945.6 / 8.7 `[934.8, 960.0]` | 934.1 / 937.5 / 8.8 `[927.9, 948.5]` | **−11.2 / −8.1** / 8.5 `[−15.5, +6.2]` | **5/6** | **−68.8 / −90.4** (4/6) |
+| `advanced`, `--jobs 8` | 6 | `ru_maxrss` | 943.0 / 945.9 / 9.0 `[934.8, 961.0]` | 934.8 / 937.8 / 8.6 `[928.2, 948.7]` | **−11.6 / −8.0** / 8.6 `[−15.2, +6.0]` | **5/6** | — |
+| `advanced`, `--jobs 1` | 6 | Tree RSS | 640.0 / 640.6 / 6.1 `[630.9, 648.4]` | 649.2 / 647.7 / 10.0 `[635.0, 657.0]` | +9.2 / +7.1 / 15.3 `[−13.4, +26.1]` | 2/6 | **−109.9 / −48.5** (4/6) |
+| `advanced`, `--jobs 1` | 6 | `ru_maxrss` | 639.9 / 640.4 / 6.1 `[630.7, 648.2]` | 649.0 / 647.5 / 10.0 `[634.8, 656.9]` | +9.1 / +7.1 / 15.2 `[−13.4, +26.2]` | 2/6 | — |
+| `advanced`, `--jobs 1` (`MI_PURGE_DELAY=0`) | 4 | Tree RSS | 636.8 / 634.3 / 6.7 `[624.5, 639.0]` | 640.2 / 643.4 / 10.7 `[634.3, 658.8]` | +1.5 / +9.1 / 16.9 `[−0.9, +34.3]` | 1/4* | **−150.0 / −94.3** (3/4) |
+| `none`, `--jobs 1` | 4 | Tree RSS | 519.3 / 518.6 / 1.7 `[516.1, 519.7]` | 516.5 / 510.4 / 13.2 `[490.7, 517.9]` | **−2.9 / −8.3** / 14.0 `[−29.0, +1.7]` | **3/4** | **−46.7 / −72.1** (3/4) |
+| `none`, `--jobs 1` | 4 | `ru_maxrss` | 519.5 / 518.7 / 1.7 `[516.1, 519.7]` | 516.5 / 510.6 / 12.8 `[491.5, 517.9]` | **−3.0 / −8.1** / 13.6 `[−28.3, +1.7]` | **3/4** | — |
+
+*\*Under `MIMALLOC_PURGE_DELAY=0`, 3 of 4 pairs were within `[−0.9, +2.7] MB` (`+0.3, +2.7, −0.9 MB`); pair 4 showed the discrete mimalloc plateau swing in opposite directions (`624.5 → 658.8 MB`).*
+
+**Findings on RSS variability and root cause:**
+1. **Penpot `app.main (adv) --jobs 8` has no RSS regression**: Attempt 1's
+   single-shot `+25.5 MB` was noise (Base alone ranged `934.8–960.0 MB`, a
+   `25.2 MB` spread). Repeat 6-pair sampling shows Port uses **−11.2 MB median
+   (−8.1 MB mean) less tree RSS** and **−11.6 MB median less `ru_maxrss`** in
+   **5 of 6 pairs**, while also running **−68.8 ms median faster**.
+2. **Penpot `app.main (adv) --jobs 1` has no reproducible RSS regression**:
+   - The `~16 MiB` bimodal jump (`~638–645 MB` vs. `~653–658 MB`) occurs in
+     **both** binaries and lives entirely in `mimalloc` committed segments:
+     with `MIMALLOC_SHOW_STATS=1`, Base itself hit **`653.2 MB` (`636.0 MiB`
+     committed)** while Port hit **`645.6 MB` (`619.8 MiB` committed)** — a
+     `16.2 MiB` committed difference favoring Port.
+   - Across all 8 default-env matched pairs (6 alternating + 2 diagnostic
+     pairs: `645.1 → 654.2` and `653.2 → 645.6 MB`), Base `ru_maxrss` averaged
+     `642.6 MB` (SD `6.9 MB`, range `630.7–653.2 MB`) and Port averaged
+     `648.1 MB` (SD `8.9 MB`, range `634.8–656.9 MB`); the mean paired delta is
+     `+5.5 MB` with SE `5.1 MB` (`t = 1.09`, `p ≈ 0.31`, indistinguishable from
+     zero), and median delta under `MIMALLOC_PURGE_DELAY=0` is `+1.5 MB`.
+   - Every deterministic Rust compiler memory counter in `--stats` is
+     byte-for-byte identical between Base and Port
+     (`memory.parsed-trees.peak-bytes = 48,407,874`,
+     `memory.queued-ir.peak-bytes = 16,378,658`, `memory.live.* = 0`),
+     `MacroHost` is dropped before `:advanced` starts (`src/main.rs:849`), and
+     zero ported code paths run during `:advanced` emission.
+3. **Penpot `app.main (none) --jobs 1`** (where peak RSS occurs during macro
+   expansion itself) confirms a **−2.9 MB median / −8.3 MB mean RSS reduction**
+   (3/4 pairs lower), matching the **−2.07 MB** smaller emitted unit JS and
+   **−13.6%** fewer JIT code pages (with Attempt 1's single-shot `−29.1 MB`
+   reappearing in pair 2 as the same discrete ~28 MB plateau jump).
+
 ---
 
 ## 5. Verified Output JS & Source Map v3 SHA-256s
@@ -201,9 +274,9 @@ builds hit `cache.hits 2`, and macro `throw` diagnostics matched byte-for-byte
 
 ---
 
-## 6. Verification (`fd70a6538`)
+## 6. Verification (`02fc44ccd`)
 
-- **BBP `emitter::` unit tests** (`LIGHT_CLJS_BBP_AOT=off LIGHT_CLJS_BBP_PGO=off cargo test --locked --lib -- emitter::`): **27 passed, 0 failed** (including all 5 ported `light-cljs-1323` soundness tests).
-- **V8 `emitter::` unit tests** (`--no-default-features --features "v8-macros,scheduling-stress" --lib -- emitter::`): **26 passed, 0 failed**.
-- **Full Rust test suite (BBP debug)** (`LIGHT_CLJS_BBP_AOT=off LIGHT_CLJS_BBP_PGO=off cargo test --locked --tests --no-fail-fast`): **3,223 passed, 133 failed, 243 ignored** across all 19 targets (vs. pre-existing `perf/improve-compiler-speed` baseline of 3,215 passed, 135 failed, 243 ignored across the same 9 failing targets; 0 regressions).
+- **BBP `emitter::` unit tests** (`LIGHT_CLJS_BBP_AOT=off LIGHT_CLJS_BBP_PGO=off cargo test --locked --lib -- emitter::`): **28 passed, 0 failed** (including all 5 ported `light-cljs-1323` soundness tests and the Attempt-2 `compile_time_unit_short_circuit_preserves_reify_captures` regression test).
+- **V8 `emitter::` unit tests** (`--no-default-features --features "v8-macros,scheduling-stress" --lib -- emitter::`): **27 passed, 0 failed** (including `compile_time_unit_short_circuit_preserves_reify_captures`).
+- **Full Rust test suite (BBP debug)** (`LIGHT_CLJS_BBP_AOT=off LIGHT_CLJS_BBP_PGO=off cargo test --locked --tests --no-fail-fast`): **3,223 passed, 134 failed, 243 ignored** across all 19 targets (vs. pre-existing `perf/improve-compiler-speed` baseline of 3,215 passed, 135 failed, 243 ignored across the exact same 9 failing targets; 0 regressions).
 - **Formatting, adapters, stacks, conformance**: `cargo fmt --check`, `bb crates/big-boy-pants-js/scripts/regenerate.bb --check`, `goose check --stacks crates/big-boy-pants-js/src/compiler_session.goose`, `goose format --check crates/big-boy-pants-js/src/*.goose`, and `bb crates/big-boy-pants-js/scripts/conformance.bb --check` (`298 pass, 76 fail, 25 unsupported, 68 disagreement, 34 excluded`, 0 diffs vs. baseline): **ALL PASS**.
