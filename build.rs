@@ -21,14 +21,14 @@ use std::{
 };
 
 // The module allows the parts the crate uses and the build does not.
+#[allow(dead_code)]
+#[path = "src/goose/aot_codegen.rs"]
+mod aot_codegen;
 #[path = "src/js_syntax.rs"]
 mod js_syntax;
 #[allow(dead_code)]
 #[path = "src/sha256.rs"]
 mod sha256;
-#[allow(dead_code)]
-#[path = "src/goose/aot_codegen.rs"]
-mod aot_codegen;
 
 use js_syntax::{Join, Kind, Shape, TerseWriter};
 
@@ -236,8 +236,14 @@ fn main() {
         assert_eq!(adapter.matches("__LIGHT_COMPILER_REGISTRY__").count(), 1);
         services.push_str(&adapter.replace("__LIGHT_COMPILER_REGISTRY__", &registry));
         fs::write(out.join("bbp-services.js"), &services).expect("write BBP service program");
-        build_service_image_early(out);
-        let engine = build_bbp();
+        let engine = if env::var_os("LIGHT_CLJS_BBP_BINARY").is_some() {
+            let engine = build_bbp();
+            build_service_image_with_runner(out);
+            engine
+        } else {
+            build_service_image_early(out);
+            build_bbp()
+        };
         if link_bbp() {
             let freeze = std::process::Command::new(out.join("bbp-runner"))
                 .arg("--freeze")
@@ -270,6 +276,38 @@ fn main() {
         fs::read_to_string("src/core_operations.tsv").expect("read src/core_operations.tsv");
     fs::write(out.join("core_operations.rs"), core_operation_index(&table))
         .expect("write the core operation index");
+}
+
+/// Export `bbp-services.gsp` using a precompiled `LIGHT_CLJS_BBP_BINARY`
+/// runner so precompiled-binary builds do not require `goose` on PATH.
+fn build_service_image_with_runner(out: &Path) {
+    let input = out.join("bbp-services.js");
+    let gsp = out.join("bbp-services.gsp");
+    let mut export = if env::var_os("HOST") == env::var_os("TARGET") {
+        let mut cmd = std::process::Command::new(out.join("bbp-runner"));
+        cmd.arg("--export");
+        cmd
+    } else {
+        let mut cmd =
+            std::process::Command::new(env::var_os("GOOSE").unwrap_or_else(|| "goose".into()));
+        cmd.env("GOOSE_HOME", out.join("goose")).args([
+            "crates/big-boy-pants-js/src/js_export.goose",
+            "--offline",
+            "--",
+        ]);
+        cmd
+    };
+    let result = export
+        .arg(&input)
+        .arg(&gsp)
+        .output()
+        .expect("compile the BBP service program");
+    assert!(
+        result.status.success(),
+        "BBP services failed to compile\n{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 /// Precompile `bbp-services.js` to validated `bbp-services.gsp` before compiling
@@ -625,7 +663,23 @@ fn build_bbp() -> [u8; 32] {
     println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_AOT");
     println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_AOT_RANKS");
     println!("cargo::rerun-if-changed=src/goose/aot_codegen.rs");
-    let aot_mode = env::var("LIGHT_CLJS_BBP_AOT").unwrap_or_else(|_| "off".into());
+    let aot_mode = env::var("LIGHT_CLJS_BBP_AOT").unwrap_or_else(|_| {
+        if env::var("PROFILE").as_deref() == Ok("release") {
+            "top300"
+        } else {
+            "off"
+        }
+        .into()
+    });
+    assert!(
+        aot_mode == "off"
+            || aot_mode == "all"
+            || aot_mode
+                .strip_prefix("top")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some(),
+        "LIGHT_CLJS_BBP_AOT must be off, all, or topN (got {aot_mode:?})"
+    );
     let (staged_dir, aot_generated) = stage_aot_goose_sources(&out, src, &aot_mode);
     let staged_src = staged_dir.to_string_lossy().into_owned();
     let profiling = env::var("LIGHT_CLJS_BBP_PGO").unwrap_or_else(|_| {
@@ -707,7 +761,14 @@ fn build_bbp() -> [u8; 32] {
             Some(hit) => hit,
             None => {
                 compile_bbp_object(
-                    build, &goose, &staged_src, &out, &object, &runner, &depfile, &profiling,
+                    build,
+                    &goose,
+                    &staged_src,
+                    &out,
+                    &object,
+                    &runner,
+                    &depfile,
+                    &profiling,
                 );
                 let deps = parse_depfile(&depfile).expect("read Goose depfile");
                 let key = compute_key(&deps);
