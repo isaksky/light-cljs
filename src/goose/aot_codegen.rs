@@ -379,7 +379,12 @@ fn compute_static_captures(prog: &GspProgram) -> BTreeMap<usize, BTreeMap<usize,
 /// `pc+6`: Jump done_to
 /// `pc+7`: GetField "value"
 /// Returns `Some(done_to_pc)` when matched.
-fn match_call_iter_next(prog: &GspProgram, f: &GspFunction, ops: &[GspOp], pc: usize) -> Option<usize> {
+fn match_call_iter_next(
+    prog: &GspProgram,
+    f: &GspFunction,
+    ops: &[GspOp],
+    pc: usize,
+) -> Option<usize> {
     if pc + 8 > ops.len() {
         return None;
     }
@@ -389,7 +394,11 @@ fn match_call_iter_next(prog: &GspProgram, f: &GspFunction, ops: &[GspOp], pc: u
     if ops[pc + 1].op != 117 || ops[pc + 2].op != 6 || ops[pc + 3].op != 79 {
         return None;
     }
-    if !const_is_ascii(prog, prog.constants[f.constants + ops[pc + 3].arg as usize], "done") {
+    if !const_is_ascii(
+        prog,
+        prog.constants[f.constants + ops[pc + 3].arg as usize],
+        "done",
+    ) {
         return None;
     }
     if ops[pc + 4].op != 14 || find_target(ops, ops[pc + 4].arg) != Some(pc + 7) {
@@ -398,7 +407,11 @@ fn match_call_iter_next(prog: &GspProgram, f: &GspFunction, ops: &[GspOp], pc: u
     if ops[pc + 5].op != 5 || ops[pc + 6].op != 13 || ops[pc + 7].op != 79 {
         return None;
     }
-    if !const_is_ascii(prog, prog.constants[f.constants + ops[pc + 7].arg as usize], "value") {
+    if !const_is_ascii(
+        prog,
+        prog.constants[f.constants + ops[pc + 7].arg as usize],
+        "value",
+    ) {
         return None;
     }
     let done_to = find_target(ops, ops[pc + 6].arg)?;
@@ -627,7 +640,10 @@ fn emit_function(
         out,
         "recursive fn aot_fn_{fid}(owner: Job&, loops: LoopCache&, cache: jit::Cache&, callee: Value, receiver: Value, argc: i64, a0: Value, a1: Value, a2: Value, a3: Value, extra_base: i64) -> Value {{"
     );
-    let _ = writeln!(out, "    let job .= owner_ref(owner); let c .= owner_ref(cache); let h .= job.heap; let code .= h.code;");
+    let _ = writeln!(
+        out,
+        "    let job .= owner_ref(owner); let c .= owner_ref(cache); let h .= job.heap; let code .= h.code;"
+    );
     let _ = writeln!(out, "    c.aot_depth += 1; defer {{ c.aot_depth -= 1; }}");
     let _ = writeln!(out, "    c.aot_steps_used += 1; c.aot_steps_left -= 1;");
     if an.has_nonscalar_consts {
@@ -639,13 +655,25 @@ fn emit_function(
     for l in 0..f.locals {
         if l < f.params {
             if l == 0 {
-                let _ = writeln!(out, "    var l0 = if argc > 0 {{ a0 }} else {{ js_undefined() }};");
+                let _ = writeln!(
+                    out,
+                    "    var l0 = if argc > 0 {{ a0 }} else {{ js_undefined() }};"
+                );
             } else if l == 1 {
-                let _ = writeln!(out, "    var l1 = if argc > 1 {{ a1 }} else {{ js_undefined() }};");
+                let _ = writeln!(
+                    out,
+                    "    var l1 = if argc > 1 {{ a1 }} else {{ js_undefined() }};"
+                );
             } else if l == 2 {
-                let _ = writeln!(out, "    var l2 = if argc > 2 {{ a2 }} else {{ js_undefined() }};");
+                let _ = writeln!(
+                    out,
+                    "    var l2 = if argc > 2 {{ a2 }} else {{ js_undefined() }};"
+                );
             } else if l == 3 {
-                let _ = writeln!(out, "    var l3 = if argc > 3 {{ a3 }} else {{ js_undefined() }};");
+                let _ = writeln!(
+                    out,
+                    "    var l3 = if argc > 3 {{ a3 }} else {{ js_undefined() }};"
+                );
             } else {
                 let _ = writeln!(
                     out,
@@ -716,7 +744,10 @@ fn emit_function(
                         continue;
                     }
                 }
-                if pc + 2 < end_pc && ops[pc + 2].op == 90 && (ops[pc + 1].op == 3 || ops[pc + 1].op == 1) {
+                if pc + 2 < end_pc
+                    && ops[pc + 2].op == 90
+                    && (ops[pc + 1].op == 3 || ops[pc + 1].op == 1)
+                {
                     let idx_expr = if ops[pc + 1].op == 3 {
                         let islot = ops[pc + 1].arg as usize;
                         if an.deferred_arg_slots.contains(&islot) {
@@ -794,9 +825,10 @@ fn emit_function(
                 let cval = prog.constants[f.constants + arg];
                 let is_loose = ops[pc + 1].op == 41;
                 let fast_pred = match (is_loose, cval) {
-                    (true, GspConst::Null | GspConst::Undefined) => {
-                        Some(format!("(s{a}.is_null() || s{a}.is_undefined())", a = d - 1))
-                    }
+                    (true, GspConst::Null | GspConst::Undefined) => Some(format!(
+                        "(s{a}.is_null() || s{a}.is_undefined())",
+                        a = d - 1
+                    )),
                     (false, GspConst::Null) => Some(format!("s{a}.is_null()", a = d - 1)),
                     (false, GspConst::Undefined) => Some(format!("s{a}.is_undefined()", a = d - 1)),
                     (false, GspConst::Bool(true)) => Some(format!("s{a}.flag()", a = d - 1)),
@@ -819,7 +851,10 @@ fn emit_function(
                                 "                if !({pred}) {{ bb = {fall_bb}; }} else {{ c.aot_steps_used += {bb_ops}; c.aot_steps_left -= {bb_ops}; if h.reclaim || c.aot_steps_left <= 0 {{ c.aot_status = aot_status::Deopt; c.aot_deopts += 1; deopt_pc = {target_pc}; deopt_ops = {a}; break; }} bb = {target_bb}; }}"
                             );
                         } else {
-                            let _ = writeln!(out, "                bb = if {pred} {{ {target_bb} }} else {{ {fall_bb} }};");
+                            let _ = writeln!(
+                                out,
+                                "                bb = if {pred} {{ {target_bb} }} else {{ {fall_bb} }};"
+                            );
                         }
                         terminated = true;
                         break;
@@ -835,7 +870,10 @@ fn emit_function(
                                 "                if {pred} {{ bb = {fall_bb}; }} else {{ c.aot_steps_used += {bb_ops}; c.aot_steps_left -= {bb_ops}; if h.reclaim || c.aot_steps_left <= 0 {{ c.aot_status = aot_status::Deopt; c.aot_deopts += 1; deopt_pc = {target_pc}; deopt_ops = {a}; break; }} bb = {target_bb}; }}"
                             );
                         } else {
-                            let _ = writeln!(out, "                bb = if {pred} {{ {fall_bb} }} else {{ {target_bb} }};");
+                            let _ = writeln!(
+                                out,
+                                "                bb = if {pred} {{ {fall_bb} }} else {{ {target_bb} }};"
+                            );
                         }
                         terminated = true;
                         break;
@@ -862,7 +900,9 @@ fn emit_function(
                 } else if const_is_ascii(prog, cval, "function") {
                     Some(format!("aot_is_function(h, s{a})"))
                 } else if const_is_ascii(prog, cval, "object") {
-                    Some(format!("(s{a}.is_null() || (s{a}.is_object() && !aot_is_function(h, s{a})))"))
+                    Some(format!(
+                        "(s{a}.is_null() || (s{a}.is_object() && !aot_is_function(h, s{a})))"
+                    ))
                 } else {
                     None
                 };
@@ -873,7 +913,10 @@ fn emit_function(
                         let target_bb = an.bb_map[&target_pc];
                         let fall_bb = an.bb_map[&(pc + 4)];
                         if target_pc > pc {
-                            let _ = writeln!(out, "                bb = if {pred} {{ {fall_bb} }} else {{ {target_bb} }};");
+                            let _ = writeln!(
+                                out,
+                                "                bb = if {pred} {{ {fall_bb} }} else {{ {target_bb} }};"
+                            );
                             terminated = true;
                             break;
                         }
@@ -903,7 +946,10 @@ fn emit_function(
                         "                if eq {{ bb = {fall_bb}; }} else {{ c.aot_steps_used += {bb_ops}; c.aot_steps_left -= {bb_ops}; if h.reclaim || c.aot_steps_left <= 0 {{ c.aot_status = aot_status::Deopt; c.aot_deopts += 1; deopt_pc = {target_pc}; deopt_ops = {a}; break; }} bb = {target_bb}; }}"
                     );
                 } else {
-                    let _ = writeln!(out, "                bb = if eq {{ {fall_bb} }} else {{ {target_bb} }};");
+                    let _ = writeln!(
+                        out,
+                        "                bb = if eq {{ {fall_bb} }} else {{ {target_bb} }};"
+                    );
                 }
                 terminated = true;
                 break;
@@ -923,7 +969,10 @@ fn emit_function(
                         "                if !{tr} {{ bb = {fall_bb}; }} else {{ c.aot_steps_used += {bb_ops}; c.aot_steps_left -= {bb_ops}; if h.reclaim || c.aot_steps_left <= 0 {{ c.aot_status = aot_status::Deopt; c.aot_deopts += 1; deopt_pc = {target_pc}; deopt_ops = {a}; break; }} bb = {target_bb}; }}"
                     );
                 } else {
-                    let _ = writeln!(out, "                bb = if {tr} {{ {target_bb} }} else {{ {fall_bb} }};");
+                    let _ = writeln!(
+                        out,
+                        "                bb = if {tr} {{ {target_bb} }} else {{ {fall_bb} }};"
+                    );
                 }
                 terminated = true;
                 break;
@@ -981,7 +1030,13 @@ fn emit_function(
                     stack_fid[d] = stack_fid[d - 1];
                 }
                 92 => {
-                    let _ = writeln!(out, "                s{d} = s{}; s{} = s{};", d - 2, d + 1, d - 1);
+                    let _ = writeln!(
+                        out,
+                        "                s{d} = s{}; s{} = s{};",
+                        d - 2,
+                        d + 1,
+                        d - 1
+                    );
                     stack_fid[d] = stack_fid[d - 2];
                     stack_fid[d + 1] = stack_fid[d - 1];
                 }
@@ -1042,7 +1097,10 @@ fn emit_function(
                             "                if {tr} {{ bb = {fall_bb}; }} else {{ c.aot_steps_used += {bb_ops}; c.aot_steps_left -= {bb_ops}; if h.reclaim || c.aot_steps_left <= 0 {{ c.aot_status = aot_status::Deopt; c.aot_deopts += 1; deopt_pc = {target_pc}; deopt_ops = {a}; break; }} bb = {target_bb}; }}"
                         );
                     } else {
-                        let _ = writeln!(out, "                bb = if {tr} {{ {fall_bb} }} else {{ {target_bb} }};");
+                        let _ = writeln!(
+                            out,
+                            "                bb = if {tr} {{ {fall_bb} }} else {{ {target_bb} }};"
+                        );
                     }
                     terminated = true;
                     break;
@@ -1087,16 +1145,28 @@ fn emit_function(
                     let chk = inline_check_stmt(an.has_handlers, pc + 1, a);
                     match op_code {
                         113 => {
-                            let _ = writeln!(out, "                if s{a}.is_number() {{ s{a} = number(s{a}.num() + 1.0); }} else {{ s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk} }}");
+                            let _ = writeln!(
+                                out,
+                                "                if s{a}.is_number() {{ s{a} = number(s{a}.num() + 1.0); }} else {{ s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk} }}"
+                            );
                         }
                         114 => {
-                            let _ = writeln!(out, "                if s{a}.is_number() {{ s{a} = number(s{a}.num() - 1.0); }} else {{ s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk} }}");
+                            let _ = writeln!(
+                                out,
+                                "                if s{a}.is_number() {{ s{a} = number(s{a}.num() - 1.0); }} else {{ s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk} }}"
+                            );
                         }
                         35 => {
-                            let _ = writeln!(out, "                if s{a}.is_number() {{ s{a} = number(-s{a}.num()); }} else {{ s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk} }}");
+                            let _ = writeln!(
+                                out,
+                                "                if s{a}.is_number() {{ s{a} = number(-s{a}.num()); }} else {{ s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk} }}"
+                            );
                         }
                         _ => {
-                            let _ = writeln!(out, "                s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk}");
+                            let _ = writeln!(
+                                out,
+                                "                s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk}"
+                            );
                         }
                     }
                     stack_fid[a] = None;
@@ -1114,29 +1184,47 @@ fn emit_function(
                 }
                 45 => {
                     let _ = writeln!(out, "                s{d} = callee;");
-                    stack_fid[d] = if selected_set.contains(&fid) { Some(fid) } else { None };
+                    stack_fid[d] = if selected_set.contains(&fid) {
+                        Some(fid)
+                    } else {
+                        None
+                    };
                 }
                 46 => {
                     let _ = writeln!(out, "                s{d} = slot(h, cap_base + {arg});");
                     stack_fid[d] = None;
                 }
                 47 => {
-                    let _ = writeln!(out, "                s{d} = aot_new_cell(job, cache, false, false);");
+                    let _ = writeln!(
+                        out,
+                        "                s{d} = aot_new_cell(job, cache, false, false);"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d);
                     stack_fid[d] = None;
                 }
                 197 => {
-                    let _ = writeln!(out, "                s{d} = aot_new_cell(job, cache, true, false);");
+                    let _ = writeln!(
+                        out,
+                        "                s{d} = aot_new_cell(job, cache, true, false);"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d);
                     stack_fid[d] = None;
                 }
                 198 => {
-                    let _ = writeln!(out, "                s{d} = aot_new_cell(job, cache, true, true);");
+                    let _ = writeln!(
+                        out,
+                        "                s{d} = aot_new_cell(job, cache, true, true);"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d);
                     stack_fid[d] = None;
                 }
                 48 => {
-                    let _ = writeln!(out, "                aot_init_cell(job, cache, s{}, s{});", d - 2, d - 1);
+                    let _ = writeln!(
+                        out,
+                        "                aot_init_cell(job, cache, s{}, s{});",
+                        d - 2,
+                        d - 1
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d - 2);
                 }
                 49 => {
@@ -1149,7 +1237,12 @@ fn emit_function(
                     stack_fid[a] = None;
                 }
                 50 => {
-                    let _ = writeln!(out, "                aot_write_cell(job, cache, s{}, s{});", d - 2, d - 1);
+                    let _ = writeln!(
+                        out,
+                        "                aot_write_cell(job, cache, s{}, s{});",
+                        d - 2,
+                        d - 1
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d - 2);
                 }
                 78 => {
@@ -1182,14 +1275,20 @@ fn emit_function(
                     let a = d - 2;
                     let b = d - 1;
                     let strict = ins.op == 151 || f.strict;
-                    let _ = writeln!(out, "                s{a} = aot_set_named(job, loops, cache, {site_pc}, s{a}, h.constants[cb + {arg}], s{b}, {strict});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_set_named(job, loops, cache, {site_pc}, s{a}, h.constants[cb + {arg}], s{b}, {strict});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 90 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_get_elem(job, loops, cache, {site_pc}, s{a}, s{b});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_get_elem(job, loops, cache, {site_pc}, s{a}, s{b});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
@@ -1198,7 +1297,10 @@ fn emit_function(
                     let b = d - 2;
                     let v = d - 1;
                     let strict = ins.op == 152 || f.strict;
-                    let _ = writeln!(out, "                s{a} = aot_set_elem(job, loops, cache, s{a}, s{b}, s{v}, {strict});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_set_elem(job, loops, cache, s{a}, s{b}, s{v}, {strict});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
@@ -1218,7 +1320,11 @@ fn emit_function(
                     stack_fid[d] = None;
                 }
                 86 => {
-                    let _ = writeln!(out, "                s{d} = aot_this(job, cache, receiver, {}, true);", f.strict);
+                    let _ = writeln!(
+                        out,
+                        "                s{d} = aot_this(job, cache, receiver, {}, true);",
+                        f.strict
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d);
                     stack_fid[d] = None;
                 }
@@ -1227,12 +1333,18 @@ fn emit_function(
                     stack_fid[d] = None;
                 }
                 16 => {
-                    let _ = writeln!(out, "                s{d} = aot_new_object(job, cache, true);");
+                    let _ = writeln!(
+                        out,
+                        "                s{d} = aot_new_object(job, cache, true);"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d);
                     stack_fid[d] = None;
                 }
                 84 => {
-                    let _ = writeln!(out, "                s{d} = aot_new_object(job, cache, false);");
+                    let _ = writeln!(
+                        out,
+                        "                s{d} = aot_new_object(job, cache, false);"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d);
                     stack_fid[d] = None;
                 }
@@ -1244,21 +1356,34 @@ fn emit_function(
                 88 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_append(job, loops, cache, s{a}, s{b});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_append(job, loops, cache, s{a}, s{b});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 89 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_append_hole(job, cache, s{a});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_append_hole(job, cache, s{a});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 81 | 103 | 104 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let half = match ins.op { 81 => 0, 103 => 1, _ => 2 };
-                    let _ = writeln!(out, "                s{a} = aot_define_named(job, loops, cache, {site_pc}, s{a}, h.constants[cb + {arg}], s{b}, {half});");
+                    let half = match ins.op {
+                        81 => 0,
+                        103 => 1,
+                        _ => 2,
+                    };
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_define_named(job, loops, cache, {site_pc}, s{a}, h.constants[cb + {arg}], s{b}, {half});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
@@ -1266,7 +1391,10 @@ fn emit_function(
                     let a = d - 3;
                     let b = d - 2;
                     let v = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_define_elem(job, loops, cache, s{a}, s{b}, s{v}, 0);");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_define_elem(job, loops, cache, s{a}, s{b}, s{v}, 0);"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
@@ -1281,13 +1409,19 @@ fn emit_function(
                         "js_undefined()".to_string()
                     };
                     if caps == 0 {
-                        let _ = writeln!(out, "                s{cap_start} = aot_closure(job, cache, {child_fid}, 0, 0, {home_expr});");
+                        let _ = writeln!(
+                            out,
+                            "                s{cap_start} = aot_closure(job, cache, {child_fid}, 0, 0, {home_expr});"
+                        );
                     } else {
                         let _ = write!(out, "                {{ let cm = c.aot_args.len;");
                         for ci in 0..caps {
                             let _ = write!(out, " c.aot_args.push(s{});", cap_start + ci);
                         }
-                        let _ = writeln!(out, " s{cap_start} = aot_closure(job, cache, {child_fid}, cm, {caps}, {home_expr}); c.aot_args.resize(cm); }}");
+                        let _ = writeln!(
+                            out,
+                            " s{cap_start} = aot_closure(job, cache, {child_fid}, cm, {caps}, {home_expr}); c.aot_args.resize(cm); }}"
+                        );
                     }
                     emit_status_check(out, an.has_handlers, pc + 1, cap_start);
                     stack_fid[cap_start] = if !is_method && selected_set.contains(&child_fid) {
@@ -1307,10 +1441,26 @@ fn emit_function(
                     } else {
                         "js_undefined()".to_string()
                     };
-                    let a0 = if arg > 0 { format!("s{first_s}") } else { "js_undefined()".to_string() };
-                    let a1 = if arg > 1 { format!("s{}", first_s + 1) } else { "js_undefined()".to_string() };
-                    let a2 = if arg > 2 { format!("s{}", first_s + 2) } else { "js_undefined()".to_string() };
-                    let a3 = if arg > 3 { format!("s{}", first_s + 3) } else { "js_undefined()".to_string() };
+                    let a0 = if arg > 0 {
+                        format!("s{first_s}")
+                    } else {
+                        "js_undefined()".to_string()
+                    };
+                    let a1 = if arg > 1 {
+                        format!("s{}", first_s + 1)
+                    } else {
+                        "js_undefined()".to_string()
+                    };
+                    let a2 = if arg > 2 {
+                        format!("s{}", first_s + 2)
+                    } else {
+                        "js_undefined()".to_string()
+                    };
+                    let a3 = if arg > 3 {
+                        format!("s{}", first_s + 3)
+                    } else {
+                        "js_undefined()".to_string()
+                    };
                     let direct_tfid = if !is_method && !is_construct {
                         stack_fid[callee_s]
                     } else {
@@ -1379,44 +1529,65 @@ fn emit_function(
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                 }
                 101 => {
-                    let _ = writeln!(out, "                s{d} = aot_make_arguments(job, cache, {fid}, callee, argc, a0, a1, a2, a3, extra_base, false, 0);");
+                    let _ = writeln!(
+                        out,
+                        "                s{d} = aot_make_arguments(job, cache, {fid}, callee, argc, a0, a1, a2, a3, extra_base, false, 0);"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d);
                     stack_fid[d] = None;
                 }
                 179 => {
-                    let _ = writeln!(out, "                s{d} = aot_make_arguments(job, cache, {fid}, callee, argc, a0, a1, a2, a3, extra_base, true, {arg});");
+                    let _ = writeln!(
+                        out,
+                        "                s{d} = aot_make_arguments(job, cache, {fid}, callee, argc, a0, a1, a2, a3, extra_base, true, {arg});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d);
                     stack_fid[d] = None;
                 }
                 115 => {
-                    let _ = writeln!(out, "                s{d} = aot_regexp(job, cache, {fid}, {pc}, h.constants[cb + {arg}]);");
+                    let _ = writeln!(
+                        out,
+                        "                s{d} = aot_regexp(job, cache, {fid}, {pc}, h.constants[cb + {arg}]);"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d);
                     stack_fid[d] = None;
                 }
                 85 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_to_string(job, loops, cache, s{a});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_to_string(job, loops, cache, s{a});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 93 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{b} = aot_to_property_key(job, loops, cache, s{a}, s{b});");
+                    let _ = writeln!(
+                        out,
+                        "                s{b} = aot_to_property_key(job, loops, cache, s{a}, s{b});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[b] = None;
                 }
                 95 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_set_proto(job, loops, cache, s{a}, s{b});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_set_proto(job, loops, cache, s{a}, s{b});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 96 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_instanceof(job, loops, cache, s{a}, s{b});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_instanceof(job, loops, cache, s{a}, s{b});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
@@ -1424,33 +1595,48 @@ fn emit_function(
                     let a = d - 2;
                     let b = d - 1;
                     let strict = ins.op == 153 || f.strict;
-                    let _ = writeln!(out, "                s{a} = aot_delete(job, loops, cache, s{a}, s{b}, {strict});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_delete(job, loops, cache, s{a}, s{b}, {strict});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 98 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_in(job, loops, cache, s{a}, s{b});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_in(job, loops, cache, s{a}, s{b});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 99 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_for_in_start(job, loops, cache, s{a});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_for_in_start(job, loops, cache, s{a});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 100 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a}, s{d} = aot_for_in_next(job, loops, cache, s{a});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a}, s{d} = aot_for_in_next(job, loops, cache, s{a});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                     stack_fid[d] = None;
                 }
                 116 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_get_iterator(job, loops, cache, s{a}, false);");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_get_iterator(job, loops, cache, s{a}, false);"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
@@ -1461,53 +1647,81 @@ fn emit_function(
                 }
                 127 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                aot_require_coercible(job, cache, s{a});");
+                    let _ = writeln!(
+                        out,
+                        "                aot_require_coercible(job, cache, s{a});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                 }
                 128 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_own_keys(job, loops, cache, s{a});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_own_keys(job, loops, cache, s{a});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 129 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_is_enumerable(job, loops, cache, s{a}, s{b});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_is_enumerable(job, loops, cache, s{a}, s{b});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 180 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_copy_data(job, loops, cache, s{a}, s{b});");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_copy_data(job, loops, cache, s{a}, s{b});"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 174 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = boolean(s{a}.is_object() && node(h, s{a}.id()).kind == node_kind::Binding);");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = boolean(s{a}.is_object() && node(h, s{a}.id()).kind == node_kind::Binding);"
+                    );
                     stack_fid[a] = None;
                 }
                 175 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = boolean(javascript_object(h, s{a}));");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = boolean(javascript_object(h, s{a}));"
+                    );
                     stack_fid[a] = None;
                 }
                 176 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_this(job, cache, s{a}, false, true);");
+                    let _ = writeln!(
+                        out,
+                        "                s{a} = aot_this(job, cache, s{a}, false, true);"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     stack_fid[a] = None;
                 }
                 42 => {
-                    let _ = writeln!(out, "                aot_throw_error(job, cache, {}, {fid});", ins.arg);
+                    let _ = writeln!(
+                        out,
+                        "                aot_throw_error(job, cache, {}, {fid});",
+                        ins.arg
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, d);
                     stack_fid[d] = None;
                 }
                 55 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                c.aot_exc = s{a}; c.aot_status = aot_status::Throw; c.aot_throws += 1;");
+                    let _ = writeln!(
+                        out,
+                        "                c.aot_exc = s{a}; c.aot_status = aot_status::Throw; c.aot_throws += 1;"
+                    );
                     emit_status_check(out, an.has_handlers, pc + 1, a);
                     terminated = true;
                     break;
@@ -1532,7 +1746,10 @@ fn emit_function(
                     let _ = writeln!(out, "                if hs.len > 0 {{ hs.pop(); }}");
                 }
                 59 => {
-                    let _ = writeln!(out, "                if hs.len > 0 {{ hs[hs.len - 1].kind = HandlerKind.Normal; }}");
+                    let _ = writeln!(
+                        out,
+                        "                if hs.len > 0 {{ hs[hs.len - 1].kind = HandlerKind.Normal; }}"
+                    );
                 }
                 71 => {
                     let next_bb = an.bb_map[&(pc + 1)];
@@ -1606,8 +1823,14 @@ fn emit_function(
         let _ = writeln!(out, "                var handled = false;");
         let _ = writeln!(out, "                while hs.len > 0 {{");
         let _ = writeln!(out, "                    let hh = hs.pop();");
-        let _ = writeln!(out, "                    if hh.kind == HandlerKind.Catch {{");
-        let _ = writeln!(out, "                        c.aot_status = aot_status::Ok; bb = hh.pc;");
+        let _ = writeln!(
+            out,
+            "                    if hh.kind == HandlerKind.Catch {{"
+        );
+        let _ = writeln!(
+            out,
+            "                        c.aot_status = aot_status::Ok; bb = hh.pc;"
+        );
         if !catch_depths.is_empty() {
             let _ = write!(out, "                        match hh.operands {{ ");
             for cd in &catch_depths {
@@ -1617,10 +1840,22 @@ fn emit_function(
         }
         let _ = writeln!(out, "                        handled = true; break;");
         let _ = writeln!(out, "                    }}");
-        let _ = writeln!(out, "                    if hh.kind == HandlerKind.Finally {{");
-        let _ = writeln!(out, "                        c.aot_status = aot_status::Ok;");
-        let _ = writeln!(out, "                        hs.push(Handler {{ frame: 0, pc: hh.pc, operands: hh.operands, locals: hh.locals, kind: HandlerKind.Throw, value: c.aot_exc }});");
-        let _ = writeln!(out, "                        bb = hh.pc; handled = true; break;");
+        let _ = writeln!(
+            out,
+            "                    if hh.kind == HandlerKind.Finally {{"
+        );
+        let _ = writeln!(
+            out,
+            "                        c.aot_status = aot_status::Ok;"
+        );
+        let _ = writeln!(
+            out,
+            "                        hs.push(Handler {{ frame: 0, pc: hh.pc, operands: hh.operands, locals: hh.locals, kind: HandlerKind.Throw, value: c.aot_exc }});"
+        );
+        let _ = writeln!(
+            out,
+            "                        bb = hh.pc; handled = true; break;"
+        );
         let _ = writeln!(out, "                    }}");
         let _ = writeln!(out, "                }}");
         let _ = writeln!(out, "                if !handled {{ break; }}");
@@ -1631,20 +1866,32 @@ fn emit_function(
     let _ = writeln!(out, "    }}");
 
     // Shared Deopt frame serializer (runs ONLY on the 0.002% deopt path!).
-    let _ = writeln!(out, "    if c.aot_status == aot_status::Deopt && deopt_pc >= 0 {{");
+    let _ = writeln!(
+        out,
+        "    if c.aot_status == aot_status::Deopt && deopt_pc >= 0 {{"
+    );
     let _ = writeln!(out, "        let ls = c.aot_deopt_vals.len;");
     for l in 0..f.locals {
         let _ = writeln!(out, "        c.aot_deopt_vals.push(l{l});");
     }
     let _ = writeln!(out, "        let as_ = c.aot_deopt_vals.len;");
-    let _ = writeln!(out, "        for ai in argc {{ c.aot_deopt_vals.push(aot_arg(argc, a0, a1, a2, a3, c.aot_args, extra_base, ai)); }}");
+    let _ = writeln!(
+        out,
+        "        for ai in argc {{ c.aot_deopt_vals.push(aot_arg(argc, a0, a1, a2, a3, c.aot_args, extra_base, ai)); }}"
+    );
     let _ = writeln!(out, "        let os = c.aot_deopt_vals.len;");
     for s in 0..an.max_depth {
-        let _ = writeln!(out, "        if {s} < deopt_ops {{ c.aot_deopt_vals.push(s{s}); }}");
+        let _ = writeln!(
+            out,
+            "        if {s} < deopt_ops {{ c.aot_deopt_vals.push(s{s}); }}"
+        );
     }
     let _ = writeln!(out, "        let hs_s = c.aot_deopt_handlers.len;");
     if an.has_handlers {
-        let _ = writeln!(out, "        for hh in hs {{ var dh = hh; dh.pc = hh.locals; c.aot_deopt_handlers.push(dh); }}");
+        let _ = writeln!(
+            out,
+            "        for hh in hs {{ var dh = hh; dh.pc = hh.locals; c.aot_deopt_handlers.push(dh); }}"
+        );
     }
     let _ = writeln!(
         out,
@@ -1745,7 +1992,10 @@ pub fn generate(gsp_bytes: &[u8], mode: &str, hot_ids: Option<&[usize]>) -> (Str
     let static_caps_map = compute_static_captures(&prog);
 
     let compiled_functions = selected.len();
-    let compiled_insns: usize = selected.iter().map(|(fid, _)| prog.functions[*fid].count).sum();
+    let compiled_insns: usize = selected
+        .iter()
+        .map(|(fid, _)| prog.functions[*fid].count)
+        .sum();
 
     let mut body = String::with_capacity(compiled_insns * 120 + 8192);
     let mut next_ic_id: usize = 0;
@@ -1773,8 +2023,15 @@ pub fn generate(gsp_bytes: &[u8], mode: &str, hot_ids: Option<&[usize]>) -> (Str
     out.push_str("import .export_schema;\n\n");
     out.push_str("namespace source;\n\n");
 
-    let _ = writeln!(out, "inline fn aot_image_hash() -> u64 {{ return {}; }}", prog.hash);
-    let _ = writeln!(out, "inline fn aot_prop_ic_count() -> i64 {{ return {next_ic_id}; }}");
+    let _ = writeln!(
+        out,
+        "inline fn aot_image_hash() -> u64 {{ return {}; }}",
+        prog.hash
+    );
+    let _ = writeln!(
+        out,
+        "inline fn aot_prop_ic_count() -> i64 {{ return {next_ic_id}; }}"
+    );
 
     // Compact bitmap lookup for aot_has(fid) -> O(1) 2-instruction check.
     let n_words = (total_functions + 63) / 64;
