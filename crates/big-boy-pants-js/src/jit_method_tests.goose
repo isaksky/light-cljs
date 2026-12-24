@@ -78,6 +78,10 @@ fn main() {
     check_case("exceptions_and_finally",
         "let log=0; function leaf(x){if(x===0)throw 10;if(x===1)return null.boom;return x*2;} function mid(x){try{if(x===2)return 77;return leaf(x);}finally{log+=1;}} function outer(x){try{return mid(x);}catch(e){return typeof e==='number'?e+5:99;}finally{log+=10;}} let total=0;for(let i=0;i<40;i++){total+=outer(i%4);} total+log;");
 
+    // Nested for-of with array destructuring (nested PushFinally/PopFinally/EndFinally, Penpot cuerdas.core regression!)
+    check_case("nested_forof_destructure_finally",
+        "function sumMap(m){let acc=0; for(const [k,v] of m){acc+=k*10+v;} return acc;} function nestedTry(x){let t=0; try{try{t+=x;}finally{t+=1;} t+=10;}finally{t+=100;} return t;} const m=new Map([[1,2],[3,4],[5,6]]); let res=0; for(let i=0;i<40;i++){res+=sumMap(m)+nestedTry(i);} res;");
+
     check_case("args_rest_forof_construct",
         "function Point(x,y){this.x=x;this.y=y;} function varargs(){let s=arguments.length;for(let i=0;i<arguments.length;i++)s+=arguments[i];const sl=Array.prototype.slice.call(arguments,1);for(const x of sl)s+=x;return s;} function restFn(a,...xs){let s=a;for(const v of xs)s+=v;return s;} function driver(i){const p=new Point(i,i+1);const t=typeof p==='object'&&typeof varargs==='function'&&typeof i==='number'?1:0;return p.x+p.y+varargs(1,2,3,4,5)+restFn(10,1,2,3)+t;} let acc=0;for(let i=0;i<40;i++)acc+=driver(i); acc;");
 
