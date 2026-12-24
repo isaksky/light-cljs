@@ -52,7 +52,6 @@ fn thaw(c: Code&, id: i64) -> bool {
         previous = start;
     }
     fuse_function(c, f, base);
-    pack_function(c, f, base);
     while c.span_meta.len <= id { c.span_meta.push(SpanMeta {}); }
     flush_span(c.spans, spans); c.span_meta[id] = spans.meta;
     c.functions[id].start = base as u32;

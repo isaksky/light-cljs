@@ -59,20 +59,8 @@ root struct Cache {
     keys:              u8[>..]          = [], buffer: u8[>..] = [],
     verify:            bool             = false, report: bool = false, compiled: i64 = 0, reused: i64 = 0,
     iterations:        i64              = 0, exits: i64 = 0, skipped: i64 = 0, reported: i64 = 0, retries: i64 = 0,
-    dispatch_mode:     u8               = 0, call_builtin: u32 = 4294967295,
-    total_steps:       i64              = 0, fast_steps: i64 = 0, fast_entries: i64 = 0,
 }
 fn open(c: Cache&) {
-    c.call_builtin = source::builtin_code_of(source::Builtin.FunctionPrototypeCall);
-    var dmode: u8[>..] = [];
-    if env("BBP_DISPATCH", dmode) {
-        if dmode == "goose" { c.dispatch_mode = 1; }
-        else if dmode == "threaded" { c.dispatch_mode = 2; }
-        else if dmode == "musttail" { c.dispatch_mode = 3; }
-        else { c.dispatch_mode = 0; }
-    } else {
-        c.dispatch_mode = 2;
-    }
     var mode: u8[>..] = [];
     if env("BBP_JIT", mode) {
         if mode == "off" { return; }
@@ -116,10 +104,6 @@ fn close(c: Cache&) {
     if c.report && c.calls_enabled {
         write_stderr(str("BBP JS compiled=", c.call_compiled, " shared=", c.call_reused, " calls=", c.call_hits, " steps=", c.call_steps,
             " nested=", c.call_inlined, " fields=", c.call_reads, " misses=", c.call_misses, " rejected=", c.call_rejected, "\n"));
-    }
-    if c.report && (c.total_steps > 0 || c.fast_entries > 0) {
-        write_stderr(str("BBP dispatch mode=", c.dispatch_mode, " total_steps=", c.total_steps,
-            " fast_steps=", c.fast_steps, " fast_entries=", c.fast_entries, "\n"));
     }
     report(c, true); discard(c); drop_calls(c);
 }
