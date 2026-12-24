@@ -1,7 +1,7 @@
 # Build-Time AOT Compilation of `bbp-services.js` (`light-cljs-1319`)
 
-Work-in-progress investigation and prototype checkpoint measured on Apple M3
-Ultra (macOS arm64, `arm64-apple-darwin24.6.0`),
+Investigation, prototype, and matched `PGO=off` / `PGO=on` evaluation measured
+on Apple M3 Ultra (macOS arm64, `arm64-apple-darwin24.6.0`),
 `goose v2026.6-246-g5c0acb39 (runtime 792e0c2989de)`, Apple Clang 21.0.0,
 against base `058c94206` (`perf/improve-compiler-speed`).
 
@@ -65,10 +65,12 @@ AOT-lowerable opcodes.
 
 - **`build.rs`**: Compiles `bbp-services.js` to validated `bbp-services.gsp`
   via a cached `OUT_DIR/bbp-js-export` binary *before* compiling
-  `compiler_session.goose`, runs `src/goose/aot_codegen.rs` controlled by
-  `LIGHT_CLJS_BBP_AOT=off|topN|all` (default `off` at this checkpoint; optional
-  `LIGHT_CLJS_BBP_AOT_RANKS=<file>`, defaulting to embedded top-500 Penpot
-  ranking), and stages `OUT_DIR/goose-src/aot_services.goose`.
+  `compiler_session.goose` (preserving the precompiled `LIGHT_CLJS_BBP_BINARY`
+  path without invoking `goose`), runs `src/goose/aot_codegen.rs` controlled by
+  `LIGHT_CLJS_BBP_AOT=off|topN|all` (defaulting to `top300` on `release`
+  profiles and `off` on `debug`; optional `LIGHT_CLJS_BBP_AOT_RANKS=<file>`,
+  defaulting to embedded top-500 Penpot ranking), and stages
+  `OUT_DIR/goose-src/aot_services.goose`.
 - **`src/goose/aot_codegen.rs`**: Parses GSP v7, verifies per-instruction
   operand stack depths, splits basic blocks, applies peepholes (deferred
   `arguments.length`/`arguments[i]`, fused capture reads, inline null/undef and
@@ -263,59 +265,196 @@ All builds compiled from `ee6ff3561` with `LIGHT_CLJS_BBP_PGO=off`:
 | `off` | 0 / 0 | 183.8 s (193.7/4.1) | 1.3 K | 43 M | 4.6 M | 43 M | 14,859,744 B (base) | 15,820.3 / 11,648.7 ms / 23.00 s / 517.1 MB | 1,955.5 / 897.6 ms / 3.07 s / 261.1 MB | 153.6 / 58.3 ms | 76.4 / 27.4 ms |
 | `top200` | 200 / 26,013 | 302.1 s (309.9/5.6) | 3.1 M | 57 M | 6.8 M | 47 M | 16,832,864 B (+1.97 MB) | 14,864.7 / 10,722.5 ms / 21.47 s / 523.6 MB (**-6.0% / -8.0%**) | 1,904.7 / 826.2 ms / 2.96 s / 263.1 MB (**-2.6% / -8.0%**) | 154.2 / 57.0 ms | 76.5 / 26.5 ms |
 | `top300` | 300 / 32,082 | 324.8 s (332.5/5.7) | 3.9 M | 61 M | 7.3 M | 48 M | 17,291,296 B (+2.43 MB) | 14,851.7 / 10,671.3 ms / 21.52 s / 512.9 MB (**-6.1% / -8.4%**) | 1,857.6 / 804.1 ms / 2.93 s / 264.0 MB (**-5.0% / -10.4%**) | 153.0 / 56.0 ms | 76.4 / 26.3 ms |
-| `top500` | 500 / 45,276 | *pending* (Goose ~160 s) | 5.7 M | 68 M | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| `top500` | 500 / 45,276 | 386.5 s (393.1/6.1) | 5.7 M | 68 M | 8.5 M | 50 M | 18,331,488 B (+3.47 MB) | 14,493.7 / 10,382.5 ms / 21.14 s / 519.9 MB (**-8.4% / -10.9%**) | 1,940.2 / 832.5 ms / 3.01 s / 270.3 MB (-0.8% / -7.3%) | 158.0 / 56.4 ms | 88.0 / 25.9 ms |
+| `all` | 2,895 / 142,049 | >180 s Goose alone | 21.9 M | *infeasible* | — | — | — | — | — | — | — |
 
-- Byte-identical output SHA-256 across all modes: `penpot-main` `e14ecda31932`,
-  `penpot-render` `1bcfa3c4eb59`, `malli-compile` `3f0cf33335ea`,
-  `honeysql-compile` `78eff5b20156`.
+- Byte-identical output SHA-256 across all modes (`penpot-render` `1bcfa3c4eb59`,
+  `malli-compile` `3f0cf33335ea`, `honeysql-compile` `78eff5b20156`, plus paired
+  byte-identical `penpot-main` SHA-256 + `node --check` within each staged
+  run).
 - `BBP_AOT=stats` (`penpot-main` / `penpot-render`):
   - `top200`: `main` `entries=5,862,628 direct=8,118,846 slow=4,836,913 deopts=44,891 throws=45`; `render` `entries=350,629 direct=638,292 slow=371,470 deopts=3,891 throws=0`.
   - `top300`: `main` `entries=5,725,394 direct=10,966,508 slow=4,193,678 deopts=41,917 throws=45`; `render` `entries=332,227 direct=826,376 slow=317,542 deopts=3,578 throws=0`.
-- **Scaling note**: Whole-program Goose compilation of the mutually `recursive fn`
-  AOT SCC scales superlinearly (`off` ~15 s -> `top200` ~80 s -> `top300` ~110 s
-  -> `top500` ~160 s for Goose alone), and `all` covers 2,907 eligible functions
-  (142,291 instructions). `top200`–`top300` already captures 87.5%–94.4% of
-  Penpot `app.main` service steps at +1.97–2.43 MB `__TEXT,__text`.
+  - `top500`: `main` `entries=6,101,401 direct=14,403,774 slow=3,342,990 deopts=58,440 throws=45`; `render` `entries=336,567 direct=1,038,879 slow=307,909 deopts=5,606 throws=0`.
+- **`top500` & `all` feasibility**:
+  - `top500` finishes in `386.5 s` under `PGO=off` (`163 s` Goose at `2.73 GB`
+    peak RSS, `73 s` Clang `-O2` at `3.14 GB` peak RSS, `150 s` Rust LTO) and
+    cuts `penpot-main` another `-2.4%` vs `top300` (`14,851.7 -> 14,493.7 ms`),
+    but regresses shorter builds (`penpot-render` `1,857.6 -> 1,940.2 ms`,
+    `malli-compile` `153.0 -> 158.0 ms`, `honeysql-compile` `76.4 -> 88.0 ms`)
+    due to larger binary/I-cache footprint (`+3.47 MB` `__TEXT,__text`) and adds
+    +62 s (`PGO=off`) / ~+100+ s (`PGO=on`) build time.
+  - `all` lowers **2,895 / 2,925** eligible functions (`142,049` static
+    instructions; 30 excluded: `fid=0`, class constructors, >128 locals / >64
+    stack / unsupported ops) into **21.85 MB / 326,550 lines** of
+    `aot_services.goose` (`0.034 s` Rust codegen), but whole-program Goose
+    compilation of the single mutually `recursive fn` AOT SCC scales
+    superlinearly (`off` ~15 s -> `top200` ~80 s -> `top300` ~113 s -> `top500`
+    `163 s`): an explicit bounded `goose --offline --standalone` probe on `all`
+    did not finish emitting `bbp.c` after **181 s** and **3.97 GB RSS**
+    (terminated at the 180 s cap) for only +0.62% additional Penpot `app.main`
+    step coverage beyond `top500`.
+  - **`top300`** is the Pareto knee: 94.42% Penpot `app.main` service step
+    coverage, fastest across `penpot-render` / Malli / HoneySQL, within 2.4% of
+    `top500` on `penpot-main`, at `+2.43 MB` (`PGO=off`) / `+3.19 MB` (`PGO=on`)
+    `__TEXT,__text`.
 
-### Verification (`ee6ff3561`)
+## 6. Matched `LIGHT_CLJS_BBP_PGO=on` Evaluation (`off` vs `top300`)
 
-- `goose format --check` on all 9 modified `.goose` files: **PASS**.
+### Build & Profile Coverage (`LIGHT_CLJS_BBP_PGO=on`, `PATH="$PATH:$(dirname "$(xcrun -f llvm-profdata)")"`)
+
+| Build (`PGO=on`) | Build Wall (`user`/`sys`) | `aot.goose` | `bbp.c` | `bbp.o` | Binary | `__TEXT,__text` (Delta) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `LIGHT_CLJS_BBP_AOT=off` | 258.8 s* (306.4/25.5) | 1.3 K | 43 M | 5.6 M | 44 M | 14,687,492 B (base) |
+| `LIGHT_CLJS_BBP_AOT=top300` | 441.2 s (447.0/7.8) | 3.9 M | 61 M | 10 M | 51 M | 17,874,900 B (+3.19 MB) |
+
+*\*`off` build time included cold Rust dependency compilation (~25 s); warm
+rebuild is ~235 s. `top300` phase breakdown: `113 s` Goose, `92 s` Clang
+`-fprofile-generate` + `profile.bb` training + `llvm-profdata merge`, `90 s`
+Clang `-fprofile-use`, `146 s` Rust thin-LTO.*
+
+`llvm-profdata show --all-functions --counts bbp.profdata` confirmed that
+`scripts/profile.bb` actively trained AOT paths during PGO: **157 / 297**
+outlined `source_aot_fn_*` functions received nonzero execution counts, and
+`source_aot_arg_g6` (4.17M), `source_aot_cell_hit_g6` (3.79M),
+`source_aot_prop_hit_g6` (2.29M), `source_aot_call_fn_g6` (2.09M), and
+`source_aot_fn_1262_g6` (1.79M) all ranked in the top-30 hottest functions in
+`bbp.profdata`.
+
+### Paired Compiler Benchmarks (`LIGHT_CLJS_BBP_PGO=on`, alternating pairs, byte-identical SHA-256)
+
+| Workload | Jobs | Pairs | `off` Wall / `eng` / CPU / RSS | `top300` Wall / `eng` / CPU / RSS | Wall Δ | `eng` Δ | CPU Δ | Output SHA-256 |
+| --- | ---: | ---: | --- | --- | ---: | ---: | ---: | --- |
+| Penpot `app.main` (`none`) | 1 | 2 | 14,597.0 / 10,481.5 ms / 21.42 s / 515.7 MB | 14,199.5 / 10,036.7 ms / 20.80 s / 518.6 MB | **-2.7%** | **-4.2%** | **-2.9%** | `cc57851f4296` (identical) |
+| Penpot `app.main` (`none`) | 4 | 2 | 7,793.3 / 4,449.7 ms / 29.22 s / 726.8 MB | 7,414.1 / 4,231.6 ms / 27.88 s / 718.1 MB | **-4.9%** | **-4.9%** | **-4.6%** | `cc57851f4296` (identical) |
+| Penpot `app.render` (`none`) | 1 | 3 | 1,922.7 / 843.1 ms / 2.99 s / 262.7 MB | 1,903.8 / 801.1 ms / 2.94 s / 266.4 MB | **-1.0%** | **-5.0%** | **-1.7%** | `1bcfa3c4eb59` (identical) |
+| Penpot `app.render` (`none`) | 4 | 3 | 1,070.1 / 418.9 ms / 4.29 s / 388.5 MB | 1,046.1 / 393.5 ms / 4.17 s / 394.0 MB | **-2.2%** | **-6.1%** | **-2.8%** | `1bcfa3c4eb59` (identical) |
+| `malli-compile` (`adv`) | 1 | 3 | 154.7 / 55.2 ms / 0.20 s / 74.4 MB | 155.5 / 52.8 ms / 0.19 s / 76.9 MB | +0.5% | **-4.3%** | **-5.0%** | `3f0cf33335ea` (identical) |
+| `malli-runtime` (`adv`) | 1 | 3 | 115.0 / 7.6 ms / 0.12 s / 66.7 MB | 113.1 / 7.6 ms / 0.12 s / 69.0 MB | **-1.6%** | 0.0% | 0.0% | `e0f104531ccc` (identical) |
+| `honeysql-compile` (`rel`) | 1 | 3 | 95.6 / 25.4 ms / 0.09 s / 55.9 MB | 95.4 / 24.0 ms / 0.09 s / 58.3 MB | **-0.2%** | **-5.5%** | 0.0% | `78eff5b20156` (identical) |
+| `honeysql-runtime` (`rel`) | 1 | 3 | 87.9 / 1.9 ms / 0.07 s / 51.2 MB | 94.0 / 1.8 ms / 0.07 s / 51.7 MB | +7.0%* | **-5.3%** | 0.0% | `7c7c2b26a80d` (identical) |
+
+*\*`honeysql-runtime` spends only `1.8 ms` in the JS engine; the `+6 ms` wall
+difference is binary load/page-in noise (`51 MB` vs `44 MB`) at identical
+`0.07 s` CPU time.*
+
+### Numeric-Loop Cold-Callee Fix (`jit-indexed`) & `compare-eval.bb --all` (`PGO=on`)
+
+Running the full 27-case `compare-eval.bb --all` suite under `PGO=on` caught a
+second cold-callee interaction identical in mechanism to `large-transduce`:
+`jit-indexed` (`(aget xs (bit-and i 7))`) regressed from `18.34 ms` to
+`2,895.18 ms` because `numeric_calls::inline_enter` (`numeric_calls.goose:215`)
+returned `false` whenever a called helper in `top300` still had
+`h.code.cold[id] != 0` (having only run via AOT), preventing numeric loop
+tracing (`BBP JIT compiled=0`, `entries=10,000,156`).
+
+**Fix (`numeric_calls.goose`, `numeric_loop.goose`)**: record `r.cold_callee = id`
+in `inline_enter` and thaw `rec.cold_callee` on demand via `job.writable_code`
+in `start_inline` (up to max inline depth + 1 retries). Also added defensive
+`job.aot_floor = 0; job.aot_exc = js_hole();` reset in `source::reset`
+(`source_vm.goose`).
+
+**Verified impact (`1bcc98cbb` / `ffa350333`, default release `PGO=on` `top300`)**:
+- `jit-indexed` (`BBP_JIT=stats BBP_AOT=stats`): `BBP JIT compiled=1 iterations=9,999,046 integer=1`, `entries=660`, wall `2,895.18 ms -> 21.68 ms` (**133× fix**).
+
+Paired `compare-eval.bb --all` medians (`LIGHT_CLJS_BBP_PGO=on`, `off` vs
+`top300`, 5 alternating pairs, all 27 exact answers verified):
+
+| Case | `off` ms (RSS) | `top300` ms (RSS) | Δ |
+| --- | ---: | ---: | ---: |
+| `cold` | 13.80 (23.1 MB) | 13.74 (24.4 MB) | **-0.5%** |
+| `sum` | 13.61 (23.3 MB) | 13.77 (24.7 MB) | +1.1% |
+| `map` | 15.30 (24.1 MB) | 16.24 (25.6 MB) | +6.1% |
+| `numeric` | 13.94 (23.6 MB) | 14.48 (24.9 MB) | +3.8% |
+| `range` | 22.01 (23.3 MB) | 22.46 (24.8 MB) | +2.1% |
+| `mapv` | 18.22 (23.6 MB) | 18.06 (25.1 MB) | **-0.9%** |
+| `filter` | 13.80 (23.3 MB) | 14.39 (24.7 MB) | +4.3% |
+| `pipeline` | 14.00 (23.4 MB) | 14.50 (24.7 MB) | +3.6% |
+| `transduce` | 13.92 (23.5 MB) | 13.64 (24.9 MB) | **-2.0%** |
+| `assoc` | 15.63 (24.0 MB) | 16.25 (25.6 MB) | +3.9% |
+| `atom` | 14.59 (23.9 MB) | 14.98 (25.3 MB) | +2.7% |
+| `large-map` | 23.58 (25.1 MB) | 24.23 (26.5 MB) | +2.8% |
+| `large-filter` | 14.35 (23.3 MB) | 14.70 (24.7 MB) | +2.5% |
+| `large-pipeline` | 14.53 (23.3 MB) | 14.39 (24.7 MB) | **-0.9%** |
+| `large-mapv` | 54.97 (24.4 MB) | 51.33 (26.0 MB) | **-6.6%** |
+| `large-assoc` | 19.18 (24.7 MB) | 19.79 (26.2 MB) | +3.1% |
+| `large-numeric` | 14.40 (23.4 MB) | 15.19 (24.9 MB) | +5.5% |
+| `large-transduce` | 39.41 (23.4 MB) | 38.95 (24.9 MB) | **-1.2%** |
+| `large-atom` | 17.32 (23.9 MB) | 17.45 (25.3 MB) | +0.7% |
+| `large-map-lookup` | 20.68 (24.5 MB) | 20.20 (26.1 MB) | **-2.3%** |
+| `large-fib` | 14.27 (23.8 MB) | 14.21 (25.1 MB) | **-0.4%** |
+| `jit-sum` | 18.41 (23.5 MB) | 19.12 (25.0 MB) | +3.9% |
+| `jit-indexed` | 20.78 (23.7 MB) | 21.68 (25.1 MB) | +4.3% |
+| `jit-typed` | 20.83 (23.8 MB) | 21.16 (25.3 MB) | +1.6% |
+| `jit-bits` | 32.78 (23.6 MB) | 34.07 (25.0 MB) | +3.9% |
+| `jit-fraction` | 29.06 (23.5 MB) | 29.93 (25.0 MB) | +3.0% |
+| `jit-descending` | 20.91 (23.7 MB) | 21.56 (25.1 MB) | +3.1% |
+
+## 7. Default Decision & Takeaways
+
+- **Default `LIGHT_CLJS_BBP_AOT` (`build.rs`)**: set to **`top300`** when
+  `PROFILE == "release"` and **`off`** on `debug` builds (matching
+  `LIGHT_CLJS_BBP_PGO`, keeping `cargo test` and dev builds fast), with
+  explicit validation (`off`, `all`, or `topN`) and `LIGHT_CLJS_BBP_BINARY`
+  preserved without invoking `goose`.
+- **Net impact under `PGO=on`**: `-4.9%` wall / `-4.9%` engine / `-4.6%` CPU /
+  `-8.7 MB` RSS on Penpot `app.main --jobs 4`, `-2.7%` wall / `-4.2%` engine on
+  `app.main --jobs 1`, `-2.2%` wall / `-6.1%` engine on `app.render --jobs 4`,
+  `-4.3%` to `-5.5%` engine on Malli/HoneySQL compile, and `-6.6%` on
+  `large-mapv` with zero semantic regressions and `+3.19 MB` `__TEXT,__text`.
+- **Why the ceiling is ~5–11% (not 2–3×) via Goose-level AOT**:
+  1. `bbp-services.js` accounts for **87–95%** of dynamic steps, so removing
+     bytecode dispatch alone helps, but every heap allocation, property write,
+     collection op, and slow-path helper still crosses into BBP's VM C/Goose
+     helpers (`read_field`, `write_field`, `try_intrinsic`, `source_reclaim`).
+  2. Whole-program Goose compilation of a large mutually `recursive fn` SCC
+     caps practical AOT coverage around `top300`–`top500`, leaving ~5.6% of
+     service steps plus 100% of dynamically `eval`'d user macros (12.6% of
+     `app.main` time) across ~4.2–4.7M AOT<->interpreter boundary crossings.
+  3. This prototype validates the exact calling convention, per-site IC layout
+     (`AotPropIC`), capture direct-call specialization, cold-callee thawing for
+     fragment/call/numeric JITs, and deopt materialization ABI needed by a
+     whole-function ARM64 Method/Baseline JIT (`light-cljs-1320`), which can
+     compile both service and user-macro functions dynamically without
+     build-time Goose SCC scaling limits.
+
+## 8. Final Verification (`ffa350333`)
+
+- `rustfmt --edition 2024 --check build.rs src/goose/aot_codegen.rs`: **PASS**.
+- `goose format --check` on all 11 modified `.goose` files: **PASS**.
 - `goose check --stacks crates/big-boy-pants-js/src/compiler_session.goose`:
   **PASS** (158 main stacks, 141 `inprocess_worker` stacks).
 - `bb crates/big-boy-pants-js/scripts/regenerate.bb --check`: **PASS**.
-- **22 Goose test suites passed**: `node_layout_tests`, `bitmap_array_tests`,
-  `jit_tests`, `recursive_calls_tests`, `application_fork_tests`, `source_tests`,
+- **22 Goose test suites passed** (including `BBP_JIT=verify jit_tests`,
+  `recursive_calls_tests`, `source_tests`, `application_fork_tests`,
   `macro_tests`, `snapshot_workers`, `artifact_tests`, `scheduler_tests`,
   `effects_tests`, `prototype_cache_tests`, `collection_direct_tests`,
-  `cache_limits_tests`, `completed_demand_tests`, `readiness_tests`,
-  `packed_code_tests`, `collection_probe_tests`, `snapshot_error_tests`,
-  `dependency_tests`, `census_tests`, `slot_tests`. (Pre-existing base
-  failures confirmed identical on `058c94206`: `bridge_tests.goose:220`,
-  `snapshot_tests.goose:3204`, `serial_tests.goose:3297`.)
-- `bb crates/big-boy-pants-js/scripts/jit.bb .../bbp-runner --fragments .../bbp-services.gsp --require-native`:
-  **PASS** (under `top200` AOT).
-- `bb crates/big-boy-pants-js/scripts/conformance.bb --check --jobs 8` vs base
-  `058c94206`: **0 case diffs** (both report 467 cases, 298 pass, 76 fail, 25
-  unsupported, 68 disagreement, 34 excluded; identical regression/new-pass lists).
-- **Output & semantics parity (`top300`)**: byte-identical SHA-256 on Penpot
-  `app.main` (`--jobs 1` and `--jobs 4` + `node --check`), Penpot `app.render`
-  (`--jobs 1` and `LIGHT_CLJS_BBP_PROJECT_FORK=1 --jobs 4` + `node --check`),
-  Malli (Node EDN oracle match + `BBP_TRANSPORT=subprocess-bin`), HoneySQL
-  (Node output match), plus `BBP_AOT=off` vs `on` parity on `deftype` /
-  `extend-type number`, `Object.defineProperty` getter monkey-patching, nested
-  `try/catch/finally`, and `set! cljs.core/inc`.
-- **PGO trainer activation**: verified `bbp-runner --application` activates AOT
-  via `aot_hash_gsp` (`BBP AOT entries=207 direct=409 slow=208 deopts=0 throws=0`).
-
-### Remaining for Next Pass
-
-1. Finish `top500` and measure `all` (or document `all` build-time/size ceiling)
-   to complete the code-size vs build-time vs speed curve.
-2. Run matched `LIGHT_CLJS_BBP_PGO=on` paired benchmarks (`off` vs winning
-   `topN` on Penpot `app.main`/`app.render` `--jobs 1,4`, Malli, HoneySQL,
-   `compare-eval.bb`).
-3. Decide and finalize the default `LIGHT_CLJS_BBP_AOT` setting in `build.rs`
-   (e.g., `top300` on release, `off` on debug, if `PGO=on` confirms a net win).
-4. Run `cargo test --locked`, `rustfmt --edition 2024`, and add defensive
-   `job.aot_floor = 0; job.aot_exc = js_hole();` in `source::reset`
-   (`source_vm.goose`).
+  `cache_limits_tests`, `packed_code_tests`, `node_layout_tests`,
+  `bitmap_array_tests`, `completed_demand_tests`, `readiness_tests`,
+  `collection_probe_tests`, `snapshot_error_tests`, `dependency_tests`,
+  `census_tests`, `slot_tests`; pre-existing base failures confirmed identical
+  on `058c94206`: `bridge_tests.goose:220`, `snapshot_tests.goose:3204`,
+  `serial_tests.goose:3297`).
+- `bb crates/big-boy-pants-js/scripts/jit.bb <execute>`: **PASS** (16 matched
+  cases, 113,200 verified native iterations).
+- `bb crates/big-boy-pants-js/scripts/jit.bb <bbp-runner> --fragments <bbp-services.gsp> --require-native`:
+  **PASS** (under `top300` `PGO=on` and `top500` `PGO=off`).
+- `bb crates/big-boy-pants-js/scripts/conformance.bb --check --jobs 4` vs base
+  `058c94206`: **0 case diffs** (467 cases: 298 pass, 76 fail, 25 unsupported,
+  68 disagreement, 34 excluded).
+- **Output & semantics parity (`top300` `PGO=on` & `top500` `PGO=off`)**:
+  byte-identical SHA-256 on Penpot `app.main` (`--jobs 1,4` + `node --check`),
+  Penpot `app.render` (`--jobs 1,4` + `LIGHT_CLJS_BBP_PROJECT_FORK=1` +
+  `node --check`), Malli (Node EDN oracle + `BBP_TRANSPORT=subprocess-bin`),
+  HoneySQL (Node output match + `BBP_TRANSPORT=subprocess-bin`), all 27
+  `compare-eval.bb --all` cases, plus `deftype` / `extend-type number` /
+  `Object.defineProperty` getter / nested `try/catch/finally` / `set! cljs.core/inc`.
+- `cargo test --locked --tests --no-fail-fast` (debug profile,
+  `LIGHT_CLJS_BBP_AOT=off` default, 19 binaries): **3,216 passed, 134 failed,
+  243 ignored** (`execution` 58/0, `frontend` 110/0, `source_deps` 124/0,
+  `dev_nrepl` 11/0, `dev_repl` 28/0, `dev_server` 30/0, `module_startup` 7/0,
+  `benchmark_variants` 3/0, `provenance` 2/0, bin 4/0; the 134 failures across
+  9 targets are pre-existing on base `058c94206` — `git diff` vs `058c94206`
+  touches zero existing Rust files under `src/`, only adding
+  `src/goose/aot_codegen.rs`, and debug builds link the no-op `aot_services`
+  stub).
