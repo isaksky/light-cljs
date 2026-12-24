@@ -420,6 +420,29 @@ fn dict_hash_index(code: source::Code&) {
     assert(rf.found && rf.value == source::number(5050));
     let shifted = source::find_own(h, o.id(), keys[259]);
     assert(shifted.found && shifted.value == source::number(2591));
+    // Dictionary-mode array length truncation shifts/drops indexed entries
+    // and must invalidate the per-dictionary hash index via dictionary_revision.
+    let arr = source::allocate(h, source::Node { kind: node_kind::Array });
+    for i in 70 {
+        let k = source::key_named(h, str(100000 + i * 2));
+        assert(source::put(h, arr, k, source::number(i + 1)));
+    }
+    let named = source::key_named(h, "tag");
+    assert(source::put(h, arr, named, source::number(777)));
+    assert(source::node(h, arr.id()).initialized());
+    for i in h.dictionary_sites.len { h.dictionary_sites[i] = 0; }
+    assert(source::find_own(h, arr.id(), source::key_named(h, "100138")).found);
+    assert(source::dictionary_length(h, arr, 20));
+    for i in 65 {
+        let k = source::key_named(h, str("after_", i));
+        assert(source::put(h, arr, k, source::number(1000 + i)));
+    }
+    for i in h.dictionary_sites.len { h.dictionary_sites[i] = 0; }
+    assert(!source::find_own(h, arr.id(), source::key_named(h, "100138")).found);
+    let tf = source::find_own(h, arr.id(), named);
+    assert(tf.found && tf.value == source::number(777));
+    let af = source::find_own(h, arr.id(), source::key_named(h, "after_64"));
+    assert(af.found && af.value == source::number(1064));
     // Reclaim clears disposable dict_dir & dict_buckets, then rebuilds cleanly.
     var job = source::Job { heap: h };
     assert(source::start(job, source::closure(h, 0, []), []));
