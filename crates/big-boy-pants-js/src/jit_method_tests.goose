@@ -219,5 +219,56 @@ fn main() {
         write_stderr("PASS realm_change_drops_stale_method_code\n");
     }
 
+    // Regression: Method JIT field_cache site PCs (0x20000000 + abs_pc) must not collide with
+    // build-time AOT site PCs (0x40000000 + static GSP offset) after cold functions thaw.
+    {
+        var tree = js::Tree { inherited_strict: true };
+        var data: u8[>..] = []; var code = source::Code {};
+        assert(js::compile(tree, "globalThis.GA=11; globalThis.GB=99; globalThis.f=function(o){return o.a + GA;}; globalThis.run=function(o){let s=0; for(let i=0;i<30;i++) s+=f(o); return s;}; ({a:3,b:77});", data) && source::load_bytes(code, data));
+        var h = source::Heap { code: code, limits: source::Limits { work: 0x7fffffffffffffff, steps: 0x7fffffffffffffff, nodes: 200000, values: 1048576 } };
+        assert(source::initialize(h));
+        h.field_cache.resize(source::field_sites, source::FieldSite {});
+        var job = source::Job { heap: h, writable_code: code, inline_calls: true };
+        var loops = source::LoopCache {};
+        var cache = jit::Cache {};
+        jit::open(cache);
+        cache.calls_enabled = false; cache.fragments_enabled = false; cache.method_enabled = cache.arm;
+        cache.call_spare = 4194304;
+        defer { jit::close(cache); }
+        // Phase 1: create globals and target object so we know their exact runtime shapes.
+        assert(source::start(job, source::closure(h, 0, []), []));
+        while source::run_unlimited_application(job, 65536, loops, cache) == tiny::Outcome.Yielded {}
+        let obj = job.result;
+        assert(obj.is_object());
+        let o_shape = source::node(h, obj.id()).shape_id();
+        let g_shape = source::node(h, h.global.id()).shape_id();
+        let run_k = source::text(h, "run");
+        let run_fn, found_run = source::own_property(h, h.global, run_k);
+        assert(found_run && run_fn.is_object());
+        assert(source::retire(job));
+        assert(source::reset(job));
+        // Phase 2: poison every 0x40000000 + abs_pc site for both o_shape (pointing at slot 1 = b = 77)
+        // and g_shape (pointing at slot 0, not GA). If Method JIT used 0x40000000 + abs_pc it would hit
+        // these poisoned AOT entries and return the wrong value instead of 30 * (3 + 11) = 420.
+        for pc in code.ins.len {
+            let aot_pc: i64 = 0x40000000 + pc;
+            let o_idx = source::field_index(aot_pc, o_shape);
+            h.field_cache[o_idx] = source::FieldSite { site: aot_pc as u32, shape: o_shape, aux: 1, mode: field_mode::OwnShape, kind: node_kind::Object };
+            let g_idx = source::field_index(aot_pc, g_shape);
+            h.field_cache[g_idx] = source::FieldSite { site: aot_pc as u32, shape: g_shape, aux: 0, mode: field_mode::OwnShape, kind: node_kind::Object };
+        }
+        assert(source::start(job, run_fn, [obj]));
+        while source::run_unlimited_application(job, 65536, loops, cache) == tiny::Outcome.Yielded {}
+        assert(job.result.is_number() && job.result.num() == 420.0 && cache.method_compiled > 0);
+        // Verify Method JIT populated 0x20000000+ entries.
+        var saw_mj: i64 = 0;
+        for fs in h.field_cache {
+            if fs.mode != field_mode::None && fs.site >= 0x20000000 && fs.site < 0x40000000 { saw_mj += 1; }
+        }
+        assert(saw_mj > 0);
+        assert(source::retire(job));
+        write_stderr("PASS method_jit_field_cache_disjoint_from_aot\n");
+    }
+
     write_stderr("ALL METHOD JIT TESTS PASSED!\n");
 }

@@ -2850,7 +2850,10 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
         let d = if i == 0 { 0 } else { source::op_depth(code, abs_pc) };
         if d < 0 { x0_slot = -1; i += 1; continue; }
         let ins = code.ins[abs_pc];
-        let site_pc: i64 = 0x40000000 + abs_pc;
+        // Keep Method JIT field_cache site PCs disjoint from both the interpreter
+        // (0 + abs_pc) and build-time AOT (0x40000000 + static GSP offset, which
+        // differs from runtime code.ins indices once cold functions are thawed).
+        let site_pc: i64 = 0x20000000 + abs_pc;
 
         // Peephole A: Strict deferred arguments init (`Arguments; Store slot` or `ArgumentsStore slot`)
         if i == 0 && deferred_slot >= 0 {
