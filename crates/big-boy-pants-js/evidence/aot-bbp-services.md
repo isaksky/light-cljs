@@ -131,3 +131,84 @@ Comparing baseline `058c94206` (`PGO=off`) vs `LIGHT_CLJS_BBP_AOT=top100`
   direct `aot_fn_<id>` calls where the callee is a known service closure.
 - `for-of` loops (`CallIterNext`) and `top200`/`top300`/`top500` sweep + matched
   `LIGHT_CLJS_BBP_PGO=on` benchmarks remain for the next pass.
+
+## 4. Attempt 2 Optimizations & `top300` Measurements (`LIGHT_CLJS_BBP_PGO=off`, `--jobs 1`)
+
+### `sample` Profile of Attempt 1 `top100` on Penpot `app.main`
+
+Sampling `penpot-main` on `top100` (`PGO=off`) identified four root causes behind
+the flat `app.main` result:
+
+1. **Duplicate 111 KB `source::dispatch_from` instantiation** (`636 + 287 = 923`
+   samples) caused by passing an anonymous `{ false }` closure to `dispatch_from`
+   from `aot_drain_nested`.
+2. **Goose ABI struct explosion** in `parent_tag` (~110 `Heap` args), `fuel`,
+   and `deliver` (~40 `Job` args), plus threading `memo: CallMemo&` through every
+   AOT function signature.
+3. **Out-of-line property reads & central call switch**: `aot_get_named` (77
+   samples) + `read_field` (165 samples), and `aot_call`/`aot_try_call`/
+   `aot_drain_nested`/`aot_dispatch_fn` (262 samples combined).
+4. **Coverage gap**: `top100` left ranks 101–500 interpreted (`11.86M` AOT<->interp
+   transitions).
+
+### Optimizations Implemented
+
+- **Deduplicated `dispatch_from` & fixed ABI views** (`source_vm.goose`,
+  `recursive_calls.goose`, `jit.goose`, `aot_runtime.goose`): replaced the
+  anonymous closure with zero-sized `MeteredTrue`/`MeteredFalse` marker structs,
+  added `heap_view`/`owner_ref`/`job_const_view`, moved `CallMemo` onto
+  `jit::Cache.aot_memo` to drop `memo` from all AOT signatures, and gated stats
+  counters on `c.aot_report || c.report`.
+- **Per-site inline property & global caches (`AotPropIC`, 24 B/site)**
+  (`jit.goose`, `aot_runtime.goose`, `aot_codegen.rs`): dense `ic_id` per
+  `GetField`/`GetGlobal` (2,339 sites in `top300`, ~56 KB total, cleared in
+  `jit::trim_cache`/`jit::close`, guarded by `h.reclaims` and `proto_epoch`),
+  checked via compact leaf helpers (`aot_prop_hit`, `aot_prop_hit_lazy`,
+  `aot_global_hit`) with `emit_status_check` sunk into slow miss branches.
+- **Static capture resolution & direct `aot_fn_<tfid>` calls**
+  (`aot_codegen.rs`, `aot_runtime.goose`): 2-pass top-down `compute_static_captures`
+  resolves **5,199 / 8,447** captures in `bbp-services.gsp` (e.g. 9/9 in
+  `reduceWalk`, 18/22 in `reducePath`, 30/50 in `visit`), emitting guarded
+  `aot_can_direct` direct calls (~396 sites in `top300`) that bypass both
+  `aot_call_fn` and `aot_dispatch_fn`.
+- **Specialized calls, constructors, and `for-of` loops**: split `aot_call` into
+  `aot_call_fn` / `aot_call_method` (1-compare `callee == h.call_method`),
+  added fast `aot_construct`, and fused `GetIterator`/`CallIterNext` (`56` loops
+  in `top300`).
+- **PGO trainer support** (`application.goose`): `serve()` now computes FNV-1a-64
+  (`aot_hash_gsp`) on the loaded GSP image and enables `code.aot_enabled` when
+  it matches `source::aot_image_hash()`, so `scripts/profile.bb` (`train
+  --application`) exercises AOT functions during `LIGHT_CLJS_BBP_PGO=on` builds.
+
+### `top300` Results (`LIGHT_CLJS_BBP_PGO=off`, `--jobs 1`)
+
+Same binary (`LIGHT_CLJS_BBP_AOT=top300`, `50.6 MB` binary, `__TEXT,__text`:
+`17,287,264` B = **+2.40 MB** vs `14,883,744` B base; un-PGO'd rebuild `5m 32s`:
+~110s Goose, ~65s Clang `-O2`, ~2m 37s Rust LTO), comparing `BBP_AOT=off` vs
+`BBP_AOT=on` (and `BBP_AOT=stats` for counters):
+
+| Workload | `BBP_AOT=off` Wall | `top300` Wall | Delta | `BBP_AOT=off` `engine-ms` | `top300` `engine-ms` | Delta | Peak RSS | Output SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `penpot-main` (`--jobs 1`) | 16,517.8 ms | 15,060.6 ms | **-8.8%** | 12,299.6 ms | 10,835.0 ms | **-11.9%** | 512.0 -> 514.9 MB | `c3329cf5685d` (identical) |
+| `penpot-render` (`--jobs 1`) | 2,059.8 ms | 1,971.3 ms | **-4.3%** | 954.6 ms | 858.4 ms | **-10.1%** | 277.4 -> 280.6 MB | `1bcfa3c4eb59` (identical) |
+| `malli-compile` (`stats`) | — | 232.1 ms | — | — | 80.5 ms | — | 75.9 MB | `3f0cf33335ea` (identical) |
+| `honeysql-compile` (`stats`) | — | 84.6 ms | — | — | 33.0 ms | — | 58.0 MB | `78eff5b20156` (identical) |
+| Eval `large-mapv` | 61.90 ms (base) | 56.21 ms | **-9.2%** | — | — | — | — | exact |
+| Eval `large-map-lkp` | 21.81 ms (base) | 19.89 ms | **-8.8%** | — | — | — | — | exact |
+| Eval `range` | 23.13 ms (base) | 21.68 ms | **-6.3%** | — | — | — | — | exact |
+| Eval `large-transduce` | 40 ms (`off`) | 115.75 ms (`on`) | **+189%** | — | — | — | — | exact (see note below) |
+
+- `BBP_AOT=stats` on `penpot-main`: `entries=5,938,520`, `direct=10,984,159`
+  (2.5x `top100`), `slow=4,684,449` (-28.3% vs `top100`), `deopts=58,326`,
+  `throws=45`.
+- `sample` on `top300` `penpot-main`: `dispatch_from` fell from `923` to `714`
+  samples; `aot_get_named` disappeared from the top-45 (`aot_prop_hit` at 49
+  samples, un-inlined under `PGO=off`); AOT call overhead dropped from `262` to
+  `162` samples (`aot_call_fn`: 74, `aot_call_method`: 44, `aot_dispatch_fn`: 44).
+- **Important finding on `eval large-transduce`**: `top300` intercepts a tight
+  `Range` reduce loop (`entries=500,159`, `slow=1,000,143`) that the ARM64
+  native loop/call JIT previously compiled into a single inlined loop (`40 ms`
+  vs `115.8 ms`). Investigating whether `aot_try_enter` should defer to
+  already-compiled native call/loop JIT functions (or skip tight-loop reducers)
+  is recommended in the next pass alongside the `top200`/`top300`/`top500`/`all`
+  sweep and matched `LIGHT_CLJS_BBP_PGO=on` benchmarks.

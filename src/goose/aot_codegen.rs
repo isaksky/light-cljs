@@ -18,6 +18,7 @@ struct GspFunction {
     start: usize,
     count: usize,
     constants: usize,
+    #[allow(dead_code)]
     constant_count: usize,
     children: usize,
     #[allow(dead_code)]
@@ -246,6 +247,164 @@ fn find_target(ops: &[GspOp], byte_offset: u32) -> Option<usize> {
     ops.binary_search_by_key(&byte_offset, |o| o.offset).ok()
 }
 
+/// 2-pass top-down static capture-to-fid resolver over `bbp-services.gsp`.
+/// Returns `fid -> (capture_slot -> target_fid)` as an optimization hint; every
+/// generated direct call still checks `tn.kind == Closure && tn.function == target_fid`
+/// and `!is_intrinsic` at runtime so monkey-patching and overrides remain 100% sound.
+fn compute_static_captures(prog: &GspProgram) -> BTreeMap<usize, BTreeMap<usize, usize>> {
+    #[derive(Clone, Copy)]
+    enum Sym {
+        Local(usize),
+        Cap(usize),
+        Closure(usize),
+        Other,
+    }
+
+    fn visit(
+        prog: &GspProgram,
+        fid: usize,
+        cap_map: &BTreeMap<usize, usize>,
+        out: &mut BTreeMap<usize, BTreeMap<usize, usize>>,
+    ) {
+        let f = &prog.functions[fid];
+        let ops = &prog.ops[f.start..f.start + f.count];
+        let mut loc_val: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut cell_fid: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut child_caps: Vec<(usize, Vec<Sym>)> = Vec::new();
+        let mut stack: Vec<Sym> = Vec::new();
+
+        for &ins in ops {
+            let arg = ins.arg as usize;
+            match ins.op {
+                3 => {
+                    if let Some(&cfid) = loc_val.get(&arg) {
+                        stack.push(Sym::Closure(cfid));
+                    } else {
+                        stack.push(Sym::Local(arg));
+                    }
+                }
+                46 => stack.push(Sym::Cap(arg)),
+                43 => {
+                    let cfid = prog.children[f.children + arg] as usize;
+                    let ncaps = prog.functions[cfid].captures;
+                    let start = stack.len().saturating_sub(ncaps);
+                    let caps = stack[start..].to_vec();
+                    stack.truncate(start);
+                    child_caps.push((cfid, caps));
+                    stack.push(Sym::Closure(cfid));
+                }
+                48 => {
+                    if stack.len() >= 2 {
+                        let val = stack.pop().unwrap();
+                        let cell = stack.pop().unwrap();
+                        if let (Sym::Local(lslot), Sym::Closure(cfid)) = (cell, val) {
+                            cell_fid.insert(lslot, cfid);
+                        }
+                    } else {
+                        stack.clear();
+                    }
+                }
+                50 => {
+                    if stack.len() >= 2 {
+                        let _val = stack.pop().unwrap();
+                        let cell = stack.pop().unwrap();
+                        if let Sym::Local(lslot) = cell {
+                            cell_fid.remove(&lslot);
+                        }
+                    } else {
+                        stack.clear();
+                    }
+                }
+                4 => {
+                    if let Some(val) = stack.pop() {
+                        if let Sym::Closure(cfid) = val {
+                            loc_val.insert(arg, cfid);
+                        } else {
+                            loc_val.remove(&arg);
+                        }
+                    } else {
+                        loc_val.remove(&arg);
+                    }
+                }
+                1 | 2 | 45 | 47 | 84 | 86 | 87 | 105 | 106 | 107 | 145 | 197 | 198 => {
+                    stack.push(Sym::Other);
+                }
+                5 => {
+                    stack.pop();
+                }
+                6 => {
+                    let top = stack.last().copied().unwrap_or(Sym::Other);
+                    stack.push(top);
+                }
+                _ => {
+                    stack.clear();
+                }
+            }
+        }
+
+        for (cfid, caps) in child_caps {
+            let mut next_map = BTreeMap::new();
+            for (ci, sym) in caps.into_iter().enumerate() {
+                let resolved = match sym {
+                    Sym::Local(lslot) => cell_fid.get(&lslot).copied(),
+                    Sym::Cap(cslot) => cap_map.get(&cslot).copied(),
+                    Sym::Closure(k) => Some(k),
+                    Sym::Other => None,
+                };
+                if let Some(target_fid) = resolved {
+                    next_map.insert(ci, target_fid);
+                }
+            }
+            if !next_map.is_empty() {
+                out.insert(cfid, next_map.clone());
+            }
+            visit(prog, cfid, &next_map, out);
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    if !prog.functions.is_empty() {
+        visit(prog, 0, &BTreeMap::new(), &mut out);
+    }
+    out
+}
+
+/// Detect the exact 8-op `for-of` `CallIterNext` sequence starting at `pc`:
+/// `pc+0`: CallMethod 0
+/// `pc+1`: RequireObject
+/// `pc+2`: Dup
+/// `pc+3`: GetField "done"
+/// `pc+4`: JumpIfFalse (pc+7)
+/// `pc+5`: Pop
+/// `pc+6`: Jump done_to
+/// `pc+7`: GetField "value"
+/// Returns `Some(done_to_pc)` when matched.
+fn match_call_iter_next(prog: &GspProgram, f: &GspFunction, ops: &[GspOp], pc: usize) -> Option<usize> {
+    if pc + 8 > ops.len() {
+        return None;
+    }
+    if ops[pc].op != 83 || ops[pc].arg != 0 {
+        return None;
+    }
+    if ops[pc + 1].op != 117 || ops[pc + 2].op != 6 || ops[pc + 3].op != 79 {
+        return None;
+    }
+    if !const_is_ascii(prog, prog.constants[f.constants + ops[pc + 3].arg as usize], "done") {
+        return None;
+    }
+    if ops[pc + 4].op != 14 || find_target(ops, ops[pc + 4].arg) != Some(pc + 7) {
+        return None;
+    }
+    if ops[pc + 5].op != 5 || ops[pc + 6].op != 13 || ops[pc + 7].op != 79 {
+        return None;
+    }
+    if !const_is_ascii(prog, prog.constants[f.constants + ops[pc + 7].arg as usize], "value") {
+        return None;
+    }
+    let done_to = find_target(ops, ops[pc + 6].arg)?;
+    Some(done_to)
+}
+
 struct AnalyzedFn {
     depths: Vec<i32>,
     max_depth: usize,
@@ -253,6 +412,8 @@ struct AnalyzedFn {
     has_nonscalar_consts: bool,
     /// Local slots that are initialized exclusively by `NewArguments; SetLocal slot` in strict mode.
     deferred_arg_slots: BTreeSet<usize>,
+    /// `pc -> done_to_pc` for fused `for-of` `CallIterNext` sites.
+    iter_next_sites: BTreeMap<usize, usize>,
     /// Basic-block leaders: pc -> bb_id.
     bb_map: BTreeMap<usize, usize>,
     bb_starts: Vec<usize>,
@@ -372,6 +533,16 @@ fn analyze_fn(prog: &GspProgram, f: &GspFunction) -> Option<AnalyzedFn> {
         }
     }
 
+    // Detect `CallIterNext` sites (ensure `pc + 8` exists and is reachable).
+    let mut iter_next_sites = BTreeMap::new();
+    for pc in 0..ops.len() {
+        if depths[pc] >= 2 && pc + 8 < ops.len() && depths[pc + 8] >= 0 {
+            if let Some(done_to) = match_call_iter_next(prog, f, ops, pc) {
+                iter_next_sites.insert(pc, done_to);
+            }
+        }
+    }
+
     // Compute basic-block leaders.
     let mut leaders = BTreeSet::new();
     leaders.insert(0usize);
@@ -385,10 +556,12 @@ fn analyze_fn(prog: &GspProgram, f: &GspFunction) -> Option<AnalyzedFn> {
         if matches!(flow, 1 | 2 | 4) && i + 1 < ops.len() && depths[i + 1] >= 0 {
             leaders.insert(i + 1);
         }
-        // EndFinally / CallFinally can transfer control dynamically: split after them.
         if matches!(ops[i].op, 60 | 71) && i + 1 < ops.len() && depths[i + 1] >= 0 {
             leaders.insert(i + 1);
         }
+    }
+    for &pc in iter_next_sites.keys() {
+        leaders.insert(pc + 8);
     }
 
     let bb_starts: Vec<usize> = leaders.into_iter().collect();
@@ -403,17 +576,56 @@ fn analyze_fn(prog: &GspProgram, f: &GspFunction) -> Option<AnalyzedFn> {
         has_handlers,
         has_nonscalar_consts,
         deferred_arg_slots,
+        iter_next_sites,
         bb_map,
         bb_starts,
     })
 }
 
-fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &AnalyzedFn) {
+fn truthy_expr(v: &str) -> String {
+    format!("aot_truthy(h, {v})")
+}
+
+fn emit_status_check(out: &mut String, has_handlers: bool, rel_pc_after: usize, live_ops: usize) {
+    if has_handlers {
+        let _ = writeln!(
+            out,
+            "                if c.aot_status != aot_status::Ok {{ deopt_pc = {rel_pc_after}; deopt_ops = {live_ops}; if c.aot_status == aot_status::Throw && hs.len > 0 {{ bb = -1; continue; }} break; }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "                if c.aot_status != aot_status::Ok {{ deopt_pc = {rel_pc_after}; deopt_ops = {live_ops}; break; }}"
+        );
+    }
+}
+
+fn inline_check_stmt(has_handlers: bool, rel_pc_after: usize, live_ops: usize) -> String {
+    if has_handlers {
+        format!(
+            "if c.aot_status != aot_status::Ok {{ deopt_pc = {rel_pc_after}; deopt_ops = {live_ops}; if c.aot_status == aot_status::Throw && hs.len > 0 {{ bb = -1; continue; }} break; }}"
+        )
+    } else {
+        format!(
+            "if c.aot_status != aot_status::Ok {{ deopt_pc = {rel_pc_after}; deopt_ops = {live_ops}; break; }}"
+        )
+    }
+}
+
+fn emit_function(
+    out: &mut String,
+    prog: &GspProgram,
+    f: &GspFunction,
+    an: &AnalyzedFn,
+    selected_set: &BTreeSet<usize>,
+    static_caps: Option<&BTreeMap<usize, usize>>,
+    next_ic_id: &mut usize,
+) {
     let fid = f.id;
     let ops = &prog.ops[f.start..f.start + f.count];
     let _ = writeln!(
         out,
-        "recursive fn aot_fn_{fid}(owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, callee: Value, receiver: Value, argc: i64, a0: Value, a1: Value, a2: Value, a3: Value, extra_base: i64) -> Value {{"
+        "recursive fn aot_fn_{fid}(owner: Job&, loops: LoopCache&, cache: jit::Cache&, callee: Value, receiver: Value, argc: i64, a0: Value, a1: Value, a2: Value, a3: Value, extra_base: i64) -> Value {{"
     );
     let _ = writeln!(out, "    let job .= owner_ref(owner); let c .= owner_ref(cache); let h .= job.heap; let code .= h.code;");
     let _ = writeln!(out, "    c.aot_depth += 1; defer {{ c.aot_depth -= 1; }}");
@@ -453,22 +665,6 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
     let _ = writeln!(out, "    var bb: i64 = 0;");
     let _ = writeln!(out, "    var deopt_pc: i64 = -1; var deopt_ops: i64 = 0;");
 
-    // Compact 1-line status check inside the loop; catch/finally unwinding lives
-    // once in arm `-1 => { ... }` per function with handlers.
-    let emit_check = |out: &mut String, rel_pc_after: usize, live_ops: usize| {
-        if an.has_handlers {
-            let _ = writeln!(
-                out,
-                "                if c.aot_status != aot_status::Ok {{ deopt_pc = {rel_pc_after}; deopt_ops = {live_ops}; if c.aot_status == aot_status::Throw && hs.len > 0 {{ bb = -1; continue; }} break; }}"
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "                if c.aot_status != aot_status::Ok {{ deopt_pc = {rel_pc_after}; deopt_ops = {live_ops}; break; }}"
-            );
-        }
-    };
-
     let _ = writeln!(out, "    loop {{");
     let _ = writeln!(out, "        match bb {{");
 
@@ -481,6 +677,8 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
         let _ = writeln!(out, "            {bb_idx} => {{");
         let mut pc = start_pc;
         let mut terminated = false;
+        let mut stack_fid: Vec<Option<usize>> = vec![None; an.max_depth];
+
         while pc < end_pc {
             let d0 = an.depths[pc];
             if d0 < 0 {
@@ -502,23 +700,22 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                 }
             }
 
-            // Peephole 2: GetLocal slot (deferred arguments) followed by GetField "length"
+            // Peephole 2: GetLocal slot (deferred arguments) followed by GetField "length" or GetElem
             if ins.op == 3 && an.deferred_arg_slots.contains(&arg) {
                 if pc + 1 < end_pc && ops[pc + 1].op == 79 {
                     let k = ops[pc + 1].arg as usize;
                     if const_is_ascii(prog, prog.constants[f.constants + k], "length") {
+                        let chk = inline_check_stmt(an.has_handlers, pc + 2, d);
                         let _ = writeln!(
                             out,
-                            "                if l{arg}.is_hole() {{ s{d} = number(argc); }} else {{ s{d} = aot_get_named(job, loops, cache, memo, {}, l{arg}, h.constants[cb + {k}]);",
+                            "                if l{arg}.is_hole() {{ s{d} = number(argc); }} else {{ s{d} = aot_get_named(job, loops, cache, {}, l{arg}, h.constants[cb + {k}]); {chk} }}",
                             0x4000_0000i64 + (f.start + pc + 1) as i64
                         );
-                        emit_check(out, pc + 2, d);
-                        let _ = writeln!(out, "                }}");
+                        stack_fid[d] = None;
                         pc += 2;
                         continue;
                     }
                 }
-                // Peephole 2b: GetLocal slot; (GetLocal idx | Const idx); GetElem
                 if pc + 2 < end_pc && ops[pc + 2].op == 90 && (ops[pc + 1].op == 3 || ops[pc + 1].op == 1) {
                     let idx_expr = if ops[pc + 1].op == 3 {
                         let islot = ops[pc + 1].arg as usize;
@@ -533,31 +730,66 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                             .map(|w| format!("Value {{ word: {w} }}"))
                     };
                     if let Some(ie) = idx_expr {
+                        let chk = inline_check_stmt(an.has_handlers, pc + 3, d);
+                        let spc = 0x4000_0000i64 + (f.start + pc + 2) as i64;
                         let _ = writeln!(
                             out,
-                            "                if l{arg}.is_hole() {{ let aidx = number_index({ie}); if aidx >= 0 && aidx < argc {{ s{d} = aot_arg(argc, a0, a1, a2, a3, c.aot_args, extra_base, aidx); }} else {{ l{arg} = aot_make_arguments(job, cache, {fid}, callee, argc, a0, a1, a2, a3, extra_base, false, 0); if c.aot_status == aot_status::Ok {{ s{d} = aot_get_elem(job, loops, cache, memo, {}, l{arg}, {ie}); }} }} }} else {{ s{d} = aot_get_elem(job, loops, cache, memo, {}, l{arg}, {ie}); }}",
-                            0x4000_0000i64 + (f.start + pc + 2) as i64,
-                            0x4000_0000i64 + (f.start + pc + 2) as i64
+                            "                if l{arg}.is_hole() {{ let aidx = number_index({ie}); if aidx >= 0 && aidx < argc {{ s{d} = aot_arg(argc, a0, a1, a2, a3, c.aot_args, extra_base, aidx); }} else {{ l{arg} = aot_make_arguments(job, cache, {fid}, callee, argc, a0, a1, a2, a3, extra_base, false, 0); if c.aot_status == aot_status::Ok {{ s{d} = aot_get_elem(job, loops, cache, {spc}, l{arg}, {ie}); }} {chk} }} }} else {{ s{d} = aot_get_elem(job, loops, cache, {spc}, l{arg}, {ie}); {chk} }}"
                         );
-                        emit_check(out, pc + 3, d);
+                        stack_fid[d] = None;
                         pc += 3;
                         continue;
                     }
                 }
             }
 
-            // Peephole 3: GetCapture slot; CellGet
+            // Peephole 2c: GetIterator; Dup; GetField "next"; SetLocal next_s; GetField "iterator"; SetLocal iter_s
+            if ins.op == 116
+                && ins.arg == 0
+                && pc + 5 < end_pc
+                && ops[pc + 1].op == 6
+                && ops[pc + 2].op == 79
+                && ops[pc + 3].op == 4
+                && ops[pc + 4].op == 79
+                && ops[pc + 5].op == 4
+            {
+                let next_k = ops[pc + 2].arg as usize;
+                let iter_k = ops[pc + 4].arg as usize;
+                if const_is_ascii(prog, prog.constants[f.constants + next_k], "next")
+                    && const_is_ascii(prog, prog.constants[f.constants + iter_k], "iterator")
+                {
+                    let next_s = ops[pc + 3].arg as usize;
+                    let iter_s = ops[pc + 5].arg as usize;
+                    let a = d - 1;
+                    let chk_iter = inline_check_stmt(an.has_handlers, pc + 1, a);
+                    let chk_next = inline_check_stmt(an.has_handlers, pc + 3, a + 1);
+                    let chk_it = inline_check_stmt(an.has_handlers, pc + 5, a);
+                    let spc_next = 0x4000_0000i64 + (f.start + pc + 2) as i64;
+                    let spc_iter = 0x4000_0000i64 + (f.start + pc + 4) as i64;
+                    let _ = writeln!(
+                        out,
+                        "                {{ let iok, inx, icur = aot_array_iter_record(job, cache, s{a}, h.constants[cb + {next_k}]); if iok {{ l{next_s} = inx; l{iter_s} = icur; }} else {{ {chk_iter} let irec = aot_get_iterator(job, loops, cache, s{a}, false); {chk_iter} s{a} = irec; let nx = aot_get_named(job, loops, cache, {spc_next}, irec, h.constants[cb + {next_k}]); {chk_next} l{next_s} = nx; let it = aot_get_named(job, loops, cache, {spc_iter}, irec, h.constants[cb + {iter_k}]); {chk_it} l{iter_s} = it; }} }}"
+                    );
+                    pc += 6;
+                    continue;
+                }
+            }
+
+            // Peephole 3: GetCapture slot; CellGet (fast hit, check status ONLY on slow path!)
             if ins.op == 46 && pc + 1 < end_pc && ops[pc + 1].op == 49 {
+                let chk = inline_check_stmt(an.has_handlers, pc + 2, d);
                 let _ = writeln!(
                     out,
-                    "                {{ let cc = slot(h, cap_base + {arg}); let cv = aot_read_cell_fast(h, cc); s{d} = if !cv.is_hole() {{ cv }} else {{ aot_read_cell(job, cache, cc) }}; }}"
+                    "                {{ let cc = slot(h, cap_base + {arg}); let cv = aot_cell_hit(h, cc); if !cv.is_hole() {{ s{d} = cv; }} else {{ s{d} = aot_read_cell(job, cache, cc); {chk} }} }}"
                 );
-                emit_check(out, pc + 2, d);
+                stack_fid[d] = static_caps
+                    .and_then(|m| m.get(&arg).copied())
+                    .filter(|tfid| selected_set.contains(tfid));
                 pc += 2;
                 continue;
             }
 
-            // Peephole 3b: Const null/undefined; StrictEq [; JumpIfFalse] or LooseEq [; JumpIfFalse]
+            // Peephole 3b: Const null/undefined/bool; StrictEq|LooseEq [; Not] [; JumpIfFalse]
             if ins.op == 1 && pc + 1 < end_pc && (ops[pc + 1].op == 11 || ops[pc + 1].op == 41) {
                 let cval = prog.constants[f.constants + arg];
                 let is_loose = ops[pc + 1].op == 41;
@@ -575,7 +807,7 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                 };
                 if let Some(pred) = fast_pred {
                     let a = d - 1;
-                    // Check if followed by Not; JumpIfFalse or JumpIfFalse!
+                    stack_fid[a] = None;
                     if pc + 3 < end_pc && ops[pc + 2].op == 12 && ops[pc + 3].op == 14 {
                         let target_pc = find_target(ops, ops[pc + 3].arg).unwrap();
                         let target_bb = an.bb_map[&target_pc];
@@ -614,7 +846,7 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                 }
             }
 
-            // Peephole 3c: Typeof; Const "string"|"number"|"boolean"|"undefined"|"function"|"object"; StrictEq [; JumpIfFalse]
+            // Peephole 3c: Typeof; Const "string"|...; StrictEq [; JumpIfFalse]
             if ins.op == 78 && pc + 2 < end_pc && ops[pc + 1].op == 1 && ops[pc + 2].op == 11 {
                 let k = ops[pc + 1].arg as usize;
                 let cval = prog.constants[f.constants + k];
@@ -635,6 +867,7 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                     None
                 };
                 if let Some(pred) = pred {
+                    stack_fid[a] = None;
                     if pc + 3 < end_pc && ops[pc + 3].op == 14 {
                         let target_pc = find_target(ops, ops[pc + 3].arg).unwrap();
                         let target_bb = an.bb_map[&target_pc];
@@ -651,15 +884,18 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                 }
             }
 
-            // Peephole 4: StrictEq; JumpIfFalse target
+            // Peephole 4: StrictEq; JumpIfFalse target (fast hit, slow check only on miss!)
             if ins.op == 11 && pc + 1 < end_pc && ops[pc + 1].op == 14 {
                 let target_pc = find_target(ops, ops[pc + 1].arg).unwrap();
                 let target_bb = an.bb_map[&target_pc];
                 let fall_bb = an.bb_map[&(pc + 2)];
                 let a = d - 2;
                 let b = d - 1;
-                let _ = writeln!(out, "                let eq = aot_strict_eq(job, cache, s{a}, s{b});");
-                emit_check(out, pc + 1, a);
+                let chk = inline_check_stmt(an.has_handlers, pc + 1, a);
+                let _ = writeln!(
+                    out,
+                    "                let sr = aot_eq_hit(s{a}, s{b}); var eq = sr == 1; if sr < 0 {{ eq = aot_strict_eq_slow(job, cache, s{a}, s{b}); {chk} }}"
+                );
                 if target_pc <= pc {
                     let bb_ops = (pc + 2 - start_pc) as i64;
                     let _ = writeln!(
@@ -673,48 +909,68 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                 break;
             }
 
-            // Peephole 5: Not; JumpIfFalse target
+            // Peephole 5: Not; JumpIfFalse target (inline truthy!)
             if ins.op == 12 && pc + 1 < end_pc && ops[pc + 1].op == 14 {
                 let target_pc = find_target(ops, ops[pc + 1].arg).unwrap();
                 let target_bb = an.bb_map[&target_pc];
                 let fall_bb = an.bb_map[&(pc + 2)];
                 let a = d - 1;
+                let tr = truthy_expr(&format!("s{a}"));
                 if target_pc <= pc {
                     let bb_ops = (pc + 2 - start_pc) as i64;
                     let _ = writeln!(
                         out,
-                        "                if !aot_truthy(h, s{a}) {{ bb = {fall_bb}; }} else {{ c.aot_steps_used += {bb_ops}; c.aot_steps_left -= {bb_ops}; if h.reclaim || c.aot_steps_left <= 0 {{ c.aot_status = aot_status::Deopt; c.aot_deopts += 1; deopt_pc = {target_pc}; deopt_ops = {a}; break; }} bb = {target_bb}; }}"
+                        "                if !{tr} {{ bb = {fall_bb}; }} else {{ c.aot_steps_used += {bb_ops}; c.aot_steps_left -= {bb_ops}; if h.reclaim || c.aot_steps_left <= 0 {{ c.aot_status = aot_status::Deopt; c.aot_deopts += 1; deopt_pc = {target_pc}; deopt_ops = {a}; break; }} bb = {target_bb}; }}"
                     );
                 } else {
-                    let _ = writeln!(out, "                bb = if aot_truthy(h, s{a}) {{ {target_bb} }} else {{ {fall_bb} }};");
+                    let _ = writeln!(out, "                bb = if {tr} {{ {target_bb} }} else {{ {fall_bb} }};");
                 }
                 terminated = true;
                 break;
             }
 
+            // Peephole 6: CallIterNext (for-of fast path on ArrayIterator)
+            if let Some(&done_to) = an.iter_next_sites.get(&pc) {
+                let base = d - 2;
+                let item_bb = an.bb_map[&(pc + 8)];
+                let done_bb = an.bb_map[&done_to];
+                let chk = inline_check_stmt(an.has_handlers, pc + 1, base);
+                let _ = writeln!(
+                    out,
+                    "                {{ let istep, ival = aot_array_iter_step(job, s{base}, s{}); if istep == 1 {{ s{base} = ival; bb = {item_bb}; continue; }} if istep == 2 {{ bb = {done_bb}; continue; }} s{base} = aot_call_method(job, loops, cache, s{}, s{base}, 0, js_undefined(), js_undefined(), js_undefined(), js_undefined(), 0); {chk} }}",
+                    base + 1,
+                    base + 1
+                );
+                stack_fid[base] = None;
+                pc += 1;
+                continue;
+            }
+
             // Emit single instruction
             match ins.op {
                 1 => {
-                    // Const
                     let c = prog.constants[f.constants + arg];
                     if let Some(w) = const_word(c) {
                         let _ = writeln!(out, "                s{d} = Value {{ word: {w} }};");
                     } else {
                         let _ = writeln!(out, "                s{d} = h.constants[cb + {arg}];");
                     }
+                    stack_fid[d] = None;
                 }
                 2 => {
                     let _ = writeln!(out, "                s{d} = js_undefined();");
+                    stack_fid[d] = None;
                 }
                 3 => {
                     if an.deferred_arg_slots.contains(&arg) {
+                        let chk = inline_check_stmt(an.has_handlers, pc + 1, d);
                         let _ = writeln!(
                             out,
-                            "                if l{arg}.is_hole() {{ l{arg} = aot_make_arguments(job, cache, {fid}, callee, argc, a0, a1, a2, a3, extra_base, false, 0); }}"
+                            "                if l{arg}.is_hole() {{ l{arg} = aot_make_arguments(job, cache, {fid}, callee, argc, a0, a1, a2, a3, extra_base, false, 0); {chk} }}"
                         );
-                        emit_check(out, pc + 1, d);
                     }
                     let _ = writeln!(out, "                s{d} = l{arg};");
+                    stack_fid[d] = None;
                 }
                 4 => {
                     let _ = writeln!(out, "                l{arg} = s{};", d - 1);
@@ -722,9 +978,12 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                 5 => {}
                 6 => {
                     let _ = writeln!(out, "                s{d} = s{};", d - 1);
+                    stack_fid[d] = stack_fid[d - 1];
                 }
                 92 => {
                     let _ = writeln!(out, "                s{d} = s{}; s{} = s{};", d - 2, d + 1, d - 1);
+                    stack_fid[d] = stack_fid[d - 2];
+                    stack_fid[d + 1] = stack_fid[d - 1];
                 }
                 167 => {
                     let _ = writeln!(
@@ -736,16 +995,25 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                         d + 2,
                         d - 1
                     );
+                    stack_fid[d] = stack_fid[d - 3];
+                    stack_fid[d + 1] = stack_fid[d - 2];
+                    stack_fid[d + 2] = stack_fid[d - 1];
                 }
                 11 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = boolean(aot_strict_eq(job, cache, s{a}, s{b}));");
-                    emit_check(out, pc + 1, a);
+                    let chk = inline_check_stmt(an.has_handlers, pc + 1, a);
+                    let _ = writeln!(
+                        out,
+                        "                {{ let sr = aot_eq_hit(s{a}, s{b}); if sr >= 0 {{ s{a} = boolean(sr == 1); }} else {{ s{a} = boolean(aot_strict_eq_slow(job, cache, s{a}, s{b})); {chk} }} }}"
+                    );
+                    stack_fid[a] = None;
                 }
                 12 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = boolean(!aot_truthy(h, s{a}));");
+                    let tr = truthy_expr(&format!("s{a}"));
+                    let _ = writeln!(out, "                s{a} = boolean(!{tr});");
+                    stack_fid[a] = None;
                 }
                 13 => {
                     let target_pc = find_target(ops, ins.arg).unwrap();
@@ -766,14 +1034,15 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                     let target_bb = an.bb_map[&target_pc];
                     let fall_bb = an.bb_map[&(pc + 1)];
                     let a = d - 1;
+                    let tr = truthy_expr(&format!("s{a}"));
                     if target_pc <= pc {
                         let bb_ops = (pc + 1 - start_pc) as i64;
                         let _ = writeln!(
                             out,
-                            "                if aot_truthy(h, s{a}) {{ bb = {fall_bb}; }} else {{ c.aot_steps_used += {bb_ops}; c.aot_steps_left -= {bb_ops}; if h.reclaim || c.aot_steps_left <= 0 {{ c.aot_status = aot_status::Deopt; c.aot_deopts += 1; deopt_pc = {target_pc}; deopt_ops = {a}; break; }} bb = {target_bb}; }}"
+                            "                if {tr} {{ bb = {fall_bb}; }} else {{ c.aot_steps_used += {bb_ops}; c.aot_steps_left -= {bb_ops}; if h.reclaim || c.aot_steps_left <= 0 {{ c.aot_status = aot_status::Deopt; c.aot_deopts += 1; deopt_pc = {target_pc}; deopt_ops = {a}; break; }} bb = {target_bb}; }}"
                         );
                     } else {
-                        let _ = writeln!(out, "                bb = if aot_truthy(h, s{a}) {{ {fall_bb} }} else {{ {target_bb} }};");
+                        let _ = writeln!(out, "                bb = if {tr} {{ {fall_bb} }} else {{ {target_bb} }};");
                     }
                     terminated = true;
                     break;
@@ -795,173 +1064,211 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                     let a = d - 2;
                     let b = d - 1;
                     let op_code = ins.op;
-                    // Inline numeric fast path for all arithmetic/comparison/bitwise ops!
-                    match op_code {
-                        7 | 73 => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() && s{b}.is_number() {{ number(s{a}.num() + s{b}.num()) }} else {{ aot_binary(job, loops, cache, memo, {op_code}, s{a}, s{b}) }};");
-                        }
-                        8 => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() && s{b}.is_number() {{ number(s{a}.num() - s{b}.num()) }} else {{ aot_binary(job, loops, cache, memo, {op_code}, s{a}, s{b}) }};");
-                        }
-                        9 => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() && s{b}.is_number() {{ number(s{a}.num() * s{b}.num()) }} else {{ aot_binary(job, loops, cache, memo, {op_code}, s{a}, s{b}) }};");
-                        }
-                        10 | 74 => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() && s{b}.is_number() {{ boolean(s{a}.num() < s{b}.num()) }} else {{ aot_binary(job, loops, cache, memo, {op_code}, s{a}, s{b}) }};");
-                        }
-                        38 | 75 => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() && s{b}.is_number() {{ boolean(s{a}.num() > s{b}.num()) }} else {{ aot_binary(job, loops, cache, memo, {op_code}, s{a}, s{b}) }};");
-                        }
-                        39 | 76 => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() && s{b}.is_number() {{ boolean(s{a}.num() <= s{b}.num()) }} else {{ aot_binary(job, loops, cache, memo, {op_code}, s{a}, s{b}) }};");
-                        }
-                        40 | 77 => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() && s{b}.is_number() {{ boolean(s{a}.num() >= s{b}.num()) }} else {{ aot_binary(job, loops, cache, memo, {op_code}, s{a}, s{b}) }};");
-                        }
-                        _ => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() && s{b}.is_number() {{ arithmetic({op_code}, s{a}.num(), s{b}.num()) }} else {{ aot_binary(job, loops, cache, memo, {op_code}, s{a}, s{b}) }};");
-                        }
-                    }
-                    emit_check(out, pc + 1, a);
+                    let chk = inline_check_stmt(an.has_handlers, pc + 1, a);
+                    let fast = match op_code {
+                        7 | 73 => format!("number(s{a}.num() + s{b}.num())"),
+                        8 => format!("number(s{a}.num() - s{b}.num())"),
+                        9 => format!("number(s{a}.num() * s{b}.num())"),
+                        10 | 74 => format!("boolean(s{a}.num() < s{b}.num())"),
+                        38 | 75 => format!("boolean(s{a}.num() > s{b}.num())"),
+                        39 | 76 => format!("boolean(s{a}.num() <= s{b}.num())"),
+                        40 | 77 => format!("boolean(s{a}.num() >= s{b}.num())"),
+                        _ => format!("arithmetic({op_code}, s{a}.num(), s{b}.num())"),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "                if s{a}.is_number() && s{b}.is_number() {{ s{a} = {fast}; }} else {{ s{a} = aot_binary(job, loops, cache, {op_code}, s{a}, s{b}); {chk} }}"
+                    );
+                    stack_fid[a] = None;
                 }
                 35 | 36 | 69 | 112 | 113 | 114 => {
                     let a = d - 1;
                     let op_code = ins.op;
+                    let chk = inline_check_stmt(an.has_handlers, pc + 1, a);
                     match op_code {
                         113 => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() {{ number(s{a}.num() + 1.0) }} else {{ aot_unary(job, loops, cache, memo, {op_code}, s{a}) }};");
+                            let _ = writeln!(out, "                if s{a}.is_number() {{ s{a} = number(s{a}.num() + 1.0); }} else {{ s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk} }}");
                         }
                         114 => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() {{ number(s{a}.num() - 1.0) }} else {{ aot_unary(job, loops, cache, memo, {op_code}, s{a}) }};");
+                            let _ = writeln!(out, "                if s{a}.is_number() {{ s{a} = number(s{a}.num() - 1.0); }} else {{ s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk} }}");
                         }
                         35 => {
-                            let _ = writeln!(out, "                s{a} = if s{a}.is_number() {{ number(-s{a}.num()) }} else {{ aot_unary(job, loops, cache, memo, {op_code}, s{a}) }};");
+                            let _ = writeln!(out, "                if s{a}.is_number() {{ s{a} = number(-s{a}.num()); }} else {{ s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk} }}");
                         }
                         _ => {
-                            let _ = writeln!(out, "                s{a} = aot_unary(job, loops, cache, memo, {op_code}, s{a});");
+                            let _ = writeln!(out, "                s{a} = aot_unary(job, loops, cache, {op_code}, s{a}); {chk}");
                         }
                     }
-                    emit_check(out, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 37 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                if !s{a}.is_number() || !s{b}.is_number() {{ s{a}, s{b} = aot_numeric2(job, loops, cache, memo, s{a}, s{b}); }}");
-                    emit_check(out, pc + 1, a);
+                    let chk = inline_check_stmt(an.has_handlers, pc + 1, a);
+                    let _ = writeln!(
+                        out,
+                        "                if !s{a}.is_number() || !s{b}.is_number() {{ s{a}, s{b} = aot_numeric2(job, loops, cache, s{a}, s{b}); {chk} }}"
+                    );
+                    stack_fid[a] = None;
+                    stack_fid[b] = None;
                 }
                 45 => {
                     let _ = writeln!(out, "                s{d} = callee;");
+                    stack_fid[d] = if selected_set.contains(&fid) { Some(fid) } else { None };
                 }
                 46 => {
                     let _ = writeln!(out, "                s{d} = slot(h, cap_base + {arg});");
+                    stack_fid[d] = None;
                 }
                 47 => {
                     let _ = writeln!(out, "                s{d} = aot_new_cell(job, cache, false, false);");
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 197 => {
                     let _ = writeln!(out, "                s{d} = aot_new_cell(job, cache, true, false);");
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 198 => {
                     let _ = writeln!(out, "                s{d} = aot_new_cell(job, cache, true, true);");
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 48 => {
                     let _ = writeln!(out, "                aot_init_cell(job, cache, s{}, s{});", d - 2, d - 1);
-                    emit_check(out, pc + 1, d - 2);
+                    emit_status_check(out, an.has_handlers, pc + 1, d - 2);
                 }
                 49 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                {{ let cv = aot_read_cell_fast(h, s{a}); s{a} = if !cv.is_hole() {{ cv }} else {{ aot_read_cell(job, cache, s{a}) }}; }}");
-                    emit_check(out, pc + 1, a);
+                    let chk = inline_check_stmt(an.has_handlers, pc + 1, a);
+                    let _ = writeln!(
+                        out,
+                        "                {{ let cv = aot_cell_hit(h, s{a}); if !cv.is_hole() {{ s{a} = cv; }} else {{ s{a} = aot_read_cell(job, cache, s{a}); {chk} }} }}"
+                    );
+                    stack_fid[a] = None;
                 }
                 50 => {
                     let _ = writeln!(out, "                aot_write_cell(job, cache, s{}, s{});", d - 2, d - 1);
-                    emit_check(out, pc + 1, d - 2);
+                    emit_status_check(out, an.has_handlers, pc + 1, d - 2);
                 }
                 78 => {
                     let a = d - 1;
                     let _ = writeln!(out, "                s{a} = aot_typeof(job, cache, s{a});");
-                    emit_check(out, pc + 1, a);
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 79 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_get_named(job, loops, cache, memo, {site_pc}, s{a}, h.constants[cb + {arg}]);");
-                    emit_check(out, pc + 1, a);
+                    let ic_id = *next_ic_id;
+                    *next_ic_id += 1;
+                    let cval = prog.constants[f.constants + arg];
+                    let helper = if const_is_ascii(prog, cval, "length")
+                        || const_is_ascii(prog, cval, "name")
+                        || const_is_ascii(prog, cval, "prototype")
+                    {
+                        "aot_prop_hit_lazy"
+                    } else {
+                        "aot_prop_hit"
+                    };
+                    let chk = inline_check_stmt(an.has_handlers, pc + 1, a);
+                    let _ = writeln!(
+                        out,
+                        "                {{ let pv = {helper}(h, c.aot_prop_ic[{ic_id}], s{a}); if !pv.is_hole() {{ s{a} = pv; }} else {{ s{a} = aot_get_named_miss(job, loops, cache, {ic_id}, {site_pc}, s{a}, h.constants[cb + {arg}]); {chk} }} }}"
+                    );
+                    stack_fid[a] = None;
                 }
                 80 | 151 => {
                     let a = d - 2;
                     let b = d - 1;
                     let strict = ins.op == 151 || f.strict;
-                    let _ = writeln!(out, "                s{a} = aot_set_named(job, loops, cache, memo, {site_pc}, s{a}, h.constants[cb + {arg}], s{b}, {strict});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_set_named(job, loops, cache, {site_pc}, s{a}, h.constants[cb + {arg}], s{b}, {strict});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 90 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_get_elem(job, loops, cache, memo, {site_pc}, s{a}, s{b});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_get_elem(job, loops, cache, {site_pc}, s{a}, s{b});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 91 | 152 => {
                     let a = d - 3;
                     let b = d - 2;
                     let v = d - 1;
                     let strict = ins.op == 152 || f.strict;
-                    let _ = writeln!(out, "                s{a} = aot_set_elem(job, loops, cache, memo, s{a}, s{b}, s{v}, {strict});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_set_elem(job, loops, cache, s{a}, s{b}, s{v}, {strict});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 106 | 107 => {
                     let throws = ins.op == 106;
-                    let _ = writeln!(out, "                s{d} = aot_get_global(job, loops, cache, memo, {site_pc}, h.constants[cb + {arg}], {throws});");
-                    emit_check(out, pc + 1, d);
+                    let ic_id = *next_ic_id;
+                    *next_ic_id += 1;
+                    let chk = inline_check_stmt(an.has_handlers, pc + 1, d);
+                    let _ = writeln!(
+                        out,
+                        "                {{ let gv = aot_global_hit(job, c.aot_prop_ic[{ic_id}]); if !gv.is_hole() {{ s{d} = gv; }} else {{ s{d} = aot_get_global_miss(job, loops, cache, {ic_id}, {site_pc}, h.constants[cb + {arg}], {throws}); {chk} }} }}"
+                    );
+                    stack_fid[d] = None;
                 }
                 105 => {
                     let _ = writeln!(out, "                s{d} = h.global;");
+                    stack_fid[d] = None;
                 }
                 86 => {
                     let _ = writeln!(out, "                s{d} = aot_this(job, cache, receiver, {}, true);", f.strict);
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 145 => {
                     let _ = writeln!(out, "                s{d} = receiver;");
+                    stack_fid[d] = None;
                 }
                 16 => {
                     let _ = writeln!(out, "                s{d} = aot_new_object(job, cache, true);");
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 84 => {
                     let _ = writeln!(out, "                s{d} = aot_new_object(job, cache, false);");
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 87 => {
                     let _ = writeln!(out, "                s{d} = aot_new_array(job, cache);");
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 88 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_append(job, loops, cache, memo, s{a}, s{b});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_append(job, loops, cache, s{a}, s{b});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 89 => {
                     let a = d - 1;
                     let _ = writeln!(out, "                s{a} = aot_append_hole(job, cache, s{a});");
-                    emit_check(out, pc + 1, a);
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 81 | 103 | 104 => {
                     let a = d - 2;
                     let b = d - 1;
                     let half = match ins.op { 81 => 0, 103 => 1, _ => 2 };
-                    let _ = writeln!(out, "                s{a} = aot_define_named(job, loops, cache, memo, {site_pc}, s{a}, h.constants[cb + {arg}], s{b}, {half});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_define_named(job, loops, cache, {site_pc}, s{a}, h.constants[cb + {arg}], s{b}, {half});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 130 => {
                     let a = d - 3;
                     let b = d - 2;
                     let v = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_define_elem(job, loops, cache, memo, s{a}, s{b}, s{v}, 0);");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_define_elem(job, loops, cache, s{a}, s{b}, s{v}, 0);");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 43 | 102 => {
                     let child_fid = prog.children[f.children + arg] as usize;
@@ -982,7 +1289,12 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                         }
                         let _ = writeln!(out, " s{cap_start} = aot_closure(job, cache, {child_fid}, cm, {caps}, {home_expr}); c.aot_args.resize(cm); }}");
                     }
-                    emit_check(out, pc + 1, cap_start);
+                    emit_status_check(out, an.has_handlers, pc + 1, cap_start);
+                    stack_fid[cap_start] = if !is_method && selected_set.contains(&child_fid) {
+                        Some(child_fid)
+                    } else {
+                        None
+                    };
                 }
                 44 | 83 | 94 => {
                     let is_method = ins.op == 83;
@@ -999,36 +1311,49 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                     let a1 = if arg > 1 { format!("s{}", first_s + 1) } else { "js_undefined()".to_string() };
                     let a2 = if arg > 2 { format!("s{}", first_s + 2) } else { "js_undefined()".to_string() };
                     let a3 = if arg > 3 { format!("s{}", first_s + 3) } else { "js_undefined()".to_string() };
-                    if arg <= 4 {
-                        if is_construct {
-                            let _ = writeln!(
-                                out,
-                                "                s{base} = aot_call_slow(job, loops, cache, memo, s{callee_s}, js_undefined(), {arg}, {a0}, {a1}, {a2}, {a3}, 0, false, true);"
-                            );
-                        } else {
-                            let _ = writeln!(
-                                out,
-                                "                s{base} = aot_call(job, loops, cache, memo, s{callee_s}, {recv_expr}, {arg}, {a0}, {a1}, {a2}, {a3}, 0, {is_method});"
-                            );
-                        }
+                    let direct_tfid = if !is_method && !is_construct {
+                        stack_fid[callee_s]
                     } else {
+                        None
+                    };
+                    let extra_arg = if arg > 4 { "am" } else { "0" };
+                    if arg > 4 {
                         let _ = write!(out, "                {{ let am = c.aot_args.len;");
                         for ai in 4..arg {
                             let _ = write!(out, " c.aot_args.push(s{});", first_s + ai);
                         }
-                        if is_construct {
-                            let _ = writeln!(
-                                out,
-                                " s{base} = aot_call_slow(job, loops, cache, memo, s{callee_s}, js_undefined(), {arg}, {a0}, {a1}, {a2}, {a3}, am, false, true); c.aot_args.resize(am); }}"
-                            );
-                        } else {
-                            let _ = writeln!(
-                                out,
-                                " s{base} = aot_call(job, loops, cache, memo, s{callee_s}, {recv_expr}, {arg}, {a0}, {a1}, {a2}, {a3}, am, {is_method}); c.aot_args.resize(am); }}"
-                            );
-                        }
+                        let _ = write!(out, " ");
+                    } else {
+                        let _ = write!(out, "                ");
                     }
-                    emit_check(out, pc + 1, base);
+                    if is_construct {
+                        let _ = write!(
+                            out,
+                            "s{base} = aot_construct(job, loops, cache, s{callee_s}, {arg}, {a0}, {a1}, {a2}, {a3}, {extra_arg});"
+                        );
+                    } else if is_method {
+                        let _ = write!(
+                            out,
+                            "s{base} = aot_call_method(job, loops, cache, s{callee_s}, {recv_expr}, {arg}, {a0}, {a1}, {a2}, {a3}, {extra_arg});"
+                        );
+                    } else if let Some(tfid) = direct_tfid {
+                        let _ = write!(
+                            out,
+                            "if aot_can_direct(job, cache, s{callee_s}, {tfid}) {{ s{base} = aot_fn_{tfid}(job, loops, cache, s{callee_s}, js_undefined(), {arg}, {a0}, {a1}, {a2}, {a3}, {extra_arg}); }} else {{ s{base} = aot_call_fn(job, loops, cache, s{callee_s}, {arg}, {a0}, {a1}, {a2}, {a3}, {extra_arg}); }}"
+                        );
+                    } else {
+                        let _ = write!(
+                            out,
+                            "s{base} = aot_call_fn(job, loops, cache, s{callee_s}, {arg}, {a0}, {a1}, {a2}, {a3}, {extra_arg});"
+                        );
+                    }
+                    if arg > 4 {
+                        let _ = writeln!(out, " c.aot_args.resize(am); }}");
+                    } else {
+                        let _ = writeln!(out);
+                    }
+                    emit_status_check(out, an.has_handlers, pc + 1, base);
+                    stack_fid[base] = None;
                 }
                 119 | 120 | 121 => {
                     let is_method = ins.op == 120;
@@ -1043,126 +1368,147 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                     };
                     let _ = writeln!(
                         out,
-                        "                s{base} = aot_call_spread(job, loops, cache, memo, s{callee_s}, {recv_expr}, s{arr_s}, {is_method}, {is_construct});"
+                        "                s{base} = aot_call_spread(job, loops, cache, s{callee_s}, {recv_expr}, s{arr_s}, {is_method}, {is_construct});"
                     );
-                    emit_check(out, pc + 1, base);
+                    emit_status_check(out, an.has_handlers, pc + 1, base);
+                    stack_fid[base] = None;
                 }
                 122 => {
                     let a = d - 1;
                     let _ = writeln!(out, "                aot_check_spread(job, cache, s{a});");
-                    emit_check(out, pc + 1, a);
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
                 }
                 101 => {
                     let _ = writeln!(out, "                s{d} = aot_make_arguments(job, cache, {fid}, callee, argc, a0, a1, a2, a3, extra_base, false, 0);");
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 179 => {
                     let _ = writeln!(out, "                s{d} = aot_make_arguments(job, cache, {fid}, callee, argc, a0, a1, a2, a3, extra_base, true, {arg});");
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 115 => {
                     let _ = writeln!(out, "                s{d} = aot_regexp(job, cache, {fid}, {pc}, h.constants[cb + {arg}]);");
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 85 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_to_string(job, loops, cache, memo, s{a});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_to_string(job, loops, cache, s{a});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 93 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{b} = aot_to_property_key(job, loops, cache, memo, s{a}, s{b});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{b} = aot_to_property_key(job, loops, cache, s{a}, s{b});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[b] = None;
                 }
                 95 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_set_proto(job, loops, cache, memo, s{a}, s{b});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_set_proto(job, loops, cache, s{a}, s{b});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 96 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_instanceof(job, loops, cache, memo, s{a}, s{b});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_instanceof(job, loops, cache, s{a}, s{b});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 97 | 153 => {
                     let a = d - 2;
                     let b = d - 1;
                     let strict = ins.op == 153 || f.strict;
-                    let _ = writeln!(out, "                s{a} = aot_delete(job, loops, cache, memo, s{a}, s{b}, {strict});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_delete(job, loops, cache, s{a}, s{b}, {strict});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 98 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_in(job, loops, cache, memo, s{a}, s{b});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_in(job, loops, cache, s{a}, s{b});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 99 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_for_in_start(job, loops, cache, memo, s{a});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_for_in_start(job, loops, cache, s{a});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 100 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a}, s{d} = aot_for_in_next(job, loops, cache, memo, s{a});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a}, s{d} = aot_for_in_next(job, loops, cache, s{a});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
+                    stack_fid[d] = None;
                 }
                 116 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_get_iterator(job, loops, cache, memo, s{a}, false);");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_get_iterator(job, loops, cache, s{a}, false);");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 117 => {
                     let a = d - 1;
                     let _ = writeln!(out, "                aot_require_object(job, cache, s{a});");
-                    emit_check(out, pc + 1, a);
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
                 }
                 127 => {
                     let a = d - 1;
                     let _ = writeln!(out, "                aot_require_coercible(job, cache, s{a});");
-                    emit_check(out, pc + 1, a);
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
                 }
                 128 => {
                     let a = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_own_keys(job, loops, cache, memo, s{a});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_own_keys(job, loops, cache, s{a});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 129 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_is_enumerable(job, loops, cache, memo, s{a}, s{b});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_is_enumerable(job, loops, cache, s{a}, s{b});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 180 => {
                     let a = d - 2;
                     let b = d - 1;
-                    let _ = writeln!(out, "                s{a} = aot_copy_data(job, loops, cache, memo, s{a}, s{b});");
-                    emit_check(out, pc + 1, a);
+                    let _ = writeln!(out, "                s{a} = aot_copy_data(job, loops, cache, s{a}, s{b});");
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 174 => {
                     let a = d - 1;
                     let _ = writeln!(out, "                s{a} = boolean(s{a}.is_object() && node(h, s{a}.id()).kind == node_kind::Binding);");
+                    stack_fid[a] = None;
                 }
                 175 => {
                     let a = d - 1;
                     let _ = writeln!(out, "                s{a} = boolean(javascript_object(h, s{a}));");
+                    stack_fid[a] = None;
                 }
                 176 => {
                     let a = d - 1;
                     let _ = writeln!(out, "                s{a} = aot_this(job, cache, s{a}, false, true);");
-                    emit_check(out, pc + 1, a);
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
+                    stack_fid[a] = None;
                 }
                 42 => {
                     let _ = writeln!(out, "                aot_throw_error(job, cache, {}, {fid});", ins.arg);
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
+                    stack_fid[d] = None;
                 }
                 55 => {
                     let a = d - 1;
                     let _ = writeln!(out, "                c.aot_exc = s{a}; c.aot_status = aot_status::Throw; c.aot_throws += 1;");
-                    emit_check(out, pc + 1, a);
+                    emit_status_check(out, an.has_handlers, pc + 1, a);
                     terminated = true;
                     break;
                 }
@@ -1206,18 +1552,21 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                         out,
                         "                s{d} = boolean(hs.len > 0 && hs[hs.len - 1].kind == HandlerKind.Throw);"
                     );
+                    stack_fid[d] = None;
                 }
                 170 => {
                     let _ = writeln!(
                         out,
                         "                s{d} = if hs.len > 0 && hs[hs.len - 1].kind == HandlerKind.Throw {{ hs[hs.len - 1].value }} else {{ js_undefined() }};"
                     );
+                    stack_fid[d] = None;
                 }
                 172 => {
                     let _ = writeln!(
                         out,
                         "                s{d} = boolean(hs.len > 0 && hs[hs.len - 1].kind == HandlerKind.Cancel);"
                     );
+                    stack_fid[d] = None;
                 }
                 60 => {
                     let next_bb = if pc + 1 < ops.len() && an.depths[pc + 1] >= 0 {
@@ -1229,7 +1578,7 @@ fn emit_function(out: &mut String, prog: &GspProgram, f: &GspFunction, an: &Anal
                         out,
                         "                if hs.len > 0 {{ let ch = hs.pop(); match ch.kind {{ Return => {{ var rf = false; while hs.len > 0 {{ let hh = hs.pop(); if hh.kind == HandlerKind.Finally {{ hs.push(Handler {{ frame: 0, pc: hh.pc, operands: hh.operands, locals: hh.locals, kind: HandlerKind.Return, value: ch.value }}); bb = hh.pc; rf = true; break; }} }} if rf {{ continue; }} return ch.value; }}, Throw => {{ c.aot_exc = ch.value; c.aot_status = aot_status::Throw; }}, Jump => {{ bb = ch.pc; continue; }}, _ => {{ bb = {next_bb}; continue; }} }} }} else {{ bb = {next_bb}; continue; }}"
                     );
-                    emit_check(out, pc + 1, d);
+                    emit_status_check(out, an.has_handlers, pc + 1, d);
                     terminated = true;
                     break;
                 }
@@ -1314,34 +1663,6 @@ pub struct AotStats {
     pub goose_bytes: usize,
 }
 
-/// Generate `aot_services.goose` from validated `bbp-services.gsp` bytes.
-/// `mode` may be `"off"`, `"all"`, or `"topN"` (with an optional rank file) / `"hotN"`.
-pub fn generate(gsp_bytes: &[u8], mode: &str, hot_ids: Option<&[usize]>) -> (String, AotStats) {
-    let prog = parse_gsp(gsp_bytes);
-    let total_functions = prog.functions.len();
-
-    if mode == "off" {
-        let stub = include_str!("../../crates/big-boy-pants-js/src/aot_services.goose").to_string();
-        return (
-            stub,
-            AotStats {
-                total_functions,
-                compiled_functions: 0,
-                compiled_insns: 0,
-                goose_bytes: 0,
-            },
-        );
-    }
-
-    let limit_n: Option<usize> = mode.strip_prefix("top").and_then(|s| s.parse().ok());
-
-    let mut analyzed: Vec<(usize, AnalyzedFn)> = Vec::new();
-    for f in &prog.functions {
-        if let Some(an) = analyze_fn(&prog, f) {
-            analyzed.push((f.id, an));
-        }
-    }
-
 /// Ranked service function IDs from Penpot `app.main` (Step 1 profile, top 500
 /// covering 99.38% of all executed service bytecode steps). Used as the default
 /// ranking for `LIGHT_CLJS_BBP_AOT=topN` when `LIGHT_CLJS_BBP_AOT_RANKS` is unset.
@@ -1378,6 +1699,34 @@ const DEFAULT_HOT_FIDS: &[usize] = &[
     1373, 565, 480, 1700, 292, 2421, 1657, 626, 179, 995, 1149, 1003, 2624,
 ];
 
+/// Generate `aot_services.goose` from validated `bbp-services.gsp` bytes.
+/// `mode` may be `"off"`, `"all"`, or `"topN"` (with an optional rank file).
+pub fn generate(gsp_bytes: &[u8], mode: &str, hot_ids: Option<&[usize]>) -> (String, AotStats) {
+    let prog = parse_gsp(gsp_bytes);
+    let total_functions = prog.functions.len();
+
+    if mode == "off" {
+        let stub = include_str!("../../crates/big-boy-pants-js/src/aot_services.goose").to_string();
+        return (
+            stub,
+            AotStats {
+                total_functions,
+                compiled_functions: 0,
+                compiled_insns: 0,
+                goose_bytes: 0,
+            },
+        );
+    }
+
+    let limit_n: Option<usize> = mode.strip_prefix("top").and_then(|s| s.parse().ok());
+
+    let mut analyzed: Vec<(usize, AnalyzedFn)> = Vec::new();
+    for f in &prog.functions {
+        if let Some(an) = analyze_fn(&prog, f) {
+            analyzed.push((f.id, an));
+        }
+    }
+
     let selected: Vec<(usize, AnalyzedFn)> = if let Some(k) = limit_n {
         let ranks = hot_ids.unwrap_or(DEFAULT_HOT_FIDS);
         let mut rank_pos = BTreeMap::new();
@@ -1392,23 +1741,42 @@ const DEFAULT_HOT_FIDS: &[usize] = &[
         analyzed
     };
 
+    let selected_set: BTreeSet<usize> = selected.iter().map(|(fid, _)| *fid).collect();
+    let static_caps_map = compute_static_captures(&prog);
+
     let compiled_functions = selected.len();
     let compiled_insns: usize = selected.iter().map(|(fid, _)| prog.functions[*fid].count).sum();
 
-    let mut out = String::with_capacity(compiled_insns * 120 + 8192);
+    let mut body = String::with_capacity(compiled_insns * 120 + 8192);
+    let mut next_ic_id: usize = 0;
+    for (fid, an) in &selected {
+        emit_function(
+            &mut body,
+            &prog,
+            &prog.functions[*fid],
+            an,
+            &selected_set,
+            static_caps_map.get(fid),
+            &mut next_ic_id,
+        );
+    }
+
+    let mut out = String::with_capacity(body.len() + 16384);
     out.push_str("import std;\n");
     out.push_str("import .source_vm;\n");
     out.push_str("import .jit;\n");
     out.push_str("import .aot_runtime;\n");
     out.push_str("import .compiler_intrinsics;\n");
+    out.push_str("import .property_cache;\n");
     out.push_str("import .realm;\n");
     out.push_str("import .vm;\n");
     out.push_str("import .export_schema;\n\n");
     out.push_str("namespace source;\n\n");
 
     let _ = writeln!(out, "inline fn aot_image_hash() -> u64 {{ return {}; }}", prog.hash);
+    let _ = writeln!(out, "inline fn aot_prop_ic_count() -> i64 {{ return {next_ic_id}; }}");
 
-    // Compact bitmap lookup for aot_has(fid) -> O(1) 2-instruction check!
+    // Compact bitmap lookup for aot_has(fid) -> O(1) 2-instruction check.
     let n_words = (total_functions + 63) / 64;
     let mut bitmap = vec![0u64; n_words];
     for (fid, _) in &selected {
@@ -1427,32 +1795,79 @@ const DEFAULT_HOT_FIDS: &[usize] = &[
         "inline fn aot_has(fid: i64) -> bool {{ return fid >= 0 && fid < {total_functions} && (aot_bitmap[fid >> 6] & ((1 as u64) << (fid & 63))) != 0; }}\n"
     );
 
-    // Emit all compiled service functions.
-    for (fid, an) in &selected {
-        emit_function(&mut out, &prog, &prog.functions[*fid], an);
-    }
+    out.push_str(&body);
 
-    // Emit central dispatch switch over fid (Clang lowers dense match to a single jump table).
-    out.push_str("\nrecursive fn aot_dispatch_fn(owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, fid: i64, callee: Value, receiver: Value, argc: i64, a0: Value, a1: Value, a2: Value, a3: Value, extra_base: i64) -> Value {\n");
+    // Emit central dispatch switch over fid (Clang lowers dense match to a jump table).
+    out.push_str("\nrecursive fn aot_dispatch_fn(owner: Job&, loops: LoopCache&, cache: jit::Cache&, fid: i64, callee: Value, receiver: Value, argc: i64, a0: Value, a1: Value, a2: Value, a3: Value, extra_base: i64) -> Value {\n");
     out.push_str("    return match fid {\n");
     for (fid, _) in &selected {
         let _ = writeln!(
             out,
-            "        {fid} => aot_fn_{fid}(owner, loops, cache, memo, callee, receiver, argc, a0, a1, a2, a3, extra_base),"
+            "        {fid} => aot_fn_{fid}(owner, loops, cache, callee, receiver, argc, a0, a1, a2, a3, extra_base),"
         );
     }
     out.push_str("        _ => js_undefined(),\n");
     out.push_str("    };\n");
     out.push_str("}\n");
 
-    // Emit unified fast-path AOT call (intrinsic -> direct AOT-to-AOT -> Function.prototype.call unwrap -> slow path).
+    // Split non-method (`aot_call_fn`) and method (`aot_call_method`) fast call dispatchers.
     out.push_str(
         r#"
-recursive fn aot_call(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+recursive fn aot_call_fn(
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&,
+    callee: Value, argc: i64,
+    a0: Value, a1: Value, a2: Value, a3: Value, extra_base: i64
+) -> Value {
+    let job .= owner_ref(owner);
+    let c .= owner_ref(cache);
+    let h .= job.heap;
+    if callee.is_object() {
+        let tid: i64 = callee.id();
+        if tid < h.nodes.len {
+            let tnode .= node(h, tid);
+            if tnode.kind == node_kind::Closure {
+                if tid < h.intrinsics.len && h.intrinsics[tid] != Intrinsic.None {
+                    let orig_frames = job.frames.len;
+                    let orig_ob = job.operands.len;
+                    let orig_lb = job.locals.len;
+                    let orig_h = job.handlers.len;
+                    for i in argc { job.operands.push(aot_arg(argc, a0, a1, a2, a3, c.aot_args, extra_base, i)); }
+                    if try_intrinsic(job, callee, js_undefined(), orig_ob, orig_ob) {
+                        if job.frames.len == orig_frames && h.fault == Fault.None && !job.effect_pending && job.operands.len > orig_ob {
+                            let iv = job.operands[orig_ob];
+                            job.operands.resize(orig_ob);
+                            return iv;
+                        }
+                        return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
+                    }
+                    job.operands.resize(orig_ob);
+                }
+                let cfid: i64 = tnode.function;
+                if aot_has(cfid) && c.aot_depth < aot_max_depth &&
+                    job.frames.len + c.aot_depth + 2 < h.limits.frames && !h.reclaim && c.aot_steps_left > 0 {
+                    if c.aot_report || c.report { c.aot_direct_calls += 1; }
+                    return aot_dispatch_fn(job, loops, cache, cfid, callee, js_undefined(), argc, a0, a1, a2, a3, extra_base);
+                }
+            } else if tnode.kind == node_kind::Builtin && job.inline_calls {
+                let bid: i64 = tnode.function;
+                let orig_ob = job.operands.len;
+                for i in argc { job.operands.push(aot_arg(argc, a0, a1, a2, a3, c.aot_args, extra_base, i)); }
+                let sv = scalar_call(h, bid as u32, job.operands[orig_ob..]);
+                job.operands.resize(orig_ob);
+                if !sv.is_hole() {
+                    if h.fault != Fault.None { aot_capture_fault(job, cache); return js_undefined(); }
+                    return sv;
+                }
+            }
+        }
+    }
+    return aot_call_slow(job, loops, cache, callee, js_undefined(), argc, a0, a1, a2, a3, extra_base, false, false);
+}
+
+recursive fn aot_call_method(
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&,
     callee_in: Value, receiver_in: Value, argc_in: i64,
-    a0_in: Value, a1_in: Value, a2_in: Value, a3_in: Value, extra_base_in: i64,
-    is_method: bool
+    a0_in: Value, a1_in: Value, a2_in: Value, a3_in: Value, extra_base_in: i64
 ) -> Value {
     let job .= owner_ref(owner);
     let c .= owner_ref(cache);
@@ -1462,22 +1877,14 @@ recursive fn aot_call(
     var argc = argc_in;
     var a0 = a0_in; var a1 = a1_in; var a2 = a2_in; var a3 = a3_in;
     var extra_base = extra_base_in;
-    var method = is_method;
 
-    if method && callee.is_object() {
-        let cid: i64 = callee.id();
-        if cid < h.nodes.len {
-            let cn .= node(h, cid);
-            if cn.kind == node_kind::Builtin && builtin_code_is(cn.function, Builtin.FunctionPrototypeCall) {
-                callee = receiver;
-                receiver = if argc > 0 { a0 } else { js_undefined() };
-                if argc > 0 {
-                    argc -= 1;
-                    a0 = a1; a1 = a2; a2 = a3;
-                    if argc > 3 { a3 = c.aot_args[extra_base]; extra_base += 1; } else { a3 = js_undefined(); }
-                }
-                method = true;
-            }
+    if callee == h.call_method {
+        callee = receiver;
+        receiver = if argc > 0 { a0 } else { js_undefined() };
+        if argc > 0 {
+            argc -= 1;
+            a0 = a1; a1 = a2; a2 = a3;
+            if argc > 3 { a3 = c.aot_args[extra_base]; extra_base += 1; } else { a3 = js_undefined(); }
         }
     }
 
@@ -1486,7 +1893,6 @@ recursive fn aot_call(
         if tid < h.nodes.len {
             let tnode .= node(h, tid);
             if tnode.kind == node_kind::Closure {
-                // Check compiler intrinsics first (exact same priority as source_vm.goose).
                 if tid < h.intrinsics.len && h.intrinsics[tid] != Intrinsic.None {
                     let orig_frames = job.frames.len;
                     let orig_ob = job.operands.len;
@@ -1499,21 +1905,21 @@ recursive fn aot_call(
                             job.operands.resize(orig_ob);
                             return iv;
                         }
-                        return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+                        return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
                     }
                     job.operands.resize(orig_ob);
                 }
                 let cfid: i64 = tnode.function;
                 if aot_has(cfid) && c.aot_depth < aot_max_depth &&
                     job.frames.len + c.aot_depth + 2 < h.limits.frames && !h.reclaim && c.aot_steps_left > 0 {
-                    c.aot_direct_calls += 1;
-                    return aot_dispatch_fn(job, loops, cache, memo, cfid, callee, receiver, argc, a0, a1, a2, a3, extra_base);
+                    if c.aot_report || c.report { c.aot_direct_calls += 1; }
+                    return aot_dispatch_fn(job, loops, cache, cfid, callee, receiver, argc, a0, a1, a2, a3, extra_base);
                 }
             } else if tnode.kind == node_kind::Builtin && job.inline_calls {
                 let bid: i64 = tnode.function;
                 let orig_ob = job.operands.len;
                 for i in argc { job.operands.push(aot_arg(argc, a0, a1, a2, a3, c.aot_args, extra_base, i)); }
-                let qv = if method && bid < BUILTINS.len { quick_method(job, BUILTINS[bid].which, receiver, job.operands[orig_ob..]) } else { js_hole() };
+                let qv = if bid < BUILTINS.len { quick_method(job, BUILTINS[bid].which, receiver, job.operands[orig_ob..]) } else { js_hole() };
                 if !qv.is_hole() || h.fault != Fault.None {
                     job.operands.resize(orig_ob);
                     if h.fault != Fault.None { aot_capture_fault(job, cache); return js_undefined(); }
@@ -1528,12 +1934,12 @@ recursive fn aot_call(
             }
         }
     }
-    return aot_call_slow(job, loops, cache, memo, callee, receiver, argc, a0, a1, a2, a3, extra_base, method, false);
+    return aot_call_slow(job, loops, cache, callee, receiver, argc, a0, a1, a2, a3, extra_base, true, false);
 }
 
 // Entry from source::dispatch_from when top frame is an AOT service function at f.start.
 recursive fn aot_try_enter(
-    cache: jit::Cache&, owner: Job&, loops: LoopCache&, memo: CallMemo&,
+    cache: jit::Cache&, owner: Job&, loops: LoopCache&,
     top: i64, fid: i64, allowance: i64, used_in: i64
 ) -> bool, i64 {
     let c .= owner_ref(cache);
@@ -1543,6 +1949,9 @@ recursive fn aot_try_enter(
     if h.reclaim { return false, used_in; }
     let left = fuel(job, allowance, used_in);
     if left <= 0 { return false, used_in; }
+    if c.aot_ic_realm != h.identity || c.aot_prop_ic.len < aot_prop_ic_count() {
+        aot_ensure_ic(h, cache, aot_prop_ic_count());
+    }
     let fr = job.frames[top];
     let f .= h.code.functions[fid];
     let argc = fr.argument_count;
@@ -1553,20 +1962,16 @@ recursive fn aot_try_enter(
     let a3 = if argc > 3 { job.locals[arg_start + 3] } else { js_undefined() };
     let mark = c.aot_args.len;
     for i in 4..argc { c.aot_args.push(job.locals[arg_start + i]); }
-    // Keep job.frames[top] on the stack as an anchor frame while AOT runs so
-    // job.frames.len >= 1 (aot_floor >= 1, deliver() never ends the entry early,
-    // and call() always has a valid frame). Pop it once AOT returns or deopts.
-    c.aot_entries += 1;
+    if c.aot_report || c.report { c.aot_entries += 1; }
     c.aot_steps_left = left;
     c.aot_steps_used = 0;
     c.aot_status = aot_status::Ok;
-    let res = aot_dispatch_fn(job, loops, cache, memo, fid, fr.callee, fr.receiver, argc, a0, a1, a2, a3, mark);
+    let res = aot_dispatch_fn(job, loops, cache, fid, fr.callee, fr.receiver, argc, a0, a1, a2, a3, mark);
     c.aot_args.resize(mark);
     let steps = c.aot_steps_used;
     job.steps += steps; h.work += steps;
     let used = used_in + steps;
 
-    // Pop the anchor frame before delivering result, materializing deopt, or raising.
     job.frames.pop();
     job.locals.resize(fr.local_base);
     job.operands.resize(fr.operand_base);
@@ -1592,7 +1997,7 @@ recursive fn aot_try_enter(
 
 // Entry from source::dispatch_from Call / CallMethod fast path without pushing a Frame.
 recursive fn aot_try_call(
-    cache: jit::Cache&, owner: Job&, loops: LoopCache&, memo: CallMemo&,
+    cache: jit::Cache&, owner: Job&, loops: LoopCache&,
     top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64,
     allowance: i64, ran_in: i64, used_in: i64
 ) -> bool, i64, i64, i64 {
@@ -1606,6 +2011,9 @@ recursive fn aot_try_call(
     if ran_in != 0 { job.steps += ran_in; h.work += ran_in; used += ran_in; }
     let left = fuel(job, allowance, used);
     if left <= 0 { return false, 0, used, left; }
+    if c.aot_ic_realm != h.identity || c.aot_prop_ic.len < aot_prop_ic_count() {
+        aot_ensure_ic(h, cache, aot_prop_ic_count());
+    }
 
     let argc = job.operands.len - first;
     let a0 = if argc > 0 { job.operands[first] } else { js_undefined() };
@@ -1621,12 +2029,12 @@ recursive fn aot_try_call(
     let saved_left = c.aot_steps_left;
     let saved_used = c.aot_steps_used;
     let saved_status = c.aot_status;
-    c.aot_entries += 1;
+    if c.aot_report || c.report { c.aot_entries += 1; }
     c.aot_steps_left = left;
     c.aot_steps_used = 0;
     c.aot_status = aot_status::Ok;
 
-    let res = aot_dispatch_fn(job, loops, cache, memo, fid, target, receiver, argc, a0, a1, a2, a3, mark);
+    let res = aot_dispatch_fn(job, loops, cache, fid, target, receiver, argc, a0, a1, a2, a3, mark);
     c.aot_args.resize(mark);
     let steps = c.aot_steps_used;
     let status = c.aot_status;

@@ -17,7 +17,7 @@ namespace source;
 struct ScalarResult {
     args: Value[..4] = [], value: Value, depth: i64, stack: i64,
 }
-root struct CallMemo {
+struct CallMemo {
     active: bool = false, target: Value = js_undefined(),
     floor:  i64  = 0, blocked: i64 = -1, rows: ScalarResult[>..] = [],
 }
