@@ -22,9 +22,6 @@ use light_cljs::{
     TokenKind, Tokenizer, parse, prepare_owned_application_with_slots,
 };
 
-#[cfg(light_bbp_linked)]
-#[path = "goose/child.rs"]
-mod bbp_child;
 mod config_cli;
 mod deps_cli;
 mod dev_watch;
@@ -1712,10 +1709,6 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
-    #[cfg(light_bbp_linked)]
-    if let Some(status) = bbp_child::enter() {
-        return status;
-    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         // A command's errors name the command themselves.

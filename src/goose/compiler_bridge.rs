@@ -1641,25 +1641,24 @@ mod tests {
     use crate::evaluator::EvaluatorOptions;
     use std::sync::Barrier;
 
-    /// form_bridge.goose declares `let form_tag::<Name> = <n>;` for exactly
-    /// the tags [`form_tag::NAMED`] lists, with the same numbers, and
-    /// `let literal_tag::<Name> = <n>;` for the compiler literals'
+    /// `crates/bbp-vm/src/form_bridge.rs` declares `pub const form_tag__<Name>: i64 = <n>i64;`
+    /// for exactly the tags [`form_tag::NAMED`] lists, with the same numbers, and
+    /// `pub const literal_tag__<Name>: i64 = <n>i64;` for the compiler literals'
     /// descriptors [`literal_tag::NAMED`] lists (light-cljs-935).
     #[test]
-    fn form_tags_match_the_goose_names() {
-        let goose = include_str!("../../crates/big-boy-pants-js/src/form_bridge.goose");
+    fn form_tags_match_bbp_vm() {
+        let vm = include_str!("../../crates/bbp-vm/src/form_bridge.rs");
         let declared = |prefix: &str| -> Vec<(&str, u32)> {
-            goose
-                .lines()
+            vm.lines()
                 .filter_map(|line| {
                     let rest = line.strip_prefix(prefix)?;
-                    let (name, number) = rest.strip_suffix(';')?.split_once(" = ")?;
+                    let (name, number) = rest.strip_suffix("i64;")?.split_once(": i64 = ")?;
                     Some((name, number.parse().expect("a tag's number")))
                 })
                 .collect()
         };
-        assert_eq!(declared("let form_tag::"), form_tag::NAMED);
-        assert_eq!(declared("let literal_tag::"), literal_tag::NAMED);
+        assert_eq!(declared("pub const form_tag__"), form_tag::NAMED);
+        assert_eq!(declared("pub const literal_tag__"), literal_tag::NAMED);
     }
 
     fn control() -> ExecutionControl {

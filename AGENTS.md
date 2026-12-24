@@ -16,6 +16,12 @@ Some of our non-goals:
 
 ## big-boy-pants-js (bbp)
 
-For big-boy-pants-js (bbp) work, the Goose JavaScript runtime, including its
-Rust exporter, the compiler adapters in `src/goose/` and their tests, read
-[the bbp instructions](crates/big-boy-pants-js/AGENTS.md).
+The default native JavaScript runtime is the pure-Rust `#![no_std]` BBP engine:
+
+- `crates/bbp-rt`: `#![no_std]` (no `alloc`) runtime primitives, `ArenaVec`, and host extern hooks.
+- `crates/bbp-tables`: `#![no_std]` (no `alloc`) Unicode 17.0.0 and RegExp data tables.
+- `crates/bbp-vm`: `#![no_std]` (no `alloc`) JavaScript bytecode compiler, interpreter, ARM64/x64 JIT emitter, snapshot/fork engine, and direct compiler session.
+- `crates/bbp-host`: bounded `mmap` per-isolate arenas, OS shims, `MAP_JIT` executable page management, and the direct in-process host bridge.
+- `src/goose/`: compiler adapter (`application.rs`, `direct_bridge.rs`, `bbw1.rs`, `services.js`, `intrinsics.js`).
+
+Keep `crates/bbp-rt`, `crates/bbp-tables`, and `crates/bbp-vm` strictly `#![no_std]` with zero `alloc`. V8 remains available via `--no-default-features --features v8-macros` as the differential oracle.

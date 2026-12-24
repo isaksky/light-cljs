@@ -2,12 +2,12 @@
 name = "light-cljs"
 version = "0.1.0"
 edition = "2024"
-description = "ClojureScript compiler with a built-in JavaScript engine written in Goose"
+description = "ClojureScript compiler with a built-in #![no_std] Rust JavaScript engine"
 authors = ["Isak Sky"]
 repository = "https://github.com/isaksky/light-cljs"
 readme = "README.md"
 # Archived benchmark logs include names that Cargo cannot package.
-exclude = ["/benchmarks/results/", "/crates/big-boy-pants-js/evidence/**", "!/crates/big-boy-pants-js/evidence/generated-200k-manifest.edn"]
+exclude = ["/benchmarks/results/"]
 # MIT for original work; files adapted from ClojureScript and SCI stay EPL-1.0.
 # See LICENSE, epl-v10.html and THIRD_PARTY_NOTICES.md.
 license = "MIT AND EPL-1.0"
@@ -50,11 +50,9 @@ cc = "=1.7.0"
 
 [features]
 default = ["bbp-macros"]
-# Native builds compile the Goose engine in crates/big-boy-pants-js.
-bbp-macros = ["goose-macros"]
-goose-macros = []
-# Pure-Rust #![no_std] BBP VM backend (takes precedence over goose-macros;
-# v8-macros still takes precedence if enabled).
+# Native builds embed the pure-Rust #![no_std] BBP VM (crates/bbp-*).
+bbp-macros = ["rust-bbp"]
+# Pure-Rust #![no_std] BBP VM backend (v8-macros still takes precedence if enabled).
 rust-bbp = ["dep:bbp-host"]
 # Test-only scheduler perturbation in optimized builds of large projects.
 # Ordinary release builds omit it; no engine or production default changes.

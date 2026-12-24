@@ -1,1 +1,0 @@
-function unsupportedPrototype() { return ({}).toString(); }
