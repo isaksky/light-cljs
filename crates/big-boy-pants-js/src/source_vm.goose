@@ -4337,6 +4337,7 @@ fn dictionary_length(heap: Heap&, object: Value, length: i64) -> bool {
         // Compact the kept records in order; the cut-off rows are cleared.
         var kept: i64 = 0;
         for r in count { if indices[r] < target { set_dict_at(heap, o, kept, dict_at(heap, o, r)); kept += 1; } }
+        if kept < count && (heap.initializers.len != 0 || heap.dict_dir.len != 0) { heap.dictionary_revision += 1; }
         for r in kept..count { set_dict_at(heap, o, r, Property {}); }
         node_mut(heap, o).shape_or_count = kept as u32;
     }
