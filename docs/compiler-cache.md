@@ -593,8 +593,8 @@ changed" or "earlier namespaces changed". The components:
   are there), `build.rs`, `Cargo.toml`, `Cargo.lock` and `vendor/v8-headers`, by path and
   content, with the enabled features, profile, optimization level, target,
   `RUSTFLAGS` and `rustc -vV`. Any edit, even to a comment, is another
-  compiler. BBP builds also hash the engine sources and the Goose version
-  or the supplied engine binary. The key adds the artifact `SCHEMA_VERSION`,
+  compiler. BBP builds also hash the `crates/bbp-*` engine sources.
+  The key adds the artifact `SCHEMA_VERSION`,
   the core operation table and the macro engine. For BBP the key records
   whether the compiler uses immutable form graphs. V8 includes its version
   and a script host provides its engine identifier. A no-engine build uses

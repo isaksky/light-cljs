@@ -7,24 +7,24 @@ runtime. Applications that need interactive compiler symbol state use
 
 ## Native engines
 
-Native builds use [big-boy-pants-js](../crates/big-boy-pants-js/README.md)
-by default. `evaluator::Evaluator` exposes `HostEvaluator` with a BBP session.
-Goose parses JavaScript, generates bytecode and runs it. The compiler owns
-the ClojureScript source, namespace state, analysis and emission. A compiler
-data reader gets a separate registry and access to the build's reader services
-and cancellation.
+Native builds embed **big-boy-pants-js** (BBP, `crates/bbp-*`) by default: a
+`#![no_std]` Rust JavaScript engine created for `light-cljs` (`bbp-rt`,
+`bbp-tables`, `bbp-vm`, and the `bbp-host` arena/OS layer). `evaluator::Evaluator`
+exposes `HostEvaluator` backed by an in-process BBP session running inside a
+per-isolate bounded `mmap` arena. BBP parses JavaScript, compiles bytecode, runs
+AOT-compiled compiler services and an ARM64 Method JIT, and exchanges compiler
+forms directly with Rust. The compiler owns the ClojureScript source, namespace
+state, analysis and emission. A compiler data reader gets a separate registry
+and access to the build's reader services and cancellation.
 
-On macOS and Linux the CLI launches a copy of itself in a private child
-process. Library users get a bundled helper. Sessions keep their state across
-calls. The parent exchanges values, callbacks and errors over pipes and
-can stop a child that exceeds its deadline. An engine error never reruns
-the program under another engine.
+Sessions keep their state across calls, enforce per-isolate memory and stack
+caps inside the arena, and check deadlines cooperatively. An engine error never
+reruns the program under another engine.
 
-The BBP memory limit counts VM data, including program and object tables.
-It is not an operating system RSS limit. Use `--stats` to see the compiler
-and child memory counters separately. A child's peak and the parent's peak
-can occur at different times. For simultaneous memory, sample the process
-tree over the lifetime of the command.
+The BBP memory limit counts VM data, including program and object tables, within
+the isolate arena. It is not an operating system RSS limit. Use `--stats` to see
+the compiler memory counters (on the default in-process Rust BBP engine,
+`memory.peak-children` and `memory.child-peak-rss-bytes` are `0`).
 
 With `--no-default-features --features v8-macros`, `Evaluator` exposes
 `V8Evaluator`. This optional build embeds V8 in the compiler process.

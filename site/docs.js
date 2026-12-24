@@ -129,7 +129,7 @@ function navigation() {
 function benchmark() {
   const figure = find(".live-bench");
   if (!figure) return;
-  const scenarios = [[5.73, 55.02], [2.07, 43.39], [0.95, 42.40]];
+  const scenarios = [[5.35, 55.57], [2.26, 43.01], [0.95, 43.69]];
   const tabs = figure.querySelectorAll("[data-build]");
   const bars = Array.from(figure.querySelectorAll(".plot .row"));
   const control = figure.querySelector("#playback");

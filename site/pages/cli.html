@@ -15,7 +15,7 @@ light-cljs watch app</pre>
       <tr><td><code>watch app</code></td><td>Serves the build and updates it after edits. Additional IDs share the server at <code>/ID/</code>.</td></tr>
       <tr><td><code>cljs-repl app</code></td><td>Connects to the running watch and evaluates forms in the connected runtime.</td></tr>
       <tr><td><code>release app</code></td><td>Writes optimized ES modules and <code>chunks.json</code>.</td></tr>
-      <tr><td><code>test</code></td><td>Runs <a href="testing/">tests in V8</a>. The default namespace pattern is <code>-test$</code>. Explicit names or <code>--ns-regexp</code> change the selection.</td></tr>
+      <tr><td><code>test</code></td><td>Runs <a href="testing/">tests in the embedded engine</a>. The default namespace pattern is <code>-test$</code>. Explicit names or <code>--ns-regexp</code> change the selection.</td></tr>
       <tr><td><code>deps app</code></td><td>Prints the dependency tree and source directories. <code>--mode release</code> selects release settings.</td></tr>
     </tbody>
   </table>
@@ -35,7 +35,7 @@ light-cljs repl</pre>
       <tr><td><code>-e EXPR</code></td><td>Evaluates an expression and prints the result. Repeated expressions share a session.</td></tr>
       <tr><td><code>FILE</code> or <code>-</code></td><td>Reads a file or standard input. The script directory does not become a source path automatically.</td></tr>
       <tr><td><code>-m NS</code></td><td>Calls <code>NS/-main</code> with string arguments. <code>-m NS/FN</code> calls another function. The runner discards the return value.</td></tr>
-      <tr><td><code>repl</code></td><td>Starts an embedded V8 session. <code>*1</code>, <code>*2</code>, and <code>*3</code> hold recent results. <code>*e</code> holds the last error.</td></tr>
+      <tr><td><code>repl</code></td><td>Starts an embedded <a href="runtime/#bbp">big-boy-pants-js</a> session. <code>*1</code>, <code>*2</code>, and <code>*3</code> hold recent results. <code>*e</code> holds the last error.</td></tr>
     </tbody>
   </table>
   <p>Script options precede the input. Arguments after the input become <code>*command-line-args*</code>.</p>
@@ -51,6 +51,7 @@ light-cljs repl</pre>
     <dt><code>--stats</code></dt><dd>Prints timings and counters to standard error. <code>cache.hits</code> counts reused namespaces. <code>cache.output.reused</code> shows whether the compiler reused the output.</dd>
     <dt><code>--size-report</code></dt><dd>Lists the runtime code that an optimized program includes and the expressions that require it.</dd>
     <dt><code>--no-cache</code>, <code>--cache-dir DIR</code></dt><dd>Disable the compiler cache or select a different directory. The flags are mutually exclusive.</dd>
+    <dt><code>--engine NAME</code></dt><dd>Verifies the compiled-in JavaScript engine (<code>bbp</code> / <code>big-boy-pants-js</code> by default, or <code>v8</code> in an optional V8 comparison build).</dd>
     <dt><code>--jobs N</code></dt><dd>Sets the number of CPU slots for <code>compile</code> and <code>release</code>, including the calling thread. The default is one.</dd>
   </dl>
   <p>Two releases of the <a href="getting-started/">hello project</a> illustrate the cache counters.</p>

@@ -2,7 +2,7 @@
 
 <section id="requirements">
   <h2>Do I need Java or Node.js?</h2>
-  <p>No. The default executable includes V8. You can run a script, start a REPL, or <a href="testing/">run tests</a> with that executable alone.</p>
+  <p>No. The default executable embeds <a href="runtime/#bbp">big-boy-pants-js</a> (BBP), a JavaScript engine built for light-cljs. You can run a script, start a REPL, or <a href="testing/">run tests</a> with that executable alone.</p>
   <p>You need Node.js to run a Node test build. The <a href="packages/">React example</a> also uses npm to install packages and esbuild. The <a href="playground/">playground</a> runs the compiler and your program in browser workers.</p>
 </section>
 
@@ -27,7 +27,7 @@
 
 <section id="timers">
   <h2>Why is setTimeout undefined?</h2>
-  <p>Browsers and Node.js provide timers. The embedded V8 environment has promises and a console, but no timers, DOM, network, or Node.js APIs. A promise can resolve there. A call to <code>js/setTimeout</code> fails.</p>
+  <p>Browsers and Node.js provide timers. The embedded JavaScript environment has promises and a console, but no timers, DOM, network, or Node.js APIs. A promise can resolve there. A call to <code>js/setTimeout</code> fails.</p>
   <p>The <a href="development/#repl">connected REPL</a> evaluates code in the open page. Tests that need a timer can use a <a href="testing/#node">Node test build</a>.</p>
 </section>
 

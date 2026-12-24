@@ -8,18 +8,18 @@
     <button id="playback" type="button" hidden="hidden">Replay</button>
   </div>
   <div class="plot" aria-live="polite">
-    <div class="row"><span>light-cljs</span><div><i style="width:9.55%"><em></em></i><b>5.73 s</b></div></div>
-    <div class="row"><span>shadow-cljs</span><div><i style="width:91.70%"><em></em></i><b>55.02 s</b></div></div>
+    <div class="row"><span>light-cljs</span><div><i style="width:8.92%"><em></em></i><b>5.35 s</b></div></div>
+    <div class="row"><span>shadow-cljs</span><div><i style="width:92.62%"><em></em></i><b>55.57 s</b></div></div>
     <div class="axis" aria-hidden="true"><time hidden="hidden"></time><span>0</span><span>20s</span><span>40s</span><span>60s</span></div>
   </div>
   <figcaption>The bars show release builds in real time for a generated 200,000-line project. Medians of three rotated runs per compiler, each in a fresh process on an Apple M1 (16 GiB RAM), December 2026. <a href="benchmarks/">Full benchmark results</a></figcaption>
 </figure>
 
 <div class="stats" aria-label="200,000-line release highlights">
-  <div><strong>9.6× faster</strong><span>clean release builds</span><small>5.73 s vs. 55.02 s</small></div>
-  <div><strong>4.3× less RAM</strong><span>peak build memory</span><small>0.90 GB vs. 3.84 GB</small></div>
-  <div><strong>12.7% smaller</strong><span>gzipped output</span><small>875 KB vs. 1,003 KB</small></div>
-  <div><strong>8% faster</strong><span>steady-state runtime</span><small>26.9 vs. 29.1 ms/iter</small></div>
+  <div><strong>10.4× faster</strong><span>clean release builds</span><small>5.35 s vs. 55.57 s</small></div>
+  <div><strong>6.8× less RAM</strong><span>peak build memory</span><small>0.60 GB vs. 4.10 GB</small></div>
+  <div><strong>12.4% smaller</strong><span>gzipped output</span><small>879 KB vs. 1,003 KB</small></div>
+  <div><strong>7% faster</strong><span>steady-state runtime</span><small>26.9 vs. 29.1 ms/iter</small></div>
 </div>
 
 <section id="try-it">
@@ -42,7 +42,7 @@
 <section id="performance">
   <h2>The release build bottleneck</h2>
   <p>Your browser can reload an edit in a fraction of a second. Push the same change and you may wait minutes for CI to build a release.</p>
-  <p>Would keeping the JVM running close the gap? We tried it. On the 200,000-line benchmark, shadow-cljs still took 30 to 31 seconds per release in a warm JVM, compared with 0.95 seconds cached or 2.07 seconds after an edit in light-cljs. Peak memory on the clean build was 0.90 GB for light-cljs, compared with 3.84 GB for shadow-cljs.</p>
+  <p>Would keeping the JVM running close the gap? We tried it. On the 200,000-line benchmark, shadow-cljs still took 30 to 31 seconds per release in a warm JVM, compared with 0.95 seconds cached or 2.26 seconds after an edit in light-cljs. Peak memory on the clean build was 0.60 GB for light-cljs, compared with 4.10 GB for shadow-cljs.</p>
   <p>We want fast builds even with an empty cache. light-cljs starts as a single executable and expands common macros like <code>when</code> without calling the JavaScript engine. On repeat builds, it can <a href="performance/#cache">skip that work entirely</a> for unchanged namespaces.</p>
 </section>
 
@@ -50,7 +50,7 @@
   <h2>The cost of the toolchain</h2>
   <p>ClojureScript builds on large pieces of software built by others: the JVM to run Clojure and macros, Google’s Closure Compiler to optimize JavaScript, and the Closure Library (<code>goog.*</code>) for utilities. You get a lot “for free.”</p>
   <p>Free for whom? To compile a frontend, your team has to install and maintain a JDK, Clojure tooling, and Node on every laptop and CI server. Even when a JDK security advisory hits a component your build never touches, someone still has to explain why it doesn’t apply or roll out an update.</p>
-  <p>light-cljs builds your app as a single executable without Java, Closure Compiler, or the Closure Library. We maintain the optimizer ourselves. We do depend on V8 to run your macros, and we ship V8 updates with compiler releases.</p>
+  <p>light-cljs builds your app as a single executable without Java, Closure Compiler, the Closure Library, or V8. We maintain both the optimizer and <a href="runtime/#bbp">big-boy-pants-js</a>—a compact, <code>#![no_std]</code> JavaScript engine built for light-cljs to run your macros, scripts, and tests.</p>
 </section>
 
 <section id="complexity">
@@ -74,7 +74,7 @@
       <div><span>light-cljs, release</span><code>browser.newPage()</code><b>Passed</b></div>
     </div>
   </details>
-  <p>light-cljs optimizes while the code is still Clojure and leaves JavaScript method names alone. On large apps, skipping Closure does not mean shipping larger or slower bundles: in our <a href="performance/#runtime">50,000- and 200,000-line benchmarks</a>, the gzipped output was 4.8% to 12.7% smaller than shadow-cljs’s and ran 8% faster in steady state.</p>
+  <p>light-cljs optimizes while the code is still Clojure and leaves JavaScript method names alone. On large apps, skipping Closure does not mean shipping larger or slower bundles: in our <a href="performance/#runtime">50,000- and 200,000-line benchmarks</a>, the gzipped output was 4.4% to 12.4% smaller than shadow-cljs’s and ran 5% to 7% faster in steady state.</p>
   <p>The JVM adds its own split. Write a macro next to its caller in a <code>.cljs</code> file and <a href="https://clojureverse.org/t/why-cant-i-write-macros-in-clojurescript/4117">the standard compiler won’t load it</a>—it runs <a href="https://clojurescript.org/about/differences#_macros">macros on the JVM</a> from <code>.clj</code> or <code>.cljc</code> files, where <code>(/ 1 2)</code> evaluates to the exact ratio <code>1/2</code> instead of JavaScript’s <code>0.5</code>.</p>
   <p>In light-cljs, the macro and its caller can share a <code>.cljs</code> file. Both run as JavaScript at different times, with the same rules for numbers and collections. If a macro calls Java or imports <code>goog.*</code>, you’ll need to <a href="porting/">port it</a>.</p>
 </section>
@@ -84,7 +84,7 @@
   <ul>
     <li><strong>Fast clean and cached releases</strong> with Clojure-level dead-code elimination and <a href="libraries/#lazy">code splitting</a></li>
     <li><strong><a href="development/">Watch and hot reload</a></strong> with a built-in dev server and connected browser REPL</li>
-    <li><strong>Single-language macros</strong> in <code>.cljs</code> files, plus an embedded V8 evaluator for scripts, REPL, and <a href="testing/"><code>cljs.test</code></a></li>
+    <li><strong>Single-language macros</strong> in <code>.cljs</code> files, powered by <a href="runtime/#bbp">big-boy-pants-js</a> (our embedded JavaScript engine) for macros, scripts, REPL, and <a href="testing/"><code>cljs.test</code></a></li>
     <li><strong><a href="packages/">npm packages</a></strong> via ES modules and optional esbuild bundling, plus opt-in <a href="dependencies/"><code>deps.edn</code> source libraries</a> without a JVM</li>
     <li><strong>In-browser compiler</strong> via the <a href="playground/">WebAssembly playground</a> and <a href="script-tags/"><code>light-cljs-scripter</code></a> for zero-build <code>&lt;script&gt;</code> tags</li>
   </ul>

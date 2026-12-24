@@ -1,4 +1,15 @@
-<p>How light-cljs represents Clojure values, stores persistent collections, dispatches protocols, and slices its JavaScript runtime for release builds.</p>
+<p>How light-cljs executes JavaScript during compilation with <strong>big-boy-pants-js</strong>, represents Clojure values, stores persistent collections, dispatches protocols, and slices its emitted runtime for release builds.</p>
+
+<section id="bbp">
+  <h2>big-boy-pants-js (embedded JS engine)</h2>
+  <p>Native <code>light-cljs</code> embeds <strong>big-boy-pants-js</strong> (BBP)—a custom JavaScript engine created for this project in Rust—to expand user macros and run scripts, <code>repl</code>, and <code>light-cljs test</code> without V8, Node.js, or a C++ build toolchain.</p>
+  <ul>
+    <li><strong>Strictly <code>#![no_std]</code> core:</strong> The VM, bytecode compiler, RegExp engine, runtime primitives, and Unicode 17.0.0 tables live in <code>crates/bbp-rt</code>, <code>crates/bbp-tables</code>, and <code>crates/bbp-vm</code> with zero <code>std</code> or <code>alloc</code> dependencies (enforced at link time in CI).</li>
+    <li><strong>Bounded per-isolate arenas:</strong> <code>crates/bbp-host</code> backs each session with a bounded <code>mmap</code> arena, hard byte-cap enforcement, cooperative deadline checks, and O(1) <code>munmap</code> teardown—keeping peak compiler memory far below an embedded V8 isolate.</li>
+    <li><strong>Fast execution and direct compiler bridge:</strong> BBP pairs a bytecode interpreter with AOT-compiled compiler services, an ARM64 Method JIT (inline caches, bump allocation, OSR, and direct callouts), and a direct <code>ExportPlan</code> form bridge that exchanges AST nodes without JSON churn.</li>
+    <li><strong>Differential oracle:</strong> V8 remains available via <code>--no-default-features --features v8-macros</code> as a comparison oracle; BBP builds are verified for byte-identical SHA-256 output parity against V8.</li>
+  </ul>
+</section>
 
 <section id="value-layout">
   <h2>Classes with per-build secret keys</h2>

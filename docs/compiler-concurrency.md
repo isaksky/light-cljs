@@ -9,10 +9,8 @@ merges results in source order and emits the build. Workers with a macro
 engine can expand macros. Other workers analyze only bodies that need no
 JavaScript macro expansion. The WebAssembly compiler runs on one thread.
 
-The default native engine, BBP, can share a compiler session across workers
-when the build qualifies for [immutable form graphs](../crates/big-boy-pants-js/README.md#compiler-integration).
-With multiple slots, that session can run macro jobs in parallel under the
-default `--macro-memory-limit` of 64 MiB.
+The default native engine, big-boy-pants-js (BBP), runs in-process inside
+bounded per-isolate `mmap` arenas (`crates/bbp-*`).
 
 For CLI namespace builds with at least two slots and separate persistent
 BBP application sessions, the default budget includes one extra 64 MiB
