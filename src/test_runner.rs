@@ -1,15 +1,15 @@
 //! Test-namespace discovery, the synthesized runner namespaces and the
-//! embedded V8 run of `light-cljs test` (docs/cli.md, "light-cljs test").
+//! embedded JavaScript engine in `light-cljs test` (docs/cli.md, "light-cljs test").
 //!
 //! [`test_namespaces`] lists the namespaces of the `.lcljs`, `.cljs` and
 //! `.cljc` files under a build's source roots that a run selects: those named,
 //! and those whose name a regular expression finds a match in, `-test$` by
 //! default, as shadow-cljs's `:ns-regexp` does. The regular expression is
 //! JavaScript's,
-//! the dialect of `#"..."` in ClojureScript, so it is matched in a V8 heap.
+//! the dialect of `#"..."` in ClojureScript, so the build's JavaScript engine matches it.
 //! [`runner_sources`] writes the entry namespace that requires them, records
 //! the summary `cljs.test` reports when the run ends, and runs them, and
-//! [`run_script`] runs the compiled program in a fresh V8 heap with
+//! [`run_script`] runs the compiled program in a fresh JavaScript heap with
 //! `console` writing to the host, draining promise jobs, so synchronous and
 //! promise-based (`^:async`, `async`) tests finish before it reads the
 //! summary. Timers, the DOM and Node's APIs do not exist in that heap.
@@ -162,7 +162,7 @@ pub fn matching(pattern: &str, names: &[String]) -> Result<Vec<String>, String> 
             .cloned()
             .collect());
     }
-    let engine = session_evaluator(EvalEngine::V8, EvaluatorOptions::default())
+    let engine = session_evaluator(EvalEngine::default(), EvaluatorOptions::default())
         .map_err(|error| error.to_string())?;
     engine
         .begin_operation(&EvaluatorOptions::default())
@@ -435,7 +435,7 @@ pub type TextOutput = Rc<dyn Fn(&str) -> Result<(), String>>;
 
 /// Run `js`, a compiled program written as one JavaScript expression (the
 /// output of `compile --entry` without `--esm`) whose entry is a runner of
-/// [`runner_sources`], in a fresh V8 heap under `limits`, then run its
+/// [`runner_sources`], in a fresh JavaScript heap under `limits`, then run its
 /// promise jobs to their end, and say whether the tests passed. An exception
 /// the program or a job throws, a limit it reaches and a promise rejected
 /// with no handler are errors.
@@ -446,7 +446,7 @@ pub fn run_script(
     err: TextOutput,
 ) -> Result<RunOutcome, String> {
     let message = |error: crate::evaluator::EvalError| error.0;
-    let engine = session_evaluator(EvalEngine::V8, limits.clone()).map_err(message)?;
+    let engine = session_evaluator(EvalEngine::default(), limits.clone()).map_err(message)?;
     engine.begin_operation(limits).map_err(message)?;
     let printer = |output: TextOutput| -> HostCallback {
         Rc::new(move |call, args| {

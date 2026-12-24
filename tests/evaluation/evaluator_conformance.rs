@@ -32,7 +32,7 @@ fn public_macro_host_creates_a_v8_heap_with_host_settings() {
     assert_eq!(evaluator.print(value).unwrap(), "true");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn public_evaluator_string_callbacks_preserve_text_and_own_failures() {
     use light_cljs::evaluator::{EvalError, Evaluator};
@@ -809,7 +809,7 @@ fn with_v8_macro_location<'a>(id: &str, expected: &'a str) -> std::borrow::Cow<'
 
 /// Preserve the recorded effects and output while checking V8's exact wording
 /// for the historical cases that fail in a JavaScript intrinsic.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 fn with_v8_runtime_diagnostic<'a>(id: &str, expected: &'a str) -> std::borrow::Cow<'a, str> {
     use std::borrow::Cow;
     let message = match id {
@@ -865,7 +865,7 @@ fn with_v8_runtime_diagnostic<'a>(id: &str, expected: &'a str) -> std::borrow::C
 /// compares each observation with the one its disposition requires. Striding
 /// spreads the slow families and the deadline-bound lazy-cycle probes over the
 /// parts.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 fn execute_dispositions(part: usize) {
     let mut failures = vec![];
     for Disposition {
@@ -901,7 +901,7 @@ fn execute_dispositions(part: usize) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 row_tests!(execute_dispositions;
     historical_sci_cases_execute_their_dispositions_0(0),
     historical_sci_cases_execute_their_dispositions_1(1),

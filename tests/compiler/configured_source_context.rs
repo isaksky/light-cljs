@@ -1,5 +1,5 @@
 //! Explicit configured-reader embedding audit; this does not exercise the CLI.
-#![cfg(light_v8)]
+#![cfg(light_native)]
 
 use light_cljs::{MacroHost, compiler_data::Name};
 use std::io::Write;

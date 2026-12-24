@@ -16,7 +16,7 @@ use std::{
     rc::Rc,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const SYNOPSIS: &str = "Running code in the embedded V8 engine:
+const SYNOPSIS: &str = "Running code in the embedded JavaScript engine:
   light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]
   light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]
   light-cljs [OPTIONS] FILE [ARG ...]
@@ -40,7 +40,8 @@ pub const OPTIONS_HELP: &str =
                      :override-deps) from deps.edn (repeatable, in order;
                      implies --deps and replaces :deps :aliases)
   --no-deps          Disable :deps from light-cljs.edn
-  --engine NAME      JavaScript engine for the session (v8)
+  --engine NAME      Select the engine compiled into this executable
+  --stats            Report the engine, wall time and peak RSS on stderr
   --memory-limit N   JavaScript heap bytes (repl: 67108864; scripts: 4294967296)
   --stack-limit N    JavaScript stack bytes (1048576)
   --source-limit N   Source bytes per input (4194304)
@@ -85,6 +86,7 @@ struct Options {
     roots: Vec<PathBuf>,
     deps: DepsFlag,
     eval: EvalOptions,
+    stats: bool,
 }
 /// The heap of a script without `--memory-limit`.
 const SCRIPT_MEMORY_LIMIT: usize = 4 << 30;
@@ -106,6 +108,7 @@ impl Options {
             input: None,
             roots: Vec::new(),
             deps: DepsFlag::default(),
+            stats: false,
             eval,
         }
     }
@@ -221,6 +224,10 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
                     options.eval.engine.memory_limit = size(&mut args, flag)?;
                     continue;
                 }
+                "--stats" => {
+                    options.stats = true;
+                    continue;
+                }
                 "--stack-limit" => {
                     options.eval.engine.stack_limit = size(&mut args, flag)?;
                     continue;
@@ -317,10 +324,38 @@ fn options(repl: bool, mut args: impl Iterator<Item = OsString>) -> Result<Optio
     Ok(Some(options))
 }
 
+/// Declared before the session so the child has exited by measurement.
+struct EvalStats(EvalEngine, std::time::Instant);
+impl Drop for EvalStats {
+    fn drop(&mut self) {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(
+            err,
+            "light-cljs-stats 1\nengine {}\ntime.wall-ms {:.3}",
+            self.0.name(),
+            self.1.elapsed().as_secs_f64() * 1000.0
+        );
+        if let Some(bytes) = light_cljs::compile_stats::peak_rss() {
+            let _ = writeln!(err, "memory.peak-rss-bytes {bytes}");
+        }
+        #[cfg(light_bbp)]
+        if let Some(bytes) = light_cljs::compile_stats::peak_child_rss() {
+            let _ = writeln!(err, "memory.child-peak-rss-bytes {bytes}");
+            let _ = writeln!(
+                err,
+                "memory.peak-children {}",
+                light_cljs::compile_stats::peak_children()
+            );
+        }
+    }
+}
 pub fn run(repl: bool, args: impl Iterator<Item = OsString>) -> Result<()> {
     let Some(mut options) = options(repl, args)? else {
         return Ok(());
     };
+    let _stats = options
+        .stats
+        .then(|| EvalStats(options.eval.backend, std::time::Instant::now()));
     let main = matches!(options.input, Some(Input::Main(_)));
     let source = if repl {
         None

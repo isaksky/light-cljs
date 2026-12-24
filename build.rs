@@ -20,7 +20,6 @@ use std::{
     path::Path,
 };
 
-// The module allows the parts the crate uses and the build does not.
 #[path = "src/js_syntax.rs"]
 mod js_syntax;
 #[allow(dead_code)]
@@ -30,11 +29,9 @@ mod sha256;
 use js_syntax::{Join, Kind, Shape, TerseWriter};
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(light_native)");
     println!("cargo::rustc-check-cfg=cfg(light_v8)");
-    println!(
-        "cargo::rustc-env=LIGHT_CLJS_COMPILER_IDENTITY={}",
-        sha256::hex(&compiler_identity())
-    );
+    println!("cargo::rustc-check-cfg=cfg(light_bbp)");
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     // The compiler runs on the main thread, which Windows gives 1 MiB by
@@ -47,6 +44,7 @@ fn main() {
         && matches!(os.as_str(), "macos" | "linux" | "windows")
     {
         println!("cargo::rustc-cfg=light_v8");
+        println!("cargo::rustc-cfg=light_native");
         println!("cargo::rerun-if-changed=src/v8_stack.cc");
         println!("cargo::rerun-if-changed=src/v8_thread_stack.cc");
         println!("cargo::rerun-if-changed=src/v8_buffers.cc");
@@ -76,20 +74,179 @@ fn main() {
     let out = Path::new(&out);
 
     println!("cargo::rerun-if-changed=src/js_runtime.js");
+    println!("cargo::rerun-if-changed=src/compiler_chunks.js");
+    println!("cargo::rerun-if-changed=src/compiler_folds.js");
+    println!("cargo::rerun-if-changed=src/compiler_maps.js");
     println!("cargo::rerun-if-changed=src/js_syntax.rs");
     let source = fs::read_to_string("src/js_runtime.js").expect("read src/js_runtime.js");
     let runtime = source
         .split_inclusive('\n')
         .filter(|line| !line.trim_start().starts_with("//@"))
         .collect::<String>();
-    fs::write(
-        out.join("js_compiler_runtime.js"),
-        compiler_runtime(&runtime),
-    )
-    .expect("write the compile-time runtime");
+    let compiler = compiler_runtime(&runtime);
+    fs::write(out.join("js_compiler_runtime.js"), &compiler)
+        .expect("write the compile-time runtime");
+    println!("cargo::rerun-if-changed=src/v8_services.js");
+    let mut services = fs::read_to_string("src/v8_services.js")
+        .expect("read evaluator services")
+        .replace("__LIGHT_RUNTIME_SOURCE__", &compiler);
+    services.push_str("\n__lightEvaluator");
+    fs::write(out.join("compiler_services.js"), &services).expect("write host services");
+    let use_bbp = env::var_os("CARGO_FEATURE_RUST_BBP").is_some()
+        && env::var_os("CARGO_FEATURE_V8_MACROS").is_none()
+        && arch != "wasm32";
+    let bbp = if use_bbp {
+        println!("cargo::rerun-if-changed=src/goose/services.js");
+        println!("cargo::rerun-if-changed=src/goose/intrinsics.js");
+        // Only the private BBP service image carries the bindings for the
+        // interpreter. Never expose them to emitted programs or other hosts.
+        let anchor = "  return Object.freeze({setDeclarationDemand,";
+        assert_eq!(services.matches(anchor).count(), 1);
+        services.insert_str(
+            services.find(anchor).unwrap(),
+            include_str!("src/goose/intrinsics.js"),
+        );
+        // Bind the reducer below its live protocol-dispatch wrapper.
+        let wrapper =
+            "  reducePath = (operation => Object.defineProperty(function (rf, init, collection) {";
+        assert_eq!(services.matches(wrapper).count(), 1);
+        services.insert_str(
+            services.find(wrapper).unwrap(),
+            "  const bbpReducePath = reducePath;\n",
+        );
+        let reduce = "  function seqReduceFrom(current, rf, init) {";
+        assert_eq!(services.matches(reduce).count(), 1);
+        let start = services.find(reduce).unwrap();
+        let end = start + services[start..].find("\n  }\n").unwrap() + "\n  }\n".len();
+        services.replace_range(start..end, include_str!("src/compiler_chunks.js"));
+        let date = "    if (left instanceof Date) return right instanceof Date && left.valueOf() === right.valueOf();";
+        assert_eq!(services.matches(date).count(), 1);
+        services.insert_str(
+            services.find(date).unwrap() + date.len(),
+            "\n    if (bbpNotStructural(left, right)) return false;",
+        );
+        let same_items = "    let a = seq(left), b = seq(right);";
+        assert_eq!(services.matches(same_items).count(), 1);
+        services.insert_str(
+            services.find(same_items).unwrap(),
+            "    if (bbpSameItems(left, right)) return true;\n",
+        );
+        // Once a lazy tail or custom value requires the JS visitor, its
+        // ordinary children can still be exported as independent subtrees.
+        let visit = "        if (object && active.has(v)) fail(\"cyclic data\", path);";
+        assert_eq!(services.matches(visit).count(), 1);
+        services.insert_str(services.find(visit).unwrap(), concat!(
+            "        if (object) {\n",
+            "          const encoded = bbpEncode(v, remaining + 1, depthLimit - depth, unseen, borrowed, primitives, negativeZero, active, literals);\n",
+            "          if (encoded !== undefined) { remaining -= encoded[1] - 1; return encoded[0]; }\n",
+            "        }\n",
+        ));
+        // A miss leaves both new objects empty for the canonical loop.
+        // Publish the weak cache entry and construct the map in JS.
+        let fill = "    for (let i = 0; i < pairs.length; i += 2) putEntry(entries, pairs[i], pairs[i + 1], kind, edit);";
+        assert_eq!(services.matches(fill).count(), 1);
+        services = services.replace(
+            fill,
+            concat!(
+                "    const built = edit && bbpBuildTrie(pairs, entries, edit, hashRoots);\n",
+                "    if (built) hashRoots.set(entries, built);\n",
+                "    else for (let i = 0; i < pairs.length; i += 2) putEntry(entries, pairs[i], pairs[i + 1], kind, edit);",
+            ),
+        );
+        // Only the private hash-map walker can pass a fresh accumulator.
+        // Keep the two reads of root, the nil entry, and the cache in JS.
+        let walk = "      if (map.root$LKEY) visit(map.root$LKEY);";
+        assert_eq!(services.matches(walk).count(), 1);
+        services = services.replace(
+            walk,
+            concat!(
+                "      if (map.root$LKEY) {\n",
+                "        const root = map.root$LKEY;\n",
+                "        if (!bbpVisitTrie(root, ordered)) visit(root);\n",
+                "      }",
+            ),
+        );
+        // Hash-map traversal can initialize a visible cache, call user
+        // code, or throw. Run it exactly once and give both visitors the
+        // same iterable, including on a partial-plan miss.
+        let map = "            for (const e of mapTraversal(v)) { a.push(visit(e.key,";
+        assert_eq!(services.matches(map).count(), 1);
+        services = services.replace(map, concat!(
+            "            const entries = mapTraversal(v);\n",
+            "            const pairs = bbpEncodePairs(entries, remaining, depthLimit - depth, unseen, borrowed, primitives, negativeZero, active, literals);\n",
+            "            if (pairs !== undefined) { remaining -= pairs[1]; a = pairs[0]; }\n",
+            "            else for (const e of entries) { a.push(visit(e.key,",
+        ));
+        // Keep update construction and publication in decode. An observable
+        // filter, spread, or visitor resumes before filtering any input.
+        let inputs = "      const inputs = root[0]";
+        let snapshots = "      const snapshots = inputs.map(d => encode(values.get(d), ...snapshotLimits, unseen));";
+        assert_eq!(services.matches(inputs).count(), 1);
+        assert_eq!(services.matches(snapshots).count(), 1);
+        let start = services.find(inputs).unwrap();
+        let end = services.find(snapshots).unwrap() + snapshots.len();
+        let original = services[start..end].replace("const snapshots =", "snapshots =");
+        services.replace_range(start..end, &format!(
+            "      let snapshots = bbpEnvironmentSnapshots(root, values, snapshotLimits, unseen, borrowed, primitives, negativeZero, literals, encode);\n      if (snapshots === undefined) {{\n{original}\n      }}"
+        ));
+        // Both descriptor walks use the same private stack. Resume the
+        // original loop at the first conversion that may execute JS.
+        for (indent, table, input, reuse, root) in [
+            ("        ", "values", "macroInput", "false", "root"),
+            ("            ", "input.values", "false", "true", "null"),
+        ] {
+            let line = format!("\n{indent}const ready = pending.pop(), d = pending.pop();");
+            assert_eq!(services.matches(&line).count(), 1);
+            services.insert_str(services.find(&line).unwrap(), &format!(
+                "\n{indent}if (bbpDecode(pending, {table}, {input}, {reuse}, borrowed, primitives, negativeZero, environments, {root})) continue;"
+            ));
+        }
+        let demand = "demandHost = demand; // interpreterDispatch";
+        assert_eq!(services.matches(demand).count(), 1);
+        services = services.replace(demand, "demandHost = demand; bbpIntrinsics.extended = demandGate; bbpIntrinsics.demandHost = demand; bbpIntrinsics.methodNames = methodProtocols;");
+        services.push_str(";\n");
+        println!("cargo::rerun-if-changed=src/compiler_roots.js");
+        let roots = include_str!("src/compiler_roots.js")
+            .trim_end()
+            .strip_suffix(")()")
+            .expect("compiler roots factory");
+        // Only BBP needs project hooks. Leave compiler_services.js and
+        // the registry evaluated by other engines byte-for-byte unchanged.
+        println!("cargo::rerun-if-changed=src/goose/project_evaluate.js");
+        println!("cargo::rerun-if-changed=src/goose/project_cursor.js");
+        let api = "return Object.freeze({\n                save,";
+        assert_eq!(services.matches(api).count(), 1);
+        services.insert_str(
+            services.find(api).unwrap(),
+            include_str!("src/goose/project_evaluate.js"),
+        );
+        let sync = "  globalThis.__lightSyncCatalog =";
+        assert_eq!(roots.matches(sync).count(), 1);
+        let mut registry = format!("{roots})(host.intrinsics)");
+        registry.insert_str(
+            registry.find(sync).unwrap(),
+            include_str!("src/goose/project_cursor.js"),
+        );
+        let adapter = include_str!("src/goose/services.js");
+        assert_eq!(adapter.matches("__LIGHT_COMPILER_REGISTRY__").count(), 1);
+        services.push_str(&adapter.replace("__LIGHT_COMPILER_REGISTRY__", &registry));
+        fs::write(out.join("bbp-services.js"), &services).expect("write BBP service program");
+        println!("cargo::rustc-cfg=light_bbp");
+        println!("cargo::rustc-cfg=light_native");
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+            println!("cargo::rustc-link-arg-bin=light-cljs=-Wl,-stack_size,0x4000000");
+        }
+        Some(bbp_identity(services.as_bytes()))
+    } else {
+        None
+    };
+    println!(
+        "cargo::rustc-env=LIGHT_CLJS_COMPILER_IDENTITY={}",
+        sha256::hex(&compiler_identity(bbp))
+    );
     fs::write(out.join("js_runtime.js"), runtime).expect("write the embedded runtime");
     fs::write(out.join("js_dev_runtime.js"), dev_runtime(&source)).expect("write the dev runtime");
-    fs::write(out.join("terse_runtime.rs"), terse_runtime(&source))
+    fs::write(out.join("terse_runtime.rs"), terse_runtime(&source, out))
         .expect("write the terse runtime");
 
     println!("cargo::rerun-if-changed=src/core_operations.tsv");
@@ -97,6 +254,37 @@ fn main() {
         fs::read_to_string("src/core_operations.tsv").expect("read src/core_operations.tsv");
     fs::write(out.join("core_operations.rs"), core_operation_index(&table))
         .expect("write the core operation index");
+}
+
+
+/// Fingerprint the embedded Rust BBP VM crates and assembled service JS so
+/// `LIGHT_CLJS_COMPILER_IDENTITY` invalidates both compiler caches and the
+/// cached frozen service image whenever any VM source file changes.
+fn bbp_identity(services: &[u8]) -> [u8; 32] {
+    const BBP_INPUTS: [&str; 8] = [
+        "crates/bbp-rt/Cargo.toml",
+        "crates/bbp-rt/src",
+        "crates/bbp-tables/Cargo.toml",
+        "crates/bbp-tables/src",
+        "crates/bbp-vm/Cargo.toml",
+        "crates/bbp-vm/src",
+        "crates/bbp-host/Cargo.toml",
+        "crates/bbp-host/src",
+    ];
+    let mut files = Vec::new();
+    for input in BBP_INPUTS {
+        println!("cargo::rerun-if-changed={input}");
+        collect_files(Path::new(input), &mut files);
+    }
+    files.sort();
+    let mut fp = sha256::Fingerprint::new("rust-bbp-vm-v1");
+    fp.bytes(services);
+    fp.count(files.len());
+    for file in &files {
+        let content = fs::read(file).unwrap_or_else(|error| panic!("read {file}: {error}"));
+        fp.text(file).bytes(&content);
+    }
+    fp.finish()
 }
 
 /// The trees and files whose every byte the compiler identity covers: the
@@ -118,7 +306,7 @@ const IDENTITY_INPUTS: [&str; 5] = [
 /// then the enabled features, the profile and optimization level, the
 /// target and the `rustc` version. Any change to a source file, even a
 /// comment, gives another compiler.
-fn compiler_identity() -> [u8; 32] {
+fn compiler_identity(bbp: Option<[u8; 32]>) -> [u8; 32] {
     let mut files = Vec::new();
     for input in IDENTITY_INPUTS {
         println!("cargo::rerun-if-changed={input}");
@@ -126,6 +314,9 @@ fn compiler_identity() -> [u8; 32] {
     }
     files.sort();
     let mut fingerprint = sha256::Fingerprint::new("light-cljs compiler identity");
+    if let Some(engine) = bbp {
+        fingerprint.digest(&engine);
+    }
     fingerprint.count(files.len());
     for file in &files {
         let content = fs::read(file).unwrap_or_else(|error| panic!("read {file}: {error}"));
@@ -636,7 +827,26 @@ fn compiler_hooks(runtime: &str) -> String {
         "    if (!declared.native?.(value)) throw new Error(\"No protocol method \" + key.key + \" defined for this value\"); // interpreterDispatch\n",
         "    return undefined; }; // interpreterDispatch\n",
     );
-    const HOOKS: [(&str, &str, &str); 19] = [
+    const HOOKS: [(&str, &str, &str); 21] = [
+        // Borrowed primitives have neither children nor metadata. A
+        // successful private-brand test cannot become false as a user
+        // getter runs. Negative tests must still be repeated in order.
+        (
+            "        if (object) active.add(v);\n",
+            "",
+            concat!(
+                "        if (v === null || kind === \"boolean\" || kind === \"string\" || kind === \"number\") // bridgeValue\n",
+                "          return [v === null ? \"nil\" : kind === \"boolean\" ? \"bool\" : kind, primitives.get(primitiveKey(v)) ?? null, null, v === null ? undefined : v, undefined]; // bridgeValue\n",
+                "        const bridgeBrand = object && stamped(v); // bridgeValue\n",
+            ),
+        ),
+        // A script host receives an index where the in-process bridge can
+        // send a second reference to the same descriptor array.
+        (
+            "          if (d[5] != null) environments.set(d[5], value);\n",
+            "",
+            "          if (d !== root && d.length > 6) root[6][d[6]][1] = d; // environmentRows\n",
+        ),
         (
             "    let terminal = null;\n    const fail = (category, path) => {\n",
             "    let terminal",
@@ -739,6 +949,28 @@ fn compiler_hooks(runtime: &str) -> String {
         ),
     ];
     let mut runtime = runtime.to_owned();
+    let visit = runtime
+        .find("      function visit(v, path, depth) {")
+        .unwrap();
+    let end = visit
+        + runtime[visit..]
+            .find("      return visit(value, \"$\", 0);")
+            .unwrap();
+    let body = runtime[visit..end].replace("stamped(v)", "(bridgeBrand || stamped(v))");
+    runtime.replace_range(visit..end, &body);
+    const EXPORT: &str = "  return Object.freeze({setDeclarationDemand,";
+    assert_eq!(runtime.matches(EXPORT).count(), 1);
+    let folds = include_str!("src/compiler_folds.js")
+        .lines()
+        .chain(include_str!("src/compiler_maps.js").lines())
+        .map(|line| format!("{line} // compilerFolds\n"))
+        .collect::<String>();
+    runtime.insert_str(runtime.find(EXPORT).unwrap(), &folds);
+    runtime = runtime.replacen(
+        EXPORT,
+        "  return Object.freeze({setDeclarationDemand, compiledCall, compiledFold, compiledNumeric, compiledRange, compiledMapStep, compiledZipmap,",
+        1,
+    );
     for (anchor, before, hook) in HOOKS {
         assert_eq!(
             runtime.matches(anchor).count(),
@@ -850,7 +1082,7 @@ const CLOSE: char = '\u{2}';
 /// (`src/runtime_manifest.rs`) parses the annotated source at run time; the
 /// unit tests of `src/terse.rs` check that these units match it and rename
 /// without capture.
-fn terse_runtime(source: &str) -> String {
+fn terse_runtime(source: &str, out: &Path) -> String {
     assert!(
         !source.contains([OPEN, CLOSE]),
         "src/js_runtime.js must not contain U+0001 or U+0002"
@@ -904,6 +1136,43 @@ fn terse_runtime(source: &str) -> String {
             (tokens, resolution)
         })
         .collect::<Vec<_>>();
+    // The interactive emitter also needs the manifest's binding tables.
+    // Analyze each body here while its tokens are live. Identifier lists
+    // contain no ASCII whitespace, so one tab-separated row per unit keeps
+    // the data small and free of pointer relocations at process startup.
+    let mut facts = String::new();
+    for (range, (tokens, _)) in units.iter().zip(&parsed) {
+        let unit = js_syntax::analyze(source, tokens).unwrap_or_else(|(offset, message)| {
+            panic!("src/js_runtime.js byte {offset}: {message}")
+        });
+        write!(
+            facts,
+            "{}\t{}\t{}",
+            range.start,
+            range.end,
+            u8::from(unit.has_effect_statements)
+        )
+        .unwrap();
+        for names in [
+            unit.declares,
+            unit.references,
+            unit.load_time_calls,
+            unit.load_time_runs,
+            unit.assigns,
+            unit.call_time_assigns,
+            unit.load_time_appends,
+        ] {
+            assert!(
+                names
+                    .iter()
+                    .all(|name| !name.is_empty() && !name.bytes().any(|b| b.is_ascii_whitespace()))
+            );
+            facts.push('\t');
+            facts.push_str(&names.join(" "));
+        }
+        facts.push('\n');
+    }
+    fs::write(out.join("runtime-facts.tsv"), facts).expect("write runtime body analysis");
     let bindings = parsed
         .iter()
         .flat_map(|(_, resolution)| {

@@ -1,7 +1,7 @@
 //! Complete sorted upstream bodies, pinned references and source provenance.
 use crate::temp_dir::TempDir;
 use light_cljs::evaluator::RUNTIME_SOURCE;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, analyze_with_macros, emitter::emit_js_unit, parse};
 use std::{
@@ -15,7 +15,7 @@ use std::{
 fn both(source: &str, expected: &str) {
     let mut host = MacroHost::new();
     let p = analyze_with_macros(source, &parse(source).unwrap(), &mut host).unwrap();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
@@ -60,7 +60,7 @@ fn complete_upstream_sorted_bodies_execute_in_both_engines() {
     let script = format!(
         "JSON.stringify(({javascript})(() => {{ throw new Error('unexpected observer'); }}))"
     );
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(

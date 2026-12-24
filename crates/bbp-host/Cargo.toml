@@ -1,0 +1,9 @@
+[package]
+name = "bbp-host"
+version = "0.1.0"
+edition = "2024"
+description = "Bounded mmap isolate arena and host OS shims for no_std bbp-rt / bbp-vm"
+
+[dependencies]
+bbp-rt = { path = "../bbp-rt" }
+bbp-vm = { path = "../bbp-vm" }

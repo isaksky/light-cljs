@@ -682,8 +682,8 @@ workspace/
         :modules {:main {:init-fn app.main/start}}}}}
 ```
 
-Run with the build config, directly in embedded V8, or with flag-defined
-commands:
+From the `app` directory, use the build config, run `app.main/start`
+in the bundled engine, or compile with flags.
 
 ```sh
 cd app

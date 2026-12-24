@@ -1,0 +1,4 @@
+["SELECT o.id, c.display_name, o.total FROM purchase_order AS o INNER JOIN customer AS c ON c.id = o.customer_id WHERE (c.region = ?) AND (o.status IN (?, ?)) AND (o.total >= ?) ORDER BY o.total DESC LIMIT ?" "West" "paid" "shipped" 125 12]
+["SELECT \"p\".\"category\", SUM(\"li\".\"quantity\") AS \"units\" FROM \"product\" AS \"p\" LEFT JOIN \"line-item\" AS \"li\" ON (\"p\".\"id\" = \"li\".\"product-id\") AND (\"li\".\"store-id\" = $1) WHERE \"p\".\"id\" IN ($2, $3, $4) GROUP BY \"p\".\"category\" HAVING SUM(\"li\".\"quantity\") > $5" 44 9 2 17 5]
+["UPDATE purchase_order SET status = ? WHERE (id = ?) AND (status = ?) RETURNING id, status" "approved" 31 "pending"]
+HoneySQL 2.8.85 OK

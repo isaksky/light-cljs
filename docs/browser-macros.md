@@ -34,7 +34,7 @@ object). The table lives until the session closes: a synchronous bridge has
 no finalization it could observe.
 
 `MacroHost::set_script_host` selects the host for clean compilations.
-Interactive sessions and compiler data readers require a V8 build.
+`EvalSession` and compiler data readers require a native engine.
 `cache_key` keys hosted compilations with `host` and the engine's own
 description.
 
@@ -78,10 +78,9 @@ playground's browser macro backend is unsuitable for expanding untrusted code.
 
 The browser sets the worker's heap and stack limits. JavaScript stack
 overflow raises a catchable exception such as `RangeError`. If it escapes
-the macro, the compiler reports it as a macro error. The command line and
-development server use embedded V8, which enforces a configurable memory
-budget and stack limit and checks execution limits while JavaScript runs.
-[V8 evaluator](evaluator.md)
+the macro, the compiler reports it as a macro error. The native CLI and
+development server use BBP by default. See [native engines](evaluator.md#native-engines)
+for the memory limits in BBP and V8 builds.
 
 The October 2026 comparison produced identical output in Chromium,
 Firefox and WebKit. Macros that use `Intl`, read the time zone or rely on

@@ -15,7 +15,7 @@ use light_cljs::{
     ApplicationOptions, ConstantPool, OptimizationLevel, Program, analyze, parse,
     prepare_application,
 };
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::{EvalOptions, EvalSession};
 
 fn program(source: &str) -> Program {
@@ -181,7 +181,7 @@ fn empty_literals_read_the_runtime_singletons_at_every_level() {
             .all(|line| !line.contains("EMPTY"))
     );
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let mut session = EvalSession::new(EvalOptions::default()).unwrap();
         let value = session
@@ -442,6 +442,53 @@ fn large_constants_are_lazy_cells_built_on_first_read() {
             ),
             "{level}"
         );
+    }
+}
+
+#[test]
+fn sliced_constants_keep_first_use_laziness_and_identity() {
+    use light_cljs::scheduler::Slots;
+
+    // Pass both production slicing thresholds and retain the functions
+    // without calling them at startup. The discarded literal must not
+    // determine the shared entry's policy.
+    let big = format!("(defn big [] [[7 8 9] {}])", "1 ".repeat(2100));
+    let nested = "(defn nested [] [7 8 9])";
+    let fillers = (0..20)
+        .map(|i| format!("(defn f{i} [] {i}) "))
+        .collect::<String>();
+    let names = (0..20).map(|i| format!(" f{i}")).collect::<String>();
+    let slots = Slots::new(4).unwrap();
+    for (first, last, eager) in [(big.as_str(), nested, 0), (nested, big.as_str(), 1)] {
+        let prefix = format!("[7 8 9] {first} {fillers} {last}");
+        let retained = format!("(list big nested{names})");
+        let cold = program(&format!("{prefix} (count {retained})"));
+        let prepared = prepare_application(&cold, readable(OptimizationLevel::Advanced));
+        let js = prepared.emit_js_with_slots(slots);
+        let table = declarations(&js);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table, declarations(&prepared.emit_js()));
+        assert_eq!(
+            table.iter().filter(|line| line.contains("??=")).count(),
+            2 - eager
+        );
+        assert_eq!(
+            calls(&js, &["vectorFromArray"]),
+            ("22".into(), format!(r#"{{"vectorFromArray":{eager}}}"#))
+        );
+
+        // Calling through the list keeps reads opaque to constant folding.
+        let hot = program(&format!(
+            "{prefix} (let [fs {retained}] (identical? (first ((first fs))) ((second fs))))"
+        ));
+        for pseudo_names in [false, true] {
+            let mut opts = ApplicationOptions::new(OptimizationLevel::Advanced);
+            opts.pseudo_names = pseudo_names;
+            let prepared = prepare_application(&hot, opts);
+            let js = prepared.emit_js_with_slots(slots);
+            assert_eq!(js, prepared.emit_js_mapped_with_slots(slots).0);
+            assert_eq!(printed(&js), "true\n");
+        }
     }
 }
 

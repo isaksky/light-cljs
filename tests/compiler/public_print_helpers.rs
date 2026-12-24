@@ -134,7 +134,7 @@ fn unhex(s: &str) -> String {
 }
 fn observe(script: &str, artifact: &std::path::Path) -> Vec<(String, String)> {
     let mut observed = Vec::new();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let context = crate::embedded_js::EmbeddedJs::new();
         let embedded = match context.string(script) {
@@ -195,11 +195,11 @@ fn both(source: &str, expected: &str, host: &mut MacroHost) {
         "(() => {{const value={captured};return ({})(globalThis.lightRuntime)('regression',()=>value);}})()",
         include_str!("../support/sci_execution_observation.js")
     );
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     let context = crate::embedded_js::EmbeddedJs::new();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     let actual = context.string(&script).unwrap();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     assert_eq!(actual, expected, "embedded engine: {source}");
     let output = crate::node::print(&script).unwrap();
     assert!(

@@ -1,18 +1,18 @@
 //! Strict EDN, compiled tag handlers and explicit synchronous reader capabilities.
 use crate::sci_protocol as protocol;
 use crate::temp_dir::TempDir;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::analyze_with_macros;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{EvalError, Evaluator, EvaluatorOptions};
 use light_cljs::{MacroHost, parse};
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use std::cell::RefCell;
 use std::process::Command;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use std::rc::Rc;
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 fn program(source: &str) -> light_cljs::Program {
     let mut host = MacroHost::new();
     analyze_with_macros(source, &parse(source).unwrap(), &mut host)
@@ -38,7 +38,7 @@ fn both(source: &str, expected: &str) {
         &mut host,
     )
     .unwrap_or_else(|e| panic!("{source}: {e}"));
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(
@@ -245,7 +245,7 @@ fn cljs_reader_preserves_typed_handler_results_at_each_optimization_level() {
     }
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn typed_reader_results_cannot_cross_compiler_form_boundaries() {
     use light_cljs::compiler_data::{Name, Source};
@@ -313,7 +313,7 @@ fn typed_results_reject_host_objects_cycles_and_deferred_values_without_effects(
 }
 
 // Input providers and limits of the embedded evaluator are the subject.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn rust_providers_supply_chunks_only_and_errors_remain_bounded_and_located() {
     let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
@@ -377,7 +377,7 @@ fn cljs_builtin_js_literals_empty_input_timestamps_and_duplicate_errors() {
 }
 
 // Input providers and limits of the embedded evaluator are the subject.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn reader_limits_and_cancelled_providers_share_sticky_session_control() {
     let e = Evaluator::new(EvaluatorOptions::default()).unwrap();

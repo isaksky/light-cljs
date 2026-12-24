@@ -11,7 +11,7 @@
 //! advances 2.25 ms per read; `simple-benchmark` reads `Date`, so the programs
 //! replace its millisecond count with `N`.
 use super::optimization::execute;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use light_cljs::{ApplicationOptions, OptimizationLevel, analyze, parse, prepare_application};
 
@@ -21,7 +21,7 @@ const CLOCK: &str = r#"(set! (.-performance js/globalThis)
 
 /// The value of the JavaScript string expression `expression` in a fresh
 /// embedded evaluator.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 fn embedded(expression: &str) -> String {
     let evaluator = Evaluator::new(EvaluatorOptions {
         memory_limit: 1 << 30,
@@ -48,7 +48,7 @@ fn every_level(source: &str, expected: &str) -> Vec<String> {
                 format!("{expected}\n"),
                 "Node at {level}: {source}"
             );
-            #[cfg(light_v8)]
+            #[cfg(light_native)]
             assert_eq!(
                 embedded(&js),
                 expected,

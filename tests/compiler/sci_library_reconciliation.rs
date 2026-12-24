@@ -1,7 +1,7 @@
 //! Exact retained library contexts, including their actual MacroHost observations.
 //! The standalone provenance helper supplies complete, source-bound modules and
 //! separate local contracts; historical SCI expectations are never overwritten.
-#![cfg(light_v8)]
+#![cfg(light_native)]
 
 use light_cljs::MacroHost;
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};

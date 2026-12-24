@@ -249,6 +249,13 @@ pub struct CompileCache {
 }
 
 impl CompileCache {
+    /// The compiler chooses its compile-time representation after loading
+    /// the sources, before any lookup or publication.
+    #[cfg(light_bbp)]
+    pub(crate) fn select_compiler(&mut self, host: &MacroHost) {
+        self.environment.compiler = crate::cache_key::compiler_identity(host);
+    }
+
     /// The cache of a compilation by `host` with `options` of the entry
     /// namespace `entry`, reading every index of `options.dir` once.
     pub fn open(

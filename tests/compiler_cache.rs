@@ -148,6 +148,291 @@ const FIXTURE: &[(&str, &str)] = &[
     ),
 ];
 
+#[cfg(light_bbp)]
+#[test]
+fn default_bbp_worker_keeps_serial_evaluator_limits_and_cache_keys() {
+    // A helper from another namespace requires the full JavaScript engine.
+    let project = Project::new(FIXTURE);
+    let parallel = Project::finish(
+        project
+            .command("main", &["--jobs", "4"], true)
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(parallel.stat("pool.engine-workers"), 3);
+    let warm = project.cached("main", &[]);
+    assert_eq!(warm.stat("cache.hits"), FIXTURE.len() as u64);
+    assert_eq!(warm.js, parallel.js);
+
+    let flags = ["--jobs", "4", "--macro-memory-limit", "67108864"];
+    let explicit = Project::finish(project.command("main", &flags, false).output().unwrap());
+    assert_eq!(explicit.stat("pool.workers"), 3);
+    assert_eq!(explicit.stat("pool.engine-workers"), 0);
+    assert_eq!(explicit.js, parallel.js);
+}
+
+#[cfg(light_bbp)]
+#[test]
+fn drain_assist_keeps_uncached_cli_output_and_worker_capacity() {
+    let project = Project::new(FIXTURE);
+    project.write("marker.txt", "assist-resource-17");
+    project.write(
+        "readers.cljs",
+        r#"(ns readers (:require [light.build :as b]))
+           (defmacro marker [] (b/resource "marker.txt"))"#,
+    );
+    let mut source = String::from(
+        "(ns entry (:require [macros :refer [shout twice]] [readers :refer [marker]]))\n",
+    );
+    for n in 0..16 {
+        source.push_str(&format!(
+            "(defn f{n} [] [(shout {n}) (twice {n}) (marker)])\n"
+        ));
+    }
+    source.push_str("(js/console.log (f0) (f15))");
+    project.write("entry.cljs", &source);
+    let run = |flags: &[&str], assist: bool| {
+        let mut command = project.command("entry", flags, false);
+        command
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES")
+            .env_remove("LIGHT_CLJS_CAPTURE_ARTIFACTS")
+            .env_remove("LIGHT_CLJS_BBP_ASSIST");
+        if !assist {
+            command.env("LIGHT_CLJS_BBP_ASSIST", "0");
+        }
+        Project::finish(command.output().unwrap())
+    };
+    let serial = run(&["--jobs", "1"], false);
+    assert!(serial.js.contains("assist-resource-17"));
+    for (flags, expected_engines) in [
+        (&["--jobs", "2"][..], 1),
+        (&["--jobs", "4", "--macro-memory-limit", "134217728"][..], 1),
+        (&["--jobs", "4"][..], 3),
+        (&["--jobs", "8"][..], 7),
+    ] {
+        for assist in [false, true] {
+            let build = run(flags, assist);
+            assert_eq!(build.stat("pool.engine-workers"), expected_engines);
+            assert_eq!(build.js, serial.js);
+        }
+    }
+}
+
+#[cfg(light_bbp)]
+#[test]
+fn project_fork_stages_only_the_opted_in_mixed_four_isolate_pool() {
+    // Repeated demand for one foreign helper keeps the graph sparse.
+    // Include both deferred bodies and speculative top-level JS.
+    let project = Project::new(FIXTURE);
+    let mut deps = String::new();
+    for i in 0..40 {
+        deps.push_str(&format!(" [n{i}]"));
+        project.write(
+            &format!("n{i}.cljs"),
+            &format!(
+                "(ns n{i} (:require [macros :refer [shout]]))\n\
+                 (defn f [] (shout {i}))\n\
+                 (js/console.log (shout {i}))"
+            ),
+        );
+    }
+    project.write("entry.cljs", &format!("(ns entry (:require{deps}))"));
+    let run = |jobs: &str, limit: &str, fork: bool, assist: bool| {
+        let mut command = project.command(
+            "entry",
+            &["--jobs", jobs, "--macro-memory-limit", limit],
+            false,
+        );
+        command
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES")
+            .env_remove("LIGHT_CLJS_CAPTURE_ARTIFACTS")
+            .env_remove("LIGHT_CLJS_BBP_PROJECT_FORK")
+            .env_remove("LIGHT_CLJS_BBP_ASSIST")
+            .env("LIGHT_CLJS_BBP_PROJECT_FORK_STATS", "1");
+        if fork {
+            command.env("LIGHT_CLJS_BBP_PROJECT_FORK", "1");
+        }
+        if !assist {
+            command.env("LIGHT_CLJS_BBP_ASSIST", "0");
+        }
+        Project::finish(command.output().unwrap())
+    };
+    let serial = run("1", "268435456", false, false);
+    assert!(serial.js.contains("h39"));
+    for (jobs, limit, fork, assist, workers, staged) in [
+        ("5", "134217728", true, true, 1, false),
+        ("5", "201326592", true, true, 2, false),
+        ("4", "268435456", true, true, 3, false),
+        ("5", "268435456", false, true, 3, false),
+        ("5", "268435456", true, false, 3, true),
+        ("5", "268435456", true, true, 3, true),
+    ] {
+        let build = run(jobs, limit, fork, assist);
+        assert_eq!(build.stat("pool.engine-workers"), workers);
+        assert_eq!(
+            build.stats.contains("bbp-project restored="),
+            fork,
+            "{}",
+            build.stats
+        );
+        let mut admissions = build
+            .stats
+            .lines()
+            .filter(|s| s.starts_with("bbp-project late "));
+        if staged {
+            let line = admissions.next().expect("staged worker admission");
+            assert!(line.contains("workers=1->3"), "{line}");
+            assert!(line.contains(&format!("assist={assist}")), "{line}");
+        }
+        assert!(admissions.next().is_none(), "{}", build.stats);
+        assert_eq!(build.js, serial.js);
+    }
+}
+
+#[cfg(light_bbp)]
+#[test]
+fn drain_assist_pools_declaration_bodies_only_with_assist() {
+    let project = Project::new(FIXTURE);
+    project.write(
+        "methods.cljs",
+        r#"(ns methods (:require [macros :refer [twice]]))
+        (defmulti calc identity)
+        (defmethod calc 3 [x] (twice x))"#,
+    );
+    project.write(
+        "entry.cljs",
+        r#"(ns entry (:require [methods :as m] [macros :refer [shout]]))
+        (defn run [] [(m/calc 3) (shout 4)])
+        (js/console.log (run))"#,
+    );
+    let run = |jobs: &str, assist: Option<&str>, capture: bool| {
+        let mut command = project.command("entry", &["--jobs", jobs], false);
+        command
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES")
+            .env_remove("LIGHT_CLJS_CAPTURE_ARTIFACTS")
+            .env_remove("LIGHT_CLJS_BBP_ASSIST");
+        if let Some(value) = assist {
+            command.env("LIGHT_CLJS_BBP_ASSIST", value);
+        }
+        if capture {
+            command.env("LIGHT_CLJS_CAPTURE_ARTIFACTS", "1");
+        }
+        Project::finish(command.output().unwrap())
+    };
+    let serial = run("1", None, false);
+    let off = run("2", Some("0"), false);
+    let default = run("2", None, false);
+    let on = run("2", Some("1"), false);
+    let capture = run("2", None, true);
+    for build in [&off, &default, &on, &capture] {
+        assert_eq!(build.js, serial.js);
+        assert_eq!(build.stat("pool.engine-workers"), 1);
+    }
+    let key = "deferred-units.pooled";
+    assert_eq!(capture.stat(key), off.stat(key));
+    assert_eq!(default.stat(key), on.stat(key));
+    assert!(default.stat(key) > off.stat(key), "{}", default.stats);
+}
+
+#[cfg(light_bbp)]
+#[test]
+fn drain_window_reports_the_first_namespace_failure_like_serial() {
+    let project = Project::new(&[
+        ("note.txt", "earlier resource failure"),
+        (
+            "tools.cljs",
+            r#"(ns tools (:require [light.build :as b]))
+            (defmacro early [] (throw (js/Error. (b/resource "note.txt"))))
+            (defmacro late [] (throw (js/Error. "later failure")))"#,
+        ),
+        (
+            "alpha.cljs",
+            "(ns alpha (:require [tools :refer [early]]))\n(defn calc [] (early))",
+        ),
+        (
+            "entry.cljs",
+            "(ns entry (:require [alpha :as a] [tools :refer [late]]))\n(defn run [] (late))",
+        ),
+    ]);
+    let diagnostic = |jobs: &str, disabled: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+        command
+            .args([
+                "compile",
+                "--entry",
+                "entry",
+                "--no-cache",
+                "--jobs",
+                jobs,
+                "--source-paths",
+            ])
+            .arg(project.dir.join("src"))
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES")
+            .env_remove("LIGHT_CLJS_CAPTURE_ARTIFACTS")
+            .env_remove("LIGHT_CLJS_BBP_ASSIST");
+        if disabled {
+            command.env("LIGHT_CLJS_BBP_ASSIST", "0");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let serial = diagnostic("1", false);
+    assert!(
+        serial.contains("alpha.cljs:2:15") && serial.contains("earlier resource failure"),
+        "{serial}"
+    );
+    assert!(!serial.contains("later failure"));
+    assert_eq!(diagnostic("2", true), serial);
+    assert_eq!(diagnostic("2", false), serial);
+}
+
+#[cfg(light_bbp)]
+#[test]
+fn default_bbp_worker_requires_persistent_balanced_engines() {
+    let project = Project::new(FIXTURE);
+    let run = |balance: Option<&str>, fresh: bool| {
+        let mut command = project.command("main", &["--jobs", "2"], false);
+        command
+            .env_remove("LIGHT_CLJS_BBP_BALANCE")
+            .env_remove("LIGHT_CLJS_FRESH_UNIT_ISOLATES");
+        if let Some(value) = balance {
+            command.env("LIGHT_CLJS_BBP_BALANCE", value);
+        }
+        if fresh {
+            // Presence selects fresh engines even for the string "0".
+            command.env("LIGHT_CLJS_FRESH_UNIT_ISOLATES", "0");
+        }
+        let build = Project::finish(command.output().unwrap());
+        assert_eq!(build.stat("pool.workers"), 1, "{}", build.stats);
+        build
+    };
+    let implicit = run(None, false);
+    assert_eq!(implicit.stat("pool.engine-workers"), 1);
+    for excluded in [
+        run(Some("0"), false),
+        run(Some("unexpected"), false),
+        run(Some("1"), true),
+    ] {
+        assert!(
+            excluded
+                .stats
+                .lines()
+                .any(|line| line == "pool.engine-workers 0"),
+            "{}",
+            excluded.stats
+        );
+        assert_eq!(excluded.js, implicit.js);
+    }
+}
+
 #[test]
 fn warm_fresh_process_build() {
     let project = Project::new(FIXTURE);
@@ -2731,7 +3016,7 @@ fn cache_lookup_respects_two_cpu_slots() {
     }
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn batched_cache_decode_cancellation_stops_the_build() {
     use light_cljs::analyzer::AnalysisOptions;

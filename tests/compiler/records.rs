@@ -253,9 +253,9 @@ fn invalid_record_fields_and_methods_have_located_diagnostics() {
 /// No semantic or macro execution credit and no replacement tag reader.
 mod original_record_tags {
     use light_cljs::compiler_data::Source;
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     use light_cljs::source_provider::SourceInput;
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     use light_cljs::{EvalOptions, EvalSession};
     use light_cljs::{MacroHost, compile, compile_namespace_with_macros};
     use std::io::Write;
@@ -289,7 +289,7 @@ mod original_record_tags {
         .unwrap();
         for reused in [false, true] {
             let lifecycle = if reused { "reused" } else { "fresh" };
-            #[cfg(light_v8)]
+            #[cfg(light_native)]
             {
                 let mut session = EvalSession::new(EvalOptions {
                     namespace: "data-readers-test.records".into(),
@@ -345,7 +345,7 @@ mod original_record_tags {
         assert_eq!(source.matches(old_namespace).count(), 1);
         let adapted = source.replacen(old_namespace, "(ns data-readers-test.records)", 1);
         std::fs::write(root.join("namespace-adapted-records.cljs"), &adapted).unwrap();
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         for reused in [false, true] {
             let lifecycle = if reused { "reused" } else { "fresh" };
             {

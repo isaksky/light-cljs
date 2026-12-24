@@ -1,0 +1,8 @@
+[package]
+name = "bbp-tables"
+version = "0.1.0"
+edition = "2024"
+description = "no_std static Unicode, RegExp, and GSP schema tables for Rust BBP"
+
+[dependencies]
+bbp-rt = { path = "../bbp-rt" }

@@ -17,6 +17,20 @@
               return Object.freeze({
                 save,
                 registerNamespaces: functions => { for (const fn of functions) fn(rt); },
+                registerReaderRows: rows => {
+                  if (globalThis.eval !== compilerEval) return false;
+                  lastError = null;
+                  try {
+                    for (let i = 0; i < rows.length; ++i) {
+                      const row = rows[i], bindings = row[1];
+                      if (row.length === 2) rt.core.registerReaderNamespace(row[0], {bindings}, true);
+                      else if (row.length === 3) rt.core.registerReaderNamespace(row[0], {aliases: row[2], bindings});
+                      else rt.core.registerReaderNamespace(row[0], {aliases: row[2], refers: row[3], excludes: row[4], bindings});
+                    }
+                    hostDiagnostic = null;
+                    return true;
+                  } catch (error) { lastError = error; const message = exceptionMessage(error); if (message !== undefined) throw new Error(message); throw error; }
+                },
                 canCacheRegistration: () => globalThis.eval === compilerEval,
                 registerRoot: (name, unit, once, location, test) => globalThis.__lightRegisterUnit(name, unit, once, location, test),
                 syncCatalog: (cursor, bundles, protocols) => globalThis.__lightSyncCatalog?.(cursor, bundles, protocols),

@@ -23,6 +23,7 @@ use crate::source_map::{Mark, Marks, SourceMapping};
 use crate::value_hash::ConstantHashes;
 
 mod chunked;
+mod compiler_collections;
 mod parallel;
 pub(crate) use chunked::{ChunkConstant, EmittedChunk, emit_chunked_with_slots};
 pub(crate) use parallel::{EmittedCode, emit_application_with_slots};
@@ -34,6 +35,24 @@ thread_local! {
 
 #[cfg(test)]
 mod emission_pass_tests {
+    #[test]
+    fn dev_host_ext_exports() {
+        use super::{CoreReference, RuntimeManifest, dev_host_ext_flag};
+        let manifest = RuntimeManifest::embedded();
+        for (key, reference) in manifest.core_references() {
+            let target = match reference {
+                CoreReference::Binding(binding) => binding,
+                _ => "",
+            };
+            if dev_host_ext_flag(key, false) != 0 || dev_host_ext_flag(target, false) != 0 {
+                assert_eq!(key, target);
+                if dev_host_ext_flag(target, true) == 0 {
+                    assert!(manifest.is_core_protocol(target), "{target}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn record_kits_share_the_final_emission_and_types_carry_no_brand() {
         let source = "(defrecord R [a])
@@ -240,6 +259,26 @@ mod emission_pass_tests {
 /// `Advanced` slice keeps; below `Advanced` the whole runtime holds it.
 pub(crate) const RUNTIME_KEY_UNIT: &str = "runtimeKey";
 
+// Dev units ship with the whole runtime. The bindings tracked by hostExt
+// are exported from core under their own names. This lets an interactive
+// form record escapes without building the tree shaker's dependency graph.
+// dev_host_ext_exports checks the invariant against the runtime manifest.
+fn dev_host_ext_flag(binding: &str, protocol_operand: bool) -> u8 {
+    match binding {
+        "ICounted" | "ICollection" | "ISeq" | "ISeqable" | "INext" | "IMap" | "ISet"
+        | "IVector" | "IReduce" | "ISequential" | "IList" | "IRecord" | "IPrintWithWriter"
+        | "IComparable" | "IEquiv" | "IMeta" | "Fn"
+            if !protocol_operand =>
+        {
+            1
+        }
+        "compareProtocol" | "equivProtocol" | "metaProtocol" => 1,
+        "seqProtocol" | "firstProtocol" | "restProtocol" | "nextProtocol" | "reduceProtocol" => 2,
+        "prWriter" => 4,
+        _ => 0,
+    }
+}
+
 /// What `rt.core.<name>` holds in the embedded runtime's core table.
 fn core_reference(name: &str) -> CoreReference<'static> {
     RuntimeManifest::embedded()
@@ -275,6 +314,8 @@ pub(crate) fn emit_application(
         module,
         mapped,
         None,
+        false,
+        &[],
     )
 }
 
@@ -386,14 +427,24 @@ pub(crate) struct NamespaceRegistration {
 /// The application already owns the analyzed body. Retain executable source
 /// and only the immutable tables that lazy namespace registration reads.
 pub(crate) struct DeferredUnit {
+    // A proof from this compilation's IR. Never infer it from artifact text.
+    #[cfg(light_bbp)]
+    pub(crate) project_function: bool,
     source: String,
     tables: crate::reader_registration::ReaderTables,
 }
 
 impl DeferredUnit {
+    #[cfg(test)]
     pub(crate) fn prepare(program: &Program) -> Self {
+        Self::prepare_for(program, false)
+    }
+
+    pub(crate) fn prepare_for(program: &Program, forms: bool) -> Self {
         Self {
-            source: emit_deferred_unit(program),
+            #[cfg(light_bbp)]
+            project_function: false,
+            source: emit_deferred_for(program, forms),
             tables: crate::reader_registration::ReaderTables::of(program),
         }
     }
@@ -408,6 +459,8 @@ impl DeferredUnit {
         reader_contexts: crate::reader_registration::ReaderContexts,
     ) -> Self {
         Self {
+            #[cfg(light_bbp)]
+            project_function: false,
             source,
             tables: crate::reader_registration::ReaderTables {
                 namespaces,
@@ -415,6 +468,66 @@ impl DeferredUnit {
                 reader_contexts,
             },
         }
+    }
+
+    /// Only a single, fixed method creates a plain closure without installing
+    /// arity properties, reading runtime state, or evaluating user code. Check
+    /// the emitter's entire prelude too (no hoisted constants, host extension
+    /// flags, reify symbols or helpers). A raw template could escape the body.
+    #[cfg(light_bbp)]
+    pub(crate) fn check_project_function(&mut self, program: &Program) {
+        let mut id = program.root;
+        while let ExprKind::Do(items) = &program.exprs[id.0].kind {
+            let [only] = items.as_slice() else { return };
+            id = *only;
+        }
+        let ExprKind::Fn { methods, .. } = &program.exprs[id.0].kind else {
+            return;
+        };
+        if methods.len() != 1
+            || methods[0].rest.is_some()
+            || methods[0].asynchronous
+            || program.macro_functions.contains(&id)
+            || self.source.len() > 4096
+            || !(self.source.starts_with(concat!(
+                "(__lightSessionRuntime) => (() => {\n",
+                "  const rt = __lightSessionRuntime;\n",
+                "  return (function"
+            )) || self.source.starts_with(concat!(
+                "(__lightSessionRuntime) => (() => {\n",
+                "  const truth = (value) => value != null && value !== false;\n",
+                "  const rt = __lightSessionRuntime;\n",
+                "  return (function"
+            )))
+        {
+            return;
+        }
+        // Eval parses the body even though it will not run. Keep large or
+        // deeply nested code on the ordinary path: an engine nesting fault
+        // at speculative parse time would turn a dormant body into an error.
+        // Count even delimiters in strings, a conservative upper bound.
+        if self
+            .source
+            .bytes()
+            .filter(|&b| matches!(b, b'(' | b'[' | b'{' | b'?'))
+            .count()
+            > 64
+        {
+            return;
+        }
+        // Visit only this initializer's tree. Its resolution snapshot can
+        // also contain unrelated expressions from older definitions.
+        let mut pending = vec![(id, 0)];
+        let mut visited = 0;
+        while let Some((node, depth)) = pending.pop() {
+            let kind = &program.exprs[node.0].kind;
+            visited += 1;
+            if depth > 12 || visited > 96 || matches!(kind, ExprKind::JsTemplate { .. }) {
+                return;
+            }
+            visit_children(kind, |child| pending.push((child, depth + 1)));
+        }
+        self.project_function = true;
     }
 
     /// The reader contexts its registration names.
@@ -427,7 +540,7 @@ impl DeferredUnit {
         &self.tables
     }
 
-    /// The prepared compile-time JavaScript, as [`emit_deferred_unit`]
+    /// The prepared compile-time JavaScript, as [`emit_runtime_unit`]
     /// returns it.
     pub(crate) fn code(&self) -> &str {
         &self.source
@@ -436,12 +549,201 @@ impl DeferredUnit {
 
 /// The compile-time JavaScript of `program`'s unit, whose namespaces the
 /// engine registers first ([`crate::reader_registration::register`]).
-pub(crate) fn emit_deferred_unit(program: &Program) -> String {
+pub(crate) fn emit_runtime_unit(program: &Program) -> String {
     let mut registration = NamespaceRegistration {
         deferred: true,
         ..Default::default()
     };
     emit_unit_parts(program, true, Some(&mut registration))
+}
+
+#[cfg(test)]
+fn emit_deferred_unit(program: &Program) -> String {
+    emit_deferred_for(program, false)
+}
+
+fn emit_deferred_for(program: &Program, _forms: bool) -> String {
+    #[cfg(light_bbp)]
+    if _forms {
+        return emit_native_macro_unit(program, true, &[]);
+    }
+    emit_runtime_unit(program)
+}
+
+// The same unit feeds the ordinary macro path and the snapshot. Don't
+// evaluate the macroReaderFunction wrapper, read rt.core or touch arity
+// properties here. In particular, inherited setters can observe the latter.
+#[cfg(light_bbp)]
+pub(crate) fn project_macro_factory(program: &Program, unit: &str) -> Option<String> {
+    const PRELUDE: &str = concat!(
+        "(__lightSessionRuntime) => (() => {\n",
+        "  const rt = __lightSessionRuntime;\n",
+        "  return "
+    );
+    const PRELUDE_WITH_TRUTH: &str = concat!(
+        "(__lightSessionRuntime) => (() => {\n",
+        "  const truth = (value) => value != null && value !== false;\n",
+        "  const rt = __lightSessionRuntime;\n",
+        "  return "
+    );
+    let mut id = program.root;
+    while let ExprKind::Do(items) = &program.exprs[id.0].kind {
+        let [only] = items.as_slice() else {
+            return None;
+        };
+        id = *only;
+    }
+    let ExprKind::Fn {
+        name: Some(name),
+        methods,
+    } = &program.exprs[id.0].kind
+    else {
+        return None;
+    };
+    let [method] = methods.as_slice() else {
+        return None;
+    };
+    if method.asynchronous
+        || program.macro_functions.contains(&id)
+        || unit.len() > 4096
+        || !(unit.starts_with(PRELUDE) || unit.starts_with(PRELUDE_WITH_TRUTH))
+        || unit
+            .bytes()
+            .filter(|&b| matches!(b, b'(' | b'[' | b'{' | b'?'))
+            .count()
+            > 64
+    {
+        return None;
+    }
+    let mut pending = vec![(id, 0)];
+    let mut visited = 0;
+    while let Some((node, depth)) = pending.pop() {
+        let kind = &program.exprs[node.0].kind;
+        visited += 1;
+        if depth > 12
+            || visited > 96
+            || matches!(
+                kind,
+                ExprKind::JsTemplate { .. }
+                    | ExprKind::ExtendType { .. }
+                    | ExprKind::DefProtocol { .. }
+                    | ExprKind::DefType { .. }
+                    | ExprKind::Reify { .. }
+            )
+        {
+            return None;
+        }
+        visit_children(kind, |child| pending.push((child, depth + 1)));
+    }
+    // Only the method and dispatcher *bodies* are opaque. Verify the
+    // signatures and each intervening byte, so an added initializer stays
+    // cold. Match braces with the existing emitted-output lexer, including
+    // strings, comments and regexes. Never use this as proof for artifacts.
+    fn after_body<'a>(text: &'a str, head: &str) -> Option<&'a str> {
+        let rest = text.strip_prefix(head)?;
+        let tokens = crate::js_syntax::lex_section(rest, 0..rest.len(), false).ok()?;
+        if tokens.first()?.text(rest) != "{" {
+            return None;
+        }
+        let end = crate::js_syntax::partners(rest, &tokens)[0] as usize;
+        rest.get(tokens.get(end)?.end as usize..)
+    }
+    let f = format!("l{}", name.0);
+    let params = method
+        .params
+        .iter()
+        .chain(&method.rest)
+        .map(|id| format!("l{}", id.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let code = unit
+        .strip_prefix(PRELUDE)
+        .or_else(|| unit.strip_prefix(PRELUDE_WITH_TRUTH))?;
+    if method.rest.is_none() {
+        let tail = after_body(code, &format!("(function {f}({params}) "))?;
+        if tail != ");\n})()\n" {
+            return None;
+        }
+        return Some(format!(
+            "runtime => {{ const fn = ({unit})(runtime); return () => fn; }}"
+        ));
+    }
+    let n = method.params.len();
+    let tail = after_body(
+        code,
+        &format!("(() => {{\n    const m0 = (function({params}) "),
+    )?;
+    let args = (0..=n)
+        .map(|i| format!("a{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tail = after_body(tail, &format!(");\n    const {f} = function({args}) "))?;
+    let finish = format!(
+        "    {f}.cljs$core$IFn$_invoke$arity$variadic = m0;\n    {f}.cljs$lang$maxFixedArity = {n};\n    {f}.cljs$lang$applyTo = rt.fnApplyTo(m0, {n});\n    return {f};\n"
+    );
+    let end = "  })();\n})()\n";
+    if tail.strip_prefix(";\n")?.strip_prefix(&finish)? != end {
+        return None;
+    }
+    let inert = unit.strip_suffix(end)?.strip_suffix(&finish)?;
+    Some(format!(
+        "{inert}    return () => {{\n{finish}    }};\n{end}"
+    ))
+}
+
+#[cfg(all(test, light_bbp))]
+#[test]
+fn project_macro_requires_only_closures_before_demand() {
+    for text in ["(fn sample [x] x)", "(fn sample [x & xs] xs)"] {
+        let program = crate::analyze(text, &crate::parse(text).unwrap()).unwrap();
+        let unit = emit_runtime_unit(&program);
+        assert!(project_macro_factory(&program, &unit).is_some(), "{unit}");
+        let changed = if text.contains('&') {
+            unit.replacen("    const l", "    observe();\n    const l", 1)
+        } else {
+            unit.replacen("  });\n})()", "  }), observe();\n})()", 1)
+        };
+        assert_ne!(changed, unit);
+        assert!(project_macro_factory(&program, &changed).is_none());
+    }
+}
+
+pub(crate) fn emit_macro_for(
+    program: &Program,
+    _engine: &dyn crate::evaluator::MacroEvaluator,
+) -> String {
+    #[cfg(light_bbp)]
+    let forms = _engine.goose().is_some();
+    #[cfg(not(light_bbp))]
+    let forms = false;
+    emit_deferred_for(program, forms)
+}
+
+/// Native input scalars retain occurrence identity in form operations, and
+/// unwrap at truth tests and explicit JavaScript interop boundaries.
+#[cfg(light_bbp)]
+pub(crate) fn emit_native_macro_unit(
+    program: &Program,
+    deferred: bool,
+    replaced: &[&'static str],
+) -> String {
+    let mut registration = NamespaceRegistration {
+        deferred,
+        ..Default::default()
+    };
+    emit_js_mode(
+        program,
+        Some(UNIT_RUNTIME),
+        deferred,
+        None,
+        None,
+        false,
+        false,
+        deferred.then_some(&mut registration),
+        true,
+        replaced,
+    )
+    .0
 }
 
 /// The statements registering the namespaces of `tables` that `plan`
@@ -473,7 +775,16 @@ pub(crate) fn emit_reader_registration(
     );
     let mut source = String::new();
     for planned in plan {
+        let from = source.len();
+        if let Some(statement) = planned.row.source.get() {
+            source.push_str(statement);
+            emitter
+                .registration_chunks
+                .push((planned.namespace.to_owned(), from..source.len()));
+            continue;
+        }
         let names = planned
+            .row
             .ids
             .iter()
             .map(|id| tables.globals[id.0].name.as_str());
@@ -484,6 +795,11 @@ pub(crate) fn emit_reader_registration(
                 .map(|context| &**context)
         });
         emitter.namespace_registration(&mut source, planned.namespace, names, context);
+        // Retain only statements owned by a pending callback, and skip
+        // unusually large rows. Replay the exact text even with custom eval.
+        if planned.retained() && source.len() - from <= 16 * 1024 {
+            let _ = planned.row.source.set(source[from..].into());
+        }
     }
     NamespaceRegistration {
         source,
@@ -495,6 +811,54 @@ pub(crate) fn emit_reader_registration(
 #[cfg(test)]
 mod deferred_storage_tests {
     use super::*;
+
+    #[test]
+    fn compiler_root_names_keep_value_escaping() {
+        let mut actual = String::from("prefix$L");
+        let mut expected = actual.clone();
+        for ns in ["", "a.b", "$LKEY", "👩\n\"\\"] {
+            for name in ["", "/", "$LHASH$LNAMES", "x$LKEY", "\0é\u{2028}🐧"] {
+                write_root_name(&mut actual, ns, name);
+                expected.push_str(&quoted(&format!("{ns}/{name}")));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn demand_reads_keep_runtime_spelling_and_roots() {
+        let program = crate::analyzer::empty_program();
+        let mut emitter = Emitter::new(
+            &program,
+            Setup {
+                demand_roots: true,
+                application_roots: false,
+                module: false,
+                mapped: false,
+                application: None,
+                direct: None,
+                function_names: None,
+                js_exposed_locals: None,
+                unit_root: None,
+                shared_tables: None,
+                constant_slice: None,
+            },
+            true,
+        );
+        let mut expected = String::new();
+        for (name, used) in [
+            (RuntimeName::core("inc"), NameUse::Value),
+            (RuntimeName::export("get"), NameUse::Call),
+            (RuntimeName::export("keyword"), NameUse::Value),
+            (RuntimeName::core("List"), NameUse::Extend),
+            (RuntimeName::core("inc"), NameUse::Value),
+        ] {
+            emitter.write_runtime_read(name, used);
+            assert!(emitter.runtime.contains(name.binding, name.member));
+            expected.push_str(&emitter.runtime_read(name, None, used));
+            assert_eq!(emitter.output, expected);
+        }
+    }
 
     #[test]
     fn independently_emitted_reify_sites_keep_distinct_types_and_stable_factory_identity() {
@@ -615,6 +979,420 @@ mod deferred_storage_tests {
             );
         }
     }
+
+    #[test]
+    fn compile_time_unit_reduces_redundant_calls_and_wrappers() {
+        let source = r##"(fn [m k]
+          (let [v (or (:a m) (:b m))]
+            (if (or (keyword? k) (symbol? k))
+              [v :ok 'sym {:tag 'js} [:a :b] #{"#" "."}]
+              (let [h (fn ([x] x) ([x y] (+ x y)))]
+                (h v 1)))))"##;
+        let program = crate::analyze(source, &crate::parse(source).unwrap()).unwrap();
+        let unit = emit_runtime_unit(&program);
+        assert!(
+            !unit.contains("const truth =") && !unit.contains("truth("),
+            "expected inlined truth without helper closure:\n{unit}"
+        );
+        assert!(
+            !unit.contains("(function () {"),
+            "expected no value-position IIFE wrappers:\n{unit}"
+        );
+        assert!(
+            unit.contains("case 1: return m0.apply(this, arguments);")
+                && unit.contains("case 2: return m1.apply(this, arguments);"),
+            "dispatcher must retain dynamic .apply member lookup on exposed arity entries:\n{unit}"
+        );
+        assert!(
+            unit.contains("(l8).call(null, l3, 1)"),
+            "local fn calls must retain dynamic .call member lookup:\n{unit}"
+        );
+        assert!(
+            unit.contains("  const k0 = rt.keyword(")
+                && !unit.contains(" = rt.symbol(")
+                && !unit.contains(" = rt.vectorFromArray(")
+                && !unit.contains(" = rt.mapFromArray(")
+                && !unit.contains(" = rt.setFromArray("),
+            "only interned keywords should be hoisted; symbols and collections stay at eval sites:\n{unit}"
+        );
+        assert!(
+            unit.contains("(rt.core.isKeyword).call(null,")
+                && unit.contains("(rt.core.add).call(null,"),
+            "core operations must retain dynamic .call path for with-redefs:\n{unit}"
+        );
+
+        // Retained dynamic cases: this-as preserves .apply(this, arguments), raw js* keeps
+        // IIFE and hygiene-prefixes hoisted k0/operand0, unknown parameter keeps .call(null).
+        let dynamic = r#"(fn [f x]
+          (let [t (fn ([a] (this-as me [me a])) ([a b] (this-as me [me a b])))
+                raw (let [y (js* "arguments.length")] (+ y x))]
+            [(f x) (t x) (t x 1) raw :kw]))"#;
+        let dyn_program = crate::analyze(dynamic, &crate::parse(dynamic).unwrap()).unwrap();
+        let dyn_unit = emit_runtime_unit(&dyn_program);
+        assert!(
+            dyn_unit.contains(".apply(this, arguments)")
+                && dyn_unit.contains(".call(null, ")
+                && dyn_unit.contains("function () {")
+                && dyn_unit.contains("_k0 = "),
+            "expected retained dynamic paths and raw-js hygiene:\n{dyn_unit}"
+        );
+
+        // Ordinary application emission at OptimizationLevel::None is unchanged.
+        let app_js = emit_js(&program);
+        assert!(
+            app_js.contains("const truth = (value) =>")
+                && app_js.contains("m0.apply(this, arguments)"),
+            "ordinary application JS should remain unchanged:\n{app_js}"
+        );
+    }
+
+    #[test]
+    fn compile_time_unit_semantics_preserve_dynamic_cases_on_engine() {
+        let source = r##"(def ^:dynamic *bias* 10)
+        (defn add-bias [x] (+ x *bias*))
+        (defn multi
+          ([x] (+ x 1))
+          ([x y] (+ x y))
+          ([x y & more] (+ x y (count more))))
+        (defn this-multi
+          ([x] (this-as me [(identical? me js/globalThis) x]))
+          ([x y] (this-as me [(.-tag me) x y])))
+        (deftype CallableBox [v]
+          IFn
+          (-invoke [_ x] (+ v x)))
+        (deftype LateBox [v]
+          IFn
+          (-invoke [_ x] [:ifn (+ v x)]))
+        (extend-type LateBox
+          Object
+          (call [self _ x] [:late (+ (.-v self) x)]))
+        (defmacro exercise [sym]
+          (let [log (atom [])
+                bump (fn [tag val] (swap! log conj tag) val)
+                ;; Single evaluation & truthiness for 0, "", NaN, false, nil
+                t0 (if (or (bump :z 0) (bump :never-z 1)) :truthy-zero :bad)
+                ts (if (or (bump :s "") (bump :never-s 1)) :truthy-empty :bad)
+                tn (if (or (bump :n js/NaN) (bump :never-n 1)) :truthy-nan :bad)
+                tf (if (or (bump :f false) (bump :t2 true)) :second :bad)
+                ta (if (and (bump :a1 nil) (bump :never-a 1)) :bad :short-nil)
+                ;; Value-position let/or/do/case and closures inside loop
+                closures (loop [i 0 acc []]
+                           (if (< i 3)
+                             (recur (inc i)
+                                    (conj acc (let [captured (do (bump :loop i) i)]
+                                                (fn [] captured))))
+                             (mapv (fn [f] (f)) acc)))
+                cv (case :b :a 1 :b 2 3)
+                ;; Multi-arity, variadic, invalid arity
+                ma [(multi 5) (multi 5 6) (multi 5 6 7 8)]
+                bad-arity (try (multi) (catch :default e (.-message e)))
+                ;; this-as preservation through .call
+                host #js {:tag :ok}
+                tm [(.call this-multi host 1 2)]
+                ;; with-redefs on core fn (direct + inside condition) and user helper
+                redef-core (with-redefs [inc (fn [x] (+ x 100))
+                                         string? (fn [_] :redef)]
+                             [(inc 5) (if (or (string? 1) false) :hit :miss)])
+                redef-user (with-redefs [add-bias (fn [x] (* x 3))] (add-bias 4))
+                ;; dynamic binding
+                dyn-bound (binding [*bias* 50] (add-bias 4))
+                ;; callable non-functions and installed Object/call precedence (light-cljs-565)
+                apply-unknown (fn [f x] (f x))
+                box (->CallableBox 20)
+                late (->LateBox 30)
+                callables [(apply-unknown :k {:k 9})
+                           (apply-unknown {:k 8} :k)
+                           (apply-unknown [7 6] 1)
+                           (apply-unknown #{:m} :m)
+                           (apply-unknown box 5)
+                           (.call late nil 5)
+                           (apply-unknown late 5)]
+                ;; Recursive named fn and mutual letfn
+                fact ((fn f [n] (if (<= n 1) 1 (* n (f (dec n))))) 5)
+                mut (letfn [(even? [n] (if (zero? n) true (odd? (dec n))))
+                            (odd? [n] (if (zero? n) false (even? (dec n))))]
+                      [(even? 4) (odd? 4)])
+                ;; Throw inside short-circuit / condition
+                caught (try (if (and true (throw (js/Error. "boom"))) :no :no)
+                            (catch :default e (.-message e)))
+                ;; Constant collection literals + gensym + &form/&env
+                kw-coll (let [f (fn [] [:a :b {:tag 'js} #{"#" "."}])]
+                          [(= (f) (f)) (identical? (first (f)) :a)])
+                gs (gensym "g")
+                form-head (first &form)
+                has-env (map? &env)]
+            (list 'quote
+                  {:truth [t0 ts tn tf ta]
+                   :log @log
+                   :closures closures
+                   :case cv
+                   :multi ma
+                   :bad-arity (boolean (re-find #"Invalid arity" bad-arity))
+                   :this-multi tm
+                   :redef [redef-core redef-user]
+                   :dyn dyn-bound
+                   :callables callables
+                   :fact fact
+                   :mut mut
+                   :caught caught
+                   :kw-coll kw-coll
+                   :gs (and (symbol? gs) (not= gs (gensym "g")))
+                   :form (= form-head 'exercise)
+                   :env has-env
+                   :sym sym})))
+        (def redef-target 1)
+        (defn read-redef-target [] redef-target)
+        (defmacro check-redef [] (read-redef-target))
+        (pr-str [(exercise hello) (check-redef)])"##;
+        let mut host = crate::MacroHost::new();
+        let parsed = crate::parse(source).unwrap();
+        let program = crate::analyze_with_macros(source, &parsed, &mut host).unwrap();
+        let js = emit_js(&program);
+        let engine = host.new_compiler_evaluator().unwrap();
+        let value = engine.evaluate_unit(&format!("rt => ({js})")).unwrap();
+        let datum = engine
+            .export_data(value, crate::form_bridge::ConversionLimits::default())
+            .unwrap();
+        engine.release(value).unwrap();
+        let crate::compiler_data::DatumKind::String(units) = datum.kind() else {
+            panic!("expected string datum");
+        };
+        let printed = String::from_utf16_lossy(units);
+
+        // Redefinition across separate compilation builds on the same host/engine realm:
+        let redef_source = "(def redef-target 2)
+        (defn read-redef-target [] redef-target)
+        (defmacro check-redef [] (read-redef-target))
+        (pr-str (check-redef))";
+        let redef_parsed = crate::parse(redef_source).unwrap();
+        let redef_program =
+            crate::analyze_with_macros(redef_source, &redef_parsed, &mut host).unwrap();
+        let redef_js = emit_js(&redef_program);
+        let redef_val = engine
+            .evaluate_unit(&format!("rt => ({redef_js})"))
+            .unwrap();
+        let redef_datum = engine
+            .export_data(redef_val, crate::form_bridge::ConversionLimits::default())
+            .unwrap();
+        engine.release(redef_val).unwrap();
+        let crate::compiler_data::DatumKind::String(redef_units) = redef_datum.kind() else {
+            panic!("expected string datum");
+        };
+        assert_eq!(String::from_utf16_lossy(redef_units), "2");
+        let expected = concat!(
+            "{:truth [:truthy-zero :truthy-empty :truthy-nan :second :short-nil], ",
+            ":log [:z :s :n :f :t2 :a1 :loop :loop :loop], ",
+            ":closures [0 1 2], ",
+            ":case 2, ",
+            ":multi [6 11 13], ",
+            ":bad-arity true, ",
+            ":this-multi [[:ok 1 2]], ",
+            ":redef [[105 :hit] 12], ",
+            ":dyn 54, ",
+            ":callables [9 8 6 :m 25 [:late 35] [:late 35]], ",
+            ":fact 120, ",
+            ":mut [true false], ",
+            ":caught \"boom\", ",
+            ":kw-coll [true true], ",
+            ":gs true, ",
+            ":form true, ",
+            ":env true, ",
+            ":sym hello}"
+        );
+        // Note: redef-core tests `with-redefs [inc ...]` on a call to `(+ x 1)` inside multi
+        // vs direct `(inc 5)` below — verify core `inc` is redefined when called directly!
+        assert!(
+            printed.contains(":truth [:truthy-zero :truthy-empty :truthy-nan :second :short-nil]")
+                && printed.contains(":log [:z :s :n :f :t2 :a1 :loop :loop :loop]")
+                && printed.contains(":closures [0 1 2]")
+                && printed.contains(":case 2")
+                && printed.contains(":multi [6 11 13]")
+                && printed.contains(":bad-arity true")
+                && printed.contains(":this-multi [[:ok 1 2]]")
+                && printed.contains(":redef [[105 :hit] 12]")
+                && printed.contains(":dyn 54")
+                && printed.contains(":callables [9 8 6 :m 25 [:late 35] [:late 35]]")
+                && printed.contains(":fact 120")
+                && printed.contains(":mut [true false]")
+                && printed.contains(":caught \"boom\"")
+                && printed.contains(":kw-coll [true true]")
+                && printed.contains(":gs true")
+                && printed.contains(":form true")
+                && printed.contains(":env true")
+                && printed.contains(":sym hello")
+                && printed.ends_with(" 1]"),
+            "unexpected macro result:\n{printed}\nexpected pieces from:\n{expected}"
+        );
+    }
+
+    fn eval_macro_pr_str(source: &str) -> String {
+        let mut host = crate::MacroHost::new();
+        let parsed = crate::parse(source).unwrap();
+        let program = crate::analyze_with_macros(source, &parsed, &mut host).unwrap();
+        let js = emit_js(&program);
+        let engine = host.new_compiler_evaluator().unwrap();
+        let value = engine.evaluate_unit(&format!("rt => ({js})")).unwrap();
+        let datum = engine
+            .export_data(value, crate::form_bridge::ConversionLimits::default())
+            .unwrap();
+        engine.release(value).unwrap();
+        let crate::compiler_data::DatumKind::String(units) = datum.kind() else {
+            panic!("expected string datum");
+        };
+        String::from_utf16_lossy(units)
+    }
+
+    #[test]
+    fn compile_time_unit_preserves_mutable_invocation_members() {
+        let source = r##"
+        (defn mutate-call! [h]
+          (set! (.-call h) (fn [_ x] (+ x 30))))
+        (defmacro exercise []
+          (let [direct (let [f (fn [x] 1)]
+                         (set! (.-call f) (fn [_ x] 2))
+                         (f 0))
+                aliased (let [f (fn [x] 1)
+                              g f]
+                          (set! (.-call g) (fn [_ x] 20))
+                          (f 0))
+                escaped (let [f (fn [x] 1)]
+                          (mutate-call! f)
+                          (f 5))
+                arity-apply (let [f (fn ([x] 1) ([x y] 2))]
+                              (set! (.-apply (.-cljs$core$IFn$_invoke$arity$1 f))
+                                    (fn [_ _] 99))
+                              (f 0))
+                arity-apply-this (let [f (fn ([x] (this-as me [(identical? me js/globalThis) x]))
+                                             ([x y] (this-as me [(identical? me js/globalThis) x y])))]
+                                   (set! (.-apply (.-cljs$core$IFn$_invoke$arity$1 f))
+                                         (fn [_ _] 88))
+                                   (f 0))]
+            (list 'quote [direct aliased escaped arity-apply arity-apply-this])))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(eval_macro_pr_str(source), "[2 20 35 99 88]");
+    }
+
+    #[test]
+    fn compile_time_unit_keyword_case_preserves_core_redefs() {
+        let emitted_source = "(fn [x] (let [v (case x :a 1 :b 2 3)] v))";
+        let program =
+            crate::analyze(emitted_source, &crate::parse(emitted_source).unwrap()).unwrap();
+        let unit = emit_runtime_unit(&program);
+        assert!(
+            !unit.contains("(function () {")
+                && !unit.contains("keywordFqn")
+                && unit.contains("rt.core.isKeyword(")
+                && unit.contains("rt.core.str("),
+            "keyword case_value in compile-time units must keep both core lookups without an IIFE:\n{unit}"
+        );
+
+        let source = r##"
+        (defmacro exercise []
+          (let [redef-kw (with-redefs [keyword? (fn [_] false)]
+                           (let [v (case :a :a 1 2)] v))
+                redef-str (with-redefs [str (fn [_] ":b")]
+                            (let [v (case :a :a 1 :b 2 3)] v))
+                normal (let [v (case :b :a 1 :b 2 3)] v)]
+            (list 'quote [redef-kw redef-str normal])))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(eval_macro_pr_str(source), "[2 2 2]");
+    }
+
+    #[test]
+    fn compile_time_unit_preserves_protocol_timing_and_literal_identity() {
+        let proto_source = r##"
+        (defmacro exercise []
+          (let [c (do (specify! :b IEquiv (-equiv [_ _] true))
+                      (count {:a 1 :b 2}))]
+            c))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(eval_macro_pr_str(proto_source), "1");
+
+        let identity_source = r##"
+        (defmacro exercise []
+          (let [mk-sym (fn [] 'sym)
+                mk-vec (fn [] [:a :b])
+                mk-list (fn [] '(:a :b))
+                mk-map (fn [] {:a 1})
+                mk-set (fn [] #{:a :b})
+                mk-kw (fn [] :a)
+                sym-id (identical? (mk-sym) (mk-sym))
+                _ (set! (.-tag (mk-sym)) 1)
+                sym-mut (.-tag (mk-sym))
+                sym-spec (let [a 'other]
+                           (specify! a IEquiv (-equiv [_ _] false))
+                           (= 'other 'other))
+                vec-id (identical? (mk-vec) (mk-vec))
+                _ (set! (.-tag (mk-vec)) 1)
+                vec-mut (.-tag (mk-vec))
+                list-id (identical? (mk-list) (mk-list))
+                map-id (identical? (mk-map) (mk-map))
+                set-id (identical? (mk-set) (mk-set))
+                kw-id (identical? (mk-kw) (mk-kw))]
+            (list 'quote
+                  [sym-id (nil? sym-mut) sym-spec
+                   vec-id (nil? vec-mut)
+                   list-id map-id set-id kw-id])))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(
+            eval_macro_pr_str(identity_source),
+            "[false true true false true false false false true]"
+        );
+    }
+
+    #[test]
+    fn compile_time_unit_short_circuit_preserves_clojure_truth_for_hinted_operands() {
+        let source = r##"
+        (defmacro exercise []
+          (let [x 0
+                a (if (let [t ^boolean x] (if t t false)) 1 2)
+                b (if (let [t true] (if t ^boolean x t)) 1 2)
+                c (if (and ^boolean x true) 1 2)
+                d (if (or false ^boolean x) 1 2)
+                nested (if (and ^boolean (or ^boolean x false) true) 1 2)
+                direct (if ^boolean x 1 2)]
+            (list 'quote [a b c d nested direct])))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(eval_macro_pr_str(source), "[1 1 1 1 1 2]");
+    }
+
+    #[test]
+    fn compile_time_unit_short_circuit_preserves_reify_captures() {
+        let emitted_source = r#"(fn []
+          (if (let [t true] (if t (reify Object (toString [_] "x")) t)) 1 2))"#;
+        let program =
+            crate::analyze(emitted_source, &crate::parse(emitted_source).unwrap()).unwrap();
+        let unit = emit_runtime_unit(&program);
+        assert!(
+            unit.contains("let l0;") || unit.contains("let l0 ="),
+            "short_circuit_condition must not drop a temporary captured by reify:\n{unit}"
+        );
+
+        let source = r##"
+        (defmacro exercise []
+          (let [a (if (let [t true] (if t (reify Object (toString [_] "x")) t)) 1 2)
+                b (if (let [t false] (if t t (reify Object (toString [_] "x")))) 1 2)
+                c (if (let [t true]
+                        (if t
+                          (let [f (fn [] (reify Object (toString [_] "x")))] (f))
+                          t))
+                    1 2)
+                d (if (let [t false] (if t (reify Object (toString [_] "x")) t)) 1 2)
+                e (if (let [t true]
+                        (if t
+                          (let [t "shadowed"] (reify Object (toString [_] t)))
+                          t))
+                    1 2)]
+            (list 'quote [a b c d e])))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(eval_macro_pr_str(source), "[1 1 1 2 1]");
+    }
 }
 
 // This generated binding participates in the same raw-JavaScript hygiene as
@@ -639,6 +1417,8 @@ fn emit_unit_parts(
         false,
         false,
         registration,
+        false,
+        &[],
     )
     .0
 }
@@ -650,6 +1430,8 @@ fn emit_unit_parts(
 /// reads and writes.
 #[derive(Clone, Copy)]
 struct Interactive<'a> {
+    /// Only embedded evaluators have the private collection helpers.
+    compiler_collections: bool,
     /// A dev build unit: this namespace entry of the program, emitted
     /// instead of the program's root.
     entry: Option<ExprId>,
@@ -716,6 +1498,8 @@ fn emit_js_mode(
     module: bool,
     mapped: bool,
     detached_registration: Option<&mut NamespaceRegistration>,
+    native_forms: bool,
+    native_replacements: &[&'static str],
 ) -> (String, EmittedRuntime, Option<SourceMapping>) {
     let application_roots = interactive.is_some();
     let entry = interactive.and_then(|interactive| interactive.entry);
@@ -766,9 +1550,28 @@ fn emit_js_mode(
             },
             register_namespaces,
         );
+        emitter.native_forms = native_forms;
+        if demand_roots && !native_forms {
+            emitter.dev_keywords = Some(DevKeywordPool::default());
+        }
+        emitter.compiler_collections = interactive.is_some_and(|i| i.compiler_collections);
         emitter.unit_reify_sites = (shared == Some(UNIT_RUNTIME)).then(HashMap::new);
+        if native_forms {
+            emitter.index_native_unit(root);
+            emitter
+                .native_replaced_core
+                .extend(native_replacements.iter().copied());
+        }
+        // A deferred definition's program contains its initializer alone,
+        // usually wrapped in a Do; no Def node reaches the emitter there.
+        emitter.native_multimethod_function = native_forms && emitter.function_value(root);
         emitter.output.push_str(PRELUDE_OPEN);
-        emitter.output.push_str(PRELUDE_TRUTH);
+        if native_forms {
+            // Truth tests are the engine's `__rt.cljTruth` ([`Emitter::truth_open`]):
+            // no local `truth` closes over the task's runtime object.
+        } else {
+            emitter.output.push_str(PRELUDE_TRUTH);
+        }
         let mut prelude_end = emitter.output.len();
         // At `Advanced` a single file's top-level definitions declare their
         // globals where they define them (light-cljs-1051), and the
@@ -822,8 +1625,9 @@ fn emit_js_mode(
         }
         emitter.insert(InsertPoint::at(prelude_end), &declarations);
         emitter.record_application_roots(application);
-        // `Advanced` output that tests no value with `truth` does not declare it.
-        if emitter.inference.is_some() && !emitter.truth_used {
+        // `Advanced` and compile-time output that tests no value with `truth`
+        // does not declare it.
+        if (emitter.inference.is_some() || (demand_roots && !native_forms)) && !emitter.truth_used {
             let start = PRELUDE_OPEN.len();
             emitter
                 .output
@@ -867,6 +1671,14 @@ fn emit_js_mode(
         if record_kits.any() {
             emitter.splice_record_kits(record_kits);
         }
+    }
+    if let Some(temporary) = emitter.native_invoke_temporary {
+        let declaration = format!("  const temporary{temporary}_0 = {NATIVE_PREPARE_INVOKE};\n");
+        emitter.insert(InsertPoint::at(prelude_end), &declaration);
+    }
+    if let Some(temporary) = emitter.native_call_member_temporary {
+        let declaration = format!("  const temporary{temporary}_0 = {NATIVE_CALL_MEMBER};\n");
+        emitter.insert(InsertPoint::at(prelude_end), &declaration);
     }
     #[cfg(debug_assertions)]
     check_runtime_reads(
@@ -1006,6 +1818,13 @@ fn emit_js_mode(
         for (name, initial) in &emitter.core_cells {
             writeln!(runtime, "  let core${name} = {initial};").unwrap();
         }
+        for name in &emitter.native_core_bindings {
+            writeln!(
+                runtime,
+                "  const {{value: nativeCore${name}, get: nativeCoreGetter${name}}} = rt.nativeCoreBinding(\"{name}\");"
+            )
+            .unwrap();
+        }
         // The constant table follows the runtime it reads.
         let constants_at = runtime.len();
         if let Some(constants) = &emitter.constants {
@@ -1098,15 +1917,31 @@ fn emit_js_mode(
     // Unit emission never requests source maps or application minification.
     if shared == Some(UNIT_RUNTIME) {
         debug_assert!(!mapped && !terse);
+        // A native unit's struct types exist once for every task that runs
+        // its factory, which captures them (light-cljs-478).
         let mut open = String::new();
         let reify_sites = emitter.unit_reify_sites.as_ref().map_or(0, HashMap::len);
-        if reify_sites != 0 {
+        if !emitter.native_types.is_empty() || reify_sites != 0 {
             open.push_str("(() => { ");
+            for (index, ty) in emitter.native_types.iter().enumerate() {
+                write!(open, "const __lightUnitType{index} = {ty}; ").unwrap();
+            }
             // A local expression number is not a type identity across
             // independently emitted units. Keep opaque site tokens in the
-            // factory's closure, shared by all calls of that factory.
+            // factory's closure, shared by all calls of that factory. With
+            // native forms each is a struct type of its own, which, unlike a
+            // symbol the factory made, a definition or helper that captures
+            // it can publish on the Goose compiler path (light-cljs-920).
             for index in 0..reify_sites {
-                write!(open, "const __lightUnitReify{index} = Symbol(); ").unwrap();
+                if emitter.native_forms {
+                    write!(
+                        open,
+                        "const __lightUnitReify{index} = __rt.structType(\"reify\", __rt.formVector(), false, null); "
+                    )
+                    .unwrap();
+                } else {
+                    write!(open, "const __lightUnitReify{index} = Symbol(); ").unwrap();
+                }
             }
             open.push_str("return ");
             emitter.output.push_str("; })()");
@@ -2266,6 +3101,41 @@ impl EmptyCollection {
 /// See benchmarks/compiler.md ("Constant collection pool").
 const LAZY_CONSTANT_NODES: u32 = 1024;
 
+/// The most operands a native compile-time unit passes to one counted
+/// engine constructor (`__rt.formVector(…)`); larger literals and calls use
+/// the runtime's array constructors, whose operand stack stays small.
+/// `bbp_evaluator` tests that emission selects those constructors and that
+/// they check what the inline forms check.
+pub(crate) const NATIVE_CONSTRUCTOR_LIMIT: usize = 4096;
+
+// Fixed calls retain the actual method and receiver in their operand slots.
+// Keep native multimethod recognition out of each call site's syntax tree.
+const NATIVE_CALL_MEMBER: &str = r#"(function(_, ...args) {
+    return globalThis.__lightNativeRuntime.core.invokeMulti(this, args);
+})"#;
+
+/// Prepare native collection dispatch or read the legacy `.call` method before
+/// evaluating arguments. Retain that method and its receiver across suspension;
+/// the adapter captures no task-owned runtime object. The RegExp constructor
+/// as a value makes shareable regexes (light-cljs-563).
+const NATIVE_PREPARE_INVOKE: &str = r#"(f => {
+    const value = __rt.formValue(f), kind = __rt.formKind(value);
+    if (value === globalThis.__lightNativeRuntime.intrinsicRegExp) {
+        return globalThis.__lightNativeRuntime.nativeRegExpCall(value);
+    }
+    if (kind === 'struct' && __rt.formName(__rt.structTypeOf(value)) === 'cljs.core/MultiFn') {
+        return (m => (...a) => globalThis.__lightNativeRuntime.core.invokeMulti(m, a))(value);
+    }
+    if (kind === 'vector' || kind === 'map' || kind === 'set' || kind === 'keyword' || kind === 'symbol') {
+        return (...a) => {
+            if (kind !== 'vector' && (a.length < 1 || a.length > 2)) throw new Error('Invalid arity: ' + a.length);
+            return __rt.cljInvoke(f, a[0], a.length > 1 ? a[1] : null, a.length);
+        };
+    }
+    const call = value.call;
+    return (...a) => Reflect.apply(call, value, [null, ...a]);
+})"#;
+
 /// What the pool knows about an expression (indexed by `ExprId`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConstantClass {
@@ -2563,6 +3433,33 @@ enum EntrySlots {
 }
 
 struct Emitter<'a, 's> {
+    /// A private map's assoc site and the loop that owns its edit.
+    compiler_edit: Option<(ExprId, RecurTargetId)>,
+    compiler_collections: bool,
+    native_forms: bool,
+    /// Native units bind their immutable core functions once per factory call.
+    native_core_bindings: Vec<&'static str>,
+    native_replaced_core: HashSet<&'static str>,
+    /// A protocol entry that receives its hidden receiver explicitly. Object,
+    /// IFn and scope-sensitive methods retain the JavaScript receiver ABI.
+    native_protocol_target: Option<RecurTargetId>,
+    /// A function root or ordinary callback may publish with native state.
+    /// Its runtime reads resolve in the calling task, like root reads.
+    native_multimethod_function: bool,
+    native_multimethod_arguments: HashSet<ExprId>,
+    /// Direct operands already evaluated by `native_form_statements`, in
+    /// occurrence order (the same ExprId can occur more than once), with
+    /// the operand array's temporary name and slot index.
+    native_arguments: std::collections::VecDeque<(ExprId, usize, usize)>,
+    native_temporary: usize,
+    native_invoke_temporary: Option<usize>,
+    native_call_member_temporary: Option<usize>,
+    /// [`Emitter::struct_fields`] by method, computed once each.
+    struct_targets: std::cell::RefCell<HashMap<crate::analyzer::RecurTargetId, bool>>,
+    /// In a native compile-time unit, the struct types its `deftype`s and
+    /// `defrecord`s define, created once where the unit's factory is made
+    /// (light-cljs-478): each the expression of `__lightUnitType<i>`.
+    native_types: Vec<String>,
     /// Compile-time units share a runtime but not an expression arena.
     /// Application emission retains its whole-program numeric site IDs.
     unit_reify_sites: Option<HashMap<ExprId, usize>>,
@@ -2756,8 +3653,9 @@ struct Emitter<'a, 's> {
     /// flags to mark at load because a core protocol or dispatcher escaped as
     /// a first-class JS value (`1` = all, `2` = seq, `4` = print).
     dev_host_ext_flags: u8,
-    /// In a dev/interactive unit (`application_roots && !demand_roots`),
-    /// per-unit hoisted keyword constants (`const k0 = rt.keyword(...);`).
+    /// In a dev/interactive unit (`application_roots && !demand_roots`) or a
+    /// compile-time unit (`demand_roots && !native_forms`), per-unit hoisted
+    /// interned keyword constants (`const k0 = rt.keyword(...);`).
     dev_keywords: Option<DevKeywordPool<'a>>,
 }
 
@@ -2836,6 +3734,7 @@ enum ScopeFlags<'a> {
     Pending,
     Shared(&'a [u8]),
     Owned(Vec<u8>),
+    Sparse(HashMap<ExprId, u8>),
 }
 
 /// What a fresh [`Emitter`] writes for ([`Emitter::new`]).
@@ -2918,6 +3817,73 @@ impl<'a, 's> Emitter<'a, 's> {
         }
     }
 
+    /// Index only the code this native factory can emit. A deferred program's
+    /// arenas also contain its frozen definition-time catalog, including other
+    /// units' initializers. Global reads demand those units separately; they
+    /// are not children of this unit. Explicit Var metadata remains a child.
+    /// Cross-unit core writes come from the session's conservative source index
+    /// (`SharedCatalog::native_replaced_core`), including later/generated writes.
+    fn index_native_unit(&mut self, root: ExprId) {
+        let program = self.program;
+        let mut pending = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match &program.exprs[id.0].kind {
+                ExprKind::Call { callee, args }
+                    if args.len() == 3
+                        && matches!(
+                            program.exprs[callee.0].kind,
+                            ExprKind::CoreFn(crate::CoreFnId::AddMethod)
+                        ) =>
+                {
+                    self.native_multimethod_arguments.insert(args[2]);
+                }
+                ExprKind::SetGlobal { target, .. } => self.index_native_core_target(*target),
+                ExprKind::Binding { bindings, .. } => {
+                    for &(target, _) in bindings {
+                        self.index_native_core_target(target);
+                    }
+                }
+                ExprKind::DefType {
+                    record,
+                    layout,
+                    methods,
+                    ..
+                } => {
+                    let native = !Self::mutable_type(*record, layout);
+                    let mut targets = self.struct_targets.borrow_mut();
+                    for (_, method) in methods {
+                        targets.insert(method.target, native);
+                    }
+                }
+                ExprKind::Reify { methods, .. } => {
+                    let mut targets = self.struct_targets.borrow_mut();
+                    for (_, method) in methods {
+                        targets.insert(method.target, false);
+                    }
+                }
+                _ => (),
+            }
+            visit_children(&program.exprs[id.0].kind, |child| pending.push(child));
+        }
+    }
+
+    fn index_native_core_target(&mut self, mut target: ExprId) {
+        while let ExprKind::Property { receiver, .. } | ExprKind::JsIndex { receiver, .. } =
+            self.program.exprs[target.0].kind
+        {
+            target = receiver;
+        }
+        if let ExprKind::CoreFn(core) = self.program.exprs[target.0].kind {
+            self.native_replaced_core.insert(core.runtime_name());
+        }
+    }
+
+    /// A fresh emitter of `program` for `setup`, which registers its
+    /// namespaces when `register_namespaces`.
     fn new(program: &'a Program, setup: Setup<'a, 's>, register_namespaces: bool) -> Self {
         let Setup {
             demand_roots,
@@ -2935,6 +3901,20 @@ impl<'a, 's> Emitter<'a, 's> {
             .and_then(|application| application.shapes)
             .filter(|_| direct.is_some());
         Emitter {
+            compiler_edit: None,
+            compiler_collections: false,
+            native_forms: false,
+            native_core_bindings: Vec::new(),
+            native_replaced_core: HashSet::new(),
+            native_protocol_target: None,
+            native_multimethod_function: false,
+            native_multimethod_arguments: HashSet::new(),
+            native_arguments: Default::default(),
+            native_temporary: 0,
+            native_invoke_temporary: None,
+            native_call_member_temporary: None,
+            struct_targets: Default::default(),
+            native_types: Vec::new(),
             unit_reify_sites: None,
             registration_chunks: Vec::new(),
             program,
@@ -3377,8 +4357,24 @@ impl<'a, 's> Emitter<'a, 's> {
     /// `rt$add` at `Advanced`) and record it as a root of the runtime slice.
     /// All emitted runtime reads go through here.
     fn rt(&mut self, name: RuntimeName) {
-        let text = self.runtime_read(name, self.site, NameUse::Value);
-        self.output.push_str(&text);
+        self.write_runtime_read(name, NameUse::Value);
+    }
+
+    /// Canonical demand units use the name's ordinary spelling. Record the
+    /// same use as runtime_read and format directly into the unit. Keep the
+    /// live member lookup in the generated JavaScript on every evaluation.
+    fn write_runtime_read(&mut self, name: RuntimeName, used: NameUse) {
+        if self.demand_roots
+            && !self.native_forms
+            && !self.application_roots
+            && self.replaced_core.is_none()
+        {
+            self.runtime_root(name, self.site, used);
+            write!(self.output, "{name}").unwrap();
+        } else {
+            let text = self.runtime_read(name, self.site, used);
+            self.output.push_str(&text);
+        }
     }
 
     /// At `Advanced`, keep the unit declaring `binding` in the slice although
@@ -3416,6 +4412,29 @@ impl<'a, 's> Emitter<'a, 's> {
     /// when the program may replace the operation, or else to the binding (or
     /// member of one) holding it.
     fn runtime_read(&mut self, name: RuntimeName, site: Option<ExprId>, used: NameUse) -> String {
+        if self.native_forms && self.native_multimethod_function {
+            self.runtime_root(name, site, used);
+            return name
+                .to_string()
+                .replacen("rt.", "globalThis.__lightNativeRuntime.", 1);
+        }
+        if self.native_forms
+            && name.binding == CORE_HUB
+            && let Some(member) = name.member
+            && crate::CoreFnId::ALL
+                .iter()
+                .find(|core| core.runtime_name() == member)
+                .is_some_and(|core| core.operation().value == crate::core_operations::Type::FN)
+            && !self.replaced(member)
+        {
+            self.runtime_root(name, site, used);
+            if !self.native_core_bindings.contains(&member) {
+                self.native_core_bindings.push(member);
+            }
+            // Unsupported entries are getters that throw on access. Keep
+            // that access at its original site, before call operands run.
+            return format!("(nativeCore${member} ?? nativeCoreGetter${member}())");
+        }
         if self.replaced_core.is_none() {
             if self.application_roots && used == NameUse::Value {
                 self.note_dev_host_ext_escape(name, site);
@@ -3555,8 +4574,10 @@ impl<'a, 's> Emitter<'a, 's> {
     /// Whether the program may replace the core operation with this runtime name,
     /// so that `Advanced` output reads it through an output-level cell.
     fn replaced(&self, name: &str) -> bool {
-        self.replaced_core
-            .is_some_and(|replaced| replaced.binary_search(&name).is_ok())
+        self.native_replaced_core.contains(name)
+            || self
+                .replaced_core
+                .is_some_and(|replaced| replaced.binary_search(&name).is_ok())
     }
 
     /// Whether a call of this core operation may be a plain call of its unit
@@ -3649,54 +4670,12 @@ impl<'a, 's> Emitter<'a, 's> {
     /// `rt.markHostExt(...)` invalidates the corresponding `hostExt` flags when
     /// the unit loads.
     fn note_dev_host_ext_escape(&mut self, name: RuntimeName, site: Option<ExprId>) {
-        if self.dev_host_ext_flags == 1 {
-            return;
-        }
         let binding = match (name.binding, name.member) {
-            (CORE_HUB, Some(member)) => match core_reference(member) {
-                CoreReference::Binding(binding) => binding,
-                _ => return,
-            },
+            (CORE_HUB, Some(member)) => member,
             (binding, None) => binding,
             _ => return,
         };
-        let manifest = RuntimeManifest::embedded();
-        if manifest.is_core_protocol(binding)
-            && site != self.protocol_operand
-            && matches!(
-                binding,
-                "ICounted"
-                    | "ICollection"
-                    | "ISeq"
-                    | "ISeqable"
-                    | "INext"
-                    | "IMap"
-                    | "ISet"
-                    | "IVector"
-                    | "IReduce"
-                    | "ISequential"
-                    | "IList"
-                    | "IRecord"
-                    | "IPrintWithWriter"
-                    | "IComparable"
-                    | "IEquiv"
-                    | "IMeta"
-                    | "Fn"
-            )
-            || matches!(
-                binding,
-                "compareProtocol" | "equivProtocol" | "metaProtocol"
-            )
-        {
-            self.dev_host_ext_flags |= 1;
-        } else if matches!(
-            binding,
-            "seqProtocol" | "firstProtocol" | "restProtocol" | "nextProtocol" | "reduceProtocol"
-        ) {
-            self.dev_host_ext_flags |= 2;
-        } else if binding == "prWriter" {
-            self.dev_host_ext_flags |= 4;
-        }
+        self.dev_host_ext_flags |= dev_host_ext_flag(binding, site == self.protocol_operand);
     }
 
     /// Dev-build variant of [`Emitter::protocol_direct_path`]: spells each
@@ -4002,7 +4981,13 @@ impl<'a, 's> Emitter<'a, 's> {
     /// `rt.keyword(namespace, name)` or `rt.symbol(namespace, name)`.
     fn construct_named(&mut self, literal: NamedLiteralId, symbol: bool) {
         let name = &self.program.named_literals[literal.0];
-        {
+        if self.native_forms {
+            self.output.push_str(if symbol {
+                "__rt.formSymbol("
+            } else {
+                "__rt.formKeyword("
+            });
+        } else {
             let constructor = if symbol { "symbol" } else { "keyword" };
             self.rt(RuntimeName::export(constructor));
             self.output.push('(');
@@ -4026,7 +5011,7 @@ impl<'a, 's> Emitter<'a, 's> {
     /// `rt.keyword(namespace, name)` or `rt.symbol(namespace, name)`.
     fn named_literal(&mut self, literal: NamedLiteralId, symbol: bool) {
         if self.constants.is_none() {
-            if !symbol && self.dev_keywords.is_some() {
+            if !symbol && !self.native_forms && self.dev_keywords.is_some() {
                 let entry = &self.program.named_literals[literal.0];
                 let key = (
                     entry
@@ -4422,6 +5407,19 @@ impl<'a, 's> Emitter<'a, 's> {
     /// (`rt$PersistentVectorValue.EMPTY` at `Advanced`), which an empty
     /// literal reads at every level instead of allocating.
     fn empty_collection(&mut self, empty: EmptyCollection) {
+        if self.native_forms {
+            // A native unit builds its empty form; no closure reads the
+            // task's runtime object for it.
+            self.output.push_str(match empty {
+                EmptyCollection::Vector => "__rt.formVector()",
+                EmptyCollection::Map => {
+                    "__rt.formReaderCollection(__rt.formLiteralMap(__rt.formVector()))"
+                }
+                EmptyCollection::Set => "__rt.formReaderCollection(__rt.formSet())",
+                EmptyCollection::List => "__rt.formList()",
+            });
+            return;
+        }
         let binding = match empty {
             EmptyCollection::Set => Some("PersistentHashSetValue"),
             EmptyCollection::Map => Some("PersistentArrayMapValue"),
@@ -4449,6 +5447,50 @@ impl<'a, 's> Emitter<'a, 's> {
         self.output.push_str(".EMPTY");
     }
 
+    // Quoted #js objects contain only compiler data. Canonicalize their
+    // known string keys before emission, preserving JavaScript own-property
+    // ordering and last writes, without capturing the task runtime.
+    fn native_literal_object_items(&self, items: &[ExprId]) -> Vec<ExprId> {
+        let mut positions: std::collections::HashMap<&[u16], usize> =
+            std::collections::HashMap::new();
+        let mut fields: Vec<(&[u16], ExprId, ExprId)> = Vec::new();
+        for [key, value] in items.as_chunks::<2>().0 {
+            let ExprKind::String(id) = self.program.exprs[key.0].kind else {
+                unreachable!("quoted JS object keys are strings");
+            };
+            let units = &self.program.strings[id.0][..];
+            if units.iter().copied().eq("__proto__".encode_utf16()) {
+                continue;
+            }
+            if let Some(&index) = positions.get(units) {
+                fields[index].2 = *value;
+            } else {
+                positions.insert(units, fields.len());
+                fields.push((units, *key, *value));
+            }
+        }
+        let array_index = |units: &[u16]| {
+            if units.is_empty() || units.len() > 1 && units[0] == u16::from(b'0') {
+                return None;
+            }
+            let mut index = 0u32;
+            for unit in units {
+                let digit = unit
+                    .checked_sub(u16::from(b'0'))
+                    .filter(|digit| *digit < 10)?;
+                index = index.checked_mul(10)?.checked_add(u32::from(digit))?;
+            }
+            (index != u32::MAX).then_some(index)
+        };
+        fields.sort_by_key(|(units, _, _)| {
+            array_index(units).map_or((true, 0), |index| (false, index))
+        });
+        fields
+            .into_iter()
+            .flat_map(|(_, key, value)| [key, value])
+            .collect()
+    }
+
     /// A call of a composite's runtime constructor with `count` items, which
     /// `item` writes by index: the one construction of both a pooled
     /// constant's initializer and a site that builds its value.
@@ -4467,6 +5509,82 @@ impl<'a, 's> Emitter<'a, 's> {
                 item(emitter, index);
             }
         };
+        if self.native_forms
+            && count <= NATIVE_CONSTRUCTOR_LIMIT
+            && let Some(intrinsic) = match constructor {
+                Composite::Vector => Some("formVector"),
+                Composite::List => Some("formList"),
+                Composite::ArrayMap => Some("formArrayMap"),
+                Composite::HashMap => Some("formMap"),
+                Composite::Set | Composite::CheckedSet => Some("formSet"),
+                Composite::LiteralMap => Some("formLiteralMap"),
+                Composite::LiteralSet => Some("formLiteralSet"),
+                Composite::WithMeta => Some("cljWithExportedMeta"),
+                Composite::Uuid => Some("formCompilerLiteral"),
+            }
+        {
+            // A native unit's literal is the engine's form constructor
+            // (light-cljs-477). Map items alternate keys and values.
+            if constructor == Composite::HashMap {
+                // A hash-map literal evaluates every key before any value
+                // (`mapFromArrays`): two flat operand lists, then the map.
+                self.output
+                    .push_str("__rt.formReaderCollection(__rt.cljZipMap(__rt.formList(");
+                items(self, &mut (0..count).step_by(2));
+                self.output.push_str("), __rt.formList(");
+                items(self, &mut (1..count).step_by(2));
+                self.output.push_str(")))");
+                return;
+            }
+            let ordered = matches!(
+                constructor,
+                Composite::ArrayMap
+                    | Composite::Set
+                    | Composite::CheckedSet
+                    | Composite::LiteralMap
+                    | Composite::LiteralSet
+            );
+            if ordered {
+                self.output.push_str("__rt.formReaderCollection(");
+            }
+            // Dynamic set literals reject equal members after every operand
+            // has run. Constant literals retain their positional storage.
+            let check = match constructor {
+                Composite::CheckedSet => Some((count, "Duplicate key")),
+                _ => None,
+            };
+            if let Some((_, message)) = check {
+                write!(
+                    self.output,
+                    "((value, count) => {{ if (__rt.formCount(value) !== count) \
+                     throw new Error({message:?}); return value; }})("
+                )
+                .unwrap();
+            }
+            write!(self.output, "__rt.{intrinsic}(").unwrap();
+            if constructor == Composite::Uuid {
+                self.output.push_str("\"uuid\", ");
+            }
+            let positional = matches!(
+                constructor,
+                Composite::ArrayMap | Composite::LiteralMap | Composite::LiteralSet
+            );
+            if positional {
+                self.output.push_str("__rt.formVector(");
+            }
+            items(self, &mut (0..count));
+            self.output.push(')');
+            if positional {
+                self.output.push(')');
+            }
+            if let Some((expected, _)) = check {
+                write!(self.output, ", {expected})").unwrap();
+            }
+            if ordered {
+                self.output.push(')');
+            }
+            return;
+        }
         self.rt(match constructor {
             Composite::Vector => RuntimeName::export("vectorFromArray"),
             Composite::List => RuntimeName::export("listFromArray"),
@@ -4570,6 +5688,17 @@ impl<'a, 's> Emitter<'a, 's> {
                     .map(|&(target, _)| target)
             })
         {
+            // A native struct's field is read by its source name
+            // (light-cljs-478).
+            if self.struct_target(target) && self.program.field_bindings.contains_key(&id) {
+                self.output.push_str("__rt.structField(");
+                self.receiver(target);
+                self.output.push_str(", ");
+                let name = self.program.locals[id.0].name.clone();
+                self.string_units(&name.encode_utf16().collect::<Vec<_>>());
+                self.output.push(')');
+                return;
+            }
             // A `reify` defines each captured local as a member munged the
             // same way (`mungeMember` in the runtime's `reify`), as a type
             // its fields.
@@ -4604,17 +5733,19 @@ impl<'a, 's> Emitter<'a, 's> {
             );
             self.output.push(']');
         } else if self.demand_roots {
-            {
+            if self.native_forms {
+                // A producer that adopted a catalog without applying it names
+                // its registry here until its code reads the public global
+                // (light-cljs-590, `lazyAdopt` in src/bbp_runtime.js).
+                self.output.push_str("(__rt.cljReadRoot(globalThis.__lightCompilerRootReceiver ?? globalThis.__lightCompilerRoots, globalThis.__lightCompilerRootContext, ");
+            } else {
                 self.output
                     .push_str("globalThis[\"__lightCompilerRoots\"][");
             }
             let global = &self.program.globals[id.0];
-            self.string_units(
-                &format!("{}/{}", global.namespace, global.name)
-                    .encode_utf16()
-                    .collect::<Vec<_>>(),
-            );
-            self.output.push(']');
+            write_root_name(&mut self.output, &global.namespace, &global.name);
+            self.output
+                .push_str(if self.native_forms { "))" } else { "]" });
         } else {
             write!(self.output, "g{}", id.0).unwrap();
         }
@@ -4643,7 +5774,12 @@ impl<'a, 's> Emitter<'a, 's> {
             let name = format!("{}/{}", binding.namespace, binding.name)
                 .encode_utf16()
                 .collect::<Vec<_>>();
-            {
+            if self.native_forms {
+                self.output
+                    .push_str("globalThis.__lightCompilerProductTarget(");
+                self.string_units(&name);
+                self.output.push_str(")[");
+            } else {
                 self.output
                     .push_str("globalThis.__lightCompilerBundleProducts[");
             }
@@ -4665,11 +5801,7 @@ impl<'a, 's> Emitter<'a, 's> {
             unreachable!()
         };
         let global = &self.program.globals[g.0];
-        self.string_units(
-            &format!("{}/{}", global.namespace, global.name)
-                .encode_utf16()
-                .collect::<Vec<_>>(),
-        );
+        write_root_name(&mut self.output, &global.namespace, &global.name);
     }
 
     /// An assignment of the binding `target` writes: `target = value`, or in
@@ -4806,9 +5938,152 @@ impl<'a, 's> Emitter<'a, 's> {
         }
     }
 
+    /// This adapter is emitted only for the native compile-time runtime.
+    /// It unwraps occurrences and converts nothing else (a native form is
+    /// the same object in JavaScript, docs/native-macros.md, light-cljs-558),
+    /// rejecting explicit interop with a non-struct form.
+    fn interop_value(&mut self, value: ExprId) {
+        if self.native_forms {
+            self.rt(RuntimeName::export("nativeInterop"));
+            self.output.push('(');
+            self.value(value);
+            self.output.push(')');
+        } else {
+            self.value(value);
+        }
+    }
+
+    /// The receiver or an operand of a compiled member read or call, with
+    /// the member's name: a non-struct native form is rejected there, except
+    /// for `call`/`apply`, which apply a function to its operands.
+    fn interop_receiver(&mut self, value: ExprId, member: &str) {
+        if self.native_forms {
+            self.rt(RuntimeName::export("nativeInterop"));
+            self.output.push('(');
+            self.value(value);
+            self.output.push_str(", ");
+            self.string_units(&member.encode_utf16().collect::<Vec<_>>());
+            self.output.push(')');
+        } else {
+            self.value(value);
+        }
+    }
+
+    /// Whether `callee` is the host `RegExp` constructor, `js/RegExp`.
+    fn is_regexp_global(&self, callee: ExprId) -> bool {
+        matches!(
+            self.program.exprs[callee.0].kind,
+            ExprKind::JsGlobal(global)
+                if self.program.js_globals[global.0].package().is_none()
+                    && self.program.js_globals[global.0].path == ["RegExp"]
+        )
+    }
+
+    /// The operands of a host call, or of a member call with the member's
+    /// name: those of `.call`/`.apply` pass through unchanged.
+    fn interop_arguments(&mut self, args: &[ExprId], member: Option<&str>) {
+        for (index, &arg) in args.iter().enumerate() {
+            if index > 0 {
+                self.output.push_str(", ");
+            }
+            match member {
+                Some(member) => self.interop_receiver(arg, member),
+                None => self.interop_value(arg),
+            }
+        }
+    }
+
+    /// Whether this emission targets a shared compile-time unit (`emit_runtime_unit`),
+    /// executed by both BBP and V8, without changing ordinary application or dev output.
+    fn compile_time_opt(&self) -> bool {
+        self.demand_roots && !self.native_forms
+    }
+
+    /// `(and a b)` or `(or a b)` directly in condition position of a compile-time
+    /// unit: `truth((let [t a] (if t b t)))` equals `truth(a) && truth(b)` and
+    /// `truth((let [t a] (if t t b)))` equals `truth(a) || truth(b)` for every JS
+    /// value whenever `t` is unused in `other` (including implicit `reify`
+    /// captures), `other` does not recur outward, and removing the scope changes
+    /// no `arguments`, `this` or raw `js*`.
+    fn short_circuit_condition(&mut self, id: ExprId) -> Option<(ExprId, ExprId, bool)> {
+        let ExprKind::Let { bindings, body } = &self.program.exprs[id.0].kind else {
+            return None;
+        };
+        let (temporary, init, other, and) =
+            crate::inference::short_circuit(self.program, bindings, *body)?;
+        if recurs_outward(self.program, other) {
+            return None;
+        }
+        let mut pending = vec![other];
+        while let Some(node) = pending.pop() {
+            match &self.program.exprs[node.0].kind {
+                ExprKind::Local(local) if *local == temporary => return None,
+                ExprKind::Reify { captures, .. } if captures.contains(&temporary) => return None,
+                kind => visit_children(kind, |child| pending.push(child)),
+            }
+        }
+        if self.scope_flags(id) & SCOPE_READ != 0 {
+            return None;
+        }
+        Some((init, other, and))
+    }
+
+    /// Inlined Clojure truthiness of a value expression in a compile-time unit
+    /// (`value != null && value !== false`). Never promotes a value-position
+    /// `BooleanHint` into a JavaScript truth test.
+    fn clojure_truth_condition(&mut self, id: ExprId) {
+        match self.program.exprs[id.0].kind {
+            ExprKind::BooleanHint(value) => {
+                self.clojure_truth_condition(value);
+            }
+            ExprKind::Nil | ExprKind::Bool(false) => {
+                self.output.push_str("false");
+            }
+            ExprKind::Bool(true)
+            | ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Keyword(_)
+            | ExprKind::Symbol(_) => {
+                self.output.push_str("true");
+            }
+            ExprKind::Local(local)
+                if !self.program.field_bindings.contains_key(&local) && self.plain_local(local) =>
+            {
+                self.output.push('(');
+                self.local_value(local);
+                self.output.push_str(" != null && ");
+                self.local_value(local);
+                self.output.push_str(" !== false)");
+            }
+            _ => {
+                if let Some((init, other, and)) = self.short_circuit_condition(id) {
+                    self.output.push('(');
+                    self.clojure_truth_condition(init);
+                    self.output.push_str(if and { " && " } else { " || " });
+                    self.clojure_truth_condition(other);
+                    self.output.push(')');
+                } else if let Some(operands) = self.operands.as_mut() {
+                    let operand = operands.live;
+                    operands.live = operand + 1;
+                    operands.declared = operands.declared.max(operand + 1);
+                    write!(self.output, "((operand{operand} = ").unwrap();
+                    self.value(id);
+                    write!(self.output, ") != null && operand{operand} !== false)").unwrap();
+                    self.operands.as_mut().unwrap().live = operand;
+                } else {
+                    self.truth_open();
+                    self.value(id);
+                    self.output.push(')');
+                }
+            }
+        }
+    }
+
     /// An `if` test: `truth(test)`, or the test itself when it is a
     /// `BooleanHint` or, at `Advanced`, when its inferred type makes JavaScript
     /// truthiness agree with Clojure's (no number, string or host value).
+    /// Compile-time units inline Clojure truthiness without calling the `truth`
+    /// closure, preserving single evaluation via operand locals.
     fn condition(&mut self, id: ExprId) {
         if let Some(membership) = self.membership(id) {
             self.membership_value(&membership, true);
@@ -4819,6 +6094,8 @@ impl<'a, 's> Emitter<'a, 's> {
             .is_some_and(|inference| inference.value(id).truth_is_js())
         {
             self.value(id);
+        } else if self.compile_time_opt() {
+            self.clojure_truth_condition(id);
         } else {
             self.truth_open();
             self.value(id);
@@ -4826,10 +6103,15 @@ impl<'a, 's> Emitter<'a, 's> {
         }
     }
 
-    /// Start a ClojureScript truth test.
+    /// The opening of a ClojureScript truth test of a value: `truth(`, or in
+    /// a native compile-time unit the engine intrinsic `__rt.cljTruth(`.
     fn truth_open(&mut self) {
-        self.truth_used = true;
-        self.output.push_str("truth(");
+        if self.native_forms {
+            self.output.push_str("__rt.cljTruth(");
+        } else {
+            self.truth_used = true;
+            self.output.push_str("truth(");
+        }
     }
 
     /// At `Advanced`, the operands of `(and a b)` or `(or a b)` that emit as
@@ -5021,33 +6303,352 @@ impl<'a, 's> Emitter<'a, 's> {
         self.output.push(')');
     }
 
-    /// At `Advanced`, a call that emission writes as JavaScript operators or a
-    /// field read instead of calling the runtime (docs/advanced-optimization.md,
-    /// "Phase 2 type inference extension points"); whether it wrote one.
-    fn lowered_call(&mut self, callee: ExprId, args: &[ExprId]) -> bool {
-        let Some(inference) = self.inference else {
-            return false;
-        };
-        match self.program.exprs[callee.0].kind {
-            // `(:k m)` is the runtime's own `get` of the keyword, whether or
-            // not the program replaces `cljs.core/get` ([`Self::keyword_get`]).
-            ExprKind::Keyword(literal) => match args {
-                [receiver] => {
-                    self.field_read(inference, *receiver, literal)
-                        || self.site_call(inference, crate::CoreFnId::Get, &[*receiver, callee])
-                }
-                [receiver, not_found] => self.site_call(
-                    inference,
-                    crate::CoreFnId::Get,
-                    &[*receiver, callee, *not_found],
-                ),
-                _ => false,
-            },
-            ExprKind::CoreFn(core) if !self.replaced(core.runtime_name()) => {
-                self.lowered_core_call(inference, core, args)
-            }
-            _ => false,
+    /// In a native compile-time unit, write a call of a core operation on
+    /// forms as the engine's `__rt` intrinsic and return true
+    /// in Goose. The operation runs in the VM, and no closure reaches a mutable
+    /// runtime object through it, so helper values built with it publish.
+    /// A keyword invocation is `get`. Other calls return false.
+    fn native_call(&mut self, callee: ExprId, args: &[ExprId]) -> bool {
+        use crate::CoreFnId as C;
+        if matches!(
+            self.program.exprs[callee.0].kind,
+            ExprKind::CoreFn(C::AddMethod)
+        ) && args.len() == 3
+            && !self.replaced(C::AddMethod.runtime_name())
+        {
+            self.rt(RuntimeName::core("addMethod"));
+            self.output.push('(');
+            self.arguments(&args[..2]);
+            self.output.push_str(", ");
+            let previous = std::mem::replace(&mut self.native_multimethod_function, true);
+            self.value(args[2]);
+            self.native_multimethod_function = previous;
+            self.output.push(')');
+            return true;
         }
+        let core = match self.program.exprs[callee.0].kind {
+            ExprKind::Keyword(_) if matches!(args.len(), 1 | 2) => {
+                self.output.push_str(if args.len() == 1 {
+                    "__rt.cljGet2("
+                } else {
+                    "__rt.cljGet("
+                });
+                self.value(args[0]);
+                self.output.push_str(", ");
+                self.value(callee);
+                if let Some(&default) = args.get(1) {
+                    self.output.push_str(", ");
+                    self.value(default);
+                }
+                self.output.push(')');
+                return true;
+            }
+            ExprKind::CoreFn(core) if !self.replaced(core.runtime_name()) => core,
+            _ => return false,
+        };
+        if core == C::Comp && args.is_empty() {
+            self.rt(RuntimeName::core("identity"));
+            return true;
+        }
+        if matches!(core, C::Identity | C::Comp | C::Partial) && args.len() == 1 {
+            self.value(args[0]);
+            return true;
+        }
+        if args.len() == 1 && self.native_transducer(core) {
+            self.output.push('(');
+            self.arguments(args);
+            self.output.push(')');
+            return true;
+        }
+        if self.native_combinator(core) {
+            self.output.push('(');
+            self.arguments(args);
+            self.output.push(')');
+            return true;
+        }
+        if self.native_numeric_call(core, args) {
+            return true;
+        }
+        if self.native_chain(core, args) {
+            return true;
+        }
+        let kind_test = |kind: &'static str| -> (&'static str, &'static str, bool, &'static str) {
+            ("(__rt.formKind(", "formValue", false, kind)
+        };
+        // Text before the intrinsic, its name, whether a missing default
+        // is passed as `null`, and the text after its call.
+        let (before, intrinsic, null_default, after) = match (core, args.len()) {
+            (C::Count, 1) => ("", "cljCount", false, ""),
+            (C::Seq, 1) => ("", "cljSeq", false, ""),
+            (C::First, 1) => ("", "cljFirst", false, ""),
+            (C::Second, 1) => ("__rt.cljFirst(", "cljNext", false, ")"),
+            (C::Rest, 1) => ("", "cljRest", false, ""),
+            (C::Next, 1) => ("", "cljNext", false, ""),
+            (C::Peek, 1) => ("", "cljPeek", false, ""),
+            (C::Cons, 2) => ("", "cljCons", false, ""),
+            (C::Nth, 2) => ("", "cljNth", false, ""),
+            (C::Nth, 3) => ("", "cljNthOr", false, ""),
+            (C::Get, 2) => ("", "cljGet2", false, ""),
+            (C::Get, 3) => ("", "cljGet", false, ""),
+            (C::Contains, 2) => ("", "cljContains", false, ""),
+            (C::Assoc, 3) => ("", "cljAssoc", false, ""),
+            (C::Dissoc, 2) => ("", "cljDissoc", false, ""),
+            (C::Conj, 2) => ("", "cljConj", false, ""),
+            (C::Disj, 2) => ("", "cljDisj", false, ""),
+            (C::Meta, 1) => ("", "cljMeta", false, ""),
+            (C::WithMeta, 2) => ("", "cljWithExportedMeta", false, ""),
+            (C::Equal, 2) => ("", "formEquals", false, ""),
+            (C::Hash, 1) => ("", "formHash", false, ""),
+            (C::Concat, 0) => ("__rt.cljConcatAll(", "formList", false, ")"),
+            (C::Not, 1) => ("(!", "cljTruth", false, ")"),
+            (C::Boolean, 1) => ("", "cljTruth", false, ""),
+            (C::IsZero, 1) => ("", "cljIsZero", false, ""),
+            (C::IsFalse, 1) => ("", "cljIsFalse", false, ""),
+            (C::IsString, 1) => ("(typeof ", "formValue", false, " === 'string')"),
+            (C::Reduced, 1) => ("", "cljReduced", false, ""),
+            (C::IsReduced, 1) => ("", "cljIsReduced", false, ""),
+            (C::Unreduced, 1) => ("", "cljUnreduced", false, ""),
+            (C::EnsureReduced, 1) => {
+                self.output
+                    .push_str("(x => __rt.cljIsReduced(x) ? x : __rt.cljReduced(x))(");
+                self.value(args[0]);
+                self.output.push(')');
+                return true;
+            }
+            (C::IsNil, 1) => ("(", "formValue", false, " == null)"),
+            (C::IsSome, 1) => ("(", "formValue", false, " != null)"),
+            (C::IsEmpty, 1) => ("(", "cljSeq", false, " === null)"),
+            (C::IsKeyword, 1) => kind_test(") === \"keyword\")"),
+            (C::IsSymbol, 1) => kind_test(") === \"symbol\")"),
+            (C::IsList, 1) => ("", "cljIsList", false, ""),
+            (C::IsColl, 1) => ("", "cljIsColl", false, ""),
+            (C::IsMapEntry, 1) => ("", "cljIsMapEntry", false, ""),
+            (C::IsSequential, 1) => ("", "cljIsSequential", false, ""),
+            (C::IsVector, 1) => ("", "cljIsVector", false, ""),
+            // A record is a map too (light-cljs-478).
+            (C::IsMap, 1) => (
+                "((k) => k === \"map\" || k === \"record\")(__rt.formKind(",
+                "formValue",
+                false,
+                "))",
+            ),
+            (C::IsSet, 1) => kind_test(") === \"set\")"),
+            (C::IsSeq, 1) => ("", "cljIsSeq", false, ""),
+            // Lazy and chunked sequences (light-cljs-479): what `for` and
+            // `doseq` expand to, so that their helper values publish.
+            (C::Realized, 1) => ("", "cljRealized", false, ""),
+            (C::IsChunkedSeq, 1) => ("", "cljChunkedSeq", false, ""),
+            (C::ChunkFirst, 1) => ("", "cljChunkFirst", false, ""),
+            (C::ChunkRest, 1) => ("", "cljChunkRest", false, ""),
+            (C::ChunkNext, 1) => ("", "cljChunkNext", false, ""),
+            (C::ChunkCons, 2) => ("", "cljChunkCons", false, ""),
+            (C::Chunk, 1) => ("", "freeze", false, ""),
+            (C::NthProtocol, 2) => ("", "cljNth", false, ""),
+            (C::NthProtocol, 3) => ("", "cljNthOr", false, ""),
+            // The arithmetic `for` and `doseq` count chunks with, as the
+            // runtime object's entries compute it on unwrapped operands.
+            (C::Less | C::LessEqual | C::Greater | C::GreaterEqual, 2) => {
+                let operator = match core {
+                    C::Less => " < ",
+                    C::LessEqual => " <= ",
+                    C::Greater => " > ",
+                    _ => " >= ",
+                };
+                self.output.push_str("(__rt.formValue(");
+                self.value(args[0]);
+                write!(self.output, "){operator}__rt.formValue(").unwrap();
+                self.value(args[1]);
+                self.output.push_str("))");
+                return true;
+            }
+            (C::Inc | C::Dec, 1) => {
+                self.output.push_str("(__rt.formValue(");
+                self.value(args[0]);
+                self.output
+                    .push_str(if core == C::Inc { ") + 1)" } else { ") - 1)" });
+                return true;
+            }
+            // A chunk buffer is a task-owned vector builder; its capacity
+            // operand is evaluated and ignored.
+            (C::ChunkBuffer, 1) => {
+                self.output.push('(');
+                self.value(args[0]);
+                self.output.push_str(", __rt.vectorBuilder())");
+                return true;
+            }
+            (C::ChunkAppend, 2) => {
+                self.output.push_str("(__rt.builderConj(");
+                self.arguments(args);
+                self.output.push_str("), null)");
+                return true;
+            }
+            (C::Vector, n) if n <= NATIVE_CONSTRUCTOR_LIMIT => ("", "formVector", false, ""),
+            (C::List, n) if n <= NATIVE_CONSTRUCTOR_LIMIT => ("", "formList", false, ""),
+            (C::HashSet, n) if n <= NATIVE_CONSTRUCTOR_LIMIT => {
+                ("__rt.formReaderCollection(", "formSet", false, ")")
+            }
+            (C::HashMap, n) if n <= NATIVE_CONSTRUCTOR_LIMIT && n % 2 == 0 => {
+                ("__rt.formReaderCollection(", "formMap", false, ")")
+            }
+            (C::ArrayMap, n) if n <= NATIVE_CONSTRUCTOR_LIMIT && n % 2 == 0 => (
+                "__rt.formReaderCollection(__rt.formArrayMap(",
+                "formVector",
+                false,
+                "))",
+            ),
+            (C::Concat, 2) => ("", "cljConcat", false, ""),
+            // `(concat a b c …)`: one flat operand list, so a wide call
+            // nests no deeper than a narrow one.
+            (C::Concat, n) if n <= NATIVE_CONSTRUCTOR_LIMIT => {
+                ("__rt.cljConcatAll(", "formList", false, ")")
+            }
+            (C::Keyword, 1) => ("", "cljKeyword", false, ""),
+            (C::Keyword, 2) => ("", "cljKeywordNs", false, ""),
+            (C::Symbol, 1) => ("", "cljSymbol", false, ""),
+            (C::Symbol, 2) => ("", "cljSymbolNs", false, ""),
+            (C::ListStar, 1) => ("", "cljSeq", false, ""),
+            _ => return false,
+        };
+        self.output.push_str(before);
+        write!(self.output, "__rt.{intrinsic}(").unwrap();
+        self.arguments(args);
+        if null_default {
+            self.output.push_str(", null");
+        }
+        self.output.push(')');
+        self.output.push_str(after);
+        true
+    }
+
+    /// Variadic `conj` and `assoc`, and `list*` of two or more operands
+    /// (light-cljs-918): one binary intrinsic a step, `(conj c x y)` as
+    /// `cljConj(cljConj(c, x), y)`, `(assoc m k v k2 v2)` as two `cljAssoc`s
+    /// and `(list* a b coll)` as `cljCons(a, cljCons(b, coll))`, inside an
+    /// arrow function called on the operands, so that every operand is
+    /// evaluated before the first step runs, as the runtime's variadic
+    /// functions take them. An `assoc` with a key and no value stays the
+    /// runtime's (its arity error).
+    fn native_chain(&mut self, core: crate::CoreFnId, args: &[ExprId]) -> bool {
+        use crate::CoreFnId as C;
+        let n = args.len();
+        let body = match core {
+            C::Conj if n > 2 => {
+                (1..n).fold("a0".to_string(), |c, i| format!("__rt.cljConj({c}, a{i})"))
+            }
+            C::Assoc if n > 3 && n % 2 == 1 => (1..n).step_by(2).fold("a0".to_string(), |m, i| {
+                format!("__rt.cljAssoc({m}, a{i}, a{})", i + 1)
+            }),
+            C::ListStar if n > 1 => (0..n - 1).rev().fold(format!("a{}", n - 1), |s, i| {
+                format!("__rt.cljCons(a{i}, {s})")
+            }),
+            _ => return false,
+        };
+        self.output.push_str("((");
+        self.positional_params(n);
+        write!(self.output, ") => {body})(").unwrap();
+        self.arguments(args);
+        self.output.push(')');
+        true
+    }
+
+    /// Fixed operands avoid the runtime's rest arrays and reducer callbacks.
+    /// Unwrap occurrences at the operator, retaining JavaScript nil, string,
+    /// NaN and signed-zero coercion. Wider calls evaluate every operand before
+    /// coercing any of them, including a comparison that short-circuits.
+    fn native_numeric_call(&mut self, core: crate::CoreFnId, args: &[ExprId]) -> bool {
+        use crate::CoreFnId as C;
+        let (operator, comparison) = match core {
+            C::Add => (" + ", false),
+            C::Subtract => (" - ", false),
+            C::Multiply => (" * ", false),
+            C::Divide => (" / ", false),
+            C::Less => (" < ", true),
+            C::LessEqual => (" <= ", true),
+            C::Greater => (" > ", true),
+            C::GreaterEqual => (" >= ", true),
+            _ => return false,
+        };
+        match args {
+            [] => match core {
+                C::Add => self.output.push('0'),
+                C::Multiply => self.output.push('1'),
+                _ => return false,
+            },
+            [arg] => match core {
+                C::Add | C::Multiply => self.value(*arg),
+                C::Subtract | C::Divide => {
+                    self.output.push_str(if core == C::Subtract {
+                        "(-__rt.formValue("
+                    } else {
+                        "(1 / __rt.formValue("
+                    });
+                    self.value(*arg);
+                    self.output.push_str("))");
+                }
+                _ => self.wrapped("", *arg, ", true"),
+            },
+            _ => {
+                let positional = args.len() > 2;
+                let temporary = if positional {
+                    self.operands.as_mut().map(|operands| {
+                        let base = operands.live;
+                        operands.live += args.len();
+                        operands.declared = operands.declared.max(operands.live);
+                        base
+                    })
+                } else {
+                    None
+                };
+                if let Some(base) = temporary {
+                    self.output.push('(');
+                    for (index, &arg) in args.iter().enumerate() {
+                        write!(self.output, "operand{} = ", base + index).unwrap();
+                        self.value(arg);
+                        self.output.push_str(", ");
+                    }
+                } else if positional {
+                    self.output.push_str("((");
+                    self.positional_params(args.len());
+                    self.output.push_str(") => ");
+                }
+                self.output.push('(');
+                let count = if comparison { args.len() - 1 } else { 1 };
+                for pair in 0..count {
+                    if pair > 0 {
+                        self.output.push_str(" && ");
+                    }
+                    let operands = if comparison {
+                        pair..pair + 2
+                    } else {
+                        0..args.len()
+                    };
+                    for (index, arg) in operands.enumerate() {
+                        if index > 0 {
+                            self.output.push_str(operator);
+                        }
+                        self.output.push_str("__rt.formValue(");
+                        if let Some(base) = temporary {
+                            write!(self.output, "operand{}", base + arg).unwrap();
+                        } else if positional {
+                            write!(self.output, "a{arg}").unwrap();
+                        } else {
+                            self.value(args[arg]);
+                        }
+                        self.output.push(')');
+                    }
+                }
+                self.output.push(')');
+                if let Some(base) = temporary {
+                    self.output.push(')');
+                    self.operands.as_mut().unwrap().live = base;
+                } else if positional {
+                    self.output.push_str(")(");
+                    self.arguments(args);
+                    self.output.push(')');
+                }
+            }
+        }
+        true
     }
 
     /// Whether `value` is provably not a JavaScript function (`typeof value !==
@@ -5134,6 +6735,226 @@ impl<'a, 's> Emitter<'a, 's> {
                 && !facts.implements_map_entry()
                 && !facts.implements_reduce()
         })
+    }
+
+    /// A transducer factory captures only immutable inputs. Stateful reducers
+    /// allocate their cells when applied, on the consuming task, and therefore
+    /// cannot publish. Keep the core-value adapters in `bbp_runtime.js` equivalent.
+    fn native_transducer(&mut self, core: crate::CoreFnId) -> bool {
+        use crate::CoreFnId as C;
+        let constructor = match core {
+            C::Filter => {
+                r#"f => rf => (...a) => {
+                if (a.length === 0) return invoke(rf);
+                if (a.length === 1) return invoke(rf, a[0]);
+                if (a.length === 2) return __rt.cljTruth(invoke(f, a[1])) ? invoke(rf, ...a) : a[0];
+                throw new Error('Invalid arity: ' + a.length);
+            }"#
+            }
+            C::Remove => {
+                r#"f => rf => (...a) => {
+                if (a.length === 0) return invoke(rf);
+                if (a.length === 1) return invoke(rf, a[0]);
+                if (a.length === 2) return __rt.cljTruth(invoke(f, a[1])) ? a[0] : invoke(rf, ...a);
+                throw new Error('Invalid arity: ' + a.length);
+            }"#
+            }
+            // Only nil results are dropped; false is kept.
+            C::Keep => {
+                r#"f => rf => (...a) => {
+                if (a.length === 0) return invoke(rf);
+                if (a.length === 1) return invoke(rf, a[0]);
+                if (a.length !== 2) throw new Error('Invalid arity: ' + a.length);
+                const v = invoke(f, a[1]);
+                return __rt.formValue(v) == null ? a[0] : invoke(rf, a[0], v);
+            }"#
+            }
+            C::KeepIndexed => {
+                r#"f => rf => {
+                let i = -1;
+                return (...a) => {
+                    if (a.length === 0) return invoke(rf);
+                    if (a.length === 1) return invoke(rf, a[0]);
+                    if (a.length !== 2) throw new Error('Invalid arity: ' + a.length);
+                    const v = invoke(f, ++i, a[1]);
+                    return __rt.formValue(v) == null ? a[0] : invoke(rf, a[0], v);
+                };
+            }"#
+            }
+            C::MapSeq => {
+                r#"f => rf => (...a) => {
+                if (a.length < 2) return invoke(rf, ...a);
+                return prepare(rf)(a[0], invoke(f, ...a.slice(1)));
+            }"#
+            }
+            C::Mapcat => {
+                r#"f => rf => (...a) => {
+                if (a.length < 2) return invoke(rf, ...a);
+                let result = a[0];
+                for (let s = __rt.cljSeq(invoke(f, ...a.slice(1))); s !== null; s = __rt.cljNext(s)) {
+                    result = invoke(rf, result, __rt.cljFirst(s));
+                    if (__rt.cljIsReduced(result)) return result;
+                }
+                return result;
+            }"#
+            }
+            C::PartitionAll => {
+                r#"n => {
+                const count = __rt.formValue(n);
+                return rf => {
+                    let buffer = __rt.formVector();
+                    const flush = result => {
+                        const group = buffer; buffer = __rt.formVector();
+                        return invoke(rf, result, group);
+                    };
+                    return (...a) => {
+                        if (a.length === 0) return invoke(rf);
+                        if (a.length === 1) {
+                            const result = __rt.formCount(buffer) === 0 ? a[0] : __rt.cljUnreduced(flush(a[0]));
+                            return invoke(rf, result);
+                        }
+                        if (a.length !== 2) throw new Error('Invalid arity: ' + a.length);
+                        buffer = __rt.formConj(buffer, a[1]);
+                        return __rt.formCount(buffer) === count ? flush(a[0]) : a[0];
+                    };
+                };
+            }"#
+            }
+            C::PartitionBy => {
+                r#"f => rf => {
+                const none = __rt.formKeyword('cljs.core', 'none');
+                let buffer = __rt.formVector(), prior = none;
+                const flush = result => {
+                    const group = buffer; buffer = __rt.formVector();
+                    return invoke(rf, result, group);
+                };
+                return (...a) => {
+                    if (a.length === 0) return invoke(rf);
+                    if (a.length === 1) {
+                        const result = __rt.formCount(buffer) === 0 ? a[0] : __rt.cljUnreduced(flush(a[0]));
+                        return invoke(rf, result);
+                    }
+                    if (a.length !== 2) throw new Error('Invalid arity: ' + a.length);
+                    const previous = prior, key = invoke(f, a[1]); prior = key;
+                    if (__rt.formEquals(previous, none) || __rt.formEquals(previous, key)) {
+                        buffer = __rt.formConj(buffer, a[1]); return a[0];
+                    }
+                    const result = flush(a[0]);
+                    if (!__rt.cljIsReduced(result)) buffer = __rt.formConj(buffer, a[1]);
+                    return result;
+                };
+            }"#
+            }
+            _ => return false,
+        };
+        self.output
+            .push_str("((prepare) => { const invoke = (f, ...a) => prepare(f)(...a); return (");
+        self.output.push_str(constructor);
+        self.output.push_str("); })(");
+        self.native_prepare_invoke();
+        self.output.push(')');
+        true
+    }
+
+    /// Pure function constructors: their closures capture native persistent
+    /// vectors, never the rest arrays or the task's runtime object. Keep the
+    /// core-value adapters in `bbp_runtime.js` equivalent. Calls inside these
+    /// closures still run on the task VM and may park at a helper dependency.
+    fn native_combinator(&mut self, core: crate::CoreFnId) -> bool {
+        use crate::CoreFnId as C;
+        let constructor = match core {
+            C::Identity => "x => x",
+            C::Constantly => "x => (...a) => x",
+            C::Complement => "f => (...a) => !__rt.cljTruth(invoke(f, ...a))",
+            C::Comparator => {
+                "f => (x, y) => __rt.cljTruth(invoke(f, x, y)) ? -1 : __rt.cljTruth(invoke(f, y, x)) ? 1 : 0"
+            }
+            C::Comp => {
+                r#"(...fs) => {
+                const n = fs.length;
+                if (n === 0) return x => x;
+                if (n === 1) return fs[0];
+                const functions = fs.reduce((v, f) => __rt.formConj(v, f), __rt.formVector());
+                return (...a) => {
+                    let r = invoke(__rt.formNth(functions, n - 1), ...a);
+                    for (let i = n - 2; i >= 0; i--) r = invoke(__rt.formNth(functions, i), r);
+                    return r;
+                };
+            }"#
+            }
+            C::Partial => {
+                r#"(...supplied) => {
+                const f = supplied[0];
+                if (supplied.length === 1) return f;
+                const prefix = supplied.length === 0 ? __rt.formVector(undefined, undefined, undefined)
+                    : supplied.slice(1).reduce((v, x) => __rt.formConj(v, x), __rt.formVector());
+                return (...a) => {
+                    const args = [];
+                    for (let i = 0, n = __rt.formCount(prefix); i < n; i++) args.push(__rt.formNth(prefix, i));
+                    return invoke(f, ...args, ...a);
+                };
+            }"#
+            }
+            C::Juxt => {
+                r#"(...fs) => {
+                const functions = fs.length === 0 ? __rt.formVector(undefined, undefined, undefined) : fs.reduce((v, f) => __rt.formConj(v, f), __rt.formVector());
+                return (...a) => {
+                    let result = __rt.formVector();
+                    for (let i = 0, n = __rt.formCount(functions); i < n; i++) result = __rt.formConj(result, invoke(__rt.formNth(functions, i), ...a));
+                    return result;
+                };
+            }"#
+            }
+            C::Fnil => {
+                r#"(f, ...ds) => {
+                const n = ds.length;
+                if (n < 1 || n > 3) throw new Error('Invalid arity: ' + (n + 1));
+                const defaults = ds.reduce((v, x) => __rt.formConj(v, x), __rt.formVector());
+                return (...a) => {
+                    // The legacy callable's missing fixed arity takes its
+                    // variadic branch with three undefined operands.
+                    if (a.length < (n === 1 ? 1 : 2)) a.length = 3;
+                    for (let i = 0; i < n && i < a.length; i++) if (__rt.formValue(a[i]) == null) a[i] = __rt.formNth(defaults, i);
+                    return invoke(f, ...a);
+                };
+            }"#
+            }
+            _ => return false,
+        };
+        // This small invocation adapter has the runtime's callable-collection
+        // semantics. It captures no runtime object and preserves occurrences.
+        self.output.push_str("((invoke) => (");
+        self.output.push_str(constructor);
+        self.output.push_str("))((f, ...a) => ");
+        self.native_prepare_invoke();
+        self.output.push_str("(f)(...a))");
+        true
+    }
+
+    fn lowered_call(&mut self, callee: ExprId, args: &[ExprId]) -> bool {
+        let Some(inference) = self.inference else {
+            return false;
+        };
+        match self.program.exprs[callee.0].kind {
+            // `(:k m)` is the runtime's own `get` of the keyword, whether or
+            // not the program replaces `cljs.core/get` ([`Self::keyword_get`]).
+            ExprKind::Keyword(literal) => match args {
+                [receiver] => {
+                    self.field_read(inference, *receiver, literal)
+                        || self.site_call(inference, crate::CoreFnId::Get, &[*receiver, callee])
+                }
+                [receiver, not_found] => self.site_call(
+                    inference,
+                    crate::CoreFnId::Get,
+                    &[*receiver, callee, *not_found],
+                ),
+                _ => false,
+            },
+            ExprKind::CoreFn(core) if !self.replaced(core.runtime_name()) => {
+                self.lowered_core_call(inference, core, args)
+            }
+            _ => false,
+        }
     }
 
     fn lowered_core_call(
@@ -5813,9 +7634,8 @@ impl<'a, 's> Emitter<'a, 's> {
     /// other argument count keeps `.call`, whose arity error it throws.
     fn keyword_get(&mut self, keyword: ExprId, receiver: ExprId, not_found: Option<ExprId>) {
         let site = self.site.replace(keyword);
-        let text = self.runtime_read(RuntimeName::export("get"), self.site, NameUse::Call);
+        self.write_runtime_read(RuntimeName::export("get"), NameUse::Call);
         self.site = site;
-        self.output.push_str(&text);
         self.output.push('(');
         self.value(receiver);
         self.output.push_str(", ");
@@ -6200,8 +8020,14 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.value(init);
                     self.output.push_str(";\n");
                     self.head_written(head);
+                    self.local_callback(local, init);
+                }
+                let outer = self.compiler_edit;
+                if self.compiler_collections {
+                    self.compiler_edit = self.map_edit(*target, bindings, *body);
                 }
                 self.iteration(*target, *body, context);
+                self.compiler_edit = outer;
                 self.indent -= 1;
                 self.indentation();
                 self.output.push_str("}\n");
@@ -6551,6 +8377,7 @@ impl<'a, 's> Emitter<'a, 's> {
                         self.value(init);
                         self.output.push_str(";\n");
                         self.head_written(head);
+                        self.local_callback(local, init);
                     }
                     if non_fn {
                         self.non_fn_locals.push(local);
@@ -6592,6 +8419,7 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.output.push_str(" = ");
                     self.value(init);
                     self.output.push_str(";\n");
+                    self.local_callback(local, init);
                 }
                 self.top_statement = top;
                 self.emit(*body, context);
@@ -6684,7 +8512,11 @@ impl<'a, 's> Emitter<'a, 's> {
             self.output.push_str(keyword);
             self.local(param);
             if frame.receiver_from_this && index == 0 {
-                self.output.push_str(" = this;\n");
+                if self.native_protocol_target == Some(target) {
+                    writeln!(self.output, " = receiver{};", target.0).unwrap();
+                } else {
+                    self.output.push_str(" = this;\n");
+                }
             } else {
                 writeln!(self.output, " = r{}_{index};", target.0).unwrap();
             }
@@ -6799,6 +8631,13 @@ impl<'a, 's> Emitter<'a, 's> {
 
     /// The statements of `method`'s function, after its opening brace.
     fn method_body(&mut self, method: &FnMethod, ifn_call: bool, through_this: bool) {
+        let explicit_receiver = self.native_protocol_target == Some(method.target);
+        if explicit_receiver {
+            self.indentation();
+            write!(self.output, "const receiver{} = ", method.target.0).unwrap();
+            self.local(method.params[0]);
+            self.output.push_str(";\n");
+        }
         let field_reset = ifn_call
             && self.program.type_methods.contains(&method.target)
             && self.program.recur_targets[method.target.0].used;
@@ -6831,14 +8670,19 @@ impl<'a, 's> Emitter<'a, 's> {
                 method.target.0
             )
             .unwrap();
-            self.output.push_str("this;\n");
-            if let Some(receiver) = method.params.first() {
+            if explicit_receiver {
+                writeln!(self.output, "receiver{};", method.target.0).unwrap();
+            } else {
+                self.output.push_str("this;\n");
+            }
+            if !explicit_receiver && let Some(receiver) = method.params.first() {
                 self.indentation();
                 self.local(*receiver);
                 self.output.push_str(" = this;\n");
             }
         }
         if self.program.recur_targets[method.target.0].receiver_from_this
+            && !explicit_receiver
             && !self.reify_receivers.contains(&method.target)
             && !self.program.type_methods.contains(&method.target)
             && let Some(receiver) = method.params.first()
@@ -7039,8 +8883,42 @@ impl<'a, 's> Emitter<'a, 's> {
         }
     }
 
+    fn function_value(&self, mut id: ExprId) -> bool {
+        loop {
+            match &self.program.exprs[id.0].kind {
+                ExprKind::Do(items) if !items.is_empty() => id = *items.last().unwrap(),
+                ExprKind::WithMeta { value, .. } => id = *value,
+                ExprKind::Let { body, .. } | ExprKind::LetFn { body, .. } => id = *body,
+                ExprKind::Fn { .. } => return !self.program.macro_functions.contains(&id),
+                _ => return false,
+            }
+        }
+    }
+
+    fn definition_value(&mut self, id: ExprId) {
+        // A referenced dispatcher can be compiled in another namespace before
+        // its MultiFn consumer is analyzed. Function roots use consuming-task
+        // runtime reads and shareable arity dispatchers, just like inline
+        // methods. Actual user captures still undergo publication.
+        let previous = self.native_multimethod_function;
+        if self.native_forms && self.function_value(id) {
+            self.native_multimethod_function = true;
+        }
+        self.callback_value(id);
+        self.native_multimethod_function = previous;
+    }
+
     fn function(&mut self, name: Option<LocalId>, methods: &[FnMethod], macro_function: bool) {
+        // Any ordinary callback can be retained by memoize, including one
+        // passed through a first-class constructor or another helper. Resolve
+        // runtime reads in its consumer just as for function roots. User
+        // captures still undergo the engine's publication check.
+        let previous = self.native_multimethod_function;
+        if self.native_forms && !macro_function {
+            self.native_multimethod_function = true;
+        }
         self.function_with_ifn_captures(name, methods, macro_function, false);
+        self.native_multimethod_function = previous;
     }
 
     fn function_with_ifn_captures(
@@ -7059,6 +8937,25 @@ impl<'a, 's> Emitter<'a, 's> {
         let entries: Vec<String> = (0..methods.len())
             .map(|index| format!("m{index}"))
             .collect();
+        let apply_null =
+            self.native_forms && !macro_function && methods.iter().any(|m| m.rest.is_some());
+        if self.native_forms && !macro_function && name.is_some() {
+            // Define the methods inside a named dispatcher so they capture
+            // its immutable self binding, rather than a forward binding cell
+            // that cannot publish with a memoized callback.
+            if apply_null {
+                self.output.push_str("__rt.fnApplyNull(");
+            }
+            // A discarded named fn must remain an expression, so JavaScript
+            // cannot hoist a declaration into its enclosing scope.
+            self.output.push('(');
+            self.named_dispatcher(&entries, methods, macro_function, name);
+            self.output.push(')');
+            if apply_null {
+                self.output.push(')');
+            }
+            return;
+        }
         self.output.push_str("(() => {\n");
         self.indent += 1;
         for (entry, method) in entries.iter().zip(methods) {
@@ -7075,7 +8972,13 @@ impl<'a, 's> Emitter<'a, 's> {
         self.output.push_str(";\n");
         self.arity_properties(&function, &entries, methods, macro_function, true);
         self.indentation();
-        writeln!(self.output, "return {function};").unwrap();
+        if apply_null {
+            // Preserve applyTo's null receiver without mutable JS arity
+            // properties that would prevent the function from publishing.
+            writeln!(self.output, "return __rt.fnApplyNull({function});").unwrap();
+        } else {
+            writeln!(self.output, "return {function};").unwrap();
+        }
         self.indent -= 1;
         self.indentation();
         self.output.push_str("})()");
@@ -7189,7 +9092,16 @@ impl<'a, 's> Emitter<'a, 's> {
             for i in 0..prefix {
                 write!(self.output, "arguments[{i}], ").unwrap();
             }
-            {
+            if self.native_forms && self.native_multimethod_function {
+                // A native variadic dispatcher must not capture the task's
+                // runtime just to construct its immutable rest argument.
+                writeln!(
+                    self.output,
+                    "((args) => {{ if (args.length <= {}) return null; let rest = __rt.formList(); for (let i = args.length - 1; i >= {}; i--) rest = __rt.formConj(rest, args[i]); return rest; }})(arguments));",
+                    method.params.len(), method.params.len()
+                )
+                .unwrap();
+            } else {
                 self.rt(RuntimeName::export("fnRest"));
                 writeln!(self.output, "(arguments, {prefix}));").unwrap();
             }
@@ -7224,6 +9136,9 @@ impl<'a, 's> Emitter<'a, 's> {
         // a mutable JS property record and prevent ordinary callbacks from
         // publishing with memoized state or multimethod tables. Macro functions
         // keep the properties the host uses to check their public arity.
+        if self.native_forms && self.native_multimethod_function && !macro_function {
+            return;
+        }
         let end = if statements { ";\n" } else { "" };
         let start = |emitter: &mut Self| {
             if statements {
@@ -7602,26 +9517,8 @@ impl<'a, 's> Emitter<'a, 's> {
             return flags[id.0];
         }
         let program = self.program;
-        let flags = match &mut self.scope_flags {
-            ScopeFlags::Pending => {
-                self.scope_flags = ScopeFlags::Owned(vec![0; program.exprs.len()]);
-                let ScopeFlags::Owned(flags) = &mut self.scope_flags else {
-                    unreachable!()
-                };
-                flags
-            }
-            ScopeFlags::Owned(flags) => flags,
-            ScopeFlags::Shared(_) => unreachable!(),
-        };
-        if flags[id.0] & SCOPE_DONE != 0 {
-            return flags[id.0];
-        }
-        let mut pending = vec![(id, false)];
-        while let Some((id, expanded)) = pending.pop() {
-            if flags[id.0] & SCOPE_DONE != 0 {
-                continue;
-            }
-            let own = match program.exprs[id.0].kind {
+        let own_flags = |id: ExprId| -> Option<u8> {
+            match program.exprs[id.0].kind {
                 ExprKind::JsArguments
                 | ExprKind::CopyArguments(_)
                 | ExprKind::JsTemplate { .. }
@@ -7636,22 +9533,77 @@ impl<'a, 's> Emitter<'a, 's> {
                 }
                 _ if program.namespace_entries.contains_key(&id) => Some(SCOPE_READ),
                 _ => None,
-            };
-            if let Some(own) = own {
+            }
+        };
+        let statement_flag = |id: ExprId| -> u8 {
+            match program.exprs[id.0].kind {
+                ExprKind::Loop { .. }
+                | ExprKind::Case { default: None, .. }
+                | ExprKind::Throw(_)
+                | ExprKind::Binding { .. }
+                | ExprKind::WithOutStr(_)
+                | ExprKind::Try { .. } => SCOPE_STATEMENT,
+                _ => 0,
+            }
+        };
+        if matches!(self.scope_flags, ScopeFlags::Pending) && self.unit_root.is_some() {
+            self.scope_flags = ScopeFlags::Sparse(HashMap::new());
+        }
+        if let ScopeFlags::Sparse(flags) = &mut self.scope_flags {
+            if let Some(&done) = flags.get(&id) {
+                return done;
+            }
+            let mut pending = vec![(id, false)];
+            while let Some((id, expanded)) = pending.pop() {
+                if flags.contains_key(&id) {
+                    continue;
+                }
+                if let Some(own) = own_flags(id) {
+                    flags.insert(id, own | SCOPE_DONE);
+                    continue;
+                }
+                if expanded {
+                    let mut computed = SCOPE_DONE | statement_flag(id);
+                    visit_children(&program.exprs[id.0].kind, |child| {
+                        computed |= flags[&child];
+                    });
+                    flags.insert(id, computed);
+                } else {
+                    pending.push((id, true));
+                    visit_children(&program.exprs[id.0].kind, |child| {
+                        if !flags.contains_key(&child) {
+                            pending.push((child, false));
+                        }
+                    });
+                }
+            }
+            return flags[&id];
+        }
+        let flags = match &mut self.scope_flags {
+            ScopeFlags::Pending => {
+                self.scope_flags = ScopeFlags::Owned(vec![0; program.exprs.len()]);
+                let ScopeFlags::Owned(flags) = &mut self.scope_flags else {
+                    unreachable!()
+                };
+                flags
+            }
+            ScopeFlags::Owned(flags) => flags,
+            ScopeFlags::Shared(_) | ScopeFlags::Sparse(_) => unreachable!(),
+        };
+        if flags[id.0] & SCOPE_DONE != 0 {
+            return flags[id.0];
+        }
+        let mut pending = vec![(id, false)];
+        while let Some((id, expanded)) = pending.pop() {
+            if flags[id.0] & SCOPE_DONE != 0 {
+                continue;
+            }
+            if let Some(own) = own_flags(id) {
                 flags[id.0] = own | SCOPE_DONE;
                 continue;
             }
             if expanded {
-                let statement = match program.exprs[id.0].kind {
-                    ExprKind::Loop { .. }
-                    | ExprKind::Case { default: None, .. }
-                    | ExprKind::Throw(_)
-                    | ExprKind::Binding { .. }
-                    | ExprKind::WithOutStr(_)
-                    | ExprKind::Try { .. } => SCOPE_STATEMENT,
-                    _ => 0,
-                };
-                let mut computed = SCOPE_DONE | statement;
+                let mut computed = SCOPE_DONE | statement_flag(id);
                 visit_children(&program.exprs[id.0].kind, |child| {
                     computed |= flags[child.0];
                 });
@@ -7671,13 +9623,20 @@ impl<'a, 's> Emitter<'a, 's> {
     /// Whether the value-position `let` or `letfn` `id` is the comma
     /// expression `(l5 = init, body)` rather than a function called where it
     /// is written (light-cljs-420), its locals declared ahead of the statement
-    /// it is in ([`Emitter::emit`]): at `Advanced` in a function's body, where
-    /// no form in it reads the function scope that a wrapper would replace
-    /// ([`Emitter::sequence_keeps_scope`]). The statement runs once for each
-    /// evaluation of the `let`, so the block around it gives each evaluation,
-    /// such as one per loop iteration, fresh locals for functions to capture.
+    /// it is in ([`Emitter::emit`]): at `Advanced` or in a compile-time unit
+    /// in a function's body, where no form in it reads the function scope that
+    /// a wrapper would replace ([`Emitter::sequence_keeps_scope`]). The
+    /// statement runs once for each evaluation of the `let`, so the block
+    /// around it gives each evaluation, such as one per loop iteration, fresh
+    /// locals for functions to capture.
     fn hoists(&mut self, id: ExprId) -> bool {
-        self.lowers_statements() && self.scope_flags(id) & SCOPE_READ == 0
+        (self.lowers_statements()
+            || (self.compile_time_opt()
+                && self
+                    .operands
+                    .as_ref()
+                    .is_some_and(|operands| operands.hoists && operands.statement)))
+            && self.scope_flags(id) & SCOPE_READ == 0
     }
 
     /// Whether a value-position statement being written may be lowered
@@ -7995,10 +9954,19 @@ impl<'a, 's> Emitter<'a, 's> {
         operands.declared = operands.declared.max(operand + 1);
         write!(self.output, "(operand{operand} = ").unwrap();
         if keyword_tests {
-            self.rt(RuntimeName::export("keywordFqn"));
-            self.output.push('(');
-            self.value(test);
-            self.output.push(')');
+            if self.constants.is_none() {
+                self.value(test);
+                write!(self.output, ", operand{operand} = ").unwrap();
+                self.rt(RuntimeName::core("isKeyword"));
+                write!(self.output, "(operand{operand}) ? ").unwrap();
+                self.rt(RuntimeName::core("str"));
+                write!(self.output, "(operand{operand}).slice(1) : null").unwrap();
+            } else {
+                self.rt(RuntimeName::export("keywordFqn"));
+                self.output.push('(');
+                self.value(test);
+                self.output.push(')');
+            }
         } else {
             self.value(test);
         }
@@ -8122,6 +10090,178 @@ impl<'a, 's> Emitter<'a, 's> {
             self.string_units(&field.encode_utf16().collect::<Vec<_>>());
         }
         self.output.push(']');
+    }
+
+    /// Whether methods use JavaScript field access: mutable fields enter
+    /// the task runtime's resolver and effect lanes. Raw `deftype*` bodies
+    /// and mutable records retain ordinary JavaScript instances.
+    fn mutable_type(record: bool, layout: &crate::analyzer::TypeLayout) -> bool {
+        if layout.body.is_some() {
+            return !record;
+        }
+        layout.mutable
+    }
+
+    /// Whether the method `target` reads fields directly: not
+    /// [`Emitter::mutable_type`]. A field read with no type method target
+    /// reads a struct unless a field of `target` is mutable. A record's
+    /// `^:mutable __hash` does not count: a native record caches its hash
+    /// in an atomic, idempotent slot instead.
+    fn struct_fields(&self, target: crate::analyzer::RecurTargetId) -> bool {
+        *self
+            .struct_targets
+            .borrow_mut()
+            .entry(target)
+            .or_insert_with(|| {
+                let owner = self.program.exprs.iter().find_map(|expr| match &expr.kind {
+                    ExprKind::DefType {
+                        record,
+                        layout,
+                        methods,
+                        ..
+                    } if methods.iter().any(|(_, m)| m.target == target) => {
+                        Some(!Self::mutable_type(*record, layout))
+                    }
+                    _ => None,
+                });
+                if let Some(owner) = owner {
+                    return owner;
+                }
+                !self
+                    .program
+                    .field_bindings
+                    .iter()
+                    .any(|(local, &(t, mutable))| {
+                        mutable
+                            && t == target
+                            && !(self.program.locals[local.0].name == "__hash"
+                                && self.record_target(target))
+                    })
+            })
+    }
+
+    /// Whether the method `target` is a record's: its type has the
+    /// record's `__extmap` field.
+    fn record_target(&self, target: crate::analyzer::RecurTargetId) -> bool {
+        self.program
+            .field_bindings
+            .iter()
+            .any(|(local, &(t, _))| t == target && self.program.locals[local.0].name == "__extmap")
+    }
+
+    /// Whether field reads of the method `target` read a native struct: in a
+    /// native compile-time unit, a type without mutable fields.
+    fn struct_target(&self, target: crate::analyzer::RecurTargetId) -> bool {
+        self.native_forms && self.struct_fields(target)
+    }
+
+    /// A `deftype` or `defrecord` in a native compile-time unit
+    /// (light-cljs-478; docs/native-macros.md, "Protocols and types"): the
+    /// runtime's `nativeType` makes the type and installs its methods in
+    /// the protocol tables. Mutable deftypes use versioned field cells;
+    /// raw bodies and mutable records retain task-owned host instances.
+    /// The factories of a struct type construct with `__rt.structNew` and
+    /// `__rt.recordFromMap`.
+    fn native_def_type(
+        &mut self,
+        id: ExprId,
+        record: bool,
+        global: GlobalId,
+        layout: &crate::analyzer::TypeLayout,
+        methods: &[(MethodDispatch, FnMethod)],
+    ) {
+        let crate::analyzer::TypeLayout {
+            constructor,
+            body,
+            map_constructor,
+            fields,
+            ..
+        } = layout;
+        let mutable = (record || layout.body.is_some()) && Self::mutable_type(record, layout);
+        let wrapper = self.iife_open(id, true);
+        self.output.push(' ');
+        self.product(global);
+        self.output.push_str(" = ");
+        self.rt(RuntimeName::export("nativeType"));
+        self.output.push('(');
+        self.type_field_names(fields);
+        self.output.push_str(", ");
+        self.object_methods(methods, None, EntrySlots::InPlaceOfKey);
+        write!(self.output, ", {record}, ").unwrap();
+        self.type_name(global);
+        // The constructor of a mutable type's instances, and of the
+        // JavaScript view a struct's interop reads (`(.-x s)`).
+        let members = Self::type_members(fields, record);
+        self.output.push_str(", function(");
+        self.positional_params(members.len());
+        self.output.push_str(") {");
+        self.field_assignments(&members);
+        // The type itself, made once with the unit's factory.
+        let binding = &self.program.globals[global.0];
+        let name = format!("{}/{}", binding.namespace, binding.name);
+        let names = fields
+            .iter()
+            .map(|f| quoted(f))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // The fields' JavaScript member names: the struct's own properties.
+        let member_names = members[..fields.len()]
+            .iter()
+            .map(|m| quoted(m))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let index = self.native_types.len();
+        let type_intrinsic = if layout.mutable && !mutable {
+            "mutableStructType"
+        } else {
+            "structType"
+        };
+        self.native_types.push(format!(
+            "__rt.{type_intrinsic}({}, __rt.formVector({names}), {record}, __rt.formVector({member_names}))",
+            quoted(&name)
+        ));
+        write!(self.output, " }}, {mutable}, __lightUnitType{index}, ").unwrap();
+        self.type_field_names(&members[..fields.len()]);
+        self.output.push_str("); ");
+        if let Some(constructor) = constructor {
+            self.product(*constructor);
+            if mutable {
+                self.output.push_str(" = (...args) => new ");
+                self.global(global);
+                self.output.push_str("(...args); ");
+            } else {
+                self.output.push_str(" = (");
+                self.positional_params(fields.len());
+                self.output.push_str(") => __rt.structNew(");
+                self.global(global);
+                for index in 0..fields.len() {
+                    write!(self.output, ", a{index}").unwrap();
+                }
+                self.output.push_str("); ");
+            }
+        }
+        if let Some(map_constructor) = map_constructor
+            && mutable
+        {
+            self.product(*map_constructor);
+            self.output.push_str(
+                " = () => { throw new Error(\"unsupported operation: map-> of a native macro record with mutable fields\"); }; ",
+            );
+        } else if let Some(map_constructor) = map_constructor {
+            self.product(*map_constructor);
+            self.output.push_str(" = value => __rt.recordFromMap(");
+            self.global(global);
+            self.output.push_str(", value); ");
+        }
+        self.return_open();
+        if let Some(body) = body {
+            self.value(*body);
+        } else {
+            self.product(global);
+        }
+        self.return_close();
+        self.output.push_str("; ");
+        self.iife_close(wrapper);
     }
 
     /// `"ns/T"`, the name of the type that `global` holds.
@@ -8588,7 +10728,7 @@ impl<'a, 's> Emitter<'a, 's> {
     /// leaves them out (docs/value-layout.md, section 1, "Short names at
     /// `:advanced`"): at `Advanced`.
     fn names_program_slots(&self) -> bool {
-        self.replaced_core.is_some()
+        self.replaced_core.is_some() && !self.native_forms
     }
 
     /// Whether the protocol method whose dispatcher is `dispatcher`
@@ -8671,7 +10811,20 @@ impl<'a, 's> Emitter<'a, 's> {
                 }
             };
             write!(self.output, ", {arity}, ").unwrap();
+            // Callable adapters supply the receiver as the first argument;
+            // their rest binding still needs the ordinary fn dispatcher.
+            let direct = self.native_forms
+                && !ifn
+                && !matches!(dispatch, MethodDispatch::Builtin(name) if name.starts_with("Object/"))
+                && method.rest.is_none()
+                && !method.params.is_empty()
+                && self.scope_flags(method.body) & SCOPE_READ == 0;
+            let enclosing_target = self.native_protocol_target;
+            if direct {
+                self.native_protocol_target = Some(method.target);
+            }
             self.entry_function(method, ifn);
+            self.native_protocol_target = enclosing_target;
             if let Some(slot) = slot {
                 self.output.push_str(", ");
                 write_string(&mut self.output, slot.encode_utf16(), false);
@@ -8687,6 +10840,23 @@ impl<'a, 's> Emitter<'a, 's> {
                 {
                     write!(self.output, ", null, {}", method.params.len()).unwrap();
                 }
+            }
+            // The native runtime installs an `Object` method under the
+            // member name interop reads (`(.foo-bar x)` reads `foo_bar`), as
+            // the legacy `installMethods` munges it: the entry's sixth item.
+            if let MethodDispatch::Builtin(name) = dispatch
+                && let Some(member) = name.strip_prefix("Object/")
+                && self.native_forms
+            {
+                if method.rest.is_none() {
+                    self.output.push_str(", null, null");
+                }
+                self.output.push_str(", ");
+                let member = crate::analyzer::munge_js_member(member);
+                self.string_units(&member.encode_utf16().collect::<Vec<_>>());
+            }
+            if direct {
+                self.output.push_str(", null, null, null, true");
             }
             self.output.push(']');
         }
@@ -8737,11 +10907,254 @@ impl<'a, 's> Emitter<'a, 's> {
     }
 
     fn value(&mut self, id: ExprId) {
+        let previous_multimethod = self.native_multimethod_function;
+        if self.native_forms && self.native_multimethod_arguments.contains(&id) {
+            self.native_multimethod_function = true;
+        }
         let site = self.site.replace(id);
         self.mark(Some(id));
-        self.value_expr(id);
+        if self
+            .native_arguments
+            .front()
+            .is_some_and(|&(arg, _, _)| arg == id)
+        {
+            let (_, temporary, slot) = self.native_arguments.pop_front().unwrap();
+            write!(self.output, "temporary{temporary}_0[{slot}]").unwrap();
+        } else if self.native_forms && self.deep_native_form(id) {
+            let wrapper = self.iife_open(id, true);
+            self.output.push('\n');
+            self.indent += 1;
+            let temporary = self.native_form_statements(id);
+            self.indentation();
+            self.return_open();
+            write!(self.output, "temporary{temporary}_0[0]").unwrap();
+            self.return_close();
+            self.output.push_str(";\n");
+            self.indent -= 1;
+            self.indentation();
+            self.iife_close(wrapper);
+        } else {
+            self.value_expr(id);
+        }
         self.site = site;
         self.mark(site);
+        self.native_multimethod_function = previous_multimethod;
+    }
+
+    /// The eagerly evaluated operands of native syntax-quote constructors.
+    /// These calls bypass JavaScript property lookup already; extracting
+    /// their operands preserves evaluation order, throws and lazy realization.
+    /// Stop at other calls, branches and closures so they keep their scope
+    /// and conditional evaluation. Legacy/application emission never uses this.
+    fn native_form_arguments(&self, id: ExprId) -> Option<Cow<'a, [ExprId]>> {
+        use crate::{CoreFnId as C, compiler_data::CompilerLiteralKind as K};
+        if let ExprKind::ReaderLiteral {
+            kind,
+            items,
+            quoted: true,
+        } = &self.program.exprs[id.0].kind
+        {
+            match kind {
+                K::JsArray => return Some(Cow::Borrowed(items)),
+                K::JsObject => return Some(Cow::Owned(self.native_literal_object_items(items))),
+                _ => {}
+            }
+        }
+        let ExprKind::Call { callee, args } = &self.program.exprs[id.0].kind else {
+            return None;
+        };
+        let ExprKind::CoreFn(core) = self.program.exprs[callee.0].kind else {
+            return None;
+        };
+        if self.replaced(core.runtime_name()) {
+            return (args.len() <= NATIVE_CONSTRUCTOR_LIMIT)
+                .then_some(Cow::Borrowed(args.as_ref()));
+        }
+        match (core, args.len()) {
+            (C::Seq | C::Sequence, 1) | (C::WithMeta | C::Cons, 2) => {
+                Some(Cow::Borrowed(args.as_ref()))
+            }
+            (C::List | C::Vector | C::Concat, n) if n <= NATIVE_CONSTRUCTOR_LIMIT => {
+                Some(Cow::Borrowed(args.as_ref()))
+            }
+            _ => None,
+        }
+    }
+
+    /// A syntax quote expands each source level into several nested seq,
+    /// concat and list calls. Keep the engine's weighted nesting limit of
+    /// 256, rather than spending it on compiler-generated constructor trees.
+    /// Three constructor levels leave room for the surrounding macro body.
+    fn deep_native_form(&self, id: ExprId) -> bool {
+        let mut pending = vec![(id, 0)];
+        while let Some((id, depth)) = pending.pop() {
+            if let Some(args) = self.native_form_arguments(id) {
+                if depth == 2 {
+                    return true;
+                }
+                pending.extend(args.iter().map(|&arg| (arg, depth + 1)));
+            }
+        }
+        false
+    }
+
+    /// Evaluate a constructor tree as shallow statements in left-to-right
+    /// postorder. One local holds an operand stack, reusing consumed slots
+    /// and dropping their references after each constructor. Thus wide or
+    /// deep trees do not spend a frontend local on every node. Neither
+    /// effectful operands nor constructors are deduplicated. An explicit
+    /// worklist adds no recursion to the emitter's Rust stack.
+    fn native_form_statements(&mut self, id: ExprId) -> usize {
+        let outer = std::mem::take(&mut self.native_arguments);
+        let temporary = self.native_temporary;
+        self.native_temporary += 1;
+        self.indentation();
+        writeln!(self.output, "const temporary{temporary}_0 = [];").unwrap();
+        let mut pending = vec![(id, false, None)];
+        let mut values = 0;
+        while let Some((id, ready, prepared)) = pending.pop() {
+            let operands = self.native_form_arguments(id);
+            let args = operands.as_deref();
+            if !ready && let Some(args) = args {
+                // A replaced constructor remains an ordinary callable. Save
+                // its callee and `.call` before any operand effects, then use
+                // the same shallow traversal as intrinsic constructors.
+                let prepared = match self.program.exprs[id.0].kind {
+                    ExprKind::Call { callee, .. } if matches!(self.program.exprs[callee.0].kind, ExprKind::CoreFn(core) if self.replaced(core.runtime_name())) =>
+                    {
+                        let slot = values;
+                        values += 1;
+                        self.indentation();
+                        write!(self.output, "temporary{temporary}_0[{slot}] = ").unwrap();
+                        self.native_prepare_invoke();
+                        self.output.push('(');
+                        self.value(callee);
+                        self.output.push_str(");\n");
+                        Some(slot)
+                    }
+                    _ => None,
+                };
+                pending.push((id, true, prepared));
+                pending.extend(args.iter().rev().map(|&arg| (arg, false, None)));
+                continue;
+            }
+            let first = values - args.map_or(0, |args| args.len());
+            let destination = prepared.unwrap_or(first);
+            if let Some(args) = args {
+                self.native_arguments = args
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &arg)| (arg, temporary, first + index))
+                    .collect();
+            }
+            self.indentation();
+            write!(self.output, "temporary{temporary}_0[{destination}] = ").unwrap();
+            // The constructor's arguments read the operand slots above. A leaf
+            // emits normally, including any independent quote in its body.
+            if let Some(slot) = prepared {
+                write!(self.output, "temporary{temporary}_0[{slot}](").unwrap();
+                self.arguments(args.unwrap());
+                self.output.push(')');
+            } else if args.is_some() {
+                let site = self.site.replace(id);
+                self.mark(Some(id));
+                self.value_expr(id);
+                self.site = site;
+            } else {
+                self.value(id);
+            }
+            debug_assert!(self.native_arguments.is_empty());
+            self.output.push_str(";\n");
+            if args.is_some_and(|args| args.len() > 1 || prepared.is_some() && !args.is_empty()) {
+                self.indentation();
+                writeln!(
+                    self.output,
+                    "temporary{temporary}_0.length = {};",
+                    destination + 1
+                )
+                .unwrap();
+            }
+            values = destination + 1;
+        }
+        self.native_arguments = outer;
+        debug_assert_eq!(values, 1);
+        temporary
+    }
+
+    /// Keep the callable adapter out of deeply scoped constructor leaves.
+    /// It runs before the arguments, as before, but its function body is
+    /// parsed once at the unit's top level rather than at each call site.
+    fn native_prepare_invoke(&mut self) {
+        debug_assert!(self.native_forms);
+        let temporary = *self.native_invoke_temporary.get_or_insert_with(|| {
+            let temporary = self.native_temporary;
+            self.native_temporary += 1;
+            temporary
+        });
+        write!(self.output, "temporary{temporary}_0").unwrap();
+    }
+
+    /// Fixed calls keep the callee, its `.call` read and operands in the
+    /// enclosing frame. This preserves the adapter's evaluation order across
+    /// suspension without allocating a closure, a rest array and a spread
+    /// array on every call. Wider calls retain the bounded generic adapter.
+    /// The RegExp constructor makes shareable regexes (light-cljs-563).
+    fn native_fixed_invoke(&mut self, callee: ExprId, args: &[ExprId]) -> bool {
+        if !(1..=2).contains(&args.len()) {
+            return false;
+        }
+        let Some(operands) = self.operands.as_mut() else {
+            return false;
+        };
+        let base = operands.live;
+        operands.live += 3 + args.len();
+        operands.declared = operands.declared.max(operands.live);
+        write!(self.output, "(operand{base} = ").unwrap();
+        self.value(callee);
+        write!(
+            self.output,
+            ", operand{} = __rt.cljCallable(operand{base}), operand{} = operand{} ? null : __rt.formValue(operand{base}) === globalThis.__lightNativeRuntime.intrinsicRegExp ? globalThis.__lightNativeRuntime.nativeRegExpMember : __rt.cljCallMember(operand{base}, ",
+            base + 1,
+            base + 2,
+            base + 1,
+        )
+        .unwrap();
+        let member = *self.native_call_member_temporary.get_or_insert_with(|| {
+            let temporary = self.native_temporary;
+            self.native_temporary += 1;
+            temporary
+        });
+        write!(self.output, "temporary{member}_0), ").unwrap();
+        for (index, &arg) in args.iter().enumerate() {
+            write!(self.output, "operand{} = ", base + 3 + index).unwrap();
+            self.value(arg);
+            self.output.push_str(", ");
+        }
+        write!(
+            self.output,
+            "operand{} ? __rt.cljInvoke(operand{base}, operand{}, ",
+            base + 1,
+            base + 3,
+        )
+        .unwrap();
+        if args.len() == 2 {
+            write!(self.output, "operand{}", base + 4).unwrap();
+        } else {
+            self.output.push_str("null");
+        }
+        write!(
+            self.output,
+            ", {}) : __rt.call(__rt.formValue(operand{base}), operand{}, null",
+            args.len(),
+            base + 2,
+        )
+        .unwrap();
+        for index in 0..args.len() {
+            write!(self.output, ", operand{}", base + 3 + index).unwrap();
+        }
+        self.output.push_str("))");
+        self.operands.as_mut().unwrap().live = base;
+        true
     }
 
     fn value_expr(&mut self, id: ExprId) {
@@ -8812,9 +11225,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 } else {
                     NameUse::Value
                 };
-                let text =
-                    self.runtime_read(RuntimeName::core(core.runtime_name()), self.site, used);
-                self.output.push_str(&text);
+                self.write_runtime_read(RuntimeName::core(core.runtime_name()), used);
             }
             ExprKind::Local(local) => self.local_value(*local),
             ExprKind::Global(global) => self.global(*global),
@@ -8877,9 +11288,13 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.value(*body);
                 }
             }
-            // At `Advanced` a `do` in value position is a comma expression,
-            // where that keeps the function scope its forms see.
-            ExprKind::Do(items) if self.shapes.is_some() && self.sequence_keeps_scope(id) => {
+            // At `Advanced` and in compile-time units, a `do` in value
+            // position is a comma expression, where that keeps the function
+            // scope its forms see.
+            ExprKind::Do(items)
+                if (self.shapes.is_some() || self.compile_time_opt())
+                    && self.sequence_keeps_scope(id) =>
+            {
                 self.sequence(items);
             }
             ExprKind::Let { bindings, body } | ExprKind::LetFn { bindings, body }
@@ -8893,7 +11308,8 @@ impl<'a, 's> Emitter<'a, 's> {
                 test,
                 branches,
                 default: Some(default),
-            } if self.shapes.is_some()
+            } if (self.shapes.is_some()
+                || (self.compile_time_opt() && (*strict || *keyword_tests)))
                 && self.operands.is_some()
                 && self.scope_flags(id) & SCOPE_READ == 0 =>
             {
@@ -8977,15 +11393,78 @@ impl<'a, 's> Emitter<'a, 's> {
             // the other constructor operands are the literal `nil`s the
             // analyzer gives `lazy-seq`; any other construction is the
             // runtime object's `LazySeq`.
+            ExprKind::Construct { callee, args }
+                if self.native_forms
+                    && matches!(
+                        self.program.exprs[callee.0].kind,
+                        ExprKind::CoreFn(crate::CoreFnId::LazySeq)
+                    )
+                    && args.len() == 4
+                    && [0, 2, 3]
+                        .iter()
+                        .all(|&i| matches!(self.program.exprs[args[i].0].kind, ExprKind::Nil)) =>
+            {
+                self.output.push_str("__rt.lazySeq(");
+                self.value(args[1]);
+                self.output.push(')');
+            }
             // In a native compile-time unit, a constructor that is a struct
             // type (an immutable `deftype` or `defrecord`, light-cljs-478)
             // makes the engine's native struct; `RegExp` (a local alias,
             // `(let [R js/RegExp] (R. …))`) a shareable regex value
             // (light-cljs-563); any other is `new`. The callee and then the
             // arguments are evaluated once, in order.
+            ExprKind::Construct { callee, args }
+                if self.native_forms
+                    && !matches!(self.program.exprs[callee.0].kind, ExprKind::JsGlobal(_)) =>
+            {
+                self.output.push_str("((c");
+                for index in 0..args.len() {
+                    write!(self.output, ", a{index}").unwrap();
+                }
+                self.output
+                    .push_str(") => __rt.formKind(c) === \"type\" ? __rt.structNew(c");
+                for index in 0..args.len() {
+                    write!(self.output, ", a{index}").unwrap();
+                }
+                self.output.push_str(") : ");
+                self.rt(RuntimeName::export("nativeConstruct"));
+                self.output.push_str("(c");
+                for index in 0..args.len() {
+                    write!(self.output, ", a{index}").unwrap();
+                }
+                self.output.push_str("))(");
+                self.value(*callee);
+                for (index, arg) in args.iter().enumerate() {
+                    self.output.push_str(", ");
+                    let previous = self.native_multimethod_function;
+                    if index == 1
+                        && matches!(
+                            self.program.exprs[callee.0].kind,
+                            ExprKind::CoreFn(crate::CoreFnId::MultiFn)
+                        )
+                    {
+                        self.native_multimethod_function = true;
+                    }
+                    self.value(*arg);
+                    self.native_multimethod_function = previous;
+                }
+                self.output.push(')');
+            }
             // `(js/RegExp. …)` in a native compile-time unit makes a
             // shareable regex value, like `re-pattern` (light-cljs-563), so
             // atoms and published helpers can hold it.
+            ExprKind::Construct { callee, args }
+                if self.native_forms && self.is_regexp_global(*callee) =>
+            {
+                // The constructor is read before the operands.
+                self.rt(RuntimeName::export("nativeRegExp"));
+                self.output.push('(');
+                self.value(*callee);
+                self.output.push_str(")(");
+                self.interop_arguments(args, None);
+                self.output.push(')');
+            }
             ExprKind::Construct { callee, args } => {
                 self.output.push_str("new ");
                 // Host resolution is an implementation call, not a source call.
@@ -8999,7 +11478,16 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.output.push(')');
                 }
                 self.output.push('(');
-                self.arguments(args);
+                for (index, arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        self.output.push_str(", ");
+                    }
+                    if host {
+                        self.interop_value(*arg);
+                    } else {
+                        self.value(*arg);
+                    }
+                }
                 self.output.push(')');
             }
             _ => unreachable!("construct_value of another kind"),
@@ -9133,6 +11621,12 @@ impl<'a, 's> Emitter<'a, 's> {
                 global,
                 layout,
                 methods,
+            } if self.native_forms => self.native_def_type(id, *record, *global, layout, methods),
+            ExprKind::DefType {
+                record,
+                global,
+                layout,
+                methods,
             } => {
                 let crate::analyzer::TypeLayout {
                     constructor,
@@ -9233,11 +11727,11 @@ impl<'a, 's> Emitter<'a, 's> {
             }
             ExprKind::JsIndex { receiver, indices } => {
                 self.output.push('(');
-                self.value(*receiver);
+                self.interop_value(*receiver);
                 self.output.push(')');
                 for index in indices {
                     self.output.push('[');
-                    self.value(*index);
+                    self.interop_value(*index);
                     self.output.push(']');
                 }
             }
@@ -9252,9 +11746,9 @@ impl<'a, 's> Emitter<'a, 's> {
                     }
                 }
                 self.output.push_str("(delete (");
-                self.value(*receiver);
+                self.interop_value(*receiver);
                 self.output.push_str(")[");
-                self.value(*key);
+                self.interop_value(*key);
                 self.output.push_str("])");
             }
             ExprKind::QualifiedMethod { class, method } => {
@@ -9672,6 +12166,55 @@ impl<'a, 's> Emitter<'a, 's> {
                 quoted,
             } => {
                 use crate::compiler_data::CompilerLiteralKind as K;
+                if self.native_forms && *quoted && matches!(kind, K::JsArray | K::JsObject) {
+                    let object = *kind == K::JsObject;
+                    let canonical;
+                    let items = if object {
+                        canonical = self.native_literal_object_items(items);
+                        &canonical[..]
+                    } else {
+                        &items[..]
+                    };
+                    self.output.push_str(if object {
+                        "__rt.formCompilerLiteral(\"js-object\", "
+                    } else {
+                        "__rt.formCompilerLiteral(\"js-array\", "
+                    });
+                    self.construct(
+                        if object {
+                            Composite::LiteralMap
+                        } else {
+                            Composite::Vector
+                        },
+                        items.len(),
+                        None,
+                        |emitter, index| emitter.value(items[index]),
+                    );
+                    self.output.push(')');
+                    return;
+                }
+                if self.native_forms
+                    && (matches!(kind, K::Uuid | K::Queue)
+                        || *quoted && matches!(kind, K::Regex | K::Instant))
+                {
+                    let tag = match kind {
+                        K::Regex => "regex",
+                        K::Instant => "instant",
+                        K::Uuid => "uuid",
+                        K::Queue => "queue",
+                        _ => unreachable!(),
+                    };
+                    write!(self.output, "__rt.formCompilerLiteral({tag:?}, ").unwrap();
+                    if *kind == K::Queue {
+                        self.construct(Composite::Vector, items.len(), None, |emitter, index| {
+                            emitter.value(items[index])
+                        });
+                    } else {
+                        self.arguments(items);
+                    }
+                    self.output.push(')');
+                    return;
+                }
                 let (constructor, open) = match (kind, quoted) {
                     (K::JsArray, true) => (Some(RuntimeName::compiler_forms("jsArray")), "(["),
                     (K::JsObject, true) => (Some(RuntimeName::compiler_forms("jsObject")), "(["),
@@ -9714,8 +12257,17 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.value(*value);
                 }
             }
-            ExprKind::NamespaceView { value, .. } => {
-                self.value(*value);
+            ExprKind::NamespaceView { namespace, value } => {
+                if self.native_forms {
+                    self.output.push_str("(__rt.effect(65527,");
+                    self.string(*namespace);
+                    self.output.push_str(") ? ");
+                    self.value(*value);
+                    self.output
+                        .push_str(" : __rt.formArrayMap(__rt.formVector()))");
+                } else {
+                    self.value(*value);
+                }
             }
             ExprKind::WithMeta { value, metadata } => {
                 // `#js` data keeps its compiler form `withMeta`.
@@ -9882,6 +12434,19 @@ impl<'a, 's> Emitter<'a, 's> {
                     *value
                 };
                 if self.compiler_binding(value) {
+                    if self.native_forms {
+                        self.rt(RuntimeName::core("nativeRootExists"));
+                        self.output.push('(');
+                        self.binding_name(value);
+                        self.output.push_str(
+                            if matches!(self.program.exprs[id.0].kind, ExprKind::BindingExists(_)) {
+                                ", true)"
+                            } else {
+                                ", false)"
+                            },
+                        );
+                        return;
+                    }
                     self.output.push_str(
                         if matches!(self.program.exprs[id.0].kind, ExprKind::BindingExists(_)) {
                             "globalThis.__lightHasCompilerRoot("
@@ -9940,10 +12505,55 @@ impl<'a, 's> Emitter<'a, 's> {
         match &self.program.exprs[id.0].kind {
             ExprKind::SetGlobal { target, value } => {
                 self.note_core_method_write(*target);
+                if self.native_forms && self.compiler_binding(*target) {
+                    self.output.push_str("globalThis.__lightSetCompilerRoot(");
+                    self.binding_name(*target);
+                    self.output.push_str(", ");
+                    self.value(*value);
+                    self.output.push(')');
+                    return;
+                }
+                if self.native_forms
+                    && let ExprKind::Property { receiver, property } =
+                        &self.program.exprs[target.0].kind
+                {
+                    // The assignment itself stays in this (sloppy) unit, so a
+                    // rejected host store follows the caller's mode; the
+                    // runtime only prepares the value for its receiver. The
+                    // receiver is demanded exactly as a member read's
+                    // (`ExprKind::Property`): only in a unit with demand roots.
+                    self.output.push_str(
+                        "((__lightStoreReceiver, __lightStoreValue) => __lightStoreReceiver",
+                    );
+                    self.member(property);
+                    self.output.push_str(" = ");
+                    self.rt(RuntimeName::export("nativeStoreValue"));
+                    self.output
+                        .push_str("(__lightStoreReceiver, __lightStoreValue))(");
+                    if self.demand_roots {
+                        self.rt(RuntimeName::export("declarationReceiver"));
+                    }
+                    self.output.push('(');
+                    self.interop_receiver(*receiver, property);
+                    self.output.push_str("), ");
+                    self.value(*value);
+                    self.output.push(')');
+                    return;
+                }
+                let interop = matches!(
+                    self.program.exprs[target.0].kind,
+                    ExprKind::JsGlobal(_) | ExprKind::Property { .. } | ExprKind::JsIndex { .. }
+                );
                 self.output.push('(');
                 self.assignment(
                     |emitter| emitter.assignable(*target),
-                    |emitter| emitter.value(*value),
+                    |emitter| {
+                        if interop {
+                            emitter.interop_value(*value)
+                        } else {
+                            emitter.value(*value)
+                        }
+                    },
                 );
                 self.output.push(')');
             }
@@ -10028,11 +12638,11 @@ impl<'a, 's> Emitter<'a, 's> {
             self.output.push_str("typeof ");
             self.global(global);
             self.output.push_str(" === \"undefined\" ? ");
-            self.value(init);
+            self.definition_value(init);
             self.output.push_str(" : ");
             self.global(global);
         } else {
-            self.value(init);
+            self.definition_value(init);
         }
         self.output.push_str(";\n");
     }
@@ -10077,7 +12687,7 @@ impl<'a, 's> Emitter<'a, 's> {
                             self.output.push_str("value.cljs$lang$test = test, ");
                         }
                         self.output.push_str("value))(");
-                        self.value(*init);
+                        self.definition_value(*init);
                         if let Some(test) = test {
                             self.output.push_str(", ");
                             self.value(*test);
@@ -10088,13 +12698,13 @@ impl<'a, 's> Emitter<'a, 's> {
                         self.without_operands(|emitter| {
                             if let Some(test) = test {
                                 emitter.output.push_str("{ const value = ");
-                                emitter.value(*init);
+                                emitter.definition_value(*init);
                                 emitter.output.push_str("; value.cljs$lang$test = ");
                                 emitter.value(*test);
                                 emitter.output.push_str("; return value; }");
                             } else {
                                 emitter.output.push('(');
-                                emitter.value(*init);
+                                emitter.definition_value(*init);
                                 emitter.output.push(')');
                             }
                         });
@@ -10133,7 +12743,7 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.output.push('(');
                     self.global(*global);
                     self.output.push_str(" = ");
-                    self.value(*init);
+                    self.definition_value(*init);
                     if let Some(test) = test
                         && self.returned_definition != Some(id)
                     {
@@ -10160,9 +12770,28 @@ impl<'a, 's> Emitter<'a, 's> {
     /// [`Self::value_expr`] of an `instance?` test.
     fn instance_of_value(&mut self, id: ExprId) {
         match &self.program.exprs[id.0].kind {
+            // A native struct type is not a constructor: `instance?` of one
+            // compares the value's type (light-cljs-478); the value and then
+            // the class are evaluated once, as `x instanceof c` does.
+            ExprKind::InstanceOf { class, value }
+                if self.native_forms
+                    && !matches!(self.program.exprs[class.0].kind, ExprKind::JsGlobal(_)) =>
+            {
+                self.output.push_str("((x, c) => ");
+                self.rt(RuntimeName::core("isInstance"));
+                self.output.push_str("(c, x))(");
+                self.value(*value);
+                self.output.push_str(", ");
+                self.value(*class);
+                self.output.push(')');
+            }
             ExprKind::InstanceOf { class, value } => {
                 self.output.push('(');
-                self.value(*value);
+                if matches!(self.program.exprs[class.0].kind, ExprKind::JsGlobal(_)) {
+                    self.interop_value(*value);
+                } else {
+                    self.value(*value);
+                }
                 self.output.push_str(" instanceof ");
                 self.value(*class);
                 self.output.push(')');
@@ -10181,7 +12810,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 } else {
                     self.output.push('(');
                 }
-                self.value(*receiver);
+                self.interop_receiver(*receiver, property);
                 self.output.push(')');
                 self.member(property);
             }
@@ -10196,11 +12825,11 @@ impl<'a, 's> Emitter<'a, 's> {
                 } else {
                     self.output.push('(');
                 }
-                self.value(*receiver);
+                self.interop_receiver(*receiver, method);
                 self.output.push(')');
                 self.member(method);
                 self.output.push('(');
-                self.arguments(args);
+                self.interop_arguments(args, Some(method));
                 self.output.push(')');
             }
             _ => unreachable!("member_value of another kind"),
@@ -10212,6 +12841,9 @@ impl<'a, 's> Emitter<'a, 's> {
     fn call_value(&mut self, id: ExprId) {
         match &self.program.exprs[id.0].kind {
             ExprKind::Call { callee, args } => {
+                if self.compiler_collections && self.compiler_collection(id, *callee, args) {
+                    return;
+                }
                 if let ExprKind::CoreFn(
                     core @ (crate::CoreFnId::Satisfies | crate::CoreFnId::Implements),
                 ) = self.program.exprs[callee.0].kind
@@ -10276,6 +12908,20 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.output.push(')');
                     return;
                 }
+                if self.native_forms && self.is_regexp_global(*callee) {
+                    // `(js/RegExp …)`: as the constructor above, keeping
+                    // `RegExp(r)`'s identity (light-cljs-563).
+                    self.rt(RuntimeName::export("nativeRegExpCall"));
+                    self.output.push('(');
+                    self.value(*callee);
+                    self.output.push_str(")(");
+                    self.interop_arguments(args, None);
+                    self.output.push(')');
+                    return;
+                }
+                if self.native_forms && self.native_call(*callee, args) {
+                    return;
+                }
                 if self.lowered_call(*callee, args) {
                     return;
                 }
@@ -10291,7 +12937,10 @@ impl<'a, 's> Emitter<'a, 's> {
                     return;
                 }
                 if let ExprKind::CoreFn(core) = self.program.exprs[callee.0].kind
-                    && (self.known_unit(core))
+                    && (self.known_unit(core)
+                        || self.native_forms
+                            && core.operation().value == crate::core_operations::Type::FN
+                            && !self.replaced(core.runtime_name()))
                 {
                     // `rt$add(1, 2)`: a core operation in a unit binding of its
                     // own. Only called, its value does not escape, so the slice
@@ -10329,6 +12978,21 @@ impl<'a, 's> Emitter<'a, 's> {
                     return;
                 }
                 let specialized = self.specialized_calls.and_then(|calls| calls.get(&id));
+                if self.native_forms
+                    && specialized.is_none()
+                    && !matches!(self.program.exprs[callee.0].kind, ExprKind::JsGlobal(_))
+                {
+                    if self.native_fixed_invoke(*callee, args) {
+                        return;
+                    }
+                    self.native_prepare_invoke();
+                    self.output.push('(');
+                    self.value(*callee);
+                    self.output.push_str(")(");
+                    self.arguments(args);
+                    self.output.push(')');
+                    return;
+                }
                 self.output.push('(');
                 let cell = match self.program.exprs[callee.0].kind {
                     ExprKind::CoreFn(core) if specialized.is_none() => {
@@ -10349,7 +13013,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 if matches!(self.program.exprs[callee.0].kind, ExprKind::JsGlobal(_)) {
                     // A JS path is a host invocation and retains its final receiver.
                     self.output.push_str(")(");
-                    self.arguments(args);
+                    self.interop_arguments(args, None);
                 } else {
                     self.output.push_str(").call(null");
                     if !args.is_empty() {
@@ -10431,9 +13095,9 @@ fn hygienic_js(
 
 /// Interactive application roots live in the application heap, never the
 /// macro heap. The unit registers every namespace of the program.
-#[cfg(all(test, light_v8))]
+#[cfg(all(test, light_native))]
 pub(crate) fn emit_interactive_unit(program: &Program) -> String {
-    emit_interactive(program, None, &[], false, 0, None).0
+    emit_interactive(program, None, &[], false, 0, None, false).0
 }
 
 /// The interactive unit of a session's form, which registers the namespaces
@@ -10451,6 +13115,7 @@ pub(crate) fn emit_mapped_interactive_unit(
     first_expr: usize,
     namespace_globals: &NamespaceGlobals,
     namespace_positions: &HashMap<String, usize>,
+    compiler_collections: bool,
 ) -> (String, SourceMapping) {
     let (unit, mapping) = emit_interactive(
         program,
@@ -10459,6 +13124,7 @@ pub(crate) fn emit_mapped_interactive_unit(
         true,
         first_expr,
         Some((namespace_globals, namespace_positions)),
+        compiler_collections,
     );
     (unit, mapping.expect("a mapped emission has a source map"))
 }
@@ -10470,8 +13136,10 @@ fn emit_interactive(
     mapped: bool,
     first_expr: usize,
     indexes: Option<(&NamespaceGlobals, &HashMap<String, usize>)>,
+    compiler_collections: bool,
 ) -> (String, Option<SourceMapping>) {
     let interactive = Interactive {
+        compiler_collections,
         entry: None,
         registered,
         added,
@@ -10491,6 +13159,8 @@ fn emit_interactive(
         false,
         mapped,
         None,
+        false,
+        &[],
     );
     (unit, mapping)
 }
@@ -10567,6 +13237,7 @@ impl<'a> NamespaceUnits<'a> {
         let program = self.program;
         let own = [program.namespace_entries[&entry].as_str()];
         let interactive = Interactive {
+            compiler_collections: false,
             entry: Some(entry),
             registered: (!every_namespace).then_some(&own[..]),
             added: &[],
@@ -10586,6 +13257,8 @@ impl<'a> NamespaceUnits<'a> {
             false,
             true,
             None,
+            false,
+            &[],
         );
         (unit, mapping.expect("a mapped emission has a source map"))
     }
@@ -10633,6 +13306,15 @@ fn quoted(text: &str) -> String {
     out
 }
 
+/// Quote the whole root key as a value without a joined String or UTF-16 buffer.
+fn write_root_name(out: &mut String, namespace: &str, name: &str) {
+    let units = namespace
+        .encode_utf16()
+        .chain([u16::from(b'/')])
+        .chain(name.encode_utf16());
+    write_string(out, units, true);
+}
+
 /// Append a JavaScript string literal of `units`; non-ASCII and controls
 /// are escaped. With `values`, the `$` that starts a runtime key placeholder
 /// ([`crate::runtime_key`]) is written `\u0024`, so a value or a name read
@@ -10675,6 +13357,7 @@ mod namespace_unit_tests {
     fn unit_alone(program: &Program, entry: ExprId, every_namespace: bool) -> (String, String) {
         let own = [program.namespace_entries[&entry].as_str()];
         let interactive = Interactive {
+            compiler_collections: false,
             entry: Some(entry),
             registered: (!every_namespace).then_some(&own[..]),
             added: &[],
@@ -10694,6 +13377,8 @@ mod namespace_unit_tests {
             false,
             true,
             None,
+            false,
+            &[],
         );
         (unit, mapping.unwrap().to_json(None, &[], false))
     }

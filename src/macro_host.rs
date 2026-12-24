@@ -580,6 +580,11 @@ fn reset_encode_peak(
     evaluator: &dyn crate::evaluator::MacroEvaluator,
     cached: &std::cell::Cell<Option<crate::evaluator::ValueId>>,
 ) -> bool {
+    #[cfg(light_bbp)]
+    if let Some(engine) = evaluator.goose() {
+        engine.take_encode_peak();
+        return true;
+    }
     let reset = |function| -> Result<(), crate::evaluator::EvalError> {
         let value = evaluator.call(function, &[])?;
         let _ = evaluator.release(value);
@@ -609,6 +614,10 @@ fn take_encode_peak(
     cached: &std::cell::Cell<Option<crate::evaluator::ValueId>>,
 ) -> Option<usize> {
     use crate::compiler_data::{Datum, DatumKind};
+    #[cfg(light_bbp)]
+    if let Some(engine) = evaluator.goose() {
+        return Some(engine.take_encode_peak());
+    }
     let read = |function| -> Result<Option<usize>, crate::evaluator::EvalError> {
         let value = evaluator.call(function, &[])?;
         let source = crate::compiler_data::Source::new("<encode peak>", "");
@@ -805,6 +814,14 @@ impl MacroEnvironment {
 /// refuses.
 #[derive(Clone, Default)]
 pub(crate) struct MacroTables {
+    #[cfg(light_bbp)]
+    pub(crate) default_bbp_worker: bool,
+    #[cfg(light_bbp)]
+    pub(crate) bbp_drain_assist: bool,
+    #[cfg(all(test, light_bbp))]
+    pub(crate) bbp_reference: bool,
+    #[cfg(all(test, light_bbp))]
+    bbp_conversion_limit: Option<usize>,
     data_readers: std::sync::Arc<DataReaderSources>,
     imports: crate::layered::Layered<String, Vec<MacroImport>>,
     renames: crate::layered::Layered<String, Vec<(String, String, String)>>,
@@ -881,13 +898,17 @@ pub(crate) struct SavedNamespaceVars {
 /// thread.
 #[derive(Default)]
 pub(crate) struct EngineBinding {
+    #[cfg(all(test, light_bbp))]
+    bbp_fixture: Option<std::sync::Arc<crate::goose_evaluator::GooseSession>>,
     /// The data-reader engine and the reader functions evaluated in it.
     data_readers: std::rc::Rc<std::cell::RefCell<DataReaderEngine>>,
     pub(crate) interactive_control: Option<crate::evaluator::ExecutionControl>,
     pub(crate) bootstrap: Option<crate::compiler_bootstrap::Bootstrap>,
-    /// Shared by frames with the same macro inventory; replaced on declaration.
+    /// Deferred units visit earlier declaration frontiers in arbitrary
+    /// order. Share a bounded LRU of immutable inventories across frames so
+    /// a returning worker can reuse the bridge's corresponding snapshot.
     pub(crate) macro_environment:
-        std::rc::Rc<std::cell::RefCell<Option<(u64, crate::compiler_data::Datum)>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<(u64, crate::compiler_data::Datum)>>>,
     namespace_environment: std::rc::Rc<std::cell::RefCell<Option<NamespaceEnvironment>>>,
     // Shared by analysis frames, but bounded to one complete lexical view.
     local_environment: std::rc::Rc<std::cell::RefCell<Option<LocalEnvironment>>>,
@@ -989,6 +1010,8 @@ impl EngineBinding {
     /// reaches weakly.
     pub(crate) fn frame(&self) -> Self {
         Self {
+            #[cfg(all(test, light_bbp))]
+            bbp_fixture: self.bbp_fixture.clone(),
             data_readers: self.data_readers.clone(),
             interactive_control: self.interactive_control.clone(),
             bootstrap: self.bootstrap.clone(),
@@ -1424,6 +1447,20 @@ impl MacroHost {
             None => Ok(0),
         }
     }
+    #[cfg(all(test, light_bbp))]
+    pub(crate) fn use_goose_source_macros(
+        &mut self,
+        session: std::sync::Arc<crate::goose_evaluator::GooseSession>,
+    ) -> Result<(), crate::evaluator::EvalError> {
+        session.claim_compilation()?;
+        self.engine.bbp_fixture = Some(session);
+        self.tables.bbp_reference = false;
+        Ok(())
+    }
+    #[cfg(all(test, light_bbp))]
+    pub(crate) fn set_conversion_limit_for_test(&mut self, nodes: usize) {
+        self.tables.bbp_conversion_limit = Some(nodes);
+    }
     pub(crate) fn new_compiler_evaluator(
         &self,
     ) -> Result<
@@ -1451,59 +1488,71 @@ impl MacroHost {
                     Some(control) => control.clone(),
                     None => crate::evaluator::ExecutionControl::new(&self.evaluator_options)?,
                 };
-                crate::host_evaluator::HostEvaluator::interactive_with_control(
-                    host.clone(),
-                    control,
-                )?
+                crate::host_evaluator::HostEvaluator::interactive_with_host(host.clone(), control)?
             } else {
-                crate::host_evaluator::HostEvaluator::new(host.clone(), &self.evaluator_options)?
+                crate::host_evaluator::HostEvaluator::with_host(
+                    host.clone(),
+                    &self.evaluator_options,
+                )?
             };
             self.prepare_compiler_evaluator(&evaluator)?;
             return Ok(std::rc::Rc::new(evaluator));
         }
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         {
-            use crate::{evaluator::ExecutionControl, v8_evaluator::V8Evaluator};
-
+            use crate::evaluator::{Evaluator, ExecutionControl};
             let options = self.evaluator_options.clone();
+            let interactive = self.tables.interactive;
+            let resources = if interactive {
+                None
+            } else {
+                self.build_resources()?
+            };
+            #[cfg(light_bbp)]
+            if !data_reader && !interactive {
+                let session = self.session_handle();
+                let catalog = session
+                    .as_ref()
+                    .map(|s| s.shared())
+                    .or(self.engine.catalog.as_ref());
+                if let Some(catalog) = catalog.filter(|c| c.form_graphs()) {
+                    return Ok(std::rc::Rc::new(
+                        catalog.goose_evaluator(&options, self.engine.catalog.is_some())?,
+                    ));
+                }
+            }
             let evaluator = if data_reader {
-                let interactive = self.tables.interactive;
-                let resources = if interactive {
-                    None
-                } else {
-                    self.v8_build_resources()?
-                };
                 let parent = if interactive {
                     self.engine.interactive_control.as_ref()
                 } else {
-                    resources.as_ref().map(|resources| {
+                    resources.as_ref().map(|r| {
                         if self.engine.catalog.is_some() {
-                            &resources.workers
+                            &r.workers
                         } else {
-                            &resources.control
+                            &r.control
                         }
                     })
                 };
-                V8Evaluator::new_data_reader(options, parent, interactive)?
-            } else if self.tables.interactive {
+                Evaluator::new_data_reader(options, parent, interactive)?
+            } else if interactive {
                 let control = match &self.engine.interactive_control {
                     Some(control) => control.clone(),
                     None => ExecutionControl::new(&options)?,
                 };
-                V8Evaluator::interactive_with_control(options, control)?
-            } else if let Some(resources) = self.v8_build_resources()? {
-                V8Evaluator::new_for_build(options, &resources, true)?
+                Evaluator::interactive_with_control(options, control)?
+            } else if let Some(resources) = resources {
+                Evaluator::new_for_build(options, &resources, true)?
             } else {
-                V8Evaluator::new(options)?
+                Evaluator::new(options)?
             };
             self.prepare_compiler_evaluator(&evaluator)?;
             Ok(std::rc::Rc::new(evaluator))
         }
-        #[cfg(not(light_v8))]
+        #[cfg(not(any(light_v8, light_bbp)))]
         {
             if data_reader {
                 return Err(crate::evaluator::EvalError(
-                    "compiler data readers require a V8 build of light-cljs".into(),
+                    "compiler data readers require a native JavaScript engine".into(),
                 ));
             }
             Ok(std::rc::Rc::new(self.new_evaluator()?))
@@ -1516,6 +1565,10 @@ impl MacroHost {
         &self,
         evaluator: &dyn crate::evaluator::MacroEvaluator,
     ) -> Result<(), crate::evaluator::EvalError> {
+        #[cfg(light_bbp)]
+        if evaluator.goose().is_some() {
+            return Ok(());
+        }
         if self.tables.assertions_disabled {
             let done =
                 evaluator.evaluate_unit("rt => { rt.core.assertions = false; return null; }")?;
@@ -1527,7 +1580,7 @@ impl MacroHost {
         }
         Ok(())
     }
-    /// Allocate a fresh V8 isolate. Its dynamic
+    /// Allocate a fresh JavaScript realm. Its dynamic
     /// `*assert*` follows [`Self::set_assertions`], so the macros, functions and
     /// data readers it runs read the setting, as upstream's `:elide-asserts`
     /// binds `clojure.core/*assert*` while compiling.
@@ -1563,6 +1616,7 @@ impl MacroHost {
             function,
             call,
             environment,
+            None,
             origin,
         )
     }
@@ -1576,6 +1630,7 @@ impl MacroHost {
         function: crate::evaluator::ValueId,
         call: &Form,
         environment: &crate::compiler_data::Datum,
+        whole: &crate::compiler_data::Datum,
         origin: crate::compiler_data::ExpansionOrigin,
     ) -> Result<Form, String> {
         self.expand_javascript_arguments::<true, true>(
@@ -1583,6 +1638,7 @@ impl MacroHost {
             function,
             call,
             environment,
+            Some(whole),
             origin,
         )
     }
@@ -1592,6 +1648,7 @@ impl MacroHost {
         function: crate::evaluator::ValueId,
         call: &Form,
         environment: &crate::compiler_data::Datum,
+        whole: Option<&crate::compiler_data::Datum>,
         origin: crate::compiler_data::ExpansionOrigin,
     ) -> Result<Form, String> {
         let exempt = self.budget_exempt();
@@ -1638,27 +1695,22 @@ impl MacroHost {
             // Its `gensym` names belong to the unit that expands it.
             crate::generated_names::sync_gensym_scope(evaluator)?;
             let mut args = Vec::new();
-            let mut result = None;
-            let expanded = (|| {
+            let imported = (|| -> Result<(), crate::evaluator::EvalError> {
                 args.push(evaluator.import_macro_form(call, limits)?);
-                args.push(evaluator.import_environment(environment, limits)?);
+                args.push(match whole {
+                    Some(full) => evaluator.import_environment_view(environment, full, limits)?,
+                    None => evaluator.import_environment(environment, limits)?,
+                });
                 if ARGUMENTS {
                     args.extend(evaluator.macro_arguments(args[0], call, limits)?);
                 }
-                let value = evaluator.call(function, &args)?;
-                result = Some(value);
-                evaluator.export_form(value, call, origin.clone(), limits)
+                Ok(())
             })();
-            // Root release is best effort after terminal engine failure.
-            // Ordinary exceptions must not leave successfully imported args
-            // rooted for the remainder of an interactive compilation.
-            if let Some(value) = result {
-                let _ = evaluator.release(value);
+            if let Err(error) = imported {
+                evaluator.release_expansion(None, &args);
+                return Err(error);
             }
-            for id in args {
-                let _ = evaluator.release(id);
-            }
-            expanded
+            evaluator.invoke_macro(function, &args, call, origin.clone(), limits)
         };
         let expanded = {
             EXPANDING.set(EXPANDING.get() + 1);
@@ -1680,6 +1732,8 @@ impl MacroHost {
             }
         }
         let expanded = expanded.map_err(|e| expansion_failure(&origin, e))?;
+        #[cfg(all(test, light_bbp))]
+        crate::compiler_bootstrap::goose_capture::record(call, &expanded, &origin);
         let nodes = expanded.nodes().len();
         record_script_expansion(nodes, exempt, || origin.call.bytes());
         self.engine.charge_nodes(exempt, nodes);
@@ -1689,9 +1743,23 @@ impl MacroHost {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Run compiler macros in `host`'s engine instead of the built-in V8
-    /// engine (used by the browser playground and light-cljs-scripter;
-    /// docs/browser-macros.md). Compiler data readers still require a V8 build.
+    /// Only the CLI knows whether the user omitted the aggregate limit.
+    #[cfg(light_bbp)]
+    #[doc(hidden)]
+    pub fn enable_default_bbp_worker(&mut self) {
+        self.tables.default_bbp_worker = true;
+    }
+    /// Allow the CLI coordinator to help its worker at eligible drains,
+    /// independently of whether the CLI supplied an explicit memory limit.
+    #[cfg(light_bbp)]
+    #[doc(hidden)]
+    pub fn enable_bbp_drain_assist(&mut self) {
+        self.tables.bbp_drain_assist = true;
+    }
+
+    /// Run compiler macros in `host`'s engine instead of the built-in
+    /// JavaScript engine (used by the browser playground and light-cljs-scripter;
+    /// docs/browser-macros.md). Compiler data readers require a native engine.
     pub fn set_script_host(&mut self, host: std::rc::Rc<dyn crate::host_evaluator::ScriptHost>) {
         self.engine.script_host = Some(host);
     }
@@ -1779,8 +1847,8 @@ impl MacroHost {
     > {
         self.new_compile_time_evaluator(true)
     }
-    #[cfg(light_v8)]
-    fn v8_build_resources(
+    #[cfg(light_native)]
+    fn build_resources(
         &self,
     ) -> Result<Option<crate::evaluator::BuildResources>, crate::evaluator::EvalError> {
         if let Some(catalog) = &self.engine.catalog {
@@ -1793,7 +1861,8 @@ impl MacroHost {
         if let Some(resources) = catalog.resources() {
             return Ok(Some(resources.clone()));
         }
-        let isolates = session.v8_isolate_count();
+        let isolates = session.engine_isolate_count();
+        #[cfg(light_v8)]
         if isolates > 1 {
             // The coordinator can start before a cache miss starts the pool.
             // Prepare the bootstrap before the shared deadline starts.
@@ -1803,7 +1872,7 @@ impl MacroHost {
             .initialize_resources(
                 &self.evaluator_options,
                 isolates,
-                session.reserves_v8_worker_shares(),
+                session.reserves_worker_shares(),
             )
             .cloned()
             .map(Some)
@@ -2600,6 +2669,10 @@ impl MacroHost {
     }
     /// The per-conversion node bound ([`CONVERSION_NODE_LIMIT`]).
     pub(crate) fn conversion_node_limit(&self) -> usize {
+        #[cfg(all(test, light_bbp))]
+        if let Some(nodes) = self.tables.bbp_conversion_limit {
+            return nodes;
+        }
         CONVERSION_NODE_LIMIT
     }
     /// Note that the namespace generated room for `extra`
@@ -2718,6 +2791,19 @@ impl MacroHost {
     ) -> Option<std::rc::Rc<crate::compilation_session::CompilationSession>> {
         self.engine.session_handle()
     }
+    #[cfg(light_bbp)]
+    pub(crate) fn use_form_graphs(&self, eligible: impl FnOnce() -> bool) -> bool {
+        #[cfg(test)]
+        {
+            if self.tables.bbp_reference {
+                return false;
+            }
+            if self.engine.bbp_fixture.is_some() {
+                return true;
+            }
+        }
+        eligible()
+    }
     pub(crate) fn has_source_value(&self, namespace: &str, name: &str) -> bool {
         self.tables.source_bindings.get_parts(namespace, name) == Some(&SourceBindingKind::Value)
     }
@@ -2742,6 +2828,16 @@ impl MacroHost {
             self.engine.work_cache = Default::default();
             self.tables.source_bindings.clear();
             self.engine.session = Some(crate::compilation_session::CompilationSession::new());
+            #[cfg(all(test, light_bbp))]
+            if let Some(fixture) = &self.engine.bbp_fixture {
+                fixture.begin_compilation();
+                self.engine
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .shared()
+                    .attach_bbp_fixture(fixture.clone());
+            }
             self.engine.session_ref = std::rc::Weak::new();
         }
         self.engine.expansions = Default::default();
@@ -3721,8 +3817,13 @@ impl MacroHost {
             // A worker's binding serves units of many snapshots, so the
             // cache names the macro inventory it was made from.
             let version = self.tables.macro_version;
-            if let Some((_, data)) = cache.as_ref().filter(|(v, _)| *v == version) {
-                data.clone()
+            const INVENTORIES: usize = 16;
+            if let Some(index) = cache.iter().rposition(|(v, _)| *v == version) {
+                if index + 1 != cache.len() {
+                    let prior = cache.remove(index);
+                    cache.push(prior);
+                }
+                cache.last().unwrap().1.clone()
             } else {
                 let data = c.map(&{
                     let mut declarations = self.tables.javascript_macros.iter().collect::<Vec<_>>();
@@ -3738,7 +3839,10 @@ impl MacroHost {
                         })
                         .collect::<Vec<_>>()
                 })?;
-                *cache = Some((version, data.clone()));
+                if cache.len() == INVENTORIES {
+                    cache.remove(0);
+                }
+                cache.push((version, data.clone()));
                 data
             }
         };
@@ -4498,10 +4602,10 @@ mod compiler_default_reader_tests {
     use super::*;
     use crate::compiler_data::{DatumKind, Source};
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     const SIZE_READER: &str = "(fn [mib] (.-byteLength (js/ArrayBuffer. (* mib 1024 1024))))";
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_grown_coordinator_keeps_all_planned_worker_engines() {
         use crate::{compilation_session::PoolEngines, scheduler::Slots};
@@ -4510,7 +4614,7 @@ mod compiler_default_reader_tests {
         host.evaluator_options.memory_limit = 256 << 20;
         host.begin_compilation();
         let session = host.session_handle().unwrap();
-        session.plan_v8_pool(3);
+        session.plan_engine_pool(3);
 
         let coordinator = host.new_compiler_evaluator().unwrap();
         assert!(session.pool_policy().is_none());
@@ -4538,7 +4642,7 @@ mod compiler_default_reader_tests {
         session.finish_pool();
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_fully_cached_build_can_expand_a_large_restored_macro_on_its_coordinator() {
         use crate::{
@@ -4614,15 +4718,15 @@ mod compiler_default_reader_tests {
         assert!(coordinator.evaluator.headroom_held() >= 36 << 20);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn coordinator_data_reader_allocates_40_mib_with_and_without_worker_engines() {
         use crate::{
             compile_stats::CompileStats,
             compiler::{EntryRecorders, analyze_namespace_entry_recorded_with_provider},
+            evaluator::Evaluator,
             scheduler::Slots,
             source_provider::{LoadRequest, SourceInput},
-            v8_evaluator::V8Evaluator,
         };
 
         let sources = |_: &LoadRequest| {
@@ -4655,13 +4759,13 @@ mod compiler_default_reader_tests {
             )
             .unwrap_or_else(|error| panic!("{jobs} jobs at {limit:?}: {error}"));
             assert_eq!(stats.deferred_units.pool_engine_workers, workers);
-            let evaluator = V8Evaluator::new(Default::default()).unwrap();
+            let evaluator = Evaluator::new(Default::default()).unwrap();
             let result = evaluator.evaluate(&program).unwrap();
             assert_eq!(evaluator.number(result).unwrap(), (40 << 20) as f64);
         }
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn reader_memory_limit_errors_name_the_tag_in_serial_and_parallel_builds() {
         for (jobs, limit, cap, size) in [
@@ -4674,7 +4778,7 @@ mod compiler_default_reader_tests {
             host.register_compiler_data_reader(Name::new(None, "size"), SIZE_READER)
                 .unwrap();
             host.begin_compilation();
-            host.session_handle().unwrap().plan_v8_pool(jobs);
+            host.session_handle().unwrap().plan_engine_pool(jobs);
             let literal = format!("#size {size}");
             let error = host
                 .read_compiler_form(&Source::new("reader.cljs", literal.as_str()))
@@ -4702,7 +4806,7 @@ mod compiler_default_reader_tests {
                     .unwrap();
             }
             host.begin_compilation();
-            host.session_handle().unwrap().plan_v8_pool(3);
+            host.session_handle().unwrap().plan_engine_pool(3);
             let macro_heap = host.new_compiler_evaluator().unwrap();
             host.read_compiler_form(&Source::new(
                 "reader.cljs",
@@ -4726,7 +4830,7 @@ mod compiler_default_reader_tests {
         assert_eq!(start(true), without_reader);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn engine_worker_data_reader_allocates_40_mib_without_shared_headroom() {
         use crate::{compilation_session::PoolEngines, scheduler::Slots};
@@ -4738,7 +4842,7 @@ mod compiler_default_reader_tests {
         host.begin_compilation();
         crate::compiler_bootstrap::prepare(&host).unwrap();
         let session = host.session_handle().unwrap();
-        session.plan_v8_pool(3);
+        session.plan_engine_pool(3);
         let environment = host.environment();
         session
             .start_pool(
@@ -4793,7 +4897,7 @@ mod compiler_default_reader_tests {
         )
         .unwrap();
         host.begin_compilation();
-        host.session_handle().unwrap().plan_v8_pool(3);
+        host.session_handle().unwrap().plan_engine_pool(3);
         let macro_heap = host.new_compiler_evaluator().unwrap();
         host.engine.bootstrap = Some(crate::compiler_bootstrap::bind(macro_heap.clone()).unwrap());
         let initial_limit = macro_heap.v8_heap_limit();
@@ -4821,7 +4925,7 @@ mod compiler_default_reader_tests {
         macro_heap.release(buffer).unwrap();
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn starting_the_pool_after_the_coordinator_engine_preserves_worker_resources() {
         use crate::{compilation_session::PoolEngines, scheduler::Slots};
@@ -4832,7 +4936,7 @@ mod compiler_default_reader_tests {
             .unwrap();
         host.begin_compilation();
         let session = host.session_handle().unwrap();
-        session.plan_v8_pool(3);
+        session.plan_engine_pool(3);
         let coordinator = host.new_compiler_evaluator().unwrap();
         session
             .start_pool(
@@ -4848,7 +4952,7 @@ mod compiler_default_reader_tests {
         assert_eq!(resources.memory.base(), 64 << 20);
         assert_eq!(resources.memory.headroom(), 0);
 
-        let worker_macro = crate::v8_evaluator::V8Evaluator::new_for_build(
+        let worker_macro = crate::evaluator::Evaluator::new_for_build(
             host.evaluator_options.clone(),
             resources,
             false,
@@ -4868,7 +4972,7 @@ mod compiler_default_reader_tests {
         session.finish_pool();
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_reader_loop_obeys_the_build_or_interactive_deadline() {
         use crate::evaluator::{EvaluatorOptions, ExecutionControl};
@@ -4906,7 +5010,7 @@ mod compiler_default_reader_tests {
         }
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_reader_exception_leaves_the_compilation_control_usable() {
         let mut host = MacroHost::new();
@@ -4933,7 +5037,7 @@ mod compiler_default_reader_tests {
         ));
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn compiler_reader_has_its_own_memory_allowance_and_namespace_registry() {
         let mut host = MacroHost::new();

@@ -1,7 +1,7 @@
 //! Compiler-owned clojure.string contracts in the embedded engine, Node, and macro execution.
 use crate::temp_dir::TempDir;
 use light_cljs::compile_namespace;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use std::{
     fs,
@@ -24,7 +24,7 @@ impl Sources {
 }
 fn check(name: &str, javascript: &str) {
     let expression = format!("JSON.stringify({javascript})");
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let value = evaluator.evaluate_js(&expression).unwrap();

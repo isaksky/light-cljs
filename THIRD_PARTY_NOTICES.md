@@ -104,7 +104,19 @@ committed beyond the adapted files listed above.
 - License: MIT. These are normal Cargo dependencies for the native CLI;
   the library and WebAssembly targets keep their allocator selection.
 
-## rusty_v8 and V8
+## BBP runtime and data tables
+
+Parts of the Rust BBP runtime in `crates/bbp-vm` were ported from
+[Goose](https://github.com/aardappel/goose/tree/5c0acb398f50f6c10e6665bc02cfdd543540c493)
+under the [Apache License 2.0](crates/bbp-tables/licenses/GOOSE-LICENSE).
+
+The Unicode 17.0.0 tables in [BBP](crates/bbp-tables/src/unicode_data.rs)
+derive from [QuickJS](https://github.com/bellard/quickjs/tree/7d1c13c5d8f8c6b32893786ed35cdcebd88194d2)
+and the Unicode Character Database. See the [QuickJS license](crates/bbp-tables/licenses/QUICKJS-LICENSE),
+[Unicode license](crates/bbp-tables/licenses/UNICODE-LICENSE) and
+[source hashes](crates/bbp-tables/licenses/string_provenance.txt).
+
+## rusty_v8 and V8 (optional)
 
 - Rust bindings: <https://github.com/denoland/rusty_v8>, the published `v8`
   crate 152.2.0, an unmodified Cargo dependency with its prebuilt engine.

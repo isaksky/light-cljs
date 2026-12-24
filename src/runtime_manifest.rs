@@ -151,7 +151,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 pub use crate::js_syntax::ECMASCRIPT_GLOBALS;
-use crate::js_syntax::{Kind, Token, analyze, lex, lex_section};
+use crate::js_syntax::{Facts, Kind, Token, analyze, lex, lex_section};
 
 /// `src/js_runtime.js` as written, including unit headers.
 pub const ANNOTATED_RUNTIME: &str = include_str!("js_runtime.js");
@@ -205,7 +205,7 @@ pub struct Effect<'a> {
     pub values: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit<'a> {
     pub name: &'a str,
     /// The header lines, including their final newline.
@@ -250,7 +250,7 @@ pub struct Unit<'a> {
 }
 
 /// The `//@exports` section: the closure's return statement and its end.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exports<'a> {
     pub header_range: Range<usize>,
     pub body_range: Range<usize>,
@@ -296,7 +296,7 @@ pub enum CoreReference<'a> {
     Cell(&'a str),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeManifest<'a> {
     source: &'a str,
     /// Everything before the first header.
@@ -379,8 +379,30 @@ pub fn is_header_line(line: &str) -> bool {
     line.trim_start().starts_with("//@")
 }
 
+// Only build.rs produces these rows. External manifest source is always
+// parsed normally, even if it happens to be identical to the runtime.
+fn compiled_facts(row: &'static str, body: Range<usize>) -> Facts<'static> {
+    let mut columns = row.split('\t');
+    let mut read_number = || columns.next().unwrap().parse::<usize>().unwrap();
+    assert_eq!(read_number()..read_number(), body);
+    let has_effect_statements = read_number() != 0;
+    let mut names = || columns.next().unwrap().split_ascii_whitespace().collect();
+    let facts = Facts {
+        declares: names(),
+        references: names(),
+        load_time_calls: names(),
+        load_time_runs: names(),
+        assigns: names(),
+        call_time_assigns: names(),
+        load_time_appends: names(),
+        has_effect_statements,
+    };
+    assert!(columns.next().is_none());
+    facts
+}
+
 impl RuntimeManifest<'static> {
-    /// The manifest of the embedded runtime, parsed once.
+    /// The embedded runtime manifest with build-time scope analysis.
     ///
     /// # Panics
     /// When the embedded runtime does not parse; the `runtime_manifest` test
@@ -388,7 +410,14 @@ impl RuntimeManifest<'static> {
     pub fn embedded() -> &'static RuntimeManifest<'static> {
         static MANIFEST: OnceLock<RuntimeManifest<'static>> = OnceLock::new();
         MANIFEST.get_or_init(|| {
-            RuntimeManifest::parse(ANNOTATED_RUNTIME).unwrap_or_else(|errors| {
+            let mut rows = include_str!(concat!(env!("OUT_DIR"), "/runtime-facts.tsv")).lines();
+            let manifest = RuntimeManifest::parse_with(ANNOTATED_RUNTIME, &mut |body| {
+                Ok(compiled_facts(
+                    rows.next().expect("missing runtime unit"),
+                    body,
+                ))
+            })
+            .unwrap_or_else(|errors| {
                 panic!(
                     "invalid runtime manifest:\n{}",
                     errors
@@ -397,7 +426,9 @@ impl RuntimeManifest<'static> {
                         .collect::<Vec<_>>()
                         .join("\n")
                 )
-            })
+            });
+            assert!(rows.next().is_none());
+            manifest
         })
     }
 }
@@ -409,6 +440,16 @@ impl<'a> RuntimeManifest<'a> {
     /// prologue or export section of another shape. Dependency declarations
     /// are checked separately by [`RuntimeManifest::validate`].
     pub fn parse(source: &'a str) -> Result<Self, Vec<ManifestError>> {
+        Self::parse_with(source, &mut |range| match lex(source, range) {
+            Ok(tokens) => analyze(source, &tokens),
+            Err(error) => Err((error.offset, error.message.to_string())),
+        })
+    }
+
+    fn parse_with(
+        source: &'a str,
+        analyze_body: &mut dyn FnMut(Range<usize>) -> Result<Facts<'a>, (usize, String)>,
+    ) -> Result<Self, Vec<ManifestError>> {
         let mut errors = Vec::new();
         let sections = split_sections(source, &mut errors);
         if !errors.is_empty() {
@@ -464,35 +505,29 @@ impl<'a> RuntimeManifest<'a> {
                     mutator,
                     effect,
                     requires,
-                } => {
-                    let facts = match lex(source, section.body.clone()) {
-                        Ok(tokens) => analyze(source, &tokens),
-                        Err(error) => Err((error.offset, error.message.to_string())),
-                    };
-                    match facts {
-                        Ok(facts) => units.push(Unit {
-                            name,
-                            header_range: section.header_range,
-                            body_range: section.body,
-                            requires,
-                            compile_time,
-                            mutator,
-                            effect,
-                            declares: facts.declares,
-                            references: facts.references,
-                            load_time_calls: facts.load_time_calls,
-                            load_time_runs: facts.load_time_runs,
-                            assigns: facts.assigns,
-                            call_time_assigns: facts.call_time_assigns,
-                            load_time_appends: facts.load_time_appends,
-                            has_effect_statements: facts.has_effect_statements,
-                        }),
-                        Err((offset, message)) => errors.push(ManifestError {
-                            line: line_of(offset),
-                            message: format!("unit `{name}`: {message}"),
-                        }),
-                    }
-                }
+                } => match analyze_body(section.body.clone()) {
+                    Ok(facts) => units.push(Unit {
+                        name,
+                        header_range: section.header_range,
+                        body_range: section.body,
+                        requires,
+                        compile_time,
+                        mutator,
+                        effect,
+                        declares: facts.declares,
+                        references: facts.references,
+                        load_time_calls: facts.load_time_calls,
+                        load_time_runs: facts.load_time_runs,
+                        assigns: facts.assigns,
+                        call_time_assigns: facts.call_time_assigns,
+                        load_time_appends: facts.load_time_appends,
+                        has_effect_statements: facts.has_effect_statements,
+                    }),
+                    Err((offset, message)) => errors.push(ManifestError {
+                        line: line_of(offset),
+                        message: format!("unit `{name}`: {message}"),
+                    }),
+                },
             }
         }
 
@@ -2219,6 +2254,12 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = "// Original bounded runtime\n(() => {\n  \"use strict\";\n\n  //@unit a requires: b\n  const a = () => b;\n  //@unit b\n  function b() { return 1; }\n  //@unit b.extra effect: b requires: b\n  b.extra = true;\n\n  //@unit c effect requires:\n  //@   a\n  const c = {};\n  c.a = a;\n  //@exports\n  return Object.freeze({a, c});\n})()\n";
+
+    #[test]
+    fn compiled_manifest_matches_source_analysis() {
+        let fresh = RuntimeManifest::parse(ANNOTATED_RUNTIME).unwrap();
+        assert_eq!(RuntimeManifest::embedded(), &fresh);
+    }
 
     #[test]
     fn manifests_round_trip_validate_and_reach_effects_through_targets() {

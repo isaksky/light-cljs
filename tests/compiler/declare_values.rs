@@ -1,6 +1,6 @@
 //! Canonical declaration values, with complete typed packets in both engines/phases.
 use light_cljs::MacroHost;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
 use std::{
     io::Write,
@@ -40,7 +40,7 @@ fn host() -> MacroHost {
 #[test]
 fn complete_declaration_sources_execute_in_fresh_and_reused_hosts_and_both_phases() {
     let mut reused = host();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
     let adapter = include_str!("../support/sci_execution_observation.js");
     let mut node_batch = String::new();
@@ -86,13 +86,13 @@ fn complete_declaration_sources_execute_in_fresh_and_reused_hosts_and_both_phase
                         let emitted = light_cljs::compile_with_macros(&computation, host).unwrap();
                         format!("eval({emitted:?})")
                     };
-                    #[cfg(light_v8)]
+                    #[cfg(light_native)]
                     let actual = evaluator
                         .string(evaluator.evaluate_js(&script).unwrap())
                         .unwrap();
-                    #[cfg(light_v8)]
+                    #[cfg(light_native)]
                     assert_eq!(actual, expected, "{id} {phase} {session} {_cycle}");
-                    #[cfg(light_v8)]
+                    #[cfg(light_native)]
                     {
                         let fresh_engine = Evaluator::new(EvaluatorOptions::default()).unwrap();
                         assert_eq!(
@@ -105,7 +105,7 @@ fn complete_declaration_sources_execute_in_fresh_and_reused_hosts_and_both_phase
                     assert_eq!(node(&script), expected, "Node {id} {phase} {session}");
                     node_batch.push_str(&format!("console.log({script});\n"));
                     expected_batch.push(expected.to_owned());
-                    #[cfg(light_v8)]
+                    #[cfg(light_native)]
                     println!("declare-value-packet\t{_cycle}\t{phase}\t{session}\t{id}\t{actual}");
                 }
             }
@@ -165,7 +165,7 @@ fn declaration_demand_failures_ownership_and_generations_recover() {
             node(&format!("eval({js:?})")),
             "[[[true [:pending]] 43 [:pending]] 43 [:pending :unrelated]]"
         );
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         {
             let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
             assert_eq!(
@@ -182,7 +182,7 @@ fn declaration_demand_failures_ownership_and_generations_recover() {
         light_cljs::compile("(pr-str (let [d (declare single)] [(undefined? d) (nil? d)]))")
             .unwrap();
     assert_eq!(node(&format!("eval({direct:?})")), "[true true]");
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let direct_engine = Evaluator::new(EvaluatorOptions::default()).unwrap();
         assert_eq!(

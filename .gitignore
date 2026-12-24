@@ -17,3 +17,7 @@
 /examples/react/out/
 /.clj-kondo/.cache
 /.lsp/.cache
+
+# Build directories left by the bbp Goose scripts (smoke.bb, compiler.bb)
+crates/big-boy-pants-js/scripts/.goose-smoke-*/
+crates/big-boy-pants-js/scripts/.goose-compiler-*/

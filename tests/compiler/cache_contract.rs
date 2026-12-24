@@ -1910,7 +1910,7 @@ fn check_lowered_limits(input: Input<'_>, printed: &str) -> Captured {
 }
 
 // Takes its execution control from the embedded evaluator.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// Cancelling the compilation while a namespace installs stops it there:
 /// nothing after it is installed, or analyzed in its place, and the
 /// cancelled compilation captures no further artifact. The cancellation

@@ -5,7 +5,7 @@ light-cljs compiles Clojure to JavaScript. It reads `.lcljs`, `.cljs`, and
 for persistent collections. The same compiler powers a project build tool
 (`light-cljs.edn` with `compile`,
 `watch`, `release`, and `cljs-repl`), a script runner, a `cljs.test` runner
-(`light-cljs test`), and a REPL backed by an embedded V8 isolate.
+(`light-cljs test`), and a REPL. The native build runs JavaScript with big-boy-pants-js.
 No Node, JVM, or installed `cljs.core` is required to run code.
 
 Try the [browser playground](https://isaksky.github.io/light-cljs/playground/)
@@ -31,23 +31,29 @@ See [Known boundaries](#known-boundaries).
 
 ### Build
 
-Install [Cargo](https://rustup.rs/) (1.91 or later),
-[babashka](https://babashka.org/) (`bb`), Git, and a C/C++ toolchain.
-The first build downloads the pinned prebuilt V8 engine (x86_64 and
-arm64 on macOS, Linux, and Windows). Node.js is only needed to run emitted JS
-outside the embedded evaluator and for parts of the test suite.
+Native light-cljs embeds big-boy-pants-js (BBP), a `#![no_std]` Rust JavaScript
+engine (`crates/bbp-*`). You only need Rust 1.91+. From the repository root, run
 
 ```sh
-cargo build --release
-# Optional: install `light-cljs` onto PATH
-cargo install --path .
+cargo build --locked --release
+./target/release/light-cljs --engine bbp -e '(reduce + (map inc (range 80)))'
+# 3240
 ```
 
-*(WebAssembly and `--no-default-features` builds embed no JS engine; macros can
-still run through a `host_evaluator::ScriptHost`, as the browser playground does.
-Interactive sessions and custom compiler data readers require V8.)*
+Cargo compiles BBP and embeds the engine directly in `light-cljs`. You can copy
+the resulting binary or install it with `cargo install --locked --path .`.
+Node.js is used by parts of the test suite.
 
-### Run scripts or a REPL (embedded V8)
+For a separate V8 binary, run
+`cargo build --locked --release --no-default-features --features v8-macros --target-dir target/v8`.
+That build downloads the prebuilt V8 library. The build selects one engine.
+`--engine` checks your selection and never switches engines on an error.
+
+WebAssembly and native `--no-default-features` builds without an engine can
+run macros through the embedder's `ScriptHost`. The browser playground uses
+its browser's JavaScript engine.
+
+### Run scripts or a REPL
 
 ```sh
 light-cljs -e '(/ 1 2)'
@@ -63,7 +69,7 @@ light-cljs --source-paths src -m app.main 42 3
 light-cljs repl
 ```
 
-### Run `cljs.test` suites (embedded V8)
+### Run `cljs.test` suites
 
 ```sh
 light-cljs test --source-paths src --source-paths test   # every namespace ending in -test
@@ -72,8 +78,8 @@ light-cljs test app.math-test                            # one namespace; :sourc
 
 `light-cljs test` discovers the test namespaces, compiles a runner with the
 persistent compiler cache, runs synchronous and promise-based (`^:async`) tests
-in the embedded V8 isolate, and exits nonzero on any failure or error. The
-isolate has no timers, DOM, or Node APIs, so tests that need them belong in a
+in the bundled engine, and exits nonzero on any failure or error. The
+engine has no timers, DOM, or Node APIs, so tests that need them belong in a
 Node or browser test build: a `light-cljs.edn` build with `:target :node-test`
 or `:target :browser-test` generates the runner, runs it in Node (`:autorun`) or
 in the dev page, and reruns it on every change in `light-cljs watch`
@@ -167,7 +173,8 @@ and `--print-config`).
 
 ## Performance vs. shadow-cljs
 
-Measured against **shadow-cljs 3.5.3** (November 24, 2026). Every ratio is
+These November 24, 2026 measurements used the V8 build of light-cljs and
+**shadow-cljs 3.5.3**. Every ratio is
 `light-cljs / shadow-cljs`, so **below `1.00` means light-cljs is faster or
 smaller**. Both compilers build the same source in release mode (`:advanced`)
 unless marked dev. Runs alternated on a busy machine, and the large synthetic
@@ -228,12 +235,12 @@ flowchart LR
     end
 
     subgraph Macros["Macro Expansion"]
-        Native["Native Core Macros"]
-        V8Macro["User Macros (V8 / Browser JS)"]
+        Native["Native Core Macros (Rust)"]
+        MacroHost["User Macros (BBP / Browser JS)"]
     end
 
     Analyze <--> Native
-    Analyze <--> V8Macro
+    Analyze <--> MacroHost
 
     subgraph Backend["Backend"]
         Prep["Optimizer & Prep"] --> Emit["JS Emitter"]
@@ -243,17 +250,17 @@ flowchart LR
     Analyze --> Prep
 
     Emit --> JS["JavaScript Output"]
-    Emit --> Run["Embedded V8 (-e / -m / FILE / repl)"]
+    Emit --> Run["BBP (-e / -m / FILE / repl)"]
 ```
 
 | Stage | What it does | Entry points |
 | --- | --- | --- |
 | **Tokenizer & Parser** | Zero-copy byte-span tokenization into a flat syntax arena ([lexer](docs/lexer.md), [parser](docs/parser.md)). | `src/lib.rs`, `src/parser.rs` |
-| **Reader** | Reader conditionals, syntax quote, `#()`, namespaced maps, tagged literals; custom data readers run in a separate V8 isolate. | `src/compiler_reader.rs`, `src/compiler_data.rs` |
-| **Analyzer** | Resolves bindings into a `Program` arena, expands binding and destructuring macros, and tracks core op types, purity, and runtime units. | `src/analyzer.rs`, `src/core_operations.tsv` |
-| **Macros** | The compiler expands common macros such as `cond` and `when` directly. User macros run as JavaScript in V8 or the browser. | `src/native_core_macros.rs`, `src/macro_host.rs` |
+| **Reader** | Reader conditionals, syntax quote, `#()`, namespaced maps, tagged literals; custom data readers run in a separate JavaScript session. | `src/compiler_reader.rs`, `src/compiler_data.rs` |
+| **Analyzer** | Resolves bindings into a `Program` arena, expands binding/destructuring macros in Rust, and tracks core op types, purity, and runtime units. | `src/analyzer.rs`, `src/core_operations.tsv` |
+| **Macros** | Hot core macros (`cond`, `when`, `and`, `->`, `case`, `for`, `doseq`, …) expand natively in Rust; `defmacro`s compile through the same pipeline and run in BBP (or the browser host in WASM). | `src/native_core_macros.rs`, `src/macro_host.rs` |
 | **Optimizer & Emitter** | Dead-code elimination, type inference, specialization/inlining, code splitting, and JS emission with only the reachable slice of `js_runtime.js`. | `src/application.rs`, `src/emitter.rs`, `src/js_runtime.js` |
-| **Evaluation** | Incremental compilation and execution in a persistent embedded V8 isolate for `-e`, `-m`, scripts, and `repl`. | `src/eval_session.rs`, `src/v8_session.rs` |
+| **Evaluation** | Incremental compilation and execution in a persistent JavaScript session for `-e`, `-m`, scripts, and `repl`. | `src/eval_session.rs`, `src/goose/application.rs` |
 
 ## Known boundaries
 
@@ -263,7 +270,7 @@ flowchart LR
 - **Macros** must be in `.lcljs`/`.cljs`/`.cljc` files (`.clj` files are never read, in any role) and run in JavaScript. For a namespace, the runtime half is `.lcljs` (else `.cljs`); when a `.cljc` file also resolves, it loads first as the compile-time half of the same namespace, while a `.cljc` alone is the whole namespace. In `.lcljs`/`.cljc` files `#?(:lcljs ...)` branches are selected alongside `:cljs` and `:default` (first matching branch in source order) for light-cljs-specific code or macros. See [docs/porting.md](docs/porting.md).
 - **Release optimizer (`--optimize advanced`)** is still being built ([docs/advanced-optimization.md](docs/advanced-optimization.md)). Typical sizes today: `(js/console.log (+ 1 2))` is ~150 B, a small record/protocol program ~6 KB, printing pulls in the printer (~21 KB), and generic sequence operations ~30–50 KB.
 - **Collection performance:** vectors, hash maps, hash sets, and transients use persistent 32-way / HAMT tries matching upstream asymptotic complexity (except `rseq` on vectors copies); some lazy-seq and seq-probing paths are still slower than upstream (~1.8× on `map`/`filter`/`partition` pipelines in Node). See [benchmarks/compiler.md](benchmarks/compiler.md).
-- **Embedded V8 environment:** scripts (`-e`, `-m`, `FILE`, `-`), `repl`, and macro isolates provide ECMAScript intrinsics only (plus a `console` that writes to stdout and stderr in scripts and `repl`)—no DOM, Node APIs, filesystem, network, or timers unless supplied by the host (`NamePolicy` restricts resolution, not sandboxing). In scripts and `repl`, promise microtasks drain after each top-level form rather than at end of file; compiled output uses the host event loop (`^:async`/`await` supported).
+- **JavaScript environment** scripts (`-e`, `-m`, `FILE`, `-`), `repl`, and macro isolates provide ECMAScript intrinsics only (plus a `console` that writes to stdout and stderr in scripts and `repl`)—no DOM, Node APIs, filesystem, network, or timers unless supplied by the host (`NamePolicy` restricts resolution, not sandboxing). In scripts and `repl`, promise microtasks drain after each top-level form rather than at end of file; compiled output uses the host event loop (`^:async`/`await` supported).
 
 Deliberate behavioral differences from upstream ClojureScript are documented in [docs/compiler.md](docs/compiler.md).
 
@@ -304,8 +311,8 @@ The test suite requires Node.js. Optional upstream checkouts under `research/`
 their tests skip with a printed notice when absent.
 
 ```sh
-cargo nextest run                          # recommended (~1.5 min on 24 vCPUs)
-cargo test                                 # plain cargo test (~4 min)
+cargo nextest run                          # recommended
+cargo test                                 # alternative
 cargo clippy --all-targets -- -D warnings
 node tests/support/js_runtime.test.js
 ```
@@ -327,7 +334,7 @@ oracles, reference ClojureScript comparisons, and benchmarks.
   - [docs/advanced-optimization.md](docs/advanced-optimization.md) — `--optimize advanced` passes and design
   - [docs/compiler-cache.md](docs/compiler-cache.md) — persistent cache keys, contract, and invalidation
   - [docs/compiler-concurrency.md](docs/compiler-concurrency.md) — `--jobs` scheduler and isolate memory budgets
-  - [docs/evaluator.md](docs/evaluator.md) — V8 evaluator, compile-time phase contract, and form bridge
+  - [docs/evaluator.md](docs/evaluator.md) — Engine selection, compile-time phase contract, and form bridge
   - [docs/browser-macros.md](docs/browser-macros.md) — browser macro host for the WebAssembly build
   - [docs/lexer.md](docs/lexer.md) & [docs/parser.md](docs/parser.md) — syntax layers
 - **Contributing & performance**
@@ -356,6 +363,5 @@ ClojureScript and SCI stay under the Eclipse Public License 1.0, keep their
 upstream copyright notices, and are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the EPL text is in
 [epl-v10.html](epl-v10.html). Compiled programs that use `clojure.string` or
-`clojure.set` embed JavaScript compiled from those EPL-1.0 files. The embedded
-`rusty_v8` bindings are MIT-licensed. V8 carries its BSD license and upstream
-dependency notices listed in the third-party notices.
+`clojure.set` embed JavaScript compiled from those EPL-1.0 files. The notices also
+cover the Goose runtime, Unicode tables and the optional V8 build.

@@ -1,5 +1,5 @@
 //! Explicit genuine Closure library profile, preserving the entire import body.
-#![cfg(light_v8)]
+#![cfg(light_native)]
 
 use light_cljs::MacroHost;
 use std::io::Write;

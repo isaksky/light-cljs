@@ -14,7 +14,7 @@ fn execute(unit: &str, expected: &str, directory: &Path) {
         light_cljs::evaluator::RUNTIME_SOURCE,
         unit
     );
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let context = crate::embedded_js::EmbeddedJs::new();
         let embedded = context.string(&script).unwrap();

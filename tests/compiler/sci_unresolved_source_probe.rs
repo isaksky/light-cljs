@@ -24,9 +24,9 @@ fn unhex(s: &str) -> String {
 // The embedded engine's entry comes before Node's when available.
 #[allow(clippy::vec_init_then_push)]
 fn execute(script: &str) -> Vec<(String, String)> {
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     let context = crate::embedded_js::EmbeddedJs::new();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     let embedded = match context.string(script) {
         Ok(s) => s,
         Err(e) => format!("HARNESS:{e:?}"),
@@ -54,7 +54,7 @@ fn execute(script: &str) -> Vec<(String, String)> {
         )
     };
     let mut observed = Vec::new();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     observed.push(("embedded engine".into(), embedded));
     observed.push(("Node".into(), node));
     observed
