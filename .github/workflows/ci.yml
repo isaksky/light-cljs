@@ -1,0 +1,212 @@
+name: CI
+
+# Fast cross-platform CI:
+# - Pushes to master and PRs labeled `full-ci` run the complete suite.
+# - Ordinary PRs selectively run jobs based on changed files via `ci/plan.bb`.
+# - Feature branches only run via `pull_request` (no duplicate branch pushes).
+# - Superseded PR runs cancel automatically; master runs always finish.
+on:
+  push:
+    branches: [master]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Plan CI jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
+      rust: ${{ steps.plan.outputs.rust }}
+      bbp: ${{ steps.plan.outputs.bbp }}
+      v8: ${{ steps.plan.outputs.v8 }}
+      wasm: ${{ steps.plan.outputs.wasm }}
+      node_runtime: ${{ steps.plan.outputs.node_runtime }}
+      site: ${{ steps.plan.outputs.site }}
+      reason: ${{ steps.plan.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          bb: latest
+      - name: Self-test CI planner
+        run: bb ci/plan-test.bb
+      - name: Compute job plan
+        id: plan
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          bb ci/plan.bb \
+            --event "${{ github.event_name }}" \
+            --ref "${{ github.ref }}" \
+            --base "$PR_BASE" \
+            --head "$PR_HEAD" \
+            --labels "$PR_LABELS" \
+            --github-output "$GITHUB_OUTPUT"
+
+  lint:
+    name: Rust fmt and clippy (BBP)
+    needs: plan
+    if: needs.plan.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint-bbp
+      - run: cargo fmt -p light-cljs -- --check
+      - run: cargo clippy --locked -p light-cljs --all-targets -- -D warnings
+
+  test-bbp:
+    name: Test BBP (${{ matrix.name }})
+    needs: plan
+    if: needs.plan.outputs.bbp == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            os: ubuntu-latest
+            run_node_tests: true
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
+            run_node_tests: false
+          - name: macOS ARM64
+            os: macos-15
+            run_node_tests: false
+          - name: Windows x64
+            os: windows-latest
+            run_node_tests: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bbp-${{ matrix.os }}
+      - uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          bb: latest
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.12.0'
+      # Some tests read upstream sources from the pinned checkout at run time.
+      - name: Fetch exact ClojureScript reference source
+        shell: bash
+        run: |
+          git init research/clojurescript
+          git -C research/clojurescript remote add origin https://github.com/clojure/clojurescript.git
+          git -C research/clojurescript fetch --depth 1 origin a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e
+          git -C research/clojurescript checkout --detach FETCH_HEAD
+      - name: Verify bbp-host and #![no_std] / zero-alloc core crate guards
+        run: cargo nextest run --locked -p bbp-host --profile ci
+      - name: Run full Rust test suite (BBP)
+        env:
+          LIGHT_CLJS_REQUIRE_RESEARCH: '1'
+        run: cargo nextest run --locked -p light-cljs --profile ci
+      - name: Run JS runtime tests in Node
+        if: matrix.run_node_tests
+        run: |
+          node tests/support/js_runtime.test.js
+          node tests/support/js_core_helpers.test.js
+          node tests/support/execution.test.js
+
+  test-v8:
+    name: Test V8 differential oracle (Linux x64)
+    needs: plan
+    if: needs.plan.outputs.v8 == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: v8-linux-x64
+      - uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          bb: latest
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.12.0'
+      - name: Fetch exact ClojureScript reference source
+        run: |
+          git init research/clojurescript
+          git -C research/clojurescript remote add origin https://github.com/clojure/clojurescript.git
+          git -C research/clojurescript fetch --depth 1 origin a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e
+          git -C research/clojurescript checkout --detach FETCH_HEAD
+      - run: cargo clippy --locked -p light-cljs --no-default-features --features v8-macros --all-targets -- -D warnings
+      - env:
+          LIGHT_CLJS_REQUIRE_RESEARCH: '1'
+        run: cargo nextest run --locked -p light-cljs --no-default-features --features v8-macros --profile ci
+
+  wasm:
+    name: Browser playground and scripter (wasm32)
+    needs: plan
+    if: needs.plan.outputs.wasm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+          workspaces: |
+            playground/crate -> target
+            scripter/crate -> target
+      - uses: taiki-e/install-action@v2
+        with:
+          # Must match the pin in playground/crate/Cargo.toml and scripter/crate/Cargo.toml.
+          tool: wasm-bindgen@0.2.129
+      - uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          bb: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.12.0'
+      - run: bb playground/build.bb build
+      - run: bb playground/build.bb check
+      - run: bb scripter/build.bb build
+      - run: bb scripter/build.bb check
+
+  site:
+    name: Documentation site build and link check
+    needs: plan
+    if: needs.plan.outputs.site == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          bb: latest
+      - run: bb site/build.bb build --docs-only

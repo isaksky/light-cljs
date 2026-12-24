@@ -326,12 +326,13 @@ impl Drop for TempCleanup {
     }
 }
 
-fn newest_rlib(deps_dir: &Path, prefix: &str) -> PathBuf {
+fn newest_rlib_in(dir: &Path, prefix: &str) -> Option<(std::time::SystemTime, PathBuf)> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in fs::read_dir(deps_dir)
-        .unwrap_or_else(|e| panic!("failed to read deps dir {}: {e}", deps_dir.display()))
-    {
-        let path = entry.expect("dir entry").path();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -344,12 +345,56 @@ fn newest_rlib(deps_dir: &Path, prefix: &str) -> PathBuf {
             }
         }
     }
-    best.map(|(_, p)| p).unwrap_or_else(|| {
-        panic!(
-            "could not locate `{prefix}*.rlib` in {}",
-            deps_dir.display()
-        )
-    })
+    best
+}
+
+/// Locate `libbbp_vm-*.rlib` and its dependency search directories across both
+/// classic Cargo (`target/<profile>/deps/`) and Cargo 1.100+ per-package build
+/// directories (`target/<profile>/build/<pkg>/<hash>/out/`).
+fn locate_bbp_rlibs(exe: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let exe_dir = exe.parent().expect("test binary must have a parent dir");
+    if let Some((_, rlib)) = newest_rlib_in(exe_dir, "libbbp_vm-") {
+        return (rlib, vec![exe_dir.to_path_buf()]);
+    }
+    // Cargo 1.100+ places test binaries at `<profile>/build/bbp-host/<hash>/out/<exe>`.
+    for ancestor in exe_dir.ancestors() {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some("build") {
+            let mut dep_dirs = Vec::new();
+            let mut bbp_vm_rlib = None;
+            for (pkg, prefix) in [
+                ("bbp-vm", "libbbp_vm-"),
+                ("bbp-tables", "libbbp_tables-"),
+                ("bbp-rt", "libbbp_rt-"),
+            ] {
+                let mut pkg_best: Option<(std::time::SystemTime, PathBuf)> = None;
+                if let Ok(hashes) = fs::read_dir(ancestor.join(pkg)) {
+                    for h in hashes.flatten() {
+                        let out = h.path().join("out");
+                        if let Some(cand) = newest_rlib_in(&out, prefix) {
+                            if pkg_best.as_ref().is_none_or(|(t, _)| cand.0 > *t) {
+                                pkg_best = Some(cand);
+                            }
+                        }
+                    }
+                }
+                if let Some((_, rlib)) = pkg_best {
+                    if let Some(parent) = rlib.parent() {
+                        dep_dirs.push(parent.to_path_buf());
+                    }
+                    if pkg == "bbp-vm" {
+                        bbp_vm_rlib = Some(rlib);
+                    }
+                }
+            }
+            if let Some(rlib) = bbp_vm_rlib {
+                return (rlib, dep_dirs);
+            }
+        }
+    }
+    panic!(
+        "could not locate `libbbp_vm-*.rlib` near {}",
+        exe_dir.display()
+    );
 }
 
 /// Compiler-level proof: link `bbp_vm` (and transitively `bbp_tables` + `bbp_rt`)
@@ -363,12 +408,12 @@ fn newest_rlib(deps_dir: &Path, prefix: &str) -> PathBuf {
 #[test]
 fn bbp_vm_links_as_no_std_staticlib_without_global_allocator() {
     let exe = std::env::current_exe().expect("current_exe");
-    let deps_dir = exe.parent().expect("test binary must live in deps/");
-    let bbp_vm_rlib = newest_rlib(deps_dir, "libbbp_vm-");
+    let (bbp_vm_rlib, dep_dirs) = locate_bbp_rlibs(&exe);
 
     let pid = std::process::id();
     let probe_rs = std::env::temp_dir().join(format!("bbp_no_std_probe_{pid}.rs"));
-    let probe_out = std::env::temp_dir().join(format!("libbbp_no_std_probe_{pid}.a"));
+    let probe_ext = if cfg!(windows) { "lib" } else { "a" };
+    let probe_out = std::env::temp_dir().join(format!("libbbp_no_std_probe_{pid}.{probe_ext}"));
     let _cleanup = TempCleanup(vec![probe_rs.clone(), probe_out.clone()]);
 
     fs::write(
@@ -387,16 +432,18 @@ fn bbp_vm_links_as_no_std_staticlib_without_global_allocator() {
     .expect("write probe source");
 
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = Command::new(&rustc)
-        .arg("--edition=2024")
+    let mut cmd = Command::new(&rustc);
+    cmd.arg("--edition=2024")
         .arg("-C")
         .arg("panic=abort")
         .arg("--crate-type=staticlib")
         .arg(&probe_rs)
         .arg("--extern")
-        .arg(format!("bbp_vm={}", bbp_vm_rlib.display()))
-        .arg("-L")
-        .arg(format!("dependency={}", deps_dir.display()))
+        .arg(format!("bbp_vm={}", bbp_vm_rlib.display()));
+    for dir in &dep_dirs {
+        cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+    }
+    let output = cmd
         .arg("-o")
         .arg(&probe_out)
         .output()

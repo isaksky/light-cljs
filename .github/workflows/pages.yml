@@ -30,6 +30,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pages-playground
+          workspaces: playground/crate -> target
       - uses: taiki-e/install-action@v2
         with:
           # Must match the pin in playground/crate/Cargo.toml.
