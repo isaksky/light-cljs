@@ -2,6 +2,7 @@ import std;
 import math;
 import .source_vm;
 import .numeric_calls;
+import .service_code;
 import .buffers;
 import .property_cache;
 import .export_schema;
@@ -45,8 +46,9 @@ root struct LoopCache {
 }
 struct LoopReg { kind: LoopType, object: Value = js_undefined() }
 struct Recorder {
-    slots: i64[..128]     = [], initial: i64[..128] = [], stack: i64[..128] = [],
-    types: LoopReg[..128] = [], arrays: i64[..8] = [],
+    slots:       i64[..128]     = [], initial: i64[..128] = [], stack: i64[..128] = [],
+    types:       LoopReg[..128] = [], arrays: i64[..8] = [],
+    cold_callee: i64            = -1,
 }
 
 // A plan may die every few iterations (for example at the end of a
@@ -67,6 +69,7 @@ fn prepare_loop(cache: LoopCache&) {
     t.output = -1; t.append_reg = 0; t.append_if = -1; t.output_index = -1;
     let r .= cache.scratch[0].recorder;
     r.slots.clear(); r.initial.clear(); r.stack.clear(); r.types.clear(); r.arrays.clear();
+    r.cold_callee = -1;
 }
 
 fn loop_reg(t: NumericTrace&, r: Recorder&, n: f64, kind: LoopType = LoopType.Number, object: Value = js_undefined()) -> i64 {
@@ -390,14 +393,24 @@ fn run_numeric_loop(t: NumericTrace&, job: Job&, fuel: i64, work: i64) -> i64, i
 }
 
 fn start_inline(cache: LoopCache&, job: Job&, lb: i64, f: const Function&, header: i64) -> bool {
-    prepare_loop(cache);
-    let plan .= cache.scratch[0].trace;
-    if !record_calls(plan, cache.scratch[0].recorder, job, lb, f, header) { return false; }
-    plan.calls = true; fold_invariants(plan);
-    cache.entries[header & (cache.entries.len - 1)] = header;
-    cache.header = header; cache.base = lb; cache.visited = true;
-    cache.inline_ready = true;
-    return true;
+    for _ in 9 {
+        prepare_loop(cache);
+        let plan .= cache.scratch[0].trace;
+        let rec .= cache.scratch[0].recorder;
+        if record_calls(plan, rec, job, lb, f, header) {
+            plan.calls = true; fold_invariants(plan);
+            cache.entries[header & (cache.entries.len - 1)] = header;
+            cache.header = header; cache.base = lb; cache.visited = true;
+            cache.inline_ready = true;
+            return true;
+        }
+        if rec.cold_callee >= 0 {
+            let wc = job.writable_code;
+            if wc && thaw(wc, rec.cold_callee) { continue; }
+        }
+        return false;
+    }
+    return false;
 }
 
 // Keep the plan over the dispatcher's short safe-point slices. Only the
