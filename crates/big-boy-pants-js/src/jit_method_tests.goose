@@ -104,6 +104,14 @@ fn main() {
     check_case("reentrant_builtin_dict_getter",
         "let gcalls=0; const o={a:1,b:2,drop:3}; delete o.drop; Object.defineProperty(o,'g',{get(){gcalls++;return 7;}}); const xs=[1,2,3,4,5]; delete xs[2]; function mapper(v,idx){return (v===undefined?10:v)+o.a+o.g+idx;} function run(arr){const ys=arr.map(mapper); let s=0; for(let i=0;i<ys.length;i++) s+=(ys[i]===undefined?0:ys[i]); return s;} let t=0; for(let k=0;k<30;k++) t+=run(xs); t+gcalls;");
 
+    // Batch 1 optimizations: lexical globals, 2-way polymorphic ICs, deferred arguments[i], inline Append/push/pop/isArray/charCodeAt, ArrayIterStep, InitCell, OOB/hole GetIndexed
+    check_case("batch1_lexical_poly_args_builtins_iter",
+        "let lexCounter=10; const lexBase=5; globalThis.GBASE=7; function poly(o){return o.x+o.y;} function varIdx(){const n=arguments.length; let s=n+arguments[0]+arguments[4]; for(let i=0;i<n;i++) s+=arguments[i]; return s+(arguments[99]===undefined?1:0);} function work(k){lexCounter+=1; const a={x:k,y:1}; const b={y:2,x:k+1}; const arr=[k,k+1,k+2,k+3]; arr.push(k+4); const popped=arr.pop(); const fresh=[]; fresh.push(popped); fresh.push(k); const holeArr=[1,,3]; let s=poly(a)+poly(b)+lexCounter+lexBase+GBASE+varIdx(1,2,3,4,5,6); s+=(Array.isArray(arr)?1:0)+(Array.isArray(a)?100:0)+(Array.isArray(42)?200:0); s+='hello'.charCodeAt(k%5)+('caf\\u00e9'.charCodeAt(3)); s+=(arr[99]===undefined?3:0)+(holeArr[1]===undefined?4:0); for(const v of arr) s+=v; for(const v of fresh) s+=v; return s;} let acc=0; for(let i=0;i<50;i++) acc+=work(i); acc;");
+
+    // Verify pop clears underlying slot (if length extended back, popped index is undefined hole) & Array.prototype index invalidates clean_indices
+    check_case("pop_hole_and_proto_index",
+        "function f(a){a.push(10); a.push(20); const p=a.pop(); a.length=2; return p+(a[1]===undefined?100:a[1]);} function r(a){return a[5]===undefined?7:a[5];} let t=0; for(let i=0;i<50;i++){t+=f([]); const x=[1,2]; if(i===30) Array.prototype[5]=99; t+=r(x);} delete Array.prototype[5]; t;");
+
     // MemoryLimit enforcement under inline bump-pointer allocation
     {
         var tree = js::Tree { inherited_strict: true };
