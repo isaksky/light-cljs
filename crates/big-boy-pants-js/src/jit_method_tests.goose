@@ -156,5 +156,18 @@ fn main() {
         write_stderr("PASS memory_limit_enforcement\n");
     }
 
+    // Regression: ToPropertyKey must push `obj` onto job.operands (otherwise reads caller stack / null) and keep `obj` rooted in safepoint (d - 1)
+    check_case("to_property_key_and_null_base",
+        "function bump(o, k){o[k] = (o[k] || 0) + 1; return o[k];} function compound(o, k){o[k] += 2; return o[k];} const obj = {a: 1, 0: 10}; const keyObj = {toString(){return 'a';}}; let total = 0; for(let i = 0; i < 40; i++){const pair = [null, compound(obj, i & 1 ? 'a' : 0)]; total += pair[1] + compound(obj, keyObj);} let errs = 0; for(let i = 0; i < 40; i++){try{compound(null, 'a');}catch(e){if(e instanceof TypeError) errs++;}} total + errs;",
+        20);
+
+    // Regression: interpreter frame catching a throw from a JIT-compiled callee in the same frame must reload pc instead of falling through
+    check_case("same_frame_try_catch_after_jit_throw",
+        "function mayThrow(x){if(x > 25) throw new TypeError('boom'); return x + 1;} let s = 0; for(let i = 0; i < 40; i++){try{s += mayThrow(i);}catch(e){s += 100;}} s;");
+
+    // Regression: lazy method_ics starts at 256 slots and grows on demand past 256
+    check_case("lazy_method_ic_growth",
+        "function makeBig(k){return function(o){return o.a+o.b+o.c+o.d+o.e+o.f+o.g+o.h+o.i+o.j+o.k+o.l+o.m+o.n+o.p+o.q+k;};} const fns=[]; for(let i=0;i<24;i++) fns.push(makeBig(i)); const o={a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:9,j:10,k:11,l:12,m:13,n:14,p:15,q:16}; let sum=0; for(let r=0;r<25;r++){for(let i=0;i<fns.length;i++) sum+=fns[i](o);} sum;");
+
     write_stderr("ALL METHOD JIT TESTS PASSED!\n");
 }

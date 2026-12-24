@@ -89,6 +89,7 @@ root struct Cache {
     aot_tail_operands:  source::Value[>..]         = [],
     aot_tail_handlers:  source::Handler[>..]       = [],
     aot_tail_lb:        i64                        = 0, aot_tail_ob: i64 = 0, aot_tail_frame: i64 = 0,
+    aot_deopt_reexec:   bool                       = false,
     // Whole-function ARM64 Baseline/Method JIT state (session-local, never in snapshots)
     method_enabled:        bool                      = false, method_report: bool = false, method_ready: bool = false,
     method_realm:          i64                       = -1, method_code_len: i64 = 0, method_str_reclaims: i64 = -1,

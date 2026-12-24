@@ -1389,14 +1389,15 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldr_x(out, 10, 19, ctx_off::NodesHdr);
         ldr_x(out, 10, 10, 8);
         cmp_x(out, 9, 10); slow_hs.push(emit_b_placeholder(out));
-        // Check NOT intrinsic
+        // Check NOT intrinsic (with inline IsReduced fast path)
         ldr_x(out, 10, 19, ctx_off::IntrinsicsLen);
         cmp_x(out, 9, 10);
         let no_intr = emit_b_placeholder(out);
         ldr_x(out, 11, 19, ctx_off::IntrinsicsBase);
         ldrb_idx(out, 12, 11, 9);
-        slow_nz_w.push(emit_b_placeholder(out)); // cbnz w12, slow
-        patch_b_cond(out, no_intr, cond::HS, out.len);
+        let has_intr = emit_b_placeholder(out); // cbnz w12, check_intr
+        let after_intr = out.len;
+        patch_b_cond(out, no_intr, cond::HS, after_intr);
         // Check Closure (or inline Builtin fast path: Array.isArray)
         emit_node_ptr(out, 9, 0, 10);
         ldrsb_w(out, 10, 9, 0);
@@ -1459,6 +1460,20 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldr_x(out, 0, 19, ctx_off::RetVal2);
         ret_ins(out);
 
+        // Inline Intrinsic fast path for Call: IsReduced
+        // Non-object a0 (or argc==0) is never reduced -> false immediately;
+        // Object a0 falls through to the compiled JS closure (zero yield via 2-way IC).
+        patch_cbnz_w(out, has_intr, 12, out.len);
+        let intr_is_reduced: i64 = bytes_of([source::Intrinsic.IsReduced])[0];
+        cmp_w_imm(out, 12, intr_is_reduced); slow_ne.push(emit_b_placeholder(out));
+        cmp_imm(out, 2, 1);
+        let ir_noarg = emit_b_placeholder(out);
+        lsr_x_imm(out, 11, 3, 32);
+        imm32(out, 12, high_word::Object);
+        cmp_w(out, 11, 12);
+        let ir_notobj = emit_b_placeholder(out);
+        w32(out, b_uncond(after_intr - out.len));
+
         // Inline Builtin fast path for Call: Array.isArray(x)
         patch_b_cond(out, not_clos, cond::NE, out.len);
         cmp_w_imm(out, 10, node_kind::Builtin); slow_ne.push(emit_b_placeholder(out));
@@ -1482,8 +1497,11 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         cset_x(out, 15, cond::EQ);
         emit_boolean(out, 0, 15);
         ret_ins(out);
-        patch_b_cond(out, isa_noarg, cond::LO, out.len);
-        patch_b_cond(out, isa_notobj, cond::NE, out.len);
+        let c_ret_false = out.len;
+        patch_b_cond(out, ir_noarg, cond::LO, c_ret_false);
+        patch_b_cond(out, ir_notobj, cond::NE, c_ret_false);
+        patch_b_cond(out, isa_noarg, cond::LO, c_ret_false);
+        patch_b_cond(out, isa_notobj, cond::NE, c_ret_false);
         imm64(out, 0, source::boolean(false).word);
         ret_ins(out);
 
@@ -1553,8 +1571,9 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         let no_intr = emit_b_placeholder(out);
         ldr_x(out, 11, 19, ctx_off::IntrinsicsBase);
         ldrb_idx(out, 12, 11, 9);
-        slow_nz_w.push(emit_b_placeholder(out));
-        patch_b_cond(out, no_intr, cond::HS, out.len);
+        let m_has_intr = emit_b_placeholder(out);
+        let m_after_intr = out.len;
+        patch_b_cond(out, no_intr, cond::HS, m_after_intr);
         emit_node_ptr(out, 9, 0, 10);
         ldrsb_w(out, 10, 9, 0);
         cmp_w_imm(out, 10, node_kind::Closure);
@@ -1605,6 +1624,23 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         patch_cbnz_x(out, compile_err, 15, out.len);
         patch_b_cond(out, already_ran, cond::LS, out.len);
         ldr_x(out, 0, 19, ctx_off::RetVal2);
+        ret_ins(out);
+
+        // Inline Intrinsic fast path for CallMethod: IsReduced
+        patch_cbnz_w(out, m_has_intr, 12, out.len);
+        let m_intr_is_reduced: i64 = bytes_of([source::Intrinsic.IsReduced])[0];
+        cmp_w_imm(out, 12, m_intr_is_reduced); slow_ne.push(emit_b_placeholder(out));
+        cmp_imm(out, 2, 1);
+        let m_ir_noarg = emit_b_placeholder(out);
+        lsr_x_imm(out, 11, 3, 32);
+        imm32(out, 12, high_word::Object);
+        cmp_w(out, 11, 12);
+        let m_ir_notobj = emit_b_placeholder(out);
+        w32(out, b_uncond(m_after_intr - out.len));
+        let m_ret_false = out.len;
+        patch_b_cond(out, m_ir_noarg, cond::LO, m_ret_false);
+        patch_b_cond(out, m_ir_notobj, cond::NE, m_ret_false);
+        imm64(out, 0, source::boolean(false).word);
         ret_ins(out);
 
         // Inline Builtin fast paths for CallMethod: Array.prototype.push(1), pop(0), String.prototype.charCodeAt(1)
