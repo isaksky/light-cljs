@@ -2831,6 +2831,21 @@ inline fn extend_elements(heap: Heap&, o: i64, count: i64, extra: i64, fill: Val
     note_proto_write(heap, o);
     return true;
 }
+// Capacity and work for growing an element run. The numeric loop can
+// preflight the same charge before committing any part of a trip.
+inline fn element_growth(heap: const Heap&, o: i64, i: i64) -> i64, i64, bool {
+    let count = node(heap, o).count;
+    let old = node(heap, o).start;
+    // In an application realm, adjacent literal elements usually arrive
+    // back to back. Extend the current run in place until another owner
+    // appends to the value table. Metered jobs keep their fixed charges.
+    if heap.shape_sites_cache.len == shape_sites && (count == 0 || old + element_width(node(heap, o), heap.values) == heap.values.len) {
+        return i + 1, i + 1 - count, true;
+    }
+    var capacity = max(i + 1, max(count * 2, 4));
+    if !values_fit(heap, capacity) { capacity = i + 1; }
+    return capacity, capacity + count, false;
+}
 // Room for element i in node o's element run (an array's or an ordinary
 // object's), charged: a write past the capacity copies the elements into a
 // new, larger run at the end of the table, the new slots holes, and clears
@@ -2839,17 +2854,10 @@ fn element_room(heap: Heap&, o: i64, i: i64) -> bool {
     if object_slots(node(heap, o)) { return first_elements(heap, o, i); }
     let count = node(heap, o).count;
     if i < count { return charge(heap); }
-    let old = node(heap, o).start;
-    // In an application realm, adjacent literal elements usually arrive
-    // back to back. Extend the current run in place until another owner
-    // appends to the value table. Metered jobs keep their fixed charges.
-    if heap.shape_sites_cache.len == shape_sites && (count == 0 || old + element_width(node(heap, o), heap.values) == heap.values.len) {
-        return extend_elements(heap, o, count, i + 1 - count, hole());
-    }
-    var capacity = max(i + 1, max(count * 2, 4));
-    if !values_fit(heap, capacity) { capacity = i + 1; }
+    let capacity, work, extend = element_growth(heap, o, i);
+    if extend { return extend_elements(heap, o, count, work, hole()); }
     if !values_fit(heap, capacity) { return memory(heap); }
-    if !charge(heap, capacity + count) { return false; }
+    if !charge(heap, work) { return false; }
     let start = copy_elements(heap, node(heap, o), 0, count, capacity - count);
     if start < 0 { return false; }
     // No node owns the old run now: holes may live only in element runs.

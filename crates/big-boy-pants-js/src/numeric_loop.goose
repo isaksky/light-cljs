@@ -331,7 +331,8 @@ fn run_numeric_loop(t: NumericTrace&, job: Job&, fuel: i64, work: i64) -> i64, i
     let regs = t.regs[..];
     var ran: i64 = 0; var extra: i64 = 0;
     let code = t.code[..]; let data = t.data[..];
-    while fuel - ran >= t.steps && work - ran - extra >= t.steps + t.extra {
+    var remaining = work;
+    while fuel - ran >= t.steps && remaining >= t.steps + t.extra {
         var cost = t.extra;
         for op in code {
             let x = regs[op.a];
@@ -362,7 +363,8 @@ fn run_numeric_loop(t: NumericTrace&, job: Job&, fuel: i64, work: i64) -> i64, i
                 _ => { regs[op.out] = loop_math(op.op, x, regs[op.b], op.bound); },
             }
         }
-        if work - ran - extra < t.steps + cost { break; }
+        if remaining < t.steps + cost { break; }
+        remaining -= t.steps + cost;
         // At most one dense write, only to an array never observed by
         // any read in the trace. A later guard can therefore abort the
         // iteration without having performed the write. Growth preserves
@@ -377,9 +379,22 @@ fn run_numeric_loop(t: NumericTrace&, job: Job&, fuel: i64, work: i64) -> i64, i
                 if !(x >= 0 && x <= len) || x != trunc(x) { break; }
                 index = x as i64;
             }
+            let count = node(h, t.output).count;
             if index >= h.limits.values || index >= 4294967295 ||
-                index >= node(h, t.output).count && !values_fit(h, index + 1) { break; }
+                index >= count && (!values_fit(h, index + 1) || sparse_write(count, index)) { break; }
+            // set_element charges immediately, before finish_inline pays
+            // for the trace. A dense write costs at most a doubled u32
+            // run plus its old rows. Only price growth near the limit.
+            if remaining < (1 << 34) {
+                if remaining < 1 { break; }
+                if index >= count {
+                    let _, growth, _ = element_growth(h, t.output, index);
+                    if remaining < growth { break; }
+                }
+            }
+            let before = h.work;
             if !set_element(h, object(t.output), index, number(regs[t.append_reg])) { break; }
+            remaining -= h.work - before;
         }
         // Perform parallel assignments in two passes. A swap must see
         // both old values, even when the body contains no arithmetic.
