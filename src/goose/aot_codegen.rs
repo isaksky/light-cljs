@@ -2135,7 +2135,8 @@ recursive fn aot_call_method(
     var a0 = a0_in; var a1 = a1_in; var a2 = a2_in; var a3 = a3_in;
     var extra_base = extra_base_in;
 
-    if callee == h.call_method {
+    if callee == h.call_method && receiver.is_object() && receiver.id() < h.nodes.len &&
+        node(h, receiver.id()).kind == node_kind::Closure {
         callee = receiver;
         receiver = if argc > 0 { a0 } else { js_undefined() };
         if argc > 0 {
@@ -2219,6 +2220,11 @@ recursive fn aot_try_enter(
     let a3 = if argc > 3 { job.locals[arg_start + 3] } else { js_undefined() };
     let mark = c.aot_args.len;
     for i in 4..argc { c.aot_args.push(job.locals[arg_start + i]); }
+    let saved_depth = c.aot_depth;
+    let saved_left = c.aot_steps_left;
+    let saved_used = c.aot_steps_used;
+    let saved_status = c.aot_status;
+    let saved_exc = c.aot_exc;
     if c.aot_report || c.report { c.aot_entries += 1; }
     c.aot_steps_left = left;
     c.aot_steps_used = 0;
@@ -2226,6 +2232,13 @@ recursive fn aot_try_enter(
     let res = aot_dispatch_fn(job, loops, cache, fid, fr.callee, fr.receiver, argc, a0, a1, a2, a3, mark);
     c.aot_args.resize(mark);
     let steps = c.aot_steps_used;
+    let status = c.aot_status;
+    let exc = c.aot_exc;
+    c.aot_depth = saved_depth;
+    c.aot_steps_left = saved_left;
+    c.aot_steps_used = saved_used;
+    c.aot_status = saved_status;
+    c.aot_exc = saved_exc;
     job.steps += steps; h.work += steps;
     let used = used_in + steps;
 
@@ -2233,21 +2246,18 @@ recursive fn aot_try_enter(
     job.locals.resize(fr.local_base);
     job.operands.resize(fr.operand_base);
 
-    if c.aot_status == aot_status::Ok {
+    if status == aot_status::Ok {
         deliver(job, res);
         return true, used;
     }
-    if c.aot_status == aot_status::Deopt {
+    if status == aot_status::Deopt {
         aot_finish_deopt(job, cache);
         return true, used;
     }
-    if c.aot_status == aot_status::Throw {
-        let exc = c.aot_exc;
-        c.aot_status = aot_status::Ok;
+    if status == aot_status::Throw {
         raise(job, exc, fr);
         return true, used;
     }
-    c.aot_status = aot_status::Ok;
     if h.fault != Fault.None { fail(job, h.fault, fr); }
     return true, used;
 }
@@ -2256,14 +2266,14 @@ recursive fn aot_try_enter(
 recursive fn aot_try_call(
     cache: jit::Cache&, owner: Job&, loops: LoopCache&,
     top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64,
-    allowance: i64, ran_in: i64, used_in: i64
+    allowance: i64, ran_in: i64, used_in: i64, left_in: i64
 ) -> bool, i64, i64, i64 {
     let c .= owner_ref(cache);
-    if !c.aot_enabled || c.aot_depth >= aot_max_depth { return false, ran_in, used_in, 0; }
+    if !c.aot_enabled || c.aot_depth >= aot_max_depth { return false, ran_in, used_in, left_in; }
     let job .= owner_ref(owner);
     let h .= job.heap;
     let fid: i64 = node(h, target.id()).function;
-    if !aot_has(fid) || h.reclaim { return false, ran_in, used_in, 0; }
+    if !aot_has(fid) || h.reclaim { return false, ran_in, used_in, left_in; }
     var used = used_in;
     if ran_in != 0 { job.steps += ran_in; h.work += ran_in; used += ran_in; }
     let left = fuel(job, allowance, used);
@@ -2286,6 +2296,7 @@ recursive fn aot_try_call(
     let saved_left = c.aot_steps_left;
     let saved_used = c.aot_steps_used;
     let saved_status = c.aot_status;
+    let saved_exc = c.aot_exc;
     if c.aot_report || c.report { c.aot_entries += 1; }
     c.aot_steps_left = left;
     c.aot_steps_used = 0;
@@ -2300,6 +2311,7 @@ recursive fn aot_try_call(
     c.aot_steps_left = saved_left;
     c.aot_steps_used = saved_used;
     c.aot_status = saved_status;
+    c.aot_exc = saved_exc;
     job.steps += steps; h.work += steps; used += steps;
 
     if status == aot_status::Ok {

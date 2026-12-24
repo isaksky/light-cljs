@@ -174,5 +174,50 @@ fn main() {
         "function inner(a,b,c){let s=a+b+c; for(let i=0;i<10;i++) s+=i; return s;} const box={get val(){let s=0; for(let i=0;i<10;i++) s+=i; return s;}}; function driver(x){return inner.apply(null,[x,x+1,x+2]) + box.val;} let t=0; for(let i=0;i<40;i++) t+=driver(i); t;",
         15);
 
+    // Regression: Function.prototype.call on Builtins (Object.keys.call, Array.prototype.slice.call) under GC deopts
+    check_case("fp_call_on_builtin_with_deopts",
+        "function work(o){const ks=Object.keys.call(null,o); const sl=Array.prototype.slice.call([1,2,3,4],1); return ks.length+sl.length+o.a;} const obj={a:5,b:6,c:7}; let acc=0; for(let i=0;i<40;i++) acc+=work(obj); acc;",
+        20);
+
+    // Regression: method_ensure_init must drop compiled functions when realm changes even if Code has >= function count
+    {
+        var cache = jit::Cache {};
+        jit::open(cache);
+        cache.calls_enabled = false; cache.fragments_enabled = false; cache.method_enabled = cache.arm;
+        cache.call_spare = 4194304;
+        defer { jit::close(cache); }
+        var r1: f64 = 0; var r2: f64 = 0;
+        {
+            var tree = js::Tree { inherited_strict: true };
+            var data: u8[>..] = []; var code = source::Code {};
+            assert(js::compile(tree, "function f(x){return x+10;} let s=0; for(let i=0;i<30;i++) s+=f(i); s;", data) && source::load_bytes(code, data));
+            var h = source::Heap { code: code, limits: source::Limits { work: 0x7fffffffffffffff, steps: 0x7fffffffffffffff, nodes: 200000, values: 1048576 } };
+            assert(source::initialize(h));
+            h.field_cache.resize(source::field_sites, source::FieldSite {});
+            var job = source::Job { heap: h, writable_code: code, inline_calls: true };
+            var loops = source::LoopCache {};
+            assert(source::start(job, source::closure(h, 0, []), []));
+            while source::run_unlimited_application(job, 65536, loops, cache) == tiny::Outcome.Yielded {}
+            r1 = job.result.num();
+            assert(source::retire(job));
+        }
+        {
+            var tree = js::Tree { inherited_strict: true };
+            var data: u8[>..] = []; var code = source::Code {};
+            assert(js::compile(tree, "function f(x){return x*3+7;} function g(y){return y+1;} let s=0; for(let i=0;i<30;i++) s+=f(i)+g(i); s;", data) && source::load_bytes(code, data));
+            var h = source::Heap { code: code, limits: source::Limits { work: 0x7fffffffffffffff, steps: 0x7fffffffffffffff, nodes: 200000, values: 1048576 } };
+            assert(source::initialize(h));
+            h.field_cache.resize(source::field_sites, source::FieldSite {});
+            var job = source::Job { heap: h, writable_code: code, inline_calls: true };
+            var loops = source::LoopCache {};
+            assert(source::start(job, source::closure(h, 0, []), []));
+            while source::run_unlimited_application(job, 65536, loops, cache) == tiny::Outcome.Yielded {}
+            r2 = job.result.num();
+            assert(source::retire(job));
+        }
+        assert(r1 == 735.0 && r2 == 1980.0);
+        write_stderr("PASS realm_change_drops_stale_method_code\n");
+    }
+
     write_stderr("ALL METHOD JIT TESTS PASSED!\n");
 }

@@ -1120,7 +1120,7 @@ recursive fn aot_call_slow(
                 call_for_aot(job, orig_ob, argc, is_method);
                 break;
             }
-            if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) {
+            if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) {
                 return js_undefined();
             }
         }

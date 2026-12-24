@@ -1528,10 +1528,25 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
     align16(out);
     s.call_method = out.len;
     {
-        // Check callee == ctx.call_method (Function.prototype.call)
+        // Check callee == ctx.call_method (Function.prototype.call) AND receiver is a Closure.
+        // Only unwrap for Closures so Builtin calls (e.g. Object.keys.call) keep their original
+        // operand stack layout if demand_call suspends and re-executes CallMethod.
         ldr_x(out, 9, 19, ctx_off::CallMethod);
         cmp_x(out, 0, 9);
         let not_fp_call = emit_b_placeholder(out);
+        lsr_x_imm(out, 9, 1, 32);
+        imm32(out, 10, high_word::Object);
+        cmp_w(out, 9, 10);
+        let fp_not_obj = emit_b_placeholder(out);
+        mov_w(out, 9, 1);
+        ldr_x(out, 10, 19, ctx_off::NodesHdr);
+        ldr_x(out, 10, 10, 8);
+        cmp_x(out, 9, 10);
+        let fp_oob = emit_b_placeholder(out);
+        emit_node_ptr(out, 9, 1, 10);
+        ldrsb_w(out, 10, 9, 0);
+        cmp_w_imm(out, 10, node_kind::Closure);
+        let fp_not_clos = emit_b_placeholder(out);
         // Unwrap f.call(thisArg, a1, ...): new callee = x1
         mov_x(out, 0, 1);
         let zero_args = emit_b_placeholder(out); // cbz x2
@@ -1551,6 +1566,9 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
 
         let method_dispatch = out.len;
         patch_b_cond(out, not_fp_call, cond::NE, method_dispatch);
+        patch_b_cond(out, fp_not_obj, cond::NE, method_dispatch);
+        patch_b_cond(out, fp_oob, cond::HS, method_dispatch);
+        patch_b_cond(out, fp_not_clos, cond::NE, method_dispatch);
         patch_b(out, after_unwrap1, method_dispatch);
         // Dispatch method call (preserving x1=receiver on BOTH fast path and slow fallback!)
         var slow_ne:   i64[>..] = [];
