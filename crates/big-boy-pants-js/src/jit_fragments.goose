@@ -228,6 +228,11 @@ fn invoke_fragment(cache: jit::Cache&, owner: Job&, top: i64, pc_in: i64, allowa
     }
 }
 
+inline fn fast_dispatch_mode(cache: jit::Cache&) -> u8 {
+    let c .= owner_ref(cache);
+    return c.dispatch_mode;
+}
+
 fn run_fast_dispatch(cache: jit::Cache&, owner: Job&, loops: LoopCache&, memo_blocked: i64, st: FastState&) -> bool {
     let c .= owner_ref(cache);
     if c.dispatch_mode == 0 { return false; }

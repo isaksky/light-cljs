@@ -6734,6 +6734,7 @@ inline fn fragment_ready(backend: Portable&, pc: i64, room: i64) -> i64 { return
 inline fn invoke_fragment(backend: Portable&, job: Job&, top: i64, pc: i64, allowance: i64, ran: i64, used: i64, site: i64) -> i64, i64, i64, i64 { return pc, ran, used, 0; }
 inline fn call_jit_hot(backend: Portable&, job: const Job&, fid: i64, argc: i64) -> bool { return false; }
 inline fn run_prepared_call(backend: Portable&, job: Job&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
+inline fn fast_dispatch_mode(backend: Portable&) -> u8 { return 0; }
 inline fn run_fast_dispatch(backend: Portable&, job: Job&, loops: LoopCache&, memo_blocked: i64, st: FastState&) -> bool { return false; }
 // Even at maximal limits, a helper can spend the work backing this
 // window. Recheck before each deferred probe, including fused reads.
@@ -7464,13 +7465,15 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
         // closure calls and returns transition frames in place without
         // leaving the inner loop.
         var fid = init_fid;
+        let fast_mode = fast_dispatch_mode(backend);
         loop {
             if ran >= left {
                 var ok = false;
                 ok, ran, used, left = refill_fuel(job, top, pc, allowance, ran, used);
                 if !ok { return used; }
             }
-            if !metered && inline_calls && !guarded && !meter_probe(heap, left) {
+            if !metered && inline_calls && !guarded && fast_mode != 0 && !meter_probe(heap, left) &&
+                pc < code.packed.len && fast_entry_ok(code.packed[pc], pc, fast_depth, named_miss) {
                 var st = FastState {
                     pc:         pc, at: at, sp: stack.len, lb: lb, ob: ob, top: top, ltop: locals.len,
                     fast_depth: fast_depth, ran: ran, left: left, work_added: 0,

@@ -1,8 +1,9 @@
 /* Direct-threaded (computed goto) and Clang musttail bytecode dispatch kernels
    for unmetered BBP application sessions (light-cljs-1315).
-   Operates only on validated flat slices supplied by Goose; never allocates,
-   never retains pointers across calls, and exits cleanly back to Goose on any
-   cold opcode, cache miss, allocation, or budget boundary. */
+   Operates zero-copy directly on Goose's validated flat slices and gs_rref
+   job stacks (locals, operands, frames); never allocates, never retains
+   pointers across calls, and exits cleanly back to Goose on any cold opcode,
+   cache miss, allocation, or budget boundary. */
 #ifndef BBP_DISPATCH_H
 #define BBP_DISPATCH_H
 
@@ -10,6 +11,22 @@
 #include <stddef.h>
 #include <string.h>
 #include <math.h>
+
+#ifndef GS_STACK_RESERVE
+#define GS_STACK_RESERVE (2048ULL << 20)
+#endif
+
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(__TINYC__)
+#define BBP_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define BBP_ALWAYS_INLINE inline
+#endif
+
+#if defined(__clang__) && !defined(__TINYC__)
+#define BBP_NO_IDIOM(var) __asm__ volatile("" : "+r"(var))
+#else
+#define BBP_NO_IDIOM(var) ((void)0)
+#endif
 
 #define BBP_NUM_LIMIT    0xfff0000100000000ULL
 #define BBP_ACCESSOR_HI  0xfff00001ULL
@@ -93,6 +110,11 @@
 #define BBP_EXIT_FRAGMENT  2
 #define BBP_EXIT_BACKEDGE  3
 #define BBP_EXIT_LOOPENTRY 4
+#define BBP_EXIT_GROW      5
+
+#define BBP_PACK_LAZY_FN_KEY     (1ULL << 48)
+#define BBP_PACK_LEN_KEY         (1ULL << 49)
+#define BBP_PACK_GET_INDEXED_NXT (1ULL << 50)
 
 #pragma pack(push, 1)
 typedef struct {
@@ -171,27 +193,6 @@ typedef struct {
     int64_t  index;
     uint8_t  native[5];
 } BbpFrame;
-
-typedef struct {
-    int64_t  pc;
-    int64_t  at;
-    int64_t  sp;
-    int64_t  lb;
-    int64_t  ob;
-    int64_t  top;
-    int64_t  ltop;
-    int64_t  fast_depth;
-    int64_t  ran;
-    int64_t  left;
-    int64_t  work_added;
-    int64_t  work_rem;
-    int64_t  captures;
-    int64_t  fid;
-    int64_t  f_consts;
-    uint8_t  f_strict;
-    uint8_t  named_miss;
-    int64_t  exit_reason;
-} BbpFastState;
 #pragma pack(pop)
 
 _Static_assert(sizeof(BbpNode) == 48, "BbpNode size");
@@ -200,7 +201,11 @@ _Static_assert(sizeof(BbpStr) == 10, "BbpStr size");
 _Static_assert(sizeof(BbpProperty) == 17, "BbpProperty size");
 _Static_assert(sizeof(BbpFunction) == 62, "BbpFunction size");
 _Static_assert(sizeof(BbpFrame) == 85, "BbpFrame size");
-_Static_assert(sizeof(BbpFastState) == 130, "BbpFastState size");
+
+typedef struct {
+    uint64_t val;
+    int64_t  charged;
+} BbpIcRes;
 
 typedef struct {
     const uint64_t     *prog;
@@ -244,8 +249,6 @@ typedef struct {
     int64_t             max_stack;
     int64_t             loop_header;
     int64_t             loop_base;
-    int64_t             entry_lb;
-    int64_t             ltop_delta;
     int64_t             frag_min_steps;
     int64_t             frag_warmup;
     int64_t             call_hot;
@@ -269,68 +272,51 @@ typedef struct {
     int64_t            *out;
 } BbpCtx;
 
-static inline double bbp_bits_f64(uint64_t w) {
+static BBP_ALWAYS_INLINE double bbp_bits_f64(uint64_t w) {
     double d;
     memcpy(&d, &w, 8);
     return d;
 }
 
-static inline uint64_t bbp_f64_bits(double d) {
+static BBP_ALWAYS_INLINE uint64_t bbp_f64_bits(double d) {
     uint64_t w;
     memcpy(&w, &d, 8);
     return w;
 }
 
-static inline uint64_t bbp_number(double d) {
+static BBP_ALWAYS_INLINE uint64_t bbp_number(double d) {
     uint64_t bits = bbp_f64_bits(d);
     return bits >= BBP_NUM_LIMIT ? BBP_QNAN_WORD : bits;
 }
 
-static inline uint64_t bbp_bool(int b) {
+static BBP_ALWAYS_INLINE uint64_t bbp_bool(int b) {
     return b ? BBP_BOOL_TRUE : BBP_BOOL_FALSE;
 }
 
-static inline int64_t bbp_to_uint32(double x) {
-    if (x >= -9007199254740991.0 && x <= 9007199254740991.0) {
-        return (int64_t)(uint32_t)(int64_t)trunc(x);
+/* Leaf-safe ToUint32: handles all safe integers (|x| <= 2^53-1) plus NaN/Inf
+   without calling libm fmod(). Returns 0 in *ok for finite |x| > 2^53-1 so the
+   caller bails cleanly back to Goose. */
+static BBP_ALWAYS_INLINE int bbp_to_uint32_fast(double x, int64_t *out) {
+    if (__builtin_expect(x >= -9007199254740991.0 && x <= 9007199254740991.0, 1)) {
+        *out = (int64_t)(uint32_t)(int64_t)trunc(x);
+        return 1;
     }
-    if (!(x - x == 0.0)) return 0;
-    double m = fmod(trunc(x), 4294967296.0);
-    if (m < 0.0) m += 4294967296.0;
-    return (int64_t)m;
+    if (!(x - x == 0.0)) {
+        *out = 0;
+        return 1;
+    }
+    return 0;
 }
 
-static inline int64_t bbp_to_int32(double x) {
-    int64_t u = bbp_to_uint32(x);
-    return u >= 2147483648LL ? u - 4294967296LL : u;
-}
-
-static inline double bbp_bitwise(int op, double x, double y) {
-    int64_t c = bbp_to_uint32(y) & 31;
-    int64_t r;
-    switch (op) {
-    case BBP_OP_BITAND: r = bbp_to_int32(x) & bbp_to_int32(y); break;
-    case BBP_OP_BITOR:  r = bbp_to_int32(x) | bbp_to_int32(y); break;
-    case BBP_OP_BITXOR: r = bbp_to_int32(x) ^ bbp_to_int32(y); break;
-    case BBP_OP_SHL:    {
-        int64_t u = ((uint64_t)bbp_to_uint32(x) << c) & 4294967295ULL;
-        r = u >= 2147483648LL ? u - 4294967296LL : u;
-        break;
-    }
-    case BBP_OP_SAR:    r = bbp_to_int32(x) >> c; break;
-    default:            r = (int64_t)((uint64_t)bbp_to_uint32(x) >> c); break;
-    }
-    return (double)r;
-}
-
-static inline uint64_t bbp_arithmetic(int op, double x, double y) {
+/* Leaf-safe arithmetic: never invokes libm pow()/fmod(). Returns BBP_EMPTY_WORD
+   for Pow, Rem, or out-of-range finite bitwise operands so the caller bails. */
+static BBP_ALWAYS_INLINE uint64_t bbp_arithmetic_fast(int op, double x, double y) {
     switch (op) {
     case BBP_OP_ADD:
     case BBP_OP_PLUS:     return bbp_number(x + y);
     case BBP_OP_SUB:      return bbp_number(x - y);
     case BBP_OP_MUL:      return bbp_number(x * y);
     case BBP_OP_DIV:      return bbp_number(x / y);
-    case BBP_OP_REM:      return bbp_number(fmod(x, y));
     case BBP_OP_LT:
     case BBP_OP_CMPLT:    return bbp_bool(x < y);
     case BBP_OP_GT:
@@ -341,23 +327,48 @@ static inline uint64_t bbp_arithmetic(int op, double x, double y) {
     case BBP_OP_CMPGE:    return bbp_bool(x >= y);
     case BBP_OP_STRICTEQ:
     case BBP_OP_LOOSEEQ:  return bbp_bool(x == y);
-    case BBP_OP_POW: {
-        double r = (!(y - y == 0.0) && (x == 1.0 || x == -1.0)) ? (0.0 / 0.0) : pow(x, y);
-        return bbp_number(r);
+    case BBP_OP_REM:
+    case BBP_OP_POW:      return BBP_EMPTY_WORD;
+    default: {
+        int64_t ux = 0, uy = 0;
+        if (__builtin_expect(!bbp_to_uint32_fast(x, &ux) || !bbp_to_uint32_fast(y, &uy), 0)) {
+            return BBP_EMPTY_WORD;
+        }
+        int64_t ix = ux >= 2147483648LL ? ux - 4294967296LL : ux;
+        int64_t iy = uy >= 2147483648LL ? uy - 4294967296LL : uy;
+        int64_t c = uy & 31;
+        int64_t r;
+        switch (op) {
+        case BBP_OP_BITAND: r = ix & iy; break;
+        case BBP_OP_BITOR:  r = ix | iy; break;
+        case BBP_OP_BITXOR: r = ix ^ iy; break;
+        case BBP_OP_SHL: {
+            int64_t u = ((uint64_t)ux << c) & 4294967295ULL;
+            r = u >= 2147483648LL ? u - 4294967296LL : u;
+            break;
+        }
+        case BBP_OP_SAR:    r = ix >> c; break;
+        default:            r = (int64_t)((uint64_t)ux >> c); break;
+        }
+        return bbp_number((double)r);
     }
-    default: return bbp_number(bbp_bitwise(op, x, y));
     }
 }
 
-static inline double bbp_unary_number(int op, double n) {
-    if (op == BBP_OP_NEG) return -n;
-    if (op == BBP_OP_INC) return n + 1.0;
-    if (op == BBP_OP_DEC) return n - 1.0;
-    if (op == BBP_OP_BITNOT) return (double)(-1LL - bbp_to_int32(n));
-    return n;
+static BBP_ALWAYS_INLINE uint64_t bbp_unary_fast(int op, double n) {
+    if (op == BBP_OP_NEG) return bbp_number(-n);
+    if (op == BBP_OP_INC) return bbp_number(n + 1.0);
+    if (op == BBP_OP_DEC) return bbp_number(n - 1.0);
+    if (op == BBP_OP_BITNOT) {
+        int64_t u = 0;
+        if (__builtin_expect(!bbp_to_uint32_fast(n, &u), 0)) return BBP_EMPTY_WORD;
+        int64_t i = u >= 2147483648LL ? u - 4294967296LL : u;
+        return bbp_number((double)(-1LL - i));
+    }
+    return bbp_number(n);
 }
 
-static inline int bbp_truthy(const BbpStr *strings, int64_t strings_len, uint64_t v) {
+static BBP_ALWAYS_INLINE int bbp_truthy(const BbpStr *strings, int64_t strings_len, uint64_t v) {
     uint64_t hi = v >> 32;
     if (hi == BBP_OBJECT_HI) return 1;
     if (hi == BBP_BOOL_HI) return v == BBP_BOOL_TRUE;
@@ -377,7 +388,7 @@ static inline int bbp_truthy(const BbpStr *strings, int64_t strings_len, uint64_
     return v != BBP_EMPTY_WORD;
 }
 
-static inline int bbp_strict_eq(int64_t nodes_len, uint64_t x, uint64_t y) {
+static BBP_ALWAYS_INLINE int bbp_strict_eq(int64_t nodes_len, uint64_t x, uint64_t y) {
     if (x < BBP_NUM_LIMIT && y < BBP_NUM_LIMIT) {
         return bbp_bits_f64(x) == bbp_bits_f64(y) ? 1 : 0;
     }
@@ -394,11 +405,11 @@ static inline int bbp_strict_eq(int64_t nodes_len, uint64_t x, uint64_t y) {
     return -1;
 }
 
-static inline int bbp_scalar_input(uint64_t v) {
+static BBP_ALWAYS_INLINE int bbp_scalar_input(uint64_t v) {
     return v < BBP_NUM_LIMIT || (v >> 32) == BBP_BOOL_HI || v == BBP_NULL_WORD || v == BBP_UNDEF_WORD;
 }
 
-static inline int bbp_inline_slots(const BbpNode *n) {
+static BBP_ALWAYS_INLINE int bbp_inline_slots(const BbpNode *n) {
     if (n->flags & BBP_FLAG_INDEXED) return 3;
     if (n->kind == BBP_NODE_OBJECT) return 4;
     if (n->kind == BBP_NODE_ARRAY) return 2;
@@ -406,35 +417,46 @@ static inline int bbp_inline_slots(const BbpNode *n) {
     return 0;
 }
 
-static inline uint64_t bbp_inline_field(const BbpNode *n, int i) {
+static BBP_ALWAYS_INLINE uint64_t bbp_inline_field(const BbpNode *n, int i) {
     if (i == 2) return ((uint64_t)n->length << 32) | (uint64_t)n->function;
     if (i == 3) return ((uint64_t)n->count << 32) | (uint64_t)n->start;
     return (i == 0 && n->kind != BBP_NODE_REGEXP) ? n->value : n->namespace_value;
 }
 
-static inline uint64_t bbp_read_ic(const BbpCtx *ctx, int64_t site_pc, uint64_t v,
-                                   int64_t *work_added, int64_t *left, int64_t *rem, int64_t ran) {
+static BBP_ALWAYS_INLINE int64_t bbp_number_index(uint64_t v) {
+    if (v >= BBP_NUM_LIMIT) return -1;
+    double d = bbp_bits_f64(v);
+    if (!(d >= 0.0 && d < 2147483648.0)) return -1;
+    int64_t idx = (int64_t)d;
+    return ((double)idx == d) ? idx : -1;
+}
+
+/* Pure read-only IC probe returning {val, charged} by value so callers never
+   take &rem / &left / &work_added and never spill loop state across reads. */
+static BBP_ALWAYS_INLINE BbpIcRes bbp_read_ic(const BbpCtx *ctx, int64_t site_pc, uint64_t v, int lazy_fn_key) {
+    BbpIcRes miss = { BBP_EMPTY_WORD, 0 };
     uint32_t spc = (uint32_t)site_pc;
     uint64_t hi = v >> 32;
-    if (hi == BBP_OBJECT_HI) {
+    if (__builtin_expect(hi == BBP_OBJECT_HI, 1)) {
         uint32_t o = (uint32_t)v;
-        if ((int64_t)o >= ctx->nodes_len) return BBP_EMPTY_WORD;
+        if ((int64_t)o >= ctx->nodes_len) return miss;
         const BbpNode *rec = &ctx->nodes[o];
         int8_t rkind = rec->kind;
-        if (rkind == BBP_NODE_PROXY) return BBP_EMPTY_WORD;
+        if (__builtin_expect(rkind == BBP_NODE_PROXY, 0)) return miss;
         int is_init = (rec->flags & BBP_FLAG_INIT) != 0;
         int rec_sizes = is_init || rkind == BBP_NODE_KEYLIST || rkind == BBP_NODE_PRIVATE;
         uint32_t key_cnt = rec_sizes ? rec->shape_or_count : rec->small;
-        if (rkind == BBP_NODE_CLOSURE && key_cnt == 0 && !is_init) return BBP_EMPTY_WORD;
+        if (__builtin_expect(lazy_fn_key && rkind == BBP_NODE_CLOSURE && key_cnt == 0 && !is_init, 0)) return miss;
         uint32_t shape = rec_sizes ? 0u : rec->shape_or_count;
         uint32_t fam = (rkind == BBP_NODE_OBJECT) ? shape : (shape ^ ((uint32_t)(uint8_t)rkind << 16));
         int64_t mixed = site_pc * 1619LL + (int64_t)fam * 997LL;
         int64_t idx = (mixed ^ (mixed >> 11)) & (BBP_FIELD_SITES - 1);
         const BbpFieldSite *site = &ctx->field_cache[idx];
-        if (site->site == spc && site->kind == rkind) {
+        if (__builtin_expect(site->site == spc && site->kind == rkind, 1)) {
             uint32_t rcount = (rkind == BBP_NODE_OBJECT && !(rec->flags & BBP_FLAG_INDEXED)) ? 0u : rec->count;
-            if (site->mode == BBP_FM_OWN_SHAPE && !is_init && shape == site->shape &&
-                (rkind != BBP_NODE_OBJECT || rcount == 0)) {
+            uint8_t mode = site->mode;
+            if (__builtin_expect(mode == BBP_FM_OWN_SHAPE && !is_init && shape == site->shape &&
+                                 (rkind != BBP_NODE_OBJECT || rcount == 0), 1)) {
                 int local = bbp_inline_slots(rec);
                 int64_t si = (int64_t)site->aux;
                 uint64_t res;
@@ -442,12 +464,13 @@ static inline uint64_t bbp_read_ic(const BbpCtx *ctx, int64_t site_pc, uint64_t 
                     res = bbp_inline_field(rec, (int)si);
                 } else {
                     int64_t row = (int64_t)rec->keys + si - local;
-                    if (row < 0 || row >= ctx->values_len) return BBP_EMPTY_WORD;
+                    if (row < 0 || row >= ctx->values_len) return miss;
                     res = ctx->values[row];
                 }
-                return (res >> 32) == BBP_ACCESSOR_HI ? BBP_EMPTY_WORD : res;
+                BbpIcRes ok = { (res >> 32) == BBP_ACCESSOR_HI ? BBP_EMPTY_WORD : res, 0 };
+                return ok;
             }
-            if (site->mode == BBP_FM_PROTO_VALUE && !is_init && shape == site->shape &&
+            if (mode == BBP_FM_PROTO_VALUE && !is_init && shape == site->shape &&
                 site->aux2 == ctx->proto_epoch && (rkind != BBP_NODE_OBJECT || rcount == 0)) {
                 uint8_t ext_bits = rec->flags & (uint8_t)(~BBP_FLAG_ALL);
                 if (ext_bits != BBP_PARENT_EXT) {
@@ -459,32 +482,44 @@ static inline uint64_t bbp_read_ic(const BbpCtx *ctx, int64_t site_pc, uint64_t 
                         ptag = packed ? (rec->link & 65535u) : rec->link;
                     } else if (pbits == BBP_PARENT_NULL) {
                         ptag = 4294967294u;
-                    } else if (pbits == BBP_PARENT_IMPL && (ctx->global_val >> 32) == BBP_OBJECT_HI && rkind != BBP_NODE_CLOSURE) {
-                        ptag = (uint32_t)(4294967040LL + (int64_t)rkind);
+                    } else if (pbits == BBP_PARENT_IMPL) {
+                        if ((ctx->global_val >> 32) != BBP_OBJECT_HI) {
+                            ptag = 4294967294u;
+                        } else if (rkind != BBP_NODE_CLOSURE) {
+                            ptag = (uint32_t)(4294967040LL + (int64_t)rkind);
+                        } else {
+                            int64_t cfid = (int64_t)rec->function;
+                            if (cfid >= 0 && cfid < ctx->functions_len) {
+                                const BbpFunction *cf = &ctx->functions[cfid];
+                                if (!cf->generator && !cf->asynchronous) {
+                                    ptag = (uint32_t)(4294967040LL + (int64_t)BBP_NODE_CLOSURE);
+                                }
+                            }
+                        }
                     }
-                    if (site->aux == ptag) return site->value;
+                    if (site->aux == ptag) {
+                        BbpIcRes ok = { site->value, 0 };
+                        return ok;
+                    }
                 }
             }
-            if (site->mode == BBP_FM_OWN_DICT && is_init && site->aux < key_cnt &&
+            if (mode == BBP_FM_OWN_DICT && is_init && site->aux < key_cnt &&
                 (rkind != BBP_NODE_OBJECT || rcount == 0)) {
                 int64_t row = (int64_t)rec->keys + (int64_t)site->aux;
                 if (row >= 0 && row < ctx->properties_len) {
                     const BbpProperty *entry = &ctx->properties[row];
                     if ((entry->key >> 32) == BBP_STRING_HI && (uint32_t)entry->key == site->aux2) {
-                        return (entry->value >> 32) == BBP_ACCESSOR_HI ? BBP_EMPTY_WORD : entry->value;
+                        BbpIcRes ok = { (entry->value >> 32) == BBP_ACCESSOR_HI ? BBP_EMPTY_WORD : entry->value, 0 };
+                        return ok;
                     }
                 }
             }
-            if (site->mode == BBP_FM_ARRAY_LEN) {
-                if (ctx->work_rem - *work_added - ran >= 6) {
-                    *work_added += 6;
-                    int64_t wrem = ctx->work_rem - *work_added;
-                    if (*left > wrem) { *left = wrem; *rem = wrem - ran; }
-                    return bbp_number((double)rec->length);
-                }
+            if (mode == BBP_FM_ARRAY_LEN) {
+                BbpIcRes ok = { bbp_number((double)rec->length), 6 };
+                return ok;
             }
         }
-        return BBP_EMPTY_WORD;
+        return miss;
     }
     if (hi == BBP_STRING_HI && (ctx->global_val >> 32) == BBP_OBJECT_HI) {
         int64_t mixed = site_pc * 1619LL + (int64_t)0x53545200LL * 997LL;
@@ -493,23 +528,24 @@ static inline uint64_t bbp_read_ic(const BbpCtx *ctx, int64_t site_pc, uint64_t 
         if (site->site == spc) {
             if (site->mode == BBP_FM_STRING_LEN) {
                 uint32_t s = (uint32_t)v;
-                if ((int64_t)s < ctx->strings_len && ctx->work_rem - *work_added - ran >= 6) {
-                    *work_added += 6;
-                    int64_t wrem = ctx->work_rem - *work_added;
-                    if (*left > wrem) { *left = wrem; *rem = wrem - ran; }
-                    return bbp_number((double)ctx->strings[s].len);
+                if ((int64_t)s < ctx->strings_len) {
+                    BbpIcRes ok = { bbp_number((double)ctx->strings[s].len), 6 };
+                    return ok;
                 }
             }
             if (site->mode == BBP_FM_STRING_PROTO && site->aux2 == ctx->proto_epoch) {
-                return site->value;
+                BbpIcRes ok = { site->value, 0 };
+                return ok;
             }
         }
     }
-    return BBP_EMPTY_WORD;
+    return miss;
 }
 
+/* Capacity-checked zero-copy writes directly inside Goose's pre-sized job slices. */
+
 /* ============================================================================
-   Prototype (b1): Computed-goto (&&label) direct-threaded dispatch loop
+   Prototype (b1): Computed-goto (&&label) direct-threaded dispatch loop (leaf)
    ============================================================================ */
 static __attribute__((noinline)) void bbp_run_threaded(BbpCtx *ctx) {
     int64_t *st = ctx->out;
@@ -521,7 +557,6 @@ static __attribute__((noinline)) void bbp_run_threaded(BbpCtx *ctx) {
     int64_t consts_len = ctx->consts_len;
 
     int64_t pc = st[0];
-    int64_t at = st[1];
     uint64_t *sp = stack_base + st[2];
     int64_t lb = st[3];
     uint64_t *locals = locals_base + lb;
@@ -540,6 +575,7 @@ static __attribute__((noinline)) void bbp_run_threaded(BbpCtx *ctx) {
     uint8_t f_strict = (uint8_t)st[15];
     uint8_t named_miss = (uint8_t)st[16];
     int64_t exit_reason = BBP_EXIT_STEP;
+    int64_t exit_at = st[1];
     uint64_t w = 0;
 
     static void *const table[48] = {
@@ -558,15 +594,23 @@ static __attribute__((noinline)) void bbp_run_threaded(BbpCtx *ctx) {
     };
 
 #define DISPATCH() do { \
-    if (__builtin_expect(rem <= 0, 0)) { exit_reason = BBP_EXIT_FUEL; goto L_exit; } \
-    at = pc; \
-    w = prog[pc]; \
-    pc = at + 1; \
+    if (__builtin_expect(rem <= 0, 0)) { exit_at = pc - 1; exit_reason = BBP_EXIT_FUEL; goto L_exit; } \
+    w = prog[pc++]; \
     rem--; \
     goto *table[w & 0xffu]; \
 } while (0)
 
-#define BAIL_STEP() do { pc = at; rem++; goto L_exit; } while (0)
+#define BAIL_STEP() do { pc--; exit_at = pc; rem++; goto L_exit; } while (0)
+
+#define APPLY_IC_CHARGE(ic) do { \
+    if (__builtin_expect((ic).charged != 0, 0)) { \
+        int64_t _ran = left - rem; \
+        if (work_rem - work_added - _ran < (ic).charged) BAIL_STEP(); \
+        work_added += (ic).charged; \
+        int64_t _wrem = work_rem - work_added; \
+        if (left > _wrem) { rem = _wrem - _ran; left = _wrem; } \
+    } \
+} while (0)
 
     DISPATCH();
 
@@ -574,8 +618,7 @@ L_cold:
     BAIL_STEP();
 
 L_const: {
-    int64_t k = (int64_t)((w >> 8) & 65535u);
-    *sp++ = consts[k];
+    *sp++ = consts[(w >> 8) & 65535u];
     DISPATCH();
 }
 L_const_test: {
@@ -592,8 +635,7 @@ L_const_test: {
             DISPATCH();
         }
     }
-    int64_t k = (int64_t)((w >> 8) & 65535u);
-    *sp++ = consts[k];
+    *sp++ = consts[(w >> 8) & 65535u];
     DISPATCH();
 }
 L_undef:
@@ -609,15 +651,26 @@ L_load_get_named: {
     uint64_t v = locals[(w >> 8) & 65535u];
     if (__builtin_expect(v != BBP_EMPTY_WORD, 1)) {
         if (rem > 0) {
-            uint64_t val = bbp_read_ic(ctx, pc, v, &work_added, &left, &rem, left - rem);
-            if (val != BBP_EMPTY_WORD) {
+            BbpIcRes ic = bbp_read_ic(ctx, pc, v, (w & BBP_PACK_LAZY_FN_KEY) != 0);
+            if (__builtin_expect(ic.val != BBP_EMPTY_WORD, 1)) {
+                APPLY_IC_CHARGE(ic);
                 named_miss = 0;
-                *sp++ = val; pc++; rem--;
+                *sp++ = ic.val; pc++; rem--;
                 DISPATCH();
             }
             BAIL_STEP();
         }
         *sp++ = v; DISPATCH();
+    }
+    if ((w & BBP_PACK_LEN_KEY) != 0 && rem > 0) {
+        int64_t ran_now = left - rem;
+        if (work_rem - work_added - ran_now >= 7) {
+            *sp++ = bbp_number((double)ctx->frames[top].argument_count);
+            pc++; rem--; work_added += 6;
+            int64_t wrem = work_rem - work_added;
+            if (left > wrem) { rem = wrem - (ran_now + 1); left = wrem; }
+            DISPATCH();
+        }
     }
     BAIL_STEP();
 }
@@ -625,20 +678,36 @@ L_load_get_named_store: {
     uint64_t v = locals[(w >> 8) & 65535u];
     if (__builtin_expect(v != BBP_EMPTY_WORD, 1)) {
         if (rem > 0) {
-            uint64_t val = bbp_read_ic(ctx, pc, v, &work_added, &left, &rem, left - rem);
-            if (val != BBP_EMPTY_WORD) {
+            BbpIcRes ic = bbp_read_ic(ctx, pc, v, (w & BBP_PACK_LAZY_FN_KEY) != 0);
+            if (__builtin_expect(ic.val != BBP_EMPTY_WORD, 1)) {
+                APPLY_IC_CHARGE(ic);
                 named_miss = 0;
                 pc++; rem--;
                 if (rem > 0 && ctx->loops_entries[(pc + 1) & 63] != pc + 1) {
-                    locals[(w >> 40) & 255u] = val;
+                    locals[(w >> 40) & 255u] = ic.val;
                     pc++; rem--;
                     DISPATCH();
                 }
-                *sp++ = val; DISPATCH();
+                *sp++ = ic.val; DISPATCH();
             }
             BAIL_STEP();
         }
         *sp++ = v; DISPATCH();
+    }
+    if ((w & BBP_PACK_LEN_KEY) != 0 && rem > 0) {
+        int64_t ran_now = left - rem;
+        if (work_rem - work_added - ran_now >= 7) {
+            uint64_t n = bbp_number((double)ctx->frames[top].argument_count);
+            pc++; rem--; work_added += 6;
+            int64_t wrem = work_rem - work_added;
+            if (left > wrem) { rem = wrem - (ran_now + 1); left = wrem; }
+            if (rem > 0 && ctx->loops_entries[(pc + 1) & 63] != pc + 1) {
+                locals[(w >> 40) & 255u] = n;
+                pc++; rem--;
+                DISPATCH();
+            }
+            *sp++ = n; DISPATCH();
+        }
     }
     BAIL_STEP();
 }
@@ -666,6 +735,17 @@ L_load_load: {
         }
         *sp++ = v; DISPATCH();
     }
+    if ((w & BBP_PACK_GET_INDEXED_NXT) != 0 && rem >= 2) {
+        int64_t idx = bbp_number_index(locals[(w >> 24) & 65535u]);
+        if (idx >= 0 && idx < ctx->frames[top].argument_count) {
+            int64_t off = (int64_t)ctx->functions[fid].locals + idx;
+            if (lb + off < ltop) {
+                *sp++ = locals[off];
+                pc += 2; rem -= 2;
+                DISPATCH();
+            }
+        }
+    }
     BAIL_STEP();
 }
 L_load_const: {
@@ -677,12 +757,24 @@ L_load_const: {
         }
         *sp++ = v; DISPATCH();
     }
+    if ((w & BBP_PACK_GET_INDEXED_NXT) != 0 && rem >= 2) {
+        int64_t idx = bbp_number_index(consts[(w >> 24) & 65535u]);
+        if (idx >= 0 && idx < ctx->frames[top].argument_count) {
+            int64_t off = (int64_t)ctx->functions[fid].locals + idx;
+            if (lb + off < ltop) {
+                *sp++ = locals[off];
+                pc += 2; rem -= 2;
+                DISPATCH();
+            }
+        }
+    }
     BAIL_STEP();
 }
 L_store: {
     locals[(w >> 8) & 65535u] = *--sp;
     if (__builtin_expect(ctx->loops_entries[pc & 63] == pc && ctx->memo_blocked < 0 &&
                          (sp - stack_base) == ob && rem >= 256, 0)) {
+        exit_at = pc - 1;
         exit_reason = BBP_EXIT_LOOPENTRY;
         goto L_exit;
     }
@@ -700,9 +792,10 @@ L_dup: {
 L_dup_get_named: {
     uint64_t v = sp[-1];
     if (rem > 0) {
-        uint64_t val = bbp_read_ic(ctx, pc, v, &work_added, &left, &rem, left - rem);
-        if (val != BBP_EMPTY_WORD) {
-            named_miss = 0; *sp++ = val; pc++; rem--;
+        BbpIcRes ic = bbp_read_ic(ctx, pc, v, (w & BBP_PACK_LAZY_FN_KEY) != 0);
+        if (__builtin_expect(ic.val != BBP_EMPTY_WORD, 1)) {
+            APPLY_IC_CHARGE(ic);
+            named_miss = 0; *sp++ = ic.val; pc++; rem--;
             DISPATCH();
         }
         BAIL_STEP();
@@ -712,17 +805,18 @@ L_dup_get_named: {
 L_dup_get_named_load: {
     uint64_t v = sp[-1];
     if (rem > 0) {
-        uint64_t val = bbp_read_ic(ctx, pc, v, &work_added, &left, &rem, left - rem);
-        if (val != BBP_EMPTY_WORD) {
+        BbpIcRes ic = bbp_read_ic(ctx, pc, v, (w & BBP_PACK_LAZY_FN_KEY) != 0);
+        if (__builtin_expect(ic.val != BBP_EMPTY_WORD, 1)) {
+            APPLY_IC_CHARGE(ic);
             named_miss = 0; pc++; rem--;
             if (rem > 0) {
                 uint64_t first = locals[(w >> 8) & 65535u];
                 if (first != BBP_EMPTY_WORD) {
-                    sp[0] = val; sp[1] = first; sp += 2; pc++; rem--;
+                    sp[0] = ic.val; sp[1] = first; sp += 2; pc++; rem--;
                     DISPATCH();
                 }
             }
-            *sp++ = val; DISPATCH();
+            *sp++ = ic.val; DISPATCH();
         }
         BAIL_STEP();
     }
@@ -823,8 +917,12 @@ L_binary: {
     int bop = (int)((w >> 8) & 255u);
     uint64_t x = sp[-2], y = sp[-1];
     if (__builtin_expect(x < BBP_NUM_LIMIT && y < BBP_NUM_LIMIT, 1)) {
-        sp--; sp[-1] = bbp_arithmetic(bop, bbp_bits_f64(x), bbp_bits_f64(y));
-        DISPATCH();
+        uint64_t res = bbp_arithmetic_fast(bop, bbp_bits_f64(x), bbp_bits_f64(y));
+        if (__builtin_expect(res != BBP_EMPTY_WORD, 1)) {
+            sp--; sp[-1] = res;
+            DISPATCH();
+        }
+        BAIL_STEP();
     }
     if (bop == BBP_OP_LOOSEEQ &&
         (x == BBP_NULL_WORD || x == BBP_UNDEF_WORD || y == BBP_NULL_WORD || y == BBP_UNDEF_WORD) &&
@@ -837,8 +935,11 @@ L_binary: {
 L_unary: {
     uint64_t v = sp[-1];
     if (__builtin_expect(v < BBP_NUM_LIMIT, 1)) {
-        sp[-1] = bbp_number(bbp_unary_number((int)((w >> 8) & 255u), bbp_bits_f64(v)));
-        DISPATCH();
+        uint64_t res = bbp_unary_fast((int)((w >> 8) & 255u), bbp_bits_f64(v));
+        if (__builtin_expect(res != BBP_EMPTY_WORD, 1)) {
+            sp[-1] = res;
+            DISPATCH();
+        }
     }
     BAIL_STEP();
 }
@@ -857,19 +958,19 @@ L_not_branch: {
     DISPATCH();
 }
 L_jump: {
+    int64_t at = pc - 1;
     pc = (int64_t)(w >> 32);
     if (pc < at && (sp - stack_base) == ob && rem >= 256) {
-        int64_t real_lb = (top == 0) ? ctx->entry_lb : (ctx->ltop_delta + lb);
-        if (!(ctx->loop_rejected && pc == ctx->loop_header && real_lb == ctx->loop_base)) {
-            exit_reason = BBP_EXIT_BACKEDGE; goto L_exit;
+        if (!(ctx->loop_rejected && pc == ctx->loop_header && lb == ctx->loop_base)) {
+            exit_at = at; exit_reason = BBP_EXIT_BACKEDGE; goto L_exit;
         }
         if (ctx->fragments_enabled && rem >= ctx->frag_min_steps) {
-            if (ctx->jit_sites_len < BBP_FRAG_SITES) { exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
+            if (ctx->jit_sites_len < BBP_FRAG_SITES) { exit_at = at; exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
             int64_t site = (pc ^ (pc >> 14)) & (BBP_FRAG_SITES - 1);
             uint16_t route = ctx->jit_sites[site];
             if (route != BBP_CALL_DISABLED) {
                 if ((int64_t)route < ctx->frag_warmup) ctx->jit_sites[site] = (uint16_t)(route + 1);
-                else { exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
+                else { exit_at = at; exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
             }
         }
     }
@@ -903,12 +1004,12 @@ L_return: {
         f_strict = cf->strict;
         captures = new_cap; named_miss = 0;
         if (ctx->fragments_enabled && rem >= ctx->frag_min_steps) {
-            if (ctx->jit_sites_len < BBP_FRAG_SITES) { exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
+            if (ctx->jit_sites_len < BBP_FRAG_SITES) { exit_at = pc; exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
             int64_t site = (pc ^ (pc >> 14)) & (BBP_FRAG_SITES - 1);
             uint16_t route = ctx->jit_sites[site];
             if (route != BBP_CALL_DISABLED) {
                 if ((int64_t)route < ctx->frag_warmup) ctx->jit_sites[site] = (uint16_t)(route + 1);
-                else { exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
+                else { exit_at = pc; exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
             }
         }
         DISPATCH();
@@ -964,15 +1065,18 @@ L_do_call:
                                (n_argc <= 4) && (n_argc == 0 || bbp_scalar_input(stack_base[first]));
                 if (!may_memo && callee_fid < ctx->functions_len && callee_fid < ctx->heights_len &&
                     (callee_fid >= ctx->cold_len || ctx->cold[callee_fid] == 0) &&
-                    top + 1 < ctx->frame_cap && top + 1 < ctx->max_frames) {
+                    top + 1 < ctx->max_frames) {
                     const BbpFunction *nf = &ctx->functions[callee_fid];
                     int64_t cost = (int64_t)nf->locals + n_argc;
                     int64_t nheight = (int64_t)ctx->heights[callee_fid];
                     int64_t ran_now = left - rem;
                     if (nf->kind < 2 && nf->count > 0 && (int64_t)nf->start + (int64_t)nf->count <= prog_len &&
-                        ltop + cost <= ctx->local_cap && base + nheight < ctx->stack_cap &&
                         cost + nheight <= ctx->max_stack - ltop - base &&
                         cost <= work_rem - work_added - ran_now) {
+                        if (__builtin_expect(top + 1 >= ctx->frame_cap || ltop + cost > ctx->local_cap ||
+                                             base + nheight > ctx->stack_cap, 0)) {
+                            pc--; exit_at = pc; rem++; exit_reason = BBP_EXIT_GROW; goto L_exit;
+                        }
                         int64_t new_cap = nf->captures != 0 ? (int64_t)tnode->start : 0;
                         ctx->frames[top].pc = pc;
                         work_added += cost;
@@ -983,7 +1087,10 @@ L_do_call:
                         int64_t supplied = n_argc < (int64_t)nf->params ? n_argc : (int64_t)nf->params;
                         int64_t i = 0;
                         for (; i < supplied; i++) nloc[i] = stack_base[first + i];
-                        for (; i < (int64_t)nf->locals; i++) nloc[i] = BBP_UNDEF_WORD;
+                        for (; i < (int64_t)nf->locals; i++) {
+                            nloc[i] = BBP_UNDEF_WORD;
+                            BBP_NO_IDIOM(i);
+                        }
                         uint64_t *nargs = nloc + nf->locals;
                         for (int64_t j = 0; j < n_argc; j++) nargs[j] = stack_base[first + j];
                         ltop = new_lb + cost;
@@ -1000,7 +1107,7 @@ L_do_call:
                         fr->input = BBP_UNDEF_WORD;
                         fr->output = BBP_UNDEF_WORD;
                         fr->index = 0;
-                        memset(fr->native, 0, 5);
+                        fr->native[0] = 0; fr->native[1] = 0; fr->native[2] = 0; fr->native[3] = 0; fr->native[4] = 0;
                         fast_depth++;
                         lb = new_lb; locals = nloc;
                         ob = base;
@@ -1010,12 +1117,12 @@ L_do_call:
                         pc = (int64_t)nf->start;
                         captures = new_cap; named_miss = 0;
                         if (ctx->fragments_enabled && rem >= ctx->frag_min_steps) {
-                            if (ctx->jit_sites_len < BBP_FRAG_SITES) { exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
+                            if (ctx->jit_sites_len < BBP_FRAG_SITES) { exit_at = pc; exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
                             int64_t site = (pc ^ (pc >> 14)) & (BBP_FRAG_SITES - 1);
                             uint16_t route = ctx->jit_sites[site];
                             if (route != BBP_CALL_DISABLED) {
                                 if ((int64_t)route < ctx->frag_warmup) ctx->jit_sites[site] = (uint16_t)(route + 1);
-                                else { exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
+                                else { exit_at = pc; exit_reason = BBP_EXIT_FRAGMENT; goto L_exit; }
                             }
                         }
                         DISPATCH();
@@ -1124,8 +1231,11 @@ L_read_cell: {
 }
 L_get_named: {
     if (!named_miss) {
-        uint64_t val = bbp_read_ic(ctx, at, sp[-1], &work_added, &left, &rem, left - rem);
-        if (val != BBP_EMPTY_WORD) { sp[-1] = val; DISPATCH(); }
+        BbpIcRes ic = bbp_read_ic(ctx, pc - 1, sp[-1], (w & BBP_PACK_LAZY_FN_KEY) != 0);
+        if (__builtin_expect(ic.val != BBP_EMPTY_WORD, 1)) {
+            APPLY_IC_CHARGE(ic);
+            sp[-1] = ic.val; DISPATCH();
+        }
     }
     BAIL_STEP();
 }
@@ -1139,10 +1249,11 @@ L_global:
     *sp++ = ctx->global_val;
     DISPATCH();
 
-L_exit:
+L_exit: {
+    int64_t new_sp = (int64_t)(sp - stack_base);
     st[0] = pc;
-    st[1] = at;
-    st[2] = (int64_t)(sp - stack_base);
+    st[1] = exit_at;
+    st[2] = new_sp;
     st[3] = lb;
     st[4] = ob;
     st[5] = top;
@@ -1157,12 +1268,14 @@ L_exit:
     st[15] = (int64_t)f_strict;
     st[16] = (int64_t)named_miss;
     st[17] = exit_reason;
+}
 #undef DISPATCH
 #undef BAIL_STEP
+#undef APPLY_IC_CHARGE
 }
 
 /* ============================================================================
-   Prototype (b2): Clang [[clang::musttail]] handler-table dispatch loop
+   Prototype (b2): Clang [[clang::musttail]] handler-table dispatch loop (leaf)
    ============================================================================ */
 #if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
 #define BBP_MUSTTAIL __attribute__((musttail))
@@ -1178,10 +1291,11 @@ static const BbpMtHandler bbp_mt_table[48];
 
 static __attribute__((noinline)) void bbp_mt_exit(int64_t pc, int64_t at, uint64_t *sp, uint64_t *locals,
                                                    int64_t rem, int64_t reason, BbpCtx *ctx) {
+    int64_t new_sp = (int64_t)(sp - ctx->stack_base);
     int64_t *st = ctx->out;
     st[0] = pc;
     st[1] = at;
-    st[2] = (int64_t)(sp - ctx->stack_base);
+    st[2] = new_sp;
     st[3] = (int64_t)(locals - ctx->locals_base);
     st[4] = ctx->ob;
     st[5] = ctx->top;
@@ -1209,6 +1323,16 @@ static __attribute__((noinline)) void bbp_mt_exit(int64_t pc, int64_t at, uint64
 } while (0)
 
 #define MT_BAIL() do { bbp_mt_exit(pc - 1, pc - 1, sp, locals, rem + 1, BBP_EXIT_STEP, ctx); return; } while (0)
+
+#define MT_APPLY_IC_CHARGE(ic) do { \
+    if (__builtin_expect((ic).charged != 0, 0)) { \
+        int64_t _ran = ctx->left - rem; \
+        if (ctx->work_rem - ctx->work_added - _ran < (ic).charged) MT_BAIL(); \
+        ctx->work_added += (ic).charged; \
+        int64_t _wrem = ctx->work_rem - ctx->work_added; \
+        if (ctx->left > _wrem) { rem = _wrem - _ran; ctx->left = _wrem; } \
+    } \
+} while (0)
 
 static void bbp_mt_cold(BBP_MT_ARGS) { (void)consts; (void)prog; (void)w; MT_BAIL(); }
 static void bbp_mt_const(BBP_MT_ARGS) {
@@ -1244,11 +1368,25 @@ static void bbp_mt_load_get_named(BBP_MT_ARGS) {
     uint64_t v = locals[(w >> 8) & 65535u];
     if (__builtin_expect(v != BBP_EMPTY_WORD, 1)) {
         if (rem > 0) {
-            uint64_t val = bbp_read_ic(ctx, pc, v, &ctx->work_added, &ctx->left, &rem, ctx->left - rem);
-            if (val != BBP_EMPTY_WORD) { ctx->named_miss = 0; *sp++ = val; MT_NEXT(pc + 1, sp, locals, consts, rem - 1); }
+            BbpIcRes ic = bbp_read_ic(ctx, pc, v, (w & BBP_PACK_LAZY_FN_KEY) != 0);
+            if (__builtin_expect(ic.val != BBP_EMPTY_WORD, 1)) {
+                MT_APPLY_IC_CHARGE(ic);
+                ctx->named_miss = 0; *sp++ = ic.val; MT_NEXT(pc + 1, sp, locals, consts, rem - 1);
+            }
             MT_BAIL();
         }
         *sp++ = v; MT_NEXT(pc, sp, locals, consts, rem);
+    }
+    if ((w & BBP_PACK_LEN_KEY) != 0 && rem > 0) {
+        int64_t ran_now = ctx->left - rem;
+        if (ctx->work_rem - ctx->work_added - ran_now >= 7) {
+            *sp++ = bbp_number((double)ctx->frames[ctx->top].argument_count);
+            ctx->work_added += 6;
+            int64_t wrem = ctx->work_rem - ctx->work_added;
+            int64_t nrem = rem - 1;
+            if (ctx->left > wrem) { nrem = wrem - (ran_now + 1); ctx->left = wrem; }
+            MT_NEXT(pc + 1, sp, locals, consts, nrem);
+        }
     }
     MT_BAIL();
 }
@@ -1256,18 +1394,33 @@ static void bbp_mt_load_get_named_store(BBP_MT_ARGS) {
     uint64_t v = locals[(w >> 8) & 65535u];
     if (__builtin_expect(v != BBP_EMPTY_WORD, 1)) {
         if (rem > 0) {
-            uint64_t val = bbp_read_ic(ctx, pc, v, &ctx->work_added, &ctx->left, &rem, ctx->left - rem);
-            if (val != BBP_EMPTY_WORD) {
+            BbpIcRes ic = bbp_read_ic(ctx, pc, v, (w & BBP_PACK_LAZY_FN_KEY) != 0);
+            if (__builtin_expect(ic.val != BBP_EMPTY_WORD, 1)) {
+                MT_APPLY_IC_CHARGE(ic);
                 ctx->named_miss = 0; pc++; rem--;
                 if (rem > 0 && ctx->loops_entries[(pc + 1) & 63] != pc + 1) {
-                    locals[(w >> 40) & 255u] = val;
+                    locals[(w >> 40) & 255u] = ic.val;
                     MT_NEXT(pc + 1, sp, locals, consts, rem - 1);
                 }
-                *sp++ = val; MT_NEXT(pc, sp, locals, consts, rem);
+                *sp++ = ic.val; MT_NEXT(pc, sp, locals, consts, rem);
             }
             MT_BAIL();
         }
         *sp++ = v; MT_NEXT(pc, sp, locals, consts, rem);
+    }
+    if ((w & BBP_PACK_LEN_KEY) != 0 && rem > 0) {
+        int64_t ran_now = ctx->left - rem;
+        if (ctx->work_rem - ctx->work_added - ran_now >= 7) {
+            uint64_t n = bbp_number((double)ctx->frames[ctx->top].argument_count);
+            pc++; rem--; ctx->work_added += 6;
+            int64_t wrem = ctx->work_rem - ctx->work_added;
+            if (ctx->left > wrem) { rem = wrem - (ran_now + 1); ctx->left = wrem; }
+            if (rem > 0 && ctx->loops_entries[(pc + 1) & 63] != pc + 1) {
+                locals[(w >> 40) & 255u] = n;
+                MT_NEXT(pc + 1, sp, locals, consts, rem - 1);
+            }
+            *sp++ = n; MT_NEXT(pc, sp, locals, consts, rem);
+        }
     }
     MT_BAIL();
 }
@@ -1293,6 +1446,16 @@ static void bbp_mt_load_load(BBP_MT_ARGS) {
         }
         *sp++ = v; MT_NEXT(pc, sp, locals, consts, rem);
     }
+    if ((w & BBP_PACK_GET_INDEXED_NXT) != 0 && rem >= 2) {
+        int64_t idx = bbp_number_index(locals[(w >> 24) & 65535u]);
+        if (idx >= 0 && idx < ctx->frames[ctx->top].argument_count) {
+            int64_t off = (int64_t)ctx->functions[ctx->fid].locals + idx;
+            if ((int64_t)(locals - ctx->locals_base) + off < ctx->ltop) {
+                *sp++ = locals[off];
+                MT_NEXT(pc + 2, sp, locals, consts, rem - 2);
+            }
+        }
+    }
     MT_BAIL();
 }
 static void bbp_mt_load_const(BBP_MT_ARGS) {
@@ -1302,6 +1465,16 @@ static void bbp_mt_load_const(BBP_MT_ARGS) {
             sp[0] = v; sp[1] = consts[(w >> 24) & 65535u]; MT_NEXT(pc + 1, sp + 2, locals, consts, rem - 1);
         }
         *sp++ = v; MT_NEXT(pc, sp, locals, consts, rem);
+    }
+    if ((w & BBP_PACK_GET_INDEXED_NXT) != 0 && rem >= 2) {
+        int64_t idx = bbp_number_index(consts[(w >> 24) & 65535u]);
+        if (idx >= 0 && idx < ctx->frames[ctx->top].argument_count) {
+            int64_t off = (int64_t)ctx->functions[ctx->fid].locals + idx;
+            if ((int64_t)(locals - ctx->locals_base) + off < ctx->ltop) {
+                *sp++ = locals[off];
+                MT_NEXT(pc + 2, sp, locals, consts, rem - 2);
+            }
+        }
     }
     MT_BAIL();
 }
@@ -1316,11 +1489,13 @@ static void bbp_mt_store(BBP_MT_ARGS) {
 static void bbp_mt_pop(BBP_MT_ARGS) { (void)w; MT_NEXT(pc, sp - 1, locals, consts, rem); }
 static void bbp_mt_dup(BBP_MT_ARGS) { (void)w; *sp = sp[-1]; MT_NEXT(pc, sp + 1, locals, consts, rem); }
 static void bbp_mt_dup_get_named(BBP_MT_ARGS) {
-    (void)w;
     uint64_t v = sp[-1];
     if (rem > 0) {
-        uint64_t val = bbp_read_ic(ctx, pc, v, &ctx->work_added, &ctx->left, &rem, ctx->left - rem);
-        if (val != BBP_EMPTY_WORD) { ctx->named_miss = 0; *sp++ = val; MT_NEXT(pc + 1, sp, locals, consts, rem - 1); }
+        BbpIcRes ic = bbp_read_ic(ctx, pc, v, (w & BBP_PACK_LAZY_FN_KEY) != 0);
+        if (__builtin_expect(ic.val != BBP_EMPTY_WORD, 1)) {
+            MT_APPLY_IC_CHARGE(ic);
+            ctx->named_miss = 0; *sp++ = ic.val; MT_NEXT(pc + 1, sp, locals, consts, rem - 1);
+        }
         MT_BAIL();
     }
     *sp++ = v; MT_NEXT(pc, sp, locals, consts, rem);
@@ -1328,14 +1503,15 @@ static void bbp_mt_dup_get_named(BBP_MT_ARGS) {
 static void bbp_mt_dup_get_named_load(BBP_MT_ARGS) {
     uint64_t v = sp[-1];
     if (rem > 0) {
-        uint64_t val = bbp_read_ic(ctx, pc, v, &ctx->work_added, &ctx->left, &rem, ctx->left - rem);
-        if (val != BBP_EMPTY_WORD) {
+        BbpIcRes ic = bbp_read_ic(ctx, pc, v, (w & BBP_PACK_LAZY_FN_KEY) != 0);
+        if (__builtin_expect(ic.val != BBP_EMPTY_WORD, 1)) {
+            MT_APPLY_IC_CHARGE(ic);
             ctx->named_miss = 0; pc++; rem--;
             if (rem > 0) {
                 uint64_t first = locals[(w >> 8) & 65535u];
-                if (first != BBP_EMPTY_WORD) { sp[0] = val; sp[1] = first; MT_NEXT(pc + 1, sp + 2, locals, consts, rem - 1); }
+                if (first != BBP_EMPTY_WORD) { sp[0] = ic.val; sp[1] = first; MT_NEXT(pc + 1, sp + 2, locals, consts, rem - 1); }
             }
-            *sp++ = val; MT_NEXT(pc, sp, locals, consts, rem);
+            *sp++ = ic.val; MT_NEXT(pc, sp, locals, consts, rem);
         }
         MT_BAIL();
     }
@@ -1424,8 +1600,12 @@ static void bbp_mt_binary(BBP_MT_ARGS) {
     int bop = (int)((w >> 8) & 255u);
     uint64_t x = sp[-2], y = sp[-1];
     if (__builtin_expect(x < BBP_NUM_LIMIT && y < BBP_NUM_LIMIT, 1)) {
-        sp--; sp[-1] = bbp_arithmetic(bop, bbp_bits_f64(x), bbp_bits_f64(y));
-        MT_NEXT(pc, sp, locals, consts, rem);
+        uint64_t res = bbp_arithmetic_fast(bop, bbp_bits_f64(x), bbp_bits_f64(y));
+        if (__builtin_expect(res != BBP_EMPTY_WORD, 1)) {
+            sp--; sp[-1] = res;
+            MT_NEXT(pc, sp, locals, consts, rem);
+        }
+        MT_BAIL();
     }
     if (bop == BBP_OP_LOOSEEQ &&
         (x == BBP_NULL_WORD || x == BBP_UNDEF_WORD || y == BBP_NULL_WORD || y == BBP_UNDEF_WORD) &&
@@ -1438,8 +1618,11 @@ static void bbp_mt_binary(BBP_MT_ARGS) {
 static void bbp_mt_unary(BBP_MT_ARGS) {
     uint64_t v = sp[-1];
     if (__builtin_expect(v < BBP_NUM_LIMIT, 1)) {
-        sp[-1] = bbp_number(bbp_unary_number((int)((w >> 8) & 255u), bbp_bits_f64(v)));
-        MT_NEXT(pc, sp, locals, consts, rem);
+        uint64_t res = bbp_unary_fast((int)((w >> 8) & 255u), bbp_bits_f64(v));
+        if (__builtin_expect(res != BBP_EMPTY_WORD, 1)) {
+            sp[-1] = res;
+            MT_NEXT(pc, sp, locals, consts, rem);
+        }
     }
     MT_BAIL();
 }
@@ -1466,8 +1649,8 @@ static void bbp_mt_jump(BBP_MT_ARGS) {
     int64_t at = pc - 1;
     int64_t npc = (int64_t)(w >> 32);
     if (npc < at && (sp - ctx->stack_base) == ctx->ob && rem >= 256) {
-        int64_t real_lb = (ctx->top == 0) ? ctx->entry_lb : (ctx->ltop_delta + (int64_t)(locals - ctx->locals_base));
-        if (!(ctx->loop_rejected && npc == ctx->loop_header && real_lb == ctx->loop_base)) {
+        int64_t lb = (int64_t)(locals - ctx->locals_base);
+        if (!(ctx->loop_rejected && npc == ctx->loop_header && lb == ctx->loop_base)) {
             bbp_mt_exit(npc, at, sp, locals, rem, BBP_EXIT_BACKEDGE, ctx); return;
         }
         if (ctx->fragments_enabled && rem >= ctx->frag_min_steps) {
@@ -1574,15 +1757,18 @@ static void bbp_mt_return(BBP_MT_ARGS) {
                                (n_argc <= 4) && (n_argc == 0 || bbp_scalar_input(stack_base[first])); \
                 if (!may_memo && callee_fid < ctx->functions_len && callee_fid < ctx->heights_len && \
                     (callee_fid >= ctx->cold_len || ctx->cold[callee_fid] == 0) && \
-                    ctx->top + 1 < ctx->frame_cap && ctx->top + 1 < ctx->max_frames) { \
+                    ctx->top + 1 < ctx->max_frames) { \
                     const BbpFunction *nf = &ctx->functions[callee_fid]; \
                     int64_t cost = (int64_t)nf->locals + n_argc; \
                     int64_t nheight = (int64_t)ctx->heights[callee_fid]; \
                     int64_t ran_now = ctx->left - rem; \
                     if (nf->kind < 2 && nf->count > 0 && (int64_t)nf->start + (int64_t)nf->count <= ctx->prog_len && \
-                        ctx->ltop + cost <= ctx->local_cap && base + nheight < ctx->stack_cap && \
                         cost + nheight <= ctx->max_stack - ctx->ltop - base && \
                         cost <= ctx->work_rem - ctx->work_added - ran_now) { \
+                        if (__builtin_expect(ctx->top + 1 >= ctx->frame_cap || ctx->ltop + cost > ctx->local_cap || \
+                                             base + nheight > ctx->stack_cap, 0)) { \
+                            bbp_mt_exit(pc - 1, pc - 1, sp, locals, rem + 1, BBP_EXIT_GROW, ctx); return; \
+                        } \
                         int64_t new_cap = nf->captures != 0 ? (int64_t)tnode->start : 0; \
                         ctx->frames[ctx->top].pc = pc; \
                         ctx->work_added += cost; \
@@ -1593,7 +1779,10 @@ static void bbp_mt_return(BBP_MT_ARGS) {
                         int64_t supplied = n_argc < (int64_t)nf->params ? n_argc : (int64_t)nf->params; \
                         int64_t i = 0; \
                         for (; i < supplied; i++) nloc[i] = stack_base[first + i]; \
-                        for (; i < (int64_t)nf->locals; i++) nloc[i] = BBP_UNDEF_WORD; \
+                        for (; i < (int64_t)nf->locals; i++) { \
+                            nloc[i] = BBP_UNDEF_WORD; \
+                            BBP_NO_IDIOM(i); \
+                        } \
                         uint64_t *nargs = nloc + nf->locals; \
                         for (int64_t j = 0; j < n_argc; j++) nargs[j] = stack_base[first + j]; \
                         ctx->ltop = new_lb + cost; \
@@ -1610,7 +1799,7 @@ static void bbp_mt_return(BBP_MT_ARGS) {
                         fr->input = BBP_UNDEF_WORD; \
                         fr->output = BBP_UNDEF_WORD; \
                         fr->index = 0; \
-                        memset(fr->native, 0, 5); \
+                        fr->native[0] = 0; fr->native[1] = 0; fr->native[2] = 0; fr->native[3] = 0; fr->native[4] = 0; \
                         ctx->fast_depth++; \
                         locals = nloc; \
                         ctx->ob = base; \
@@ -1738,10 +1927,12 @@ static void bbp_mt_read_cell(BBP_MT_ARGS) {
     MT_BAIL();
 }
 static void bbp_mt_get_named(BBP_MT_ARGS) {
-    (void)w;
     if (!ctx->named_miss) {
-        uint64_t val = bbp_read_ic(ctx, pc - 1, sp[-1], &ctx->work_added, &ctx->left, &rem, ctx->left - rem);
-        if (val != BBP_EMPTY_WORD) { sp[-1] = val; MT_NEXT(pc, sp, locals, consts, rem); }
+        BbpIcRes ic = bbp_read_ic(ctx, pc - 1, sp[-1], (w & BBP_PACK_LAZY_FN_KEY) != 0);
+        if (__builtin_expect(ic.val != BBP_EMPTY_WORD, 1)) {
+            MT_APPLY_IC_CHARGE(ic);
+            sp[-1] = ic.val; MT_NEXT(pc, sp, locals, consts, rem);
+        }
     }
     MT_BAIL();
 }
@@ -1795,100 +1986,100 @@ static __attribute__((noinline)) void bbp_run_musttail(BbpCtx *ctx) {
                             ctx->consts_base + st[14], ctx->prog, rem - 1, w, ctx);
 }
 
-/* Entry point called from Goose via extern fn.
+/* Zero-copy entry point called from Goose.
+   Operates directly on Goose's pre-sized job.locals, job.operands, and job.frames.
    mode: 2 = computed-goto direct-threaded, 3 = Clang musttail handler table. */
 static __attribute__((noinline)) void bbp_dispatch_c(
     gs_i64 mode,
-    r_u64 prog, gs_i64 prog_len,
-    r_u64 locals, gs_i64 local_cap,
-    r_u64 stack, gs_i64 stack_cap,
-    r_u64 frames_raw, gs_i64 frame_cap,
-    r_u8 consts_bytes, gs_i64 consts_len,
-    r_u8 functions_bytes, gs_i64 functions_len,
-    r_u32 heights, gs_i64 heights_len,
-    r_u32 cold, gs_i64 cold_len,
-    r_u8 nodes_bytes, gs_i64 nodes_len,
-    r_u8 values_bytes, gs_i64 values_len,
-    r_u8 strings_bytes, gs_i64 strings_len,
-    r_u8 properties_bytes, gs_i64 properties_len,
-    r_u8 field_cache_bytes,
-    r_u8 intrinsics_bytes, gs_i64 intrinsics_len,
-    r_i64 loops_entries,
-    r_u16 jit_sites, gs_i64 jit_sites_len,
-    r_u16 jit_route, gs_i64 jit_route_len,
-    r_i64 meta,
-    r_i64 state_words
+    sl_u64 prog,
+    r_u64 locals,
+    gs_i64 local_cap,
+    r_u64 stack,
+    gs_i64 stack_cap,
+    r_i64 frames_raw,
+    gs_i64 frame_cap,
+    sl_u8 consts_bytes,
+    gs_i64 consts_len,
+    sl_u8 functions_bytes,
+    gs_i64 functions_len,
+    sl_u32 heights,
+    sl_u32 cold,
+    sl_u8 nodes_bytes,
+    gs_i64 nodes_len,
+    sl_u8 values_bytes,
+    gs_i64 values_len,
+    sl_u8 strings_bytes,
+    gs_i64 strings_len,
+    sl_u8 properties_bytes,
+    gs_i64 properties_len,
+    sl_u8 field_cache_bytes,
+    sl_u8 intrinsics_bytes,
+    gs_i64 intrinsics_len,
+    sl_i64 loops_entries,
+    sl_u16 jit_sites,
+    sl_u16 jit_route,
+    r_i64 sw
 ) {
+    if (prog.len <= 0 || field_cache_bytes.len < (int64_t)(BBP_FIELD_SITES * sizeof(BbpFieldSite)) ||
+        loops_entries.len < 64 || frame_cap <= sw[5] || local_cap < sw[6] || stack_cap < sw[2] ||
+        sw[13] < 0 || sw[13] >= heights.len || sw[4] + (int64_t)((const uint32_t *)heights.data)[sw[13]] > stack_cap) {
+        sw[17] = BBP_EXIT_STEP;
+        return;
+    }
     BbpCtx ctx;
-    ctx.prog = (const uint64_t *)prog;
-    ctx.prog_len = prog_len;
+    ctx.prog = (const uint64_t *)prog.data;
+    ctx.prog_len = prog.len;
     ctx.locals_base = (uint64_t *)locals;
     ctx.local_cap = local_cap;
     ctx.stack_base = (uint64_t *)stack;
     ctx.stack_cap = stack_cap;
-    ctx.frames = (BbpFrame *)frames_raw;
+    ctx.frames = (BbpFrame *)(void *)frames_raw;
     ctx.frame_cap = frame_cap;
-    ctx.consts_base = (const uint64_t *)consts_bytes;
+    ctx.consts_base = (const uint64_t *)consts_bytes.data;
     ctx.consts_len = consts_len;
-    ctx.functions = (const BbpFunction *)functions_bytes;
+    ctx.functions = (const BbpFunction *)functions_bytes.data;
     ctx.functions_len = functions_len;
-    ctx.heights = (const uint32_t *)heights;
-    ctx.heights_len = heights_len;
-    ctx.cold = (const uint32_t *)cold;
-    ctx.cold_len = cold_len;
-    ctx.nodes = (const BbpNode *)nodes_bytes;
+    ctx.heights = (const uint32_t *)heights.data;
+    ctx.heights_len = heights.len;
+    ctx.cold = (const uint32_t *)cold.data;
+    ctx.cold_len = cold.len;
+    ctx.nodes = (const BbpNode *)nodes_bytes.data;
     ctx.nodes_len = nodes_len;
-    ctx.values = (const uint64_t *)values_bytes;
+    ctx.values = (const uint64_t *)values_bytes.data;
     ctx.values_len = values_len;
-    ctx.strings = (const BbpStr *)strings_bytes;
+    ctx.strings = (const BbpStr *)strings_bytes.data;
     ctx.strings_len = strings_len;
-    ctx.properties = (const BbpProperty *)properties_bytes;
+    ctx.properties = (const BbpProperty *)properties_bytes.data;
     ctx.properties_len = properties_len;
-    ctx.field_cache = (const BbpFieldSite *)field_cache_bytes;
-    ctx.intrinsics = (const uint8_t *)intrinsics_bytes;
+    ctx.field_cache = (const BbpFieldSite *)field_cache_bytes.data;
+    ctx.intrinsics = (const uint8_t *)intrinsics_bytes.data;
     ctx.intrinsics_len = intrinsics_len;
-    ctx.loops_entries = (const int64_t *)loops_entries;
-    ctx.jit_sites = (uint16_t *)jit_sites;
-    ctx.jit_sites_len = jit_sites_len;
-    ctx.jit_route = (uint16_t *)jit_route;
-    ctx.jit_route_len = jit_route_len;
-    ctx.proto_epoch = (uint32_t)meta[0];
-    ctx.call_builtin_code = (uint32_t)meta[1];
-    ctx.global_val = (uint64_t)meta[2];
-    ctx.handler_top = meta[3];
-    ctx.memo_blocked = meta[4];
-    ctx.max_frames = meta[5];
-    ctx.max_stack = meta[6];
-    ctx.loop_header = meta[7];
-    ctx.loop_base = meta[8];
-    int64_t flags = meta[9];
+    ctx.loops_entries = (const int64_t *)loops_entries.data;
+    ctx.jit_sites = (uint16_t *)jit_sites.data;
+    ctx.jit_sites_len = jit_sites.len;
+    ctx.jit_route = (uint16_t *)jit_route.data;
+    ctx.jit_route_len = jit_route.len;
+    ctx.proto_epoch = (uint32_t)sw[18];
+    ctx.call_builtin_code = (uint32_t)sw[19];
+    ctx.global_val = (uint64_t)sw[20];
+    ctx.handler_top = sw[21];
+    ctx.memo_blocked = sw[22];
+    ctx.max_frames = sw[23];
+    ctx.max_stack = sw[24];
+    ctx.loop_header = sw[25];
+    ctx.loop_base = sw[26];
+    int64_t flags = sw[27];
     ctx.loop_rejected = (uint8_t)(flags & 1);
     ctx.fragments_enabled = (uint8_t)((flags >> 1) & 1);
     ctx.calls_jit_enabled = (uint8_t)((flags >> 2) & 1);
-    ctx.frag_min_steps = meta[10];
-    ctx.frag_warmup = meta[11];
-    ctx.call_hot = meta[12];
-    ctx.call_max_args = meta[13];
-    ctx.entry_lb = meta[14];
-    ctx.ltop_delta = meta[15];
-    ctx.out = (int64_t *)state_words;
+    ctx.frag_min_steps = sw[28];
+    ctx.frag_warmup = sw[29];
+    ctx.call_hot = sw[30];
+    ctx.call_max_args = sw[31];
+    ctx.out = (int64_t *)sw;
 
     if (mode == 3) bbp_run_musttail(&ctx);
     else bbp_run_threaded(&ctx);
-}
-
-static void bbp_copy_frame_in(r_u64 frames_raw, r_u8 frame_bytes) {
-    memcpy((uint8_t *)frames_raw, (const uint8_t *)frame_bytes, sizeof(BbpFrame));
-}
-static void bbp_read_frame_out(r_u64 frames_raw, gs_i64 idx, r_i64 out_words) {
-    const BbpFrame *f = &((const BbpFrame *)frames_raw)[idx];
-    out_words[0] = f->function;
-    out_words[1] = f->pc;
-    out_words[2] = f->local_base;
-    out_words[3] = f->operand_base;
-    out_words[4] = (int64_t)f->callee;
-    out_words[5] = (int64_t)f->receiver;
-    out_words[6] = f->argument_count;
 }
 
 #endif

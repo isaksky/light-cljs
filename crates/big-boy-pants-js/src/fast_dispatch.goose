@@ -67,6 +67,32 @@ let fast_exit::Fuel: i64 = 1;
 let fast_exit::Fragment: i64 = 2;
 let fast_exit::Backedge: i64 = 3;
 let fast_exit::LoopEntry: i64 = 4;
+let fast_exit::Grow: i64 = 5;
+
+let pack_flag::LazyFnKey: u64 = 1 << 48;
+let pack_flag::LenKey: u64 = 1 << 49;
+let pack_flag::GetIndexedNext: u64 = 1 << 50;
+
+fn const_name_eq(c: const Code&, f_consts: i64, k: u64, lit: const u8[:]) -> bool {
+    let ci = f_consts + (k as i64);
+    if ci < 0 || ci >= c.constants.len { return false; }
+    let v = c.constants[ci];
+    if !v.is_string() { return false; }
+    let sid: i64 = v.sid();
+    if sid < 0 || sid >= c.strings.len { return false; }
+    let s .= c.strings[sid];
+    if s.len != lit.len { return false; }
+    let base: i64 = s.start;
+    if base + s.len > c.units.len { return false; }
+    for i in s.len { if c.units[base + i] != lit[i] { return false; } }
+    return true;
+}
+
+fn named_key_flags(c: const Code&, f_consts: i64, k: u64) -> u64 {
+    if const_name_eq(c, f_consts, k, "length") { return pack_flag::LazyFnKey | pack_flag::LenKey; }
+    if const_name_eq(c, f_consts, k, "name") || const_name_eq(c, f_consts, k, "prototype") { return pack_flag::LazyFnKey; }
+    return 0;
+}
 
 inline fn pack_abc(op: u8, a: u64 = 0, b: u64 = 0, c: u64 = 0) -> u64 {
     return op | ((a & 65535) << 8) | ((b & 65535) << 24) | ((c & 255) << 40);
@@ -75,7 +101,7 @@ inline fn pack_jump(op: u8, a: u64, d: u64, to: u32) -> u64 {
     return op | ((a & 65535) << 8) | ((d & 255) << 24) | ((to as u64) << 32);
 }
 
-fn pack_ins(c: const Code&, pc: i64, end: i64) -> u64 {
+fn pack_ins(c: const Code&, f_consts: i64, pc: i64, end: i64) -> u64 {
     return match c.ins[pc] {
         Const x => pack_abc(pack_op::Const, x.k),
         ConstTest x => {
@@ -92,19 +118,25 @@ fn pack_ins(c: const Code&, pc: i64, end: i64) -> u64 {
         },
         Undefined => pack_abc(pack_op::Undefined),
         Load x => pack_abc(pack_op::Load, x.slot),
-        LoadGetNamed x => pack_abc(pack_op::LoadGetNamed, x.slot, x.k),
-        LoadGetNamedStore x => pack_abc(pack_op::LoadGetNamedStore, x.slot, x.k, x.dst),
+        LoadGetNamed x => pack_abc(pack_op::LoadGetNamed, x.slot, x.k) | named_key_flags(c, f_consts, x.k),
+        LoadGetNamedStore x => pack_abc(pack_op::LoadGetNamedStore, x.slot, x.k, x.dst) | named_key_flags(c, f_consts, x.k),
         LoadJumpUnless x => {
             let target = pc + 1 + x.rel;
             if target >= 0 { pack_jump(pack_op::LoadJumpUnless, x.slot, 0, target as u32) } else { 0 }
         },
-        LoadLoad x => pack_abc(pack_op::LoadLoad, x.a, x.b),
-        LoadConst x => pack_abc(pack_op::LoadConst, x.slot, x.k),
+        LoadLoad x => {
+            let gi: u64 = if pc + 2 < end && (match c.ins[pc + 2] { GetIndexed => true, _ => false }) { pack_flag::GetIndexedNext } else { 0 };
+            pack_abc(pack_op::LoadLoad, x.a, x.b) | gi
+        },
+        LoadConst x => {
+            let gi: u64 = if pc + 2 < end && (match c.ins[pc + 2] { GetIndexed => true, _ => false }) { pack_flag::GetIndexedNext } else { 0 };
+            pack_abc(pack_op::LoadConst, x.slot, x.k) | gi
+        },
         Store x => pack_abc(pack_op::Store, x.slot),
         Pop => pack_abc(pack_op::Pop),
         Dup => pack_abc(pack_op::Dup),
-        DupGetNamed x => pack_abc(pack_op::DupGetNamed, 0, x.k),
-        DupGetNamedLoad x => pack_abc(pack_op::DupGetNamedLoad, x.slot, x.k),
+        DupGetNamed x => pack_abc(pack_op::DupGetNamed, 0, x.k) | named_key_flags(c, f_consts, x.k),
+        DupGetNamedLoad x => pack_abc(pack_op::DupGetNamedLoad, x.slot, x.k) | named_key_flags(c, f_consts, x.k),
         DupStorePop x => pack_abc(pack_op::DupStorePop, x.slot),
         DupAnd x => {
             let has_pop: u64 = if pc + 2 < end && (match c.ins[pc + 2] { Pop => true, _ => false }) { 1 } else { 0 };
@@ -146,7 +178,7 @@ fn pack_ins(c: const Code&, pc: i64, end: i64) -> u64 {
         CaptureReadConst x => pack_abc(pack_op::CaptureReadConst, x.slot, x.k),
         CapturePair x => pack_abc(pack_op::CapturePair, x.a, x.b),
         ReadCell => pack_abc(pack_op::ReadCell),
-        GetNamed x => pack_abc(pack_op::GetNamed, 0, x.k),
+        GetNamed x => pack_abc(pack_op::GetNamed, 0, x.k) | named_key_flags(c, f_consts, x.k),
         This x => pack_abc(pack_op::This, if x.sloppy { 1 } else { 0 }),
         Global => pack_abc(pack_op::Global),
         _ => 0,
@@ -157,44 +189,57 @@ fn pack_function(c: Code&, f: const Function&, start: i64) {
     if c.packed.len < c.ins.len { c.packed.resize(c.ins.len, 0); }
     let end = start + f.count;
     for pc in start..end {
-        c.packed[pc] = pack_ins(c, pc, end);
+        c.packed[pc] = pack_ins(c, f.constants, pc, end);
     }
 }
 
 struct FastScratch {
-    operands:   Value[1024] = [js_undefined(); 1024],
-    locals:     Value[1024] = [js_undefined(); 1024],
-    frames:     Frame[64]   = [Frame { function: -1, pc: 0, local_base: 0, operand_base: 0, callee: js_undefined(), receiver: js_undefined() }; 64],
-    c_operands: u64[1024]   = [0; 1024],
-    c_locals:   u64[1024]   = [0; 1024],
-    c_frames:   u64[680]    = [0; 680],
+    operands: Value[1024] = [js_undefined(); 1024],
+    locals:   Value[1024] = [js_undefined(); 1024],
+    frames:   Frame[64]   = [Frame { function: -1, pc: 0, local_base: 0, operand_base: 0, callee: js_undefined(), receiver: js_undefined() }; 64],
+}
+
+inline fn fast_entry_ok(w: u64, pc: i64, fast_depth: i64, named_miss: bool) -> bool {
+    let op = (w & 255) as u8;
+    if op == pack_op::Cold { return false; }
+    if op == pack_op::Call || op == pack_op::CallMethod { return false; }
+    if op == pack_op::GetNamed && named_miss { return false; }
+    if op == pack_op::Return && fast_depth == 0 { return false; }
+    if op == pack_op::Jump && ((w >> 32) as i64) < pc { return false; }
+    return true;
 }
 
 extern fn bbp_dispatch_c(
     mode:              i64,
-    prog:              const u64&, prog_len: i64,
-    locals:            u64&, local_cap: i64,
-    stack:             u64&, stack_cap: i64,
-    frames_raw:        u64&, frame_cap: i64,
-    consts_bytes:      const u8&, consts_len: i64,
-    functions_bytes:   const u8&, functions_len: i64,
-    heights:           const u32&, heights_len: i64,
-    cold:              const u32&, cold_len: i64,
-    nodes_bytes:       const u8&, nodes_len: i64,
-    values_bytes:      const u8&, values_len: i64,
-    strings_bytes:     const u8&, strings_len: i64,
-    properties_bytes:  const u8&, properties_len: i64,
-    field_cache_bytes: const u8&,
-    intrinsics_bytes:  const u8&, intrinsics_len: i64,
-    loops_entries:     const i64&,
-    jit_sites:         u16&, jit_sites_len: i64,
-    jit_route:         u16&, jit_route_len: i64,
-    meta:              const i64&,
+    prog:              const u64[:],
+    locals:            u64&,
+    local_cap:         i64,
+    stack:             u64&,
+    stack_cap:         i64,
+    frames_raw:        i64&,
+    frame_cap:         i64,
+    consts_bytes:      const u8[:],
+    consts_len:        i64,
+    functions_bytes:   const u8[:],
+    functions_len:     i64,
+    heights:           const u32[:],
+    cold:              const u32[:],
+    nodes_bytes:       const u8[:],
+    nodes_len:         i64,
+    values_bytes:      const u8[:],
+    values_len:        i64,
+    strings_bytes:     const u8[:],
+    strings_len:       i64,
+    properties_bytes:  const u8[:],
+    properties_len:    i64,
+    field_cache_bytes: const u8[:],
+    intrinsics_bytes:  const u8[:],
+    intrinsics_len:    i64,
+    loops_entries:     const i64[:],
+    jit_sites:         u16[:],
+    jit_route:         u16[:],
     state_words:       i64&,
 ) = "bbp_dispatch_c";
-
-extern fn bbp_copy_frame_in(frames_raw: u64&, frame_bytes: const u8&) = "bbp_copy_frame_in";
-extern fn bbp_read_frame_out(frames_raw: u64&, idx: i64, out_words: i64&) = "bbp_read_frame_out";
 
 struct FastState {
     pc:          i64,
@@ -257,10 +302,12 @@ checkfree inline fn fast_read_ic(
     strings:       const Str[:],
     properties:    const Property[:],
     field_cache:   const FieldSite[:],
+    functions:     const Function[:],
     proto_epoch:   u32,
     global_is_obj: bool,
     site_pc:       i64,
     v:             Value,
+    lazy_fn_key:   bool,
     work_added:    i64&,
     left:          i64&,
     work_rem:      i64,
@@ -273,7 +320,7 @@ checkfree inline fn fast_read_ic(
         if o >= nodes.len { return js_hole(); }
         let rec .= nodes[o];
         if rec.kind == node_kind::Proxy { return js_hole(); }
-        if rec.kind == node_kind::Closure && rec.key_count() == 0 && !rec.initialized() { return js_hole(); }
+        if lazy_fn_key && rec.kind == node_kind::Closure && rec.key_count() == 0 && !rec.initialized() { return js_hole(); }
         let fam: u32 = if rec.kind == node_kind::Object { rec.shape_id() } else { rec.shape_id() ^ ((rec.kind as u32) << 16) };
         let mixed = site_pc * 1619 + (fam as i64) * 997;
         let idx = (mixed ^ (mixed >> 11)) & (field_sites - 1);
@@ -302,8 +349,20 @@ checkfree inline fn fast_read_ic(
                         ptag = if rec.packed_pair() { rec.link & 65535 } else { rec.link };
                     } else if pbits == parent_bits::Null {
                         ptag = 4294967294;
-                    } else if pbits == parent_bits::Implicit && global_is_obj && rec.kind != node_kind::Closure {
-                        ptag = (4294967040 + (rec.kind as i64)) as u32;
+                    } else if pbits == parent_bits::Implicit {
+                        if !global_is_obj {
+                            ptag = 4294967294;
+                        } else if rec.kind != node_kind::Closure {
+                            ptag = (4294967040 + (rec.kind as i64)) as u32;
+                        } else {
+                            let cfid: i64 = rec.function;
+                            if cfid >= 0 && cfid < functions.len {
+                                let cf .= functions[cfid];
+                                if !cf.generator && !cf.asynchronous {
+                                    ptag = 4294967040 + node_kind::Closure;
+                                }
+                            }
+                        }
                     }
                     if site.aux == ptag { return site.value; }
                 }
@@ -482,7 +541,7 @@ checkfree fn dispatch_fast_goose(
                 let v = locals[(lb + slot_i) & local_mask];
                 if !v.is_hole() {
                     if ran < left {
-                        let val = fast_read_ic(nodes, values, strings, properties, field_cache, proto_epoch, global_is_obj, pc, v, work_added, left, work_rem, ran);
+                        let val = fast_read_ic(nodes, values, strings, properties, field_cache, functions, proto_epoch, global_is_obj, pc, v, (w & pack_flag::LazyFnKey) != 0, work_added, left, work_rem, ran);
                         if !val.is_hole() {
                             named_miss = false;
                             stack[sp & stack_mask] = val;
@@ -496,6 +555,13 @@ checkfree fn dispatch_fast_goose(
                     sp += 1;
                     continue;
                 }
+                if (w & pack_flag::LenKey) != 0 && ran < left && work_rem - work_added - ran >= 7 {
+                    stack[sp & stack_mask] = number(frames[top & frame_mask].argument_count);
+                    sp += 1; pc += 1; ran += 1; work_added += 6;
+                    let wrem = work_rem - work_added;
+                    if left > wrem { left = wrem; }
+                    continue;
+                }
                 pc = at; ran -= 1; break;
             },
             pack_op::LoadGetNamedStore => {
@@ -503,7 +569,7 @@ checkfree fn dispatch_fast_goose(
                 let v = locals[(lb + slot_i) & local_mask];
                 if !v.is_hole() {
                     if ran < left {
-                        let val = fast_read_ic(nodes, values, strings, properties, field_cache, proto_epoch, global_is_obj, pc, v, work_added, left, work_rem, ran);
+                        let val = fast_read_ic(nodes, values, strings, properties, field_cache, functions, proto_epoch, global_is_obj, pc, v, (w & pack_flag::LazyFnKey) != 0, work_added, left, work_rem, ran);
                         if !val.is_hole() {
                             named_miss = false;
                             pc += 1; ran += 1;
@@ -520,6 +586,21 @@ checkfree fn dispatch_fast_goose(
                         pc = at; ran -= 1; break;
                     }
                     stack[sp & stack_mask] = v;
+                    sp += 1;
+                    continue;
+                }
+                if (w & pack_flag::LenKey) != 0 && ran < left && work_rem - work_added - ran >= 7 {
+                    let n = number(frames[top & frame_mask].argument_count);
+                    pc += 1; ran += 1; work_added += 6;
+                    let wrem = work_rem - work_added;
+                    if left > wrem { left = wrem; }
+                    if ran < left && loops_entries[(pc + 1) & 63] != pc + 1 {
+                        let dst = ((w >> 40) & 255) as i64;
+                        locals[(lb + dst) & local_mask] = n;
+                        pc += 1; ran += 1;
+                        continue;
+                    }
+                    stack[sp & stack_mask] = n;
                     sp += 1;
                     continue;
                 }
@@ -558,6 +639,15 @@ checkfree fn dispatch_fast_goose(
                     sp += 1;
                     continue;
                 }
+                if top > 0 && (w & pack_flag::GetIndexedNext) != 0 && left - ran >= 2 && fid >= 0 && fid < functions.len {
+                    let b = ((w >> 24) & 65535) as i64;
+                    let idx = number_index(locals[(lb + b) & local_mask]);
+                    if idx >= 0 && idx < frames[top & frame_mask].argument_count {
+                        stack[sp & stack_mask] = locals[(lb + functions[fid].locals + idx) & local_mask];
+                        sp += 1; pc += 2; ran += 2;
+                        continue;
+                    }
+                }
                 pc = at; ran -= 1; break;
             },
             pack_op::LoadConst => {
@@ -575,6 +665,17 @@ checkfree fn dispatch_fast_goose(
                     stack[sp & stack_mask] = v;
                     sp += 1;
                     continue;
+                }
+                if top > 0 && (w & pack_flag::GetIndexedNext) != 0 && left - ran >= 2 && fid >= 0 && fid < functions.len {
+                    let ci = f_consts + (((w >> 24) & 65535) as i64);
+                    if ci >= 0 && ci < consts.len {
+                        let idx = number_index(consts[ci]);
+                        if idx >= 0 && idx < frames[top & frame_mask].argument_count {
+                            stack[sp & stack_mask] = locals[(lb + functions[fid].locals + idx) & local_mask];
+                            sp += 1; pc += 2; ran += 2;
+                            continue;
+                        }
+                    }
                 }
                 pc = at; ran -= 1; break;
             },
@@ -598,7 +699,7 @@ checkfree fn dispatch_fast_goose(
             pack_op::DupGetNamed => {
                 let v = stack[(sp - 1) & stack_mask];
                 if ran < left {
-                    let val = fast_read_ic(nodes, values, strings, properties, field_cache, proto_epoch, global_is_obj, pc, v, work_added, left, work_rem, ran);
+                    let val = fast_read_ic(nodes, values, strings, properties, field_cache, functions, proto_epoch, global_is_obj, pc, v, (w & pack_flag::LazyFnKey) != 0, work_added, left, work_rem, ran);
                     if !val.is_hole() {
                         named_miss = false;
                         stack[sp & stack_mask] = val;
@@ -614,7 +715,7 @@ checkfree fn dispatch_fast_goose(
             pack_op::DupGetNamedLoad => {
                 let v = stack[(sp - 1) & stack_mask];
                 if ran < left {
-                    let val = fast_read_ic(nodes, values, strings, properties, field_cache, proto_epoch, global_is_obj, pc, v, work_added, left, work_rem, ran);
+                    let val = fast_read_ic(nodes, values, strings, properties, field_cache, functions, proto_epoch, global_is_obj, pc, v, (w & pack_flag::LazyFnKey) != 0, work_added, left, work_rem, ran);
                     if !val.is_hole() {
                         named_miss = false;
                         pc += 1; ran += 1;
@@ -1207,7 +1308,7 @@ checkfree fn dispatch_fast_goose(
             pack_op::GetNamed => {
                 if !named_miss {
                     let idx = (sp - 1) & stack_mask;
-                    let val = fast_read_ic(nodes, values, strings, properties, field_cache, proto_epoch, global_is_obj, at, stack[idx], work_added, left, work_rem, ran);
+                    let val = fast_read_ic(nodes, values, strings, properties, field_cache, functions, proto_epoch, global_is_obj, at, stack[idx], (w & pack_flag::LazyFnKey) != 0, work_added, left, work_rem, ran);
                     if !val.is_hole() {
                         stack[idx] = val;
                         continue;
@@ -1283,181 +1384,84 @@ fn run_fast_slices(
     let code .= heap.code;
     if code.packed.len != code.ins.len || code.packed.len == 0 || heap.field_cache.len < field_sites ||
         heap.constants.len == 0 || code.functions.len == 0 || code.heights.len == 0 || heap.nodes.len == 0 { return false; }
-    let top0 = st.top;
-    let lb0 = st.lb;
-    let ob0 = st.ob;
-    let sp0 = st.sp;
-    let ltop0 = st.ltop;
-    let fast_depth0 = st.fast_depth;
-    let depth0 = sp0 - ob0;
-    let entry_locals: i64 = code.functions[st.fid].locals;
-    let cur_height:   i64 = code.heights[st.fid];
-    if depth0 < 0 || depth0 > 512 || cur_height >= 1024 || entry_locals > 512 || lb0 + entry_locals > ltop0 { return false; }
-
-    if loops.fast_scratch.len == 0 { loops.fast_scratch.push(FastScratch {}); }
-    let sc .= loops.fast_scratch[0];
 
     let handler_top0: i64 = if job.handlers.len == 0 { -1 } else { job.handlers[job.handlers.len - 1].frame };
-    let rel_handler_top = handler_top0 - top0;
     let loop_rejected = loops.visited && !loops.active;
     let unguarded_env = job.protected_nodes == 0 && !job.root_receiver.is_object();
-    let max_frames_rel = min(64, heap.limits.frames - top0);
-    let stack_avail = heap.limits.stack - (ltop0 - entry_locals) - ob0;
-    let ltop_delta = ltop0 - entry_locals;
 
-    var entry_frame = job.frames[top0];
-    entry_frame.local_base = 0;
-    entry_frame.operand_base = 0;
-
-    st.sp = depth0;
-    st.lb = 0;
-    st.ob = 0;
-    st.top = 0;
-    st.ltop = entry_locals;
-    st.fast_depth = 0;
-
-    if mode == 1 {
-        for i in depth0 { sc.operands[i] = job.operands[ob0 + i]; }
-        for i in entry_locals { sc.locals[i] = job.locals[lb0 + i]; }
-        sc.frames[0] = entry_frame;
-        dispatch_fast_goose(
-            code.packed[..],
-            sc.locals[..], 1023,
-            sc.operands[..], 1023,
-            sc.frames[..], 63,
-            heap.constants[..],
-            code.functions[..],
-            code.heights[..],
-            code.cold[..],
-            heap.nodes[..],
-            heap.values[..],
-            heap.strings[..],
-            heap.properties[..],
-            heap.field_cache[..],
-            heap.intrinsics[..],
-            loops.entries[..],
-            jit_sites,
-            jit_route,
-            heap.resolution.proto_epoch,
-            heap.global,
-            rel_handler_top,
-            memo_blocked,
-            max_frames_rel,
-            stack_avail,
-            loops.header,
-            loops.base,
-            lb0,
-            ltop_delta,
-            loop_rejected,
-            fragments_enabled && unguarded_env,
-            calls_jit_enabled && unguarded_env,
-            frag_sites_cap,
-            frag_min_steps,
-            frag_warmup,
-            call_route_cap,
-            call_hot,
-            call_max_args,
-            st,
-        );
-        for i in entry_locals { job.locals[lb0 + i] = sc.locals[i]; }
-        if st.top == 0 {
-            let new_op_len = ob0 + st.sp;
-            if new_op_len <= sp0 {
-                for i in st.sp { job.operands[ob0 + i] = sc.operands[i]; }
-                if new_op_len < sp0 { job.operands.resize(new_op_len); }
-            } else {
-                for i in depth0 { job.operands[ob0 + i] = sc.operands[i]; }
-                job.operands.append(sc.operands[depth0..st.sp]);
-            }
-            st.lb = lb0;
-            st.ob = ob0;
-            st.top = top0;
-            st.ltop = ltop0;
-            st.sp = new_op_len;
-            st.fast_depth = fast_depth0;
-        } else {
-            job.frames[top0].pc = sc.frames[0].pc;
-            if st.ltop > entry_locals { job.locals.append(sc.locals[entry_locals..st.ltop]); }
-            job.operands.resize(ob0);
-            if st.sp > 0 { job.operands.append(sc.operands[0..st.sp]); }
-            for fi in 1..(st.top + 1) {
-                var fr = sc.frames[fi];
-                fr.local_base = ltop_delta + fr.local_base;
-                fr.operand_base = ob0 + fr.operand_base;
-                job.frames.push(fr);
-            }
-            st.lb = ltop_delta + st.lb;
-            st.ob = ob0 + st.ob;
-            st.top = top0 + st.top;
-            st.ltop = job.locals.len;
-            st.sp = job.operands.len;
-            st.fast_depth = fast_depth0 + st.fast_depth;
-        }
-    } else {
-        for i in depth0 { sc.c_operands[i] = job.operands[ob0 + i].word; }
-        for i in entry_locals { sc.c_locals[i] = job.locals[lb0 + i].word; }
-        let ef_arr: Frame[1] = [entry_frame];
-        bbp_copy_frame_in(sc.c_frames[0], bytes_of(ef_arr)[0]);
-
-        var flags: i64 = if loop_rejected { 1 } else { 0 };
+    if mode != 1 {
+        var flags: i64 = 0;
+        if loop_rejected { flags |= 1; }
         if fragments_enabled && unguarded_env { flags |= 2; }
         if calls_jit_enabled && unguarded_env { flags |= 4; }
-        let meta: i64[16] = [
-            heap.resolution.proto_epoch,
-            call_builtin_code,
-            heap.global.word as! i64,
-            rel_handler_top,
-            memo_blocked,
-            max_frames_rel,
-            stack_avail,
-            loops.header,
-            loops.base,
-            flags,
-            frag_min_steps,
-            frag_warmup,
-            call_hot,
-            call_max_args,
-            lb0,
-            ltop_delta,
-        ];
-        var sw: i64[18] = [
+        let pad_val = js_undefined();
+        let pad_frame = Frame { function: -1, pc: 0, local_base: 0, operand_base: 0, callee: pad_val, receiver: pad_val };
+        var sw: i64[32] = [
             st.pc, st.at, st.sp, st.lb, st.ob, st.top, st.ltop, st.fast_depth,
             st.ran, st.left, st.work_added, st.work_rem, st.captures, st.fid,
             st.f_consts, if st.f_strict { 1 } else { 0 }, if st.named_miss { 1 } else { 0 },
             st.exit_reason,
+            heap.resolution.proto_epoch, call_builtin_code, heap.global.word as! i64,
+            handler_top0, memo_blocked, heap.limits.frames, heap.limits.stack,
+            loops.header, loops.base, flags,
+            frag_min_steps, frag_warmup, call_hot, call_max_args,
         ];
-        var dummy_u32: u32[1] = [0];
-        var dummy_u16: u16[1] = [0];
-        let cold_sl: const u32[:] = if code.cold.len == 0 { dummy_u32[..] } else { code.cold[..] };
-        let val_bytes = if heap.values.len == 0 { bytes_of(heap.nodes) } else { bytes_of(heap.values) };
-        let str_bytes = if heap.strings.len == 0 { bytes_of(heap.nodes) } else { bytes_of(heap.strings) };
-        let prop_bytes = if heap.properties.len == 0 { bytes_of(heap.nodes) } else { bytes_of(heap.properties) };
-        let intr_bytes = if heap.intrinsics.len == 0 { bytes_of(heap.nodes) } else { bytes_of(heap.intrinsics) };
-        let sites_sl: u16[:] = if jit_sites.len == 0 { dummy_u16[..] } else { jit_sites };
-        let route_sl: u16[:] = if jit_route.len == 0 { dummy_u16[..] } else { jit_route };
+        var op_pad:  i64 = 64;
+        var loc_pad: i64 = 64;
+        var fr_pad:  i64 = 8;
+        loop {
+            let cur_height: i64 = code.heights[sw[13]];
+            let need_op = max(sw[2], sw[4] + cur_height);
+            let op_cap = max(need_op + 1, min(heap.limits.stack, need_op + op_pad));
+            let loc_cap = max(sw[6] + 1, min(heap.limits.stack, sw[6] + loc_pad));
+            let fr_cap = max(sw[5] + 1, min(heap.limits.frames, sw[5] + 1 + fr_pad));
+            if job.operands.len < op_cap { job.operands.resize(op_cap, pad_val); }
+            if job.locals.len < loc_cap { job.locals.resize(loc_cap, pad_val); }
+            if job.frames.len < fr_cap { job.frames.resize(fr_cap, pad_frame); }
 
-        bbp_dispatch_c(
-            mode,
-            code.packed[0], code.packed.len,
-            sc.c_locals[0], 1024,
-            sc.c_operands[0], 1024,
-            sc.c_frames[0], 64,
-            bytes_of(heap.constants)[0], heap.constants.len,
-            bytes_of(code.functions)[0], code.functions.len,
-            code.heights[0], code.heights.len,
-            cold_sl[0], code.cold.len,
-            bytes_of(heap.nodes)[0], heap.nodes.len,
-            val_bytes[0], heap.values.len,
-            str_bytes[0], heap.strings.len,
-            prop_bytes[0], heap.properties.len,
-            bytes_of(heap.field_cache)[0],
-            intr_bytes[0], heap.intrinsics.len,
-            loops.entries[0],
-            sites_sl[0], jit_sites.len,
-            route_sl[0], jit_route.len,
-            meta[0],
-            sw[0],
-        );
+            bbp_dispatch_c(
+                mode,
+                code.packed[..],
+                job.locals[0].word,
+                job.locals.len,
+                job.operands[0].word,
+                job.operands.len,
+                job.frames[0].function,
+                job.frames.len,
+                bytes_of(heap.constants),
+                heap.constants.len,
+                bytes_of(code.functions),
+                code.functions.len,
+                code.heights[..],
+                code.cold[..],
+                bytes_of(heap.nodes),
+                heap.nodes.len,
+                bytes_of(heap.values),
+                heap.values.len,
+                bytes_of(heap.strings),
+                heap.strings.len,
+                bytes_of(heap.properties),
+                heap.properties.len,
+                bytes_of(heap.field_cache),
+                bytes_of(heap.intrinsics),
+                heap.intrinsics.len,
+                loops.entries[..],
+                jit_sites,
+                jit_route,
+                sw[0],
+            );
+
+            if sw[17] == fast_exit::Grow && op_pad < 4096 {
+                op_pad <<= 2; loc_pad <<= 2; fr_pad <<= 2;
+                continue;
+            }
+            break;
+        }
+
+        if sw[17] == fast_exit::Grow { sw[17] = fast_exit::Step; }
+        job.operands.resize(sw[2]);
+        job.locals.resize(sw[6]);
+        job.frames.resize(sw[5] + 1);
 
         st.pc = sw[0];
         st.at = sw[1];
@@ -1477,45 +1481,118 @@ fn run_fast_slices(
         st.named_miss = sw[16] != 0;
         st.exit_reason = sw[17];
 
-        for i in entry_locals { job.locals[lb0 + i] = Value { word: sc.c_locals[i] }; }
-        if st.top == 0 {
-            let new_op_len = ob0 + st.sp;
-            if new_op_len <= sp0 {
-                for i in st.sp { job.operands[ob0 + i] = Value { word: sc.c_operands[i] }; }
-                if new_op_len < sp0 { job.operands.resize(new_op_len); }
-            } else {
-                for i in depth0 { job.operands[ob0 + i] = Value { word: sc.c_operands[i] }; }
-                for i in depth0..st.sp { job.operands.push(Value { word: sc.c_operands[i] }); }
-            }
-            st.lb = lb0;
-            st.ob = ob0;
-            st.top = top0;
-            st.ltop = ltop0;
-            st.sp = new_op_len;
-            st.fast_depth = fast_depth0;
-        } else {
-            var fw: i64[7] = [0; 7];
-            bbp_read_frame_out(sc.c_frames[0], 0, fw[0]);
-            job.frames[top0].pc = fw[1];
-            for i in entry_locals..st.ltop { job.locals.push(Value { word: sc.c_locals[i] }); }
-            job.operands.resize(ob0);
-            for i in st.sp { job.operands.push(Value { word: sc.c_operands[i] }); }
-            for fi in 1..(st.top + 1) {
-                bbp_read_frame_out(sc.c_frames[0], fi, fw[0]);
-                job.frames.push(Frame {
-                    function:       fw[0], pc: fw[1],
-                    local_base:     ltop_delta + fw[2], operand_base: ob0 + fw[3],
-                    callee:         Value { word: fw[4] as! u64 }, receiver: Value { word: fw[5] as! u64 },
-                    argument_count: fw[6], input: js_undefined(),
-                });
-            }
-            st.lb = ltop_delta + st.lb;
-            st.ob = ob0 + st.ob;
-            st.top = top0 + st.top;
-            st.ltop = job.locals.len;
-            st.sp = job.operands.len;
-            st.fast_depth = fast_depth0 + st.fast_depth;
+        if st.work_added != 0 {
+            heap.work += st.work_added;
+            st.work_added = 0;
         }
+        return true;
+    }
+
+    let top0 = st.top;
+    let lb0 = st.lb;
+    let ob0 = st.ob;
+    let sp0 = st.sp;
+    let ltop0 = st.ltop;
+    let fast_depth0 = st.fast_depth;
+    let depth0 = sp0 - ob0;
+    let entry_locals: i64 = code.functions[st.fid].locals;
+    let cur_height:   i64 = code.heights[st.fid];
+    if depth0 < 0 || depth0 > 512 || cur_height >= 1024 || entry_locals > 512 || lb0 + entry_locals > ltop0 { return false; }
+
+    if loops.fast_scratch.len == 0 { loops.fast_scratch.push(FastScratch {}); }
+    let sc .= loops.fast_scratch[0];
+
+    let rel_handler_top = handler_top0 - top0;
+    let max_frames_rel = min(64, heap.limits.frames - top0);
+    let stack_avail = heap.limits.stack - (ltop0 - entry_locals) - ob0;
+    let ltop_delta = ltop0 - entry_locals;
+
+    var entry_frame = job.frames[top0];
+    entry_frame.local_base = 0;
+    entry_frame.operand_base = 0;
+
+    st.sp = depth0;
+    st.lb = 0;
+    st.ob = 0;
+    st.top = 0;
+    st.ltop = entry_locals;
+    st.fast_depth = 0;
+
+    for i in depth0 { sc.operands[i] = job.operands[ob0 + i]; }
+    for i in entry_locals { sc.locals[i] = job.locals[lb0 + i]; }
+    sc.frames[0] = entry_frame;
+    dispatch_fast_goose(
+        code.packed[..],
+        sc.locals[..], 1023,
+        sc.operands[..], 1023,
+        sc.frames[..], 63,
+        heap.constants[..],
+        code.functions[..],
+        code.heights[..],
+        code.cold[..],
+        heap.nodes[..],
+        heap.values[..],
+        heap.strings[..],
+        heap.properties[..],
+        heap.field_cache[..],
+        heap.intrinsics[..],
+        loops.entries[..],
+        jit_sites,
+        jit_route,
+        heap.resolution.proto_epoch,
+        heap.global,
+        rel_handler_top,
+        memo_blocked,
+        max_frames_rel,
+        stack_avail,
+        loops.header,
+        loops.base,
+        lb0,
+        ltop_delta,
+        loop_rejected,
+        fragments_enabled && unguarded_env,
+        calls_jit_enabled && unguarded_env,
+        frag_sites_cap,
+        frag_min_steps,
+        frag_warmup,
+        call_route_cap,
+        call_hot,
+        call_max_args,
+        st,
+    );
+    for i in entry_locals { job.locals[lb0 + i] = sc.locals[i]; }
+    if st.top == 0 {
+        let new_op_len = ob0 + st.sp;
+        if new_op_len <= sp0 {
+            for i in st.sp { job.operands[ob0 + i] = sc.operands[i]; }
+            if new_op_len < sp0 { job.operands.resize(new_op_len); }
+        } else {
+            for i in depth0 { job.operands[ob0 + i] = sc.operands[i]; }
+            job.operands.append(sc.operands[depth0..st.sp]);
+        }
+        st.lb = lb0;
+        st.ob = ob0;
+        st.top = top0;
+        st.ltop = ltop0;
+        st.sp = new_op_len;
+        st.fast_depth = fast_depth0;
+    } else {
+        job.frames[top0].pc = sc.frames[0].pc;
+        if st.ltop > entry_locals { job.locals.append(sc.locals[entry_locals..st.ltop]); }
+        job.operands.resize(ob0);
+        if st.sp > 0 { job.operands.append(sc.operands[0..st.sp]); }
+        for fi in 1..(st.top + 1) {
+            var fr = sc.frames[fi];
+            fr.local_base = ltop_delta + fr.local_base;
+            fr.operand_base = ob0 + fr.operand_base;
+            job.frames.push(fr);
+        }
+        st.lb = ltop_delta + st.lb;
+        st.ob = ob0 + st.ob;
+        st.top = top0 + st.top;
+        st.ltop = job.locals.len;
+        st.sp = job.operands.len;
+        st.fast_depth = fast_depth0 + st.fast_depth;
     }
 
     if st.work_added != 0 {
