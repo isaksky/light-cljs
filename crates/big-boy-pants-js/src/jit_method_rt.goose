@@ -24,8 +24,15 @@ extern fn method_start_trampoline(ctx: u64&) -> i64 = "bbp_jit_method_start";
 extern fn method_resume_trampoline(ctx: u64&) -> i64 = "bbp_jit_method_resume";
 extern fn method_yield_addr() -> u64 = "bbp_jit_method_yield_addr";
 
-let method_ic_capacity:     i64 = 32768;
+let method_ic_capacity:     i64 = 65536;
 let method_code_budget_max: i64 = 8388608; // 8 MiB max executable code
+
+fn method_find_builtin(which: Builtin) -> u64 {
+    for i in BUILTINS.len {
+        if BUILTINS[i].which == which { return i as u64; }
+    }
+    return 0xffffffff;
+}
 
 // Publish ARM64 code bytes into the W^X code arena (MAP_JIT chunk or RW->RX fallback page).
 fn method_publish(cache: jit::Cache&, bytes: const u8[:]) -> u64 {
@@ -126,6 +133,13 @@ fn method_ensure_init(cache: jit::Cache&, h: Heap&) -> bool {
         c.method_ctx.stub_truthy = addr + (stubs.truthy as u64);
         c.method_ctx.stub_typeof = addr + (stubs.typeof_op as u64);
         c.method_ctx.stub_binary_slow = addr + (stubs.binary_slow as u64);
+        c.method_ctx.stub_append = addr + (stubs.append as u64);
+        c.method_ctx.stub_array_iter_step = addr + (stubs.array_iter_step as u64);
+        c.method_ctx.bid_array_is_array = method_find_builtin(Builtin.ArrayIsArray);
+        c.method_ctx.bid_array_push = method_find_builtin(Builtin.ArrayPrototypePush);
+        c.method_ctx.bid_array_pop = method_find_builtin(Builtin.ArrayPrototypePop);
+        c.method_ctx.bid_str_char_code_at = method_find_builtin(Builtin.StringPrototypeCharCodeAt);
+        c.method_ctx.bid_array_iter_next = method_find_builtin(Builtin.ArrayIteratorPrototypeNext);
         c.method_ctx.stack_limit = stk + (c.page_size as u64) + 8192;
         c.method_ctx.max_depth = method_jit::method_max_depth;
     }
@@ -202,9 +216,8 @@ fn method_sync_ctx(cache: jit::Cache&, owner: Job&) {
     ctx.proto_epoch = h.resolution.proto_epoch;
     ctx.call_method = h.call_method.word;
     ctx.global_id = if h.global.is_object() { h.global.id() } else { -1 };
-    ctx.lexicals_shape = if !job.lexicals.is_object() { 0 }
-        else if !node(h, job.lexicals.id()).initialized() { node(h, job.lexicals.id()).shape_id() }
-        else { 0xffffffffffffffff };
+    ctx.lexicals_sig = if !job.lexicals.is_object() { 0 }
+        else { ((job.lexicals.id() as u64) << 32) | node(h, job.lexicals.id()).key_count() };
     ctx.properties_base = if h.properties.len > 0 { method_ptr_u8(bytes_of(h.properties)[0]) } else { 0 };
     ctx.strings_base = if h.strings.len > 0 { method_ptr_u8(bytes_of(h.strings)[0]) } else { 0 };
     ctx.strings_len = h.strings.len;
@@ -270,20 +283,30 @@ fn method_str_eq(h: const Heap&, v: Value, text: const u8[:]) -> bool {
     return true;
 }
 
-// Populate MethodIC[ic_id] from a successful GetNamed field_cache hit.
+// Store a 2-way MRU GetNamed IC entry (shifts previous valid way-0 entry into way-1).
+inline fn method_store_get_ic(c: jit::Cache&, ic_id: i64, gen: u32, entry: method_jit::MethodIC) {
+    let prev = c.method_ics[ic_id];
+    if ic_id + 1 < c.method_ics.len && prev.reclaim == gen && prev.mode != ic_mode::Empty {
+        c.method_ics[ic_id + 1] = prev;
+    }
+    c.method_ics[ic_id] = entry;
+}
+
+// Populate MethodIC[ic_id..ic_id+1] from a successful GetNamed field_cache hit.
 fn method_populate_get_ic(cache: jit::Cache&, h: const Heap&, ic_id: i64, site_pc: i64, receiver: Value, name: Value) {
     let c .= owner_ref(cache);
     if ic_id < 0 || ic_id >= c.method_ics.len || h.field_cache.len == 0 || !name.is_string() { return; }
+    let gen = h.reclaims as u32;
     if !receiver.is_object() {
         if receiver.is_string() {
             let fc .= h.field_cache[field_index(site_pc, 0x53545200)];
             if fc.site != (site_pc as u32) { return; }
             if fc.mode == field_mode::StringLength {
-                c.method_ics[ic_id] = method_jit::MethodIC { reclaim: h.reclaims as u32, mode: ic_mode::StringLength };
+                method_store_get_ic(c, ic_id, gen, method_jit::MethodIC { reclaim: gen, mode: ic_mode::StringLength });
             } else if fc.mode == field_mode::StringProtoValue {
-                c.method_ics[ic_id] = method_jit::MethodIC {
-                    val: fc.value.word, aux2: fc.aux2, reclaim: h.reclaims as u32, mode: ic_mode::StringProtoValue,
-                };
+                method_store_get_ic(c, ic_id, gen, method_jit::MethodIC {
+                    val: fc.value.word, aux2: fc.aux2, reclaim: gen, mode: ic_mode::StringProtoValue,
+                });
             }
             return;
         }
@@ -291,10 +314,10 @@ fn method_populate_get_ic(cache: jit::Cache&, h: const Heap&, ic_id: i64, site_p
             let tag: u32 = if receiver.is_number() { 1 } else { 2 };
             let fc .= h.field_cache[field_index(site_pc, 0x50524900 | tag)];
             if fc.site == (site_pc as u32) && fc.mode == field_mode::PrimProtoValue && fc.shape == tag {
-                c.method_ics[ic_id] = method_jit::MethodIC {
-                    val:  fc.value.word, aux2: fc.aux2, reclaim: h.reclaims as u32,
+                method_store_get_ic(c, ic_id, gen, method_jit::MethodIC {
+                    val:  fc.value.word, aux2: fc.aux2, reclaim: gen,
                     mode: if receiver.is_number() { ic_mode::NumberProtoValue } else { ic_mode::BoolProtoValue },
-                };
+                });
             }
         }
         return;
@@ -308,9 +331,9 @@ fn method_populate_get_ic(cache: jit::Cache&, h: const Heap&, ic_id: i64, site_p
     let fc .= h.field_cache[field_index(site_pc, field_family(rec, name, false))];
     if fc.site != (site_pc as u32) || fc.kind != rec.kind { return; }
     if fc.mode == field_mode::ArrayLength {
-        c.method_ics[ic_id] = method_jit::MethodIC {
-            reclaim: h.reclaims as u32, mode: ic_mode::ArrayLength, kind: node_kind::Array,
-        };
+        method_store_get_ic(c, ic_id, gen, method_jit::MethodIC {
+            reclaim: gen, mode: ic_mode::ArrayLength, kind: node_kind::Array,
+        });
         return;
     }
     if rec.indexed() { return; }
@@ -318,9 +341,9 @@ fn method_populate_get_ic(cache: jit::Cache&, h: const Heap&, ic_id: i64, site_p
         if fc.mode == field_mode::OwnDict && fc.aux < rec.key_count() {
             let entry = dict_at(h, o, fc.aux);
             if entry.key.is_string() && !entry.value.is_accessor() {
-                c.method_ics[ic_id] = method_jit::MethodIC {
-                    val: entry.key.word, aux: fc.aux, reclaim: h.reclaims as u32, mode: ic_mode::OwnDict, kind: fc.kind,
-                };
+                method_store_get_ic(c, ic_id, gen, method_jit::MethodIC {
+                    val: entry.key.word, aux: fc.aux, reclaim: gen, mode: ic_mode::OwnDict, kind: fc.kind,
+                });
             }
         }
         return;
@@ -338,20 +361,19 @@ fn method_populate_get_ic(cache: jit::Cache&, h: const Heap&, ic_id: i64, site_p
         } else {
             aux = (slot - local) as u32;
         }
-        c.method_ics[ic_id] = method_jit::MethodIC {
-            shape: fc.shape, aux: aux, reclaim: h.reclaims as u32, mode: mode, kind: fc.kind,
-        };
+        method_store_get_ic(c, ic_id, gen, method_jit::MethodIC {
+            shape: fc.shape, aux: aux, reclaim: gen, mode: mode, kind: fc.kind,
+        });
         return;
     }
     if fc.mode == field_mode::ProtoValue && !is_lazy_prop {
         let pbits = rec.flags & parent_bits::Mask;
-        // Only cache non-extended parent links (Implicit, Null, or direct Object)
         if pbits == parent_bits::Extended { return; }
         let prow = if pbits == parent_bits::Object { rec.link } else { 0 };
-        c.method_ics[ic_id] = method_jit::MethodIC {
+        method_store_get_ic(c, ic_id, gen, method_jit::MethodIC {
             val:     fc.value.word, shape: fc.shape, aux: prow, aux2: fc.aux2,
-            reclaim: h.reclaims as u32, mode: ic_mode::ProtoValue, kind: fc.kind, parent: pbits,
-        };
+            reclaim: gen, mode: ic_mode::ProtoValue, kind: fc.kind, parent: pbits,
+        });
     }
 }
 
@@ -381,20 +403,32 @@ fn method_populate_set_ic(cache: jit::Cache&, h: const Heap&, ic_id: i64, site_p
     };
 }
 
-// Populate MethodIC[ic_id] for GetGlobal OwnShape or OwnDict hit.
+// Populate MethodIC[ic_id] for GetGlobal (LexicalCell, OwnShape, or OwnDict hit).
 fn method_populate_global_ic(cache: jit::Cache&, owner: Job&, ic_id: i64, site_pc: i64, name: Value) {
     let c .= owner_ref(cache);
     let job .= owner_ref(owner);
     let h .= job.heap;
-    if ic_id < 0 || ic_id >= c.method_ics.len || h.field_cache.len == 0 || !h.global.is_object() || !name.is_string() { return; }
-    var lex_shape: u32 = 0;
+    if ic_id < 0 || ic_id >= c.method_ics.len || !name.is_string() { return; }
+    var lex_id:  u32 = 0;
+    var lex_cnt: u32 = 0;
     if job.lexicals.is_object() {
-        let ln .= node(h, job.lexicals.id());
-        if ln.initialized() { return; }
+        lex_id = job.lexicals.id();
+        lex_cnt = node(h, lex_id).key_count();
         let canonical = intern(h, name);
-        if h.fault != Fault.None || lexical_entry(job, canonical).found || h.fault != Fault.None { return; }
-        lex_shape = ln.shape_id();
+        if h.fault != Fault.None { return; }
+        let lex = lexical_entry(job, canonical);
+        if h.fault != Fault.None { return; }
+        if lex.found {
+            if global_cell(h, lex.value) {
+                c.method_ics[ic_id] = method_jit::MethodIC {
+                    val:  lex.value.word, aux2: lex_cnt, reclaim: h.reclaims as u32,
+                    mode: ic_mode::LexicalCell, pad1: lex_id,
+                };
+            }
+            return;
+        }
     }
+    if h.field_cache.len == 0 || !h.global.is_object() { return; }
     let go = h.global.id();
     let g .= node(h, go);
     if g.kind != node_kind::Object || g.indexed() { return; }
@@ -405,8 +439,8 @@ fn method_populate_global_ic(cache: jit::Cache&, owner: Job&, ic_id: i64, site_p
             let entry = dict_at(h, go, fc.aux);
             if entry.key.is_string() && !entry.value.is_accessor() {
                 c.method_ics[ic_id] = method_jit::MethodIC {
-                    val:     entry.key.word, aux: fc.aux, aux2: lex_shape,
-                    reclaim: h.reclaims as u32, mode: ic_mode::OwnDict, kind: node_kind::Object,
+                    val:     entry.key.word, aux: fc.aux, aux2: lex_cnt,
+                    reclaim: h.reclaims as u32, mode: ic_mode::OwnDict, kind: node_kind::Object, pad1: lex_id,
                 };
             }
         }
@@ -426,7 +460,7 @@ fn method_populate_global_ic(cache: jit::Cache&, owner: Job&, ic_id: i64, site_p
         aux = (slot - local) as u32;
     }
     c.method_ics[ic_id] = method_jit::MethodIC {
-        shape: fc.shape, aux: aux, aux2: lex_shape, reclaim: h.reclaims as u32, mode: mode, kind: node_kind::Object,
+        shape: fc.shape, aux: aux, aux2: lex_cnt, reclaim: h.reclaims as u32, mode: mode, kind: node_kind::Object, pad1: lex_id,
     };
 }
 
@@ -584,6 +618,17 @@ recursive fn method_run_loop(
         return aot_status::Fault, js_undefined(), js_undefined(), 0;
     }
     method_sync_ctx(c, job);
+    var sync_epoch = h.resolution.proto_epoch;
+    var sync_comp = h.resolution.completed_end;
+    var sync_nf = h.code.functions.len;
+    var sync_omit = h.omitted;
+    var sync_intr = h.intrinsics.len;
+    var sync_consts = h.constants.len;
+    var sync_reclaims = h.reclaims;
+    var sync_pwatch = h.proto_watch.len;
+    var sync_lex_sig = c.method_ctx.lexicals_sig;
+    var sync_nodes_ok = c.method_ctx.nodes_bump_limit > 0;
+    var sync_vals_ok = c.method_ctx.values_bump_limit > 0;
     c.method_ctx.jit_sp = start_sp;
     c.method_ctx.jit_fp = 0;
     c.method_ctx.entry_code = code_ptr;
@@ -706,13 +751,99 @@ recursive fn method_run_loop(
                 }
             },
             yield_op::CallSlow, yield_op::CallMethodSlow => {
+                let cal = Value { word: g0 };
                 let is_m = op == yield_op::CallMethodSlow;
                 let argc_c = g2 as i64;
-                let mark = c.aot_args.len;
-                for j in 4..argc_c { c.aot_args.push(Value { word: method_read_u64(g7, j - 4) }); }
-                res = aot_call_slow(job, loops, c, Value { word: g0 }, Value { word: g1 }, argc_c,
-                    Value { word: g3 }, Value { word: g4 }, Value { word: g5 }, Value { word: g6 }, mark, is_m, false);
-                c.aot_args.resize(mark);
+                if c.method_report {
+                    var cat: i64 = 9;
+                    if !cal.is_object() || cal.id() >= h.nodes.len { cat = 0; }
+                    else if cal.id() < h.intrinsics.len && h.intrinsics[cal.id()] != Intrinsic.None { cat = 1; }
+                    else {
+                        let k = node(h, cal.id()).kind;
+                        if k == node_kind::Builtin { cat = 2; }
+                        else if k == node_kind::BoundFunction { cat = 3; }
+                        else if k == node_kind::Closure {
+                            let tfid: i64 = node(h, cal.id()).function;
+                            if c.method_ctx.depth >= c.method_ctx.max_depth { cat = 6; }
+                            else if c.method_ctx.steps_left <= 0 { cat = 7; }
+                            else if c.method_ctx.jit_sp <= c.method_ctx.stack_limit { cat = 8; }
+                            else if tfid < c.method_fn_ptrs.len && c.method_fn_ptrs[tfid] == 1 { cat = 4; }
+                            else if tfid < c.method_fn_ptrs.len && c.method_fn_ptrs[tfid] == 0 { cat = 5; }
+                        }
+                    }
+                    c.method_call_slow_hist[cat] += 1;
+                }
+                // Direct fast path for Compiler Intrinsics and Builtins (bypasses job.operands, demand_call, aot_call_slow, aot_settle_op!)
+                var handled = false;
+                if job.inline_calls && h.fault == Fault.None && cal.is_object() && cal.id() < h.nodes.len {
+                    let cid: i64 = cal.id();
+                    if cid < h.intrinsics.len && h.intrinsics[cid] != Intrinsic.None && argc_c <= 9 &&
+                        job.frames.len + 16 < h.limits.frames && job.locals.len + job.operands.len + 1024 < h.limits.stack {
+                        let iop = h.intrinsics[cid];
+                        var iargs: Value[..9] = [];
+                        if argc_c > 0 { iargs.push(Value { word: g3 }); }
+                        if argc_c > 1 { iargs.push(Value { word: g4 }); }
+                        if argc_c > 2 { iargs.push(Value { word: g5 }); }
+                        if argc_c > 3 { iargs.push(Value { word: g6 }); }
+                        for j in 4..argc_c { iargs.push(Value { word: method_read_u64(g7, j - 4) }); }
+                        let ir = if iop == Intrinsic.Seq || iop == Intrinsic.First || iop == Intrinsic.Rest || iop == Intrinsic.Next {
+                            sequence_result(job, iop, arg(iargs[..], 0))
+                        } else {
+                            intrinsic_result(job, iop, iargs[..])
+                        };
+                        if h.fault != Fault.None {
+                            aot_capture_fault(job, c);
+                            handled = true;
+                        } else if !ir.is_hole() {
+                            res = ir;
+                            handled = true;
+                        }
+                    } else if node(h, cid).kind == node_kind::Builtin && argc_c <= 4 {
+                        let bid = node(h, cid).function;
+                        if bid != 3 && bid != 4 && bid != 14 && bid < BUILTINS.len {
+                            var bargs: Value[..4] = [];
+                            if argc_c > 0 { bargs.push(Value { word: g3 }); }
+                            if argc_c > 1 { bargs.push(Value { word: g4 }); }
+                            if argc_c > 2 { bargs.push(Value { word: g5 }); }
+                            if argc_c > 3 { bargs.push(Value { word: g6 }); }
+                            let recv_b = Value { word: g1 };
+                            if is_m {
+                                let qv = quick_method(job, BUILTINS[bid].which, recv_b, bargs[..]);
+                                if h.fault != Fault.None {
+                                    aot_capture_fault(job, c);
+                                    handled = true;
+                                } else if !qv.is_hole() {
+                                    res = qv;
+                                    handled = true;
+                                }
+                            }
+                            if !handled {
+                                let sv = scalar_call(h, bid, bargs[..]);
+                                if !sv.is_hole() {
+                                    res = sv;
+                                    handled = true;
+                                }
+                            }
+                            if !handled && bid >= 9 {
+                                let bw = BUILTINS[bid].which;
+                                if !coerces(h, cal, recv_b, bargs[..]) && !forces(h, bw, bargs[..]) &&
+                                    bw != Builtin.FunctionPrototypeToString && !conditional_native(bw) &&
+                                    !native_builtin(bw) && bw != Builtin.ProxyRevoke {
+                                    res = call_builtin(job, bid, recv_b, bargs[..]);
+                                    if h.fault != Fault.None { aot_capture_fault(job, c); }
+                                    handled = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !handled {
+                    let mark = c.aot_args.len;
+                    for j in 4..argc_c { c.aot_args.push(Value { word: method_read_u64(g7, j - 4) }); }
+                    res = aot_call_slow(job, loops, c, cal, Value { word: g1 }, argc_c,
+                        Value { word: g3 }, Value { word: g4 }, Value { word: g5 }, Value { word: g6 }, mark, is_m, false);
+                    c.aot_args.resize(mark);
+                }
             },
             yield_op::Construct => {
                 let argc_c = g2 as i64;
@@ -840,8 +971,43 @@ recursive fn method_run_loop(
             return aot_status::Deopt, js_undefined(), js_undefined(), total_steps;
         }
 
-        // Prepare resume into ARM64 code
-        method_sync_ctx(c, job);
+        // Lazy resume sync: skip full method_sync_ctx unless VM/Heap metadata actually changed!
+        c.method_ctx.strings_len = h.strings.len;
+        let cur_lex_sig: u64 = if !job.lexicals.is_object() { 0 }
+            else { ((job.lexicals.id() as u64) << 32) | node(h, job.lexicals.id()).key_count() };
+        let need_full_sync = h.resolution.proto_epoch != sync_epoch ||
+            h.resolution.completed_end != sync_comp ||
+            h.code.functions.len != sync_nf ||
+            h.intrinsics.len != sync_intr ||
+            h.constants.len != sync_consts ||
+            h.reclaims != sync_reclaims ||
+            h.proto_watch.len != sync_pwatch ||
+            cur_lex_sig != sync_lex_sig ||
+            op == yield_op::AllocNode || op == yield_op::AllocClos ||
+            (c.method_ctx.properties_base == 0 && h.properties.len > 0) ||
+            (c.method_ctx.narrow_base == 0 && h.latin1.len > 0) ||
+            (c.method_ctx.strings_base == 0 && h.strings.len > 0) ||
+            (c.method_ctx.proto_watch_base == 0 && h.proto_watch.len > 0);
+        if need_full_sync {
+            method_sync_ctx(c, job);
+            sync_epoch = h.resolution.proto_epoch;
+            sync_comp = h.resolution.completed_end;
+            sync_nf = h.code.functions.len;
+            sync_omit = h.omitted;
+            sync_intr = h.intrinsics.len;
+            sync_consts = h.constants.len;
+            sync_reclaims = h.reclaims;
+            sync_pwatch = h.proto_watch.len;
+            sync_lex_sig = c.method_ctx.lexicals_sig;
+            sync_nodes_ok = c.method_ctx.nodes_bump_limit > 0;
+            sync_vals_ok = c.method_ctx.values_bump_limit > 0;
+        } else if h.omitted != sync_omit || h.reclaim || h.fault != Fault.None {
+            sync_omit = h.omitted;
+            let n_lim = h.image.nodes + h.limits.nodes - h.slack.nodes;
+            c.method_ctx.nodes_bump_limit = if sync_nodes_ok && h.fault == Fault.None && !h.reclaim && n_lim > 0 { n_lim } else { 0 };
+            let v_lim = h.image.values + h.limits.values - h.slack.values - (h.omitted - h.image.omitted);
+            c.method_ctx.values_bump_limit = if sync_vals_ok && h.fault == Fault.None && !h.reclaim && v_lim > 0 { v_lim } else { 0 };
+        }
         if st == aot_status::Throw {
             c.method_ctx.status = 1;
             c.method_ctx.exc_val = c.aot_exc.word;

@@ -107,6 +107,7 @@ root struct Cache {
     method_deopts:         i64                       = 0, method_throws: i64 = 0,
     method_bytes:          i64                       = 0,
     method_yield_hist:     i64[56]                   = [0; 56],
+    method_call_slow_hist: i64[10]                   = [0; 10],
 }
 fn open(c: Cache&) {
     var mode: u8[>..] = [];
@@ -215,6 +216,16 @@ fn close(c: Cache&) {
             }
             format(yline, "\n");
             write_stderr(yline[..]);
+            var cs_sum: i64 = 0;
+            for ci in 10 { cs_sum += c.method_call_slow_hist[ci]; }
+            if cs_sum > 0 {
+                write_stderr(str("BBP method call_slow: non_obj=", c.method_call_slow_hist[0],
+                    " intr=", c.method_call_slow_hist[1], " builtin=", c.method_call_slow_hist[2],
+                    " bound=", c.method_call_slow_hist[3], " blacklist=", c.method_call_slow_hist[4],
+                    " warm=", c.method_call_slow_hist[5], " depth=", c.method_call_slow_hist[6],
+                    " steps=", c.method_call_slow_hist[7], " stack=", c.method_call_slow_hist[8],
+                    " other=", c.method_call_slow_hist[9], "\n"));
+            }
         }
     }
     if c.report && (c.fragments_enabled || c.fragment_compiled > 0) {
