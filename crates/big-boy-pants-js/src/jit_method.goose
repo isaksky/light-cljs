@@ -38,6 +38,11 @@ let ic_mode::WriteInline1: u8 = 9;
 let ic_mode::WriteInline2: u8 = 10;
 let ic_mode::WriteInline3: u8 = 11;
 let ic_mode::WriteOverflow: u8 = 12;
+let ic_mode::OwnDict: u8 = 13;
+let ic_mode::NumberProtoValue: u8 = 14;
+let ic_mode::BoolProtoValue: u8 = 15;
+let ic_mode::StringProtoValue: u8 = 16;
+let ic_mode::StringLength: u8 = 17;
 
 // All-u64/i64 context struct (8-byte aligned throughout) shared with jit.h
 // ARM64 trampolines and pinned in x19 throughout JIT execution.
@@ -114,6 +119,12 @@ struct MethodCtx {
     ic_misses:         i64 = 0, // 552
     inline_allocs:     i64 = 0, // 560
     yield_count:       i64 = 0, // 568
+    properties_base:   u64 = 0, // 576
+    strings_base:      u64 = 0, // 584
+    strings_len:       i64 = 0, // 592
+    narrow_base:       u64 = 0, // 600
+    lexicals_shape:    u64 = 0, // 608
+    clean_indices:     u64 = 0, // 616
 }
 
 // Byte offsets into MethodCtx (x19)
@@ -177,6 +188,12 @@ let ctx_off::DirectCalls: i64 = 536;
 let ctx_off::IcHits: i64 = 544;
 let ctx_off::IcMisses: i64 = 552;
 let ctx_off::InlineAllocs: i64 = 560;
+let ctx_off::PropertiesBase: i64 = 576;
+let ctx_off::StringsBase: i64 = 584;
+let ctx_off::StringsLen: i64 = 592;
+let ctx_off::NarrowBase: i64 = 600;
+let ctx_off::LexicalsShape: i64 = 608;
+let ctx_off::CleanIndices: i64 = 616;
 
 // Byte offsets into each ARM64 JIT frame (x29 = FP)
 let fp_off::PrevFp: i64 = 0;
@@ -273,8 +290,24 @@ let method_chunk_size: i64 = 65536;
 fn layout_ok() -> bool {
     if !calls::layout_ok() { return false; }
     if bytes_of([MethodIC {}]).len != 32 { return false; }
-    if bytes_of([MethodCtx {}]).len != 576 { return false; }
+    if bytes_of([MethodCtx {}]).len != 624 { return false; }
     if bytes_of([source::Intrinsic.None]).len != 1 { return false; }
+    if bytes_of([source::Property {}]).len != 17 { return false; }
+    if bytes_of([source::Str { start: 0, len: 0 }]).len != 10 { return false; }
+    let s0 = source::Str { start: 0x11223344, len: 0x55667788, wide: true, key: false };
+    let sprobe = [s0, s0];
+    let sb = bytes_of(sprobe);
+    if sb.len != 20 { return false; }
+    let ss, ssok = binary::read_u32le(sb, 10);
+    let sl, slok = binary::read_u32le(sb, 14);
+    if !ssok || !slok || ss != 0x11223344 || sl != 0x55667788 || sb[18] != 1 || sb[19] != 0 { return false; }
+    let p0 = source::Property { key: source::Value { word: 0x1111222233334444 }, value: source::Value { word: 0x5555666677778888 }, attrs: 7 };
+    let pprobe = [p0, p0];
+    let pb = bytes_of(pprobe);
+    if pb.len != 34 { return false; }
+    let pk, pkok = binary::read_u64le(pb, 17);
+    let pv, pvok = binary::read_u64le(pb, 25);
+    if !pkok || !pvok || pk != 0x1111222233334444 || pv != 0x5555666677778888 || pb[33] != 7 { return false; }
     let probe = MethodIC { val: 0x1122334455667788, shape: 0x12345678, aux: 0x22334455, aux2: 0x33445566, reclaim: 0x44556677, mode: 9, kind: 3, parent: 16 };
     let probes = [probe];
     let b = bytes_of(probes);
@@ -621,24 +654,25 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         var miss_hs:     i64[>..] = [];
         var miss_eq:     i64[>..] = [];
         var miss_uncond: i64[>..] = [];
-        // Check receiver is Object
-        lsr_x_imm(out, 9, 0, 32);
-        imm32(out, 10, high_word::Object);
-        cmp_w(out, 9, 10); miss_ne.push(emit_b_placeholder(out));
-        // o = w0 < nodes_hdr->len
-        mov_w(out, 9, 0);
-        ldr_x(out, 10, 19, ctx_off::NodesHdr);
-        ldr_x(out, 10, 10, 8);
-        cmp_x(out, 9, 10); miss_hs.push(emit_b_placeholder(out));
-        // x9 = node_ptr, x11 = ic_ptr = x23 + (ic_id << 5)
-        emit_node_ptr(out, 9, 0, 10);
+        // x11 = ic_ptr = x23 + (ic_id << 5); check ic.reclaim == ctx.reclaims first!
         add_x(out, 11, 23, 1, 5);
-        // Check ic.reclaim == ctx.reclaims
         ldr_w(out, 12, 11, 20);
         ldr_w(out, 13, 19, ctx_off::Reclaims);
         cmp_w(out, 12, 13); miss_ne.push(emit_b_placeholder(out));
         // w12 = ic.mode, w13 = ic.kind
         ldrb(out, 12, 11, 24);
+        cmp_w_imm(out, 12, 0); miss_eq.push(emit_b_placeholder(out));
+        // Check receiver tag
+        lsr_x_imm(out, 9, 0, 32);
+        imm32(out, 10, high_word::Object);
+        cmp_w(out, 9, 10);
+        let not_object = emit_b_placeholder(out);
+        // Object receiver: check o < nodes_hdr->len
+        mov_w(out, 9, 0);
+        ldr_x(out, 10, 19, ctx_off::NodesHdr);
+        ldr_x(out, 10, 10, 8);
+        cmp_x(out, 9, 10); miss_hs.push(emit_b_placeholder(out));
+        emit_node_ptr(out, 9, 0, 10);
         ldrsb_w(out, 13, 11, 25);
         // Fast check ArrayLength (mode == 7)
         cmp_w_imm(out, 12, ic_mode::ArrayLength);
@@ -650,16 +684,35 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         fmov_x_d(out, 0, 0);
         ret_ins(out);
         patch_b_cond(out, not_arrlen, cond::NE, out.len);
-        // Check mode != 0
-        cmp_w_imm(out, 12, 0); miss_eq.push(emit_b_placeholder(out));
         // Check rec.kind == ic.kind
         ldrsb_w(out, 14, 9, 0);
         cmp_w(out, 14, 13); miss_ne.push(emit_b_placeholder(out));
-        // Check !(rec.flags & (Initialized | Indexed))
+        // Check OwnDict (mode == 13): initialized && !indexed && ic.aux < rec.key_count && entry.key == ic.val
+        cmp_w_imm(out, 12, ic_mode::OwnDict);
+        let not_dict = emit_b_placeholder(out);
+        ldrb(out, 14, 9, 1);
+        movz_w(out, 15, node_flag::Initialized | node_flag::Indexed);
+        and_w(out, 14, 14, 15);
+        cmp_w_imm(out, 14, node_flag::Initialized); miss_ne.push(emit_b_placeholder(out));
+        ldr_w(out, 14, 11, 12); // ic.aux (dict index)
+        ldr_w(out, 15, 9, 8);   // rec.shape_or_count == key_count
+        cmp_w(out, 14, 15); miss_hs.push(emit_b_placeholder(out));
+        ldr_w(out, 15, 9, 12);  // rec.keys
+        add_x(out, 14, 14, 15); // entry_idx = rec.keys + ic.aux
+        add_x(out, 14, 14, 14, 4); // * 17 (packed Property stride)
+        ldr_x(out, 15, 19, ctx_off::PropertiesBase);
+        add_x(out, 14, 15, 14); // properties_base + entry_idx * 17
+        ldr_x(out, 15, 14, 0);  // entry.key
+        ldr_x(out, 10, 11, 0);  // ic.val (expected interned key)
+        cmp_x(out, 15, 10); miss_ne.push(emit_b_placeholder(out));
+        ldr_x(out, 0, 14, 8);   // entry.value
+        emit_check_not_accessor(out, miss_eq);
+        ret_ins(out);
+        patch_b_cond(out, not_dict, cond::NE, out.len);
+        // Shaped modes (1..6): check !(rec.flags & (Initialized | Indexed)) && rec.shape == ic.shape
         ldrb(out, 14, 9, 1);
         movz_w(out, 15, node_flag::Initialized | node_flag::Indexed);
         tst_w(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
-        // Check rec.shape == ic.shape
         ldr_w(out, 14, 9, 8);
         ldr_w(out, 15, 11, 8);
         cmp_w(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
@@ -723,6 +776,48 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         patch_b_cond(out, p_ok, cond::NE, out.len);
         ldr_x(out, 0, 11, 0); // ic.val
         ret_ins(out);
+
+        // Non-object receiver (Number, Bool, String): modes 14..17
+        patch_b_cond(out, not_object, cond::NE, out.len);
+        cmp_w_imm(out, 12, ic_mode::StringLength);
+        let not_strlen = emit_b_placeholder(out);
+        imm32(out, 10, high_word::String);
+        cmp_w(out, 9, 10); miss_ne.push(emit_b_placeholder(out));
+        mov_w(out, 14, 0); // sid
+        ldr_x(out, 15, 19, ctx_off::StringsLen);
+        cmp_x(out, 14, 15); miss_hs.push(emit_b_placeholder(out));
+        add_x(out, 14, 14, 14, 2); // sid * 5
+        ldr_x(out, 15, 19, ctx_off::StringsBase);
+        add_x(out, 14, 15, 14, 1); // strings_base + sid * 10 (packed Str stride)
+        ldr_w(out, 14, 14, 4);     // s.len
+        ucvtf_d_w(out, 0, 14);
+        fmov_x_d(out, 0, 0);
+        ret_ins(out);
+        patch_b_cond(out, not_strlen, cond::NE, out.len);
+
+        // ProtoValue for Number / Bool / String: check proto_epoch first
+        ldr_w(out, 14, 11, 16);
+        ldr_w(out, 15, 19, ctx_off::ProtoEpoch);
+        cmp_w(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
+
+        cmp_w_imm(out, 12, ic_mode::NumberProtoValue);
+        let not_nump = emit_b_placeholder(out);
+        cmp_x(out, 0, 27); miss_hs.push(emit_b_placeholder(out));
+        ldr_x(out, 0, 11, 0); ret_ins(out);
+        patch_b_cond(out, not_nump, cond::NE, out.len);
+
+        cmp_w_imm(out, 12, ic_mode::StringProtoValue);
+        let not_strp = emit_b_placeholder(out);
+        imm32(out, 10, high_word::String);
+        cmp_w(out, 9, 10); miss_ne.push(emit_b_placeholder(out));
+        ldr_x(out, 0, 11, 0); ret_ins(out);
+        patch_b_cond(out, not_strp, cond::NE, out.len);
+
+        cmp_w_imm(out, 12, ic_mode::BoolProtoValue);
+        miss_ne.push(emit_b_placeholder(out));
+        imm32(out, 10, high_word::Bool);
+        cmp_w(out, 9, 10); miss_ne.push(emit_b_placeholder(out));
+        ldr_x(out, 0, 11, 0); ret_ins(out);
 
         let miss = out.len;
         for p in miss_ne { patch_b_cond(out, p, cond::NE, miss); }
@@ -858,6 +953,7 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
     s.get_global = out.len;
     {
         var miss_ne:  i64[>..] = [];
+        var miss_hs:  i64[>..] = [];
         var miss_eq:  i64[>..] = [];
         var miss_neg: i64[>..] = [];
         ldr_x(out, 9, 19, ctx_off::GlobalId);
@@ -866,16 +962,46 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldr_w(out, 12, 11, 20);
         ldr_w(out, 13, 19, ctx_off::Reclaims);
         cmp_w(out, 12, 13); miss_ne.push(emit_b_placeholder(out));
+        // Verify job.lexicals shape matches cached ic.aux2 (never matches if dict: 0xffffffffffffffff)
+        ldr_w(out, 14, 11, 16);
+        ldr_x(out, 15, 19, ctx_off::LexicalsShape);
+        cmp_x(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
         emit_node_ptr(out, 9, 9, 10);
+        ldrb(out, 12, 11, 24);
+        cmp_w_imm(out, 12, 0); miss_eq.push(emit_b_placeholder(out));
+        // Save x0 (ic_id) in x13 before clobbering x0
+        mov_x(out, 13, 0);
+
+        // Check OwnDict (mode == 13) for dictionary globalThis!
+        cmp_w_imm(out, 12, ic_mode::OwnDict);
+        let g_not_dict = emit_b_placeholder(out);
+        ldrb(out, 14, 9, 1);
+        movz_w(out, 15, node_flag::Initialized | node_flag::Indexed);
+        and_w(out, 14, 14, 15);
+        cmp_w_imm(out, 14, node_flag::Initialized); miss_ne.push(emit_b_placeholder(out));
+        ldr_w(out, 14, 11, 12); // ic.aux
+        ldr_w(out, 15, 9, 8);   // g.key_count
+        cmp_w(out, 14, 15); miss_hs.push(emit_b_placeholder(out));
+        ldr_w(out, 15, 9, 12);  // g.keys
+        add_x(out, 14, 14, 15);
+        add_x(out, 14, 14, 14, 4); // * 17 (packed Property stride)
+        ldr_x(out, 15, 19, ctx_off::PropertiesBase);
+        add_x(out, 14, 15, 14);
+        ldr_x(out, 15, 14, 0);
+        ldr_x(out, 10, 11, 0);
+        cmp_x(out, 15, 10); miss_ne.push(emit_b_placeholder(out));
+        ldr_x(out, 0, 14, 8);
+        emit_check_not_accessor(out, miss_eq);
+        ret_ins(out);
+        patch_b_cond(out, g_not_dict, cond::NE, out.len);
+
+        // Shaped globalThis
         ldrb(out, 14, 9, 1);
         movz_w(out, 15, node_flag::Initialized | node_flag::Indexed);
         tst_w(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
         ldr_w(out, 14, 9, 8);
         ldr_w(out, 15, 11, 8);
         cmp_w(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
-        ldrb(out, 12, 11, 24);
-        // Save x0 (ic_id) in x13 before clobbering x0
-        mov_x(out, 13, 0);
 
         cmp_w_imm(out, 12, ic_mode::OwnOverflow);
         let n_ov = emit_b_placeholder(out);
@@ -910,6 +1036,7 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         mov_x(out, 0, 13);
         let miss = out.len;
         for p in miss_ne { patch_b_cond(out, p, cond::NE, miss); }
+        for p in miss_hs { patch_b_cond(out, p, cond::HS, miss); }
         for p in miss_neg { patch_tbnz_x(out, p, 9, 63, miss); }
         for p in miss_eq { patch_b_cond(out, p, cond::EQ, miss_restore); }
         stp_pre(out, 29, 30, 31, -16);
@@ -1012,22 +1139,40 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         emit_node_ptr(out, 9, 0, 11);
         ldrsb_w(out, 11, 9, 0);
         cmp_w_imm(out, 11, node_kind::Array); miss_ne.push(emit_b_placeholder(out));
+        // Require clean_indices, array_flags==0 (rec.function==0), dense + implicit parent
+        ldr_x(out, 11, 19, ctx_off::CleanIndices);
+        cmp_imm(out, 11, 0); miss_eq.push(emit_b_placeholder(out));
+        ldr_w(out, 11, 9, 16);
+        cmp_w_imm(out, 11, 0); miss_ne.push(emit_b_placeholder(out));
         ldrb(out, 11, 9, 1);
-        movz_w(out, 12, node_flag::Initialized | node_flag::NonExtensible);
+        movz_w(out, 12, node_flag::Initialized | node_flag::NonExtensible | parent_bits::Mask);
         tst_w(out, 11, 12); miss_ne.push(emit_b_placeholder(out));
-        ldr_w(out, 11, 9, 20); cmp_w(out, 10, 11); miss_hs.push(emit_b_placeholder(out));
+        // Require w10 < count and w10 <= length (allows overwriting Empty slots AND in-capacity append!)
         ldr_w(out, 11, 9, 28); cmp_w(out, 10, 11); miss_hs.push(emit_b_placeholder(out));
+        ldr_w(out, 13, 9, 20); // rec.length
+        cmp_w(out, 10, 13);
+        let is_gt_len = emit_b_placeholder(out); // b.hi miss
+        let is_eq_len = emit_b_placeholder(out); // b.eq append_in_cap
         ldr_w(out, 11, 9, 24);
         add_x(out, 11, 11, 10);
         ldr_x_idx(out, 12, 21, 11);
         lsr_x_imm(out, 14, 12, 32);
-        imm32(out, 15, high_word::Empty); cmp_w(out, 14, 15); miss_eq.push(emit_b_placeholder(out));
         imm32(out, 15, high_word::Accessor); cmp_w(out, 14, 15); miss_eq.push(emit_b_placeholder(out));
         str_x_idx(out, 2, 21, 11);
         mov_x(out, 0, 2);
         ret_ins(out);
 
+        patch_b_cond(out, is_eq_len, cond::EQ, out.len);
+        ldr_w(out, 11, 9, 24);
+        add_x(out, 11, 11, 10);
+        str_x_idx(out, 2, 21, 11);
+        add_w_imm(out, 13, 10, 1);
+        str_w(out, 13, 9, 20); // rec.length = idx + 1
+        mov_x(out, 0, 2);
+        ret_ins(out);
+
         let miss = out.len;
+        patch_b_cond(out, is_gt_len, cond::HI, miss);
         for p in miss_ne { patch_b_cond(out, p, cond::NE, miss); }
         for p in miss_hs { patch_b_cond(out, p, cond::HS, miss); }
         for p in miss_lt { patch_b_cond(out, p, cond::LT, miss); }
@@ -1402,7 +1547,7 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         // Undefined/Null/Bool/Symbol: different payload => false
         imm32(out, 11, high_word::String);
         cmp_w(out, 9, 11);
-        let slow1 = emit_b_placeholder(out);
+        let is_str = emit_b_placeholder(out);
         imm32(out, 11, high_word::BigInt);
         cmp_w(out, 9, 11);
         let slow2 = emit_b_placeholder(out);
@@ -1426,8 +1571,53 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         patch_b_cond(out, ret_false4, cond::NE, ret_false);
         movz_x(out, 0, 0); ret_ins(out);
 
+        // Inline narrow-string equality (zero yields for Latin-1 strings & length/width mismatches!)
+        patch_b_cond(out, is_str, cond::EQ, out.len);
+        mov_w(out, 9, 0);  // sid0
+        mov_w(out, 10, 1); // sid1
+        ldr_x(out, 11, 19, ctx_off::StringsLen);
+        cmp_x(out, 9, 11); let slow_s1 = emit_b_placeholder(out);
+        cmp_x(out, 10, 11); let slow_s2 = emit_b_placeholder(out);
+        ldr_x(out, 11, 19, ctx_off::StringsBase);
+        add_x(out, 9, 9, 9, 2);   // sid0 * 5
+        add_x(out, 9, 11, 9, 1);  // &strings[sid0] (stride 10)
+        add_x(out, 10, 10, 10, 2);
+        add_x(out, 10, 11, 10, 1); // &strings[sid1] (stride 10)
+        // Compare len (off 4)
+        ldr_w(out, 12, 9, 4);
+        ldr_w(out, 13, 10, 4);
+        cmp_w(out, 12, 13);
+        w32(out, b_cond(ret_false - out.len, cond::NE));
+        // Compare wide (off 8)
+        ldrb(out, 13, 9, 8);
+        ldrb(out, 14, 10, 8);
+        cmp_w(out, 13, 14);
+        w32(out, b_cond(ret_false - out.len, cond::NE));
+        // If wide != 0 -> slow
+        let slow_wide = emit_b_placeholder(out); // cbnz w13
+        // Both narrow, equal length w12: if 0 -> true
+        let str_eq_true = emit_b_placeholder(out); // cbz w12
+        ldr_w(out, 13, 9, 0);  // s0.start
+        ldr_w(out, 14, 10, 0); // s1.start
+        ldr_x(out, 11, 19, ctx_off::NarrowBase);
+        add_x(out, 13, 11, 13); // p0
+        add_x(out, 14, 11, 14); // p1
+        movz_x(out, 15, 0);     // idx = 0
+        let cmp_loop = out.len;
+        ldrb_idx(out, 9, 13, 15);
+        ldrb_idx(out, 10, 14, 15);
+        cmp_w(out, 9, 10);
+        w32(out, b_cond(ret_false - out.len, cond::NE));
+        add_imm(out, 15, 15, 1);
+        cmp_x(out, 15, 12);
+        w32(out, b_cond(cmp_loop - out.len, cond::LO));
+        patch_cbz_w(out, str_eq_true, 12, out.len);
+        movz_x(out, 0, 1); ret_ins(out);
+
         let slow = out.len;
-        patch_b_cond(out, slow1, cond::EQ, slow);
+        patch_b_cond(out, slow_s1, cond::HS, slow);
+        patch_b_cond(out, slow_s2, cond::HS, slow);
+        patch_cbnz_w(out, slow_wide, 13, slow);
         patch_b_cond(out, slow2, cond::EQ, slow);
         patch_b_cond(out, slow3, cond::EQ, slow);
         stp_pre(out, 29, 30, 31, -16);
@@ -1460,10 +1650,27 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         imm32(out, 10, high_word::Null);
         cmp_w(out, 9, 10);
         let is_f2 = emit_b_placeholder(out);
+        imm32(out, 10, high_word::String);
+        cmp_w(out, 9, 10);
+        let not_str = emit_b_placeholder(out);
+        // Inline string truthy: s.len != 0
+        mov_w(out, 10, 0); // sid
+        ldr_x(out, 11, 19, ctx_off::StringsLen);
+        cmp_x(out, 10, 11);
+        let str_slow = emit_b_placeholder(out);
+        add_x(out, 10, 10, 10, 2); // sid * 5
+        ldr_x(out, 11, 19, ctx_off::StringsBase);
+        add_x(out, 10, 11, 10, 1); // &strings[sid] (stride 10)
+        ldr_w(out, 10, 10, 4);
+        cmp_w_imm(out, 10, 0);
+        cset_x(out, 0, cond::NE);
+        ret_ins(out);
+        patch_b_cond(out, not_str, cond::NE, out.len);
         imm32(out, 10, high_word::Symbol);
         cmp_w(out, 9, 10);
         let is_t1 = emit_b_placeholder(out);
-        // String or BigInt -> yield
+        // BigInt -> yield
+        patch_b_cond(out, str_slow, cond::HS, out.len);
         stp_pre(out, 29, 30, 31, -16);
         str_x(out, 0, 19, ctx_off::Arg0);
         emit_yield_call(out, yield_op::Truthy);
@@ -1956,7 +2163,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             EndTry, PopFinally, EndFinally, CallFinally, DropCompletion, Pending => { has_handlers = true; },
             Jump j => { let rel = j.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
             JumpUnless j => { let rel = j.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            LoadJumpUnless l => { let rel = i + l.rel; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            LoadJumpUnless l => { let rel = i + 1 + l.rel; if rel >= 0 && rel < count { is_target[rel] = true; } },
             DupAnd d => { let rel = d.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
             DupOr d => { let rel = d.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
             DupPresent d => { let rel = d.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
@@ -2049,12 +2256,14 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
     }
 
     // ---- Bytecode emission loop ----
-    var i: i64 = 0;
+    var i:       i64 = 0;
+    var x0_slot: i64 = -1; // write-through TOS cache: operand slot currently mirrored in x0 (-1 = none)
     while i < count {
         pc_offsets[i] = out.len;
+        if is_target[i] { x0_slot = -1; }
         let abs_pc = start + i;
         let d = if i == 0 { 0 } else { source::op_depth(code, abs_pc) };
-        if d < 0 { i += 1; continue; }
+        if d < 0 { x0_slot = -1; i += 1; continue; }
         let ins = code.ins[abs_pc];
         let site_pc: i64 = 0x40000000 + abs_pc;
 
@@ -2063,6 +2272,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             imm64(out, 9, source::js_hole().word);
             store_loc(out, 9, deferred_slot);
             if !is_target[1] {
+                x0_slot = -1;
                 i += 2;
                 continue;
             }
@@ -2106,6 +2316,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     store_op(out, 0, d);
                 }
                 patch_b(out, done_al, out.len);
+                x0_slot = d;
                 i += 2;
                 continue;
             }
@@ -2121,7 +2332,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                         _ => -1,
                     };
                     if target_rel >= 0 {
-                        load_op(out, 0, d - 1);
+                        if x0_slot != d - 1 { load_op(out, 0, d - 1); }
                         // Reject BigInt (fall back to unfused? Actually BigInt is never null/undef!)
                         // Wait: BigInt == null is ALSO false! (In JS, 0n == null is false, 0n == undefined is false!)
                         // Only check null || undefined!
@@ -2152,6 +2363,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                                 kind: if ct.nullish { bfix::Cbnz } else { bfix::Cbz }, cond_or_reg: 11,
                             });
                         }
+                        x0_slot = -1;
                         i += skip + 1;
                         true
                     } else { false }
@@ -2161,7 +2373,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
         };
         if handled_const_test { continue; }
 
-        // Peephole D: CaptureRead / CaptureReadLoad / CaptureReadConst (fuses GetCapture + CellGet!)
+        // Peephole D: CaptureRead / CaptureReadLoad / CaptureReadConst (fuses GetCapture + CellGet [+ Load/Const]!)
         let handled_cap_read = match ins {
             CaptureRead cr => {
                 if i + 1 < count && !is_target[i + 1] {
@@ -2170,28 +2382,53 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     ldr_x_idx(out, 0, 21, 9);
                     emit_read_cell(out, i + 2, d, throw_fixups);
                     store_op(out, 0, d);
+                    x0_slot = d;
                     i += 2;
                     true
                 } else { false }
             },
             CaptureReadLoad cr => {
-                if i + 1 < count && !is_target[i + 1] {
+                if i + 2 < count && !is_target[i + 1] && !is_target[i + 2] && deferred_slot != cr.local {
                     imm32(out, 9, cr.slot);
                     add_x(out, 9, 26, 9);
                     ldr_x_idx(out, 0, 21, 9);
                     emit_read_cell(out, i + 2, d, throw_fixups);
                     store_op(out, 0, d);
+                    load_loc(out, 0, cr.local);
+                    store_op(out, 0, d + 1);
+                    x0_slot = d + 1;
+                    i += 3;
+                    true
+                } else if i + 1 < count && !is_target[i + 1] {
+                    imm32(out, 9, cr.slot);
+                    add_x(out, 9, 26, 9);
+                    ldr_x_idx(out, 0, 21, 9);
+                    emit_read_cell(out, i + 2, d, throw_fixups);
+                    store_op(out, 0, d);
+                    x0_slot = d;
                     i += 2;
                     true
                 } else { false }
             },
             CaptureReadConst cr => {
-                if i + 1 < count && !is_target[i + 1] {
+                if i + 2 < count && !is_target[i + 1] && !is_target[i + 2] {
                     imm32(out, 9, cr.slot);
                     add_x(out, 9, 26, 9);
                     ldr_x_idx(out, 0, 21, 9);
                     emit_read_cell(out, i + 2, d, throw_fixups);
                     store_op(out, 0, d);
+                    emit_const(out, code, b, 0, cr.k);
+                    store_op(out, 0, d + 1);
+                    x0_slot = d + 1;
+                    i += 3;
+                    true
+                } else if i + 1 < count && !is_target[i + 1] {
+                    imm32(out, 9, cr.slot);
+                    add_x(out, 9, 26, 9);
+                    ldr_x_idx(out, 0, 21, 9);
+                    emit_read_cell(out, i + 2, d, throw_fixups);
+                    store_op(out, 0, d);
+                    x0_slot = d;
                     i += 2;
                     true
                 } else { false }
@@ -2219,6 +2456,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     } else {
                         fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Cbz, cond_or_reg: 0 });
                     }
+                    x0_slot = -1;
                     i += 2;
                     true
                 } else { false }
@@ -2240,6 +2478,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     } else {
                         fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Cbnz, cond_or_reg: 0 });
                     }
+                    x0_slot = -1;
                     i += 3;
                     true
                 } else { false }
@@ -2257,6 +2496,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     cset_x(out, 15, cond::EQ);
                     emit_boolean(out, 0, 15);
                     store_op(out, 0, d - 2);
+                    x0_slot = d - 2;
                     i += 2;
                     true
                 } else { false }
@@ -2270,7 +2510,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             NotBranch nb => {
                 if i + 1 < count && !is_target[i + 1] {
                     let target_rel = nb.to - start;
-                    load_op(out, 0, d - 1);
+                    if x0_slot != d - 1 { load_op(out, 0, d - 1); }
                     emit_truthy(out, 0);
                     if target_rel <= i {
                         let fall = emit_b_placeholder(out);
@@ -2280,6 +2520,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     } else {
                         fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Cbnz, cond_or_reg: 0 });
                     }
+                    x0_slot = -1;
                     i += 2;
                     true
                 } else { false }
@@ -2320,6 +2561,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     blr_x(out, 16);
                     emit_status_check(out, throw_fixups);
                     store_op(out, 0, base);
+                    x0_slot = base;
                     i += 1;
                     true
                 } else { false }
@@ -2328,39 +2570,329 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
         };
         if handled_iter { continue; }
 
+        // Peephole H: Superinstructions (eliminate operand-stack roundtrips!)
+        let handled_super = match ins {
+            LoadGetNamed l => {
+                if deferred_slot != l.slot && i + 1 < count && !is_target[i + 1] {
+                    let ic_id = alloc_ic(b);
+                    load_loc(out, 0, l.slot);
+                    emit_safepoint(out, i + 2, d);
+                    imm32(out, 2, site_pc + 1);
+                    emit_const(out, code, b, 3, l.k);
+                    if ic_id >= 0 {
+                        imm32(out, 1, ic_id);
+                        ldr_x(out, 16, 19, ctx_off::StubGetNamed);
+                        blr_x(out, 16);
+                        emit_status_check(out, throw_fixups);
+                    } else {
+                        imm32(out, 1, -1);
+                        stp_x(out, 0, 1, 19, ctx_off::Arg0);
+                        stp_x(out, 2, 3, 19, ctx_off::Arg2);
+                        emit_helper_yield(out, yield_op::GetNamedMiss, throw_fixups);
+                    }
+                    store_op(out, 0, d);
+                    x0_slot = d;
+                    i += 2;
+                    true
+                } else { false }
+            },
+            LoadGetNamedStore l => {
+                if deferred_slot != l.slot && i + 2 < count && !is_target[i + 1] && !is_target[i + 2] {
+                    let ic_id = alloc_ic(b);
+                    load_loc(out, 0, l.slot);
+                    emit_safepoint(out, i + 2, d);
+                    imm32(out, 2, site_pc + 1);
+                    emit_const(out, code, b, 3, l.k);
+                    if ic_id >= 0 {
+                        imm32(out, 1, ic_id);
+                        ldr_x(out, 16, 19, ctx_off::StubGetNamed);
+                        blr_x(out, 16);
+                        emit_status_check(out, throw_fixups);
+                    } else {
+                        imm32(out, 1, -1);
+                        stp_x(out, 0, 1, 19, ctx_off::Arg0);
+                        stp_x(out, 2, 3, 19, ctx_off::Arg2);
+                        emit_helper_yield(out, yield_op::GetNamedMiss, throw_fixups);
+                    }
+                    store_loc(out, 0, l.dst);
+                    x0_slot = -1;
+                    i += 3;
+                    true
+                } else { false }
+            },
+            LoadJumpUnless l => {
+                if deferred_slot != l.slot && i + 1 < count && !is_target[i + 1] {
+                    let target_rel = i + 1 + l.rel;
+                    load_loc(out, 0, l.slot);
+                    emit_truthy(out, 0);
+                    if target_rel <= i {
+                        let fall = emit_b_placeholder(out);
+                        emit_backedge_check(out, target_rel, d, 2, throw_fixups);
+                        fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Uncond, cond_or_reg: 0 });
+                        patch_cbnz_x(out, fall, 0, out.len);
+                    } else {
+                        fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Cbz, cond_or_reg: 0 });
+                    }
+                    x0_slot = -1;
+                    i += 2;
+                    true
+                } else { false }
+            },
+            LoadLoad l => {
+                if deferred_slot != l.a && deferred_slot != l.b && i + 1 < count && !is_target[i + 1] {
+                    load_loc(out, 1, l.a);
+                    load_loc(out, 0, l.b);
+                    store_op(out, 1, d);
+                    store_op(out, 0, d + 1);
+                    x0_slot = d + 1;
+                    i += 2;
+                    true
+                } else { false }
+            },
+            LoadConst l => {
+                if deferred_slot != l.slot && i + 1 < count && !is_target[i + 1] {
+                    load_loc(out, 1, l.slot);
+                    emit_const(out, code, b, 0, l.k);
+                    store_op(out, 1, d);
+                    store_op(out, 0, d + 1);
+                    x0_slot = d + 1;
+                    i += 2;
+                    true
+                } else { false }
+            },
+            DupStorePop st => {
+                if i + 2 < count && !is_target[i + 1] && !is_target[i + 2] {
+                    if x0_slot != d - 1 { load_op(out, 0, d - 1); }
+                    store_loc(out, 0, st.slot);
+                    x0_slot = -1;
+                    i += 3;
+                    true
+                } else { false }
+            },
+            DupGetNamed gn => {
+                if i + 1 < count && !is_target[i + 1] {
+                    let ic_id = alloc_ic(b);
+                    if x0_slot != d - 1 { load_op(out, 0, d - 1); }
+                    emit_safepoint(out, i + 2, d);
+                    imm32(out, 2, site_pc + 1);
+                    emit_const(out, code, b, 3, gn.k);
+                    if ic_id >= 0 {
+                        imm32(out, 1, ic_id);
+                        ldr_x(out, 16, 19, ctx_off::StubGetNamed);
+                        blr_x(out, 16);
+                        emit_status_check(out, throw_fixups);
+                    } else {
+                        imm32(out, 1, -1);
+                        stp_x(out, 0, 1, 19, ctx_off::Arg0);
+                        stp_x(out, 2, 3, 19, ctx_off::Arg2);
+                        emit_helper_yield(out, yield_op::GetNamedMiss, throw_fixups);
+                    }
+                    store_op(out, 0, d);
+                    x0_slot = d;
+                    i += 2;
+                    true
+                } else { false }
+            },
+            DupGetNamedLoad gn => {
+                if i + 2 < count && !is_target[i + 1] && !is_target[i + 2] && deferred_slot != gn.slot {
+                    let ic_id = alloc_ic(b);
+                    if x0_slot != d - 1 { load_op(out, 0, d - 1); }
+                    emit_safepoint(out, i + 2, d);
+                    imm32(out, 2, site_pc + 1);
+                    emit_const(out, code, b, 3, gn.k);
+                    if ic_id >= 0 {
+                        imm32(out, 1, ic_id);
+                        ldr_x(out, 16, 19, ctx_off::StubGetNamed);
+                        blr_x(out, 16);
+                        emit_status_check(out, throw_fixups);
+                    } else {
+                        imm32(out, 1, -1);
+                        stp_x(out, 0, 1, 19, ctx_off::Arg0);
+                        stp_x(out, 2, 3, 19, ctx_off::Arg2);
+                        emit_helper_yield(out, yield_op::GetNamedMiss, throw_fixups);
+                    }
+                    store_op(out, 0, d);
+                    load_loc(out, 0, gn.slot);
+                    store_op(out, 0, d + 1);
+                    x0_slot = d + 1;
+                    i += 3;
+                    true
+                } else { false }
+            },
+            DupAnd da => {
+                if i + 1 < count && !is_target[i + 1] {
+                    let has_pop = i + 2 < count && !is_target[i + 2] && (match code.ins[abs_pc + 2] { Pop => true, _ => false });
+                    let target_rel = da.to - start;
+                    if x0_slot != d - 1 { load_op(out, 0, d - 1); }
+                    emit_truthy(out, 0);
+                    if target_rel <= i {
+                        let fall = emit_b_placeholder(out);
+                        emit_backedge_check(out, target_rel, d, 2, throw_fixups);
+                        fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Uncond, cond_or_reg: 0 });
+                        patch_cbnz_x(out, fall, 0, out.len);
+                    } else {
+                        fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Cbz, cond_or_reg: 0 });
+                    }
+                    x0_slot = -1;
+                    i += if has_pop { 3 } else { 2 };
+                    true
+                } else { false }
+            },
+            DupOr dor => {
+                if i + 2 < count && !is_target[i + 1] && !is_target[i + 2] {
+                    let has_pop = i + 3 < count && !is_target[i + 3] && (match code.ins[abs_pc + 3] { Pop => true, _ => false });
+                    let target_rel = dor.to - start;
+                    if x0_slot != d - 1 { load_op(out, 0, d - 1); }
+                    emit_truthy(out, 0);
+                    if target_rel <= i {
+                        let fall = emit_b_placeholder(out);
+                        emit_backedge_check(out, target_rel, d, 3, throw_fixups);
+                        fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Uncond, cond_or_reg: 0 });
+                        patch_cbz_x(out, fall, 0, out.len);
+                    } else {
+                        fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Cbnz, cond_or_reg: 0 });
+                    }
+                    x0_slot = -1;
+                    i += if has_pop { 4 } else { 3 };
+                    true
+                } else { false }
+            },
+            DupPresent dp => {
+                if i + 3 < count && !is_target[i + 1] && !is_target[i + 2] && !is_target[i + 3] {
+                    let has_pop = i + 4 < count && !is_target[i + 4] && (match code.ins[abs_pc + 4] { Pop => true, _ => false });
+                    let target_rel = dp.to - start;
+                    if x0_slot != d - 1 { load_op(out, 0, d - 1); }
+                    lsr_x_imm(out, 9, 0, 32);
+                    imm32(out, 10, high_word::Undefined);
+                    cmp_w(out, 9, 10); cset_x(out, 11, cond::EQ);
+                    imm32(out, 10, high_word::Null);
+                    cmp_w(out, 9, 10); cset_x(out, 12, cond::EQ);
+                    orr_x(out, 11, 11, 12);
+                    if target_rel <= i {
+                        let fall = emit_b_placeholder(out);
+                        emit_backedge_check(out, target_rel, d, 4, throw_fixups);
+                        fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Uncond, cond_or_reg: 0 });
+                        patch_cbnz_x(out, fall, 11, out.len);
+                    } else {
+                        fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Cbz, cond_or_reg: 11 });
+                    }
+                    x0_slot = -1;
+                    i += if has_pop { 5 } else { 4 };
+                    true
+                } else { false }
+            },
+            DupNullish dn => {
+                if i + 4 < count && !is_target[i + 1] && !is_target[i + 2] && !is_target[i + 3] && !is_target[i + 4] {
+                    let has_pop = i + 5 < count && !is_target[i + 5] && (match code.ins[abs_pc + 5] { Pop => true, _ => false });
+                    let target_rel = dn.to - start;
+                    if x0_slot != d - 1 { load_op(out, 0, d - 1); }
+                    lsr_x_imm(out, 9, 0, 32);
+                    imm32(out, 10, high_word::Undefined);
+                    cmp_w(out, 9, 10); cset_x(out, 11, cond::EQ);
+                    imm32(out, 10, high_word::Null);
+                    cmp_w(out, 9, 10); cset_x(out, 12, cond::EQ);
+                    orr_x(out, 11, 11, 12);
+                    if target_rel <= i {
+                        let fall = emit_b_placeholder(out);
+                        emit_backedge_check(out, target_rel, d, 5, throw_fixups);
+                        fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Uncond, cond_or_reg: 0 });
+                        patch_cbz_x(out, fall, 11, out.len);
+                    } else {
+                        fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Cbnz, cond_or_reg: 11 });
+                    }
+                    x0_slot = -1;
+                    i += if has_pop { 6 } else { 5 };
+                    true
+                } else { false }
+            },
+            CapturePair cp => {
+                if i + 1 < count && !is_target[i + 1] {
+                    imm32(out, 9, cp.a); add_x(out, 9, 26, 9); ldr_x_idx(out, 1, 21, 9);
+                    imm32(out, 9, cp.b); add_x(out, 9, 26, 9); ldr_x_idx(out, 0, 21, 9);
+                    store_op(out, 1, d);
+                    store_op(out, 0, d + 1);
+                    x0_slot = d + 1;
+                    i += 2;
+                    true
+                } else { false }
+            },
+            Load l => {
+                if deferred_slot != l.slot && i + 1 < count && !is_target[i + 1] {
+                    match code.ins[abs_pc + 1] {
+                        Store st => {
+                            load_loc(out, 0, l.slot);
+                            store_loc(out, 0, st.slot);
+                            x0_slot = -1;
+                            i += 2;
+                            true
+                        },
+                        Return => if !has_handlers {
+                            load_loc(out, 0, l.slot);
+                            ret_fixups.push(emit_b_placeholder(out));
+                            x0_slot = -1;
+                            i += 2;
+                            true
+                        } else { false },
+                        _ => false,
+                    }
+                } else { false }
+            },
+            Const c => {
+                if !has_handlers && i + 1 < count && !is_target[i + 1] && (match code.ins[abs_pc + 1] { Return => true, _ => false }) {
+                    emit_const(out, code, b, 0, c.k);
+                    ret_fixups.push(emit_b_placeholder(out));
+                    x0_slot = -1;
+                    i += 2;
+                    true
+                } else { false }
+            },
+            Undefined => {
+                if !has_handlers && i + 1 < count && !is_target[i + 1] && (match code.ins[abs_pc + 1] { Return => true, _ => false }) {
+                    imm64(out, 0, source::js_undefined().word);
+                    ret_fixups.push(emit_b_placeholder(out));
+                    x0_slot = -1;
+                    i += 2;
+                    true
+                } else { false }
+            },
+            _ => false,
+        };
+        if handled_super { continue; }
+
         // ---- Standard single-instruction emission (base semantics of every Ins) ----
+        var next_x0: i64 = -1;
         match ins {
-            Const c => { emit_const(out, code, b, 0, c.k); store_op(out, 0, d); },
-            ConstTest c => { emit_const(out, code, b, 0, c.k); store_op(out, 0, d); },
-            Undefined => { imm64(out, 0, source::js_undefined().word); store_op(out, 0, d); },
+            Const c => { emit_const(out, code, b, 0, c.k); store_op(out, 0, d); next_x0 = d; },
+            ConstTest c => { emit_const(out, code, b, 0, c.k); store_op(out, 0, d); next_x0 = d; },
+            Undefined => { imm64(out, 0, source::js_undefined().word); store_op(out, 0, d); next_x0 = d; },
             Load l => {
                 if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
-                load_loc(out, 0, l.slot); store_op(out, 0, d);
+                load_loc(out, 0, l.slot); store_op(out, 0, d); next_x0 = d;
             },
             LoadGetNamed l => {
                 if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
-                load_loc(out, 0, l.slot); store_op(out, 0, d);
+                load_loc(out, 0, l.slot); store_op(out, 0, d); next_x0 = d;
             },
             LoadGetNamedStore l => {
                 if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
-                load_loc(out, 0, l.slot); store_op(out, 0, d);
+                load_loc(out, 0, l.slot); store_op(out, 0, d); next_x0 = d;
             },
             LoadJumpUnless l => {
                 if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
-                load_loc(out, 0, l.slot); store_op(out, 0, d);
+                load_loc(out, 0, l.slot); store_op(out, 0, d); next_x0 = d;
             },
             LoadLoad l => {
                 if deferred_slot == l.a { emit_materialize_args_if_hole(out, b, l.a, i + 1, d, throw_fixups); }
-                load_loc(out, 0, l.a); store_op(out, 0, d);
+                load_loc(out, 0, l.a); store_op(out, 0, d); next_x0 = d;
             },
             LoadConst l => {
                 if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
-                load_loc(out, 0, l.slot); store_op(out, 0, d);
+                load_loc(out, 0, l.slot); store_op(out, 0, d); next_x0 = d;
             },
-            Store st => { load_op(out, 0, d - 1); store_loc(out, 0, st.slot); },
+            Store st => { if x0_slot != d - 1 { load_op(out, 0, d - 1); } store_loc(out, 0, st.slot); },
             Pop => {},
             Dup, DupGetNamed, DupGetNamedLoad, DupStorePop, DupAnd, DupOr, DupPresent, DupNullish => {
-                load_op(out, 0, d - 1); store_op(out, 0, d);
+                if x0_slot != d - 1 { load_op(out, 0, d - 1); } store_op(out, 0, d); next_x0 = d;
             },
             Dup2 => {
                 load_op(out, 0, d - 2); load_op(out, 1, d - 1);
@@ -2378,24 +2910,24 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 blr_x(out, 16);
                 emit_status_check(out, throw_fixups);
                 emit_boolean(out, 0, 0);
-                store_op(out, 0, d - 2);
+                store_op(out, 0, d - 2); next_x0 = d - 2;
             },
             Not, NotBranch => {
-                load_op(out, 0, d - 1);
+                if x0_slot != d - 1 { load_op(out, 0, d - 1); }
                 emit_truthy(out, 0);
                 cmp_imm(out, 0, 0);
                 cset_x(out, 15, cond::EQ);
                 emit_boolean(out, 0, 15);
-                store_op(out, 0, d - 1);
+                store_op(out, 0, d - 1); next_x0 = d - 1;
             },
             Binary bin => {
                 load_op(out, 0, d - 2);
                 load_op(out, 1, d - 1);
                 emit_binary_op(out, bin.op, i + 1, d - 2, throw_fixups);
-                store_op(out, 0, d - 2);
+                store_op(out, 0, d - 2); next_x0 = d - 2;
             },
             Unary un => {
-                load_op(out, 0, d - 1);
+                if x0_slot != d - 1 { load_op(out, 0, d - 1); }
                 cmp_x(out, 0, 27);
                 let u_slow = emit_b_placeholder(out);
                 if un.op == opcode::Neg {
@@ -2430,6 +2962,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     emit_helper_yield(out, yield_op::Unary, throw_fixups);
                     patch_b(out, u_done2, out.len);
                     store_op(out, 0, d - 1);
+                    x0_slot = d - 1;
                     i += 1;
                     continue;
                 }
@@ -2441,7 +2974,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 stp_x(out, 0, 1, 19, ctx_off::Arg0);
                 emit_helper_yield(out, yield_op::Unary, throw_fixups);
                 patch_b(out, u_done, out.len);
-                store_op(out, 0, d - 1);
+                store_op(out, 0, d - 1); next_x0 = d - 1;
             },
             Numeric2 => {
                 load_op(out, 0, d - 2);
@@ -2467,7 +3000,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             },
             JumpUnless j => {
                 let target_rel = j.to - start;
-                load_op(out, 0, d - 1);
+                if x0_slot != d - 1 { load_op(out, 0, d - 1); }
                 emit_truthy(out, 0);
                 if target_rel <= i {
                     let fall = emit_b_placeholder(out);
@@ -2479,7 +3012,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 }
             },
             Return => {
-                load_op(out, 0, d - 1);
+                if x0_slot != d - 1 { load_op(out, 0, d - 1); }
                 if has_handlers {
                     // Check if any Finally handler is active; if so, run it before returning!
                     // For simplicity: walk handler stack in shared L_return_check!
@@ -2608,7 +3141,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             },
             GetNamed gn => {
                 let ic_id = alloc_ic(b);
-                load_op(out, 0, d - 1);
+                if x0_slot != d - 1 { load_op(out, 0, d - 1); }
                 emit_safepoint(out, i + 1, d - 1);
                 imm32(out, 2, site_pc);
                 emit_const(out, code, b, 3, gn.k);
@@ -2623,7 +3156,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     stp_x(out, 2, 3, 19, ctx_off::Arg2);
                     emit_helper_yield(out, yield_op::GetNamedMiss, throw_fixups);
                 }
-                store_op(out, 0, d - 1);
+                store_op(out, 0, d - 1); next_x0 = d - 1;
             },
             SetNamed sn => {
                 let ic_id = alloc_ic(b);
@@ -2709,7 +3242,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     stp_x(out, 2, 3, 19, ctx_off::Arg2);
                     emit_helper_yield(out, yield_op::GetGlobalMiss, throw_fixups);
                 }
-                store_op(out, 0, d);
+                store_op(out, 0, d); next_x0 = d;
             },
             GlobalOp go => {
                 let has_val = go.op == opcode::PutGlobal || go.op == opcode::PutGlobalStrict ||
@@ -2748,7 +3281,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 ldr_x(out, 16, 19, ctx_off::StubCall);
                 blr_x(out, 16);
                 emit_status_check(out, throw_fixups);
-                store_op(out, 0, base);
+                store_op(out, 0, base); next_x0 = base;
             },
             CallMethod cm => {
                 let argc: i64 = cm.argc;
@@ -2765,7 +3298,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 ldr_x(out, 16, 19, ctx_off::StubCallMethod);
                 blr_x(out, 16);
                 emit_status_check(out, throw_fixups);
-                store_op(out, 0, base);
+                store_op(out, 0, base); next_x0 = base;
             },
             CallIterNext => {
                 let base = d - 2;
@@ -3227,6 +3760,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             },
             _ => { return false, next_ic; },
         }
+        x0_slot = next_x0;
         i += 1;
     }
     pc_offsets[count] = out.len;

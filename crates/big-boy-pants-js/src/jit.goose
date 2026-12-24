@@ -125,10 +125,6 @@ fn open(c: Cache&) {
     }
     c.enabled = !jit_off && jit_capable;
     mode.clear();
-    c.calls_enabled = c.enabled && (!env("BBP_JIT_CALLS", mode) || mode != "off") && calls::layout_ok();
-    mode.clear();
-    c.fragments_enabled = c.calls_enabled && (!env("BBP_JIT_FRAGMENTS", mode) || mode != "off");
-    mode.clear();
     var m_explicit_on = false;
     var m_explicit_off = false;
     if env("BBP_METHOD_JIT", mode) {
@@ -137,6 +133,22 @@ fn open(c: Cache&) {
         else if mode == "stats" { m_explicit_on = true; c.method_report = true; }
     }
     c.method_enabled = jit_capable && c.arm && !m_explicit_off && (m_explicit_on || (!jit_off && !c.verify));
+    mode.clear();
+    var calls_explicit_on = false;
+    var calls_explicit_off = false;
+    if env("BBP_JIT_CALLS", mode) {
+        if mode == "off" { calls_explicit_off = true; }
+        else if mode == "on" { calls_explicit_on = true; }
+    }
+    c.calls_enabled = c.enabled && !calls_explicit_off && (!c.method_enabled || calls_explicit_on) && calls::layout_ok();
+    mode.clear();
+    var frag_explicit_on = false;
+    var frag_explicit_off = false;
+    if env("BBP_JIT_FRAGMENTS", mode) {
+        if mode == "off" { frag_explicit_off = true; }
+        else if mode == "on" { frag_explicit_on = true; }
+    }
+    c.fragments_enabled = c.calls_enabled && !frag_explicit_off && (!c.method_enabled || frag_explicit_on);
 }
 fn drop_method(c: Cache&) {
     for ch in c.method_chunks { drop_page(ch.address, ch.size); }
