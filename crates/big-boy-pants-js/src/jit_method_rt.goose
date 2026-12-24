@@ -600,7 +600,8 @@ recursive fn method_run_loop(
                 res = aot_closure(job, c, cfid, mark, ncaps, Value { word: g3 });
                 c.aot_args.resize(mark);
             },
-            yield_op::CompileAndCall => {
+            yield_op::CompileAndCall, yield_op::CompileAndCallMethod => {
+                let is_m = op == yield_op::CompileAndCallMethod;
                 let cal = Value { word: g0 };
                 let tfid: i64 = node(h, cal.id()).function;
                 let compiled_ptr = method_compile_fn(c, job, tfid);
@@ -613,7 +614,7 @@ recursive fn method_run_loop(
                     let mark = c.aot_args.len;
                     for j in 4..argc_c { c.aot_args.push(Value { word: method_read_u64(g7, j - 4) }); }
                     res2 = aot_call_slow(job, loops, c, cal, Value { word: g1 }, argc_c,
-                        Value { word: g3 }, Value { word: g4 }, Value { word: g5 }, Value { word: g6 }, mark, false, false);
+                        Value { word: g3 }, Value { word: g4 }, Value { word: g5 }, Value { word: g6 }, mark, is_m, false);
                     c.aot_args.resize(mark);
                     raw_ret = 0;
                     use_raw_ret = true;
@@ -875,19 +876,19 @@ recursive fn method_try_enter(
 recursive fn method_try_call(
     cache:     jit::Cache&, owner: Job&, loops: LoopCache&,
     top:       i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64,
-    allowance: i64, ran_in: i64, used_in: i64,
+    allowance: i64, ran_in: i64, used_in: i64, left_in: i64,
 ) -> bool, i64, i64, i64 {
     let c .= owner_ref(cache);
-    if !c.method_enabled || !c.arm || c.method_ctx.depth >= method_jit::method_max_depth { return false, ran_in, used_in, 0; }
+    if !c.method_enabled || !c.arm || c.method_ctx.depth >= method_jit::method_max_depth { return false, ran_in, used_in, left_in; }
     let job .= owner_ref(owner);
     let h .= job.heap;
-    if h.reclaim { return false, ran_in, used_in, 0; }
+    if h.reclaim { return false, ran_in, used_in, left_in; }
     let fid: i64 = node(h, target.id()).function;
     let code_ptr = method_prepare_fn(c, job, fid);
-    if code_ptr == 0 { return false, ran_in, used_in, 0; }
+    if code_ptr == 0 { return false, ran_in, used_in, left_in; }
     let stack_top = c.method_stack + (method_jit::method_stack_size as u64);
     let check_sp = if c.method_ctx.jit_sp == 0 { stack_top } else { (c.method_ctx.jit_sp - 16) & (~15 as u64) };
-    if check_sp <= c.method_ctx.stack_limit + 16384 { return false, ran_in, used_in, 0; }
+    if check_sp <= c.method_ctx.stack_limit + 16384 { return false, ran_in, used_in, left_in; }
 
     var used = used_in;
     if ran_in != 0 { job.steps += ran_in; h.work += ran_in; used += ran_in; }

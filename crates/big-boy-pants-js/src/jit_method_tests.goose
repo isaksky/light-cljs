@@ -79,7 +79,7 @@ fn main() {
         "let log=0; function leaf(x){if(x===0)throw 10;if(x===1)return null.boom;return x*2;} function mid(x){try{if(x===2)return 77;return leaf(x);}finally{log+=1;}} function outer(x){try{return mid(x);}catch(e){return typeof e==='number'?e+5:99;}finally{log+=10;}} let total=0;for(let i=0;i<40;i++){total+=outer(i%4);} total+log;");
 
     check_case("args_rest_forof_construct",
-        "function Point(x,y){this.x=x;this.y=y;} function varargs(){let s=arguments.length;for(let i=0;i<arguments.length;i++)s+=arguments[i];return s;} function restFn(a,...xs){let s=a;for(const v of xs)s+=v;return s;} function driver(i){const p=new Point(i,i+1);const t=typeof p==='object'&&typeof varargs==='function'&&typeof i==='number'?1:0;return p.x+p.y+varargs(1,2,3,4,5)+restFn(10,1,2,3)+t;} let acc=0;for(let i=0;i<40;i++)acc+=driver(i); acc;");
+        "function Point(x,y){this.x=x;this.y=y;} function varargs(){let s=arguments.length;for(let i=0;i<arguments.length;i++)s+=arguments[i];const sl=Array.prototype.slice.call(arguments,1);for(const x of sl)s+=x;return s;} function restFn(a,...xs){let s=a;for(const v of xs)s+=v;return s;} function driver(i){const p=new Point(i,i+1);const t=typeof p==='object'&&typeof varargs==='function'&&typeof i==='number'?1:0;return p.x+p.y+varargs(1,2,3,4,5)+restFn(10,1,2,3)+t;} let acc=0;for(let i=0;i<40;i++)acc+=driver(i); acc;");
 
     // Mid-call-stack GC / Deopt stress: deep recursion + loop + try/finally + >4 args, force reclaim every 25 steps!
     let interp_d, _, _ = run_script(

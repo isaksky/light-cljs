@@ -6882,7 +6882,7 @@ inline fn run_prepared_call(backend: Portable&, job: Job&, top: i64, pc: i64, ta
 inline fn aot_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
 inline fn aot_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
 inline fn method_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
-inline fn method_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
+inline fn method_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64, left: i64) -> bool, i64, i64, i64 { return false, ran, used, left; }
 // Even at maximal limits, a helper can spend the work backing this
 // window. Recheck before each deferred probe, including fused reads.
 // In units of 2^32 work a shape or dictionary walk costs at most one
@@ -7999,13 +7999,15 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                                     continue;
                                                 }
                                             }
-                                            var mj_hit = false;
-                                            mj_hit, ran, used, left = method_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used);
-                                            if mj_hit {
-                                                if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
-                                                let site = fragment_ready(backend, pc, left - ran);
-                                                if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
-                                                continue;
+                                            if backend.method_enabled {
+                                                var mj_hit = false;
+                                                mj_hit, ran, used, left = method_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used, left);
+                                                if mj_hit {
+                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                    let site = fragment_ready(backend, pc, left - ran);
+                                                    if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
+                                                    continue;
+                                                }
                                             }
                                         }
                                     }
@@ -8098,13 +8100,15 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                                     continue;
                                                 }
                                             }
-                                            var mj_hit = false;
-                                            mj_hit, ran, used, left = method_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used);
-                                            if mj_hit {
-                                                if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
-                                                let site = fragment_ready(backend, pc, left - ran);
-                                                if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
-                                                continue;
+                                            if backend.method_enabled {
+                                                var mj_hit = false;
+                                                mj_hit, ran, used, left = method_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used, left);
+                                                if mj_hit {
+                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                    let site = fragment_ready(backend, pc, left - ran);
+                                                    if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
+                                                    continue;
+                                                }
                                             }
                                         }
                                     }

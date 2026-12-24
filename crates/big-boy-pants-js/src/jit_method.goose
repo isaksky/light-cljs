@@ -262,6 +262,7 @@ let yield_op::ArrayIterStep: i64 = 48;
 let yield_op::IsCell: i64 = 49;
 let yield_op::FormOp: i64 = 50;
 let yield_op::LiteralOp: i64 = 51;
+let yield_op::CompileAndCallMethod: i64 = 52;
 
 let method_warmup:     i64 = 16;
 let method_max_depth:  i64 = 96;
@@ -1268,17 +1269,19 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldr_x(out, 6, 7, 0);
         add_imm(out, 7, 7, 8);
         patch_b_cond(out, lt4, cond::LO, out.len);
-        w32(out, b_uncond(call_entry - out.len));
+        let after_unwrap1 = emit_b_placeholder(out);
         patch_cbz_x(out, zero_args, 2, out.len);
         imm64(out, 1, source::js_undefined().word);
-        w32(out, b_uncond(call_entry - out.len));
 
-        patch_b_cond(out, not_fp_call, cond::NE, out.len);
-        // Non-Function.prototype.call method: if callee is Closure (non-intrinsic) and compiled, tail-jump directly!
+        let method_dispatch = out.len;
+        patch_b_cond(out, not_fp_call, cond::NE, method_dispatch);
+        patch_b(out, after_unwrap1, method_dispatch);
+        // Dispatch method call (preserving x1=receiver on BOTH fast path and slow fallback!)
         var slow_ne:   i64[>..] = [];
         var slow_hs:   i64[>..] = [];
         var slow_le:   i64[>..] = [];
         var slow_ls:   i64[>..] = [];
+        var slow_eq:   i64[>..] = [];
         var slow_nz_w: i64[>..] = [];
         lsr_x_imm(out, 9, 0, 32);
         imm32(out, 10, high_word::Object);
@@ -1306,17 +1309,49 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldr_x(out, 12, 19, ctx_off::StackLimit);
         cmp_x(out, 11, 12); slow_ls.push(emit_b_placeholder(out));
         ldr_x(out, 11, 19, ctx_off::FnTableLen);
-        cmp_x(out, 10, 11); slow_hs.push(emit_b_placeholder(out));
+        cmp_x(out, 10, 11);
+        let out_of_table = emit_b_placeholder(out);
         ldr_x(out, 11, 19, ctx_off::FnTableBase);
         ldr_x_idx(out, 16, 11, 10);
-        cmp_imm(out, 16, 4095); slow_ls.push(emit_b_placeholder(out));
+        cmp_imm(out, 16, 4095);
+        let not_compiled = emit_b_placeholder(out);
         br_x(out, 16);
 
+        patch_b_cond(out, not_compiled, cond::LS, out.len);
+        cmp_imm(out, 16, 1); slow_eq.push(emit_b_placeholder(out));
+        ldr_x(out, 11, 19, ctx_off::HotBase);
+        ldrh_idx(out, 12, 11, 10);
+        add_w_imm(out, 12, 12, 1);
+        strh_idx(out, 12, 11, 10);
+        cmp_w_imm(out, 12, method_warmup);
+        let below_warm = emit_b_placeholder(out);
+        patch_b_cond(out, out_of_table, cond::HS, out.len);
+        stp_pre(out, 29, 30, 31, -16);
+        stp_x(out, 0, 1, 19, ctx_off::Arg0);
+        stp_x(out, 2, 3, 19, ctx_off::Arg2);
+        stp_x(out, 4, 5, 19, ctx_off::Arg4);
+        stp_x(out, 6, 7, 19, ctx_off::Arg6);
+        emit_yield_call(out, yield_op::CompileAndCallMethod);
+        mov_x(out, 16, 0);
+        ldp_post(out, 29, 30, 31, 16);
+        cmp_imm(out, 16, 4095);
+        let already_ran = emit_b_placeholder(out);
+        ldp_x(out, 0, 1, 19, ctx_off::Arg0);
+        ldp_x(out, 2, 3, 19, ctx_off::Arg2);
+        ldp_x(out, 4, 5, 19, ctx_off::Arg4);
+        ldp_x(out, 6, 7, 19, ctx_off::Arg6);
+        br_x(out, 16);
+        patch_b_cond(out, already_ran, cond::LS, out.len);
+        ldr_x(out, 0, 19, ctx_off::RetVal2);
+        ret_ins(out);
+
         let slow = out.len;
+        patch_b_cond(out, below_warm, cond::LO, slow);
         for p in slow_ne { patch_b_cond(out, p, cond::NE, slow); }
         for p in slow_hs { patch_b_cond(out, p, cond::HS, slow); }
         for p in slow_le { patch_b_cond(out, p, cond::LE, slow); }
         for p in slow_ls { patch_b_cond(out, p, cond::LS, slow); }
+        for p in slow_eq { patch_b_cond(out, p, cond::EQ, slow); }
         for p in slow_nz_w { patch_cbnz_w(out, p, 12, slow); }
         stp_pre(out, 29, 30, 31, -16);
         stp_x(out, 0, 1, 19, ctx_off::Arg0);
