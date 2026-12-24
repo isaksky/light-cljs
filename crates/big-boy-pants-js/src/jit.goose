@@ -96,9 +96,24 @@ root struct Cache {
     method_fallback_pages: Page[>..]                 = [],
     method_stack:          u64                       = 0,
     method_fn_ptrs:        u64[>..]                  = [],
+    method_osr_ptrs:       u64[>..]                  = [],
     method_hot:            u16[>..]                  = [],
     method_ics:            method_jit::MethodIC[>..] = [],
     method_ic_used:        i64                       = 0,
+    method_sync_valid:     bool                      = false,
+    method_sync_epoch:     u32                       = 0,
+    method_sync_comp:      i64                       = 0,
+    method_sync_nf:        i64                       = 0,
+    method_sync_intr:      i64                       = 0,
+    method_sync_consts:    i64                       = 0,
+    method_sync_reclaims:  i64                       = 0,
+    method_sync_pwatch:    i64                       = 0,
+    method_sync_omit:      i64                       = 0,
+    method_sync_minw:      i64                       = 0,
+    method_sync_lex_sig:   u64                       = 0,
+    method_sync_nodes_ok:  bool                      = false,
+    method_sync_vals_ok:   bool                      = false,
+    method_sync_zero_base: bool                      = true,
     method_ctx:            method_jit::MethodCtx     = method_jit::MethodCtx {},
     method_stubs:          method_jit::StubOffsets   = method_jit::StubOffsets {},
     method_stubs_addr:     u64                       = 0,
@@ -161,9 +176,11 @@ fn drop_method(c: Cache&) {
         c.method_stack = 0;
     }
     c.method_fn_ptrs.clear();
+    c.method_osr_ptrs.clear();
     c.method_hot.clear();
     c.method_ics.clear();
     c.method_ic_used = 0;
+    c.method_sync_valid = false;
     c.method_stubs_addr = 0;
     c.method_realm = -1;
     c.method_code_len = 0;
@@ -246,7 +263,7 @@ fn memory(c: const Cache&) -> i64 {
     return c.page_size * (c.pages.len + c.call_pages.len + c.images.len) + method_code_mem + method_stack_mem +
         bytes_of(c.sites).len + bytes_of(c.fragments).len + bytes_of(c.images).len + c.tail.len +
         bytes_of(c.functions).len + c.call_keys.len + bytes_of(c.route).len + c.keys.len + c.buffer.len + bytes_of(c.bank).len +
-        bytes_of(c.aot_prop_ic).len + bytes_of(c.method_fn_ptrs).len + bytes_of(c.method_hot).len + bytes_of(c.method_ics).len;
+        bytes_of(c.aot_prop_ic).len + bytes_of(c.method_fn_ptrs).len + bytes_of(c.method_osr_ptrs).len + bytes_of(c.method_hot).len + bytes_of(c.method_ics).len;
 }
 // The trace disallows array writes. No JS, callback, or collection can
 // intervene between slices of one activation. Copy each distinct run just

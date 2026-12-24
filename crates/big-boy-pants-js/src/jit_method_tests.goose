@@ -112,6 +112,16 @@ fn main() {
     check_case("pop_hole_and_proto_index",
         "function f(a){a.push(10); a.push(20); const p=a.pop(); a.length=2; return p+(a[1]===undefined?100:a[1]);} function r(a){return a[5]===undefined?7:a[5];} let t=0; for(let i=0;i<50;i++){t+=f([]); const x=[1,2]; if(i===30) Array.prototype[5]=99; t+=r(x);} delete Array.prototype[5]; t;");
 
+    // OSR into hot loop inside a function called ONLY ONCE (like rangeReduce in large-transduce!)
+    {
+        let script = "function makeStep(k){return function(acc,x){acc.push(x+k); return acc.length+(x&7);};} function runOnce(n,fn,a,b,c,d){const acc=[]; let s=a+b+c+d; for(let i=0;i<n;i++){s+=fn(acc,i); if(acc.length>8) acc.pop();} return s+acc.length+arguments.length+arguments[4];} runOnce(2500,makeStep(3),1,2,3,4);";
+        let interp, _, _ = run_script(script, false, 0);
+        let native, compiled, deopts = run_script(script, true, 0);
+        assert(interp.is_number() && native.is_number() && interp.num() == native.num());
+        assert(compiled >= 2); // Both `fn` (call) AND `runOnce` (OSR!) must compile!
+        write_stderr(str("PASS osr_single_call_hot_loop = ", native.num(), " (compiled=", compiled, " deopts=", deopts, ")\n"));
+    }
+
     // MemoryLimit enforcement under inline bump-pointer allocation
     {
         var tree = js::Tree { inherited_strict: true };

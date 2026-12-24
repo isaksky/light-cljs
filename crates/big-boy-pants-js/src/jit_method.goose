@@ -2444,23 +2444,38 @@ fn emit_binary_op(out: u8[>..]&, op: u8, rel_pc: i64, live_ops: i64, throw_fixup
         return;
     }
     if op == opcode::LooseEq {
-        // Fast inline path for null / undefined LooseEq (non-BigInt)
-        // If (a is null|undef || b is null|undef) && !a.is_bigint && !b.is_bigint -> (a is null|undef) && (b is null|undef)
+        // Fast inline path for same-number, identical non-number word, and null/undefined LooseEq
+        cmp_x(out, 0, 27);
+        let a_not_num = emit_b_placeholder(out);
+        cmp_x(out, 1, 27);
+        let b_not_num = emit_b_placeholder(out);
+        fmov_d_x(out, 0, 0);
+        fmov_d_x(out, 1, 1);
+        fcmp_d(out, 0, 1);
+        cset_x(out, 15, cond::EQ);
+        emit_boolean(out, 0, 15);
+        let done_num = emit_b_placeholder(out);
+
+        patch_b_cond(out, a_not_num, cond::HS, out.len);
+        cmp_x(out, 0, 1);
+        let not_same_w = emit_b_placeholder(out);
+        imm64(out, 0, source::boolean(true).word);
+        let done_same = emit_b_placeholder(out);
+
+        patch_b_cond(out, b_not_num, cond::HS, out.len);
+        patch_b_cond(out, not_same_w, cond::NE, out.len);
         lsr_x_imm(out, 9, 0, 32);
         lsr_x_imm(out, 10, 1, 32);
         imm32(out, 11, high_word::Undefined);
         imm32(out, 12, high_word::Null);
-        // x13 = (w9 == Undef || w9 == Null)
         cmp_w(out, 9, 11); cset_x(out, 13, cond::EQ);
         cmp_w(out, 9, 12); cset_x(out, 14, cond::EQ);
         orr_x(out, 13, 13, 14);
-        // x14 = (w10 == Undef || w10 == Null)
         cmp_w(out, 10, 11); cset_x(out, 14, cond::EQ);
         cmp_w(out, 10, 12); cset_x(out, 15, cond::EQ);
         orr_x(out, 14, 14, 15);
         orr_x(out, 15, 13, 14);
         let not_nullish = emit_b_placeholder(out); // cbz x15
-        // Reject BigInt
         imm32(out, 11, high_word::BigInt);
         cmp_w(out, 9, 11); let is_bi1 = emit_b_placeholder(out);
         cmp_w(out, 10, 11); let is_bi2 = emit_b_placeholder(out);
@@ -2476,6 +2491,8 @@ fn emit_binary_op(out: u8[>..]&, op: u8, rel_pc: i64, live_ops: i64, throw_fixup
         ldr_x(out, 16, 19, ctx_off::StubBinarySlow);
         blr_x(out, 16);
         emit_status_check(out, throw_fixups);
+        patch_b(out, done_num, out.len);
+        patch_b(out, done_same, out.len);
         patch_b(out, done_l, out.len);
         return;
     }
@@ -2608,9 +2625,9 @@ fn emit_materialize_args_if_hole(out: u8[>..]&, b: const FnBuild&, slot: i64, re
 }
 
 // Compile one whole JS function to ARM64 machine code in `out`.
-// Returns `(ok, new_next_ic)`.
-fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic: i64, ic_limit: i64) -> bool, i64 {
-    if !eligible(code, fid) { return false, next_ic; }
+// Returns `(ok, new_next_ic, osr_offset)` where `osr_offset > 0` is the OSR entry offset.
+fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic: i64, ic_limit: i64) -> bool, i64, i64 {
+    if !eligible(code, fid) { return false, next_ic, 0; }
     let f .= code.functions[fid];
     let start:     i64 = f.start;
     let count:     i64 = f.count;
@@ -2622,6 +2639,9 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
     var has_handlers = false;
     var is_target: bool[>..] = [];
     is_target.resize(count + 1, false);
+    var osr_targets: bool[>..] = [];
+    osr_targets.resize(count + 1, false);
+    var has_osr = false;
     var deferred_slot:   i64 = -1;
     var arg_slot_writes: i64 = 0;
 
@@ -2653,7 +2673,16 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 if rel >= 0 && rel < count { is_target[rel] = true; }
             },
             EndTry, PopFinally, EndFinally, CallFinally, DropCompletion, Pending => { has_handlers = true; },
-            Jump j => { let rel = j.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            Jump j => {
+                let rel = j.to - start;
+                if rel >= 0 && rel < count {
+                    is_target[rel] = true;
+                    if rel <= i && (rel == 0 || source::op_depth(code, j.to) == 0) {
+                        osr_targets[rel] = true;
+                        has_osr = true;
+                    }
+                }
+            },
             JumpUnless j => { let rel = j.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
             LoadJumpUnless l => { let rel = i + 1 + l.rel; if rel >= 0 && rel < count { is_target[rel] = true; } },
             DupAnd d => { let rel = d.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
@@ -2679,7 +2708,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
     let handlers_bytes = if has_handlers { max_frame_handlers * 32 } else { 0 };
     let raw_frame = fp_off::HeaderSize + (locals + max_depth) * 8 + handlers_bytes;
     let frame_size = (raw_frame + 15) & ~15;
-    if frame_size >= 4096 { return false, next_ic; }
+    if frame_size >= 4096 { return false, next_ic, 0; }
 
     var b = FnBuild {
         fid:          fid, start: start, count: count, const_base: f.constants,
@@ -4350,7 +4379,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 patch_b_cond(out, ef_not_ret, cond::NE, out.len);
                 patch_cbz_x(out, ef_none, 9, out.len);
             },
-            _ => { return false, next_ic; },
+            _ => { return false, next_ic, 0; },
         }
         x0_slot = next_x0;
         i += 1;
@@ -4440,26 +4469,101 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
         w32(out, b_uncond(l_return - out.len));
     }
 
+    // ---- OSR Entry Trampoline (for hot loops in once-called functions) ----
+    // ABI: x0=callee, x1=receiver, x2=argc, x3=locals_src_ptr, x4=target_rel_pc, x7=extra_args_ptr
+    var osr_offset: i64 = 0;
+    if has_osr {
+        align16(out);
+        osr_offset = out.len;
+        sub_imm(out, 31, 31, frame_size);
+        stp_x(out, 29, 30, 31, fp_off::PrevFp);
+        mov_from_sp(out, 29);
+        stp_x(out, 24, 25, 29, fp_off::PrevX24);
+        str_x(out, 26, 29, fp_off::PrevX26);
+        imm32(out, 9, fid);
+        orr_x(out, 9, 9, 2, 32);
+        str_x(out, 9, 29, fp_off::Meta);
+        stp_x(out, 0, 1, 29, fp_off::Callee);
+        stp_x(out, 7, 31, 29, fp_off::ExtraArgs);
+        if has_handlers {
+            let h_off = fp_off::HeaderSize + (locals + max_depth) * 8;
+            add_imm(out, 9, 29, h_off);
+            stp_x(out, 9, 31, 29, fp_off::HandlersPtr);
+        } else {
+            stp_x(out, 31, 31, 29, fp_off::HandlersPtr);
+        }
+        add_imm(out, 24, 29, fp_off::HeaderSize);
+        add_imm(out, 25, 24, locals * 8);
+        if f.captures > 0 {
+            emit_node_ptr(out, 9, 0, 10);
+            ldr_w(out, 26, 9, 24);
+        } else {
+            movz_x(out, 26, 0);
+        }
+        // Populate RawA0..RawA3 from x3 + locals*8 (or undefined if j >= argc)
+        imm64(out, 15, source::js_undefined().word);
+        for j in 4 {
+            cmp_imm(out, 2, j);
+            let a_und = emit_b_placeholder(out);
+            ldr_x(out, 9, 3, (locals + j) * 8);
+            let a_st = emit_b_placeholder(out);
+            patch_b_cond(out, a_und, cond::LS, out.len);
+            mov_x(out, 9, 15);
+            patch_b(out, a_st, out.len);
+            str_x(out, 9, 29, fp_off::RawA0 + j * 8);
+        }
+        // Copy live locals[0..locals-1] from x3 into [x24]
+        for l in locals {
+            ldr_x(out, 9, 3, l * 8);
+            store_loc(out, 9, l);
+        }
+        // Increment ctx.depth and decrement steps_left (x28)
+        ldr_x(out, 9, 19, ctx_off::Depth);
+        add_imm(out, 9, 9, 1);
+        str_x(out, 9, 19, ctx_off::Depth);
+        subs_imm(out, 28, 28, 1);
+        // Dispatch to target_rel_pc (in w4)
+        for pc_i in count {
+            if osr_targets[pc_i] && pc_offsets[pc_i] >= 0 {
+                imm32(out, 14, pc_i);
+                cmp_w(out, 4, 14);
+                let delta = pc_offsets[pc_i] - out.len;
+                if delta >= -1048576 && delta < 1048576 {
+                    w32(out, b_cond(delta, cond::EQ));
+                } else {
+                    let skip_far = emit_b_placeholder(out);
+                    w32(out, b_uncond(pc_offsets[pc_i] - out.len));
+                    patch_b_cond(out, skip_far, cond::NE, out.len);
+                }
+            }
+        }
+        // Fallback: unmatched OSR target -> signal abort (-1) so interpreter continues untouched
+        imm64(out, 9, 0xffffffffffffffff);
+        str_x(out, 9, 19, ctx_off::Status);
+        imm64(out, 0, source::js_undefined().word);
+        w32(out, b_uncond(l_return - out.len));
+    }
+
     // ---- Patch all branch fixups ----
     for fx in fixups {
         let target_off = if fx.target_rel == -2 { l_pc_switch }
             else if fx.target_rel >= 0 && fx.target_rel <= count { pc_offsets[fx.target_rel] }
             else { -1 };
-        if target_off < 0 { return false, next_ic; }
+        if target_off < 0 { return false, next_ic, 0; }
         let delta = target_off - fx.at;
         if fx.kind == bfix::Uncond {
             patch_b(out, fx.at, target_off);
         } else if fx.kind == bfix::Cond {
-            if delta < -1048576 || delta >= 1048576 { return false, next_ic; }
+            if delta < -1048576 || delta >= 1048576 { return false, next_ic, 0; }
             patch_b_cond(out, fx.at, fx.cond_or_reg, target_off);
         } else if fx.kind == bfix::Cbz {
-            if delta < -1048576 || delta >= 1048576 { return false, next_ic; }
+            if delta < -1048576 || delta >= 1048576 { return false, next_ic, 0; }
             patch_cbz_x(out, fx.at, fx.cond_or_reg, target_off);
         } else {
-            if delta < -1048576 || delta >= 1048576 { return false, next_ic; }
+            if delta < -1048576 || delta >= 1048576 { return false, next_ic, 0; }
             patch_cbnz_x(out, fx.at, fx.cond_or_reg, target_off);
         }
     }
 
-    return true, b.next_ic;
+    return true, b.next_ic, osr_offset;
 }

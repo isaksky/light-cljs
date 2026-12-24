@@ -6882,6 +6882,7 @@ inline fn run_prepared_call(backend: Portable&, job: Job&, top: i64, pc: i64, ta
 inline fn aot_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
 inline fn aot_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
 inline fn method_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
+inline fn method_try_osr(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, rel_pc: i64, allowance: i64, ran: i64, used: i64, left: i64) -> bool, i64, i64, i64 { return false, ran, used, left; }
 inline fn method_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64, left: i64) -> bool, i64, i64, i64 { return false, ran, used, left; }
 // Even at maximal limits, a helper can spend the work backing this
 // window. Recheck before each deferred probe, including fused reads.
@@ -7943,6 +7944,14 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                         if loops.inline_ready { job.steps += ran; heap.work += ran; used += ran; frames[top].pc = pc; return used; }
                         left = min(left, heap.limits.work - heap.work);
                         if advanced == 0 && inline_calls && !guarded {
+                            const if !same<Backend, Portable> {
+                                if !metered && backend.method_enabled && stack.len == ob && job.protected_nodes == 0 && !job.root_receiver.is_object() &&
+                                    frames[top].input.is_undefined() && (job.handlers.len == 0 || job.handlers[job.handlers.len - 1].frame < top) {
+                                    var osr_hit = false;
+                                    osr_hit, ran, used, left = method_try_osr(backend, job, loops, top, frames[top].function, pc - f.start, allowance, ran, used, left);
+                                    if osr_hit { break; }
+                                }
+                            }
                             let site = fragment_ready(backend, pc, left - ran);
                             if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
                         }
