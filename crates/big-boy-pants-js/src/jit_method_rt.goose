@@ -91,6 +91,7 @@ fn method_ensure_init(cache: jit::Cache&, h: Heap&) -> bool {
                 for i in c.method_ic_used { c.method_ics[i] = method_jit::MethodIC {}; }
                 c.method_realm = h.identity;
                 c.method_str_reclaims = -1;
+                c.method_sync_valid = false;
             }
         }
     }
@@ -146,6 +147,7 @@ fn method_ensure_init(cache: jit::Cache&, h: Heap&) -> bool {
     let nf = h.code.functions.len;
     if c.method_fn_ptrs.len < nf {
         c.method_fn_ptrs.resize(nf, 0);
+        c.method_osr_ptrs.resize(nf, 0);
         c.method_hot.resize(nf, 0);
         c.method_code_len = nf;
     }
@@ -202,6 +204,7 @@ fn method_sync_ctx(cache: jit::Cache&, owner: Job&) {
     let nf = h.code.functions.len;
     if c.method_fn_ptrs.len < nf {
         c.method_fn_ptrs.resize(nf, 0);
+        c.method_osr_ptrs.resize(nf, 0);
         c.method_hot.resize(nf, 0);
         c.method_code_len = nf;
     }
@@ -228,6 +231,53 @@ fn method_sync_ctx(cache: jit::Cache&, owner: Job&) {
     ctx.min_writable = if job.foreign.len == 0 { base_w } else { 0x7fffffffffffffff };
     ctx.proto_watch_base = if h.proto_watch.len > 0 { method_ptr_u64(h.proto_watch[0]) } else { 0 };
     ctx.proto_watch_bits = h.proto_watch.len * 64;
+
+    c.method_sync_valid = true;
+    c.method_sync_epoch = h.resolution.proto_epoch;
+    c.method_sync_comp = h.resolution.completed_end;
+    c.method_sync_nf = nf;
+    c.method_sync_intr = h.intrinsics.len;
+    c.method_sync_consts = h.constants.len;
+    c.method_sync_reclaims = h.reclaims;
+    c.method_sync_pwatch = h.proto_watch.len;
+    c.method_sync_omit = h.omitted;
+    c.method_sync_minw = ctx.min_writable;
+    c.method_sync_lex_sig = ctx.lexicals_sig;
+    c.method_sync_nodes_ok = ctx.nodes_bump_limit > 0;
+    c.method_sync_vals_ok = ctx.values_bump_limit > 0;
+    c.method_sync_zero_base = ctx.properties_base == 0 || ctx.narrow_base == 0 ||
+        ctx.strings_base == 0 || ctx.proto_watch_base == 0;
+}
+
+// Fast incremental sync used on BOTH method_run_loop entry and yield resume.
+inline fn method_sync_fast(c: jit::Cache&, job: Job&, force_full: bool) {
+    let h .= job.heap;
+    c.method_ctx.strings_len = h.strings.len;
+    c.method_ctx.clean_indices = if clean_indices(h) { 1 } else { 0 };
+    let cur_lex_sig: u64 = if !job.lexicals.is_object() { 0 }
+        else { ((job.lexicals.id() as u64) << 32) | node(h, job.lexicals.id()).key_count() };
+    let base_w = max(max(job.protected_nodes, job.owned_nodes), h.resolution.completed_end);
+    let cur_minw = if job.foreign.len == 0 { base_w } else { 0x7fffffffffffffff };
+    let need_full = force_full || !c.method_sync_valid ||
+        h.resolution.proto_epoch != c.method_sync_epoch ||
+        ((h.resolution.completed_end ^ c.method_sync_comp) |
+            (h.code.functions.len ^ c.method_sync_nf) | (h.intrinsics.len ^ c.method_sync_intr) |
+            (h.constants.len ^ c.method_sync_consts) | (h.reclaims ^ c.method_sync_reclaims) |
+            (h.proto_watch.len ^ c.method_sync_pwatch) | (cur_minw ^ c.method_sync_minw)) != 0 ||
+        cur_lex_sig != c.method_sync_lex_sig ||
+        (c.method_sync_zero_base && ((c.method_ctx.properties_base == 0 && h.properties.len > 0) ||
+            (c.method_ctx.narrow_base == 0 && h.latin1.len > 0) ||
+            (c.method_ctx.strings_base == 0 && h.strings.len > 0) ||
+            (c.method_ctx.proto_watch_base == 0 && h.proto_watch.len > 0)));
+    if need_full {
+        method_sync_ctx(c, job);
+    } else if h.omitted != c.method_sync_omit || h.reclaim || h.fault != Fault.None {
+        c.method_sync_omit = h.omitted;
+        let n_lim = h.image.nodes + h.limits.nodes - h.slack.nodes;
+        c.method_ctx.nodes_bump_limit = if c.method_sync_nodes_ok && h.fault == Fault.None && !h.reclaim && n_lim > 0 { n_lim } else { 0 };
+        let v_lim = h.image.values + h.limits.values - h.slack.values - (h.omitted - h.image.omitted);
+        c.method_ctx.values_bump_limit = if c.method_sync_vals_ok && h.fault == Fault.None && !h.reclaim && v_lim > 0 { v_lim } else { 0 };
+    }
 }
 
 // Compile function `fid` on demand (thawing cold bytecode if needed).
@@ -238,8 +288,10 @@ fn method_compile_fn(cache: jit::Cache&, owner: Job&, fid: i64) -> u64 {
     if fid < 0 || fid >= h.code.functions.len { return 1; }
     if c.method_fn_ptrs.len <= fid {
         c.method_fn_ptrs.resize(h.code.functions.len, 0);
+        c.method_osr_ptrs.resize(h.code.functions.len, 0);
         c.method_hot.resize(h.code.functions.len, 0);
         c.method_code_len = h.code.functions.len;
+        c.method_sync_valid = false;
     }
     let existing = c.method_fn_ptrs[fid];
     if existing != 0 { return existing; }
@@ -253,7 +305,7 @@ fn method_compile_fn(cache: jit::Cache&, owner: Job&, fid: i64) -> u64 {
         }
     }
     c.buffer.clear();
-    let ok, next_ic = method_jit::compile_function(h.code, fid, c.buffer, c.method_ic_used, c.method_ics.len);
+    let ok, next_ic, osr_off = method_jit::compile_function(h.code, fid, c.buffer, c.method_ic_used, c.method_ics.len);
     if !ok || c.buffer.len == 0 {
         c.buffer.clear();
         c.method_fn_ptrs[fid] = 1;
@@ -269,6 +321,7 @@ fn method_compile_fn(cache: jit::Cache&, owner: Job&, fid: i64) -> u64 {
     }
     c.method_ic_used = next_ic;
     c.method_fn_ptrs[fid] = addr;
+    c.method_osr_ptrs[fid] = if osr_off > 0 { addr + (osr_off as u64) } else { 0 };
     c.method_compiled += 1;
     return addr;
 }
@@ -283,10 +336,11 @@ fn method_str_eq(h: const Heap&, v: Value, text: const u8[:]) -> bool {
     return true;
 }
 
-// Store a 2-way MRU GetNamed IC entry (shifts previous valid way-0 entry into way-1).
+// Store a 2-way MRU GetNamed IC entry (shifts previous distinct valid way-0 entry into way-1).
 inline fn method_store_get_ic(c: jit::Cache&, ic_id: i64, gen: u32, entry: method_jit::MethodIC) {
     let prev = c.method_ics[ic_id];
-    if ic_id + 1 < c.method_ics.len && prev.reclaim == gen && prev.mode != ic_mode::Empty {
+    if ic_id + 1 < c.method_ics.len && prev.reclaim == gen && prev.mode != ic_mode::Empty &&
+        !(prev.mode == entry.mode && prev.shape == entry.shape && prev.kind == entry.kind && prev.aux == entry.aux && prev.val == entry.val) {
         c.method_ics[ic_id + 1] = prev;
     }
     c.method_ics[ic_id] = entry;
@@ -617,18 +671,8 @@ recursive fn method_run_loop(
     if h.fault != Fault.None {
         return aot_status::Fault, js_undefined(), js_undefined(), 0;
     }
-    method_sync_ctx(c, job);
-    var sync_epoch = h.resolution.proto_epoch;
-    var sync_comp = h.resolution.completed_end;
-    var sync_nf = h.code.functions.len;
-    var sync_omit = h.omitted;
-    var sync_intr = h.intrinsics.len;
-    var sync_consts = h.constants.len;
-    var sync_reclaims = h.reclaims;
-    var sync_pwatch = h.proto_watch.len;
-    var sync_lex_sig = c.method_ctx.lexicals_sig;
-    var sync_nodes_ok = c.method_ctx.nodes_bump_limit > 0;
-    var sync_vals_ok = c.method_ctx.values_bump_limit > 0;
+    method_sync_fast(c, job, false);
+    let track_stats = c.report || c.method_report;
     c.method_ctx.jit_sp = start_sp;
     c.method_ctx.jit_fp = 0;
     c.method_ctx.entry_code = code_ptr;
@@ -648,17 +692,17 @@ recursive fn method_run_loop(
     c.aot_steps_used = 0;
     c.aot_status = aot_status::Ok;
 
-    if c.report || c.method_report { c.method_entries += 1; }
+    if track_stats { c.method_entries += 1; }
     var total_steps: i64 = 0;
     var op = method_start_trampoline(c.method_ctx.host_sp);
 
     while op != yield_op::Done {
-        if c.report || c.method_report {
+        if track_stats {
             c.method_yields += 1;
             if op >= 0 && op < 56 { c.method_yield_hist[op] += 1; }
         }
-        let ran_now = max(0, c.method_ctx.steps_initial - c.method_ctx.steps_left);
-        total_steps += ran_now;
+        let ran_now = c.method_ctx.steps_initial - c.method_ctx.steps_left;
+        if ran_now > 0 { total_steps += ran_now; }
         c.aot_steps_left = max(0, left - total_steps);
         c.aot_steps_used = 0;
         c.aot_status = aot_status::Ok;
@@ -671,6 +715,7 @@ recursive fn method_run_loop(
         let g5 = c.method_ctx.arg5;
         let g6 = c.method_ctx.arg6;
         let g7 = c.method_ctx.arg7;
+
         var res = js_undefined();
         var res2 = js_undefined();
         var raw_ret: u64 = 0;
@@ -730,26 +775,6 @@ recursive fn method_run_loop(
                 res = aot_closure(job, c, cfid, mark, ncaps, Value { word: g3 });
                 c.aot_args.resize(mark);
             },
-            yield_op::CompileAndCall, yield_op::CompileAndCallMethod => {
-                let is_m = op == yield_op::CompileAndCallMethod;
-                let cal = Value { word: g0 };
-                let tfid: i64 = node(h, cal.id()).function;
-                let compiled_ptr = method_compile_fn(c, job, tfid);
-                if compiled_ptr >= 4096 && !h.reclaim {
-                    raw_ret = compiled_ptr;
-                    use_raw_ret = true;
-                } else {
-                    // Fallback: run CallSlow right here, return 0 in ret_val and JS result in ret_val2!
-                    let argc_c = g2 as i64;
-                    let mark = c.aot_args.len;
-                    for j in 4..argc_c { c.aot_args.push(Value { word: method_read_u64(g7, j - 4) }); }
-                    res2 = aot_call_slow(job, loops, c, cal, Value { word: g1 }, argc_c,
-                        Value { word: g3 }, Value { word: g4 }, Value { word: g5 }, Value { word: g6 }, mark, is_m, false);
-                    c.aot_args.resize(mark);
-                    raw_ret = 0;
-                    use_raw_ret = true;
-                }
-            },
             yield_op::CallSlow, yield_op::CallMethodSlow => {
                 let cal = Value { word: g0 };
                 let is_m = op == yield_op::CallMethodSlow;
@@ -773,7 +798,6 @@ recursive fn method_run_loop(
                     }
                     c.method_call_slow_hist[cat] += 1;
                 }
-                // Direct fast path for Compiler Intrinsics and Builtins (bypasses job.operands, demand_call, aot_call_slow, aot_settle_op!)
                 var handled = false;
                 if job.inline_calls && h.fault == Fault.None && cal.is_object() && cal.id() < h.nodes.len {
                     let cid: i64 = cal.id();
@@ -785,7 +809,9 @@ recursive fn method_run_loop(
                         if argc_c > 1 { iargs.push(Value { word: g4 }); }
                         if argc_c > 2 { iargs.push(Value { word: g5 }); }
                         if argc_c > 3 { iargs.push(Value { word: g6 }); }
-                        for j in 4..argc_c { iargs.push(Value { word: method_read_u64(g7, j - 4) }); }
+                        if argc_c > 4 {
+                            for j in 4..argc_c { iargs.push(Value { word: method_read_u64(g7, j - 4) }); }
+                        }
                         let ir = if iop == Intrinsic.Seq || iop == Intrinsic.First || iop == Intrinsic.Rest || iop == Intrinsic.Next {
                             sequence_result(job, iop, arg(iargs[..], 0))
                         } else {
@@ -843,6 +869,25 @@ recursive fn method_run_loop(
                     res = aot_call_slow(job, loops, c, cal, Value { word: g1 }, argc_c,
                         Value { word: g3 }, Value { word: g4 }, Value { word: g5 }, Value { word: g6 }, mark, is_m, false);
                     c.aot_args.resize(mark);
+                }
+            },
+            yield_op::CompileAndCall, yield_op::CompileAndCallMethod => {
+                let is_m = op == yield_op::CompileAndCallMethod;
+                let cal = Value { word: g0 };
+                let tfid: i64 = node(h, cal.id()).function;
+                let compiled_ptr = method_compile_fn(c, job, tfid);
+                if compiled_ptr >= 4096 && !h.reclaim {
+                    raw_ret = compiled_ptr;
+                    use_raw_ret = true;
+                } else {
+                    let argc_c = g2 as i64;
+                    let mark = c.aot_args.len;
+                    for j in 4..argc_c { c.aot_args.push(Value { word: method_read_u64(g7, j - 4) }); }
+                    res2 = aot_call_slow(job, loops, c, cal, Value { word: g1 }, argc_c,
+                        Value { word: g3 }, Value { word: g4 }, Value { word: g5 }, Value { word: g6 }, mark, is_m, false);
+                    c.aot_args.resize(mark);
+                    raw_ret = 0;
+                    use_raw_ret = true;
                 }
             },
             yield_op::Construct => {
@@ -953,10 +998,8 @@ recursive fn method_run_loop(
         let st = c.aot_status;
 
         if st == aot_status::Deopt {
-            // Walk JIT x29 frame chain right now and abandon the suspended JIT stack slice!
             c.method_deopts += 1;
             method_deopt_walk(job, c, c.method_ctx.jit_fp);
-            // Restore outer JIT coroutine state
             c.method_ctx.jit_sp = prev_jit_sp;
             c.method_ctx.jit_fp = prev_jit_fp;
             c.method_ctx.host_sp = prev_host_sp;
@@ -971,57 +1014,19 @@ recursive fn method_run_loop(
             return aot_status::Deopt, js_undefined(), js_undefined(), total_steps;
         }
 
-        // Lazy resume sync: skip full method_sync_ctx unless VM/Heap metadata actually changed!
-        c.method_ctx.strings_len = h.strings.len;
-        let cur_lex_sig: u64 = if !job.lexicals.is_object() { 0 }
-            else { ((job.lexicals.id() as u64) << 32) | node(h, job.lexicals.id()).key_count() };
-        let need_full_sync = h.resolution.proto_epoch != sync_epoch ||
-            h.resolution.completed_end != sync_comp ||
-            h.code.functions.len != sync_nf ||
-            h.intrinsics.len != sync_intr ||
-            h.constants.len != sync_consts ||
-            h.reclaims != sync_reclaims ||
-            h.proto_watch.len != sync_pwatch ||
-            cur_lex_sig != sync_lex_sig ||
-            op == yield_op::AllocNode || op == yield_op::AllocClos ||
-            (c.method_ctx.properties_base == 0 && h.properties.len > 0) ||
-            (c.method_ctx.narrow_base == 0 && h.latin1.len > 0) ||
-            (c.method_ctx.strings_base == 0 && h.strings.len > 0) ||
-            (c.method_ctx.proto_watch_base == 0 && h.proto_watch.len > 0);
-        if need_full_sync {
-            method_sync_ctx(c, job);
-            sync_epoch = h.resolution.proto_epoch;
-            sync_comp = h.resolution.completed_end;
-            sync_nf = h.code.functions.len;
-            sync_omit = h.omitted;
-            sync_intr = h.intrinsics.len;
-            sync_consts = h.constants.len;
-            sync_reclaims = h.reclaims;
-            sync_pwatch = h.proto_watch.len;
-            sync_lex_sig = c.method_ctx.lexicals_sig;
-            sync_nodes_ok = c.method_ctx.nodes_bump_limit > 0;
-            sync_vals_ok = c.method_ctx.values_bump_limit > 0;
-        } else if h.omitted != sync_omit || h.reclaim || h.fault != Fault.None {
-            sync_omit = h.omitted;
-            let n_lim = h.image.nodes + h.limits.nodes - h.slack.nodes;
-            c.method_ctx.nodes_bump_limit = if sync_nodes_ok && h.fault == Fault.None && !h.reclaim && n_lim > 0 { n_lim } else { 0 };
-            let v_lim = h.image.values + h.limits.values - h.slack.values - (h.omitted - h.image.omitted);
-            c.method_ctx.values_bump_limit = if sync_vals_ok && h.fault == Fault.None && !h.reclaim && v_lim > 0 { v_lim } else { 0 };
-        }
-        if st == aot_status::Throw {
-            c.method_ctx.status = 1;
-            c.method_ctx.exc_val = c.aot_exc.word;
-            c.method_ctx.ret_val = js_undefined().word;
-        } else if st == aot_status::Fault {
-            c.method_ctx.status = 2;
-            c.method_ctx.ret_val = js_undefined().word;
-        } else {
+        method_sync_fast(c, job, op == yield_op::AllocNode || op == yield_op::AllocClos);
+        if st == aot_status::Ok {
             c.method_ctx.status = 0;
             c.method_ctx.ret_val = if use_raw_ret { raw_ret } else { res.word };
             c.method_ctx.ret_val2 = res2.word;
+        } else if st == aot_status::Throw {
+            c.method_ctx.status = 1;
+            c.method_ctx.exc_val = c.aot_exc.word;
+            c.method_ctx.ret_val = js_undefined().word;
+        } else {
+            c.method_ctx.status = 2;
+            c.method_ctx.ret_val = js_undefined().word;
         }
-        // If reclaim or effect_pending became true while helper succeeded, zero steps_left
-        // so the JIT cleanly deopts at the very next call or backedge after committing res!
         let rem = if h.reclaim || job.effect_pending { 0 } else { max(0, left - total_steps) };
         c.method_ctx.steps_left = rem;
         c.method_ctx.steps_initial = rem;
@@ -1123,6 +1128,76 @@ recursive fn method_try_enter(
     }
     if h.fault != Fault.None { fail(job, h.fault, fr); }
     return true, used;
+}
+
+// On-Stack Replacement (OSR) at backward jumps in hot once-called functions (e.g. rangeReduce).
+// Triggers at >= 1024 loop trips (strictly after numeric loop JIT's 640-trip compilation window).
+recursive fn method_try_osr(
+    cache:     jit::Cache&, owner: Job&, loops: LoopCache&,
+    top:       i64, fid: i64, rel_pc: i64,
+    allowance: i64, ran_in: i64, used_in: i64, left_in: i64,
+) -> bool, i64, i64, i64 {
+    let c .= owner_ref(cache);
+    if !c.method_enabled || !c.arm || c.method_ctx.depth >= method_jit::method_max_depth { return false, ran_in, used_in, left_in; }
+    let job .= owner_ref(owner);
+    let h .= job.heap;
+    if h.reclaim || !method_ensure_init(c, h) { return false, ran_in, used_in, left_in; }
+    if fid < 0 || fid >= c.method_fn_ptrs.len || rel_pc < 0 { return false, ran_in, used_in, left_in; }
+    var ptr = c.method_fn_ptrs[fid];
+    if ptr == 1 { return false, ran_in, used_in, left_in; }
+    let cnt = c.method_hot[fid];
+    if cnt < 2048 { c.method_hot[fid] = cnt + 1; }
+    if cnt < 1024 { return false, ran_in, used_in, left_in; }
+    if ptr == 0 {
+        ptr = method_compile_fn(c, job, fid);
+        if ptr < 4096 { return false, ran_in, used_in, left_in; }
+    }
+    let osr_ptr = c.method_osr_ptrs[fid];
+    if osr_ptr < 4096 { return false, ran_in, used_in, left_in; }
+    let stack_top = c.method_stack + (method_jit::method_stack_size as u64);
+    let check_sp = if c.method_ctx.jit_sp == 0 { stack_top } else { (c.method_ctx.jit_sp - 16) & (~15 as u64) };
+    if check_sp <= c.method_ctx.stack_limit + 16384 { return false, ran_in, used_in, left_in; }
+
+    var used = used_in;
+    if ran_in != 0 { job.steps += ran_in; h.work += ran_in; used += ran_in; }
+    let left = fuel(job, allowance, used);
+    if left <= 0 { return false, 0, used, left; }
+
+    let fr = job.frames[top];
+    let f .= h.code.functions[fid];
+    let argc = fr.argument_count;
+    let arg_start = fr.local_base + f.locals;
+    let mark = c.aot_args.len;
+    for j in 4..argc { c.aot_args.push(job.locals[arg_start + j]); }
+    let extra_ptr = if argc > 4 { method_ptr_u8(bytes_of(c.aot_args)[mark * 8]) } else { 0 };
+    let locals_ptr = if f.locals + argc > 0 { method_ptr_u8(bytes_of(job.locals)[fr.local_base * 8]) } else { 0 };
+
+    let st, res, exc, steps = method_run_loop(
+        c, job, loops, osr_ptr, fr.callee, fr.receiver, argc,
+        Value { word: locals_ptr }, Value { word: rel_pc as u64 }, js_undefined(), js_undefined(), extra_ptr, left,
+    );
+    c.aot_args.resize(mark);
+    if st < 0 { return false, 0, used, fuel(job, allowance, used); }
+
+    job.steps += steps; h.work += steps; used += steps;
+    job.frames.pop();
+    job.locals.resize(fr.local_base);
+    job.operands.resize(fr.operand_base);
+
+    if st == aot_status::Ok {
+        deliver(job, res);
+        return true, 0, used, fuel(job, allowance, used);
+    }
+    if st == aot_status::Deopt {
+        aot_finish_deopt(job, c);
+        return true, 0, used, fuel(job, allowance, used);
+    }
+    if st == aot_status::Throw {
+        raise(job, exc, fr);
+        return true, 0, used, fuel(job, allowance, used);
+    }
+    if h.fault != Fault.None { fail(job, h.fault, fr); }
+    return true, 0, used, fuel(job, allowance, used);
 }
 
 // Entry from source::dispatch_from Call / CallMethod fast path without pushing a Frame.
