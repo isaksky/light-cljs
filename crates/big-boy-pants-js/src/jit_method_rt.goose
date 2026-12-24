@@ -1105,7 +1105,7 @@ recursive fn method_try_enter(
     if !c.method_enabled || !c.arm { return false, used_in; }
     let job .= owner_ref(owner);
     let h .= job.heap;
-    if h.reclaim || c.method_ctx.depth >= method_jit::method_max_depth { return false, used_in; }
+    if h.reclaim || c.aot_depth != 0 || c.method_ctx.depth >= method_jit::method_max_depth { return false, used_in; }
     let left = fuel(job, allowance, used_in);
     if left <= 0 { return false, used_in; }
     let code_ptr = method_prepare_fn(c, job, fid);
@@ -1158,7 +1158,7 @@ recursive fn method_try_osr(
     allowance: i64, ran_in: i64, used_in: i64, left_in: i64,
 ) -> bool, i64, i64, i64 {
     let c .= owner_ref(cache);
-    if !c.method_enabled || !c.arm || c.method_ctx.depth >= method_jit::method_max_depth { return false, ran_in, used_in, left_in; }
+    if !c.method_enabled || !c.arm || c.aot_depth != 0 || c.method_ctx.depth >= method_jit::method_max_depth { return false, ran_in, used_in, left_in; }
     let job .= owner_ref(owner);
     let h .= job.heap;
     if h.reclaim || !method_ensure_init(c, h) { return false, ran_in, used_in, left_in; }
@@ -1227,7 +1227,7 @@ recursive fn method_try_call(
     allowance: i64, ran_in: i64, used_in: i64, left_in: i64,
 ) -> bool, i64, i64, i64 {
     let c .= owner_ref(cache);
-    if !c.method_enabled || !c.arm || c.method_ctx.depth >= method_jit::method_max_depth { return false, ran_in, used_in, left_in; }
+    if !c.method_enabled || !c.arm || c.aot_depth != 0 || c.method_ctx.depth >= method_jit::method_max_depth { return false, ran_in, used_in, left_in; }
     let job .= owner_ref(owner);
     let h .= job.heap;
     if h.reclaim { return false, ran_in, used_in, left_in; }
