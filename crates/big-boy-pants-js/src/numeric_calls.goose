@@ -211,8 +211,12 @@ fn inline_enter(t: NumericTrace&, r: Recorder&, h: const Heap&, frames: InlineCa
     // Unlike reusable call pages, this trace fixes the closure itself.
     if frames[frames.len - 1].callee == target && can_start_memo(h, r.stack.len - first) { return false; }
     let id = node(h, target.id()).function;
-    // Recording must never cause a code install or follow an unmapped PC.
-    if id < h.code.cold.len && h.code.cold[id] != 0 { return false; }
+    // Recording must never cause a code install or follow an unmapped PC; report
+    // cold callees so start_inline can thaw them between recording attempts.
+    if id < h.code.cold.len && h.code.cold[id] != 0 {
+        r.cold_callee = id;
+        return false;
+    }
     let f = h.code.functions[id];
     if f.generator || f.asynchronous || f.kind >= constructor::BaseClass || f.eval ||
         r.slots.len + f.locals > 128 || f.params > r.stack.len - first { return false; }
