@@ -169,5 +169,10 @@ fn main() {
     check_case("lazy_method_ic_growth",
         "function makeBig(k){return function(o){return o.a+o.b+o.c+o.d+o.e+o.f+o.g+o.h+o.i+o.j+o.k+o.l+o.m+o.n+o.p+o.q+k;};} const fns=[]; for(let i=0;i<24;i++) fns.push(makeBig(i)); const o={a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:9,j:10,k:11,l:12,m:13,n:14,p:15,q:16}; let sum=0; for(let r=0;r<25;r++){for(let i=0;i<fns.length;i++) sum+=fns[i](o);} sum;");
 
+    // Regression: aot_settle_op deopt (suspended getter/apply/slow-call) must resume at rel_pc, not rel_pc - 1
+    check_case("settle_op_deopt_no_reexec",
+        "function inner(a,b,c){let s=a+b+c; for(let i=0;i<10;i++) s+=i; return s;} const box={get val(){let s=0; for(let i=0;i<10;i++) s+=i; return s;}}; function driver(x){return inner.apply(null,[x,x+1,x+2]) + box.val;} let t=0; for(let i=0;i<40;i++) t+=driver(i); t;",
+        15);
+
     write_stderr("ALL METHOD JIT TESTS PASSED!\n");
 }
