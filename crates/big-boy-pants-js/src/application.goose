@@ -308,15 +308,21 @@ fn freeze(input_path: const u8[:], output_path: const u8[:]) {
     assert(write_file(output_path, result));
 }
 
+fn bin_wire_env() -> bool {
+    var bwire_env: u8[>..] = [];
+    return env("BBP_BINARY_WIRE", bwire_env) && bwire_env == "1";
+}
+
 fn serve(memory: const u8[:], stack: const u8[:]) {
+    let bin_wire = bin_wire_env();
     let limit, mem_ok = parse_int(memory); let stack_limit, stack_ok = parse_int(stack);
-    if !mem_ok || !stack_ok || limit < 1 || stack_limit < 1 { fail("Invalid BBP session limits"); return; }
+    if !mem_ok || !stack_ok || limit < 1 || stack_limit < 1 { fail("Invalid BBP session limits", 0, bin_wire); return; }
     var code = source::Code {}; var heap = source::Heap { code: code, limits: limits(limit, stack_limit) };
     var roots: snapshot::Binding[>..] = [];
     {
         var image: u8[>..] = [];
-        if !input(image) { return; }
-        if !bootstrap(code, heap, image, roots) { fail("Invalid BBP service image"); return; }
+        if !input(image, 0, bin_wire) { return; }
+        if !bootstrap(code, heap, image, roots) { fail("Invalid BBP service image", 0, bin_wire); return; }
     }
     dispatch(code, heap, roots, limit);
 }
@@ -325,10 +331,11 @@ fn serve(memory: const u8[:], stack: const u8[:]) {
 // freeze() embedded at link time. Read-only for the entire process. Never
 // accept a replacement from a file, command-line argument, or pipe.
 fn embedded(image: const u8[:], limit: i64, stack_limit: i64) {
-    if limit < 1 || stack_limit < 1 { fail("Invalid BBP session limits"); return; }
+    let bin_wire = bin_wire_env();
+    if limit < 1 || stack_limit < 1 { fail("Invalid BBP session limits", 0, bin_wire); return; }
     var code = source::Code {}; var heap = source::Heap { code: code };
     var roots: snapshot::Binding[>..] = [];
-    if !services::install(image, code, heap, roots) { fail("Invalid embedded BBP services"); return; }
+    if !services::install(image, code, heap, roots) { fail("Invalid embedded BBP services", 0, bin_wire); return; }
     heap.limits = limits(limit, stack_limit);
     dispatch(code, heap, roots, limit);
 }
@@ -388,8 +395,7 @@ inline fn trim_setup_once(trimmed: bool&, initial: i64, growth_interval: i64, ne
 }
 
 fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Binding[:], limit: i64, chan: u64 = 0, share_override: i64 = 0, wire_mode: i64 = 0) {
-    var bwire_env: u8[>..] = [];
-    let bin_wire = if chan != 0 { wire_mode == 1 } else { env("BBP_BINARY_WIRE", bwire_env) && bwire_env == "1" };
+    let bin_wire = if chan != 0 { wire_mode == 1 } else { bin_wire_env() };
     let ok_null: const u8[:] = if bin_wire { "\x00" } else { "null" };
     if roots.len != 2 || table_bytes(code, heap) > limit { send("MEMORY", "JavaScript memory limit exceeded", 0, chan, bin_wire); return; }
     // A standalone evaluator owns its full limit. An isolate in a compiler

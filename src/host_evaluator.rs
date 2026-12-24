@@ -147,6 +147,9 @@ pub struct HostEvaluator(Rc<State>);
 #[path = "goose/application.rs"]
 mod application;
 #[cfg(light_bbp)]
+#[path = "goose/bbw1.rs"]
+mod bbw1;
+#[cfg(light_bbp)]
 pub(crate) use application::ProjectImage;
 
 impl HostEvaluator {
@@ -256,7 +259,58 @@ impl HostEvaluator {
         }
         Json::parse(text)
     }
+    #[cfg(light_bbp)]
+    fn parse_reply_bin(&self, name: &str, raw: &[u8]) -> Result<Json, EvalError> {
+        if matches!(
+            name,
+            "importSnapshot" | "importEnvironment" | "macroArguments" | "exportForm"
+        ) && self.0.bridge.borrow().managed_tokens
+        {
+            return match name {
+                "exportForm" => bbw1::parse_wire(raw, true, WireSlot::Ordinary),
+                "importSnapshot" => bbw1::parse_wire(raw, true, WireSlot::SingleReply),
+                _ => bbw1::parse_wire(raw, true, WireSlot::MultiReply),
+            };
+        }
+        bbw1::parse(raw)
+    }
+    #[cfg(light_bbp)]
+    fn invoke_bin(&self, name: &str, arguments: &[u8]) -> Result<Json, EvalError> {
+        let state = &self.0;
+        let bbp = state
+            .application
+            .bin_host()
+            .expect("invoke_bin called without binary BBP transport");
+        let answer = bbp
+            .call_bin(state.generation, name, arguments)
+            .map_err(EvalError)?;
+        self.parse_reply_bin(name, &answer)
+    }
+    #[cfg(light_bbp)]
+    fn invoke_bin_recoverable(&self, name: &str, arguments: &[u8]) -> Result<Json, HostFailure> {
+        let state = &self.0;
+        let bbp = state
+            .application
+            .bin_host()
+            .expect("invoke_bin_recoverable called without binary BBP transport");
+        let answer = bbp
+            .call_bin(state.generation, name, arguments)
+            .map_err(|message| {
+                if is_terminal_bridge_error(&message) {
+                    HostFailure::Fatal(EvalError(message))
+                } else {
+                    HostFailure::Recoverable(EvalError(message))
+                }
+            })?;
+        self.parse_reply_bin(name, &answer)
+            .map_err(HostFailure::Fatal)
+    }
     fn invoke(&self, name: &str, arguments: &str) -> Result<Json, EvalError> {
+        #[cfg(light_bbp)]
+        if self.0.application.bin_host().is_some() {
+            let bin = bbw1::json_str_to_bin(arguments)?;
+            return self.invoke_bin(name, &bin);
+        }
         let state = &self.0;
         let answer = state
             .host
@@ -265,6 +319,11 @@ impl HostEvaluator {
         self.parse_reply(name, &answer)
     }
     fn invoke_recoverable(&self, name: &str, arguments: &str) -> Result<Json, HostFailure> {
+        #[cfg(light_bbp)]
+        if self.0.application.bin_host().is_some() {
+            let bin = bbw1::json_str_to_bin(arguments).map_err(HostFailure::Fatal)?;
+            return self.invoke_bin_recoverable(name, &bin);
+        }
         let state = &self.0;
         let answer = state
             .host
@@ -312,7 +371,42 @@ impl HostEvaluator {
         arguments: &[ValueId],
         _export: Option<ConversionLimits>,
     ) -> Result<ValueId, EvalError> {
-        let mut text = format!("[{},[", self.check(function)?);
+        let fn_id = self.check(function)?;
+        #[cfg(light_bbp)]
+        if self.0.application.bin_host().is_some() {
+            let mut bin = Vec::with_capacity(32 + arguments.len() * 5);
+            let pos = bbw1::begin_array(&mut bin);
+            bbw1::write_u64(&mut bin, fn_id);
+            bbw1::write_array_head(&mut bin, arguments.len());
+            for argument in arguments {
+                bbw1::write_u64(&mut bin, self.check(*argument)?);
+            }
+            let mut count = 2u32;
+            let probe = self.0.application.namespace_probe.borrow();
+            if let Some((index, empty)) = probe.as_ref()
+                && empty()
+            {
+                bbw1::write_usize(&mut bin, *index);
+                count += 1;
+            } else if _export.is_some() {
+                bbw1::write_i32(&mut bin, -1);
+                count += 1;
+            }
+            drop(probe);
+            if let Some(limits) = _export {
+                bbw1::write_usize(&mut bin, limits.nodes);
+                bbw1::write_usize(&mut bin, limits.depth);
+                count += 2;
+            }
+            bbw1::finish_array(&mut bin, pos, count);
+            let index = self.enter_recoverable(|| {
+                self.invoke_bin_recoverable("call", &bin)?
+                    .id()
+                    .map_err(HostFailure::Fatal)
+            })?;
+            return Ok(self.value(index));
+        }
+        let mut text = format!("[{fn_id},[");
         for (i, argument) in arguments.iter().enumerate() {
             if i > 0 {
                 text.push(',');
@@ -339,6 +433,14 @@ impl HostEvaluator {
         Ok(self.value(index))
     }
     fn release_index(&self, index: u64) {
+        #[cfg(light_bbp)]
+        if self.0.application.bin_host().is_some() {
+            let mut bin = Vec::with_capacity(10);
+            bbw1::write_array_head(&mut bin, 1);
+            bbw1::write_u64(&mut bin, index);
+            let _ = self.invoke_bin("release", &bin);
+            return;
+        }
         let _ = self.invoke("release", &format!("[{index}]"));
     }
     fn import(
@@ -348,28 +450,65 @@ impl HostEvaluator {
         service: &str,
     ) -> Result<ValueId, EvalError> {
         let index = self.enter(|| {
-            let mut arguments = String::from("[");
-            self.0
-                .bridge
-                .borrow_mut()
-                .encode(&mut arguments, data, &self.0.control, limits)?;
             // Only the embedded BBP service supports the combined request.
             // Other script hosts keep the two calls from the public ABI.
             #[cfg(light_bbp)]
             let bundled = self.0.application.builtin_registry.get();
             #[cfg(not(light_bbp))]
             let bundled = false;
-            let reply = if bundled {
-                write!(
-                    arguments,
-                    ",{},{},{}]",
-                    service == "importMacroForm",
-                    limits.nodes,
-                    limits.depth
-                )
-                .unwrap();
-                self.invoke("importSnapshot", &arguments)?
+            #[cfg(light_bbp)]
+            let reply = if self.0.application.bin_host().is_some() {
+                let mut bin = Vec::with_capacity(64);
+                if bundled {
+                    bbw1::write_array_head(&mut bin, 4);
+                    self.0.bridge.borrow_mut().encode_bin(
+                        &mut bin,
+                        data,
+                        &self.0.control,
+                        limits,
+                    )?;
+                    bbw1::write_bool(&mut bin, service == "importMacroForm");
+                    bbw1::write_usize(&mut bin, limits.nodes);
+                    bbw1::write_usize(&mut bin, limits.depth);
+                    self.invoke_bin("importSnapshot", &bin)?
+                } else {
+                    bbw1::write_array_head(&mut bin, 1);
+                    self.0.bridge.borrow_mut().encode_bin(
+                        &mut bin,
+                        data,
+                        &self.0.control,
+                        limits,
+                    )?;
+                    self.invoke_bin(service, &bin)?
+                }
             } else {
+                let mut arguments = String::from("[");
+                self.0
+                    .bridge
+                    .borrow_mut()
+                    .encode(&mut arguments, data, &self.0.control, limits)?;
+                if bundled {
+                    write!(
+                        arguments,
+                        ",{},{},{}]",
+                        service == "importMacroForm",
+                        limits.nodes,
+                        limits.depth
+                    )
+                    .unwrap();
+                    self.invoke("importSnapshot", &arguments)?
+                } else {
+                    arguments.push(']');
+                    self.invoke(service, &arguments)?
+                }
+            };
+            #[cfg(not(light_bbp))]
+            let reply = {
+                let mut arguments = String::from("[");
+                self.0
+                    .bridge
+                    .borrow_mut()
+                    .encode(&mut arguments, data, &self.0.control, limits)?;
                 arguments.push(']');
                 self.invoke(service, &arguments)?
             };
@@ -379,10 +518,27 @@ impl HostEvaluator {
                 let descriptor = if bundled {
                     reply.at(1)
                 } else {
-                    exported = self.invoke(
-                        "exportForm",
-                        &format!("[{index},{},{}]", limits.nodes, limits.depth),
-                    )?;
+                    #[cfg(light_bbp)]
+                    if self.0.application.bin_host().is_some() {
+                        let mut bin = Vec::with_capacity(20);
+                        bbw1::write_array_head(&mut bin, 3);
+                        bbw1::write_u64(&mut bin, index);
+                        bbw1::write_usize(&mut bin, limits.nodes);
+                        bbw1::write_usize(&mut bin, limits.depth);
+                        exported = self.invoke_bin("exportForm", &bin)?;
+                    } else {
+                        exported = self.invoke(
+                            "exportForm",
+                            &format!("[{index},{},{}]", limits.nodes, limits.depth),
+                        )?;
+                    }
+                    #[cfg(not(light_bbp))]
+                    {
+                        exported = self.invoke(
+                            "exportForm",
+                            &format!("[{index},{},{}]", limits.nodes, limits.depth),
+                        )?;
+                    }
                     &exported
                 };
                 self.0
@@ -415,6 +571,13 @@ impl MacroEvaluator for HostEvaluator {
             return registration.evaluate(self);
         }
         let result = self.enter_recoverable(|| {
+            if self.0.application.bin_host().is_some() {
+                let args = self
+                    .0
+                    .application
+                    .reader_arguments_bin(&registration, self.0.interactive);
+                return self.invoke_bin_recoverable("registerReaderRows", &args);
+            }
             let args = self
                 .0
                 .application
@@ -434,6 +597,19 @@ impl MacroEvaluator for HostEvaluator {
         bundles: usize,
         new_protocols: &[String],
     ) -> Result<(), EvalError> {
+        #[cfg(light_bbp)]
+        if self.0.application.bin_host().is_some() {
+            let mut bin = Vec::with_capacity(32 + new_protocols.len() * 16);
+            bbw1::write_array_head(&mut bin, 3);
+            bbw1::write_usize(&mut bin, cursor);
+            bbw1::write_usize(&mut bin, bundles);
+            bbw1::write_array_head(&mut bin, new_protocols.len());
+            for name in new_protocols {
+                bbw1::write_str(&mut bin, name);
+            }
+            return self
+                .enter_recoverable(|| self.invoke_bin_recoverable("syncCatalog", &bin).map(drop));
+        }
         let mut args = format!("[{cursor},{bundles},[");
         for (index, name) in new_protocols.iter().enumerate() {
             if index > 0 {
@@ -451,6 +627,17 @@ impl MacroEvaluator for HostEvaluator {
         retired: &str,
         native: bool,
     ) -> Result<(), EvalError> {
+        #[cfg(light_bbp)]
+        if self.0.application.bin_host().is_some() {
+            let mut bin = Vec::with_capacity(32 + prefix.len() + retired.len());
+            bbw1::write_array_head(&mut bin, 4);
+            bbw1::write_u64(&mut bin, serial);
+            bbw1::write_str(&mut bin, prefix);
+            bbw1::write_str(&mut bin, retired);
+            bbw1::write_bool(&mut bin, native);
+            return self
+                .enter_recoverable(|| self.invoke_bin_recoverable("gensymScope", &bin).map(drop));
+        }
         let mut args = format!("[{serial},");
         crate::source_map::json_string(&mut args, prefix);
         args.push(',');
@@ -470,6 +657,18 @@ impl MacroEvaluator for HostEvaluator {
         Some(self.0.environment_extensions.clone())
     }
     fn evaluate_unit(&self, source: &str) -> Result<ValueId, EvalError> {
+        #[cfg(light_bbp)]
+        if self.0.application.bin_host().is_some() {
+            let mut bin = Vec::with_capacity(16 + source.len());
+            bbw1::write_array_head(&mut bin, 1);
+            bbw1::write_str(&mut bin, source);
+            let index = self.enter_recoverable(|| {
+                self.invoke_bin_recoverable("evaluate", &bin)?
+                    .id()
+                    .map_err(HostFailure::Fatal)
+            })?;
+            return Ok(self.value(index));
+        }
         let mut arguments = String::from("[");
         write_text(&mut arguments, source.encode_utf16());
         arguments.push(']');
@@ -482,6 +681,19 @@ impl MacroEvaluator for HostEvaluator {
         self.evaluate_project_macro(identity, source)
     }
     fn compiler_frontier(&self, next: Option<usize>) -> Result<(), EvalError> {
+        #[cfg(light_bbp)]
+        if self.0.application.bin_host().is_some() {
+            let mut bin = Vec::with_capacity(16);
+            bbw1::write_array_head(&mut bin, 1);
+            match next {
+                Some(next) => bbw1::write_usize(&mut bin, next),
+                None => bbw1::write_null(&mut bin),
+            }
+            return self.enter_recoverable(|| {
+                self.invoke_bin_recoverable("compilerFrontier", &bin)
+                    .map(drop)
+            });
+        }
         // Even an empty analysis can call user hooks on entry and exit.
         // Keep both calls synchronous, with private storage on reentry.
         let mut buf = [0; usize::MAX.ilog10() as usize + 3];
@@ -541,15 +753,42 @@ impl MacroEvaluator for HostEvaluator {
         }
         self.0.bridge.borrow_mut().importing_environment = true;
         let result = self.enter(|| {
-            let mut args = String::from("[");
-            self.0.bridge.borrow_mut().encode_environment(
-                &mut args,
-                children,
-                &self.0.control,
-                limits,
-            )?;
-            write!(args, ",{},{}]", limits.nodes, limits.depth).unwrap();
-            let result = self.invoke("importEnvironment", &args)?;
+            #[cfg(light_bbp)]
+            let result = if self.0.application.bin_host().is_some() {
+                let mut bin = Vec::with_capacity(64);
+                bbw1::write_array_head(&mut bin, 3);
+                self.0.bridge.borrow_mut().encode_environment_bin(
+                    &mut bin,
+                    children,
+                    &self.0.control,
+                    limits,
+                )?;
+                bbw1::write_usize(&mut bin, limits.nodes);
+                bbw1::write_usize(&mut bin, limits.depth);
+                self.invoke_bin("importEnvironment", &bin)?
+            } else {
+                let mut args = String::from("[");
+                self.0.bridge.borrow_mut().encode_environment(
+                    &mut args,
+                    children,
+                    &self.0.control,
+                    limits,
+                )?;
+                write!(args, ",{},{}]", limits.nodes, limits.depth).unwrap();
+                self.invoke("importEnvironment", &args)?
+            };
+            #[cfg(not(light_bbp))]
+            let result = {
+                let mut args = String::from("[");
+                self.0.bridge.borrow_mut().encode_environment(
+                    &mut args,
+                    children,
+                    &self.0.control,
+                    limits,
+                )?;
+                write!(args, ",{},{}]", limits.nodes, limits.depth).unwrap();
+                self.invoke("importEnvironment", &args)?
+            };
             let id = result.at(0).id()?;
             let snapshots = (|| {
                 let mut bridge = self.0.bridge.borrow_mut();
@@ -582,6 +821,21 @@ impl MacroEvaluator for HostEvaluator {
     ) -> Result<Vec<ValueId>, EvalError> {
         let form = self.check(form)?;
         let indices = self.enter(|| {
+            #[cfg(light_bbp)]
+            let result = if self.0.application.bin_host().is_some() {
+                let mut bin = Vec::with_capacity(24);
+                bbw1::write_array_head(&mut bin, 3);
+                bbw1::write_u64(&mut bin, form);
+                bbw1::write_usize(&mut bin, limits.nodes);
+                bbw1::write_usize(&mut bin, limits.depth);
+                self.invoke_bin("macroArguments", &bin)?
+            } else {
+                self.invoke(
+                    "macroArguments",
+                    &format!("[{form},{},{}]", limits.nodes, limits.depth),
+                )?
+            };
+            #[cfg(not(light_bbp))]
             let result = self.invoke(
                 "macroArguments",
                 &format!("[{form},{},{}]", limits.nodes, limits.depth),
@@ -623,6 +877,21 @@ impl MacroEvaluator for HostEvaluator {
     ) -> Result<Form, EvalError> {
         let id = self.check(id)?;
         let data = self.enter(|| {
+            #[cfg(light_bbp)]
+            let descriptor = if self.0.application.bin_host().is_some() {
+                let mut bin = Vec::with_capacity(24);
+                bbw1::write_array_head(&mut bin, 3);
+                bbw1::write_u64(&mut bin, id);
+                bbw1::write_usize(&mut bin, limits.nodes);
+                bbw1::write_usize(&mut bin, limits.depth);
+                self.invoke_bin("exportForm", &bin)?
+            } else {
+                self.invoke(
+                    "exportForm",
+                    &format!("[{id},{},{}]", limits.nodes, limits.depth),
+                )?
+            };
+            #[cfg(not(light_bbp))]
             let descriptor = self.invoke(
                 "exportForm",
                 &format!("[{id},{},{}]", limits.nodes, limits.depth),
@@ -654,15 +923,25 @@ impl MacroEvaluator for HostEvaluator {
             return;
         }
         let _ = self.enter(|| {
-            let mut text = String::from("[");
-            for (i, id) in ids.clone().enumerate() {
-                if i > 0 {
-                    text.push(',');
+            if self.0.application.bin_host().is_some() {
+                let count = usize::from(result.is_some()) + arguments.len();
+                let mut bin = Vec::with_capacity(8 + count * 5);
+                bbw1::write_array_head(&mut bin, count);
+                for id in ids.clone() {
+                    bbw1::write_u64(&mut bin, id.index);
                 }
-                write!(text, "{}", id.index).unwrap();
+                self.invoke_bin("releaseExpansion", &bin)?;
+            } else {
+                let mut text = String::from("[");
+                for (i, id) in ids.clone().enumerate() {
+                    if i > 0 {
+                        text.push(',');
+                    }
+                    write!(text, "{}", id.index).unwrap();
+                }
+                text.push(']');
+                self.invoke("releaseExpansion", &text)?;
             }
-            text.push(']');
-            self.invoke("releaseExpansion", &text)?;
             let mut handles = self.0.handles.borrow_mut();
             for id in ids {
                 handles.remove(&id.index);
@@ -672,6 +951,15 @@ impl MacroEvaluator for HostEvaluator {
     }
     fn release(&self, id: ValueId) -> Result<(), EvalError> {
         let id = self.check(id)?;
+        #[cfg(light_bbp)]
+        if self.0.application.bin_host().is_some() {
+            let mut bin = Vec::with_capacity(12);
+            bbw1::write_array_head(&mut bin, 1);
+            bbw1::write_u64(&mut bin, id);
+            self.enter(|| self.invoke_bin("release", &bin).map(drop))?;
+            self.0.handles.borrow_mut().remove(&id);
+            return Ok(());
+        }
         self.enter(|| self.invoke("release", &format!("[{id}]")).map(drop))?;
         #[cfg(light_bbp)]
         self.0.handles.borrow_mut().remove(&id);
@@ -718,6 +1006,23 @@ impl CompilerEvaluator for HostEvaluator {
     }
     fn export_data(&self, id: ValueId, limits: ConversionLimits) -> Result<Datum, EvalError> {
         let id = self.check(id)?;
+        #[cfg(light_bbp)]
+        let descriptor = if self.0.application.bin_host().is_some() {
+            let mut bin = Vec::with_capacity(24);
+            bbw1::write_array_head(&mut bin, 3);
+            bbw1::write_u64(&mut bin, id);
+            bbw1::write_usize(&mut bin, limits.nodes);
+            bbw1::write_usize(&mut bin, limits.depth);
+            self.enter_recoverable(|| self.invoke_bin_recoverable("exportForm", &bin))?
+        } else {
+            self.enter_recoverable(|| {
+                self.invoke_recoverable(
+                    "exportForm",
+                    &format!("[{id},{},{}]", limits.nodes, limits.depth),
+                )
+            })?
+        };
+        #[cfg(not(light_bbp))]
         let descriptor = self.enter_recoverable(|| {
             self.invoke_recoverable(
                 "exportForm",
@@ -738,6 +1043,11 @@ impl CompilerEvaluator for HostEvaluator {
     #[cfg(light_bbp)]
     fn install_registry(&self) -> Result<(), EvalError> {
         if self.0.application.builtin_registry.get() {
+            if self.0.application.bin_host().is_some() {
+                let mut bin = Vec::with_capacity(5);
+                bbw1::write_array_head(&mut bin, 0);
+                return self.enter(|| self.invoke_bin("installRegistry", &bin).map(drop));
+            }
             return self.enter(|| self.invoke("installRegistry", "[]").map(drop));
         }
         let value = self.evaluate_js(include_str!("compiler_roots.js"))?;
@@ -1086,6 +1396,283 @@ impl Bridge {
             }
         }
         out.push(']');
+        Ok(())
+    }
+    #[cfg(light_bbp)]
+    fn encode_bin(
+        &mut self,
+        out: &mut Vec<u8>,
+        data: &Datum,
+        control: &ExecutionControl,
+        limits: ConversionLimits,
+    ) -> Result<(), EvalError> {
+        let result = self.encode_node_bin(
+            out,
+            data,
+            control,
+            limits.depth,
+            &mut limits.nodes.clone(),
+            (true, false, None),
+        );
+        self.forms.clear();
+        result
+    }
+    #[cfg(light_bbp)]
+    fn encode_environment_bin(
+        &mut self,
+        out: &mut Vec<u8>,
+        children: &[Datum],
+        control: &ExecutionControl,
+        limits: ConversionLimits,
+    ) -> Result<(), EvalError> {
+        control.poll()?;
+        if limits.depth < 2 || limits.nodes == 0 {
+            control.invalidate();
+            return Err(error("compiler input conversion limit"));
+        }
+        let mut remaining = limits.nodes - 1;
+        let mut sharing = ChildImport::new();
+        bbw1::write_array_head(out, 7);
+        bbw1::write_str(out, "map");
+        bbw1::write_null(out);
+        bbw1::write_null(out);
+        bbw1::write_array_head(out, children.len());
+        for (i, data) in children.iter().enumerate() {
+            let value = i % 2 == 1;
+            if value
+                && let Some(slot) =
+                    self.environments
+                        .root(data, &mut remaining, limits.depth - 1, control)?
+            {
+                bbw1::write_array_head(out, 4);
+                bbw1::write_str(out, "environment");
+                bbw1::write_null(out);
+                bbw1::write_null(out);
+                bbw1::write_usize(out, slot);
+            } else {
+                self.encode_node_bin(
+                    out,
+                    data,
+                    control,
+                    limits.depth - 1,
+                    &mut remaining,
+                    (value, value, value.then_some(&mut sharing)),
+                )?;
+            }
+        }
+        bbw1::write_null(out);
+        bbw1::write_null(out);
+        bbw1::write_array_head(out, sharing.added.len());
+        for (data, ()) in sharing.added {
+            let slot = self.environments.insert_child(data);
+            bbw1::write_array_head(out, 2);
+            bbw1::write_usize(out, slot);
+            bbw1::write_null(out);
+        }
+        Ok(())
+    }
+    #[cfg(light_bbp)]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_node_bin(
+        &mut self,
+        out: &mut Vec<u8>,
+        data: &Datum,
+        control: &ExecutionControl,
+        depth: usize,
+        remaining: &mut usize,
+        (provenance, root, mut sharing): (bool, bool, Option<&mut ChildImport<()>>),
+    ) -> Result<(), EvalError> {
+        control.poll()?;
+        if depth == 0 || *remaining == 0 {
+            control.invalidate();
+            return Err(error("compiler input conversion limit"));
+        }
+        if sharing.is_some()
+            && let Some(slot) = self.environments.child(data, remaining, depth, control)?
+        {
+            let root_id = if root {
+                self.environments.insert_root(data)
+            } else {
+                None
+            };
+            bbw1::write_array_head(out, if root_id.is_some() { 6 } else { 4 });
+            bbw1::write_str(out, "environment");
+            bbw1::write_null(out);
+            bbw1::write_null(out);
+            bbw1::write_usize(out, slot);
+            if let Some(id) = root_id {
+                bbw1::write_null(out);
+                bbw1::write_usize(out, id);
+            }
+            return Ok(());
+        }
+        *remaining -= 1;
+        let tag = match data.kind() {
+            D::Nil => "nil",
+            D::Boolean(_) => "bool",
+            D::Integer(_) | D::Double(_) | D::Ratio { .. } => "number",
+            D::CompilerLiteral {
+                kind: L::BigInteger,
+                ..
+            } => "number",
+            D::Character(_) => "character",
+            D::String(_) => "string",
+            D::Symbol(_) => "symbol",
+            D::Keyword(_) => "keyword",
+            D::Collection { kind, .. } => match kind {
+                C::List | C::AnonymousFn => "list",
+                C::Vector => "vector",
+                C::Map => "map",
+                C::Set => "set",
+            },
+            D::CompilerLiteral { kind, .. } => match kind {
+                L::Regex => "regex",
+                L::Instant => "instant",
+                L::Uuid => "uuid",
+                L::JsArray => "js-array",
+                L::JsObject => "js-object",
+                L::Queue => "queue",
+                L::BigInteger => unreachable!(),
+            },
+        };
+        let token = if provenance {
+            self.next_token = self
+                .next_token
+                .checked_add(1)
+                .ok_or_else(|| error("compiler provenance limit"))?;
+            let id = self.next_token;
+            self.borrowed.insert(
+                id,
+                Borrowed {
+                    _live: crate::compile_stats::Live::new(
+                        &crate::compile_stats::LIVE_BRIDGE_PAYLOADS,
+                    ),
+                    original: data.clone(),
+                    canonical: None,
+                    form: BridgeOccurrence::for_token(self.forms.get(&data.identity())),
+                },
+            );
+            Some(id)
+        } else {
+            None
+        };
+        let count_pos = bbw1::begin_array(out);
+        let mut count = 3u32;
+        bbw1::write_str(out, tag);
+        match token {
+            Some(id) if self.managed_tokens => bbw1::write_token(out, id),
+            Some(id) => bbw1::write_u64(out, u64::from(id)),
+            None => bbw1::write_null(out),
+        }
+        match data.metadata() {
+            Some(meta) => self.encode_node_bin(
+                out,
+                &meta,
+                control,
+                depth - 1,
+                remaining,
+                (provenance, false, sharing.as_deref_mut()),
+            )?,
+            None => bbw1::write_null(out),
+        }
+        match data.kind() {
+            D::Nil => {}
+            D::Boolean(value) => {
+                bbw1::write_bool(out, *value);
+                count += 1;
+            }
+            D::Integer(value) => {
+                bbw1::write_f64(out, *value as f64);
+                count += 1;
+            }
+            D::Double(value) => {
+                bbw1::write_f64(out, *value);
+                count += 1;
+            }
+            D::Ratio {
+                numerator,
+                denominator,
+            } => {
+                bbw1::write_f64(out, *numerator as f64 / *denominator as f64);
+                count += 1;
+            }
+            D::Character(value) => {
+                bbw1::write_utf16(out, &[*value]);
+                count += 1;
+            }
+            D::String(value) => {
+                bbw1::write_utf16(out, value);
+                count += 1;
+            }
+            D::Symbol(name) | D::Keyword(name) => {
+                match name.namespace() {
+                    Some(ns) => bbw1::write_utf16(out, ns),
+                    None => bbw1::write_null(out),
+                }
+                bbw1::write_utf16(out, name.name());
+                count += 2;
+            }
+            D::Collection { children, .. } => {
+                bbw1::write_array_head(out, children.len());
+                for child in children.iter() {
+                    self.encode_node_bin(
+                        out,
+                        child,
+                        control,
+                        depth - 1,
+                        remaining,
+                        (provenance, false, sharing.as_deref_mut()),
+                    )?;
+                }
+                count += 1;
+            }
+            D::CompilerLiteral {
+                kind: L::BigInteger,
+                payload,
+            } => {
+                let D::String(text) = payload.kind() else {
+                    return Err(error("invalid Number payload"));
+                };
+                let value = String::from_utf16(text)
+                    .ok()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .ok_or_else(|| error("invalid Number payload"))?;
+                bbw1::write_f64(out, value);
+                count += 1;
+            }
+            D::CompilerLiteral { payload, .. } => {
+                self.encode_node_bin(
+                    out,
+                    payload,
+                    control,
+                    depth - 1,
+                    remaining,
+                    (provenance, false, sharing.as_deref_mut()),
+                )?;
+                count += 1;
+            }
+        }
+        if let Some(sharing) = sharing {
+            let slot = if root {
+                self.environments.insert_root(data)
+            } else {
+                None
+            };
+            let update = sharing.remember(data, ());
+            if slot.is_some() || update.is_some() {
+                bbw1::write_null(out);
+                match slot {
+                    Some(slot) => bbw1::write_usize(out, slot),
+                    None => bbw1::write_null(out),
+                }
+                count += 2;
+                if let Some(index) = update {
+                    bbw1::write_usize(out, index);
+                    count += 1;
+                }
+            }
+        }
+        bbw1::finish_array(out, count_pos, count);
         Ok(())
     }
     fn decode(

@@ -938,9 +938,12 @@ thread_fn inprocess_reaper(worker: i64, chan: u64) {
 export "bbp_open" fn embedded_services(image: const u8[:], memory: i64, stack: i64) {
     application::embedded(image, memory, stack);
 }
-export "bbp_spawn_inprocess" fn spawn_inprocess(chan: u64) {
+export "bbp_spawn_inprocess" fn spawn_inprocess(chan: u64) -> i64 {
     let wid = thread_spawn_contained(inprocess_worker, chan);
-    thread_spawn(inprocess_reaper, wid, chan);
+    return thread_spawn(inprocess_reaper, wid, chan);
+}
+export "bbp_reap_inprocess" fn reap_inprocess(reaper: i64) {
+    let _ = thread_wait(reaper);
 }
 fn main() {
     // The system clock is this embedder's input (light-cljs-940; date.goose):

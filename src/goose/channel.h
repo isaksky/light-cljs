@@ -206,7 +206,10 @@ int32_t bbp_chan_wait_rep(uint64_t handle, int32_t timeout_ms) {
     for (int i = 0; i < BBP_SPIN_ITERS; i++) {
         int st = atomic_load_explicit(&ch->state, memory_order_acquire);
         if (st == BBP_STATE_REP_READY) return 1;
-        if (st == BBP_STATE_EXITED || atomic_load_explicit(&ch->worker_exited, memory_order_acquire)) return 2;
+        if (st == BBP_STATE_EXITED || atomic_load_explicit(&ch->worker_exited, memory_order_acquire)) {
+            if (atomic_load_explicit(&ch->state, memory_order_acquire) == BBP_STATE_REP_READY) return 1;
+            return 2;
+        }
         bbp_cpu_relax();
     }
     pthread_mutex_lock(&ch->mu);
@@ -217,7 +220,7 @@ int32_t bbp_chan_wait_rep(uint64_t handle, int32_t timeout_ms) {
     if (st == BBP_STATE_REP_READY) {
         res = 1;
     } else if (st == BBP_STATE_EXITED || atomic_load_explicit(&ch->worker_exited, memory_order_acquire)) {
-        res = 2;
+        res = (atomic_load_explicit(&ch->state, memory_order_acquire) == BBP_STATE_REP_READY) ? 1 : 2;
     } else {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -232,6 +235,7 @@ int32_t bbp_chan_wait_rep(uint64_t handle, int32_t timeout_ms) {
                !atomic_load_explicit(&ch->worker_exited, memory_order_acquire)) {
             if (pthread_cond_timedwait(&ch->cond_rust, &ch->mu, &ts) != 0) break;
         }
+        st = atomic_load_explicit(&ch->state, memory_order_acquire);
         if (st == BBP_STATE_REP_READY) res = 1;
         else if (st == BBP_STATE_EXITED || atomic_load_explicit(&ch->worker_exited, memory_order_acquire)) res = 2;
     }
@@ -346,7 +350,7 @@ static void bbp_chan_push_drops(gs_u64 handle, sl_u8 raw_u32_bytes) {
 static void bbp_chan_send_rep(gs_u64 handle, gs_i64 tag, sl_u8 data, gs_i64 used) {
     BbpChannel *ch = (BbpChannel *)(uintptr_t)handle;
     bbp_chan_wait_consumed(ch);
-    if (atomic_load_explicit(&ch->closed, memory_order_acquire) &&
+    if (atomic_load_explicit(&ch->closed, memory_order_acquire) ||
         atomic_load_explicit(&ch->cancelled, memory_order_acquire)) return;
     if (!bbp_grow_buf(&ch->rep_buf, &ch->rep_cap, data.len > 0 ? data.len : 1)) return;
     if (data.len > 0) memcpy(ch->rep_buf, data.data, (size_t)data.len);
