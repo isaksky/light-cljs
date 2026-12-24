@@ -164,7 +164,7 @@ recursive fn aot_settle_op(
         return js_undefined();
     }
     if job.frames.len > orig_frames {
-        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true) {
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) {
             return js_undefined();
         }
     }
