@@ -38,6 +38,7 @@ struct FreeNode {
 pub struct IsolateArena {
     base: *mut u8,
     cap: usize,
+    committed: usize,
     cursor: usize,
     last_alloc: *mut u8,
     last_size: usize,
@@ -129,6 +130,104 @@ mod sys {
             }
         }
     }
+
+    #[inline(always)]
+    pub unsafe fn commit_up_to(
+        _base: *mut u8,
+        _cap: usize,
+        _committed: &mut usize,
+        _needed: usize,
+    ) -> bool {
+        true
+    }
+}
+
+#[cfg(windows)]
+mod sys {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RESET: u32 = 0x0008_0000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(
+            addr: *mut c_void,
+            size: usize,
+            allocation_type: u32,
+            protect: u32,
+        ) -> *mut c_void;
+        fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+    }
+
+    pub unsafe fn release_pages(base: *mut u8, len: usize) {
+        // Keep the first page intact (it holds the intrusive FreeNode pointer)
+        // and tell Windows the remaining physical pages need not be preserved.
+        let page = 4096usize;
+        let start = ((base as usize) + page) & !(page - 1);
+        let end = ((base as usize) + len) & !(page - 1);
+        if end > start {
+            unsafe {
+                let _ = VirtualAlloc(
+                    start as *mut c_void,
+                    end - start,
+                    MEM_RESET,
+                    PAGE_READWRITE,
+                );
+            }
+        }
+    }
+
+    pub unsafe fn map_anon(len: usize) -> Option<*mut u8> {
+        // Reserve virtual address space with zero commit charge, matching Unix
+        // demand-paged `mmap`; pages are committed lazily as the cursor grows.
+        let p = unsafe { VirtualAlloc(ptr::null_mut(), len, MEM_RESERVE, PAGE_NOACCESS) };
+        if p.is_null() {
+            None
+        } else {
+            Some(p as *mut u8)
+        }
+    }
+
+    pub unsafe fn unmap_anon(base: *mut u8, _len: usize) {
+        if !base.is_null() {
+            unsafe {
+                let _ = VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    #[inline]
+    pub unsafe fn commit_up_to(
+        base: *mut u8,
+        cap: usize,
+        committed: &mut usize,
+        needed: usize,
+    ) -> bool {
+        if needed <= *committed {
+            return true;
+        }
+        let target = needed.next_multiple_of(1 << 20).min(cap);
+        let delta = target - *committed;
+        let p = unsafe {
+            VirtualAlloc(
+                base.add(*committed) as *mut c_void,
+                delta,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if p.is_null() {
+            return false;
+        }
+        *committed = target;
+        true
+    }
 }
 
 #[inline(always)]
@@ -150,6 +249,7 @@ impl IsolateArena {
         Ok(Self {
             base,
             cap,
+            committed: if cfg!(unix) { cap } else { 0 },
             cursor: 0,
             last_alloc: ptr::null_mut(),
             last_size: 0,
@@ -218,6 +318,9 @@ impl IsolateArena {
             return ptr::null_mut();
         };
         if next_cursor > self.cap {
+            return ptr::null_mut();
+        }
+        if !unsafe { sys::commit_up_to(self.base, self.cap, &mut self.committed, next_cursor) } {
             return ptr::null_mut();
         }
         let p = unsafe { self.base.add(aligned) };
@@ -310,7 +413,11 @@ impl IsolateArena {
             let offset = unsafe { p.offset_from(self.base) as usize };
             if offset + old_rounded == self.cursor {
                 if let Some(next_cursor) = offset.checked_add(new_rounded) {
-                    if next_cursor <= self.cap {
+                    if next_cursor <= self.cap
+                        && unsafe {
+                            sys::commit_up_to(self.base, self.cap, &mut self.committed, next_cursor)
+                        }
+                    {
                         let delta = new_rounded - old_rounded;
                         self.cursor = next_cursor;
                         self.last_size = new_rounded;

@@ -6,6 +6,8 @@
 ;;                                              assemble site/dist
 ;;   bb site/build.bb build --reuse-playground  assemble site/dist from the
 ;;                                              existing playground/dist
+;;   bb site/build.bb build --docs-only         generate docs and verify links
+;;                                              without building playground/dist
 ;;   bb site/build.bb serve [PORT]              serve site/dist as GitHub Pages
 ;;                                              does, under /light-cljs/ on
 ;;                                              http://localhost:8788
@@ -35,19 +37,21 @@
   (binding [*out* *err*] (println (apply str message)))
   (System/exit 1))
 
-(defn build [reuse-playground?]
-  (when-not reuse-playground?
+(defn build [mode]
+  (when (= mode :full)
     (let [{:keys [exit]} (p/shell {:dir (str repo-dir) :continue true}
                                   "bb" "playground/build.bb" "build")]
       (when-not (zero? exit) (fail "playground build failed with exit " exit))))
-  (when-not (fs/exists? (fs/path playground-dist "pkg" "light_cljs_playground_bg.wasm"))
-    (fail "playground/dist is not built; run `bb playground/build.bb build` first"))
+  (when (not= mode :docs-only)
+    (when-not (fs/exists? (fs/path playground-dist "pkg" "light_cljs_playground_bg.wasm"))
+      (fail "playground/dist is not built; run `bb playground/build.bb build` first")))
   (fs/delete-tree dist-dir)
   (fs/create-dirs dist-dir)
   (doseq [file static-files]
     (fs/copy (fs/path site-dir file) (fs/path dist-dir file)))
   (docs/generate site-dir dist-dir)
-  (fs/copy-tree playground-dist (fs/path dist-dir "playground"))
+  (when (not= mode :docs-only)
+    (fs/copy-tree playground-dist (fs/path dist-dir "playground")))
   (let [files (filter fs/regular-file? (file-seq (fs/file dist-dir)))]
     (println (format "assembled %s: %d files, %.1f MB" dist-dir (count files)
                      (/ (reduce + (map fs/size files)) 1e6)))))
@@ -106,8 +110,9 @@
 (let [[command & args] *command-line-args*]
   (case command
     "build" (case (vec args)
-              [] (build false)
-              ["--reuse-playground"] (build true)
-              (fail "usage: bb site/build.bb build [--reuse-playground]"))
+              [] (build :full)
+              ["--reuse-playground"] (build :reuse-playground)
+              ["--docs-only"] (build :docs-only)
+              (fail "usage: bb site/build.bb build [--reuse-playground | --docs-only]"))
     "serve" (serve (if-let [port (first args)] (parse-long port) 8788))
-    (fail "usage: bb site/build.bb build [--reuse-playground] | serve [PORT]")))
+    (fail "usage: bb site/build.bb build [--reuse-playground | --docs-only] | serve [PORT]")))

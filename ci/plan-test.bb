@@ -1,0 +1,114 @@
+#!/usr/bin/env bb
+;; Unit tests for ci/plan.bb.
+(ns ci.plan-test
+  (:require [babashka.fs :as fs]
+            [clojure.test :refer [deftest is run-tests]]))
+
+(load-file (str (fs/path (fs/parent *file*) "plan.bb")))
+(require '[ci.plan :as plan])
+
+(deftest master-push-runs-everything
+  (let [p (plan/compute-plan {:event "push"
+                              :ref "refs/heads/master"
+                              :labels []
+                              :files ["README.md"]})]
+    (is (true? (:full p)))
+    (is (true? (:rust p)))
+    (is (true? (:bbp p)))
+    (is (true? (:v8 p)))
+    (is (true? (:wasm p)))
+    (is (true? (:site p)))))
+
+(deftest full-ci-label-forces-full-suite
+  (let [p (plan/compute-plan {:event "pull_request"
+                              :ref "refs/pull/12/merge"
+                              :labels ["docs" "full-ci"]
+                              :files ["site/pages/index.html"]})]
+    (is (true? (:full p)))
+    (is (true? (:v8 p)))
+    (is (true? (:bbp p)))
+    (is (true? (:wasm p)))
+    (is (true? (:site p)))))
+
+(deftest docs-only-pr-skips-rust-and-wasm
+  (let [p (plan/compute-plan {:event "pull_request"
+                              :ref "refs/pull/13/merge"
+                              :labels []
+                              :files ["docs/cli.md" "site/pages/cli.html" "README.md"]})]
+    (is (false? (:full p)))
+    (is (false? (:rust p)))
+    (is (false? (:bbp p)))
+    (is (false? (:v8 p)))
+    (is (false? (:wasm p)))
+    (is (true? (:site p)))))
+
+(deftest wasm-only-pr-runs-wasm-only
+  (let [p (plan/compute-plan {:event "pull_request"
+                              :ref "refs/pull/14/merge"
+                              :labels []
+                              :files ["scripter/light-cljs-scripter.js" "playground/index.html"]})]
+    (is (false? (:full p)))
+    (is (false? (:rust p)))
+    (is (false? (:bbp p)))
+    (is (false? (:v8 p)))
+    (is (true? (:wasm p)))
+    (is (false? (:site p)))))
+
+(deftest bbp-pr-runs-bbp-and-skips-v8-and-wasm
+  (let [p (plan/compute-plan {:event "pull_request"
+                              :ref "refs/pull/15/merge"
+                              :labels []
+                              :files ["crates/bbp-vm/src/jit_method.rs" "crates/bbp-host/src/arena.rs"]})]
+    (is (false? (:full p)))
+    (is (true? (:rust p)))
+    (is (true? (:bbp p)))
+    (is (false? (:v8 p)))
+    (is (false? (:wasm p)))
+    (is (false? (:site p)))))
+
+(deftest compiler-src-pr-runs-bbp-and-wasm-skips-v8
+  (let [p (plan/compute-plan {:event "pull_request"
+                              :ref "refs/pull/16/merge"
+                              :labels []
+                              :files ["src/emitter.rs"]})]
+    (is (false? (:full p)))
+    (is (true? (:rust p)))
+    (is (true? (:bbp p)))
+    (is (true? (:wasm p)))
+    (is (false? (:v8 p)))
+    (is (false? (:site p)))))
+
+(deftest v8-src-pr-triggers-v8-oracle
+  (let [p (plan/compute-plan {:event "pull_request"
+                              :ref "refs/pull/17/merge"
+                              :labels []
+                              :files ["src/v8_evaluator.rs"]})]
+    (is (false? (:full p)))
+    (is (true? (:rust p)))
+    (is (true? (:v8 p)))))
+
+(deftest cargo-toml-triggers-full
+  (let [p (plan/compute-plan {:event "pull_request"
+                              :ref "refs/pull/18/merge"
+                              :labels []
+                              :files ["Cargo.toml"]})]
+    (is (true? (:full p)))
+    (is (true? (:v8 p)))
+    (is (true? (:wasm p)))
+    (is (true? (:site p)))))
+
+(deftest benchmarks-only-pr-skips-everything-safely
+  (let [p (plan/compute-plan {:event "pull_request"
+                              :ref "refs/pull/19/merge"
+                              :labels []
+                              :files ["benchmarks/compiler.md"]})]
+    (is (false? (:full p)))
+    (is (false? (:rust p)))
+    (is (false? (:bbp p)))
+    (is (false? (:v8 p)))
+    (is (false? (:wasm p)))
+    (is (false? (:site p)))))
+
+(let [{:keys [fail error]} (run-tests 'ci.plan-test)]
+  (when (pos? (+ fail error))
+    (System/exit 1)))

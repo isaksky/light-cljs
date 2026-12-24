@@ -1,0 +1,135 @@
+name: Release
+
+# Builds cross-platform native `light-cljs` binaries (with embedded BBP) and the
+# `light-cljs-scripter` WebAssembly bundle.
+# - Tag push (`v*`): builds, smoke-tests, hashes, and publishes a GitHub Release.
+# - Manual dispatch: dry-run build and artifact upload without publishing.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-binary:
+    name: Build binary (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: light-cljs
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin: light-cljs
+          - target: aarch64-apple-darwin
+            os: macos-15
+            archive: tar.gz
+            bin: light-cljs
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: light-cljs.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --locked --release --bin light-cljs
+      - name: Smoke-test embedded BBP binary
+        shell: bash
+        run: |
+          out=$(./target/release/${{ matrix.bin }} --engine bbp -e '(reduce + (map inc (range 80)))' | tr -d '\r\n')
+          echo "eval output: $out"
+          test "$out" = "3240"
+      - name: Package release archive
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          PKG="light-cljs-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/${PKG}"
+          cp "target/release/${{ matrix.bin }}" "dist/${PKG}/"
+          cp LICENSE THIRD_PARTY_NOTICES.md epl-v10.html README.md "dist/${PKG}/"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd dist && 7z a -tzip "${PKG}.zip" "${PKG}")
+          else
+            tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  build-scripter:
+    name: Build light-cljs-scripter (wasm32)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-scripter
+          workspaces: scripter/crate -> target
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.129
+      - uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          bb: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.12.0'
+      - run: bb scripter/build.bb build
+      - run: bb scripter/build.bb check
+      - name: Package light-cljs-scripter bundle
+        run: |
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          PKG="light-cljs-scripter-${VERSION}"
+          mkdir -p "dist/${PKG}"
+          cp -r scripter/dist/. "dist/${PKG}/"
+          cp LICENSE THIRD_PARTY_NOTICES.md epl-v10.html "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-scripter
+          path: dist/*.tar.gz
+
+  publish:
+    name: Checksums and GitHub Release
+    needs: [build-binary, build-scripter]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS.txt \
+            --title "light-cljs ${GITHUB_REF_NAME}" \
+            --generate-notes
