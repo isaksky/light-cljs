@@ -735,7 +735,7 @@ check(hosted(peeked.js) === "undefined", `macros: a global leaked into the next 
     globalThis.lightCljsMacroHost = pageHost;
   }
   check(
-    hostless.js == null && String(hostless.error).includes("this light-cljs build embeds no JavaScript engine; use a V8 build or supply a ScriptHost for compiler macros"),
+    hostless.js == null && String(hostless.error).includes("this build embeds no JavaScript engine. Use a native build or supply a ScriptHost for compiler macros"),
     `macros without a macro host: ${hostless.error ?? hostless.js?.slice(0, 100)}`,
   );
   const again = compile(["demo/main.cljs"], ["(ns demo.main)\n(defmacro one [] 1)\n(one)\n"], "demo.main", "none", true, false, false, false);
