@@ -351,10 +351,17 @@ static gs_i64 bbp_chan_param(gs_u64 handle, gs_i64 which) {
     }
 }
 
-static uint8_t bbp_chan_load_image(gs_u64 handle, gs_rref out) {
+static gs_i64 bbp_chan_image_len(gs_u64 handle) {
+    if (!handle) return 0;
     BbpChannel *ch = (BbpChannel *)(uintptr_t)handle;
-    if (!ch->image_ptr || ch->image_len <= 0) return 0;
-    gs_bld_append(out, ch->image_ptr, ch->image_len);
+    return ch->image_ptr ? ch->image_len : 0;
+}
+
+static uint8_t bbp_chan_image_read(gs_u64 handle, gs_i64 offset, gs_i64 count, gs_rref out) {
+    if (!handle || offset < 0 || count < 0) return 0;
+    BbpChannel *ch = (BbpChannel *)(uintptr_t)handle;
+    if (!ch->image_ptr || offset > ch->image_len || count > ch->image_len - offset) return 0;
+    if (count > 0) gs_bld_append(out, ch->image_ptr + offset, count);
     return 1;
 }
 

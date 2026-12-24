@@ -4060,9 +4060,7 @@ fn analyze_entry_with_loader(
                     // Late admission can widen a queue with jobs already in it.
                     #[cfg(light_bbp)]
                     if watch_earlier
-                        && (isolates == 2
-                            || (session.shared().late_project_image()
-                                && !parallel_recording.observe))
+                        && (isolates == 2 || (isolates > 2 && !parallel_recording.observe))
                         && engines == PoolEngines::Persistent
                         && macros.tables.bbp_drain_assist
                         && !capturing

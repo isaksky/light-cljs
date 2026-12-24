@@ -161,7 +161,7 @@ fn default_bbp_worker_keeps_serial_evaluator_limits_and_cache_keys() {
             .output()
             .unwrap(),
     );
-    assert_eq!(parallel.stat("pool.engine-workers"), 1);
+    assert_eq!(parallel.stat("pool.engine-workers"), 3);
     let warm = project.cached("main", &[]);
     assert_eq!(warm.stat("cache.hits"), FIXTURE.len() as u64);
     assert_eq!(warm.js, parallel.js);
@@ -207,13 +207,15 @@ fn drain_assist_keeps_uncached_cli_output_and_worker_capacity() {
     };
     let serial = run(&["--jobs", "1"], false);
     assert!(serial.js.contains("assist-resource-17"));
-    for flags in [
-        &["--jobs", "2"][..],
-        &["--jobs", "4", "--macro-memory-limit", "134217728"][..],
+    for (flags, expected_engines) in [
+        (&["--jobs", "2"][..], 1),
+        (&["--jobs", "4", "--macro-memory-limit", "134217728"][..], 1),
+        (&["--jobs", "4"][..], 3),
+        (&["--jobs", "8"][..], 7),
     ] {
         for assist in [false, true] {
             let build = run(flags, assist);
-            assert_eq!(build.stat("pool.engine-workers"), 1);
+            assert_eq!(build.stat("pool.engine-workers"), expected_engines);
             assert_eq!(build.js, serial.js);
         }
     }

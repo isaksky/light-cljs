@@ -216,9 +216,10 @@ in [application sessions](src/application.goose). This decision applies to
 the whole catalog. Retrying a macro could repeat user-visible effects.
 
 For full JavaScript, [eligible parallel CLI builds](../../docs/compiler-concurrency.md#parallel-compilation)
-default to 128 MiB for macros, split evenly between the coordinator and
-one worker. An explicit memory limit sets the total. Sharing a project
-snapshot between sessions is a separate opt-in.
+default to 64 MiB for the coordinator plus one 64 MiB share per additional
+slot, up to seven worker engines (512 MiB total at `--jobs 8`). An explicit
+memory limit sets the total. Sharing a project snapshot between sessions is a
+separate opt-in.
 
 Converting a macro's local bindings can call user implementations of core
 protocols even when the macro never reads `&env`. The compiler checks both
