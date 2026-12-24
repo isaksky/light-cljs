@@ -106,6 +106,7 @@ root struct Cache {
     method_entries:        i64                       = 0, method_yields: i64 = 0,
     method_deopts:         i64                       = 0, method_throws: i64 = 0,
     method_bytes:          i64                       = 0,
+    method_yield_hist:     i64[56]                   = [0; 56],
 }
 fn open(c: Cache&) {
     var mode: u8[>..] = [];
@@ -114,13 +115,15 @@ fn open(c: Cache&) {
         if mode == "off" { c.aot_enabled = false; }
         else if mode == "stats" { c.aot_report = true; }
     }
+    c.page_size = page_size(); c.arm = is_arm();
+    let jit_capable = c.page_size >= max_code_bytes;
+    var jit_off = false;
     mode.clear();
     if env("BBP_JIT", mode) {
-        if mode == "off" { return; }
-        c.verify = mode == "verify"; c.report = c.verify || mode == "stats";
+        if mode == "off" { jit_off = true; }
+        else { c.verify = mode == "verify"; c.report = c.verify || mode == "stats"; }
     }
-    c.page_size = page_size(); c.arm = is_arm();
-    c.enabled = c.page_size >= max_code_bytes;
+    c.enabled = !jit_off && jit_capable;
     mode.clear();
     c.calls_enabled = c.enabled && (!env("BBP_JIT_CALLS", mode) || mode != "off") && calls::layout_ok();
     mode.clear();
@@ -133,7 +136,7 @@ fn open(c: Cache&) {
         else if mode == "on" { m_explicit_on = true; }
         else if mode == "stats" { m_explicit_on = true; c.method_report = true; }
     }
-    c.method_enabled = c.enabled && c.arm && !m_explicit_off && (!c.verify || m_explicit_on);
+    c.method_enabled = jit_capable && c.arm && !m_explicit_off && (m_explicit_on || (!jit_off && !c.verify));
 }
 fn drop_method(c: Cache&) {
     for ch in c.method_chunks { drop_page(ch.address, ch.size); }
@@ -190,6 +193,17 @@ fn close(c: Cache&) {
             " entries=", c.method_entries, " yields=", c.method_yields, " deopts=", c.method_deopts,
             " throws=", c.method_throws, " bytes=", c.method_bytes, " ics=", c.method_ic_used,
             " chunks=", c.method_chunks.len, "\n"));
+        if c.method_report && c.method_yields > 0 {
+            var yline: u8[>..] = [];
+            format(yline, "BBP method yield_ops:");
+            for yi in 56 {
+                if c.method_yield_hist[yi] > 0 {
+                    format(yline, " ", yi, "=", c.method_yield_hist[yi]);
+                }
+            }
+            format(yline, "\n");
+            write_stderr(yline[..]);
+        }
     }
     if c.report && (c.fragments_enabled || c.fragment_compiled > 0) {
         write_stderr(str("BBP fragments compiled=", c.fragment_compiled, " hits=", c.fragment_hits, " steps=", c.fragment_steps,

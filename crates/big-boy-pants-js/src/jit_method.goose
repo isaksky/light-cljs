@@ -208,6 +208,7 @@ let hkind::Finally: i64 = 1;
 let hkind::Jump: i64 = 2;
 let hkind::Return: i64 = 3;
 let hkind::Throw: i64 = 4;
+let hkind::Normal: i64 = 5;
 
 // Yield opcodes (0 = function returned cleanly)
 let yield_op::Done: i64 = 0;
@@ -656,7 +657,7 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         cmp_w(out, 14, 13); miss_ne.push(emit_b_placeholder(out));
         // Check !(rec.flags & (Initialized | Indexed))
         ldrb(out, 14, 9, 1);
-        movz_w(out, 15, (node_flag::Initialized | node_flag::Indexed) as i64);
+        movz_w(out, 15, node_flag::Initialized | node_flag::Indexed);
         tst_w(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
         // Check rec.shape == ic.shape
         ldr_w(out, 14, 9, 8);
@@ -709,12 +710,12 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         cmp_w(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
         // Check (rec.flags & parent_bits::Mask) == ic.parent
         ldrb(out, 14, 9, 1);
-        movz_w(out, 15, parent_bits::Mask as i64);
+        movz_w(out, 15, parent_bits::Mask);
         and_w(out, 14, 14, 15);
         ldrb(out, 15, 11, 26); // ic.parent
         cmp_w(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
         // If parent == Object (32), also check rec.link == ic.aux
-        cmp_w_imm(out, 15, parent_bits::Object as i64);
+        cmp_w_imm(out, 15, parent_bits::Object);
         let p_ok = emit_b_placeholder(out);
         ldr_w(out, 14, 9, 4);  // rec.link
         ldr_w(out, 15, 11, 12); // ic.aux
@@ -778,7 +779,7 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldrsb_w(out, 14, 9, 0);
         cmp_w_imm(out, 14, node_kind::Object); miss_ne.push(emit_b_placeholder(out));
         ldrb(out, 14, 9, 1);
-        movz_w(out, 15, (node_flag::Initialized | node_flag::Indexed) as i64);
+        movz_w(out, 15, node_flag::Initialized | node_flag::Indexed);
         tst_w(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
         ldr_w(out, 14, 9, 8);
         ldr_w(out, 15, 11, 8);
@@ -867,7 +868,7 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         cmp_w(out, 12, 13); miss_ne.push(emit_b_placeholder(out));
         emit_node_ptr(out, 9, 9, 10);
         ldrb(out, 14, 9, 1);
-        movz_w(out, 15, (node_flag::Initialized | node_flag::Indexed) as i64);
+        movz_w(out, 15, node_flag::Initialized | node_flag::Indexed);
         tst_w(out, 14, 15); miss_ne.push(emit_b_placeholder(out));
         ldr_w(out, 14, 9, 8);
         ldr_w(out, 15, 11, 8);
@@ -946,7 +947,7 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldrsb_w(out, 11, 9, 0);
         cmp_w_imm(out, 11, node_kind::Array); miss_ne.push(emit_b_placeholder(out));
         ldrb(out, 11, 9, 1);
-        movz_w(out, 12, node_flag::Initialized as i64);
+        movz_w(out, 12, node_flag::Initialized);
         tst_w(out, 11, 12); miss_ne.push(emit_b_placeholder(out));
         // Check w10 < length && w10 < count
         ldr_w(out, 11, 9, 20); cmp_w(out, 10, 11); miss_hs.push(emit_b_placeholder(out));
@@ -1012,7 +1013,7 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldrsb_w(out, 11, 9, 0);
         cmp_w_imm(out, 11, node_kind::Array); miss_ne.push(emit_b_placeholder(out));
         ldrb(out, 11, 9, 1);
-        movz_w(out, 12, (node_flag::Initialized | node_flag::NonExtensible) as i64);
+        movz_w(out, 12, node_flag::Initialized | node_flag::NonExtensible);
         tst_w(out, 11, 12); miss_ne.push(emit_b_placeholder(out));
         ldr_w(out, 11, 9, 20); cmp_w(out, 10, 11); miss_hs.push(emit_b_placeholder(out));
         ldr_w(out, 11, 9, 28); cmp_w(out, 10, 11); miss_hs.push(emit_b_placeholder(out));
@@ -1214,9 +1215,11 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         stp_x(out, 4, 5, 19, ctx_off::Arg4);
         stp_x(out, 6, 7, 19, ctx_off::Arg6);
         emit_yield_call(out, yield_op::CompileAndCall);
-        // x0 = compiled code_ptr (if >= 4096) or 0 (meaning Goose already ran CallSlow and placed JS result in ret_val2!)
+        // x0 = compiled code_ptr (if >= 4096 and status == 0) or 0 (meaning Goose already ran CallSlow and placed JS result in ret_val2!)
         mov_x(out, 16, 0);
         ldp_post(out, 29, 30, 31, 16);
+        ldr_x(out, 15, 19, ctx_off::Status);
+        let compile_err = emit_b_placeholder(out); // cbnz x15
         cmp_imm(out, 16, 4095);
         let already_ran = emit_b_placeholder(out);
         // Reload original x0..x7 from ctx and tail-jump directly to newly compiled code_ptr!
@@ -1225,6 +1228,7 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldp_x(out, 4, 5, 19, ctx_off::Arg4);
         ldp_x(out, 6, 7, 19, ctx_off::Arg6);
         br_x(out, 16);
+        patch_cbnz_x(out, compile_err, 15, out.len);
         patch_b_cond(out, already_ran, cond::LS, out.len);
         ldr_x(out, 0, 19, ctx_off::RetVal2);
         ret_ins(out);
@@ -1334,6 +1338,8 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         emit_yield_call(out, yield_op::CompileAndCallMethod);
         mov_x(out, 16, 0);
         ldp_post(out, 29, 30, 31, 16);
+        ldr_x(out, 15, 19, ctx_off::Status);
+        let compile_err = emit_b_placeholder(out);
         cmp_imm(out, 16, 4095);
         let already_ran = emit_b_placeholder(out);
         ldp_x(out, 0, 1, 19, ctx_off::Arg0);
@@ -1341,6 +1347,7 @@ fn emit_stubs(out: u8[>..]&) -> StubOffsets {
         ldp_x(out, 4, 5, 19, ctx_off::Arg4);
         ldp_x(out, 6, 7, 19, ctx_off::Arg6);
         br_x(out, 16);
+        patch_cbnz_x(out, compile_err, 15, out.len);
         patch_b_cond(out, already_ran, cond::LS, out.len);
         ldr_x(out, 0, 19, ctx_off::RetVal2);
         ret_ins(out);
@@ -1644,9 +1651,9 @@ fn const_is_ascii(code: const source::Code&, idx: i64, text: const u8[:]) -> boo
     let v = code.constants[idx];
     if !v.is_string() { return false; }
     let s = code.strings[v.sid()];
-    if (s.len as i64) != text.len { return false; }
+    if s.len != text.len { return false; }
     for j in text.len {
-        if code.units[(s.start as i64) + j] != (text[j] as u16) { return false; }
+        if code.units[s.start + j] != text[j] { return false; }
     }
     return true;
 }
@@ -1662,7 +1669,7 @@ fn eligible(code: const source::Code&, fid: i64) -> bool {
     }
     // Verify all instructions in f are supported by compile_function
     let start: i64 = f.start;
-    let end = start + (f.count as i64);
+    let end = start + f.count;
     for pc in start..end {
         let ok = match code.ins[pc] {
             Const, ConstTest, Undefined, Load, LoadGetNamed, LoadGetNamedStore, LoadJumpUnless,
@@ -1752,7 +1759,7 @@ fn emit_binary_op(out: u8[>..]&, op: u8, rel_pc: i64, live_ops: i64, throw_fixup
             patch_b_cond(out, slow3, cond::HS, slow_b);
             patch_b_cond(out, slow4, cond::HS, slow_b);
             emit_safepoint(out, rel_pc, live_ops);
-            movz_w(out, 2, op as i64);
+            movz_w(out, 2, op);
             ldr_x(out, 16, 19, ctx_off::StubBinarySlow);
             blr_x(out, 16);
             emit_status_check(out, throw_fixups);
@@ -1764,7 +1771,7 @@ fn emit_binary_op(out: u8[>..]&, op: u8, rel_pc: i64, live_ops: i64, throw_fixup
         patch_b_cond(out, slow1, cond::HS, slow);
         patch_b_cond(out, slow2, cond::HS, slow);
         emit_safepoint(out, rel_pc, live_ops);
-        movz_w(out, 2, op as i64);
+        movz_w(out, 2, op);
         ldr_x(out, 16, 19, ctx_off::StubBinarySlow);
         blr_x(out, 16);
         emit_status_check(out, throw_fixups);
@@ -1800,7 +1807,7 @@ fn emit_binary_op(out: u8[>..]&, op: u8, rel_pc: i64, live_ops: i64, throw_fixup
         patch_b_cond(out, is_bi1, cond::EQ, slow_l);
         patch_b_cond(out, is_bi2, cond::EQ, slow_l);
         emit_safepoint(out, rel_pc, live_ops);
-        movz_w(out, 2, op as i64);
+        movz_w(out, 2, op);
         ldr_x(out, 16, 19, ctx_off::StubBinarySlow);
         blr_x(out, 16);
         emit_status_check(out, throw_fixups);
@@ -1808,7 +1815,7 @@ fn emit_binary_op(out: u8[>..]&, op: u8, rel_pc: i64, live_ops: i64, throw_fixup
         return;
     }
     emit_safepoint(out, rel_pc, live_ops);
-    movz_w(out, 2, op as i64);
+    movz_w(out, 2, op);
     ldr_x(out, 16, 19, ctx_off::StubBinarySlow);
     blr_x(out, 16);
     emit_status_check(out, throw_fixups);
@@ -1827,7 +1834,7 @@ fn emit_read_cell(out: u8[>..]&, rel_pc: i64, live_ops: i64, throw_fixups: i64[>
     ldrsb_w(out, 10, 9, 0);
     cmp_w_imm(out, 10, node_kind::Binding); let s3 = emit_b_placeholder(out);
     ldrb(out, 10, 9, 1);
-    movz_w(out, 11, node_flag::Initialized as i64);
+    movz_w(out, 11, node_flag::Initialized);
     tst_w(out, 10, 11); let s4 = emit_b_placeholder(out);
     ldr_x(out, 0, 9, 32); // row.value
     let done = emit_b_placeholder(out);
@@ -1858,9 +1865,9 @@ fn emit_write_cell(out: u8[>..]&, rel_pc: i64, live_ops: i64, throw_fixups: i64[
     ldrsb_w(out, 10, 9, 0);
     cmp_w_imm(out, 10, node_kind::Binding); let s4 = emit_b_placeholder(out);
     ldrb(out, 10, 9, 1);
-    movz_w(out, 11, (node_flag::Initialized | node_flag::Immutable) as i64);
+    movz_w(out, 11, node_flag::Initialized | node_flag::Immutable);
     and_w(out, 10, 10, 11);
-    cmp_w_imm(out, 10, node_flag::Initialized as i64); let s5 = emit_b_placeholder(out);
+    cmp_w_imm(out, 10, node_flag::Initialized); let s5 = emit_b_placeholder(out);
     str_x(out, 1, 9, 32);
     let done = emit_b_placeholder(out);
 
@@ -1893,7 +1900,7 @@ fn emit_materialize_args_if_hole(out: u8[>..]&, b: const FnBuild&, slot: i64, re
     cmp_x(out, 0, 14);
     let ok = emit_b_placeholder(out);
     emit_safepoint(out, rel_pc, live_ops);
-    movz_x(out, 9, b.fid);
+    imm32(out, 9, b.fid);
     movz_x(out, 10, 0); // rest=false, skip=0
     stp_x(out, 9, 10, 19, ctx_off::Arg0);
     emit_helper_yield(out, yield_op::MakeArguments, throw_fixups);
@@ -1938,29 +1945,29 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
         match ins {
             Try t => {
                 has_handlers = true;
-                let rel = (t.to as i64) - start;
+                let rel = t.to - start;
                 if rel >= 0 && rel < count { is_target[rel] = true; }
             },
             PushFinally pf => {
                 has_handlers = true;
-                let rel = (pf.to as i64) - start;
+                let rel = pf.to - start;
                 if rel >= 0 && rel < count { is_target[rel] = true; }
             },
             EndTry, PopFinally, EndFinally, CallFinally, DropCompletion, Pending => { has_handlers = true; },
-            Jump j => { let rel = (j.to as i64) - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            JumpUnless j => { let rel = (j.to as i64) - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            LoadJumpUnless l => { let rel = i + (l.rel as i64); if rel >= 0 && rel < count { is_target[rel] = true; } },
-            DupAnd d => { let rel = (d.to as i64) - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            DupOr d => { let rel = (d.to as i64) - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            DupPresent d => { let rel = (d.to as i64) - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            DupNullish d => { let rel = (d.to as i64) - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            StrictEqJumpUnless j => { let rel = (j.to as i64) - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            StrictEqNotBranch j => { let rel = (j.to as i64) - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            NotBranch j => { let rel = (j.to as i64) - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            CallIterNext ci => { let rel = (ci.done_to as i64) - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
-            Store st => { if deferred_slot >= 0 && (st.slot as i64) == deferred_slot && i != 1 { arg_slot_writes += 1; } },
-            DupStorePop st => { if deferred_slot >= 0 && (st.slot as i64) == deferred_slot { arg_slot_writes += 1; } },
-            LoadGetNamedStore st => { if deferred_slot >= 0 && (st.dst as i64) == deferred_slot { arg_slot_writes += 1; } },
+            Jump j => { let rel = j.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            JumpUnless j => { let rel = j.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            LoadJumpUnless l => { let rel = i + l.rel; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            DupAnd d => { let rel = d.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            DupOr d => { let rel = d.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            DupPresent d => { let rel = d.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            DupNullish d => { let rel = d.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            StrictEqJumpUnless j => { let rel = j.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            StrictEqNotBranch j => { let rel = j.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            NotBranch j => { let rel = j.to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            CallIterNext ci => { let rel = ci.done_to - start; if rel >= 0 && rel < count { is_target[rel] = true; } },
+            Store st => { if deferred_slot >= 0 && st.slot == deferred_slot && i != 1 { arg_slot_writes += 1; } },
+            DupStorePop st => { if deferred_slot >= 0 && st.slot == deferred_slot { arg_slot_writes += 1; } },
+            LoadGetNamedStore st => { if deferred_slot >= 0 && st.dst == deferred_slot { arg_slot_writes += 1; } },
             _ => {},
         }
     }
@@ -2064,10 +2071,10 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
         // Peephole B: Deferred arguments `.length` (`LoadGetNamed` / `LoadGetNamedStore` on deferred_slot)
         if deferred_slot >= 0 {
             let arg_len_info = match ins {
-                LoadGetNamed l => if (l.slot as i64) == deferred_slot && i + 1 < count && !is_target[i + 1] { l.k as i64 } else { -1 },
+                LoadGetNamed l => if l.slot == deferred_slot && i + 1 < count && !is_target[i + 1] { l.k as i64 } else { -1 },
                 _ => -1,
             };
-            if arg_len_info >= 0 && const_is_ascii(code, (f.constants as i64) + arg_len_info, "length") {
+            if arg_len_info >= 0 && const_is_ascii(code, f.constants + arg_len_info, "length") {
                 load_loc(out, 0, deferred_slot);
                 imm64(out, 14, source::js_hole().word);
                 cmp_x(out, 0, 14);
@@ -2110,7 +2117,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 let skip = if ct.nullish { 3 } else { 2 };
                 if i + skip < count && !is_target[i + 1] && !is_target[i + 2] && (!ct.nullish || !is_target[i + 3]) {
                     let target_rel = match code.ins[abs_pc + skip] {
-                        JumpUnless j => (j.to as i64) - start,
+                        JumpUnless j => j.to - start,
                         _ => -1,
                     };
                     if target_rel >= 0 {
@@ -2197,7 +2204,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
         let handled_seq = match ins {
             StrictEqJumpUnless j => {
                 if i + 1 < count && !is_target[i + 1] {
-                    let target_rel = (j.to as i64) - start;
+                    let target_rel = j.to - start;
                     load_op(out, 0, d - 2);
                     load_op(out, 1, d - 1);
                     emit_safepoint(out, i + 1, d - 2);
@@ -2218,7 +2225,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             },
             StrictEqNotBranch j => {
                 if i + 2 < count && !is_target[i + 1] && !is_target[i + 2] {
-                    let target_rel = (j.to as i64) - start;
+                    let target_rel = j.to - start;
                     load_op(out, 0, d - 2);
                     load_op(out, 1, d - 1);
                     emit_safepoint(out, i + 1, d - 2);
@@ -2262,7 +2269,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
         let handled_nb = match ins {
             NotBranch nb => {
                 if i + 1 < count && !is_target[i + 1] {
-                    let target_rel = (nb.to as i64) - start;
+                    let target_rel = nb.to - start;
                     load_op(out, 0, d - 1);
                     emit_truthy(out, 0);
                     if target_rel <= i {
@@ -2284,7 +2291,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
         // Peephole G: CallIterNext fast path on ArrayIterator!
         let handled_iter = match ins {
             CallIterNext ci => {
-                let done_rel = (ci.done_to as i64) - start;
+                let done_rel = ci.done_to - start;
                 if i + 8 <= count && done_rel >= 0 && done_rel < count {
                     let base = d - 2;
                     load_op(out, 0, base);     // cursor
@@ -2327,27 +2334,27 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             ConstTest c => { emit_const(out, code, b, 0, c.k); store_op(out, 0, d); },
             Undefined => { imm64(out, 0, source::js_undefined().word); store_op(out, 0, d); },
             Load l => {
-                if deferred_slot == (l.slot as i64) { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
+                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
                 load_loc(out, 0, l.slot); store_op(out, 0, d);
             },
             LoadGetNamed l => {
-                if deferred_slot == (l.slot as i64) { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
+                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
                 load_loc(out, 0, l.slot); store_op(out, 0, d);
             },
             LoadGetNamedStore l => {
-                if deferred_slot == (l.slot as i64) { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
+                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
                 load_loc(out, 0, l.slot); store_op(out, 0, d);
             },
             LoadJumpUnless l => {
-                if deferred_slot == (l.slot as i64) { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
+                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
                 load_loc(out, 0, l.slot); store_op(out, 0, d);
             },
             LoadLoad l => {
-                if deferred_slot == (l.a as i64) { emit_materialize_args_if_hole(out, b, l.a, i + 1, d, throw_fixups); }
+                if deferred_slot == l.a { emit_materialize_args_if_hole(out, b, l.a, i + 1, d, throw_fixups); }
                 load_loc(out, 0, l.a); store_op(out, 0, d);
             },
             LoadConst l => {
-                if deferred_slot == (l.slot as i64) { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
+                if deferred_slot == l.slot { emit_materialize_args_if_hole(out, b, l.slot, i + 1, d, throw_fixups); }
                 load_loc(out, 0, l.slot); store_op(out, 0, d);
             },
             Store st => { load_op(out, 0, d - 1); store_loc(out, 0, st.slot); },
@@ -2418,7 +2425,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     patch_b_cond(out, u_slow, cond::HS, u_sl);
                     patch_b_cond(out, u_slow2, cond::HS, u_sl);
                     emit_safepoint(out, i + 1, d - 1);
-                    movz_w(out, 1, un.op as i64);
+                    movz_w(out, 1, un.op);
                     stp_x(out, 0, 1, 19, ctx_off::Arg0);
                     emit_helper_yield(out, yield_op::Unary, throw_fixups);
                     patch_b(out, u_done2, out.len);
@@ -2430,7 +2437,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 let u_done = emit_b_placeholder(out);
                 patch_b_cond(out, u_slow, cond::HS, out.len);
                 emit_safepoint(out, i + 1, d - 1);
-                movz_w(out, 1, un.op as i64);
+                movz_w(out, 1, un.op);
                 stp_x(out, 0, 1, 19, ctx_off::Arg0);
                 emit_helper_yield(out, yield_op::Unary, throw_fixups);
                 patch_b(out, u_done, out.len);
@@ -2454,12 +2461,12 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 patch_b(out, n2_done, out.len);
             },
             Jump j => {
-                let target_rel = (j.to as i64) - start;
+                let target_rel = j.to - start;
                 if target_rel <= i { emit_backedge_check(out, target_rel, d, max(1, i - target_rel + 1), throw_fixups); }
                 fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: target_rel, kind: bfix::Uncond, cond_or_reg: 0 });
             },
             JumpUnless j => {
-                let target_rel = (j.to as i64) - start;
+                let target_rel = j.to - start;
                 load_op(out, 0, d - 1);
                 emit_truthy(out, 0);
                 if target_rel <= i {
@@ -2646,7 +2653,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 emit_safepoint(out, i + 1, d - 2);
                 imm32(out, 2, site_pc);
                 emit_const(out, code, b, 3, dn.k);
-                movz_w(out, 4, dn.half as i64);
+                movz_w(out, 4, dn.half);
                 stp_x(out, 0, 1, 19, ctx_off::Arg0);
                 stp_x(out, 2, 3, 19, ctx_off::Arg2);
                 str_x(out, 4, 19, ctx_off::Arg4);
@@ -2679,7 +2686,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 load_op(out, 1, d - 2);
                 load_op(out, 2, d - 1);
                 emit_safepoint(out, i + 1, d - 3);
-                movz_w(out, 3, di.half as i64);
+                movz_w(out, 3, di.half);
                 stp_x(out, 0, 1, 19, ctx_off::Arg0);
                 stp_x(out, 2, 3, 19, ctx_off::Arg2);
                 emit_helper_yield(out, yield_op::DefineElem, throw_fixups);
@@ -2710,7 +2717,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     go.op == opcode::DeclareGlobalConstValue;
                 let base = if has_val { d - 1 } else { d };
                 emit_safepoint(out, i + 1, base);
-                movz_w(out, 0, go.op as i64);
+                movz_w(out, 0, go.op);
                 emit_const(out, code, b, 1, go.k);
                 if has_val { load_op(out, 2, d - 1); } else { imm64(out, 2, source::js_undefined().word); }
                 movz_w(out, 3, (if has_val { 1 } else { 0 }) | (if b.strict { 2 } else { 0 }));
@@ -2904,7 +2911,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             NewTarget => { imm64(out, 0, source::js_undefined().word); store_op(out, 0, d); },
             Arguments, ArgumentsStore => {
                 emit_safepoint(out, i + 1, d);
-                movz_x(out, 9, fid);
+                imm32(out, 9, fid);
                 movz_x(out, 10, 0); // rest=false, skip=0
                 stp_x(out, 9, 10, 19, ctx_off::Arg0);
                 emit_helper_yield(out, yield_op::MakeArguments, throw_fixups);
@@ -2912,7 +2919,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             },
             Rest rs => {
                 emit_safepoint(out, i + 1, d);
-                movz_x(out, 9, fid);
+                imm32(out, 9, fid);
                 imm64(out, 10, 1 | ((rs.skip as u64) << 1));
                 stp_x(out, 9, 10, 19, ctx_off::Arg0);
                 emit_helper_yield(out, yield_op::MakeArguments, throw_fixups);
@@ -3039,10 +3046,10 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 store_op(out, 0, base);
             },
             Literal lit => {
-                let n: i64 = if lit.kind == node_kind::Map { (lit.count as i64) * 2 } else { lit.count as i64 };
+                let n: i64 = if lit.kind == node_kind::Map { (lit.count as i64) * 2 } else { lit.count };
                 let base = d - n;
                 emit_safepoint(out, i + 1, base);
-                movz_w(out, 9, lit.kind as i64);
+                movz_w(out, 9, lit.kind);
                 imm32(out, 10, lit.count);
                 add_imm(out, 11, 25, base * 8);
                 stp_x(out, 9, 10, 19, ctx_off::Arg0);
@@ -3064,13 +3071,13 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
             },
             ThrowError te => {
                 emit_safepoint(out, i + 1, d);
-                movz_w(out, 9, te.kind as i64);
+                movz_w(out, 9, te.kind);
                 imm32(out, 10, fid);
                 stp_x(out, 9, 10, 19, ctx_off::Arg0);
                 emit_helper_yield(out, yield_op::ThrowError, throw_fixups);
             },
             Try t => {
-                let target_rel = (t.to as i64) - start;
+                let target_rel = t.to - start;
                 ldr_x(out, 9, 29, fp_off::HandlerCount);
                 ldr_x(out, 10, 29, fp_off::HandlersPtr);
                 add_x(out, 11, 10, 9, 5);
@@ -3091,7 +3098,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 patch_cbz_x(out, skip_et, 9, out.len);
             },
             PushFinally pf => {
-                let target_rel = (pf.to as i64) - start;
+                let target_rel = pf.to - start;
                 ldr_x(out, 9, 29, fp_off::HandlerCount);
                 ldr_x(out, 10, 29, fp_off::HandlersPtr);
                 add_x(out, 11, 10, 9, 5);
@@ -3105,10 +3112,14 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 str_x(out, 9, 29, fp_off::HandlerCount);
             },
             PopFinally => {
+                // Convert top Finally handler in place to Normal completion (matches source::pop_finally)
                 ldr_x(out, 9, 29, fp_off::HandlerCount);
                 let skip_pf = emit_b_placeholder(out);
                 sub_imm(out, 9, 9, 1);
-                str_x(out, 9, 29, fp_off::HandlerCount);
+                ldr_x(out, 10, 29, fp_off::HandlersPtr);
+                add_x(out, 11, 10, 9, 5);
+                movz_x(out, 12, hkind::Normal);
+                str_x(out, 12, 11, 0);
                 patch_cbz_x(out, skip_pf, 9, out.len);
             },
             CallFinally => {
@@ -3151,22 +3162,27 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                     imm64(out, 0, source::boolean(false).word);
                     store_op(out, 0, d);
                 } else {
-                    // PendingException -> top handler value (or undefined)
+                    // PendingException -> top handler value iff kind == Throw (else undefined)
                     ldr_x(out, 9, 29, fp_off::HandlerCount);
                     let no_pe = emit_b_placeholder(out);
                     sub_imm(out, 9, 9, 1);
                     ldr_x(out, 10, 29, fp_off::HandlersPtr);
                     add_x(out, 11, 10, 9, 5);
+                    ldr_x(out, 12, 11, 0);
+                    cmp_imm(out, 12, hkind::Throw);
+                    let not_pe_throw = emit_b_placeholder(out);
                     ldr_x(out, 0, 11, 24);
                     let done_pe = emit_b_placeholder(out);
                     patch_cbz_x(out, no_pe, 9, out.len);
+                    patch_b_cond(out, not_pe_throw, cond::NE, out.len);
                     imm64(out, 0, source::js_undefined().word);
                     patch_b(out, done_pe, out.len);
                     store_op(out, 0, d);
                 }
             },
             EndFinally => {
-                // Pop completion handler: Jump -> jump to target_rel; Return -> return saved value (running outer finally!); Throw -> rethrow!
+                // Pop completion handler: Normal -> fall through; Jump -> jump to target_rel;
+                // Throw -> rethrow; Return -> return saved value (running any outer finally!).
                 ldr_x(out, 9, 29, fp_off::HandlerCount);
                 let ef_none = emit_b_placeholder(out);
                 sub_imm(out, 9, 9, 1);
@@ -3186,6 +3202,8 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 stp_x(out, 15, 0, 19, ctx_off::Status);
                 throw_fixups.push(emit_b_placeholder(out));
                 patch_b_cond(out, ef_not_thr, cond::NE, out.len);
+                cmp_imm(out, 12, hkind::Return);
+                let ef_not_ret = emit_b_placeholder(out);
                 // Return completion: unwind any outer finally or return x0
                 let ef_ret_loop = out.len;
                 let ef_ret_done = emit_b_placeholder(out);
@@ -3204,6 +3222,7 @@ fn compile_function(code: const source::Code&, fid: i64, out: u8[>..]&, next_ic:
                 fixups.push(BranchFix { at: emit_b_placeholder(out), target_rel: -2, kind: bfix::Uncond, cond_or_reg: 0 });
                 patch_cbz_x(out, ef_ret_done, 9, out.len);
                 ret_fixups.push(emit_b_placeholder(out));
+                patch_b_cond(out, ef_not_ret, cond::NE, out.len);
                 patch_cbz_x(out, ef_none, 9, out.len);
             },
             _ => { return false, next_ic; },

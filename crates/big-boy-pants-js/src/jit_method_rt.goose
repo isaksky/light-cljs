@@ -198,10 +198,10 @@ fn method_sync_ctx(cache: jit::Cache&, owner: Job&) {
     ctx.intrinsics_base = if h.intrinsics.len > 0 { method_ptr_u8(bytes_of(h.intrinsics)[0]) } else { 0 };
     ctx.intrinsics_len = h.intrinsics.len;
 
-    ctx.reclaims = (h.reclaims as u32) as u64;
-    ctx.proto_epoch = h.resolution.proto_epoch as u64;
+    ctx.reclaims = h.reclaims as u32;
+    ctx.proto_epoch = h.resolution.proto_epoch;
     ctx.call_method = h.call_method.word;
-    ctx.global_id = if !job.lexicals.is_object() && h.global.is_object() { h.global.id() as i64 } else { -1 };
+    ctx.global_id = if !job.lexicals.is_object() && h.global.is_object() { h.global.id() } else { -1 };
 
     let base_w = max(max(job.protected_nodes, job.owned_nodes), h.resolution.completed_end);
     ctx.min_writable = if job.foreign.len == 0 { base_w } else { 0x7fffffffffffffff };
@@ -399,6 +399,7 @@ fn method_deopt_walk(owner: Job&, cache: jit::Cache&, start_fp: u64) {
                     else if k == hkind::Finally { HandlerKind.Finally }
                     else if k == hkind::Jump { HandlerKind.Jump }
                     else if k == hkind::Return { HandlerKind.Return }
+                    else if k == hkind::Normal { HandlerKind.Normal }
                     else { HandlerKind.Throw };
                 c.aot_deopt_handlers.push(Handler { frame: 0, pc: rpc, operands: od, locals: 0, kind: kind, value: hv });
             }
@@ -526,7 +527,10 @@ recursive fn method_run_loop(
     var op = method_start_trampoline(c.method_ctx.host_sp);
 
     while op != yield_op::Done {
-        if c.report || c.method_report { c.method_yields += 1; }
+        if c.report || c.method_report {
+            c.method_yields += 1;
+            if op >= 0 && op < 56 { c.method_yield_hist[op] += 1; }
+        }
         let ran_now = max(0, c.method_ctx.steps_initial - c.method_ctx.steps_left);
         total_steps += ran_now;
         c.aot_steps_left = max(0, left - total_steps);
@@ -813,7 +817,7 @@ fn method_prepare_fn(cache: jit::Cache&, owner: Job&, fid: i64) -> u64 {
     if ptr == 1 { return 0; }
     let cnt = c.method_hot[fid] + 1;
     c.method_hot[fid] = cnt;
-    if (cnt as i64) < method_jit::method_warmup { return 0; }
+    if cnt < method_jit::method_warmup { return 0; }
     let compiled = method_compile_fn(c, job, fid);
     return if compiled >= 4096 { compiled } else { 0 };
 }
