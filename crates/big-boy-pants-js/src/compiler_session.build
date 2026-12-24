@@ -1,2 +1,0 @@
-// Process measurements, executable memory, and in-process channel for the native session.
-c_headers = ["../../../src/goose/telemetry.h", "../../../src/goose/jit.h", "../../../src/goose/channel.h"];

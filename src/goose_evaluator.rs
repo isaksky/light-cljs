@@ -145,53 +145,14 @@ pub struct SessionStats {
     pub argument_source_bytes: u64,
     pub result_bytes: u64,
 }
-#[cfg(light_bbp_linked)]
-static CLI: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-/// Only the native light-cljs executable knows how to enter its BBP
-/// subprocess. Embedders use the self-contained helper instead.
-#[cfg(light_bbp_linked)]
-#[doc(hidden)]
-pub fn enable_native_cli() {
-    if let Ok(path) = std::env::current_exe() {
-        let _ = CLI.set(path);
-    }
-}
-
 pub(crate) fn runner_command(directory: &Path) -> std::io::Result<(Command, bool)> {
-    #[cfg(light_bbp_linked)]
-    if let Some(path) = CLI.get() {
-        let mut cmd = Command::new(path);
-        cmd.arg("--bbp-session");
-        return Ok((cmd, true));
-    }
     Ok((Command::new(install_runner(directory)?), false))
 }
-/// Each compilation owns a private directory and child process. Install
-/// the embedded native program there so a copied light-cljs binary keeps
-/// the same engine and never searches PATH at run time.
-pub(crate) fn install_runner(directory: &Path) -> std::io::Result<std::path::PathBuf> {
-    #[cfg(light_rust_bbp)]
-    {
-        let _ = directory;
-        return Err(std::io::Error::other(
-            "subprocess BBP runner is unavailable under --features rust-bbp",
-        ));
-    }
-    #[cfg(not(light_rust_bbp))]
-    {
-        let path = directory.join(format!("bbp{}", std::env::consts::EXE_SUFFIX));
-        let mut file = std::fs::OpenOptions::new();
-        file.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            file.mode(0o700);
-        }
-        file.open(&path)?
-            .write_all(include_bytes!(concat!(env!("OUT_DIR"), "/bbp-runner")))?;
-        Ok(path)
-    }
+
+pub(crate) fn install_runner(_directory: &Path) -> std::io::Result<std::path::PathBuf> {
+    Err(std::io::Error::other(
+        "subprocess BBP runner is unavailable; light-cljs embeds the in-process Rust BBP VM",
+    ))
 }
 
 impl GooseSession {

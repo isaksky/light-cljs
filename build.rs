@@ -20,10 +20,6 @@ use std::{
     path::Path,
 };
 
-// The module allows the parts the crate uses and the build does not.
-#[allow(dead_code)]
-#[path = "src/goose/aot_codegen.rs"]
-mod aot_codegen;
 #[path = "src/js_syntax.rs"]
 mod js_syntax;
 #[allow(dead_code)]
@@ -36,8 +32,6 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(light_native)");
     println!("cargo::rustc-check-cfg=cfg(light_v8)");
     println!("cargo::rustc-check-cfg=cfg(light_bbp)");
-    println!("cargo::rustc-check-cfg=cfg(light_bbp_linked)");
-    println!("cargo::rustc-check-cfg=cfg(light_rust_bbp)");
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     // The compiler runs on the main thread, which Windows gives 1 MiB by
@@ -98,14 +92,10 @@ fn main() {
         .replace("__LIGHT_RUNTIME_SOURCE__", &compiler);
     services.push_str("\n__lightEvaluator");
     fs::write(out.join("compiler_services.js"), &services).expect("write host services");
-    let use_rust_bbp = env::var_os("CARGO_FEATURE_RUST_BBP").is_some()
+    let use_bbp = env::var_os("CARGO_FEATURE_RUST_BBP").is_some()
         && env::var_os("CARGO_FEATURE_V8_MACROS").is_none()
         && arch != "wasm32";
-    let use_goose_bbp = !use_rust_bbp
-        && env::var_os("CARGO_FEATURE_GOOSE_MACROS").is_some()
-        && env::var_os("CARGO_FEATURE_V8_MACROS").is_none()
-        && arch != "wasm32";
-    let bbp = if use_rust_bbp || use_goose_bbp {
+    let bbp = if use_bbp {
         println!("cargo::rerun-if-changed=src/goose/services.js");
         println!("cargo::rerun-if-changed=src/goose/intrinsics.js");
         // Only the private BBP service image carries the bindings for the
@@ -241,42 +231,12 @@ fn main() {
         assert_eq!(adapter.matches("__LIGHT_COMPILER_REGISTRY__").count(), 1);
         services.push_str(&adapter.replace("__LIGHT_COMPILER_REGISTRY__", &registry));
         fs::write(out.join("bbp-services.js"), &services).expect("write BBP service program");
-        if use_rust_bbp {
-            println!("cargo::rustc-cfg=light_bbp");
-            println!("cargo::rustc-cfg=light_bbp_linked");
-            println!("cargo::rustc-cfg=light_rust_bbp");
-            println!("cargo::rustc-cfg=light_native");
-            if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-                println!("cargo::rustc-link-arg-bin=light-cljs=-Wl,-stack_size,0x4000000");
-            }
-            let mut fp = sha256::Fingerprint::new("rust-bbp-vm-v1");
-            fp.bytes(services.as_bytes());
-            Some(fp.finish())
-        } else {
-            let engine = if env::var_os("LIGHT_CLJS_BBP_BINARY").is_some() {
-                let engine = build_bbp();
-                build_service_image_with_runner(out);
-                engine
-            } else {
-                build_service_image_early(out);
-                build_bbp()
-            };
-            if link_bbp() {
-                let freeze = std::process::Command::new(out.join("bbp-runner"))
-                    .arg("--freeze")
-                    .arg(out.join("bbp-services.gsp"))
-                    .arg(out.join("bbp-services.img"))
-                    .output()
-                    .expect("capture BBP services");
-                assert!(
-                    freeze.status.success(),
-                    "BBP service initialization failed\n{}{}",
-                    String::from_utf8_lossy(&freeze.stdout),
-                    String::from_utf8_lossy(&freeze.stderr)
-                );
-            }
-            Some(engine)
+        println!("cargo::rustc-cfg=light_bbp");
+        println!("cargo::rustc-cfg=light_native");
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+            println!("cargo::rustc-link-arg-bin=light-cljs=-Wl,-stack_size,0x4000000");
         }
+        Some(bbp_identity(services.as_bytes()))
     } else {
         None
     };
@@ -296,553 +256,35 @@ fn main() {
         .expect("write the core operation index");
 }
 
-/// Export `bbp-services.gsp` using a precompiled `LIGHT_CLJS_BBP_BINARY`
-/// runner so precompiled-binary builds do not require `goose` on PATH.
-fn build_service_image_with_runner(out: &Path) {
-    let input = out.join("bbp-services.js");
-    let gsp = out.join("bbp-services.gsp");
-    let mut export = if env::var_os("HOST") == env::var_os("TARGET") {
-        let mut cmd = std::process::Command::new(out.join("bbp-runner"));
-        cmd.arg("--export");
-        cmd
-    } else {
-        let mut cmd =
-            std::process::Command::new(env::var_os("GOOSE").unwrap_or_else(|| "goose".into()));
-        cmd.env("GOOSE_HOME", out.join("goose")).args([
-            "crates/big-boy-pants-js/src/js_export.goose",
-            "--offline",
-            "--",
-        ]);
-        cmd
-    };
-    let result = export
-        .arg(&input)
-        .arg(&gsp)
-        .output()
-        .expect("compile the BBP service program");
-    assert!(
-        result.status.success(),
-        "BBP services failed to compile\n{}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-}
 
-/// Precompile `bbp-services.js` to validated `bbp-services.gsp` before compiling
-/// `compiler_session.goose`, so build-time AOT lowering can read the validated
-/// GSP bytecode without a circular dependency on `bbp-runner`.
-fn build_service_image_early(out: &Path) {
-    let input = out.join("bbp-services.js");
-    let gsp = out.join("bbp-services.gsp");
-    let goose = env::var_os("GOOSE").unwrap_or_else(|| "goose".into());
-    let exporter = out.join(format!("bbp-js-export{}", env::consts::EXE_SUFFIX));
-    let mut export = if env::var_os("HOST") == env::var_os("TARGET") {
-        let stamp = out.join("bbp-js-export-id");
-        let mut fp = sha256::Fingerprint::new("bbp js_export");
-        for name in [
-            "js_export.goose",
-            "js_cli.goose",
-            "js_lexer.goose",
-            "js_parser.goose",
-            "js_expr.goose",
-            "js_lower.goose",
-            "js_ops.goose",
-            "js_syntax.goose",
-            "js_image.goose",
-            "program.goose",
-            "export_schema.goose",
-            "regexp_compile.goose",
-            "regexp_parse.goose",
-            "regexp_emoji.goose",
-            "regexp_sets.goose",
-        ] {
-            let p = format!("crates/big-boy-pants-js/src/{name}");
-            if let Ok(bytes) = fs::read(&p) {
-                fp.text(&p).bytes(&bytes);
-            }
-        }
-        let key = sha256::hex(&fp.finish());
-        if !exporter.is_file() || fs::read_to_string(&stamp).ok().as_deref() != Some(&key) {
-            let built = std::process::Command::new(&goose)
-                .env("GOOSE_HOME", out.join("goose"))
-                .args(["build", "--offline", "-o"])
-                .arg(&exporter)
-                .arg("crates/big-boy-pants-js/src/js_export.goose")
-                .output()
-                .expect("build BBP js-export helper");
-            assert!(
-                built.status.success(),
-                "BBP js-export build failed\n{}{}",
-                String::from_utf8_lossy(&built.stdout),
-                String::from_utf8_lossy(&built.stderr)
-            );
-            fs::write(&stamp, &key).expect("write js-export stamp");
-        }
-        std::process::Command::new(&exporter)
-    } else {
-        let mut cmd = std::process::Command::new(&goose);
-        cmd.env("GOOSE_HOME", out.join("goose")).args([
-            "crates/big-boy-pants-js/src/js_export.goose",
-            "--offline",
-            "--",
-        ]);
-        cmd
-    };
-    let result = export
-        .arg(&input)
-        .arg(&gsp)
-        .output()
-        .expect("compile the BBP service program");
-    assert!(
-        result.status.success(),
-        "BBP services failed to compile\n{}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-}
-
-fn stage_aot_goose_sources(out: &Path, src: &str, aot_mode: &str) -> (std::path::PathBuf, String) {
-    let manifest = std::path::PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let stage = out.join("goose-src");
-    fs::create_dir_all(&stage).expect("create OUT_DIR/goose-src");
-    let src_abs = manifest.join(src);
-    for entry in fs::read_dir(&src_abs).expect("read BBP src dir") {
-        let entry = entry.expect("dir entry");
-        let name = entry.file_name();
-        if name == "aot_services.goose" || name == "compiler_session.build" {
-            continue;
-        }
-        let dst = stage.join(&name);
-        #[cfg(unix)]
-        {
-            if fs::read_link(&dst).ok().as_deref() != Some(entry.path().as_path()) {
-                if dst.exists() || dst.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&dst);
-                }
-                std::os::unix::fs::symlink(entry.path(), &dst).expect("symlink BBP source");
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = fs::remove_file(&dst);
-            fs::copy(entry.path(), &dst).expect("copy BBP source");
-        }
-    }
-    let build_cfg = format!(
-        "c_headers = [\"{}\", \"{}\", \"{}\"];\n",
-        manifest.join("src/goose/telemetry.h").display(),
-        manifest.join("src/goose/jit.h").display(),
-        manifest.join("src/goose/channel.h").display(),
-    );
-    let build_cfg_path = stage.join("compiler_session.build");
-    if fs::read_to_string(&build_cfg_path).ok().as_deref() != Some(&build_cfg) {
-        fs::write(&build_cfg_path, &build_cfg).expect("write staged .build");
-    }
-
-    let gsp_bytes = fs::read(out.join("bbp-services.gsp")).expect("read bbp-services.gsp");
-    let ranks: Option<Vec<usize>> = env::var_os("LIGHT_CLJS_BBP_AOT_RANKS").map(|p| {
-        fs::read_to_string(p)
-            .expect("read LIGHT_CLJS_BBP_AOT_RANKS")
-            .lines()
-            .filter_map(|l| l.trim().parse::<usize>().ok())
-            .collect()
-    });
-    let (generated, _stats) = aot_codegen::generate(&gsp_bytes, aot_mode, ranks.as_deref());
-    let aot_path = stage.join("aot_services.goose");
-    if fs::read_to_string(&aot_path).ok().as_deref() != Some(&generated) {
-        fs::write(&aot_path, &generated).expect("write generated aot_services.goose");
-    }
-    (stage, generated)
-}
-
-/// Native Unix CLI builds link the same Goose object into the CLI and
-/// the helper. A library user can run the helper without adapting main.
-fn link_bbp() -> bool {
-    env::var_os("LIGHT_CLJS_BBP_BINARY").is_none()
-        && env::var_os("HOST") == env::var_os("TARGET")
-        && matches!(
-            env::var("CARGO_CFG_TARGET_OS").as_deref(),
-            Ok("macos" | "linux")
-        )
-}
-
-const BBP_PROFILER: &str = "crates/big-boy-pants-js/scripts/profile.bb";
-
-fn parse_depfile(path: &Path) -> Option<Vec<String>> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut logical = String::new();
-    for line in text.lines() {
-        let trimmed = line.strip_suffix('\\');
-        if let Some(prefix) = trimmed {
-            logical.push_str(prefix);
-            logical.push(' ');
-        } else {
-            logical.push_str(line);
-            break;
-        }
-    }
-    let (_, rhs) = logical.split_once(": ")?;
-    let mut deps = Vec::new();
-    let mut cur = String::new();
-    let mut chars = rhs.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                if next == ' ' || next == '\\' {
-                    cur.push(chars.next().unwrap());
-                    continue;
-                }
-            }
-        }
-        if c.is_ascii_whitespace() {
-            if !cur.is_empty() {
-                deps.push(std::mem::take(&mut cur));
-            }
-        } else {
-            cur.push(c);
-        }
-    }
-    if !cur.is_empty() {
-        deps.push(cur);
-    }
-    if deps.is_empty() {
-        return None;
-    }
-    deps.sort();
-    deps.dedup();
-    if deps.iter().any(|p| !Path::new(p).is_file()) {
-        return None;
-    }
-    Some(deps)
-}
-
-fn compile_bbp_object(
-    mut build: cc::Build,
-    goose: &std::ffi::OsStr,
-    src: &str,
-    out: &Path,
-    object: &Path,
-    runner: &Path,
-    depfile: &Path,
-    profiling: &str,
-) {
-    let header = out.join("bbp.h");
-    let program = out.join("bbp.c");
-    let result = std::process::Command::new(goose)
-        .env("GOOSE_HOME", out.join("goose"))
-        .args(["--offline", "--standalone", "--depfile"])
-        .arg(depfile)
-        .arg("--header")
-        .arg(&header)
-        .arg("-o")
-        .arg(&program)
-        .arg(format!("{src}/compiler_session.goose"))
-        .output()
-        .expect("emit native BBP");
-    assert!(
-        result.status.success(),
-        "Goose failed\n{}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    // Match the export signatures used in src/goose/child.rs. The header
-    // is generated by Goose and describes this toolchain's slice layout.
-    let abi = fs::read_to_string(&header).expect("read Goose header");
-    assert!(
-        abi.contains("typedef struct { uint8_t *data; int64_t len; } sl_u8;")
-            && abi.contains("void bbp_open(sl_u8 ")
-            && abi.contains("gs_i64 bbp_spawn_inprocess(gs_u64 ")
-            && abi.contains("void bbp_reap_inprocess(gs_i64 ")
-            && abi.contains("void goose_init(int argc, char **argv);")
-            && abi.contains("void goose_exit(void);"),
-        "unsupported Goose host ABI"
-    );
-
-    build.file(&program);
-    let main = out.join("bbp-main.c");
-    fs::write(&main,"#include \"bbp.h\"\nint main(int argc, char **argv) { goose_init(argc, argv); goose_exit(); return 0; }\n").expect("write Goose launcher");
-    let compiler = build.get_compiler();
-    let mut link = compiler.to_command();
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        link.arg("-Wl,-stack_size,0x4000000");
-    }
-    // The temporary trainer and final object use the very same Goose
-    // output and compiler flags. Never ship an instrumented executable.
-    if profiling != "off" && compiler.is_like_clang() {
-        let result = std::process::Command::new("bb")
-            .arg(BBP_PROFILER)
-            .arg(out)
-            .arg(link.get_program())
-            .args(link.get_args())
-            .arg("-I")
-            .arg(src)
-            .arg(&main)
-            .arg(&program)
-            .args(["-lm", "-pthread"])
-            .output();
-        match result {
-            Ok(run) if run.status.success() => {
-                build.flag(format!(
-                    "-fprofile-use={}",
-                    out.join("bbp.profdata").display()
-                ));
-            }
-            Err(e) if profiling == "auto" && e.kind() == std::io::ErrorKind::NotFound => {}
-            failed => {
-                let message = match failed {
-                    Ok(run) => String::from_utf8_lossy(&run.stderr).into_owned(),
-                    Err(e) => e.to_string(),
-                };
-                assert_ne!(profiling, "on", "BBP profile generation failed: {message}");
-                println!(
-                    "cargo::warning=BBP profile unavailable, building without it ({})",
-                    message
-                        .lines()
-                        .find(|s| s.starts_with("Message:"))
-                        .or_else(|| message.lines().next())
-                        .unwrap_or("trainer failed")
-                );
-            }
-        }
-    } else if profiling == "on" {
-        panic!("LIGHT_CLJS_BBP_PGO=on requires Clang");
-    }
-    let objects = build.compile_intermediates();
-    fs::rename(&objects[0], object).expect("install Goose object");
-    assert!(
-        link.arg(&main)
-            .arg(object)
-            .args(["-lm", "-pthread", "-o"])
-            .arg(runner)
-            .status()
-            .expect("link Goose launcher")
-            .success(),
-        "could not link BBP"
-    );
-}
-
-/// Compile the Goose process for native BBP builds only. Its source and
-/// compiler version participate in both Cargo invalidation and the
-/// light-cljs artifact identity. Keep the compiled process in OUT_DIR and
-/// include it in the Rust executable, including for cargo install.
-fn build_bbp() -> [u8; 32] {
-    println!("cargo::rustc-cfg=light_bbp");
-    println!("cargo::rustc-cfg=light_native");
-    println!("cargo::rerun-if-env-changed=GOOSE");
-    println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_BINARY");
-    let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let runner = out.join("bbp-runner");
-    let src = "crates/big-boy-pants-js/src";
-    let headers = [
-        "src/goose/telemetry.h",
-        "src/goose/jit.h",
-        "src/goose/channel.h",
+/// Fingerprint the embedded Rust BBP VM crates and assembled service JS so
+/// `LIGHT_CLJS_COMPILER_IDENTITY` invalidates both compiler caches and the
+/// cached frozen service image whenever any VM source file changes.
+fn bbp_identity(services: &[u8]) -> [u8; 32] {
+    const BBP_INPUTS: [&str; 8] = [
+        "crates/bbp-rt/Cargo.toml",
+        "crates/bbp-rt/src",
+        "crates/bbp-tables/Cargo.toml",
+        "crates/bbp-tables/src",
+        "crates/bbp-vm/Cargo.toml",
+        "crates/bbp-vm/src",
+        "crates/bbp-host/Cargo.toml",
+        "crates/bbp-host/src",
     ];
-    for header in headers {
-        println!("cargo::rerun-if-changed={header}");
+    let mut files = Vec::new();
+    for input in BBP_INPUTS {
+        println!("cargo::rerun-if-changed={input}");
+        collect_files(Path::new(input), &mut files);
     }
-    let stamp = out.join("bbp-build-id");
-    if let Some(binary) = env::var_os("LIGHT_CLJS_BBP_BINARY") {
-        println!("cargo::rerun-if-changed={src}");
-        let mut inputs = Vec::new();
-        collect_files(Path::new(src), &mut inputs);
-        inputs.sort();
-        let mut fingerprint = sha256::Fingerprint::new("big-boy-pants-js compiler session");
-        for header in headers {
-            fingerprint.bytes(&fs::read(header).expect("read BBP host adapter"));
-        }
-        for file in inputs {
-            if file.ends_with(".goose") || file.ends_with(".build") || file.ends_with(".h") {
-                fingerprint
-                    .text(&file)
-                    .bytes(&fs::read(&file).expect("read BBP source"));
-            }
-        }
-        let binary = Path::new(&binary);
-        println!("cargo::rerun-if-changed={}", binary.display());
-        let bytes = fs::read(binary).expect("read LIGHT_CLJS_BBP_BINARY");
-        fingerprint.bytes(&bytes);
-        fs::copy(binary, &runner).expect("bundle precompiled BBP runner");
-        fs::write(&stamp, "precompiled").expect("write BBP stamp");
-        return fingerprint.finish();
+    files.sort();
+    let mut fp = sha256::Fingerprint::new("rust-bbp-vm-v1");
+    fp.bytes(services);
+    fp.count(files.len());
+    for file in &files {
+        let content = fs::read(file).unwrap_or_else(|error| panic!("read {file}: {error}"));
+        fp.text(file).bytes(&content);
     }
-    assert_eq!(
-        env::var_os("HOST"),
-        env::var_os("TARGET"),
-        "Cross-compiling BBP needs LIGHT_CLJS_BBP_BINARY built for the target"
-    );
-    let goose = env::var_os("GOOSE").unwrap_or_else(|| "goose".into());
-    let version = std::process::Command::new(&goose)
-        .arg("version")
-        .output()
-        .expect("BBP requires the Goose compiler on PATH or in GOOSE. Run bb crates/big-boy-pants-js/scripts/build-goose.bb and add target/bbp-tools/bin to PATH");
-    assert!(version.status.success(), "goose version failed");
-    println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_PGO");
-    println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_AOT");
-    println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_AOT_RANKS");
-    println!("cargo::rerun-if-changed=src/goose/aot_codegen.rs");
-    let aot_mode = env::var("LIGHT_CLJS_BBP_AOT").unwrap_or_else(|_| {
-        if env::var("PROFILE").as_deref() == Ok("release") {
-            "top300"
-        } else {
-            "off"
-        }
-        .into()
-    });
-    assert!(
-        aot_mode == "off"
-            || aot_mode == "all"
-            || aot_mode
-                .strip_prefix("top")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some(),
-        "LIGHT_CLJS_BBP_AOT must be off, all, or topN (got {aot_mode:?})"
-    );
-    let (staged_dir, aot_generated) = stage_aot_goose_sources(&out, src, &aot_mode);
-    let staged_src = staged_dir.to_string_lossy().into_owned();
-    let profiling = env::var("LIGHT_CLJS_BBP_PGO").unwrap_or_else(|_| {
-        if env::var("PROFILE").as_deref() == Ok("release") {
-            "auto"
-        } else {
-            "off"
-        }
-        .into()
-    });
-    assert!(
-        matches!(profiling.as_str(), "auto" | "on" | "off"),
-        "LIGHT_CLJS_BBP_PGO must be auto, on or off"
-    );
-    if link_bbp() {
-        // Cargo can rerun this script with a different CC or CFLAGS while
-        // preserving OUT_DIR. Check the actual command before reusing the object.
-        let mut build = cc::Build::new();
-        build
-            .include(src)
-            .warnings(false)
-            .opt_level(2)
-            .flag("-ffp-contract=off")
-            .flag("-fno-strict-aliasing")
-            .debug(false);
-        let command = build.get_compiler().to_command();
-        if profiling != "off" {
-            println!("cargo::rerun-if-changed={BBP_PROFILER}");
-        }
-        let compute_key = |deps: &[String]| -> [u8; 32] {
-            let mut fingerprint = sha256::Fingerprint::new("big-boy-pants-js compiler session");
-            for header in headers {
-                fingerprint.bytes(&fs::read(header).expect("read BBP host adapter"));
-            }
-            for file in deps {
-                let label = if file.starts_with(src) {
-                    file.as_str()
-                } else {
-                    Path::new(file)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(file.as_str())
-                };
-                fingerprint
-                    .text(label)
-                    .bytes(&fs::read(file).expect("read BBP dependency"));
-            }
-            fingerprint.bytes(&version.stdout).bytes(&version.stderr);
-            fingerprint.flag(true);
-            fingerprint.bytes(include_bytes!("build.rs"));
-            fingerprint.bytes(include_bytes!("src/goose/aot_codegen.rs"));
-            fingerprint.text(&aot_mode);
-            fingerprint.bytes(aot_generated.as_bytes());
-            fingerprint.bytes(command.get_program().as_encoded_bytes());
-            for arg in command.get_args() {
-                fingerprint.bytes(arg.as_encoded_bytes());
-            }
-            fingerprint.text(&profiling);
-            if profiling != "off" {
-                fingerprint.bytes(include_bytes!("crates/big-boy-pants-js/scripts/profile.bb"));
-                fingerprint.bytes(
-                    &fs::read(out.join("bbp-services.js")).expect("read BBP training image source"),
-                );
-            }
-            fingerprint.finish()
-        };
-        let object = out.join("bbp-session.o");
-        let depfile = out.join("bbp.d");
-        let cached = if object.is_file() && runner.is_file() {
-            parse_depfile(&depfile).and_then(|deps| {
-                let key = compute_key(&deps);
-                let hex = sha256::hex(&key);
-                (fs::read_to_string(&stamp).ok().as_ref() == Some(&hex)).then_some((key, deps))
-            })
-        } else {
-            None
-        };
-        let (key, deps) = match cached {
-            Some(hit) => hit,
-            None => {
-                compile_bbp_object(
-                    build,
-                    &goose,
-                    &staged_src,
-                    &out,
-                    &object,
-                    &runner,
-                    &depfile,
-                    &profiling,
-                );
-                let deps = parse_depfile(&depfile).expect("read Goose depfile");
-                let key = compute_key(&deps);
-                fs::write(&stamp, sha256::hex(&key)).expect("write BBP build identity");
-                (key, deps)
-            }
-        };
-        for file in &deps {
-            println!("cargo::rerun-if-changed={file}");
-        }
-        cc::Build::new().object(&object).compile("bbp_session");
-        println!("cargo::rustc-cfg=light_bbp_linked");
-        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-            println!("cargo::rustc-link-arg-bin=light-cljs=-Wl,-stack_size,0x4000000");
-        }
-        return key;
-    }
-    println!("cargo::rerun-if-changed={src}");
-    let mut inputs = Vec::new();
-    collect_files(Path::new(src), &mut inputs);
-    inputs.sort();
-    let mut fingerprint = sha256::Fingerprint::new("big-boy-pants-js compiler session");
-    for header in headers {
-        fingerprint.bytes(&fs::read(header).expect("read BBP host adapter"));
-    }
-    for file in inputs {
-        if file.ends_with(".goose") || file.ends_with(".build") || file.ends_with(".h") {
-            fingerprint
-                .text(&file)
-                .bytes(&fs::read(&file).expect("read BBP source"));
-        }
-    }
-    fingerprint.bytes(&version.stdout).bytes(&version.stderr);
-    fingerprint.flag(false);
-    let key = fingerprint.finish();
-    let hex = sha256::hex(&key);
-    if !runner.is_file() || fs::read_to_string(&stamp).ok().as_ref() != Some(&hex) {
-        let file = out.join(format!("compiler-session{}", env::consts::EXE_SUFFIX));
-        let build = std::process::Command::new(goose)
-            .env("GOOSE_HOME", out.join("goose"))
-            .args(["build", "--offline", "-o"])
-            .arg(&file)
-            .arg(format!("{src}/compiler_session.goose"))
-            .output()
-            .expect("build the BBP runner with Goose");
-        if !build.status.success() {
-            panic!(
-                "Goose build failed\n{}{}",
-                String::from_utf8_lossy(&build.stdout),
-                String::from_utf8_lossy(&build.stderr)
-            );
-        }
-        fs::rename(file, &runner).expect("install BBP runner");
-        fs::write(&stamp, hex).expect("write BBP build identity");
-    }
-    key
+    fp.finish()
 }
 
 /// The trees and files whose every byte the compiler identity covers: the

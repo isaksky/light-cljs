@@ -31,27 +31,18 @@ See [Known boundaries](#known-boundaries).
 
 ### Build
 
-Native light-cljs uses [big-boy-pants-js](crates/big-boy-pants-js/README.md)
-(BBP), a JavaScript engine written in [Goose](https://github.com/aardappel/goose).
-You need Rust 1.91+, [Babashka](https://babashka.org/) (`bb`), Git, a C compiler
-and Goose. To build the pinned Goose compiler locally, also install CMake 3.27+
-and a C++20 compiler. From the repository root, run
+Native light-cljs embeds big-boy-pants-js (BBP), a `#![no_std]` Rust JavaScript
+engine (`crates/bbp-*`). You only need Rust 1.91+. From the repository root, run
 
 ```sh
-bb crates/big-boy-pants-js/scripts/build-goose.bb
-export PATH="$PWD/target/bbp-tools/bin:$PATH"
 cargo build --locked --release
 ./target/release/light-cljs --engine bbp -e '(reduce + (map inc (range 80)))'
 # 3240
 ```
 
-Skip the first two commands if you already have a compatible `goose` on your
-`PATH`, or point `GOOSE` at its executable. Cargo compiles BBP and packages the
-engine with light-cljs. You can copy the resulting binary or install it with
-`cargo install --locked --path .`. Node.js is used by parts of the test suite.
-
-Release builds can use [profile-guided optimization](crates/big-boy-pants-js/README.md#run-it)
-with Clang and `llvm-profdata`. Set `LIGHT_CLJS_BBP_PGO=off` to skip training.
+Cargo compiles BBP and embeds the engine directly in `light-cljs`. You can copy
+the resulting binary or install it with `cargo install --locked --path .`.
+Node.js is used by parts of the test suite.
 
 For a separate V8 binary, run
 `cargo build --locked --release --no-default-features --features v8-macros --target-dir target/v8`.

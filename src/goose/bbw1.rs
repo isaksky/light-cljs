@@ -1,5 +1,5 @@
 //! Compact binary wire (BBW1) encoder and decoder mirroring
-//! `crates/big-boy-pants-js/src/session_wire.goose`.
+//! `crates/bbp-vm/src/session_wire.rs`.
 use super::*;
 
 pub(super) const TAG_NULL: u8 = 0;

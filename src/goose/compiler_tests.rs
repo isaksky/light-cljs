@@ -119,7 +119,7 @@ fn goose_compiler_generated_assembly() {
     );
     assert_eq!(
         std::fs::read(generated.join("manifest.edn")).unwrap(),
-        include_bytes!("../../crates/big-boy-pants-js/evidence/generated-200k-manifest.edn")
+        include_bytes!("../../benchmarks/generated-project/generated-200k-manifest.edn")
     );
     let read = |text: &str| {
         let source = Source::new("generated-assembly.cljs", text);
@@ -4171,13 +4171,12 @@ fn assert_only_definition_files(session: &GooseSession, definitions: u64, contex
 /// `install_runner` may create the private executable for library callers.
 /// Definitions go through `export`, runner data through `create_file`.
 #[test]
-fn goose_session_files_have_one_counted_writer_on_each_side() {
+fn goose_session_files_have_one_counted_writer() {
     let adapter = include_str!("../goose_evaluator.rs");
     let adapter = &adapter[..adapter.find("#[cfg(test)]\nmod ").unwrap()];
     assert_eq!(adapter.matches("fs::write(").count(), 1);
-    assert_eq!(adapter.matches("OpenOptions").count(), 1);
-    assert!(adapter.contains("create_new(true)"));
     for other in [
+        "OpenOptions",
         "File::create",
         "fs::copy",
         "fs::rename",
@@ -4185,15 +4184,6 @@ fn goose_session_files_have_one_counted_writer_on_each_side() {
         "symlink",
     ] {
         assert!(!adapter.contains(other), "{other}");
-    }
-    let runner = include_str!("../../crates/big-boy-pants-js/src/compiler_session.goose");
-    assert_eq!(
-        runner.matches("write_file(").count(),
-        1,
-        "only in create_file"
-    );
-    for other in ["append_file(", "write_file_atomic(", "rename_file("] {
-        assert!(!runner.contains(other), "{other}");
     }
 }
 
@@ -5641,7 +5631,7 @@ fn generated_200k_complete_forms() {
     let generated = root.join("target/generated-200k");
     assert_eq!(
         std::fs::read(generated.join("manifest.edn")).unwrap(),
-        include_bytes!("../../crates/big-boy-pants-js/evidence/generated-200k-manifest.edn")
+        include_bytes!("../../benchmarks/generated-project/generated-200k-manifest.edn")
     );
     let runner = PathBuf::from(std::env::var_os("GOOSE_COMPILER_RUNNER").unwrap());
     let mut reference: Option<Vec<(Name, Form, Form)>> = None;

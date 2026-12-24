@@ -149,7 +149,7 @@ mod application;
 #[cfg(light_bbp)]
 #[path = "goose/bbw1.rs"]
 mod bbw1;
-#[cfg(all(light_bbp_linked, light_rust_bbp))]
+#[cfg(light_bbp)]
 #[path = "goose/direct_bridge.rs"]
 mod direct_bridge;
 #[cfg(light_bbp)]
@@ -375,7 +375,7 @@ impl HostEvaluator {
         _export: Option<ConversionLimits>,
     ) -> Result<ValueId, EvalError> {
         let fn_id = self.check(function)?;
-        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        #[cfg(light_bbp)]
         if let Some(bbp) = self.0.application.direct_host() {
             let mut arg_ids = Vec::with_capacity(arguments.len());
             for argument in arguments {
@@ -500,7 +500,7 @@ impl HostEvaluator {
         Ok(self.value(index))
     }
     fn release_index(&self, index: u64) {
-        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        #[cfg(light_bbp)]
         if let Some(bbp) = self.0.application.direct_host()
             && !bbp.is_setup_stage()
         {
@@ -531,7 +531,7 @@ impl HostEvaluator {
         limits: ConversionLimits,
         service: &str,
     ) -> Result<ValueId, EvalError> {
-        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        #[cfg(light_bbp)]
         if let Some(bbp) = self.0.application.direct_host()
             && self.0.application.builtin_registry.get()
         {
@@ -883,7 +883,7 @@ impl MacroEvaluator for HostEvaluator {
             return self.import_data(data, limits);
         }
         self.0.bridge.borrow_mut().importing_environment = true;
-        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        #[cfg(light_bbp)]
         if let Some(bbp) = self.0.application.direct_host() {
             let result = self.enter(|| {
                 let (id, snapshots) = bbp
@@ -1009,7 +1009,7 @@ impl MacroEvaluator for HostEvaluator {
         limits: ConversionLimits,
     ) -> Result<Vec<ValueId>, EvalError> {
         let form = self.check(form)?;
-        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        #[cfg(light_bbp)]
         if let Some(bbp) = self.0.application.direct_host() {
             let indices = self.enter(|| {
                 let (ids, snapshots) = bbp
@@ -1113,7 +1113,7 @@ impl MacroEvaluator for HostEvaluator {
         limits: ConversionLimits,
     ) -> Result<Form, EvalError> {
         let id = self.check(id)?;
-        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        #[cfg(light_bbp)]
         if let Some(bbp) = self.0.application.direct_host() {
             let data = self.enter(|| {
                 bbp.call_direct(
@@ -1194,7 +1194,7 @@ impl MacroEvaluator for HostEvaluator {
             return;
         }
         let _ = self.enter(|| {
-            #[cfg(all(light_bbp_linked, light_rust_bbp))]
+            #[cfg(light_bbp)]
             if let Some(bbp) = self.0.application.direct_host() {
                 bbp.call_direct(
                     self.0.generation,
@@ -1253,7 +1253,7 @@ impl MacroEvaluator for HostEvaluator {
     }
     fn release(&self, id: ValueId) -> Result<(), EvalError> {
         let id = self.check(id)?;
-        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        #[cfg(light_bbp)]
         if let Some(bbp) = self.0.application.direct_host()
             && !bbp.is_setup_stage()
         {
@@ -1327,7 +1327,7 @@ impl CompilerEvaluator for HostEvaluator {
     }
     fn export_data(&self, id: ValueId, limits: ConversionLimits) -> Result<Datum, EvalError> {
         let id = self.check(id)?;
-        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        #[cfg(light_bbp)]
         if let Some(bbp) = self.0.application.direct_host() {
             return self.enter_recoverable(|| {
                 bbp.call_direct(
