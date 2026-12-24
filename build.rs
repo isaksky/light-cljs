@@ -396,7 +396,8 @@ fn compile_bbp_object(
     assert!(
         abi.contains("typedef struct { uint8_t *data; int64_t len; } sl_u8;")
             && abi.contains("void bbp_open(sl_u8 ")
-            && abi.contains("void bbp_spawn_inprocess(gs_u64 ")
+            && abi.contains("gs_i64 bbp_spawn_inprocess(gs_u64 ")
+            && abi.contains("void bbp_reap_inprocess(gs_i64 ")
             && abi.contains("void goose_init(int argc, char **argv);")
             && abi.contains("void goose_exit(void);"),
         "unsupported Goose host ABI"

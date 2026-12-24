@@ -382,7 +382,19 @@
                         "unbalanced")
           [bad-mem] (report/analyze-doc
                      (make-doc [(assoc-in (make-meas {}) [:memory-runs :v8] "not-a-map")])
-                     "bad-mem")]
+                     "bad-mem")
+          [inproc-bbp] (report/analyze-doc
+                        (make-doc [(make-meas {:bbp (bbp-run {:compiler-bytes 50000000
+                                                              :child-bytes 0
+                                                              :peak-children 0
+                                                              :peak-sum 50000000})})])
+                        "inproc-bbp")
+          [half-zero] (report/analyze-doc
+                       (make-doc [(make-meas {:bbp (bbp-run {:compiler-bytes 50000000
+                                                             :child-bytes 0
+                                                             :peak-children 1
+                                                             :peak-sum 50000000})})])
+                       "half-zero")]
       (is (some #{:peak-sum-mismatch} (:conflicts dbl-peak)))
       (is (some #{:v8-child-counters} (:conflicts v8-child)))
       (is (some #{:sampled-tree-conflict} (:conflicts bad-tree)))
@@ -390,7 +402,9 @@
       (is (every? #(some #{:duplicate-jobs} (:conflicts %)) dup-jobs))
       (is (some #{:unbalanced-order} (:caveats unbalanced)))
       (is (= :conflict (:status bad-mem)))
-      (is (some #{:invalid-memory-runs} (:conflicts bad-mem))))))
+      (is (some #{:invalid-memory-runs} (:conflicts bad-mem)))
+      (is (= :ok (:status (:peak-sum inproc-bbp))))
+      (is (some #{:invalid-bbp-child-memory} (:conflicts half-zero))))))
 
 (deftest zero-work-and-legitimate-zero-calls
   (testing "Zero namespaces and zero macro calls on ABNF cannot establish a win"

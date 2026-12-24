@@ -278,7 +278,10 @@
         (and (= engine :bbp) (or (nil? child-bytes) (nil? peak-children)))
         {:status :missing :reason :missing-bbp-child-memory}
 
-        (and (= engine :bbp) (not (and (pos-int? child-bytes) (pos-int? peak-children))))
+        (and (= engine :bbp)
+             (not (or (and (nat-int? child-bytes) (zero? child-bytes)
+                           (nat-int? peak-children) (zero? peak-children))
+                      (and (pos-int? child-bytes) (pos-int? peak-children)))))
         {:status :conflict :reason :invalid-bbp-child-memory}
 
         :else

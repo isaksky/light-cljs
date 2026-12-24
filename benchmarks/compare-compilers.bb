@@ -83,7 +83,10 @@
   (when (and (= engine :v8) (or child-bytes peak-children))
     (throw (ex-info "Expected a V8 compiler, got BBP child counters" {:stats m})))
   (when-not (and (pos? (or compiler-bytes 0))
-                 (or (= engine :v8) (and (pos? (or child-bytes 0)) (pos? (or peak-children 0)))))
+                 (or (= engine :v8)
+                     (and (some? child-bytes) (some? peak-children)
+                          (or (and (zero? child-bytes) (zero? peak-children))
+                              (and (pos? child-bytes) (pos? peak-children))))))
     (throw (ex-info "Missing process RSS in --stats" {:engine engine :stats m})))
   ;; Conservative upper bound. The largest child might never have
   ;; overlapped any other child or the compiler at their respective peaks.

@@ -64,6 +64,8 @@ struct Expansion {
 pub(super) struct Bindings {
     // Installed only by new_for_build, never by a public ScriptHost.
     native: std::cell::OnceCell<Weak<Bbp>>,
+    // Installed by every native BBP HostEvaluator constructor.
+    transport: std::cell::OnceCell<Weak<Bbp>>,
     callbacks: RefCell<Vec<Callback>>,
     expansion: RefCell<Option<Expansion>>,
     functions: RefCell<Vec<(String, HostArity, HostCallback)>>,
@@ -73,6 +75,7 @@ pub(super) struct Bindings {
     pub(super) builtin_registry: Cell<bool>,
     pub(super) namespace_probe: RefCell<Option<(usize, crate::compiler_evaluator::NamespaceProbe)>>,
     readers: RefCell<ReaderDictionary>,
+    readers_bin: RefCell<ReaderBinDictionary>,
     project_usage: std::cell::OnceCell<(Vec<usize>, Arc<ProjectHits>)>,
 }
 
@@ -177,7 +180,130 @@ struct ReaderDictionary {
     bytes: usize,
 }
 
+#[derive(Default)]
+struct ReaderBinDictionary {
+    slots: HashMap<Box<[u8]>, usize>,
+    last: HashMap<String, (Weak<crate::reader_registration::ReaderRow>, usize)>,
+    bytes: usize,
+}
+
+impl ReaderBinDictionary {
+    fn reference(
+        &mut self,
+        row: &[u8],
+        added: &mut Vec<u8>,
+        added_count: &mut u32,
+    ) -> Option<usize> {
+        if let Some(&id) = self.slots.get(row) {
+            return Some(id);
+        }
+        let id = self.slots.len();
+        if id >= 2048 || self.bytes + row.len() > 1024 * 1024 {
+            return None;
+        }
+        added.extend_from_slice(row);
+        *added_count += 1;
+        self.bytes += row.len();
+        self.slots.insert(row.into(), id);
+        Some(id)
+    }
+}
+
+fn reader_rows_bin(
+    registration: &crate::reader_registration::Registration<'_>,
+    mut dictionary: Option<&mut ReaderBinDictionary>,
+) -> Vec<u8> {
+    let tables = registration.tables;
+    let first_slot = dictionary.as_ref().map(|dict| dict.slots.len());
+    let mut added = Vec::new();
+    let mut added_count = 0u32;
+    let mut args = Vec::with_capacity(64 + registration.plan.len() * 16);
+    bbw1::write_array_head(&mut args, if first_slot.is_some() { 3 } else { 1 });
+    bbw1::write_array_head(&mut args, registration.plan.len());
+    for planned in registration.plan {
+        if let Some(dict) = dictionary.as_ref()
+            && let Some((previous, id)) = dict.last.get(planned.namespace)
+            && previous.ptr_eq(&Rc::downgrade(&planned.row))
+        {
+            bbw1::write_usize(&mut args, *id);
+            continue;
+        }
+        let start = args.len();
+        let context = planned
+            .full
+            .then(|| tables.reader_contexts.get(planned.namespace))
+            .flatten();
+        let row_len = if context.is_some() {
+            5
+        } else if planned.full {
+            3
+        } else {
+            2
+        };
+        bbw1::write_array_head(&mut args, row_len);
+        bbw1::write_str(&mut args, planned.namespace);
+        let macro_len = context.map_or(0, |ctx| ctx.macros.len());
+        bbw1::write_array_head(&mut args, planned.row.ids.len() + macro_len);
+        for id in &planned.row.ids {
+            bbw1::write_str(&mut args, tables.globals[id.0].name.as_str());
+        }
+        if let Some(ctx) = context {
+            for name in &ctx.macros {
+                bbw1::write_str(&mut args, name);
+            }
+            bbw1::write_array_head(&mut args, ctx.aliases.len());
+            for (a, b) in &ctx.aliases {
+                bbw1::write_array_head(&mut args, 2);
+                bbw1::write_str(&mut args, a);
+                bbw1::write_str(&mut args, b);
+            }
+            bbw1::write_array_head(&mut args, ctx.refers.len());
+            for (a, b, c) in &ctx.refers {
+                bbw1::write_array_head(&mut args, 3);
+                bbw1::write_str(&mut args, a);
+                bbw1::write_str(&mut args, b);
+                bbw1::write_str(&mut args, c);
+            }
+            bbw1::write_array_head(&mut args, ctx.excludes.len());
+            for ex in &ctx.excludes {
+                bbw1::write_str(&mut args, ex);
+            }
+        } else if planned.full {
+            bbw1::write_array_head(&mut args, 0);
+        }
+        if let Some(dict) = dictionary.as_deref_mut()
+            && let Some(id) = dict.reference(&args[start..], &mut added, &mut added_count)
+        {
+            if planned.retained() {
+                dict.last.insert(
+                    planned.namespace.to_owned(),
+                    (Rc::downgrade(&planned.row), id),
+                );
+            }
+            args.truncate(start);
+            bbw1::write_usize(&mut args, id);
+        }
+    }
+    if let Some(start) = first_slot {
+        bbw1::write_usize(&mut args, start);
+        bbw1::write_array_head(&mut args, added_count as usize);
+        args.extend_from_slice(&added);
+    }
+    args
+}
+
 impl Bindings {
+    fn set_transport(&self, host: &Rc<Bbp>) {
+        let _ = self.transport.set(Rc::downgrade(host));
+    }
+
+    pub(super) fn bin_host(&self) -> Option<Rc<Bbp>> {
+        self.transport
+            .get()
+            .and_then(Weak::upgrade)
+            .filter(|host| host.bin_wire)
+    }
+
     fn probe_index(&self) -> Option<usize> {
         self.namespace_probe.borrow().as_ref().map(|p| p.0)
     }
@@ -206,6 +332,17 @@ impl Bindings {
             return reader_rows(registration, None);
         }
         reader_rows(registration, Some(&mut self.readers.borrow_mut()))
+    }
+
+    pub(super) fn reader_arguments_bin(
+        &self,
+        registration: &crate::reader_registration::Registration<'_>,
+        interactive: bool,
+    ) -> Vec<u8> {
+        if interactive || registration.plan.len() < 8 {
+            return reader_rows_bin(registration, None);
+        }
+        reader_rows_bin(registration, Some(&mut self.readers_bin.borrow_mut()))
     }
 }
 impl ReaderDictionary {
@@ -286,8 +423,9 @@ impl Transfer {
 /// among installs, their indices and kinds, and the compiler preludes.
 /// The receiving evaluator keeps its own callbacks and generation.
 pub(crate) struct ProjectImage {
-    setup: Vec<(String, String)>,
+    setup: Vec<(String, Vec<u8>)>,
     embedded: bool,
+    bin_wire: bool,
     limits: (usize, usize),
     probe: Option<usize>,
     extensions: crate::evaluator::EnvironmentExtensions,
@@ -302,6 +440,7 @@ impl ProjectImage {
 struct Reply {
     tag: String,
     text: String,
+    bin: Vec<u8>,
     bytes: i64,
     image: Option<Box<Transfer>>,
 }
@@ -344,6 +483,7 @@ fn read_reply(reader: &mut impl BufRead, transfer: &Mutex<Option<Transfer>>) -> 
             return Some(Reply {
                 tag,
                 text: text.ok()?,
+                bin: Vec::new(),
                 bytes,
                 image: None,
             });
@@ -368,6 +508,7 @@ fn read_reply(reader: &mut impl BufRead, transfer: &Mutex<Option<Transfer>>) -> 
         return Some(Reply {
             tag,
             text: String::new(),
+            bin: Vec::new(),
             bytes,
             image: Some(Box::new(image)),
         });
@@ -377,9 +518,90 @@ fn read_reply(reader: &mut impl BufRead, transfer: &Mutex<Option<Transfer>>) -> 
     Some(Reply {
         tag,
         text: String::from_utf8(raw).ok()?,
+        bin: Vec::new(),
         bytes,
         image: None,
     })
+}
+
+fn tag_name_from_code(code: i32) -> Option<&'static str> {
+    match code {
+        1 => Some("OK"),
+        2 => Some("EXPORT"),
+        3 => Some("ERROR"),
+        4 => Some("HOST"),
+        5 => Some("GROW"),
+        6 => Some("MEMORY"),
+        7 => Some("FAULT"),
+        8 => Some("FORK"),
+        9 => Some("REFUSE"),
+        11 => Some("DROP"),
+        _ => None,
+    }
+}
+
+fn read_reply_bin(reader: &mut impl Read, transfer: &Mutex<Option<Transfer>>) -> Option<Reply> {
+    let mut hdr = [0u8; 16];
+    let mut filled = 0usize;
+    while filled < hdr.len() {
+        match reader.read(&mut hdr[filled..]) {
+            Ok(0) => return None,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let tag = tag_name_from_code(i32::from(hdr[0]))?.to_owned();
+    let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+    let bytes = i64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    if len > MAX_FRAME {
+        return None;
+    }
+    if tag == "FORK" {
+        let mut image = transfer.lock().ok()?.take()?;
+        image.receive(reader, len)?;
+        return Some(Reply {
+            tag,
+            text: String::new(),
+            bin: Vec::new(),
+            bytes,
+            image: Some(Box::new(image)),
+        });
+    }
+    let mut raw = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut raw).ok()?;
+    }
+    if matches!(tag.as_str(), "ERROR" | "MEMORY" | "FAULT" | "REFUSE") {
+        let text = String::from_utf8(raw).ok()?;
+        return Some(Reply {
+            tag,
+            text,
+            bin: Vec::new(),
+            bytes,
+            image: None,
+        });
+    }
+    Some(Reply {
+        tag,
+        text: String::new(),
+        bin: raw,
+        bytes,
+        image: None,
+    })
+}
+
+fn use_binary_wire() -> bool {
+    match std::env::var("BBP_TRANSPORT").as_deref() {
+        Ok("inprocess-json" | "subprocess-json") => return false,
+        Ok("inprocess-bin" | "subprocess-bin") => return true,
+        _ => {}
+    }
+    match std::env::var("BBP_BINARY_WIRE").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => true,
+    }
 }
 // Each full compiler realm starts with its reserved share. The worker
 // requests more only after a collection, and releases that loan with the
@@ -444,7 +666,8 @@ mod inprocess {
 
     unsafe extern "C" {
         fn goose_init(argc: i32, argv: *mut *mut c_char);
-        fn bbp_spawn_inprocess(channel: u64);
+        fn bbp_spawn_inprocess(channel: u64) -> i64;
+        fn bbp_reap_inprocess(reaper: i64);
         pub(super) fn bbp_chan_create(
             image_ptr: *const u8,
             image_len: i64,
@@ -491,10 +714,15 @@ mod inprocess {
         ) && std::env::var("BBP_SUBPROCESS").as_deref() != Ok("1")
     }
 
-    fn launcher() -> &'static Mutex<mpsc::Sender<u64>> {
-        static LAUNCHER: OnceLock<Mutex<mpsc::Sender<u64>>> = OnceLock::new();
+    enum LauncherCmd {
+        Spawn(u64, mpsc::SyncSender<i64>),
+        Reap(i64),
+    }
+
+    fn launcher() -> &'static Mutex<mpsc::Sender<LauncherCmd>> {
+        static LAUNCHER: OnceLock<Mutex<mpsc::Sender<LauncherCmd>>> = OnceLock::new();
         LAUNCHER.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<u64>();
+            let (tx, rx) = mpsc::channel::<LauncherCmd>();
             std::thread::Builder::new()
                 .name("bbp-goose-launcher".into())
                 .stack_size(8 << 20)
@@ -506,11 +734,21 @@ mod inprocess {
                     unsafe {
                         goose_init(1, argv.as_mut_ptr());
                     }
-                    while let Ok(chan) = rx.recv() {
-                        // SAFETY: Always invoked on goose_init's thread; spawns a
-                        // contained worker thread and its 1-region reaper.
-                        unsafe {
-                            bbp_spawn_inprocess(chan);
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            LauncherCmd::Spawn(chan, reply) => {
+                                // SAFETY: Always invoked on goose_init's thread; spawns a
+                                // contained worker thread and its 1-region reaper.
+                                let reaper = unsafe { bbp_spawn_inprocess(chan) };
+                                let _ = reply.send(reaper);
+                            }
+                            LauncherCmd::Reap(reaper) => {
+                                // SAFETY: Joins the finished 1-region reaper thread so
+                                // neither its pthread nor Goose region leaks across sessions.
+                                unsafe {
+                                    bbp_reap_inprocess(reaper);
+                                }
+                            }
                         }
                     }
                 })
@@ -519,12 +757,20 @@ mod inprocess {
         })
     }
 
-    pub(super) fn spawn(chan: u64) -> Result<(), String> {
+    pub(super) fn spawn(chan: u64) -> Result<i64, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
         launcher()
             .lock()
             .map_err(|_| "BBP launcher poisoned".to_owned())?
-            .send(chan)
-            .map_err(|_| "BBP launcher closed".to_owned())
+            .send(LauncherCmd::Spawn(chan, tx))
+            .map_err(|_| "BBP launcher closed".to_owned())?;
+        rx.recv().map_err(|_| "BBP launcher exited".to_owned())
+    }
+
+    pub(super) fn reap(reaper: i64) {
+        if let Ok(tx) = launcher().lock() {
+            let _ = tx.send(LauncherCmd::Reap(reaper));
+        }
     }
 
     pub(super) fn tag_name(code: i32) -> &'static str {
@@ -545,7 +791,7 @@ mod inprocess {
 
 enum Transport {
     #[cfg(light_bbp_linked)]
-    InProcess { channel: u64 },
+    InProcess { channel: u64, reaper: i64 },
     Subprocess {
         process: RefCell<Child>,
         _live: crate::compile_stats::LiveChild,
@@ -558,12 +804,12 @@ enum Transport {
     },
 }
 
-struct Bbp {
+pub(super) struct Bbp {
     stage: Cell<Stage>,
     limits: (usize, usize),
     worker: bool,
     registry: Cell<bool>,
-    setup: RefCell<Vec<(String, String)>>,
+    setup: RefCell<Vec<(String, Vec<u8>)>>,
     // Normal nested calls share this borrow. A snapshot needs exclusivity.
     calls: RefCell<()>,
     transfer: Arc<Mutex<Option<Transfer>>>,
@@ -571,6 +817,7 @@ struct Bbp {
     // Nested calls still return through the suspended JS request loop.
     export_pending: Cell<bool>,
     embedded: bool,
+    bin_wire: bool,
     report_jit: bool,
     writer_capacity: usize,
     transport: Transport,
@@ -582,12 +829,13 @@ impl Drop for Bbp {
         let graceful = self.report_jit && !self.export_pending.get() && !std::thread::panicking();
         match &mut self.transport {
             #[cfg(light_bbp_linked)]
-            Transport::InProcess { channel } => {
+            Transport::InProcess { channel, reaper } => {
                 let cancel_now = i32::from(!(graceful && self.control.can_wait_for_exit()));
                 unsafe {
                     inprocess::bbp_chan_close(*channel, 250, cancel_now);
                     inprocess::bbp_chan_release(*channel);
                 }
+                inprocess::reap(*reaper);
             }
             Transport::Subprocess {
                 process,
@@ -709,6 +957,65 @@ fn prepare_call<'a>(parts: &'a [&'a [u8]], capacity: usize) -> Outgoing<'a> {
     }
 }
 
+struct CallEnvelopeBin {
+    head: [u8; 48],
+    tail: [u8; 9],
+    head_vec: Vec<u8>,
+}
+
+impl Default for CallEnvelopeBin {
+    fn default() -> Self {
+        Self {
+            head: [0; 48],
+            tail: [0; 9],
+            head_vec: Vec::new(),
+        }
+    }
+}
+
+fn call_frame_bin<'a>(
+    envelope: &'a mut CallEnvelopeBin,
+    name: &str,
+    arguments: &'a [u8],
+    trace: Option<u32>,
+) -> [&'a [u8]; 3] {
+    let arity = if trace.is_some() { 4u32 } else { 3u32 };
+    // [TAG_ARRAY, arity:u32, TAG_LATIN1, 4:u32, "call", TAG_LATIN1, name.len:u32, name]
+    let head = if name.is_ascii() && 19 + name.len() <= envelope.head.len() {
+        let len = 19 + name.len();
+        let h = &mut envelope.head[..len];
+        h[0] = bbw1::TAG_ARRAY;
+        h[1..5].copy_from_slice(&arity.to_le_bytes());
+        h[5] = bbw1::TAG_LATIN1;
+        h[6..10].copy_from_slice(&4u32.to_le_bytes());
+        h[10..14].copy_from_slice(b"call");
+        h[14] = bbw1::TAG_LATIN1;
+        h[15..19].copy_from_slice(&(name.len() as u32).to_le_bytes());
+        h[19..].copy_from_slice(name.as_bytes());
+        &h[..]
+    } else {
+        envelope.head_vec.clear();
+        bbw1::write_array_head(&mut envelope.head_vec, arity as usize);
+        bbw1::write_str(&mut envelope.head_vec, "call");
+        bbw1::write_str(&mut envelope.head_vec, name);
+        envelope.head_vec.as_slice()
+    };
+    let tail = match trace {
+        None => &[][..],
+        Some(id) if id <= i32::MAX as u32 => {
+            envelope.tail[0] = bbw1::TAG_I32;
+            envelope.tail[1..5].copy_from_slice(&(id as i32).to_le_bytes());
+            &envelope.tail[..5]
+        }
+        Some(id) => {
+            envelope.tail[0] = bbw1::TAG_F64;
+            envelope.tail[1..9].copy_from_slice(&f64::from(id).to_le_bytes());
+            &envelope.tail[..9]
+        }
+    };
+    [head, arguments, tail]
+}
+
 fn write_frame(writer: &mut BufWriter<impl Write>, frame: Outgoing<'_>) -> Result<(), String> {
     let parts = match &frame {
         Outgoing::Parts(parts) => *parts,
@@ -727,11 +1034,30 @@ fn write_frame(writer: &mut BufWriter<impl Write>, frame: Outgoing<'_>) -> Resul
         .map_err(|e| format!("BBP session write: {e}"))
 }
 
+fn write_frame_bin(writer: &mut BufWriter<impl Write>, frame: Outgoing<'_>) -> Result<(), String> {
+    let parts = match &frame {
+        Outgoing::Parts(parts) => *parts,
+        Outgoing::Owned(bytes) => &[bytes.as_slice()][..],
+    };
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    if len > MAX_FRAME {
+        return Err("BBP session frame limit exceeded".into());
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    writer
+        .write_all(&(len as u32).to_le_bytes())
+        .and_then(|_| parts.iter().try_for_each(|part| writer.write_all(part)))
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("BBP session write: {e}"))
+}
+
 impl Bbp {
     fn cancel_transport(&self) {
         match &self.transport {
             #[cfg(light_bbp_linked)]
-            Transport::InProcess { channel } => unsafe {
+            Transport::InProcess { channel, .. } => unsafe {
                 inprocess::bbp_chan_cancel(*channel);
             },
             Transport::Subprocess { process, .. } => {
@@ -743,7 +1069,7 @@ impl Bbp {
     fn send_frame(&self, frame: Outgoing<'_>) -> Result<(), String> {
         match &self.transport {
             #[cfg(light_bbp_linked)]
-            Transport::InProcess { channel } => {
+            Transport::InProcess { channel, .. } => {
                 let parts = match &frame {
                     Outgoing::Parts(parts) => *parts,
                     Outgoing::Owned(bytes) => &[bytes.as_slice()][..],
@@ -775,13 +1101,17 @@ impl Bbp {
                 }
                 Ok(())
             }
-            Transport::Subprocess { writer, .. } => write_frame(
-                &mut writer
+            Transport::Subprocess { writer, .. } => {
+                let mut writer = writer
                     .as_ref()
                     .expect("writer taken only in Drop")
-                    .borrow_mut(),
-                frame,
-            ),
+                    .borrow_mut();
+                if self.bin_wire {
+                    write_frame_bin(&mut writer, frame)
+                } else {
+                    write_frame(&mut writer, frame)
+                }
+            }
         }
     }
 
@@ -797,6 +1127,7 @@ impl Bbp {
         crate::goose_evaluator::APPLICATION_STARTS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let report_jit = matches!(std::env::var("BBP_JIT").as_deref(), Ok("stats" | "verify"));
+        let bin_wire = use_binary_wire();
         #[cfg(light_bbp_linked)]
         if inprocess::enabled() {
             let mem = options.memory_limit.min(i64::MAX as usize) as i64;
@@ -811,20 +1142,23 @@ impl Bbp {
                     mem,
                     stack,
                     share_grant,
-                    0,
+                    i64::from(bin_wire),
                 )
             };
             if channel == 0 {
                 return Err(EvalError("start BBP session: out of memory".into()));
             }
-            if let Err(e) = inprocess::spawn(channel) {
-                unsafe {
-                    // Release both Rust and unspawned reaper references.
-                    inprocess::bbp_chan_release(channel);
-                    inprocess::bbp_chan_release(channel);
+            let reaper = match inprocess::spawn(channel) {
+                Ok(reaper) => reaper,
+                Err(e) => {
+                    unsafe {
+                        // Release both Rust and unspawned reaper references.
+                        inprocess::bbp_chan_release(channel);
+                        inprocess::bbp_chan_release(channel);
+                    }
+                    return Err(EvalError(format!("start BBP session: {e}")));
                 }
-                return Err(EvalError(format!("start BBP session: {e}")));
-            }
+            };
             return Ok(Self {
                 stage: Cell::new(Stage::Disabled),
                 limits: (options.memory_limit, options.stack_limit),
@@ -835,9 +1169,10 @@ impl Bbp {
                 transfer: Arc::new(Mutex::new(None)),
                 export_pending: Cell::new(false),
                 embedded: true,
+                bin_wire,
                 report_jit,
                 writer_capacity: usize::MAX,
-                transport: Transport::InProcess { channel },
+                transport: Transport::InProcess { channel, reaper },
                 control,
                 share,
             });
@@ -873,6 +1208,11 @@ impl Bbp {
         let (mut process, embedded) = crate::goose_evaluator::runner_command(&directory)
             .and_then(|(mut command, embedded)| {
                 command.env("BBP_SNAPSHOT_WIRE", "1");
+                if bin_wire {
+                    command.env("BBP_BINARY_WIRE", "1");
+                } else {
+                    command.env_remove("BBP_BINARY_WIRE");
+                }
                 command.env_remove("BBP_SESSION_SHARE");
                 if let Some(share) = &share {
                     command.env("BBP_SESSION_SHARE", share.grant().to_string());
@@ -908,6 +1248,7 @@ impl Bbp {
             transfer: transfer.clone(),
             export_pending: Cell::new(false),
             embedded,
+            bin_wire,
             report_jit,
             writer_capacity: writer.capacity(),
             transport: Transport::Subprocess {
@@ -924,7 +1265,13 @@ impl Bbp {
         std::thread::Builder::new()
             .name("bbp-session".into())
             .spawn(move || {
-                while let Some(reply) = read_reply(&mut reader, &transfer) {
+                loop {
+                    let reply = if bin_wire {
+                        read_reply_bin(&mut reader, &transfer)
+                    } else {
+                        read_reply(&mut reader, &transfer)
+                    };
+                    let Some(reply) = reply else { break };
                     if tx.send(reply).is_err() {
                         break;
                     }
@@ -935,7 +1282,7 @@ impl Bbp {
     }
     fn receive(&self, evaluator: &HostEvaluator, project: bool) -> Result<Reply, String> {
         #[cfg(light_bbp_linked)]
-        if let Transport::InProcess { channel } = self.transport {
+        if let Transport::InProcess { channel, .. } = self.transport {
             loop {
                 if project {
                     self.control.poll().map_err(|e| e.0)?;
@@ -1007,8 +1354,27 @@ impl Bbp {
                             Reply {
                                 tag: "FORK".to_owned(),
                                 text: String::new(),
+                                bin: Vec::new(),
                                 bytes: used,
                                 image: image.map(Box::new),
+                            }
+                        } else if self.bin_wire
+                            && matches!(
+                                tag_code,
+                                inprocess::TAG_OK
+                                    | inprocess::TAG_EXPORT
+                                    | inprocess::TAG_HOST
+                                    | inprocess::TAG_GROW
+                            )
+                        {
+                            let bin = raw.to_vec();
+                            unsafe { inprocess::bbp_chan_consume_rep(channel) };
+                            Reply {
+                                tag: inprocess::tag_name(tag_code).to_owned(),
+                                text: String::new(),
+                                bin,
+                                bytes: used,
+                                image: None,
                             }
                         } else {
                             let text = std::str::from_utf8(raw).map(str::to_owned);
@@ -1017,6 +1383,7 @@ impl Bbp {
                             Reply {
                                 tag: inprocess::tag_name(tag_code).to_owned(),
                                 text,
+                                bin: Vec::new(),
                                 bytes: used,
                                 image: None,
                             }
@@ -1082,7 +1449,11 @@ impl Bbp {
             let reply = {
                 let mut reader = replies.borrow_mut();
                 reader.get_mut().project = project;
-                let res = read_reply(&mut *reader, &self.transfer);
+                let res = if self.bin_wire {
+                    read_reply_bin(&mut *reader, &self.transfer)
+                } else {
+                    read_reply(&mut *reader, &self.transfer)
+                };
                 reader.get_mut().project = false;
                 res.ok_or_else(|| {
                     let _ = process.borrow_mut().kill();
@@ -1126,20 +1497,38 @@ impl Bbp {
             // GC reports only opaque tokens that no live descriptor or
             // primitive/weak provenance table still holds. No reply is due.
             let mut bridge = evaluator.0.bridge.borrow_mut();
-            let mut ids = reply.text.split_ascii_whitespace().map(str::parse::<u32>);
-            while let Some(first) = ids.next() {
-                let Ok(first) = first else {
-                    return Err("invalid BBP token range".into());
-                };
-                let Some(Ok(last)) = ids.next() else {
-                    return Err("invalid BBP token range".into());
-                };
-                if first == 0 || first > last || last > bridge.next_token {
+            if self.bin_wire {
+                if !reply.bin.len().is_multiple_of(8) {
                     return Err("invalid BBP token range".into());
                 }
-                for id in first..=last {
-                    if bridge.borrowed.remove(&id).is_none() {
-                        return Err("missing BBP token".into());
+                for chunk in reply.bin.chunks_exact(8) {
+                    let first = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+                    let last = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                    if first == 0 || first > last || last > bridge.next_token {
+                        return Err("invalid BBP token range".into());
+                    }
+                    for id in first..=last {
+                        if bridge.borrowed.remove(&id).is_none() {
+                            return Err("missing BBP token".into());
+                        }
+                    }
+                }
+            } else {
+                let mut ids = reply.text.split_ascii_whitespace().map(str::parse::<u32>);
+                while let Some(first) = ids.next() {
+                    let Ok(first) = first else {
+                        return Err("invalid BBP token range".into());
+                    };
+                    let Some(Ok(last)) = ids.next() else {
+                        return Err("invalid BBP token range".into());
+                    };
+                    if first == 0 || first > last || last > bridge.next_token {
+                        return Err("invalid BBP token range".into());
+                    }
+                    for id in first..=last {
+                        if bridge.borrowed.remove(&id).is_none() {
+                            return Err("missing BBP token".into());
+                        }
                     }
                 }
             }
@@ -1159,7 +1548,7 @@ impl Bbp {
     fn write_project(&self, prefix: &[u8], payload: &[u8]) -> std::io::Result<()> {
         match &self.transport {
             #[cfg(light_bbp_linked)]
-            Transport::InProcess { channel } => {
+            Transport::InProcess { channel, .. } => {
                 if prefix.len() + payload.len() > MAX_FRAME {
                     return Err(std::io::Error::other("BBP project frame limit exceeded"));
                 }
@@ -1186,8 +1575,14 @@ impl Bbp {
                     .as_ref()
                     .expect("writer taken only in Drop")
                     .borrow_mut();
+                let bin_wire = self.bin_wire;
                 let mut write_frame = || {
-                    writeln!(writer, "{}", prefix.len() + payload.len())?;
+                    let total = prefix.len() + payload.len();
+                    if bin_wire {
+                        writer.write_all(&(total as u32).to_le_bytes())?;
+                    } else {
+                        writeln!(writer, "{total}")?;
+                    }
                     writer.write_all(prefix)?;
                     writer.write_all(payload)?;
                     writer.flush()
@@ -1238,6 +1633,11 @@ impl Bbp {
                 .share
                 .as_ref()
                 .ok_or_else(|| error("BBP project without a memory share"))?;
+            let ok_null = if self.bin_wire {
+                reply.bin == [bbw1::TAG_NULL]
+            } else {
+                reply.text == "null"
+            };
             match reply.tag.as_str() {
                 "FAULT" => return Err(EvalError(reply.text)),
                 "MEMORY" => {
@@ -1246,7 +1646,7 @@ impl Bbp {
                 }
                 "REFUSE" if prefix != RESTORE => {}
                 "FORK" if prefix != RESTORE => {}
-                "OK" if prefix == RESTORE && reply.text == "null" => {}
+                "OK" if prefix == RESTORE && ok_null => {}
                 _ => return Err(error("unexpected BBP project response")),
             }
             if reply.bytes <= 0 || reply.bytes as u64 > share.grant() as u64 {
@@ -1326,12 +1726,168 @@ impl Bbp {
             {
                 return Err(string(request.at(1)).unwrap_or_else(|e| e.0));
             }
-            let response = match evaluator.callback(&request) {
-                Ok(data) => format!("[\"ok\",{data}]"),
+            let response = match evaluator.callback_value(&request) {
+                Ok(data) => format!("[\"ok\",{}]", data.to_json()),
                 Err(e) => format!("[\"error\",{}]", quoted(&e.0)),
             };
             frame = Outgoing::Owned(response.into_bytes());
         }
+    }
+
+    fn exchange_bin(&self, generation: u64, mut frame: Outgoing<'_>) -> Result<Vec<u8>, String> {
+        // Exact BBW1 prefix for `["return", <result>]`:
+        // TAG_ARRAY(8), len=2u32le, TAG_LATIN1(5), len=6u32le, b"return"
+        const RETURN_PREFIX: &[u8] = &[
+            bbw1::TAG_ARRAY,
+            2,
+            0,
+            0,
+            0,
+            bbw1::TAG_LATIN1,
+            6,
+            0,
+            0,
+            0,
+            b'r',
+            b'e',
+            b't',
+            b'u',
+            b'r',
+            b'n',
+        ];
+        let _call = self.calls.borrow();
+        if matches!(self.stage.get(), Stage::Fresh | Stage::Prefix) {
+            self.stage.set(Stage::Active);
+        }
+        let evaluator = session(generation).map_err(|e| e.0)?;
+        loop {
+            self.control.poll().map_err(|e| e.0)?;
+            self.send_frame(frame)?;
+            let reply = self.receive(&evaluator, false)?;
+            match reply.tag.as_str() {
+                "EXPORT" => {
+                    self.export_pending.set(true);
+                    return Ok(reply.bin);
+                }
+                "OK" => return Ok(reply.bin),
+                "ERROR" => return Err(reply.text),
+                "GROW" => {
+                    let share = self.share.as_ref().ok_or("unexpected BBP heap request")?;
+                    let used = usize::try_from(reply.bytes).map_err(|_| "invalid BBP heap size")?;
+                    let granted = share.grow(used);
+                    evaluator.0.application.headroom.set(share.extra.get());
+                    frame = Outgoing::Owned(granted.to_string().into_bytes());
+                    continue;
+                }
+                "MEMORY" => {
+                    self.control.memory_exhausted();
+                    return Err(self.control.check().expect_err("terminal memory error").0);
+                }
+                "FAULT" => {
+                    evaluator.0.remember_error(&EvalError(reply.text.clone()));
+                    self.control.invalidate();
+                    return Err(reply.text);
+                }
+                "HOST" => self.stage.set(Stage::Disabled),
+                _ => {
+                    self.control.invalidate();
+                    return Err("invalid BBP response".into());
+                }
+            }
+            if let Some(rest) = reply.bin.strip_prefix(RETURN_PREFIX) {
+                return Ok(rest.to_vec());
+            }
+            let request = bbw1::parse(&reply.bin).map_err(|e| e.0)?;
+            if request
+                .at(0)
+                .text()
+                .is_ok_and(|v| v.iter().copied().eq("throw".encode_utf16()))
+            {
+                return Err(string(request.at(1)).unwrap_or_else(|e| e.0));
+            }
+            let mut response = Vec::with_capacity(32);
+            bbw1::write_array_head(&mut response, 2);
+            match evaluator.callback_value(&request) {
+                Ok(data) => {
+                    bbw1::write_str(&mut response, "ok");
+                    data.write_bin(&mut response);
+                }
+                Err(e) => {
+                    bbw1::write_str(&mut response, "error");
+                    bbw1::write_str(&mut response, &e.0);
+                }
+            }
+            frame = Outgoing::Owned(response);
+        }
+    }
+
+    pub(super) fn call_bin(
+        &self,
+        session: u64,
+        name: &str,
+        arguments: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let mut envelope = CallEnvelopeBin::default();
+        let frame = if self.export_pending.replace(false) {
+            if name != "exportForm" {
+                self.control.invalidate();
+                return Err("BBP export continuation out of order".into());
+            }
+            [&[][..]; 3]
+        } else {
+            call_frame_bin(
+                &mut envelope,
+                name,
+                arguments,
+                crate::compile_trace::frame(),
+            )
+        };
+        let outgoing = prepare_call(&frame, self.writer_capacity);
+        let traced = crate::compile_trace::engine_enter();
+        let first_sync = self.stage.get() == Stage::Fresh
+            && !self.worker
+            && name == "syncCatalog"
+            && arguments.len() <= 96;
+        let result = self.exchange_bin(session, outgoing);
+        if first_sync
+            && result.is_ok()
+            && self.stage.get() == Stage::Active
+            && self.idle()
+            && let Ok(args) = bbw1::parse(arguments)
+            && let Ok([tag_val, through_val]) = args.at(2).items()
+            && let (Ok(tag), Ok(through)) = (tag_val.text(), through_val.text())
+            && tag.iter().copied().eq("\0shared".encode_utf16())
+            && !through.is_empty()
+            && through
+                .iter()
+                .all(|&c| (u16::from(b'0')..=u16::from(b'9')).contains(&c))
+        {
+            self.stage.set(Stage::Prefix);
+        }
+        match self.stage.get() {
+            Stage::Disabled => {}
+            Stage::Setup
+                if result.is_ok()
+                    && self.idle()
+                    && matches!(name, "install" | "evaluate" | "release" | "installRegistry")
+                    && (name != "installRegistry" || !self.registry.replace(true)) =>
+            {
+                self.setup
+                    .borrow_mut()
+                    .push((name.to_owned(), arguments.to_vec()));
+            }
+            Stage::Setup => self.stage.set(Stage::Disabled),
+            _ if matches!(
+                name,
+                "install" | "installRegistry" | "registerReaderRows" | "installGC"
+            ) =>
+            {
+                self.stage.set(Stage::Disabled);
+            }
+            _ => {}
+        }
+        crate::compile_trace::engine_exit(traced, name);
+        result
     }
 }
 impl ScriptHost for Bbp {
@@ -1345,7 +1901,12 @@ impl ScriptHost for Bbp {
         current.0.bridge.borrow_mut().managed_tokens = true;
         current.0.application.builtin_registry.set(true);
         let image = if self.embedded { &[][..] } else { IMAGE };
-        self.exchange(session, Outgoing::Parts(&[image])).map(drop)
+        if self.bin_wire {
+            self.exchange_bin(session, Outgoing::Parts(&[image]))
+                .map(drop)
+        } else {
+            self.exchange(session, Outgoing::Parts(&[image])).map(drop)
+        }
     }
     fn call(&self, session: u64, name: &str, arguments: &str) -> Result<String, String> {
         // The bridge check runs in the child at the end of this call. A
@@ -1398,7 +1959,7 @@ impl ScriptHost for Bbp {
             {
                 self.setup
                     .borrow_mut()
-                    .push((name.to_owned(), arguments.to_owned()));
+                    .push((name.to_owned(), arguments.as_bytes().to_vec()));
             }
             // Small reader registrations bypass the slot dictionary, but
             // still change the JS reader. GC installs also have no Rust ID.
@@ -1416,6 +1977,14 @@ impl ScriptHost for Bbp {
         result
     }
     fn install(&self, session: u64, name: &str, index: usize, strings: bool) -> Result<(), String> {
+        if self.bin_wire {
+            let mut bin = Vec::with_capacity(24 + name.len());
+            bbw1::write_array_head(&mut bin, 3);
+            bbw1::write_str(&mut bin, name);
+            bbw1::write_usize(&mut bin, index);
+            bbw1::write_bool(&mut bin, strings);
+            return self.call_bin(session, "install", &bin).map(drop);
+        }
         self.call(
             session,
             "install",
@@ -1425,6 +1994,41 @@ impl ScriptHost for Bbp {
     }
     fn close(&self, _: u64) {}
 }
+enum CallbackValue {
+    Null,
+    String(String),
+    Id(u64),
+    Ids(Vec<u64>),
+}
+
+impl CallbackValue {
+    fn to_json(&self) -> String {
+        match self {
+            Self::Null => "null".into(),
+            Self::String(s) => quoted(s),
+            Self::Id(id) => id.to_string(),
+            Self::Ids(ids) => format!(
+                "[{}]",
+                ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+            ),
+        }
+    }
+
+    fn write_bin(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Null => bbw1::write_null(out),
+            Self::String(s) => bbw1::write_str(out, s),
+            Self::Id(id) => bbw1::write_u64(out, *id),
+            Self::Ids(ids) => {
+                bbw1::write_array_head(out, ids.len());
+                for &id in ids {
+                    bbw1::write_u64(out, id);
+                }
+            }
+        }
+    }
+}
+
 impl HostEvaluator {
     pub(super) fn clean_project_boundary(&self) -> bool {
         self.project_host().is_some_and(|host| {
@@ -1454,23 +2058,44 @@ impl HostEvaluator {
         if !keys.contains(&key) {
             return self.evaluate_unit(source);
         }
-        use std::fmt::Write as _;
-        let mut args = String::from("[");
-        write_text(&mut args, source.encode_utf16());
-        write!(args, ",\"{key}\"]").unwrap();
-        let id = self.enter_recoverable(|| {
-            let reply = self.invoke_recoverable("evaluate", &args)?;
-            let id = reply.at(0).id().map_err(HostFailure::Fatal)?;
-            match reply.at(1).id().map_err(HostFailure::Fatal)? {
-                1 => {
-                    hits.macros
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = if self.0.application.bin_host().is_some() {
+            let key_str = key.to_string();
+            let mut bin = Vec::with_capacity(24 + source.len() + key_str.len());
+            bbw1::write_array_head(&mut bin, 2);
+            bbw1::write_str(&mut bin, source);
+            bbw1::write_str(&mut bin, &key_str);
+            self.enter_recoverable(|| {
+                let reply = self.invoke_bin_recoverable("evaluate", &bin)?;
+                let id = reply.at(0).id().map_err(HostFailure::Fatal)?;
+                match reply.at(1).id().map_err(HostFailure::Fatal)? {
+                    1 => {
+                        hits.macros
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    0 => {}
+                    _ => return Err(HostFailure::Fatal(error("bad project macro reply"))),
                 }
-                0 => {}
-                _ => return Err(HostFailure::Fatal(error("bad project macro reply"))),
-            }
-            Ok(id)
-        })?;
+                Ok(id)
+            })?
+        } else {
+            use std::fmt::Write as _;
+            let mut args = String::from("[");
+            write_text(&mut args, source.encode_utf16());
+            write!(args, ",\"{key}\"]").unwrap();
+            self.enter_recoverable(|| {
+                let reply = self.invoke_recoverable("evaluate", &args)?;
+                let id = reply.at(0).id().map_err(HostFailure::Fatal)?;
+                match reply.at(1).id().map_err(HostFailure::Fatal)? {
+                    1 => {
+                        hits.macros
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    0 => {}
+                    _ => return Err(HostFailure::Fatal(error("bad project macro reply"))),
+                }
+                Ok(id)
+            })?
+        };
         Ok(self.value(id))
     }
 
@@ -1499,6 +2124,7 @@ impl HostEvaluator {
             || !bindings.functions.borrow().is_empty()
             || bindings.expansion.borrow().is_some()
             || !bindings.readers.borrow().slots.is_empty()
+            || !bindings.readers_bin.borrow().slots.is_empty()
         {
             return None;
         }
@@ -1531,6 +2157,7 @@ impl HostEvaluator {
         Ok(Some(Arc::new(ProjectImage {
             setup: host.setup.borrow().clone(),
             embedded: host.embedded,
+            bin_wire: host.bin_wire,
             limits: host.limits,
             probe: self.0.application.probe_index(),
             extensions: self.0.environment_extensions.get(),
@@ -1547,6 +2174,7 @@ impl HostEvaluator {
             || host.stage.get() != Stage::Fresh
             || !Arc::ptr_eq(&share.pool, &image.transfer.reservation.pool)
             || host.embedded != image.embedded
+            || host.bin_wire != image.bin_wire
             || host.limits != image.limits
             || *host.setup.borrow() != image.setup
             || self.0.application.probe_index() != image.probe
@@ -1562,7 +2190,7 @@ impl HostEvaluator {
         Ok(())
     }
 
-    fn callback(&self, request: &Json) -> Result<String, EvalError> {
+    fn callback_value(&self, request: &Json) -> Result<CallbackValue, EvalError> {
         let tag = string(request.at(0))?;
         let index = request.at(1).id()? as usize;
         let bindings = &self.0.application;
@@ -1576,7 +2204,7 @@ impl HostEvaluator {
                     .ok_or_else(|| error("unexpected project hit"))?;
                 hits.roots
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok("null".into())
+                Ok(CallbackValue::Null)
             }
             "string" | "unit" => {
                 let value = serve(
@@ -1586,7 +2214,7 @@ impl HostEvaluator {
                     &string(request.at(2))?,
                 )
                 .map_err(EvalError)?;
-                Ok(quoted(&value))
+                Ok(CallbackValue::String(value))
             }
             "callback" => {
                 let callback = bindings
@@ -1605,7 +2233,7 @@ impl HostEvaluator {
                     self.0.remember_error(e);
                     self.control().invalidate();
                 }
-                answer.map(|answer| quoted(&answer))
+                answer.map(CallbackValue::String)
             }
             "expand" => {
                 let expansion = bindings
@@ -1632,7 +2260,9 @@ impl HostEvaluator {
                     self.control().invalidate();
                     Err(error("compiler macro service panicked"))
                 })?;
-                Ok(self.import_form(&form, expansion.limits)?.index.to_string())
+                Ok(CallbackValue::Id(
+                    self.import_form(&form, expansion.limits)?.index,
+                ))
             }
             "input" => {
                 let input = bindings
@@ -1645,10 +2275,10 @@ impl HostEvaluator {
                 if chunk.as_deref() == Some("") {
                     return Err(error("input provider returned an empty chunk"));
                 }
-                Ok(chunk
-                    .as_deref()
-                    .map(quoted)
-                    .unwrap_or_else(|| "null".into()))
+                Ok(match chunk {
+                    Some(text) => CallbackValue::String(text),
+                    None => CallbackValue::Null,
+                })
             }
             "host" => {
                 let (name, arity, callback) = bindings
@@ -1684,13 +2314,10 @@ impl HostEvaluator {
                     }
                 }
                 match outcome {
-                    Ok(index) => Ok(format!(
-                        "[{}]",
+                    Ok(index) => Ok(CallbackValue::Ids(
                         std::iter::once(index)
                             .chain(owned.into_iter().map(|id| id.index))
-                            .map(|id| id.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
+                            .collect(),
                     )),
                     Err(error) => {
                         for id in owned {
@@ -1703,9 +2330,18 @@ impl HostEvaluator {
             _ => Err(error("invalid BBP callback")),
         }
     }
+    fn open_bbp(
+        host: Rc<Bbp>,
+        control: ExecutionControl,
+        interactive: bool,
+    ) -> Result<Self, EvalError> {
+        let evaluator = Self::open(host.clone(), control, interactive)?;
+        evaluator.0.application.set_transport(&host);
+        Ok(evaluator)
+    }
     pub fn new(options: EvaluatorOptions) -> Result<Self, EvalError> {
         let control = ExecutionControl::new(&options)?;
-        Self::open(
+        Self::open_bbp(
             Rc::new(Bbp::start(&options, control.clone())?),
             control,
             false,
@@ -1731,7 +2367,7 @@ impl HostEvaluator {
             host.stage.set(Stage::Setup);
         }
         let host = Rc::new(host);
-        let evaluator = Self::open(host.clone(), control, false)?;
+        let evaluator = Self::open_bbp(host.clone(), control, false)?;
         if build.project_images {
             let _ = evaluator.0.application.native.set(Rc::downgrade(&host));
         }
@@ -1743,7 +2379,7 @@ impl HostEvaluator {
         interactive: bool,
     ) -> Result<Self, EvalError> {
         let control = ExecutionControl::for_data_reader(&options, parent, interactive)?;
-        Self::open(
+        Self::open_bbp(
             Rc::new(Bbp::start(&options, control.clone())?),
             control,
             interactive,
@@ -1763,7 +2399,7 @@ impl HostEvaluator {
             // Load core operations for analysis while the child starts.
             crate::core_operations::operations();
         }
-        Self::interactive_with_host(Rc::new(child), control)
+        Self::open_bbp(Rc::new(child), control, true)
     }
     pub fn control(&self) -> ExecutionControl {
         self.0.control.clone()
@@ -1964,20 +2600,37 @@ impl crate::evaluator::SessionEvaluator for HostEvaluator {
         self.enter(|| {
             let limits = ConversionLimits::default();
             let state = &self.0;
-            let mut args = format!("[{},{},[", limits.nodes, limits.depth);
-            for (i, (name, data)) in settings.iter().enumerate() {
-                if i != 0 {
-                    args.push(',');
+            let reply = if state.application.bin_host().is_some() {
+                let mut bin = Vec::with_capacity(64 + settings.len() * 32);
+                bbw1::write_array_head(&mut bin, 3);
+                bbw1::write_usize(&mut bin, limits.nodes);
+                bbw1::write_usize(&mut bin, limits.depth);
+                bbw1::write_array_head(&mut bin, settings.len());
+                for (name, data) in settings {
+                    bbw1::write_array_head(&mut bin, 2);
+                    bbw1::write_str(&mut bin, name);
+                    state
+                        .bridge
+                        .borrow_mut()
+                        .encode_bin(&mut bin, data, &state.control, limits)?;
                 }
-                let _ = write!(args, "[{},", quoted(name));
-                state
-                    .bridge
-                    .borrow_mut()
-                    .encode(&mut args, data, &state.control, limits)?;
-                args.push(']');
-            }
-            args.push_str("]]");
-            let reply = self.invoke("coreBindings", &args)?;
+                self.invoke_bin("coreBindings", &bin)?
+            } else {
+                let mut args = format!("[{},{},[", limits.nodes, limits.depth);
+                for (i, (name, data)) in settings.iter().enumerate() {
+                    if i != 0 {
+                        args.push(',');
+                    }
+                    let _ = write!(args, "[{},", quoted(name));
+                    state
+                        .bridge
+                        .borrow_mut()
+                        .encode(&mut args, data, &state.control, limits)?;
+                    args.push(']');
+                }
+                args.push_str("]]");
+                self.invoke("coreBindings", &args)?
+            };
             let snapshots = reply.items()?;
             if snapshots.len() != settings.len() {
                 return Err(error("invalid core binding snapshots"));
@@ -2589,5 +3242,350 @@ mod project_tests {
         assert!(donor.capture_project(MAX_PROJECT).unwrap().is_none());
         donor.control().cancel();
         assert!(donor.capture_project(MAX_PROJECT).is_err());
+    }
+
+    #[test]
+    fn bbw1_tags_match_session_wire_goose() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("crates/big-boy-pants-js/src/session_wire.goose"),
+        )
+        .unwrap();
+        let expected = [
+            ("bin_tag::Null", bbw1::TAG_NULL),
+            ("bin_tag::False", bbw1::TAG_FALSE),
+            ("bin_tag::True", bbw1::TAG_TRUE),
+            ("bin_tag::I32", bbw1::TAG_I32),
+            ("bin_tag::F64", bbw1::TAG_F64),
+            ("bin_tag::Latin1", bbw1::TAG_LATIN1),
+            ("bin_tag::Utf16", bbw1::TAG_UTF16),
+            ("bin_tag::Token", bbw1::TAG_TOKEN),
+            ("bin_tag::Array", bbw1::TAG_ARRAY),
+            ("bin_tag::LeafRef", bbw1::TAG_LEAF_REF),
+            ("snap_code::LeafRef", bbw1::SNAP_LEAF_REF),
+            ("snap_code::Nil", bbw1::SNAP_NIL),
+            ("snap_code::False", bbw1::SNAP_FALSE),
+            ("snap_code::True", bbw1::SNAP_TRUE),
+            ("snap_code::Number", bbw1::SNAP_NUMBER),
+            ("snap_code::String", bbw1::SNAP_STRING),
+            ("snap_code::Keyword", bbw1::SNAP_KEYWORD),
+            ("snap_code::Symbol", bbw1::SNAP_SYMBOL),
+            ("snap_code::List", bbw1::SNAP_LIST),
+            ("snap_code::Vector", bbw1::SNAP_VECTOR),
+            ("snap_code::Map", bbw1::SNAP_MAP),
+            ("snap_code::Set", bbw1::SNAP_SET),
+        ];
+        for (name, value) in expected {
+            let needle = format!("let {name}: u8 = {value};");
+            assert!(
+                source.contains(&needle),
+                "missing or mismatched BBW1 constant in session_wire.goose: {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn bbw1_codec_roundtrips_all_scalars_collections_snapshots_and_rejects_malformed() {
+        // Encode and decode all value kinds including edge-case numbers and UTF-16 surrogates.
+        let mut buf = Vec::new();
+        bbw1::write_array_head(&mut buf, 14);
+        bbw1::write_null(&mut buf);
+        bbw1::write_bool(&mut buf, false);
+        bbw1::write_bool(&mut buf, true);
+        bbw1::write_f64(&mut buf, 0.0);
+        bbw1::write_f64(&mut buf, -0.0);
+        bbw1::write_f64(&mut buf, f64::from(i32::MIN));
+        bbw1::write_f64(&mut buf, f64::from(i32::MAX));
+        bbw1::write_f64(&mut buf, 2147483648.0);
+        bbw1::write_f64(&mut buf, f64::NAN);
+        bbw1::write_f64(&mut buf, f64::INFINITY);
+        bbw1::write_f64(&mut buf, f64::NEG_INFINITY);
+        bbw1::write_str(&mut buf, "caf\u{00e9}");
+        bbw1::write_utf16(&mut buf, &[0xd83d, 0xdc26, 0xd800, 0x96ea]); // 🐦 + unpaired + 雪
+        bbw1::write_token(&mut buf, 77);
+
+        let parsed = bbw1::parse(&buf).unwrap();
+        let items = parsed.items().unwrap();
+        assert_eq!(items.len(), 14);
+        assert!(matches!(items[0], Json::Null));
+        assert!(matches!(items[1], Json::Boolean(false)));
+        assert!(matches!(items[2], Json::Boolean(true)));
+        match items[3] {
+            Json::Number(n) => assert!(n == 0.0 && n.is_sign_positive()),
+            _ => panic!("expected +0.0"),
+        }
+        match items[4] {
+            Json::Number(n) => assert!(n == 0.0 && n.is_sign_negative()),
+            _ => panic!("expected -0.0"),
+        }
+        assert!(matches!(items[5], Json::Number(n) if n == f64::from(i32::MIN)));
+        assert!(matches!(items[6], Json::Number(n) if n == f64::from(i32::MAX)));
+        assert!(matches!(items[7], Json::Number(n) if n == 2147483648.0));
+        assert!(matches!(items[8], Json::Number(n) if n.is_nan()));
+        assert!(matches!(items[9], Json::Number(n) if n.is_infinite() && n > 0.0));
+        assert!(matches!(items[10], Json::Number(n) if n.is_infinite() && n < 0.0));
+        assert_eq!(items[11].text().unwrap(), &[99, 97, 102, 0xe9]);
+        assert_eq!(items[12].text().unwrap(), &[0xd83d, 0xdc26, 0xd800, 0x96ea]);
+        assert!(matches!(items[13], Json::Number(n) if n == 77.0));
+
+        // LeafRef accepted only when references=true, and id=0 rejected.
+        let mut leaf = vec![bbw1::TAG_LEAF_REF];
+        leaf.extend_from_slice(&5u32.to_le_bytes());
+        assert!(bbw1::parse(&leaf).is_err());
+        assert!(matches!(
+            bbw1::parse_wire(&leaf, true, WireSlot::Ordinary).unwrap(),
+            Json::Leaf(5)
+        ));
+        let mut leaf_zero = vec![bbw1::TAG_LEAF_REF];
+        leaf_zero.extend_from_slice(&0u32.to_le_bytes());
+        assert!(bbw1::parse_wire(&leaf_zero, true, WireSlot::Ordinary).is_err());
+
+        // Compact snapshot edges: sequential (0x10), null (0x20), explicit (0x30).
+        let mut snap = Vec::new();
+        bbw1::write_array_head(&mut snap, 2);
+        bbw1::write_i32(&mut snap, 9);
+        // Vector (id=1 sequential) with 6 children:
+        snap.push(0x10 | bbw1::SNAP_VECTOR);
+        snap.extend_from_slice(&6u32.to_le_bytes());
+        snap.push(0x10 | bbw1::SNAP_NIL); // id=2
+        snap.push(0x20 | bbw1::SNAP_TRUE); // id=0 (null)
+        snap.push(0x10 | bbw1::SNAP_FALSE); // id=3 (null did not advance cursor)
+        snap.push(0x30 | bbw1::SNAP_NUMBER);
+        snap.extend_from_slice(&10u32.to_le_bytes());
+        bbw1::write_i32(&mut snap, 42);
+        snap.push(0x10 | bbw1::SNAP_LEAF_REF); // id=11
+        snap.push(0x10 | bbw1::SNAP_KEYWORD); // id=12
+        bbw1::write_str(&mut snap, "ns");
+        bbw1::write_str(&mut snap, "kw");
+
+        let parsed = bbw1::parse_wire(&snap, true, WireSlot::SingleReply).unwrap();
+        assert_eq!(parsed.at(0).id().unwrap(), 9);
+        match parsed.at(1) {
+            Json::Branch(C::Vector, 1, children) => {
+                assert_eq!(children.len(), 6);
+                assert!(
+                    matches!(&children[0], Json::SnapshotScalar(2, d) if matches!(d.kind(), D::Nil))
+                );
+                assert!(
+                    matches!(&children[1], Json::SnapshotScalar(0, d) if matches!(d.kind(), D::Boolean(true)))
+                );
+                assert!(
+                    matches!(&children[2], Json::SnapshotScalar(3, d) if matches!(d.kind(), D::Boolean(false)))
+                );
+                assert!(
+                    matches!(&children[3], Json::SnapshotScalar(10, d) if matches!(d.kind(), D::Double(v) if *v == 42.0))
+                );
+                assert!(matches!(&children[4], Json::Leaf(11)));
+                assert!(
+                    matches!(&children[5], Json::SnapshotScalar(12, d) if matches!(d.kind(), D::Keyword(_)))
+                );
+            }
+            _ => panic!("expected compact snapshot branch"),
+        }
+
+        // Reject malformed inputs: empty, trailing, truncated, invalid tag, token=0, deep nesting.
+        assert!(bbw1::parse(&[]).is_err());
+        assert!(bbw1::parse(&[bbw1::TAG_NULL, bbw1::TAG_NULL]).is_err());
+        assert!(bbw1::parse(&[bbw1::TAG_I32, 1, 2]).is_err());
+        assert!(bbw1::parse(&[bbw1::TAG_TOKEN, 0, 0, 0, 0]).is_err());
+        assert!(bbw1::parse(&[0xfe]).is_err());
+        assert!(bbw1::parse(&[0x10 | bbw1::SNAP_NIL]).is_err()); // snapshots disabled
+        let mut deep = Vec::new();
+        for _ in 0..1030 {
+            bbw1::write_array_head(&mut deep, 1);
+        }
+        bbw1::write_null(&mut deep);
+        assert!(bbw1::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn bbw1_subprocess_binary_frame_header_and_split_reads() {
+        let mut writer = BufWriter::with_capacity(16, Vec::new());
+        let mut env = CallEnvelopeBin::default();
+        let args = [bbw1::TAG_ARRAY, 0, 0, 0, 0];
+        let parts = call_frame_bin(&mut env, "evaluate", &args, Some(7));
+        let expected_body = parts.concat();
+        write_frame_bin(&mut writer, Outgoing::Parts(&parts)).unwrap();
+        let written = writer.into_inner().unwrap();
+        assert_eq!(&written[..4], &(expected_body.len() as u32).to_le_bytes());
+        assert_eq!(&written[4..], expected_body.as_slice());
+
+        // Construct a sequence of binary replies and read across split buffer capacities.
+        let mut stream = Vec::new();
+        let push_rep = |out: &mut Vec<u8>, tag: u8, used: i64, payload: &[u8]| {
+            out.extend_from_slice(&[tag, 0, 0, 0]);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&used.to_le_bytes());
+            out.extend_from_slice(payload);
+        };
+        push_rep(&mut stream, 11, 0, &[1, 0, 0, 0, 3, 0, 0, 0]); // DROP
+        push_rep(&mut stream, 1, 4096, &[bbw1::TAG_NULL]); // OK
+        push_rep(&mut stream, 3, 1024, b"boom"); // ERROR
+        let slot = Mutex::new(None);
+        for cap in [1usize, 3, 7, 16, 64] {
+            let mut reader = BufReader::with_capacity(cap, stream.as_slice());
+            let r0 = read_reply_bin(&mut reader, &slot).unwrap();
+            assert_eq!(
+                (r0.tag.as_str(), r0.bytes, r0.bin.as_slice()),
+                ("DROP", 0, &[1, 0, 0, 0, 3, 0, 0, 0][..])
+            );
+            let r1 = read_reply_bin(&mut reader, &slot).unwrap();
+            assert_eq!(
+                (r1.tag.as_str(), r1.bytes, r1.bin.as_slice()),
+                ("OK", 4096, &[bbw1::TAG_NULL][..])
+            );
+            let r2 = read_reply_bin(&mut reader, &slot).unwrap();
+            assert_eq!(
+                (r2.tag.as_str(), r2.bytes, r2.text.as_str()),
+                ("ERROR", 1024, "boom")
+            );
+            assert!(read_reply_bin(&mut reader, &slot).is_none());
+        }
+        // Invalid tag code rejected.
+        let mut bad = Vec::new();
+        push_rep(&mut bad, 99, 0, &[]);
+        assert!(read_reply_bin(&mut bad.as_slice(), &slot).is_none());
+    }
+
+    #[test]
+    fn inprocess_cancellation_stops_infinite_loop_quickly() {
+        let evaluator = HostEvaluator::new(EvaluatorOptions::default()).unwrap();
+        let control = evaluator.control();
+        let f = evaluator
+            .evaluate_unit("rt => () => { let x = 0; while (true) { x++; } }")
+            .unwrap();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            control.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = evaluator.call(f, &[]).unwrap_err();
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+        assert!(
+            err.0.contains("cancelled") || err.0.contains("cancel"),
+            "unexpected error: {err}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "slow cancel: {elapsed:?}");
+        drop(evaluator);
+
+        // Process remains completely healthy for subsequent sessions.
+        let fresh = HostEvaluator::new(EvaluatorOptions::default()).unwrap();
+        let v = fresh.evaluate_js("40 + 2").unwrap();
+        assert_eq!(fresh.number(v).unwrap(), 42.0);
+        fresh.release(v).unwrap();
+    }
+
+    #[test]
+    fn inprocess_memory_limit_enforces_oom_and_recovers_cleanly() {
+        let options = EvaluatorOptions {
+            memory_limit: 16 << 20,
+            ..Default::default()
+        };
+        let evaluator = HostEvaluator::new(options).unwrap();
+        let f = evaluator
+            .evaluate_unit(
+                "rt => () => { const a = []; while (true) { a.push(new Array(1024).fill(1)); } }",
+            )
+            .unwrap();
+        let err = evaluator.call(f, &[]).unwrap_err();
+        assert!(
+            err.0.to_lowercase().contains("memory"),
+            "expected memory limit error, got: {err}"
+        );
+        assert!(evaluator.control().poll().is_err());
+        drop(evaluator);
+
+        // A new session starts cleanly with full isolation after OOM.
+        let fresh = HostEvaluator::new(EvaluatorOptions::default()).unwrap();
+        let v = fresh.evaluate_js("21 * 2").unwrap();
+        assert_eq!(fresh.number(v).unwrap(), 42.0);
+        fresh.release(v).unwrap();
+    }
+
+    #[test]
+    fn inprocess_nested_host_callbacks_and_provenance_drops_roundtrip_bbw1() {
+        let evaluator = Rc::new(HostEvaluator::new(EvaluatorOptions::default()).unwrap());
+        evaluator
+            .install_callback("echoStr", |_ctrl, s| Ok(format!("echo:{s}")))
+            .unwrap();
+        let reenter = Rc::downgrade(&evaluator);
+        evaluator
+            .clone()
+            .install_compiler_service(
+                "nestedUnit",
+                Rc::new(move |_ev, n| {
+                    let ev = reenter.upgrade().unwrap();
+                    let val = ev.evaluate_js(&format!("{n} + 100")).map_err(|e| e.0)?;
+                    let num = ev.number(val).map_err(|e| e.0)?;
+                    ev.release(val).map_err(|e| e.0)?;
+                    Ok(format!("{}", num as i64))
+                }),
+            )
+            .unwrap();
+
+        let res = evaluator
+            .evaluate_js(r#"echoStr("café🐦") + "|" + nestedUnit(23)"#)
+            .unwrap();
+        assert_eq!(evaluator.string(res).unwrap(), "echo:café🐦|123");
+        evaluator.release(res).unwrap();
+
+        // Verify special numbers, UTF-16 unpaired surrogates, and DROP retirement after GC.
+        let limits = ConversionLimits::default();
+        let datum = Datum::new(D::Collection {
+            kind: C::Vector,
+            children: vec![
+                Datum::new(D::Nil),
+                Datum::new(D::Boolean(true)),
+                Datum::new(D::Boolean(false)),
+                Datum::new(D::Double(-0.0)),
+                Datum::new(D::Double(f64::NAN)),
+                Datum::new(D::Double(f64::INFINITY)),
+                Datum::new(D::Double(f64::NEG_INFINITY)),
+                Datum::new(D::String(vec![0xd800, 0x0061, 0xdc00].into())),
+                Datum::new(D::Keyword(crate::compiler_data::Name::new(
+                    Some("my.ns"),
+                    "kw",
+                ))),
+                Datum::new(D::Symbol(crate::compiler_data::Name::new(None, "sym"))),
+            ]
+            .into(),
+        });
+        let handle = evaluator.import_data(&datum, limits).unwrap();
+        let exported = evaluator.export_data(handle, limits).unwrap();
+        let D::Collection {
+            kind: C::Vector,
+            children,
+        } = exported.kind()
+        else {
+            panic!("expected vector");
+        };
+        assert_eq!(children.len(), 10);
+        assert!(matches!(children[3].kind(), D::Double(n) if *n == 0.0 && n.is_sign_negative()));
+        assert!(matches!(children[4].kind(), D::Double(n) if n.is_nan()));
+        assert!(matches!(children[5].kind(), D::Double(n) if n.is_infinite() && *n > 0.0));
+        assert!(matches!(children[6].kind(), D::Double(n) if n.is_infinite() && *n < 0.0));
+        assert!(
+            matches!(children[7].kind(), D::String(u) if u.as_ref() == [0xd800, 0x0061, 0xdc00])
+        );
+        let before_gc = evaluator.0.bridge.borrow().borrowed.len();
+        assert_eq!(before_gc, 11);
+        evaluator.release(handle).unwrap();
+        evaluator.collect_garbage();
+        let after_gc = evaluator.0.bridge.borrow().borrowed.len();
+        assert!(
+            after_gc < before_gc,
+            "expected object provenance tokens to retire via DROP after GC (before={before_gc}, after={after_gc})"
+        );
+    }
+
+    #[test]
+    fn inprocess_reaper_cleanup_across_many_sessions() {
+        for i in 0..25 {
+            let evaluator = HostEvaluator::new(EvaluatorOptions::default()).unwrap();
+            let v = evaluator.evaluate_js(&format!("{i} + 1")).unwrap();
+            assert_eq!(evaluator.number(v).unwrap(), f64::from(i + 1));
+            evaluator.release(v).unwrap();
+        }
     }
 }
