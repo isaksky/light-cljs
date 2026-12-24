@@ -1,5 +1,6 @@
 import std;
 import os;
+import binary;
 import .source_vm;
 import .vm;
 import .session_wire;
@@ -16,22 +17,78 @@ import .application_fork;
 
 namespace application;
 
-// One private process per interactive session. The compiler's service
-// closure is the only entry point. A call suspended on a host request stays
-// on its own VM stack, including when the callback invokes another unit.
-fn frame_size() -> i64 {
+extern fn chan_param(handle: u64, which: i64) -> i64 = "bbp_chan_param";
+extern fn chan_load_image(handle: u64, out: u8[>..]&) -> bool = "bbp_chan_load_image";
+extern fn chan_cancelled(handle: u64) -> bool = "bbp_chan_is_cancelled";
+extern fn chan_push_drops(handle: u64, raw: const u8[:]) = "bbp_chan_push_drops";
+extern fn chan_send_rep(handle: u64, tag: i64, data: const u8[:], used: i64) = "bbp_chan_send_rep";
+extern fn chan_wait_req_len(handle: u64) -> i64 = "bbp_chan_wait_req_len";
+extern fn chan_req_is_restore(handle: u64) -> bool = "bbp_chan_req_is_restore";
+extern fn chan_take_req(handle: u64, out: u8[>..]&) = "bbp_chan_take_req";
+extern fn chan_skip_req(handle: u64) = "bbp_chan_skip_req";
+extern fn chan_worker_exited(handle: u64, ok: bool, reason: const u8[:]) = "bbp_chan_worker_exited";
+
+fn tag_code(tag: const u8[:]) -> i64 {
+    if tag == "OK" { return 1; }
+    if tag == "EXPORT" { return 2; }
+    if tag == "ERROR" { return 3; }
+    if tag == "HOST" { return 4; }
+    if tag == "GROW" { return 5; }
+    if tag == "MEMORY" { return 6; }
+    if tag == "FAULT" { return 7; }
+    if tag == "FORK" { return 8; }
+    if tag == "REFUSE" { return 9; }
+    if tag == "DROP" { return 11; }
+    return 7;
+}
+
+// One private process per interactive session (or a contained in-process
+// worker thread when chan != 0). The compiler's service closure is the only
+// entry point. A call suspended on a host request stays on its own VM stack,
+// including when the callback invokes another unit.
+fn frame_size(bin_frame: bool = false) -> i64 {
+    if bin_frame {
+        var hdr: u8[>..] = [];
+        if !read_exact(hdr, 4) { return 0; }
+        let n_u, ok = binary::read_u32le(hdr, 0);
+        let n: i64 = n_u;
+        return if ok && n > 0 && n <= session_wire::max_bytes { n } else { 0 };
+    }
     var header: u8[>..] = [];
     if !read_line(header) { return 0; }
     let n, ok = parse_int(header);
     return if ok && n > 0 && n <= session_wire::max_bytes { n } else { 0 };
 }
-fn input(bytes: u8[>..]&) -> bool {
-    let n = frame_size();
+fn input(bytes: u8[>..]&, chan: u64 = 0, bin_frame: bool = false) -> bool {
+    if chan != 0 {
+        let n = chan_wait_req_len(chan);
+        if n <= 0 || n > session_wire::max_bytes { return false; }
+        bytes.clear();
+        chan_take_req(chan, bytes);
+        return true;
+    }
+    let n = frame_size(bin_frame);
     bytes.clear();
     return n > 0 && read_exact(bytes, n);
 }
-fn outer_input(bytes: u8[>..]&, available: i64, heap: source::Heap&, native: jit::Cache&) -> bool {
-    let n = frame_size();
+fn outer_input(bytes: u8[>..]&, available: i64, heap: source::Heap&, native: jit::Cache&, chan: u64 = 0, bin_frame: bool = false) -> bool {
+    if chan != 0 {
+        let n = chan_wait_req_len(chan);
+        if n <= 0 || n > session_wire::max_bytes { return false; }
+        if n > available && chan_req_is_restore(chan) {
+            let before = retained(heap) + jit::memory(native);
+            source::clear_indexes(heap, true); jit::trim_cache(native);
+            if n > available + before - retained(heap) {
+                chan_skip_req(chan);
+                send("MEMORY", "Insufficient BBP restore share", 0, chan, bin_frame);
+                return false;
+            }
+        }
+        bytes.clear();
+        chan_take_req(chan, bytes);
+        return true;
+    }
+    let n = frame_size(bin_frame);
     if n == 0 { return false; }
     bytes.clear();
     if n > available && n >= 7 {
@@ -49,13 +106,33 @@ fn outer_input(bytes: u8[>..]&, available: i64, heap: source::Heap&, native: jit
                 if !read_exact(bytes, size) { return false; }
                 left -= size;
             }
-            send("MEMORY", "Insufficient BBP restore share"); return false;
+            send("MEMORY", "Insufficient BBP restore share", 0, 0, bin_frame); return false;
         }
         return read_exact(bytes, n - 7);
     }
     return read_exact(bytes, n);
 }
-fn send(tag: const u8[:], data: const u8[:], used: i64 = 0) {
+fn send(tag: const u8[:], data: const u8[:], used: i64 = 0, chan: u64 = 0, bin_frame: bool = false) {
+    if chan != 0 {
+        chan_send_rep(chan, tag_code(tag), data, used);
+        return;
+    }
+    if bin_frame {
+        var hdr: u8[>..] = [];
+        hdr.push(tag_code(tag) as u8);
+        hdr.push(0); hdr.push(0); hdr.push(0);
+        binary::write_u32le(hdr, data.len as u32);
+        binary::write_i64le(hdr, used);
+        if data.len <= 4096 && tag != "FORK" {
+            hdr.append(data);
+            write_stdout(hdr);
+        } else {
+            write_stdout(hdr);
+            if data.len > 0 { write_stdout(data); }
+        }
+        flush_stdout();
+        return;
+    }
     // stdout is unbuffered. Keep the temporary copy local to this send,
     // and never duplicate a project image or a large service result.
     if data.len <= 4096 && tag != "FORK" {
@@ -70,8 +147,28 @@ fn send(tag: const u8[:], data: const u8[:], used: i64 = 0) {
 }
 // Retire a batch at the next service boundary. Contiguous IDs are
 // common. Neither this report nor a grow request is a JS callback.
-fn release_handles(heap: source::Heap&, bytes: u8[>..]&) {
+fn release_handles(heap: source::Heap&, bytes: u8[>..]&, chan: u64 = 0, bin_frame: bool = false) {
     if heap.released.len == 0 { return; }
+    if chan != 0 {
+        chan_push_drops(chan, bytes_of(heap.released));
+        heap.released.clear();
+        return;
+    }
+    if bin_frame {
+        bytes.clear(); var i: i64 = 0;
+        while i < heap.released.len {
+            let first: u32 = heap.released[i]; var last = first; i += 1;
+            while i < heap.released.len && heap.released[i] == last + 1 {
+                last += 1; i += 1;
+            }
+            binary::write_u32le(bytes, first);
+            binary::write_u32le(bytes, last);
+            if bytes.len >= 65536 { send("DROP", bytes, 0, 0, true); bytes.clear(); }
+        }
+        if bytes.len > 0 { send("DROP", bytes, 0, 0, true); }
+        heap.released.clear();
+        return;
+    }
     bytes.clear(); var i: i64 = 0;
     while i < heap.released.len {
         let first: i64 = heap.released[i]; var last = first; i += 1;
@@ -84,7 +181,7 @@ fn release_handles(heap: source::Heap&, bytes: u8[>..]&) {
     if bytes.len > 0 { send("DROP", bytes); }
     heap.released.clear();
 }
-fn fail(msg: const u8[:]) { send("FAULT", msg); }
+fn fail(msg: const u8[:], chan: u64 = 0, bin_frame: bool = false) { send("FAULT", msg, 0, chan, bin_frame); }
 fn message(job: source::Job&, out: u8[>..]&) {
     if !source::describe_uncaught(out, job) {
         source::describe_fault(out, job.heap.code, job);
@@ -93,11 +190,14 @@ fn message(job: source::Job&, out: u8[>..]&) {
         }
     }
 }
-fn receive(heap: source::Heap&, bytes: u8[>..]&) -> source::Value, bool {
-    if !input(bytes) { return source::js_undefined(), false; }
-    return parse_request(heap, bytes);
+fn receive(heap: source::Heap&, bytes: u8[>..]&, chan: u64 = 0, bin_wire: bool = false) -> source::Value, bool {
+    if !input(bytes, chan, bin_wire) { return source::js_undefined(), false; }
+    return parse_request(heap, bytes, bin_wire);
 }
-fn parse_request(heap: source::Heap&, bytes: const u8[:]) -> source::Value, bool {
+fn parse_request(heap: source::Heap&, bytes: const u8[:], bin_wire: bool = false) -> source::Value, bool {
+    if bin_wire {
+        return session_wire::read_bin(heap, bytes);
+    }
     var elements: source::Value[>..] = []; var at: i64 = 0;
     let v, ok = session_wire::read_value(heap, bytes, at, elements, 0);
     return v, ok && at == bytes.len;
@@ -122,7 +222,7 @@ fn export_after(h: source::Heap&, request: source::Value) -> Export {
         (!frame.is_hole() && !frame.is_number()) { return Export {}; }
     return Export { requested: true, frame: if frame.is_hole() { source::js_undefined() } else { frame }, nodes: nodes, depth: depth };
 }
-fn next_request(h: source::Heap&, bytes: u8[>..]&, pending: Export&) -> source::Value, bool {
+fn next_request(h: source::Heap&, bytes: u8[>..]&, pending: Export&, bin_wire: bool = false) -> source::Value, bool {
     if pending.requested {
         let args = source::new_array(h, [pending.id, pending.nodes, pending.depth]);
         let frame = pending.frame;
@@ -135,23 +235,37 @@ fn next_request(h: source::Heap&, bytes: u8[>..]&, pending: Export&) -> source::
         };
         return message, h.fault == source::Fault.None;
     }
-    let v, ok = parse_request(h, bytes);
+    let v, ok = parse_request(h, bytes, bin_wire);
     if ok { pending = export_after(h, v); }
     return v, ok;
 }
-fn exchange(job: source::Job&, bytes: u8[>..]&) -> bool {
+fn exchange(job: source::Job&, bytes: u8[>..]&, chan: u64 = 0, bin_wire: bool = false) -> bool {
     if job.effect_kind != source::code(source::Builtin.External) || job.effect_count != 1 { return false; }
+    let req = job.effect_args[0];
+    if req.is_object() {
+        let r .= source::node(job.heap, req.id());
+        if r.kind == node_kind::Array && r.length == 1 && !r.initialized() {
+            let tag = source::dense_slot(job.heap, req, 0);
+            if tag.is_string() {
+                if source::key_is(job.heap, tag, "objectBytes") {
+                    let size = retained(job.heap) + bytes_of(job.heap.strings).len;
+                    return source::deliver_effect(job, source::number(size));
+                }
+                if source::key_is(job.heap, tag, "collect") {
+                    source::reclaim(job); return source::deliver_effect(job, source::js_null());
+                }
+            }
+        }
+    }
     bytes.clear();
-    if !session_wire::encode(job.heap, job.effect_args[0], bytes) { return false; }
-    if bytes == "[\"objectBytes\"]" {
-        let size = retained(job.heap) + bytes_of(job.heap.strings).len;
-        return source::deliver_effect(job, source::number(size));
-    }
-    if bytes == "[\"collect\"]" {
-        source::reclaim(job); return source::deliver_effect(job, source::js_null());
-    }
-    send("HOST", bytes);
-    let response, ok = receive(job.heap, bytes);
+    let encoded = if bin_wire {
+        session_wire::encode_bin(job.heap, req, bytes)
+    } else {
+        session_wire::encode(job.heap, req, bytes)
+    };
+    if !encoded { return false; }
+    send("HOST", bytes, 0, chan, bin_wire);
+    let response, ok = receive(job.heap, bytes, chan, bin_wire);
     return ok && source::deliver_effect(job, response);
 }
 fn limits(limit: i64, stack_limit: i64) -> source::Limits {
@@ -219,6 +333,24 @@ fn embedded(image: const u8[:], limit: i64, stack_limit: i64) {
     dispatch(code, heap, roots, limit);
 }
 
+fn embedded_inprocess(chan: u64) {
+    let limit = chan_param(chan, 0);
+    let stack_limit = chan_param(chan, 1);
+    let share_grant = chan_param(chan, 2);
+    let wire_mode = chan_param(chan, 3);
+    if limit < 1 || stack_limit < 1 { fail("Invalid BBP session limits", chan); return; }
+    var code = source::Code {}; var heap = source::Heap { code: code };
+    var roots: snapshot::Binding[>..] = [];
+    {
+        var image: u8[>..] = [];
+        if !chan_load_image(chan, image) || !services::install(image, code, heap, roots) {
+            fail("Invalid embedded BBP services", chan); return;
+        }
+    }
+    heap.limits = limits(limit, stack_limit);
+    dispatch(code, heap, roots, limit, chan, share_grant, wire_mode);
+}
+
 // Pay for required service bindings first. Optional tables and the growing
 // watch bitset together fit the spare grant, even at the admission threshold.
 fn enable_caches(heap: source::Heap&, spare: i64) {
@@ -255,29 +387,38 @@ inline fn trim_setup_once(trimmed: bool&, initial: i64, growth_interval: i64, ne
     }
 }
 
-fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Binding[:], limit: i64) {
-    if roots.len != 2 || table_bytes(code, heap) > limit { send("MEMORY", "JavaScript memory limit exceeded"); return; }
+fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Binding[:], limit: i64, chan: u64 = 0, share_override: i64 = 0, wire_mode: i64 = 0) {
+    var bwire_env: u8[>..] = [];
+    let bin_wire = if chan != 0 { wire_mode == 1 } else { env("BBP_BINARY_WIRE", bwire_env) && bwire_env == "1" };
+    let ok_null: const u8[:] = if bin_wire { "\x00" } else { "null" };
+    if roots.len != 2 || table_bytes(code, heap) > limit { send("MEMORY", "JavaScript memory limit exceeded", 0, chan, bin_wire); return; }
     // A standalone evaluator owns its full limit. An isolate in a compiler
     // build starts with its guaranteed share. Ask the coordinator for
     // additional bytes only if the live tables still need them after GC.
     var grant = limit;
     var share: u8[>..] = [];
-    if env("BBP_SESSION_SHARE", share) {
+    if chan != 0 {
+        if share_override > 0 {
+            if share_override > limit { fail("Invalid BBP build share", chan, bin_wire); return; }
+            if table_bytes(code, heap) > share_override { send("MEMORY", "Insufficient BBP build share", 0, chan, bin_wire); return; }
+            grant = share_override;
+        }
+    } else if env("BBP_SESSION_SHARE", share) {
         let base, valid = parse_int(share);
-        if !valid || base < 1 || base > limit { fail("Invalid BBP build share"); return; }
-        if table_bytes(code, heap) > base { send("MEMORY", "Insufficient BBP build share"); return; }
+        if !valid || base < 1 || base > limit { fail("Invalid BBP build share", 0, bin_wire); return; }
+        if table_bytes(code, heap) > base { send("MEMORY", "Insufficient BBP build share", 0, 0, bin_wire); return; }
         grant = base;
     }
     // Only paired hosts understand compact snapshot replies.
     var wire: u8[>..] = [];
-    let compact = env("BBP_SNAPSHOT_WIRE", wire) && wire == "1";
+    let compact = if chan != 0 || bin_wire { true } else { env("BBP_SNAPSHOT_WIRE", wire) && wire == "1" };
     var entry = roots[0].value; var lexicals = roots[1].value;
     if entry.is_object() && source::node(heap, entry.id()).kind == node_kind::Array {
         let api = source::dense_slot(heap, entry, 0);
         let table = source::dense_slot(heap, entry, 1);
-        if !api.is_object() || !table.is_object() { fail("Invalid BBP service bindings"); return; }
+        if !api.is_object() || !table.is_object() { fail("Invalid BBP service bindings", chan, bin_wire); return; }
         source::install_intrinsics(heap, table);
-        if heap.fault != source::Fault.None || table_bytes(code, heap) > grant { send("MEMORY", "JavaScript memory limit exceeded"); return; }
+        if heap.fault != source::Fault.None || table_bytes(code, heap) > grant { send("MEMORY", "JavaScript memory limit exceeded", 0, chan, bin_wire); return; }
         entry = api;
     }
     enable_caches(heap, grant - table_bytes(code, heap));
@@ -290,7 +431,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
     let growth_interval = 6 * 1024 * 1024;
     var next_collection = initial + growth_interval;
     var trimmed_setup = false;
-    send("OK", "null", initial);
+    send("OK", ok_null, initial, chan, bin_wire);
     // Field sites cache positions in the append-only code and shape tables.
     // Reuse their storage across requests in this realm. Every compaction
     // invalidates them, including a host-requested collection. Loop traces
@@ -306,6 +447,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
     var available = grant - initial;
     var clean = true; var restored = false;
     loop {
+        if chan != 0 && chan_cancelled(chan) { return; }
         // Neither the previous response nor job-local loop scratch should
         // overlap a RESTORE frame admitted against the idle grant.
         reply.clear();
@@ -314,7 +456,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         // still requires a data frame. A pending automatic export always
         // runs before the next input is read.
         if !pending.requested {
-            if !outer_input(bytes, available, heap, native) { return; }
+            if !outer_input(bytes, available, heap, native, chan, bin_wire) { return; }
             let save = bytes.len >= 5 && bytes[..5] == "FORK ";
             let restore = bytes.len >= 7 && bytes[..7] == "RESTORE";
             if save || restore {
@@ -323,32 +465,32 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
                 if save {
                     let cap, valid = parse_int(bytes[5..]);
                     if !idle || !valid || cap <= 0 {
-                        send("REFUSE", "Invalid fork boundary or capacity", table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native)); continue;
+                        send("REFUSE", "Invalid fork boundary or capacity", table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native), chan, bin_wire); continue;
                     }
                     let before = table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native);
                     if forks::collection_bytes(heap, floor) + bytes_of(templates).len > grant - before {
-                        send("REFUSE", "Insufficient BBP fork collection share", before); continue;
+                        send("REFUSE", "Insufficient BBP fork collection share", before, chan, bin_wire); continue;
                     }
                     forks::collect(heap, floor, entry, lexicals, templates);
-                    release_handles(heap, bytes);
+                    release_handles(heap, bytes, chan, bin_wire);
                     let used = table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native);
                     available = grant - used;
-                    if heap.tokens.len != 0 { send("REFUSE", "Live compiler tokens", used); continue; }
+                    if heap.tokens.len != 0 { send("REFUSE", "Live compiler tokens", used, chan, bin_wire); continue; }
                     let room = grant - used - forks::scratch - 8 * code.cold.len;
                     var image: u8[>..] = [];
                     if !forks::encode(heap, entry, lexicals, templates, base, grant - jit::memory(native), min(room, min(cap, session_wire::max_bytes - 7)), image) {
-                        send("REFUSE", "Unsupported state or image too large", used); continue;
+                        send("REFUSE", "Unsupported state or image too large", used, chan, bin_wire); continue;
                     }
-                    send("FORK", image, used);
+                    send("FORK", image, used, chan, bin_wire);
                     continue;
                 }
-                if !idle || restored || heap.tokens.len != 0 { fail("Unsafe BBP restore boundary"); return; }
+                if !idle || restored || heap.tokens.len != 0 { fail("Unsafe BBP restore boundary", chan, bin_wire); return; }
                 source::reset_loops(loops); jit::trim_cache(native); native.realm = -1;
                 // Retire the worker's optional tables before charging the install.
                 source::clear_indexes(heap, true);
                 if !forks::install(bytes[7..], code, heap, entry, lexicals, templates, base, grant) {
-                    if heap.fault == source::Fault.MemoryLimit { send("MEMORY", "Insufficient BBP restore share"); return; }
-                    fail("Invalid BBP project snapshot"); return;
+                    if heap.fault == source::Fault.MemoryLimit { send("MEMORY", "Insufficient BBP restore share", 0, chan, bin_wire); return; }
+                    fail("Invalid BBP project snapshot", chan, bin_wire); return;
                 }
                 let required = table_bytes(code, heap) + bytes_of(templates).len;
                 // The frame and validation scratch are dead. Admit optional
@@ -358,7 +500,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
                 let live = table_bytes(code, heap) + bytes_of(templates).len;
                 available = grant - live; restored = true;
                 next_collection = live + growth_interval;
-                send("OK", "null", live);
+                send("OK", ok_null, live, chan, bin_wire);
                 continue;
             }
         }
@@ -369,19 +511,20 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         job.inline_calls = true;
         job.templates.append(templates[..]);
         defer { source::retire(job); }
-        let v, ok = next_request(heap, bytes, pending);
+        let v, ok = next_request(heap, bytes, pending, bin_wire);
         if !ok {
-            if heap.fault == source::Fault.MemoryLimit { send("MEMORY", "JavaScript memory limit exceeded"); }
+            if heap.fault == source::Fault.MemoryLimit { send("MEMORY", "JavaScript memory limit exceeded", 0, chan, bin_wire); }
             return;
         }
         let reply_kind = session_wire::reply_kind(heap, source::dense_slot(heap, v, 1), compact);
-        if !source::start(job, entry, [v]) { message(job, reply); fail(reply); return; }
+        if !source::start(job, entry, [v]) { message(job, reply); fail(reply, chan, bin_wire); return; }
         job.floor = floor;
         // When a preceding call allocated a large backing store, recover
         // unreachable buffers before a new request can consume its budget.
         if heap.buffer_end > grant / 4 { heap.reclaim = true; }
         native.call_spare = grant - table_bytes(code, heap) - bytes_of(job.templates).len;
         loop {
+            if chan != 0 && chan_cancelled(chan) { return; }
             // Only compact short arrays on large heaps near their grant.
             // Use the existing collection schedule and safe points.
             job.pack_arrays = heap.nodes.len >= 131072 && next_collection >= grant;
@@ -403,16 +546,19 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
                 let interval = max(growth_interval, (needed - initial) * 3 / 4);
                 next_collection = needed + min(25 * 1024 * 1024, interval);
                 if needed > grant && needed <= limit {
-                    send("GROW", "", needed);
-                    if !input(share) { return; }
+                    send("GROW", "", needed, chan, bin_wire);
+                    if !input(share, chan, bin_wire) { return; }
                     let offered, valid = parse_int(share);
-                    if !valid || offered < grant || offered > limit { fail("Invalid BBP heap grant"); return; }
+                    if !valid || offered < grant || offered > limit { fail("Invalid BBP heap grant", chan, bin_wire); return; }
                     grant = offered;
                 }
-                if needed > grant { send("MEMORY", "JavaScript memory limit exceeded"); return; }
+                if needed > grant { send("MEMORY", "JavaScript memory limit exceeded", 0, chan, bin_wire); return; }
             }
             if job.effect_pending {
-                if !exchange(job, bytes) { fail("Invalid BBP callback frame"); return; }
+                if !exchange(job, bytes, chan, bin_wire) {
+                    if chan != 0 && chan_cancelled(chan) { return; }
+                    fail("Invalid BBP callback frame", chan, bin_wire); return;
+                }
             }
             if outcome != tiny::Outcome.Yielded { break; }
         }
@@ -422,27 +568,32 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         if native.report { jit::report(native); }
         lexicals = job.lexicals;
         templates.clear(); templates.append(job.templates[..]);
-        release_handles(heap, bytes);
-        if job.fault == source::Fault.MemoryLimit { send("MEMORY", "JavaScript memory limit exceeded"); return; }
+        release_handles(heap, bytes, chan, bin_wire);
+        if job.fault == source::Fault.MemoryLimit { send("MEMORY", "JavaScript memory limit exceeded", 0, chan, bin_wire); return; }
         if job.fault != source::Fault.None {
             pending = Export {};
             message(job, reply);
-            if (!job.thrown && !source::catchable(job.fault)) || job.fault == source::Fault.StackLimit { fail(reply); return; }
+            if (!job.thrown && !source::catchable(job.fault)) || job.fault == source::Fault.StackLimit { fail(reply, chan, bin_wire); return; }
             let used = table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native);
             available = grant - used;
-            send("ERROR", reply, used); continue;
+            send("ERROR", reply, used, chan, bin_wire); continue;
         }
-        if !session_wire::encode(heap, job.result, reply, reply_kind) { fail("Unsupported BBP service result"); return; }
+        let encoded = if bin_wire {
+            session_wire::encode_bin(heap, job.result, reply, reply_kind)
+        } else {
+            session_wire::encode(heap, job.result, reply, reply_kind)
+        };
+        if !encoded { fail("Unsupported BBP service result", chan, bin_wire); return; }
         let used = table_bytes(code, heap) + bytes_of(templates).len + jit::memory(native);
         available = grant - used;
         if pending.requested && job.result.is_number() {
             // Publish this job before the next job can emit callbacks,
             // provenance releases or an error. The compiler reads in order.
             pending.id = job.result;
-            send("EXPORT", reply, used);
+            send("EXPORT", reply, used, chan, bin_wire);
         } else {
             pending = Export {};
-            send("OK", reply, used);
+            send("OK", reply, used, chan, bin_wire);
         }
     }
 }

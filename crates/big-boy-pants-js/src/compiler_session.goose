@@ -925,10 +925,22 @@ thread_fn profile_restore(base: snapshot::Snapshot, identity: i64) {
     var code = source::Code {}; var heap = source::Heap { code: code }; var bindings: snapshot::Binding[>..] = []; var restore = snapshot::Control {};
     assert(snapshot::restore(base, code, heap, bindings, identity, restore)); assert(qput(Restored { restore_ns: restore.restore_ns, copied_bytes: restore.copied_bytes }));
 }
+thread_fn inprocess_worker(chan: u64) {
+    application::embedded_inprocess(chan);
+}
+thread_fn inprocess_reaper(worker: i64, chan: u64) {
+    var reason: u8[>..] = [];
+    let ok = thread_wait(worker, reason);
+    application::chan_worker_exited(chan, ok, reason);
+}
 // The coordinator builds the base image and no other heap; preparation and
 // every job run in thread programs it spawns.
 export "bbp_open" fn embedded_services(image: const u8[:], memory: i64, stack: i64) {
     application::embedded(image, memory, stack);
+}
+export "bbp_spawn_inprocess" fn spawn_inprocess(chan: u64) {
+    let wid = thread_spawn_contained(inprocess_worker, chan);
+    thread_spawn(inprocess_reaper, wid, chan);
 }
 fn main() {
     // The system clock is this embedder's input (light-cljs-940; date.goose):

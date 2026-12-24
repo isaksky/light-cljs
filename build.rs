@@ -396,6 +396,7 @@ fn compile_bbp_object(
     assert!(
         abi.contains("typedef struct { uint8_t *data; int64_t len; } sl_u8;")
             && abi.contains("void bbp_open(sl_u8 ")
+            && abi.contains("void bbp_spawn_inprocess(gs_u64 ")
             && abi.contains("void goose_init(int argc, char **argv);")
             && abi.contains("void goose_exit(void);"),
         "unsupported Goose host ABI"
@@ -476,7 +477,11 @@ fn build_bbp() -> [u8; 32] {
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let runner = out.join("bbp-runner");
     let src = "crates/big-boy-pants-js/src";
-    let headers = ["src/goose/telemetry.h", "src/goose/jit.h"];
+    let headers = [
+        "src/goose/telemetry.h",
+        "src/goose/jit.h",
+        "src/goose/channel.h",
+    ];
     for header in headers {
         println!("cargo::rerun-if-changed={header}");
     }

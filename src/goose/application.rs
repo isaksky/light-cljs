@@ -176,6 +176,7 @@ struct ReaderDictionary {
     last: HashMap<String, (Weak<crate::reader_registration::ReaderRow>, usize)>,
     bytes: usize,
 }
+
 impl Bindings {
     fn probe_index(&self) -> Option<usize> {
         self.namespace_probe.borrow().as_ref().map(|p| p.0)
@@ -423,6 +424,140 @@ impl Drop for Share {
         self.pool.give(self.extra.get());
     }
 }
+#[cfg(light_bbp_linked)]
+mod inprocess {
+    use std::ffi::{CString, c_char};
+    use std::sync::{Mutex, OnceLock, mpsc};
+
+    pub(super) const EMBEDDED_IMAGE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/bbp-services.img"));
+
+    pub(super) const TAG_OK: i32 = 1;
+    pub(super) const TAG_EXPORT: i32 = 2;
+    pub(super) const TAG_ERROR: i32 = 3;
+    pub(super) const TAG_HOST: i32 = 4;
+    pub(super) const TAG_GROW: i32 = 5;
+    pub(super) const TAG_MEMORY: i32 = 6;
+    pub(super) const TAG_FAULT: i32 = 7;
+    pub(super) const TAG_FORK: i32 = 8;
+    pub(super) const TAG_REFUSE: i32 = 9;
+
+    unsafe extern "C" {
+        fn goose_init(argc: i32, argv: *mut *mut c_char);
+        fn bbp_spawn_inprocess(channel: u64);
+        pub(super) fn bbp_chan_create(
+            image_ptr: *const u8,
+            image_len: i64,
+            memory_limit: i64,
+            stack_limit: i64,
+            share_grant: i64,
+            wire_mode: i64,
+        ) -> u64;
+        pub(super) fn bbp_chan_release(handle: u64);
+        pub(super) fn bbp_chan_cancel(handle: u64);
+        pub(super) fn bbp_chan_close(handle: u64, wait_ms: i32, cancel_now: i32);
+        pub(super) fn bbp_chan_post_req(
+            handle: u64,
+            p0: *const u8,
+            n0: i64,
+            p1: *const u8,
+            n1: i64,
+            p2: *const u8,
+            n2: i64,
+        ) -> i32;
+        pub(super) fn bbp_chan_wait_rep(handle: u64, timeout_ms: i32) -> i32;
+        pub(super) fn bbp_chan_read_rep(
+            handle: u64,
+            out_tag: *mut i32,
+            out_used: *mut i64,
+            out_data: *mut *const u8,
+            out_len: *mut i64,
+            out_drops: *mut *const u32,
+            out_drop_len: *mut i64,
+        );
+        pub(super) fn bbp_chan_consume_rep(handle: u64);
+        pub(super) fn bbp_chan_read_abort(
+            handle: u64,
+            out_aborted: *mut i32,
+            out_data: *mut *const u8,
+            out_len: *mut i64,
+        );
+    }
+
+    pub(super) fn enabled() -> bool {
+        !matches!(
+            std::env::var("BBP_TRANSPORT").as_deref(),
+            Ok("subprocess" | "subprocess-json" | "subprocess-bin")
+        ) && std::env::var("BBP_SUBPROCESS").as_deref() != Ok("1")
+    }
+
+    fn launcher() -> &'static Mutex<mpsc::Sender<u64>> {
+        static LAUNCHER: OnceLock<Mutex<mpsc::Sender<u64>>> = OnceLock::new();
+        LAUNCHER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<u64>();
+            std::thread::Builder::new()
+                .name("bbp-goose-launcher".into())
+                .stack_size(8 << 20)
+                .spawn(move || {
+                    let prog = CString::new("light-cljs").unwrap();
+                    let mut argv = [prog.as_ptr().cast_mut(), std::ptr::null_mut()];
+                    // SAFETY: Called once on this dedicated launcher thread before any
+                    // Goose export. `prog` and `argv` stay alive for the process lifetime.
+                    unsafe {
+                        goose_init(1, argv.as_mut_ptr());
+                    }
+                    while let Ok(chan) = rx.recv() {
+                        // SAFETY: Always invoked on goose_init's thread; spawns a
+                        // contained worker thread and its 1-region reaper.
+                        unsafe {
+                            bbp_spawn_inprocess(chan);
+                        }
+                    }
+                })
+                .expect("spawn BBP Goose launcher thread");
+            Mutex::new(tx)
+        })
+    }
+
+    pub(super) fn spawn(chan: u64) -> Result<(), String> {
+        launcher()
+            .lock()
+            .map_err(|_| "BBP launcher poisoned".to_owned())?
+            .send(chan)
+            .map_err(|_| "BBP launcher closed".to_owned())
+    }
+
+    pub(super) fn tag_name(code: i32) -> &'static str {
+        match code {
+            TAG_OK => "OK",
+            TAG_EXPORT => "EXPORT",
+            TAG_ERROR => "ERROR",
+            TAG_HOST => "HOST",
+            TAG_GROW => "GROW",
+            TAG_MEMORY => "MEMORY",
+            TAG_FAULT => "FAULT",
+            TAG_FORK => "FORK",
+            TAG_REFUSE => "REFUSE",
+            _ => "FAULT",
+        }
+    }
+}
+
+enum Transport {
+    #[cfg(light_bbp_linked)]
+    InProcess { channel: u64 },
+    Subprocess {
+        process: RefCell<Child>,
+        _live: crate::compile_stats::LiveChild,
+        directory: std::path::PathBuf,
+        writer: Option<RefCell<BufWriter<ChildStdin>>>,
+        #[cfg(unix)]
+        replies: RefCell<BufReader<Replies>>,
+        #[cfg(not(unix))]
+        replies: RefCell<Option<mpsc::Receiver<Reply>>>,
+    },
+}
+
 struct Bbp {
     stage: Cell<Stage>,
     limits: (usize, usize),
@@ -435,30 +570,41 @@ struct Bbp {
     // The child emits EXPORT only for a completed top-level call.
     // Nested calls still return through the suspended JS request loop.
     export_pending: Cell<bool>,
-    process: RefCell<Child>,
-    _live: crate::compile_stats::LiveChild,
     embedded: bool,
-    directory: std::path::PathBuf,
     report_jit: bool,
     writer_capacity: usize,
-    writer: Option<RefCell<BufWriter<ChildStdin>>>,
-    #[cfg(unix)]
-    replies: RefCell<BufReader<Replies>>,
-    #[cfg(not(unix))]
-    replies: RefCell<Option<mpsc::Receiver<Reply>>>,
+    transport: Transport,
     control: ExecutionControl,
     share: Option<Share>,
 }
 impl Drop for Bbp {
     fn drop(&mut self) {
-        close_application(
-            self.process.get_mut(),
-            self.writer.take().unwrap().into_inner(),
-            &self.control,
-            self.report_jit && !self.export_pending.get() && !std::thread::panicking(),
-            Duration::from_millis(250),
-        );
-        let _ = std::fs::remove_dir_all(&self.directory);
+        let graceful = self.report_jit && !self.export_pending.get() && !std::thread::panicking();
+        match &mut self.transport {
+            #[cfg(light_bbp_linked)]
+            Transport::InProcess { channel } => {
+                let cancel_now = i32::from(!(graceful && self.control.can_wait_for_exit()));
+                unsafe {
+                    inprocess::bbp_chan_close(*channel, 250, cancel_now);
+                    inprocess::bbp_chan_release(*channel);
+                }
+            }
+            Transport::Subprocess {
+                process,
+                directory,
+                writer,
+                ..
+            } => {
+                close_application(
+                    process.get_mut(),
+                    writer.take().unwrap().into_inner(),
+                    &self.control,
+                    graceful,
+                    Duration::from_millis(250),
+                );
+                let _ = std::fs::remove_dir_all(directory);
+            }
+        }
     }
 }
 
@@ -582,8 +728,61 @@ fn write_frame(writer: &mut BufWriter<impl Write>, frame: Outgoing<'_>) -> Resul
 }
 
 impl Bbp {
-    fn writer(&self) -> &RefCell<BufWriter<ChildStdin>> {
-        self.writer.as_ref().expect("writer taken only in Drop")
+    fn cancel_transport(&self) {
+        match &self.transport {
+            #[cfg(light_bbp_linked)]
+            Transport::InProcess { channel } => unsafe {
+                inprocess::bbp_chan_cancel(*channel);
+            },
+            Transport::Subprocess { process, .. } => {
+                let _ = process.borrow_mut().kill();
+            }
+        }
+    }
+
+    fn send_frame(&self, frame: Outgoing<'_>) -> Result<(), String> {
+        match &self.transport {
+            #[cfg(light_bbp_linked)]
+            Transport::InProcess { channel } => {
+                let parts = match &frame {
+                    Outgoing::Parts(parts) => *parts,
+                    Outgoing::Owned(bytes) => &[bytes.as_slice()][..],
+                };
+                let len: usize = parts.iter().map(|p| p.len()).sum();
+                if len > MAX_FRAME {
+                    return Err("BBP session frame limit exceeded".into());
+                }
+                if len == 0 {
+                    return Ok(());
+                }
+                let p0 = parts.first().copied().unwrap_or(&[]);
+                let p1 = parts.get(1).copied().unwrap_or(&[]);
+                let p2 = parts.get(2).copied().unwrap_or(&[]);
+                debug_assert!(parts.len() <= 3);
+                let ok = unsafe {
+                    inprocess::bbp_chan_post_req(
+                        *channel,
+                        p0.as_ptr(),
+                        p0.len() as i64,
+                        p1.as_ptr(),
+                        p1.len() as i64,
+                        p2.as_ptr(),
+                        p2.len() as i64,
+                    )
+                };
+                if ok == 0 {
+                    return Err("BBP session write: out of memory".into());
+                }
+                Ok(())
+            }
+            Transport::Subprocess { writer, .. } => write_frame(
+                &mut writer
+                    .as_ref()
+                    .expect("writer taken only in Drop")
+                    .borrow_mut(),
+                frame,
+            ),
+        }
     }
 
     fn start(options: &EvaluatorOptions, control: ExecutionControl) -> Result<Self, EvalError> {
@@ -597,6 +796,52 @@ impl Bbp {
         #[cfg(test)]
         crate::goose_evaluator::APPLICATION_STARTS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let report_jit = matches!(std::env::var("BBP_JIT").as_deref(), Ok("stats" | "verify"));
+        #[cfg(light_bbp_linked)]
+        if inprocess::enabled() {
+            let mem = options.memory_limit.min(i64::MAX as usize) as i64;
+            let stack = options.stack_limit.min(i64::MAX as usize) as i64;
+            let share_grant = share
+                .as_ref()
+                .map_or(0, |s| s.grant().min(i64::MAX as usize) as i64);
+            let channel = unsafe {
+                inprocess::bbp_chan_create(
+                    inprocess::EMBEDDED_IMAGE.as_ptr(),
+                    inprocess::EMBEDDED_IMAGE.len() as i64,
+                    mem,
+                    stack,
+                    share_grant,
+                    0,
+                )
+            };
+            if channel == 0 {
+                return Err(EvalError("start BBP session: out of memory".into()));
+            }
+            if let Err(e) = inprocess::spawn(channel) {
+                unsafe {
+                    // Release both Rust and unspawned reaper references.
+                    inprocess::bbp_chan_release(channel);
+                    inprocess::bbp_chan_release(channel);
+                }
+                return Err(EvalError(format!("start BBP session: {e}")));
+            }
+            return Ok(Self {
+                stage: Cell::new(Stage::Disabled),
+                limits: (options.memory_limit, options.stack_limit),
+                worker: false,
+                registry: Cell::new(false),
+                setup: RefCell::default(),
+                calls: RefCell::default(),
+                transfer: Arc::new(Mutex::new(None)),
+                export_pending: Cell::new(false),
+                embedded: true,
+                report_jit,
+                writer_capacity: usize::MAX,
+                transport: Transport::InProcess { channel },
+                control,
+                share,
+            });
+        }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let directory =
@@ -625,7 +870,6 @@ impl Bbp {
             .create(&directory)
             .map_err(|e| EvalError(format!("BBP session directory: {e}")))?;
         let live = crate::compile_stats::LiveChild::starting();
-        let report_jit = matches!(std::env::var("BBP_JIT").as_deref(), Ok("stats" | "verify"));
         let (mut process, embedded) = crate::goose_evaluator::runner_command(&directory)
             .and_then(|(mut command, embedded)| {
                 command.env("BBP_SNAPSHOT_WIRE", "1");
@@ -663,14 +907,16 @@ impl Bbp {
             calls: RefCell::default(),
             transfer: transfer.clone(),
             export_pending: Cell::new(false),
-            process: RefCell::new(process),
-            _live: live,
             embedded,
-            directory,
             report_jit,
             writer_capacity: writer.capacity(),
-            writer: Some(RefCell::new(writer)),
-            replies,
+            transport: Transport::Subprocess {
+                process: RefCell::new(process),
+                _live: live,
+                directory,
+                writer: Some(RefCell::new(writer)),
+                replies,
+            },
             control,
             share,
         };
@@ -687,22 +933,166 @@ impl Bbp {
             .map_err(|e| EvalError(e.to_string()))?;
         Ok(host)
     }
-    fn receive(&self, evaluator: &HostEvaluator) -> Result<Reply, String> {
+    fn receive(&self, evaluator: &HostEvaluator, project: bool) -> Result<Reply, String> {
+        #[cfg(light_bbp_linked)]
+        if let Transport::InProcess { channel } = self.transport {
+            loop {
+                if project {
+                    self.control.poll().map_err(|e| e.0)?;
+                }
+                match unsafe { inprocess::bbp_chan_wait_rep(channel, 2) } {
+                    0 => {
+                        if let Err(e) = self.control.poll().and_then(|()| {
+                            crate::compilation_session::poll_earlier_units(&self.control, true)
+                        }) {
+                            unsafe {
+                                inprocess::bbp_chan_cancel(channel);
+                            }
+                            return Err(e.0);
+                        }
+                    }
+                    1 => {
+                        let mut tag_code = 0i32;
+                        let mut used = 0i64;
+                        let mut data_ptr = std::ptr::null();
+                        let mut data_len = 0i64;
+                        let mut drop_ptr = std::ptr::null();
+                        let mut drop_len = 0i64;
+                        unsafe {
+                            inprocess::bbp_chan_read_rep(
+                                channel,
+                                &mut tag_code,
+                                &mut used,
+                                &mut data_ptr,
+                                &mut data_len,
+                                &mut drop_ptr,
+                                &mut drop_len,
+                            );
+                        }
+                        if drop_len > 0 {
+                            self.control.poll().map_err(|e| e.0)?;
+                            let drops =
+                                unsafe { std::slice::from_raw_parts(drop_ptr, drop_len as usize) };
+                            let mut bridge = evaluator.0.bridge.borrow_mut();
+                            for &id in drops {
+                                if id == 0 || id > bridge.next_token {
+                                    unsafe { inprocess::bbp_chan_consume_rep(channel) };
+                                    return Err("invalid BBP token range".into());
+                                }
+                                if bridge.borrowed.remove(&id).is_none() {
+                                    unsafe { inprocess::bbp_chan_consume_rep(channel) };
+                                    return Err("missing BBP token".into());
+                                }
+                            }
+                        }
+                        let raw = if data_len > 0 {
+                            unsafe { std::slice::from_raw_parts(data_ptr, data_len as usize) }
+                        } else {
+                            &[]
+                        };
+                        let reply = if tag_code == inprocess::TAG_FORK {
+                            let mut image =
+                                self.transfer.lock().ok().and_then(|mut slot| slot.take());
+                            let ok = image
+                                .as_mut()
+                                .and_then(|img| {
+                                    let mut slice = raw;
+                                    img.receive(&mut slice, raw.len())
+                                })
+                                .is_some();
+                            unsafe { inprocess::bbp_chan_consume_rep(channel) };
+                            if !ok {
+                                return Err("invalid BBP project image".into());
+                            }
+                            Reply {
+                                tag: "FORK".to_owned(),
+                                text: String::new(),
+                                bytes: used,
+                                image: image.map(Box::new),
+                            }
+                        } else {
+                            let text = std::str::from_utf8(raw).map(str::to_owned);
+                            unsafe { inprocess::bbp_chan_consume_rep(channel) };
+                            let text = text.map_err(|_| "invalid BBP reply UTF-8".to_owned())?;
+                            Reply {
+                                tag: inprocess::tag_name(tag_code).to_owned(),
+                                text,
+                                bytes: used,
+                                image: None,
+                            }
+                        };
+                        if !self.worker
+                            && let Err(error) =
+                                crate::compilation_session::poll_earlier_units(&self.control, false)
+                        {
+                            unsafe { inprocess::bbp_chan_cancel(channel) };
+                            return Err(error.0);
+                        }
+                        if reply.bytes > 0 {
+                            evaluator.0.application.bytes.set(reply.bytes);
+                        }
+                        return Ok(reply);
+                    }
+                    _ => {
+                        let mut aborted = 0i32;
+                        let mut msg_ptr = std::ptr::null();
+                        let mut msg_len = 0i64;
+                        unsafe {
+                            inprocess::bbp_chan_read_abort(
+                                channel,
+                                &mut aborted,
+                                &mut msg_ptr,
+                                &mut msg_len,
+                            );
+                        }
+                        if aborted != 0 {
+                            let reason = if msg_len > 0 {
+                                let bytes = unsafe {
+                                    std::slice::from_raw_parts(msg_ptr, msg_len as usize)
+                                };
+                                String::from_utf8_lossy(bytes).into_owned()
+                            } else {
+                                "BBP worker aborted".to_owned()
+                            };
+                            evaluator.0.remember_error(&EvalError(reason.clone()));
+                            self.control.invalidate();
+                            return Err(reason);
+                        }
+                        if let Err(error) = self.control.poll() {
+                            return Err(error.0);
+                        }
+                        self.control.invalidate();
+                        return Err("BBP session ended unexpectedly".to_owned());
+                    }
+                }
+            }
+        }
+        let Transport::Subprocess {
+            process, replies, ..
+        } = &self.transport
+        else {
+            unreachable!()
+        };
         #[cfg(not(unix))]
-        let channel = self.replies.borrow();
+        let channel = replies.borrow();
         #[cfg(not(unix))]
         let replies = channel.as_ref().ok_or("closed BBP session")?;
         let reply = loop {
             #[cfg(unix)]
-            let reply =
-                read_reply(&mut *self.replies.borrow_mut(), &self.transfer).ok_or_else(|| {
-                    let _ = self.process.borrow_mut().kill();
+            let reply = {
+                let mut reader = replies.borrow_mut();
+                reader.get_mut().project = project;
+                let res = read_reply(&mut *reader, &self.transfer);
+                reader.get_mut().project = false;
+                res.ok_or_else(|| {
+                    let _ = process.borrow_mut().kill();
                     if let Err(error) = self.control.poll() {
                         return error.0;
                     }
                     self.control.invalidate();
                     "BBP session ended unexpectedly".to_owned()
-                })?;
+                })?
+            };
             #[cfg(not(unix))]
             let reply = loop {
                 match replies.recv_timeout(Duration::from_millis(5)) {
@@ -711,7 +1101,7 @@ impl Bbp {
                         if let Err(e) = self.control.poll().and_then(|()| {
                             crate::compilation_session::poll_earlier_units(&self.control, true)
                         }) {
-                            let _ = self.process.borrow_mut().kill();
+                            let _ = process.borrow_mut().kill();
                             return Err(e.0);
                         }
                     }
@@ -726,7 +1116,7 @@ impl Bbp {
                 && let Err(error) =
                     crate::compilation_session::poll_earlier_units(&self.control, false)
             {
-                let _ = self.process.borrow_mut().kill();
+                let _ = process.borrow_mut().kill();
                 return Err(error.0);
             }
             if reply.tag != "DROP" {
@@ -767,34 +1157,64 @@ impl Bbp {
     // response timeout applies. Watch only this write and join before
     // returning. No extra copy of the payload or detached write remains.
     fn write_project(&self, prefix: &[u8], payload: &[u8]) -> std::io::Result<()> {
-        let mut writer = self.writer().borrow_mut();
-        let mut write_frame = || {
-            writeln!(writer, "{}", prefix.len() + payload.len())?;
-            writer.write_all(prefix)?;
-            writer.write_all(payload)?;
-            writer.flush()
-        };
-        let mut process = self.process.borrow_mut();
-        let child = &mut *process;
-        let control = &self.control;
-        std::thread::scope(|scope| {
-            let (done, wait) = mpsc::channel::<()>();
-            std::thread::Builder::new()
-                .name("bbp-project-write".into())
-                .spawn_scoped(scope, move || {
-                    while let Err(mpsc::RecvTimeoutError::Timeout) =
-                        wait.recv_timeout(Duration::from_millis(5))
-                    {
-                        if control.poll().is_err() {
-                            let _ = child.kill();
-                            break;
-                        }
-                    }
-                })?;
-            let result = write_frame();
-            drop(done);
-            result
-        })
+        match &self.transport {
+            #[cfg(light_bbp_linked)]
+            Transport::InProcess { channel } => {
+                if prefix.len() + payload.len() > MAX_FRAME {
+                    return Err(std::io::Error::other("BBP project frame limit exceeded"));
+                }
+                let ok = unsafe {
+                    inprocess::bbp_chan_post_req(
+                        *channel,
+                        prefix.as_ptr(),
+                        prefix.len() as i64,
+                        payload.as_ptr(),
+                        payload.len() as i64,
+                        std::ptr::null(),
+                        0,
+                    )
+                };
+                if ok == 0 {
+                    return Err(std::io::Error::other("BBP project write: out of memory"));
+                }
+                Ok(())
+            }
+            Transport::Subprocess {
+                process, writer, ..
+            } => {
+                let mut writer = writer
+                    .as_ref()
+                    .expect("writer taken only in Drop")
+                    .borrow_mut();
+                let mut write_frame = || {
+                    writeln!(writer, "{}", prefix.len() + payload.len())?;
+                    writer.write_all(prefix)?;
+                    writer.write_all(payload)?;
+                    writer.flush()
+                };
+                let mut process = process.borrow_mut();
+                let child = &mut *process;
+                let control = &self.control;
+                std::thread::scope(|scope| {
+                    let (done, wait) = mpsc::channel::<()>();
+                    std::thread::Builder::new()
+                        .name("bbp-project-write".into())
+                        .spawn_scoped(scope, move || {
+                            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                                wait.recv_timeout(Duration::from_millis(5))
+                            {
+                                if control.poll().is_err() {
+                                    let _ = child.kill();
+                                    break;
+                                }
+                            }
+                        })?;
+                    let result = write_frame();
+                    drop(done);
+                    result
+                })
+            }
+        }
     }
 
     // This control protocol has no callback, expansion, export or growth
@@ -813,16 +1233,7 @@ impl Bbp {
         let result = evaluator.enter(|| {
             self.write_project(prefix, payload)
                 .map_err(|e| EvalError(format!("BBP project write: {e}")))?;
-            #[cfg(unix)]
-            {
-                self.replies.borrow_mut().get_mut().project = true;
-            }
-            let reply = self.receive(evaluator);
-            #[cfg(unix)]
-            {
-                self.replies.borrow_mut().get_mut().project = false;
-            }
-            let reply = reply.map_err(EvalError)?;
+            let reply = self.receive(evaluator, true).map_err(EvalError)?;
             let share = self
                 .share
                 .as_ref()
@@ -844,11 +1255,13 @@ impl Bbp {
             Ok(reply)
         });
         if result.is_err() {
-            let _ = self.process.borrow_mut().kill();
+            self.cancel_transport();
             // Drop a queued image or disconnect an in-flight delivery
             // immediately, even if the invalid evaluator is retained.
             #[cfg(not(unix))]
-            self.replies.take();
+            if let Transport::Subprocess { replies, .. } = &self.transport {
+                replies.take();
+            }
         }
         result
     }
@@ -863,8 +1276,8 @@ impl Bbp {
         let evaluator = session(generation).map_err(|e| e.0)?;
         loop {
             self.control.poll().map_err(|e| e.0)?;
-            write_frame(&mut self.writer().borrow_mut(), frame)?;
-            let reply = self.receive(&evaluator)?;
+            self.send_frame(frame)?;
+            let reply = self.receive(&evaluator, false)?;
             match reply.tag.as_str() {
                 "EXPORT" => {
                     self.export_pending.set(true);
