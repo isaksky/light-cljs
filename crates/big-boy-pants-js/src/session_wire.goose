@@ -1,4 +1,5 @@
 import std;
+import binary;
 import .source_vm;
 import .number_text;
 import .js_lexer;
@@ -6,6 +7,34 @@ import .form_bridge;
 import .regexp_object;
 
 namespace session_wire;
+
+// Compact binary wire (BBW1) value tags shared with src/goose/application.rs.
+let bin_tag::Null: u8 = 0;
+let bin_tag::False: u8 = 1;
+let bin_tag::True: u8 = 2;
+let bin_tag::I32: u8 = 3;
+let bin_tag::F64: u8 = 4;
+let bin_tag::Latin1: u8 = 5;
+let bin_tag::Utf16: u8 = 6;
+let bin_tag::Token: u8 = 7;
+let bin_tag::Array: u8 = 8;
+let bin_tag::LeafRef: u8 = 9;
+
+// Compact snapshot node codes (low nibble); high nibble encodes provenance:
+//   0x10 = cursor + 1 (sequential), 0x20 = null (0), 0x30 = explicit u32le id.
+let snap_code::LeafRef: u8 = 0;
+let snap_code::Nil: u8 = 1;
+let snap_code::False: u8 = 2;
+let snap_code::True: u8 = 3;
+let snap_code::Number: u8 = 4;
+let snap_code::String: u8 = 5;
+let snap_code::Keyword: u8 = 6;
+let snap_code::Symbol: u8 = 7;
+let snap_code::List: u8 = 8;
+let snap_code::Vector: u8 = 9;
+let snap_code::Map: u8 = 10;
+let snap_code::Set: u8 = 11;
+let snap_code::None: u8 = 255;
 
 // The existing light-cljs service ABI uses arrays of data, ASCII-escaped
 // UTF-16 and four tagged numbers. Never evaluate requests as JavaScript,
@@ -299,6 +328,242 @@ recursive fn encode_value(heap: source::Heap&, v: source::Value, out: u8[>..]&, 
                 if !found || !encode_value(heap, element, out, level + 1, child, saved, cursor) { return false; }
             }
             out.push(']');
+        },
+        _ => { return false; },
+    }
+    return out.len <= max_bytes;
+}
+
+// ---- Compact Binary Wire (BBW1) ----
+
+recursive fn read_bin_value(heap: source::Heap&, s: const u8[:], at: i64&, elements: source::Value[>..]&, level: i64) -> source::Value, bool {
+    let bad = source::js_undefined();
+    if at >= s.len || level > max_depth || heap.fault != source::Fault.None { return bad, false; }
+    let tag = s[at]; at += 1;
+    if tag == bin_tag::Null { return source::js_null(), true; }
+    if tag == bin_tag::False { return source::boolean(false), true; }
+    if tag == bin_tag::True { return source::boolean(true), true; }
+    if tag == bin_tag::I32 {
+        let v, ok = binary::read_i32le(s, at);
+        if !ok { return bad, false; }
+        at += 4;
+        return source::number(v), true;
+    }
+    if tag == bin_tag::F64 {
+        let v, ok = binary::read_f64le(s, at);
+        if !ok { return bad, false; }
+        at += 8;
+        return source::number(v), true;
+    }
+    if tag == bin_tag::Latin1 {
+        let len_u, ok = binary::read_u32le(s, at);
+        let len: i64 = len_u;
+        if !ok || len > s.len - at - 4 { return bad, false; }
+        at += 4;
+        let slice = s[at..(at + len)];
+        at += len;
+        if len <= 32 {
+            let found = source::find_key(heap, slice);
+            if found.is_string() {
+                return found, source::charge(heap, len);
+            }
+        }
+        let v = source::text(heap, slice);
+        return v, heap.fault == source::Fault.None;
+    }
+    if tag == bin_tag::Utf16 {
+        let count_u, ok = binary::read_u32le(s, at);
+        let count: i64 = count_u;
+        if !ok || count > (s.len - at - 4) / 2 { return bad, false; }
+        at += 4;
+        var units: u16[>..] = [];
+        for i in count {
+            units.push(binary::u16le(s, at + i * 2));
+        }
+        at += count * 2;
+        let v = source::string(heap, units);
+        return v, heap.fault == source::Fault.None;
+    }
+    if tag == bin_tag::Token {
+        let id, ok = binary::read_u32le(s, at);
+        if !ok || id == 0 { return bad, false; }
+        at += 4;
+        let token = source::allocate(heap, source::Node { kind: node_kind::JsSymbol, function: id, namespace_value: source::js_null() });
+        if !token.is_object() { return bad, false; }
+        heap.tokens.push(token.id());
+        return source::symbol_at(token.id()), true;
+    }
+    if tag == bin_tag::Array {
+        let count_u, ok = binary::read_u32le(s, at);
+        let count: i64 = count_u;
+        if !ok || count > heap.limits.values { return bad, false; }
+        at += 4;
+        let start = elements.len;
+        for _ in count {
+            let v, vok = read_bin_value(heap, s, at, elements, level + 1);
+            if !vok || elements.len >= heap.limits.values { return bad, false; }
+            elements.push(v);
+        }
+        remember_leaf(heap, elements[start..]);
+        let v = source::new_array(heap, elements[start..]);
+        elements.resize(start);
+        return v, heap.fault == source::Fault.None;
+    }
+    return bad, false;
+}
+
+fn read_bin(heap: source::Heap&, s: const u8[:]) -> source::Value, bool {
+    var elements: source::Value[>..] = [];
+    var at:       i64                = 0;
+    let v, ok = read_bin_value(heap, s, at, elements, 0);
+    return v, ok && at == s.len;
+}
+
+fn encode_bin_string(heap: const source::Heap&, value: source::Value, out: u8[>..]&) -> bool {
+    let s = source::header(heap, value.sid());
+    if !s.wide {
+        if out.len + 5 + s.len > max_bytes { return false; }
+        out.push(bin_tag::Latin1);
+        binary::write_u32le(out, s.len);
+        out.append(source::narrow_run(heap, s));
+    } else {
+        if out.len + 5 + s.len * 2 > max_bytes { return false; }
+        out.push(bin_tag::Utf16);
+        binary::write_u32le(out, s.len);
+        out.append(bytes_of(source::wide_run(heap, s)));
+    }
+    return true;
+}
+
+fn encode_bin_number(n: f64, out: u8[>..]&) {
+    if n >= -2147483648.0 && n <= 2147483647.0 {
+        let iv = n as i32;
+        if iv == n && (iv != 0 || 1.0 / n > 0.0) {
+            out.push(bin_tag::I32);
+            binary::write_i32le(out, iv);
+            return;
+        }
+    }
+    out.push(bin_tag::F64);
+    binary::write_f64le(out, n);
+}
+
+fn snap_edge(out: u8[>..]&, cursor: i64&, id: i64, code: u8) {
+    if id == 0 {
+        out.push(0x20 | code);
+    } else if id == cursor + 1 {
+        cursor = id;
+        out.push(0x10 | code);
+    } else {
+        cursor = id;
+        out.push(0x30 | code);
+        binary::write_u32le(out, id as u32);
+    }
+}
+
+fn leaf_reference_bin(heap: source::Heap&, row: const source::Node&, out: u8[>..]&, cursor: i64&, snapshot: bool) -> bool {
+    let o = source::symbol_node(source::array_slot(heap, row, 1));
+    if o < 0 || !source::array_slot(heap, row, 2).is_null() { return false; }
+    let token .= source::node(heap, o);
+    if token.function == 0 || !token.namespace_value.is_string() { return false; }
+    let tag = source::array_slot(heap, row, 0);
+    let a = source::array_slot(heap, row, 3); let b = source::array_slot(heap, row, 4);
+    let string = token.length == form_tag::String;
+    if string {
+        if !b.is_undefined() || !source::key_is(heap, tag, "string") { return false; }
+    } else if !a.is_null() || !source::key_is(heap, tag, if token.length == form_tag::Symbol { "symbol" } else { "keyword" }) { return false; }
+    let payload = if string { a } else { b };
+    if !payload.is_string() || !source::same_text(heap, payload, token.namespace_value) { return false; }
+    if snapshot {
+        snap_edge(out, cursor, token.function, snap_code::LeafRef);
+    } else {
+        out.push(bin_tag::LeafRef);
+        binary::write_u32le(out, token.function);
+    }
+    return true;
+}
+
+fn snapshot_code_bin(h: source::Heap&, row: const source::Node&) -> u8 {
+    let c = snapshot_code(h, row);
+    if c == 0 { return snap_code::None; }
+    if c == 'N' { return snap_code::Nil; }
+    if c == 'F' { return snap_code::False; }
+    if c == 'T' { return snap_code::True; }
+    if c == 'D' { return snap_code::Number; }
+    if c == 'U' { return snap_code::String; }
+    if c == 'K' { return snap_code::Keyword; }
+    if c == 'Y' { return snap_code::Symbol; }
+    if c == 'L' { return snap_code::List; }
+    if c == 'V' { return snap_code::Vector; }
+    if c == 'M' { return snap_code::Map; }
+    if c == 'S' { return snap_code::Set; }
+    return snap_code::None;
+}
+
+fn encode_bin(heap: source::Heap&, v: source::Value, out: u8[>..]&, kind: Reply = Reply.Plain) -> bool {
+    var cursor: i64 = 0;
+    return encode_bin_value(heap, v, out, 0, kind, cursor) && out.len <= max_bytes;
+}
+
+recursive fn encode_bin_value(heap: source::Heap&, v: source::Value, out: u8[>..]&, level: i64, kind: Reply, cursor: i64&) -> bool {
+    if out.len >= max_bytes || level > max_depth || heap.fault != source::Fault.None { return false; }
+    match v.parts() {
+        Undefined, Null => { out.push(bin_tag::Null); },
+        Bool => { out.push(if v.flag() { bin_tag::True } else { bin_tag::False }); },
+        String => { return encode_bin_string(heap, v, out); },
+        Symbol => {
+            let o = source::symbol_node(v);
+            if o < 0 || source::node(heap, o).function == 0 { return false; }
+            out.push(bin_tag::Token);
+            binary::write_u32le(out, source::node(heap, o).function);
+        },
+        Number => { encode_bin_number(v.num(), out); },
+        Object => {
+            let row .= source::node(heap, v.id());
+            if row.kind != node_kind::Array { return false; }
+            if (kind == Reply.Form || kind == Reply.Snapshot) && row.length == 5 && !row.initialized() && row.count >= 5 && level < max_depth {
+                if leaf_reference_bin(heap, row, out, cursor, kind == Reply.Snapshot) { return out.len <= max_bytes; }
+                if kind == Reply.Snapshot {
+                    let token = source::array_slot(heap, row, 1);
+                    let o = source::symbol_node(token);
+                    let id: i64 = if o < 0 { 0 } else { source::node(heap, o).function };
+                    let code = if id > 0 || token.is_null() { snapshot_code_bin(heap, row) } else { snap_code::None };
+                    if code != snap_code::None {
+                        snap_edge(out, cursor, id, code);
+                        let a = source::array_slot(heap, row, 3);
+                        if code == snap_code::Nil || code == snap_code::False || code == snap_code::True {
+                            return out.len <= max_bytes;
+                        }
+                        if code == snap_code::Number {
+                            encode_bin_number(a.num(), out);
+                            return out.len <= max_bytes;
+                        }
+                        if code == snap_code::String {
+                            return encode_bin_string(heap, a, out) && out.len <= max_bytes;
+                        }
+                        if code == snap_code::Keyword || code == snap_code::Symbol {
+                            if a.is_null() { out.push(bin_tag::Null); }
+                            else if !encode_bin_string(heap, a, out) { return false; }
+                            return encode_bin_string(heap, source::array_slot(heap, row, 4), out) && out.len <= max_bytes;
+                        }
+                        // Collection (List, Vector, Map, Set): a is an Array of children.
+                        let arr .= source::node(heap, a.id());
+                        binary::write_u32le(out, arr.length);
+                        for i in arr.length {
+                            let element, found = source::own_element(heap, a, i);
+                            if !found || !encode_bin_value(heap, element, out, level + 1, Reply.Snapshot, cursor) { return false; }
+                        }
+                        return out.len <= max_bytes;
+                    }
+                }
+            }
+            out.push(bin_tag::Array);
+            binary::write_u32le(out, row.length);
+            for i in row.length {
+                let element, found = source::own_element(heap, v, i);
+                let child = if element.is_object() { child_kind(heap, kind, row, i) } else { Reply.Plain };
+                if !found || !encode_bin_value(heap, element, out, level + 1, child, cursor) { return false; }
+            }
         },
         _ => { return false; },
     }
