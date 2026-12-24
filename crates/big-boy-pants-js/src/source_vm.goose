@@ -970,7 +970,7 @@ inline fn unlimited_application(heap: const Heap&) -> bool {
 }
 fn clear_lookup_indexes(h: Heap&) {
     let heap .= owner_ref(h);
-    heap.demand_sites.clear(); heap.name_sites.clear(); heap.shape_sites_cache.clear(); heap.dictionary_sites.clear(); heap.initializers.clear(); heap.transition_cache.clear();
+    heap.demand_sites.clear(); heap.name_sites.clear(); heap.shape_sites_cache.clear(); heap.dictionary_sites.clear(); heap.dict_dir.clear(); heap.dict_buckets.clear(); heap.initializers.clear(); heap.transition_cache.clear();
     heap.field_cache.clear(); heap.dictionary_revision = 0; heap.resolution = ResolutionState {};
     heap.proto_watch.clear(); heap.proto_sites.clear(); heap.method_sites.clear(); heap.lexical_misses.clear(); heap.root_sites.clear();
 }
@@ -1210,6 +1210,30 @@ struct KeySlot { row: u32 = 4294967295, hash: u32 = 0 }
 // saved, including abandoned runs until evacuation.
 struct ArrayFill { owner: u32, start: u32 }
 struct Tops { omitted: i64 = 0, nodes: i64 = 0, values: i64 = 0, properties: i64 = 0, units: i64 = 0, strings: i64 = 0, latin1: i64 = 0, shapes: i64 = 0, accessors: i64 = 0, conts: i64 = 0 }
+// Disposable per-dictionary open-addressed hash index (unmetered application
+// sessions only). Maps large dictionary objects (`key_count >= dict_hash_min`)
+// to power-of-two bucket slices in `dict_buckets` storing 1-based property
+// positions (0 = empty). Never serialized into snapshots or forks; cleared on
+// compaction, reset, and cache eviction.
+struct DictIndex {
+    owner:       u32 = 4294967295,
+    keys_base:   u32 = 0,
+    built_count: u32 = 0,
+    start:       u32 = 0,
+    mask:        u32 = 0,
+    revision:    i64 = 0,
+}
+let dict_hash_min:   i64 = 16;
+let dict_dir_size:   i64 = 256;
+let dict_bucket_cap: i64 = 65536;
+checkfree inline fn dict_key_slot(w: i64, mask: i64) -> i64 {
+    let u = ((w + 1) as u64) * 11400714819323198485;
+    return (((u >> 32) ^ u) & (mask as u64)) as i64;
+}
+checkfree inline fn dict_dir_slot(o: i64) -> i64 {
+    let u = (o as u64) * 2654435761;
+    return ((u >> 24) & ((dict_dir_size - 1) as u64)) as i64;
+}
 root struct Heap {
     omitted: i64 = 0, fills: ArrayFill[>..] = [], filled: Value[>..] = [],
     // Shape proved to contain no indexed keys on Object.prototype.
@@ -1217,6 +1241,7 @@ root struct Heap {
     field_cache:        FieldSite[>..]   = [], resolution: ResolutionState = ResolutionState {},
     demand_sites:       DemandSite[>..]  = [],
     name_sites:         NameBlock[>..]   = [], shape_sites_cache: ShapeSite[>..] = [], dictionary_sites: u32[>..] = [],
+    dict_dir:           DictIndex[>..]   = [], dict_buckets: u32[>..] = [],
     proto_watch:        u64[>..]         = [], proto_sites: ProtoSite[>..] = [], method_sites: MethodSite[>..] = [], lexical_misses: LexicalMiss[>..] = [], root_sites: RootSite[>..] = [],
     transition_cache:   u32[>..]         = [],
     initializers:       Initializer[>..] = [], dictionary_revision: i64 = 0,
@@ -3148,30 +3173,126 @@ struct Own { found: bool = false, index: i64 = -1, value: Value = js_undefined()
 // The own property with interned key k of an ordinary object or a dictionary
 // array, without the exotic cases (own_entry): newest first, one work unit
 // an entry visited.
+checkfree fn dict_insert_key(buckets: u32[>..]&, start: i64, mask: i64, w: i64, pos: i64) {
+    let limit = mask + 1;
+    if start < 0 || limit <= 0 || start + limit > buckets.len { return; }
+    var slot = dict_key_slot(w, mask);
+    for _ in limit {
+        let idx = start + slot;
+        if idx >= 0 && idx < buckets.len {
+            if buckets[idx] == 0 { buckets[idx] = (pos + 1) as u32; return; }
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+checkfree fn dict_ensure_index(dir: DictIndex[>..]&, buckets: u32[>..]&, props: const Property[:], rev: i64, o: i64, keys: i64, count: i64) -> i64 {
+    let end = keys + count;
+    if keys < 0 || count < 0 || end < keys || end > props.len { return -1; }
+    let run = props[keys..end];
+    if dir.len != dict_dir_size {
+        dir.clear();
+        dir.resize(dict_dir_size, DictIndex {});
+    }
+    if dir.len != dict_dir_size { return -1; }
+    let base_slot = dict_dir_slot(o);
+    var chosen = base_slot;
+    for probe in 2 {
+        let s = (base_slot + probe) & (dict_dir_size - 1);
+        let d .= dir[s];
+        if d.owner == o {
+            if d.keys_base == keys && d.revision == rev {
+                if d.built_count == count { return s; }
+                let size:  i64 = (d.mask as i64) + 1;
+                let start: i64 = d.start;
+                if count > d.built_count && count * 4 <= size * 3 && start + size <= buckets.len {
+                    for pos in (d.built_count as i64)..run.len {
+                        let w = key_word(run[pos].key);
+                        dict_insert_key(buckets, start, d.mask, w, pos);
+                    }
+                    d.built_count = count as u32;
+                    return s;
+                }
+            }
+            chosen = s;
+            break;
+        }
+        if d.owner == no_row() { chosen = s; break; }
+    }
+    var size: i64 = 64;
+    while size < count * 2 && size < dict_bucket_cap { size *= 2; }
+    if count >= size { return -1; }
+    if buckets.len + size > dict_bucket_cap {
+        buckets.clear();
+        for i in dict_dir_size { dir[i] = DictIndex {}; }
+        chosen = base_slot;
+    }
+    let start = buckets.len;
+    buckets.resize(start + size, 0);
+    if buckets.len < start + size { return -1; }
+    let mask = size - 1;
+    for p, pos in run {
+        let w = key_word(p.key);
+        dict_insert_key(buckets, start, mask, w, pos);
+    }
+    let idx = chosen & (dict_dir_size - 1);
+    dir[idx] = DictIndex {
+        owner: o as u32, keys_base: keys as u32, built_count: count as u32,
+        start: start as u32, mask: mask as u32, revision: rev,
+    };
+    return idx;
+}
 checkfree fn find_own(heap: Heap&, o: i64, k: Value) -> Own {
     let n .= node(heap, o);
     if n.initialized() {
-        let w = key_word(k); var i: i64 = n.key_count();
+        let w = key_word(k); let count: i64 = n.key_count();
         // Look up a position hint, never a value. Insertions, deletes,
         // redefinitions and compaction may all change the dictionary.
         // Recheck the actual key in the live run before trusting any hint.
         if heap.dictionary_sites.len == shape_sites && heap.fault == Fault.None {
             let index = shape_index(o, w);
             let hint = heap.dictionary_sites[index];
-            if hint < i {
+            if hint < count {
                 let p = property_row(heap, n.keys + hint);
                 if key_word(p.key) == w { return Own { found: true, index: hint, value: p.value, attrs: p.attrs }; }
             }
+            if count >= dict_hash_min {
+                let dir_slot = dict_ensure_index(heap.dict_dir, heap.dict_buckets, heap.properties, heap.dictionary_revision, o, n.keys, count);
+                if dir_slot >= 0 && dir_slot < heap.dict_dir.len {
+                    let d = heap.dict_dir[dir_slot];
+                    let start: i64 = d.start; let mask: i64 = d.mask; let limit = mask + 1;
+                    if start >= 0 && limit > 0 && start + limit <= heap.dict_buckets.len {
+                        var slot = dict_key_slot(w, mask);
+                        for _ in limit {
+                            let idx = start + slot;
+                            if idx < 0 || idx >= heap.dict_buckets.len { break; }
+                            let b: i64 = heap.dict_buckets[idx];
+                            if b == 0 { return Own {}; }
+                            let pos = b - 1;
+                            if pos < count {
+                                let p = property_row(heap, n.keys + pos);
+                                if key_word(p.key) == w {
+                                    if index >= 0 && index < heap.dictionary_sites.len { heap.dictionary_sites[index] = pos as u32; }
+                                    return Own { found: true, index: pos, value: p.value, attrs: p.attrs };
+                                }
+                            }
+                            slot = (slot + 1) & mask;
+                        }
+                        return Own {};
+                    }
+                }
+            }
+            var i = count;
             while i > 0 {
                 i -= 1;
                 let p = property_row(heap, n.keys + i);
                 if key_word(p.key) == w {
-                    heap.dictionary_sites[index] = i as u32;
+                    if index >= 0 && index < heap.dictionary_sites.len { heap.dictionary_sites[index] = i as u32; }
                     return Own { found: true, index: i, value: p.value, attrs: p.attrs };
                 }
             }
             return Own {};
         }
+        var i = count;
         while i > 0 {
             i -= 1;
             if !charge(heap) { return Own {}; }
@@ -3393,7 +3514,7 @@ fn delete_own(heap: Heap&, o: i64, k: Value) -> bool {
     if at < 0 { return false; }
     let count: i64 = node(heap, o).key_count();
     if !charge(heap, count - at) { return false; }
-    if heap.initializers.len != 0 { heap.dictionary_revision += 1; }
+    if heap.initializers.len != 0 || heap.dict_dir.len != 0 { heap.dictionary_revision += 1; }
     for i in (at + 1)..count { set_dict_at(heap, o, i - 1, dict_at(heap, o, i)); }
     set_dict_at(heap, o, count - 1, Property {}); node_mut(heap, o).shape_or_count = (count - 1) as u32;
     return true;

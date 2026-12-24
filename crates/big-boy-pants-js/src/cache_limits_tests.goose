@@ -364,11 +364,82 @@ fn store_boundaries() {
     for n in 3..7 { cold_store(code, pc, n, false); cold_store(code, pc, n, true); }
     spill_store(code, pc, false); spill_store(code, pc, true);
 }
+fn dict_hash_index(code: source::Code&) {
+    var h = source::Heap { code: code, limits: application::limits(67108864, 1048576) };
+    assert(source::initialize(h));
+    application::enable_caches(h, spare);
+    assert(h.dict_dir.len == 0 && h.dict_buckets.len == 0);
+    // Build a dictionary object past shape_limit (64) -> 120 keys.
+    let o = source::allocate(h, source::Node { kind: node_kind::Object });
+    var keys: source::Value[>..] = [];
+    for i in 120 {
+        let k = source::key_named(h, str("prop_", i));
+        keys.push(k);
+        assert(source::put(h, o, k, source::number(i * 10 + 1)));
+    }
+    assert(source::node(h, o.id()).initialized() && source::node(h, o.id()).key_count() == 120);
+    // Clear global hint cache so every lookup exercises the per-dict hash index.
+    for i in h.dictionary_sites.len { h.dictionary_sites[i] = 0; }
+    for i in 120 {
+        let found = source::find_own(h, o.id(), keys[i]);
+        assert(found.found && found.index == i && found.value == source::number(i * 10 + 1));
+    }
+    assert(h.dict_dir.len == source::dict_dir_size && h.dict_buckets.len >= 256);
+    // Negative lookups (absent keys) must resolve in O(1) via empty bucket.
+    for i in 32 {
+        let miss = source::key_named(h, str("missing_", i));
+        assert(!source::find_own(h, o.id(), miss).found);
+    }
+    // Incremental append without regrow + regrow past capacity.
+    for i in 120..260 {
+        let k = source::key_named(h, str("prop_", i));
+        keys.push(k);
+        assert(source::put(h, o, k, source::number(i * 10 + 1)));
+    }
+    for i in h.dictionary_sites.len { h.dictionary_sites[i] = 0; }
+    for i in 260 {
+        let found = source::find_own(h, o.id(), keys[i]);
+        assert(found.found && found.index == i && found.value == source::number(i * 10 + 1));
+    }
+    // Symbol key inside dictionary.
+    let sym = source::symbol_value(well_known::ToStringTag);
+    assert(source::put(h, o, sym, source::number(999)));
+    for i in h.dictionary_sites.len { h.dictionary_sites[i] = 0; }
+    let sf = source::find_own(h, o.id(), sym);
+    assert(sf.found && sf.value == source::number(999));
+    // Delete shifts later records down and bumps dictionary_revision; re-append
+    // restores the exact same key_count so revision-based invalidation is tested.
+    let del_k = keys[50];
+    assert(source::delete_own(h, o.id(), del_k));
+    assert(!source::find_own(h, o.id(), del_k).found);
+    let rep_k = source::key_named(h, "replacement_50");
+    assert(source::put(h, o, rep_k, source::number(5050)));
+    for i in h.dictionary_sites.len { h.dictionary_sites[i] = 0; }
+    assert(!source::find_own(h, o.id(), del_k).found);
+    let rf = source::find_own(h, o.id(), rep_k);
+    assert(rf.found && rf.value == source::number(5050));
+    let shifted = source::find_own(h, o.id(), keys[259]);
+    assert(shifted.found && shifted.value == source::number(2591));
+    // Reclaim clears disposable dict_dir & dict_buckets, then rebuilds cleanly.
+    var job = source::Job { heap: h };
+    assert(source::start(job, source::closure(h, 0, []), []));
+    job.result = o;
+    source::reclaim(job);
+    assert(h.dict_dir.len == 0 && h.dict_buckets.len == 0);
+    let after = source::find_own(h, job.result.id(), source::key_named(h, "replacement_50"));
+    assert(after.found && after.value == source::number(5050));
+    assert(h.dict_dir.len == source::dict_dir_size);
+    assert(source::retire(job));
+    source::clear_lookup_indexes(h);
+    assert(h.dict_dir.len == 0 && h.dict_buckets.len == 0);
+    print("hash-indexed dictionary tests passed");
+}
 fn main() {
     loop_scratch();
     store_boundaries();
     var code = source::Code {}; var reason: u8[>..] = [];
     assert(compile_source(code, "(()=>{const o={}; o.x=42; return 42;})()", reason) == 0);
+    dict_hash_index(code);
     images(code);
     fork_cache(code);
     compiler_guards(code);
