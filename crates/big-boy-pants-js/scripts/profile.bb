@@ -261,7 +261,7 @@
       (let [reply (run [runner "--application" 67108864 1048576]
                        ;; The standalone trainer uses the full limit. An inherited
                        ;; BBP_SESSION_SHARE could make it ask stdin for a grant.
-                       {:env (dissoc (into {} (System/getenv)) "BBP_SESSION_SHARE")
+                       {:env (dissoc (into {} (System/getenv)) "BBP_SESSION_SHARE" "BBP_BINARY_WIRE" "BBP_TRANSPORT")
                         :extra-env {"LLVM_PROFILE_FILE" (str profile)
                                     "BBP_SNAPSHOT_WIRE" "1"
                                     "BBP_JIT" "on" "BBP_JIT_CALLS" "on"

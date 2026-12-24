@@ -27,11 +27,13 @@
 #define BBP_STATE_REP_READY 3
 #define BBP_STATE_EXITED    4
 
-#define BBP_SPIN_ITERS 256
+#define BBP_DEFAULT_SPIN_US 200
 
 static inline void bbp_cpu_relax(void) {
 #if defined(__aarch64__)
-    __asm__ __volatile__("yield" ::: "memory");
+    /* On Apple Silicon, `yield` is a ~1-cycle NOP; `isb` pauses pipeline
+       speculation (~10-15 ns) and avoids cache-line thrashing while spinning. */
+    __asm__ __volatile__("isb" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");
 #else
@@ -39,14 +41,55 @@ static inline void bbp_cpu_relax(void) {
 #endif
 }
 
+static inline uint64_t bbp_spin_now(void) {
+#if defined(__aarch64__)
+    uint64_t v;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#elif defined(__x86_64__)
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+#else
+    return 0;
+#endif
+}
+
+static uint64_t bbp_spin_ticks_default(void) {
+    int64_t us = BBP_DEFAULT_SPIN_US;
+    const char *env = getenv("BBP_SPIN_US");
+    if (env && env[0] != '\0') {
+        char *end = NULL;
+        long long parsed = strtoll(env, &end, 10);
+        if (end && *end == '\0' && parsed >= 0 && parsed <= 10000) {
+            us = (int64_t)parsed;
+        }
+    }
+    if (us <= 0) return 0;
+#if defined(__aarch64__)
+    uint64_t freq = 0;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (freq == 0) freq = 24000000ULL;
+    return ((uint64_t)us * freq) / 1000000ULL;
+#elif defined(__x86_64__)
+    return (uint64_t)us * 2500ULL;
+#else
+    return 0;
+#endif
+}
+
 typedef struct BbpChannel {
-    _Atomic int state;
+    /* Hot handoff cache line (isolated from cold mutex/condvar). */
+    _Alignas(128) _Atomic int state;
     _Atomic int rust_waiting;
     _Atomic int worker_waiting;
     _Atomic int cancelled;
     _Atomic int closed;
-    _Atomic int refs;
+    _Atomic int worker_exited;
+    uint64_t spin_ticks;
 
+    /* Cold synchronization & lifecycle line. */
+    _Alignas(128) _Atomic int refs;
     pthread_mutex_t mu;
     pthread_cond_t cond_rust;
     pthread_cond_t cond_worker;
@@ -76,8 +119,7 @@ typedef struct BbpChannel {
     int64_t drop_len;
     int64_t drop_cap;
 
-    /* Contained abort / exit status (worker_exited atomic; abort_buf protected by mu). */
-    _Atomic int worker_exited;
+    /* Contained abort / exit status (abort_buf protected by mu). */
     int aborted;
     uint8_t *abort_buf;
     int64_t abort_len;
@@ -100,8 +142,9 @@ static int bbp_grow_buf(uint8_t **buf, int64_t *cap, int64_t need) {
 uint64_t bbp_chan_create(const uint8_t *image_ptr, int64_t image_len,
                          int64_t memory_limit, int64_t stack_limit,
                          int64_t share_grant, int64_t wire_mode) {
-    BbpChannel *ch = (BbpChannel *)calloc(1, sizeof(BbpChannel));
-    if (!ch) return 0;
+    BbpChannel *ch = NULL;
+    if (posix_memalign((void **)&ch, 128, sizeof(BbpChannel)) != 0 || !ch) return 0;
+    memset(ch, 0, sizeof(BbpChannel));
     atomic_init(&ch->state, BBP_STATE_WORKING);
     atomic_init(&ch->rust_waiting, 0);
     atomic_init(&ch->worker_waiting, 0);
@@ -109,6 +152,7 @@ uint64_t bbp_chan_create(const uint8_t *image_ptr, int64_t image_len,
     atomic_init(&ch->closed, 0);
     atomic_init(&ch->refs, 2); /* 1 Rust handle + 1 Goose reaper */
     atomic_init(&ch->worker_exited, 0);
+    ch->spin_ticks = bbp_spin_ticks_default();
     pthread_mutex_init(&ch->mu, NULL);
     pthread_cond_init(&ch->cond_rust, NULL);
     pthread_cond_init(&ch->cond_worker, NULL);
@@ -203,19 +247,32 @@ int32_t bbp_chan_post_req(uint64_t handle, const uint8_t *p0, int64_t n0,
 /* Returns: 0 = timeout, 1 = REP_READY, 2 = EXITED. */
 int32_t bbp_chan_wait_rep(uint64_t handle, int32_t timeout_ms) {
     BbpChannel *ch = (BbpChannel *)(uintptr_t)handle;
-    for (int i = 0; i < BBP_SPIN_ITERS; i++) {
-        int st = atomic_load_explicit(&ch->state, memory_order_acquire);
-        if (st == BBP_STATE_REP_READY) return 1;
-        if (st == BBP_STATE_EXITED || atomic_load_explicit(&ch->worker_exited, memory_order_acquire)) {
-            if (atomic_load_explicit(&ch->state, memory_order_acquire) == BBP_STATE_REP_READY) return 1;
-            return 2;
+    int st = atomic_load_explicit(&ch->state, memory_order_acquire);
+    if (st == BBP_STATE_REP_READY) return 1;
+    if (st == BBP_STATE_EXITED || atomic_load_explicit(&ch->worker_exited, memory_order_acquire)) {
+        if (atomic_load_explicit(&ch->state, memory_order_acquire) == BBP_STATE_REP_READY) return 1;
+        return 2;
+    }
+    uint64_t spin = ch->spin_ticks;
+    if (spin > 0) {
+        uint64_t deadline = bbp_spin_now() + spin;
+        for (;;) {
+            for (int i = 0; i < 16; i++) {
+                st = atomic_load_explicit(&ch->state, memory_order_acquire);
+                if (st == BBP_STATE_REP_READY) return 1;
+                if (st == BBP_STATE_EXITED || atomic_load_explicit(&ch->worker_exited, memory_order_acquire)) {
+                    if (atomic_load_explicit(&ch->state, memory_order_acquire) == BBP_STATE_REP_READY) return 1;
+                    return 2;
+                }
+                bbp_cpu_relax();
+            }
+            if ((int64_t)(bbp_spin_now() - deadline) >= 0) break;
         }
-        bbp_cpu_relax();
     }
     pthread_mutex_lock(&ch->mu);
     atomic_store_explicit(&ch->rust_waiting, 1, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
-    int st = atomic_load_explicit(&ch->state, memory_order_acquire);
+    st = atomic_load_explicit(&ch->state, memory_order_acquire);
     int res = 0;
     if (st == BBP_STATE_REP_READY) {
         res = 1;
@@ -308,12 +365,21 @@ static uint8_t bbp_chan_is_cancelled(gs_u64 handle) {
 }
 
 static void bbp_chan_wait_consumed(BbpChannel *ch) {
-    for (int i = 0; i < BBP_SPIN_ITERS; i++) {
-        int st = atomic_load_explicit(&ch->state, memory_order_acquire);
-        if (st != BBP_STATE_REP_READY) return;
-        if (atomic_load_explicit(&ch->closed, memory_order_acquire) ||
-            atomic_load_explicit(&ch->cancelled, memory_order_acquire)) return;
-        bbp_cpu_relax();
+    if (atomic_load_explicit(&ch->state, memory_order_acquire) != BBP_STATE_REP_READY) return;
+    if (atomic_load_explicit(&ch->closed, memory_order_acquire) ||
+        atomic_load_explicit(&ch->cancelled, memory_order_acquire)) return;
+    uint64_t spin = ch->spin_ticks;
+    if (spin > 0) {
+        uint64_t deadline = bbp_spin_now() + spin;
+        for (;;) {
+            for (int i = 0; i < 16; i++) {
+                if (atomic_load_explicit(&ch->state, memory_order_acquire) != BBP_STATE_REP_READY) return;
+                if (atomic_load_explicit(&ch->closed, memory_order_acquire) ||
+                    atomic_load_explicit(&ch->cancelled, memory_order_acquire)) return;
+                bbp_cpu_relax();
+            }
+            if ((int64_t)(bbp_spin_now() - deadline) >= 0) break;
+        }
     }
     pthread_mutex_lock(&ch->mu);
     atomic_store_explicit(&ch->worker_waiting, 1, memory_order_release);
@@ -370,13 +436,25 @@ static void bbp_chan_send_rep(gs_u64 handle, gs_i64 tag, sl_u8 data, gs_i64 used
    Does NOT copy into Goose yet if caller wants to check size first (RESTORE). */
 static gs_i64 bbp_chan_wait_req_len(gs_u64 handle) {
     BbpChannel *ch = (BbpChannel *)(uintptr_t)handle;
-    for (int i = 0; i < BBP_SPIN_ITERS; i++) {
-        if (atomic_load_explicit(&ch->state, memory_order_acquire) == BBP_STATE_REQ_READY) {
-            return ch->req_len;
+    if (atomic_load_explicit(&ch->state, memory_order_acquire) == BBP_STATE_REQ_READY) {
+        return ch->req_len;
+    }
+    if (atomic_load_explicit(&ch->closed, memory_order_acquire) ||
+        atomic_load_explicit(&ch->cancelled, memory_order_acquire)) return -1;
+    uint64_t spin = ch->spin_ticks;
+    if (spin > 0) {
+        uint64_t deadline = bbp_spin_now() + spin;
+        for (;;) {
+            for (int i = 0; i < 16; i++) {
+                if (atomic_load_explicit(&ch->state, memory_order_acquire) == BBP_STATE_REQ_READY) {
+                    return ch->req_len;
+                }
+                if (atomic_load_explicit(&ch->closed, memory_order_acquire) ||
+                    atomic_load_explicit(&ch->cancelled, memory_order_acquire)) return -1;
+                bbp_cpu_relax();
+            }
+            if ((int64_t)(bbp_spin_now() - deadline) >= 0) break;
         }
-        if (atomic_load_explicit(&ch->closed, memory_order_acquire) ||
-            atomic_load_explicit(&ch->cancelled, memory_order_acquire)) return -1;
-        bbp_cpu_relax();
     }
     pthread_mutex_lock(&ch->mu);
     atomic_store_explicit(&ch->worker_waiting, 1, memory_order_release);
