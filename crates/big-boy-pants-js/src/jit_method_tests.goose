@@ -82,6 +82,10 @@ fn main() {
     check_case("nested_forof_destructure_finally",
         "function sumMap(m){let acc=0; for(const [k,v] of m){acc+=k*10+v;} return acc;} function nestedTry(x){let t=0; try{try{t+=x;}finally{t+=1;} t+=10;}finally{t+=100;} return t;} const m=new Map([[1,2],[3,4],[5,6]]); let res=0; for(let i=0;i<40;i++){res+=sumMap(m)+nestedTry(i);} res;");
 
+    // Lazy closure ICs, primitive/string ICs, dictionary global & object ICs, dense array Empty-slot writes, narrow/wide string === & truthy, short-circuit superinstructions
+    check_case("hot_ics_strings_empty_elems_super",
+        "globalThis.GVAL=5; let lexShadow=100; const dict={a:1,b:2,del:3}; delete dict.del; Number.prototype.myTag=3; function inc(x){return x+1;} function run(arr,s1,s2,w1,w2,k){let acc=0; const f=inc; acc+=f.call(null,k)+(f.noSuch??2)+(f.length)+dict.a+dict.b+GVAL+lexShadow; acc+=(k.myTag??0)+(s1.length)+(s1===s2?10:0)+(s1==='hello'?20:0)+(w1===w2?30:0)+(s1?1:0)+(''?100:2); const x=k>0&&dict.a; const y=k<0||dict.b; arr[k&31]=k+1; return acc+(x?1:0)+(y?2:0)+arr[k&31];} const buf=new Array(32); let total=0; for(let i=0;i<60;i++){total+=run(buf,'hel'+'lo','hello','caf\\u00e9\\u2603','caf\\u00e9\\u2603',i);} delete Number.prototype.myTag; total;");
+
     check_case("args_rest_forof_construct",
         "function Point(x,y){this.x=x;this.y=y;} function varargs(){let s=arguments.length;for(let i=0;i<arguments.length;i++)s+=arguments[i];const sl=Array.prototype.slice.call(arguments,1);for(const x of sl)s+=x;return s;} function restFn(a,...xs){let s=a;for(const v of xs)s+=v;return s;} function driver(i){const p=new Point(i,i+1);const t=typeof p==='object'&&typeof varargs==='function'&&typeof i==='number'?1:0;return p.x+p.y+varargs(1,2,3,4,5)+restFn(10,1,2,3)+t;} let acc=0;for(let i=0;i<40;i++)acc+=driver(i); acc;");
 

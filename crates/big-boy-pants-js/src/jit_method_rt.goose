@@ -201,7 +201,15 @@ fn method_sync_ctx(cache: jit::Cache&, owner: Job&) {
     ctx.reclaims = h.reclaims as u32;
     ctx.proto_epoch = h.resolution.proto_epoch;
     ctx.call_method = h.call_method.word;
-    ctx.global_id = if !job.lexicals.is_object() && h.global.is_object() { h.global.id() } else { -1 };
+    ctx.global_id = if h.global.is_object() { h.global.id() } else { -1 };
+    ctx.lexicals_shape = if !job.lexicals.is_object() { 0 }
+        else if !node(h, job.lexicals.id()).initialized() { node(h, job.lexicals.id()).shape_id() }
+        else { 0xffffffffffffffff };
+    ctx.properties_base = if h.properties.len > 0 { method_ptr_u8(bytes_of(h.properties)[0]) } else { 0 };
+    ctx.strings_base = if h.strings.len > 0 { method_ptr_u8(bytes_of(h.strings)[0]) } else { 0 };
+    ctx.strings_len = h.strings.len;
+    ctx.narrow_base = if h.latin1.len > 0 { method_ptr_u8(h.latin1[0]) } else { 0 };
+    ctx.clean_indices = if clean_indices(h) { 1 } else { 0 };
 
     let base_w = max(max(job.protected_nodes, job.owned_nodes), h.resolution.completed_end);
     ctx.min_writable = if job.foreign.len == 0 { base_w } else { 0x7fffffffffffffff };
@@ -252,13 +260,51 @@ fn method_compile_fn(cache: jit::Cache&, owner: Job&, fid: i64) -> u64 {
     return addr;
 }
 
+fn method_str_eq(h: const Heap&, v: Value, text: const u8[:]) -> bool {
+    if !v.is_string() { return false; }
+    let s = header(h, v.sid());
+    if s.len != text.len { return false; }
+    for j in text.len {
+        if unit(h, v, j) != text[j] { return false; }
+    }
+    return true;
+}
+
 // Populate MethodIC[ic_id] from a successful GetNamed field_cache hit.
 fn method_populate_get_ic(cache: jit::Cache&, h: const Heap&, ic_id: i64, site_pc: i64, receiver: Value, name: Value) {
     let c .= owner_ref(cache);
-    if ic_id < 0 || ic_id >= c.method_ics.len || !receiver.is_object() || h.field_cache.len == 0 { return; }
+    if ic_id < 0 || ic_id >= c.method_ics.len || h.field_cache.len == 0 || !name.is_string() { return; }
+    if !receiver.is_object() {
+        if receiver.is_string() {
+            let fc .= h.field_cache[field_index(site_pc, 0x53545200)];
+            if fc.site != (site_pc as u32) { return; }
+            if fc.mode == field_mode::StringLength {
+                c.method_ics[ic_id] = method_jit::MethodIC { reclaim: h.reclaims as u32, mode: ic_mode::StringLength };
+            } else if fc.mode == field_mode::StringProtoValue {
+                c.method_ics[ic_id] = method_jit::MethodIC {
+                    val: fc.value.word, aux2: fc.aux2, reclaim: h.reclaims as u32, mode: ic_mode::StringProtoValue,
+                };
+            }
+            return;
+        }
+        if receiver.is_number() || receiver.is_bool() {
+            let tag: u32 = if receiver.is_number() { 1 } else { 2 };
+            let fc .= h.field_cache[field_index(site_pc, 0x50524900 | tag)];
+            if fc.site == (site_pc as u32) && fc.mode == field_mode::PrimProtoValue && fc.shape == tag {
+                c.method_ics[ic_id] = method_jit::MethodIC {
+                    val:  fc.value.word, aux2: fc.aux2, reclaim: h.reclaims as u32,
+                    mode: if receiver.is_number() { ic_mode::NumberProtoValue } else { ic_mode::BoolProtoValue },
+                };
+            }
+        }
+        return;
+    }
     let o = receiver.id();
     let rec .= node(h, o);
-    if rec.kind == node_kind::Proxy || lazy_function(h, o) { return; }
+    if rec.kind == node_kind::Proxy { return; }
+    let is_lazy_prop = rec.kind == node_kind::Closure &&
+        (method_str_eq(h, name, "length") || method_str_eq(h, name, "name") || method_str_eq(h, name, "prototype"));
+    if is_lazy_prop && lazy_function(h, o) { return; }
     let fc .= h.field_cache[field_index(site_pc, field_family(rec, name, false))];
     if fc.site != (site_pc as u32) || fc.kind != rec.kind { return; }
     if fc.mode == field_mode::ArrayLength {
@@ -267,7 +313,18 @@ fn method_populate_get_ic(cache: jit::Cache&, h: const Heap&, ic_id: i64, site_p
         };
         return;
     }
-    if rec.initialized() || rec.indexed() { return; }
+    if rec.indexed() { return; }
+    if rec.initialized() {
+        if fc.mode == field_mode::OwnDict && fc.aux < rec.key_count() {
+            let entry = dict_at(h, o, fc.aux);
+            if entry.key.is_string() && !entry.value.is_accessor() {
+                c.method_ics[ic_id] = method_jit::MethodIC {
+                    val: entry.key.word, aux: fc.aux, reclaim: h.reclaims as u32, mode: ic_mode::OwnDict, kind: fc.kind,
+                };
+            }
+        }
+        return;
+    }
     if fc.mode == field_mode::OwnShape {
         let local = inline_slots(rec);
         let slot: i64 = fc.aux;
@@ -286,7 +343,7 @@ fn method_populate_get_ic(cache: jit::Cache&, h: const Heap&, ic_id: i64, site_p
         };
         return;
     }
-    if fc.mode == field_mode::ProtoValue && rec.kind != node_kind::Closure {
+    if fc.mode == field_mode::ProtoValue && !is_lazy_prop {
         let pbits = rec.flags & parent_bits::Mask;
         // Only cache non-extended parent links (Implicit, Null, or direct Object)
         if pbits == parent_bits::Extended { return; }
@@ -324,15 +381,38 @@ fn method_populate_set_ic(cache: jit::Cache&, h: const Heap&, ic_id: i64, site_p
     };
 }
 
-// Populate MethodIC[ic_id] for GetGlobal OwnShape hit.
-fn method_populate_global_ic(cache: jit::Cache&, job: const Job&, ic_id: i64, site_pc: i64) {
+// Populate MethodIC[ic_id] for GetGlobal OwnShape or OwnDict hit.
+fn method_populate_global_ic(cache: jit::Cache&, owner: Job&, ic_id: i64, site_pc: i64, name: Value) {
     let c .= owner_ref(cache);
+    let job .= owner_ref(owner);
     let h .= job.heap;
-    if ic_id < 0 || ic_id >= c.method_ics.len || h.field_cache.len == 0 || job.lexicals.is_object() || !h.global.is_object() { return; }
-    let g .= node(h, h.global.id());
-    if g.kind != node_kind::Object || g.initialized() || g.indexed() { return; }
+    if ic_id < 0 || ic_id >= c.method_ics.len || h.field_cache.len == 0 || !h.global.is_object() || !name.is_string() { return; }
+    var lex_shape: u32 = 0;
+    if job.lexicals.is_object() {
+        let ln .= node(h, job.lexicals.id());
+        if ln.initialized() { return; }
+        let canonical = intern(h, name);
+        if h.fault != Fault.None || lexical_entry(job, canonical).found || h.fault != Fault.None { return; }
+        lex_shape = ln.shape_id();
+    }
+    let go = h.global.id();
+    let g .= node(h, go);
+    if g.kind != node_kind::Object || g.indexed() { return; }
     let fc .= h.field_cache[field_index(site_pc, g.shape_id())];
-    if fc.site != (site_pc as u32) || fc.mode != field_mode::OwnShape || fc.absent { return; }
+    if fc.site != (site_pc as u32) || fc.absent { return; }
+    if g.initialized() {
+        if fc.mode == field_mode::OwnDict && fc.aux < g.key_count() {
+            let entry = dict_at(h, go, fc.aux);
+            if entry.key.is_string() && !entry.value.is_accessor() {
+                c.method_ics[ic_id] = method_jit::MethodIC {
+                    val:     entry.key.word, aux: fc.aux, aux2: lex_shape,
+                    reclaim: h.reclaims as u32, mode: ic_mode::OwnDict, kind: node_kind::Object,
+                };
+            }
+        }
+        return;
+    }
+    if fc.mode != field_mode::OwnShape { return; }
     let local = inline_slots(g);
     let slot: i64 = fc.aux;
     var mode: u8  = ic_mode::OwnOverflow;
@@ -346,7 +426,7 @@ fn method_populate_global_ic(cache: jit::Cache&, job: const Job&, ic_id: i64, si
         aux = (slot - local) as u32;
     }
     c.method_ics[ic_id] = method_jit::MethodIC {
-        shape: fc.shape, aux: aux, reclaim: h.reclaims as u32, mode: mode, kind: node_kind::Object,
+        shape: fc.shape, aux: aux, aux2: lex_shape, reclaim: h.reclaims as u32, mode: mode, kind: node_kind::Object,
     };
 }
 
@@ -486,6 +566,7 @@ recursive fn method_run_loop(
     let prev_host_sp = c.method_ctx.host_sp;
     let prev_steps_left = c.method_ctx.steps_left;
     let prev_steps_init = c.method_ctx.steps_initial;
+    let prev_depth = c.method_ctx.depth;
     let prev_status = c.method_ctx.status;
     let prev_exc = c.method_ctx.exc_val;
     let prev_aot_left = c.aot_steps_left;
@@ -580,7 +661,7 @@ recursive fn method_run_loop(
                 let throws = g3 != 0;
                 res = aot_get_global_miss(job, loops, c, -1, spc, name, throws);
                 if c.aot_status == aot_status::Ok && ic_id >= 0 {
-                    method_populate_global_ic(c, job, ic_id, spc);
+                    method_populate_global_ic(c, job, ic_id, spc, name);
                 }
             },
             yield_op::GetElemMiss => {
@@ -750,6 +831,7 @@ recursive fn method_run_loop(
             c.method_ctx.host_sp = prev_host_sp;
             c.method_ctx.steps_left = prev_steps_left;
             c.method_ctx.steps_initial = prev_steps_init;
+            c.method_ctx.depth = prev_depth;
             c.method_ctx.status = prev_status;
             c.method_ctx.exc_val = prev_exc;
             c.aot_steps_left = prev_aot_left;
@@ -796,6 +878,7 @@ recursive fn method_run_loop(
     c.method_ctx.host_sp = prev_host_sp;
     c.method_ctx.steps_left = prev_steps_left;
     c.method_ctx.steps_initial = prev_steps_init;
+    c.method_ctx.depth = prev_depth;
     c.method_ctx.status = prev_status;
     c.method_ctx.exc_val = prev_exc;
     c.aot_steps_left = prev_aot_left;
