@@ -1,0 +1,7 @@
+[package]
+name = "bbp-rt"
+version = "0.1.0"
+edition = "2024"
+description = "no_std bounded-arena runtime for Rust-ported big-boy-pants-js (BBP)"
+
+[dependencies]

@@ -304,6 +304,14 @@ impl Bindings {
             .filter(|host| host.bin_wire)
     }
 
+    #[cfg(all(light_bbp_linked, light_rust_bbp))]
+    pub(super) fn direct_host(&self) -> Option<Rc<Bbp>> {
+        self.transport
+            .get()
+            .and_then(Weak::upgrade)
+            .filter(|host| host.direct_handle().is_some())
+    }
+
     fn probe_index(&self) -> Option<usize> {
         self.namespace_probe.borrow().as_ref().map(|p| p.0)
     }
@@ -367,7 +375,10 @@ impl ReaderDictionary {
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const RESTORE: &[u8] = b"RESTORE";
 const MAX_PROJECT: usize = MAX_FRAME - RESTORE.len();
+#[cfg(not(light_rust_bbp))]
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bbp-services.gsp"));
+#[cfg(light_rust_bbp)]
+const IMAGE: &[u8] = &[];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
@@ -646,13 +657,154 @@ impl Drop for Share {
         self.pool.give(self.extra.get());
     }
 }
-#[cfg(light_bbp_linked)]
+#[cfg(all(light_bbp_linked, light_rust_bbp))]
+mod inprocess {
+    use std::sync::OnceLock;
+
+    const BBP_SERVICES_JS: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/bbp-services.js"));
+
+    pub(super) const TAG_OK: i32 = 1;
+    pub(super) const TAG_EXPORT: i32 = 2;
+    pub(super) const TAG_ERROR: i32 = 3;
+    pub(super) const TAG_HOST: i32 = 4;
+    pub(super) const TAG_GROW: i32 = 5;
+    pub(super) const TAG_MEMORY: i32 = 6;
+    pub(super) const TAG_FAULT: i32 = 7;
+    pub(super) const TAG_FORK: i32 = 8;
+    pub(super) const TAG_REFUSE: i32 = 9;
+
+    pub(super) fn embedded_image() -> &'static [u8] {
+        static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
+        IMAGE.get_or_init(|| {
+            let cache_name = format!(
+                "light-cljs-rust-bbp-img-{}.bin",
+                env!("LIGHT_CLJS_COMPILER_IDENTITY")
+            );
+            let cache_path = std::env::temp_dir().join(cache_name);
+            if let Ok(bytes) = std::fs::read(&cache_path)
+                && !bytes.is_empty()
+            {
+                return bytes;
+            }
+            let frozen = bbp_host::channel::freeze_service_js(BBP_SERVICES_JS)
+                .expect("freeze Rust BBP service image");
+            let tmp = cache_path.with_extension(format!("tmp-{}", std::process::id()));
+            if std::fs::write(&tmp, &frozen).is_ok() {
+                let _ = std::fs::rename(&tmp, &cache_path);
+            }
+            frozen
+        })
+    }
+
+    pub(super) fn enabled() -> bool {
+        true
+    }
+
+    pub(super) unsafe fn bbp_chan_create(
+        image_ptr: *const u8,
+        image_len: i64,
+        memory_limit: i64,
+        stack_limit: i64,
+        share_grant: i64,
+        wire_mode: i64,
+    ) -> u64 {
+        bbp_host::direct::create(
+            image_ptr,
+            image_len,
+            memory_limit,
+            stack_limit,
+            share_grant,
+            wire_mode,
+        )
+    }
+    pub(super) unsafe fn bbp_chan_release(handle: u64) {
+        bbp_host::direct::release(handle);
+    }
+    pub(super) unsafe fn bbp_chan_cancel(handle: u64) {
+        bbp_host::direct::cancel(handle);
+    }
+    pub(super) unsafe fn bbp_chan_close(handle: u64, wait_ms: i32, cancel_now: i32) {
+        bbp_host::direct::close(handle, wait_ms, cancel_now);
+    }
+    pub(super) unsafe fn bbp_chan_post_req(
+        handle: u64,
+        p0: *const u8,
+        n0: i64,
+        p1: *const u8,
+        n1: i64,
+        p2: *const u8,
+        n2: i64,
+    ) -> i32 {
+        bbp_host::direct::post_req(handle, p0, n0, p1, n1, p2, n2)
+    }
+    pub(super) unsafe fn bbp_chan_wait_rep(handle: u64, timeout_ms: i32) -> i32 {
+        bbp_host::direct::wait_rep(handle, timeout_ms)
+    }
+    pub(super) unsafe fn bbp_chan_read_rep(
+        handle: u64,
+        out_tag: *mut i32,
+        out_used: *mut i64,
+        out_data: *mut *const u8,
+        out_len: *mut i64,
+        out_drops: *mut *const u32,
+        out_drop_len: *mut i64,
+    ) {
+        bbp_host::direct::read_rep(
+            handle,
+            out_tag,
+            out_used,
+            out_data,
+            out_len,
+            out_drops,
+            out_drop_len,
+        );
+    }
+    pub(super) unsafe fn bbp_chan_consume_rep(handle: u64) {
+        bbp_host::direct::consume_rep(handle);
+    }
+    pub(super) unsafe fn bbp_chan_read_abort(
+        handle: u64,
+        out_aborted: *mut i32,
+        out_data: *mut *const u8,
+        out_len: *mut i64,
+    ) {
+        bbp_host::direct::read_abort(handle, out_aborted, out_data, out_len);
+    }
+
+    pub(super) fn spawn(_chan: u64) -> Result<i64, String> {
+        Ok(0)
+    }
+
+    pub(super) fn reap(_reaper: i64) {}
+
+    pub(super) fn tag_name(code: i32) -> &'static str {
+        match code {
+            TAG_OK => "OK",
+            TAG_EXPORT => "EXPORT",
+            TAG_ERROR => "ERROR",
+            TAG_HOST => "HOST",
+            TAG_GROW => "GROW",
+            TAG_MEMORY => "MEMORY",
+            TAG_FAULT => "FAULT",
+            TAG_FORK => "FORK",
+            TAG_REFUSE => "REFUSE",
+            _ => "FAULT",
+        }
+    }
+}
+
+#[cfg(all(light_bbp_linked, not(light_rust_bbp)))]
 mod inprocess {
     use std::ffi::{CString, c_char};
     use std::sync::{Mutex, OnceLock, mpsc};
 
     pub(super) const EMBEDDED_IMAGE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/bbp-services.img"));
+
+    pub(super) fn embedded_image() -> &'static [u8] {
+        EMBEDDED_IMAGE
+    }
 
     pub(super) const TAG_OK: i32 = 1;
     pub(super) const TAG_EXPORT: i32 = 2;
@@ -1135,10 +1287,11 @@ impl Bbp {
             let share_grant = share
                 .as_ref()
                 .map_or(0, |s| s.grant().min(i64::MAX as usize) as i64);
+            let image = inprocess::embedded_image();
             let channel = unsafe {
                 inprocess::bbp_chan_create(
-                    inprocess::EMBEDDED_IMAGE.as_ptr(),
-                    inprocess::EMBEDDED_IMAGE.len() as i64,
+                    image.as_ptr(),
+                    image.len() as i64,
                     mem,
                     stack,
                     share_grant,
@@ -1890,6 +2043,271 @@ impl Bbp {
         result
     }
 }
+
+#[cfg(all(light_bbp_linked, light_rust_bbp))]
+impl Bbp {
+    pub(super) fn direct_handle(&self) -> Option<u64> {
+        match self.transport {
+            Transport::InProcess { channel, .. } => Some(channel),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_setup_stage(&self) -> bool {
+        self.stage.get() == Stage::Setup
+    }
+
+    pub(super) fn call_direct<R, B, D>(
+        &self,
+        generation: u64,
+        name: &str,
+        build_args: B,
+        decode_result: D,
+    ) -> Result<R, String>
+    where
+        B: FnOnce(
+            &mut bbp_host::bbp_vm::source_vm::Heap,
+        ) -> Result<bbp_host::bbp_vm::value::Value, EvalError>,
+        D: FnOnce(
+            &mut bbp_host::bbp_vm::source_vm::Heap,
+            bbp_host::bbp_vm::value::Value,
+        ) -> Result<R, EvalError>,
+    {
+        let export_cont = if self.export_pending.replace(false) {
+            if name != "exportForm" {
+                self.control.invalidate();
+                return Err("BBP export continuation out of order".into());
+            }
+            true
+        } else {
+            false
+        };
+        let traced = crate::compile_trace::engine_enter();
+        let result = self.exchange_direct(generation, name, export_cont, build_args, decode_result);
+        if self.stage.get() == Stage::Setup {
+            self.stage.set(Stage::Disabled);
+        }
+        crate::compile_trace::engine_exit(traced, name);
+        result
+    }
+
+    fn exchange_direct<R, B, D>(
+        &self,
+        generation: u64,
+        name: &str,
+        export_cont: bool,
+        build_args: B,
+        decode_result: D,
+    ) -> Result<R, String>
+    where
+        B: FnOnce(
+            &mut bbp_host::bbp_vm::source_vm::Heap,
+        ) -> Result<bbp_host::bbp_vm::value::Value, EvalError>,
+        D: FnOnce(
+            &mut bbp_host::bbp_vm::source_vm::Heap,
+            bbp_host::bbp_vm::value::Value,
+        ) -> Result<R, EvalError>,
+    {
+        let channel = self
+            .direct_handle()
+            .ok_or_else(|| "direct BBP call without in-process handle".to_owned())?;
+        let _call = self.calls.borrow();
+        if matches!(self.stage.get(), Stage::Fresh | Stage::Prefix) {
+            self.stage.set(Stage::Active);
+        }
+        let evaluator = session(generation).map_err(|e| e.0)?;
+        let frame_id = crate::compile_trace::frame();
+        let mut build_opt = Some(build_args);
+        let mut decode_opt = Some(decode_result);
+
+        enum NextAction {
+            Start,
+            Grow(i64),
+            HostReply(Result<CallbackValue, String>),
+        }
+        let mut next = NextAction::Start;
+
+        loop {
+            self.control.poll().map_err(|e| e.0)?;
+            let mut status = match next {
+                NextAction::Start => {
+                    if export_cont {
+                        bbp_host::direct::step_continue_direct(channel, 2)
+                    } else {
+                        let build = build_opt.take().unwrap();
+                        bbp_host::direct::run_direct(channel, 2, |heap| {
+                            let args = build(heap)?;
+                            Ok::<_, EvalError>(direct_bridge::call_envelope(heap, name, args, frame_id))
+                        })
+                        .map_err(|e| e.0)?
+                    }
+                }
+                NextAction::Grow(granted) => bbp_host::direct::step_grow_direct(channel, granted, 2),
+                NextAction::HostReply(reply_res) => bbp_host::direct::run_direct(channel, 2, |heap| {
+                    let val = match reply_res {
+                        Ok(data) => {
+                            let ok_s = direct_bridge::str_latin1(heap, b"ok");
+                            let v = data.to_bbp(heap);
+                            direct_bridge::make_array(heap, &[ok_s, v])
+                        }
+                        Err(msg) => {
+                            let err_s = direct_bridge::str_latin1(heap, b"error");
+                            let v = direct_bridge::str_rust(heap, &msg);
+                            direct_bridge::make_array(heap, &[err_s, v])
+                        }
+                    };
+                    Ok::<_, EvalError>(val)
+                })
+                .map_err(|e| e.0)?,
+            };
+
+            while status == 0 {
+                if let Err(e) = self.control.poll().and_then(|()| {
+                    crate::compilation_session::poll_earlier_units(&self.control, true)
+                }) {
+                    bbp_host::direct::cancel(channel);
+                    return Err(e.0);
+                }
+                status = bbp_host::direct::step_continue_direct(channel, 2);
+            }
+
+            if status != 1 {
+                let mut aborted = 0i32;
+                let mut msg_ptr = std::ptr::null();
+                let mut msg_len = 0i64;
+                bbp_host::direct::read_abort(channel, &mut aborted, &mut msg_ptr, &mut msg_len);
+                if aborted != 0 {
+                    let reason = if msg_len > 0 {
+                        let bytes =
+                            unsafe { std::slice::from_raw_parts(msg_ptr, msg_len as usize) };
+                        String::from_utf8_lossy(bytes).into_owned()
+                    } else {
+                        "BBP worker aborted".to_owned()
+                    };
+                    evaluator.0.remember_error(&EvalError(reason.clone()));
+                    self.control.invalidate();
+                    return Err(reason);
+                }
+                self.control.invalidate();
+                return Err("BBP session closed".into());
+            }
+
+            enum Outcome<T> {
+                Done(Result<T, String>),
+                Grow(i64),
+                Callback(Json),
+            }
+
+            let step_outcome = bbp_host::direct::with_result(
+                channel,
+                |heap, last_val, tag_code, used, raw_text, drops| {
+                    if !drops.is_empty() {
+                        if let Err(e) = self.control.poll() {
+                            return Outcome::Done(Err(e.0));
+                        }
+                        let mut bridge = evaluator.0.bridge.borrow_mut();
+                        for &id in drops {
+                            if id == 0 || id > bridge.next_token {
+                                return Outcome::Done(Err("invalid BBP token range".into()));
+                            }
+                            if bridge.borrowed.remove(&id).is_none() {
+                                return Outcome::Done(Err("missing BBP token".into()));
+                            }
+                        }
+                    }
+                    if !self.worker
+                        && let Err(error) =
+                            crate::compilation_session::poll_earlier_units(&self.control, false)
+                    {
+                        bbp_host::direct::cancel(channel);
+                        return Outcome::Done(Err(error.0));
+                    }
+                    if used > 0 {
+                        evaluator.0.application.bytes.set(used);
+                    }
+                    match tag_code {
+                        inprocess::TAG_EXPORT => {
+                            self.export_pending.set(true);
+                            let decode = decode_opt.take().unwrap();
+                            Outcome::Done(decode(heap, last_val).map_err(|e| e.0))
+                        }
+                        inprocess::TAG_OK => {
+                            let decode = decode_opt.take().unwrap();
+                            Outcome::Done(decode(heap, last_val).map_err(|e| e.0))
+                        }
+                        inprocess::TAG_ERROR => {
+                            let text = std::str::from_utf8(raw_text)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|_| "invalid BBP reply UTF-8".to_owned());
+                            Outcome::Done(Err(text))
+                        }
+                        inprocess::TAG_GROW => Outcome::Grow(used),
+                        inprocess::TAG_MEMORY => {
+                            self.control.memory_exhausted();
+                            Outcome::Done(Err(self
+                                .control
+                                .check()
+                                .expect_err("terminal memory error")
+                                .0))
+                        }
+                        inprocess::TAG_FAULT => {
+                            let text = std::str::from_utf8(raw_text)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|_| "invalid BBP reply UTF-8".to_owned());
+                            evaluator.0.remember_error(&EvalError(text.clone()));
+                            self.control.invalidate();
+                            Outcome::Done(Err(text))
+                        }
+                        inprocess::TAG_HOST => {
+                            self.stage.set(Stage::Disabled);
+                            match direct_bridge::classify_host_message(heap, last_val) {
+                                Ok(direct_bridge::HostMessage::Return(val)) => {
+                                    let decode = decode_opt.take().unwrap();
+                                    Outcome::Done(decode(heap, val).map_err(|e| e.0))
+                                }
+                                Ok(direct_bridge::HostMessage::Throw(msg)) => {
+                                    Outcome::Done(Err(msg))
+                                }
+                                Ok(direct_bridge::HostMessage::Callback(req_json)) => {
+                                    Outcome::Callback(req_json)
+                                }
+                                Err(e) => {
+                                    evaluator.0.remember_error(&e);
+                                    self.control.invalidate();
+                                    Outcome::Done(Err(e.0))
+                                }
+                            }
+                        }
+                        _ => {
+                            self.control.invalidate();
+                            Outcome::Done(Err("invalid BBP response".into()))
+                        }
+                    }
+                },
+            );
+
+            match step_outcome {
+                Some(Outcome::Done(r)) => return r,
+                Some(Outcome::Grow(used_i64)) => {
+                    let share = self.share.as_ref().ok_or("unexpected BBP heap request")?;
+                    let used =
+                        usize::try_from(used_i64).map_err(|_| "invalid BBP heap size")?;
+                    let granted = share.grow(used);
+                    evaluator.0.application.headroom.set(share.extra.get());
+                    next = NextAction::Grow(granted as i64);
+                }
+                Some(Outcome::Callback(request)) => {
+                    let reply_res = evaluator.callback_value(&request).map_err(|e| e.0);
+                    next = NextAction::HostReply(reply_res);
+                }
+                None => {
+                    self.control.invalidate();
+                    return Err("BBP session closed".into());
+                }
+            }
+        }
+    }
+}
 impl ScriptHost for Bbp {
     fn engine(&self) -> String {
         "bbp".into()
@@ -2011,6 +2429,34 @@ impl CallbackValue {
                 "[{}]",
                 ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
             ),
+        }
+    }
+
+    #[cfg(all(light_bbp_linked, light_rust_bbp))]
+    fn to_bbp(
+        &self,
+        heap: &mut bbp_host::bbp_vm::source_vm::Heap,
+    ) -> bbp_host::bbp_vm::value::Value {
+        use bbp_host::bbp_vm::value;
+        match self {
+            Self::Null => value::js_null(),
+            Self::String(s) => direct_bridge::str_rust(heap, s),
+            Self::Id(id) => value::number(*id as f64),
+            Self::Ids(ids) => {
+                if ids.len() <= 16 {
+                    let mut buf = [value::js_undefined(); 16];
+                    for (dst, &id) in buf.iter_mut().zip(ids.iter()) {
+                        *dst = value::number(id as f64);
+                    }
+                    direct_bridge::make_array(heap, &buf[..ids.len()])
+                } else {
+                    let mut vals = bbp_host::bbp_rt::ArenaVec::new();
+                    for &id in ids {
+                        vals.push(value::number(id as f64));
+                    }
+                    direct_bridge::make_array(heap, &vals[..])
+                }
+            }
         }
     }
 

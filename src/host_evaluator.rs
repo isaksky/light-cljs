@@ -149,6 +149,9 @@ mod application;
 #[cfg(light_bbp)]
 #[path = "goose/bbw1.rs"]
 mod bbw1;
+#[cfg(all(light_bbp_linked, light_rust_bbp))]
+#[path = "goose/direct_bridge.rs"]
+mod direct_bridge;
 #[cfg(light_bbp)]
 pub(crate) use application::ProjectImage;
 
@@ -372,6 +375,70 @@ impl HostEvaluator {
         _export: Option<ConversionLimits>,
     ) -> Result<ValueId, EvalError> {
         let fn_id = self.check(function)?;
+        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        if let Some(bbp) = self.0.application.direct_host() {
+            let mut arg_ids = Vec::with_capacity(arguments.len());
+            for argument in arguments {
+                arg_ids.push(self.check(*argument)?);
+            }
+            let probe_index = {
+                let probe = self.0.application.namespace_probe.borrow();
+                if let Some((index, empty)) = probe.as_ref()
+                    && empty()
+                {
+                    Some(*index as i64)
+                } else if _export.is_some() {
+                    Some(-1i64)
+                } else {
+                    None
+                }
+            };
+            let index = self.enter_recoverable(|| {
+                bbp.call_direct(
+                    self.0.generation,
+                    "call",
+                    |heap| {
+                        use bbp_host::bbp_vm::value;
+                        let args_val = if arg_ids.len() <= 16 {
+                            let mut buf = [value::js_undefined(); 16];
+                            for (dst, &id) in buf.iter_mut().zip(arg_ids.iter()) {
+                                *dst = value::number(id as f64);
+                            }
+                            direct_bridge::make_array(heap, &buf[..arg_ids.len()])
+                        } else {
+                            let mut vals = bbp_host::bbp_rt::ArenaVec::new();
+                            for &id in &arg_ids {
+                                vals.push(value::number(id as f64));
+                            }
+                            direct_bridge::make_array(heap, &vals[..])
+                        };
+                        let mut fields = [value::js_undefined(); 5];
+                        fields[0] = value::number(fn_id as f64);
+                        fields[1] = args_val;
+                        let mut count = 2usize;
+                        if let Some(p) = probe_index {
+                            fields[count] = value::number(p as f64);
+                            count += 1;
+                        }
+                        if let Some(limits) = _export {
+                            fields[count] = value::number(limits.nodes as f64);
+                            fields[count + 1] = value::number(limits.depth as f64);
+                            count += 2;
+                        }
+                        Ok(direct_bridge::make_array(heap, &fields[..count]))
+                    },
+                    |_heap, val| direct_bridge::read_id(val),
+                )
+                .map_err(|message| {
+                    if is_terminal_bridge_error(&message) {
+                        HostFailure::Fatal(EvalError(message))
+                    } else {
+                        HostFailure::Recoverable(EvalError(message))
+                    }
+                })
+            })?;
+            return Ok(self.value(index));
+        }
         #[cfg(light_bbp)]
         if self.0.application.bin_host().is_some() {
             let mut bin = Vec::with_capacity(32 + arguments.len() * 5);
@@ -433,6 +500,21 @@ impl HostEvaluator {
         Ok(self.value(index))
     }
     fn release_index(&self, index: u64) {
+        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        if let Some(bbp) = self.0.application.direct_host()
+            && !bbp.is_setup_stage()
+        {
+            let _ = bbp.call_direct(
+                self.0.generation,
+                "release",
+                |heap| {
+                    let v = bbp_host::bbp_vm::value::number(index as f64);
+                    Ok(direct_bridge::make_array(heap, &[v]))
+                },
+                |_heap, _val| Ok(()),
+            );
+            return;
+        }
         #[cfg(light_bbp)]
         if self.0.application.bin_host().is_some() {
             let mut bin = Vec::with_capacity(10);
@@ -449,6 +531,55 @@ impl HostEvaluator {
         limits: ConversionLimits,
         service: &str,
     ) -> Result<ValueId, EvalError> {
+        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        if let Some(bbp) = self.0.application.direct_host()
+            && self.0.application.builtin_registry.get()
+        {
+            let is_macro = service == "importMacroForm";
+            let index = self.enter(|| {
+                let (index, snapshot_res) = bbp
+                    .call_direct(
+                        self.0.generation,
+                        "importSnapshot",
+                        |heap| {
+                            use bbp_host::bbp_vm::value;
+                            let desc = self.0.bridge.borrow_mut().encode_direct(
+                                heap,
+                                data,
+                                &self.0.control,
+                                limits,
+                            )?;
+                            let fields = [
+                                desc,
+                                value::boolean(is_macro),
+                                value::number(limits.nodes as f64),
+                                value::number(limits.depth as f64),
+                            ];
+                            Ok(direct_bridge::make_array(heap, &fields))
+                        },
+                        |heap, val| {
+                            let id_val = Bridge::decode_bbp_array_elem(heap, val, 0)?;
+                            let id = direct_bridge::read_id(id_val)?;
+                            let snap_val = Bridge::decode_bbp_array_elem(heap, val, 1)?;
+                            let res = self.0.bridge.borrow_mut().decode_bbp(
+                                heap,
+                                snap_val,
+                                &self.0.control,
+                                limits,
+                                true,
+                            );
+                            Ok((id, res))
+                        },
+                    )
+                    .map_err(EvalError)?;
+                if let Err(error) = snapshot_res {
+                    self.release_index(index);
+                    return Err(error);
+                }
+                Ok(index)
+            })?;
+            return Ok(self.value(index));
+        }
         let index = self.enter(|| {
             // Only the embedded BBP service supports the combined request.
             // Other script hosts keep the two calls from the public ABI.
@@ -752,6 +883,64 @@ impl MacroEvaluator for HostEvaluator {
             return self.import_data(data, limits);
         }
         self.0.bridge.borrow_mut().importing_environment = true;
+        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        if let Some(bbp) = self.0.application.direct_host() {
+            let result = self.enter(|| {
+                let (id, snapshots) = bbp
+                    .call_direct(
+                        self.0.generation,
+                        "importEnvironment",
+                        |heap| {
+                            use bbp_host::bbp_vm::value;
+                            let env_val = self.0.bridge.borrow_mut().encode_environment_direct(
+                                heap,
+                                children,
+                                &self.0.control,
+                                limits,
+                            )?;
+                            let fields = [
+                                env_val,
+                                value::number(limits.nodes as f64),
+                                value::number(limits.depth as f64),
+                            ];
+                            Ok(direct_bridge::make_array(heap, &fields))
+                        },
+                        |heap, val| {
+                            use bbp_host::bbp_vm::value;
+                            let id_val = Bridge::decode_bbp_array_elem(heap, val, 0)?;
+                            let id = direct_bridge::read_id(id_val)?;
+                            let snaps_val = Bridge::decode_bbp_array_elem(heap, val, 1)?;
+                            let reuse_val = Bridge::decode_bbp_array_elem(heap, val, 2)?;
+                            let reuse = value::is_bool(reuse_val) && value::flag(reuse_val);
+                            let res: Result<(), EvalError> = (|| {
+                                let n = Bridge::decode_bbp_array_len(heap, snaps_val)?;
+                                let mut bridge = self.0.bridge.borrow_mut();
+                                for i in 0..n {
+                                    let snap = Bridge::decode_bbp_array_elem(heap, snaps_val, i)?;
+                                    bridge.decode_bbp(heap, snap, &self.0.control, limits, true)?;
+                                }
+                                if !reuse {
+                                    bridge.environments.clear_children();
+                                }
+                                Ok(())
+                            })();
+                            Ok((id, res))
+                        },
+                    )
+                    .map_err(EvalError)?;
+                if let Err(e) = snapshots {
+                    self.release_index(id);
+                    return Err(e);
+                }
+                Ok(self.value(id))
+            });
+            let mut bridge = self.0.bridge.borrow_mut();
+            bridge.importing_environment = false;
+            if result.is_err() {
+                bridge.environments = Default::default();
+            }
+            return result;
+        }
         let result = self.enter(|| {
             #[cfg(light_bbp)]
             let result = if self.0.application.bin_host().is_some() {
@@ -820,6 +1009,54 @@ impl MacroEvaluator for HostEvaluator {
         limits: ConversionLimits,
     ) -> Result<Vec<ValueId>, EvalError> {
         let form = self.check(form)?;
+        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        if let Some(bbp) = self.0.application.direct_host() {
+            let indices = self.enter(|| {
+                let (ids, snapshots) = bbp
+                    .call_direct(
+                        self.0.generation,
+                        "macroArguments",
+                        |heap| {
+                            use bbp_host::bbp_vm::value;
+                            let fields = [
+                                value::number(form as f64),
+                                value::number(limits.nodes as f64),
+                                value::number(limits.depth as f64),
+                            ];
+                            Ok(direct_bridge::make_array(heap, &fields))
+                        },
+                        |heap, val| {
+                            let ids_val = Bridge::decode_bbp_array_elem(heap, val, 0)?;
+                            let id_len = Bridge::decode_bbp_array_len(heap, ids_val)?;
+                            let mut ids = Vec::with_capacity(id_len as usize);
+                            for i in 0..id_len {
+                                let item = Bridge::decode_bbp_array_elem(heap, ids_val, i)?;
+                                ids.push(direct_bridge::read_id(item)?);
+                            }
+                            let snaps_val = Bridge::decode_bbp_array_elem(heap, val, 1)?;
+                            let snap_res: Result<(), EvalError> = (|| {
+                                let sn = Bridge::decode_bbp_array_len(heap, snaps_val)?;
+                                let mut bridge = self.0.bridge.borrow_mut();
+                                for i in 0..sn {
+                                    let snap = Bridge::decode_bbp_array_elem(heap, snaps_val, i)?;
+                                    bridge.decode_bbp(heap, snap, &self.0.control, limits, true)?;
+                                }
+                                Ok(())
+                            })();
+                            Ok((ids, snap_res))
+                        },
+                    )
+                    .map_err(EvalError)?;
+                if let Err(error) = snapshots {
+                    for id in ids {
+                        self.release_index(id);
+                    }
+                    return Err(error);
+                }
+                Ok(ids)
+            })?;
+            return Ok(indices.into_iter().map(|id| self.value(id)).collect());
+        }
         let indices = self.enter(|| {
             #[cfg(light_bbp)]
             let result = if self.0.application.bin_host().is_some() {
@@ -876,6 +1113,40 @@ impl MacroEvaluator for HostEvaluator {
         limits: ConversionLimits,
     ) -> Result<Form, EvalError> {
         let id = self.check(id)?;
+        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        if let Some(bbp) = self.0.application.direct_host() {
+            let data = self.enter(|| {
+                bbp.call_direct(
+                    self.0.generation,
+                    "exportForm",
+                    |heap| {
+                        use bbp_host::bbp_vm::value;
+                        let fields = [
+                            value::number(id as f64),
+                            value::number(limits.nodes as f64),
+                            value::number(limits.depth as f64),
+                        ];
+                        Ok(direct_bridge::make_array(heap, &fields))
+                    },
+                    |heap, val| {
+                        self.0.bridge.borrow_mut().decode_bbp(
+                            heap,
+                            val,
+                            &self.0.control,
+                            limits,
+                            false,
+                        )
+                    },
+                )
+                .map_err(EvalError)
+            })?;
+            return Ok(Form::from_bridge_expansion(
+                data,
+                call,
+                origin,
+                &self.0.bridge.borrow().forms,
+            ));
+        }
         let data = self.enter(|| {
             #[cfg(light_bbp)]
             let descriptor = if self.0.application.bin_host().is_some() {
@@ -923,6 +1194,37 @@ impl MacroEvaluator for HostEvaluator {
             return;
         }
         let _ = self.enter(|| {
+            #[cfg(all(light_bbp_linked, light_rust_bbp))]
+            if let Some(bbp) = self.0.application.direct_host() {
+                bbp.call_direct(
+                    self.0.generation,
+                    "releaseExpansion",
+                    |heap| {
+                        use bbp_host::bbp_vm::value;
+                        let count = usize::from(result.is_some()) + arguments.len();
+                        if count <= 16 {
+                            let mut buf = [value::js_undefined(); 16];
+                            for (dst, id) in buf.iter_mut().zip(ids.clone()) {
+                                *dst = value::number(id.index as f64);
+                            }
+                            Ok(direct_bridge::make_array(heap, &buf[..count]))
+                        } else {
+                            let mut vals = bbp_host::bbp_rt::ArenaVec::new();
+                            for id in ids.clone() {
+                                vals.push(value::number(id.index as f64));
+                            }
+                            Ok(direct_bridge::make_array(heap, &vals[..]))
+                        }
+                    },
+                    |_heap, _val| Ok(()),
+                )
+                .map_err(EvalError)?;
+                let mut handles = self.0.handles.borrow_mut();
+                for id in ids {
+                    handles.remove(&id.index);
+                }
+                return Ok(());
+            }
             if self.0.application.bin_host().is_some() {
                 let count = usize::from(result.is_some()) + arguments.len();
                 let mut bin = Vec::with_capacity(8 + count * 5);
@@ -951,6 +1253,25 @@ impl MacroEvaluator for HostEvaluator {
     }
     fn release(&self, id: ValueId) -> Result<(), EvalError> {
         let id = self.check(id)?;
+        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        if let Some(bbp) = self.0.application.direct_host()
+            && !bbp.is_setup_stage()
+        {
+            self.enter(|| {
+                bbp.call_direct(
+                    self.0.generation,
+                    "release",
+                    |heap| {
+                        let v = bbp_host::bbp_vm::value::number(id as f64);
+                        Ok(direct_bridge::make_array(heap, &[v]))
+                    },
+                    |_heap, _val| Ok(()),
+                )
+                .map_err(EvalError)
+            })?;
+            self.0.handles.borrow_mut().remove(&id);
+            return Ok(());
+        }
         #[cfg(light_bbp)]
         if self.0.application.bin_host().is_some() {
             let mut bin = Vec::with_capacity(12);
@@ -1006,6 +1327,40 @@ impl CompilerEvaluator for HostEvaluator {
     }
     fn export_data(&self, id: ValueId, limits: ConversionLimits) -> Result<Datum, EvalError> {
         let id = self.check(id)?;
+        #[cfg(all(light_bbp_linked, light_rust_bbp))]
+        if let Some(bbp) = self.0.application.direct_host() {
+            return self.enter_recoverable(|| {
+                bbp.call_direct(
+                    self.0.generation,
+                    "exportForm",
+                    |heap| {
+                        use bbp_host::bbp_vm::value;
+                        let fields = [
+                            value::number(id as f64),
+                            value::number(limits.nodes as f64),
+                            value::number(limits.depth as f64),
+                        ];
+                        Ok(direct_bridge::make_array(heap, &fields))
+                    },
+                    |heap, val| {
+                        self.0.bridge.borrow_mut().decode_bbp(
+                            heap,
+                            val,
+                            &self.0.control,
+                            limits,
+                            false,
+                        )
+                    },
+                )
+                .map_err(|message| {
+                    if is_terminal_bridge_error(&message) {
+                        HostFailure::Fatal(EvalError(message))
+                    } else {
+                        HostFailure::Recoverable(EvalError(message))
+                    }
+                })
+            });
+        }
         #[cfg(light_bbp)]
         let descriptor = if self.0.application.bin_host().is_some() {
             let mut bin = Vec::with_capacity(24);
