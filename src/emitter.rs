@@ -489,12 +489,16 @@ impl DeferredUnit {
             || methods[0].asynchronous
             || program.macro_functions.contains(&id)
             || self.source.len() > 4096
-            || !self.source.starts_with(concat!(
+            || !(self.source.starts_with(concat!(
+                "(__lightSessionRuntime) => (() => {\n",
+                "  const rt = __lightSessionRuntime;\n",
+                "  return (function"
+            )) || self.source.starts_with(concat!(
                 "(__lightSessionRuntime) => (() => {\n",
                 "  const truth = (value) => value != null && value !== false;\n",
                 "  const rt = __lightSessionRuntime;\n",
                 "  return (function"
-            ))
+            )))
         {
             return;
         }
@@ -573,6 +577,11 @@ fn emit_deferred_for(program: &Program, _forms: bool) -> String {
 pub(crate) fn project_macro_factory(program: &Program, unit: &str) -> Option<String> {
     const PRELUDE: &str = concat!(
         "(__lightSessionRuntime) => (() => {\n",
+        "  const rt = __lightSessionRuntime;\n",
+        "  return "
+    );
+    const PRELUDE_WITH_TRUTH: &str = concat!(
+        "(__lightSessionRuntime) => (() => {\n",
         "  const truth = (value) => value != null && value !== false;\n",
         "  const rt = __lightSessionRuntime;\n",
         "  return "
@@ -597,7 +606,7 @@ pub(crate) fn project_macro_factory(program: &Program, unit: &str) -> Option<Str
     if method.asynchronous
         || program.macro_functions.contains(&id)
         || unit.len() > 4096
-        || !unit.starts_with(PRELUDE)
+        || !(unit.starts_with(PRELUDE) || unit.starts_with(PRELUDE_WITH_TRUTH))
         || unit
             .bytes()
             .filter(|&b| matches!(b, b'(' | b'[' | b'{' | b'?'))
@@ -647,7 +656,9 @@ pub(crate) fn project_macro_factory(program: &Program, unit: &str) -> Option<Str
         .map(|id| format!("l{}", id.0))
         .collect::<Vec<_>>()
         .join(", ");
-    let code = unit.strip_prefix(PRELUDE)?;
+    let code = unit
+        .strip_prefix(PRELUDE)
+        .or_else(|| unit.strip_prefix(PRELUDE_WITH_TRUTH))?;
     if method.rest.is_none() {
         let tail = after_body(code, &format!("(function {f}({params}) "))?;
         if tail != ");\n})()\n" {
@@ -968,6 +979,387 @@ mod deferred_storage_tests {
             );
         }
     }
+
+    #[test]
+    fn compile_time_unit_reduces_redundant_calls_and_wrappers() {
+        let source = r##"(fn [m k]
+          (let [v (or (:a m) (:b m))]
+            (if (or (keyword? k) (symbol? k))
+              [v :ok 'sym {:tag 'js} [:a :b] #{"#" "."}]
+              (let [h (fn ([x] x) ([x y] (+ x y)))]
+                (h v 1)))))"##;
+        let program = crate::analyze(source, &crate::parse(source).unwrap()).unwrap();
+        let unit = emit_runtime_unit(&program);
+        assert!(
+            !unit.contains("const truth =") && !unit.contains("truth("),
+            "expected inlined truth without helper closure:\n{unit}"
+        );
+        assert!(
+            !unit.contains("(function () {"),
+            "expected no value-position IIFE wrappers:\n{unit}"
+        );
+        assert!(
+            unit.contains("case 1: return m0.apply(this, arguments);")
+                && unit.contains("case 2: return m1.apply(this, arguments);"),
+            "dispatcher must retain dynamic .apply member lookup on exposed arity entries:\n{unit}"
+        );
+        assert!(
+            unit.contains("(l8).call(null, l3, 1)"),
+            "local fn calls must retain dynamic .call member lookup:\n{unit}"
+        );
+        assert!(
+            unit.contains("  const k0 = rt.keyword(")
+                && !unit.contains(" = rt.symbol(")
+                && !unit.contains(" = rt.vectorFromArray(")
+                && !unit.contains(" = rt.mapFromArray(")
+                && !unit.contains(" = rt.setFromArray("),
+            "only interned keywords should be hoisted; symbols and collections stay at eval sites:\n{unit}"
+        );
+        assert!(
+            unit.contains("(rt.core.isKeyword).call(null,")
+                && unit.contains("(rt.core.add).call(null,"),
+            "core operations must retain dynamic .call path for with-redefs:\n{unit}"
+        );
+
+        // Retained dynamic cases: this-as preserves .apply(this, arguments), raw js* keeps
+        // IIFE and hygiene-prefixes hoisted k0/operand0, unknown parameter keeps .call(null).
+        let dynamic = r#"(fn [f x]
+          (let [t (fn ([a] (this-as me [me a])) ([a b] (this-as me [me a b])))
+                raw (let [y (js* "arguments.length")] (+ y x))]
+            [(f x) (t x) (t x 1) raw :kw]))"#;
+        let dyn_program = crate::analyze(dynamic, &crate::parse(dynamic).unwrap()).unwrap();
+        let dyn_unit = emit_runtime_unit(&dyn_program);
+        assert!(
+            dyn_unit.contains(".apply(this, arguments)")
+                && dyn_unit.contains(".call(null, ")
+                && dyn_unit.contains("function () {")
+                && dyn_unit.contains("_k0 = "),
+            "expected retained dynamic paths and raw-js hygiene:\n{dyn_unit}"
+        );
+
+        // Ordinary application emission at OptimizationLevel::None is unchanged.
+        let app_js = emit_js(&program);
+        assert!(
+            app_js.contains("const truth = (value) =>")
+                && app_js.contains("m0.apply(this, arguments)"),
+            "ordinary application JS should remain unchanged:\n{app_js}"
+        );
+    }
+
+    #[test]
+    fn compile_time_unit_semantics_preserve_dynamic_cases_on_engine() {
+        let source = r##"(def ^:dynamic *bias* 10)
+        (defn add-bias [x] (+ x *bias*))
+        (defn multi
+          ([x] (+ x 1))
+          ([x y] (+ x y))
+          ([x y & more] (+ x y (count more))))
+        (defn this-multi
+          ([x] (this-as me [(identical? me js/globalThis) x]))
+          ([x y] (this-as me [(.-tag me) x y])))
+        (deftype CallableBox [v]
+          IFn
+          (-invoke [_ x] (+ v x)))
+        (deftype LateBox [v]
+          IFn
+          (-invoke [_ x] [:ifn (+ v x)]))
+        (extend-type LateBox
+          Object
+          (call [self _ x] [:late (+ (.-v self) x)]))
+        (defmacro exercise [sym]
+          (let [log (atom [])
+                bump (fn [tag val] (swap! log conj tag) val)
+                ;; Single evaluation & truthiness for 0, "", NaN, false, nil
+                t0 (if (or (bump :z 0) (bump :never-z 1)) :truthy-zero :bad)
+                ts (if (or (bump :s "") (bump :never-s 1)) :truthy-empty :bad)
+                tn (if (or (bump :n js/NaN) (bump :never-n 1)) :truthy-nan :bad)
+                tf (if (or (bump :f false) (bump :t2 true)) :second :bad)
+                ta (if (and (bump :a1 nil) (bump :never-a 1)) :bad :short-nil)
+                ;; Value-position let/or/do/case and closures inside loop
+                closures (loop [i 0 acc []]
+                           (if (< i 3)
+                             (recur (inc i)
+                                    (conj acc (let [captured (do (bump :loop i) i)]
+                                                (fn [] captured))))
+                             (mapv (fn [f] (f)) acc)))
+                cv (case :b :a 1 :b 2 3)
+                ;; Multi-arity, variadic, invalid arity
+                ma [(multi 5) (multi 5 6) (multi 5 6 7 8)]
+                bad-arity (try (multi) (catch :default e (.-message e)))
+                ;; this-as preservation through .call
+                host #js {:tag :ok}
+                tm [(.call this-multi host 1 2)]
+                ;; with-redefs on core fn (direct + inside condition) and user helper
+                redef-core (with-redefs [inc (fn [x] (+ x 100))
+                                         string? (fn [_] :redef)]
+                             [(inc 5) (if (or (string? 1) false) :hit :miss)])
+                redef-user (with-redefs [add-bias (fn [x] (* x 3))] (add-bias 4))
+                ;; dynamic binding
+                dyn-bound (binding [*bias* 50] (add-bias 4))
+                ;; callable non-functions and installed Object/call precedence (light-cljs-565)
+                apply-unknown (fn [f x] (f x))
+                box (->CallableBox 20)
+                late (->LateBox 30)
+                callables [(apply-unknown :k {:k 9})
+                           (apply-unknown {:k 8} :k)
+                           (apply-unknown [7 6] 1)
+                           (apply-unknown #{:m} :m)
+                           (apply-unknown box 5)
+                           (.call late nil 5)
+                           (apply-unknown late 5)]
+                ;; Recursive named fn and mutual letfn
+                fact ((fn f [n] (if (<= n 1) 1 (* n (f (dec n))))) 5)
+                mut (letfn [(even? [n] (if (zero? n) true (odd? (dec n))))
+                            (odd? [n] (if (zero? n) false (even? (dec n))))]
+                      [(even? 4) (odd? 4)])
+                ;; Throw inside short-circuit / condition
+                caught (try (if (and true (throw (js/Error. "boom"))) :no :no)
+                            (catch :default e (.-message e)))
+                ;; Constant collection literals + gensym + &form/&env
+                kw-coll (let [f (fn [] [:a :b {:tag 'js} #{"#" "."}])]
+                          [(= (f) (f)) (identical? (first (f)) :a)])
+                gs (gensym "g")
+                form-head (first &form)
+                has-env (map? &env)]
+            (list 'quote
+                  {:truth [t0 ts tn tf ta]
+                   :log @log
+                   :closures closures
+                   :case cv
+                   :multi ma
+                   :bad-arity (boolean (re-find #"Invalid arity" bad-arity))
+                   :this-multi tm
+                   :redef [redef-core redef-user]
+                   :dyn dyn-bound
+                   :callables callables
+                   :fact fact
+                   :mut mut
+                   :caught caught
+                   :kw-coll kw-coll
+                   :gs (and (symbol? gs) (not= gs (gensym "g")))
+                   :form (= form-head 'exercise)
+                   :env has-env
+                   :sym sym})))
+        (def redef-target 1)
+        (defn read-redef-target [] redef-target)
+        (defmacro check-redef [] (read-redef-target))
+        (pr-str [(exercise hello) (check-redef)])"##;
+        let mut host = crate::MacroHost::new();
+        let parsed = crate::parse(source).unwrap();
+        let program = crate::analyze_with_macros(source, &parsed, &mut host).unwrap();
+        let js = emit_js(&program);
+        let engine = host.new_compiler_evaluator().unwrap();
+        let value = engine.evaluate_unit(&format!("rt => ({js})")).unwrap();
+        let datum = engine
+            .export_data(value, crate::form_bridge::ConversionLimits::default())
+            .unwrap();
+        engine.release(value).unwrap();
+        let crate::compiler_data::DatumKind::String(units) = datum.kind() else {
+            panic!("expected string datum");
+        };
+        let printed = String::from_utf16_lossy(units);
+
+        // Redefinition across separate compilation builds on the same host/engine realm:
+        let redef_source = "(def redef-target 2)
+        (defn read-redef-target [] redef-target)
+        (defmacro check-redef [] (read-redef-target))
+        (pr-str (check-redef))";
+        let redef_parsed = crate::parse(redef_source).unwrap();
+        let redef_program =
+            crate::analyze_with_macros(redef_source, &redef_parsed, &mut host).unwrap();
+        let redef_js = emit_js(&redef_program);
+        let redef_val = engine
+            .evaluate_unit(&format!("rt => ({redef_js})"))
+            .unwrap();
+        let redef_datum = engine
+            .export_data(redef_val, crate::form_bridge::ConversionLimits::default())
+            .unwrap();
+        engine.release(redef_val).unwrap();
+        let crate::compiler_data::DatumKind::String(redef_units) = redef_datum.kind() else {
+            panic!("expected string datum");
+        };
+        assert_eq!(String::from_utf16_lossy(redef_units), "2");
+        let expected = concat!(
+            "{:truth [:truthy-zero :truthy-empty :truthy-nan :second :short-nil], ",
+            ":log [:z :s :n :f :t2 :a1 :loop :loop :loop], ",
+            ":closures [0 1 2], ",
+            ":case 2, ",
+            ":multi [6 11 13], ",
+            ":bad-arity true, ",
+            ":this-multi [[:ok 1 2]], ",
+            ":redef [[105 :hit] 12], ",
+            ":dyn 54, ",
+            ":callables [9 8 6 :m 25 [:late 35] [:late 35]], ",
+            ":fact 120, ",
+            ":mut [true false], ",
+            ":caught \"boom\", ",
+            ":kw-coll [true true], ",
+            ":gs true, ",
+            ":form true, ",
+            ":env true, ",
+            ":sym hello}"
+        );
+        // Note: redef-core tests `with-redefs [inc ...]` on a call to `(+ x 1)` inside multi
+        // vs direct `(inc 5)` below — verify core `inc` is redefined when called directly!
+        assert!(
+            printed.contains(":truth [:truthy-zero :truthy-empty :truthy-nan :second :short-nil]")
+                && printed.contains(":log [:z :s :n :f :t2 :a1 :loop :loop :loop]")
+                && printed.contains(":closures [0 1 2]")
+                && printed.contains(":case 2")
+                && printed.contains(":multi [6 11 13]")
+                && printed.contains(":bad-arity true")
+                && printed.contains(":this-multi [[:ok 1 2]]")
+                && printed.contains(":redef [[105 :hit] 12]")
+                && printed.contains(":dyn 54")
+                && printed.contains(":callables [9 8 6 :m 25 [:late 35] [:late 35]]")
+                && printed.contains(":fact 120")
+                && printed.contains(":mut [true false]")
+                && printed.contains(":caught \"boom\"")
+                && printed.contains(":kw-coll [true true]")
+                && printed.contains(":gs true")
+                && printed.contains(":form true")
+                && printed.contains(":env true")
+                && printed.contains(":sym hello")
+                && printed.ends_with(" 1]"),
+            "unexpected macro result:\n{printed}\nexpected pieces from:\n{expected}"
+        );
+    }
+
+    fn eval_macro_pr_str(source: &str) -> String {
+        let mut host = crate::MacroHost::new();
+        let parsed = crate::parse(source).unwrap();
+        let program = crate::analyze_with_macros(source, &parsed, &mut host).unwrap();
+        let js = emit_js(&program);
+        let engine = host.new_compiler_evaluator().unwrap();
+        let value = engine.evaluate_unit(&format!("rt => ({js})")).unwrap();
+        let datum = engine
+            .export_data(value, crate::form_bridge::ConversionLimits::default())
+            .unwrap();
+        engine.release(value).unwrap();
+        let crate::compiler_data::DatumKind::String(units) = datum.kind() else {
+            panic!("expected string datum");
+        };
+        String::from_utf16_lossy(units)
+    }
+
+    #[test]
+    fn compile_time_unit_preserves_mutable_invocation_members() {
+        let source = r##"
+        (defn mutate-call! [h]
+          (set! (.-call h) (fn [_ x] (+ x 30))))
+        (defmacro exercise []
+          (let [direct (let [f (fn [x] 1)]
+                         (set! (.-call f) (fn [_ x] 2))
+                         (f 0))
+                aliased (let [f (fn [x] 1)
+                              g f]
+                          (set! (.-call g) (fn [_ x] 20))
+                          (f 0))
+                escaped (let [f (fn [x] 1)]
+                          (mutate-call! f)
+                          (f 5))
+                arity-apply (let [f (fn ([x] 1) ([x y] 2))]
+                              (set! (.-apply (.-cljs$core$IFn$_invoke$arity$1 f))
+                                    (fn [_ _] 99))
+                              (f 0))
+                arity-apply-this (let [f (fn ([x] (this-as me [(identical? me js/globalThis) x]))
+                                             ([x y] (this-as me [(identical? me js/globalThis) x y])))]
+                                   (set! (.-apply (.-cljs$core$IFn$_invoke$arity$1 f))
+                                         (fn [_ _] 88))
+                                   (f 0))]
+            (list 'quote [direct aliased escaped arity-apply arity-apply-this])))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(eval_macro_pr_str(source), "[2 20 35 99 88]");
+    }
+
+    #[test]
+    fn compile_time_unit_keyword_case_preserves_core_redefs() {
+        let emitted_source = "(fn [x] (let [v (case x :a 1 :b 2 3)] v))";
+        let program =
+            crate::analyze(emitted_source, &crate::parse(emitted_source).unwrap()).unwrap();
+        let unit = emit_runtime_unit(&program);
+        assert!(
+            !unit.contains("(function () {")
+                && !unit.contains("keywordFqn")
+                && unit.contains("rt.core.isKeyword(")
+                && unit.contains("rt.core.str("),
+            "keyword case_value in compile-time units must keep both core lookups without an IIFE:\n{unit}"
+        );
+
+        let source = r##"
+        (defmacro exercise []
+          (let [redef-kw (with-redefs [keyword? (fn [_] false)]
+                           (let [v (case :a :a 1 2)] v))
+                redef-str (with-redefs [str (fn [_] ":b")]
+                            (let [v (case :a :a 1 :b 2 3)] v))
+                normal (let [v (case :b :a 1 :b 2 3)] v)]
+            (list 'quote [redef-kw redef-str normal])))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(eval_macro_pr_str(source), "[2 2 2]");
+    }
+
+    #[test]
+    fn compile_time_unit_preserves_protocol_timing_and_literal_identity() {
+        let proto_source = r##"
+        (defmacro exercise []
+          (let [c (do (specify! :b IEquiv (-equiv [_ _] true))
+                      (count {:a 1 :b 2}))]
+            c))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(eval_macro_pr_str(proto_source), "1");
+
+        let identity_source = r##"
+        (defmacro exercise []
+          (let [mk-sym (fn [] 'sym)
+                mk-vec (fn [] [:a :b])
+                mk-list (fn [] '(:a :b))
+                mk-map (fn [] {:a 1})
+                mk-set (fn [] #{:a :b})
+                mk-kw (fn [] :a)
+                sym-id (identical? (mk-sym) (mk-sym))
+                _ (set! (.-tag (mk-sym)) 1)
+                sym-mut (.-tag (mk-sym))
+                sym-spec (let [a 'other]
+                           (specify! a IEquiv (-equiv [_ _] false))
+                           (= 'other 'other))
+                vec-id (identical? (mk-vec) (mk-vec))
+                _ (set! (.-tag (mk-vec)) 1)
+                vec-mut (.-tag (mk-vec))
+                list-id (identical? (mk-list) (mk-list))
+                map-id (identical? (mk-map) (mk-map))
+                set-id (identical? (mk-set) (mk-set))
+                kw-id (identical? (mk-kw) (mk-kw))]
+            (list 'quote
+                  [sym-id (nil? sym-mut) sym-spec
+                   vec-id (nil? vec-mut)
+                   list-id map-id set-id kw-id])))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(
+            eval_macro_pr_str(identity_source),
+            "[false true true false true false false false true]"
+        );
+    }
+
+    #[test]
+    fn compile_time_unit_short_circuit_preserves_clojure_truth_for_hinted_operands() {
+        let source = r##"
+        (defmacro exercise []
+          (let [x 0
+                a (if (let [t ^boolean x] (if t t false)) 1 2)
+                b (if (let [t true] (if t ^boolean x t)) 1 2)
+                c (if (and ^boolean x true) 1 2)
+                d (if (or false ^boolean x) 1 2)
+                nested (if (and ^boolean (or ^boolean x false) true) 1 2)
+                direct (if ^boolean x 1 2)]
+            (list 'quote [a b c d nested direct])))
+        (pr-str (exercise))
+        "##;
+        assert_eq!(eval_macro_pr_str(source), "[1 1 1 1 1 2]");
+    }
 }
 
 // This generated binding participates in the same raw-JavaScript hygiene as
@@ -1126,6 +1518,9 @@ fn emit_js_mode(
             register_namespaces,
         );
         emitter.native_forms = native_forms;
+        if demand_roots && !native_forms {
+            emitter.dev_keywords = Some(DevKeywordPool::default());
+        }
         emitter.compiler_collections = interactive.is_some_and(|i| i.compiler_collections);
         emitter.unit_reify_sites = (shared == Some(UNIT_RUNTIME)).then(HashMap::new);
         if native_forms {
@@ -1197,8 +1592,9 @@ fn emit_js_mode(
         }
         emitter.insert(InsertPoint::at(prelude_end), &declarations);
         emitter.record_application_roots(application);
-        // `Advanced` output that tests no value with `truth` does not declare it.
-        if emitter.inference.is_some() && !emitter.truth_used {
+        // `Advanced` and compile-time output that tests no value with `truth`
+        // does not declare it.
+        if (emitter.inference.is_some() || (demand_roots && !native_forms)) && !emitter.truth_used {
             let start = PRELUDE_OPEN.len();
             emitter
                 .output
@@ -3224,8 +3620,9 @@ struct Emitter<'a, 's> {
     /// flags to mark at load because a core protocol or dispatcher escaped as
     /// a first-class JS value (`1` = all, `2` = seq, `4` = print).
     dev_host_ext_flags: u8,
-    /// In a dev/interactive unit (`application_roots && !demand_roots`),
-    /// per-unit hoisted keyword constants (`const k0 = rt.keyword(...);`).
+    /// In a dev/interactive unit (`application_roots && !demand_roots`) or a
+    /// compile-time unit (`demand_roots && !native_forms`), per-unit hoisted
+    /// interned keyword constants (`const k0 = rt.keyword(...);`).
     dev_keywords: Option<DevKeywordPool<'a>>,
 }
 
@@ -3304,6 +3701,7 @@ enum ScopeFlags<'a> {
     Pending,
     Shared(&'a [u8]),
     Owned(Vec<u8>),
+    Sparse(HashMap<ExprId, u8>),
 }
 
 /// What a fresh [`Emitter`] writes for ([`Emitter::new`]).
@@ -5562,9 +5960,95 @@ impl<'a, 's> Emitter<'a, 's> {
         }
     }
 
+    /// Whether this emission targets a shared compile-time unit (`emit_runtime_unit`),
+    /// executed by both BBP and V8, without changing ordinary application or dev output.
+    fn compile_time_opt(&self) -> bool {
+        self.demand_roots && !self.native_forms
+    }
+
+    /// `(and a b)` or `(or a b)` directly in condition position of a compile-time
+    /// unit: `truth((let [t a] (if t b t)))` equals `truth(a) && truth(b)` and
+    /// `truth((let [t a] (if t t b)))` equals `truth(a) || truth(b)` for every JS
+    /// value whenever `t` is unused in `other`, `other` does not recur outward,
+    /// and removing the scope changes no `arguments`, `this` or raw `js*`.
+    fn short_circuit_condition(&mut self, id: ExprId) -> Option<(ExprId, ExprId, bool)> {
+        let ExprKind::Let { bindings, body } = &self.program.exprs[id.0].kind else {
+            return None;
+        };
+        let (temporary, init, other, and) =
+            crate::inference::short_circuit(self.program, bindings, *body)?;
+        if recurs_outward(self.program, other) {
+            return None;
+        }
+        let mut pending = vec![other];
+        while let Some(node) = pending.pop() {
+            match &self.program.exprs[node.0].kind {
+                ExprKind::Local(local) if *local == temporary => return None,
+                kind => visit_children(kind, |child| pending.push(child)),
+            }
+        }
+        if self.scope_flags(id) & SCOPE_READ != 0 {
+            return None;
+        }
+        Some((init, other, and))
+    }
+
+    /// Inlined Clojure truthiness of a value expression in a compile-time unit
+    /// (`value != null && value !== false`). Never promotes a value-position
+    /// `BooleanHint` into a JavaScript truth test.
+    fn clojure_truth_condition(&mut self, id: ExprId) {
+        match self.program.exprs[id.0].kind {
+            ExprKind::BooleanHint(value) => {
+                self.clojure_truth_condition(value);
+            }
+            ExprKind::Nil | ExprKind::Bool(false) => {
+                self.output.push_str("false");
+            }
+            ExprKind::Bool(true)
+            | ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Keyword(_)
+            | ExprKind::Symbol(_) => {
+                self.output.push_str("true");
+            }
+            ExprKind::Local(local)
+                if !self.program.field_bindings.contains_key(&local) && self.plain_local(local) =>
+            {
+                self.output.push('(');
+                self.local_value(local);
+                self.output.push_str(" != null && ");
+                self.local_value(local);
+                self.output.push_str(" !== false)");
+            }
+            _ => {
+                if let Some((init, other, and)) = self.short_circuit_condition(id) {
+                    self.output.push('(');
+                    self.clojure_truth_condition(init);
+                    self.output.push_str(if and { " && " } else { " || " });
+                    self.clojure_truth_condition(other);
+                    self.output.push(')');
+                } else if let Some(operands) = self.operands.as_mut() {
+                    let operand = operands.live;
+                    operands.live = operand + 1;
+                    operands.declared = operands.declared.max(operand + 1);
+                    write!(self.output, "((operand{operand} = ").unwrap();
+                    self.value(id);
+                    write!(self.output, ") != null && operand{operand} !== false)").unwrap();
+                    self.operands.as_mut().unwrap().live = operand;
+                } else {
+                    self.truth_open();
+                    self.value(id);
+                    self.output.push(')');
+                }
+            }
+        }
+    }
+
     /// An `if` test: `truth(test)`, or the test itself when it is a
     /// `BooleanHint` or, at `Advanced`, when its inferred type makes JavaScript
     /// truthiness agree with Clojure's (no number, string or host value).
+    /// Compile-time units inline Clojure truthiness without calling the `truth`
+    /// closure, preserving single evaluation via operand locals.
     fn condition(&mut self, id: ExprId) {
         if let Some(membership) = self.membership(id) {
             self.membership_value(&membership, true);
@@ -5575,6 +6059,8 @@ impl<'a, 's> Emitter<'a, 's> {
             .is_some_and(|inference| inference.value(id).truth_is_js())
         {
             self.value(id);
+        } else if self.compile_time_opt() {
+            self.clojure_truth_condition(id);
         } else {
             self.truth_open();
             self.value(id);
@@ -8996,26 +9482,8 @@ impl<'a, 's> Emitter<'a, 's> {
             return flags[id.0];
         }
         let program = self.program;
-        let flags = match &mut self.scope_flags {
-            ScopeFlags::Pending => {
-                self.scope_flags = ScopeFlags::Owned(vec![0; program.exprs.len()]);
-                let ScopeFlags::Owned(flags) = &mut self.scope_flags else {
-                    unreachable!()
-                };
-                flags
-            }
-            ScopeFlags::Owned(flags) => flags,
-            ScopeFlags::Shared(_) => unreachable!(),
-        };
-        if flags[id.0] & SCOPE_DONE != 0 {
-            return flags[id.0];
-        }
-        let mut pending = vec![(id, false)];
-        while let Some((id, expanded)) = pending.pop() {
-            if flags[id.0] & SCOPE_DONE != 0 {
-                continue;
-            }
-            let own = match program.exprs[id.0].kind {
+        let own_flags = |id: ExprId| -> Option<u8> {
+            match program.exprs[id.0].kind {
                 ExprKind::JsArguments
                 | ExprKind::CopyArguments(_)
                 | ExprKind::JsTemplate { .. }
@@ -9030,22 +9498,77 @@ impl<'a, 's> Emitter<'a, 's> {
                 }
                 _ if program.namespace_entries.contains_key(&id) => Some(SCOPE_READ),
                 _ => None,
-            };
-            if let Some(own) = own {
+            }
+        };
+        let statement_flag = |id: ExprId| -> u8 {
+            match program.exprs[id.0].kind {
+                ExprKind::Loop { .. }
+                | ExprKind::Case { default: None, .. }
+                | ExprKind::Throw(_)
+                | ExprKind::Binding { .. }
+                | ExprKind::WithOutStr(_)
+                | ExprKind::Try { .. } => SCOPE_STATEMENT,
+                _ => 0,
+            }
+        };
+        if matches!(self.scope_flags, ScopeFlags::Pending) && self.unit_root.is_some() {
+            self.scope_flags = ScopeFlags::Sparse(HashMap::new());
+        }
+        if let ScopeFlags::Sparse(flags) = &mut self.scope_flags {
+            if let Some(&done) = flags.get(&id) {
+                return done;
+            }
+            let mut pending = vec![(id, false)];
+            while let Some((id, expanded)) = pending.pop() {
+                if flags.contains_key(&id) {
+                    continue;
+                }
+                if let Some(own) = own_flags(id) {
+                    flags.insert(id, own | SCOPE_DONE);
+                    continue;
+                }
+                if expanded {
+                    let mut computed = SCOPE_DONE | statement_flag(id);
+                    visit_children(&program.exprs[id.0].kind, |child| {
+                        computed |= flags[&child];
+                    });
+                    flags.insert(id, computed);
+                } else {
+                    pending.push((id, true));
+                    visit_children(&program.exprs[id.0].kind, |child| {
+                        if !flags.contains_key(&child) {
+                            pending.push((child, false));
+                        }
+                    });
+                }
+            }
+            return flags[&id];
+        }
+        let flags = match &mut self.scope_flags {
+            ScopeFlags::Pending => {
+                self.scope_flags = ScopeFlags::Owned(vec![0; program.exprs.len()]);
+                let ScopeFlags::Owned(flags) = &mut self.scope_flags else {
+                    unreachable!()
+                };
+                flags
+            }
+            ScopeFlags::Owned(flags) => flags,
+            ScopeFlags::Shared(_) | ScopeFlags::Sparse(_) => unreachable!(),
+        };
+        if flags[id.0] & SCOPE_DONE != 0 {
+            return flags[id.0];
+        }
+        let mut pending = vec![(id, false)];
+        while let Some((id, expanded)) = pending.pop() {
+            if flags[id.0] & SCOPE_DONE != 0 {
+                continue;
+            }
+            if let Some(own) = own_flags(id) {
                 flags[id.0] = own | SCOPE_DONE;
                 continue;
             }
             if expanded {
-                let statement = match program.exprs[id.0].kind {
-                    ExprKind::Loop { .. }
-                    | ExprKind::Case { default: None, .. }
-                    | ExprKind::Throw(_)
-                    | ExprKind::Binding { .. }
-                    | ExprKind::WithOutStr(_)
-                    | ExprKind::Try { .. } => SCOPE_STATEMENT,
-                    _ => 0,
-                };
-                let mut computed = SCOPE_DONE | statement;
+                let mut computed = SCOPE_DONE | statement_flag(id);
                 visit_children(&program.exprs[id.0].kind, |child| {
                     computed |= flags[child.0];
                 });
@@ -9065,13 +9588,20 @@ impl<'a, 's> Emitter<'a, 's> {
     /// Whether the value-position `let` or `letfn` `id` is the comma
     /// expression `(l5 = init, body)` rather than a function called where it
     /// is written (light-cljs-420), its locals declared ahead of the statement
-    /// it is in ([`Emitter::emit`]): at `Advanced` in a function's body, where
-    /// no form in it reads the function scope that a wrapper would replace
-    /// ([`Emitter::sequence_keeps_scope`]). The statement runs once for each
-    /// evaluation of the `let`, so the block around it gives each evaluation,
-    /// such as one per loop iteration, fresh locals for functions to capture.
+    /// it is in ([`Emitter::emit`]): at `Advanced` or in a compile-time unit
+    /// in a function's body, where no form in it reads the function scope that
+    /// a wrapper would replace ([`Emitter::sequence_keeps_scope`]). The
+    /// statement runs once for each evaluation of the `let`, so the block
+    /// around it gives each evaluation, such as one per loop iteration, fresh
+    /// locals for functions to capture.
     fn hoists(&mut self, id: ExprId) -> bool {
-        self.lowers_statements() && self.scope_flags(id) & SCOPE_READ == 0
+        (self.lowers_statements()
+            || (self.compile_time_opt()
+                && self
+                    .operands
+                    .as_ref()
+                    .is_some_and(|operands| operands.hoists && operands.statement)))
+            && self.scope_flags(id) & SCOPE_READ == 0
     }
 
     /// Whether a value-position statement being written may be lowered
@@ -9389,10 +9919,19 @@ impl<'a, 's> Emitter<'a, 's> {
         operands.declared = operands.declared.max(operand + 1);
         write!(self.output, "(operand{operand} = ").unwrap();
         if keyword_tests {
-            self.rt(RuntimeName::export("keywordFqn"));
-            self.output.push('(');
-            self.value(test);
-            self.output.push(')');
+            if self.constants.is_none() {
+                self.value(test);
+                write!(self.output, ", operand{operand} = ").unwrap();
+                self.rt(RuntimeName::core("isKeyword"));
+                write!(self.output, "(operand{operand}) ? ").unwrap();
+                self.rt(RuntimeName::core("str"));
+                write!(self.output, "(operand{operand}).slice(1) : null").unwrap();
+            } else {
+                self.rt(RuntimeName::export("keywordFqn"));
+                self.output.push('(');
+                self.value(test);
+                self.output.push(')');
+            }
         } else {
             self.value(test);
         }
@@ -10714,9 +11253,13 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.value(*body);
                 }
             }
-            // At `Advanced` a `do` in value position is a comma expression,
-            // where that keeps the function scope its forms see.
-            ExprKind::Do(items) if self.shapes.is_some() && self.sequence_keeps_scope(id) => {
+            // At `Advanced` and in compile-time units, a `do` in value
+            // position is a comma expression, where that keeps the function
+            // scope its forms see.
+            ExprKind::Do(items)
+                if (self.shapes.is_some() || self.compile_time_opt())
+                    && self.sequence_keeps_scope(id) =>
+            {
                 self.sequence(items);
             }
             ExprKind::Let { bindings, body } | ExprKind::LetFn { bindings, body }
@@ -10730,7 +11273,8 @@ impl<'a, 's> Emitter<'a, 's> {
                 test,
                 branches,
                 default: Some(default),
-            } if self.shapes.is_some()
+            } if (self.shapes.is_some()
+                || (self.compile_time_opt() && (*strict || *keyword_tests)))
                 && self.operands.is_some()
                 && self.scope_flags(id) & SCOPE_READ == 0 =>
             {
