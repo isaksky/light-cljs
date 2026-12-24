@@ -26,6 +26,9 @@ mod js_syntax;
 #[allow(dead_code)]
 #[path = "src/sha256.rs"]
 mod sha256;
+#[allow(dead_code)]
+#[path = "src/goose/aot_codegen.rs"]
+mod aot_codegen;
 
 use js_syntax::{Join, Kind, Shape, TerseWriter};
 
@@ -233,8 +236,8 @@ fn main() {
         assert_eq!(adapter.matches("__LIGHT_COMPILER_REGISTRY__").count(), 1);
         services.push_str(&adapter.replace("__LIGHT_COMPILER_REGISTRY__", &registry));
         fs::write(out.join("bbp-services.js"), &services).expect("write BBP service program");
+        build_service_image_early(out);
         let engine = build_bbp();
-        build_service_image(out);
         if link_bbp() {
             let freeze = std::process::Command::new(out.join("bbp-runner"))
                 .arg("--freeze")
@@ -269,17 +272,59 @@ fn main() {
         .expect("write the core operation index");
 }
 
-/// Precompile the same JavaScript that a ScriptHost opens. All JS parsing,
-/// lowering and image validation, including cross-builds, happen in Goose.
-fn build_service_image(out: &Path) {
+/// Precompile `bbp-services.js` to validated `bbp-services.gsp` before compiling
+/// `compiler_session.goose`, so build-time AOT lowering can read the validated
+/// GSP bytecode without a circular dependency on `bbp-runner`.
+fn build_service_image_early(out: &Path) {
     let input = out.join("bbp-services.js");
+    let gsp = out.join("bbp-services.gsp");
+    let goose = env::var_os("GOOSE").unwrap_or_else(|| "goose".into());
+    let exporter = out.join(format!("bbp-js-export{}", env::consts::EXE_SUFFIX));
     let mut export = if env::var_os("HOST") == env::var_os("TARGET") {
-        let mut cmd = std::process::Command::new(out.join("bbp-runner"));
-        cmd.arg("--export");
-        cmd
+        let stamp = out.join("bbp-js-export-id");
+        let mut fp = sha256::Fingerprint::new("bbp js_export");
+        for name in [
+            "js_export.goose",
+            "js_cli.goose",
+            "js_lexer.goose",
+            "js_parser.goose",
+            "js_expr.goose",
+            "js_lower.goose",
+            "js_ops.goose",
+            "js_syntax.goose",
+            "js_image.goose",
+            "program.goose",
+            "export_schema.goose",
+            "regexp_compile.goose",
+            "regexp_parse.goose",
+            "regexp_emoji.goose",
+            "regexp_sets.goose",
+        ] {
+            let p = format!("crates/big-boy-pants-js/src/{name}");
+            if let Ok(bytes) = fs::read(&p) {
+                fp.text(&p).bytes(&bytes);
+            }
+        }
+        let key = sha256::hex(&fp.finish());
+        if !exporter.is_file() || fs::read_to_string(&stamp).ok().as_deref() != Some(&key) {
+            let built = std::process::Command::new(&goose)
+                .env("GOOSE_HOME", out.join("goose"))
+                .args(["build", "--offline", "-o"])
+                .arg(&exporter)
+                .arg("crates/big-boy-pants-js/src/js_export.goose")
+                .output()
+                .expect("build BBP js-export helper");
+            assert!(
+                built.status.success(),
+                "BBP js-export build failed\n{}{}",
+                String::from_utf8_lossy(&built.stdout),
+                String::from_utf8_lossy(&built.stderr)
+            );
+            fs::write(&stamp, &key).expect("write js-export stamp");
+        }
+        std::process::Command::new(&exporter)
     } else {
-        let mut cmd =
-            std::process::Command::new(env::var_os("GOOSE").unwrap_or_else(|| "goose".into()));
+        let mut cmd = std::process::Command::new(&goose);
         cmd.env("GOOSE_HOME", out.join("goose")).args([
             "crates/big-boy-pants-js/src/js_export.goose",
             "--offline",
@@ -289,7 +334,7 @@ fn build_service_image(out: &Path) {
     };
     let result = export
         .arg(&input)
-        .arg(out.join("bbp-services.gsp"))
+        .arg(&gsp)
         .output()
         .expect("compile the BBP service program");
     assert!(
@@ -298,6 +343,47 @@ fn build_service_image(out: &Path) {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+fn stage_aot_goose_sources(out: &Path, src: &str, aot_mode: &str) -> (std::path::PathBuf, String) {
+    let manifest = std::path::PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let stage = out.join("goose-src");
+    fs::create_dir_all(&stage).expect("create OUT_DIR/goose-src");
+    let src_abs = manifest.join(src);
+    for entry in fs::read_dir(&src_abs).expect("read BBP src dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name == "aot_services.goose" || name == "compiler_session.build" {
+            continue;
+        }
+        let dst = stage.join(&name);
+        if dst.exists() || dst.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&dst);
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(entry.path(), &dst).expect("symlink BBP source");
+        #[cfg(not(unix))]
+        fs::copy(entry.path(), &dst).expect("copy BBP source");
+    }
+    let build_cfg = format!(
+        "c_headers = [\"{}\", \"{}\", \"{}\"];\n",
+        manifest.join("src/goose/telemetry.h").display(),
+        manifest.join("src/goose/jit.h").display(),
+        manifest.join("src/goose/channel.h").display(),
+    );
+    fs::write(stage.join("compiler_session.build"), &build_cfg).expect("write staged .build");
+
+    let gsp_bytes = fs::read(out.join("bbp-services.gsp")).expect("read bbp-services.gsp");
+    let ranks: Option<Vec<usize>> = env::var_os("LIGHT_CLJS_BBP_AOT_RANKS").map(|p| {
+        fs::read_to_string(p)
+            .expect("read LIGHT_CLJS_BBP_AOT_RANKS")
+            .lines()
+            .filter_map(|l| l.trim().parse::<usize>().ok())
+            .collect()
+    });
+    let (generated, _stats) = aot_codegen::generate(&gsp_bytes, aot_mode, ranks.as_deref());
+    fs::write(stage.join("aot_services.goose"), &generated).expect("write generated aot_services.goose");
+    (stage, generated)
 }
 
 /// Native Unix CLI builds link the same Goose object into the CLI and
@@ -523,6 +609,12 @@ fn build_bbp() -> [u8; 32] {
         .expect("BBP requires the Goose compiler on PATH or in GOOSE. Run bb crates/big-boy-pants-js/scripts/build-goose.bb and add target/bbp-tools/bin to PATH");
     assert!(version.status.success(), "goose version failed");
     println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_PGO");
+    println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_AOT");
+    println!("cargo::rerun-if-env-changed=LIGHT_CLJS_BBP_AOT_RANKS");
+    println!("cargo::rerun-if-changed=src/goose/aot_codegen.rs");
+    let aot_mode = env::var("LIGHT_CLJS_BBP_AOT").unwrap_or_else(|_| "off".into());
+    let (staged_dir, aot_generated) = stage_aot_goose_sources(&out, src, &aot_mode);
+    let staged_src = staged_dir.to_string_lossy().into_owned();
     let profiling = env::var("LIGHT_CLJS_BBP_PGO").unwrap_or_else(|_| {
         if env::var("PROFILE").as_deref() == Ok("release") {
             "auto"
@@ -571,6 +663,9 @@ fn build_bbp() -> [u8; 32] {
             fingerprint.bytes(&version.stdout).bytes(&version.stderr);
             fingerprint.flag(true);
             fingerprint.bytes(include_bytes!("build.rs"));
+            fingerprint.bytes(include_bytes!("src/goose/aot_codegen.rs"));
+            fingerprint.text(&aot_mode);
+            fingerprint.bytes(aot_generated.as_bytes());
             fingerprint.bytes(command.get_program().as_encoded_bytes());
             for arg in command.get_args() {
                 fingerprint.bytes(arg.as_encoded_bytes());
@@ -599,7 +694,7 @@ fn build_bbp() -> [u8; 32] {
             Some(hit) => hit,
             None => {
                 compile_bbp_object(
-                    build, &goose, src, &out, &object, &runner, &depfile, &profiling,
+                    build, &goose, &staged_src, &out, &object, &runner, &depfile, &profiling,
                 );
                 let deps = parse_depfile(&depfile).expect("read Goose depfile");
                 let key = compute_key(&deps);
