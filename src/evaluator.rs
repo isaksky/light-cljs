@@ -119,7 +119,7 @@ struct ControlState {
     /// ([`ExecutionControl::cancel_after_checks`]).
     checks_left: AtomicU64,
     link: Option<ControlLink>,
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     reader_memory_cap: Option<usize>,
 }
 
@@ -127,13 +127,18 @@ enum ControlLink {
     /// Inherit the build's cancellation and deadline.
     Build(ExecutionControl),
     /// End at the current session operation's deadline.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     Session(ExecutionControl),
 }
 /// Clones share sticky cancellation and the deadline across nested Rust work.
 #[derive(Clone)]
 pub struct ExecutionControl(Arc<ControlState>);
 impl ExecutionControl {
+    #[cfg(light_bbp)]
+    pub(crate) fn linked_to(&self, parent: &Self) -> bool {
+        matches!(&self.0.link, Some(ControlLink::Build(build)) if Arc::ptr_eq(&build.0, &parent.0))
+    }
+
     /// A control whose deadline, if `options` sets one, starts now.
     pub(crate) fn new(options: &EvaluatorOptions) -> Result<Self, EvalError> {
         Ok(Self(Arc::new(ControlState {
@@ -146,7 +151,7 @@ impl ExecutionControl {
             ),
             checks_left: AtomicU64::new(u64::MAX),
             link: None,
-            #[cfg(light_v8)]
+            #[cfg(light_native)]
             reader_memory_cap: None,
         })))
     }
@@ -165,7 +170,7 @@ impl ExecutionControl {
     }
     /// Keep reader failures local. Interactive readers persist between
     /// operations, so they poll the session's current deadline.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     pub(crate) fn for_data_reader(
         options: &EvaluatorOptions,
         parent: Option<&Self>,
@@ -226,6 +231,12 @@ impl ExecutionControl {
     /// a build with several isolates does such work before its deadline
     /// starts ([`crate::compiler_bootstrap::prepare`]).
     pub(crate) fn exempt<T>(&self, work: impl FnOnce() -> T) -> T {
+        // BBP compiles the core units lazily. A late request in a parallel
+        // build must keep the other workers' shared deadline running.
+        #[cfg(light_bbp)]
+        if self.0.link.is_some() {
+            return work();
+        }
         debug_assert!(
             self.0.link.is_none(),
             "exempt work in a linked isolate would still spend its parent's deadline"
@@ -243,6 +254,33 @@ impl ExecutionControl {
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Relaxed);
     }
+    /// A diagnostic wait must not consume a check or make a deadline sticky.
+    #[cfg(light_bbp)]
+    pub(crate) fn can_wait_for_exit(&self) -> bool {
+        let mut state = &*self.0;
+        loop {
+            if state.cancelled.load(Ordering::Relaxed)
+                || state.terminal.load(Ordering::Relaxed) != 0
+            {
+                return false;
+            }
+            // Interactive readers follow their session's current deadline.
+            #[cfg(light_native)]
+            if let Some(ControlLink::Session(session)) = &state.link {
+                state = &session.0;
+                continue;
+            }
+            if state.clock_origin.elapsed().as_nanos()
+                >= u128::from(state.deadline_nanos.load(Ordering::Relaxed))
+            {
+                return false;
+            }
+            let Some(ControlLink::Build(build)) = &state.link else {
+                return true;
+            };
+            state = &build.0;
+        }
+    }
     /// Cancel at the check after the next `checks` [`Self::check`]s pass, as
     /// a cancellation arriving that far into compiler work would. Tests use
     /// it to stop work between two of its checks.
@@ -251,7 +289,7 @@ impl ExecutionControl {
         self.0.checks_left.store(checks, Ordering::Relaxed);
     }
     pub fn poll(&self) -> Result<(), EvalError> {
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         if let Some(ControlLink::Session(session)) = &self.0.link
             && !self.0.cancelled.load(Ordering::Relaxed)
         {
@@ -297,7 +335,7 @@ impl ExecutionControl {
                 .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
         }
         self.status()?;
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         if let Some(ControlLink::Session(session)) = &self.0.link {
             return session.check();
         }
@@ -309,7 +347,7 @@ impl ExecutionControl {
             1 => Err(EvalError("JavaScript session cancelled".into())),
             2 => Err(EvalError("JavaScript session deadline exceeded".into())),
             5 => {
-                #[cfg(light_v8)]
+                #[cfg(light_native)]
                 if let Some(cap) = self.0.reader_memory_cap {
                     const MIB: usize = 1 << 20;
                     let cap = cap as f64 / MIB as f64;
@@ -330,13 +368,17 @@ impl ExecutionControl {
     pub(crate) fn invalidated(&self) -> bool {
         self.0.terminal.load(Ordering::Relaxed) == 4
     }
+    #[cfg(light_bbp)]
+    pub(crate) fn out_of_memory(&self) -> bool {
+        self.0.terminal.load(Ordering::Relaxed) == 5
+    }
     pub(crate) fn invalidate(&self) {
         let _ = self
             .0
             .terminal
             .compare_exchange(0, 4, Ordering::Relaxed, Ordering::Relaxed);
     }
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     pub(crate) fn memory_exhausted(&self) {
         let _ = self
             .0
@@ -356,8 +398,113 @@ pub(crate) struct MemoryPool {
     main: usize,
     keep: usize,
     headroom: AtomicUsize,
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     reserved_workers: AtomicUsize,
+    #[cfg(light_bbp)]
+    setup: Option<std::sync::Mutex<WorkerSetup>>,
+}
+
+// In a tight project build each worker owns base - SETUP_CREDIT at
+// launch. The remaining credits are interchangeable ONLY within this
+// ledger. A single immutable transfer can occupy one of them, regardless
+// of how many receivers are currently reading it.
+#[cfg(light_bbp)]
+const SETUP_CREDIT: usize = 8 << 20;
+
+#[cfg(light_bbp)]
+#[derive(Debug, Default)]
+struct WorkerSetup {
+    slots: usize,
+    started: usize,
+    full: usize,
+    image: usize,
+    closed: bool,
+}
+
+#[cfg(light_bbp)]
+impl WorkerSetup {
+    // Only explicit pool elision can ever convert worker bases to general
+    // headroom. Even then wait for destruction (including detached readers)
+    // by deferring the refund, never by blocking the caller.
+    fn refund_if_unused(&self, pool: &MemoryPool) {
+        if self.closed && self.started == 0 && self.image == 0 {
+            pool.give(pool.reserved_workers.swap(0, Ordering::Relaxed));
+        }
+    }
+}
+
+#[cfg(light_bbp)]
+pub(crate) struct WorkerLease {
+    pool: Arc<MemoryPool>,
+    ready: std::cell::Cell<bool>,
+}
+
+#[cfg(light_bbp)]
+impl WorkerLease {
+    pub(crate) fn withheld(&self) -> usize {
+        if self.ready.get() { 0 } else { SETUP_CREDIT }
+    }
+
+    pub(crate) fn finish(&self) -> Result<(), EvalError> {
+        if !self.ready.get() {
+            let mut state = self.pool.setup.as_ref().unwrap().lock().unwrap();
+            if state.full + usize::from(state.image != 0) >= state.slots {
+                return Err(EvalError("BBP worker setup credit still in use".into()));
+            }
+            state.full += 1;
+            self.ready.set(true);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(light_bbp)]
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        let mut state = self.pool.setup.as_ref().unwrap().lock().unwrap();
+        state.started -= 1;
+        state.full -= usize::from(self.ready.get());
+        state.refund_if_unused(&self.pool);
+    }
+}
+
+#[cfg(light_bbp)]
+impl MemoryPool {
+    pub(crate) fn start_worker(self: &Arc<Self>) -> Result<Option<WorkerLease>, EvalError> {
+        let Some(setup) = &self.setup else {
+            return Ok(None);
+        };
+        let mut state = setup.lock().unwrap();
+        if state.closed || state.started == state.slots {
+            return Err(EvalError("no reserved BBP worker slot".into()));
+        }
+        state.started += 1;
+        Ok(Some(WorkerLease {
+            pool: self.clone(),
+            ready: std::cell::Cell::new(false),
+        }))
+    }
+
+    pub(crate) fn reserve_image(&self, cap: usize) -> usize {
+        let Some(setup) = &self.setup else {
+            return self.take(cap, 1);
+        };
+        let mut state = setup.lock().unwrap();
+        if state.closed || state.image != 0 || state.full == state.slots {
+            return 0;
+        }
+        state.image = cap.min(SETUP_CREDIT);
+        state.image
+    }
+
+    pub(crate) fn return_image(&self, bytes: usize) {
+        let Some(setup) = &self.setup else {
+            return self.give(bytes);
+        };
+        let mut state = setup.lock().unwrap();
+        state.image -= bytes;
+        state.refund_if_unused(self);
+    }
 }
 
 #[cfg_attr(not(light_v8), allow(dead_code))]
@@ -394,13 +541,22 @@ impl MemoryPool {
             } else {
                 limit - main
             }),
-            #[cfg(light_v8)]
+            #[cfg(light_native)]
             reserved_workers: AtomicUsize::new(if reserve_workers { workers } else { 0 }),
+            #[cfg(light_bbp)]
+            setup: None,
         })
     }
     /// The build was fully cached, so no worker will use these reservations.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     pub(crate) fn release_unused_worker_shares(&self) {
+        #[cfg(light_bbp)]
+        if let Some(setup) = &self.setup {
+            let mut state = setup.lock().unwrap();
+            state.closed = true;
+            state.refund_if_unused(self);
+            return;
+        }
         self.give(self.reserved_workers.swap(0, Ordering::Relaxed));
     }
     /// The bytes each worker isolate is allowed before it takes headroom.
@@ -446,12 +602,33 @@ impl MemoryPool {
 #[derive(Clone)]
 #[cfg_attr(not(light_v8), allow(dead_code))]
 pub(crate) struct BuildResources {
+    #[cfg(light_bbp)]
+    pub(crate) project_images: bool,
     pub(crate) control: ExecutionControl,
     pub(crate) workers: ExecutionControl,
     pub(crate) memory: Arc<MemoryPool>,
     pub(crate) isolates: usize,
 }
 impl BuildResources {
+    #[cfg(light_bbp)]
+    pub(crate) fn new_with_project_images(
+        options: &EvaluatorOptions,
+        isolates: usize,
+        reserve_workers: bool,
+    ) -> Result<Self, EvalError> {
+        let mut build = Self::new(options, isolates, reserve_workers)?;
+        build.project_images = reserve_workers && isolates > 1 && build.memory.base >= WORKER_SHARE;
+        // Keep the ordinary plan, including its growth and retention
+        // policy. Prefer existing headroom when it can hold an image.
+        if build.project_images && build.memory.headroom.load(Ordering::Relaxed) < SETUP_CREDIT {
+            Arc::get_mut(&mut build.memory).unwrap().setup =
+                Some(std::sync::Mutex::new(WorkerSetup {
+                    slots: isolates - 1,
+                    ..WorkerSetup::default()
+                }));
+        }
+        Ok(build)
+    }
     /// The resources of a build with `options`, whose deadline starts now,
     /// for `isolates` planned isolates. Worker shares are reserved while
     /// the pool can still start.
@@ -462,6 +639,8 @@ impl BuildResources {
     ) -> Result<Self, EvalError> {
         let control = ExecutionControl::new(options)?;
         Ok(Self {
+            #[cfg(light_bbp)]
+            project_images: false,
             workers: ExecutionControl::linked(options, &control)?,
             control,
             memory: MemoryPool::with_worker_reservation(
@@ -481,25 +660,31 @@ pub struct ValueId {
     pub(crate) index: u64,
 }
 
+#[cfg(light_bbp)]
+pub use crate::host_evaluator::HostEvaluator as Evaluator;
 #[cfg(light_v8)]
 pub use crate::v8_evaluator::V8Evaluator as Evaluator;
 
 /// A build without an embedded engine cannot create this evaluator. Compiler
 /// macros can use a [`crate::host_evaluator::ScriptHost`]. Every constructor
 /// reports the unavailable engine.
-#[cfg(not(light_v8))]
+#[cfg(not(any(light_v8, light_bbp)))]
 pub enum Evaluator {}
-#[cfg(not(light_v8))]
+#[cfg(not(any(light_v8, light_bbp)))]
 fn no_embedded_engine() -> EvalError {
     EvalError(
-        "this light-cljs build embeds no JavaScript engine; use a V8 build or supply a ScriptHost for compiler macros".into(),
+        "this build embeds no JavaScript engine. Use a native build or supply a ScriptHost for compiler macros".into(),
     )
 }
 #[cfg(not(light_v8))]
 fn no_interactive_engine() -> EvalError {
-    EvalError("interactive sessions require a V8 build of light-cljs".into())
+    #[cfg(light_bbp)]
+    let message = "this light-cljs build uses --engine bbp";
+    #[cfg(not(light_bbp))]
+    let message = "interactive sessions require a native JavaScript engine";
+    EvalError(message.into())
 }
-#[cfg(not(light_v8))]
+#[cfg(not(any(light_v8, light_bbp)))]
 impl Evaluator {
     pub fn new(_: EvaluatorOptions) -> Result<Self, EvalError> {
         Err(no_embedded_engine())
@@ -538,7 +723,7 @@ impl Evaluator {
         match *self {}
     }
 }
-#[cfg(not(light_v8))]
+#[cfg(not(any(light_v8, light_bbp)))]
 impl MacroEvaluator for Evaluator {
     fn control(&self) -> ExecutionControl {
         match *self {}
@@ -616,6 +801,14 @@ pub enum EnvironmentExtensions {
 pub type EnvironmentTracking = std::rc::Rc<std::cell::Cell<EnvironmentExtensions>>;
 /// Common macro operations at either an outer boundary or an active callback.
 pub trait MacroEvaluator {
+    #[cfg(light_bbp)]
+    fn goose(&self) -> Option<&crate::goose_evaluator::GooseEvaluator> {
+        None
+    }
+    /// Prepare a macro using the same identity in every worker that needs it.
+    fn source_macro_function(&self, _identity: usize, source: &str) -> Result<ValueId, EvalError> {
+        self.evaluate_unit(source)
+    }
     fn control(&self) -> ExecutionControl;
     fn evaluate_unit(&self, source: &str) -> Result<ValueId, EvalError>;
     fn register_compiler_root(
@@ -731,6 +924,14 @@ pub trait MacroEvaluator {
     ) -> Result<(), EvalError> {
         Ok(())
     }
+    /// Apply an ordered reader view. Script hosts receive the same data as
+    /// the JavaScript statements, without repeatedly compiling literals.
+    fn register_readers(
+        &self,
+        registration: crate::reader_registration::Registration<'_>,
+    ) -> Result<(), EvalError> {
+        registration.evaluate(self)
+    }
     /// Execute all namespace registrations in order. Engines may cache the
     /// compiled chunks, but must execute every registration on every call.
     fn evaluate_registration(
@@ -833,6 +1034,14 @@ pub trait MacroEvaluator {
     ) -> Result<ValueId, EvalError> {
         self.import_data(data, limits)
     }
+    fn import_environment_view(
+        &self,
+        view: &Datum,
+        _whole: &Datum,
+        limits: ConversionLimits,
+    ) -> Result<ValueId, EvalError> {
+        self.import_environment(view, limits)
+    }
     fn export_form(
         &self,
         id: ValueId,
@@ -841,8 +1050,42 @@ pub trait MacroEvaluator {
         limits: ConversionLimits,
     ) -> Result<Form, EvalError>;
     fn release(&self, id: ValueId) -> Result<(), EvalError>;
+    /// Run the imported macro and consume its temporary handles. A native
+    /// engine can queue the export in advance, after argument validation.
+    fn invoke_macro(
+        &self,
+        function: ValueId,
+        args: &[ValueId],
+        call: &Form,
+        origin: crate::compiler_data::ExpansionOrigin,
+        limits: ConversionLimits,
+    ) -> Result<Form, EvalError> {
+        export_macro_result(self, self.call(function, args), args, call, origin, limits)
+    }
+    /// Drop an expansion's temporary roots, even when the call or export
+    /// failed. The result precedes the form, environment and positional
+    /// arguments so nested provenance scopes unwind in the usual order.
+    fn release_expansion(&self, result: Option<ValueId>, arguments: &[ValueId]) {
+        for id in result.into_iter().chain(arguments.iter().copied()) {
+            let _ = self.release(id);
+        }
+    }
 }
-#[cfg(all(test, light_v8))]
+pub(crate) fn export_macro_result(
+    evaluator: &(impl MacroEvaluator + ?Sized),
+    value: Result<ValueId, EvalError>,
+    args: &[ValueId],
+    call: &Form,
+    origin: crate::compiler_data::ExpansionOrigin,
+    limits: ConversionLimits,
+) -> Result<Form, EvalError> {
+    let result = value.as_ref().ok().copied();
+    let expanded = value.and_then(|id| evaluator.export_form(id, call, origin, limits));
+    evaluator.release_expansion(result, args);
+    expanded
+}
+
+#[cfg(all(test, light_native))]
 mod engine_tests {
     use super::*;
     use crate::{
@@ -961,6 +1204,834 @@ mod engine_tests {
     }
 
     #[test]
+    fn atom_construction_observes_inherited_properties_and_explicit_options() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, log = [], proto = Object.getPrototypeOf(c.atom(0));
+                for (let i = 0; i < 40; i++) c.atom(i);
+                Object.defineProperty(proto, "state", {
+                    configurable: true,
+                    set(v) {
+                        log.push("set", v);
+                        Object.defineProperty(this, "state", {value: v + 1});
+                    }
+                });
+                try { log.push(c.deref(c.atom(12))); }
+                finally { delete proto.state; }
+                Object.defineProperty(proto, "validator", {configurable: true, value: null});
+                try { c.atom(19); }
+                catch (e) { log.push(e instanceof TypeError); }
+                finally { delete proto.validator; }
+                const validate = n => n > 0;
+                const a = c.atom(-7, rt.keyword(null, "meta"), 31,
+                    rt.keyword(null, "validator"), validate);
+                log.push(c.deref(a), c.meta(a), a.validator === validate,
+                    c.deref(c.atom()) === undefined, c.deref(c.atom(56)));
+                return log.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "set,12,13,true,-7,31,true,true,56"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn vector_conj_in_swap_observes_metadata_watches_and_validators() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, v = rt.vector(1), a = c.atom(v), log = [];
+                const first = c.swap(a, c.conj, 2);
+                Object.defineProperty(first, 'meta$LKEY', {
+                    get() { log.push('meta'); return 19; }
+                });
+                const child = c.swap(a, c.conj, 3);
+                log.push(c.meta(child), c.count(first), c.count(child));
+                c.addWatch(a, 'watch', (_, ref, old, value) =>
+                    log.push('watch', c.last(old), c.last(value)));
+                c.setValidator(a, state => c.count(state) < 5);
+                c.swap(a, c.conj, 4);
+                try { c.swap(a, c.conj, 5); } catch (e) { log.push('rejected'); }
+                const custom = rt.vector();
+                custom.cljs$core$ICollection$_conj$arity$2$LKEY =
+                    function (self, x) { return this === self ? x + 1 : -1; };
+                log.push(c.last(c.deref(a)), c.conj(custom, 7));
+                return log.join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "meta,19,2,3,watch,3,4,rejected,4,8"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn vector_hash_caches_only_after_live_sequence_and_hash_methods_run() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, vector = () => rt.vector(2, 3, 4);
+                const a = vector(), b = vector(), d = vector(), e = vector();
+                const initial = c.hash(a);
+                let reads = 0;
+                Object.defineProperty(b.tail$LKEY, '0', {get() {
+                    if (b.hash$LKEY !== null) throw Error('early cache write');
+                    ++reads;
+                    return 7;
+                }});
+                d.cljs$core$IHash$_hash$arity$1$LKEY = () => { ++reads; return 811; };
+                e.cljs$core$ISeqable$_seq$arity$1$LKEY = () => { ++reads; return null; };
+                return [initial === a.hash$LKEY, c.hash(b) === c.hash(rt.vector(7, 3, 4)),
+                        c.hash(b) === b.hash$LKEY, c.hash(d), c.hash(e) === c.hash(rt.vector()),
+                        reads].join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "true,true,true,811,true,3"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    #[cfg(light_native)]
+    fn sparse_collections_preserve_live_entries_and_iterators_across_gc() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        evaluator.install_gc_callback("testCollect").unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const m = new Map(), s = new Set(), w = new WeakMap(), ws = new WeakSet();
+                const keys = [];
+                for (let i = 0; i < 384; i++) {
+                    const key = {id: i};
+                    keys.push(key);
+                    m.set(key, [i, {key}]);
+                    s.add(key);
+                    w.set(key, {key, i});
+                    ws.add(key);
+                }
+                const cursor = m.entries(), first = cursor.next().value[0];
+                for (let i = 0; i < keys.length; i += 3) {
+                    m.delete(keys[i]);
+                    s.delete(keys[i]);
+                    keys[i] = null;
+                }
+                globalThis.testCollect();
+                let sum = 0;
+                for (const [k, v] of cursor) {
+                    if (!s.has(k) || k !== v[1].key || w.get(k).key !== k ||
+                        !ws.has(k) || w.get(k).i !== v[0]) throw Error("lost entry");
+                    sum += v[0];
+                }
+                return [sum, m.size, s.size, w.get(first).i].join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "49152,256,256,0");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn array_steps_observe_live_elements_and_iterator_close() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const out = [], a = [1, 2, 3], iter = a.values();
+                for (const n of iter) {
+                    out.push(n);
+                    if (n === 1) a[1] += 7;
+                    if (n === 9) a.push(5);
+                }
+                a.push(6);
+                out.push(iter.next().done, [...a.keys()].length, [...a.entries()][2][1]);
+                const b = [7, , 12];
+                const p = Object.create(Array.prototype);
+                Object.defineProperty(p, "1", {get() { out.push("get"); return 8; }});
+                Object.setPrototypeOf(b, p);
+                out.push(...b);
+                const c = [10, 20, 30], cur = c.values();
+                cur.return = () => { out.push("close"); return {}; };
+                for (const n of cur) {
+                    out.push(n);
+                    cur.next = () => { throw Error("next re-read"); };
+                    if (n === 20) break;
+                }
+                const one = { [Symbol.iterator]() { return this; }, next() {
+                    return {get done() { out.push("done"); return false; },
+                            get value() { out.push("value"); return 4; }};
+                }};
+                const [, v] = one;
+                out.push(v);
+                return out.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "1,9,3,5,true,5,3,get,7,8,12,10,20,close,done,done,value,4"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn array_loops_read_the_current_iterator_and_next_method() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const a = [1, 2], out = [];
+                const proto = Object.getPrototypeOf(a.values());
+                const desc = Object.getOwnPropertyDescriptor(proto, "next");
+                let calls = 0;
+                try {
+                    Object.defineProperty(proto, "next", {configurable: true, get() {
+                        out.push("get");
+                        return function () { ++calls; return desc.value.call(this); };
+                    }});
+                    for (const v of a) out.push(v);
+                    Object.defineProperty(proto, "next", {configurable: true, value: function () { return {done: true}; }});
+                    out.push([...a].length);
+                } finally { Object.defineProperty(proto, "next", desc); }
+                Object.defineProperty(a, Symbol.iterator, { get() { out.push("symbol"); return function () { return [42].values(); }; }});
+                for (const v of a) out.push(v);
+                out.push(calls);
+                return out.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "get,1,2,0,symbol,42,3");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn vector_equality_stops_at_the_first_difference_and_observes_live_methods() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const eq = rt.core.equal, vec = rt.vectorFromArray;
+                const a = vec([1, 3]), b = vec([2, 3]);
+                const out = [eq(a, b), eq(vec([null]), vec([undefined])), eq(0, -0), eq(NaN, NaN)];
+                const method = "cljs$core$IEquiv$_equiv$arity$2$LKEY";
+                let reads = 0;
+                Object.defineProperty(Number.prototype, method, {
+                    configurable: true, get() { reads++; return (x, y) => x + 1 === y; }
+                });
+                try { out.push(eq(a, b), reads); } finally { delete Number.prototype[method]; }
+                Object.defineProperty(Date, Symbol.hasInstance, {
+                    configurable: true, value() { reads++; return false; }
+                });
+                try { out.push(eq(a, b), reads); } finally { delete Date[Symbol.hasInstance]; }
+                Object.defineProperty(a.tail$LKEY, 1, {get() { throw new Error("read past mismatch"); }});
+                out.push(eq(a, b));
+                Object.defineProperty(a, method, {
+                    get() { reads++; return function(self, other) { return this === a && self === a && other === b; }; }
+                });
+                out.push(eq(a, b), reads);
+                return out.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "false,true,true,false,true,1,false,2,false,true,3"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn hash_map_construction_rechecks_the_prototype_between_calls() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const pairs = [], key = i => rt.keyword(null, "K" + i);
+                for (let i = 0; i < 12; i++) pairs.push(key(i), i);
+                const make = () => rt.mapFromArray(pairs, "hash-map");
+                const m = make(), proto = Object.getPrototypeOf(m), out = [rt.get(m, key(8))];
+                Object.defineProperty(proto, "nil$LKEY", {
+                    configurable: true, get() { return 76; }, set(x) { out.push(x === null); }
+                });
+                try {
+                    const altered = make();
+                    out.push(altered.nil$LKEY, Object.hasOwn(altered, "nil$LKEY"));
+                } finally { delete proto.nil$LKEY; }
+                Object.defineProperty(proto, "root$LKEY", {value: null, writable: false, configurable: true});
+                try { make(); } catch (e) { out.push(e.name); } finally { delete proto.root$LKEY; }
+                out.push(rt.get(make(), key(6)));
+                return out.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "8,true,76,false,TypeError,6"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn large_literal_maps_preserve_promoted_branches_and_array_hooks() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+            rt.setDeclarationDemand(() => {}, new Set());
+            const c = rt.core, out = [], pairs = [];
+            const make = () => rt.mapFromArray(pairs, "hash-map");
+            for (let i = 0; i < 256; i++) {
+                pairs.push(rt.keyword(null, "key-" + i), i);
+                if (![15, 24, 255].includes(i)) continue;
+                const m = make(), root = m.root$LKEY, lit = m.lit$LKEY;
+                let sum = 0;
+                function visit(node) {
+                    if (node.edit !== root.edit) throw new Error("edit token");
+                    let n = 0;
+                    for (const x of node.slots) {
+                        if (!x) continue;
+                        n++;
+                        if (x.kind) visit(x);
+                        else {
+                            if (node.kind === "array" || lit[x.value] !== x || c.get(m, x.key) !== x.value)
+                                throw new Error("entry");
+                            sum += x.value;
+                        }
+                    }
+                    if (n !== node.count) throw new Error("count");
+                    if (node.capacity !== (n > 16 ? 0 : Math.ceil(n / 4) * 4))
+                        throw new Error("capacity");
+                }
+                visit(root);
+                out.push(c.count(m), sum, root.kind);
+            }
+            const slice = Array.prototype.slice;
+            let called = 0;
+            Array.prototype.slice = function() { called++; return slice.apply(this, arguments); };
+            try { make(); } finally { Array.prototype.slice = slice; }
+            out.push(called);
+            pairs.push(pairs[300], -1);
+            const latest = make();
+            out.push(c.count(latest), c.get(latest, pairs[300]));
+            return out.join(",");
+        }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "16,120,bitmap,25,300,array,256,32640,array,1,256,-1"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn runtime_hash_maps_keep_entry_identity_and_observable_hash_order() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, pairs = [];
+                for (let i = 0; i < 16; ++i) pairs.push(rt.keyword(null, 'blaze' + i), i);
+                const a = rt.mapFromArray(pairs), b = rt.mapFromArray(pairs);
+                let count = 0;
+                function visit(node) {
+                    if (node.edit !== b.root$LKEY.edit) throw Error('lost edit');
+                    for (const x of node.slots) if (x) {
+                        if (x.kind) visit(x);
+                        else if (x !== b.lit$LKEY[x.value]) throw Error('unshared literal');
+                        else count++;
+                    }
+                }
+                visit(b.root$LKEY);
+                if (a.root$LKEY.edit === b.root$LKEY.edit || a.lit$LKEY === b.lit$LKEY)
+                    throw Error('shared mutable state');
+                const newer = c.assoc(b, pairs[4], 77);
+                const left = rt.symbol('🪿', 'left'), right = rt.symbol(null, 'right');
+                let reads = 0;
+                Object.defineProperty(right, 'hash$LKEY', {get() {
+                    ++reads;
+                    if (left.hash$LKEY == null) throw Error('wrong order');
+                    throw Error('stop');
+                }});
+                try { rt.mapFromArray([left, 1, right, 2, ...pairs]); }
+                catch (e) { if (e.message !== 'stop') throw e; }
+                const duplicate = rt.symbol('🪿', 'left');
+                const small = rt.mapFromArray([left, 1, duplicate, 2]);
+                return [count, c.get(b, pairs[4]), c.get(newer, pairs[4]), reads,
+                        c.count(small), small.arr$LKEY[0] === left, c.get(small, left)].join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "16,2,77,1,1,true,2");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn numeric_view_loops_guard_offsets_aliases_and_length_accessors() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+            function sum(a) {
+                let s = 0;
+                for (let i = 0; i < a.length; ++i) s += a[i];
+                return s;
+            }
+            const a = new Uint16Array(2050);
+            const part = a.subarray(1, 2049);
+            a[0] = 90;
+            a[1] = 13;
+            a[2048] = 29;
+            a[2049] = 91;
+            const first = sum(part);
+            a[1] = 2;
+            const second = sum(part);
+            let reads = 0;
+            Object.defineProperty(part, "length", {get() { reads++; return 1024; }});
+            const short = sum(part);
+            const b = new Float64Array([0.25, -2.5, -0, 4]);
+            let v = 0;
+            for (let i = 0; i < 8192; ++i) v += b[i & 3];
+            const c = new Uint8ClampedArray(2);
+            c[-0] = 2.5;
+            c[1] = 3.5;
+            const value = c[2] = {valueOf(){ reads++; return 5; }};
+            const proto = Object.create(Object.getPrototypeOf(c));
+            Object.defineProperty(proto, 2, {get() { reads++; return 7; }});
+            Object.setPrototypeOf(c, proto);
+            return [first, second, short, reads, v, 1/b[2], c[0], c[1], c[2] === undefined,
+                    reads, typeof value].join(",");
+        }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "42,31,2,1026,3584,-Infinity,2,4,true,1026,object"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn numeric_array_loops_reread_inputs_and_retry_observable_loads() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+            function sum(a, b) {
+                let s = 0;
+                for (let i = 0; i < 8000; i++) s += a[i & 3] + b[i & 1];
+                return s;
+            }
+            const a = [0, 1, 2, 3], b = [1, 2];
+            const before = sum(a, b);
+            b[1] = 5;
+            const after = sum(a, b);
+            const source = {mask: 3};
+            let mask = 3, rotating = 0;
+            for (let i = 0; i < 8000; i++) {
+                rotating += a[i & mask] + a[i & source.mask];
+                mask = 4 - mask;
+                source.mask = 4 - source.mask;
+            }
+
+            let seen = 0;
+            const proto = Object.create(Array.prototype);
+            for (const key of ["-1", "2048", "1.0000000000000002", "1730"])
+                Object.defineProperty(proto, key, {get() { seen++; return 100; }});
+            const values = Array(2048).fill(1);
+            Object.setPrototypeOf(values, proto);
+            let s = 0;
+            for (let i = -1; i <= 2048; i++) s += values[i];
+            for (let i = 2047; i >= -1; i--) s += values[i];
+
+            // The index first rounds to 1. Its last value is fractional
+            // and must trigger the inherited getter even for a dead result.
+            let x = 2 ** -1052;
+            for (let i = 0; i <= 1000; i++) { values[1 + x]; x *= 2; }
+            delete values[1730];
+            for (let i = 0; i < values.length; i++) s += values[i];
+            // Each integer counter crosses a signed-word boundary. The
+            // fractional counter must still use JavaScript's ToInt32.
+            function cross(i, end) {
+                let sum = 0;
+                for (; i < end; i++) sum += a[i & 3];
+                return [sum, i];
+            }
+            let down = 0, i = -2147481600;
+            for (; i > -2147485696; i--) down += a[i & 3];
+            return [before, after, rotating, s, seen, cross(2147481600, 2147485696),
+                    cross(-2000.5, 1999), down, i].join(",");
+        }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "24000,36000,16000,6543,5,6144,2147485696,5997,1999.5,6144,-2147485696"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn map_entry_dispatch_observes_replaced_index_and_value_methods() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, entry = c.first(rt.mapFromArray(['a', 11, 'b', 12]));
+                const pair = () => [c.keyProtocol(entry), c.valProtocol(entry)].join('/');
+                const before = pair();
+                let reads = 0;
+                Object.defineProperty(entry, 'cljs$core$IIndexed$_nth$arity$2$LKEY', {get() {
+                    ++reads;
+                    return function(self, i) { return this === entry && self === entry ? 31 + i : -1; };
+                }});
+                const after = pair();
+                entry.cljs$core$IMapEntry$_key$arity$1$LKEY = function(self) {
+                    self.cljs$core$IMapEntry$_val$arity$1$LKEY = () => 67;
+                    return 48;
+                };
+                return [before, after, pair(), reads].join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "a/11,31/32,48/67,2");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn primitive_hashes_observe_string_methods_and_protocol_getters() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, hash = c.hash;
+                const initial = [hash(''), hash('café'), hash('\ud800\udc04'), hash('x\ud800'), hash(true), hash(false)];
+                const imul = Math.imul, charAt = String.prototype.charCodeAt;
+                let reads = 0;
+                try {
+                    String.prototype.charCodeAt = function(i) { ++reads; return charAt.call(this, i); };
+                    const same = hash('café') === initial[1];
+                    String.prototype.charCodeAt = charAt;
+                    Math.imul = (a, b) => { ++reads; return imul(a, b); };
+                    const again = hash('café') === initial[1];
+                    Math.imul = imul;
+                    Object.defineProperty(String.prototype, 'cljs$core$IHash$$LKEY', {
+                        configurable: true, get() { ++reads; return undefined; }
+                    });
+                    const last = hash('café') === initial[1];
+                    return [...initial, same, again, last, reads].join(',');
+                } finally {
+                    String.prototype.charCodeAt = charAt;
+                    Math.imul = imul;
+                    delete String.prototype.cljs$core$IHash$$LKEY;
+                }
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "0,-885247158,1555641417,-1003620865,1231,1237,true,true,true,14"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn protocol_reads_observe_replaced_methods_and_their_restoration() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const v = rt.vectorFromArray([41, 42]), keys = new Set(), log = [];
+                rt.setDeclarationDemand(name => log.push(name), keys);
+                const count = () => log.push(rt.core.count(v));
+                const method = v.cljs$core$ICounted$_count$arity$1$LKEY;
+                count();
+                Object.defineProperty(method, "call", {configurable: true, get() {
+                    log.push("call");
+                    return (self, value) => self === v && value === v ? 91 : 0;
+                }});
+                try { count(); } finally { delete method.call; }
+                keys.has = name => name === "ICounted";
+                try { count(); } finally { delete keys.has; }
+                const has = Set.prototype.has;
+                Set.prototype.has = function(name) {
+                    return this === keys ? name === "ICounted" : has.call(this, name);
+                };
+                try { count(); } finally { Set.prototype.has = has; }
+                const get = Map.prototype.get;
+                const warm = rt.keyword(null, "warm"), cold = rt.keyword(null, "cold");
+                Map.prototype.get = function(key) { return key === "warm" ? cold : get.call(this, key); };
+                try { log.push(rt.keyword(null, "warm") === cold); } finally { Map.prototype.get = get; }
+                log.push(rt.keyword(null, "warm") === warm);
+                count();
+                return log.join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "2,call,91,ICounted,2,ICounted,2,true,true,2"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn string_probes_observe_demand_and_prototype_changes() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const calls = [], changes = new Set();
+                rt.setDeclarationDemand(k => calls.push(k), changes);
+                const c = rt.core, v = rt.vector(1, 2);
+                const result = [c.count('😀a'), c.name('a'), c.isMapEntry(v)];
+                changes.add('INamed');
+                changes.add('ICounted');
+                changes.add('IMapEntry');
+                result.push(c.name('b'), c.count('xyz'), c.isMapEntry(v), calls.join('/'));
+                changes.clear();
+                let reads = 0;
+                try {
+                    Object.defineProperty(String.prototype, 'slots$LKEY', {
+                        configurable: true, get() { ++reads; return {cnt: 82}; }
+                    });
+                    Object.defineProperty(String.prototype, 'cljs$core$INamed$$LKEY', {
+                        configurable: true, get() { ++reads; return undefined; }
+                    });
+                    result.push(c.count('x'), c.name('word'), reads);
+                } finally {
+                    delete String.prototype.slots$LKEY;
+                    delete String.prototype.cljs$core$INamed$$LKEY;
+                }
+                return result.join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "3,a,false,b,3,false,INamed/ICounted/IMapEntry,82,word,2"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn hot_calls_observe_closure_mutation_getters_and_replaced_methods() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                'use strict';
+                let gets = 0, calls = 0;
+                let scale = 2;
+                let inner = (o, n) => o.data.x * scale + n - o.bias;
+                function score(o, n) { return o == null || o.ok === false ? 0 : inner(o, n); }
+                function truth(x) { return x != null && x !== false; }
+                function older(x, y) { return x >= y; }
+                function method(x) { return this.data.x + x; }
+                function classify(x) { return x != null && x.ok !== false ? "yes" : "no"; }
+                const a = {ok:true, bias:1, data:{x:3}, m:method};
+                const b = {ok:true, bias:3, data:{x:4}, m:method};
+                const values = [a, b];
+                let total = 0, count = 0;
+                for(let i=0; i<3200; i++) {
+                    const o = values[i & 1];
+                    if(i===1500) { a.data.x=9; scale=3; }
+                    if(i===1700) { b.ok=false; }
+                    if(i===1900) { b.ok=true; b.bias=5; }
+                    if(i===2100) { Object.defineProperty(a.data,"x",{get(){gets++;return 4}}); }
+                    if(i===2300) { inner = (o, n) => { calls++; return o.bias + n; }; }
+                    if(i===2500) { Object.defineProperty(b,"bias",{get(){gets++;return 7}}); }
+                    total += score(o,i) + score.call(null,o,i);
+                    total += o.m(2);
+                    count += truth(i===2400 ? null : o) && older(i===2401 ? NaN : i, 3) && classify(o)==="yes" ? 1 : 0;
+                }
+                return [total,count,gets,calls,score(null,1),truth(false),truth(0),older(-0,0)].join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "9940950,3095,1450,1800,0,false,true,true"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn hot_nested_calls_follow_the_live_call_property_and_receiver() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                "use strict";
+                let scale = 3, f = function(a, b) { return (this.n + a) * scale + b; };
+                function path(fn, r, a, b) { return fn.call(r, a, b); }
+                function check(fn) { return fn.call(); }
+                function empty() { return this === undefined; }
+                const r = {n: 12};
+                let hits = 0, total = 0;
+                for (let i = 0; i < 4200; i++) {
+                    if (i === 1000) scale = 9;
+                    if (i === 1500) f.call = (a, b, c) => { hits++; return b + c; };
+                    if (i === 1510) delete f.call;
+                    if (i === 2000) Object.setPrototypeOf(f, {get call() { hits++; return Function.prototype.call; }});
+                    if (i === 2020) Object.setPrototypeOf(f, Function.prototype);
+                    if (i === 2500) f = ({f(a, b) { return (a - this.n) * 2 + b; }}).f;
+                    if (i === 3000) f = () => 5;
+                    total += path(f, r, i, 13) + check(empty);
+                }
+                return [total, hits].join();
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "27980010,30");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn hot_identity_and_index_guards_leave_getters_and_nan_to_js() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                "use strict";
+                function same(x, y) { return x === y; }
+                function index(t, i) { return t[i]; }
+                const r = {x: 11}, q = {x: 11}, a = [1, 3];
+                let n = 0, hits = 0;
+                for (let i = 0; i < 5012; i++) {
+                    if (i === 3000) Object.defineProperty(a, "1", {get() { hits++; return 8; }});
+                    n += same(r, i % 3 ? r : q);
+                    n += index(a, i < 2600 ? 1 : i % 2);
+                }
+                return [n, hits, same(NaN, NaN), same(0, -0), same(1, 1),
+                    same("hello", "he" + "llo"), same(r, q), same(2n, 2n)].join();
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "20995,1006,false,true,true,true,false,true"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn hot_reads_follow_prototype_changes_holes_and_array_lengths() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                'use strict';
+                const one={v:3}, two={v:5}, obj = Object.create(one);
+                let gets=0, sum=0, missing=0;
+                function read(o) { return o.v; }
+                function empty(o) { return o.optional === undefined; }
+                function data(a) { return a.length + a[1]; }
+                function len(a) { return a.length; }
+                const ar = [4,5,6], marker=Object.create(null);
+                const alt = {get v(){gets++;return 7;}};
+                const over = {get 1(){gets++;return 11;}};
+                for(let i=0;i<4000;i++) {
+                    if(i===1100){Object.setPrototypeOf(obj,two);ar[1]=9;marker.optional=9;}
+                    if(i===1300){two.v=2;ar.length=2;delete marker.optional;}
+                    if(i===1500){Object.setPrototypeOf(obj,alt);Object.setPrototypeOf(ar, over);delete ar[1];}
+                    if(i===1800){Object.setPrototypeOf(obj,one);one.v=6;Object.defineProperty(ar,"1",{value:13,configurable:true});}
+                    if(i===2400){Object.defineProperty(ar,"1",{get(){gets++;return 2;}});}
+                    sum+=read(obj)+data(ar)+len(ar);
+                    if(empty(marker))missing++;
+                }
+                let a=[];a.length=70001;
+                return [sum,gets,missing,len(a)].join(",");
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "62000,2200,3800,70001");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn js_values_keep_numeric_nan_and_signed_zero_distinct_from_links() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(
+                r#"rt => {
+                const a = new Float64Array(1), d = new DataView(a.buffer);
+                for (const hi of [0xfff00001, 0xfff00003, 0xfff00005, 0xfff00006,
+                                  0xfff00008, 0xfff80000, 0x7ff80003]) {
+                    d.setUint32(0, 42, true);
+                    d.setUint32(4, hi, true);
+                    const n = a[0];
+                    if (typeof n !== 'number' || n === n || n ||
+                        !Number.isNaN(d.getFloat64(0, true)) ||
+                        d.getUint32(4, true) !== hi) throw Error('NaN payload');
+                }
+                const m = new Map([[-0, 'zero'], [NaN, 'nan']]);
+                return [Object.is(-0, 0), 1 / -0, m.get(0), m.get(NaN),
+                        new Set([0, -0, NaN, NaN]).size].join(',');
+            }"#,
+            )
+            .unwrap();
+        assert_eq!(
+            evaluator.string(result).unwrap(),
+            "false,-Infinity,zero,nan,2"
+        );
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
+    fn runtime_reduction_observes_replaced_steps_and_entry_slots() {
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let result = evaluator
+            .evaluate_unit(r#"rt => {
+                'use strict';
+                rt.setDeclarationDemand(() => {}, new Set());
+                const c = rt.core, v = rt.vector(1, 2, 3);
+                const slot = 'cljs$core$IFn$_invoke$arity$2';
+                function f(a, b) { if (this !== null) throw Error('receiver'); return a + b; }
+                const sum = c.reduce(f, 0, v);
+                f[slot] = function(a, b) {
+                    if (this !== undefined) throw Error('step receiver');
+                    f[slot] = (x, y) => x - y;
+                    return a + b;
+                };
+                const changed = c.reduce(f, 1, v);
+                const m = rt.mapFromArray(['a', 81, 'b', 12, 'c', 77]);
+                const total = c.reduce((a, b) => a + c.nth(b, 1, null), 0, m);
+                const e = c.first(m);
+                let reads = 0;
+                Object.defineProperty(e, 'cljs$core$IIndexed$_nth$arity$3$LKEY', {get() {
+                    ++reads;
+                    return function(self, n, otherwise) { return (this === self ? 1 : 0) + otherwise; };
+                }});
+                const item = c.nth(e, 1, 87);
+                const early = c.reduce((a, b) => b === 2 ? c.reduced(a) : a + b, 0, v);
+                return [sum, changed, total, item, reads, early].join(',');
+            }"#)
+            .unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "6,-3,170,88,1,1");
+        evaluator.release(result).unwrap();
+    }
+
+    #[test]
     fn engine_maps_preserve_key_semantics_across_growth_and_deletion() {
         let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
         let result = evaluator.evaluate_js(r#"(() => {
@@ -1057,6 +2128,45 @@ mod engine_tests {
                 evaluator.release(value).unwrap();
             }
         }
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn expansion_temporaries_are_released_after_a_throw_and_a_retry() {
+        use crate::compiler_data::{DataBuilder, Name, Source};
+        let evaluator = Evaluator::interactive(EvaluatorOptions::default()).unwrap();
+        let mut host = crate::MacroHost::new();
+        let form = host
+            .read_compiler_form(&Source::new("retry.cljs", "(pick :a :b :c)"))
+            .unwrap()
+            .unwrap();
+        let origin = ExpansionOrigin {
+            macro_name: Name::new(Some("cljs.user"), "pick"),
+            call: form.span(),
+            definition: None,
+            helpers: vec![],
+        };
+        let function = evaluator
+            .evaluate_js(
+                "(() => { let first = true; return (form, env, x, y, z) => {
+                    if (first) { first = false; throw Error('try again'); }
+                    return rt.core.nth(form, 2) === y && y !== x && y !== z;
+                }; })()",
+            )
+            .unwrap();
+        let keep = evaluator.value_roots().unwrap();
+        let env = DataBuilder.nil();
+        let error = host
+            .expand_javascript(&evaluator, function, &form, &env, origin.clone())
+            .unwrap_err();
+        assert!(error.contains("try again"), "{error}");
+        assert_eq!(evaluator.value_roots().unwrap(), keep);
+        let result = host
+            .expand_javascript(&evaluator, function, &form, &env, origin)
+            .unwrap();
+        assert!(matches!(result.data().kind(), DatumKind::Boolean(true)));
+        assert_eq!(evaluator.value_roots().unwrap(), keep);
+        evaluator.release(function).unwrap();
     }
 
     #[test]
@@ -1358,6 +2468,46 @@ mod engine_tests {
             DatumKind::Integer(9007199254740993)
         ));
         evaluator.release(value).unwrap();
+    }
+
+    #[test]
+    fn environment_import_publishes_nested_collections_after_snapshotting() {
+        use crate::compiler_data::{DataBuilder, Name};
+        let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+        let c = DataBuilder;
+        let key = c.keyword(Name::new(None, "values"));
+        let child = c.vector(&[c.integer(7), c.integer(9)]).unwrap();
+        // Distinct enclosing rows require a second import. The nested vector
+        // must still name the slot installed by the first completed import.
+        let environment = |n| {
+            c.map(&[(
+                key.clone(),
+                c.vector(&[child.clone(), c.integer(n)]).unwrap(),
+            )])
+            .unwrap()
+        };
+        let limits = ConversionLimits::default();
+        let a = evaluator
+            .import_environment(&environment(1), limits)
+            .unwrap();
+        let b = evaluator
+            .import_environment(&environment(2), limits)
+            .unwrap();
+        let compare = evaluator
+            .evaluate_js(
+                r#"(a, b) => {
+            const get = env => rt.core.get(env, rt.core.keyword(null, "values"));
+            const x = get(a), y = get(b);
+            return [x !== y, rt.core.nth(x, 0) === rt.core.nth(y, 0),
+                    rt.core.nth(x, 1), rt.core.nth(y, 1)].join();
+        }"#,
+            )
+            .unwrap();
+        let result = evaluator.call(compare, &[a, b]).unwrap();
+        assert_eq!(evaluator.string(result).unwrap(), "true,true,1,2");
+        for value in [a, b, compare, result] {
+            evaluator.release(value).unwrap();
+        }
     }
 
     #[test]
@@ -1715,24 +2865,38 @@ impl<'a> HostCall<'a, '_> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EvalEngine {
     /// A V8 isolate.
-    #[default]
+    #[cfg_attr(not(light_bbp), default)]
     V8,
+    /// A persistent Big Boy Pants JavaScript session, running in Goose.
+    #[cfg(light_bbp)]
+    #[default]
+    Bbp,
 }
 impl EvalEngine {
     /// Parse the engine name for this build.
     pub fn parse(name: &str) -> Result<Self, String> {
         match name {
+            #[cfg(light_bbp)]
+            "bbp" | "big-boy-pants-js" => Ok(Self::Bbp),
+            #[cfg(light_bbp)]
+            "v8" | "quickjs" => Err("this light-cljs build uses --engine bbp".into()),
+            #[cfg(not(light_bbp))]
             "quickjs" => Err("QuickJS was removed; use a V8 build with --engine v8".into()),
             #[cfg(light_v8)]
             "v8" => Ok(Self::V8),
-            #[cfg(not(light_v8))]
+            #[cfg(not(any(light_v8, light_bbp)))]
             "v8" => Err(no_interactive_engine().0),
-            _ => Err(format!("unknown engine {name}; use v8")),
+            _ => Err(format!(
+                "unknown engine {name}; use {}",
+                Self::default().name()
+            )),
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             Self::V8 => "v8",
+            #[cfg(light_bbp)]
+            Self::Bbp => "bbp",
         }
     }
 }
@@ -1759,6 +2923,17 @@ pub(crate) trait SessionEvaluator {
     fn validate(&self, id: ValueId) -> Result<(), EvalError>;
     /// Bind an application root, or with `core` a runtime core field.
     fn bind(&self, name: &str, id: ValueId, core: bool) -> Result<(), EvalError>;
+    /// Install a group of compiler settings in order. A process-backed
+    /// engine can do the import, bind and release in a single exchange.
+    fn bind_core_data(&self, settings: &[(&str, Datum)]) -> Result<(), EvalError> {
+        for (name, data) in settings {
+            let id = self.import_data(data, ConversionLimits::default())?;
+            let result = self.bind(name, id, true);
+            self.release(id)?;
+            result?;
+        }
+        Ok(())
+    }
     fn lookup(&self, name: &str, core: bool) -> Result<ValueId, EvalError>;
     /// The `ex-data` of the last exception, unless nil.
     fn error_data(&self) -> Option<Datum>;
@@ -1789,6 +2964,8 @@ pub(crate) fn session_evaluator(
     options: EvaluatorOptions,
 ) -> Result<Box<dyn SessionEvaluator>, EvalError> {
     match engine {
+        #[cfg(light_bbp)]
+        EvalEngine::Bbp => Ok(Box::new(Evaluator::interactive(options)?)),
         #[cfg(light_v8)]
         EvalEngine::V8 => Ok(Box::new(crate::v8_evaluator::V8Evaluator::interactive(
             options,
@@ -1803,7 +2980,7 @@ pub(crate) fn session_evaluator(
 // Interrupted bridge imports must release every engine value exactly once.
 // Regression coverage for the double free in the engine's `Array.prototype.find`
 // cleanup that corrupted the heap during an interrupted form import.
-#[cfg(all(test, light_v8))]
+#[cfg(all(test, light_native))]
 mod bridge_interrupt_tests {
     use super::*;
     use crate::{MacroHost, compiler_data::Source};

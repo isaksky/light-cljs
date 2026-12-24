@@ -10,6 +10,82 @@ TodoMVC and simple with shadow-cljs's builds of the unmodified originals:
 release size raw, gzip and brotli with React counted apart, build time, and
 every port edit by cause (`bb benchmarks/re-frame.bb`).
 
+[Compare V8 and BBP release binaries](compare-bbp-apps.bb) with
+`bb benchmarks/compare-bbp-apps.bb V8 BBP NEW-OUT-DIR 1,8 5 todo abnf render main`.
+Choose job counts, pairs per count and one or more fixtures. TodoMVC and
+`app.main` use advanced optimization. `instaparse.abnf` and `app.render` use
+`none`. Set `TODOMVC_PORT` or `PENPOT_PORT` to override `research/todomvc-port`
+or `research/penpot-light`. Render and main use a temporary source copy where
+supplied shims replace matching vendor files. Each fixture's EDN report records
+alternating cold builds, output SHA-256 and separate
+`--stats` memory measurements. Node checks syntax outside the timer.
+Leave `BBP_APP_MACRO_BYTES` unset for compiler defaults. To compare with a
+matched aggregate limit, repeat the command with a fresh output directory
+and prefix it with `BBP_APP_MACRO_BYTES=134217728`. Both compilers receive
+`--macro-memory-limit` on every timed and `--stats` run at every job count.
+Reports record `:macro-memory-limit` in bytes (`nil` for defaults).
+
+Prefix the command with `BBP_APP_TRACE=1` to save `ENGINE-JOBS.tsv` beside
+each fixture's untimed stats. The runner checks namespace dependencies,
+source sizes and expansion counts across engines at each job count.
+Each memory run's `:trace` includes coordinator top-level and unit engine
+time and coordinator wait time in microseconds. These exclude worker time.
+Writing traces can change peak RSS. Compare memory only within the same
+trace setting. Timed builds never receive `--stats-file`.
+
+[Compare the Logseq browser frontend](logseq/README.md) from pinned sources.
+The main build covers startup and the editor in one ES module. Separate editor
+and outliner builds help locate costs. The default preserves runtime creation
+of the calculator parser. Use the optional literal grammar workload to measure
+that work during macro expansion. Keep those results separate.
+
+[Compare HoneySQL and Malli builds](compare-bbp-libraries.bb) offline with
+the same binary order, job counts and pairs. Select any subset of the four cases.
+
+```sh
+bb benchmarks/compare-bbp-libraries.bb V8 BBP NEW-OUT-DIR 1,8 5 \
+  honeysql-runtime honeysql-compile malli-runtime malli-compile
+```
+
+HoneySQL uses the SHA-256 checked `com.github.seancorfield/honeysql` 2.8.85
+jar in `~/.m2/repository` or `HONEYSQL_JAR`. Malli uses six sources
+from the SHA-256 checked `metosin/malli` 0.20.2 jar in the Maven cache. The
+runner drops only the redundant `:require-macros` clause. Small shims supply
+`Math.round` and Malli's fallback for missing SCI. The date shim uses
+`Date.parse` and is outside the tested schemas.
+
+Each case gets a fresh temporary directory. To check the saved expectations
+without a compiler, run `bb benchmarks/compare-bbp-libraries.bb --oracle`
+followed by case names. Malli's Babashka oracle uses the unmodified jar and
+also needs `borkdude/dynaload` 0.3.5 in the Maven cache.
+
+Compare compilers within a case. The runtime cases format SQL or validate
+orders in Node. The compile-time cases format three queries or check seven
+order templates in macros. A separate BBP diagnostic run observed 0, 3, 1
+and 8 JavaScript macro calls respectively in the order above. Both Malli
+cases include one predicate registration macro. EDN `:calls` counts all
+expansions including native ones. Engine entries include bookkeeping.
+The untimed memory builds save stats and TSV traces and run each output in
+Node against the saved expectations. Every build must match the same output
+SHA-256 within a case. The timed samples measure compilation only.
+
+[Summarize existing V8/BBP benchmark EDN files offline](report-bbp.bb) with
+`bb benchmarks/report-bbp.bb REPORT.edn...` (self-test:
+`bb benchmarks/report-bbp-test.bb`). It reads saved `compare-compilers.bb`
+reports from the application, Logseq and library runners without invoking any
+compiler. Each workload and job count is reported separately with output
+SHA-256 and available namespace/macro count checks, paired sample counts,
+positive durations, recomputed median elapsed time, concurrent sampled
+process-tree RSS (`tree`), and conservative `peak-sum` (`compiler +
+peak-children * child`) separately so child memory is never added twice.
+Measurement limitations: one paired sample is never definitive; sampled tree
+RSS can miss brief peaks or short-lived children and counts shared pages per
+process; `peak-sum` assumes the compiler and all peak children peaked together
+and can disagree with sampled tree RSS (for example on `abnf`); compare memory
+only within matching `--stats-file` trace settings and `--macro-memory-limit`
+values; ties, missing evidence, conflicts and mixed rows never collapse into a
+BBP win.
+
 [The edit-to-reload loop](watch-vs-shadow.md) times `light-cljs watch` against
 `shadow-cljs watch` on TodoMVC and the generated 200k re-frame app: from a
 save to the output written, the reload message and the new code running in

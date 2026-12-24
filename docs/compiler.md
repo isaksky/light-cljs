@@ -6,11 +6,12 @@ differs from upstream ClojureScript. It describes the current implementation.
 
 The compiler reads `.lcljs`/`.cljs`/`.cljc` source, analyzes it in Rust and
 emits one self-contained JavaScript expression. Macros (both first-party core
-macros and user `defmacro`s) are compiled by the same pipeline. The V8 build
-runs them in a JavaScript isolate. In WebAssembly, the embedder runs macros
-through a `host_evaluator::ScriptHost` ([browser macros](browser-macros.md)).
-Evaluation sessions, scripts (`-e`/`-m`/`FILE`/`-`), and `repl` require V8. See
-[evaluation](evaluation.md) and the [synchronous evaluator](evaluator.md).
+macros and user `defmacro`s) are compiled by the same pipeline. Native builds
+run macro JavaScript in big-boy-pants-js (BBP) by default. A separate
+[comparison build](evaluator.md#native-engines) uses V8. Both support
+[evaluation sessions](evaluation.md), scripts (`-e`/`-m`/`FILE`/`-`) and `repl`.
+In WebAssembly, the embedder runs macros through a
+`host_evaluator::ScriptHost` ([browser macros](browser-macros.md)).
 
 Supported today: lexical closures, multi-arity/variadic functions, mutable
 globals and Vars, source namespaces, JavaScript interop, immutable
@@ -88,8 +89,8 @@ Protocol/type/record analysis is compiler-owned; method forms use the same seed.
 Reading, seed expansion and namespace/core metadata inspection need no JavaScript
 runtime. `source_provider` owns the load request, input and error contracts.
 
-Macros use a structured compiler/engine form bridge (`form_bridge`, `v8_bridge`);
-configured compiler readers execute JavaScript functions over immutable data.
+Macros exchange structured forms with the compiler through the form bridge
+(`form_bridge`). Compiler data readers execute JavaScript over immutable data.
 Filesystem imports use the same `.lcljs`/`.cljs`/`.cljc` namespace loader for
 both phases and never read `.clj` files. Compile-time emission uses the
 same semantic IR and runtime operations as application emission; it may add
@@ -117,13 +118,11 @@ loader reads and parses each source in a job, whose requires go back on the
 queue, then replays its depth-first walk over the results, so source order,
 diagnostics and the dependency manifest do not depend on completion order
 (a `SourceProvider` is called on the pool only when its `concurrent` method
-opts in, as source roots do). The second is the unit pool: with `--jobs N`, a namespace's
-deferred units go to the pool's workers when its top-level pass ends (those
-with an isolate, as many as the macro memory limit allows beyond the main
-isolate's reservation, take every unit; the others only macro-free ones,
-light-cljs-437), and the
-coordinator goes on with the next namespaces; their outcomes are taken,
-charged, published and merged at the namespace's drain point, after the
+opts in, as source roots do). The second phase sends a namespace's deferred
+units to the unit pool when its top-level pass ends. Workers without a
+[macro engine](compiler-concurrency.md#parallel-compilation) take only
+macro-free units. The coordinator goes on with the next namespaces.
+It charges, publishes and merges the results at the namespace's drain point, after the
 top-level passes of the next `analyzer::DRAIN_LAG` (six) namespaces, so the
 definition order is the same at every `--jobs` value, `--jobs 1` included
 ([compiler-concurrency.md](compiler-concurrency.md#stage-a-parallel-deferred-units),
@@ -1211,8 +1210,9 @@ metadata while definition metadata remains available to macros and Vars.
 
 Embedding handlers registered with
 `MacroHost::register_compiler_data_reader(tag, function_source)` execute compiled
-JavaScript over immutable compiler-owned reader data in a separate V8 isolate.
-The isolate owns its reader registry and has access to the reader build services.
+JavaScript over immutable compiler-owned reader data in a separate native
+engine session. The session owns its reader registry and can use the reader
+build services.
 Only finite form-domain results cross the typed boundary. Functions, mutable
 references, opaque host objects and cycles produce errors at the original tag
 span. Handler closures keep state within a compilation and reset before the
@@ -3225,10 +3225,12 @@ Nothing limits how many expansions a compilation runs or how many form nodes
 they generate, and a compilation has no deadline; `--stats` still reports every
 executed expansion and the peak generated node count. Generated
 runtime analysis has a 128-frame nesting bound. `evaluator_options` configures
-engine memory and stack bounds and an optional deadline, which no command sets. V8 starts with a collection
+engine memory and stack bounds and an optional deadline, which no command sets.
+BBP counts VM data, including program and object tables, against the
+[memory limit](evaluator.md#native-engines). V8 starts with a collection
 threshold of at most 256 MiB and allows live heaps to grow toward the configured
-budget. The budget combines the JavaScript heap and fixed-length buffer backing
-stores, including shared buffers. The macro realm restricts resizable buffers
+budget. The V8 budget combines the JavaScript heap and fixed-length buffer backing
+stores, including shared buffers. The V8 macro realm restricts resizable buffers
 and WebAssembly memory. V8 sessions require at least 16 MiB for startup.
 Failures discard the JavaScript bootstrap session and produce no partial
 application output. A caught host cancellation or terminal limit still aborts
@@ -3926,10 +3928,10 @@ node tests/support/js_runtime.test.js        # direct runtime assertions
 node tests/support/js_core_helpers.test.js
 ```
 
-Compiler execution tests run emitted JavaScript in Node.js; it must be on `PATH`,
-or `NODE` must name its executable. Evaluator tests (`--test evaluation`) need
-only Rust and the embedded V8 engine. README "Testing" lists the test
-binaries and how to run one suite or test.
+Compiler execution tests run emitted JavaScript in Node.js. Evaluator tests
+(`--test evaluation`) exercise the build's native engine and use Node.js for
+reference comparisons. Put Node.js on `PATH` or set `NODE` to its executable.
+See [Testing](testing.md) for test binaries and commands.
 
 `tests/fixtures/execution.tsv` contains shared tiny programs and their expected
 JSON values/effect traces. The harness wraps each program in `(fn* [observe] ...)`

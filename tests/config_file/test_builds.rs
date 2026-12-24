@@ -62,7 +62,7 @@ const BROKEN: &str = "(ns example.broken-test
 (deftest throws (throw (js/Error. \"boom\")))
 ";
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// `compile node-test` and `release node-test` of examples/testing write
 /// the generated runner's build and, with `:autorun true`, run it in Node,
 /// whose exit status is the command's: zero while every test passes, its
@@ -173,7 +173,7 @@ fn node_test_builds_run_in_node_and_fail_with_their_tests() {
     assert_eq!(node(&project, "out/node-test/index.js").0, Some(1));
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// `:ns-regexp` selects the test namespaces, as a JavaScript regular
 /// expression; a `:browser-test` build writes the runner that runs them in
 /// the page, which Node can load too, since it touches the page only when
@@ -222,7 +222,7 @@ fn ns_regexp_selects_the_namespaces_and_browser_test_builds_a_page_runner() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// The keys a test target does not take, or that only a test target takes,
 /// are errors that say why, before anything compiles.
 #[test]
@@ -292,7 +292,7 @@ fn test_build_keys_are_checked() {
     }
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// `:node-test` discovers test namespaces in `.lcljs` files and runs them with
 /// `:lcljs` reader conditionals selected.
 #[test]
@@ -333,7 +333,7 @@ fn node_test_build_discovers_lcljs_test_namespaces() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn node_test_loads_packages_before_top_level_forms_in_dev_and_release() {
     let (_dir, project) = copy("config-node-packages", TESTING);

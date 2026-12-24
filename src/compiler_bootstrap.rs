@@ -61,6 +61,11 @@ const MACROS: &[(&str, &str)] = &[
 pub(crate) struct Bootstrap {
     pub(crate) evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator>,
     functions: HashMap<String, CompiledMacro>,
+    // The analyzer expands the common core macros without entering JS.
+    // Share the canonical definitions across binding frames and install
+    // them only on a call whose shape needs the language implementation.
+    #[cfg(light_bbp)]
+    core: Rc<std::cell::OnceCell<Result<Bootstrap, String>>>,
     /// The source macro functions evaluated in `evaluator` whose last
     /// declaration is gone, to release there ([`Self::release_dropped`]).
     dropped: DroppedValues,
@@ -623,7 +628,7 @@ fn install(unit: &BootstrapUnit, bootstrap: &mut Bootstrap, names: &[&str]) -> R
 /// (including the `*assert*` source macros read) reach every macro it runs.
 pub(crate) fn build(owner: &MacroHost, cache: bool) -> Result<Bootstrap, String> {
     let evaluator = owner.new_compiler_evaluator().map_err(|e| e.to_string())?;
-    build_in(evaluator, cache, SEQUENCES)
+    bootstrap_for(evaluator, cache)
 }
 /// The bootstrap of a host bound to `evaluator` on its own thread
 /// ([`MacroHost::bind`]): the process-wide units installed in it, compiled
@@ -632,7 +637,7 @@ pub(crate) fn build(owner: &MacroHost, cache: bool) -> Result<Bootstrap, String>
 pub(crate) fn bind(
     evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator>,
 ) -> Result<Bootstrap, String> {
-    build_in(evaluator, true, SEQUENCES)
+    bootstrap_for(evaluator, true)
 }
 /// Compile the process-wide bootstrap units now, unless a thread has, in a
 /// short-lived engine of the kind `owner` makes, with the default limits:
@@ -646,6 +651,21 @@ pub(crate) fn prepare(owner: &MacroHost) -> Result<(), String> {
     host.engine.script_host = owner.engine.script_host.clone();
     let evaluator = host.new_compiler_evaluator().map_err(|e| e.to_string())?;
     build_in(evaluator, true, SEQUENCES).map(drop)
+}
+fn bootstrap_for(
+    evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator>,
+    cache: bool,
+) -> Result<Bootstrap, String> {
+    #[cfg(light_bbp)]
+    if cache {
+        return Ok(Bootstrap {
+            evaluator,
+            functions: HashMap::new(),
+            dropped: Default::default(),
+            core: Default::default(),
+        });
+    }
+    build_in(evaluator, cache, SEQUENCES)
 }
 fn build_in(
     evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator>,
@@ -665,6 +685,8 @@ fn build_in(
         evaluator,
         functions: HashMap::new(),
         dropped: Default::default(),
+        #[cfg(light_bbp)]
+        core: Default::default(),
     };
     let mut host = MacroHost::new();
     host.tables.bootstrap_seed = true;
@@ -753,6 +775,29 @@ impl MacroHost {
         {
             session.attach(&bootstrap, self)?;
         }
+        #[cfg(light_bbp)]
+        let separate_core = bootstrap.evaluator.goose().is_some();
+        #[cfg(light_bbp)]
+        let bootstrap = if bootstrap.functions.is_empty() {
+            bootstrap
+                .core
+                .get_or_init(|| {
+                    // A form-graph worker has no mutable core registry.
+                    // Core macros are defined at frontier zero and share no
+                    // user roots, so give them their own BBP runtime.
+                    let evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator> =
+                        if separate_core {
+                            Rc::new(self.new_evaluator().map_err(|e| e.to_string())?)
+                        } else {
+                            bootstrap.evaluator.clone()
+                        };
+                    build_in(evaluator, true, SEQUENCES)
+                })
+                .as_ref()
+                .map_err(Clone::clone)?
+        } else {
+            &bootstrap
+        };
         let declaration = bootstrap
             .functions
             .get(name)
@@ -766,6 +811,8 @@ impl MacroHost {
             definition: Some(declaration.definition.clone()),
             helpers: vec![],
         };
+        #[cfg(light_bbp)]
+        let engine = engine.filter(|_| !separate_core);
         let engine = engine.unwrap_or(bootstrap.evaluator.as_ref());
         // Core macros were defined before user declarations. Their ordinary
         // collection operations must not demand the very extension whose body
@@ -937,14 +984,15 @@ impl CompiledMacro {
         if let Some(function) = &installed.lock().expect("installed macro").function {
             return Ok(function.id);
         }
+        let identity = installed.lock().expect("installed macro").identity.0;
         let (tables, unit) = installed.lock().expect("installed macro").parts();
         binding.on_engine_entry(engine);
         crate::reader_registration::register(engine, &tables).map_err(|e| e.to_string())?;
         let function = engine
-            .evaluate_unit(&format!(
-                "rt => rt.core.macroReaderFunction(({})(rt))",
-                unit
-            ))
+            .source_macro_function(
+                identity,
+                &format!("rt => rt.core.macroReaderFunction(({})(rt))", unit),
+            )
             .map_err(|e| e.to_string())?;
         let owner = match &binding.bootstrap {
             Some(bootstrap) => bootstrap.own(engine, function),
@@ -988,7 +1036,9 @@ impl CompiledMacro {
         binding.on_engine_entry(engine);
         crate::reader_registration::register(engine, tables).map_err(|e| e.to_string())?;
         let source = format!("rt => rt.core.macroReaderFunction(({})(rt))", unit);
-        let function = engine.evaluate_unit(&source).map_err(|e| e.to_string())?;
+        let function = engine
+            .source_macro_function(key, &source)
+            .map_err(|e| e.to_string())?;
         binding.foreign_macros.borrow_mut().insert(key, function);
         Ok(function)
     }
@@ -1124,17 +1174,29 @@ impl MacroHost {
             &name,
             crate::macro_host::SourceBindingKind::Macro,
         )?;
+        let mut attached = false;
         if self.engine.bootstrap.is_none() {
             self.engine.bootstrap = self
                 .session_handle()
                 .and_then(|session| session.bootstrap());
             if self.engine.bootstrap.is_none() {
-                self.engine.bootstrap = Some(build(self, true)?);
+                let bootstrap = build(self, true)?;
+                self.engine.bootstrap = Some(
+                    if cfg!(light_bbp)
+                        && engine.is_none()
+                        && let Some(session) = self.session_handle()
+                    {
+                        attached = true;
+                        session.attach_fresh(bootstrap, self)?
+                    } else {
+                        bootstrap
+                    },
+                );
             }
         }
         let bootstrap = self.engine.bootstrap.as_ref().unwrap().clone();
         bootstrap.release_dropped();
-        if let Some(session) = self.session_handle() {
+        if !attached && let Some(session) = self.session_handle() {
             session.attach(&bootstrap, self)?;
         }
         let mut frame = self.macro_analysis_frame();
@@ -1143,7 +1205,7 @@ impl MacroHost {
                 .map_err(|e| e.to_string())?;
         let engine = engine.unwrap_or(bootstrap.evaluator.as_ref());
         let environment_keys = source_environment_keys(&program).map(std::sync::Arc::from);
-        let unit = crate::emitter::emit_deferred_unit(&program);
+        let unit = crate::emitter::emit_macro_for(&program, engine);
         if let Some(session) = self.session_handle()
             && session.capturing()
         {
@@ -1157,20 +1219,32 @@ impl MacroHost {
                     .map(|c| (**c).clone()),
             );
         }
+        #[cfg(light_bbp)]
+        let identity = CodeIdentity::next();
+        #[cfg(light_bbp)]
+        if let Some(session) = self.session_handle() {
+            session.project_macro(self, engine, &program, identity.0, &unit, false)?;
+        }
         let tables = crate::reader_registration::ReaderTables::take(&mut program);
         self.engine.on_engine_entry(engine);
         crate::reader_registration::register(engine, &tables).map_err(|e| e.to_string())?;
+        #[cfg(not(light_bbp))]
+        let identity = CodeIdentity::next();
         let function = engine
-            .evaluate_unit(&format!(
-                "rt => rt.core.macroReaderFunction(({})(rt))",
-                unit
-            ))
+            .source_macro_function(
+                identity.0,
+                &format!("rt => rt.core.macroReaderFunction(({})(rt))", unit),
+            )
             .map_err(|e| e.to_string())?;
         let function = std::sync::Arc::new(bootstrap.own(engine, function));
+        #[cfg(light_bbp)]
+        if let Some(session) = self.session_handle() {
+            session.project_macro(self, engine, &program, identity.0, &unit, true)?;
+        }
         let code = std::sync::Arc::new(MacroCode {
             tables,
             unit,
-            identity: CodeIdentity::next(),
+            identity,
         });
         self.insert_javascript_macro(
             format!("{namespace}/{name}"),
@@ -1280,6 +1354,7 @@ impl MacroHost {
         let (ns, name) = key.split_once('/').unwrap();
         let engine = engine.unwrap_or(bootstrap.evaluator.as_ref());
         let function = declaration.function(engine, &self.engine)?;
+        let whole = env;
         let reader_view;
         let (env, env_measured) = match self.reader_view(&declaration, env, engine) {
             Some(view) => {
@@ -1297,7 +1372,7 @@ impl MacroHost {
         // `light.build/classify` answers for this caller while it runs.
         let _classify = crate::macro_host::ClassifyScope::enter(self, namespace);
         if env_measured {
-            self.expand_javascript_with_measured_env(engine, function, call, env, origin)
+            self.expand_javascript_with_measured_env(engine, function, call, env, whole, origin)
         } else {
             self.expand_javascript(engine, function, call, env, origin)
         }
@@ -1382,7 +1457,7 @@ impl MacroHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     use crate::evaluator::Evaluator;
 
     fn collection(kind: crate::parser::CollectionKind, children: Vec<Datum>) -> Datum {
@@ -1598,7 +1673,7 @@ mod tests {
         }
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn reader_view_projects_under_work_measurement_and_charges_full_env_budget() {
         let mut host = MacroHost::new();
@@ -1684,7 +1759,7 @@ mod tests {
     /// A function evaluated through the handle a callback receives, which is
     /// not the bootstrap's evaluator but the same heap, is owned too, and
     /// released only once its last owner is gone (light-cljs-381).
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_function_evaluated_in_a_callback_is_released_after_its_last_owner() {
         let mut host = MacroHost::new();
@@ -1778,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn asynchronous_bootstrap_cancellation_recovers_reused_host() {
         use std::time::Duration;
 
@@ -1816,7 +1891,7 @@ mod tests {
         assert_eq!(fresh.number(value).unwrap(), 42.0);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn declaration_products_are_atomic_and_unfinished_value_reads_cycle() {
         let mut host = MacroHost::new();
@@ -1894,7 +1969,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn regenerate_from_first_party_sources_and_collect_during_bootstrap() {
         let mut outputs = Vec::new();
         for collect in [false, true] {
@@ -1906,6 +1981,8 @@ mod tests {
                 evaluator: evaluator.clone(),
                 functions: HashMap::new(),
                 dropped: Default::default(),
+                #[cfg(light_bbp)]
+                core: Default::default(),
             };
             let prefix = if collect {
                 "(js/bootstrapCollect)\n"
@@ -1998,3 +2075,6 @@ mod tests {
         }
     }
 }
+#[cfg(all(test, light_bbp))]
+#[path = "goose/capture.rs"]
+pub(crate) mod goose_capture;

@@ -1,6 +1,6 @@
 //! `light-cljs test`: discover the `cljs.test` namespaces of the source
 //! roots, compile a runner of them as `compile --entry` does (with the
-//! persistent compiler cache), and run it in an embedded V8 heap, exiting
+//! persistent compiler cache), and run it in the embedded JavaScript engine, exiting
 //! nonzero unless every test passed (docs/cli.md, "light-cljs test").
 //!
 //! The source roots are the `--source-paths DIR` flags, relative to the
@@ -31,7 +31,7 @@ pub(crate) const USAGE: &str =
     "light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [--deps | --deps-file PATH | --deps-alias ALIAS ... | --no-deps] [FLAGS]
 
 Discover the cljs.test namespaces of the source roots, compile a runner of them
-with the persistent compiler cache, and run it in an embedded V8 heap. Test
+with the persistent compiler cache, and run it in the embedded JavaScript engine. Test
 output goes to stdout; the exit status is 0 only when every test passed.
 
   NAMESPACE           Run this namespace (repeatable); it must be under a root
@@ -314,7 +314,7 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Er
         RunOutcome::Failed => Err("tests failed".into()),
         RunOutcome::Unfinished => Err(
             "the test run did not finish: a test waits on something other than a promise, \
-             such as a timer, a DOM event or a Node API, which the embedded V8 heap does not \
+             such as a timer, a DOM event or a Node API, which the embedded JavaScript engine does not \
              have; run such tests in a Node or browser build"
                 .into(),
         ),

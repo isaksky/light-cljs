@@ -16,7 +16,7 @@ light-cljs release --entry NAMESPACE --source-paths DIR [...] [--out-dir DIR] [F
 light-cljs watch --entry NAMESPACE --source-paths DIR [...] --out-dir DIR [WATCH_FLAGS]
 light-cljs cljs-repl [ID] --connect HOST:PORT [--print-length N] [--print-level N]
 
-# Running code (embedded V8 engine)
+# Running code (bundled JavaScript engine)
 light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]
 light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]
 light-cljs [OPTIONS] FILE [ARG ...]
@@ -157,7 +157,7 @@ light-cljs watch   --entry app.main --source-paths src --out-dir out --serve 808
 
 ---
 
-## Script evaluation and REPL (embedded V8)
+## Script evaluation and REPL
 
 ```sh
 light-cljs -e '(/ 1 2)'
@@ -176,10 +176,10 @@ printf '(+ 20\n 22)\n(* *1 2)\n' | light-cljs repl
 - **Script arguments:** all `light-cljs` options must come before the input (`-e`, `-m`, `FILE`, `-`). Once the input has been seen, every remaining argument becomes a string of `*command-line-args*` (dropping only the first `--`): `light-cljs run.cljs --verbose` passes `["--verbose"]`, `light-cljs -e '(vec *command-line-args*)' --print-length 3` passes `["--print-length" "3"]` without setting `--print-length`, and `light-cljs -e '(vec *command-line-args*)' a -- --b` passes `["a" "--b"]`.
 - **`repl`** preserves definitions, namespaces, and `*1`/`*2`/`*3`/`*e`, supports multiline input, recovers from reader and language errors, and prints prompts to stderr.
 - **Namespaces:** when `light-cljs.edn` is found walking up from the current directory and `--source-paths` is not given, its `:source-paths` (and `:deps`, if enabled) are used (resolved against the file's directory); an invalid `light-cljs.edn` fails with an error naming the file. Passing `--source-paths DIR` replaces `:source-paths` and skips reading `light-cljs.edn`. Passing `--deps`, `--deps-file PATH`, `--deps-alias ALIAS`, or `--no-deps` before the input controls `deps.edn` resolution (resolved against `light-cljs.edn`'s directory when configured, or the current directory otherwise). Lookup follows the standard source resolution rules (runtime half `.lcljs` preferred over `.cljs`, paired with `.cljc` loaded first as the compile-time half when present, or `.cljc` alone as the whole namespace; `.clj` files are rejected; `.lcljs` and `.cljc` files select the first matching `:lcljs`, `:cljs`, or `:default` reader-conditional branch in source order). The script's own directory is not added implicitly.
-- **Resource & print limits:** `--memory-limit`, `--stack-limit`, `--source-limit`, `--output-limit`, `--print-length`, `--print-level`. The V8 heap requires at least 16 MiB (`16777216` bytes) at startup. Neither a script nor a `repl` form has a deadline, and nothing counts its macro expansions: it runs to its end, to its heap limit, or until you interrupt it. Scripts (`-e`, `-m`, `FILE`, `-`) have no output limit by default and a 4 GiB heap limit. `repl` keeps a 64 MiB heap and a 1 MiB output limit per form. The removed flags `--timeout-ms`, `--poll-budget`, `--macro-expansions` and `--macro-nodes` are errors that say the limit was removed.
+- **Resource & print limits:** `--memory-limit`, `--stack-limit`, `--source-limit`, `--output-limit`, `--print-length`, `--print-level`. In V8 builds, the heap requires at least 16 MiB (`16777216` bytes) at startup. Neither a script nor a `repl` form has a deadline, and nothing counts its macro expansions: it runs to its end, to its heap limit, or until you interrupt it. Scripts (`-e`, `-m`, `FILE`, `-`) have no output limit by default and a 4 GiB heap limit. `repl` keeps a 64 MiB heap and a 1 MiB output limit per form. The removed flags `--timeout-ms`, `--poll-budget`, `--macro-expansions` and `--macro-nodes` are errors that say the limit was removed.
 - **`--warnings`** prints undeclared Vars and arity conflicts to stderr instead of rejecting the form, allowing `(require 'app.view :reload)` when a file references a Var defined later.
 - **`--elide-asserts`** strips `assert` and `fn` `:pre`/`:post` checks in scripts and `repl` too.
-- **`--engine`** accepts only `v8` (legacy `--engine quickjs` reports that QuickJS was removed).
+- **`--engine`** checks the engine compiled into the executable. The default accepts `bbp` or `big-boy-pants-js`. A `--no-default-features --features v8-macros` build accepts `v8`. Use `light-cljs --stats -e '(+ 1 2)'` to report the active engine, elapsed time and peak memory on stderr.
 
 See [docs/evaluation.md](evaluation.md#script-and-repl-commands) for details.
 
@@ -187,7 +187,7 @@ See [docs/evaluation.md](evaluation.md#script-and-repl-commands) for details.
 
 ## Running `cljs.test` suites (`light-cljs test`)
 
-`light-cljs test` discovers the test namespaces of the source roots, compiles a runner for them, and runs it in an embedded V8 isolate. No runner namespace, Node, or JVM is needed:
+`light-cljs test` discovers the test namespaces of the source roots, compiles a runner for them, and runs it with the bundled JavaScript engine. No runner namespace, Node, or JVM is needed:
 
 ```sh
 light-cljs test --source-paths src --source-paths test  # every namespace ending in -test
@@ -385,7 +385,7 @@ light-cljs watch --init-fn app.main/start --source-paths examples/dev --out-dir 
 ```
 
 - **`watch [--poll-ms N]`** writes a reloadable dev build and polls sources (default `100` ms). Recompiles changed namespaces incrementally against the live program, adds newly required units, recompiles dependents of modified macro namespaces or `light.build`-read files, recompiles `^:dev/always` namespaces and their dependents on every step, and preserves the previous unit on compile errors. Prints one status line per step to stderr.
-  - Starts from the persistent cache (`.light-cljs/cache` or `--cache-dir DIR`) in a single V8 macro host; with `--no-cache`, writes the startup build before loading the watch session. Only startup reads or writes the cache; deleting the cache directory leaves a running watch intact.
+  - Starts from the persistent cache (`.light-cljs/cache` or `--cache-dir DIR`) in a single macro host; with `--no-cache`, writes the startup build before loading the watch session. Only startup reads or writes the cache; deleting the cache directory leaves a running watch intact.
   - Accepts `--cache-blocker NS` (repeatable) and `--macro-memory-limit N`. A step has no deadline: a macro that never returns holds the watch until you stop it. Macros see stub JS packages.
 - **`--serve PORT [--serve-host HOST] [--reload-dependents]`** serves the build at `http://127.0.0.1:PORT/` (default fallback console page at `/` if no `index.html` exists), serves source-mapped files, and pushes reload events over SSE. `client.js` runs `^:dev/before-load` and `^:dev/after-load` hooks, preserves `defonce` state, skips `^:dev/once` namespaces on reload, displays an error/warning overlay with locations, catches up late connections, and reconnects across restarts. `--reload-dependents` reloads all downstream namespaces (shadow-cljs `:full` strategy). Note: connected pages execute pushed code, so bind non-loopback hosts only on trusted networks.
 - **`cljs-repl [ID] --connect HOST:PORT`** connects a terminal REPL to a running dev server without reading `light-cljs.edn`: compiles forms in the watch's program, evaluates them in the most recently connected browser or Node runtime, maps runtime stack traces to source locations, preserves `*1`/`*2`/`*3`/`*e`, and returns non-finite values as numbered references (`;; ref 1` on stderr) inspectable with `(light.dev/ref 1)` and `(light.dev/inspect 1)`. With no `ID`, binds to the watch's only build (requiring an `ID` if the watch runs several builds).
@@ -441,7 +441,7 @@ node --enable-source-maps app.js
 
 ### Macro limits
 
-The one macro limit you can set is `--macro-memory-limit 67108864` (64 MiB by default), on `compile`, `release`, `watch`, `test` or `debug compile`. A build has no deadline, and nothing caps how many macro expansions it runs or how many forms they generate: a build runs until it ends, and a runaway macro ends at the memory limit or when you interrupt the build. Two fixed limits remain: macro expansions nest at most 64 deep, and the forms they generate at most 128 deep. `--stats` still counts every executed expansion and the forms generated (`macro-nodes.peak`).
+The one macro limit you can set is `--macro-memory-limit N` in bytes (see [parallel compilation](#parallel-compilation) for defaults), on `compile`, `release`, `watch`, `test` or `debug compile`. A build has no deadline, and nothing caps how many macro expansions it runs or how many forms they generate: a build runs until it ends, and a runaway macro ends at the memory limit or when you interrupt the build. Two fixed limits remain: macro expansions nest at most 64 deep, and the forms they generate at most 128 deep. `--stats` still counts every executed expansion and the forms generated (`macro-nodes.peak`).
 
 The flags `--macro-expansions`, `--macro-nodes`, `--macro-timeout-ms` and `--macro-poll-budget` were removed. Passing one is an error that says to drop it.
 
@@ -466,14 +466,15 @@ On Penpot, a warm no-op build takes ~7% of an uncached build's time, and cold ca
 Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnostics to stderr without changing build output (`light-cljs-stats 1`, followed by `key value` lines and tables). `light_cljs::compiler::analyze_namespace_entry_with_stats` exposes the same data as `CompileStats`.
 
 - **Phase & macro counters:** wall times (source resolution/parsing, analysis + macro expansion, deferred units, application preparation, emission, writing, plus session loading in `watch`), namespace/macro/form-node/deferred-unit counts, and a `[macro-calls-by-namespace]` table of the top 20 namespaces.
-- **`trace.*` counters:** exclusive stage times (nested work counted once) covering loading, top-level passes, deferred units, drain bookkeeping, V8 time, macro-host units, and per-namespace drain ready width.
+- **`trace.*` counters:** exclusive stage times (nested work counted once) covering loading, top-level passes, deferred units, drain bookkeeping, JavaScript engine time, macro-host units, and per-namespace drain ready width.
 - **`memory.*` counters:**
   - `memory.peak-rss-bytes` — process peak memory (`getrusage`, macOS/Linux; whole session for `watch`).
+  - `memory.child-peak-rss-bytes` and `memory.peak-children` (BBP) report the largest child RSS and peak number of simultaneous children. The peaks can occur at different times. [Measuring engine memory](evaluator.md#native-engines)
   - `memory.parsed-trees.peak-bytes` / `-files` — estimated peak parsed trees held simultaneously before release after analysis.
   - `memory.queued-ir.peak-bytes` / `-units` — estimated peak analyzed deferred-unit IR queued waiting to merge.
   - `memory.live.artifacts`, `memory.live.engines`, `memory.live.engine-handles`, `memory.live.bridge-payloads` — live counts at report time (all `0` after `compile`/`release` drops its macro host; also readable via `light_cljs::compile_stats::live_counts`). In `watch --stats`, each step prints a `live ... value-roots=N` line after a full GC of session engines.
 - **`cache.*` counters:** `cache.hits`, `cache.misses` (broken down by `cache.miss.KIND`), `cache.bypasses` (by `cache.bypass.REASON`), bytes read/written, validation/decode/write timings, `cache.output.reused` / `cache.output.stored`, and a `[cache-misses-and-bypasses]` table (up to 20 rows).
-- **`pool.*` counters (with `--jobs`):** worker count, workers with V8 engines, engine-less units analyzed, pool time/utilization, jobs, claims, steals, parks, peak queue depth, and lock contention.
+- **`pool.*` counters (with `--jobs`):** worker count, workers with JavaScript engines, engine-less units analyzed, pool time/utilization, jobs, claims, steals, parks, peak queue depth, and lock contention.
 - **`--stats-file PATH`** (implies `--stats`) writes the exclusive trace as TSV (`stage`, `namespace`, `unit`, `execute`, `read` rows) for `benchmarks/concurrency/dag.bb` ([docs/compiler-concurrency.md](compiler-concurrency.md)).
 
 ---
@@ -482,10 +483,10 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
 
 `--jobs N` (experimental) with `compile`, `release`, or `debug compile` grants `N` CPU work slots including the calling thread (at most `N - 1` worker threads). The default is `1`: on Penpot, 8 jobs take ~0.79× wall time at ~1.8× peak memory (missing the 0.5× / 1.5× gate in [benchmarks/compiler-concurrency.md](../benchmarks/compiler-concurrency.md#stage-a-gate-light-cljs-343-october-19-2026)), though programs with hundreds of definitions per namespace reach ~0.45×.
 
-- **What runs in parallel:** source reading/parsing and analysis of each namespace's deferred definition bodies. All other phases run on the calling thread, which drains results in deterministic source order.
+- **Parallel work** includes reading and parsing sources, analyzing deferred definition bodies and, when eligible, analyzing later namespaces speculatively. The coordinator merges results in source order.
 - **Determinism & stateful macros:** warnings and errors (first failing unit in source order; remaining work cancelled) match `--jobs 1`. Because each worker isolate has its own compile-time state, cross-namespace macro side effects are invisible across isolates unless the provider is declared with `--cache-blocker NS` (which pins `NS` and all namespaces referencing it to the coordinator isolate in source order; `^:light-cljs/no-cache` does not provide this affinity).
-- **Memory budgets (`--macro-memory-limit`):** sets the combined budget for macro isolate heaps and fixed-length buffers. The coordinator reserves at least 64 MiB (or the full limit if smaller), and each macro-capable worker isolate requires at least 64 MiB—so the default 64 MiB limit leaves workers engine-less (handling only macro-free units). Isolates can grow past base shares into unused headroom; fully cached builds release unused worker shares to the coordinator.
-- **Data-reader isolates:** started lazily on first custom tag, each with an independent 16 MiB starting allowance growing up to `min(64 MiB, --macro-memory-limit)` outside the macro budget.
+- **Macro memory** defaults to 64 MiB. For namespace builds with multiple jobs and separate persistent BBP sessions, [balanced scheduling](compiler-concurrency.md#parallel-compilation) adds one 64 MiB worker share per additional slot, up to seven worker engines (512 MiB total at `--jobs 8`). Cache misses qualify. Warning mode, cache blockers and compiler data readers disable the extra shares. An explicit `--macro-memory-limit` sets the entire budget. Use `67108864` to keep these macros on the coordinator. BBP can run macros in parallel within this budget when the build qualifies for [immutable form graphs](../crates/big-boy-pants-js/README.md#compiler-integration). For separate BBP application sessions or V8 isolates, the coordinator reserves the first 64 MiB or the full limit if smaller. Each extra 64 MiB allows another worker engine, up to seven for BBP (three for V8). Workers without an engine can still analyze macro-free units.
+- **Compiler data readers** start on the first custom tag. Each reader session has its own allowance outside the macro budget, 64 MiB by default or the explicit `--macro-memory-limit`.
 - **Memory failures:** a memory-limit message may depend on scheduling order.
 
 See [docs/compiler-concurrency.md](compiler-concurrency.md#the-scheduler).

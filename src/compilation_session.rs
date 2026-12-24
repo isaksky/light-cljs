@@ -24,6 +24,9 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
 };
 
+#[cfg(light_bbp)]
+mod project_image;
+
 pub(crate) struct DefinitionSnapshot {
     pub namespace: String,
     pub aliases: Vec<(String, String)>,
@@ -66,7 +69,28 @@ struct UnitRequest {
     var: VarId,
     generation: usize,
 }
+// Local overlay IDs start at LOCAL_UNIT_BASE on every worker. A helper
+// needs one identity for both its overlay and its later published form.
+// The session-wide producer table must never confuse two workers' slots.
+#[cfg(light_bbp)]
+#[derive(Clone)]
+pub(crate) struct GooseUnit {
+    key: usize,
+    names: Option<Arc<str>>,
+}
+#[cfg(light_bbp)]
+impl GooseUnit {
+    fn new(names: Option<Arc<str>>) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Self {
+            key: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            names,
+        }
+    }
+}
 struct Unit {
+    #[cfg(light_bbp)]
+    goose: GooseUnit,
     request: UnitRequest,
     name: String,
     /// The source index of the namespace that defined it, on which
@@ -152,7 +176,6 @@ impl UnitCharges {
         name: &str,
         gensyms: Vec<Vec<u16>>,
         namespaces: Vec<crate::namespace_artifact::RegistryEntry>,
-        trace: Option<Box<crate::compile_trace::WorkerRows>>,
     ) -> Self {
         Self {
             events: recorded.events,
@@ -165,7 +188,8 @@ impl UnitCharges {
             gensyms,
             namespaces,
             emitted: recorded.emitted,
-            trace,
+            // Namespace rows travel with the overlay until IDs are assigned.
+            trace: None,
         }
     }
     pub(crate) fn absent_namespaces(&self) -> impl Iterator<Item = &str> + '_ {
@@ -359,7 +383,7 @@ pub(crate) fn reaches_environment_data(extensions: &[(String, Option<String>, St
 }
 impl BundleRecord {
     /// The unit that registers the bundle in the compile-time session.
-    #[cfg(all(test, light_v8))]
+    #[cfg(all(test, light_native))]
     fn source(&self) -> String {
         fn quoted(s: &str) -> String {
             let mut out = String::from("\"");
@@ -403,6 +427,10 @@ impl BundleRecord {
 #[derive(Default)]
 struct Catalog {
     units: Vec<Unit>,
+    /// Submitted engine jobs whose worker has not entered execute_pool_job.
+    /// The coordinator removes its ticket in the same lock as start_unit.
+    #[cfg(light_bbp)]
+    engine_tickets: std::collections::HashSet<usize>,
     bindings: HashMap<String, (VarId, usize)>,
     journal: RegistrationJournal,
     /// Compiler-owned index of registered roots, bundles, :test units and
@@ -410,7 +438,7 @@ struct Catalog {
     /// of replaying the full registration journal (light-cljs-1090).
     roots: RootIndex,
     /// How many direct root reads [`SharedCatalog::resolve_root`] answered.
-    #[cfg(all(test, light_v8))]
+    #[cfg(all(test, light_native))]
     root_resolutions: usize,
     /// By the slot each view joined with ([`SharedCatalog::join`]).
     threads: Vec<AnalysisThread>,
@@ -704,7 +732,7 @@ impl RootIndex {
     }
     /// The unit of the root `name` names to the journal's registrations
     /// before `position`, matching `__lightRegisterUnit` / `__lightRegisterBundle`.
-    #[cfg_attr(not(all(test, light_v8)), allow(dead_code))]
+    #[cfg_attr(not(all(test, light_native)), allow(dead_code))]
     pub(crate) fn resolve(&self, name: &str, position: usize) -> Result<usize, String> {
         let slot = self.slots.get(name).and_then(|history| {
             let visible = history.partition_point(|&(at, _)| at < position);
@@ -874,6 +902,108 @@ enum Take {
 type BuildServer<'a> = &'a dyn Fn(&str, Vec<u32>) -> (String, Option<Box<BuildLog>>);
 /// What answering a forwarded `light.build` request recorded.
 type BuildLog = crate::dependency_manifest::ObservationLog;
+
+// Only the current namespace's coordinator owns this watch. Restore the
+// previous watch on scope exit and check ownership before acting.
+#[cfg(light_bbp)]
+struct EarlierUnits {
+    session: Rc<CompilationSession>,
+    build: crate::build_services::SharedBuild,
+    log: crate::build_services::SharedLog,
+    ids: RefCell<Vec<usize>>,
+    replies: Cell<u8>,
+}
+
+#[cfg(light_bbp)]
+impl EarlierUnits {
+    fn stopped(&self, catalog: &Catalog) -> bool {
+        if catalog.abandoned.is_some() {
+            return true;
+        }
+        // A later helper can fail before its caller, even on this thread.
+        // Only interrupt once no preceding producer can still demand it.
+        for &id in self.ids.borrow().iter() {
+            match &catalog.units[id].state {
+                AnalysisState::Analyzed(..) | AnalysisState::Prepared(..) => {}
+                AnalysisState::Unstarted | AnalysisState::Analyzing(_) => return false,
+                AnalysisState::Failed(..) => return true,
+            }
+        }
+        false
+    }
+}
+
+#[cfg(light_bbp)]
+thread_local! {
+    static EARLIER: RefCell<Option<Rc<EarlierUnits>>> = const { RefCell::new(None) };
+}
+
+#[cfg(light_bbp)]
+pub(crate) fn watch_earlier_units(host: &MacroHost, ids: Vec<usize>) -> impl Drop + use<> {
+    struct Restore(Option<Rc<EarlierUnits>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EARLIER.set(self.0.take());
+        }
+    }
+    let watch = Rc::new(EarlierUnits {
+        session: host.session_handle().expect("active unit pool"),
+        build: host.engine.build.clone(),
+        log: host.engine.dependency_log.clone(),
+        ids: RefCell::new(ids),
+        replies: Cell::new(0),
+    });
+    Restore(EARLIER.replace(Some(watch)))
+}
+
+/// An unbounded macro can leave the pipe idle or keep sending callbacks.
+/// A worker may need a forwarded request answered before it can finish.
+/// Never enter the resource provider with a TLS borrow or catalog lock held.
+#[cfg(light_bbp)]
+pub(crate) fn poll_earlier_units(
+    control: &crate::evaluator::ExecutionControl,
+    idle: bool,
+) -> Result<(), crate::evaluator::EvalError> {
+    let watch = EARLIER.with_borrow(|current| {
+        let watch = current.as_ref()?;
+        // Amortize catalog access when replies keep arriving.
+        if !idle {
+            watch.replies.set(watch.replies.get().wrapping_add(1));
+            if watch.replies.get() != 0 {
+                return None;
+            }
+        }
+        Some(watch.clone())
+    });
+    let Some(watch) = watch else { return Ok(()) };
+    let shared = &watch.session.shared;
+    if !shared
+        .resources()
+        .is_some_and(|r| control.linked_to(&r.control))
+    {
+        return Ok(());
+    }
+    let request = {
+        let mut catalog = shared.lock();
+        if watch.stopped(&catalog) {
+            // Invalidate just this realm. The ordinary failure drain
+            // skips its invalidated polls, charges the prefix and
+            // reports the original diagnostic before cancelling workers.
+            control.poll()?;
+            control.invalidate();
+            return control.poll();
+        }
+        catalog.requests.pop_front()
+    };
+    if let Some(request) = request {
+        watch
+            .session
+            .answer_request(request, &watch.build, &watch.log);
+        control.poll()?;
+    }
+    Ok(())
+}
+
 /// A thread's analyses: the units it analyzes, the innermost last, each
 /// demanded by the one below it, and the unit it waits for.
 #[derive(Default)]
@@ -887,6 +1017,22 @@ struct AnalysisThread {
 /// analysis, engine entry or large destructor runs under it.
 #[derive(Default)]
 pub(crate) struct SharedCatalog {
+    #[cfg(light_bbp)]
+    // Unset disables assistance. False permits local definitions only.
+    // True also permits bundles and claims across namespace drains.
+    drain_assist: std::sync::OnceLock<bool>,
+    #[cfg(light_bbp)]
+    project: std::sync::OnceLock<project_image::Fork>,
+    #[cfg(light_bbp)]
+    goose: std::sync::OnceLock<
+        Result<Arc<crate::goose_evaluator::GooseSession>, crate::evaluator::EvalError>,
+    >,
+    #[cfg(light_bbp)]
+    goose_workers: std::sync::OnceLock<usize>,
+    #[cfg(light_bbp)]
+    pool_options: std::sync::OnceLock<crate::evaluator::EvaluatorOptions>,
+    #[cfg(light_bbp)]
+    ordered_engine_claims: std::sync::OnceLock<()>,
     catalog: Mutex<Catalog>,
     /// Notified when a unit stops being analyzed.
     settled: Condvar,
@@ -918,6 +1064,10 @@ pub(crate) struct SharedCatalog {
     /// the coordinator can skip locking the catalog mutex when nothing new was
     /// registered since their last sync.
     journal_len: std::sync::atomic::AtomicUsize,
+    /// Last registration that touched a previously indexed name. Published
+    /// before journal_len, so a reader can only overestimate the change.
+    #[cfg(light_bbp)]
+    redefinition_cursor: std::sync::atomic::AtomicUsize,
     bundle_count: std::sync::atomic::AtomicUsize,
     ext_protocol_count: std::sync::atomic::AtomicUsize,
     /// The build's test-only perturbation ([`crate::scheduler::Perturbation`]):
@@ -926,6 +1076,8 @@ pub(crate) struct SharedCatalog {
     perturbation: std::sync::OnceLock<crate::scheduler::Perturbation>,
     #[cfg(test)]
     on_claim: Mutex<Option<ClaimHook>>,
+    #[cfg(all(test, light_bbp))]
+    before_assist_cleanup: Mutex<Option<ClaimHook>>,
     /// A test's unbounded channel: report each new waiter under the catalog
     /// lock, before waiting or helping releases it.
     #[cfg(test)]
@@ -989,6 +1141,102 @@ const DEPTH_LIMIT: &str = "compiler macro expansion depth limit exceeded in defe
 /// Why a wait for a pooled unit after a failed one ends ([`SharedCatalog::claim`]).
 const SKIPPED_AFTER_FAILURE: &str = "an earlier unit in unit order failed";
 impl SharedCatalog {
+    fn publish_registration(&self, effect: RecordEffect) {
+        use std::sync::atomic::Ordering::Release;
+        #[cfg(light_bbp)]
+        if effect.redefined {
+            self.redefinition_cursor.store(effect.journal_len, Release);
+        }
+        self.bundle_count.store(effect.bundle_count, Release);
+        self.ext_protocol_count
+            .store(effect.ext_protocol_count, Release);
+        self.journal_len.store(effect.journal_len, Release);
+    }
+
+    /// For ordinary shared views, the registry can retain already indexed
+    /// positive lookups across a suffix of first definitions. Overlays have
+    /// a separate index and always follow their original protocol.
+    fn sync_shared(
+        &self,
+        engine: &dyn MacroEvaluator,
+        cursor: usize,
+        bundles: usize,
+        protocols: Vec<String>,
+    ) -> Result<(), String> {
+        #[cfg(light_bbp)]
+        let protocols = {
+            let changed = self
+                .redefinition_cursor
+                .load(std::sync::atomic::Ordering::Acquire);
+            let mut tagged = Vec::with_capacity(protocols.len() + 2);
+            tagged.push("\0shared".to_owned());
+            tagged.push(changed.min(cursor).to_string());
+            tagged.extend(protocols);
+            tagged
+        };
+        engine
+            .sync_catalog(cursor, bundles, &protocols)
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(all(test, light_bbp))]
+    pub(crate) fn attach_bbp_fixture(&self, fixture: Arc<crate::goose_evaluator::GooseSession>) {
+        self.set_goose_workers(1);
+        assert!(self.goose.set(Ok(fixture)).is_ok());
+    }
+    #[cfg(light_bbp)]
+    pub(crate) fn form_graphs(&self) -> bool {
+        self.goose_workers.get().is_some()
+    }
+    fn prepare_unit(&self, program: &Program) -> Arc<crate::emitter::DeferredUnit> {
+        #[cfg(light_bbp)]
+        let forms = self.form_graphs();
+        #[cfg(not(light_bbp))]
+        let forms = false;
+        let prepared = crate::emitter::DeferredUnit::prepare_for(program, forms);
+        #[cfg(light_bbp)]
+        let prepared = if self
+            .project
+            .get()
+            .is_some_and(project_image::Fork::gathering)
+        {
+            let mut prepared = prepared;
+            prepared.check_project_function(program);
+            prepared
+        } else {
+            prepared
+        };
+        Arc::new(prepared)
+    }
+    #[cfg(light_bbp)]
+    pub(crate) fn set_goose_workers(&self, workers: usize) {
+        let _ = self.goose_workers.set(workers.clamp(1, 8));
+    }
+    #[cfg(light_bbp)]
+    pub(crate) fn goose_evaluator(
+        &self,
+        options: &crate::evaluator::EvaluatorOptions,
+        worker: bool,
+    ) -> Result<crate::goose_evaluator::GooseEvaluator, crate::evaluator::EvalError> {
+        let session = self
+            .goose
+            .get_or_init(|| {
+                crate::goose_evaluator::GooseSession::compiler(
+                    *self.goose_workers.get().unwrap_or(&1),
+                    options,
+                )
+            })
+            .clone()?;
+        if let Some(build) = self.resources() {
+            let control = if worker {
+                &build.workers
+            } else {
+                &build.control
+            };
+            return crate::goose_evaluator::GooseEvaluator::with_control(session, control.clone());
+        }
+        crate::goose_evaluator::GooseEvaluator::new(session, options)
+    }
     fn lock(&self) -> MutexGuard<'_, Catalog> {
         match self.catalog.try_lock() {
             Ok(catalog) => catalog,
@@ -1014,6 +1262,88 @@ impl SharedCatalog {
     fn admits(&self, id: usize) -> bool {
         let failed = self.failed_job.load(std::sync::atomic::Ordering::Relaxed);
         failed == 0 || id < failed
+    }
+    #[cfg(light_bbp)]
+    pub(crate) fn enable_drain_assist(&self, recording: crate::macro_host::UnitRecording) {
+        // Stress schedules can reorder predecessors or pin jobs to workers.
+        #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
+        if self.perturbation.get().is_some() {
+            return;
+        }
+        assert!(!self.form_graphs() && !recording.capture);
+        // The pool has yet to install its recording. Manifest observation
+        // keeps the existing definition-only, within-namespace policy.
+        self.drain_assist
+            .set(!recording.observe)
+            .expect("one pool per build");
+    }
+    #[cfg(light_bbp)]
+    pub(crate) fn extended_assist(&self) -> bool {
+        self.drain_assist.get() == Some(&true)
+    }
+    #[cfg(light_bbp)]
+    pub(crate) fn drain_assist_enabled(&self) -> bool {
+        self.drain_assist.get().is_some()
+    }
+    #[cfg(light_bbp)]
+    fn take_engine_job(&self, id: usize) -> bool {
+        let mut c = self.lock();
+        c.engine_tickets.remove(&id) && matches!(c.units[id].state, AnalysisState::Unstarted)
+    }
+    /// Only the idle coordinator, before registering a wait. A drain stops
+    /// as soon as its head settles. Before a namespace wait, the entire
+    /// published window precedes the pass, even if its first unit settled.
+    #[cfg(light_bbp)]
+    fn claim_drain_assist(
+        &self,
+        thread: usize,
+        head: Option<usize>,
+        rest: impl Iterator<Item = usize>,
+    ) -> Option<(usize, Claim)> {
+        let mut c = self.lock();
+        let owner = &c.threads[thread];
+        if !owner.stack.is_empty()
+            || owner.waiting.is_some()
+            || c.abandoned.is_some()
+            || !c.requests.is_empty()
+            || c.engine_tickets.is_empty()
+            || head.is_some_and(|head| {
+                !matches!(
+                    c.units[head].state,
+                    AnalysisState::Unstarted | AnalysisState::Analyzing(_)
+                )
+            })
+        {
+            return None;
+        }
+        for id in head.into_iter().chain(rest) {
+            let unit = &c.units[id];
+            match unit.state {
+                AnalysisState::Failed(..) => return None,
+                AnalysisState::Analyzing(owner) if owner == thread => return None,
+                AnalysisState::Unstarted => {}
+                _ => continue,
+            }
+            if !unit.held || !unit.dispatched || !unit.pooled {
+                return None;
+            }
+            // Plain jobs have dedicated capacity in mixed pools and
+            // precede later engine jobs in unmixed FIFO pools. Keep them
+            // in the watch.
+            if unit.macro_free {
+                continue;
+            }
+            // Do not pass an earlier unstarted engine job, including one
+            // whose worker took the ticket and is still starting its realm.
+            use crate::namespace_artifact::UnitDispatch;
+            let eligible = unit.dispatch == UnitDispatch::Definition
+                || (unit.dispatch == UnitDispatch::Bundle && self.extended_assist());
+            if !eligible || !self.admits(id) || !c.engine_tickets.remove(&id) {
+                return None;
+            }
+            return Some((id, self.start_unit(&mut c, thread, id)));
+        }
+        None
     }
     /// Wake any coordinator or worker waiting on `self.settled` without risking
     /// a lost wakeup between predicate check and `Condvar::wait`.
@@ -1042,12 +1372,35 @@ impl SharedCatalog {
         let _c = self.lock();
         self.settled.notify_all();
     }
+    #[cfg(light_bbp)]
+    pub(crate) fn order_engine_claims(&self) {
+        let _ = self.ordered_engine_claims.set(());
+    }
+    #[cfg(light_bbp)]
+    fn watched_failure(&self, thread: usize, catalog: &Catalog) -> bool {
+        EARLIER.with_borrow(|current| {
+            current.as_ref().is_some_and(|watch| {
+                watch.session.thread == thread
+                    && std::ptr::eq(watch.session.shared.as_ref(), self)
+                    && watch.stopped(catalog)
+            })
+        })
+    }
     /// The pool jobs of `(id, macro_free)` pairs: with `mixed`, in a pool whose
     /// workers past the first ones have no engine, a unit not found macro-free
     /// is for the ones with an engine only ([`UNIT_ENGINE_PHASE`]); macro-free
     /// units take [`UNIT_PLAIN_PHASE`]. In an unmixed pool all units take phase
     /// [`UNMIXED_UNIT_PHASE`] (below top-level namespace phase 0).
     fn unit_jobs(&self, units: Vec<(usize, bool)>, mixed: bool) -> Vec<UnitJob> {
+        #[cfg(light_bbp)]
+        if self.drain_assist_enabled() {
+            let mut c = self.lock();
+            for &(id, plain) in &units {
+                if !plain {
+                    assert!(c.engine_tickets.insert(id), "duplicate engine job");
+                }
+            }
+        }
         if let Some(&(first, _)) = units.first() {
             crate::wait_timeline::instant(
                 crate::wait_timeline::Kind::Submit,
@@ -1096,6 +1449,25 @@ impl SharedCatalog {
     pub(crate) fn resources(&self) -> Option<&crate::evaluator::BuildResources> {
         self.resources.get()
     }
+    // Only the aggregate pool gets the extra shares. Individual realms and
+    // readers keep their original limit, including after a full cache hit.
+    #[cfg(light_bbp)]
+    pub(crate) fn plan_default_bbp_worker(
+        &self,
+        options: &crate::evaluator::EvaluatorOptions,
+        slots: crate::scheduler::Slots,
+    ) -> usize {
+        let workers = slots.workers().min(MAX_POOL_WORKER_ISOLATES);
+        let pool = self
+            .pool_options
+            .get_or_init(|| crate::evaluator::EvaluatorOptions {
+                memory_limit: crate::evaluator::DEFAULT_MEMORY_LIMIT
+                    + workers * crate::evaluator::WORKER_SHARE,
+                ..options.clone()
+            });
+        pool_isolate_count(pool.memory_limit, slots)
+    }
+
     pub(crate) fn initialize_resources(
         &self,
         options: &crate::evaluator::EvaluatorOptions,
@@ -1105,8 +1477,16 @@ impl SharedCatalog {
         let resources = match self.resources() {
             Some(resources) => resources,
             None => {
-                let resources =
-                    crate::evaluator::BuildResources::new(options, isolates, reserve_workers)?;
+                let new_resources = crate::evaluator::BuildResources::new;
+                #[cfg(light_bbp)]
+                let new_resources = if self.project.get().is_some() {
+                    crate::evaluator::BuildResources::new_with_project_images
+                } else {
+                    new_resources
+                };
+                #[cfg(light_bbp)]
+                let options = self.pool_options.get().unwrap_or(options);
+                let resources = new_resources(options, isolates, reserve_workers)?;
                 self.resources.get_or_init(|| resources)
             }
         };
@@ -1169,16 +1549,6 @@ impl SharedCatalog {
         // This thread's wait for the unit, which its analysis inherits.
         let mut guard = self.lock();
         loop {
-            if let Some(serve) = server
-                && let Some(request) = guard.requests.pop_front()
-            {
-                drop(guard);
-                let (reply, log) = serve(&request.text, request.analysis);
-                guard = self.lock();
-                guard.replies.push((request.ticket, reply, log));
-                self.settled.notify_all();
-                continue;
-            }
             let c = &mut *guard;
             let state = &c.units.get(id).ok_or("unknown compilation unit")?.state;
             let waits = match *state {
@@ -1191,6 +1561,29 @@ impl SharedCatalog {
             // and the earlier failure, whose drain point comes first, is
             // the build's (light-cljs-395).
             let skipped = matches!(*state, AnalysisState::Unstarted) && !self.admits(id);
+            // A nested __lightCompileUnit callback or a cache observation
+            // can wait here while a later worker loops. Settle wakes waiters
+            // under this same lock. The ordered drain runs outside the watch.
+            #[cfg(light_bbp)]
+            let skipped = skipped || (waits && self.watched_failure(thread, c));
+            // Several workers can keep the request queue nonempty.
+            // Recheck the target and prefix between replies, including at
+            // drain where the failed target itself is already available.
+            #[cfg(light_bbp)]
+            let serve_first = self.ordered_engine_claims.get().is_none();
+            #[cfg(not(light_bbp))]
+            let serve_first = true;
+            if let Some(serve) = server
+                && (serve_first || (waits && !skipped && c.abandoned.is_none()))
+                && let Some(request) = c.requests.pop_front()
+            {
+                drop(guard);
+                let (reply, log) = serve(&request.text, request.analysis);
+                guard = self.lock();
+                guard.replies.push((request.ticket, reply, log));
+                self.settled.notify_all();
+                continue;
+            }
             if waits && (skipped || c.abandoned.is_some()) {
                 if c.threads[thread].waiting.take().is_some() {
                     c.waiting -= 1;
@@ -1442,12 +1835,58 @@ impl SharedCatalog {
     }
     /// The unit of the root `name` names, resolved in [`Catalog::roots`]
     /// against registrations before `visible` (or the whole journal).
-    #[cfg(all(test, light_v8))]
+    #[cfg(any(all(test, light_native), light_bbp))]
     pub(crate) fn resolve_root(&self, name: &str, visible: Option<usize>) -> Result<usize, String> {
-        let mut c = self.lock();
-        c.root_resolutions += 1;
+        let c = self.lock();
+        #[cfg(all(test, light_native))]
+        let c = {
+            let mut c = c;
+            c.root_resolutions += 1;
+            c
+        };
         let position = visible.unwrap_or(c.journal.registrations.len());
         c.roots.resolve(name, position)
+    }
+    #[cfg(light_bbp)]
+    fn goose_root(
+        &self,
+        name: &str,
+        visible: Option<usize>,
+        overlay: Option<&NamespaceOverlay>,
+    ) -> Result<(usize, GooseUnit), String> {
+        let c = self.lock();
+        let prefix = overlay
+            .map(|o| o.prefix_cursor)
+            .or(visible)
+            .unwrap_or(c.journal.registrations.len());
+        let unit = if let Some(o) = overlay
+            && let Some(positions) = o.roots.name_positions.get(name)
+        {
+            // Replay just this name on top of the visible prefix, so a
+            // declaration or defonce cannot hide an existing definition.
+            let mut combined = RootIndex::default();
+            if let Some(history) = c.roots.slots.get(name) {
+                let before = history.partition_point(|&(pos, _)| pos < prefix);
+                if before > 0 {
+                    combined.set(name, 0, history[before - 1].1);
+                }
+            }
+            for (index, &pos) in positions.iter().enumerate() {
+                combined.record(index, &o.registrations[pos]);
+            }
+            combined.resolve(name, positions.len())?
+        } else {
+            c.roots.resolve(name, prefix)?
+        };
+        let data = if unit >= LOCAL_UNIT_BASE {
+            &overlay
+                .and_then(|o| o.units.get(unit - LOCAL_UNIT_BASE))
+                .ok_or("missing local compiler unit")?
+                .goose
+        } else {
+            &c.units[unit].goose
+        };
+        Ok((unit, data.clone()))
     }
     /// Answer a `__lightRootService` query from `src/compiler_roots.js` against
     /// registrations strictly before `visible` (or the whole shared journal).
@@ -1595,7 +2034,15 @@ impl SharedCatalog {
         }
     }
     fn set_emitted(&self, id: usize) {
-        self.lock().units[id].emitted = true;
+        let mut catalog = self.lock();
+        let unit = &mut catalog.units[id];
+        #[cfg(light_bbp)]
+        if !unit.emitted
+            && let Some(fork) = self.project.get()
+        {
+            fork.note_demand();
+        }
+        unit.emitted = true;
     }
     #[allow(dead_code)]
     fn record_charges(&self, id: usize, charges: UnitCharges, time: std::time::Duration) {
@@ -1796,14 +2243,18 @@ pub(crate) struct CompilationSession {
     pool: RefCell<Option<UnitPool>>,
     /// Number of macro isolates planned for the pool, including the
     /// coordinator, whose isolate may start before the pool does.
-    #[cfg(light_v8)]
-    v8_pool_isolates: Cell<usize>,
-    #[cfg(light_v8)]
-    v8_pool_elided: Cell<bool>,
+    #[cfg(light_native)]
+    engine_pool_isolates: Cell<usize>,
+    #[cfg(light_native)]
+    engine_pool_elided: Cell<bool>,
     /// The last unit, in unit order, a drain point took
     /// ([`Self::analyze_drained`] or [`Self::note_drained`]); a failed build's
     /// counts stop there ([`Self::failed_unit_counts`]).
     drained_through: Cell<Option<usize>>,
+    /// The current drain will stop at or before an assisted OOM. Until
+    /// then its earlier units still owe their polls to the build.
+    #[cfg(light_bbp)]
+    assisted_oom: Cell<bool>,
     /// Private local overlay used while analyzing a namespace's top-level pass
     /// on a pool worker thread (Stage C, light-cljs-1090). `None` on the
     /// coordinator.
@@ -1830,6 +2281,8 @@ pub(crate) struct PoolPolicy {
 /// A deferred unit registered inside a parallel namespace worker's private
 /// overlay before being relocated to a canonical `SharedCatalog` unit ID.
 pub(crate) struct LocalUnit {
+    #[cfg(light_bbp)]
+    goose: GooseUnit,
     raw_name: RegistrationName,
     source: u32,
     inputs: Option<Box<UnitInputs>>,
@@ -1883,6 +2336,7 @@ struct NamespaceOverlay {
 /// Output extracted from a completed worker [`NamespaceOverlay`] for canonical
 /// publication into the coordinator's [`SharedCatalog`].
 pub(crate) struct NamespaceOverlayOutput {
+    trace: Option<Box<crate::compile_trace::NamespaceRows>>,
     units: Vec<LocalUnit>,
     registrations: Vec<Registration>,
     captured_macros: Vec<CapturedMacro>,
@@ -2000,11 +2454,13 @@ impl Default for CompilationSession {
             namespaces_absorbed: Default::default(),
             namespaces_seen: Default::default(),
             pool: Default::default(),
-            #[cfg(light_v8)]
-            v8_pool_isolates: Default::default(),
-            #[cfg(light_v8)]
-            v8_pool_elided: Default::default(),
+            #[cfg(light_native)]
+            engine_pool_isolates: Default::default(),
+            #[cfg(light_native)]
+            engine_pool_elided: Default::default(),
             drained_through: Default::default(),
+            #[cfg(light_bbp)]
+            assisted_oom: Cell::new(false),
             local_overlay: RefCell::new(None),
             deferred_engine_namespaces: Default::default(),
         }
@@ -2351,6 +2807,8 @@ impl CompilationSession {
                                 capture.units.push(UnitCapture::default());
                             }
                             c.units.push(Unit {
+                                #[cfg(light_bbp)]
+                                goose: GooseUnit::new(None),
                                 request,
                                 name: name.clone(),
                                 source,
@@ -2484,9 +2942,8 @@ impl CompilationSession {
             (None, Some(bootstrap)) => bootstrap.evaluator.as_ref(),
             (None, None) => return Ok(()),
         };
-        evaluator
-            .sync_catalog(total, bundles, &new_protocols)
-            .map_err(|e| e.to_string())
+        self.shared
+            .sync_shared(evaluator, total, bundles, new_protocols)
     }
     fn with_journal<T>(&self, read: impl FnOnce(&RegistrationJournal) -> T) -> T {
         read(&self.shared.lock().journal)
@@ -2496,15 +2953,10 @@ impl CompilationSession {
         catalog: &mut Catalog,
         registration: Registration,
     ) -> RecordEffect {
-        use std::sync::atomic::Ordering::Release;
         let position = catalog.journal.registrations.len();
         let effect = catalog.roots.record(position, &registration);
         catalog.journal.push(registration);
-        self.shared.journal_len.store(effect.journal_len, Release);
-        self.shared.bundle_count.store(effect.bundle_count, Release);
-        self.shared
-            .ext_protocol_count
-            .store(effect.ext_protocol_count, Release);
+        self.shared.publish_registration(effect);
         effect
     }
     /// Keep the compile-time runtime's `gensym` from returning any of
@@ -2640,12 +3092,22 @@ impl CompilationSession {
     /// isolate without decoding the returned vector (`build.rs` keeps
     /// `gensymLog = true` permanently once `takeGensyms()` runs).
     pub(crate) fn enable_gensym_log(engine: &dyn MacroEvaluator) -> Result<(), String> {
+        #[cfg(light_bbp)]
+        if engine.goose().is_some() {
+            return Ok(());
+        }
         let value = engine
             .evaluate_unit("rt => { rt.compilerForms.takeGensyms(); return null; }")
             .map_err(|e| e.to_string())?;
         engine.release(value).map_err(|e| e.to_string())
     }
     fn take_gensyms_from(engine: &dyn MacroEvaluator) -> Result<(u64, Vec<Vec<u16>>), String> {
+        // Scoped BBP jobs report each name through the compiler's log.
+        // They never allocate from a JavaScript global counter.
+        #[cfg(light_bbp)]
+        if engine.goose().is_some() {
+            return Ok((0, Vec::new()));
+        }
         let value = engine
             .evaluate_unit("rt => rt.compilerForms.takeGensyms()")
             .map_err(|e| e.to_string())?;
@@ -2875,6 +3337,10 @@ impl CompilationSession {
         pooled: bool,
         cached: &std::cell::Cell<Option<crate::evaluator::ValueId>>,
     ) -> Result<Vec<crate::namespace_artifact::RegistryEntry>, String> {
+        #[cfg(light_bbp)]
+        if engine.goose().is_some() {
+            return Ok(Vec::new());
+        }
         let function = match cached.get() {
             Some(function) => function,
             None => {
@@ -2894,6 +3360,11 @@ impl CompilationSession {
         engine: &dyn MacroEvaluator,
         pooled: bool,
     ) -> Result<Vec<crate::namespace_artifact::RegistryEntry>, String> {
+        // Isolated form jobs cannot extend the runtime namespace registry.
+        #[cfg(light_bbp)]
+        if engine.goose().is_some() {
+            return Ok(Vec::new());
+        }
         let value = engine
             .evaluate_unit(match pooled {
                 true => "rt => rt.compilerForms.takeNamespaces?.(true) ?? null",
@@ -2993,11 +3464,13 @@ impl CompilationSession {
             namespaces_absorbed: Default::default(),
             namespaces_seen: Default::default(),
             pool: Default::default(),
-            #[cfg(light_v8)]
-            v8_pool_isolates: Default::default(),
-            #[cfg(light_v8)]
-            v8_pool_elided: Default::default(),
+            #[cfg(light_native)]
+            engine_pool_isolates: Default::default(),
+            #[cfg(light_native)]
+            engine_pool_elided: Default::default(),
             drained_through: Default::default(),
+            #[cfg(light_bbp)]
+            assisted_oom: Cell::new(false),
             deferred_engine_namespaces: Default::default(),
             local_overlay: RefCell::new(Some(NamespaceOverlay {
                 prefix_cursor,
@@ -3055,13 +3528,14 @@ impl CompilationSession {
         }
     }
     /// Extract the completed overlay for canonical publication on the coordinator.
-    pub(crate) fn take_namespace_overlay(&self) -> NamespaceOverlayOutput {
+    pub(crate) fn take_namespace_overlay(&self, source_index: usize) -> NamespaceOverlayOutput {
         let overlay = self
             .local_overlay
             .borrow_mut()
             .take()
             .expect("namespace overlay session");
         NamespaceOverlayOutput {
+            trace: crate::compile_trace::take_namespace_rows(source_index),
             units: overlay.units,
             registrations: overlay.registrations,
             captured_macros: overlay.captured_macros,
@@ -3313,7 +3787,7 @@ impl CompilationSession {
         worker_frame: &EngineBinding,
     ) -> Result<(Arc<Program>, Vec<AnalysisWarning>), String> {
         let local_idx = id - LOCAL_UNIT_BASE;
-        let inputs = {
+        let (inputs, depth) = {
             let shared_depth = self.shared.lock().threads[self.thread].stack.len();
             let mut overlay_ref = self.local_overlay.borrow_mut();
             let overlay = overlay_ref.as_mut().expect("namespace overlay");
@@ -3350,7 +3824,7 @@ impl CompilationSession {
                     }
                     unit.state = AnalysisState::Analyzing(self.thread);
                     unit.analyses += 1;
-                    inputs
+                    (inputs, depth)
                 }
             }
         };
@@ -3370,6 +3844,17 @@ impl CompilationSession {
         }
         let mut host =
             MacroHost::from_parts(environment, worker_frame.frame()).macro_analysis_frame();
+        let _traced = crate::compile_trace::enter_unit(
+            || crate::compile_trace::UnitInfo {
+                id,
+                source: snapshot.source_index as u32,
+                // Publication supplies the name at the canonical unit ID.
+                name: String::new(),
+                span: form.span(),
+                depth,
+            },
+            &host,
+        );
         if host.engine.bootstrap.is_none() {
             host.engine.bootstrap = self.bootstrap();
         }
@@ -3389,14 +3874,9 @@ impl CompilationSession {
         } else {
             active_engine
         };
-        let _frontier = if let Some(engine) = scope_engine {
-            engine
-                .compiler_frontier(Some(snapshot.extension_frontier))
-                .map_err(|e| e.to_string())?;
-            Some(FrontierGuard { engine })
-        } else {
-            None
-        };
+        let _frontier = scope_engine
+            .map(|engine| FrontierGuard::enter(engine, snapshot.extension_frontier))
+            .transpose()?;
         let _gensyms = crate::generated_names::RestoreGensymScope(scope_engine);
         let analysis =
             crate::analyzer::analyze_deferred_form(&form, &mut host, &snapshot, active_engine);
@@ -3415,7 +3895,7 @@ impl CompilationSession {
                 format!("{}:{}:{}: {name}: {e}", loc.source, loc.line, loc.column)
             });
         let prepared = match &result {
-            Ok((p, _)) => Some(Arc::new(crate::emitter::DeferredUnit::prepare(p))),
+            Ok((p, _)) => Some(self.shared.prepare_unit(p)),
             Err(_) => None,
         };
         let mut overlay_ref = self.local_overlay.borrow_mut();
@@ -3454,6 +3934,7 @@ impl CompilationSession {
         let register = |tables: &crate::reader_registration::ReaderTables| {
             crate::reader_registration::register(active, tables).map_err(|e| e.to_string())
         };
+        crate::compile_trace::executed(id, prepared.is_some());
         crate::reader_registration::in_callback(active, || {
             if let Some(prepared) = prepared {
                 self.local_overlay.borrow_mut().as_mut().unwrap().units[local_idx].emitted = true;
@@ -3461,7 +3942,7 @@ impl CompilationSession {
                 return Ok(prepared.code().to_owned());
             }
             let (program, _) = self.analyze_local(id, Some(active), worker_frame)?;
-            let code = crate::emitter::emit_deferred_unit(&program);
+            let code = crate::emitter::emit_macro_for(&program, active);
             self.local_overlay.borrow_mut().as_mut().unwrap().units[local_idx].emitted = true;
             register(&crate::reader_registration::ReaderTables::of(&program))?;
             Ok(code)
@@ -3488,8 +3969,7 @@ impl CompilationSession {
                 id
             }
         };
-        let (base, pooled_pairs, needs_sync, unit_count) = {
-            use std::sync::atomic::Ordering::Release;
+        let (base, pooled_pairs, needs_sync, resolved_names) = {
             let mut c = self.shared.lock();
             let c = &mut *c;
             let base = c.units.len();
@@ -3525,6 +4005,8 @@ impl CompilationSession {
                     });
                 }
                 c.units.push(Unit {
+                    #[cfg(light_bbp)]
+                    goose: local.goose,
                     request,
                     name,
                     source: local.source,
@@ -3575,11 +4057,7 @@ impl CompilationSession {
                 let position = c.journal.registrations.len();
                 let effect = c.roots.record(position, &canonical_reg);
                 c.journal.push(canonical_reg);
-                self.shared.journal_len.store(effect.journal_len, Release);
-                self.shared.bundle_count.store(effect.bundle_count, Release);
-                self.shared
-                    .ext_protocol_count
-                    .store(effect.ext_protocol_count, Release);
+                self.shared.publish_registration(effect);
                 if effect.redefined || effect.has_extensions {
                     needs_sync = true;
                 }
@@ -3595,8 +4073,13 @@ impl CompilationSession {
                     }
                 }
             }
-            (base, pooled_pairs, needs_sync, unit_count)
+            (base, pooled_pairs, needs_sync, resolved_names)
         };
+        let unit_count = resolved_names.len();
+        if let Some(trace) = output.trace {
+            trace.publish(base, &resolved_names);
+        }
+        drop(resolved_names);
         if unit_count > 0 {
             let mut bindings = self.unit_bindings.borrow_mut();
             if bindings.len() < base + unit_count {
@@ -3623,7 +4106,21 @@ impl CompilationSession {
         if needs_sync {
             self.sync_catalog(None)?;
         }
+        #[cfg(light_bbp)]
+        self.watch_dispatch(dispatched_local_ids.iter().map(|&id| relocate(id, base)));
         Ok((base, pooled_pairs))
+    }
+    // Once IDs are canonical, include this batch before any kept unit
+    // starts. An unstarted or active kept unit itself stops the prefix scan.
+    #[cfg(light_bbp)]
+    fn watch_dispatch(&self, ids: impl Iterator<Item = usize>) {
+        EARLIER.with_borrow(|current| {
+            if let Some(watch) = current
+                && std::ptr::eq(watch.session.as_ref(), self)
+            {
+                watch.ids.borrow_mut().extend(ids);
+            }
+        });
     }
     /// Submit a parallel namespace top-level task to the build's unit pool.
     pub(crate) fn submit_namespace(
@@ -3639,6 +4136,32 @@ impl CompilationSession {
             }
             None => false,
         }
+    }
+    fn answer_request(
+        &self,
+        request: BuildRequest,
+        build: &crate::build_services::SharedBuild,
+        dependency_log: &crate::build_services::SharedLog,
+    ) {
+        let log = dependency_log.borrow().as_ref().map(|log| {
+            crate::dependency_manifest::ObservationLog {
+                window: request.analysis.first().copied().unwrap_or(log.window),
+                ..Default::default()
+            }
+        });
+        let log = Rc::new(RefCell::new(log));
+        let reply = crate::build_services::serve_request(
+            build,
+            &log,
+            &request.text,
+            |unit| self.shared.unit_source(unit),
+            request.analysis,
+        );
+        self.shared
+            .lock()
+            .replies
+            .push((request.ticket, reply, log.take().map(Box::new)));
+        self.shared.settled.notify_all();
     }
     /// Block the coordinator on `shared.settled` until `ready()` returns true,
     /// servicing any forwarded `light.build` requests from workers along the
@@ -3658,28 +4181,17 @@ impl CompilationSession {
                 if let Some(abandoned) = &c.abandoned {
                     return Err(abandoned.clone());
                 }
+                // Check before every request, even if callbacks never stop.
+                // The timed wait below also covers failures that wake only
+                // registered unit waiters. Leave worker cancellation to drain.
+                #[cfg(light_bbp)]
+                if self.shared.watched_failure(self.thread, &c) {
+                    return Err(SKIPPED_AFTER_FAILURE.into());
+                }
                 c.requests.pop_front()
             };
             if let Some(request) = request {
-                let log = host.engine.dependency_log.borrow().as_ref().map(|log| {
-                    crate::dependency_manifest::ObservationLog {
-                        window: request.analysis.first().copied().unwrap_or(log.window),
-                        ..Default::default()
-                    }
-                });
-                let log = Rc::new(RefCell::new(log));
-                let reply = crate::build_services::serve_request(
-                    &host.engine.build,
-                    &log,
-                    &request.text,
-                    |unit| self.shared.unit_source(unit),
-                    request.analysis,
-                );
-                self.shared
-                    .lock()
-                    .replies
-                    .push((request.ticket, reply, log.take().map(Box::new)));
-                self.shared.settled.notify_all();
+                self.answer_request(request, &host.engine.build, &host.engine.dependency_log);
                 continue;
             }
             let guard = self.shared.lock();
@@ -3703,12 +4215,58 @@ impl CompilationSession {
         Rc::new(Self::default())
     }
     pub fn attach(self: &Rc<Self>, bootstrap: &Bootstrap, host: &MacroHost) -> Result<(), String> {
+        self.attach_engine(bootstrap, host, false).map(drop)
+    }
+
+    /// A speculative eval can terminate BBP even for an unused function.
+    /// Drop that engine before allocating a replacement against the same
+    /// budget. No session queues have been taken and no user code has run.
+    pub(crate) fn attach_fresh(
+        self: &Rc<Self>,
+        bootstrap: Bootstrap,
+        host: &MacroHost,
+    ) -> Result<Bootstrap, String> {
+        if self.attach_engine(&bootstrap, host, true)? {
+            return Ok(bootstrap);
+        }
+        drop(bootstrap);
+        let cold = crate::compiler_bootstrap::build(host, true)?;
+        self.attach(&cold, host)?;
+        Ok(cold)
+    }
+
+    /// False requests one cold start, only for a fresh speculative donor.
+    pub(crate) fn attach_engine(
+        self: &Rc<Self>,
+        bootstrap: &Bootstrap,
+        host: &MacroHost,
+        _fresh: bool,
+    ) -> Result<bool, String> {
         if self.engine.borrow().bootstrap.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         let evaluator = &bootstrap.evaluator;
         let view: std::rc::Weak<dyn CatalogView> = Rc::downgrade(self) as std::rc::Weak<Self>;
         prepare_engine(evaluator, view, &host.engine)?;
+        #[cfg(light_bbp)]
+        if evaluator.goose().is_some() {
+            self.engine.borrow_mut().bootstrap = Some(bootstrap.clone());
+            return Ok(true);
+        }
+        // Only a coordinator constructed here for its first dispatch can donate.
+        // An attached bootstrap may already hold project state or user effects.
+        #[cfg(light_bbp)]
+        if _fresh
+            && host.engine.catalog.is_none()
+            && self.local_overlay.borrow().is_none()
+            && let Some(fork) = self.shared.project.get()
+            && matches!(
+                fork.prepare(&self.shared, host, evaluator.as_ref(), None)?,
+                project_image::Preparation::Discard
+            )
+        {
+            return Ok(false);
+        }
         // What installed namespaces reserved before the session started, and
         // the log capture reads.
         let pending = std::mem::take(&mut *self.gensyms_pending.borrow_mut());
@@ -3725,7 +4283,7 @@ impl CompilationSession {
             Self::take_namespaces_from(evaluator.as_ref(), false)?;
         }
         self.engine.borrow_mut().bootstrap = Some(bootstrap.clone());
-        self.sync_catalog(None)
+        self.sync_catalog(None).map(|()| true)
     }
     pub fn compilation_uses(&self) -> Vec<crate::analyzer::CompilationUse> {
         self.shared
@@ -3759,6 +4317,26 @@ impl CompilationSession {
     /// Note that unit `id`'s analyzed IR merged into its program.
     pub(crate) fn merged_ir(&self, id: usize) {
         self.shared.merged_ir(id);
+    }
+    /// Once the namespace has copied its dispatched bodies, an expired
+    /// weak pointer still pins the allocation containing the inline Program.
+    /// Reuse the drain's (unit, warning count) list. A waiter or another
+    /// consumer may still own the program, so leave live handles alone.
+    pub(crate) fn reclaim_merged_programs(&self, kept: &[(usize, usize)]) {
+        const BATCH: usize = 64;
+        for batch in kept.chunks(BATCH) {
+            let mut expired = [const { std::sync::Weak::new() }; BATCH];
+            let mut catalog = self.shared.lock();
+            for (&(id, _), slot) in batch.iter().zip(&mut expired) {
+                if let AnalysisState::Prepared(program, ..) = &mut catalog.units[id].state
+                    && program.strong_count() == 0
+                {
+                    std::mem::swap(program, slot);
+                }
+            }
+            // Drop the weak pointers outside the catalog lock.
+            drop(catalog);
+        }
     }
     /// Advance the failed-build count cutoff at a namespace drain point.
     /// Warning-mode units are prepared during the top-level pass and count
@@ -3899,7 +4477,7 @@ impl CompilationSession {
             let local_idx = unit - LOCAL_UNIT_BASE;
             if let Some(mut program) = analyzed {
                 program.shrink_to_fit();
-                let prepared = Arc::new(crate::emitter::DeferredUnit::prepare(&program));
+                let prepared = self.shared.prepare_unit(&program);
                 let mut overlay_ref = self.local_overlay.borrow_mut();
                 let entry = &mut overlay_ref.as_mut().unwrap().units[local_idx];
                 entry.state = AnalysisState::Prepared(std::sync::Weak::new(), Vec::new(), prepared);
@@ -4070,6 +4648,8 @@ impl CompilationSession {
                     .saturating_sub(overlay.prefix_bundles);
                 let source = snapshot.source_index as u32;
                 overlay.units.push(LocalUnit {
+                    #[cfg(light_bbp)]
+                    goose: GooseUnit::new(snapshot.names.clone()),
                     raw_name: name.clone(),
                     source,
                     inputs: Some(Box::new(UnitInputs {
@@ -4125,6 +4705,8 @@ impl CompilationSession {
                     });
                 }
                 c.units.push(Unit {
+                    #[cfg(light_bbp)]
+                    goose: GooseUnit::new(snapshot.names.clone()),
                     request,
                     name: name.clone(),
                     source: snapshot.source_index as u32,
@@ -4303,6 +4885,8 @@ impl CompilationSession {
         can_pool: bool,
     ) -> Vec<(usize, bool)> {
         let units: Vec<usize> = units.collect();
+        #[cfg(light_bbp)]
+        self.watch_dispatch(units.iter().copied());
         let mut c = self.shared.lock();
         let mut pooled = if can_pool {
             Vec::with_capacity(units.len())
@@ -4331,26 +4915,30 @@ impl CompilationSession {
     pub(crate) fn set_recording(&self, recording: crate::macro_host::UnitRecording) {
         let _ = self.shared.recording.set(recording);
     }
-    #[cfg(light_v8)]
-    pub(crate) fn plan_v8_pool(&self, isolates: usize) {
-        self.v8_pool_isolates.set(isolates);
+    #[cfg(light_native)]
+    pub(crate) fn plan_engine_pool(&self, isolates: usize) {
+        self.engine_pool_isolates.set(isolates);
     }
-    #[cfg(light_v8)]
-    pub(crate) fn v8_isolate_count(&self) -> usize {
-        self.v8_pool_isolates.get().max(1)
+    #[cfg(light_native)]
+    pub(crate) fn engine_isolate_count(&self) -> usize {
+        self.engine_pool_isolates.get().max(1)
     }
-    #[cfg(light_v8)]
-    pub(crate) fn reserves_v8_worker_shares(&self) -> bool {
-        !self.v8_pool_elided.get()
+    #[cfg(light_native)]
+    pub(crate) fn reserves_worker_shares(&self) -> bool {
+        !self.engine_pool_elided.get()
     }
     /// The build installed every artifact without starting the pool.
     /// Let the coordinator use its worker shares from here on.
-    #[cfg(light_v8)]
-    pub(crate) fn elide_v8_pool(&self) {
+    #[cfg(light_native)]
+    pub(crate) fn elide_engine_pool(&self) {
         debug_assert!(self.pool.borrow().is_none());
-        if !self.v8_pool_elided.replace(true)
+        if !self.engine_pool_elided.replace(true)
             && let Some(resources) = self.shared.resources()
         {
+            #[cfg(light_bbp)]
+            if let Some(fork) = self.shared.project.get() {
+                fork.finish();
+            }
             resources.memory.release_unused_worker_shares();
         }
     }
@@ -4365,8 +4953,8 @@ impl CompilationSession {
         environment: MacroEnvironment,
         recording: crate::macro_host::UnitRecording,
     ) -> Result<(), String> {
-        #[cfg(light_v8)]
-        if !self.reserves_v8_worker_shares() {
+        #[cfg(light_native)]
+        if !self.reserves_worker_shares() {
             return Err("cannot start the compiler unit pool after releasing its shares".into());
         }
         if engines != PoolEngines::None {
@@ -4414,17 +5002,18 @@ impl CompilationSession {
         }
     }
     /// Whether the build's unit pool takes a declaration bundle
-    /// (light-cljs-428): one [`Self::pools`] takes, when more than one of
-    /// the pool's workers may analyze it, any worker for a macro-free one
-    /// and one with an engine for another (light-cljs-437). With one, the
-    /// coordinator keeps its bundles, as before: it never analyzes a
-    /// queued unit, so giving the one worker the bundles as well as the
-    /// definitions would leave the coordinator waiting for it at the drain
-    /// points (200k generated project at `--jobs 8` with one worker
-    /// isolate: 8.79 s against 6.62 s).
+    /// (light-cljs-428). Require two possible producers (light-cljs-437).
+    /// For engine jobs only, the assisting coordinator can be the second.
     pub(crate) fn pools_bundle(&self, macro_free: bool) -> bool {
         if !self.pools(macro_free, false) {
             return false;
+        }
+        // The single engine worker can share this queue with the coordinator.
+        // A staged pool keeps its original bundle placement until admission.
+        // In particular, an older overlay still uses its one-worker policy.
+        #[cfg(light_bbp)]
+        if !macro_free && self.shared.extended_assist() && !self.shared.late_project_image() {
+            return true;
         }
         if let Some(overlay) = self.local_overlay.borrow().as_ref() {
             return match macro_free {
@@ -4498,7 +5087,11 @@ impl CompilationSession {
         // An engine that failed to attach is not the session's: the
         // expansion that needs one starts it again, and fails as it would
         // have without this start.
-        let attached = self.attach(&bootstrap, host);
+        let attached = if host.engine.bootstrap.is_none() {
+            self.attach_fresh(bootstrap, host).map(drop)
+        } else {
+            self.attach(&bootstrap, host)
+        };
         if attached.is_err() {
             self.engine.borrow_mut().bootstrap = None;
         }
@@ -4531,8 +5124,7 @@ impl CompilationSession {
         {
             std::thread::sleep(delay);
         }
-        session.attach(&bootstrap, &host)?;
-        Ok(Some(bootstrap))
+        session.attach_fresh(bootstrap, &host).map(Some)
     }
     /// The build failed with an error the coordinator has chosen: what
     /// the pool has not started is not needed, and what its workers run is
@@ -4606,7 +5198,7 @@ impl SharedCatalog {
         };
         // Prepared outside the lock; the analyzed program is dropped by its
         // last holder, outside it too.
-        let prepared = Arc::new(crate::emitter::DeferredUnit::prepare(&program));
+        let prepared = self.prepare_unit(&program);
         let previous = {
             let mut c = self.lock();
             let state = &mut c.units[id].state;
@@ -4675,6 +5267,110 @@ impl CompilationSession {
     ) -> Result<(Arc<Program>, Vec<AnalysisWarning>), String> {
         self.analyze_in(id, engine, true, Take::Charge)
     }
+    /// A failed pass is about to drain the earlier pending work. Its
+    /// terminal local error must not be reported by those units' polls.
+    #[cfg(light_bbp)]
+    pub(crate) fn note_failed_pass(&self) {
+        // A late fork keeps engine bundles on the coordinator during
+        // the prefix even when assistance is disabled.
+        if (self.shared.extended_assist() || self.shared.late_project_image())
+            && let (Some(bootstrap), Some(resources)) = (self.bootstrap(), self.shared.resources())
+        {
+            let control = bootstrap.evaluator.control();
+            if control.linked_to(&resources.control) && control.out_of_memory() {
+                self.assisted_oom.set(true);
+            }
+        }
+    }
+
+    /// Race the pool while the next ordered result is outstanding.
+    /// Return true on a stored failure. The hold, charges and diagnostic
+    /// still belong to analyze_drained.
+    #[cfg(light_bbp)]
+    pub(crate) fn assist_drain(
+        &self,
+        host: &MacroHost,
+        head: usize,
+        rest: impl Iterator<Item = usize> + Clone,
+    ) -> bool {
+        self.assist_while(host, Some(head), rest, || true)
+    }
+
+    #[cfg(light_bbp)]
+    pub(crate) fn assist_namespace_wait(
+        &self,
+        host: &MacroHost,
+        pending: &[usize],
+        waiting: impl Fn() -> bool,
+    ) -> bool {
+        !pending.is_empty()
+            && self.shared.extended_assist()
+            && self.shared.ordered_engine_claims.get().is_some()
+            && self.assist_while(host, None, pending.iter().copied(), waiting)
+    }
+
+    #[cfg(light_bbp)]
+    fn assist_while(
+        &self,
+        host: &MacroHost,
+        head: Option<usize>,
+        rest: impl Iterator<Item = usize> + Clone,
+        waiting: impl Fn() -> bool,
+    ) -> bool {
+        if !self.shared.drain_assist_enabled()
+            || crate::macro_host::MacroFreeUnit::active()
+            || EARLIER.with_borrow(Option::is_some)
+            || !host
+                .session_handle()
+                .is_some_and(|s| std::ptr::eq(s.as_ref(), self))
+        {
+            return false;
+        }
+        let evaluator = self
+            .engine
+            .borrow()
+            .bootstrap
+            .as_ref()
+            .map(|b| b.evaluator.clone());
+        let (Some(evaluator), Some(resources)) = (evaluator, self.shared.resources()) else {
+            return false;
+        };
+        let control = evaluator.control();
+        if !control.linked_to(&resources.control) {
+            return false;
+        }
+        while waiting() && control.poll().is_ok() {
+            let Some((id, claim)) = self
+                .shared
+                .claim_drain_assist(self.thread, head, rest.clone())
+            else {
+                break;
+            };
+            // Even an empty prefix services workers' forwarded requests.
+            // Stop before our own unit, and disarm before the ordered take.
+            let prefix = head
+                .into_iter()
+                .chain(rest.clone())
+                .take_while(|&u| u != id)
+                .collect();
+            let _earlier = watch_earlier_units(host, prefix);
+            let _job = crate::wait_timeline::begin(crate::wait_timeline::Kind::Job, id as u64, 0);
+            if self
+                .analyze_claimed_in(id, Some(evaluator.as_ref()), false, Take::Hold, Some(claim))
+                .is_err()
+            {
+                if control.out_of_memory() {
+                    self.assisted_oom.set(true);
+                }
+                self.shared.note_job(id);
+                return true;
+            }
+            if Some(id) == head {
+                break;
+            }
+        }
+        false
+    }
     /// Unit `id`'s analysis at its namespace's drain point, which charges
     /// what it recorded ([`UnitCharges`]): a worker's if the pool was given
     /// it (`queued`), waiting for it, or this thread's. Returns whether the
@@ -4713,7 +5409,7 @@ impl CompilationSession {
 
     pub(crate) fn charge_namespace(
         &self,
-        mut charges: UnitCharges,
+        charges: UnitCharges,
         host: &MacroHost,
     ) -> Result<(), crate::AnalysisError> {
         let binding = &host.engine;
@@ -4726,9 +5422,6 @@ impl CompilationSession {
             self.start_main_engine(binding)
                 .map(|b| b.map(|b| b.evaluator.control()))
         };
-        if let Some(rows) = charges.trace.take() {
-            crate::compile_trace::replay(*rows, 0);
-        }
         let before = (
             binding.expansions.get() + binding.exempt_expansions.get(),
             binding.generated_nodes.get() + binding.exempt_nodes.get(),
@@ -4886,6 +5579,12 @@ impl CompilationSession {
             // Its drain point charges it to the binding it was registered
             // with.
             Take::Hold | Take::Defer => {
+                // A later top-level macro can demand a held bundle before
+                // either ticket owner gets there. Its failure is also deferred.
+                #[cfg(light_bbp)]
+                if analysis.is_err() {
+                    self.note_failed_pass();
+                }
                 if take == Take::Hold
                     && let Some(names) = self.engine_gensyms()?
                 {
@@ -4958,6 +5657,21 @@ impl CompilationSession {
                 .or(self.bootstrap().as_ref())
                 .map(|b| b.evaluator.control())
         });
+        // A later assisted unit can exhaust this realm before the worker
+        // prefix drains. Its own failure is already in the catalog. Keep
+        // charging the prefix against the original deadline and cancellation.
+        #[cfg(light_bbp)]
+        let control = if take == Take::Drain && self.assisted_oom.get() {
+            Some(
+                self.shared
+                    .resources()
+                    .expect("assisted build")
+                    .control
+                    .clone(),
+            )
+        } else {
+            control
+        };
         // A demand this deep fails before the unit is analyzed, as
         // its claim would have failed it with one slot.
         if depth >= charges.depth_limit {
@@ -5113,9 +5827,6 @@ fn analyze_unit(
         }
         Claim::Analyze(inputs, depth, name, macro_free) => (inputs, depth, name, macro_free),
     };
-    let deferred_rows = pooled_help
-        .then(|| crate::compile_trace::defer_unit_rows(depth + HELP_DEPTH.get()))
-        .flatten();
     // Its atom effects keep its `--jobs 1` place (light-cljs-480); declared
     // before the guard, so it ends after the unit settles.
     // From here on, however the analysis ends, even by unwinding, the unit
@@ -5164,6 +5875,12 @@ fn analyze_unit(
     // it when a worker started it before the demand (light-cljs-442).
     let nested = crate::macro_host::MacroFreeUnit::active();
     let own = nested && (held || (on_worker && shared.dispatched(id)));
+    // An earlier dispatched unit has its own drain point even if the
+    // speculative namespace that first demanded it is discarded.
+    let deferred_rows = (pooled_help
+        || (own && on_worker && crate::compile_trace::in_worker_namespace()))
+    .then(|| crate::compile_trace::defer_unit_rows(depth + HELP_DEPTH.get()))
+    .flatten();
     let records = own || (!nested && (macro_free || on_worker || held));
     if records || (nested && !on_worker) {
         // Counted where the unit is charged ([`UnitCharges`]), from what
@@ -5180,6 +5897,14 @@ fn analyze_unit(
             host.reset_unit_work();
         }
     }
+    // A worker, the assisting coordinator or a nested demand can all
+    // publish to a reader in a different realm before the ordered take.
+    #[cfg(light_bbp)]
+    let check_restore = !macro_free
+        && (on_worker || held || nested)
+        && (shared.extended_assist() || shared.late_project_image());
+    #[cfg(light_bbp)]
+    let mut cleanup = Ok(());
     let (analysis, charges) = {
         // Declared before the frontier guard, so the frontier's transitions
         // count in the unit's frame (`--stats`, [`crate::compile_trace`]).
@@ -5207,20 +5932,24 @@ fn analyze_unit(
         // analyzer for control polls on native backends.
         let scope_engine = if macro_free { None } else { engine };
         let _frontier = if let Some(engine) = scope_engine {
+            // Either producer can own a helper the earlier unit demands.
+            // Give its caller and all catalog readers the same failure.
+            let mut remember = |message: &String| {
+                guard.state = Some(AnalysisState::Failed(message.clone(), None));
+            };
             if !on_worker && let Some(session) = host.session_handle() {
-                session.sync_catalog(Some(engine))?;
+                session
+                    .sync_catalog(Some(engine))
+                    .inspect_err(&mut remember)?;
             }
-            engine
-                .compiler_frontier(Some(snapshot.extension_frontier))
-                .map_err(|e| e.to_string())?;
-            Some(FrontierGuard { engine })
+            Some(FrontierGuard::enter(engine, snapshot.extension_frontier).inspect_err(remember)?)
         } else {
             None
         };
         // The unit's macros number in its scope; whatever demanded it, such
         // as a running macro calling it, numbers in its own again after.
         let _gensyms = crate::generated_names::RestoreGensymScope(scope_engine);
-        if records {
+        let outcome = if records {
             let started = crate::evaluator::Instant::now();
             host.reset_unit_work();
             let loc = crate::compiler_data::DiagnosticLocation::from_span(&form.span());
@@ -5357,12 +6086,35 @@ fn analyze_unit(
                 emitted: recorded.emitted,
                 trace: None,
             };
+            #[cfg(all(test, light_bbp))]
+            if pooled_help || check_restore {
+                let hook = shared.before_assist_cleanup.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook(id);
+                }
+            }
             (analysis, Some((charges, started.elapsed())))
         } else {
             let analysis =
                 crate::analyzer::analyze_deferred_form(&form, &mut host, &snapshot, engine);
             (analysis, None)
+        };
+        // A worker can retire immediately after this unit. Preserve the
+        // original cleanup error before any reader can reuse its result.
+        // Restore both scopes in drop order, keeping the first failure.
+        #[cfg(light_bbp)]
+        if check_restore
+            && outcome.0.is_ok()
+            && let Some(mut frontier) = _frontier
+        {
+            let mut gensyms = _gensyms;
+            cleanup = gensyms
+                .0
+                .take()
+                .map_or(Ok(()), crate::generated_names::sync_gensym_scope)
+                .and(frontier.leave());
         }
+        outcome
     };
     if let Some((mut charges, time)) = charges {
         // On a worker, the trace of the unit, whose frame has closed, and
@@ -5375,6 +6127,30 @@ fn analyze_unit(
             charges.trace = crate::compile_trace::take_worker_rows();
         }
         guard.charges = Some((charges, time));
+    }
+    #[cfg(light_bbp)]
+    if let Err(error) = cleanup {
+        guard.state = Some(AnalysisState::Failed(error.0.clone(), None));
+        return Err(error.0);
+    }
+    // Also reject exhaustion even if the last engine call succeeded.
+    #[cfg(light_bbp)]
+    if (pooled_help || check_restore)
+        && analysis.is_ok()
+        && let Some(control) = engine.map(|e| e.control()).or_else(|| {
+            host.engine
+                .bootstrap
+                .as_ref()
+                .map(|b| b.evaluator.control())
+        })
+        && control.out_of_memory()
+    {
+        let message = control
+            .poll()
+            .expect_err("terminal memory error")
+            .to_string();
+        guard.state = Some(AnalysisState::Failed(message.clone(), None));
+        return Err(message);
     }
     let diagnostic = analysis.as_ref().err().cloned();
     let result = analysis
@@ -5395,7 +6171,7 @@ fn analyze_unit(
     // Prepare compile-time JS on the pool worker outside the catalog lock so
     // coordinator drain/release avoids serial DeferredUnit::prepare work.
     let prepared = if on_worker && let Ok((p, _)) = &result {
-        Some(Arc::new(crate::emitter::DeferredUnit::prepare(p)))
+        Some(shared.prepare_unit(p))
     } else {
         None
     };
@@ -5410,11 +6186,11 @@ fn analyze_unit(
 /// an engine at once, in blocks aligned to the catalog: an engine catching
 /// up, such as a pool worker's, then installs a full block with the same
 /// text as every other engine ([`MacroEvaluator::register_compiler_roots`]).
-#[cfg(all(test, light_v8))]
+#[cfg(all(test, light_native))]
 const ROOT_BLOCK: usize = 64;
 /// Install `registrations`, the catalog's from position `first`, in
 /// `engine` in order; `before_last` runs in it before the last of them.
-#[cfg(all(test, light_v8))]
+#[cfg(all(test, light_native))]
 fn install_registrations(
     engine: &dyn MacroEvaluator,
     first: usize,
@@ -5471,6 +6247,19 @@ fn prepare_engine(
     view: std::rc::Weak<dyn CatalogView>,
     binding: &EngineBinding,
 ) -> Result<(), String> {
+    #[cfg(light_bbp)]
+    if let Some(engine) = evaluator.goose() {
+        engine.track_environment_extensions();
+        engine.install_helper(crate::goose_evaluator::helper_owner(), || {
+            Rc::new(move |active, name| {
+                let view = view.upgrade().ok_or("compiler session expired")?;
+                let (unit, identity) = view.goose_root(name)?;
+                let code = view.compile_unit(active, unit)?;
+                Ok((identity.key, code, identity.names.map(|s| format!("{s}_i"))))
+            })
+        });
+        return Ok(());
+    }
     let roots_view = view.clone();
     install_catalog_services(
         evaluator,
@@ -5482,13 +6271,20 @@ fn prepare_engine(
         .upgrade()
         .is_some_and(|view| view.uses_root_index())
     {
+        #[cfg(light_bbp)]
+        let namespaces = roots_view.clone();
         evaluator
-            .install_string_service(
-                "__lightRootService",
+            .install_root_service(
                 Rc::new(move |request| {
                     roots_view
                         .upgrade()
                         .map_or_else(String::new, |view| view.root_service(request))
+                }),
+                #[cfg(light_bbp)]
+                Rc::new(move || {
+                    namespaces
+                        .upgrade()
+                        .is_some_and(|v| v.empty_namespace_queue())
                 }),
             )
             .map_err(|e| e.to_string())?;
@@ -5502,10 +6298,7 @@ fn prepare_engine(
         tracking.set(crate::evaluator::EnvironmentExtensions::None);
     }
     // Registry and root states stay in JS, so ready reads never cross Rust.
-    let value = evaluator
-        .evaluate_js(include_str!("compiler_roots.js"))
-        .map_err(|e| e.to_string())?;
-    evaluator.release(value).map_err(|e| e.to_string())?;
+    evaluator.install_registry().map_err(|e| e.to_string())?;
     // A new compilation, whose first registration names every namespace.
     if let Some(registered) = evaluator.reader_namespaces() {
         registered.borrow_mut().forget();
@@ -5542,6 +6335,10 @@ fn prepare_engine(
 /// [`WorkerView`] of the shared catalog (docs/compiler-concurrency.md, "As
 /// built (light-cljs-334)" and "As built (light-cljs-335)").
 pub(crate) trait CatalogView {
+    #[cfg(light_bbp)]
+    fn goose_root(&self, _name: &str) -> Result<(usize, GooseUnit), String> {
+        Err("This catalog cannot supply JavaScript roots".to_owned())
+    }
     /// `__lightCompileUnit`: unit `id`'s initializer, analyzed first if it
     /// is not yet, with the registration it needs evaluated in `active`.
     fn compile_unit(&self, active: &dyn MacroEvaluator, id: usize) -> Result<String, String>;
@@ -5558,6 +6355,12 @@ pub(crate) trait CatalogView {
     /// Whether this view backs `compiler_roots.js` with the catalog's
     /// Rust-owned [`RootIndex`] (`__lightRootService`) instead of eager replay.
     fn uses_root_index(&self) -> bool {
+        false
+    }
+    /// Only the coordinator can know that both namespace queries have
+    /// an empty answer and no side effects. Workers may record a creation.
+    #[cfg(light_bbp)]
+    fn empty_namespace_queue(&self) -> bool {
         false
     }
     /// Answer a `__lightRootService` lookup against this view's visibility
@@ -5601,7 +6404,7 @@ fn compile_unit_in(
         }
         match analyze() {
             Ok((program, _)) => {
-                let code = { crate::emitter::emit_deferred_unit(&program) };
+                let code = crate::emitter::emit_macro_for(&program, active);
                 mark_emitted();
                 register(&crate::reader_registration::ReaderTables::of(&program))?;
                 Ok(code)
@@ -5620,6 +6423,11 @@ fn compile_unit_in(
     })
 }
 impl CatalogView for CompilationSession {
+    #[cfg(light_bbp)]
+    fn goose_root(&self, name: &str) -> Result<(usize, GooseUnit), String> {
+        self.shared
+            .goose_root(name, None, self.local_overlay.borrow().as_ref())
+    }
     fn compile_unit(&self, active: &dyn MacroEvaluator, id: usize) -> Result<String, String> {
         self.sync_catalog(Some(active))?;
         let code = compile_unit_in(&self.shared, active, id, || self.analyze(id, Some(active)))?;
@@ -5634,6 +6442,12 @@ impl CatalogView for CompilationSession {
     }
     fn uses_root_index(&self) -> bool {
         true
+    }
+    #[cfg(light_bbp)]
+    fn empty_namespace_queue(&self) -> bool {
+        self.deferred_engine_namespaces
+            .try_borrow()
+            .is_ok_and(|q| q.is_empty())
     }
     fn root_service(&self, request: &str) -> String {
         if request.starts_with("r\0") || request.starts_with("c\0") {
@@ -5659,6 +6473,8 @@ impl CatalogView for CompilationSession {
 /// the roots it evaluates are its own engine's. Made, used and dropped on
 /// the worker's thread.
 pub(crate) struct WorkerView {
+    #[cfg(light_bbp)]
+    restored_project: Cell<bool>,
     shared: Arc<SharedCatalog>,
     thread: usize,
     /// The worker's host ([`MacroHost::bind`]), whose binding each unit's
@@ -5695,7 +6511,7 @@ pub(crate) struct NamespaceWorkerContext<'a> {
 }
 #[cfg_attr(not(test), allow(dead_code))]
 impl WorkerView {
-    #[cfg(all(test, light_v8))]
+    #[cfg(any(all(test, light_native), light_bbp))]
     fn resolve_root(&self, name: &str) -> Result<usize, String> {
         self.shared.resolve_root(name, Some(self.installed.get()))
     }
@@ -5708,6 +6524,8 @@ impl WorkerView {
         let view = Rc::new_cyclic(|view| {
             host.engine.worker = Some(view.clone());
             Self {
+                #[cfg(light_bbp)]
+                restored_project: Cell::new(false),
                 shared,
                 thread,
                 host,
@@ -5792,10 +6610,8 @@ impl WorkerView {
         };
         self.installed.set(limit);
         self.synced_bundles.set(bundles);
-        bootstrap
-            .evaluator
-            .sync_catalog(limit, bundles, &new_protocols)
-            .map_err(|e| e.to_string())?;
+        self.shared
+            .sync_shared(bootstrap.evaluator.as_ref(), limit, bundles, new_protocols)?;
         Ok(Some(false))
     }
     /// Advance this thread's engine to the catalog's current registration
@@ -5827,9 +6643,8 @@ impl WorkerView {
         };
         self.installed.set(total);
         self.synced_bundles.set(bundles);
-        engine
-            .sync_catalog(total, bundles, &new_protocols)
-            .map_err(|e| e.to_string())
+        self.shared
+            .sync_shared(engine, total, bundles, new_protocols)
     }
     /// Whether the view's macro isolate took more headroom from the build's
     /// memory budget than a worker keeps between jobs
@@ -6022,9 +6837,8 @@ pub(crate) struct UnitPool {
     pub(crate) engines: PoolEngines,
     /// Its worker threads: the slots but the coordinator's.
     workers: usize,
-    /// Those of them with an engine: all of them, or with
-    /// [`PoolEngines::None`] none, or as many as the macro memory limit
-    /// leaves isolates for ([`isolate_count`]).
+    /// Currently admitted engine workers. During a staged start only
+    /// one serves engine jobs, so the coordinator still keeps JS bundles.
     engine_workers: usize,
     /// The coordinator's settings, from which it starts its own engine
     /// where a serial build would have ([`CompilationSession::start_main_engine`]).
@@ -6122,7 +6936,7 @@ pub(crate) fn release_definition_test(host: &MacroHost, unit: usize) {
 /// V8 isolate). The main isolate reserves what
 /// a serial build with the default limit has, or the whole limit when it
 /// is lower, so that a build the default limit fits at `--jobs 1` fits
-/// at every `--jobs` (light-cljs-437): the default 64 MiB leaves no room
+/// at every `--jobs` (light-cljs-437): a 64 MiB limit leaves no room
 /// for a worker isolate. They share the limit as one budget
 /// ([`crate::evaluator::MemoryPool`], docs/compiler-concurrency.md, "As
 /// built (light-cljs-341)"); the slots beyond them run workers without an
@@ -6132,13 +6946,18 @@ pub(crate) fn isolate_count(limit: usize, slots: crate::scheduler::Slots) -> usi
     1 + ((limit - reserved) / crate::evaluator::WORKER_SHARE).min(slots.workers())
 }
 
-/// Default cap on worker V8 isolates started for a build's unit pool.
+/// Default cap on worker JS isolates started for a build's unit pool.
 /// Additional `--jobs` slots run as lightweight engine-less Rust workers taking
 /// macro-free units, while the engine workers serve macro-expanding units first
 /// and fall back to engine-less views for macro-free units (light-cljs-1090).
+/// In-process BBP sessions have a much smaller per-worker footprint than V8
+/// isolates, so BBP scales up to 7 worker engines (8 total engines at `--jobs 8`).
+#[cfg(light_bbp)]
+pub(crate) const MAX_POOL_WORKER_ISOLATES: usize = 7;
+#[cfg(not(light_bbp))]
 pub(crate) const MAX_POOL_WORKER_ISOLATES: usize = 3;
 
-/// How many compile-time isolates (coordinator + workers) a V8 unit
+/// How many compile-time isolates (coordinator + workers) a JS unit
 /// pool sizes for `limit` and `slots`: bounded both by the memory budget
 /// ([`isolate_count`]) and by `1 + MAX_POOL_WORKER_ISOLATES`.
 pub(crate) fn pool_isolate_count(limit: usize, slots: crate::scheduler::Slots) -> usize {
@@ -6292,6 +7111,8 @@ impl UnitPool {
         let submitter = rx
             .recv()
             .map_err(|_| "compiler unit pool failed before ready".to_owned())?;
+        #[cfg(light_bbp)]
+        let engine_workers = shared.initial_engine_workers(engine_workers);
         Ok(Self {
             inbox,
             submitter,
@@ -6364,7 +7185,12 @@ impl UnitPool {
         self.inbox.lock().closed = true;
         self.inbox.ready.notify_all();
         let thread = self.thread.take()?;
-        match thread.join() {
+        let result = thread.join();
+        #[cfg(light_bbp)]
+        if let Some(fork) = self.shared.project.get() {
+            fork.finish();
+        }
+        match result {
             Ok(Ok(())) => None,
             Ok(Err(message)) => Some(message),
             Err(_) => Some("the compiler's unit pool panicked".into()),
@@ -6386,27 +7212,32 @@ fn worker_view(
     shared: &Arc<SharedCatalog>,
     engines: PoolEngines,
     environment: &MacroEnvironment,
+    _slot: usize,
 ) -> Result<Rc<WorkerView>, String> {
     let started = std::time::Instant::now();
     let engine: Option<Rc<dyn crate::compiler_evaluator::CompilerEvaluator>> = match engines {
         PoolEngines::None => None,
         // A persistent slot borrows a task context another slot parked, if
         // one is idle (`WorkerView::park_context`).
-        #[cfg(light_v8)]
+        #[cfg(light_bbp)]
+        PoolEngines::Persistent | PoolEngines::Fresh if shared.form_graphs() => Some(Rc::new(
+            shared
+                .goose_evaluator(environment.evaluator_options(), true)
+                .map_err(|e| e.to_string())?,
+        )),
+        #[cfg(light_native)]
         PoolEngines::Persistent | PoolEngines::Fresh => Some(Rc::new(
             match shared.resources() {
-                Some(resources) => crate::v8_evaluator::V8Evaluator::new_for_build(
+                Some(resources) => crate::evaluator::Evaluator::new_for_build(
                     environment.evaluator_options().clone(),
                     resources,
                     false,
                 ),
-                None => {
-                    crate::v8_evaluator::V8Evaluator::new(environment.evaluator_options().clone())
-                }
+                None => crate::evaluator::Evaluator::new(environment.evaluator_options().clone()),
             }
             .map_err(|e| e.to_string())?,
         )),
-        #[cfg(not(light_v8))]
+        #[cfg(not(light_native))]
         PoolEngines::Persistent | PoolEngines::Fresh => {
             return Err("compiler workers need an embedded engine".into());
         }
@@ -6417,6 +7248,27 @@ fn worker_view(
         MacroHost::bind(environment.clone(), engine)?,
     )?;
     view.forwards.set(true);
+    #[cfg(light_bbp)]
+    if let Some(fork) = shared.project.get()
+        && let Some(bootstrap) = &view.host.engine.bootstrap
+    {
+        let evaluator = bootstrap.evaluator.as_ref();
+        if engines == PoolEngines::Persistent {
+            match fork.prepare(shared, &view.host, evaluator, Some(_slot))? {
+                project_image::Preparation::Discard => {
+                    // This slot was counted and publication is now closed. The
+                    // replacement cannot donate or wait for another image.
+                    drop(view);
+                    return worker_view(shared, engines, environment, _slot);
+                }
+                project_image::Preparation::Restored => view.restored_project.set(true),
+                project_image::Preparation::Cold => {}
+            }
+        }
+        // prepare has dropped this receiver's Arc on every success path.
+        // Another reader or an unstarted slot can still back the image.
+        evaluator.project_ready().map_err(|e| e.to_string())?;
+    }
     if engine_view {
         let counters = &shared.counters;
         counters
@@ -6480,7 +7332,7 @@ fn execute_pool_job(
             };
             let view = match kept {
                 Some(view) => view,
-                None => match worker_view(shared, engines, environment) {
+                None => match worker_view(shared, engines, environment, worker.slot()) {
                     Ok(view) => view,
                     Err(_) => {
                         run(None);
@@ -6497,7 +7349,9 @@ fn execute_pool_job(
                 view: &view,
                 has_engine,
             };
+            let started = std::time::Instant::now();
             let retire = run(Some(&ctx));
+            PoolCounters::add(&shared.counters.unit_ns, started);
             if use_plain {
                 slot.plain = Some(view);
             } else if !retire
@@ -6510,6 +7364,12 @@ fn execute_pool_job(
             return;
         }
     };
+    // The scheduler still consumes a stolen job and accounts for its
+    // completion. Never boot a worker or wait on the coordinator for it.
+    #[cfg(light_bbp)]
+    if !macro_free && shared.drain_assist_enabled() && !shared.take_engine_job(id) {
+        return;
+    }
     let _job = crate::wait_timeline::begin(
         crate::wait_timeline::Kind::Job,
         id as u64,
@@ -6533,7 +7393,7 @@ fn execute_pool_job(
     // an idle one, or makes way for a view that boots one.
     let view = match kept {
         Some(view) => view,
-        None => match worker_view(shared, engines, environment) {
+        None => match worker_view(shared, engines, environment, worker.slot()) {
             Ok(view) => view,
             Err(error) => {
                 shared.fail_unstarted(id, error);
@@ -6587,7 +7447,19 @@ fn serve_pool(
     // every worker, and top-level phases take priority over deferred units.
     let mixed = engine_workers > 0 && engine_workers < slots.workers();
     let mut config = Config::new(slots, if mixed { 4 } else { 2 });
+    // A worker can switch phases with an older unit still in its local
+    // batch. If it starts speculative JS and a peer takes a later looping
+    // definition from the shared queue, neither can reach that older unit.
+    // Keep unstarted work in the shared FIFO on watched multi-engine builds.
+    #[cfg(light_bbp)]
+    if shared.ordered_engine_claims.get().is_some() {
+        config.limits.batch_jobs = 1;
+    }
     if mixed {
+        // Restrict claims, never a worker that already took a job.
+        // Even the reserved slots can take plain work immediately.
+        #[cfg(light_bbp)]
+        let engine_workers = shared.initial_engine_workers(engine_workers);
         config.servers = vec![
             engine_workers,
             slots.workers(),
@@ -6662,6 +7534,14 @@ fn serve_pool(
     }
 }
 impl CatalogView for WorkerView {
+    #[cfg(light_bbp)]
+    fn goose_root(&self, name: &str) -> Result<(usize, GooseUnit), String> {
+        if let Some((ns, _)) = self.active_namespace.borrow().as_ref() {
+            return ns.goose_root(name);
+        }
+        self.shared
+            .goose_root(name, Some(self.installed.get()), None)
+    }
     fn compile_unit(&self, active: &dyn MacroEvaluator, id: usize) -> Result<String, String> {
         let active_ns = self.active_namespace.borrow().clone();
         if let Some((ns_session, _)) = active_ns {
@@ -6864,21 +7744,31 @@ impl Drop for AnalysisGuard<'_> {
 }
 
 pub(crate) struct FrontierGuard<'a> {
-    engine: &'a dyn MacroEvaluator,
+    engine: Option<&'a dyn MacroEvaluator>,
 }
 impl<'a> FrontierGuard<'a> {
     pub(crate) fn bootstrap(engine: &'a dyn MacroEvaluator) -> Result<Self, String> {
         // Used only after attaching a compilation with user declarations.
+        Self::enter(engine, 0)
+    }
+    fn enter(engine: &'a dyn MacroEvaluator, frontier: usize) -> Result<Self, String> {
         engine
-            .compiler_frontier(Some(0))
+            .compiler_frontier(Some(frontier))
             .map_err(|e| e.to_string())?;
-        Ok(Self { engine })
+        Ok(Self {
+            engine: Some(engine),
+        })
+    }
+    fn leave(&mut self) -> Result<(), crate::evaluator::EvalError> {
+        self.engine
+            .take()
+            .map_or(Ok(()), |engine| engine.compiler_frontier(None))
     }
 }
 impl Drop for FrontierGuard<'_> {
     fn drop(&mut self) {
-        // Terminal cancellation makes this heap unusable; no later demand runs.
-        let _ = self.engine.compiler_frontier(None);
+        // Fallback on unwind or when a prior error already wins.
+        let _ = self.leave();
     }
 }
 
@@ -6924,7 +7814,7 @@ mod environment_bundle_tests {
     }
 
     /// What the compile-time engine noted of extensions its code installed.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn noted(source: &str) -> crate::evaluator::EnvironmentExtensions {
         let mut host = MacroHost::new();
         crate::compile_with_macros(source, &mut host).unwrap();
@@ -6937,7 +7827,7 @@ mod environment_bundle_tests {
     /// native, core or unknown type or on any instance, whose type is not
     /// asked for, but not of a source protocol or on a user type
     /// (light-cljs-433).
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn compile_time_extensions_that_environment_data_could_reach_are_noted() {
         use crate::evaluator::EnvironmentExtensions;
@@ -6971,6 +7861,35 @@ mod environment_bundle_tests {
 #[cfg(test)]
 mod retention_tests {
     use super::*;
+
+    #[test]
+    fn namespace_merge_frees_expired_program_allocations_and_keeps_source() {
+        let mut source = String::from("(ns example)");
+        for i in 0..65 {
+            source.push_str(&format!(" (def x{i} {i})"));
+        }
+        let syntax = crate::parse(&source).unwrap();
+        let input = crate::analyzer::NamespaceInput {
+            name: "example",
+            source: &source,
+            syntax: &syntax,
+            aliases: &[],
+            requires: &[],
+        };
+        let mut host = MacroHost::new();
+        crate::analyzer::analyze_namespaces_with_macros(&[input], &mut host).unwrap();
+        let session = host.session_handle().unwrap();
+        let catalog = session.shared.lock();
+        assert_eq!(catalog.units.len(), 65);
+        for unit in &catalog.units {
+            let AnalysisState::Prepared(program, _, code) = &unit.state else {
+                panic!("expected prepared source");
+            };
+            // A failed upgrade alone would also pass with a pinned allocation.
+            assert!(program.ptr_eq(&std::sync::Weak::new()));
+            assert!(!code.code().is_empty());
+        }
+    }
 
     #[test]
     fn a_new_interactive_operation_clears_the_recorded_unit_budget() {
@@ -7056,7 +7975,7 @@ mod worker_tests {
     }
 
     /// A fresh compile-time engine made on this thread.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn engine(
         environment: &MacroEnvironment,
     ) -> Rc<dyn crate::compiler_evaluator::CompilerEvaluator> {
@@ -7065,7 +7984,7 @@ mod worker_tests {
     }
 
     /// The unit's prepared JavaScript as the main thread's session has it.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn main_code(session: &CompilationSession, id: usize) -> String {
         let prepare = |program: &Program| {
             crate::emitter::DeferredUnit::prepare(program)
@@ -7084,7 +8003,7 @@ mod worker_tests {
         }
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_worker_binds_a_sent_environment_and_analyzes_units_as_the_main_thread() {
         RETAINED.set(Some(Vec::new()));
@@ -7157,9 +8076,9 @@ mod worker_tests {
     }
 
     /// A catalog view whose every unit initializes to 42.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     struct Answers(Cell<Option<usize>>);
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     impl CatalogView for Answers {
         fn compile_unit(&self, _: &dyn MacroEvaluator, id: usize) -> Result<String, String> {
             self.0.set(Some(id));
@@ -7173,7 +8092,7 @@ mod worker_tests {
         }
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_bound_engine_reaches_the_catalog_view_its_thread_gives_it() {
         let environment = MacroHost::new().environment();
@@ -7210,7 +8129,7 @@ mod worker_tests {
         .unwrap();
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_worker_runs_the_data_readers_its_environment_was_taken_with() {
         fn number(form: &Form) -> f64 {
@@ -7255,9 +8174,9 @@ mod worker_tests {
     }
 
     /// A catalog view that records what `light.build` asked of it.
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     struct Sources(RefCell<Vec<usize>>, Cell<bool>);
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     impl CatalogView for Sources {
         fn compile_unit(&self, _: &dyn MacroEvaluator, _: usize) -> Result<String, String> {
             Err("no units".into())
@@ -7272,7 +8191,7 @@ mod worker_tests {
         }
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_bound_engine_asks_its_own_catalog_view_whom_build_requests_come_from() {
         let environment = MacroHost::new().environment();
@@ -7305,7 +8224,9 @@ mod worker_tests {
 
     /// A coordinator's session whose catalog holds the units `source`
     /// registers, unanalyzed, by name, and the environment a worker binds.
-    fn registered(source: &str) -> (CompilationSession, HashMap<String, usize>, MacroEnvironment) {
+    pub(super) fn registered(
+        source: &str,
+    ) -> (CompilationSession, HashMap<String, usize>, MacroEnvironment) {
         registered_with_host(source, MacroHost::new())
     }
     fn registered_with_host(
@@ -7336,6 +8257,838 @@ mod worker_tests {
             units.insert(name, unit);
         }
         (session, units, host.environment())
+    }
+
+    #[cfg(all(light_bbp, any(debug_assertions, feature = "scheduling-stress")))]
+    #[test]
+    fn drain_assist_respects_perturbed_worker_assignments() {
+        let session = CompilationSession::default();
+        session.perturb(crate::scheduler::Perturbation {
+            fixed: true,
+            ..Default::default()
+        });
+        session
+            .shared()
+            .plan_project_image(4, &MacroHost::new(), true);
+        assert!(!session.shared().late_project_image());
+        assert_eq!(session.shared().initial_engine_workers(3), 3);
+        session.shared().enable_drain_assist(Default::default());
+        assert!(!session.shared().drain_assist_enabled());
+        assert!(!session.shared().extended_assist());
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_window_staged_assist_stops_at_bootstrap_and_namespace_completion() {
+        let (session, units, _) = registered(
+            "(defn done [] 0) (defn a [] 1) (defn b [] 2) (defn bundle [] 3) (defn tail [] 4)",
+        );
+        let ids = ["done", "a", "b", "bundle", "tail"].map(|n| units[&format!("cljs.user/{n}")]);
+        let [done, a, b, bundle, tail] = ids;
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 256 << 20;
+        host.engine.session = Some(session.clone());
+        let shared = session.shared();
+        shared.plan_project_image(4, &host, true);
+        session.plan_engine_pool(4);
+        session.start_dispatch_engine(&host).unwrap();
+        shared.enable_drain_assist(Default::default());
+        shared.lock().units[bundle].dispatch = crate::namespace_artifact::UnitDispatch::Bundle;
+        for id in ids {
+            session.set_pooled(id);
+            let jobs = session.hold_and_poolable([id].into_iter(), true);
+            let _queued = shared.unit_jobs(jobs, false);
+        }
+        // Namespace assistance requires ordered engine claims.
+        assert!(!session.assist_namespace_wait(&host, &ids, || true));
+        assert!(shared.take_engine_job(done));
+        session.analyze_held(done, None).unwrap();
+        shared.order_engine_claims();
+        let (one, two) = (shared.join(), shared.join());
+        assert!(shared.take_engine_job(a));
+        let first = shared.claim(one, a, false, None).unwrap();
+        assert!(shared.take_engine_job(b));
+        assert!(!session.assist_namespace_wait(&host, &ids, || true));
+        assert!(shared.lock().engine_tickets.contains(&bundle));
+        let second = shared.claim(two, b, false, None).unwrap();
+        // A settled drain head no longer warrants help, but a running pass
+        // does. Its result arrives while the coordinator analyzes the bundle.
+        assert!(!session.assist_drain(&host, done, ids[1..].iter().copied()));
+        *shared.on_claim.lock().unwrap() = Some(Arc::new(move |id| {
+            assert_eq!(id, bundle);
+            let watch = EARLIER.with_borrow(|w| w.clone().unwrap());
+            assert_eq!(*watch.ids.borrow(), [done, a, b]);
+        }));
+        let running = Cell::new(true);
+        assert!(!session.assist_namespace_wait(&host, &ids, || running.replace(false)));
+        *shared.on_claim.lock().unwrap() = None;
+        assert!(EARLIER.with_borrow(Option::is_none));
+        assert!(!shared.take_engine_job(bundle));
+        {
+            let c = shared.lock();
+            assert_eq!(c.units[bundle].analyses, 1);
+            assert!(c.units[bundle].held && c.units[bundle].charges.is_some());
+            assert!(c.engine_tickets.contains(&tail));
+        }
+        // A second wait claims the suffix. Its local exhaustion must return
+        // control to the ordered drain even if the pass never completes.
+        let control = session.bootstrap().unwrap().evaluator.control();
+        *shared.on_claim.lock().unwrap() = Some(Arc::new(move |id| {
+            assert_eq!(id, tail);
+            control.memory_exhausted();
+        }));
+        assert!(session.assist_namespace_wait(&host, &ids, || true));
+        *shared.on_claim.lock().unwrap() = None;
+        assert!(session.assisted_oom.get());
+        assert!(session.unit_failed(tail));
+        assert!(!shared.take_engine_job(tail));
+        shared.resources().unwrap().control.poll().unwrap();
+        for (worker, id, message) in [(two, b, "second"), (one, a, "first")] {
+            shared.settle(
+                worker,
+                id,
+                Some(AnalysisState::Failed(message.into(), None)),
+                0,
+                None,
+                true,
+            );
+        }
+        drop((first, second));
+        session.analyze_drained(done, true).unwrap();
+        assert_eq!(session.analyze_drained(a, true).unwrap_err(), "first");
+        assert_eq!(shared.lock().waiting, 0);
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_window_keeps_an_earlier_reader_ahead_of_a_failed_plain_unit() {
+        let (session, units, _) = registered(
+            "(defn first-job [] 1) (defn plain [] 2) (defn later [] 3) (defn helper [] 4)",
+        );
+        let [first, plain, later, helper] =
+            ["first-job", "plain", "later", "helper"].map(|n| units[&format!("cljs.user/{n}")]);
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 128 << 20;
+        host.engine.session = Some(session.clone());
+        session.plan_engine_pool(2);
+        session.start_dispatch_engine(&host).unwrap();
+        let shared = session.shared();
+        shared.enable_drain_assist(Default::default());
+        assert!(shared.extended_assist());
+        session.set_macro_free(plain);
+        // Separate publications, with a plain predecessor in between.
+        for id in [first, plain, later, helper] {
+            session.set_pooled(id);
+            let jobs = session.hold_and_poolable([id].into_iter(), true);
+            let _queued = shared.unit_jobs(jobs, true);
+        }
+        let worker = shared.join();
+        assert!(shared.take_engine_job(first));
+        let rest = [plain, later, helper];
+        assert!(!session.assist_drain(&host, first, rest.into_iter()));
+        let first_claim = shared.claim(worker, first, false, None).unwrap();
+        let main = session.bootstrap().unwrap().evaluator.control();
+        let control = main.clone();
+        *shared.on_claim.lock().unwrap() = Some(Arc::new(move |id| {
+            assert_eq!(id, later);
+            let watch = EARLIER.with_borrow(|w| w.clone().unwrap());
+            assert_eq!(*watch.ids.borrow(), [first, plain]);
+            let s = &watch.session;
+            let catalog = s.shared();
+            // The first reader is still running. The intervening failure
+            // must not interrupt a helper it could still need.
+            catalog.fail_unstarted(plain, "plain diagnostic".into());
+            poll_earlier_units(&control, true).unwrap();
+            let nested = catalog.claim(worker, helper, false, None).unwrap();
+            assert!(!catalog.watched_failure(s.thread, &catalog.lock()));
+            catalog.settle(worker, helper, None, 0, None, false);
+            drop(nested);
+            catalog.settle(
+                worker,
+                first,
+                Some(AnalysisState::Failed("first diagnostic".into(), None)),
+                0,
+                None,
+                true,
+            );
+            assert!(catalog.watched_failure(s.thread, &catalog.lock()));
+            assert!(poll_earlier_units(&control, true).is_err());
+        }));
+        assert!(session.assist_drain(&host, first, rest.into_iter()));
+        *shared.on_claim.lock().unwrap() = None;
+        drop(first_claim);
+        assert!(main.invalidated());
+        assert!(!shared.take_engine_job(later));
+        assert_eq!(
+            session.analyze_drained(first, true).unwrap_err(),
+            "first diagnostic"
+        );
+        assert_eq!(shared.lock().waiting, 0);
+        assert!(EARLIER.with_borrow(Option::is_none));
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_window_later_pass_exhaustion_preserves_recorded_polls() {
+        let (session, units, env) = registered("(defn first-job [] (recur 1))");
+        let first = units["cljs.user/first-job"];
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 128 << 20;
+        host.engine.session = Some(session.clone());
+        session.plan_engine_pool(2);
+        session.start_dispatch_engine(&host).unwrap();
+        let shared = session.shared();
+        shared.enable_drain_assist(Default::default());
+        session.set_macro_free(first);
+        session.set_pooled(first);
+        let jobs = session.hold_and_poolable([first].into_iter(), true);
+        let _queued = shared.unit_jobs(jobs, true);
+        let worker = worker_view(shared, PoolEngines::None, &env, 2).unwrap();
+        let original = worker.analyze(first, None).unwrap_err();
+        assert!(original.contains("recur argument count"), "{original}");
+        // A later demand reused an existing result, then lost its realm
+        // outside analyze_unit. No assisted claim returned that error.
+        session.note_failed_pass();
+        assert!(!session.assisted_oom.get());
+        let main = session.bootstrap().unwrap().evaluator.control();
+        main.memory_exhausted();
+        session.note_failed_pass();
+        assert!(session.assisted_oom.get());
+        assert_eq!(session.analyze_drained(first, true).unwrap_err(), original);
+        shared.resources().unwrap().control.poll().unwrap();
+        assert!(main.out_of_memory());
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_window_late_kept_bundle_oom_preserves_worker_diagnostic_without_assist() {
+        for cleanup in [false, true] {
+            let (session, units, env) = registered("(defn a [] (recur 1)) (defn b [] 2)");
+            let (a, b) = (units["cljs.user/a"], units["cljs.user/b"]);
+            let session = Rc::new(session);
+            let mut host = MacroHost::new();
+            host.evaluator_options.memory_limit = 256 << 20;
+            host.engine.session = Some(session.clone());
+            let shared = session.shared();
+            shared.plan_project_image(4, &host, true);
+            shared.order_engine_claims();
+            session.plan_engine_pool(4);
+            session.start_dispatch_engine(&host).unwrap();
+            assert!(!shared.drain_assist_enabled());
+
+            // The prefix gives a to a plain worker and keeps b on main.
+            session.set_macro_free(a);
+            session.set_pooled(a);
+            shared.lock().units[b].dispatch = crate::namespace_artifact::UnitDispatch::Bundle;
+            let watch = watch_earlier_units(&host, Vec::new());
+            let jobs = session.hold_and_poolable([a, b].into_iter(), true);
+            assert_eq!(jobs, [(a, true)]);
+            let hook = if cleanup {
+                &shared.before_assist_cleanup
+            } else {
+                &shared.on_claim
+            };
+            let main = session.bootstrap().unwrap().evaluator.control();
+            let injected = main.clone();
+            *hook.lock().unwrap() = Some(Arc::new(move |id| {
+                assert_eq!(id, b);
+                injected.memory_exhausted();
+            }));
+            let later = session.analyze_held(b, None).unwrap_err();
+            *hook.lock().unwrap() = None;
+            drop(watch);
+            assert!(later.contains("memory limit"), "{later}");
+            assert!(session.unit_failed(b));
+            session.note_failed_pass();
+
+            // Main has already failed when the earlier worker finishes.
+            let worker = worker_view(shared, PoolEngines::None, &env, 2).unwrap();
+            let earlier = worker.analyze(a, None).unwrap_err();
+            assert!(earlier.contains("recur argument count"), "{earlier}");
+            assert_eq!(session.analyze_drained(a, true).unwrap_err(), earlier);
+            assert!(main.out_of_memory());
+            shared.resources().unwrap().control.poll().unwrap();
+        }
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_assist_keeps_a_later_setup_oom_at_the_assisted_unit() {
+        check_assist_oom(false, false);
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_assist_keeps_a_later_cleanup_oom_at_the_assisted_unit() {
+        check_assist_oom(true, false);
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_assist_later_bundle_demand_keeps_the_earlier_diagnostic() {
+        check_assist_oom(true, true);
+    }
+
+    #[cfg(light_bbp)]
+    fn check_assist_oom(cleanup: bool, demand: bool) {
+        for (source, fails) in [
+            ("(defn a [] 1) (defn b [] 2)", false),
+            ("(defn a [] (recur 1)) (defn b [] 2)", true),
+        ] {
+            let (session, units, env) = registered(source);
+            let (a, b) = (units["cljs.user/a"], units["cljs.user/b"]);
+            let session = Rc::new(session);
+            let mut host = MacroHost::new();
+            host.evaluator_options.memory_limit = 128 << 20;
+            host.engine.session = Some(session.clone());
+            session.plan_engine_pool(2);
+            session.start_dispatch_engine(&host).unwrap();
+            let shared = session.shared();
+            shared.enable_drain_assist(Default::default());
+            if demand {
+                shared.lock().units[b].dispatch = crate::namespace_artifact::UnitDispatch::Bundle;
+            }
+            session.set_macro_free(a);
+            session.set_pooled(a);
+            session.set_pooled(b);
+            let jobs = session.hold_and_poolable([a, b].into_iter(), true);
+            let _queued = shared.unit_jobs(jobs, true);
+
+            // Fail during setup or after the analysis, just before guard cleanup.
+            let hook = if cleanup {
+                &shared.before_assist_cleanup
+            } else {
+                &shared.on_claim
+            };
+            let main = session.bootstrap().unwrap().evaluator.control();
+            let injected = main.clone();
+            *hook.lock().unwrap() = Some(Arc::new(move |id| {
+                assert_eq!(id, b);
+                injected.memory_exhausted();
+            }));
+            if demand {
+                let _watch = watch_earlier_units(&host, vec![a, b]);
+                let main_engine = session.bootstrap().unwrap().evaluator;
+                let cause = session.analyze(b, Some(main_engine.as_ref())).unwrap_err();
+                assert!(cause.contains("memory limit"), "{cause}");
+                assert_eq!(
+                    shared.claim(shared.join(), b, false, None).err().unwrap(),
+                    cause
+                );
+            } else {
+                session.assist_drain(&host, a, std::iter::once(b));
+            }
+            *hook.lock().unwrap() = None;
+            let expected = main.poll().unwrap_err().to_string();
+            assert!(expected.contains("memory limit"));
+            assert!(!shared.take_engine_job(b));
+
+            // The earlier plain worker's recorded poll must still succeed.
+            let worker = worker_view(shared, PoolEngines::None, &env, 2).unwrap();
+            let earlier = worker.analyze(a, None);
+            assert!(
+                shared.lock().units[a]
+                    .charges
+                    .as_ref()
+                    .unwrap()
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, crate::macro_host::UnitEvent::Poll(_)))
+            );
+            if fails {
+                let original = earlier.unwrap_err();
+                assert!(original.contains("recur argument count"), "{original}");
+                assert_eq!(session.analyze_drained(a, true).unwrap_err(), original);
+            } else {
+                earlier.unwrap();
+                session.analyze_drained(a, true).unwrap();
+                assert_eq!(session.analyze_drained(b, true).unwrap_err(), expected);
+            }
+            assert_eq!(shared.lock().units[b].analyses, 1);
+            shared.resources().unwrap().control.poll().unwrap();
+            assert!(main.poll().is_err());
+        }
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn nested_assist_setup_error_reaches_other_demanders() {
+        let (session, units, _) = registered("(defn b [] 1) (defn helper [] 2)");
+        let (b, helper) = (units["cljs.user/b"], units["cljs.user/helper"]);
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 128 << 20;
+        host.engine.session = Some(session.clone());
+        session.plan_engine_pool(2);
+        session.start_dispatch_engine(&host).unwrap();
+        let shared = session.shared();
+        shared.enable_drain_assist(Default::default());
+        session.set_pooled(b);
+        session.set_pooled(helper);
+        let jobs = session.hold_and_poolable([b, helper].into_iter(), true);
+        let _queued = shared.unit_jobs(jobs, false);
+        let (_, claim) = shared
+            .claim_drain_assist(session.thread, Some(b), [helper].into_iter())
+            .unwrap();
+        let watch = watch_earlier_units(&host, Vec::new());
+        let recording =
+            crate::macro_host::MacroFreeUnit::enter("b".into(), false, shared.recording(), true);
+        let main = session.bootstrap().unwrap().evaluator;
+        let control = main.control();
+        *shared.on_claim.lock().unwrap() = Some(Arc::new(move |id| {
+            assert_eq!(id, helper);
+            control.memory_exhausted();
+        }));
+        // Simulate __lightCompileUnit inside the assisted recording.
+        let cause = session.analyze(helper, Some(main.as_ref())).unwrap_err();
+        assert!(cause.contains("memory limit"));
+        let worker = shared.join();
+        assert_eq!(
+            shared.claim(worker, helper, false, None).err().unwrap(),
+            cause
+        );
+        drop((recording, watch, claim));
+        shared.settle(
+            session.thread,
+            b,
+            Some(AnalysisState::Failed(cause, None)),
+            0,
+            None,
+            true,
+        );
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_window_rejects_a_bundle_when_frontier_restore_throws() {
+        enum Owner {
+            Worker,
+            Assistant,
+            Demand,
+        }
+        for owner in [Owner::Worker, Owner::Assistant, Owner::Demand] {
+            let (session, units, _) = registered("(defn helper [] 1)");
+            let id = units["cljs.user/helper"];
+            let session = Rc::new(session);
+            let mut host = MacroHost::new();
+            host.evaluator_options.memory_limit = 128 << 20;
+            host.engine.session = Some(session.clone());
+            session.plan_engine_pool(2);
+            session.start_dispatch_engine(&host).unwrap();
+            let shared = session.shared();
+            shared.enable_drain_assist(Default::default());
+            shared.lock().units[id].dispatch = crate::namespace_artifact::UnitDispatch::Bundle;
+            session.set_pooled(id);
+            let jobs = session.hold_and_poolable([id].into_iter(), true);
+            let _queued = shared.unit_jobs(jobs, false);
+            let worker =
+                worker_view(shared, PoolEngines::Persistent, &host.environment(), 1).unwrap();
+            let main = session.bootstrap().unwrap().evaluator;
+            let peer = &worker.host.engine.bootstrap.as_ref().unwrap().evaluator;
+            let on_worker = matches!(owner, Owner::Worker);
+            let (producer, reader) = if on_worker {
+                (peer, &main)
+            } else {
+                (&main, peer)
+            };
+            // Only exit fails. Entry and the body must finish normally.
+            let setup = producer
+                .evaluate_js(
+                    r#"(() => {
+                        globalThis.__lightLeaveCompilerFrontier = () => {
+                            throw new Error("restore failed");
+                        };
+                    })()"#,
+                )
+                .unwrap();
+            producer.release(setup).unwrap();
+            match owner {
+                Owner::Worker => {
+                    assert!(shared.take_engine_job(id));
+                    let cause = worker.analyze(id, None).unwrap_err();
+                    assert!(cause.contains("restore failed"), "{cause}");
+                }
+                Owner::Assistant => {
+                    assert!(session.assist_drain(&host, id, std::iter::empty()));
+                }
+                Owner::Demand => {
+                    // A later pass requests the held bundle before either ticket owner.
+                    let _watch = watch_earlier_units(&host, vec![id]);
+                    let cause = session.compile_unit(main.as_ref(), id).unwrap_err();
+                    assert!(cause.contains("restore failed"), "{cause}");
+                }
+            }
+            assert!(!shared.take_engine_job(id));
+            assert!(producer.control().invalidated());
+            let cause = if on_worker {
+                session.compile_unit(reader.as_ref(), id)
+            } else {
+                worker.compile_unit(reader.as_ref(), id)
+            }
+            .unwrap_err();
+            assert!(cause.contains("restore failed"), "{cause}");
+            assert!(shared.lock().units[id].charges.is_some());
+            assert_eq!(session.analyze_drained(id, true).unwrap_err(), cause);
+            reader.control().poll().unwrap();
+            let catalog = shared.lock();
+            assert!(catalog.units[id].charges.is_none());
+            assert_eq!(catalog.units[id].analyses, 1);
+        }
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_assist_reads_the_workers_frontier_error() {
+        let (session, units, _) = registered("(defn first-job [] 1) (defn helper [] 2)");
+        let (first, helper) = (units["cljs.user/first-job"], units["cljs.user/helper"]);
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 128 << 20;
+        host.engine.session = Some(session.clone());
+        session.plan_engine_pool(2);
+        session.start_dispatch_engine(&host).unwrap();
+        let shared = session.shared();
+        shared.enable_drain_assist(Default::default());
+        session.set_pooled(first);
+        session.set_pooled(helper);
+        let jobs = session.hold_and_poolable([first, helper].into_iter(), true);
+        let _queued = shared.unit_jobs(jobs, false);
+
+        // Main wins the head. The worker skips it and starts the helper
+        // before the head's macro asks for it.
+        let (id, claim) = shared
+            .claim_drain_assist(session.thread, Some(first), [helper].into_iter())
+            .unwrap();
+        assert_eq!(id, first);
+        assert!(!shared.take_engine_job(first));
+        assert!(shared.take_engine_job(helper));
+        let worker = worker_view(shared, PoolEngines::Persistent, &host.environment(), 1).unwrap();
+        let control = worker
+            .host
+            .engine
+            .bootstrap
+            .as_ref()
+            .unwrap()
+            .evaluator
+            .control();
+        *shared.on_claim.lock().unwrap() = Some(Arc::new(move |id| {
+            assert_eq!(id, helper);
+            control.memory_exhausted();
+        }));
+        let cause = worker.analyze(helper, None).unwrap_err();
+        *shared.on_claim.lock().unwrap() = None;
+        assert!(cause.contains("memory limit"), "{cause}");
+
+        let watch = watch_earlier_units(&host, Vec::new());
+        let recording = crate::macro_host::MacroFreeUnit::enter(
+            "first-job".into(),
+            false,
+            shared.recording(),
+            true,
+        );
+        let main = session.bootstrap().unwrap().evaluator;
+        let observed = session.compile_unit(main.as_ref(), helper).unwrap_err();
+        assert_eq!(observed, cause);
+        assert_eq!(shared.lock().units[helper].analyses, 1);
+        drop((recording, watch, claim));
+        shared.settle(
+            session.thread,
+            first,
+            Some(AnalysisState::Failed(observed, None)),
+            0,
+            None,
+            true,
+        );
+        assert_eq!(session.analyze_drained(first, true).unwrap_err(), cause);
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_assist_has_one_owner_and_leaves_the_charge_for_the_drain() {
+        let (session, units, _) = registered("(defn a [] 1) (defn b [] 2) (defn c [] 3)");
+        let ids = ["a", "b", "c"].map(|s| units[&format!("cljs.user/{s}")]);
+        let shared = session.shared();
+        shared.enable_drain_assist(Default::default());
+        for id in ids {
+            session.set_pooled(id);
+        }
+        let jobs = session.hold_and_poolable(ids.into_iter(), true);
+        let _queued = shared.unit_jobs(jobs, false);
+        let next =
+            || shared.claim_drain_assist(session.thread, Some(ids[0]), ids[1..].iter().copied());
+        let worker = shared.join();
+        assert!(shared.take_engine_job(ids[0]));
+        // The worker owns the ticket even before it starts its realm.
+        assert!(next().is_none());
+        let earlier = shared.claim(worker, ids[0], false, None).unwrap();
+        let (id, claim) = next().unwrap();
+        assert_eq!(id, ids[1]);
+        assert!(!shared.take_engine_job(id));
+        assert!(next().is_none(), "cannot help from a nested analysis");
+        session
+            .analyze_claimed_in(id, None, false, Take::Hold, Some(claim))
+            .unwrap();
+        {
+            let c = shared.lock();
+            assert!(c.units[id].held && c.units[id].charges.is_some());
+            assert!(c.threads[session.thread].stack.is_empty());
+            assert_eq!(c.waiting, 0);
+        }
+        // A settled head ends this opportunity even with a job left.
+        shared.settle(worker, ids[0], None, 0, None, true);
+        drop(earlier);
+        assert!(next().is_none());
+        assert!(!shared.take_engine_job(id));
+        assert!(!shared.admits(ids[2]));
+        assert_eq!(
+            session.analyze_drained(ids[0], true).err().unwrap(),
+            "analysis interrupted"
+        );
+        assert_eq!(shared.lock().units[id].analyses, 1);
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_assist_claims_a_submitted_bundle_only_once() {
+        use crate::namespace_artifact::UnitDispatch;
+        let (session, units, _) = registered("(defn a [] 1)");
+        let a = units["cljs.user/a"];
+        let shared = session.shared();
+        shared.enable_drain_assist(Default::default());
+        session.set_pooled(a);
+        let jobs = session.hold_and_poolable([a].into_iter(), true);
+        let _queued = shared.unit_jobs(jobs, false);
+        let next = || shared.claim_drain_assist(session.thread, Some(a), std::iter::empty());
+        shared.lock().units[a].dispatch = UnitDispatch::Coordinator;
+        assert!(next().is_none());
+        shared.lock().units[a].dispatch = UnitDispatch::Bundle;
+        let (id, claim) = next().unwrap();
+        assert_eq!(id, a);
+        assert!(!shared.take_engine_job(a));
+        session
+            .analyze_claimed_in(id, None, false, Take::Hold, Some(claim))
+            .unwrap();
+        assert!(shared.lock().units[a].charges.is_some());
+        session.analyze_drained(a, true).unwrap();
+        let c = shared.lock();
+        assert!(c.units[a].charges.is_none());
+        assert_eq!(c.units[a].analyses, 1);
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_assist_requires_a_submitted_definition_and_an_idle_coordinator() {
+        use crate::namespace_artifact::UnitDispatch;
+        let (session, units, _) = registered("(defn a [] 1) (defn b [] 2)");
+        let (a, b) = (units["cljs.user/a"], units["cljs.user/b"]);
+        let shared = session.shared();
+        shared.enable_drain_assist(crate::macro_host::UnitRecording {
+            observe: true,
+            capture: false,
+        });
+        assert!(shared.drain_assist_enabled());
+        assert!(!shared.extended_assist());
+        session.set_pooled(a);
+        session.set_pooled(b);
+        let jobs = session.hold_and_poolable([a, b].into_iter(), true);
+        let next = || shared.claim_drain_assist(session.thread, Some(a), std::iter::once(b));
+        assert!(next().is_none());
+        let _queued = shared.unit_jobs(jobs, true);
+        for dispatch in [UnitDispatch::Bundle, UnitDispatch::Coordinator] {
+            shared.lock().units[a].dispatch = dispatch;
+            assert!(next().is_none());
+        }
+        shared.lock().units[a].dispatch = UnitDispatch::Definition;
+        shared.lock().threads[session.thread].waiting = Some(b);
+        assert!(next().is_none());
+        shared.lock().threads[session.thread].waiting = None;
+        let (id, claim) = next().unwrap();
+        assert_eq!(id, a);
+        session
+            .analyze_claimed_in(id, None, false, Take::Hold, Some(claim))
+            .unwrap();
+        assert!(next().is_none());
+        assert!(shared.lock().units[a].charges.is_some());
+        session.analyze_drained(a, true).unwrap();
+        let c = shared.lock();
+        assert!(!c.units[a].held && c.units[a].charges.is_none());
+        assert_eq!(c.units[a].analyses, 1);
+        assert!(c.engine_tickets.contains(&b));
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn drain_assist_skips_plain_work_but_watches_its_failure() {
+        let (session, units, _) = registered("(defn a [] 1) (defn b [] 2)");
+        let (a, b) = (units["cljs.user/a"], units["cljs.user/b"]);
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.engine.session = Some(session.clone());
+        let shared = session.shared();
+        shared.enable_drain_assist(Default::default());
+        session.set_macro_free(a);
+        session.set_pooled(a);
+        session.set_pooled(b);
+        let jobs = session.hold_and_poolable([a, b].into_iter(), true);
+        let _queued = shared.unit_jobs(jobs, false);
+        let (id, claim) = shared
+            .claim_drain_assist(session.thread, Some(a), std::iter::once(b))
+            .unwrap();
+        assert_eq!(id, b);
+        assert!(!shared.take_engine_job(b));
+        let watch = watch_earlier_units(&host, vec![a]);
+        shared.fail_unstarted(a, "plain failed".into());
+        EARLIER.with_borrow(|w| assert!(w.as_ref().unwrap().stopped(&shared.lock())));
+        shared.settle(session.thread, b, None, 0, None, true);
+        drop((watch, claim));
+        assert_eq!(
+            session.analyze_drained(a, true).err().unwrap(),
+            "plain failed"
+        );
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn a_failed_successor_cannot_interrupt_an_earlier_demand_or_another_realm() {
+        use crate::evaluator::ExecutionControl;
+
+        let (session, units, _) = registered("(defn before [] 1) (defn bad [] (if))");
+        let mut host = MacroHost::new();
+        host.evaluator_options.memory_limit = 128 << 20;
+        let session = Rc::new(session);
+        host.engine.session = Some(session.clone());
+        let options = &host.evaluator_options;
+        let build = session
+            .shared
+            .initialize_resources(options, 2, true)
+            .unwrap();
+        let main = ExecutionControl::linked(options, &build.control).unwrap();
+        let worker = ExecutionControl::linked(options, &build.workers).unwrap();
+        let other = ExecutionControl::new(options).unwrap();
+        let first = units["cljs.user/before"];
+        let bad = units["cljs.user/bad"];
+        let guard = watch_earlier_units(&host, vec![first, bad]);
+        session.shared.fail_unstarted(bad, "original error".into());
+        poll_earlier_units(&main, true).unwrap();
+        session.analyze(first, None).unwrap();
+        poll_earlier_units(&worker, true).unwrap();
+        poll_earlier_units(&other, true).unwrap();
+        assert!(poll_earlier_units(&main, true).is_err());
+        assert!(main.invalidated());
+        drop(guard);
+        let next = ExecutionControl::linked(options, &build.control).unwrap();
+        poll_earlier_units(&next, true).unwrap();
+        assert_eq!(
+            session.analyze_drained(bad, false).err().unwrap(),
+            "original error"
+        );
+        worker.poll().unwrap();
+        build.control.poll().unwrap();
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn a_failed_prefix_interrupts_a_namespace_wait_before_more_worker_requests() {
+        let (session, units, _) = registered("(defn bad [] 0)");
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.engine.session = Some(session.clone());
+        let bad = units["cljs.user/bad"];
+        let shared = &session.shared;
+        shared.order_engine_claims();
+        let guard = watch_earlier_units(&host, vec![bad]);
+        shared.fail_unstarted(bad, "first diagnostic".into());
+        shared.lock().requests.push_back(BuildRequest {
+            ticket: 1,
+            text: String::new(),
+            analysis: Vec::new(),
+        });
+        // Simulate a worker that never publishes. Bound a broken wait.
+        let mut polls = 0;
+        let result = session.wait_for_namespace_ready(&host, || {
+            polls += 1;
+            polls > 4
+        });
+        assert_eq!(result.unwrap_err(), SKIPPED_AFTER_FAILURE);
+        drop(guard);
+        assert_eq!(
+            session.analyze_drained(bad, false).unwrap_err(),
+            "first diagnostic"
+        );
+        assert_eq!(shared.lock().requests.len(), 1);
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn a_nested_demand_stops_waiting_when_an_earlier_producer_fails() {
+        check_interrupted_wait(false);
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn a_cache_observation_stops_waiting_when_an_earlier_producer_fails() {
+        check_interrupted_wait(true);
+    }
+
+    #[cfg(light_bbp)]
+    fn check_interrupted_wait(observe: bool) {
+        use std::{sync::mpsc, time::Duration};
+
+        let (session, units, _) = registered("(defn bad [] 0) (defn later [] 1)");
+        let (bad, later) = (units["cljs.user/bad"], units["cljs.user/later"]);
+        let session = Rc::new(session);
+        let mut host = MacroHost::new();
+        host.engine.session = Some(session.clone());
+        let shared = session.shared.clone();
+        let worker = shared.join();
+        let guard = watch_earlier_units(&host, Vec::new());
+        session.hold_and_poolable([bad, later].into_iter(), false);
+        assert!(matches!(
+            shared.claim(worker, later, false, None),
+            Ok(Claim::Analyze(..))
+        ));
+        let (waiting, registered) = mpsc::channel();
+        *shared.wait_registered.lock().unwrap() = Some(waiting);
+        let (released, done) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let catalog = shared.clone();
+            scope.spawn(move || {
+                if registered.recv_timeout(timeout) != Ok(later) {
+                    catalog.abandon("missing waiter".into());
+                    return;
+                }
+                catalog.fail_unstarted(bad, "earlier diagnostic".into());
+                if done.recv_timeout(timeout).is_err() {
+                    catalog.abandon("wait timed out".into());
+                }
+            });
+            let result = if observe {
+                session.observe_pooled(later, true)
+            } else {
+                session.analyze(later, None).map(drop)
+            };
+            let _ = released.send(());
+            assert_eq!(result.unwrap_err(), SKIPPED_AFTER_FAILURE);
+        });
+        drop(guard);
+        {
+            let c = shared.lock();
+            assert_eq!(c.waiting, 0);
+            assert!(c.threads[session.thread].waiting.is_none());
+            assert_eq!(c.units[later].waiters, 0);
+            assert!(
+                matches!(c.units[later].state, AnalysisState::Analyzing(owner) if owner == worker)
+            );
+        }
+        shared.settle(worker, later, None, 0, None, false);
+        assert_eq!(
+            session.analyze_drained(bad, false).err().unwrap(),
+            "earlier diagnostic"
+        );
     }
 
     #[test]
@@ -7549,7 +9302,7 @@ mod worker_tests {
         assert_eq!(c.waiting, 0);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn a_worker_engine_installs_the_registrations_and_evaluates_what_the_catalog_prepared() {
         let mut host = MacroHost::new();
@@ -7586,7 +9339,7 @@ mod worker_tests {
         assert_eq!(shared.lock().units[id].analyses, analyses);
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     #[test]
     fn roots_initialize_once_per_isolate() {
         // `counted`'s initializer counts its runs in its engine's globals.
@@ -7754,6 +9507,7 @@ mod worker_tests {
                     assert_eq!(unit.waiters, 1);
                     assert_eq!(Arc::strong_count(unit.retained.as_ref().unwrap()), 1);
                 }
+                session.reclaim_merged_programs(&[(id, 0)]);
                 *transferred.0.lock().unwrap() = Some(id);
                 transferred.1.notify_all();
                 (waiter.join().unwrap(), code)
@@ -7824,7 +9578,7 @@ mod worker_tests {
     }
 }
 
-#[cfg(all(test, light_v8))]
+#[cfg(all(test, light_native))]
 mod root_index_tests {
     //! The catalog's [`RootIndex`] against the V8 registry (`compiler_roots.js`):
     //! both direct resolution (`resolve_root`) and lazy `__lightRootService`
@@ -7886,7 +9640,7 @@ mod root_index_tests {
 
     fn v8_reads(registrations: &[Registration], names: &[&str]) -> Vec<Read> {
         let evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator> =
-            Rc::new(crate::v8_evaluator::V8Evaluator::new(Default::default()).unwrap());
+            Rc::new(crate::evaluator::Evaluator::new(Default::default()).unwrap());
         let bundles = registrations
             .iter()
             .filter_map(|registration| match registration {
@@ -7965,6 +9719,7 @@ mod root_index_tests {
     }
 
     struct LazyRecorder {
+        lookups: Cell<usize>,
         inner: Recorder,
         shared: Arc<SharedCatalog>,
     }
@@ -7982,8 +9737,60 @@ mod root_index_tests {
             true
         }
         fn root_service(&self, request: &str) -> String {
+            if request.starts_with("n\0") {
+                self.lookups.set(self.lookups.get() + 1);
+            }
             self.shared.serve_root_request(request, None)
         }
+    }
+
+    #[cfg(light_bbp)]
+    #[test]
+    fn indexed_names_survive_only_unrelated_first_registrations() {
+        let session = CompilationSession::default();
+        let evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator> =
+            Rc::new(crate::evaluator::Evaluator::new(Default::default()).unwrap());
+        let view = Rc::new(LazyRecorder {
+            lookups: Cell::new(0),
+            inner: Recorder {
+                asked: RefCell::new(vec![]),
+                bundles: HashMap::new(),
+            },
+            shared: session.shared.clone(),
+        });
+        let weak = Rc::downgrade(&view) as std::rc::Weak<LazyRecorder>;
+        prepare_engine(&evaluator, weak, &MacroHost::new().engine).unwrap();
+        let append = |registration: Registration| {
+            record(&session, &[registration]);
+            let cursor = session.shared.lock().journal.registrations.len();
+            session
+                .shared
+                .sync_shared(evaluator.as_ref(), cursor, 0, vec![])
+                .unwrap();
+        };
+        let read = |name: &str| {
+            let id = evaluator.evaluate_js(&format!(
+                "globalThis.__lightHasCompilerRoot({name:?}) ? globalThis.__lightCompilerRoots[{name:?}] : -1"
+            )).unwrap();
+            let result = evaluator.number(id).unwrap();
+            evaluator.release(id).unwrap();
+            result
+        };
+        append(root("t/a", Some(1), false));
+        assert_eq!(read("t/a"), 1.0);
+        assert_eq!(read("t/b"), -1.0);
+        let before = view.lookups.get();
+        append(root("t/b", Some(2), false));
+        assert_eq!(read("t/a"), 1.0);
+        assert_eq!(view.lookups.get(), before);
+        assert_eq!(read("t/b"), 2.0);
+        append(root("t/a", Some(3), false));
+        append(root("t/c", Some(4), false));
+        assert_eq!(read("t/a"), 3.0);
+        append(Registration::Unbind("t/a".into()));
+        assert_eq!(read("t/a"), -1.0);
+        append(root("t/a", Some(5), true));
+        assert_eq!(read("t/a"), 5.0);
     }
 
     fn lazy_v8_reads(
@@ -7992,7 +9799,7 @@ mod root_index_tests {
         names: &[&str],
     ) -> Vec<Read> {
         let evaluator: Rc<dyn crate::compiler_evaluator::CompilerEvaluator> =
-            Rc::new(crate::v8_evaluator::V8Evaluator::new(Default::default()).unwrap());
+            Rc::new(crate::evaluator::Evaluator::new(Default::default()).unwrap());
         let bundles = registrations
             .iter()
             .filter_map(|registration| match registration {
@@ -8001,6 +9808,7 @@ mod root_index_tests {
             })
             .collect();
         let view = Rc::new(LazyRecorder {
+            lookups: Cell::new(0),
             inner: Recorder {
                 asked: RefCell::new(Vec::new()),
                 bundles,
@@ -8020,8 +9828,9 @@ mod root_index_tests {
                 protocols,
             )
         };
-        evaluator
-            .sync_catalog(total, bundle_count, &protocols)
+        session
+            .shared
+            .sync_shared(evaluator.as_ref(), total, bundle_count, protocols)
             .unwrap();
         names
             .iter()
@@ -8210,6 +10019,20 @@ mod root_index_tests {
             pool_isolate_count(4_000_000_000, slots(8)),
             1 + MAX_POOL_WORKER_ISOLATES
         );
+        assert_eq!(
+            pool_isolate_count(4_000_000_000, slots(16)),
+            1 + MAX_POOL_WORKER_ISOLATES
+        );
+        #[cfg(light_bbp)]
+        {
+            assert_eq!(MAX_POOL_WORKER_ISOLATES, 7);
+            assert_eq!(pool_isolate_count(512 << 20, slots(8)), 8);
+            for (n, expected) in [(1, 1), (2, 2), (4, 4), (8, 8), (12, 8)] {
+                let catalog = SharedCatalog::default();
+                let opts = crate::evaluator::EvaluatorOptions::default();
+                assert_eq!(catalog.plan_default_bbp_worker(&opts, slots(n)), expected);
+            }
+        }
         for n in [2, 4, 8, 12, 16] {
             for limit in [64 << 20, 128 << 20, 256 << 20, 2 << 30] {
                 let isolates = pool_isolate_count(limit, slots(n));

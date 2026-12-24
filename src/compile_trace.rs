@@ -27,10 +27,14 @@
 //! ([`replay`]). A unit counted on counters of its own, a worker's or a
 //! macro-free one's, is not counted by the frames around it until the
 //! coordinator charges it ([`charged`]).
+//! A speculative namespace carries its own measurements and rows until
+//! publication assigns unit IDs ([`NamespaceRows`]). Like pooled unit times,
+//! its times describe worker work and stay out of coordinator stage totals.
 //!
 //! Without a recording ([`record`]) nothing here reads a clock or allocates:
 //! each hook loads one relaxed atomic and returns.
 
+use crate::compilation_session::LOCAL_UNIT_BASE;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -639,6 +643,10 @@ struct Recorder {
     demanders: Vec<Demander>,
     /// The edges in [`Trace::reads`].
     read_edges: std::collections::HashSet<Read>,
+    // Local callbacks inside separately charged shared units. They need
+    // the overlay's IDs even when the shared unit drains first.
+    local: WorkerRows,
+    local_counts: std::collections::BTreeMap<u32, (usize, usize)>,
     /// The thread's [`UnitTrace::thread`].
     thread: u32,
 }
@@ -836,6 +844,8 @@ fn record_thread(thread: u32) -> Recording {
             loads: Vec::new(),
             demanders: vec![Demander::Other(Stage::Other)],
             read_edges: Default::default(),
+            local: Default::default(),
+            local_counts: Default::default(),
             thread,
         });
         true
@@ -855,6 +865,7 @@ impl Recording {
             mut frames,
             mut trace,
             loads,
+            local_counts,
             ..
         } = recorder;
         // The time of frames an error left open counts as other.
@@ -876,6 +887,16 @@ impl Recording {
             }
         }
         trace.wall = wall;
+        // Publication and drain may arrive in either order. Only an
+        // accepted overlay has rows of its own for these callbacks.
+        if !local_counts.is_empty() {
+            for unit in &mut trace.units {
+                if let Some(&(calls, nodes)) = local_counts.get(&unit.id) {
+                    unit.expansions -= calls;
+                    unit.nodes -= nodes;
+                }
+            }
+        }
         if trace.units.iter().any(|unit| unit.thread != 0) {
             trace.units = dependencies_first(std::mem::take(&mut trace.units), &trace);
         }
@@ -1180,12 +1201,46 @@ pub(crate) fn defer_unit_rows(depth: usize) -> Option<DeferredRows> {
     })
 }
 
+/// A shared, independently charged unit analyzed inside a speculative
+/// pass survives even if that pass fails freshness checks.
+pub(crate) fn in_worker_namespace() -> bool {
+    with_recorder(|recorder| {
+        recorder.thread != 0 && recorder.frames.iter().any(|f| f.stage == Stage::TopLevel)
+    })
+    .unwrap_or(false)
+}
+
 impl DeferredRows {
     pub(crate) fn finish(self) -> Option<Box<WorkerRows>> {
         with_recorder(|recorder| {
             let mut units = recorder.trace.units.split_off(self.units);
             let mut executions = recorder.trace.executions.split_off(self.executions);
             let mut reads = recorder.trace.reads.split_off(self.reads);
+            if recorder.thread != 0 {
+                // A shared analysis can reenter the active overlay. Never
+                // put a private ID into the shared unit's drain record.
+                let local = |id: u32| id as usize >= LOCAL_UNIT_BASE;
+                let edge = |id, from| local(id) || matches!(from, Demander::Unit(id) if local(id));
+                let kept = &mut recorder.local;
+                kept.executions
+                    .extend(executions.extract_if(.., |e| edge(e.unit, e.demander)));
+                kept.reads
+                    .extend(reads.extract_if(.., |r| edge(r.unit, r.demander)));
+                let start = kept.units.len();
+                kept.units.extend(units.extract_if(.., |u| local(u.id)));
+                if start < kept.units.len() {
+                    // The shared unit's event log includes these calls even
+                    // if the overlay is discarded and no local IDs survive.
+                    let owner = units.last_mut().expect("shared unit");
+                    let counts = recorder.local_counts.entry(owner.id).or_default();
+                    for child in &kept.units[start..] {
+                        counts.0 += child.expansions;
+                        counts.1 += child.nodes;
+                    }
+                    owner.expansions += counts.0;
+                    owner.nodes += counts.1;
+                }
+            }
             let place = |demander| match demander == self.origin {
                 true => Demander::Other(Stage::Other),
                 false => demander,
@@ -1214,6 +1269,94 @@ impl DeferredRows {
     }
 }
 
+impl WorkerRows {
+    fn take(recorder: &mut Recorder) -> Self {
+        // The coordinator keeps each pair once.
+        recorder.read_edges.clear();
+        let trace = &mut recorder.trace;
+        Self {
+            units: std::mem::take(&mut trace.units),
+            executions: std::mem::take(&mut trace.executions),
+            reads: std::mem::take(&mut trace.reads),
+        }
+    }
+}
+
+/// Work from one attempt at a parallel top-level pass. A retry discards
+/// the whole attempt, including units analyzed inline in warning mode.
+pub(crate) struct NamespaceRows {
+    index: u32,
+    pass: NamespaceTrace,
+    rows: WorkerRows,
+    local_counts: std::collections::BTreeMap<u32, (usize, usize)>,
+}
+
+pub(crate) fn take_namespace_rows(index: usize) -> Option<Box<NamespaceRows>> {
+    with_recorder(|recorder| {
+        if recorder.thread == 0 {
+            return None;
+        }
+        let index = index as u32;
+        let mut rows = WorkerRows::take(recorder);
+        rows.units.append(&mut recorder.local.units);
+        rows.executions.append(&mut recorder.local.executions);
+        rows.reads.append(&mut recorder.local.reads);
+        Some(Box::new(NamespaceRows {
+            index,
+            pass: std::mem::take(recorder.namespace(index)),
+            rows,
+            local_counts: std::mem::take(&mut recorder.local_counts),
+        }))
+    })
+    .flatten()
+}
+
+impl NamespaceRows {
+    /// Publish only the accepted attempt. The coordinator already owns
+    /// source metadata, load time and any later drain work.
+    pub(crate) fn publish(mut self, base: usize, names: &[String]) {
+        with_recorder(|recorder| {
+            recorder.local_counts.extend(self.local_counts);
+            let ns = recorder.namespace(self.index);
+            ns.prepare_source += self.pass.prepare_source;
+            ns.top_level += self.pass.top_level;
+            ns.top_level_engine += self.pass.top_level_engine;
+            ns.top_level_wait += self.pass.top_level_wait;
+            ns.top_level_expansions += self.pass.top_level_expansions;
+            ns.drain += self.pass.drain;
+            ns.drain_engine += self.pass.drain_engine;
+            ns.warnings += self.pass.warnings;
+        });
+        // The same local ID can occur in every overlay. Translate both
+        // ends of edges before deduplication and dependency ordering.
+        let relocate = |id: &mut u32| {
+            let offset = (*id as usize).checked_sub(LOCAL_UNIT_BASE)?;
+            *id = (base + offset) as u32;
+            Some(offset)
+        };
+        let place = |demander: &mut Demander| {
+            if let Demander::Unit(id) = demander {
+                relocate(id);
+            }
+        };
+        for unit in &mut self.rows.units {
+            if let Some(offset) = relocate(&mut unit.id) {
+                unit.name.clone_from(&names[offset]);
+            }
+            place(&mut unit.demander);
+        }
+        for execution in &mut self.rows.executions {
+            relocate(&mut execution.unit);
+            place(&mut execution.demander);
+        }
+        for read in &mut self.rows.reads {
+            relocate(&mut read.unit);
+            place(&mut read.demander);
+        }
+        replay(self.rows, 0);
+    }
+}
+
 /// On a pool worker that records ([`record_worker`]), the rows recorded
 /// since it last took them: the unit just analyzed, after the units it
 /// demanded. None on the coordinator, which records its own rows in place.
@@ -1222,14 +1365,7 @@ pub(crate) fn take_worker_rows() -> Option<Box<WorkerRows>> {
         if recorder.thread == 0 {
             return None;
         }
-        // The coordinator keeps each pair once.
-        recorder.read_edges.clear();
-        let trace = &mut recorder.trace;
-        let rows = WorkerRows {
-            units: std::mem::take(&mut trace.units),
-            executions: std::mem::take(&mut trace.executions),
-            reads: std::mem::take(&mut trace.reads),
-        };
+        let rows = WorkerRows::take(recorder);
         let empty = rows.units.is_empty() && rows.executions.is_empty() && rows.reads.is_empty();
         (!empty).then(|| Box::new(rows))
     })
@@ -1599,6 +1735,151 @@ mod tests {
         engine
             .generated_nodes
             .set(engine.generated_nodes.get() + nodes);
+    }
+
+    #[test]
+    fn namespace_rows_follow_only_the_published_attempt_and_its_unit_ids() {
+        let recording = record();
+        namespace(1, "b", 21, &["a".into()]);
+        let (accepted, shared) = std::thread::spawn(|| {
+            let _worker = record_worker(2);
+            let host = crate::MacroHost::new();
+            let shared = {
+                let _top = enter(Stage::TopLevel, 1, Some(&host));
+                charge(&host, 10, 20);
+                executed(0, true);
+                // The attempt demanded a shared unit that the coordinator
+                // will charge independently at its own drain.
+                assert!(in_worker_namespace());
+                let deferred = defer_unit_rows(0).unwrap();
+                {
+                    let earlier = crate::MacroHost::new();
+                    let _unit = enter_unit(|| unit_info(0, 0), &earlier);
+                    charge(&earlier, 5, 10);
+                }
+                deferred.finish().unwrap()
+            };
+            // A stale result must leave nothing for a retry on this worker.
+            drop(take_namespace_rows(1).unwrap());
+            {
+                let _top = enter(Stage::TopLevel, 1, Some(&host));
+                charge(&host, 2, 4);
+                executed(LOCAL_UNIT_BASE, false);
+                let _unit = enter_unit(
+                    || UnitInfo {
+                        source: 1,
+                        ..unit_info(LOCAL_UNIT_BASE, 0)
+                    },
+                    &host,
+                );
+                charge(&host, 3, 6);
+                root_reads(&format!("{}:0,{}", frame().unwrap(), LOCAL_UNIT_BASE + 1));
+            }
+            (take_namespace_rows(1).unwrap(), shared)
+        })
+        .join()
+        .unwrap();
+        accepted.publish(7, &["b/f".into(), "b/g".into()]);
+        {
+            let _drain = enter(Stage::Drain, 0, None);
+            replay(*shared, 0);
+        }
+        let trace = recording.finish().unwrap();
+        let ns = &trace.namespaces[1];
+        assert_eq!(ns.name, "b");
+        assert_eq!(ns.requires, ["a"]);
+        assert_eq!(ns.top_level_expansions, 2);
+        assert_eq!(trace.units.len(), 2);
+        assert_eq!(trace.units[0].expansions, 5);
+        assert_eq!(trace.units[0].demander, Demander::Drain(0));
+        let unit = &trace.units[1];
+        assert_eq!(
+            (unit.id, unit.name.as_str(), unit.expansions),
+            (7, "b/f", 3)
+        );
+        assert_eq!(unit.demander, Demander::TopLevel(1));
+        assert_eq!(ns.top_level_wait, unit.inclusive());
+        assert_eq!(trace.executions.len(), 1);
+        assert_eq!(trace.executions[0].unit, 7);
+        assert_eq!(
+            trace.reads,
+            [0, 8].map(|unit| Read {
+                unit,
+                demander: Demander::Unit(7),
+            })
+        );
+        assert_eq!(trace.stage(Stage::TopLevel).time, Duration::ZERO);
+        assert_eq!(trace.exclusive_total(), trace.wall);
+    }
+
+    #[test]
+    fn shared_drain_never_replays_private_callback_ids() {
+        for (publish, drain_first) in [(false, true), (true, false), (true, true)] {
+            let recording = record();
+            let (pass, shared) = std::thread::spawn(|| {
+                let _worker = record_worker(1);
+                let host = crate::MacroHost::new();
+                let shared = {
+                    let _top = enter(Stage::TopLevel, 1, Some(&host));
+                    let deferred = defer_unit_rows(0).unwrap();
+                    {
+                        let earlier = crate::MacroHost::new();
+                        let _unit = enter_unit(|| unit_info(0, 0), &earlier);
+                        charge(&earlier, 3, 6);
+                        executed(LOCAL_UNIT_BASE, false);
+                        root_reads(&format!("{}:{LOCAL_UNIT_BASE}", frame().unwrap()));
+                        let callback = crate::MacroHost::new();
+                        let _local = enter_unit(|| unit_info(LOCAL_UNIT_BASE, 1), &callback);
+                        charge(&callback, 2, 4);
+                        executed(1, true);
+                        root_reads(&format!("{}:1", frame().unwrap()));
+                    }
+                    deferred.finish().unwrap()
+                };
+                (take_namespace_rows(1).unwrap(), shared)
+            })
+            .join()
+            .unwrap();
+            // Check before finish, which indexes the rows by canonical ID.
+            assert_eq!(shared.units.len(), 1);
+            assert_eq!(shared.units[0].id, 0);
+            assert!(shared.executions.is_empty() && shared.reads.is_empty());
+            let drain = || {
+                let _drain = enter(Stage::Drain, 0, None);
+                replay(*shared, 0);
+            };
+            if drain_first {
+                drain();
+                if publish {
+                    pass.publish(7, &["b/f".into()]);
+                }
+            } else {
+                pass.publish(7, &["b/f".into()]);
+                drain();
+            }
+            let trace = recording.finish().unwrap();
+            let counts = trace
+                .units
+                .iter()
+                .map(|u| (u.id, u.expansions, u.nodes))
+                .collect::<Vec<_>>();
+            if publish {
+                assert_eq!(counts, [(7, 2, 4), (0, 3, 6)]);
+                assert_eq!(trace.units[0].demander, Demander::Unit(0));
+                let edges = [(7, Demander::Unit(0)), (1, Demander::Unit(7))];
+                assert!(trace.reads.iter().map(|r| (r.unit, r.demander)).eq(edges));
+                assert!(
+                    trace
+                        .executions
+                        .iter()
+                        .map(|e| (e.unit, e.demander))
+                        .eq(edges)
+                );
+            } else {
+                assert_eq!(counts, [(0, 5, 10)]);
+                assert!(trace.reads.is_empty() && trace.executions.is_empty());
+            }
+        }
     }
 
     #[test]

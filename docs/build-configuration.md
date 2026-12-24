@@ -473,7 +473,16 @@ only in the file, the commands and messages.
 | `:checked-arrays` | `:warn` or `:error`; implies `:cljs-warnings`, as the flags do | unset |
 | `:cljs-warnings` | boolean: undeclared Vars and conflicting arities are warnings, not errors | `false` in release, implied in dev |
 | `:closure-defines` | as the build key | `{}` |
-| `:macro-memory-limit` | positive integer in bytes for macro heaps and backing stores. Allow at least 16 MiB for V8 startup. Custom compiler data readers run in an isolate of their own, which may use up to this limit again. | 67108864 |
+| `:macro-memory-limit` | Positive integer in bytes. BBP counts VM data. V8 counts heaps and buffer storage and needs at least 16 MiB to start. Each compiler data reader session has a separate allowance up to this limit. | 67108864 |
+
+`--print-config` omits the built-in 64 MiB evaluator limit unless overridden.
+With the setting omitted, a CLI namespace build using multiple slots and
+separate persistent BBP sessions gets one extra 64 MiB worker share per
+additional slot, up to seven worker engines (512 MiB total at `--jobs 8`),
+under [balanced scheduling](compiler-concurrency.md#parallel-compilation).
+Cache misses qualify. Warning mode, cache blockers and compiler data
+readers disable the extra shares. An explicit value, including `67108864`,
+sets the total.
 
 `:macro-memory-limit` is the only macro limit a build can set. A build has no deadline and no cap on macro expansions or the forms they generate; the fixed nesting depth limits remain. The keys `:macro-expansions`, `:macro-nodes`, `:macro-timeout-ms` and `:macro-poll-budget` were removed, and a file that sets one is an error that says to remove the key. The same memory rules apply with `:compile-threads` and `--jobs`.
 [Parallel compilation](compiler-concurrency.md#parallel-compilation)
@@ -721,11 +730,10 @@ its place.
 - **Builds do not partition the cache.** Two builds with equal front-end
   inputs share artifacts; dev and release of one build differ in warning
   mode, so each namespace has two front-end keys, and three once the
-  build is also watched (light-cljs-409 found that the watch's startup
-  build runs its macros in the session's engine, which the compiler
-  component covers, so `watch` and `compile` of one build do not share).
-  The store keeps three
-  artifacts per namespace (compiler-cache, "Loading, diagnostics, and
+  build is also watched. The [cache key](compiler-cache.md#development-sessions-and-engine-boundaries)
+  marks `watch` startup as interactive, even when `watch` and `compile`
+  use the same engine.
+  The store keeps three artifacts per namespace (compiler-cache, "Loading, diagnostics, and
   storage"), which a several-build watch makes easier to exceed. Phase 3
   measured that the builds of the test project do evict each other, and
   added `:cache-retention N` ("As built (light-cljs-409)").
@@ -785,12 +793,10 @@ dev server and one nREPL listener, as shadow-cljs does. `compile` and
 named, stopping at the first failure with a nonzero status.
 
 - **A thread per build.** Each build owns its `DevSession`, macro engine
-  and retained program on a thread of its own: a V8 isolate is bound to
-  the thread that made it, and one build's step must not wait for
-  another's. Startup builds run one after another in the order named, so
-  peak memory is one analysis beside the finished programs; then every
-  build steps independently. Memory is the sum of the builds' programs
-  (about 1 GB each on Penpot), and `:macro-memory-limit` is per build.
+  and retained program on a thread of its own. Startup builds run one
+  after another in the order named. Each build then steps independently.
+  Memory includes all retained programs (about 1 GB each on Penpot)
+  and the macro sessions. Each build has its own `:macro-memory-limit`.
 - **One poller.** One thread scans `:source-paths` (shared, so scanned
   once) and `light-cljs.edn` every `:loop-wait`, and sends each build the
   changed files; each build's dependency manifest decides whether a file
@@ -904,8 +910,8 @@ merged settings with the new ones:
 ## Test builds
 
 A build whose `:target` is `:node-test` or `:browser-test` runs `cljs.test`
-suites outside the embedded V8 heap of `light-cljs test`, which has no
-timers, DOM or Node APIs (light-cljs-1164). The names are shadow-cljs's
+suites in Node or a browser. The bundled engine used by `light-cljs test`
+has no timers, DOM or Node APIs (light-cljs-1164). The names are shadow-cljs's
 targets and keys; the deviations table lists where they differ.
 
 ```clojure

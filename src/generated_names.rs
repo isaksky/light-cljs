@@ -252,6 +252,60 @@ impl Drop for ScopeGuard {
     }
 }
 
+/// A Goose job's window on the `gensym` count of the scope its macro
+/// expands in (light-cljs-798): the job numbers from [`Self::start`] in its
+/// own thread program, and [`Self::close`] moves the count past what it
+/// took, so its names are the ones a V8 runtime put in the scope would
+/// return there, taking each number here ([`serve_gensym`]).
+#[cfg(light_bbp)]
+pub(crate) struct GensymWindow {
+    counter: Arc<AtomicU64>,
+    start: u64,
+}
+
+#[cfg(light_bbp)]
+impl GensymWindow {
+    /// The window on the scope with `serial` that a compile-time runtime of
+    /// this thread was put in ([`sync_gensym_scope`]), or `None` if this
+    /// thread no longer knows it.
+    pub(crate) fn open(serial: u64) -> Option<Self> {
+        let counter = installed_scope(serial)?.gensym.clone();
+        let start = counter.load(Ordering::Relaxed);
+        Some(Self { counter, start })
+    }
+
+    /// The next number of the scope's count when the job starts.
+    pub(crate) fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// Move the scope's count to `next`, the number after the last one the
+    /// job took. Nothing else numbers in the scope while its macro runs,
+    /// since the analyzing thread waits for the job and a helper the job
+    /// demands is analyzed in a scope of its own. Jobs return every name
+    /// to the compiler log before their result is published.
+    pub(crate) fn close(self, next: u64) -> Result<(), String> {
+        if next == self.start {
+            return Ok(());
+        }
+        if next < self.start {
+            return Err(format!(
+                "Goose gensym count went back from {} to {next}",
+                self.start
+            ));
+        }
+        self.counter
+            .compare_exchange(self.start, next, Ordering::Relaxed, Ordering::Relaxed)
+            .map(drop)
+            .map_err(|now| {
+                format!(
+                    "Goose gensym scope was numbered elsewhere during the job ({} to {now})",
+                    self.start
+                )
+            })
+    }
+}
+
 /// How many ended scopes a thread remembers to retire in a runtime.
 const RETIRED_BOUND: usize = 1 << 16;
 
@@ -373,6 +427,30 @@ pub(crate) fn serve_gensym(request: &str) -> String {
         }
         _ => String::new(),
     }
+}
+
+/// Length-prefixed UTF-16 from BBP. Record on the requesting compiler
+/// thread so nested expansion and the namespace capture log agree.
+#[cfg(light_bbp)]
+pub(crate) fn record_bbp(mut bytes: &[u8]) -> Result<(), &'static str> {
+    const BAD: &str = "malformed BBP generated-name log";
+    while !bytes.is_empty() {
+        let (size, rest) = bytes.split_at_checked(4).ok_or(BAD)?;
+        let units = u32::from_le_bytes(size.try_into().unwrap()) as usize;
+        let (name, remaining) = rest
+            .split_at_checked(units.checked_mul(2).ok_or(BAD)?)
+            .ok_or(BAD)?;
+        log(|| {
+            name.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect()
+        });
+        bytes = remaining;
+    }
+    Ok(())
 }
 
 /// Add a name to this thread's log, if the compilation logs them.
@@ -788,16 +866,16 @@ impl Taken {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     use crate::evaluator::Evaluator;
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn evaluate(engine: &Evaluator, source: &str) -> String {
         let value = engine.evaluate_unit(source).unwrap();
         engine.print(value).unwrap()
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn gensym(engine: &Evaluator) -> String {
         sync_gensym_scope(engine).unwrap();
         evaluate(engine, "rt => rt.core.gensym(\"g\")")
@@ -808,7 +886,7 @@ mod tests {
     /// the counts of scopes that ended; entering the same scope again counts
     /// from one again.
     #[test]
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn completed_gensym_scopes_are_released() {
         let engine = Evaluator::new(Default::default()).unwrap();
         for _ in 0..3 {
@@ -835,7 +913,7 @@ mod tests {
     /// forgets the counts of scopes that ended, which the compile-time
     /// runtime forgets as well.
     #[test]
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn reader_gensyms_number_apart_in_each_scope() {
         let session = Evaluator::new(Default::default()).unwrap();
         let reader = Evaluator::new(Default::default()).unwrap();
@@ -877,7 +955,7 @@ mod tests {
     /// and while the compilation logs, both log here, in the order the
     /// names were returned, once (light-cljs-432).
     #[test]
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     fn native_and_runtime_gensyms_share_count_and_log() {
         let engine = Evaluator::new(Default::default()).unwrap();
         start_log();

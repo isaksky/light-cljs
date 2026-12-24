@@ -153,6 +153,29 @@ pub(super) struct ParallelTopLevel {
 }
 
 impl ParallelTopLevel {
+    #[cfg(light_bbp)]
+    pub(super) fn admit_engine_workers(&mut self, admitted: usize) {
+        // Already dispatched overlays keep their original placement.
+        self.pool_policy.engine_workers = admitted;
+        // Count queued passes too. Even if every speculative JS pass
+        // loops, a worker must be able to start the oldest definition.
+        self.max_in_flight_engine = admitted.saturating_sub(1);
+    }
+
+    // Check again between claims. Never keep the completion lock across
+    // catalog access or engine entry. The late prefix only helps at drains.
+    #[cfg(light_bbp)]
+    pub(super) fn can_assist_wait(&self, index: usize) -> bool {
+        self.pool_policy.engine_workers > 1
+            && matches!(self.states.get(index), Some(SlotState::Running { .. }))
+            && !self
+                .completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(idx, _)| *idx == index)
+    }
+
     pub(super) fn new(pool_policy: PoolPolicy, slots: crate::scheduler::Slots) -> Self {
         let workers = pool_policy.workers.max(1);
         let max_in_flight = workers * 3;
@@ -307,7 +330,7 @@ impl ParallelTopLevel {
             }
             match outcome {
                 TopLevelOutcome::NeedsEngine => {
-                    if idx > current_index && self.pool_policy.engine_workers > 0 {
+                    if idx > current_index && self.max_in_flight_engine > 0 {
                         self.force_engine[idx] = true;
                         self.states[idx] = SlotState::Pending;
                     } else {
@@ -355,8 +378,7 @@ impl ParallelTopLevel {
             return;
         };
         let buffered_full = self.ready.len() >= MAX_BUFFERED;
-        let has_engine_room = self.pool_policy.engine_workers > 0
-            && self.in_flight_engine < self.max_in_flight_engine;
+        let has_engine_room = self.in_flight_engine < self.max_in_flight_engine;
         let end = if buffered_full && !has_engine_room {
             ordered.len().min(current_index + 1 + NEAR_LOOKAHEAD)
         } else {
@@ -402,9 +424,7 @@ impl ParallelTopLevel {
                 TopLevelClass::Plain => false,
             };
             if needs_engine {
-                if self.pool_policy.engine_workers == 0
-                    || self.in_flight_engine >= self.max_in_flight_engine
-                {
+                if self.in_flight_engine >= self.max_in_flight_engine {
                     continue;
                 }
             } else if buffered_full && j >= current_index + 1 + NEAR_LOOKAHEAD {
@@ -526,27 +546,34 @@ impl ParallelTopLevel {
                     // `defers_source_units() == true` just like the coordinator.
                     worker_host.tables.bootstrap_seed = false;
 
-                    let outcome_res =
-                        prepare_source(&mut worker_host, &file_clone).and_then(|resolution| {
-                            let input = NamespaceInput {
-                                name: &file_clone.name,
-                                source: &file_clone.source,
-                                syntax: &file_clone.syntax,
-                                aliases: &file_clone.aliases,
-                                requires: &file_clone.requires,
-                            };
-                            let captured_resolution = resolution.clone();
-                            job.analyze_overlay(
-                                &input,
-                                file_clone.compile_half_input(),
-                                resolution,
-                                is_entry,
-                                &mut worker_host,
-                                options,
-                                recording_cfg,
-                            )
-                            .map(|publication| (publication, captured_resolution))
-                        });
+                    let prepared = {
+                        let _trace = crate::compile_trace::enter(
+                            crate::compile_trace::Stage::PrepareSource,
+                            j,
+                            None,
+                        );
+                        prepare_source(&mut worker_host, &file_clone)
+                    };
+                    let outcome_res = prepared.and_then(|resolution| {
+                        let input = NamespaceInput {
+                            name: &file_clone.name,
+                            source: &file_clone.source,
+                            syntax: &file_clone.syntax,
+                            aliases: &file_clone.aliases,
+                            requires: &file_clone.requires,
+                        };
+                        let captured_resolution = resolution.clone();
+                        job.analyze_overlay(
+                            &input,
+                            file_clone.compile_half_input(),
+                            resolution,
+                            is_entry,
+                            &mut worker_host,
+                            options,
+                            recording_cfg,
+                        )
+                        .map(|publication| (publication, captured_resolution))
+                    });
 
                     let entered_engine = worker_host.engine.entered_engine.get();
                     let reflected_namespaces =
@@ -554,7 +581,7 @@ impl ParallelTopLevel {
                     let data_readers_after = worker_host.data_reader_count();
                     let clear_ok = ns_session.clear_engine_overlay().is_ok();
                     drop(_view_guard);
-                    let overlay = ns_session.take_namespace_overlay();
+                    let overlay = ns_session.take_namespace_overlay(j);
                     let retire = overlay.touched_local_in_engine || !clear_ok;
 
                     let outcome = if overlay.reflected_in_engine {
@@ -756,6 +783,62 @@ impl ParallelTopLevel {
             }
         }
     }
+}
+
+#[cfg(all(test, light_bbp))]
+#[test]
+fn watched_lookahead_keeps_spare_engines_available_for_javascript() {
+    let slots = crate::scheduler::Slots::new(4).unwrap();
+    for engine_workers in 1..=3 {
+        let policy = PoolPolicy {
+            engines: crate::compilation_session::PoolEngines::Persistent,
+            workers: slots.workers(),
+            engine_workers,
+        };
+        let mut parallel = ParallelTopLevel::new(policy, slots);
+        parallel.admit_engine_workers(engine_workers);
+        assert_eq!(parallel.max_in_flight_engine, engine_workers - 1);
+        assert_eq!(parallel.pool_policy.engine_workers, engine_workers);
+    }
+}
+
+#[cfg(all(test, light_bbp))]
+#[test]
+fn watched_lookahead_retries_plain_passes_after_admitting_the_pair() {
+    let slots = crate::scheduler::Slots::new(5).unwrap();
+    let policy = PoolPolicy {
+        engines: crate::compilation_session::PoolEngines::Persistent,
+        workers: slots.workers(),
+        engine_workers: 1,
+    };
+    let mut parallel = ParallelTopLevel::new(policy, slots);
+    parallel.admit_engine_workers(1);
+    parallel.states = vec![
+        SlotState::Running {
+            needs_engine: false
+        };
+        2
+    ];
+    parallel.force_engine = vec![false; 2];
+    parallel.in_flight = 2;
+    assert_eq!(parallel.max_in_flight_engine, 0);
+    assert!(!parallel.can_assist_wait(0));
+
+    // The same running pass can now be waited on with assistance.
+    // Completion stops claims even before the coordinator reaps it.
+    parallel.admit_engine_workers(3);
+    assert_eq!(parallel.max_in_flight_engine, 2);
+    assert!(parallel.can_assist_wait(1));
+    parallel
+        .completed
+        .lock()
+        .unwrap()
+        .push((1, TopLevelOutcome::NeedsEngine));
+    assert!(!parallel.can_assist_wait(1));
+    assert!(parallel.can_assist_wait(0));
+    parallel.reap_completed(0);
+    assert_eq!(parallel.states[1], SlotState::Pending);
+    assert!(parallel.force_engine[1]);
 }
 
 /// Fast static classifier predicting whether `file`'s top-level pass will

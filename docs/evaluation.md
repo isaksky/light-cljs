@@ -2,7 +2,7 @@
 
 `EvalSession` is the supported interactive embedding API. Rust reads and resolves
 each form, expands macros in a separate compilation heap, emits canonical JavaScript,
-and executes only that form in the application's heap: a V8 isolate. Definitions,
+and executes only that form in the application's JavaScript heap. Definitions,
 closures, atoms and protocol tables persist in this explicit session. Later forms
 see earlier effects even when a later read, analysis or runtime operation fails.
 Ordinary exceptions restore language `binding`/`with-redefs` scopes; they do not
@@ -51,10 +51,10 @@ redefines as the session does.
 
 The session is two parts: a `DevSession` (`light_cljs::dev_session`), the
 incremental compiler with its macro host and the namespaces the session has
-loaded, and the V8 isolate, which executes the emitted JavaScript
+loaded, and the runtime, which executes the emitted JavaScript
 (light-cljs-283; the design is "Actions" in
 [dev-workflow.md](dev-workflow.md#actions)). A `DevSession` can compile forms
-with its V8 macro heap and hand the resulting actions to a runtime in another
+with its macro heap and hand the resulting actions to a runtime in another
 process:
 
 ```rust
@@ -300,15 +300,17 @@ no-op stub; `newline` invokes it when newline flushing is enabled.
 
 ## Engines
 
-Evaluation and the session's compiler macros run in separate V8 isolates.
-`EvalOptions::backend` selects `EvalEngine::V8`. The command line's `--engine`
-flag accepts only `v8`. Interactive sessions require a V8 build.
+Evaluation and macro expansion run in separate JavaScript heaps. The default
+native build uses big-boy-pants-js (`EvalEngine::Bbp`, `--engine bbp`).
+`EvalEngine::default()` selects the compiled engine for `EvalOptions::backend`.
+A [V8 build](../README.md#build) uses `EvalEngine::V8` and `--engine v8`.
+Interactive sessions require a native engine.
 
 Definitions persist, host functions can reenter the compiler, and language
 exceptions leave the session usable. Cancellation, deadline and
-memory failures are terminal. Promise jobs run after each top-level form. The V8 heap requires at least 16 MiB.
+memory failures are terminal. Promise jobs run after each top-level form.
 
-The isolate compiles on-stack-replacement code on its own thread
+In V8 builds, the heap requires at least 16 MiB. The isolate compiles on-stack-replacement code on its own thread
 (`--no-concurrent-osr`) so the engine can interrupt loops that call builtins.
 The session empties V8's compilation caches at the start of an operation
 once its heap holds half the limit.
@@ -325,8 +327,7 @@ arbitrary-precision integers. See the runnable
 `light-cljs [OPTIONS] FILE|-`, `light-cljs [OPTIONS] -e EXPR`,
 `light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION]`, and `light-cljs repl [OPTIONS]`
 compile each form with Rust and execute emitted JavaScript in
-embedded V8. No
-Node/JVM is needed. `.clj` files receive a migration error; use `.lcljs`,
+the bundled engine. No Node/JVM is needed. `.clj` files receive a migration error; use `.lcljs`,
 `.cljs` or `.cljc`, ordinary `:require` for helpers/macros, and `:lcljs`/`:cljs`
 conditionals. Stdin and `-e` use the portable CLJS dialect with conditionals.
 
@@ -402,7 +403,7 @@ A promise still rejected with no handler attached once the jobs after a form
 have run out is an unhandled rejection (light-cljs-297), reported once with
 its printed reason: `unhandled promise rejection: #error {:message "boom",
 :data {}}` (`<unprintable reason>` when printing it throws; printing keeps
-`*e`). The session tracks rejections in the V8 heap and forgets one when
+`*e`). The session tracks rejections in the JavaScript heap and forgets one when
 a handler is attached first, so a rejection that a
 `.catch`, an `await` or a job of the same drain handles is not reported, while
 a handler that a later form attaches comes too late. Under `repl` each is a

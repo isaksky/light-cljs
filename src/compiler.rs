@@ -2483,6 +2483,8 @@ struct Loader<'a> {
     /// Where namespace sources come from: explicit roots on disk for the CLI
     /// (`FileSourceProvider`), or anything else the caller supplies.
     sources: &'a dyn SourceProvider,
+    #[cfg(light_bbp)]
+    from_roots: bool,
     entry: String,
     states: HashMap<String, LoadState>,
     stack: Vec<String>,
@@ -3300,7 +3302,7 @@ pub fn analyze_namespace_entry_recorded_with_provider(
     if let Some(stats) = recorders.stats.as_deref_mut() {
         *stats = CompileStats::default();
     }
-    analyze_entry(entry, sources, macros, options, warnings, recorders)
+    analyze_entry::<false>(entry, sources, macros, options, warnings, recorders)
 }
 
 fn analyze_from_roots(
@@ -3339,7 +3341,7 @@ fn analyze_from_roots(
             roots.push(canonical);
         }
     }
-    analyze_entry(
+    analyze_entry::<true>(
         entry,
         &FileSourceProvider::new(roots),
         macros,
@@ -3362,7 +3364,7 @@ pub fn analyze_namespace_entry_with_provider(
     options: AnalysisOptions,
     warnings: &mut Vec<AnalysisWarning>,
 ) -> Result<crate::Program, NamespaceCompileError> {
-    analyze_entry(
+    analyze_entry::<false>(
         entry,
         sources,
         macros,
@@ -3672,10 +3674,14 @@ fn merge_namespace(
     Ok(Some(point))
 }
 
+#[cfg(light_bbp)]
+#[path = "bbp_forms.rs"]
+mod bbp_forms;
+
 #[path = "parallel_top_level.rs"]
 mod parallel_top_level;
 
-fn analyze_entry(
+fn analyze_entry<const FROM_ROOTS: bool>(
     entry: &str,
     sources: &dyn SourceProvider,
     macros: &mut MacroHost,
@@ -3690,6 +3696,8 @@ fn analyze_entry(
     }
     let mut loader = Loader {
         sources,
+        #[cfg(light_bbp)]
+        from_roots: FROM_ROOTS,
         entry: entry.to_owned(),
         states: HashMap::new(),
         stack: Vec::new(),
@@ -3842,6 +3850,8 @@ fn analyze_entry_with_loader(
     let fresh_isolates = perturbation.as_ref().is_some_and(|p| p.fresh_isolates);
     #[cfg(not(any(debug_assertions, feature = "scheduling-stress")))]
     let fresh_isolates = false;
+    let fresh_isolates =
+        fresh_isolates || std::env::var_os("LIGHT_CLJS_FRESH_UNIT_ISOLATES").is_some();
     #[cfg(any(debug_assertions, feature = "scheduling-stress"))]
     if let Some(perturbation) = perturbation
         && let Some(session) = macros.session_handle()
@@ -3905,15 +3915,95 @@ fn analyze_entry_with_loader(
     let memory_limit = macros.evaluator_options.memory_limit;
     let isolates =
         crate::compilation_session::pool_isolate_count(memory_limit, analysis.unit_slots);
-    let can_pool_engines = cfg!(light_v8)
+    #[cfg(light_bbp)]
+    let (isolates, watch_earlier) = if !macros.tables.interactive
+        && macros.engine.script_host.is_none()
+        && macros.data_reader_count() == 0
+        && install.is_none()
+        && macros.use_form_graphs(|| bbp_forms::eligible(&loader.ordered))
+        && let Some(session) = macros.session_handle()
+    {
+        session
+            .shared()
+            .set_goose_workers(analysis.unit_slots.get());
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.select_compiler(macros);
+        }
+        (analysis.unit_slots.get(), false)
+    } else {
+        // Decide before reserving shares, even if lookup delays pool startup.
+        // Service forwarded requests during pipe reads only for our filesystem
+        // provider. Embedder callbacks could reenter with the buffer borrowed.
+        let can_watch = loader.from_roots
+            && !macros.tables.interactive
+            && macros.engine.script_host.is_none()
+            && macros.data_reader_count() == 0
+            && install.is_none()
+            && blockers.is_empty()
+            && !options.warning_mode
+            && !fresh_isolates
+            && matches!(
+                std::env::var("LIGHT_CLJS_BBP_BALANCE").as_deref(),
+                Ok("1") | Err(std::env::VarError::NotPresent)
+            );
+        if can_watch
+            && macros.tables.default_bbp_worker
+            && memory_limit == crate::evaluator::DEFAULT_MEMORY_LIMIT
+            && analysis.unit_slots.workers() > 0
+            && (reserve.is_none() || cache_reservation.is_some())
+            && let Some(session) = macros.session_handle()
+        {
+            let isolates = session
+                .shared()
+                .plan_default_bbp_worker(&macros.evaluator_options, analysis.unit_slots);
+            (isolates, true)
+        } else {
+            // Explicit limits already fund the workers. A cache's own
+            // reservation and capture need the same watch as uncached work.
+            let balanced =
+                can_watch && isolates > 1 && (reserve.is_none() || cache_reservation.is_some());
+            (isolates, balanced)
+        }
+    };
+    let can_pool_engines = cfg!(any(light_v8, light_bbp))
         && isolates > 1
         && macros.engine.script_host.is_none()
         && !macros.tables.interactive;
-    #[cfg(light_v8)]
+    #[cfg(light_bbp)]
+    let mut late_fork = None;
+    #[cfg(light_native)]
     if can_pool_engines && let Some(session) = macros.session_handle() {
         // An engine can start before the first miss decides whether to start
         // the pool, so its memory budget must already include worker shares.
-        session.plan_v8_pool(isolates);
+        #[cfg(light_bbp)]
+        if !fresh_isolates
+            && !session.shared().form_graphs()
+            && std::env::var("LIGHT_CLJS_BBP_PROJECT_FORK").as_deref() == Ok("1")
+        {
+            // One early engine, two fresh engines and dedicated plain
+            // capacity. Smaller pools keep their ordinary project donor.
+            let limit = if watch_earlier
+                && isolates == 4
+                && analysis.unit_slots.get() > isolates
+                && !capturing
+                && reserve.is_none()
+            {
+                crate::compilation_session::CompilationSession::late_fork_limit(
+                    loader.ordered.len(),
+                )
+            } else {
+                None
+            };
+            session
+                .shared()
+                .plan_project_image(isolates, macros, limit.is_some());
+            if let Some(limit) = limit
+                && session.shared().late_project_image()
+            {
+                late_fork = Some((session.clone(), limit, std::time::Instant::now()));
+            }
+        }
+        session.plan_engine_pool(isolates);
     }
     let mut initial_environment = (analysis.unit_slots.get() > 1).then(|| macros.environment());
     let mut pool_started = false;
@@ -3945,9 +4035,7 @@ fn analyze_entry_with_loader(
                 {
                     use crate::compilation_session::PoolEngines;
                     let engines = if can_pool_engines {
-                        if fresh_isolates
-                            || std::env::var_os("LIGHT_CLJS_FRESH_UNIT_ISOLATES").is_some()
-                        {
+                        if fresh_isolates {
                             PoolEngines::Fresh
                         } else {
                             PoolEngines::Persistent
@@ -3955,7 +4043,7 @@ fn analyze_entry_with_loader(
                     } else {
                         PoolEngines::None
                     };
-                    if engines != PoolEngines::None {
+                    if !cfg!(light_bbp) && engines != PoolEngines::None {
                         // Every isolate installs the bootstrap units: they are compiled
                         // before the build's deadline starts (light-cljs-378).
                         crate::compiler_bootstrap::prepare(macros)
@@ -3963,6 +4051,26 @@ fn analyze_entry_with_loader(
                     }
                     if let Some(cache) = cache.as_deref_mut() {
                         cache.shutdown_lookup_pool();
+                    }
+                    #[cfg(light_bbp)]
+                    if watch_earlier && isolates > 2 {
+                        session.shared().order_engine_claims();
+                    }
+                    // Set the ticket policy once, before the first submission.
+                    // Late admission can widen a queue with jobs already in it.
+                    #[cfg(light_bbp)]
+                    if watch_earlier
+                        && (isolates == 2 || (isolates > 2 && !parallel_recording.observe))
+                        && engines == PoolEngines::Persistent
+                        && macros.tables.bbp_drain_assist
+                        && !capturing
+                        && reserve.is_none()
+                        && matches!(
+                            std::env::var("LIGHT_CLJS_BBP_ASSIST").as_deref(),
+                            Ok("1") | Err(std::env::VarError::NotPresent)
+                        )
+                    {
+                        session.shared().enable_drain_assist(parallel_recording);
                     }
                     let started = session.start_pool(
                         analysis.unit_slots,
@@ -3991,6 +4099,10 @@ fn analyze_entry_with_loader(
                 {
                     let mut parallel =
                         parallel_top_level::ParallelTopLevel::new(policy, analysis.unit_slots);
+                    #[cfg(light_bbp)]
+                    if watch_earlier {
+                        parallel.admit_engine_workers(policy.engine_workers);
+                    }
                     let at: usize = $at_index;
                     for prev in 0..at {
                         parallel.note_published(prev, &loader.ordered[prev].name, false);
@@ -4113,13 +4225,26 @@ fn analyze_entry_with_loader(
         loop {
             // Past the last source, the namespaces still waiting reach
             // their drain points, whose lazy references may load more.
-            if index >= loader.ordered.len() {
+            let draining = index >= loader.ordered.len();
+            // The failure can be in a later pending namespace. Keep using
+            // the ordinary merge, including its warnings and lazy loads.
+            #[cfg(light_bbp)]
+            let draining = draining || analysis.drain_window_failed;
+            if draining {
                 if !drain_front!() {
                     break;
                 }
                 continue;
             }
             if let Some(parallel) = parallel_top.as_mut() {
+                #[cfg(light_bbp)]
+                if let Some((session, limit, start)) = &late_fork
+                    && let Some(admitted) =
+                        session.admit_late_workers(index, *limit, start.elapsed())
+                {
+                    parallel.admit_engine_workers(admitted);
+                    late_fork = None;
+                }
                 parallel.extend_graph(&loader.ordered);
                 let cache_ref = cache.as_deref();
                 parallel.dispatch_ready(
@@ -4186,6 +4311,15 @@ fn analyze_entry_with_loader(
             if has_candidates
                 && let (Some(cache_mut), Some(record)) = (cache.as_deref_mut(), &loader.record)
             {
+                // The barrier skips macro-free units, so a queued observation
+                // can wait on a later producer after a skipped unit fails.
+                #[cfg(light_bbp)]
+                let earlier = (watch_earlier && pool_started).then(|| {
+                    crate::compilation_session::watch_earlier_units(
+                        macros,
+                        analysis.pending_unit_ids(),
+                    )
+                });
                 let mut barrier_failed = false;
                 for slot in &mut captures {
                     let Some(pending) = slot.as_mut() else {
@@ -4217,6 +4351,8 @@ fn analyze_entry_with_loader(
                     )?;
                     pending.publication = PendingPublication::Keyed(publication.map(Box::new));
                 }
+                #[cfg(light_bbp)]
+                drop(earlier);
                 if barrier_failed {
                     // Drain from the front to report the earliest
                     // failing namespace identically to `--jobs 1`.
@@ -4391,6 +4527,25 @@ fn analyze_entry_with_loader(
                         );
                     }
                 }
+                // A speculative pass can already be looping on a worker.
+                // Keep watching through publication, including kept units.
+                #[cfg(light_bbp)]
+                let _earlier = if watch_earlier {
+                    let ids = analysis.pending_unit_ids();
+                    // Help only before installing the pass watch. Each claim
+                    // needs its own shorter prefix, excluding the producer.
+                    if let Some(parallel) = parallel_top.as_ref()
+                        && let Some(session) = macros.session_handle()
+                        && session
+                            .assist_namespace_wait(macros, &ids, || parallel.can_assist_wait(index))
+                    {
+                        analysis.drain_window_failed = true;
+                        continue;
+                    }
+                    Some(crate::compilation_session::watch_earlier_units(macros, ids))
+                } else {
+                    None
+                };
                 let parallel_ready = if let Some(parallel) = parallel_top.as_mut() {
                     match parallel
                         .take_or_wait(index, file, &analysis, macros)
@@ -4659,6 +4814,12 @@ fn analyze_entry_with_loader(
     // (docs/compiler-concurrency.md, "As built (light-cljs-391)").
     let looped = match looped {
         Err(error) if !drain_failed => {
+            // An already analyzed helper can exhaust the coordinator on
+            // emission or registration in a *later* top-level pass.
+            #[cfg(light_bbp)]
+            if let Some(session) = macros.session_handle() {
+                session.note_failed_pass();
+            }
             let mut chosen = error;
             loop {
                 let mark = lazy_marks.pop_front().unwrap_or((usize::MAX, usize::MAX));
@@ -4723,12 +4884,12 @@ fn analyze_entry_with_loader(
     // counts stop at ([`CompilationSession::failed_unit_counts`]).
     let stopped = looped.is_err();
     let program = looped.and_then(|()| {
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         if !pool_started
             && can_pool_engines
             && let Some(session) = macros.session_handle()
         {
-            session.elide_v8_pool();
+            session.elide_engine_pool();
         }
         let _traced = crate::compile_trace::enter(crate::compile_trace::Stage::Finish, 0, None);
         analysis

@@ -791,7 +791,7 @@ fn elide_asserts_omits_assertions_at_every_level() {
         assert_eq!(entry(true).stdout, b"-2\n", "{level}");
     }
 
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let output = light_cljs(&["-e", pre]);
         assert!(!output.status.success());
@@ -856,7 +856,7 @@ fn elide_asserts_reaches_the_assert_source_macros_read() {
     .unwrap();
     let root_arg = root.to_str().unwrap();
     let text = format!("(defmacro m [] {flags}) (pr-str (m))");
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     let eval = format!("(defmacro m [] {flags}) (m)");
     let node = |js: &str| {
         let output = node::print(js).unwrap();
@@ -884,7 +884,7 @@ fn elide_asserts_reaches_the_assert_source_macros_read() {
             };
             assert_eq!(printed, expected, "{args:?}");
         }
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         {
             let args = [flag, &["-e", &eval]].concat();
             assert_eq!(compiled(&args), expected, "{args:?}");
@@ -2117,6 +2117,9 @@ fn stats_reports_peak_rss_parsed_trees_and_queued_unit_ir_at_any_job_count() {
         }
         if cfg!(any(target_os = "macos", target_os = "linux")) {
             expected.insert(0, "memory.peak-rss-bytes");
+            if cfg!(light_bbp) {
+                expected.extend(["memory.child-peak-rss-bytes", "memory.peak-children"]);
+            }
             // In bytes, not kilobytes: the compiler alone holds over 1 MB.
             assert!(value("memory.peak-rss-bytes") > 1e6, "{stderr}");
         }
@@ -2146,7 +2149,7 @@ fn stats_reports_peak_rss_parsed_trees_and_queued_unit_ir_at_any_job_count() {
         if jobs == "4" {
             assert!(value("deferred-units.pooled") > 0.0, "{stderr}");
             let isolates = value("pool.worker-isolates");
-            if limit == "67108864" || !cfg!(light_v8) {
+            if limit == "67108864" || !cfg!(light_native) {
                 assert_eq!(isolates, 0.0, "{stderr}");
             } else {
                 assert!(isolates > 0.0, "{stderr}");
@@ -2672,7 +2675,7 @@ fn playground_crate_checks_for_wasm32() {
 }
 
 /// The zero-build browser script runner (`scripter/crate`) also compiles the library
-/// for wasm32 without V8 (`bb scripter/build.bb lint`).
+/// for wasm32 without a native engine (`bb scripter/build.bb lint`).
 #[test]
 fn scripter_crate_checks_for_wasm32() {
     let skip = |why: &str| eprintln!("{why}; skipping bb scripter/build.bb lint");
@@ -2773,7 +2776,7 @@ fn codec_measurement_reports_sizes_without_changing_output() {
     assert!(value("cache.keys-ms") >= 0.0 && value("cache.revalidate-ms") >= 0.0);
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn jobs_reuses_fully_cached_artifacts_from_a_build_with_a_large_macro() {
     let sources = TempDir::new("cli-cached-large-macro");
@@ -2880,7 +2883,7 @@ fn jobs_counts_work_slots_without_changing_output() {
 }
 
 // Counts per-worker engine isolates.
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// With `--jobs N`, units are analyzed in persistent worker isolates, and
 /// the program is the one a fresh isolate per unit gives, the correctness
 /// reference (docs/compiler-concurrency.md, "As built (light-cljs-339)").
@@ -3522,7 +3525,7 @@ Ran 4 tests containing 4 assertions.
 ";
 
 #[test]
-fn test_command_runs_passing_suites_with_async_tests_in_embedded_v8() {
+fn test_command_runs_passing_suites_with_async_tests_in_embedded_engine() {
     let dir = TempDir::new("test-command-pass");
     passing_suite(&dir.join("src"));
     let (ok, stdout, stderr) = test_command(&dir, &["--source-paths", "src"]);
@@ -3871,7 +3874,7 @@ fn debug_subcommand_and_removed_legacy_modes() {
     let dir = TempDir::new("debug-no-bare-lex");
     let file = dir.join("script.cljs");
     std::fs::write(&file, "(+ 1 2)\n").unwrap();
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         let out = light_cljs(&[file.to_str().unwrap()]);
         assert!(
@@ -3991,7 +3994,7 @@ fn help_presents_one_design_and_removed_flags_point_to_replacements() {
         "Create a project in the current directory:",
         "Builds (light-cljs.edn):",
         "Builds defined by flags (reads no light-cljs.edn):",
-        "Running code (embedded V8 engine):",
+        "Running code (embedded JavaScript engine):",
         "Internal pipeline tools (tests, compiler debugging):",
     ];
     let mut prev = 0;
@@ -4006,7 +4009,7 @@ fn help_presents_one_design_and_removed_flags_point_to_replacements() {
     // No duplicate synopsis sections from sub-usages.
     for duplicate in [
         "Usage: light-cljs debug",
-        "Running code in the embedded V8 engine:",
+        "Running code in the embedded JavaScript engine:",
         "Watch:\n  light-cljs watch --entry",
     ] {
         assert!(

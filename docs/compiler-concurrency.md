@@ -5,21 +5,91 @@
 `--jobs N` sets the number of work slots, including the coordinator. The
 default is one. Workers can read and parse sources and analyze deferred
 definition bodies. The coordinator handles top-level namespace analysis,
-merges results in source order and emits the build. Workers with V8 isolates
-can expand macros. Workers without isolates analyze only bodies that need no
+merges results in source order and emits the build. Workers with a macro
+engine can expand macros. Other workers analyze only bodies that need no
 JavaScript macro expansion. The WebAssembly compiler runs on one thread.
 
-`--macro-memory-limit` covers the macro isolates' heaps and fixed-length buffer
-backing stores. The coordinator gets the first 64 MiB or the full limit if it
-is smaller. Each worker isolate needs another 64 MiB, so with the default
-limit of 64 MiB only the coordinator can run macros. Worker shares stay
-reserved during cache lookup. A fully cached build releases those unused shares.
+The default native engine, BBP, can share a compiler session across workers
+when the build qualifies for [immutable form graphs](../crates/big-boy-pants-js/README.md#compiler-integration).
+With multiple slots, that session can run macro jobs in parallel under the
+default `--macro-memory-limit` of 64 MiB.
 
-The coordinator and workers start separate V8 data-reader isolates on first
-use. Each starts with 16 MiB and can grow to the smaller of 64 MiB and
-`--macro-memory-limit` without drawing from the macro budget.
-Process peak memory also includes engine overhead and the compiler's own data.
-[Command-line usage](cli.md#parallel-compilation)
+For CLI namespace builds with at least two slots and separate persistent
+BBP application sessions, the default budget includes one extra 64 MiB
+worker share per additional slot, up to seven worker engines (512 MiB
+total at `--jobs 8`). Each session retains its 64 MiB cap. This
+requires filesystem roots, no cache blockers, no compiler data readers and
+warning mode off. Cache misses and artifact capture qualify. A full cache
+hit skips worker startup. An explicit limit sets the entire budget, so
+`67108864` leaves no worker engine on this path. Library hosts and V8
+retain the 64 MiB default.
+
+Under balanced scheduling with one worker engine, the coordinator runs
+top-level JavaScript. With more, speculative top-level JavaScript can use
+all but one worker engine, leaving capacity for deferred definitions.
+The coordinator serves worker resource requests while waiting for macro
+replies. Once preceding definitions have succeeded, a failed definition
+can interrupt a later macro, a namespace wait or a cache observation.
+The normal drain reports the error in source order. This also works at
+two slots without lookahead.
+`LIGHT_CLJS_BBP_BALANCE` enables this scheduling when unset or set to
+`1`. Any other value disables it and the automatic shares. Setting
+`LIGHT_CLJS_FRESH_UNIT_ISOLATES` also disables the shares.
+
+When an uncached CLI build has persistent BBP worker engines, the
+coordinator can use its own JavaScript session while it waits for an
+earlier definition or a running speculative top-level namespace. It can
+take a queued definition or declaration body from this namespace or a
+later namespace already in the queue. Only one engine can claim each job.
+Results, warnings and errors still reach the compiler in source order.
+When recording a manifest, the coordinator only assists with definitions
+in the current namespace on a single-worker pool. Assistance requires
+balanced scheduling and is disabled during artifact capture and scheduler
+stress runs. Set `LIGHT_CLJS_BBP_ASSIST=0` to compare the same worker
+budget without help.
+
+For separate BBP application sessions and V8 isolates, the coordinator
+reserves the first 64 MiB or the full limit if smaller. Each additional
+worker engine needs another 64 MiB, up to seven worker engines on BBP
+(three on V8). Worker shares stay reserved during cache lookup. A fully
+cached build releases unused worker shares.
+
+`LIGHT_CLJS_BBP_PROJECT_FORK=1` lets persistent full JavaScript workers
+[restore a project snapshot](../src/compilation_session/project_image.rs).
+This is off by default and leaves form graphs unchanged. One image per build
+can carry initialized, compiler-proven inert helper and macro closures.
+Each receiver restores a private heap. Reader registration, name resolution
+and effectful initialization still happen on demand. Producer claims stay
+in the shared catalog. Expansion results and JIT code stay out of the image.
+
+At 128 MiB the coordinator can seed one worker. At 192 MiB one worker can
+seed the other. Both schedules admit all workers immediately. Staged
+admission requires three worker engines (256 MiB or more), `--jobs` of at
+least five and a balanced uncached build. The first third of the initial
+namespace list must span two drain windows (currently 12 namespaces).
+Capture, external reservations and scheduler stress keep immediate admission.
+
+In a staged pool all workers can take plain jobs and one serves JavaScript.
+Before each namespace dispatch the coordinator checks for 96 distinct
+shared units demanded, publication of the first third (rounded down), or
+one second since planning. The first condition met admits both remaining
+engines. One can seed its sibling with demanded helpers and eligible macros.
+Two workers can now run speculative JavaScript. The coordinator can help at
+drains throughout and before namespace waits after admission. Recording a
+manifest or setting `LIGHT_CLJS_BBP_ASSIST=0` disables this assistance.
+
+The image uses the existing macro budget, including up to 8 MiB of worker
+setup credit at the minimum grant. Empty selection, insufficient credit or
+a stale image leaves the worker on the ordinary path.
+`pool.engine-workers` reports funded capacity throughout staging.
+`LIGHT_CLJS_BBP_PROJECT_FORK_STATS=1` traces admission, capture and restore.
+`branch_hits` and `macro_branch_hits` count actual helper and macro reuse
+in restored workers, separately from donor hits. A restore can have zero hits.
+
+The coordinator and workers start separate compiler data reader sessions
+on first use. Each has its own 64 MiB default allowance or the explicit `--macro-memory-limit`.
+See [native engines](evaluator.md#native-engines) for what the limit counts.
+See [command-line usage](cli.md#parallel-compilation) for `--jobs` options.
 
 ## Historical research and design
 

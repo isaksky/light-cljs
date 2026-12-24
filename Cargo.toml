@@ -2,19 +2,29 @@
 name = "light-cljs"
 version = "0.1.0"
 edition = "2024"
-description = "ClojureScript-to-JavaScript compiler and V8 runner written in Rust"
+description = "ClojureScript compiler with a built-in #![no_std] Rust JavaScript engine"
 authors = ["Isak Sky"]
 repository = "https://github.com/isaksky/light-cljs"
 readme = "README.md"
+# Archived benchmark logs include names that Cargo cannot package.
+exclude = ["/benchmarks/results/"]
 # MIT for original work; files adapted from ClojureScript and SCI stay EPL-1.0.
 # See LICENSE, epl-v10.html and THIRD_PARTY_NOTICES.md.
 license = "MIT AND EPL-1.0"
 
 [workspace]
+members = [
+    ".",
+    "crates/bbp-rt",
+    "crates/bbp-tables",
+    "crates/bbp-vm",
+    "crates/bbp-host",
+]
 exclude = ["playground/crate", "scripter/crate"]
 resolver = "3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bbp-host = { path = "crates/bbp-host", optional = true }
 crc32fast = "=1.5.2"
 mimalloc = "=0.1.52"
 miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
@@ -39,12 +49,16 @@ v8 = { version = "=152.2.0", optional = true }
 cc = "=1.7.0"
 
 [features]
-default = ["v8-macros"]
+default = ["bbp-macros"]
+# Native builds embed the pure-Rust #![no_std] BBP VM (crates/bbp-*).
+bbp-macros = ["rust-bbp"]
+# Pure-Rust #![no_std] BBP VM backend (v8-macros still takes precedence if enabled).
+rust-bbp = ["dep:bbp-host"]
 # Test-only scheduler perturbation in optimized builds of large projects.
 # Ordinary release builds omit it; no engine or production default changes.
 scheduling-stress = []
-# Use V8 for clean compilations, interactive sessions and the public Evaluator.
-# WebAssembly embeds no engine (light-cljs-357).
+# Select V8 explicitly for a comparison build. It takes precedence if
+# both features are enabled. WebAssembly embeds no engine.
 v8-macros = ["dep:v8"]
 # Benchmark-only allocation instrumentation, absent from normal timing runs.
 count-allocations = []

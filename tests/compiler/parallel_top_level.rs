@@ -37,6 +37,52 @@ fn assert_identical_across_all_slots(
 }
 
 #[test]
+fn trace_counts_sibling_passes_and_their_units_once() {
+    let sources = Sources::new();
+    sources
+        .write("app/a.cljs", "(ns app.a)\n(defn f [x] (when x 1))")
+        .write("app/b.cljs", "(ns app.b)\n(defn f [x] (when x 2))")
+        .write(
+            "app/main.cljs",
+            "(ns app.main (:require [app.a :as a] [app.b :as b]))\n(js/console.log (a/f true) (b/f true))",
+        );
+    for warnings in [false, true] {
+        let mut serial = None;
+        for slots in [1, 8] {
+            let built = crate::macro_free_units::build(&sources, "app.main", slots, warnings);
+            let output = built.output.unwrap();
+            if slots == 1 {
+                serial = Some(output);
+            } else {
+                assert_eq!(Some(output), serial, "warnings={warnings}");
+            }
+            let stats = &built.stats;
+            let trace = stats.trace.as_ref().unwrap();
+            let mut calls = 0;
+            assert_eq!(trace.units.len(), 2, "{slots} slots, warnings={warnings}");
+            for (index, name) in ["app.a", "app.b"].into_iter().enumerate() {
+                let ns = &trace.namespaces[index];
+                assert_eq!(ns.name, name);
+                assert_eq!(ns.top_level_expansions, 1, "{slots} slots, {name}");
+                let unit = trace
+                    .units
+                    .iter()
+                    .find(|u| u.source as usize == index)
+                    .unwrap();
+                assert_eq!(unit.id as usize, index);
+                assert_eq!(unit.name, format!("{name}/f"));
+                assert_eq!(unit.expansions, 2);
+                let total = ns.top_level_expansions + unit.expansions;
+                assert_eq!(stats.macro_calls_in(name), Some(total));
+                calls += total;
+            }
+            assert_eq!(trace.namespaces[2].top_level_expansions, 0);
+            assert_eq!(calls, stats.macro_calls);
+        }
+    }
+}
+
+#[test]
 fn wide_dag_visibility_and_byte_identity_across_slots() {
     let sources = Sources::new();
     sources

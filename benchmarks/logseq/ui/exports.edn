@@ -1,0 +1,7 @@
+{:evalString sci.impl.js/evalString
+ :evalWithOptions sci.core/eval-string
+ :init sci.core/init
+ :fork sci.core/fork
+ :evalInContext sci.core/eval-string*
+ :encode logseq-sci.values/encode
+ :decode logseq-sci.values/decode}

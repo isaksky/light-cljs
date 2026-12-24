@@ -262,9 +262,9 @@ fn compiled_batch_script(cases: &[Case], first_index: usize) -> String {
 fn literal_cases_in_both_engines(cases: &[Case], label: &str) -> String {
     let script = compiled_batch_script(cases, 0);
     let node_output = node(&script);
-    #[cfg(not(light_v8))]
+    #[cfg(not(light_native))]
     let _ = label;
-    #[cfg(light_v8)]
+    #[cfg(light_native)]
     {
         // These exact literal cases use the shared observer's empty text stream.
         // Reject byte writes here: this is not a Node Buffer/IO compatibility layer.
@@ -1822,7 +1822,7 @@ fn numeric_fixture_applications_match_expected_outcomes_in_embedded_engine_and_n
                 case.stdout
             )
         );
-        #[cfg(light_v8)]
+        #[cfg(light_native)]
         {
             use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
             let e = Evaluator::new(EvaluatorOptions::default()).unwrap();

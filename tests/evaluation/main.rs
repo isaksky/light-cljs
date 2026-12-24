@@ -4,7 +4,7 @@
 
 // Some imports, helpers and inputs are used only by the V8 checks.
 #![cfg_attr(
-    not(light_v8),
+    not(light_native),
     allow(unused_imports, unused_variables, unused_mut, unused_macros, dead_code)
 )]
 
@@ -32,17 +32,19 @@ mod node;
 #[allow(dead_code)]
 mod dev_execution;
 
+#[cfg(light_bbp)]
+mod bbp;
 mod clojure_fallback;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 mod dev_session;
 mod eval_cli;
 mod eval_examples;
 mod eval_nsstar;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 mod eval_sessions;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 mod evaluator;
 mod evaluator_conformance;
-#[cfg(light_v8)]
+#[cfg(light_native)]
 mod evaluator_migration;
 mod sci_reference;

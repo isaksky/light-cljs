@@ -305,7 +305,38 @@ impl PreparedApplication {
         crate::runtime_slice::EmittedRuntime,
         Option<crate::source_map::SourceMapping>,
     ) {
-        let (emitted, mut runtime, mut mapping) = crate::emitter::emit_application_with_slots(
+        let (emitted, key, mut runtime, mut mapping) = self.keyed_emission(module, mapped, slots);
+        let code = match emitted {
+            crate::emitter::EmittedCode::Single(code) => match &mut mapping {
+                Some(mapping) => key.apply_mapped(&code, mapping),
+                None => key.apply(&code),
+            },
+            crate::emitter::EmittedCode::Pieces { pieces, .. } => key.apply_pieces(pieces, slots),
+        };
+        if self.short_names {
+            crate::runtime_slice::shortened_bytes(
+                &mut runtime.bytes,
+                &mut runtime.unit_bytes,
+                &key,
+            );
+        }
+        (code, runtime, mapping)
+    }
+
+    /// Share the output layout, hash and stem ranking with the property
+    /// report, which can skip final substitution and runtime byte accounting.
+    fn keyed_emission(
+        &self,
+        module: bool,
+        mapped: bool,
+        slots: crate::scheduler::Slots,
+    ) -> (
+        crate::emitter::EmittedCode,
+        crate::runtime_key::RuntimeKey,
+        crate::runtime_slice::EmittedRuntime,
+        Option<crate::source_map::SourceMapping>,
+    ) {
+        let (mut emitted, runtime, mapping) = crate::emitter::emit_application_with_slots(
             &self.program,
             self.application(),
             module,
@@ -315,7 +346,7 @@ impl PreparedApplication {
         );
         // The output writer: the build's key for its placeholder
         // (docs/value-layout.md, section 1).
-        let (code, key) = match emitted {
+        let key = match &mut emitted {
             crate::emitter::EmittedCode::Single(code) => {
                 let key = crate::runtime_key::RuntimeKey::release(
                     [code.as_str()],
@@ -324,16 +355,11 @@ impl PreparedApplication {
                 );
                 // At `Advanced` without pseudo-names every keyed name is short
                 // (docs/value-layout.md, section 1, "Short names at `:advanced`").
-                let key = if self.short_names {
+                if self.short_names {
                     key.shortened([code.as_str()])
                 } else {
                     key
-                };
-                let code = match &mut mapping {
-                    Some(mapping) => key.apply_mapped(&code, mapping),
-                    None => key.apply(&code),
-                };
-                (code, key)
+                }
             }
             crate::emitter::EmittedCode::Pieces {
                 pieces,
@@ -343,12 +369,12 @@ impl PreparedApplication {
                 debug_assert!(mapping.is_none());
                 let key = crate::runtime_key::RuntimeKey::release_pieces(
                     pieces.iter().map(String::as_str),
-                    total_len,
+                    *total_len,
                     self.level,
                     self.runtime_key.as_deref(),
                 );
-                let key = if self.short_names {
-                    let counts = lkey_counts.unwrap_or_else(|| {
+                if self.short_names {
+                    let counts = lkey_counts.take().unwrap_or_else(|| {
                         let jobs: Vec<(u64, &str)> = pieces
                             .iter()
                             .map(|p| (p.len() as u64, p.as_str()))
@@ -364,19 +390,10 @@ impl PreparedApplication {
                     key.shortened_from_counts(counts)
                 } else {
                     key
-                };
-                let code = key.apply_pieces(pieces, slots);
-                (code, key)
+                }
             }
         };
-        if self.short_names {
-            crate::runtime_slice::shortened_bytes(
-                &mut runtime.bytes,
-                &mut runtime.unit_bytes,
-                &key,
-            );
-        }
-        (code, runtime, mapping)
+        (emitted, key, runtime, mapping)
     }
 
     #[cfg(test)]
@@ -393,15 +410,8 @@ impl PreparedApplication {
         if !self.short_names {
             return Vec::new();
         }
-        let (code, _, _) =
-            crate::emitter::emit_application(&self.program, self.application(), false, false);
-        crate::runtime_key::RuntimeKey::release(
-            [code.as_str()],
-            self.level,
-            self.runtime_key.as_deref(),
-        )
-        .shortened([code.as_str()])
-        .short_names()
+        let (_, key, _, _) = self.keyed_emission(false, false, crate::scheduler::Slots::ONE);
+        key.short_names()
     }
     /// What preparation decided for emission.
     fn application(&self) -> crate::emitter::Application<'_> {
@@ -990,6 +1000,8 @@ pub fn prepare_owned_application_with_slots(
             slots,
         );
         let inference = Inference::new_with_slots(&prepared.program, facts, &closed, slots);
+        // The following passes allocate their own per-expression tables.
+        drop(closed);
         prepared.stats.typed_parameters = inference.typed_parameters();
         // Rapid type analysis (Phase 2 step 4) drops the methods no instance
         // can run, the types nothing instantiates and the definitions only those
@@ -1013,6 +1025,7 @@ pub fn prepare_owned_application_with_slots(
         prepared.lean_multi = analysis.lean_multimethods();
         prepared.keeps_full_filter = analysis.keeps_full_filter();
         prepared.keeps_full_remove = analysis.keeps_full_remove();
+        drop(analysis);
         prepared.stats.removed_definitions += rewrite.removed_definitions;
         prepared.stats.uninstantiated_types = rewrite.uninstantiated_types;
         prepared.stats.dropped_methods = rewrite.dropped_methods;

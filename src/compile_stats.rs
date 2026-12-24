@@ -202,6 +202,44 @@ pub struct QueuedIrPeak {
 /// The process's peak resident set size so far in bytes, from
 /// `getrusage(RUSAGE_SELF)`, on macOS and Linux.
 pub fn peak_rss() -> Option<u64> {
+    usage_rss(0)
+}
+
+/// Peak RSS of the largest reaped child. Several BBP realms can run at
+/// once. Account for that separately when estimating total process RSS.
+#[cfg(light_bbp)]
+pub fn peak_child_rss() -> Option<u64> {
+    usage_rss(-1)
+}
+
+#[cfg(light_bbp)]
+static CHILDREN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(light_bbp)]
+static PEAK_CHILDREN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(light_bbp)]
+pub(crate) struct LiveChild;
+#[cfg(light_bbp)]
+impl LiveChild {
+    pub(crate) fn starting() -> Self {
+        let count = CHILDREN.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK_CHILDREN.fetch_max(count, Ordering::Relaxed);
+        Self
+    }
+}
+#[cfg(light_bbp)]
+impl Drop for LiveChild {
+    fn drop(&mut self) {
+        CHILDREN.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+/// Maximum concurrent BBP runners in the process, counted from just
+/// before spawning through the final wait, including failed starts.
+#[cfg(light_bbp)]
+pub fn peak_children() -> usize {
+    PEAK_CHILDREN.load(Ordering::Relaxed)
+}
+
+fn usage_rss(_who: i32) -> Option<u64> {
     #[cfg(all(
         any(target_os = "macos", target_os = "linux"),
         target_pointer_width = "64"
@@ -223,8 +261,8 @@ pub fn peak_rss() -> Option<u64> {
             maxrss: 0,
             rest: [0; 13],
         };
-        // SAFETY: `usage` is a writable `struct rusage`; RUSAGE_SELF is 0.
-        if unsafe { getrusage(0, &mut usage) } != 0 {
+        // SAFETY: `usage` is a writable `struct rusage`; RUSAGE_SELF is 0, RUSAGE_CHILDREN -1.
+        if unsafe { getrusage(_who, &mut usage) } != 0 {
             return None;
         }
         let maxrss = u64::try_from(usage.maxrss).ok()?;
@@ -256,11 +294,12 @@ pub struct LiveCounts {
     /// JavaScript engines
     /// made for macros, deferred units or a session and not yet dropped.
     pub engines: usize,
-    /// Persistent handles Rust holds into an engine's heap: V8 `Global`s (a
+    /// Persistent handles Rust holds into an engine's heap, including BBP
+    /// session handles and V8 `Global`s (a
     /// context, its services, cached namespace functions, the bridge's
     /// provenance template, a failed unit's exception).
     pub engine_handles: usize,
-    /// Rust data an engine's objects own through the form bridge: the
+    /// Rust data held through the form bridge, including BBP form graphs or the
     /// provenance of each object a macro call imported, freed when the
     /// engine collects the object or is torn down.
     pub bridge_payloads: usize,
@@ -297,11 +336,11 @@ impl LiveCounts {
 /// Counts its owner in one of the [`LiveCounts`] counters from when it is
 /// made until it is dropped. A build with neither engine (the wasm
 /// playground) makes none.
-#[cfg_attr(not(light_v8), allow(dead_code))]
+#[cfg_attr(not(light_native), allow(dead_code))]
 pub(crate) struct Live(&'static AtomicUsize);
 
 impl Live {
-    #[cfg_attr(not(light_v8), allow(dead_code))]
+    #[cfg_attr(not(light_native), allow(dead_code))]
     pub(crate) fn new(counter: &'static AtomicUsize) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
         Self(counter)

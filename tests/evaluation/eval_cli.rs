@@ -57,7 +57,7 @@ impl Directory {
     }
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn eval_text_stdin_empty_and_unicode_need_only_the_embedded_binary() {
     ok(run(&["-e", "(let [λ 40] (+ λ 2))"], ""), "42\n");
@@ -68,7 +68,7 @@ fn eval_text_stdin_empty_and_unicode_need_only_the_embedded_binary() {
     ok(run(&["-e", "\"\\uD800\""], ""), "\"\\ud800\"\n");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn script_output_and_final_result_are_distinct() {
     let output = run(
@@ -94,7 +94,7 @@ fn script_output_and_final_result_are_distinct() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn file_execution_handles_utf8_paths_file_binding_and_runtime_stdin() {
     let dir = Directory::new();
@@ -120,7 +120,7 @@ fn file_execution_handles_utf8_paths_file_binding_and_runtime_stdin() {
     ok(run(&["-"], "(read-line)"), "nil\n");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn isolated_copy_loads_only_explicit_cljs_and_cljc_roots() {
     let dir = Directory::new();
@@ -163,7 +163,7 @@ fn isolated_copy_loads_only_explicit_cljs_and_cljc_roots() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn script_failures_keep_output_and_never_print_a_success_result() {
     for (source, expected) in [
@@ -184,7 +184,7 @@ fn script_failures_keep_output_and_never_print_a_success_result() {
     assert_eq!(output.stdout, b"before\n");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn runtime_and_rendering_limits_fail_without_partial_results() {
     for (args, expected) in [
@@ -218,7 +218,7 @@ fn runtime_and_rendering_limits_fail_without_partial_results() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("render"));
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn repl_retains_history_definitions_namespace_and_current_reader_context() {
     ok(
@@ -234,7 +234,7 @@ fn repl_retains_history_definitions_namespace_and_current_reader_context() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn repl_multiline_uses_parser_rules_and_preserves_single_execution() {
     ok(
@@ -249,7 +249,7 @@ fn repl_multiline_uses_parser_rules_and_preserves_single_execution() {
     ok(run(&["repl"], "42"), "42\n");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn repl_continues_after_reader_analysis_execution_and_print_errors() {
     let output = run(
@@ -272,7 +272,7 @@ fn repl_continues_after_reader_analysis_execution_and_print_errors() {
     assert!(error.contains("render"));
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn repl_shares_the_language_input_cursor_and_recovers_runtime_reads() {
     ok(
@@ -292,7 +292,7 @@ fn repl_shares_the_language_input_cursor_and_recovers_runtime_reads() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn repl_eof_reports_incomplete_input_once_and_errors_do_not_shift_history() {
     let output = run(&["repl"], "41\n[1\n");
@@ -305,7 +305,7 @@ fn repl_eof_reports_incomplete_input_once_and_errors_do_not_shift_history() {
     ok(run(&["-e", "42"], ""), "42\n");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn script_arguments_follow_the_input_as_command_line_args() {
     let dir = Directory::new();
@@ -381,7 +381,7 @@ fn script_arguments_follow_the_input_as_command_line_args() {
     ok(run(&["--", script, "--", "y"], ""), "[\"y\"]\n");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn main_requires_the_namespace_and_applies_the_function_to_the_arguments() {
     let dir = Directory::new();
@@ -430,7 +430,7 @@ fn main_requires_the_namespace_and_applies_the_function_to_the_arguments() {
     assert!(!output.status.success());
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn console_writes_lines_to_the_standard_streams() {
     let script = "(js/console.log \"a\" [1 2] :k) (js/console.info 1) \
@@ -456,7 +456,7 @@ fn console_writes_lines_to_the_standard_streams() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("output"));
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn nothing_counts_macro_expansions_and_the_removed_limit_flags_say_so() {
     // More macro calls than the 1024 expansions a session once allowed, in
@@ -531,7 +531,7 @@ fn evaluation_options_are_validated_and_help_lists_both_families() {
     }
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn invalid_utf8_repl_input_is_a_fatal_host_read_error() {
     let mut child = command()
@@ -557,7 +557,7 @@ fn invalid_utf8_repl_input_is_a_fatal_host_read_error() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn repl_compacts_consumed_lines_and_preserves_original_locations() {
     ok(
@@ -575,7 +575,7 @@ fn repl_compacts_consumed_lines_and_preserves_original_locations() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("<stdin>.cljc:21:1"));
     assert!(String::from_utf8_lossy(&output.stdout).ends_with(":after\n"));
 }
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn number_js_macros_and_clj_migration_are_explicit() {
     ok(run(&["-e", "(/ 1 2)"], ""), "0.5\n");
@@ -604,14 +604,14 @@ fn number_js_macros_and_clj_migration_are_explicit() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("rename/adapt"));
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn default_eval_and_repl_expand_macros() {
     let source = "(defmacro answer [] 42)\n(answer)\n";
     ok(run(&["-"], source), "42\n");
     ok(run(&["repl"], source), "nil\n42\n");
 }
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn imported_macro_helpers_run_script_initializers_once() {
     let dir = Directory::new();
@@ -630,7 +630,7 @@ fn imported_macro_helpers_run_script_initializers_once() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn definition_metadata_uses_text_file_and_incremental_repl_locations() {
     let probe = "(def ^{:file \"fake\" :line 0 :column 0} x 1) [(:file (meta #'x)) (:line (meta #'x)) (:column (meta #'x))]";
@@ -673,7 +673,7 @@ fn definition_metadata_uses_text_file_and_incremental_repl_locations() {
     assert!(text.contains("[\"<stdin>.cljc\" 5 1]"), "{text}");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn original_raw_nsstar_source_executes_with_explicit_roots() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -699,7 +699,7 @@ fn original_raw_nsstar_source_executes_with_explicit_roots() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// `time` prints its line through the session's `*print-fn*`, stdout, before
 /// the result under `-e` and `repl` (light-cljs-260). A program clock
 /// for `system-time` makes the line exact; the engine's own clock gives its
@@ -737,7 +737,7 @@ fn time_prints_elapsed_milliseconds_under_eval_and_repl() {
     }
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// `^:async` functions under `-e` and `repl` (light-cljs-261). A call's
 /// value is a Promise. The session runs promise jobs after each top-level
 /// form (light-cljs-295), so its reactions and the rest of the body after an
@@ -812,7 +812,7 @@ fn async_functions_return_promises_under_eval_and_repl() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// A promise left rejected with no handler attached once a form's jobs ran
 /// out is a warning on stderr after the form's result under `repl`, which
 /// goes on, as in Node's REPL, and the script's error under `-e`, as in
@@ -863,7 +863,7 @@ fn unhandled_rejections_warn_in_the_repl_and_fail_a_script() {
     ok(run(&["-e", handled], ""), ":handled\n");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// `--warnings` turns warning mode on for `-e` and `repl`: a use of a
 /// Var defined later compiles and runs as upstream's would, and its warning
 /// goes to stderr as `compile --warnings` prints it, located, before the
@@ -908,7 +908,7 @@ fn warnings_flag_turns_warning_mode_on_and_prints_warnings() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn warning_mode_session_runs_named_type_methods_with_forward_vars() {
     let input = "(deftype T [x] ICounted (-count [_] (later x)))\n\
@@ -933,7 +933,7 @@ fn warning_mode_session_runs_named_type_methods_with_forward_vars() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 /// The files of examples/dev load through `require` in `repl`, with every
 /// clause of their `ns` forms, and reload: a `require :reload` of
 /// `app.view` and a `[app.state :reload true]` keep the `defonce` state.
@@ -958,11 +958,12 @@ fn examples_dev_loads_and_reloads_through_require_in_the_repl() {
     );
 }
 
-#[cfg(light_v8)]
-/// V8 sessions retain definitions, recover from language errors, read input,
+#[cfg(light_native)]
+/// Native sessions retain definitions, recover from language errors, read input,
 /// drain promise jobs after each form and stop after a terminal deadline.
 #[test]
-fn v8_keeps_the_repl_and_eval_contract() {
+fn native_engine_keeps_the_repl_and_eval_contract() {
+    let engine = light_cljs::evaluator::EvalEngine::default().name();
     let transcript = "(def x 41)\n(inc x)\n(+ *1 1)\n\
                       (throw (ex-info \"boom\" {:k 1}))\n(:k (ex-data *e))\n\
                       (read-line)typed\n\
@@ -976,7 +977,7 @@ fn v8_keeps_the_repl_and_eval_contract() {
                   #object[Promise [object Promise]]\n5\n#object[Promise [object Promise]]\n\
                   :after\n#object[Function]\nnil\n2\n#js {:k [1 {:a #{2}}]}\n";
     let output = run(
-        &["repl", "--engine", "v8", "--memory-limit", "33554432"],
+        &["repl", "--engine", engine, "--memory-limit", "33554432"],
         transcript,
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -1002,7 +1003,7 @@ fn v8_keeps_the_repl_and_eval_contract() {
     );
     ok(
         run(
-            &["--engine", "v8", "-e", "(def a 1) (println :out) (+ a 1)"],
+            &["--engine", engine, "-e", "(def a 1) (println :out) (+ a 1)"],
             "",
         ),
         ":out\n2\n",
@@ -1010,11 +1011,14 @@ fn v8_keeps_the_repl_and_eval_contract() {
     let output = run(&["--engine", "spidermonkey", "-e", "1"], "");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown engine spidermonkey"));
-    let output = run(&["repl", "--connect", "127.0.0.1:1", "--engine", "v8"], "");
+    let output = run(
+        &["repl", "--connect", "127.0.0.1:1", "--engine", engine],
+        "",
+    );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cljs-repl --connect"));
     let output = run(
-        &["cljs-repl", "--connect", "127.0.0.1:1", "--engine", "v8"],
+        &["cljs-repl", "--connect", "127.0.0.1:1", "--engine", engine],
         "",
     );
     assert!(!output.status.success());
@@ -1023,7 +1027,7 @@ fn v8_keeps_the_repl_and_eval_contract() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn light_cljs_edn_source_paths_are_discovered_and_overridden_by_flag() {
     let dir = Directory::new();
@@ -1150,7 +1154,7 @@ fn removed_eval_repl_text_main_flags_and_prefix_flags_are_rejected() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn invalid_light_cljs_edn_fails_unless_source_paths_is_given() {
     let dir = Directory::new();
@@ -1189,7 +1193,7 @@ fn invalid_light_cljs_edn_fails_unless_source_paths_is_given() {
     ok(run_in(&["repl", "--source-paths", "."], "(+ 1 2)\n"), "3\n");
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn lcljs_script_file_source_precedence_and_help_text() {
     let dir = Directory::new();
@@ -1229,7 +1233,7 @@ fn lcljs_script_file_source_precedence_and_help_text() {
     );
 }
 
-#[cfg(light_v8)]
+#[cfg(light_native)]
 #[test]
 fn scripts_load_two_file_namespaces_and_reject_cross_half_duplicates() {
     let dir = Directory::new();

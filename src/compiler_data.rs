@@ -2,6 +2,7 @@
 //! these values; cloning a form retains only its datum arena and source text.
 use crate::parser::{CollectionKind, LineIndex};
 use std::{
+    collections::HashMap,
     fmt,
     ops::Range,
     sync::{
@@ -111,6 +112,12 @@ pub struct FormNode {
 /// ([`crate::generated_names`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SourceId(u64);
+#[cfg(light_bbp)]
+impl SourceId {
+    pub(crate) fn get(self) -> u64 {
+        self.0
+    }
+}
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
 struct SourceFile {
     id: SourceId,
@@ -482,25 +489,6 @@ impl Form {
             owner: self,
             id: self.id,
         }
-    }
-    /// Leaf provenance must not pin the surrounding syntax arena: interned
-    /// keywords and last-seen scalar values can outlive their input collection.
-    pub(crate) fn compact_leaf(&self) -> Self {
-        let node = self.node();
-        if !matches!(node.kind, FormKind::Scalar)
-            || node.metadata.is_some()
-            || node.compiler_payload.is_some()
-        {
-            return self.clone();
-        }
-        let mut leaf = Self::from_parts(
-            vec![node.clone()],
-            vec![self.data()],
-            vec![self.span()],
-            FormId(0),
-        );
-        Arc::get_mut(&mut leaf.forms).unwrap().expansions = self.expansions().to_vec();
-        leaf
     }
     pub(crate) fn from_parts(
         nodes: Vec<FormNode>,
@@ -938,7 +926,7 @@ impl Datum {
 // lookup finishes. Mix aligned addresses into both bucket bits and control tags
 // with the same scheme as the native bridge's identity tables.
 #[derive(Default)]
-struct ProvenanceIdentityHasher(u64);
+pub(crate) struct ProvenanceIdentityHasher(u64);
 
 impl std::hash::Hasher for ProvenanceIdentityHasher {
     fn finish(&self) -> u64 {
@@ -957,15 +945,114 @@ impl std::hash::Hasher for ProvenanceIdentityHasher {
     }
 }
 
-type DatumOccurrences = std::collections::HashMap<
-    usize,
-    FormId,
-    std::hash::BuildHasherDefault<ProvenanceIdentityHasher>,
->;
+/// A token or identity table entry. Detached(None) denotes a token without
+/// source provenance. Keeping the Option on the pointer lets the whole enum
+/// fit in the two words of a Form, including on environment imports.
+pub(crate) enum BridgeOccurrence {
+    Whole(Form),
+    Detached(Option<Arc<BridgeLeaf>>),
+}
+
+pub(crate) struct BridgeLeaf {
+    data: Datum,
+    span: SourceSpan,
+    origin: Origin,
+    // Keep the same sources and helpers alive as the original compact Form.
+    _expansions: Vec<ExpansionOrigin>,
+}
+
+impl BridgeOccurrence {
+    // The last occurrence wins, including metadata then compiler payload.
+    // Encoding visits metadata first, so a positional zip would change spans.
+    pub(crate) fn retain<S: std::hash::BuildHasher>(
+        forms: &mut HashMap<usize, Self, S>,
+        form: FormView<'_>,
+    ) {
+        forms.insert(form.data().identity(), Self::Whole(form.to_form()));
+        for child in form.children() {
+            Self::retain(forms, child);
+        }
+        if let Some(metadata) = form.node().metadata.and_then(|id| form.at(id)) {
+            Self::retain(forms, metadata);
+        }
+        if let Some(payload) = form.node().compiler_payload.and_then(|id| form.at(id)) {
+            Self::retain(forms, payload);
+        }
+    }
+
+    // Detach only the selected occurrence. A long-lived scalar must not
+    // pin its input arena or the sources of unrelated siblings.
+    pub(crate) fn for_token(selected: Option<&Self>) -> Self {
+        let form = match selected {
+            None => return Self::Detached(None),
+            Some(Self::Detached(leaf)) => return Self::Detached(leaf.clone()),
+            Some(Self::Whole(form)) => form,
+        };
+        let node = form.node();
+        if !matches!(node.kind, FormKind::Scalar)
+            || node.metadata.is_some()
+            || node.compiler_payload.is_some()
+        {
+            return Self::Whole(form.clone());
+        }
+        Self::Detached(Some(Arc::new(BridgeLeaf {
+            data: form.data(),
+            span: form.span(),
+            origin: node.origin.clone(),
+            _expansions: form.expansions().to_vec(),
+        })))
+    }
+
+    pub(crate) fn restore<S: std::hash::BuildHasher>(&self, forms: &mut HashMap<usize, Self, S>) {
+        match self {
+            Self::Whole(form) => Self::retain(forms, form.view()),
+            Self::Detached(Some(leaf)) => {
+                forms.insert(leaf.data.identity(), Self::Detached(Some(leaf.clone())));
+            }
+            Self::Detached(None) => {}
+        }
+    }
+}
+
+/// Expansion rebuilds structure from the exported Datum. Only these two
+/// attributes come from a reused occurrence, never its expansion history.
+pub(crate) trait BridgeProvenance {
+    fn provenance(&self) -> Option<(SourceSpanView<'_>, &Origin)>;
+}
+
+impl BridgeProvenance for Form {
+    fn provenance(&self) -> Option<(SourceSpanView<'_>, &Origin)> {
+        Some((self.view().span(), &self.node().origin))
+    }
+}
+
+impl BridgeProvenance for BridgeOccurrence {
+    fn provenance(&self) -> Option<(SourceSpanView<'_>, &Origin)> {
+        match self {
+            Self::Whole(form) => form.provenance(),
+            Self::Detached(leaf) => leaf.as_ref().map(|leaf| (leaf.span.view(), &leaf.origin)),
+        }
+    }
+}
+
+type DatumOccurrences =
+    HashMap<usize, FormId, std::hash::BuildHasherDefault<ProvenanceIdentityHasher>>;
 
 impl Form {
     /// A pure generated form keeps every reused input datum's exact provenance.
     pub(crate) fn from_expansion(data: Datum, original: &Form, name: Name) -> Self {
+        Self::from_sized_expansion(data, original, name, 0, 0)
+    }
+
+    /// Reuse counts from the native macro's depth checks. A view may be a
+    /// tiny subtree in a very large file, so never size from its entire arena.
+    pub(crate) fn from_sized_expansion(
+        data: Datum,
+        original: &Form,
+        name: Name,
+        inputs: usize,
+        outputs: usize,
+    ) -> Self {
         fn collect(f: FormView<'_>, originals: &mut DatumOccurrences) {
             originals.insert(f.data().identity(), f.id);
             for child in f.children() {
@@ -981,6 +1068,7 @@ impl Form {
         // Every entry belongs to this borrowed arena. Keep only occurrence IDs;
         // temporary owned handles would clone its Arcs at every visited edge.
         let mut originals = DatumOccurrences::default();
+        originals.reserve(inputs.min(8192));
         collect(original.view(), &mut originals);
         Self::from_expansion_lookup(
             data,
@@ -991,10 +1079,14 @@ impl Form {
                 definition: None,
                 helpers: vec![],
             },
+            outputs.min(8192),
             |identity| {
-                originals.get(&identity).map(|&id| FormView {
-                    owner: original,
-                    id,
+                originals.get(&identity).map(|&id| {
+                    let form = FormView {
+                        owner: original,
+                        id,
+                    };
+                    (form.span(), &form.node().origin)
                 })
             },
         )
@@ -1003,10 +1095,12 @@ impl Form {
         data: Datum,
         original: &Form,
         expansion: ExpansionOrigin,
-        originals: &std::collections::HashMap<usize, Form, S>,
+        originals: &HashMap<usize, impl BridgeProvenance, S>,
     ) -> Self {
-        Self::from_expansion_lookup(data, original, expansion, |identity| {
-            originals.get(&identity).map(Form::view)
+        Self::from_expansion_lookup(data, original, expansion, 0, |identity| {
+            originals
+                .get(&identity)
+                .and_then(BridgeProvenance::provenance)
         })
     }
 
@@ -1014,26 +1108,25 @@ impl Form {
         data: Datum,
         original: &Form,
         expansion: ExpansionOrigin,
-        original_for: impl Fn(usize) -> Option<FormView<'a>>,
+        capacity: usize,
+        original_for: impl Fn(usize) -> Option<(SourceSpanView<'a>, &'a Origin)>,
     ) -> Self {
         fn add<'a>(
             data: Datum,
             original: &Form,
-            original_for: &impl Fn(usize) -> Option<FormView<'a>>,
-            name: &Name,
+            original_for: &impl Fn(usize) -> Option<(SourceSpanView<'a>, &'a Origin)>,
+            name: &Arc<Name>,
             nodes: &mut Vec<FormNode>,
             values: &mut Vec<Datum>,
             spans: &mut FormSpanBuilder,
         ) -> FormId {
-            let reused = original_for(data.identity());
-            let span = if let Some(form) = reused {
-                form.span()
-            } else {
-                original.view().span()
+            let (span, origin) = match original_for(data.identity()) {
+                Some((span, origin)) => (span, origin.clone()),
+                None => (
+                    original.view().span(),
+                    Origin::MacroExpansion(Arc::clone(name)),
+                ),
             };
-            let origin = reused
-                .map(|f| f.node().origin.clone())
-                .unwrap_or_else(|| Origin::MacroExpansion(Arc::new(name.clone())));
             let kind = match data.kind() {
                 DatumKind::Collection { kind, children } => FormKind::Collection {
                     kind: *kind,
@@ -1071,12 +1164,14 @@ impl Form {
             spans.push(span);
             id
         }
-        let (mut nodes, mut values, mut spans) = (vec![], vec![], FormSpanBuilder::default());
+        let mut nodes = Vec::with_capacity(capacity);
+        let mut values = Vec::with_capacity(capacity);
+        let mut spans = FormSpanBuilder::default();
         let id = add(
             data,
             original,
             &original_for,
-            &expansion.macro_name,
+            &Arc::new(expansion.macro_name.clone()),
             &mut nodes,
             &mut values,
             &mut spans,
@@ -1526,6 +1621,120 @@ mod tests {
     }
 
     #[test]
+    fn bridge_occurrences_fit_both_token_and_table_slots() {
+        assert!(size_of::<BridgeOccurrence>() <= size_of::<Option<Form>>());
+        assert!(size_of::<BridgeOccurrence>() <= size_of::<Form>());
+        assert!(align_of::<BridgeOccurrence>() <= align_of::<Form>());
+    }
+
+    #[test]
+    fn detached_leaf_keeps_identity_and_diagnostics_but_expands_at_the_new_call() {
+        let mut forms = HashMap::new();
+        let origin = Origin::DataReader(Arc::new(Name::new(None, "tag")));
+        let (weak, definition, source_id) = {
+            let source = Source::with_line_offset("input.cljs", "a\n λ", 7);
+            let definition = Source::new("definition.cljs", "d");
+            let data = DataBuilder.string([0xd800]);
+            let weak = Arc::downgrade(&data.0);
+            let mut form = Form::from_data(data, source.span(3..5).unwrap(), origin.clone());
+            let prior = ExpansionOrigin {
+                macro_name: Name::new(None, "prior"),
+                call: source.span(0..1).unwrap(),
+                definition: definition.span(0..1),
+                helpers: vec![Name::new(None, "helper")],
+            };
+            Arc::get_mut(&mut form.forms)
+                .unwrap()
+                .expansions
+                .push(prior);
+            let arena = Arc::downgrade(&form.forms);
+            BridgeOccurrence::retain(&mut forms, form.view());
+            let token = BridgeOccurrence::for_token(forms.get(&form.data().identity()));
+            forms.clear();
+            drop(form);
+            assert!(arena.upgrade().is_none());
+            token.restore(&mut forms);
+            (weak, Arc::downgrade(&definition.0), source.id())
+        };
+        // Only the restored table can keep the identity and old definition alive.
+        assert!(definition.upgrade().is_some());
+        let data = Datum(weak.upgrade().unwrap());
+        let fresh = DataBuilder.string([0xd800]);
+        let call = Form::from_data(
+            DataBuilder.nil(),
+            Source::new("new.cljs", "x").span(0..1).unwrap(),
+            Origin::Source,
+        );
+        let call = Form::from_expansion(call.data(), &call, Name::new(None, "outer"));
+        let name = Name::new(None, "inner");
+        let result = Form::from_bridge_expansion(
+            DataBuilder.vector(&[data, fresh]).unwrap(),
+            &call,
+            ExpansionOrigin {
+                macro_name: name.clone(),
+                call: call.span(),
+                definition: None,
+                helpers: vec![],
+            },
+            &forms,
+        );
+        forms.clear();
+        assert!(definition.upgrade().is_none());
+        assert_eq!(result.expansions().len(), 2);
+        assert_eq!(result.expansions()[0].macro_name, Name::new(None, "outer"));
+        assert_eq!(result.expansions()[1].macro_name, name);
+        let children = result.children();
+        assert_eq!(children[0].node().origin, origin);
+        assert_eq!(children[0].span().source().id(), source_id);
+        assert_eq!(
+            DiagnosticLocation::from_span(&children[0].span()),
+            DiagnosticLocation {
+                source: "input.cljs".into(),
+                bytes: 3..5,
+                line: 9,
+                column: 2,
+                text: "λ".into(),
+            }
+        );
+        assert_eq!(children[1].span().source().id(), call.span().source().id());
+        assert_eq!(
+            children[1].node().origin,
+            Origin::MacroExpansion(Arc::new(name))
+        );
+        drop((result, children));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn bridge_keeps_metadata_payload_and_empty_collection_arenas() {
+        let mut absent = HashMap::new();
+        BridgeOccurrence::for_token(None).restore(&mut absent);
+        assert!(absent.is_empty());
+        let child = DataBuilder.string([120]);
+        let source = Source::new("input.cljs", "x");
+        for data in [
+            DataBuilder
+                .symbol(Name::new(None, "x"))
+                .with_metadata(child.clone()),
+            DataBuilder.compiler_literal(CompilerLiteralKind::Regex, &child),
+            DataBuilder.vector(&[]).unwrap(),
+        ] {
+            let form = Form::from_data(data, source.span(0..1).unwrap(), Origin::Source);
+            let mut forms = HashMap::new();
+            BridgeOccurrence::retain(&mut forms, form.view());
+            let token = BridgeOccurrence::for_token(forms.get(&form.data().identity()));
+            assert!(matches!(token, BridgeOccurrence::Whole(_)));
+            forms.clear();
+            token.restore(&mut forms);
+            assert_eq!(forms.len(), form.nodes().len());
+            assert_eq!(
+                forms.contains_key(&child.identity()),
+                matches!(form.node().kind, FormKind::Scalar)
+            );
+        }
+    }
+
+    #[test]
     fn mixed_source_spans_and_compacted_leaves_keep_exact_source_ownership() {
         let (leaf, weak_a, weak_b, weak_c) = {
             // Equal paths and contents must not merge distinct source identities.
@@ -1589,16 +1798,22 @@ mod tests {
                 assert_eq!(occurrence.view().span().bytes(), bytes);
                 assert_eq!(occurrence.node().origin, origin);
             }
-            (result.children()[1].compact_leaf(), weak_a, weak_b, weak_c)
+            let selected = BridgeOccurrence::Whole(result.children()[1].clone());
+            let BridgeOccurrence::Detached(Some(leaf)) =
+                BridgeOccurrence::for_token(Some(&selected))
+            else {
+                panic!("bare scalar must detach");
+            };
+            (leaf, weak_a, weak_b, weak_c)
         };
         // The compacted leaf needs its own source and the macro call's source,
         // but must release the unrelated source from another occurrence.
         assert!(weak_a.upgrade().is_some());
         assert!(weak_b.upgrade().is_some());
         assert!(weak_c.upgrade().is_none());
-        assert_eq!(leaf.span().text(), "34");
-        assert_eq!(leaf.expansions()[0].call.text(), "1");
-        let owned = leaf.span();
+        assert_eq!(leaf.span.text(), "34");
+        assert_eq!(leaf._expansions[0].call.text(), "1");
+        let owned = leaf.span.clone();
         drop(leaf);
         assert!(weak_a.upgrade().is_none());
         assert!(weak_b.upgrade().is_some());
