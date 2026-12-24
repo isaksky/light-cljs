@@ -2,7 +2,7 @@
 
 <section id="install">
   <h2>Install light-cljs</h2>
-  <p>To build from source, install <a href="https://rustup.rs/">Cargo</a> (version 1.91 or later). You also need <a href="https://babashka.org/">Babashka</a>, Git, and a C++ toolchain. Cargo downloads a prebuilt copy of V8 on the first build.</p>
+  <p>To build from source, install <a href="https://rustup.rs/">Rust and Cargo</a> (version 1.91 or later) and Git. Native builds compile and embed <a href="runtime/#bbp">big-boy-pants-js</a> (a pure-Rust JavaScript engine) directly—no JVM, C++ toolchain, or prebuilt V8 download is required.</p>
   <pre class="sh">git clone https://github.com/isaksky/light-cljs.git
 cd light-cljs
 cargo install --locked --path .

@@ -2,7 +2,7 @@
 
 <section id="macros">
   <h2>Macros run as JavaScript</h2>
-  <p>The JVM ClojureScript compiler can load a macro from <code>.clj</code> and call Java while it expands. light-cljs compiles your macro to JavaScript and runs it in V8. The playground uses the browser's JavaScript engine.</p>
+  <p>The JVM ClojureScript compiler can load a macro from <code>.clj</code> and call Java while it expands. light-cljs compiles your macro to JavaScript and runs it in <a href="runtime/#bbp">big-boy-pants-js</a> (BBP), the embedded JavaScript engine built for light-cljs. The playground and <code>light-cljs-scripter</code> use the browser's JavaScript engine.</p>
   <p>A macro can live beside its callers in a <code>.cljs</code> file. Another namespace imports it with <code>:require</code>. The compiler rejects <code>:require-macros</code> and never reads <code>.clj</code> files.</p>
   <pre class="cljs" data-file="src/demo/core.cljs">(ns demo.core)
 

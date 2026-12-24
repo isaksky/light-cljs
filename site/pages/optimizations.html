@@ -59,7 +59,7 @@
   <h2>Native core macros and chunk placement</h2>
   <p>Two build-time optimizations reduce compile latency and initial download size:</p>
   <ul>
-    <li><strong>Native core macro expansion:</strong> Common core macros such as <code>when</code>, <code>cond</code>, <code>-&gt;</code>, <code>-&gt;&gt;</code>, and <code>for</code> expand directly inside the compiler without serializing forms into V8 and back. Only user-defined macros cross the JavaScript bridge.</li>
+    <li><strong>Native core macro expansion:</strong> Common core macros such as <code>when</code>, <code>cond</code>, <code>-&gt;</code>, <code>-&gt;&gt;</code>, and <code>for</code> expand directly inside the compiler without crossing into the JavaScript engine and back. Only user-defined macros run in <a href="runtime/#bbp">big-boy-pants-js</a>.</li>
     <li><strong>Definition-level code splitting:</strong> In directory builds with <a href="libraries/#lazy"><code>light.lazy/loadable</code></a>, the compiler places every definition, constant, and runtime unit in the exact chunk where it is first needed—creating shared chunks only for code used by multiple lazy features.</li>
   </ul>
   <p>For measurements and design history, see <a href="performance/">Speed and caching</a> and the <a href="https://github.com/isaksky/light-cljs/blob/master/docs/advanced-optimization.md">advanced optimization design doc</a>.</p>

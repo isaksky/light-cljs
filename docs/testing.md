@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Rust 1.91+**, **Babashka (`bb`)**, **Git**, a **C compiler** and **Goose**. Follow the [build instructions](../README.md#build) to install the pinned Goose compiler in `target/bbp-tools`.
+- **Rust 1.91+**, **Babashka (`bb`)**, and **Git**. Native builds compile and embed `big-boy-pants-js` directly in Rust (`cargo build --locked --release`). A C/C++ toolchain is only needed for the optional V8 comparison build (`--no-default-features --features v8-macros`).
 - **Node.js** on `PATH` (or via `$NODE`) for JS execution and runtime tests.
 - **Optional upstream checkouts** in the gitignored `research/` directory (such as `research/clojurescript`; see [tests/reference/README.md](../tests/reference/README.md)). Tests resolve `research/` at run time rather than compile time, automatically reusing the main checkout's `research/` from linked git worktrees without a symlink; if absent everywhere, research-dependent tests print a `SKIPPED: ...` line and return early instead of failing to compile or run.
 - **[cargo-nextest](https://nexte.st)** (`cargo install cargo-nextest --locked` or `brew install cargo-nextest`) is strongly recommended: it runs each test in its own process across all binaries in parallel (~1.5 minutes on a 24-vCPU machine vs. ~4 minutes with plain `cargo test`).
