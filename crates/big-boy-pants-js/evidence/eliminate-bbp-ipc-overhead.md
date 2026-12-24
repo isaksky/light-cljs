@@ -21,7 +21,12 @@ cells of the 2×2 transport × wire matrix (`subprocess-json`, `subprocess-bin`,
   - **Penpot `app.main --jobs 4`:** wall **`12,746.4 ms → 10,551.1 ms` (−17.22% / −2.20 s)**, `trace.engine-ms` **`8,559.5 ms → 6,797.5 ms` (−20.59%)**, peak-sum RSS **`704.7 MB → 604.8 MB` (−99.9 MB)**, live sampled tree RSS **`614.8 MB → 609.0 MB` (−5.8 MB)**.
   - **`compare-eval.bb` (11 expressions):** **−10.1% to −19.7%** faster across all 11 expressions (`cold` **`13.48 ms → 10.93 ms` (−18.9%)**), eliminating child `fork`/`exec`/`dyld` startup.
 - **Why both axes matter:** On `app.main --jobs 1`, in-process transport alone (`inprocess-json`) cuts wall time by **−19.20%** (`−3.97 s`), and adding BBW1 (`inprocess-bin`) cuts another **402 ms** of wall time and **0.72 s** of CPU (`−21.14%` total wall, `−23.46%` `engine-ms`). In subprocess mode (`subprocess-bin`), kernel IPC dominates and masks most of the wire savings (`−0.19%` on `--jobs 1`, `−2.34%` on `--jobs 4`).
-- **Pending verification:** Matched `LIGHT_CLJS_BBP_PGO=on` 2×2 release matrix (to be appended in Section 4.2 before final close).
+- **Headline `LIGHT_CLJS_BBP_PGO=on` release speedups (`inprocess-bin` vs `subprocess-json`):**
+  - **Penpot `app.render --jobs 1`:** wall **`2,989.5 ms → 2,103.6 ms` (−29.63% / 1.42×)**, `trace.engine-ms` **`1,617.9 ms → 926.3 ms` (−42.75% / 1.75×)**, `sys` CPU **`0.60 s → 0.10 s` (6.0× less kernel time)**, peak-sum RSS **`256.1 MB → 253.2 MB` (−2.9 MB)**.
+  - **Penpot `app.main --jobs 1`:** wall **`19,937.1 ms → 15,468.8 ms` (−22.41% / −4.47 s)**, `trace.engine-ms` **`14,709.7 ms → 11,104.0 ms` (−24.51% / −3.61 s)**, `sys` CPU **`2.76 s → 0.31 s` (8.9× less kernel time)**, peak-sum RSS **`520.4 MB → 491.6 MB` (−28.8 MB)**, live sampled tree RSS **`493.8 MB → 492.8 MB` (−1.0 MB)**.
+  - **Penpot `app.main --jobs 4`:** wall **`12,837.2 ms → 10,342.8 ms` (−19.43% / −2.49 s)**, `trace.engine-ms` **`9,155.1 ms → 7,162.5 ms` (−21.76%)**, `sys` CPU **`3.93 s → 0.70 s` (5.6× less kernel time)**, peak-sum RSS **`703.3 MB → 601.5 MB` (−101.8 MB)**, live sampled tree RSS **`615.4 MB → 605.0 MB` (−10.4 MB)**.
+  - **`compare-eval.bb` (11 expressions):** **−11.7% to −21.3%** faster across all 11 expressions (`cold` **`16.96 ms → 13.90 ms` (−18.0%)**).
+  - *Amdahl confirmation:* Enabling PGO speeds up `app.main --jobs 1` by ~847 ms overall (`16.32 s → 15.47 s`), which increases the relative share of IPC + wire overhead and widens the `inprocess-bin` win from **−21.14%** (`PGO=off`) to **−22.41%** (`PGO=on`).
 
 ---
 
@@ -204,9 +209,59 @@ wall time; callers prioritizing CPU budget over latency can set
 | `assoc` | 15.26 ms | 15.22 ms | 13.27 ms | **12.52 ms** | **−18.0%** | 25.4 → 27.4 MB |
 | `atom` | 14.92 ms | 14.50 ms | 12.16 ms | **12.29 ms** | **−17.6%** | 25.3 → 27.3 MB |
 
-### 4.2 `LIGHT_CLJS_BBP_PGO=on` (Pending)
+### 4.2 `LIGHT_CLJS_BBP_PGO=on` (`BBP_SPIN_US=200`, release binary)
 
-*Matched `LIGHT_CLJS_BBP_PGO=on` 2×2 release matrix to be collected and appended here.*
+Built with `PATH="$PATH:$(dirname "$(xcrun -f llvm-profdata)")" LIGHT_CLJS_BBP_PGO=on cargo build --locked --release --bin light-cljs` (binary SHA-256 prefix `2b3954acf3bf`). All four modes produced byte-identical outputs across every run (`app.render` SHA-256 prefix `1bcfa3c4eb59`, identical to `PGO=off`; `app.main --jobs 1` SHA-256 prefix `f796c2c55a93`; `app.main --jobs 4` SHA-256 prefix `6cbd26d2e722` — separate temp staging paths embed distinct source-path prefixes in `--optimize none` output; verified via `node --check`).
+
+#### Penpot `app.render --jobs 1` (3 interleaved rounds, medians)
+
+| Mode | Wall (ms) | Δ Wall | `trace.engine-ms` | Δ Engine | CPU (u+s) | `sys` (s) | Peak-sum RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `subprocess-json` | 2,989.5 | +0.00% | 1,617.9 | +0.00% | 3.00 s | 0.60 s | 256.1 MB (`224.2 + 1×31.9`) |
+| `subprocess-bin` | 2,949.5 | −1.34% | 1,601.2 | −1.03% | 2.96 s | 0.59 s | 256.5 MB (`224.6 + 1×31.9`) |
+| `inprocess-json` | 2,127.5 | −28.83% | 931.1 | −42.45% | 3.31 s | 0.11 s | 251.2 MB (`251.2 + 0`) |
+| **`inprocess-bin`** | **2,103.6** | **−29.63%** | **926.3** | **−42.75%** | 3.26 s | **0.10 s** | **253.2 MB** (`253.2 + 0`) |
+
+#### Penpot `app.main --jobs 1` (2 interleaved rounds, medians)
+
+| Mode | Wall (ms) | Δ Wall | `trace.engine-ms` | Δ Engine | CPU (u+s) | `sys` (s) | Peak-sum RSS | Live tree RSS (25 ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `subprocess-json` | 19,937.1 | +0.00% | 14,709.7 | +0.00% | 20.13 s | 2.76 s | 520.4 MB (`439.8 + 1×80.6`) | 493.8 MB (1 child) |
+| `subprocess-bin` | 19,942.0 | +0.02% | 14,838.3 | +0.87% | 20.12 s | 2.76 s | 520.0 MB (`439.5 + 1×80.5`) | 492.4 MB (1 child) |
+| `inprocess-json` | 15,627.4 | −21.62% | 11,115.1 | −24.44% | 22.88 s | 0.32 s | 492.5 MB (`492.5 + 0`) | 492.6 MB (0 children) |
+| **`inprocess-bin`** | **15,468.8** | **−22.41%** | **11,104.0** | **−24.51%** | 22.61 s | **0.31 s** | **491.6 MB** (`491.6 + 0`) | **492.8 MB** (0 children) |
+
+#### Penpot `app.main --jobs 4` (2 interleaved rounds, medians)
+
+| Mode | Wall (ms) | Δ Wall | `trace.engine-ms` | Δ Engine | CPU (u+s) | `sys` (s) | Peak-sum RSS | Live tree RSS (25 ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `subprocess-json` | 12,837.2 | +0.00% | 9,155.1 | +0.00% | 24.92 s | 3.93 s | 703.3 MB (`543.8 + 2×79.7`) | 615.4 MB (2 children) |
+| `subprocess-bin` | 12,468.4 | −2.87% | 8,286.3 | −9.49% | 24.25 s | 3.66 s | 684.6 MB (`520.5 + 2×82.0`) | 611.6 MB (2 children) |
+| `inprocess-json` | 10,268.1 | −20.01% | 6,411.2 | −29.97% | 25.85 s | 0.60 s | 601.0 MB (`601.0 + 0`) | 597.8 MB (0 children) |
+| **`inprocess-bin`** | **10,342.8** | **−19.43%** | **7,162.5** | **−21.76%** | 25.92 s | **0.70 s** | **601.5 MB** (`601.5 + 0`) | **605.0 MB** (0 children) |
+
+*(Note: Under `--jobs 4` PGO=on, `inprocess-json` and `inprocess-bin` land within
+`75 ms` / `0.7%` of each other because parallel namespace scheduling shifts
+main-thread `trace.engine-ms` between rounds (`6,515.7 ms` vs `7,809.4 ms` for
+`inprocess-bin`, `8,486.1 ms` vs `9,824.0 ms` for `subprocess-json`); both
+consistently cut wall time by **~19.4–20.0%**, `sys` CPU by **5.6–6.6×**,
+peak-sum RSS by **~102 MB**, and live tree RSS by **10–18 MB**.)*
+
+#### `compare-eval.bb` Expressions (5 interleaved rounds, medians, exact answers)
+
+| Expression | `subprocess-json` | `subprocess-bin` | `inprocess-json` | `inprocess-bin` | Δ (`inp-bin` vs `sub-json`) | Peak-sum RSS (`sub-json` → `inp-bin`) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `cold` | 16.96 ms | 16.85 ms | 14.17 ms | **13.90 ms** | **−18.0%** | 24.3 → 26.5 MB |
+| `sum` | 17.63 ms | 17.19 ms | 14.40 ms | **14.43 ms** | **−18.1%** | 24.7 → 26.8 MB |
+| `map` | 19.82 ms | 18.65 ms | 15.43 ms | **15.60 ms** | **−21.3%** | 25.3 → 27.4 MB |
+| `numeric` | 17.55 ms | 17.35 ms | 14.74 ms | **14.48 ms** | **−17.5%** | 24.8 → 27.0 MB |
+| `range` | 25.48 ms | 25.46 ms | 22.30 ms | **22.50 ms** | **−11.7%** | 24.7 → 26.8 MB |
+| `mapv` | 21.95 ms | 22.09 ms | 19.30 ms | **19.06 ms** | **−13.1%** | 24.9 → 27.0 MB |
+| `filter` | 17.57 ms | 17.37 ms | 14.51 ms | **14.50 ms** | **−17.5%** | 24.7 → 26.8 MB |
+| `pipeline` | 16.70 ms | 16.97 ms | 14.20 ms | **14.26 ms** | **−14.6%** | 24.7 → 26.8 MB |
+| `transduce` | 17.44 ms | 17.68 ms | 14.73 ms | **15.07 ms** | **−13.6%** | 24.8 → 26.8 MB |
+| `assoc` | 18.60 ms | 19.06 ms | 15.62 ms | **15.78 ms** | **−15.2%** | 25.3 → 27.4 MB |
+| `atom` | 18.57 ms | 18.47 ms | 15.57 ms | **15.16 ms** | **−18.4%** | 25.2 → 27.3 MB |
 
 ---
 
