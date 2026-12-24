@@ -1614,6 +1614,34 @@ impl Default for LexicalMiss {
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
+pub struct RuntimeKindSite {
+    pub shape: u32,
+    pub ptag: u32,
+    pub proto_epoch: u32,
+    pub cache_epoch: u32,
+    pub rt_kind: i8,
+    pub field_slot: i8,
+    pub node_kind: i8,
+    pub pad: u8,
+}
+unsafe impl bbp_rt::Pod for RuntimeKindSite {}
+impl Default for RuntimeKindSite {
+    fn default() -> Self {
+        Self {
+            shape: 0u32,
+            ptag: 4294967295u32,
+            proto_epoch: 0u32,
+            cache_epoch: 0u32,
+            rt_kind: -2i8,
+            field_slot: -1i8,
+            node_kind: 0i8,
+            pad: 0u8,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct ResolutionState {
     pub watch_words: i64,
     pub completed_epoch: u32,
@@ -1623,6 +1651,9 @@ pub struct ResolutionState {
     pub root_epoch: u32,
     pub spread_epoch_both: u32,
     pub spread_epoch_iter: u32,
+    pub export_clean_epoch: u32,
+    pub import_clean_epoch: u32,
+    pub entries_clean_epoch: u32,
     pub demand_watch: i64,
     pub external_watch: i64,
     pub names_watch: i64,
@@ -1640,6 +1671,9 @@ impl Default for ResolutionState {
             root_epoch: 1u32,
             spread_epoch_both: 0u32,
             spread_epoch_iter: 0u32,
+            export_clean_epoch: 0u32,
+            import_clean_epoch: 0u32,
+            entries_clean_epoch: 0u32,
             demand_watch: (((-(1i64))) as i64),
             external_watch: (((-(1i64))) as i64),
             names_watch: (((-(1i64))) as i64),
@@ -1719,6 +1753,10 @@ pub struct Heap {
     pub dict_buckets: bbp_rt::ArenaVec<u32>,
     pub proto_watch: bbp_rt::ArenaVec<u64>,
     pub proto_sites: bbp_rt::ArenaVec<ProtoSite>,
+    pub runtime_kind_cache: bbp_rt::ArenaVec<RuntimeKindSite>,
+    pub direct_export_enabled: bool,
+    pub direct_export_valid: bool,
+    pub direct_export_plan: crate::descriptor_export::ExportPlan,
     pub method_sites: bbp_rt::ArenaVec<MethodSite>,
     pub lexical_misses: bbp_rt::ArenaVec<LexicalMiss>,
     pub root_sites: bbp_rt::ArenaVec<RootSite>,
@@ -2993,9 +3031,13 @@ pub fn clear_lookup_indexes(h: &mut Heap) {
     (h.transition_cache).clear();
     (h.field_cache).clear();
     h.dictionary_revision = 0i64;
-    h.resolution = ResolutionState { watch_words: 0i64, completed_epoch: 0u32, completed_end: 0i64, proto_epoch: 1u32, cache_epoch: 1u32, root_epoch: 1u32, spread_epoch_both: 0u32, spread_epoch_iter: 0u32, demand_watch: -1i64, external_watch: -1i64, names_watch: -1i64, root_view: RootView { shape: 0u32, overlay: -1i32, cursor: -1i32, frontier: -1i32, reads: -1i32, epoch: -1i32, }, };
+    h.resolution = ResolutionState::default();
     (h.proto_watch).clear();
     (h.proto_sites).clear();
+    (h.runtime_kind_cache).clear();
+    h.direct_export_enabled = false;
+    h.direct_export_valid = false;
+    (h.direct_export_plan.items).clear();
     (h.method_sites).clear();
     (h.lexical_misses).clear();
     (h.root_sites).clear();
@@ -3936,6 +3978,12 @@ pub fn bump_proto_epoch(heap: &mut Heap) {
         heap.resolution.proto_epoch = 1u32;
         heap.resolution.spread_epoch_both = 0u32;
         heap.resolution.spread_epoch_iter = 0u32;
+        heap.resolution.export_clean_epoch = 0u32;
+        heap.resolution.import_clean_epoch = 0u32;
+        heap.resolution.entries_clean_epoch = 0u32;
+        for i in 0i64..(((heap.runtime_kind_cache).len() as i64)) {
+            heap.runtime_kind_cache[i as usize] = RuntimeKindSite::default();
+        }
         for i in 0i64..(((heap.field_cache).len() as i64)) {
             { let _ix0 = (i) as usize; let _rhs1 = crate::property_cache::FieldSite { value: crate::value::js_hole(), site: 4294967295u32, shape: 0u32, requested: 0u32, aux: 4294967295u32, aux2: 0u32, mode: 0u8, kind: 0i8, absent: false, }; heap.field_cache[_ix0] = _rhs1; }
         }
@@ -4536,6 +4584,32 @@ pub fn constructor_kind(heap: &Heap, o: i64) -> i64 {
 }
 
 pub fn find_own(heap: &mut Heap, o: i64, mut k: crate::value::Value) -> Own {
+    {
+        let nr = node(&*(heap), o);
+        if !initialized(nr) {
+            let s: i64 = (shape_id(nr)) as i64;
+            if s == 0i64 {
+                return Own { found: false, index: -1i64, value: crate::value::js_undefined(), attrs: 0u8, element: false, };
+            }
+            if (((heap.shape_sites_cache).len() as i64) == 4096i64) && (heap.fault == Fault::None) && crate::value::is_string(k) {
+                let kw: u32 = crate::value::sid(k);
+                let hit: ShapeSite = bbp_rt::idx_nobc(&(heap.shape_sites_cache)[..], (shape_index(s, (kw) as i64)) as usize);
+                if ((hit.shape) as i64) == s && hit.key == ((kw) as i64) {
+                    if hit.count == 0u32 {
+                        return Own { found: false, index: -1i64, value: crate::value::js_undefined(), attrs: 0u8, element: false, };
+                    }
+                    let pos: i64 = ((hit.count) as i64).wrapping_sub(1i64);
+                    return Own { found: true, index: pos, value: shaped_value(&*(heap), nr, pos), attrs: hit.attrs, element: false, };
+                }
+            }
+            let (i, attrs) = shape_find(heap, s, k);
+            if i < 0i64 {
+                return Own { found: false, index: -1i64, value: crate::value::js_undefined(), attrs: 0u8, element: false, };
+            }
+            let nr2 = node(&*(heap), o);
+            return Own { found: true, index: i, value: shaped_value(&*(heap), nr2, i), attrs: attrs, element: false, };
+        }
+    }
     let n: Node = *(node(&*(heap), o));
     if initialized(&n) {
         let mut w: i64 = key_word(k);
@@ -5413,6 +5487,9 @@ pub fn invalidate_resolution_caches(heap: &mut Heap) {
         heap.resolution.cache_epoch = 1u32;
         for i in 0i64..(((heap.proto_sites).len() as i64)) {
             { let _ix0 = (i) as usize; let _rhs1 = ProtoSite { value: crate::value::js_hole(), epoch: 0u32, shape_meta: 0u32, key: 4294967295u32, aux: 4294967295u32, }; heap.proto_sites[_ix0] = _rhs1; }
+        }
+        for i in 0i64..(((heap.runtime_kind_cache).len() as i64)) {
+            heap.runtime_kind_cache[i as usize] = RuntimeKindSite::default();
         }
         for i in 0i64..(((heap.lexical_misses).len() as i64)) {
             { let _ix2 = (i) as usize; let _rhs3 = LexicalMiss { obj: 4294967295u32, count: 0u32, key: 4294967295u32, epoch: 0u32, }; heap.lexical_misses[_ix2] = _rhs3; }

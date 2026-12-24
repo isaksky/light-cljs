@@ -1576,8 +1576,13 @@ impl Bbp {
                         bbp_host::direct::step_continue_direct(channel, 2)
                     } else {
                         let build = build_opt.take().unwrap();
+                        let allow_direct_export = name == "exportForm"
+                            || name == "importSnapshot";
                         bbp_host::direct::run_direct(channel, 2, |heap| {
                             let args = build(heap)?;
+                            heap.direct_export_enabled = allow_direct_export;
+                            heap.direct_export_valid = false;
+                            heap.direct_export_plan.items.clear();
                             Ok::<_, EvalError>(direct_bridge::call_envelope(heap, name, args, frame_id))
                         })
                         .map_err(|e| e.0)?
@@ -1585,6 +1590,9 @@ impl Bbp {
                 }
                 NextAction::Grow(granted) => bbp_host::direct::step_grow_direct(channel, granted, 2),
                 NextAction::HostReply(reply_res) => bbp_host::direct::run_direct(channel, 2, |heap| {
+                    heap.direct_export_enabled = false;
+                    heap.direct_export_valid = false;
+                    heap.direct_export_plan.items.clear();
                     let val = match reply_res {
                         Ok(data) => {
                             let ok_s = direct_bridge::str_latin1(heap, b"ok");
@@ -1668,11 +1676,13 @@ impl Bbp {
                     }
                     match tag_code {
                         inprocess::TAG_EXPORT => {
+                            heap.direct_export_enabled = false;
                             self.export_pending.set(true);
                             let decode = decode_opt.take().unwrap();
                             Outcome::Done(decode(heap, last_val).map_err(|e| e.0))
                         }
                         inprocess::TAG_OK => {
+                            heap.direct_export_enabled = false;
                             let decode = decode_opt.take().unwrap();
                             Outcome::Done(decode(heap, last_val).map_err(|e| e.0))
                         }

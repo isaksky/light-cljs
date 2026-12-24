@@ -211,21 +211,72 @@ pub fn environment_snapshots(job: &mut crate::source_vm::Job<'_>, args: &[crate:
     return output;
 }
 
+#[inline(always)]
+fn plain_proto_coll(h: &crate::source_vm::Heap, v: crate::value::Value, kind: i64, proto_row: i64) -> bool {
+    if !crate::collections::is_collection(h, v, kind) {
+        return false;
+    }
+    let n = crate::source_vm::node(h, crate::value::id(v) as i64);
+    crate::source_vm::key_count(n) == 0u32
+        && !crate::source_vm::initialized(n)
+        && crate::source_vm::proto(n, &(h.extras)[..]) == crate::value::object(proto_row)
+}
+
 pub fn export_ready(job: &mut crate::source_vm::Job<'_>, args: &[crate::value::Value], fresh: bool) -> bool {
-    
-    
-    
     let mut unseen: crate::value::Value = args[(3i64) as usize];
     let mut borrowed: crate::value::Value = args[(4i64) as usize];
     let mut primitives: crate::value::Value = args[(5i64) as usize];
     let mut active: crate::value::Value = args[(7i64) as usize];
+    if job.heap.resolution.export_clean_epoch == job.heap.resolution.proto_epoch
+        && crate::value::is_symbol(job.heap.intrinsic_keys.brand_id)
+        && {
+            let b_obj = job.heap.intrinsic_keys.brand;
+            let b_fp = job.heap.intrinsic_keys.fields.brand_has;
+            crate::compiler_fields::field_value(job.heap, b_obj, &b_fp) == job.heap.intrinsic_keys.brand_has
+        }
+        && (fresh || plain_proto_coll(&*(job.heap), active, 3i64, crate::realm::weak_set_prototype_row()))
+        && plain_proto_coll(&*(job.heap), borrowed, 2i64, crate::realm::weak_map_prototype_row())
+        && plain_proto_coll(&*(job.heap), primitives, 0i64, crate::realm::map_prototype_row())
+        && plain_proto_coll(&*(job.heap), job.heap.intrinsic_keys.callable_values, 2i64, crate::realm::weak_map_prototype_row())
+        && (crate::value::is_null(unseen)
+            || (plain_proto_coll(&*(job.heap), unseen, 1i64, crate::realm::set_prototype_row())
+                && crate::source_vm::writable(&*(job), crate::value::id(unseen) as i64)))
+        && crate::source_vm::clean_indices(job.heap)
+    {
+        return true;
+    }
     if (((((((((((!(crate::value::is_symbol(job.heap.intrinsic_keys.brand_id)) || ({ let _a0 = job.heap.intrinsic_keys.brand; let _a1: crate::compiler_fields::FieldPosition = *(&job.heap.intrinsic_keys.fields.brand_has); crate::compiler_fields::field_value(job.heap, _a0, &_a1) } != job.heap.intrinsic_keys.brand_has)) || (!(fresh) && !(crate::collections::is_collection(&*(job.heap), active, 3i64)))) || !({ let _a2 = { let _a3 = job.heap.intrinsic_keys.add; crate::compiler_intrinsics::data_slot(job.heap, active, _a3) }; let _a4 = crate::realm::Builtin::WeakSetPrototypeAdd; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a2, _a4) })) || !({ let _a5 = { let _a6 = job.heap.intrinsic_keys.has; crate::compiler_intrinsics::data_slot(job.heap, active, _a6) }; let _a7 = crate::realm::Builtin::WeakSetPrototypeHas; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a5, _a7) })) || !({ let _a8 = { let _a9 = job.heap.intrinsic_keys.descriptors.remove; crate::compiler_intrinsics::data_slot(job.heap, active, _a9) }; let _a10 = crate::realm::Builtin::WeakSetPrototypeDelete; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a8, _a10) })) || !(crate::collections::is_collection(&*(job.heap), borrowed, 2i64))) || !({ let _a11 = { let _a12 = job.heap.intrinsic_keys.get; crate::compiler_intrinsics::data_slot(job.heap, borrowed, _a12) }; let _a13 = crate::realm::Builtin::WeakMapPrototypeGet; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a11, _a13) })) || !(crate::collections::is_collection(&*(job.heap), primitives, 0i64))) || !({ let _a14 = { let _a15 = job.heap.intrinsic_keys.get; crate::compiler_intrinsics::data_slot(job.heap, primitives, _a15) }; let _a16 = crate::realm::Builtin::MapPrototypeGet; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a14, _a16) })) || !({ let _a17 = job.heap.intrinsic_keys.callable_values; crate::collections::is_collection(&*(job.heap), _a17, 2i64) })) || !({ let _a18 = { let _a19 = job.heap.intrinsic_keys.callable_values; let _a20 = job.heap.intrinsic_keys.has; crate::compiler_intrinsics::data_slot(job.heap, _a19, _a20) }; let _a21 = crate::realm::Builtin::WeakMapPrototypeHas; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a18, _a21) })) {
         return false;
     }
     if (!(crate::value::is_null(unseen)) && ((!(crate::collections::is_collection(&*(job.heap), unseen, 1i64)) || !({ let _a22 = ((crate::value::id(unseen)) as i64); crate::source_vm::writable(&*(job), _a22) })) || !({ let _a23 = { let _a24 = job.heap.intrinsic_keys.descriptors.remove; crate::compiler_intrinsics::data_slot(job.heap, unseen, _a24) }; let _a25 = crate::realm::Builtin::SetPrototypeDelete; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a23, _a25) }))) {
         return false;
     }
-    return (crate::source_vm::clean_indices(job.heap) && { let _a26 = { let _a27 = crate::value::object(crate::realm::array_prototype_row()); let _a28: crate::compiler_fields::FieldPosition = *(&job.heap.intrinsic_keys.fields.proto_push); crate::compiler_fields::field_value(job.heap, _a27, &_a28) }; let _a29 = crate::realm::Builtin::ArrayPrototypePush; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a26, _a29) });
+    let ok = crate::source_vm::clean_indices(job.heap) && { let _a26 = { let _a27 = crate::value::object(crate::realm::array_prototype_row()); let _a28: crate::compiler_fields::FieldPosition = *(&job.heap.intrinsic_keys.fields.proto_push); crate::compiler_fields::field_value(job.heap, _a27, &_a28) }; let _a29 = crate::realm::Builtin::ArrayPrototypePush; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a26, _a29) };
+    if ok && !fresh
+        && plain_proto_coll(&*(job.heap), active, 3i64, crate::realm::weak_set_prototype_row())
+        && plain_proto_coll(&*(job.heap), borrowed, 2i64, crate::realm::weak_map_prototype_row())
+        && plain_proto_coll(&*(job.heap), primitives, 0i64, crate::realm::map_prototype_row())
+        && plain_proto_coll(&*(job.heap), job.heap.intrinsic_keys.callable_values, 2i64, crate::realm::weak_map_prototype_row())
+        && (crate::value::is_null(unseen) || plain_proto_coll(&*(job.heap), unseen, 1i64, crate::realm::set_prototype_row()))
+    {
+        let set_del_ok = !crate::value::is_null(unseen) || {
+            let sp = crate::value::object(crate::realm::set_prototype_row());
+            let rem = job.heap.intrinsic_keys.descriptors.remove;
+            let slot = crate::compiler_intrinsics::data_slot(job.heap, sp, rem);
+            crate::compiler_intrinsics::builtin_slot(&*(job.heap), slot, crate::realm::Builtin::SetPrototypeDelete)
+        };
+        if set_del_ok
+            && crate::source_vm::watch_proto(job.heap, crate::realm::weak_set_prototype_row())
+            && crate::source_vm::watch_proto(job.heap, crate::realm::weak_map_prototype_row())
+            && crate::source_vm::watch_proto(job.heap, crate::realm::map_prototype_row())
+            && crate::source_vm::watch_proto(job.heap, crate::realm::set_prototype_row())
+            && crate::source_vm::watch_proto(job.heap, crate::realm::array_prototype_row())
+            && crate::source_vm::watch_proto(job.heap, crate::realm::object_prototype_row())
+        {
+            job.heap.resolution.export_clean_epoch = job.heap.resolution.proto_epoch;
+        }
+    }
+    return ok;
 }
 
 pub fn add_item(plan: &mut ExportPlan, mut v: crate::value::Value, depth: i64) -> bool {
@@ -269,7 +320,7 @@ pub fn plan_item(job: &mut crate::source_vm::Job<'_>, plan: &mut ExportPlan, p: 
             key = args[(6i64) as usize];
         }
     } else if export_object(job.heap, v) {
-        let mut kind: i64 = crate::compiler_intrinsics::class_index({ let _a7 = job.heap.intrinsic_keys.kind; crate::compiler_intrinsics::data_slot(job.heap, v, _a7) });
+        let mut kind: i64 = crate::compiler_intrinsics::fast_class_index(job.heap, v);
         let mut code: u32 = crate::collections::entry_hash(&*(job.heap), v);
         if (({ let _a8 = ((crate::value::id(job.heap.intrinsic_keys.callable_values)) as i64); crate::collections::find_entry(&*(job.heap), _a8, v, code) } >= 0i64) || (!(fresh) && ({ let _a9 = ((crate::value::id(args[(7i64) as usize])) as i64); crate::collections::find_entry(&*(job.heap), _a9, v, code) } >= 0i64))) {
             return false;
@@ -384,8 +435,9 @@ pub fn plan_array(h: &mut crate::source_vm::Heap, p: &mut ExportItem, plan: &mut
 }
 
 pub fn clean_entries(h: &mut crate::source_vm::Heap) -> bool {
-    
-    
+    if h.resolution.entries_clean_epoch == h.resolution.proto_epoch {
+        return true;
+    }
     let mut entries: crate::value::Value = h.intrinsic_keys.descriptors.entry;
     let mut array: crate::value::Value = crate::value::object(crate::realm::array_prototype_row());
     let mut iterator: crate::source_vm::Own = { let _a0 = ((crate::value::id(array)) as i64); let _a1 = crate::value::symbol_value(0i64); crate::source_vm::find_own(h, _a0, _a1) };
@@ -399,6 +451,13 @@ pub fn clean_entries(h: &mut crate::source_vm::Heap) -> bool {
         if ({ let _a10 = ((crate::value::id(entries)) as i64); crate::source_vm::find_own(h, _a10, key) }.found || { let _a11 = crate::realm::object_prototype_row(); crate::source_vm::find_own(h, _a11, key) }.found) {
             return false;
         }
+    }
+    if crate::source_vm::watch_proto(h, crate::realm::array_prototype_row())
+        && crate::source_vm::watch_proto(h, crate::realm::array_iterator_prototype_row())
+        && crate::source_vm::watch_proto(h, crate::realm::object_prototype_row())
+        && crate::source_vm::watch_proto(h, crate::value::id(entries) as i64)
+    {
+        h.resolution.entries_clean_epoch = h.resolution.proto_epoch;
     }
     return true;
 }
@@ -430,7 +489,7 @@ pub fn plan_list(job: &mut crate::source_vm::Job<'_>, p: &mut ExportItem, plan: 
         if !(export_object(job.heap, current)) {
             return false;
         }
-        let mut kind: i64 = crate::compiler_intrinsics::class_index({ let _a20 = job.heap.intrinsic_keys.kind; crate::compiler_intrinsics::data_slot(job.heap, current, _a20) });
+        let mut kind: i64 = crate::compiler_intrinsics::fast_class_index(job.heap, current);
         if (kind == 5i64) {
             if !({ let _a21 = (p.depth).wrapping_add(1i64); plan_indexed(job.heap, current, _a21, plan) }) {
                 return false;
@@ -562,6 +621,10 @@ pub fn emit_descriptors(h: &mut crate::source_vm::Heap, plan: &mut ExportPlan, m
 }
 
 pub fn encode_descriptors(job: &mut crate::source_vm::Job<'_>, args: &[crate::value::Value], pairs: bool) -> crate::value::Value {
+    let allow_direct = !pairs && job.heap.direct_export_enabled;
+    if allow_direct {
+        job.heap.direct_export_enabled = false;
+    }
     if (((((((args).len() as i64) != 9i64) || !(crate::value::is_object(bbp_rt::idx_nobc(&(args)[..], (0i64) as usize)))) || !(crate::value::is_number(bbp_rt::idx_nobc(&(args)[..], (1i64) as usize)))) || !(crate::value::is_number(bbp_rt::idx_nobc(&(args)[..], (2i64) as usize)))) || !(export_ready(job, args, false))) {
         return crate::value::js_undefined();
     }
@@ -586,6 +649,22 @@ pub fn encode_descriptors(job: &mut crate::source_vm::Job<'_>, args: &[crate::va
     }
     if (((job.heap.fault != crate::source_vm::Fault::None) || !({ let _a2 = ((((plan.items).len() as i64)).wrapping_add(plan.arrays)).wrapping_add(1i64); crate::source_vm::nodes_fit(&*(job.heap), _a2) })) || !({ let _a3 = ((6i64).wrapping_mul(((plan.items).len() as i64))).wrapping_add(2i64); crate::source_vm::values_fit(&*(job.heap), _a3) })) {
         return crate::value::js_undefined();
+    }
+    if allow_direct
+        && crate::value::is_null(args[3])
+        && crate::source_vm::node(&*(job.heap), crate::value::id(args[7]) as i64).count == 0u32
+        && crate::source_vm::nodes_fit(&*(job.heap), 16i64)
+        && crate::source_vm::values_fit(&*(job.heap), 32i64)
+    {
+        let cost = plan.cost;
+        let pair: [crate::value::Value; 2] = [crate::value::js_null(), crate::value::number(cost as f64)];
+        let res = crate::regexp_object::new_array(job.heap, &pair[..]);
+        if job.heap.fault != crate::source_vm::Fault::None {
+            return crate::value::js_undefined();
+        }
+        job.heap.direct_export_plan = plan;
+        job.heap.direct_export_valid = true;
+        return res;
     }
     return { let _a4 = args[(3i64) as usize]; emit_descriptors(job.heap, &mut plan, _a4, &[]) };
 }

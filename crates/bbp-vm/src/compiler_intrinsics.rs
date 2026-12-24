@@ -848,8 +848,151 @@ pub fn sequence_result__ref_Job_Intrinsic(job: &mut crate::source_vm::Job<'_>, m
     return crate::value::js_hole();
 }
 
+#[inline(always)]
+fn runtime_primary_key(h: &crate::source_vm::Heap, k: i64) -> crate::value::Value {
+    match k {
+        20 => h.intrinsic_keys.fqn,
+        21 => h.intrinsic_keys.spelling,
+        1 | 2 | 3 | 4 | 29 | 30 | 32 | 36 => h.intrinsic_keys.count,
+        5 | 6 | 7 | 8 | 9 | 10 | 11 | 18 | 28 | 31 => h.intrinsic_keys.array,
+        16 => h.intrinsic_keys.cells.lazy_fn,
+        17 => h.intrinsic_keys.cells.chunk,
+        34 => h.intrinsic_keys.cells.state,
+        38 => h.intrinsic_keys.cells.atom_state,
+        _ => crate::value::js_hole(),
+    }
+}
+
+#[inline]
+pub fn fast_class_index(h: &mut crate::source_vm::Heap, v: crate::value::Value) -> i64 {
+    if crate::value::is_object(v) && ((h.runtime_kind_cache).len() == 256) && (h.fault == crate::source_vm::Fault::None) {
+        let n = crate::source_vm::node(&*(h), (crate::value::id(v)) as i64);
+        let sh = crate::source_vm::shape_id(n);
+        if !crate::source_vm::initialized(n) && n.kind == 0i8 && sh < 16777216u32 {
+            let ptag = crate::source_vm::parent_tag(&*(h), n);
+            if ptag != crate::value::no_row() {
+                let idx = (((sh.wrapping_mul(1619u32)) ^ (ptag.wrapping_mul(257u32))) & 255u32) as usize;
+                let site = bbp_rt::idx_nobc(&(h.runtime_kind_cache)[..], idx);
+                if site.shape == sh
+                    && site.ptag == ptag
+                    && site.node_kind == 0i8
+                    && site.proto_epoch == h.resolution.proto_epoch
+                    && site.cache_epoch == h.resolution.cache_epoch
+                    && site.rt_kind != -2i8
+                {
+                    return site.rt_kind as i64;
+                }
+            }
+        }
+    }
+    let k_val = { let _a0 = h.intrinsic_keys.kind; data_slot(h, v, _a0) };
+    class_index(k_val)
+}
+
 pub fn runtime_value(h: &mut crate::source_vm::Heap, mut op: Intrinsic, mut v: crate::value::Value) -> crate::value::Value {
-    
+    let mut rk_idx: i64 = -1i64;
+    let mut rk_shape: u32 = 0u32;
+    let mut rk_ptag: u32 = crate::value::no_row();
+    let mut rk_nkind: i8 = 0i8;
+    if crate::value::is_object(v) && ((h.proto_sites).len() == 8192) && (h.fault == crate::source_vm::Fault::None) {
+        if (h.runtime_kind_cache).is_empty() {
+            (h.runtime_kind_cache).resize_with_val(256, crate::source_vm::RuntimeKindSite::default());
+        }
+        let n = crate::source_vm::node(&*(h), (crate::value::id(v)) as i64);
+        let sh = crate::source_vm::shape_id(n);
+        if !crate::source_vm::initialized(n) && n.kind == 0i8 && sh < 16777216u32 {
+            let ptag = crate::source_vm::parent_tag(&*(h), n);
+            if ptag != crate::value::no_row() {
+                let idx = (((sh.wrapping_mul(1619u32)) ^ (ptag.wrapping_mul(257u32))) & 255u32) as usize;
+                let site = bbp_rt::idx_nobc(&(h.runtime_kind_cache)[..], idx);
+                if site.shape == sh
+                    && site.ptag == ptag
+                    && site.node_kind == 0i8
+                    && site.proto_epoch == h.resolution.proto_epoch
+                    && site.cache_epoch == h.resolution.cache_epoch
+                    && site.rt_kind != -2i8
+                {
+                    let k = site.rt_kind as i64;
+                    if op == Intrinsic::RuntimeKind || op == Intrinsic::SlotWrites {
+                        let owned = (k >= 0i64)
+                            && (k < 64i64)
+                            && (dense_slot(&*(h), h.intrinsic_keys.owned, k) == crate::value::boolean(true));
+                        if op == Intrinsic::RuntimeKind {
+                            return if owned { crate::value::number(k as f64) } else { crate::value::number(0.0f64) };
+                        }
+                        if k < 0i64 || k >= 64i64 {
+                            return crate::value::boolean(false);
+                        }
+                        return if owned && k > 0i64 { crate::value::boolean(true) } else { crate::value::js_hole() };
+                    }
+                    if op == Intrinsic::IsTypeValue {
+                        return crate::value::boolean(k >= 64i64);
+                    }
+                    let matched = match op {
+                        Intrinsic::KeywordOf => k == 20i64,
+                        Intrinsic::SymbolOf => k == 21i64,
+                        Intrinsic::IsEntry => k == 3i64,
+                        Intrinsic::VectorStore | Intrinsic::HoldsVector => (k >= 1i64) && (k <= 3i64),
+                        Intrinsic::MapOf => (k == 28i64) || (k == 29i64) || (k == 30i64),
+                        Intrinsic::IsView | Intrinsic::ViewOf => (k >= 5i64) && (k <= 11i64),
+                        Intrinsic::IsLazy | Intrinsic::LazyOf => k == 16i64,
+                        Intrinsic::IsChunkedCons | Intrinsic::ChunkedConsOf => k == 17i64,
+                        Intrinsic::ChunkOf => k == 18i64,
+                        Intrinsic::IsMapTransient => (k == 31i64) || (k == 32i64),
+                        Intrinsic::IsTransientCell => k == 4i64,
+                        Intrinsic::TransientSetOf => k == 34i64,
+                        Intrinsic::IsTransient => (k == 4i64) || (k == 31i64) || (k == 32i64) || (k == 34i64),
+                        Intrinsic::IsAtomCell => k == 38i64,
+                        Intrinsic::QueueHas => k == 36i64,
+                        _ => false,
+                    };
+                    let is_bool_op = matches!(
+                        op,
+                        Intrinsic::HoldsVector
+                            | Intrinsic::IsEntry
+                            | Intrinsic::IsView
+                            | Intrinsic::IsLazy
+                            | Intrinsic::IsChunkedCons
+                            | Intrinsic::IsTransientCell
+                            | Intrinsic::IsMapTransient
+                            | Intrinsic::IsTransient
+                            | Intrinsic::IsAtomCell
+                            | Intrinsic::QueueHas
+                    );
+                    let handled_op = matched
+                        || is_bool_op
+                        || matches!(
+                            op,
+                            Intrinsic::KeywordOf
+                                | Intrinsic::SymbolOf
+                                | Intrinsic::VectorStore
+                                | Intrinsic::MapOf
+                                | Intrinsic::ViewOf
+                                | Intrinsic::LazyOf
+                                | Intrinsic::ChunkedConsOf
+                                | Intrinsic::ChunkOf
+                                | Intrinsic::TransientSetOf
+                        );
+                    if handled_op {
+                        if !matched {
+                            return if is_bool_op { crate::value::boolean(false) } else { crate::value::js_undefined() };
+                        }
+                        if site.field_slot >= 0i8 {
+                            let fv = crate::source_vm::shaped_value(&*(h), n, site.field_slot as i64);
+                            if !crate::value::is_accessor(fv) && !crate::value::is_undefined(fv) {
+                                return if is_bool_op { crate::value::boolean(true) } else { v };
+                            }
+                        }
+                    }
+                } else {
+                    rk_idx = idx as i64;
+                    rk_shape = sh;
+                    rk_ptag = ptag;
+                    rk_nkind = 0i8;
+                }
+            }
+        }
+    }
     let mut kind: crate::value::Value = if ((crate::value::is_null(v) || crate::value::is_undefined(v)) || (!(crate::value::is_object(v)) && { let _a0 = h.intrinsic_keys.kind; primitive_lacks(h, v, _a0) })) {
         crate::value::js_undefined()
     } else { { let _a1 = h.intrinsic_keys.kind; data_slot(h, v, _a1) } };
@@ -857,6 +1000,39 @@ pub fn runtime_value(h: &mut crate::source_vm::Heap, mut op: Intrinsic, mut v: c
         return crate::value::js_hole();
     }
     let mut k: i64 = class_index(kind);
+    if rk_idx >= 0i64 && ((k >= 0i64 && k <= 65i64) || crate::value::is_undefined(kind)) && (h.fault == crate::source_vm::Fault::None) {
+        let kw = crate::value::sid(h.intrinsic_keys.kind);
+        let pidx = crate::source_vm::proto_index(rk_shape, rk_ptag, kw);
+        let ps = bbp_rt::idx_nobc(&(h.proto_sites)[..], pidx as usize);
+        if ps.key == kw
+            && ps.epoch == h.resolution.proto_epoch
+            && ps.aux == rk_ptag
+            && (ps.shape_meta == crate::source_vm::proto_meta(rk_shape, 2u8, rk_nkind)
+                || ps.shape_meta == crate::source_vm::proto_meta(rk_shape, 3u8, rk_nkind))
+        {
+            let rt_k: i8 = if crate::value::is_undefined(kind) { -1i8 } else { k as i8 };
+            let mut fslot: i8 = -1i8;
+            if rt_k >= 0i8 && rk_shape != 0u32 {
+                let pkey = runtime_primary_key(&*(h), k);
+                if crate::value::is_string(pkey) {
+                    let (pos, _) = crate::source_vm::shape_find(h, rk_shape as i64, pkey);
+                    if pos >= 0i64 && pos < 127i64 {
+                        fslot = pos as i8;
+                    }
+                }
+            }
+            h.runtime_kind_cache[rk_idx as usize] = crate::source_vm::RuntimeKindSite {
+                shape: rk_shape,
+                ptag: rk_ptag,
+                proto_epoch: h.resolution.proto_epoch,
+                cache_epoch: h.resolution.cache_epoch,
+                rt_kind: rt_k,
+                field_slot: fslot,
+                node_kind: rk_nkind,
+                pad: 0u8,
+            };
+        }
+    }
     if ((op == Intrinsic::SlotWrites) || (op == Intrinsic::RuntimeKind)) {
         if ((k < 0i64) && !(crate::value::is_undefined(kind))) {
             return crate::value::js_hole();

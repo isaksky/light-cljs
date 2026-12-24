@@ -91,15 +91,58 @@ pub fn decode_descriptors(job: &mut crate::source_vm::Job<'_>, args: &[crate::va
     return false;
 }
 
+#[inline(always)]
+fn plain_import_coll(h: &crate::source_vm::Heap, v: crate::value::Value, kind: i64, proto_row: i64) -> bool {
+    if !crate::collections::is_collection(h, v, kind) {
+        return false;
+    }
+    let n = crate::source_vm::node(h, crate::value::id(v) as i64);
+    crate::source_vm::key_count(n) == 0u32
+        && !crate::source_vm::initialized(n)
+        && crate::source_vm::proto(n, &(h.extras)[..]) == crate::value::object(proto_row)
+}
+
+#[inline(always)]
+fn plain_import_array(h: &crate::source_vm::Heap, v: crate::value::Value) -> bool {
+    let n = crate::source_vm::node(h, crate::value::id(v) as i64);
+    crate::source_vm::key_count(n) == 0u32
+        && !crate::source_vm::initialized(n)
+        && crate::source_vm::implicit_parent(n)
+}
+
 pub fn import_stack(job: &mut crate::source_vm::Job<'_>, args: &[crate::value::Value]) -> bool {
-    
-    
     let mut pending: crate::value::Value = bbp_rt::idx_nobc(&(args)[..], (0i64) as usize);
     let mut values: crate::value::Value = bbp_rt::idx_nobc(&(args)[..], (1i64) as usize);
     let mut borrowed: crate::value::Value = bbp_rt::idx_nobc(&(args)[..], (4i64) as usize);
     let mut primitives: crate::value::Value = bbp_rt::idx_nobc(&(args)[..], (5i64) as usize);
+    if job.heap.resolution.import_clean_epoch == job.heap.resolution.proto_epoch
+        && crate::source_vm::dense_access(job, pending)
+        && crate::source_vm::writable(&*(job), crate::value::id(pending) as i64)
+        && plain_import_array(&*(job.heap), pending)
+        && plain_import_coll(&*(job.heap), values, 0i64, crate::realm::map_prototype_row())
+        && crate::source_vm::writable(&*(job), crate::value::id(values) as i64)
+        && plain_import_coll(&*(job.heap), borrowed, 2i64, crate::realm::weak_map_prototype_row())
+        && crate::source_vm::writable(&*(job), crate::value::id(borrowed) as i64)
+        && plain_import_coll(&*(job.heap), primitives, 0i64, crate::realm::map_prototype_row())
+        && crate::source_vm::writable(&*(job), crate::value::id(primitives) as i64)
+    {
+        return true;
+    }
     if (((((((((((((!(crate::source_vm::dense_access(job, pending)) || !({ let _a0 = ((crate::value::id(pending)) as i64); crate::source_vm::writable(&*(job), _a0) })) || !({ let _a1 = { let _a2 = job.heap.intrinsic_keys.descriptors.push; crate::compiler_intrinsics::data_slot(job.heap, pending, _a2) }; let _a3 = crate::realm::Builtin::ArrayPrototypePush; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a1, _a3) })) || !({ let _a4 = { let _a5 = job.heap.intrinsic_keys.imports.pop; crate::compiler_intrinsics::data_slot(job.heap, pending, _a5) }; let _a6 = crate::realm::Builtin::ArrayPrototypePop; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a4, _a6) })) || !(crate::collections::is_collection(&*(job.heap), values, 0i64))) || !({ let _a7 = ((crate::value::id(values)) as i64); crate::source_vm::writable(&*(job), _a7) })) || !({ let _a8 = { let _a9 = job.heap.intrinsic_keys.get; crate::compiler_intrinsics::data_slot(job.heap, values, _a9) }; let _a10 = crate::realm::Builtin::MapPrototypeGet; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a8, _a10) })) || !({ let _a11 = { let _a12 = job.heap.intrinsic_keys.imports.set_method; crate::compiler_intrinsics::data_slot(job.heap, values, _a12) }; let _a13 = crate::realm::Builtin::MapPrototypeSet; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a11, _a13) })) || !(crate::collections::is_collection(&*(job.heap), borrowed, 2i64))) || !({ let _a14 = ((crate::value::id(borrowed)) as i64); crate::source_vm::writable(&*(job), _a14) })) || !({ let _a15 = { let _a16 = job.heap.intrinsic_keys.imports.set_method; crate::compiler_intrinsics::data_slot(job.heap, borrowed, _a16) }; let _a17 = crate::realm::Builtin::WeakMapPrototypeSet; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a15, _a17) })) || !(crate::collections::is_collection(&*(job.heap), primitives, 0i64))) || !({ let _a18 = ((crate::value::id(primitives)) as i64); crate::source_vm::writable(&*(job), _a18) })) || !({ let _a19 = { let _a20 = job.heap.intrinsic_keys.imports.set_method; crate::compiler_intrinsics::data_slot(job.heap, primitives, _a20) }; let _a21 = crate::realm::Builtin::MapPrototypeSet; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a19, _a21) })) {
         return false;
+    }
+    if plain_import_array(&*(job.heap), pending)
+        && plain_import_coll(&*(job.heap), values, 0i64, crate::realm::map_prototype_row())
+        && plain_import_coll(&*(job.heap), borrowed, 2i64, crate::realm::weak_map_prototype_row())
+        && plain_import_coll(&*(job.heap), primitives, 0i64, crate::realm::map_prototype_row())
+    {
+        if crate::source_vm::watch_proto(job.heap, crate::realm::array_prototype_row())
+            && crate::source_vm::watch_proto(job.heap, crate::realm::map_prototype_row())
+            && crate::source_vm::watch_proto(job.heap, crate::realm::weak_map_prototype_row())
+            && crate::source_vm::watch_proto(job.heap, crate::realm::object_prototype_row())
+        {
+            job.heap.resolution.import_clean_epoch = job.heap.resolution.proto_epoch;
+        }
     }
     return true;
 }
