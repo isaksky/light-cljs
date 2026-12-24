@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 
-# Exercise the default Goose build and the explicit V8 build separately.
+# Exercise the default pure-Rust `#![no_std]` BBP build and the explicit V8 build separately.
 # The pinned ClojureScript comparisons use the native default.
 jobs:
   fast-tests:
@@ -24,11 +24,6 @@ jobs:
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
           bb: latest
-      - name: Build the pinned Goose compiler
-        if: matrix.engine == 'bbp-macros'
-        run: |
-          bb crates/big-boy-pants-js/scripts/build-goose.bb
-          echo "$PWD/target/bbp-tools/bin" >> "$GITHUB_PATH"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -44,6 +39,9 @@ jobs:
           git -C research/clojurescript checkout --detach FETCH_HEAD
       - run: cargo fmt --check
       - run: cargo clippy --locked --no-default-features --features ${{ matrix.engine }} --all-targets -- -D warnings
+      - name: Verify bbp-host and #![no_std] / zero-alloc core crate guards
+        if: matrix.engine == 'bbp-macros'
+        run: cargo nextest run --locked -p bbp-host --profile ci
       - env:
           LIGHT_CLJS_REQUIRE_RESEARCH: '1'
         run: cargo nextest run --locked --no-default-features --features ${{ matrix.engine }} --profile ci
@@ -61,10 +59,6 @@ jobs:
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
           bb: latest
-      - name: Build the pinned Goose compiler
-        run: |
-          bb crates/big-boy-pants-js/scripts/build-goose.bb
-          echo "$PWD/target/bbp-tools/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-node@v4
         with:
           node-version: '26.12.0'
