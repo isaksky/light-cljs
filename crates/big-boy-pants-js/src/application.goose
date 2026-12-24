@@ -419,7 +419,7 @@ fn dispatch(code: source::Code&, heap: source::Heap&, roots: const snapshot::Bin
         clean = job.status == tiny::Status.Complete && job.fault == source::Fault.None &&
             !job.effect_pending && job.frames.len == 0 && job.queue_head == job.queue.len &&
             job.rejection_head == job.rejections.len && job.claims == 0;
-        if native.report { native.total_steps += job.steps; jit::report(native); }
+        if native.report { jit::report(native); }
         lexicals = job.lexicals;
         templates.clear(); templates.append(job.templates[..]);
         release_handles(heap, bytes);

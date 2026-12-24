@@ -41,7 +41,6 @@ import .collections;
 import .string_methods;
 import .date;
 import .json;
-import .fast_dispatch;
 
 namespace source;
 
@@ -365,7 +364,7 @@ root struct Code {
     functions:    Function[>..]   = [], constants: Value[>..] = [], children: u32[>..] = [],
     units:        u16[>..]        = [], strings: Str[>..] = [], valid: bool = false,
     error:        tiny::LoadError = tiny::LoadError.None, error_pc: i64 = -1,
-    ins:          Ins[>..]        = [], packed: u64[>..] = [], decoded: i64 = 0,
+    ins:          Ins[>..]        = [], decoded: i64 = 0,
     depths:       u8[>..]         = [], deep_depths: DeepDepth[>..] = [],
     spans:        u8[>..]         = [], span_meta: SpanMeta[>..] = [],
     // Only the CLI has a link-time service image. A nonzero entry points
@@ -1778,7 +1777,7 @@ fn shift_ins(ins: Ins, delta: u32) -> Ins {
     };
 }
 fn truncate_pcs(code: Code&, count: i64) {
-    code.ins.resize(count); if code.packed.len > count { code.packed.resize(count); } code.depths.resize(count);
+    code.ins.resize(count); code.depths.resize(count);
     while code.deep_depths.len > 0 && code.deep_depths[code.deep_depths.len - 1].pc >= count { code.deep_depths.pop(); }
 }
 fn set_depth(code: Code&, pc: i64, depth: i64) {
@@ -2095,7 +2094,6 @@ fn append_validated_ops(code: Code&, fn_from: i64, ops: const Op[:], byte_delta:
             if op.depth >= 0 { height = max(height, max(op.depth as i64, op.depth - pop + push)); }
         }
         fuse_function(code, f, f.start);
-        pack_function(code, f, f.start);
         flush_span(code.spans, spans); code.span_meta[fid] = spans.meta;
         code.heights[fid] = height as u32;
     }
@@ -2187,7 +2185,6 @@ fn load_bytes(code: Code&, bytes: const u8[:]) -> bool {
             if oc == opcode::JumpIfFalse { record_branch(code, f.start, f.constants, pc); }
         }
         fuse_function(code, f, f.start);
-        pack_function(code, f, f.start);
         work.push(0); fn_depths[0] = 0;
         while work.len > 0 {
             let rel = work.pop(); let pc = f.start + rel; let d: i64 = fn_depths[rel];
@@ -2231,10 +2228,6 @@ fn append_code(out: Code&, other: const Code&) -> i64 {
     let span_off = out.spans.len;
     for f in other.functions { var n = f; n.start += ops as u32; n.constants += constants as u32; n.children += children as u32; n.name_start += units as u32; if n.has_text { n.text_start += bytes as u32; n.text_end += bytes as u32; } out.functions.push(n); }
     for x in other.ins { out.ins.push(shift_ins(x, ops as u32)); }
-    for fi in functions..out.functions.len {
-        let nf = out.functions[fi];
-        pack_function(out, nf, nf.start);
-    }
     out.depths.append(other.depths);
     for d in other.deep_depths { out.deep_depths.push(DeepDepth { pc: d.pc + ops as u32, depth: d.depth }); }
     out.spans.append(other.spans);
@@ -6734,8 +6727,6 @@ inline fn fragment_ready(backend: Portable&, pc: i64, room: i64) -> i64 { return
 inline fn invoke_fragment(backend: Portable&, job: Job&, top: i64, pc: i64, allowance: i64, ran: i64, used: i64, site: i64) -> i64, i64, i64, i64 { return pc, ran, used, 0; }
 inline fn call_jit_hot(backend: Portable&, job: const Job&, fid: i64, argc: i64) -> bool { return false; }
 inline fn run_prepared_call(backend: Portable&, job: Job&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
-inline fn fast_dispatch_mode(backend: Portable&) -> u8 { return 0; }
-inline fn run_fast_dispatch(backend: Portable&, job: Job&, loops: LoopCache&, memo_blocked: i64, st: FastState&) -> bool { return false; }
 // Even at maximal limits, a helper can spend the work backing this
 // window. Recheck before each deferred probe, including fused reads.
 // In units of 2^32 work a shape or dictionary walk costs at most one
@@ -7464,52 +7455,11 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
         // Each pass of this loop dispatches one instruction; fast-path JS
         // closure calls and returns transition frames in place without
         // leaving the inner loop.
-        var fid = init_fid;
-        let fast_mode = fast_dispatch_mode(backend);
         loop {
             if ran >= left {
                 var ok = false;
                 ok, ran, used, left = refill_fuel(job, top, pc, allowance, ran, used);
                 if !ok { return used; }
-            }
-            if !metered && inline_calls && !guarded && fast_mode != 0 && !meter_probe(heap, left) &&
-                pc < code.packed.len && fast_entry_ok(code.packed[pc], pc, fast_depth, named_miss) {
-                var st = FastState {
-                    pc:         pc, at: at, sp: stack.len, lb: lb, ob: ob, top: top, ltop: locals.len,
-                    fast_depth: fast_depth, ran: ran, left: left, work_added: 0,
-                    work_rem:   heap.limits.work - heap.work, captures: captures,
-                    fid:        fid, f_consts: f.constants, f_strict: f.strict,
-                    named_miss: named_miss, exit_reason: fast_exit::Step,
-                };
-                if run_fast_dispatch(backend, job, loops, memo.blocked, st) {
-                    pc = st.pc; at = st.at; lb = st.lb; ob = st.ob; top = st.top;
-                    fast_depth = st.fast_depth; ran = st.ran; left = st.left;
-                    captures = st.captures; named_miss = st.named_miss;
-                    if st.fid != fid { fid = st.fid; f .= code.functions[fid]; }
-                    if st.exit_reason == fast_exit::Fuel { continue; }
-                    if st.exit_reason == fast_exit::Fragment {
-                        let site = fragment_ready(backend, pc, left - ran);
-                        if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
-                        continue;
-                    }
-                    if st.exit_reason == fast_exit::LoopEntry {
-                        if start_inline(loops, job, lb, f, pc) {
-                            job.steps += ran; heap.work += ran; used += ran; frames[top].pc = pc; return used;
-                        }
-                        continue;
-                    }
-                    if st.exit_reason == fast_exit::Backedge {
-                        let advanced, charged = loop_backedge(loops, job, lb, f, pc, left - ran, heap.limits.work - heap.work - ran, memo.blocked < 0);
-                        ran += advanced; heap.work += charged;
-                        if loops.inline_ready { job.steps += ran; heap.work += ran; used += ran; frames[top].pc = pc; return used; }
-                        left = min(left, heap.limits.work - heap.work);
-                        if advanced == 0 && inline_calls && !guarded {
-                            let site = fragment_ready(backend, pc, left - ran);
-                            if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
-                        }
-                        continue;
-                    }
-                }
             }
             at = pc; ran += 1;
             let op = program[at];
@@ -7835,7 +7785,6 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                         frames.pop(); locals.resize(lb); stack.resize(ob); stack.push(v);
                         top -= 1; fast_depth -= 1;
                         lb = caller_lb; ob = caller_ob; pc = caller_pc;
-                        fid = caller_fid;
                         f .= code.functions[caller_fid];
                         captures = if f.captures != 0 && caller_fn.is_object() { node(heap, caller_fn.id()).start } else { 0 };
                         named_miss = false;
@@ -7892,7 +7841,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                                             frames.push(Frame { function: callee_fid, pc: nf.start, local_base: new_lb, operand_base: base, callee: target, receiver: js_undefined(), argument_count: argc, input: js_undefined() });
                                             top += 1; fast_depth += 1;
                                             lb = new_lb; ob = base;
-                                            fid = callee_fid; f .= nf; pc = nf.start;
+                                            f .= nf; pc = nf.start;
                                             captures = new_captures; named_miss = false;
                                             if inline_calls { let site = fragment_ready(backend, pc, left - ran); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); } }
                                             continue;
@@ -7968,7 +7917,7 @@ fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&,
                                             frames.push(Frame { function: callee_fid, pc: nf.start, local_base: new_lb, operand_base: base, callee: target, receiver: receiver, argument_count: n_argc, input: js_undefined() });
                                             top += 1; fast_depth += 1;
                                             lb = new_lb; ob = base;
-                                            fid = callee_fid; f .= nf; pc = nf.start;
+                                            f .= nf; pc = nf.start;
                                             captures = new_captures; named_miss = false;
                                             if inline_calls { let site = fragment_ready(backend, pc, left - ran); if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); } }
                                             continue;

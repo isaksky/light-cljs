@@ -1,2 +1,2 @@
 // Process measurements and executable memory for the native session.
-c_headers = ["../../../src/goose/telemetry.h", "../../../src/goose/jit.h", "../../../src/goose/dispatch.h"];
+c_headers = ["../../../src/goose/telemetry.h", "../../../src/goose/jit.h"];

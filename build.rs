@@ -476,7 +476,7 @@ fn build_bbp() -> [u8; 32] {
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let runner = out.join("bbp-runner");
     let src = "crates/big-boy-pants-js/src";
-    let headers = ["src/goose/telemetry.h", "src/goose/jit.h", "src/goose/dispatch.h"];
+    let headers = ["src/goose/telemetry.h", "src/goose/jit.h"];
     for header in headers {
         println!("cargo::rerun-if-changed={header}");
     }

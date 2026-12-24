@@ -227,27 +227,3 @@ fn invoke_fragment(cache: jit::Cache&, owner: Job&, top: i64, pc_in: i64, allowa
         return entry.next, entry.steps, used, left;
     }
 }
-
-inline fn fast_dispatch_mode(cache: jit::Cache&) -> u8 {
-    let c .= owner_ref(cache);
-    return c.dispatch_mode;
-}
-
-fn run_fast_dispatch(cache: jit::Cache&, owner: Job&, loops: LoopCache&, memo_blocked: i64, st: FastState&) -> bool {
-    let c .= owner_ref(cache);
-    if c.dispatch_mode == 0 { return false; }
-    let job .= owner_ref(owner);
-    let ran_before = st.ran;
-    let ok = run_fast_slices(
-        c.dispatch_mode, job, loops, c.sites[..], c.route[..],
-        c.fragments_enabled, c.calls_enabled,
-        fragment_sites, min_fragment_steps, fragment_warmup,
-        jit::route_count, hot_call, calls::max_args,
-        c.call_builtin, memo_blocked, st,
-    );
-    if ok && c.report {
-        c.fast_entries += 1;
-        c.fast_steps += st.ran - ran_before;
-    }
-    return ok;
-}
