@@ -16,7 +16,8 @@ default `--macro-memory-limit` of 64 MiB.
 
 For CLI namespace builds with at least two slots and separate persistent
 BBP application sessions, the default budget includes one extra 64 MiB
-worker share (128 MiB total). Each session retains its 64 MiB cap. This
+worker share per additional slot, up to seven worker engines (512 MiB
+total at `--jobs 8`). Each session retains its 64 MiB cap. This
 requires filesystem roots, no cache blockers, no compiler data readers and
 warning mode off. Cache misses and artifact capture qualify. A full cache
 hit skips worker startup. An explicit limit sets the entire budget, so
@@ -32,25 +33,26 @@ can interrupt a later macro, a namespace wait or a cache observation.
 The normal drain reports the error in source order. This also works at
 two slots without lookahead.
 `LIGHT_CLJS_BBP_BALANCE` enables this scheduling when unset or set to
-`1`. Any other value disables it and the automatic share. Setting
-`LIGHT_CLJS_FRESH_UNIT_ISOLATES` also disables the share.
+`1`. Any other value disables it and the automatic shares. Setting
+`LIGHT_CLJS_FRESH_UNIT_ISOLATES` also disables the shares.
 
-When an uncached CLI build has one persistent BBP worker engine, the
+When an uncached CLI build has persistent BBP worker engines, the
 coordinator can use its own JavaScript session while it waits for an
-earlier definition. It can take a queued definition or declaration body
-from this namespace or a later namespace already in the queue. Only one
-engine can claim each job. Results, warnings and errors still reach the
-compiler in source order. When recording a manifest, the coordinator can
-only help with definitions in the current namespace. Assistance requires
+earlier definition or a running speculative top-level namespace. It can
+take a queued definition or declaration body from this namespace or a
+later namespace already in the queue. Only one engine can claim each job.
+Results, warnings and errors still reach the compiler in source order.
+When recording a manifest, the coordinator only assists with definitions
+in the current namespace on a single-worker pool. Assistance requires
 balanced scheduling and is disabled during artifact capture and scheduler
-stress runs. Set
-`LIGHT_CLJS_BBP_ASSIST=0` to compare the same worker budget without help.
+stress runs. Set `LIGHT_CLJS_BBP_ASSIST=0` to compare the same worker
+budget without help.
 
 For separate BBP application sessions and V8 isolates, the coordinator
 reserves the first 64 MiB or the full limit if smaller. Each additional
-worker engine needs another 64 MiB, up to three worker engines. Worker
-shares stay reserved during cache lookup. A fully cached build releases
-unused worker shares.
+worker engine needs another 64 MiB, up to seven worker engines on BBP
+(three on V8). Worker shares stay reserved during cache lookup. A fully
+cached build releases unused worker shares.
 
 `LIGHT_CLJS_BBP_PROJECT_FORK=1` lets persistent full JavaScript workers
 [restore a project snapshot](../src/compilation_session/project_image.rs).

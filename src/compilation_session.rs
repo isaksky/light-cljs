@@ -1449,7 +1449,7 @@ impl SharedCatalog {
     pub(crate) fn resources(&self) -> Option<&crate::evaluator::BuildResources> {
         self.resources.get()
     }
-    // Only the aggregate pool gets the extra share. Individual realms and
+    // Only the aggregate pool gets the extra shares. Individual realms and
     // readers keep their original limit, including after a full cache hit.
     #[cfg(light_bbp)]
     pub(crate) fn plan_default_bbp_worker(
@@ -1457,11 +1457,12 @@ impl SharedCatalog {
         options: &crate::evaluator::EvaluatorOptions,
         slots: crate::scheduler::Slots,
     ) -> usize {
+        let workers = slots.workers().min(MAX_POOL_WORKER_ISOLATES);
         let pool = self
             .pool_options
             .get_or_init(|| crate::evaluator::EvaluatorOptions {
                 memory_limit: crate::evaluator::DEFAULT_MEMORY_LIMIT
-                    + crate::evaluator::WORKER_SHARE,
+                    + workers * crate::evaluator::WORKER_SHARE,
                 ..options.clone()
             });
         pool_isolate_count(pool.memory_limit, slots)
@@ -5304,7 +5305,6 @@ impl CompilationSession {
     ) -> bool {
         !pending.is_empty()
             && self.shared.extended_assist()
-            && self.shared.late_project_image()
             && self.shared.ordered_engine_claims.get().is_some()
             && self.assist_while(host, None, pending.iter().copied(), waiting)
     }
@@ -6950,6 +6950,11 @@ pub(crate) fn isolate_count(limit: usize, slots: crate::scheduler::Slots) -> usi
 /// Additional `--jobs` slots run as lightweight engine-less Rust workers taking
 /// macro-free units, while the engine workers serve macro-expanding units first
 /// and fall back to engine-less views for macro-free units (light-cljs-1090).
+/// In-process BBP sessions have a much smaller per-worker footprint than V8
+/// isolates, so BBP scales up to 7 worker engines (8 total engines at `--jobs 8`).
+#[cfg(light_bbp)]
+pub(crate) const MAX_POOL_WORKER_ISOLATES: usize = 7;
+#[cfg(not(light_bbp))]
 pub(crate) const MAX_POOL_WORKER_ISOLATES: usize = 3;
 
 /// How many compile-time isolates (coordinator + workers) a JS unit
@@ -7344,7 +7349,9 @@ fn execute_pool_job(
                 view: &view,
                 has_engine,
             };
+            let started = std::time::Instant::now();
             let retire = run(Some(&ctx));
+            PoolCounters::add(&shared.counters.unit_ns, started);
             if use_plain {
                 slot.plain = Some(view);
             } else if !retire
@@ -10012,6 +10019,20 @@ mod root_index_tests {
             pool_isolate_count(4_000_000_000, slots(8)),
             1 + MAX_POOL_WORKER_ISOLATES
         );
+        assert_eq!(
+            pool_isolate_count(4_000_000_000, slots(16)),
+            1 + MAX_POOL_WORKER_ISOLATES
+        );
+        #[cfg(light_bbp)]
+        {
+            assert_eq!(MAX_POOL_WORKER_ISOLATES, 7);
+            assert_eq!(pool_isolate_count(512 << 20, slots(8)), 8);
+            for (n, expected) in [(1, 1), (2, 2), (4, 4), (8, 8), (12, 8)] {
+                let catalog = SharedCatalog::default();
+                let opts = crate::evaluator::EvaluatorOptions::default();
+                assert_eq!(catalog.plan_default_bbp_worker(&opts, slots(n)), expected);
+            }
+        }
         for n in [2, 4, 8, 12, 16] {
             for limit in [64 << 20, 128 << 20, 256 << 20, 2 << 30] {
                 let isolates = pool_isolate_count(limit, slots(n));

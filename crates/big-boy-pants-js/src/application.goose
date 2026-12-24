@@ -18,7 +18,8 @@ import .application_fork;
 namespace application;
 
 extern fn chan_param(handle: u64, which: i64) -> i64 = "bbp_chan_param";
-extern fn chan_load_image(handle: u64, out: u8[>..]&) -> bool = "bbp_chan_load_image";
+extern fn chan_image_len(handle: u64) -> i64 = "bbp_chan_image_len";
+extern fn chan_image_read(handle: u64, offset: i64, count: i64, out: u8[>..]&) -> bool = "bbp_chan_image_read";
 extern fn chan_cancelled(handle: u64) -> bool = "bbp_chan_is_cancelled";
 extern fn chan_push_drops(handle: u64, raw: const u8[:]) = "bbp_chan_push_drops";
 extern fn chan_send_rep(handle: u64, tag: i64, data: const u8[:], used: i64) = "bbp_chan_send_rep";
@@ -340,6 +341,92 @@ fn embedded(image: const u8[:], limit: i64, stack_limit: i64) {
     dispatch(code, heap, roots, limit);
 }
 
+// Stream the process-shared read-only embedded service image directly in
+// 64 KiB blocks so each in-process worker avoids allocating a temporary
+// multi-megabyte copy of the entire image at startup.
+fn read_chan<T>(chan: u64, image_len: i64, at: i64&, n: i64, rows: T[>..]&, scratch: u8[>..]&, prefix: i64 = 0) -> bool {
+    if n < prefix || n > 8388608 || rows.len != prefix { return false; }
+    while rows.len < n {
+        if 4 > image_len - at { return false; }
+        scratch.clear();
+        if !chan_image_read(chan, at, 4, scratch) { return false; }
+        let size, ok = binary::read_u32le(scratch, 0);
+        if !ok || size > 65536 + 10 || size > image_len - at - 4 { return false; }
+        at += 4;
+        scratch.clear();
+        if !chan_image_read(chan, at, size, scratch) { return false; }
+        var part, valid = from_bytes<T[>..]>(scratch);
+        if !valid || part.len == 0 || part.len > n - rows.len { return false; }
+        rows.append(part); at += size;
+    }
+    return true;
+}
+
+fn install_inprocess(chan: u64, code: source::Code&, heap: source::Heap&, roots: snapshot::Binding[>..]&) -> bool {
+    let image_len = chan_image_len(chan);
+    if image_len <= 0 || image_len > 4294967295 { return false; }
+    var at: i64 = 0; var scratch: u8[>..] = []; var headers: snapshot::Header[>..] = [];
+    if !read_chan(chan, image_len, at, 1, headers, scratch) { return false; }
+    let header = headers[0];
+    if header.version != snapshot::VERSION || header.allocator != 1 { return false; }
+    let n = header.ends;
+    if !read_chan(chan, image_len, at, n[0], code.source_bytes, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[1], code.functions, scratch) || !read_chan(chan, image_len, at, n[1], code.heights, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[2], code.constants, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[3], code.children, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[1], code.cold, scratch) { return false; }
+    code.span_meta.resize(code.functions.len, source::SpanMeta {});
+    if 4 > image_len - at { return false; }
+    scratch.clear();
+    if !chan_image_read(chan, at, 4, scratch) { return false; }
+    let size, ok = binary::read_u32le(scratch, 0);
+    if !ok || size > image_len - at - 4 { return false; }
+    at += 4;
+    for i in code.cold.len {
+        if code.cold[i] >= size { return false; }
+        code.cold[i] += 1;
+    }
+    code.image.push(0);
+    if !chan_image_read(chan, at, size, code.image) { return false; }
+    at += size;
+    if !read_chan(chan, image_len, at, n[5], code.units, scratch) { return false; }
+    if header.extras < 0 || header.extras > n[6] || !read_chan(chan, image_len, at, n[6], heap.nodes, scratch) || !read_chan(chan, image_len, at, header.extras, heap.extras, scratch) { return false; }
+    var extended: i64 = 0;
+    for row, i in heap.nodes {
+        if !snapshot::storage_fits(row, heap.extras, i, n) { return false; }
+        if row.extended() { extended += 1; }
+    }
+    if extended != heap.extras.len { return false; }
+    if !read_chan(chan, image_len, at, n[7], heap.values, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[8], heap.properties, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[9], heap.units, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[10], heap.constants, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[11], heap.source_bytes, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[12], heap.source_ranges, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[13], roots, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[14], code.strings, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[15], heap.strings, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[16], heap.latin1, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[17], heap.shapes, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[18], heap.accessors, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[19], heap.keys, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[20], heap.conts, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[21], code.sites, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[22], code.site_sources, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[23], code.site_records, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[24], code.patterns, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[25], code.pattern_ops, scratch) { return false; }
+    if !read_chan(chan, image_len, at, n[26], heap.buffer_data, scratch) || header.buffer_end < heap.buffer_data.len { return false; }
+    if !read_chan(chan, image_len, at, n[27], heap.locations, scratch) { return false; }
+    if at != image_len || !services::indexed_bodies(code, n[4]) { return false; }
+    code.decoded = code.functions.len; code.valid = true;
+    var id = source::reserve_identity();
+    while id == header.base || id == header.checkpoint { id = source::reserve_identity(); }
+    snapshot::state(header, id, heap);
+    heap.interned = snapshot::interned(heap);
+    return true;
+}
+
 fn embedded_inprocess(chan: u64) {
     let limit = chan_param(chan, 0);
     let stack_limit = chan_param(chan, 1);
@@ -348,12 +435,10 @@ fn embedded_inprocess(chan: u64) {
     if limit < 1 || stack_limit < 1 { fail("Invalid BBP session limits", chan); return; }
     var code = source::Code {}; var heap = source::Heap { code: code };
     var roots: snapshot::Binding[>..] = [];
-    {
-        var image: u8[>..] = [];
-        if !chan_load_image(chan, image) || !services::install(image, code, heap, roots) {
-            fail("Invalid embedded BBP services", chan); return;
-        }
+    if !install_inprocess(chan, code, heap, roots) {
+        fail("Invalid embedded BBP services", chan); return;
     }
+    trim_memory();
     heap.limits = limits(limit, stack_limit);
     dispatch(code, heap, roots, limit, chan, share_grant, wire_mode);
 }

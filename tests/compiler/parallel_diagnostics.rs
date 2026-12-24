@@ -668,7 +668,10 @@ fn check_spin_diagnostic(sources: &Sources, message: &str, site: &str) {
             "{slots} jobs, {mode:?}, {budget:?} MiB"
         );
         if slots > 1 {
-            let engines = (budget.unwrap_or(128) / 64 - 1).min(slots - 1);
+            let engines = match budget {
+                Some(mib) => (mib / 64 - 1).min(slots - 1).min(7),
+                None => (slots - 1).min(7),
+            };
             assert_eq!(stats.deferred_units.pool_engine_workers, engines);
             assert!((1..=engines).contains(&stats.deferred_units.pool_engine_participants));
         }
