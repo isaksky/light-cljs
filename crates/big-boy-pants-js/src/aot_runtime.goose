@@ -3,6 +3,8 @@ import .source_vm;
 import .jit;
 import .compiler_intrinsics;
 import .property_cache;
+import .construct_cache;
+import .iterators;
 import .export_schema;
 import .realm;
 import .vm;
@@ -24,6 +26,17 @@ inline fn aot_arg(argc: i64, a0: Value, a1: Value, a2: Value, a3: Value, extra: 
     if i == 2 { return a2; }
     if i == 3 { return a3; }
     return extra[extra_base + i - 4];
+}
+
+// Initialize or reset the per-site inline property cache on realm change.
+fn aot_ensure_ic(h_in: const Heap&, cache: jit::Cache&, n_sites: i64) {
+    let h .= heap_view(h_in);
+    let c .= owner_ref(cache);
+    if c.aot_ic_realm != h.identity || c.aot_prop_ic.len < n_sites {
+        c.aot_prop_ic.clear();
+        c.aot_prop_ic.resize(n_sites, jit::AotPropIC {});
+        c.aot_ic_realm = h.identity;
+    }
 }
 
 // Convert a catchable Heap.fault into an AOT Throw (or uncatchable Fault).
@@ -51,7 +64,7 @@ fn aot_capture_fault(owner: Job&, cache: jit::Cache&) {
 // Drain nested interpreted or native frames pushed above `orig_frames` by an AOT helper.
 // Returns true if the nested execution finished cleanly (job.frames.len == orig_frames).
 recursive fn aot_drain_nested(
-    owner:       Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner:       Job&, loops: LoopCache&, cache: jit::Cache&,
     orig_frames: i64, orig_ob: i64, orig_lb: i64, orig_h: i64,
 ) -> bool {
     let job .= owner_ref(owner);
@@ -59,6 +72,7 @@ recursive fn aot_drain_nested(
     let h .= job.heap;
     let saved_floor = job.aot_floor;
     job.aot_floor = orig_frames;
+    c.aot_memo.active = false;
     while job.status == tiny::Status.Ready && !job.effect_pending && !h.reclaim &&
         job.frames.len > orig_frames && c.aot_steps_left > 0 && job.aot_exc.is_hole() {
         if job.frames[job.frames.len - 1].function < 0 {
@@ -66,7 +80,7 @@ recursive fn aot_drain_nested(
             c.aot_steps_used += 1;
             c.aot_steps_left -= 1;
         } else {
-            let ran = dispatch_from(job, c.aot_steps_left, loops, cache, memo, orig_frames) { false };
+            let ran = dispatch_from(job, c.aot_steps_left, loops, cache, c.aot_memo, orig_frames, MeteredFalse {});
             c.aot_steps_used += ran;
             c.aot_steps_left -= ran;
         }
@@ -134,7 +148,7 @@ recursive fn aot_drain_nested(
 // Settle a slow-path VM operation that wrote its result onto job.operands[orig_ob]
 // (or pushed frames / set heap.fault).
 recursive fn aot_settle_op(
-    owner:       Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner:       Job&, loops: LoopCache&, cache: jit::Cache&,
     orig_frames: i64, orig_ob: i64, orig_lb: i64, orig_h: i64, has_result: bool,
 ) -> Value {
     let job .= owner_ref(owner);
@@ -148,7 +162,7 @@ recursive fn aot_settle_op(
         return js_undefined();
     }
     if job.frames.len > orig_frames {
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) {
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) {
             return js_undefined();
         }
     }
@@ -169,11 +183,87 @@ recursive fn aot_settle_op(
 
 // ---- Fast inline & slow-path operations called by generated AOT functions ----
 
-inline fn aot_truthy(h: const Heap&, v: Value) -> bool {
-    return truthy(h, v);
+inline fn aot_truthy(h_in: const Heap&, v: Value) -> bool {
+    if v.is_object() { return true; }
+    if v.is_bool() { return v.flag(); }
+    if v.is_null() || v.is_undefined() { return false; }
+    return truthy_slow(h_in, v);
 }
 
-inline fn aot_is_function(h: const Heap&, v: Value) -> bool {
+inline fn aot_eq_hit(x: Value, y: Value) -> i64 {
+    if x.is_number() && y.is_number() { return if x.num() == y.num() { 1 } else { 0 }; }
+    if x.word == y.word && !x.is_number() { return 1; }
+    if x.tag() != y.tag() { return 0; }
+    return -1;
+}
+
+inline fn aot_cell_hit(h_in: const Heap&, c: Value) -> Value {
+    let h .= heap_view(h_in);
+    if c.is_object() && c.id() < h.nodes.len {
+        let row .= node(h, c.id());
+        if row.kind == node_kind::Binding && row.initialized() { return row.value; }
+    }
+    return js_hole();
+}
+
+inline fn aot_prop_hit(h_in: const Heap&, ic: const jit::AotPropIC&, receiver: Value) -> Value {
+    let h .= heap_view(h_in);
+    if !receiver.is_object() { return js_hole(); }
+    let o = receiver.id();
+    let rec .= node(h, o);
+    if ic.mode == field_mode::OwnShape && rec.kind == ic.kind && !rec.initialized() && rec.shape_id() == ic.shape &&
+        ic.reclaim == (h.reclaims as u32) && (rec.kind != node_kind::Object || rec.run_count() == 0) {
+        let v = shaped_value(h, rec, ic.aux);
+        return if !v.is_accessor() { v } else { js_hole() };
+    }
+    if ic.mode == field_mode::ProtoValue && rec.kind == ic.kind && !rec.initialized() && rec.shape_id() == ic.shape &&
+        ic.reclaim == (h.reclaims as u32) && ic.aux2 == h.resolution.proto_epoch && ic.aux == parent_tag(h, rec) &&
+        (rec.kind != node_kind::Object || rec.run_count() == 0) {
+        return ic.value;
+    }
+    if ic.mode == field_mode::ArrayLength && rec.kind == node_kind::Array {
+        return number(rec.length);
+    }
+    return js_hole();
+}
+
+inline fn aot_prop_hit_lazy(h_in: const Heap&, ic: const jit::AotPropIC&, receiver: Value) -> Value {
+    let h .= heap_view(h_in);
+    if !receiver.is_object() || lazy_function(h, receiver.id()) { return js_hole(); }
+    return aot_prop_hit(h, ic, receiver);
+}
+
+inline fn aot_global_hit(owner: const Job&, ic: const jit::AotPropIC&) -> Value {
+    let job .= job_const_view(owner);
+    let h .= job.heap;
+    if ic.mode == field_mode::OwnShape && ic.reclaim == (h.reclaims as u32) && !job.lexicals.is_object() && h.global.is_object() {
+        let gn .= node(h, h.global.id());
+        if !gn.initialized() && gn.shape_id() == ic.shape && gn.run_count() == 0 {
+            let v = shaped_value(h, gn, ic.aux);
+            return if !v.is_accessor() { v } else { js_hole() };
+        }
+    }
+    return js_hole();
+}
+
+inline fn aot_can_direct(owner: const Job&, cache: jit::Cache&, callee: Value, expected_fid: i64) -> bool {
+    let job .= job_const_view(owner);
+    let c .= owner_ref(cache);
+    let h .= job.heap;
+    if !callee.is_object() { return false; }
+    let tid: i64 = callee.id();
+    if tid >= h.nodes.len || (tid < h.intrinsics.len && h.intrinsics[tid] != Intrinsic.None) { return false; }
+    let tn .= node(h, tid);
+    if tn.kind == node_kind::Closure && tn.function == expected_fid &&
+        c.aot_depth < aot_max_depth && job.frames.len + c.aot_depth + 2 < h.limits.frames && !h.reclaim && c.aot_steps_left > 0 {
+        if c.aot_report || c.report { c.aot_direct_calls += 1; }
+        return true;
+    }
+    return false;
+}
+
+inline fn aot_is_function(h_in: const Heap&, v: Value) -> bool {
+    let h .= heap_view(h_in);
     if !v.is_object() { return false; }
     let k = node(h, v.id()).kind;
     return k == node_kind::Closure || k == node_kind::Builtin || k == node_kind::BoundFunction ||
@@ -188,18 +278,8 @@ fn aot_strict_eq_slow(owner: Job&, cache: jit::Cache&, x: Value, y: Value) -> bo
     return yes;
 }
 
-inline fn aot_strict_eq(owner: Job&, cache: jit::Cache&, x: Value, y: Value) -> bool {
-    let job .= owner_ref(owner);
-    let r = strict_eq_fast(job.heap, x, y);
-    return if r >= 0 { r == 1 } else { aot_strict_eq_slow(job, cache, x, y) };
-}
-
-fn aot_loose_eq_nullish(x: Value) -> bool {
-    return x.is_null() || x.is_undefined();
-}
-
 recursive fn aot_binary(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&,
     op:    u8, x: Value, y: Value,
 ) -> Value {
     if x.is_number() && y.is_number() {
@@ -224,7 +304,7 @@ recursive fn aot_binary(
             job.operands.resize(orig_ob);
             return js_undefined();
         }
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) {
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) {
             return js_undefined();
         }
         a = job.operands[orig_ob];
@@ -238,7 +318,7 @@ recursive fn aot_binary(
 }
 
 recursive fn aot_unary(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&,
     op:    u8, v_in: Value,
 ) -> Value {
     if v_in.is_number() { return number(unary_number(op, v_in.num())); }
@@ -259,7 +339,7 @@ recursive fn aot_unary(
         job.operands.push(v);
         start_convert(job, Hint.Number, true, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
         v = job.operands[orig_ob];
         job.operands.resize(orig_ob);
         if v.is_number() { return number(unary_number(op, v.num())); }
@@ -276,7 +356,7 @@ recursive fn aot_unary(
 }
 
 recursive fn aot_numeric2(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&,
     a_in:  Value, b_in: Value,
 ) -> Value, Value {
     if a_in.is_number() && b_in.is_number() { return a_in, b_in; }
@@ -291,7 +371,7 @@ recursive fn aot_numeric2(
         job.operands.push(a); job.operands.push(b);
         start_convert(job, Hint.Number, true, 2, 2);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(), js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(), js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(), js_undefined(); }
         a = job.operands[orig_ob]; b = job.operands[orig_ob + 1];
         job.operands.resize(orig_ob);
     }
@@ -301,16 +381,35 @@ recursive fn aot_numeric2(
     return x, y;
 }
 
-recursive fn aot_get_named_slow(
-    owner:   Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
-    site_pc: i64, receiver: Value, name: Value,
+// Per-site IC miss handler for GetField. Populates c.aot_prop_ic[ic_id] from
+// h.field_cache when read_named succeeds on a cacheable receiver.
+recursive fn aot_get_named_miss(
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&,
+    ic_id: i64, site_pc: i64, receiver: Value, name: Value,
 ) -> Value {
     let job .= owner_ref(owner);
+    let c .= owner_ref(cache);
     let h .= job.heap;
     if h.field_cache.len != 0 {
         let v = read_named(job, site_pc, receiver, name);
         if h.fault != Fault.None { aot_capture_fault(job, cache); return js_undefined(); }
-        if !v.is_hole() { return v; }
+        if !v.is_hole() {
+            if ic_id >= 0 && ic_id < c.aot_prop_ic.len && receiver.is_object() {
+                let o = receiver.id();
+                let rec .= node(h, o);
+                if rec.kind != node_kind::Proxy && !lazy_function(h, o) {
+                    let fc .= h.field_cache[field_index(site_pc, field_family(rec, name, false))];
+                    if fc.site == (site_pc as u32) && fc.kind == rec.kind &&
+                        (fc.mode == field_mode::OwnShape || fc.mode == field_mode::ProtoValue || fc.mode == field_mode::ArrayLength) {
+                        c.aot_prop_ic[ic_id] = jit::AotPropIC {
+                            value:   fc.value, shape: fc.shape, aux: fc.aux, aux2: fc.aux2,
+                            reclaim: h.reclaims as u32, mode: fc.mode, kind: fc.kind,
+                        };
+                    }
+                }
+            }
+            return v;
+        }
     }
     let orig_frames = job.frames.len;
     let orig_ob = job.operands.len;
@@ -318,40 +417,18 @@ recursive fn aot_get_named_slow(
     let orig_h = job.handlers.len;
     job.operands.push(receiver);
     get_property(job, name, true);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 recursive fn aot_get_named(
-    owner:   Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner:   Job&, loops: LoopCache&, cache: jit::Cache&,
     site_pc: i64, receiver: Value, name: Value,
 ) -> Value {
-    let job .= owner_ref(owner);
-    let h .= job.heap;
-    if h.field_cache.len != 0 && receiver.is_object() {
-        let o = receiver.id();
-        let rec .= node(h, o);
-        if rec.kind != node_kind::Proxy && !lazy_function(h, o) {
-            let fc .= h.field_cache[field_index(site_pc, field_family(rec, name, false))];
-            if fc.site == (site_pc as u32) && fc.kind == rec.kind {
-                if fc.mode == field_mode::OwnShape && !rec.initialized() && rec.shape_id() == fc.shape &&
-                    (rec.kind != node_kind::Object || rec.run_count() == 0) {
-                    let v = shaped_value(h, rec, fc.aux);
-                    if !v.is_accessor() { return v; }
-                } else if fc.mode == field_mode::ProtoValue && !rec.initialized() && rec.shape_id() == fc.shape &&
-                    fc.aux2 == h.resolution.proto_epoch && fc.aux == parent_tag(h, rec) &&
-                    (rec.kind != node_kind::Object || rec.run_count() == 0) {
-                    return fc.value;
-                } else if fc.mode == field_mode::ArrayLength {
-                    return number(rec.length);
-                }
-            }
-        }
-    }
-    return aot_get_named_slow(job, loops, cache, memo, site_pc, receiver, name);
+    return aot_get_named_miss(owner, loops, cache, -1, site_pc, receiver, name);
 }
 
 recursive fn aot_set_named(
-    owner:   Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner:   Job&, loops: LoopCache&, cache: jit::Cache&,
     site_pc: i64, object: Value, name: Value, value: Value, strict: bool,
 ) -> Value {
     let job .= owner_ref(owner);
@@ -368,11 +445,11 @@ recursive fn aot_set_named(
     let orig_h = job.handlers.len;
     job.operands.push(object);
     set_property(job, value, name, false, strict);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 recursive fn aot_get_elem(
-    owner:   Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner:   Job&, loops: LoopCache&, cache: jit::Cache&,
     site_pc: i64, object: Value, index_val: Value,
 ) -> Value {
     let job .= owner_ref(owner);
@@ -403,7 +480,7 @@ recursive fn aot_get_elem(
         job.operands.push(kv);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
         kv = job.operands[orig_ob];
         job.operands.resize(orig_ob);
     }
@@ -416,11 +493,11 @@ recursive fn aot_get_elem(
     if h.fault != Fault.None { aot_capture_fault(job, cache); return js_undefined(); }
     job.operands.push(object);
     get_property(job, k, false);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 recursive fn aot_set_elem(
-    owner:  Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner:  Job&, loops: LoopCache&, cache: jit::Cache&,
     object: Value, index_val: Value, value: Value, strict: bool,
 ) -> Value {
     let job .= owner_ref(owner);
@@ -434,7 +511,7 @@ recursive fn aot_set_elem(
         job.operands.push(kv);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
         kv = job.operands[orig_ob];
         job.operands.resize(orig_ob);
     }
@@ -458,42 +535,52 @@ recursive fn aot_set_elem(
     if h.fault != Fault.None { aot_capture_fault(job, cache); return js_undefined(); }
     job.operands.push(object);
     set_property(job, value, k, false, strict);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
-recursive fn aot_get_global(
-    owner:   Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
-    site_pc: i64, k: Value, throws: bool,
+recursive fn aot_get_global_miss(
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&,
+    ic_id: i64, site_pc: i64, k: Value, throws: bool,
 ) -> Value {
     let job .= owner_ref(owner);
+    let c .= owner_ref(cache);
     let h .= job.heap;
     let fast = read_global(job, site_pc, k);
     if h.fault != Fault.None { aot_capture_fault(job, cache); return js_undefined(); }
-    if !fast.is_hole() { return fast; }
+    if !fast.is_hole() {
+        if h.field_cache.len != 0 && ic_id >= 0 && ic_id < c.aot_prop_ic.len && !job.lexicals.is_object() && h.global.is_object() {
+            let g .= node(h, h.global.id());
+            if g.kind == node_kind::Object && !g.initialized() && g.run_count() == 0 {
+                let fc .= h.field_cache[field_index(site_pc, g.shape_id())];
+                if fc.site == (site_pc as u32) && fc.mode == field_mode::OwnShape && !fc.absent {
+                    c.aot_prop_ic[ic_id] = jit::AotPropIC {
+                        shape: fc.shape, aux: fc.aux, reclaim: h.reclaims as u32,
+                        mode:  field_mode::OwnShape, kind: node_kind::Object,
+                    };
+                }
+            }
+        }
+        return fast;
+    }
     let orig_frames = job.frames.len;
     let orig_ob = job.operands.len;
     let orig_lb = job.locals.len;
     let orig_h = job.handlers.len;
     get_global(job, k, throws);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
-}
-
-inline fn aot_read_cell_fast(h: const Heap&, c: Value) -> Value {
-    if c.is_object() && c.id() < h.nodes.len {
-        let row .= node(h, c.id());
-        if row.kind == node_kind::Binding && row.initialized() { return row.value; }
-    }
-    return js_hole();
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 fn aot_read_cell(owner: Job&, cache: jit::Cache&, c: Value) -> Value {
     let job .= owner_ref(owner);
-    let v = aot_read_cell_fast(job.heap, c);
-    if !v.is_hole() { return v; }
+    let h .= job.heap;
+    if c.is_object() && c.id() < h.nodes.len {
+        let row .= node(h, c.id());
+        if row.kind == node_kind::Binding && row.initialized() { return row.value; }
+    }
     let orig_ob = job.operands.len;
     job.operands.push(c);
     cell(job, opcode::CellGet);
-    if job.heap.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
+    if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
     let res = job.operands.pop();
     return res;
 }
@@ -546,7 +633,7 @@ fn aot_new_array(owner: Job&, cache: jit::Cache&) -> Value {
 }
 
 recursive fn aot_append(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&,
     arr:   Value, val: Value,
 ) -> Value {
     let job .= owner_ref(owner);
@@ -564,7 +651,7 @@ recursive fn aot_append(
     job.operands.push(arr);
     let k = if valid(h, arr) && arr.is_object() && node(h, arr.id()).kind == node_kind::Array { key(h, number(node(h, arr.id()).length)) } else { h.fault = Fault.TypeError; js_undefined() };
     set_property(job, val, k, true, true);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 fn aot_append_hole(owner: Job&, cache: jit::Cache&, arr: Value) -> Value {
@@ -577,7 +664,7 @@ fn aot_append_hole(owner: Job&, cache: jit::Cache&, arr: Value) -> Value {
 }
 
 recursive fn aot_define_named(
-    owner:   Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner:   Job&, loops: LoopCache&, cache: jit::Cache&,
     site_pc: i64, obj: Value, key_val: Value, val: Value, half: u8,
 ) -> Value {
     let job .= owner_ref(owner);
@@ -588,11 +675,11 @@ recursive fn aot_define_named(
     job.operands.push(obj);
     if half == 0 { literal_field(job, site_pc, key_val, val); }
     else { define_field(job, key_val, val, half); }
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 recursive fn aot_define_elem(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&,
     obj:   Value, key_in: Value, val: Value, half: u8,
 ) -> Value {
     let job .= owner_ref(owner);
@@ -606,7 +693,7 @@ recursive fn aot_define_elem(
         job.operands.push(kv);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
         kv = job.operands[orig_ob];
         job.operands.resize(orig_ob);
     }
@@ -614,7 +701,7 @@ recursive fn aot_define_elem(
     if h.fault != Fault.None { aot_capture_fault(job, cache); return js_undefined(); }
     job.operands.push(obj);
     define_field(job, k, val, half);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 fn aot_closure(owner: Job&, cache: jit::Cache&, child_fid: i64, caps_base: i64, caps_len: i64, home: Value) -> Value {
@@ -633,7 +720,7 @@ fn aot_typeof(owner: Job&, cache: jit::Cache&, v: Value) -> Value {
 }
 
 recursive fn aot_to_string(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, v_in: Value,
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&, v_in: Value,
 ) -> Value {
     if v_in.is_string() { return v_in; }
     let job .= owner_ref(owner);
@@ -647,7 +734,7 @@ recursive fn aot_to_string(
         job.operands.push(v);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
         v = job.operands[orig_ob];
         job.operands.resize(orig_ob);
         if v.is_string() { return v; }
@@ -681,7 +768,6 @@ fn aot_make_arguments(
     let orig_lb = job.locals.len;
     let orig_ob = job.operands.len;
     let f .= h.code.functions[fid];
-    // arguments() reads saved args from job.locals[frame.local_base + f.locals .. + argc]
     let fake_lb = orig_lb - f.locals;
     for i in argc {
         job.locals.push(aot_arg(argc, a0, a1, a2, a3, c.aot_args, extra_base, i));
@@ -708,17 +794,17 @@ fn aot_regexp(owner: Job&, cache: jit::Cache&, fid: i64, rel_pc: i64, flags_str:
 }
 
 recursive fn aot_instanceof(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, x: Value, target: Value,
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&, x: Value, target: Value,
 ) -> Value {
     let job .= owner_ref(owner);
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     job.operands.push(x); job.operands.push(target);
     instanceof_op(job);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 recursive fn aot_in(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, k_in: Value, obj: Value,
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&, k_in: Value, obj: Value,
 ) -> Value {
     let job .= owner_ref(owner);
     let h .= job.heap;
@@ -728,17 +814,17 @@ recursive fn aot_in(
         job.operands.push(kv);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
         kv = job.operands[orig_ob];
         job.operands.resize(orig_ob);
     }
     job.operands.push(kv); job.operands.push(obj);
     in_op(job);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 recursive fn aot_delete(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, obj: Value, k_in: Value, strict: bool,
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&, obj: Value, k_in: Value, strict: bool,
 ) -> Value {
     let job .= owner_ref(owner);
     let h .= job.heap;
@@ -748,23 +834,80 @@ recursive fn aot_delete(
         job.operands.push(kv);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
         kv = job.operands[orig_ob];
         job.operands.resize(orig_ob);
     }
     job.operands.push(obj); job.operands.push(kv);
     delete_op(job, strict);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 recursive fn aot_get_iterator(
-    owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, iterable: Value, asynchronous: bool,
+    owner: Job&, loops: LoopCache&, cache: jit::Cache&, iterable: Value, asynchronous: bool,
 ) -> Value {
     let job .= owner_ref(owner);
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     job.operands.push(iterable);
     get_iterator_op(job, asynchronous);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
+}
+
+// Fast-path for-of GetIterator on ordinary dense arrays (matches iterators::array_iteration_record).
+fn aot_array_iter_record(owner: Job&, cache: jit::Cache&, a: Value, next_key: Value) -> bool, Value, Value {
+    let job .= owner_ref(owner);
+    let h .= job.heap;
+    if !a.is_object() || node(h, a.id()).kind != node_kind::Array || a == job.root_receiver ||
+        a.id() < job.protected_nodes || node(h, a.id()).key_count() != 0 ||
+        prototype(h, a.id()) != object(array_prototype_row()) {
+        return false, js_undefined(), js_undefined();
+    }
+    let symbol = find_own(h, array_prototype_row(), symbol_value(well_known::Iterator));
+    if !symbol.found || !symbol.value.is_object() || node(h, symbol.value.id()).kind != node_kind::Builtin ||
+        !builtin_code_is(node(h, symbol.value.id()).function, Builtin.ArrayPrototypeValues) {
+        return false, js_undefined(), js_undefined();
+    }
+    let next = find_own(h, array_iterator_prototype_row(), next_key);
+    if !next.found || next.value.is_accessor() || is_pending(next.value) {
+        return false, js_undefined(), js_undefined();
+    }
+    let cursor = new_cursor(job, a, iteration::Values);
+    if h.fault != Fault.None {
+        aot_capture_fault(job, cache);
+        return false, js_undefined(), js_undefined();
+    }
+    return true, next.value, cursor;
+}
+
+// Fast-path for-of CallIterNext on ordinary ArrayIterator cursors.
+// Returns (0=Miss, 1=Item, 2=Done), item_value.
+fn aot_array_iter_step(owner: Job&, cursor: Value, next: Value) -> i64, Value {
+    let job .= owner_ref(owner);
+    let h .= job.heap;
+    if !next.is_object() || node(h, next.id()).kind != node_kind::Builtin ||
+        !builtin_code_is(node(h, next.id()).function, Builtin.ArrayIteratorPrototypeNext) ||
+        !is_cursor(h, cursor, false) || !writable(job, cursor.id()) ||
+        node(h, cursor.id()).function == iteration::Entries {
+        return 0, js_undefined();
+    }
+    let a = node(h, cursor.id()).value;
+    let i: i64 = node(h, cursor.id()).length;
+    if !a.is_undefined() && (!a.is_object() || node(h, a.id()).kind != node_kind::Array) {
+        return 0, js_undefined();
+    }
+    if a.is_undefined() || i >= node(h, a.id()).length {
+        node_mut(h, cursor.id()).value = js_undefined();
+        return 2, js_undefined();
+    }
+    if i + 1 >= 4294967295 { return 0, js_undefined(); }
+    var value = number(i);
+    if node(h, cursor.id()).function == iteration::Values {
+        if node(h, a.id()).initialized() || i >= node(h, a.id()).count { return 0, js_undefined(); }
+        value = array_slot(h, node(h, a.id()), i);
+        if value.is_hole() || value.is_accessor() { return 0, js_undefined(); }
+    }
+    node_mut(h, cursor.id()).length = (i + 1) as u32;
+    return 1, value;
 }
 
 fn aot_require_object(owner: Job&, cache: jit::Cache&, v: Value) {
@@ -790,21 +933,21 @@ fn aot_check_spread(owner: Job&, cache: jit::Cache&, a: Value) {
     if node(h, a.id()).length > 65535 { h.fault = Fault.RangeError; aot_capture_fault(job, cache); }
 }
 
-recursive fn aot_for_in_start(owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, obj: Value) -> Value {
+recursive fn aot_for_in_start(owner: Job&, loops: LoopCache&, cache: jit::Cache&, obj: Value) -> Value {
     let job .= owner_ref(owner);
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     job.operands.push(obj);
     for_in_start(job);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
-recursive fn aot_for_in_next(owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, state: Value) -> Value, Value {
+recursive fn aot_for_in_next(owner: Job&, loops: LoopCache&, cache: jit::Cache&, state: Value) -> Value, Value {
     let job .= owner_ref(owner);
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     job.operands.push(state);
     for_in_next(job);
     if job.heap.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(), js_undefined(); }
-    if job.frames.len > orig_frames && !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) {
+    if job.frames.len > orig_frames && !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) {
         return js_undefined(), js_undefined();
     }
     let a = job.operands[orig_ob];
@@ -813,7 +956,7 @@ recursive fn aot_for_in_next(owner: Job&, loops: LoopCache&, cache: jit::Cache&,
     return a, b;
 }
 
-recursive fn aot_to_property_key(owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, obj: Value, k_in: Value) -> Value {
+recursive fn aot_to_property_key(owner: Job&, loops: LoopCache&, cache: jit::Cache&, obj: Value, k_in: Value) -> Value {
     let job .= owner_ref(owner);
     let h .= job.heap;
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
@@ -822,53 +965,53 @@ recursive fn aot_to_property_key(owner: Job&, loops: LoopCache&, cache: jit::Cac
         job.operands.push(kv);
         start_convert(job, Hint.String, false, 1, 1);
         if h.fault != Fault.None { aot_capture_fault(job, cache); job.operands.resize(orig_ob); return js_undefined(); }
-        if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
+        if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) { return js_undefined(); }
         kv = job.operands[orig_ob];
         job.operands.resize(orig_ob);
     }
     job.operands.push(kv);
     to_property_key(job);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
-recursive fn aot_own_keys(owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, obj: Value) -> Value {
+recursive fn aot_own_keys(owner: Job&, loops: LoopCache&, cache: jit::Cache&, obj: Value) -> Value {
     let job .= owner_ref(owner);
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     job.operands.push(obj);
     own_keys_op(job);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
-recursive fn aot_is_enumerable(owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, obj: Value, k: Value) -> Value {
+recursive fn aot_is_enumerable(owner: Job&, loops: LoopCache&, cache: jit::Cache&, obj: Value, k: Value) -> Value {
     let job .= owner_ref(owner);
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     job.operands.push(obj); job.operands.push(k);
     is_enumerable(job);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
-recursive fn aot_copy_data(owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, dst: Value, src: Value) -> Value {
+recursive fn aot_copy_data(owner: Job&, loops: LoopCache&, cache: jit::Cache&, dst: Value, src: Value) -> Value {
     let job .= owner_ref(owner);
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     job.operands.push(dst); job.operands.push(src);
     copy_data(job);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
-recursive fn aot_set_proto(owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, obj: Value, proto: Value) -> Value {
+recursive fn aot_set_proto(owner: Job&, loops: LoopCache&, cache: jit::Cache&, obj: Value, proto: Value) -> Value {
     let job .= owner_ref(owner);
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     job.operands.push(obj); job.operands.push(proto);
     set_proto(job);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
-recursive fn aot_global_op(owner: Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&, op: u8, k: Value, val: Value, has_val: bool, strict: bool) -> Value {
+recursive fn aot_global_op(owner: Job&, loops: LoopCache&, cache: jit::Cache&, op: u8, k: Value, val: Value, has_val: bool, strict: bool) -> Value {
     let job .= owner_ref(owner);
     let orig_frames = job.frames.len; let orig_ob = job.operands.len; let orig_lb = job.locals.len; let orig_h = job.handlers.len;
     if has_val { job.operands.push(val); }
     global_op(job, op, k, strict, false);
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 fn aot_throw_error(owner: Job&, cache: jit::Cache&, kind: u8, fid: i64) {
@@ -890,9 +1033,48 @@ fn aot_throw_error(owner: Job&, cache: jit::Cache&, kind: u8, fid: i64) {
     aot_capture_fault(job, cache);
 }
 
-// Slow path for Call / CallMethod / Construct / Spread calls from AOT code.
+// Fast-path Construct: tries initialize_fields directly before falling back to aot_call_slow.
+recursive fn aot_construct(
+    owner:  Job&, loops: LoopCache&, cache: jit::Cache&,
+    callee: Value, argc: i64,
+    a0:     Value, a1: Value, a2: Value, a3: Value, extra_base: i64,
+) -> Value {
+    let job .= owner_ref(owner);
+    let c .= owner_ref(cache);
+    let h .= job.heap;
+    if job.inline_calls && h.initializers.len != 0 && callee.is_object() && callee.id() < h.nodes.len {
+        let cid: i64 = callee.id();
+        if node(h, cid).kind == node_kind::Closure && !lazy_function(h, cid) {
+            let p = find_own(h, cid, h.intrinsic_keys.prototype_name);
+            if p.found && !p.value.is_accessor() && !is_pending(p.value) && p.value.is_object() {
+                let id: i64 = node(h, cid).function;
+                let code .= h.code;
+                let body .= code.functions[id];
+                if body.strict && (body.kind == constructor::Ordinary || body.kind == constructor::BaseClass) &&
+                    !body.generator && !body.asynchronous && body.count >= 6 && body.count <= 44 &&
+                    (id >= code.cold.len || code.cold[id] == 0) && job.frames.len < h.limits.frames &&
+                    body.locals + argc + code.heights[id] <= h.limits.stack - job.locals.len - job.operands.len {
+                    let orig_ob = job.operands.len;
+                    job.operands.push(callee);
+                    for i in argc { job.operands.push(aot_arg(argc, a0, a1, a2, a3, c.aot_args, extra_base, i)); }
+                    let ok = initialize_fields(job, callee, p.value, orig_ob, id);
+                    if ok && h.fault == Fault.None {
+                        let res = job.operands[orig_ob];
+                        job.operands.resize(orig_ob);
+                        return res;
+                    }
+                    job.operands.resize(orig_ob);
+                    if h.fault != Fault.None { aot_capture_fault(job, cache); return js_undefined(); }
+                }
+            }
+        }
+    }
+    return aot_call_slow(job, loops, cache, callee, js_undefined(), argc, a0, a1, a2, a3, extra_base, false, true);
+}
+
+// Slow path for Call / CallMethod / Construct calls from AOT code.
 recursive fn aot_call_slow(
-    owner:     Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner:     Job&, loops: LoopCache&, cache: jit::Cache&,
     callee:    Value, receiver: Value, argc: i64,
     a0:        Value, a1: Value, a2: Value, a3: Value, extra_base: i64,
     is_method: bool, is_construct: bool,
@@ -900,7 +1082,7 @@ recursive fn aot_call_slow(
     let job .= owner_ref(owner);
     let c .= owner_ref(cache);
     let h .= job.heap;
-    c.aot_slow_calls += 1;
+    if c.aot_report || c.report { c.aot_slow_calls += 1; }
     let orig_frames = job.frames.len;
     let orig_ob = job.operands.len;
     let orig_lb = job.locals.len;
@@ -933,12 +1115,12 @@ recursive fn aot_call_slow(
                 call_for_aot(job, orig_ob, argc, is_method);
                 break;
             }
-            if !aot_drain_nested(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h) {
+            if !aot_drain_nested(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h) {
                 return js_undefined();
             }
         }
     }
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 // Execute a Call or CallMethod from job.operands[base..] without assuming frames[top].pc.
@@ -953,8 +1135,7 @@ fn call_for_aot(owner: Job&, base: i64, argc: i64, method: bool) {
         if enter_closure(job, callee, receiver, job.operands[first..], false, base) { job.operands.resize(base); }
         return;
     }
-    if method && callee.is_object() && node(h, callee.id()).kind == node_kind::Builtin &&
-        builtin_code_is(node(h, callee.id()).function, Builtin.FunctionPrototypeCall) {
+    if method && callee == h.call_method {
         let target = job.operands[base];
         if target.is_object() && node(h, target.id()).kind == node_kind::Closure {
             let this_v = if argc > 0 { job.operands[base + 2] } else { js_undefined() };
@@ -981,11 +1162,10 @@ fn call_for_aot(owner: Job&, base: i64, argc: i64, method: bool) {
 }
 
 recursive fn aot_call_spread(
-    owner:  Job&, loops: LoopCache&, cache: jit::Cache&, memo: CallMemo&,
+    owner:  Job&, loops: LoopCache&, cache: jit::Cache&,
     callee: Value, receiver: Value, arr: Value, is_method: bool, is_construct: bool,
 ) -> Value {
     let job .= owner_ref(owner);
-    let c .= owner_ref(cache);
     let h .= job.heap;
     if !arr.is_object() || node(h, arr.id()).kind != node_kind::Array { h.fault = Fault.TypeError; aot_capture_fault(job, cache); return js_undefined(); }
     let len: i64 = node(h, arr.id()).length;
@@ -1012,7 +1192,7 @@ recursive fn aot_call_spread(
     } else {
         call_for_aot(job, orig_ob, len, is_method);
     }
-    return aot_settle_op(job, loops, cache, memo, orig_frames, orig_ob, orig_lb, orig_h, true);
+    return aot_settle_op(job, loops, cache, orig_frames, orig_ob, orig_lb, orig_h, true);
 }
 
 // Materialize all unwound AOT frames (in reverse: outermost first) + any saved tail frames onto job.

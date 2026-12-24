@@ -43,6 +43,15 @@ struct Fragment {
     nested:  i64, constants: i64, locals: i64, depth: i64, end: i64, dense: bool, types: calls::TypeWork,
     hits:    i64 = 0, misses: i64 = 0, alternate: i64 = -1,
 }
+struct AotPropIC {
+    value:   source::Value = source::js_hole(),
+    shape:   u32           = 0,
+    aux:     u32           = 0,
+    aux2:    u32           = 0,
+    reclaim: u32           = 0,
+    mode:    u8            = 0,
+    kind:    i8            = 0,
+}
 root struct Cache {
     realm:              i64                        = -1, string_floor: i64 = 0, unlimited: bool = false, cached: bool = false,
     fragments_enabled:  bool                       = false, sites: u16[>..] = [], fragments: Fragment[>..] = [],
@@ -65,6 +74,9 @@ root struct Cache {
     aot_status:         i64                        = 0, aot_exc: source::Value = source::js_undefined(),
     aot_entries:        i64                        = 0, aot_direct_calls: i64 = 0, aot_slow_calls: i64 = 0,
     aot_deopts:         i64                        = 0, aot_throws: i64 = 0,
+    aot_ic_realm:       i64                        = -1,
+    aot_prop_ic:        AotPropIC[>..]             = [],
+    aot_memo:           source::CallMemo           = source::CallMemo {},
     aot_args:           source::Value[>..<]        = [],
     aot_deopt_frames:   source::AotDeoptFrame[>..] = [],
     aot_deopt_vals:     source::Value[>..]         = [],
@@ -108,6 +120,7 @@ fn drop_calls(c: Cache&) {
 fn trim_cache(c: Cache&) {
     drop_calls(c);
     discard(c); c.bank.clear(); c.buffer.clear();
+    c.aot_prop_ic.clear(); c.aot_ic_realm = -1;
 }
 fn report(c: Cache&, last: bool = false) {
     if !c.report { return; }
@@ -130,12 +143,13 @@ fn close(c: Cache&) {
         write_stderr(str("BBP JS compiled=", c.call_compiled, " shared=", c.call_reused, " calls=", c.call_hits, " steps=", c.call_steps,
             " nested=", c.call_inlined, " fields=", c.call_reads, " misses=", c.call_misses, " rejected=", c.call_rejected, "\n"));
     }
-    report(c, true); discard(c); drop_calls(c);
+    report(c, true); discard(c); drop_calls(c); c.aot_prop_ic.clear(); c.aot_ic_realm = -1; c.aot_memo.rows.clear();
 }
 fn memory(c: const Cache&) -> i64 {
     return c.page_size * (c.pages.len + c.call_pages.len + c.images.len) +
         bytes_of(c.sites).len + bytes_of(c.fragments).len + bytes_of(c.images).len + c.tail.len +
-        bytes_of(c.functions).len + c.call_keys.len + bytes_of(c.route).len + c.keys.len + c.buffer.len + bytes_of(c.bank).len;
+        bytes_of(c.functions).len + c.call_keys.len + bytes_of(c.route).len + c.keys.len + c.buffer.len + bytes_of(c.bank).len +
+        bytes_of(c.aot_prop_ic).len;
 }
 // The trace disallows array writes. No JS, callback, or collection can
 // intervene between slices of one activation. Copy each distinct run just

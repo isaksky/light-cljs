@@ -1035,7 +1035,8 @@ checkfree inline fn proto_index(s: u32, p: u32, w: u32) -> i64 {
 }
 // Encode receiver's prototype edge without calling kind_prototype.
 // Returns no_row() for uncacheable links (e.g. generator/async closure with Empty).
-checkfree inline fn parent_tag(h: const Heap&, n: const Node&) -> u32 {
+checkfree inline fn parent_tag(owner: const Heap&, n: const Node&) -> u32 {
+    let h .= heap_view(owner);
     return match n.parent_link(h.extras) {
         Object p => p.row,
         Null => 4294967294,
@@ -4823,7 +4824,7 @@ fn return_value(job: Job&, top: i64, value: Value, at: i64) {
 }
 // Deliver a finished frame's value to the frame below, or, with none left,
 // end the entry (continuations.goose, entry_done).
-inline fn deliver(job: Job&, value: Value) { if job.frames.len == 0 { entry_done(job, value); } else { job.operands.push(value); } }
+inline fn deliver(owner: Job&, value: Value) { let job .= owner_ref(owner); if job.frames.len == 0 { entry_done(job, value); } else { job.operands.push(value); } }
 // Whether the innermost handler entry belongs to frame `top` and is `kind`.
 fn own(job: const Job&, top: i64, kind: HandlerKind) -> bool {
     return job.handlers.len > 0 && job.handlers[job.handlers.len - 1].frame == top && job.handlers[job.handlers.len - 1].kind == kind;
@@ -6789,7 +6790,8 @@ fn converted(job: Job&, at: i64, slot: i64, p: Value, hint: Hint, finish: bool, 
 // stack effect, as before.
 // A collection asked for (reclaim.goose) spends the fuel at once, so the
 // loop leaves for run_claimed's safe point after the instruction that asked.
-inline fn fuel(job: const Job&, allowance: i64, used: i64) -> i64 {
+inline fn fuel(owner: const Job&, allowance: i64, used: i64) -> i64 {
+    let job .= job_const_view(owner);
     if job.heap.reclaim { return 0; }
     var n = min(job.heap.limits.steps - job.steps, job.heap.limits.work - job.heap.work);
     if allowance >= 0 { n = min(n, allowance - used); }
@@ -6890,19 +6892,21 @@ inline fn aot_try_call(backend: Portable&, job: Job&, loops: LoopCache&, memo: C
 inline fn meter_probe(heap: const Heap&, left: i64) -> bool {
     return heap.limits.work - heap.work - left < (1 << 48);
 }
+struct MeteredTrue {}
+struct MeteredFalse {}
 inline fn execute<Backend, Mode>(job: Job&, allowance: i64, loops: LoopCache&, backend: Backend&, mode: Mode) -> i64 {
     const if same<Backend, Portable> {
-        return dispatch(job, allowance, loops, backend) { true };
+        return dispatch(job, allowance, loops, backend, MeteredTrue {});
     } else {
         const if same<Mode, UnlimitedOnly> {
             assert(unlimited_application(job.heap));
             prepare_dispatch(backend, job, true);
-            return dispatch(job, allowance, loops, backend) { false };
+            return dispatch(job, allowance, loops, backend, MeteredFalse {});
         } else {
             let unlimited = unlimited_application(job.heap);
             prepare_dispatch(backend, job, unlimited);
-            if unlimited { return dispatch(job, allowance, loops, backend) { false }; }
-            return dispatch(job, allowance, loops, backend) { true };
+            if unlimited { return dispatch(job, allowance, loops, backend, MeteredFalse {}); }
+            return dispatch(job, allowance, loops, backend, MeteredTrue {});
         }
     }
 }
@@ -7551,17 +7555,24 @@ fn dispatch_cold(owner: Job&, op: Ins, top: i64, lb: i64, f: const Function&, al
     return ColdExit.Continue;
 }
 
-fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&, backend: Backend&) -> i64 {
-    var memo = CallMemo {};
-    return dispatch_from(job, allowance, loop_owner, backend, memo, 0) { Metered() };
+fn dispatch<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&, backend: Backend&, m: Metered) -> i64 {
+    const if !same<Backend, Portable> {
+        backend.aot_memo.active = false;
+        backend.aot_memo.blocked = -1;
+        backend.aot_memo.rows.clear();
+        return dispatch_from(job, allowance, loop_owner, backend, backend.aot_memo, 0, m);
+    } else {
+        var memo = CallMemo {};
+        return dispatch_from(job, allowance, loop_owner, backend, memo, 0, m);
+    }
 }
-recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&, backend: Backend&, memo: CallMemo&, floor_frame: i64) -> i64 {
+recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_owner: LoopCache&, backend: Backend&, memo: CallMemo&, floor_frame: i64, m: Metered) -> i64 {
     let loops .= owner_ref(loop_owner);
     let heap .= job.heap; let code .= heap.code;
     // Borrow the stack owners once. Their lengths and contents remain live
     // across calls and returns. No reference to a stack element survives a pop.
     let frames .= job.frames; let locals .= job.locals; let stack .= job.operands;
-    let inline_calls = job.inline_calls; let metered = Metered();
+    let inline_calls = job.inline_calls; var metered = false; const if same<Metered, MeteredTrue> { metered = true; }
     var previous_top = frames.len - 1;
     var used: i64 = 0;
     while job.status == tiny::Status.Ready && !job.effect_pending && frames.len > floor_frame && frames[frames.len - 1].function >= 0 && (allowance < 0 || used < allowance) && job.aot_exc.is_hole() {
@@ -7606,7 +7617,7 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
         const if !same<Backend, Portable> {
             if !metered && inline_calls && !guarded && code.aot_enabled && pc == f.start &&
                 frames[top].input.is_undefined() && job.protected_nodes == 0 && !job.root_receiver.is_object() {
-                let aot_ok, aot_used = aot_try_enter(backend, job, loops, memo, top, init_fid, allowance, used);
+                let aot_ok, aot_used = aot_try_enter(backend, job, loops, top, init_fid, allowance, used);
                 if aot_ok { used = aot_used; continue; }
             }
         }
@@ -7972,7 +7983,7 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                         if !metered && inline_calls && code.aot_enabled && left - ran > 0 &&
                                             job.protected_nodes == 0 && !job.root_receiver.is_object() {
                                             var aot_hit = false;
-                                            aot_hit, ran, used, left = aot_try_call(backend, job, loops, memo, top, pc, target, js_undefined(), first, base, allowance, ran, used);
+                                            aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used);
                                             if aot_hit {
                                                 if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
                                                 continue;
@@ -8059,7 +8070,7 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                         if !metered && inline_calls && code.aot_enabled && left - ran > 0 &&
                                             job.protected_nodes == 0 && !job.root_receiver.is_object() {
                                             var aot_hit = false;
-                                            aot_hit, ran, used, left = aot_try_call(backend, job, loops, memo, top, pc, target, receiver, first, base, allowance, ran, used);
+                                            aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used);
                                             if aot_hit {
                                                 if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
                                                 continue;

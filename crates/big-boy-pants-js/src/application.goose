@@ -315,6 +315,18 @@ fn bin_wire_env() -> bool {
     return env("BBP_BINARY_WIRE", bwire_env) && bwire_env == "1";
 }
 
+// FNV-1a-64 hash matching src/goose/aot_codegen.rs::fnv1a64 so out-of-process
+// application sessions (including scripts/profile.bb PGO training) enable AOT
+// iff the loaded GSP image matches the compiled AOT image.
+fn aot_hash_gsp(bytes: const u8[:]) -> u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= b;
+        h *= 0x00000100000001b3;
+    }
+    return if h == 0 { 1 } else { h };
+}
+
 fn serve(memory: const u8[:], stack: const u8[:]) {
     let bin_wire = bin_wire_env();
     let limit, mem_ok = parse_int(memory); let stack_limit, stack_ok = parse_int(stack);
@@ -324,7 +336,9 @@ fn serve(memory: const u8[:], stack: const u8[:]) {
     {
         var image: u8[>..] = [];
         if !input(image, 0, bin_wire) { return; }
+        let aot_match = source::aot_image_hash() != 0 && aot_hash_gsp(image) == source::aot_image_hash();
         if !bootstrap(code, heap, image, roots) { fail("Invalid BBP service image", 0, bin_wire); return; }
+        code.aot_enabled = aot_match;
     }
     dispatch(code, heap, roots, limit);
 }
