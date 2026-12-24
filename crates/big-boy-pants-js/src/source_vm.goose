@@ -5002,6 +5002,7 @@ fn reset(owner: Job&) -> bool {
     job.effect_frame = Frame { function: -1, pc: -1, local_base: 0, operand_base: 0, callee: js_undefined(), receiver: js_undefined() };
     job.queue.clear(); job.queue_head = 0; job.draining = false; job.entry = js_undefined(); job.rejections.clear(); job.rejection_head = 0;
     job.lexicals = js_undefined(); job.compiled_ops = 0; job.floor = Tops {}; job.reclaimable = false; job.logged_values = false; job.templates.clear();
+    job.aot_floor = 0; job.aot_exc = js_hole();
     return true;
 }
 // The write log holds named property writes only: the typed outcome's
