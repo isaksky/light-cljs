@@ -1,0 +1,13 @@
+[package]
+name = "bbp-vm"
+version = "0.1.0"
+edition = "2024"
+description = "no_std Rust port of big-boy-pants-js (BBP) frontend, RegExp engine, and VM"
+
+[features]
+default = ["full-vm"]
+full-vm = []
+
+[dependencies]
+bbp-rt = { path = "../bbp-rt" }
+bbp-tables = { path = "../bbp-tables" }

@@ -171,17 +171,27 @@ pub(crate) fn runner_command(directory: &Path) -> std::io::Result<(Command, bool
 /// the embedded native program there so a copied light-cljs binary keeps
 /// the same engine and never searches PATH at run time.
 pub(crate) fn install_runner(directory: &Path) -> std::io::Result<std::path::PathBuf> {
-    let path = directory.join(format!("bbp{}", std::env::consts::EXE_SUFFIX));
-    let mut file = std::fs::OpenOptions::new();
-    file.write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(light_rust_bbp)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        file.mode(0o700);
+        let _ = directory;
+        return Err(std::io::Error::other(
+            "subprocess BBP runner is unavailable under --features rust-bbp",
+        ));
     }
-    file.open(&path)?
-        .write_all(include_bytes!(concat!(env!("OUT_DIR"), "/bbp-runner")))?;
-    Ok(path)
+    #[cfg(not(light_rust_bbp))]
+    {
+        let path = directory.join(format!("bbp{}", std::env::consts::EXE_SUFFIX));
+        let mut file = std::fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            file.mode(0o700);
+        }
+        file.open(&path)?
+            .write_all(include_bytes!(concat!(env!("OUT_DIR"), "/bbp-runner")))?;
+        Ok(path)
+    }
 }
 
 impl GooseSession {

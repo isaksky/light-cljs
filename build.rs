@@ -37,6 +37,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(light_v8)");
     println!("cargo::rustc-check-cfg=cfg(light_bbp)");
     println!("cargo::rustc-check-cfg=cfg(light_bbp_linked)");
+    println!("cargo::rustc-check-cfg=cfg(light_rust_bbp)");
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     // The compiler runs on the main thread, which Windows gives 1 MiB by
@@ -97,10 +98,14 @@ fn main() {
         .replace("__LIGHT_RUNTIME_SOURCE__", &compiler);
     services.push_str("\n__lightEvaluator");
     fs::write(out.join("compiler_services.js"), &services).expect("write host services");
-    let bbp = if env::var_os("CARGO_FEATURE_GOOSE_MACROS").is_some()
+    let use_rust_bbp = env::var_os("CARGO_FEATURE_RUST_BBP").is_some()
         && env::var_os("CARGO_FEATURE_V8_MACROS").is_none()
-        && arch != "wasm32"
-    {
+        && arch != "wasm32";
+    let use_goose_bbp = !use_rust_bbp
+        && env::var_os("CARGO_FEATURE_GOOSE_MACROS").is_some()
+        && env::var_os("CARGO_FEATURE_V8_MACROS").is_none()
+        && arch != "wasm32";
+    let bbp = if use_rust_bbp || use_goose_bbp {
         println!("cargo::rerun-if-changed=src/goose/services.js");
         println!("cargo::rerun-if-changed=src/goose/intrinsics.js");
         // Only the private BBP service image carries the bindings for the
@@ -236,29 +241,42 @@ fn main() {
         assert_eq!(adapter.matches("__LIGHT_COMPILER_REGISTRY__").count(), 1);
         services.push_str(&adapter.replace("__LIGHT_COMPILER_REGISTRY__", &registry));
         fs::write(out.join("bbp-services.js"), &services).expect("write BBP service program");
-        let engine = if env::var_os("LIGHT_CLJS_BBP_BINARY").is_some() {
-            let engine = build_bbp();
-            build_service_image_with_runner(out);
-            engine
+        if use_rust_bbp {
+            println!("cargo::rustc-cfg=light_bbp");
+            println!("cargo::rustc-cfg=light_bbp_linked");
+            println!("cargo::rustc-cfg=light_rust_bbp");
+            println!("cargo::rustc-cfg=light_native");
+            if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+                println!("cargo::rustc-link-arg-bin=light-cljs=-Wl,-stack_size,0x4000000");
+            }
+            let mut fp = sha256::Fingerprint::new("rust-bbp-vm-v1");
+            fp.bytes(services.as_bytes());
+            Some(fp.finish())
         } else {
-            build_service_image_early(out);
-            build_bbp()
-        };
-        if link_bbp() {
-            let freeze = std::process::Command::new(out.join("bbp-runner"))
-                .arg("--freeze")
-                .arg(out.join("bbp-services.gsp"))
-                .arg(out.join("bbp-services.img"))
-                .output()
-                .expect("capture BBP services");
-            assert!(
-                freeze.status.success(),
-                "BBP service initialization failed\n{}{}",
-                String::from_utf8_lossy(&freeze.stdout),
-                String::from_utf8_lossy(&freeze.stderr)
-            );
+            let engine = if env::var_os("LIGHT_CLJS_BBP_BINARY").is_some() {
+                let engine = build_bbp();
+                build_service_image_with_runner(out);
+                engine
+            } else {
+                build_service_image_early(out);
+                build_bbp()
+            };
+            if link_bbp() {
+                let freeze = std::process::Command::new(out.join("bbp-runner"))
+                    .arg("--freeze")
+                    .arg(out.join("bbp-services.gsp"))
+                    .arg(out.join("bbp-services.img"))
+                    .output()
+                    .expect("capture BBP services");
+                assert!(
+                    freeze.status.success(),
+                    "BBP service initialization failed\n{}{}",
+                    String::from_utf8_lossy(&freeze.stdout),
+                    String::from_utf8_lossy(&freeze.stderr)
+                );
+            }
+            Some(engine)
         }
-        Some(engine)
     } else {
         None
     };

@@ -13,10 +13,18 @@ exclude = ["/benchmarks/results/", "/crates/big-boy-pants-js/evidence/**", "!/cr
 license = "MIT AND EPL-1.0"
 
 [workspace]
+members = [
+    ".",
+    "crates/bbp-rt",
+    "crates/bbp-tables",
+    "crates/bbp-vm",
+    "crates/bbp-host",
+]
 exclude = ["playground/crate", "scittle/crate"]
 resolver = "3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bbp-host = { path = "crates/bbp-host", optional = true }
 crc32fast = "=1.5.2"
 mimalloc = "=0.1.52"
 miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
@@ -45,6 +53,9 @@ default = ["bbp-macros"]
 # Native builds compile the Goose engine in crates/big-boy-pants-js.
 bbp-macros = ["goose-macros"]
 goose-macros = []
+# Pure-Rust #![no_std] BBP VM backend (takes precedence over goose-macros;
+# v8-macros still takes precedence if enabled).
+rust-bbp = ["dep:bbp-host"]
 # Test-only scheduler perturbation in optimized builds of large projects.
 # Ordinary release builds omit it; no engine or production default changes.
 scheduling-stress = []
