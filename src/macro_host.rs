@@ -2792,7 +2792,7 @@ impl MacroHost {
         self.engine.session_handle()
     }
     #[cfg(light_bbp)]
-    pub(crate) fn use_form_graphs(&self, eligible: impl FnOnce() -> bool) -> bool {
+    pub(crate) fn use_form_graphs(&self, _eligible: impl FnOnce() -> bool) -> bool {
         #[cfg(test)]
         {
             if self.tables.bbp_reference {
@@ -2802,7 +2802,10 @@ impl MacroHost {
                 return true;
             }
         }
-        eligible()
+        // The legacy subprocess Goose form-graph runner was removed when
+        // light-cljs switched to the in-process Rust BBP VM; always use the
+        // in-process BBP evaluator unless a test attaches a fixture session.
+        false
     }
     pub(crate) fn has_source_value(&self, namespace: &str, name: &str) -> bool {
         self.tables.source_bindings.get_parts(namespace, name) == Some(&SourceBindingKind::Value)
