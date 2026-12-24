@@ -2201,7 +2201,7 @@ recursive fn aot_try_enter(
     top: i64, fid: i64, allowance: i64, used_in: i64
 ) -> bool, i64 {
     let c .= owner_ref(cache);
-    if !c.aot_enabled || !aot_has(fid) || c.aot_depth != 0 { return false, used_in; }
+    if !c.aot_enabled || !aot_has(fid) || c.aot_depth != 0 || c.method_ctx.depth != 0 { return false, used_in; }
     let job .= owner_ref(owner);
     let h .= job.heap;
     if h.reclaim { return false, used_in; }
@@ -2269,7 +2269,7 @@ recursive fn aot_try_call(
     allowance: i64, ran_in: i64, used_in: i64, left_in: i64
 ) -> bool, i64, i64, i64 {
     let c .= owner_ref(cache);
-    if !c.aot_enabled || c.aot_depth >= aot_max_depth { return false, ran_in, used_in, left_in; }
+    if !c.aot_enabled || c.aot_depth >= aot_max_depth || c.method_ctx.depth != 0 { return false, ran_in, used_in, left_in; }
     let job .= owner_ref(owner);
     let h .= job.heap;
     let fid: i64 = node(h, target.id()).function;
