@@ -1,1 +1,1 @@
-c_headers = ["../../../src/goose/jit.h"];
+c_headers = ["../../../src/goose/jit.h", "../../../src/goose/dispatch.h"];

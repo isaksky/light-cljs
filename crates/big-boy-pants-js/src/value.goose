@@ -61,8 +61,8 @@ inline fn js_undefined() -> Value { return Value { word: (high_word::Undefined a
 inline fn js_null() -> Value { return Value { word: (high_word::Null as u64) << 32 }; }
 inline fn js_hole() -> Value { return Value { word: (high_word::Empty as u64) << 32 }; }
 
-fn f64_bits(x: f64) -> u64 { let one: f64[1] = [x]; let b, ok = binary::read_u64le(bytes_of(one), 0); assert(ok); return b; }
-fn bits_f64(b: u64) -> f64 { let one: u64[1] = [b]; let x, ok = binary::read_f64le(bytes_of(one), 0); assert(ok); return x; }
+inline fn f64_bits(x: f64) -> u64 { return binary::bits_of_f64(x); }
+inline fn bits_f64(b: u64) -> f64 { return binary::f64_of_bits(b); }
 inline fn number(n: f64) -> Value {
     let bits = f64_bits(n);
     return Value { word: if bits >= ((high_word::First as u64) << 32) { 0x7ff8000000000000 } else { bits } };

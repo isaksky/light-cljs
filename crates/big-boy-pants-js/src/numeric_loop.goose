@@ -41,7 +41,8 @@ root struct LoopCache {
     // A successful trace is a hint about the *code* only. At a later
     // entry, including in another closure, record using the current
     // bindings and shapes before interpreting a warm-up iteration.
-    entries: i64[64] = [-1; 64],
+    entries:      i64[64]          = [-1; 64],
+    fast_scratch: FastScratch[>..] = [],
 }
 struct LoopReg { kind: LoopType, object: Value = js_undefined() }
 struct Recorder {
