@@ -6878,8 +6878,8 @@ inline fn fragment_ready(backend: Portable&, pc: i64, room: i64) -> i64 { return
 inline fn invoke_fragment(backend: Portable&, job: Job&, top: i64, pc: i64, allowance: i64, ran: i64, used: i64, site: i64) -> i64, i64, i64, i64 { return pc, ran, used, 0; }
 inline fn call_jit_hot(backend: Portable&, job: const Job&, fid: i64, argc: i64) -> bool { return false; }
 inline fn run_prepared_call(backend: Portable&, job: Job&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
-inline fn aot_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, memo: CallMemo&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
-inline fn aot_try_call(backend: Portable&, job: Job&, loops: LoopCache&, memo: CallMemo&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
+inline fn aot_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
+inline fn aot_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
 // Even at maximal limits, a helper can spend the work backing this
 // window. Recheck before each deferred probe, including fused reads.
 // In units of 2^32 work a shape or dictionary walk costs at most one
@@ -7986,6 +7986,8 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                             aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used);
                                             if aot_hit {
                                                 if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                let site = fragment_ready(backend, pc, left - ran);
+                                                if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
                                                 continue;
                                             }
                                         }
@@ -8073,6 +8075,8 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                             aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used);
                                             if aot_hit {
                                                 if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                let site = fragment_ready(backend, pc, left - ran);
+                                                if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
                                                 continue;
                                             }
                                         }
