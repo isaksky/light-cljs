@@ -6881,6 +6881,8 @@ inline fn call_jit_hot(backend: Portable&, job: const Job&, fid: i64, argc: i64)
 inline fn run_prepared_call(backend: Portable&, job: Job&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
 inline fn aot_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
 inline fn aot_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
+inline fn method_try_enter(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, fid: i64, allowance: i64, used: i64) -> bool, i64 { return false, used; }
+inline fn method_try_call(backend: Portable&, job: Job&, loops: LoopCache&, top: i64, pc: i64, target: Value, receiver: Value, first: i64, base: i64, allowance: i64, ran: i64, used: i64) -> bool, i64, i64, i64 { return false, ran, used, 0; }
 // Even at maximal limits, a helper can spend the work backing this
 // window. Recheck before each deferred probe, including fused reads.
 // In units of 2^32 work a shape or dictionary walk costs at most one
@@ -7616,10 +7618,14 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
         // this inner loop so fast-path Return can skip op_depth/heights.
         var fast_depth: i64 = 0;
         const if !same<Backend, Portable> {
-            if !metered && inline_calls && !guarded && code.aot_enabled && pc == f.start &&
+            if !metered && inline_calls && !guarded && pc == f.start &&
                 frames[top].input.is_undefined() && job.protected_nodes == 0 && !job.root_receiver.is_object() {
-                let aot_ok, aot_used = aot_try_enter(backend, job, loops, top, init_fid, allowance, used);
-                if aot_ok { used = aot_used; continue; }
+                if code.aot_enabled {
+                    let aot_ok, aot_used = aot_try_enter(backend, job, loops, top, init_fid, allowance, used);
+                    if aot_ok { used = aot_used; continue; }
+                }
+                let mj_ok, mj_used = method_try_enter(backend, job, loops, top, init_fid, allowance, used);
+                if mj_ok { used = mj_used; continue; }
             }
         }
         // A fragment enters only at a settled frame boundary. A miss
@@ -7981,11 +7987,21 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                     let callee_fid: i64 = tnode.function;
                                     let first = base + 1;
                                     const if !same<Backend, Portable> {
-                                        if !metered && inline_calls && code.aot_enabled && left - ran > 0 &&
+                                        if !metered && inline_calls && left - ran > 0 &&
                                             job.protected_nodes == 0 && !job.root_receiver.is_object() {
-                                            var aot_hit = false;
-                                            aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used);
-                                            if aot_hit {
+                                            if code.aot_enabled {
+                                                var aot_hit = false;
+                                                aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used);
+                                                if aot_hit {
+                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                    let site = fragment_ready(backend, pc, left - ran);
+                                                    if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
+                                                    continue;
+                                                }
+                                            }
+                                            var mj_hit = false;
+                                            mj_hit, ran, used, left = method_try_call(backend, job, loops, top, pc, target, js_undefined(), first, base, allowance, ran, used);
+                                            if mj_hit {
                                                 if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
                                                 let site = fragment_ready(backend, pc, left - ran);
                                                 if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
@@ -8070,11 +8086,21 @@ recursive fn dispatch_from<Backend, Metered>(job: Job&, allowance: i64, loop_own
                                     let callee_fid: i64 = tnode.function;
                                     let n_argc = stack.len - first;
                                     const if !same<Backend, Portable> {
-                                        if !metered && inline_calls && code.aot_enabled && left - ran > 0 &&
+                                        if !metered && inline_calls && left - ran > 0 &&
                                             job.protected_nodes == 0 && !job.root_receiver.is_object() {
-                                            var aot_hit = false;
-                                            aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used);
-                                            if aot_hit {
+                                            if code.aot_enabled {
+                                                var aot_hit = false;
+                                                aot_hit, ran, used, left = aot_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used);
+                                                if aot_hit {
+                                                    if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
+                                                    let site = fragment_ready(backend, pc, left - ran);
+                                                    if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
+                                                    continue;
+                                                }
+                                            }
+                                            var mj_hit = false;
+                                            mj_hit, ran, used, left = method_try_call(backend, job, loops, top, pc, target, receiver, first, base, allowance, ran, used);
+                                            if mj_hit {
                                                 if job.status != tiny::Status.Ready || job.effect_pending || !job.aot_exc.is_hole() || frames.len != top + 1 { break; }
                                                 let site = fragment_ready(backend, pc, left - ran);
                                                 if site >= 0 { pc, ran, used, left = invoke_fragment(backend, job, top, pc, allowance, ran, used, site); }
@@ -10642,7 +10668,7 @@ fn run_slice<Backend, Mode>(job: Job&, budget: i64, loops: LoopCache&, backend: 
         if job.frames.len == 0 && job.draining { drain_step(job); used += 1; }
         else if job.frames.len == 0 || job.frames[job.frames.len - 1].function < 0 { native_step(job); used += 1; }
         else {
-            let cap = if job.heap.code.aot_enabled && unlimited_application(job.heap) { 65536 } else { reclaim_interval() };
+            let cap = if unlimited_application(job.heap) { 65536 } else { reclaim_interval() };
             used += execute(job, if budget < 0 { cap } else { min(budget - used, cap) }, loops, backend, mode);
         }
     }

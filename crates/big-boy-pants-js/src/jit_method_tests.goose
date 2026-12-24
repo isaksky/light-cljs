@@ -1,0 +1,124 @@
+// From repo root:
+// goose build --debug crates/big-boy-pants-js/src/jit_method_tests.goose -o /tmp/jit-method-tests && /tmp/jit-method-tests
+import std;
+import .vm;
+import .source_vm;
+import .js_lower;
+import .jit;
+import .jit_method;
+import .property_cache;
+
+fn run_script(script: const u8[:], use_method_jit: bool, force_gc_every: i64 = 0) -> source::Value, i64, i64 {
+    var tree = js::Tree { inherited_strict: true };
+    var data: u8[>..] = [];
+    var code = source::Code {};
+    assert(js::compile(tree, script, data) && source::load_bytes(code, data));
+    var h = source::Heap { code: code, limits: source::Limits { work: 0x7fffffffffffffff, steps: 0x7fffffffffffffff, nodes: 200000, values: 1048576 } };
+    assert(source::initialize(h));
+    h.field_cache.resize(source::field_sites, source::FieldSite {});
+    h.shape_sites_cache.resize(source::shape_sites, source::ShapeSite {});
+    h.dictionary_sites.resize(source::shape_sites, 0);
+
+    var job = source::Job { heap: h, writable_code: code, inline_calls: true };
+    var loops = source::LoopCache {};
+    var cache = jit::Cache {};
+    jit::open(cache);
+    cache.calls_enabled = false;
+    cache.fragments_enabled = false;
+    cache.method_enabled = use_method_jit && cache.arm;
+    cache.method_report = false;
+    cache.call_spare = 4194304;
+    defer { jit::close(cache); }
+
+    assert(source::start(job, source::closure(h, 0, []), []));
+    let slice = if force_gc_every > 0 { force_gc_every } else { 65536 };
+    loop {
+        let out = source::run_unlimited_application(job, slice, loops, cache);
+        if out == tiny::Outcome.Complete { break; }
+        assert(out == tiny::Outcome.Yielded);
+        if force_gc_every > 0 {
+            h.reclaim = true;
+            source::reclaim(job);
+        }
+    }
+    let res = job.result;
+    let compiled = cache.method_compiled;
+    let deopts = cache.method_deopts;
+    assert(source::retire(job));
+    return res, compiled, deopts;
+}
+
+fn check_case(name: const u8[:], script: const u8[:], force_gc: i64 = 0) {
+    let interp, _, _ = run_script(script, false, force_gc);
+    let native, compiled, deopts = run_script(script, true, force_gc);
+    assert(interp.is_number() && native.is_number());
+    if interp.num() != native.num() {
+        write_stderr(str("FAIL ", name, ": interp=", interp.num(), " native=", native.num(), " (compiled=", compiled, " deopts=", deopts, ")\n"));
+        abort("method_jit mismatch");
+    }
+    assert(compiled > 0);
+    write_stderr(str("PASS ", name, " = ", native.num(), " (compiled=", compiled, " deopts=", deopts, ")\n"));
+}
+
+fn main() {
+    assert(method_jit::layout_ok());
+
+    check_case("arith_and_recursion",
+        "function fib(n){return n<=1?n:fib(n-1)+fib(n-2);} function mix(a,b){let s=0;for(let i=0;i<40;i++){s=(s+((a^i)+(b&7)-(i>>1)+((i<<2)>>>1)))|0;}return s;} let acc=0;for(let i=0;i<30;i++)acc+=mix(i*3,i+5); fib(16)+acc;");
+
+    check_case("calls_and_fp_call",
+        "function sum6(a,b,c,d,e,f){return a+b*2+c*3+d*4+e*5+f*6;} const box={base:10,add(x,y){return this.base+x+y;}}; function driver(n){let t=0;for(let i=0;i<n;i++){t+=sum6(i,1,2,3,4,5);t+=sum6.call(null,i,2,3,4,5,6);t+=box.add(i,3);t+=box.add.call({base:20},i,4);}return t;} let r=0;for(let k=0;k<25;k++)r=driver(40); r;");
+
+    check_case("property_and_array_ics",
+        "function makeObj(v){return {a:v,b:v+1,c:v+2,d:v+3,e:v+4,f:v+5};} function step(o,arr,i){o.a=o.a+1;o.e=o.e+2;arr[i&7]=arr[i&7]+o.f;return o.a+o.b+o.c+o.d+o.e+o.f+arr.length+arr[i&7];} const proto1={p:100},proto2={p:200},child=Object.create(proto1); function readP(x){return x.p;} const arr=[1,2,3,4,5,6,7,8],o=makeObj(1); let total=0;for(let i=0;i<60;i++){if(i===30)Object.setPrototypeOf(child,proto2);if(i===45)proto2.p=300;total+=step(o,arr,i)+readP(child);} total;");
+
+    check_case("closures_and_allocs",
+        "function makeCounter(start){let c=start;return function(step){c=c+step;return c;};} function run(n){let sum=0;for(let i=0;i<n;i++){const fn=makeCounter(i);const pair={x:fn(1),y:[fn(2),fn(3)]};sum+=pair.x+pair.y[0]+pair.y[1];}return sum;} let ans=0;for(let k=0;k<25;k++)ans=run(50); ans;");
+
+    check_case("exceptions_and_finally",
+        "let log=0; function leaf(x){if(x===0)throw 10;if(x===1)return null.boom;return x*2;} function mid(x){try{if(x===2)return 77;return leaf(x);}finally{log+=1;}} function outer(x){try{return mid(x);}catch(e){return typeof e==='number'?e+5:99;}finally{log+=10;}} let total=0;for(let i=0;i<40;i++){total+=outer(i%4);} total+log;");
+
+    check_case("args_rest_forof_construct",
+        "function Point(x,y){this.x=x;this.y=y;} function varargs(){let s=arguments.length;for(let i=0;i<arguments.length;i++)s+=arguments[i];return s;} function restFn(a,...xs){let s=a;for(const v of xs)s+=v;return s;} function driver(i){const p=new Point(i,i+1);const t=typeof p==='object'&&typeof varargs==='function'&&typeof i==='number'?1:0;return p.x+p.y+varargs(1,2,3,4,5)+restFn(10,1,2,3)+t;} let acc=0;for(let i=0;i<40;i++)acc+=driver(i); acc;");
+
+    // Mid-call-stack GC / Deopt stress: deep recursion + loop + try/finally + >4 args, force reclaim every 25 steps!
+    let interp_d, _, _ = run_script(
+        "let fcount=0; function deep(n,a,b,c,d,e){try{const obj={v:n,extra:[a,b,c,d,e]};let s=0;for(let k=0;k<4;k++)s+=k;if(n<=0)return obj.extra[0]+obj.extra[4]+s;return obj.v+s+deep(n-1,a+1,b,c,d,e+1);}finally{fcount+=1;}} let total=0;for(let i=0;i<24;i++)total+=deep(12,i,2,3,4,5); total+fcount;",
+        false, 25);
+    let native_d, comp_d, deopts_d = run_script(
+        "let fcount=0; function deep(n,a,b,c,d,e){try{const obj={v:n,extra:[a,b,c,d,e]};let s=0;for(let k=0;k<4;k++)s+=k;if(n<=0)return obj.extra[0]+obj.extra[4]+s;return obj.v+s+deep(n-1,a+1,b,c,d,e+1);}finally{fcount+=1;}} let total=0;for(let i=0;i<24;i++)total+=deep(12,i,2,3,4,5); total+fcount;",
+        true, 25);
+    assert(interp_d.is_number() && native_d.is_number() && interp_d.num() == native_d.num());
+    assert(comp_d > 0 && deopts_d > 0);
+    write_stderr(str("PASS gc_deopt_midstack = ", native_d.num(), " (compiled=", comp_d, " deopts=", deopts_d, ")\n"));
+
+    // Nested JIT -> Builtin (Array.prototype.map) -> JIT callback + dictionary + getter/setter + sparse array
+    check_case("reentrant_builtin_dict_getter",
+        "let gcalls=0; const o={a:1,b:2,drop:3}; delete o.drop; Object.defineProperty(o,'g',{get(){gcalls++;return 7;}}); const xs=[1,2,3,4,5]; delete xs[2]; function mapper(v,idx){return (v===undefined?10:v)+o.a+o.g+idx;} function run(arr){const ys=arr.map(mapper); let s=0; for(let i=0;i<ys.length;i++) s+=(ys[i]===undefined?0:ys[i]); return s;} let t=0; for(let k=0;k<30;k++) t+=run(xs); t+gcalls;");
+
+    // MemoryLimit enforcement under inline bump-pointer allocation
+    {
+        var tree = js::Tree { inherited_strict: true };
+        var data: u8[>..] = [];
+        var code = source::Code {};
+        assert(js::compile(tree, "function alloc(n){let a=[];for(let i=0;i<n;i++)a.push({x:i});return a.length;} let s=0;for(let k=0;k<30;k++)s+=alloc(1000);s;", data) && source::load_bytes(code, data));
+        var h = source::Heap { code: code, limits: source::Limits { work: 0x7fffffffffffffff, steps: 0x7fffffffffffffff, nodes: 800, values: 8000 } };
+        assert(source::initialize(h));
+        h.field_cache.resize(source::field_sites, source::FieldSite {});
+        var job = source::Job { heap: h, writable_code: code, inline_calls: true };
+        var loops = source::LoopCache {};
+        var cache = jit::Cache {};
+        jit::open(cache);
+        cache.calls_enabled = false; cache.fragments_enabled = false; cache.method_enabled = cache.arm;
+        cache.call_spare = 4194304;
+        defer { jit::close(cache); }
+        assert(source::start(job, source::closure(h, 0, []), []));
+        var out = tiny::Outcome.Yielded;
+        while out == tiny::Outcome.Yielded { out = source::run_unlimited_application(job, 65536, loops, cache); }
+        assert(out == tiny::Outcome.Failed && job.fault == source::Fault.MemoryLimit);
+        assert(source::retire(job));
+        write_stderr("PASS memory_limit_enforcement\n");
+    }
+
+    write_stderr("ALL METHOD JIT TESTS PASSED!\n");
+}
