@@ -213,7 +213,13 @@ fn macros_carry_their_generation_metadata_code_and_definition_site() {
         entry(&twice.metadata, None, "doc").unwrap().kind,
         DatumKind::String("Twice the increment.".encode_utf16().collect())
     );
-    assert!(twice.definition.source.ends_with("lib/macros.cljs"));
+    assert!(
+        twice
+            .definition
+            .source
+            .replace('\\', "/")
+            .ends_with("lib/macros.cljs")
+    );
     let site = twice.definition.bytes;
     let source = fs::read_to_string(sources.0.join("lib/macros.cljs")).unwrap();
     assert!(source[site.0 as usize..site.1 as usize].starts_with("(defmacro twice \"Twice"));
@@ -630,7 +636,7 @@ fn every_namespace_of_a_program_is_captured_in_source_order() {
         [("a.b", "x")]
     );
     assert!(c.patches.is_empty() && c.units.units.iter().all(|u| !u.code.text.is_empty()));
-    assert!(c.header.path.ends_with("a/c.cljs"));
+    assert!(c.header.path.replace('\\', "/").ends_with("a/c.cljs"));
 }
 
 #[test]
@@ -780,9 +786,21 @@ fn nested_macro_expansion_origins_are_captured() {
         &source[outer.call.0 as usize..outer.call.1 as usize],
         "(outer 41)"
     );
-    assert!(outer.definition.source.ends_with("lib/outer.cljs"));
+    assert!(
+        outer
+            .definition
+            .source
+            .replace('\\', "/")
+            .ends_with("lib/outer.cljs")
+    );
     let inner = &app.diagnostics.expansions[1];
-    assert!(inner.definition.source.ends_with("lib/inner.cljs"));
+    assert!(
+        inner
+            .definition
+            .source
+            .replace('\\', "/")
+            .ends_with("lib/inner.cljs")
+    );
     assert!(
         app.describe()
             .contains("expansion lib.outer/outer generation 1")

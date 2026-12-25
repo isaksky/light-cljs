@@ -2716,6 +2716,32 @@ mod engine_tests {
     }
 
     #[test]
+    fn loop_at_function_entry_preserves_the_updated_parameter_across_slices() {
+        let evaluator = Evaluator::new(EvaluatorOptions {
+            timeout: Duration::from_secs(10),
+            ..Default::default()
+        })
+        .unwrap();
+        let value = evaluator
+            .evaluate_js(
+                "(() => {
+                function loop(f) {
+                    for (;;) {
+                        const next = f.call(null);
+                        if (typeof next !== 'function') return next;
+                        f = next;
+                    }
+                }
+                function step(n) { return n ? () => step(n - 1) : 42; }
+                return loop(step(50000));
+            })()",
+            )
+            .unwrap();
+        assert_eq!(evaluator.number(value).unwrap(), 42.0);
+        evaluator.release(value).unwrap();
+    }
+
+    #[test]
     fn backtracking_deadline_is_terminal_and_fresh_operations_recover() {
         let host = crate::MacroHost::new();
         let evaluator = host.new_evaluator().unwrap();
@@ -2726,8 +2752,13 @@ mod engine_tests {
         // Keep runtime startup outside the intentionally short regex window.
         evaluator.begin_operation(&short).unwrap();
         // The lookahead keeps the regexp on V8's backtracking engine.
-        let work =
-            "(()=>{try { /^(?=a)(a+)+$/.test('a'.repeat(30)+'!'); } catch(e) {} return 42;})()";
+        // BBP bounds backtracking per match. Repeat short matches so the
+        // operation remains busy until the host interrupts it.
+        let work = if cfg!(light_bbp) {
+            "(()=>{while(true){ try { /^(?=a)(a+)+$/.test('a'.repeat(12)+'!'); } catch(e) {} }})()"
+        } else {
+            "(()=>{try { /^(?=a)(a+)+$/.test('a'.repeat(30)+'!'); } catch(e) {} return 42;})()"
+        };
         let error = evaluator.evaluate_js(work).unwrap_err();
         assert!(error.0.contains("deadline exceeded"), "{error}");
         assert!(

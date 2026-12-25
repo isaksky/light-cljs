@@ -9,20 +9,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static START_INSTANT: OnceLock<Instant> = OnceLock::new();
 
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn bbp_rt_abort(msg: *const u8, len: usize) -> ! {
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C-unwind" fn bbp_rt_abort(msg: *const u8, len: usize) -> ! {
     let bytes = unsafe { slice::from_raw_parts(msg, len) };
     let text = String::from_utf8_lossy(bytes);
     panic!("bbp_rt abort: {text}");
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_write_stdout(ptr: *const u8, len: usize) {
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_write_stdout(ptr: *const u8, len: usize) {
     let bytes = unsafe { slice::from_raw_parts(ptr, len) };
     let _ = io::stdout().write_all(bytes);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_write_stderr(ptr: *const u8, len: usize) {
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_write_stderr(ptr: *const u8, len: usize) {
     let bytes = unsafe { slice::from_raw_parts(ptr, len) };
     let _ = io::stderr().write_all(bytes);
 }
@@ -38,7 +44,9 @@ pub extern "C" fn bbp_rt_exit(code: i32) -> ! {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_read_file(
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_read_file(
     path: *const u8,
     path_len: usize,
     out: &mut ArenaVec<u8>,
@@ -55,7 +63,9 @@ pub extern "C" fn bbp_rt_os_read_file(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_write_file(
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_write_file(
     path: *const u8,
     path_len: usize,
     data: *const u8,
@@ -70,7 +80,9 @@ pub extern "C" fn bbp_rt_os_write_file(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_read_file_range(
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_read_file_range(
     path: *const u8,
     path_len: usize,
     offset: i64,
@@ -95,7 +107,9 @@ pub extern "C" fn bbp_rt_os_read_file_range(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_append_file(
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_append_file(
     path: *const u8,
     path_len: usize,
     data: *const u8,
@@ -115,7 +129,9 @@ pub extern "C" fn bbp_rt_os_append_file(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_file_exists(path: *const u8, path_len: usize) -> bool {
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_file_exists(path: *const u8, path_len: usize) -> bool {
     let bytes = unsafe { slice::from_raw_parts(path, path_len) };
     std::str::from_utf8(bytes)
         .map(|p| std::path::Path::new(p).is_file())
@@ -123,7 +139,9 @@ pub extern "C" fn bbp_rt_os_file_exists(path: *const u8, path_len: usize) -> boo
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_remove_file(path: *const u8, path_len: usize) -> bool {
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_remove_file(path: *const u8, path_len: usize) -> bool {
     let bytes = unsafe { slice::from_raw_parts(path, path_len) };
     std::str::from_utf8(bytes)
         .map(|p| std::fs::remove_file(p).is_ok())
@@ -131,7 +149,9 @@ pub extern "C" fn bbp_rt_os_remove_file(path: *const u8, path_len: usize) -> boo
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_rename_file(
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_rename_file(
     from: *const u8,
     from_len: usize,
     to: *const u8,
@@ -146,7 +166,9 @@ pub extern "C" fn bbp_rt_os_rename_file(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_make_dir(path: *const u8, path_len: usize) -> bool {
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_make_dir(path: *const u8, path_len: usize) -> bool {
     let bytes = unsafe { slice::from_raw_parts(path, path_len) };
     std::str::from_utf8(bytes)
         .map(|p| std::fs::create_dir_all(p).is_ok())
@@ -154,7 +176,9 @@ pub extern "C" fn bbp_rt_os_make_dir(path: *const u8, path_len: usize) -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_is_dir(path: *const u8, path_len: usize) -> bool {
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_is_dir(path: *const u8, path_len: usize) -> bool {
     let bytes = unsafe { slice::from_raw_parts(path, path_len) };
     std::str::from_utf8(bytes)
         .map(|p| std::path::Path::new(p).is_dir())
@@ -162,7 +186,9 @@ pub extern "C" fn bbp_rt_os_is_dir(path: *const u8, path_len: usize) -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_remove_dir(path: *const u8, path_len: usize) -> bool {
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_remove_dir(path: *const u8, path_len: usize) -> bool {
     let bytes = unsafe { slice::from_raw_parts(path, path_len) };
     std::str::from_utf8(bytes)
         .map(|p| std::fs::remove_dir(p).is_ok())
@@ -170,7 +196,9 @@ pub extern "C" fn bbp_rt_os_remove_dir(path: *const u8, path_len: usize) -> bool
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_list_dir(
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_list_dir(
     path: *const u8,
     path_len: usize,
     out: &mut ArenaVec<u8>,
@@ -193,17 +221,19 @@ pub extern "C" fn bbp_rt_os_list_dir(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn bbp_rt_os_resource_dir(out: &mut ArenaVec<u8>) -> bool {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent().and_then(|d| d.to_str()) {
-            out.append_slice(dir.as_bytes());
-            return true;
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent().and_then(|d| d.to_str())
+    {
+        out.append_slice(dir.as_bytes());
+        return true;
     }
     false
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_random_bytes(out: *mut u8, out_len: usize) -> bool {
+/// # Safety
+/// The output buffer must be exclusively writable for its supplied length and any input buffer readable for its length.
+pub unsafe extern "C" fn bbp_rt_os_random_bytes(out: *mut u8, out_len: usize) -> bool {
     let dst = unsafe { slice::from_raw_parts_mut(out, out_len) };
     let mut s = bbp_rt_os_random_u64();
     for b in dst.iter_mut() {
@@ -279,7 +309,9 @@ pub extern "C" fn bbp_rt_os_arg(i: i64, out: &mut ArenaVec<u8>) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_os_getenv(
+/// # Safety
+/// Each input pointer must be readable for its supplied byte length.
+pub unsafe extern "C" fn bbp_rt_os_getenv(
     name: *const u8,
     name_len: usize,
     out: &mut ArenaVec<u8>,
@@ -327,7 +359,14 @@ pub extern "C" fn bbp_rt_os_random_u64() -> u64 {
 /// Writes ASCII digits `'0'..'9'` into `out`, sets `*point` to decimal exponent + 1,
 /// and returns digit count.
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_f64_digits(x: f64, out: *mut u8, out_len: usize, point: &mut i64) -> i64 {
+/// # Safety
+/// The output buffer must be exclusively writable for its supplied length and any input buffer readable for its length.
+pub unsafe extern "C" fn bbp_rt_f64_digits(
+    x: f64,
+    out: *mut u8,
+    out_len: usize,
+    point: &mut i64,
+) -> i64 {
     if !x.is_finite() || x == 0.0 || out_len == 0 {
         *point = 0;
         return 0;

@@ -73,7 +73,7 @@ fn an_earlier_units_error_wins_over_a_later_workers_that_failed_first() {
     let serial = same_at_one_and_four(&sources, "app.e", limited);
     let error = serial.output.unwrap_err();
     assert!(
-        error.contains("earlier failure") && error.contains("app/e.cljs:3:"),
+        error.contains("earlier failure") && error.replace('\\', "/").contains("app/e.cljs:3:"),
         "{error}"
     );
 }
@@ -102,8 +102,9 @@ fn a_later_namespace_does_not_run_after_an_earlier_failure() {
         let started = std::time::Instant::now();
         let built = build_with(&sources, "app.main", slots, true, limited());
         let error = built.output.unwrap_err();
+        let error_norm = error.replace('\\', "/");
         assert!(
-            error.contains("later failure") && error.contains("app/a.cljs:2:"),
+            error_norm.contains("later failure") && error_norm.contains("app/a.cljs:2:"),
             "{error}"
         );
         assert!(
@@ -151,8 +152,9 @@ fn a_kept_units_failure_stops_the_build_before_the_next_top_level_pass() {
     );
     let serial = build_with(&sources, "app.main", 1, false, limited());
     let error = serial.output.as_ref().unwrap_err();
+    let error_norm = error.replace('\\', "/");
     assert!(
-        error.contains("later failure") && error.contains("app/a.cljs:3:"),
+        error_norm.contains("later failure") && error_norm.contains("app/a.cljs:3:"),
         "{error}"
     );
     assert!(serial.stats.namespaces.iter().all(|n| n.name != "app.b"));
@@ -187,8 +189,9 @@ fn a_failed_drain_point_reports_its_error_and_drains_no_later_namespace() {
         let started = std::time::Instant::now();
         let built = build_with(&sources, "app.main", slots, false, limited());
         let error = built.output.unwrap_err();
+        let error_norm = error.replace('\\', "/");
         assert!(
-            error.contains("later failure") && error.contains("app/a.cljs:2:"),
+            error_norm.contains("later failure") && error_norm.contains("app/a.cljs:2:"),
             "{slots} slots: {error}"
         );
         assert!(
@@ -269,7 +272,11 @@ fn the_memory_limit_is_one_budget_across_the_isolates() {
         let built = build_with(&sources, "app.h", slots, false, limited());
         assert!(built.output.is_ok(), "{slots} slots: {:?}", built.output);
         if slots == 4 {
-            assert_eq!(built.stats.deferred_units.worker_isolates, 3);
+            // All three workers have budget, but only workers that claim
+            // a unit need to start an isolate.
+            let units = &built.stats.deferred_units;
+            assert_eq!(units.pool_engine_workers, 3);
+            assert!((1..=3).contains(&units.worker_isolates), "{units:?}");
         }
     }
     // One that needs more than the whole limit fails at every slot count,
@@ -280,26 +287,28 @@ fn the_memory_limit_is_one_budget_across_the_isolates() {
         built.output.unwrap_err()
     };
     let serial = failure(1);
+    let serial_norm = serial.replace('\\', "/");
     assert!(
-        serial.contains("app/h.cljs:5:") && serial.contains("memory limit"),
+        serial_norm.contains("app/h.cljs:5:") && serial_norm.contains("memory limit"),
         "{serial}"
     );
     for _ in 0..2 {
         let pooled = failure(4);
+        let pooled_norm = pooled.replace('\\', "/");
         assert!(
-            pooled.contains("app/h.cljs:5:") && pooled.contains("memory limit"),
+            pooled_norm.contains("app/h.cljs:5:") && pooled_norm.contains("memory limit"),
             "{pooled}"
         );
     }
 }
 
-// Expects the stack-limit error class of a V8 isolate.
+// Each engine reports its own catchable stack-limit error.
 #[cfg(light_native)]
 #[test]
 fn deep_recursion_in_a_macro_on_a_pool_thread_meets_the_engine_stack_limit() {
     // V8's stack limit is set from the thread an engine entry starts on:
     // a worker's 8 MiB pool thread stops runaway recursion as the main
-    // thread does, with a catchable RangeError, and a macro that catches
+    // thread does, with a catchable exception, and a macro that catches
     // it goes on.
     let sources = Sources::new();
     sources.write(
@@ -317,13 +326,24 @@ fn deep_recursion_in_a_macro_on_a_pool_thread_meets_the_engine_stack_limit() {
     let serial = same_at_one_and_four(&sources, "app.s", limited);
     assert_eq!(
         crate::macro_free_units::execute(&serial.output.unwrap()),
-        "RangeError\n"
+        if cfg!(light_bbp) {
+            "InternalError\n"
+        } else {
+            "RangeError\n"
+        }
     );
     body.push_str("\n(defn s9 [] (runaway))");
     sources.write("app/s.cljs", &body);
     let serial = same_at_one_and_four(&sources, "app.s", limited);
     let error = serial.output.unwrap_err();
-    assert!(error.contains("call stack"), "{error}");
+    assert!(
+        error.contains(if cfg!(light_bbp) {
+            "stack overflow"
+        } else {
+            "call stack"
+        }),
+        "{error}"
+    );
 }
 
 // Tests isolate headroom lending.
@@ -341,7 +361,13 @@ fn headroom_a_worker_took_returns_for_the_main_isolate() {
     // worker keeps between jobs (light-cljs-459), so the worker's later
     // units run in a replacement isolate.
     let sources = Sources::new();
-    sources.write("app/m.cljs", &hog());
+    if cfg!(light_bbp) {
+        // Keep the allocation live through BBPx27s end-of-call collection so
+        // the worker must borrow the full amount from the shared budget.
+        sources.write("app/m.cljs", "(ns app.m) (defmacro hog [mb] (set! (.-held js/globalThis) (js/ArrayBuffer. (* mb 1048576))) mb)");
+    } else {
+        sources.write("app/m.cljs", &hog());
+    }
     sources.write(
         "app/h.cljs",
         "(ns app.h (:require [app.m :refer [hog]])) (defn h0 [] (hog 150)) (defn h1 [] 1) \
@@ -679,7 +705,11 @@ fn check_spin_diagnostic(sources: &Sources, message: &str, site: &str) {
     };
     let serial = run(1, Mode::Uncached, Some(128));
     let error = &serial.0;
-    assert!(error.contains(message) && error.contains(site), "{error}");
+    let error_norm = error.replace('\\', "/");
+    assert!(
+        error_norm.contains(message) && error_norm.contains(site),
+        "{error}"
+    );
     assert_eq!(run(8, Mode::Uncached, Some(128)), serial);
     // No lookahead at two slots. A cold cache starts the pool lazily and
     // captures each miss. Also cover capture without a persistent store.

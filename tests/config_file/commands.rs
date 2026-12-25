@@ -141,7 +141,7 @@ fn the_features_example_builds_from_its_directory_and_below_it() {
                 "[:features] Compiling ...".to_owned(),
                 format!(
                     "[:features] Build completed: {}",
-                    project.join("out/release").display()
+                    project.join("out").join("release").display()
                 ),
             ],
             "{}",
@@ -168,7 +168,7 @@ fn the_features_example_builds_from_its_directory_and_below_it() {
             status(&stderr)[2],
             format!(
                 "[:features] Build completed: {}",
-                project.join("out/dev").display()
+                project.join("out").join("dev").display()
             )
         );
         let dev = listing(&project.join("out/dev"));
@@ -439,12 +439,12 @@ fn several_builds_run_in_the_order_named_and_stop_at_the_first_failure() {
             "[:other] Compiling ...".to_owned(),
             format!(
                 "[:other] Build completed: {}",
-                project.join("out/other").display()
+                project.join("out").join("other").display()
             ),
             "[:app] Compiling ...".to_owned(),
             format!(
                 "[:app] Build completed: {}",
-                project.join("out/app").display()
+                project.join("out").join("app").display()
             ),
         ]
     );
@@ -457,7 +457,11 @@ fn several_builds_run_in_the_order_named_and_stop_at_the_first_failure() {
             "light-cljs - config: {}\n[:broken] Compiling ...\nlight-cljs release broken: {}:3:2: \
              unresolved symbol: no-such-function (bytes 18..34)\n",
             project.join("light-cljs.edn").display(),
-            project.join("src/app/broken.cljs").display()
+            project
+                .join("src")
+                .join("app")
+                .join("broken.cljs")
+                .display()
         )
     );
     assert!(!project.join("out").exists());
@@ -960,7 +964,11 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
     let warning = format!(
         "WARNING: {}:3:2: Use of undeclared Var app.broken/no-such-function [undeclared-var] \
          (bytes 18..34)",
-        project.join("src/app/broken.cljs").display()
+        project
+            .join("src")
+            .join("app")
+            .join("broken.cljs")
+            .display()
     );
     fails(&project, &["release", "broken"]);
     for args in [
@@ -977,10 +985,12 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
     // A macro limit: a merge's, then the flag over it.
     let limit = "{:compiler-options {:macro-memory-limit 1000}}";
     let stderr = fails(&project, &["compile", "app", "--config-merge", limit]);
-    assert!(
-        stderr.contains("JavaScript memory limit must be at least"),
-        "{stderr}"
-    );
+    let expected = if cfg!(light_bbp) {
+        "JavaScript session memory limit exhausted"
+    } else {
+        "JavaScript memory limit must be at least"
+    };
+    assert!(stderr.contains(expected), "{stderr}");
     succeeds(
         &project,
         &[

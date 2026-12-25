@@ -3892,9 +3892,8 @@ impl<'p> Solver<'p> {
                             narrowed: Vec::new(),
                             position: lo,
                         };
-                        for pos in lo..hi {
-                            env.position = pos;
-                            let form_id = ctx.forms[pos];
+                        for (offset, &form_id) in ctx.forms[lo..hi].iter().enumerate() {
+                            env.position = lo + offset;
                             walk_expr(&mut env, form_id);
                         }
                         env.entries

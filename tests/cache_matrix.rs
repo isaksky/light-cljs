@@ -1254,7 +1254,10 @@ fn deferred_globals_change_source_macro_reader_views() {
 fn declaration_view_preserves_namespace_inventory_on_mixed_hits() {
     for (jobs, options) in [
         ("1", &["--jobs", "1"][..]),
-        ("4", &["--jobs", "4", "--macro-memory-limit", "67108864"][..]),
+        (
+            "4",
+            &["--jobs", "4", "--macro-memory-limit", "67108864"][..],
+        ),
     ] {
         let mut files = vec![
             (
@@ -2628,20 +2631,30 @@ fn previous_schema_version_artifact_is_rejected_and_rebuilt() {
 
 #[test]
 fn added_namespace_between_cached_and_macro_namespace_sees_full_all_ns_and_find_ns() {
+    // A single engine worker forces reuse across app.b and app.n whenever
+    // the first unit leaves its isolate available.
+    let one_worker = ["--jobs", "2", "--macro-memory-limit", "134217728"];
     let cases = [
         (
             "all-ns",
             "(ns app.a) (defmacro m [] (vec (sort (map (comp str ns-name) (all-ns)))))",
             "[[\"app.a\" \"app.b\" \"cljs.core\" \"cljs.user\"] [\"app.a\" \"app.b\" \"app.n\" \"cljs.core\" \"cljs.user\"] 1]\n",
+            "[[\"app.a\" \"app.b\" \"cljs.core\" \"cljs.user\"] [\"app.a\" \"app.n\" \"cljs.core\" \"cljs.user\"] 1]\n",
         ),
         (
             "find-ns",
             "(ns app.a) (defmacro m [] (boolean (find-ns (quote app.b))))",
             "[true true 1]\n",
+            "[true false 1]\n",
         ),
     ];
-    for (name, app_a, expected_after) in cases {
-        for opts in [&["--jobs", "1"][..], &["--jobs", "4"][..], &[][..]] {
+    for (name, app_a, expected_after, expected_worker) in cases {
+        for opts in [
+            &["--jobs", "1"][..],
+            &one_worker[..],
+            &["--jobs", "4"][..],
+            &[][..],
+        ] {
             let project = Project::new(&[
                 ("app/a.cljs", app_a),
                 ("app/b.cljs", "(ns app.b (:require [app.a :as a])) (defn g [] (a/m))"),
@@ -2668,7 +2681,10 @@ fn added_namespace_between_cached_and_macro_namespace_sees_full_all_ns_and_find_
             // (and default CLI when worker isolates are active), app.b's unit
             // runs on a worker isolate with its own registry, so both cached
             // and --no-cache omit it (light-cljs-1004 / 1005).
-            if opts == ["--jobs", "1"] {
+            if opts == one_worker {
+                assert_eq!(printed1, expected_worker, "{name} opts={opts:?} inc1");
+                assert_eq!(printed2, expected_worker, "{name} opts={opts:?} inc2");
+            } else if opts == ["--jobs", "1"] {
                 assert_eq!(printed1, expected_after, "{name} opts={opts:?} inc1");
                 assert_eq!(printed2, expected_after, "{name} opts={opts:?} inc2");
             }

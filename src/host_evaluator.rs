@@ -233,6 +233,12 @@ impl HostEvaluator {
             // A failed compiler service invalidated the session, possibly
             // under a JavaScript catch: report its own diagnostic.
             let pending = state.pending_error.borrow().clone();
+            if error.0.contains("invalidated")
+                && pending.is_none()
+                && let Err(HostFailure::Fatal(cause) | HostFailure::Recoverable(cause)) = result
+            {
+                return Err(cause);
+            }
             return Err(match pending {
                 Some(pending) if error.0.contains("invalidated") => pending,
                 _ => error,
@@ -885,7 +891,7 @@ impl MacroEvaluator for HostEvaluator {
         self.0.bridge.borrow_mut().importing_environment = true;
         #[cfg(light_bbp)]
         if let Some(bbp) = self.0.application.direct_host() {
-            let result = self.enter(|| {
+            let result = self.enter_recoverable(|| {
                 let (id, snapshots) = bbp
                     .call_direct(
                         self.0.generation,
@@ -927,10 +933,10 @@ impl MacroEvaluator for HostEvaluator {
                             Ok((id, res))
                         },
                     )
-                    .map_err(EvalError)?;
+                    .map_err(|e| HostFailure::Recoverable(EvalError(e)))?;
                 if let Err(e) = snapshots {
                     self.release_index(id);
-                    return Err(e);
+                    return Err(HostFailure::Recoverable(e));
                 }
                 Ok(self.value(id))
             });
@@ -1320,6 +1326,12 @@ impl CompilerEvaluator for HostEvaluator {
     #[cfg(light_bbp)]
     fn restore_project(&self, image: &ProjectImage) -> Result<(), EvalError> {
         self.restore_image(image)
+    }
+    #[cfg(light_bbp)]
+    fn collect_garbage(&self) {
+        if self.0.application.has_transport() {
+            self.collect_garbage();
+        }
     }
     #[cfg(light_bbp)]
     fn headroom_held(&self) -> usize {

@@ -165,7 +165,7 @@ impl<T> ArenaVec<T> {
             let n = self.len as usize;
             self.len = 0;
             unsafe {
-                ptr::drop_in_place(slice::from_raw_parts_mut(self.ptr.as_ptr(), n));
+                ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), n));
             }
         } else {
             self.len = 0;

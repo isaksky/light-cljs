@@ -162,7 +162,7 @@ pub fn sort_unit(job: &mut crate::source_vm::Job<'_>, m: &mut crate::array_mutat
         }
         let mut x: crate::value::Value = sort_value(job.heap, work, l);
         let mut y: crate::value::Value = sort_value(job.heap, work, r);
-        let mut right: bool = false;
+        let mut right: bool;
         if !(crate::value::is_undefined(compare)) {
             let mut pair: [crate::value::Value; 2] = [x, y];
             let mut v: crate::value::Value = { let _a52 = crate::value::js_undefined(); crate::array_mutators::micro_call(job, m, compare, _a52, &(pair)[..]) };

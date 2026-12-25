@@ -604,7 +604,7 @@ pub fn replace_unit(job: &mut crate::source_vm::Job<'_>, m: &mut crate::array_mu
         crate::array_mutators::micro_finish(job, m, a);
         return;
     }
-    let mut v: crate::value::Value = crate::value::js_undefined();
+    let mut v: crate::value::Value;
     if (!(reversing) && (i == { let _a10 = m.base; crate::array_mutators::mutate_number(&*(job), _a10, 9i64) })) {
         v = copier_arg(&*(job), &*(m), 1i64);
     } else {
@@ -639,7 +639,7 @@ pub fn of_unit(job: &mut crate::source_vm::Job<'_>, m: &mut crate::array_mutator
     let mut count: i64 = job.frames[(m.at) as usize].index;
     let mut stage: i64 = { let _a0 = m.base; crate::array_mutators::mutate_number(&*(job), _a0, 7i64) };
     if (stage == 0i64) {
-        let mut a: crate::value::Value = crate::value::js_undefined();
+        let mut a: crate::value::Value;
         if (crate::function_calls::is_constructor(&*(job.heap), c) && !((crate::value::is_object(c) && (((crate::value::id(c)) as i64) == crate::realm::array_constructor_row())))) {
             let mut length: [crate::value::Value; 1] = [crate::value::number(((count) as f64))];
             a = micro_construct(job, m, c, &(length)[..]);
@@ -767,7 +767,7 @@ pub fn from_unit(job: &mut crate::source_vm::Job<'_>, m: &mut crate::array_mutat
         if m.stop {
             return;
         }
-        let mut a: crate::value::Value = crate::value::js_undefined();
+        let mut a: crate::value::Value;
         if constructs {
             let mut argument: [crate::value::Value; 1] = [crate::value::number(((length) as f64))];
             a = micro_construct(job, m, c, &(argument)[..]);

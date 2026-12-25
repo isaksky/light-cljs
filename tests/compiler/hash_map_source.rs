@@ -202,6 +202,10 @@ fn hash_map_source_preserves_exact_contracts_and_same_host_recovery() {
     );
     let mut host = MacroHost::new();
     for row in rows {
+        // Keep the macro host across rows, but run each independent pair of
+        // application and macro scripts in its own global scope.
+        #[cfg(light_bbp)]
+        let context = crate::embedded_js::EmbeddedJs::new();
         let [id, source, expected] = row.as_slice() else {
             panic!("invalid complete contract")
         };

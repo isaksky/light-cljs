@@ -368,7 +368,7 @@ pub fn make_day(year: f64, month: f64, date: f64) -> (f64, bool) {
         return (date_nan(), true);
     }
     let mut m: f64 = crate::gs_std_math::trunc__f64(month);
-    let mut whole: f64 = 0.0f64;
+    let mut whole: f64;
     if ((m >= -9.2233720368547758e+18f64) && (m < 9.2233720368547758e+18f64)) {
         let mut q: i64 = floor_div(((m) as i64), 12i64);
         whole = ((q) as f64);

@@ -792,7 +792,14 @@ impl MacroHost {
                         } else {
                             bootstrap.evaluator.clone()
                         };
-                    build_in(evaluator, true, SEQUENCES)
+                    // Installing the lazy definitions also runs core code. Hide
+                    // user extensions here as well as during the call below.
+                    let _frontier = (!separate_core && self.engine.extension_frontier() != 0)
+                        .then(|| {
+                            crate::compilation_session::FrontierGuard::bootstrap(evaluator.as_ref())
+                        })
+                        .transpose()?;
+                    build_in(evaluator.clone(), true, SEQUENCES)
                 })
                 .as_ref()
                 .map_err(Clone::clone)?

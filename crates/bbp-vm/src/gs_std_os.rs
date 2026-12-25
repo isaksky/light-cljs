@@ -5,7 +5,8 @@ pub static argv_text: bbp_rt::GlobalCell<bbp_rt::ArenaVec<u8>> = bbp_rt::GlobalC
 
 pub fn args<'a>() -> bbp_rt::ArenaVec<&'a mut [u8]> {
     let mut ranges: bbp_rt::ArenaVec<(usize, usize)> = bbp_rt::ArenaVec::new();
-    let buf = argv_text.get_mut();
+    // The command-line entrypoint owns argv_text during argument decoding.
+    let buf = unsafe { &mut *argv_text.as_ptr() };
     buf.clear();
     let n = arg_count();
     for i in 0i64..n {

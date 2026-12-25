@@ -271,7 +271,7 @@ pub fn f16round(x: f64) -> f64 {
     } else { (((((exponent).wrapping_add(14i64)) as u64)).wrapping_shl((10i64) as u32)).wrapping_add(rounded) };
     let mut field: u64 = ((magnitude).wrapping_shr((10i64) as u32) & 31u64);
     let mut fraction: u64 = (magnitude & 1023u64);
-    let mut r: f64 = 0.0f64;
+    let mut r: f64;
     if (field == 0u64) {
         let mut f: f64 = ((fraction) as f64);
         r = (f / 16777216.0f64);

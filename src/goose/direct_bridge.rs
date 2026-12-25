@@ -109,7 +109,12 @@ fn array_meta(heap: &Heap, v: Value) -> Option<(u32, u32, u32, bool)> {
     if row.kind != 1i8 {
         return None;
     }
-    Some((row.length, row.count, row.start, !source_vm::initialized(row)))
+    Some((
+        row.length,
+        row.count,
+        row.start,
+        !source_vm::initialized(row),
+    ))
 }
 
 #[inline(always)]
@@ -840,22 +845,16 @@ impl Bridge {
                 if o >= 0 {
                     let token = source_vm::node(heap, o);
                     if token.function != 0 && value::is_string(token.namespace_value) {
-                        if token.length == 3u32
+                        let string_matches = token.length == 3u32
                             && row.tag == keys.descriptors.string_tag
                             && value::is_string(row.a)
-                            && source_vm::same_text(heap, row.a, token.namespace_value)
-                        {
-                            Some(token.function)
-                        } else if ((token.length == 4u32 && row.tag == keys.symbol)
+                            && source_vm::same_text(heap, row.a, token.namespace_value);
+                        let name_matches = ((token.length == 4u32 && row.tag == keys.symbol)
                             || (token.length == 5u32 && row.tag == keys.keyword))
                             && value::is_null(row.a)
                             && value::is_string(row.b)
-                            && source_vm::same_text(heap, row.b, token.namespace_value)
-                        {
-                            Some(token.function)
-                        } else {
-                            None
-                        }
+                            && source_vm::same_text(heap, row.b, token.namespace_value);
+                        (string_matches || name_matches).then_some(token.function)
                     } else {
                         None
                     }
@@ -1182,9 +1181,7 @@ impl Bridge {
             };
             let prior = original.as_ref().and_then(|d| match d.kind() {
                 D::Collection { kind: k, children }
-                    if *k == kind
-                        && children.len() == clen as usize
-                        && d.metadata().is_none() =>
+                    if *k == kind && children.len() == clen as usize && d.metadata().is_none() =>
                 {
                     Some(children.as_ref())
                 }

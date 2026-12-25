@@ -243,19 +243,19 @@ fn cljs_repl(dir: &Path, id: &str, light_cljs: &str) -> Repl {
 /// A terminal client, `light-cljs ARGS`, its command set up by `setup`.
 fn client(args: &[&str], setup: impl FnOnce(&mut Command)) -> Repl {
     // One pipe for stdout and stderr keeps the client's lines in order.
-    let mut command = Command::new("sh");
-    command
-        .args(["-c", "exec \"$0\" \"$@\" 2>&1"])
-        .arg(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(args);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let stderr_writer = writer.try_clone().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+    command.args(args);
     setup(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(stderr_writer))
         .spawn()
         .unwrap();
     let stdin = child.stdin.take().unwrap();
-    let lines = lines(child.stdout.take().unwrap());
+    let lines = lines(reader);
     Repl {
         _process: Process(child),
         stdin,
@@ -1725,19 +1725,29 @@ fn repl_in_ns_require_reload_stacks_and_errors_for_two_file_namespaces() {
 
     // 2. Var `:file` metadata names the right half.
     let cljc_file = repl.value("(:file (meta #'cljc-fn))");
-    assert!(cljc_file.contains("app/two.cljc"), "{cljc_file}");
+    assert!(
+        cljc_file.replace("\\\\", "/").contains("app/two.cljc"),
+        "{cljc_file}"
+    );
     let rt_file = repl.value("(:file (meta #'rt-fn))");
-    assert!(rt_file.contains("app/two.lcljs"), "{rt_file}");
+    assert!(
+        rt_file.replace("\\\\", "/").contains("app/two.lcljs"),
+        "{rt_file}"
+    );
 
     // 3. Mapped error stack traces name `app/two.cljc:5` and `app/two.lcljs:4`.
     let cljc_err = repl.eval("(cljc-throw)");
     assert!(
-        cljc_err.iter().any(|l| l.contains("app/two.cljc:5:")),
+        cljc_err
+            .iter()
+            .any(|l| l.replace('\\', "/").contains("app/two.cljc:5:")),
         "expected mapped stack naming app/two.cljc:5, got {cljc_err:#?}"
     );
     let rt_err = repl.eval("(rt-throw)");
     assert!(
-        rt_err.iter().any(|l| l.contains("app/two.lcljs:4:")),
+        rt_err
+            .iter()
+            .any(|l| l.replace('\\', "/").contains("app/two.lcljs:4:")),
         "expected mapped stack naming app/two.lcljs:4, got {rt_err:#?}"
     );
 
@@ -1770,7 +1780,9 @@ fn repl_in_ns_require_reload_stacks_and_errors_for_two_file_namespaces() {
     fs::write(&late_cljc, "(ns app.late)\n(defn broken [\n").unwrap();
     let bad_cljc = repl.eval("(require '[app.late :as late] :reload)");
     assert!(
-        bad_cljc.iter().any(|l| l.contains("app/late.cljc")),
+        bad_cljc
+            .iter()
+            .any(|l| l.replace('\\', "/").contains("app/late.cljc")),
         "expected error naming app/late.cljc, got {bad_cljc:#?}"
     );
     fs::write(
@@ -1781,7 +1793,9 @@ fn repl_in_ns_require_reload_stacks_and_errors_for_two_file_namespaces() {
     fs::write(&late_lcljs, "(ns app.late)\n(defn show [\n").unwrap();
     let bad_lcljs = repl.eval("(require '[app.late :as late] :reload)");
     assert!(
-        bad_lcljs.iter().any(|l| l.contains("app/late.lcljs")),
+        bad_lcljs
+            .iter()
+            .any(|l| l.replace('\\', "/").contains("app/late.lcljs")),
         "expected error naming app/late.lcljs, got {bad_lcljs:#?}"
     );
 }
@@ -1834,7 +1848,7 @@ fn repl_reload_two_file_namespace_reports_each_warning_once() {
         let warnings: Vec<_> = lines
             .iter()
             .filter(|line| line.starts_with("WARNING:"))
-            .cloned()
+            .map(|line| line.replace('\\', "/"))
             .collect();
         assert_eq!(warnings.len(), 4, "{warnings:#?}");
         assert_eq!(

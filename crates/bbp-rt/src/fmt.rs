@@ -119,9 +119,7 @@ impl Big {
         let b = (sh & 31) as u32;
         let lo = v << b;
         let hi = if b != 0 { v >> (64 - b) } else { 0 };
-        for i in 0..w {
-            self.d[i] = 0;
-        }
+        self.d[..w].fill(0);
         self.d[w] = lo as u32;
         self.d[w + 1] = (lo >> 32) as u32;
         self.d[w + 2] = hi as u32;

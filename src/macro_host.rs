@@ -4666,7 +4666,7 @@ mod compiler_default_reader_tests {
         std::fs::write(
             root.join("main.cljs"),
             "(ns main)
-             (defmacro allocate [] (.-byteLength (js/ArrayBuffer. (* 100 1024 1024))))
+             (defmacro allocate [] (set! (.-held js/globalThis) (js/ArrayBuffer. (* 100 1024 1024))) (.-byteLength (.-held js/globalThis)))
              (js/console.log (allocate))",
         )
         .unwrap();

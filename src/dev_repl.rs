@@ -387,7 +387,7 @@ fn map_line(line: &str, units: &[SentUnit], out_dir: &Path) -> (String, bool) {
             .rfind([' ', '(', '@', '\t'])
             .map_or(0, |index| index + 1);
         let name_start = before[start..]
-            .rfind('/')
+            .rfind(['/', '\\'])
             .map_or(start, |index| start + index + 1);
         let name = &line[name_start..at + 3];
         let rest = &line[at + 4..];
@@ -572,6 +572,23 @@ mod tests {
         assert_eq!(lookup(mappings, 1, 1), None);
         assert_eq!(lookup(mappings, 1, 5), Some((0, 1, 6)));
         assert_eq!(lookup(mappings, 2, 0), None);
+    }
+
+    #[test]
+    fn stack_frames_recognize_windows_and_unix_unit_paths() {
+        let units = [SentUnit {
+            url: "unit.js".into(),
+            mapping: SourceMapping::default(),
+            file: "user.cljs".into(),
+            text: "(throw 1)".into(),
+            start: 0,
+        }];
+        for frame in [r"at f (C:\out\unit.js:3:4)", "at f (/out/unit.js:3:4)"] {
+            assert_eq!(
+                map_line(frame, &units, Path::new(".")),
+                ("at f (user.cljs:1:1)".into(), true)
+            );
+        }
     }
 
     #[test]

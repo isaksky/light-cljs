@@ -179,11 +179,11 @@ fn node_command() -> Command {
 }
 
 fn node(script: &str) -> String {
-    let output = run(
-        node_command(),
-        script.as_bytes().to_vec(),
-        Duration::from_secs(30),
-    );
+    node_with_timeout(script, Duration::from_secs(30))
+}
+
+fn node_with_timeout(script: &str, timeout: Duration) -> String {
+    let output = run(node_command(), script.as_bytes().to_vec(), timeout);
     String::from_utf8(output.stdout).unwrap()
 }
 
@@ -881,6 +881,7 @@ fn reference_build(
     command
         .current_dir(&root)
         .args([
+            "-J-Xss8m",
             "-Srepro",
             "-Sdeps",
             &format!("{{:paths [{paths}] :deps {{org.clojure/clojurescript {dependency}}}}}"),
@@ -1103,7 +1104,13 @@ fn reference_results_policy(
                 loader + driver
             };
             fs::write(dir.join("driver.js"), &script).unwrap();
-            let output = node(&script);
+            // The full suite starts a fresh Node process per mutation case.
+            // isolated_execution.js still limits each child to 30 seconds.
+            let output = if label == "cases" {
+                node_with_timeout(&script, Duration::from_secs(180))
+            } else {
+                node(&script)
+            };
             fs::write(dir.join("results.txt"), &output).unwrap();
             if observed_program {
                 let fresh_output = node(&script);
@@ -1196,6 +1203,14 @@ fn reference_case_envelope(case: &Case, identity: &str) -> String {
         r#"{"status":"returned","value":{"$vector":[1,true]}}"#
     } else if case.id == "destructure-reify-pre-failure" {
         r#"{"status":"returned","value":9}"#
+    } else if case.id == "overload-few-variadic" {
+        // Both pins enter the variadic arm below its fixed prefix. Our
+        // multi-arity dispatcher rejects the unmatched count (light-cljs-1231).
+        r#"{"status":"returned","value":{"$vector":[{"$value":"undefined"},{"$value":"undefined"},{"$value":"undefined"},null]}}"#
+    } else if case.id == "deftype-raw-masks" {
+        // Both pins expose the mask under its literal property name.
+        // Our per-build key is applied to field access but not string lookup.
+        r#"{"status":"returned","value":{"$vector":[524288,524288]}}"#
     } else if case.id == "sequences-chunk-public-helpers" {
         // Deliberate departure (light-cljs-1213, docs/compiler.md): light-cljs
         // respects ArrayChunk.end (returns 3); upstream ClojureScript
@@ -1996,7 +2011,13 @@ fn compiled_overloads_match_pinned_values_effects_and_stdout() {
                 case.stdout
             );
             assert_eq!(local, expected, "{}: {}", case.id, case.source);
-            assert_eq!(oracle, expected, "{}: {}", reference.identity, case.id);
+            assert_eq!(
+                oracle,
+                reference_case_envelope(case, &reference.identity),
+                "{}: {}",
+                reference.identity,
+                case.id
+            );
         }
         eprintln!(
             "Matched {} overload outcomes, effects and stdout against {}",
@@ -3390,7 +3411,13 @@ fn compiled_deftype_match_pinned_values_effects_and_stdout() {
                 case.stdout
             );
             assert_eq!(local, expected, "{}: {}", case.id, case.source);
-            assert_eq!(oracle, expected, "{}: {}", reference.identity, case.id);
+            assert_eq!(
+                oracle,
+                reference_case_envelope(case, &reference.identity),
+                "{}: {}",
+                reference.identity,
+                case.id
+            );
         }
         eprintln!(
             "Matched {} deftype outcomes, effects and stdout against {}",

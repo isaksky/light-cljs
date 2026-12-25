@@ -204,7 +204,7 @@ pub fn reclaim(job: &mut crate::source_vm::Job<'_>) {
     { let _rn14 = (((lengths.conts).wrapping_sub(e.floor.conts)).wrapping_add(1i64)) as usize; let _rv15 = 0u32; (e.conts).resize_with_val(_rn14, _rv15) };
     mark_roots(&mut e, job);
     let mut resolved: i64 = 0i64;
-    while true {
+    loop {
         while ((((e.work).len() as i64) > 0i64) || (((e.pending).len() as i64) > 0i64)) {
             while (((e.work).len() as i64) > 0i64) {
                 let mut o: i64 = (e.work).pop_nobc();
@@ -1764,7 +1764,7 @@ pub fn reach(e: &mut Evacuation, heap: &crate::source_vm::Heap, mut v: crate::va
     { let _rn14 = ((lengths.conts).wrapping_add(1i64)) as usize; let _rv15 = 0u32; (e.conts).resize_with_val(_rn14, _rv15) };
     mark(e, heap, v);
     let mut resolved: i64 = 0i64;
-    while true {
+    loop {
         while ((((e.work).len() as i64) > 0i64) || (((e.pending).len() as i64) > 0i64)) {
             while (((e.work).len() as i64) > 0i64) {
                 let mut o: i64 = (e.work).pop_nobc();

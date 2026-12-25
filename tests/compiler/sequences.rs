@@ -2,36 +2,12 @@
 use crate::optimization::execute;
 use crate::temp_dir::TempDir;
 use light_cljs::{compile, compile_namespace};
-use std::{
-    fs,
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::fs;
 
 fn node(source: &str) -> String {
     let javascript = compile(source).unwrap_or_else(|error| panic!("{source}: {error}"));
     let script = format!("console.log(JSON.stringify({javascript}));");
-    let output = if script.len() > 131_072 {
-        let mut child = Command::new("node")
-            .arg("--max-old-space-size=96")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(script.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
-    } else {
-        Command::new("node")
-            .args(["--max-old-space-size=96", "-e", &script])
-            .output()
-            .unwrap()
-    };
+    let output = crate::node::run(&["--max-old-space-size=96", "-"], &script).unwrap();
     assert!(
         output.status.success(),
         "{}",

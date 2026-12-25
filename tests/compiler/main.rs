@@ -116,6 +116,7 @@ mod definitions;
 mod dependency_manifest;
 mod destructuring_completion;
 mod dev_build;
+mod diagnostic_paths;
 mod direct_var_calls;
 mod edn;
 mod edn_stream;

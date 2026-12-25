@@ -264,14 +264,14 @@ fn mixed_local_git_and_maven_graph_is_deterministic_without_compiling() {
     let m2_dir = root.join("m2");
 
     // Local source-only library (no deps.edn, only src/).
-    let source_only_dir = root.join("libs/source-only");
+    let source_only_dir = root.join("libs").join("source-only");
     write_file(
         &source_only_dir.join("src/so/core.cljs"),
         "(ns so.core)\n(def v 1)\n",
     );
 
     // Local manifest library with two :paths and two dependencies (one overridden).
-    let local_ui_dir = root.join("libs/local-ui");
+    let local_ui_dir = root.join("libs").join("local-ui");
     write_file(
         &local_ui_dir.join("deps.edn"),
         r#"{:paths ["src" "extra"]
@@ -289,7 +289,7 @@ fn mixed_local_git_and_maven_graph_is_deterministic_without_compiling() {
     );
 
     // Local override replacing vendor/shared {:mvn/version "1.0.0"}.
-    let shared_override_dir = root.join("libs/shared-override");
+    let shared_override_dir = root.join("libs").join("shared-override");
     write_file(
         &shared_override_dir.join("deps.edn"),
         "{:paths [\"src\"]}\n",
@@ -1585,7 +1585,7 @@ fn actionable_diagnostics_for_missing_dependencies() {
 
     // 4b. Missing transitive :local/root reports library, coordinate, chain,
     // declaration file:line:column, and missing directory path.
-    let lib_mid = root.join("libs/mid");
+    let lib_mid = root.join("libs").join("mid");
     write_file(&lib_mid.join("src/mid/core.cljs"), "(ns mid.core)\n");
     write_file(
         &lib_mid.join("deps.edn"),

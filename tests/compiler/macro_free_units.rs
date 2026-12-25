@@ -292,6 +292,8 @@ fn units_whose_only_macros_expand_natively_need_no_engine() {
 /// namespace shadows is a function call (`if-let`, excluded and defined),
 /// and what an expansion leaves out a call of a local analyzes anyway (the
 /// first value of a repeated `js-obj` key) (light-cljs-432).
+/// A character key forces the JavaScript expansion even on BBP, where
+/// `doto` is handled natively.
 #[test]
 fn trial_expansions_admit_no_call_the_engine_expands() {
     let sources = Sources::new();
@@ -299,9 +301,9 @@ fn trial_expansions_admit_no_call_the_engine_expands() {
         "app/b.cljs",
         r#"(ns app.b (:refer-clojure :exclude [if-let]))
 (def if-let (fn* [& xs] xs))
-(defn f [x thread0] (some-> x (js-obj (doto 1) thread0 2)))
-(defn g [x] (if-let [x 1] 2 3 (doto 1)))
-(defn h [] (let [js-obj (fn [& xs] xs)] (js-obj "a" (doto 1) "a" 2)))
+(defn f [x thread0] (some-> x (js-obj (aget (cljs.core/js-obj \x 1) "x") thread0 2)))
+(defn g [x] (if-let [x 1] 2 3 (aget (cljs.core/js-obj \x 1) "x")))
+(defn h [] (let [js-obj (fn [& xs] xs)] (js-obj "a" (aget (cljs.core/js-obj \x 1) "x") "a" 2)))
 (defn ok [x] (when x 1))
 (js/console.log (count (js-keys (f "k" "t"))) (count (g 0)) (count (h)) (ok true))"#,
     );
@@ -452,7 +454,7 @@ fn several_slots_emit_the_one_slot_program_warnings_and_errors() {
     );
     let serial = same_at_every_slot_count(&sources, "app.main", true);
     let error = serial.output.unwrap_err();
-    assert!(error.contains("app/n3.cljs"), "{error}");
+    assert!(error.replace('\\', "/").contains("app/n3.cljs"), "{error}");
 }
 
 #[test]

@@ -256,7 +256,6 @@ fn main() {
         .expect("write the core operation index");
 }
 
-
 /// Fingerprint the embedded Rust BBP VM crates and assembled service JS so
 /// `LIGHT_CLJS_COMPILER_IDENTITY` invalidates both compiler caches and the
 /// cached frozen service image whenever any VM source file changes.

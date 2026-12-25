@@ -6,7 +6,7 @@ Reproducible programs and measurement script for the five bundled standard names
 
 Measured with [`benchmarks/standard-namespaces/bench.bb`](standard-namespaces/bench.bb), which builds equivalent ClojureScript programs with both compilers at maximum optimization (`light-cljs release <id>`, using `--optimize advanced` and `:elide-asserts true` by default, vs. `clojure -M:shadow release <id>` with shadow-cljs `3.5.3` and ClojureScript `1.12.145`), verifies byte-for-byte identical standard output in Node.js for every program, and measures output size, clean build time, cached rebuild time (nothing changed), and Node.js load time:
 
-- `prn` ([`prn.cljs`](standard-namespaces/src/std_bench/prn.cljs)): baseline without any of the five standard namespaces — prints `{:a 1 :b [1 2 3]}` with `prn`.
+- `prn` ([`prn_baseline.cljs`](standard-namespaces/src/std_bench/prn_baseline.cljs)): baseline without any of the five standard namespaces — prints `{:a 1 :b [1 2 3]}` with `prn`.
 - `math` ([`math.cljs`](standard-namespaces/src/std_bench/math.cljs)): requires `clojure.math` (resolved via the general `clojure.*` to `cljs.*` fallback to `cljs.math`) and prints `(m/sqrt 9)` and `(m/floor-div 7 2)`.
 - `core-protocols` ([`core_protocols.cljs`](standard-namespaces/src/std_bench/core_protocols.cljs)): requires `clojure.core.protocols`, defines a `defrecord Point` implementing `Datafiable`, and prints `(p/datafy (->Point 3 4))` and `(p/nav {:x 3 :y 4} :x 3)`.
 - `datafy` ([`datafy.cljs`](standard-namespaces/src/std_bench/datafy.cljs)): requires `clojure.datafy`, calls `d/datafy` on `(atom {:k 1})`, and prints the result and `d/nav`.

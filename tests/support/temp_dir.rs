@@ -35,7 +35,10 @@ impl TempDir {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             match fs::create_dir(&path) {
-                Ok(()) => return Self { path, owned: true },
+                Ok(()) => {
+                    let path = canonicalize_temp_dir(path);
+                    return Self { path, owned: true };
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => panic!("cannot create {}: {error}", path.display()),
             }
@@ -118,4 +121,14 @@ impl Drop for TempDir {
 /// Whether `LIGHT_CLJS_KEEP_TMP` asks to keep temporary directories.
 pub fn keep_requested() -> bool {
     std::env::var_os(KEEP).is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+#[cfg(windows)]
+fn canonicalize_temp_dir(path: PathBuf) -> PathBuf {
+    light_cljs::canonical_path::canonicalize(&path).unwrap_or(path)
+}
+
+#[cfg(not(windows))]
+fn canonicalize_temp_dir(path: PathBuf) -> PathBuf {
+    path
 }

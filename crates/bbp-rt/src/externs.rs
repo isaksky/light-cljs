@@ -683,7 +683,9 @@ pub fn bbp_jit_method_start(ctx: &mut u64) -> i64 {
     unsafe { ffi::bbp_rt_jit_method_start(ctx as *mut u64) }
 }
 #[inline(always)]
-pub fn bbp_jit_method_start_ptr(ctx: *mut u64) -> i64 {
+/// # Safety
+/// ctx must point to a live MethodCtx with valid entry code and callbacks.
+pub unsafe fn bbp_jit_method_start_ptr(ctx: *mut u64) -> i64 {
     unsafe { ffi::bbp_rt_jit_method_start(ctx) }
 }
 #[inline(always)]

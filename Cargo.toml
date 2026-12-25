@@ -90,6 +90,18 @@ harness = false
 name = "evaluator"
 harness = false
 
+# Optimize the embedded JS VM crates in dev/test builds so the test suite
+# (especially on non-JIT targets like Windows) runs without interpreter timeouts
+# while keeping light-cljs itself unoptimized with debug assertions enabled.
+[profile.dev.package.bbp-rt]
+opt-level = 2
+
+[profile.dev.package.bbp-tables]
+opt-level = 2
+
+[profile.dev.package.bbp-vm]
+opt-level = 2
+
 # Ship the same optimized compiler configuration used by the cold-build runs.
 [profile.release]
 lto = "thin"

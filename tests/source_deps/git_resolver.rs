@@ -75,7 +75,8 @@ fn commit_all(repo: &Path, message: &str) -> String {
 }
 
 fn file_url(path: &Path) -> String {
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canonical =
+        light_cljs::canonical_path::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let text = canonical.to_string_lossy().replace('\\', "/");
     if text.starts_with('/') {
         format!("file://{text}")
@@ -1865,8 +1866,7 @@ fn applies_exclusions_and_pins_before_local_confinement_errors() {
         &replacement_dir.join("src/rep/core.cljs"),
         "(ns rep.core)\n(def source :pinned)\n",
     );
-    let replacement_canonical = replacement_dir
-        .canonicalize()
+    let replacement_canonical = light_cljs::canonical_path::canonicalize(&replacement_dir)
         .expect("canonicalize replacement");
     let replacement_escaped = replacement_canonical
         .to_string_lossy()
@@ -1876,7 +1876,8 @@ fn applies_exclusions_and_pins_before_local_confinement_errors() {
     let shared_dir = tmp.join("shared-dep");
     write_file(&shared_dir.join("deps.edn"), "{:paths [\"src\"]}\n");
     write_file(&shared_dir.join("src/sh/core.cljs"), "(ns sh.core)\n");
-    let shared_canonical = shared_dir.canonicalize().expect("canonicalize shared");
+    let shared_canonical =
+        light_cljs::canonical_path::canonicalize(&shared_dir).expect("canonicalize shared");
     let shared_escaped = shared_canonical
         .to_string_lossy()
         .replace('\\', "\\\\")

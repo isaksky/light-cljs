@@ -464,30 +464,6 @@ pub fn exchange(mut r: Request) -> Answer {
     {
         return Answer { ok: false, error: 4i64, cell: -1i64, value: Flat { kind: 0i64, number: 0.0f64, identity: 0i64, data: bbp_rt::ArenaVec::new(), root: 0i64, nodes: bbp_rt::ArenaVec::new(), }, state: 0i64, epoch: 0i64, };
     }
-    let mut slot: i64 = -1i64;
-    loop {
-        let (mut token, mut present) = bbp_rt::queue::qget_timeout::<Slot>(5i64);
-        if present {
-            slot = token.slot;
-            break;
-        }
-        if halted() {
-            return Answer { ok: false, error: 3i64, cell: -1i64, value: Flat { kind: 0i64, number: 0.0f64, identity: 0i64, data: bbp_rt::ArenaVec::new(), root: 0i64, nodes: bbp_rt::ArenaVec::new(), }, state: 0i64, epoch: 0i64, };
-        }
-    }
-    let mut request: Request = bbp_rt::goose_copy(&(r));
-    request.slot = slot;
-    bbp_rt::goose_assert(bbp_rt::queue::qput(request), 319);
-    loop {
-        let (mut a, mut present) = receive(slot);
-        if present {
-            bbp_rt::goose_assert(bbp_rt::queue::qput(Slot { slot: slot, }), 322);
-            return a;
-        }
-        if halted() {
-            return Answer { ok: false, error: 3i64, cell: -1i64, value: Flat { kind: 0i64, number: 0.0f64, identity: 0i64, data: bbp_rt::ArenaVec::new(), root: 0i64, nodes: bbp_rt::ArenaVec::new(), }, state: 0i64, epoch: 0i64, };
-        }
-    }
 }
 
 pub fn halted() -> bool {

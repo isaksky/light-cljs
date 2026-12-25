@@ -1594,6 +1594,7 @@ fn goose_compiler_close_while_a_frame_is_half_written() {
 /// keeps replying past the quiet bound and then exits is waited for; one
 /// that replies forever is killed at the overall bound. Each kill is
 /// reported, and the last handle's drop is bounded too.
+#[cfg(unix)]
 #[test]
 #[ignore = "build native runner with compiler.bb"]
 fn goose_compiler_close_watchdog_bounds_the_wait() {

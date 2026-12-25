@@ -116,6 +116,7 @@ jobs:
         shell: bash
         run: |
           git init research/clojurescript
+          git -C research/clojurescript config core.autocrlf false
           git -C research/clojurescript remote add origin https://github.com/clojure/clojurescript.git
           git -C research/clojurescript fetch --depth 1 origin a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e
           git -C research/clojurescript checkout --detach FETCH_HEAD
@@ -158,6 +159,7 @@ jobs:
       - name: Fetch exact ClojureScript reference source
         run: |
           git init research/clojurescript
+          git -C research/clojurescript config core.autocrlf false
           git -C research/clojurescript remote add origin https://github.com/clojure/clojurescript.git
           git -C research/clojurescript fetch --depth 1 origin a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e
           git -C research/clojurescript checkout --detach FETCH_HEAD

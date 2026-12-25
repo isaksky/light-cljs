@@ -337,7 +337,7 @@ pub fn known_selector(job: &mut crate::source_vm::Job<'_>, mut protocol: crate::
     if !({ let _a13 = { let _a14: crate::compiler_fields::FieldPosition = *(&job.heap.intrinsic_keys.fields.array_is_array); crate::compiler_fields::field_value(job.heap, array_ctor, &_a14) }; let _a15 = crate::realm::Builtin::ArrayIsArray; crate::compiler_intrinsics::builtin_slot(&*(job.heap), _a13, _a15) }) {
         return false;
     }
-    let mut ctor: crate::value::Value = crate::value::js_hole();
+    let mut ctor: crate::value::Value;
     let mut tag: crate::value::Value = job.heap.intrinsic_keys.registry.object_type;
     if crate::value::is_object(receiver) {
         ctor = { let _a16 = job.heap.intrinsic_keys.registry.ctor; crate::compiler_intrinsics::data_slot(job.heap, receiver, _a16) };

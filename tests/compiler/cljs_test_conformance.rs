@@ -6,6 +6,7 @@
 //! the persistent cache of test namespaces, and `--optimize advanced`
 //! removing tests nothing runs. Every program runs in Node at `none` and
 //! `advanced` and, where it needs no timers, in the embedded V8 of `-e`.
+use crate::diagnostic_paths::relative;
 use crate::temp_dir::TempDir;
 use std::{
     fs,
@@ -34,13 +35,6 @@ fn write(root: &Path, path: &str, source: &str) {
     let path = root.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, source).unwrap();
-}
-
-/// `text` with the source root `root` written as `SRC`.
-fn relative(text: String, root: &Path) -> String {
-    let canonical = fs::canonicalize(root).unwrap();
-    text.replace(canonical.to_str().unwrap(), "SRC")
-        .replace(root.to_str().unwrap(), "SRC")
 }
 
 /// The JavaScript of an uncached build of `entry` at `level`.

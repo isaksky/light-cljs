@@ -295,7 +295,7 @@ impl ResourceProvider for FileSourceProvider {
     ) -> Result<Option<ResourceInput>, LoadError> {
         let mut found: Vec<PathBuf> = Vec::new();
         for root in self.roots.iter() {
-            let candidate = root.join(path);
+            let candidate = path.split('/').fold(root.clone(), |acc, seg| acc.join(seg));
             let metadata = std::fs::metadata(&candidate);
             let present = metadata.as_ref().is_ok_and(|m| m.is_file());
             tried.push(crate::dependency_manifest::Candidate {

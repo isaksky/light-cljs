@@ -465,7 +465,9 @@ mod arm64_method {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_jit_method_start(ctx: *mut u64) -> i64 {
+/// # Safety
+/// The context must be a live MethodCtx with valid entry code and callbacks.
+pub unsafe extern "C" fn bbp_rt_jit_method_start(ctx: *mut u64) -> i64 {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         unsafe { arm64_method::bbp_jit_method_start_asm(ctx) }
@@ -590,13 +592,11 @@ mod shared_method {
         let page_size = super::bbp_rt_jit_page_size().max(4096);
         if let Some((addr, used, size)) = st.chunks.last_mut() {
             let aligned = (*used + 15) & !15;
-            if aligned + len <= *size {
-                if super::bbp_rt_jit_write_chunk(*addr, aligned, bytes, len) {
-                    let out = *addr + aligned as u64;
-                    *used = aligned + len;
-                    st.total_bytes += len;
-                    return out;
-                }
+            if aligned + len <= *size && super::bbp_rt_jit_write_chunk(*addr, aligned, bytes, len) {
+                let out = *addr + aligned as u64;
+                *used = aligned + len;
+                st.total_bytes += len;
+                return out;
             }
         }
         let want = (65536i64).max(((len + page_size - 1) / page_size) * page_size);
@@ -884,10 +884,8 @@ mod tests {
     }
 
     #[test]
-    fn map_jit_chunk_alloc_write_and_direct_yield() {
-        let chunk = bbp_rt_jit_alloc_chunk(65536);
-        assert_ne!(chunk, 0);
-
+    #[cfg(unix)]
+    fn publish_and_direct_yield() {
         // Emit a tiny ARM64 function that calls direct yield op=7 with arg0=41,
         // adds 1 to the returned value, and returns.
         //   stp x29, x30, [sp, #-16]!
@@ -916,7 +914,18 @@ mod tests {
         for (i, w) in insns.iter().enumerate() {
             bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
         }
-        assert!(bbp_rt_jit_write_chunk(chunk, 0, bytes.as_ptr(), bytes.len() as i64));
+        // MAP_JIT chunks are macOS-only. Linux publishes a complete RX page.
+        let capacity = bbp_rt_jit_page_size();
+        #[cfg(target_os = "macos")]
+        let chunk = {
+            let chunk = bbp_rt_jit_alloc_chunk(capacity);
+            assert_ne!(chunk, 0);
+            assert!(bbp_rt_jit_write_chunk(chunk, 0, bytes.as_ptr(), bytes.len() as i64));
+            chunk
+        };
+        #[cfg(not(target_os = "macos"))]
+        let chunk = bbp_rt_jit_publish(bytes.as_ptr(), bytes.len() as i64, capacity);
+        assert_ne!(chunk, 0);
 
         extern "C" fn mock_yield(op: i64, ctx: *mut u64) -> i64 {
             assert_eq!(op, 7);
@@ -934,7 +943,7 @@ mod tests {
         ctx[120 / 8] = mock_yield as *const () as usize as u64; // direct_yield_fn
         ctx[360 / 8] = bbp_rt_jit_method_yield_addr(); // yield_fn
 
-        let rc = bbp_rt_jit_method_start(ctx.as_mut_ptr());
+        let rc = unsafe { bbp_rt_jit_method_start(ctx.as_mut_ptr()) };
         assert_eq!(rc, 0);
         assert_eq!(ctx[344 / 8], 83); // 41 * 2 + 1
 
@@ -944,9 +953,9 @@ mod tests {
             3
         }
         ctx[120 / 8] = mock_deopt as *const () as usize as u64;
-        let rc2 = bbp_rt_jit_method_start(ctx.as_mut_ptr());
+        let rc2 = unsafe { bbp_rt_jit_method_start(ctx.as_mut_ptr()) };
         assert_eq!(rc2, 3);
 
-        bbp_rt_jit_drop(chunk, 65536);
+        bbp_rt_jit_drop(chunk, capacity);
     }
 }

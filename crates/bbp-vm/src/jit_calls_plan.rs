@@ -418,7 +418,7 @@ pub fn trace(plan: &mut Plan, h: &crate::source_vm::Heap, s: &mut State, mut mod
                 { let _pv36 = { let _a37 = cell.value; let _a38 = Type::Any; let _a39 = Action::Cell; emit(plan, _a37, _a38, _a39, x, -1i64, 0i64, 0u64) }; (s.stack).push(_pv36) };
             },
             79u8 | 90u8 => {
-                let mut name: crate::value::Value = crate::value::js_undefined();
+                let mut name: crate::value::Value;
                 let mut index: i64 = -1i64;
                 if (op_code == 79u8) {
                     name = h.constants[((f.constants).wrapping_add(a)) as usize];
@@ -666,7 +666,7 @@ pub fn primitive_test(plan: &mut Plan, h: &crate::source_vm::Heap, x: i64, mut n
     if (&(key)[..] == &(b"number" as &[u8])[..]) {
         return { let _a0 = crate::value::boolean(crate::value::is_number(v)); let _a1 = Type::Boolean; let _a2 = Action::IsNumber; emit(plan, _a0, _a1, _a2, x, -1i64, 0i64, 0u64) };
     }
-    let mut kind: i64 = -1i64;
+    let mut kind: i64;
     if (&(key)[..] == &(b"string" as &[u8])[..]) {
         kind = 4293918727i64;
     } else if (&(key)[..] == &(b"boolean" as &[u8])[..]) {

@@ -794,12 +794,16 @@ fn watch_print_config_keeps_the_http_port_root() {
         &[],
     );
     assert!(!output.status.success());
+    let expected_cache = Path::new(".light-cljs").join("cache");
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
-        "light-cljs watch features: --cache-dir state/cache: watch keeps http.port in \
-         :cache-root \".light-cljs\", which --cache-dir does not move, and a light-cljs.edn \
-         names its store as :cache-root's cache directory, so --print-config cannot print \
-         both; give --cache-dir .light-cljs/cache or no --cache-dir\n"
+        format!(
+            "light-cljs watch features: --cache-dir state/cache: watch keeps http.port in \
+             :cache-root \".light-cljs\", which --cache-dir does not move, and a light-cljs.edn \
+             names its store as :cache-root's cache directory, so --print-config cannot print \
+             both; give --cache-dir {} or no --cache-dir\n",
+            expected_cache.display()
+        )
     );
     let stdout = prints(
         &project,
