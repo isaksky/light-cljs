@@ -1,0 +1,83 @@
+namespace light_cljs.stage6h2_tests
+
+test "canonical_path simplify_windows" {
+    assert light_cljs.canonical_path.simplify_windows("\\\\?\\C:\\work\\app") == "C:\\work\\app"
+    assert light_cljs.canonical_path.simplify_windows("/usr/local/bin") == "/usr/local/bin"
+    assert light_cljs.canonical_path.simplify_windows("\\\\?\\UNC\\server\\share") == "\\\\?\\UNC\\server\\share"
+    let long_tail = std.bytes.Bytes.with_capacity(270)
+    long_tail.push_str("\\\\?\\C:\\")
+    for _ in 0..265 { long_tail.push_byte('a') }
+    let long_path = long_tail.to_str() ?? ""
+    assert light_cljs.canonical_path.simplify_windows(long_path) == long_path
+}
+
+test "shared empty extension preserves epoch" {
+    let init_v: Vec<u64> = [1u64, 2, 3]
+    let empty_v: Vec<u64> = []
+    let four_v: Vec<u64> = [4u64]
+    let t = light_cljs.shared.SharedTable.new(move init_v)
+    let snap_epoch = t.epoch
+    t.extend(move empty_v)
+    assert t.epoch == snap_epoch && t.len() == 3 && !t.is_empty()
+    t.extend(move four_v)
+    assert t.epoch != snap_epoch && t.len() == 4
+    let inner = light_cljs.shared.SharedTable.into_inner(move t)
+    assert inner[3] == 4
+}
+
+test "environment_cache root LRU, child pools, and limits" {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let k = arena.keyword(light_cljs.compiler_data.Name.new(.Some("light-cljs"), "generation"))
+    let v = arena.integer(1)
+    let decl_map = arena.map([k, v])
+    let plain_map = arena.map([v, k])
+    let vec_id = arena.vector([v])
+    assert light_cljs.environment_cache.is_declaration(arena, decl_map)
+    assert !light_cljs.environment_cache.is_declaration(arena, plain_map)
+    assert light_cljs.environment_cache.is_immutable(arena, decl_map)
+    let (nodes, depth) = light_cljs.environment_cache.dimensions(arena, decl_map)
+    assert nodes == 3 && depth == 2
+
+    let ec = light_cljs.environment_cache.EnvironmentCache.new()
+    let rslot = ec.insert_root(arena, vec_id, 100)
+    assert rslot is .Some(0)
+    let rem1: u64 = 10
+    let hit = try ec.lookup_root(100, mut rem1, 5)
+    assert hit is .Ok(.Some(0))
+    let rem2: u64 = 1
+    let over = try ec.lookup_root(100, mut rem2, 5)
+    assert over is .Err(_)
+
+    let s_vec = ec.insert_child(arena, vec_id, 1)
+    let s_map = ec.insert_child(arena, plain_map, 2)
+    let s_decl = ec.insert_child(arena, decl_map, 3)
+    assert s_vec == light_cljs.environment_cache.SLOTS
+    assert s_map == light_cljs.environment_cache.SLOTS + light_cljs.environment_cache.CHILD_SLOTS
+    assert s_decl == light_cljs.environment_cache.SLOTS + light_cljs.environment_cache.CHILD_SLOTS + light_cljs.environment_cache.MAP_SLOTS
+    let rem3: u64 = 10
+    assert (try ec.lookup_child(3, mut rem3, 5)) is .Ok(.Some(s)) && s == s_decl
+    ec.clear_children()
+    let rem4: u64 = 10
+    assert (try ec.lookup_child(3, mut rem4, 5)) is .Ok(.None)
+}
+
+test "wait_timeline event codes and TSV formatting" {
+    assert light_cljs.wait_timeline.VARIABLE == "LIGHT_CLJS_WAIT_TIMELINE"
+    assert light_cljs.wait_timeline.Kind.Stage.code() == 0
+    assert light_cljs.wait_timeline.Kind.End.code() == 19
+    assert light_cljs.wait_timeline.Kind.BridgeReclamation.code() == 22
+    assert light_cljs.wait_timeline.Kind.BridgeDetachedImport.code() == 28
+    assert light_cljs.wait_timeline.Kind.BridgeImportWait.code() == 29
+
+    let tl = light_cljs.wait_timeline.Timeline.new()
+    let t0 = tl.ensure_thread("main")
+    tl.begin(t0, 100, .Stage, 1, 2)
+    tl.instant(t0, 150, .End, 0, 0)
+    tl.end(t0, 200, .Stage, 1, 2)
+    let tsv = tl.format_tsv()
+    assert tsv.starts_with("# light-cljs-wait-timeline 1\n")
+    assert tsv.contains("T\t0\tmain\n")
+    assert tsv.contains("0\t100\tB\t0\t1\t2\n")
+    assert tsv.contains("0\t150\tI\t19\t0\t0\n")
+    assert tsv.contains("0\t200\tE\t0\t1\t2\n")
+}

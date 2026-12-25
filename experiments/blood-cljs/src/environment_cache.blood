@@ -1,0 +1,236 @@
+namespace light_cljs.environment_cache
+
+// Port of `src/environment_cache.rs`: ABI 5 environment reuse cache.
+
+pub const SLOTS: u64 = 64
+pub const CHILD_SLOTS: u64 = 128
+pub const MAP_SLOTS: u64 = 128
+pub const DECLARATION_SLOTS: u64 = 192
+
+pub struct EnvCacheError {
+    pub msg: str
+}
+
+pub fn is_declaration(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    let entry = arena.entries[id.index]
+    let .Map(children) = entry.kind else {
+        return false
+    }
+    let gen_kw = light_cljs.compiler_data.Name.new(.Some("light-cljs"), "generation")
+    let i: u64 = 0
+    while i < children.len() {
+        let key = arena.entries[children[i].index]
+        if key.kind is .Keyword(kw) {
+            if kw == gen_kw {
+                return true
+            }
+        }
+        i += 2
+    }
+    false
+}
+
+pub fn is_immutable(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    let entry = arena.entries[id.index]
+    if entry.metadata is .Some(m) {
+        if !is_immutable(arena, m) { return false }
+    }
+    match entry.kind {
+        .CompilerLiteral { .. } => false
+        .List(cs) | .Vector(cs) | .Map(cs) | .Set(cs) => {
+            for i in 0..cs.len() {
+                if !is_immutable(arena, cs[i]) { return false }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+pub fn dimensions(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> (u64, u64) {
+    let nodes: u64 = 1
+    let depth: u64 = 1
+    let entry = arena.entries[id.index]
+    if entry.metadata is .Some(m) {
+        let (mn, md) = dimensions(arena, m)
+        nodes += mn
+        if md + 1 > depth { depth = md + 1 }
+    }
+    match entry.kind {
+        .List(cs) | .Vector(cs) | .Map(cs) | .Set(cs) => {
+            for i in 0..cs.len() {
+                let (cn, cd) = dimensions(arena, cs[i])
+                nodes += cn
+                if cd + 1 > depth { depth = cd + 1 }
+            }
+        }
+        .CompilerLiteral { payload, .. } => {
+            let (pn, pd) = dimensions(arena, payload)
+            nodes += pn
+            if pd + 1 > depth { depth = pd + 1 }
+        }
+        _ => ()
+    }
+    (nodes, depth)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CacheEntry {
+    pub identity: u64
+    pub slot: u64
+    pub nodes: u64
+    pub depth: u64
+}
+
+priv fn check_ref(entry: CacheEntry, mut remaining: u64, max_depth: u64) -> u64 fails { EnvCacheError } {
+    if entry.nodes > remaining || entry.depth > max_depth {
+        fail EnvCacheError { msg: "compiler input conversion limit" }
+    }
+    remaining -= entry.nodes
+    entry.slot
+}
+
+pub struct EnvironmentCache {
+    roots: Vec<CacheEntry>
+    children: Map<u64, CacheEntry>
+    fifo: Vec<u64>
+    maps: Vec<u64>
+    declarations: Vec<u64>
+}
+
+pub fn EnvironmentCache.new() -> EnvironmentCache {
+    EnvironmentCache {
+        roots: []
+        children: Map.new()
+        fifo: []
+        maps: []
+        declarations: []
+    }
+}
+
+pub fn EnvironmentCache.clear_children(mut c: EnvironmentCache) {
+    c.children.clear()
+    c.fifo.clear()
+    c.maps.clear()
+    c.declarations.clear()
+}
+
+pub fn EnvironmentCache.lookup_root(
+    mut c: EnvironmentCache,
+    identity: u64,
+    mut remaining: u64,
+    max_depth: u64
+) -> Option<u64> fails { EnvCacheError } {
+    let found_idx: Option<u64> = for i in 0..c.roots.len() {
+        if c.roots[i].identity == identity {
+            break .Some(i)
+        }
+    } else { .None }
+    let .Some(idx) = found_idx else { return .None }
+    let entry = c.roots[idx]
+    // Rotate hit to MRU back.
+    for i in (idx + 1)..c.roots.len() {
+        c.roots[i - 1] = c.roots[i]
+    }
+    let last = c.roots.len() - 1
+    c.roots[last] = entry
+    let slot = check_ref(entry, mut remaining, max_depth)?
+    .Some(slot)
+}
+
+pub fn EnvironmentCache.lookup_child(
+    c: EnvironmentCache,
+    identity: u64,
+    mut remaining: u64,
+    max_depth: u64
+) -> Option<u64> fails { EnvCacheError } {
+    let .Some(entry) = c.children.lookup(identity) else { return .None }
+    let slot = check_ref(entry, mut remaining, max_depth)?
+    .Some(slot)
+}
+
+priv fn is_collection(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .List(_) | .Vector(_) | .Map(_) | .Set(_) => true
+        _ => false
+    }
+}
+
+pub fn EnvironmentCache.insert_root(
+    mut c: EnvironmentCache,
+    arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId,
+    identity: u64
+) -> Option<u64> {
+    if !is_collection(arena, id) || !is_immutable(arena, id) {
+        return .None
+    }
+    let slot: u64 = if c.roots.len() < SLOTS {
+        c.roots.len()
+    } else {
+        let old = c.roots[0].slot
+        for i in 1..c.roots.len() {
+            c.roots[i - 1] = c.roots[i]
+        }
+        let popped = try c.roots.pop()
+        assert popped.is_ok()
+        old
+    }
+    let (nodes, depth) = dimensions(arena, id)
+    c.roots.push(CacheEntry { identity, slot, nodes, depth })
+    .Some(slot)
+}
+
+priv fn evict_front(mut q: Vec<u64>) -> u64 {
+    let old = q[0]
+    for i in 1..q.len() {
+        q[i - 1] = q[i]
+    }
+    let popped = try q.pop()
+    assert popped.is_ok()
+    old
+}
+
+pub fn EnvironmentCache.insert_child(
+    mut c: EnvironmentCache,
+    arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId,
+    identity: u64
+) -> u64 {
+    let is_decl = is_declaration(arena, id)
+    let is_map = arena.entries[id.index].kind is .Map(_)
+    let slot: u64 = if is_decl {
+        let base = SLOTS + CHILD_SLOTS + MAP_SLOTS
+        let s: u64 = if c.declarations.len() < DECLARATION_SLOTS {
+            base + c.declarations.len()
+        } else {
+            let old = evict_front(mut c.declarations)
+            match c.children.remove(old) { .Some(e) => e.slot, .None => base }
+        }
+        c.declarations.push(identity)
+        s
+    } else if is_map {
+        let base = SLOTS + CHILD_SLOTS
+        let s: u64 = if c.maps.len() < MAP_SLOTS {
+            base + c.maps.len()
+        } else {
+            let old = evict_front(mut c.maps)
+            match c.children.remove(old) { .Some(e) => e.slot, .None => base }
+        }
+        c.maps.push(identity)
+        s
+    } else {
+        let base = SLOTS
+        let s: u64 = if c.fifo.len() < CHILD_SLOTS {
+            base + c.fifo.len()
+        } else {
+            let old = evict_front(mut c.fifo)
+            match c.children.remove(old) { .Some(e) => e.slot, .None => base }
+        }
+        c.fifo.push(identity)
+        s
+    }
+    let (nodes, depth) = dimensions(arena, id)
+    c.children.insert(identity, CacheEntry { identity, slot, nodes, depth })
+    slot
+}

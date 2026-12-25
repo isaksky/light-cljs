@@ -1,0 +1,173 @@
+namespace light_cljs.packages
+
+// Port of `src/packages.rs`: optional JS package loading via Node or esbuild.
+
+@derive(Copy, Eq, Show)
+pub enum PackageLoader {
+    Host
+    Node
+    Browser { css: bool }
+}
+
+pub struct PackageError {
+    pub msg: str
+}
+
+/// Flattened `Packages` enum (avoids nested `Bundler` enum).
+@derive(Eq, Show)
+pub enum Packages {
+    Host
+    Node
+    Esbuild(str)
+}
+
+pub fn Packages.esbuild_for_project(project: str) -> Packages needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ESBUILD") is .Some(val) {
+        if !val.is_empty() {
+            return .Esbuild(move val)
+        }
+    }
+    let rel = if std.path.host_flavor() is .Windows {
+        "node_modules/.bin/esbuild.cmd"
+    } else {
+        "node_modules/.bin/esbuild"
+    }
+    let local = std.path.join_in(std.path.host_flavor(), project, rel)
+    let is_file = match try std.sys.Fs.lstat(local) {
+        .Ok(st) => st.kind == .File
+        .Err(_) => false
+    }
+    if is_file {
+        .Esbuild(move local)
+    } else {
+        .Esbuild("esbuild")
+    }
+}
+
+pub fn Packages.browser(name: str, project: str) -> Packages needs { std.sys.Env, std.sys.Fs } fails { PackageError } {
+    if name == "esbuild" {
+        Packages.esbuild_for_project(project)
+    } else {
+        fail PackageError { msg: "unknown bundler ${light_cljs.jar_extractor.debug_quote(name)}, expected esbuild" }
+    }
+}
+
+pub fn Packages.from_flag(value: str) -> Packages needs { std.sys.Env, std.sys.Fs } fails { PackageError } {
+    Packages.browser(value, ".")?
+}
+
+pub fn Packages.bundler_name(p: Packages) -> Option<str> {
+    match p {
+        .Esbuild(_) => .Some("esbuild")
+        .Host | .Node => .None
+    }
+}
+
+priv fn join_path(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn run_esbuild(
+    tool: str,
+    out_dir: str,
+    entry: str,
+    extra_args: [str]
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { PackageError } {
+    let flavor = std.path.host_flavor()
+    let eff_tool = if !std.path.is_abs_in(flavor, tool) && (tool.contains("/") || tool.contains("\\")) {
+        let cwd = std.sys.Fs.resolve(".") catch {
+            err => fail PackageError { msg: light_cljs.config_file.format_io_kind(err.kind) }
+        }
+        join_path(cwd, tool)
+    } else {
+        tool.clone()
+    }
+    let cmd = std.sys.command(eff_tool)
+    cmd.cwd = out_dir.clone()
+    std.sys.arg(mut cmd, "./$entry")
+    std.sys.arg(mut cmd, "--bundle")
+    std.sys.arg(mut cmd, "--format=esm")
+    std.sys.arg(mut cmd, "--platform=browser")
+    std.sys.arg(mut cmd, "--log-level=warning")
+    for i in 0..extra_args.len() {
+        std.sys.arg(mut cmd, extra_args[i])
+    }
+    let res = std.sys.run_bytes(cmd, 8 * 1024 * 1024) catch {
+        err => fail PackageError {
+            msg: "cannot run $eff_tool: ${light_cljs.config_file.format_io_kind(err.kind)}. Install esbuild with npm install -D esbuild or set ESBUILD"
+        }
+    }
+    if res.spawn is .Some(err) {
+        fail PackageError {
+            msg: "cannot run $eff_tool: ${light_cljs.config_file.format_io_kind(err.kind)}. Install esbuild with npm install -D esbuild or set ESBUILD"
+        }
+    }
+    let diag = std.text.from_utf8_slice(res.stderr.view_of()) catch {
+        std.Malformed { .. } => "<non-utf8 stderr>"
+    }
+    let code: u8 = match res.status {
+        .Code(c) => c
+        _ => 255
+    }
+    if code != 0 {
+        fail PackageError {
+            msg: "esbuild failed for $entry (exit status: $code): ${diag.trim()}"
+        }
+    }
+    if !diag.is_empty() {
+        std.sys.Stdio.eprintln(diag)
+    }
+}
+
+pub fn Packages.dev(p: Packages, out_dir: str, has_packages: bool) -> PackageLoader needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { PackageError } {
+    if !has_packages {
+        return .Host
+    }
+    match p {
+        .Host => .Host
+        .Node => .Node
+        .Esbuild(tool) => {
+            let staged_css = join_path(out_dir, "light-packages.next.css")
+            if (try std.sys.Fs.lstat(staged_css)) is .Ok(st) {
+                if st.kind == .File {
+                    std.sys.Fs.remove(staged_css) catch {
+                        err => fail PackageError { msg: light_cljs.config_file.format_io_kind(err.kind) }
+                    }
+                }
+            }
+            let args: [str; 2] = [
+                "--outfile=light-packages.next.mjs",
+                "--define:process.env.NODE_ENV=\"development\""
+            ]
+            run_esbuild(tool, out_dir, "packages.mjs", args)?
+            let has_css = match try std.sys.Fs.lstat(staged_css) {
+                .Ok(st) => st.kind == .File
+                .Err(_) => false
+            }
+            if has_css {
+                std.sys.Fs.rename(staged_css, join_path(out_dir, "light-packages.css")) catch {
+                    err => fail PackageError { msg: light_cljs.config_file.format_io_kind(err.kind) }
+                }
+            }
+            std.sys.Fs.rename(join_path(out_dir, "light-packages.next.mjs"), join_path(out_dir, "light-packages.mjs")) catch {
+                err => fail PackageError { msg: light_cljs.config_file.format_io_kind(err.kind) }
+            }
+            .Browser { css: has_css }
+        }
+    }
+}
+
+pub fn Packages.release(p: Packages, out_dir: str, entry: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { PackageError } {
+    match p {
+        .Esbuild(tool) => {
+            let args: [str; 4] = [
+                "--outdir=bundle",
+                "--splitting",
+                "--minify",
+                "--define:process.env.NODE_ENV=\"production\""
+            ]
+            run_esbuild(tool, out_dir, "$entry.js", args)?
+        }
+        .Host | .Node => ()
+    }
+}

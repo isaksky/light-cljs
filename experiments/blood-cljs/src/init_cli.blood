@@ -1,0 +1,79 @@
+namespace light_cljs.init_cli
+
+// Port of `src/init_cli.rs`: `light-cljs init` project scaffolding.
+
+priv const HELP: str = "Usage: light-cljs init\n\nCreate light-cljs.edn and src/hello/core.cljs in the current directory.\nAn existing light-cljs.edn leaves the project unchanged. An existing source\nfile is kept. Run light-cljs watch app to start the development server."
+
+priv const CONFIG: str = "{:source-paths [\"src\"]\n :builds\n {:app\n\t{:target :esm\n\t :modules {:main {:init-fn hello.core/init}}\n\t :output-dir \"out/release\"\n\t :dev {:output-dir \"out/dev\"}}}}\n"
+
+priv const SOURCE: str = "(ns hello.core)\n\n(defn greet [name]\n\t(str \"Hello, \" name \"!\"))\n\n(defn init []\n\t(js/console.log (greet \"world\")))\n"
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn create_if_absent(path: str, contents: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind == .File {
+                println_out("Kept existing $path")
+                return false
+            }
+            fail std.sys.io_of(std.os.EEXIST, path)
+        }
+        .Err(_) => {
+            std.sys.write_text(path, contents)?
+            println_out("Created $path")
+            true
+        }
+    }
+}
+
+pub fn run_init_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 1 {
+        let a1 = args[1]
+        if args.len() == 2 && (a1 == "--help" || a1 == "-h") {
+            println_out(HELP)
+            return 0
+        }
+        std.sys.Stdio.eprintln("init takes no arguments (see init --help)")
+        return 1
+    }
+    let cfg_name = light_cljs.config_file.FILE_NAME
+    if (try std.sys.Fs.lstat(cfg_name)) is .Ok(st) {
+        if st.kind == .File {
+            println_out("Kept existing $cfg_name. No files changed.")
+            return 0
+        }
+        std.sys.Stdio.eprintln("$cfg_name exists but is not a regular file")
+        return 1
+    }
+    let source = "src/hello/core.cljs"
+    std.sys.Fs.make_dir_all("src/hello") catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot create $source: ${light_cljs.config_file.format_io_kind(err.kind)}")
+            return 1
+        }
+    }
+    let created = create_if_absent(source, SOURCE) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot create $source: ${light_cljs.config_file.format_io_kind(err.kind)}")
+            return 1
+        }
+    }
+    let _cfg_created = create_if_absent(cfg_name, CONFIG) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot create $cfg_name: ${light_cljs.config_file.format_io_kind(err.kind)}")
+            return 1
+        }
+    }
+    if created {
+        println_out("Run light-cljs watch app to start the development server.")
+    } else {
+        println_out("Check that :init-fn hello.core/init in $cfg_name matches your entry point.")
+    }
+    0
+}

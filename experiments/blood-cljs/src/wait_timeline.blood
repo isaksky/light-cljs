@@ -1,0 +1,140 @@
+namespace light_cljs.wait_timeline
+
+// Port of `src/wait_timeline.rs`: thread wait timeline TSV writer.
+
+pub const VARIABLE: str = "LIGHT_CLJS_WAIT_TIMELINE"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind {
+    Stage
+    Engine
+    Job
+    Idle
+    UnitWait
+    HelpIdle
+    Park
+    Demand
+    Forward
+    BridgeWait
+    BridgeHold
+    Produce
+    Dispatch
+    Settle
+    Queue
+    Wake
+    Gc
+    GcWaits
+    Submit
+    End
+    NamespacesWait
+    NamespacesHold
+    BridgeReclamation
+    BridgeDetachedImport
+    BridgeImportWait
+}
+
+pub fn Kind.code(k: Kind) -> u8 {
+    match k {
+        .Stage => 0
+        .Engine => 1
+        .Job => 2
+        .Idle => 3
+        .UnitWait => 4
+        .HelpIdle => 5
+        .Park => 6
+        .Demand => 7
+        .Forward => 8
+        .BridgeWait => 9
+        .BridgeHold => 10
+        .Produce => 11
+        .Dispatch => 12
+        .Settle => 13
+        .Queue => 14
+        .Wake => 15
+        .Gc => 16
+        .GcWaits => 17
+        .Submit => 18
+        .End => 19
+        .NamespacesWait => 20
+        .NamespacesHold => 21
+        .BridgeReclamation => 22
+        .BridgeDetachedImport => 28
+        .BridgeImportWait => 29
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Event {
+    pub nanos: u64
+    pub phase: u8
+    pub kind: Kind
+    pub a: u64
+    pub b: u64
+}
+
+pub struct ThreadBuffer {
+    pub name: str
+    pub events: Vec<Event>
+}
+
+pub struct Timeline {
+    pub buffers: Vec<ThreadBuffer>
+}
+
+pub fn Timeline.new() -> Timeline {
+    Timeline { buffers: [] }
+}
+
+pub fn Timeline.ensure_thread(mut t: Timeline, name: str) -> u64 {
+    for i in 0..t.buffers.len() {
+        if t.buffers[i].name == name { return i }
+    }
+    let idx = t.buffers.len()
+    t.buffers.push(ThreadBuffer { name: name.clone(), events: [] })
+    idx
+}
+
+pub fn Timeline.record(mut t: Timeline, thread_idx: u64, ev: Event) {
+    t.buffers[thread_idx].events.push(ev)
+}
+
+pub fn Timeline.instant(mut t: Timeline, thread_idx: u64, nanos: u64, kind: Kind, a: u64, b: u64) {
+    t.record(thread_idx, Event { nanos, phase: 'I', kind, a, b })
+}
+
+pub fn Timeline.begin(mut t: Timeline, thread_idx: u64, nanos: u64, kind: Kind, a: u64, b: u64) {
+    t.record(thread_idx, Event { nanos, phase: 'B', kind, a, b })
+}
+
+pub fn Timeline.end(mut t: Timeline, thread_idx: u64, nanos: u64, kind: Kind, a: u64, b: u64) {
+    t.record(thread_idx, Event { nanos, phase: 'E', kind, a, b })
+}
+
+pub fn Timeline.format_tsv(t: Timeline) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# light-cljs-wait-timeline 1\n# thread\tname\n# thread\tnanos\tphase\tkind\ta\tb\n")
+    for idx in 0..t.buffers.len() {
+        let buf = t.buffers[idx]
+        out.push_str("T\t$idx\t${buf.name}\n")
+        for ei in 0..buf.events.len() {
+            let ev = buf.events[ei]
+            out.push_u64(idx)
+            out.push_byte('\t')
+            out.push_u64(ev.nanos)
+            out.push_byte('\t')
+            out.push_byte(ev.phase)
+            out.push_byte('\t')
+            out.push_u64(ev.kind.code().to_u64())
+            out.push_byte('\t')
+            out.push_u64(ev.a)
+            out.push_byte('\t')
+            out.push_u64(ev.b)
+            out.push_byte('\n')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Timeline.write_to_file(t: Timeline, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, t.format_tsv())?
+}

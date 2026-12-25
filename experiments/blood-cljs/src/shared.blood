@@ -1,0 +1,49 @@
+namespace light_cljs.shared
+
+// Port of `src/shared.rs`: copy-on-write table semantics preserving logical identity
+// across empty extensions.
+
+pub struct SharedTable<T> {
+    pub items: Vec<T>
+    pub epoch: u64
+}
+
+pub fn SharedTable.new<T>(move items: Vec<T>) -> SharedTable<T> {
+    SharedTable { items, epoch: 0 }
+}
+
+pub fn SharedTable.same_epoch<T>(a: SharedTable<T>, b: SharedTable<T>) -> bool {
+    a.epoch == b.epoch
+}
+
+pub fn SharedTable.len<T>(t: SharedTable<T>) -> u64 {
+    t.items.len()
+}
+
+pub fn SharedTable.is_empty<T>(t: SharedTable<T>) -> bool {
+    t.items.is_empty()
+}
+
+/// An empty extension is a read, not a write (preserves `epoch`).
+pub fn SharedTable.extend<T>(mut t: SharedTable<T>, move extra: Vec<T>) {
+    if extra.is_empty() { return }
+    t.epoch += 1
+    let tmp = extra
+    let rev: Vec<T> = Vec.with_capacity(tmp.len())
+    while !tmp.is_empty() {
+        let popped = try tmp.pop()
+        if popped is .Ok(item) {
+            rev.push(move item)
+        }
+    }
+    while !rev.is_empty() {
+        let popped = try rev.pop()
+        if popped is .Ok(item) {
+            t.items.push(move item)
+        }
+    }
+}
+
+pub fn SharedTable.into_inner<T>(move t: SharedTable<T>) -> Vec<T> {
+    t.items
+}
