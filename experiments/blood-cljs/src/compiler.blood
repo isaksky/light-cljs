@@ -1,0 +1,2471 @@
+namespace light_cljs.compiler
+
+// Port of `src/compiler.rs`: multi-file namespace loader, `(ns ...)` header &
+// directive parser, two-file `.cljc` + `.lcljs`/`.cljs` merge, `goog.*` host
+// fallback, `clojure.*` -> `cljs.*` fallback, `light.lazy/loadable` discovery,
+// parallel wave parsing via `light_cljs.scheduler`, warning location, and
+// end-to-end compilation entrypoints.
+
+@derive(Eq, Show)
+pub struct NamespaceCompileError {
+    pub message: str
+    pub path: Option<str>
+    pub has_span: bool
+    pub span: light_cljs.tokenizer.Span
+    pub has_line_col: bool
+    pub line: u64
+    pub col: u64
+}
+
+pub fn NamespaceCompileError.new(message: str) -> NamespaceCompileError {
+    NamespaceCompileError {
+        message: message.clone(),
+        path: .None,
+        has_span: false,
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        has_line_col: false,
+        line: 0,
+        col: 0
+    }
+}
+
+pub fn NamespaceCompileError.at(
+    err: NamespaceCompileError,
+    path: str,
+    source: str,
+    span: light_cljs.tokenizer.Span
+) -> NamespaceCompileError {
+    let lines = light_cljs.parser.LineIndex.new(source)
+    let (has_lc, ln, col): (bool, u64, u64) = match lines.line_column(span.start) {
+        .Some((l, c)) => (true, l, c)
+        .None => (false, 0, 0)
+    }
+    NamespaceCompileError {
+        message: err.message.clone(),
+        path: .Some(path.clone()),
+        has_span: true,
+        span,
+        has_line_col: has_lc,
+        line: ln,
+        col
+    }
+}
+
+pub fn NamespaceCompileError.format(err: NamespaceCompileError) -> str {
+    let out = std.bytes.Bytes.new()
+    if err.path is .Some(p) {
+        out.push_str(p)
+        out.push_byte(':')
+        if err.has_line_col {
+            out.push_u64(err.line)
+            out.push_byte(':')
+            out.push_u64(err.col)
+            out.push_byte(':')
+        }
+        out.push_byte(' ')
+    }
+    out.push_str(err.message)
+    if err.has_span {
+        out.push_str(" (bytes ")
+        out.push_u64(err.span.start)
+        out.push_str("..")
+        out.push_u64(err.span.end)
+        out.push_byte(')')
+    }
+    out.to_str() ?? ""
+}
+
+pub struct SourceFileEntry {
+    pub path: str
+    pub source: str
+}
+
+pub struct CompiledProgram {
+    pub program: light_cljs.ir.Program
+    pub files: Vec<SourceFileEntry>
+    pub warnings: Vec<light_cljs.ir.AnalysisWarning>
+}
+
+priv struct MacroImport {
+    ns_name: str
+    alias: Option<str>
+    refers: Vec<str>
+}
+
+priv struct RequireSpec {
+    import: MacroImport
+    renames: Vec<(str, str)>
+    alias_only: bool
+    alias_node: Option<light_cljs.parser.NodeId>
+    span: light_cljs.tokenizer.Span
+    half: light_cljs.analyzer.SourceHalf
+    package: bool
+    default_export: Option<str>
+}
+
+priv struct CompileTimeHalf {
+    path: str
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    inert_packages: Vec<(str, light_cljs.tokenizer.Span)>
+    reader_warnings: Vec<light_cljs.compiler_reader.ReaderWarning>
+}
+
+@derive(Copy)
+priv struct OriginSpan {
+    half: light_cljs.analyzer.SourceHalf
+    span: light_cljs.tokenizer.Span
+}
+
+priv struct CoreReferOrigin {
+    half: light_cljs.analyzer.SourceHalf
+    span: light_cljs.tokenizer.Span
+    original: str
+}
+
+priv struct HeaderOrigins {
+    aliases: Map<str, OriginSpan>
+    js_refers: Map<str, OriginSpan>
+    reqs: Map<str, OriginSpan>
+    core_refers: Map<str, CoreReferOrigin>
+}
+
+priv fn HeaderOrigins.new() -> HeaderOrigins {
+    HeaderOrigins {
+        aliases: Map.new(),
+        js_refers: Map.new(),
+        reqs: Map.new(),
+        core_refers: Map.new()
+    }
+}
+
+priv struct HeaderClause {
+    clause_node: light_cljs.parser.NodeId
+    kind: str
+    args: Vec<light_cljs.parser.NodeId>
+}
+
+priv struct NamespaceSource {
+    name: str
+    name_span: light_cljs.tokenizer.Span
+    path: str
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    compile_half: Option<CompileTimeHalf>
+    aliases: Vec<light_cljs.analyzer.AliasPair>
+    reqs: Vec<str>
+    require_spans: Vec<(light_cljs.analyzer.SourceHalf, light_cljs.tokenizer.Span)>
+    runtime_specs: Vec<RequireSpec>
+    resolution: light_cljs.analyzer.NamespaceResolution
+    warning_mode: bool
+    inert_packages: Vec<(str, light_cljs.tokenizer.Span)>
+    reader_warnings: Vec<light_cljs.compiler_reader.ReaderWarning>
+    two_file_origins: Option<HeaderOrigins>
+}
+
+priv fn core_namespace(name: str) -> bool {
+    name == "cljs.core" || name == "clojure.core"
+}
+
+priv fn utf8_slice(s: str, start: u64, end: u64) -> str {
+    let sb: [u8] = s
+    std.text.from_utf8_slice(sb[start..end]) catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+priv fn clone_node_ids(src: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn join_strs(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(items[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_leading_prefix(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    .Some(utf8_slice(s, prefix.len(), s.len()))
+}
+
+priv fn rsplit_once_dot(s: str) -> Option<(str, str)> {
+    let bs: [u8] = s
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == '.' {
+            return .Some((utf8_slice(s, 0, i), utf8_slice(s, i + 1, bs.len())))
+        }
+    }
+    .None
+}
+
+priv fn find_rename(renames: [(str, str)], original: str) -> str {
+    for i in 0..renames.len() {
+        if renames[i].0 == original {
+            return renames[i].1.clone()
+        }
+    }
+    original.clone()
+}
+
+priv fn utf16_to_utf8_strict(units: [u16]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        i += 1
+        let cp: u32 = if u >= 0xD800 && u <= 0xDBFF {
+            if i >= units.len() { return .None }
+            let lo = units[i].to_u32()
+            if lo < 0xDC00 || lo > 0xDFFF { return .None }
+            i += 1
+            0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            return .None
+        } else {
+            u
+        }
+        if cp <= 0x7F {
+            out.push_byte(cp.to_u8())
+        } else if cp <= 0x7FF {
+            out.push_byte((0xC0 | (cp >> 6)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else if cp <= 0xFFFF {
+            out.push_byte((0xE0 | (cp >> 12)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else {
+            out.push_byte((0xF0 | (cp >> 18)).to_u8())
+            out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn is_ws_or_ctrl(cp: u32) -> bool {
+    cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F)
+        || cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r'
+        || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+priv fn has_ws_or_ctrl(s: str) -> bool {
+    let sb: [u8] = s
+    let i: u64 = 0
+    while i < sb.len() {
+        let (cp, step) = light_cljs.tokenizer.decode_utf8(sb, i)
+        if is_ws_or_ctrl(cp) { return true }
+        i += step
+    }
+    false
+}
+
+priv fn NamespaceSource.half_path(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf) -> str {
+    if half == .CompileTime {
+        if f.compile_half is .Some(ch) { return ch.path.clone() }
+    }
+    f.path.clone()
+}
+
+priv fn NamespaceSource.half_source(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf) -> str {
+    if half == .CompileTime {
+        if f.compile_half is .Some(ch) { return ch.source.clone() }
+    }
+    f.source.clone()
+}
+
+priv fn NamespaceSource.half_node_span(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> light_cljs.tokenizer.Span {
+    if half == .CompileTime {
+        if f.compile_half is .Some(ch) { return ch.syntax.nodes[node.index].span }
+    }
+    f.syntax.nodes[node.index].span
+}
+
+priv fn NamespaceSource.half_first_root(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf) -> light_cljs.parser.NodeId {
+    if half == .CompileTime {
+        if f.compile_half is .Some(ch) { return ch.syntax.roots[0] }
+    }
+    f.syntax.roots[0]
+}
+
+priv fn NamespaceSource.half_text_in(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> str {
+    if half == .CompileTime {
+        if f.compile_half is .Some(ch) {
+            let sp = ch.syntax.nodes[node.index].span
+            return utf8_slice(ch.source, sp.start, sp.end)
+        }
+    }
+    let sp = f.syntax.nodes[node.index].span
+    utf8_slice(f.source, sp.start, sp.end)
+}
+
+priv fn NamespaceSource.half_is_symbol(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> bool {
+    if half == .CompileTime {
+        if f.compile_half is .Some(ch) {
+            return ch.syntax.nodes[node.index].kind is .Symbol
+        }
+    }
+    f.syntax.nodes[node.index].kind is .Symbol
+}
+
+priv fn NamespaceSource.half_symbol_in(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> Option<str> {
+    if f.half_is_symbol(half, node) {
+        .Some(f.half_text_in(half, node))
+    } else {
+        .None
+    }
+}
+
+priv fn NamespaceSource.half_is_keyword(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> bool {
+    if half == .CompileTime {
+        if f.compile_half is .Some(ch) {
+            return ch.syntax.nodes[node.index].kind is .Keyword { .. }
+        }
+    }
+    f.syntax.nodes[node.index].kind is .Keyword { .. }
+}
+
+priv fn NamespaceSource.half_is_string(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> bool {
+    if half == .CompileTime {
+        if f.compile_half is .Some(ch) {
+            return ch.syntax.nodes[node.index].kind is .String(_)
+        }
+    }
+    f.syntax.nodes[node.index].kind is .String(_)
+}
+
+priv fn NamespaceSource.half_collection_in(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId,
+    expected: light_cljs.parser.CollectionKind
+) -> Option<Vec<light_cljs.parser.NodeId>> {
+    if half == .CompileTime {
+        if f.compile_half is .Some(ch) {
+            match ch.syntax.nodes[node.index].kind {
+                .Collection { kind, children } => {
+                    if kind == expected { return .Some(clone_node_ids(children)) }
+                }
+                _ => ()
+            }
+            return .None
+        }
+    }
+    match f.syntax.nodes[node.index].kind {
+        .Collection { kind, children } => {
+            if kind == expected { return .Some(clone_node_ids(children)) }
+        }
+        _ => ()
+    }
+    .None
+}
+
+priv fn NamespaceSource.error_at_half(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    span: light_cljs.tokenizer.Span,
+    message: str
+) -> NamespaceCompileError {
+    NamespaceCompileError.new(message).at(f.half_path(half), f.half_source(half), span)
+}
+
+priv fn NamespaceSource.error_in(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId,
+    message: str
+) -> NamespaceCompileError {
+    let sp = f.half_node_span(half, node)
+    f.error_at_half(half, sp, message)
+}
+
+priv fn NamespaceSource.format_location(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    span: light_cljs.tokenizer.Span
+) -> str {
+    let path = f.half_path(half)
+    let src = f.half_source(half)
+    let lines = light_cljs.parser.LineIndex.new(src)
+    let (ln, col) = lines.line_column(span.start) ?? (1, 1)
+    "$path:$ln:$col"
+}
+
+priv fn spells_loadable_tree(tree: light_cljs.parser.SyntaxTree, source: str) -> Option<light_cljs.tokenizer.Span> {
+    let pending: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(tree.roots.len())
+    let ri = tree.roots.len()
+    while ri > 0 {
+        ri -= 1
+        pending.push(tree.roots[ri])
+    }
+    while pending.len() > 0 {
+        let node = pending.pop() catch { std.NotFound { .. } => break }
+        match tree.nodes[node.index].kind {
+            .Symbol => {
+                let sp = tree.nodes[node.index].span
+                if utf8_slice(source, sp.start, sp.end) == "light.lazy/loadable" {
+                    return .Some(sp)
+                }
+            }
+            .Collection { kind, children } => {
+                let quoted = kind == .List && children.len() > 0 && match tree.nodes[children[0].index].kind {
+                    .Symbol => {
+                        let fsp = tree.nodes[children[0].index].span
+                        utf8_slice(source, fsp.start, fsp.end) == "quote"
+                    }
+                    _ => false
+                }
+                if !quoted {
+                    let ci = children.len()
+                    while ci > 0 {
+                        ci -= 1
+                        pending.push(children[ci])
+                    }
+                }
+            }
+            .Prefix { kind, form } => {
+                if kind != .Quote {
+                    pending.push(form)
+                }
+            }
+            .Metadata { metadata, target } => {
+                pending.push(target)
+                pending.push(metadata)
+            }
+            .Tagged { form, .. } => pending.push(form)
+            .NamespacedMap { map, .. } => pending.push(map)
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn NamespaceSource.spells_loadable(f: NamespaceSource) -> Option<(light_cljs.analyzer.SourceHalf, light_cljs.tokenizer.Span)> {
+    if f.compile_half is .Some(ch) {
+        if spells_loadable_tree(ch.syntax, ch.source) is .Some(sp) {
+            return .Some((.CompileTime, sp))
+        }
+    }
+    match spells_loadable_tree(f.syntax, f.source) {
+        .Some(sp) => .Some((.Runtime, sp))
+        .None => .None
+    }
+}
+
+priv fn NamespaceSource.simple_symbol_in(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId
+) -> str fails { NamespaceCompileError } {
+    let .Some(s) = f.half_symbol_in(half, node) else {
+        fail f.error_in(half, node, "expected a simple symbol")
+    }
+    if s.contains(".") || (s.contains("/") && s != "/") || s == "&" {
+        fail f.error_in(half, node, "expected a simple symbol")
+    }
+    s
+}
+
+priv fn NamespaceSource.names_in(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId
+) -> Vec<str> fails { NamespaceCompileError } {
+    let xs_opt: Option<Vec<light_cljs.parser.NodeId>> = match f.half_collection_in(half, node, .Vector) {
+        .Some(v) => .Some(v)
+        .None => f.half_collection_in(half, node, .List)
+    }
+    let .Some(xs) = xs_opt else {
+        fail f.error_in(half, node, ":refer/:exclude needs a sequence of simple symbols")
+    }
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(f.simple_symbol_in(half, xs[i])?)
+    }
+    out
+}
+
+priv fn NamespaceSource.renames_in(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId
+) -> Vec<(str, str)> fails { NamespaceCompileError } {
+    let .Some(xs) = f.half_collection_in(half, node, .Map) else {
+        fail f.error_in(half, node, ":rename needs a map of simple symbols")
+    }
+    let pairs = xs.len() / 2
+    let out: Vec<(str, str)> = Vec.with_capacity(pairs)
+    for i in 0..pairs {
+        let k = f.simple_symbol_in(half, xs[i * 2])?
+        let v = f.simple_symbol_in(half, xs[i * 2 + 1])?
+        out.push((move k, move v))
+    }
+    out
+}
+
+priv fn decode_package_string(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId
+) -> Option<str> fails { NamespaceCompileError } {
+    let (sv_opt, src): (Option<light_cljs.literals.StringValue>, str) = if half == .CompileTime {
+        if f.compile_half is .Some(ch) {
+            let k: Option<light_cljs.literals.StringValue> = match ch.syntax.nodes[node.index].kind {
+                .String(sv) => .Some(sv.clone())
+                _ => .None
+            }
+            (k, ch.source.clone())
+        } else {
+            (.None, "")
+        }
+    } else {
+        let k: Option<light_cljs.literals.StringValue> = match f.syntax.nodes[node.index].kind {
+            .String(sv) => .Some(sv.clone())
+            _ => .None
+        }
+        (k, f.source.clone())
+    }
+    let .Some(sv) = sv_opt else {
+        return .None
+    }
+    let bytes: [u8] = src
+    let u16s = sv.to_utf16(bytes)
+    let .Some(name) = utf16_to_utf8_strict(u16s.view_of()) else {
+        fail f.error_in(half, node, "JavaScript package name must be a nonempty string without whitespace")
+    }
+    if name.is_empty() || has_ws_or_ctrl(name) {
+        fail f.error_in(half, node, "JavaScript package name must be a nonempty string without whitespace")
+    }
+    .Some(move name)
+}
+
+priv fn NamespaceSource.read_spec_in(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    spec: light_cljs.parser.NodeId,
+    only: bool
+) -> RequireSpec fails { NamespaceCompileError } {
+    let items: Vec<light_cljs.parser.NodeId> = if f.half_is_symbol(half, spec) || f.half_is_string(half, spec) {
+        [spec]
+    } else {
+        let xs_opt: Option<Vec<light_cljs.parser.NodeId>> = match f.half_collection_in(half, spec, .Vector) {
+            .Some(v) => .Some(v)
+            .None => f.half_collection_in(half, spec, .List)
+        }
+        match xs_opt {
+            .Some(xs) => xs
+            .None => fail f.error_in(half, spec, "require expects a namespace symbol, a package string or [library options]")
+        }
+    }
+    if items.is_empty() {
+        fail f.error_in(half, spec, "require specification cannot be empty")
+    }
+    let dep = items[0]
+    let pkg = decode_package_string(f, half, dep)?
+    if only && pkg.is_some() {
+        fail f.error_in(half, dep, ":use requires a namespace symbol; require JavaScript packages with :require")
+    }
+    let is_pkg = pkg.is_some()
+    let ns_name: str = match pkg {
+        .Some(name) => move name
+        .None => {
+            let .Some(n) = f.half_symbol_in(half, dep) else {
+                fail f.error_in(half, dep, "require library must be a supported namespace symbol or a JavaScript package string")
+            }
+            if !light_cljs.source_provider.valid_namespace(n) {
+                fail f.error_in(half, dep, "require library must be a supported namespace symbol or a JavaScript package string")
+            }
+            n
+        }
+    }
+    let result = RequireSpec {
+        import: MacroImport { ns_name, alias: .None, refers: [] },
+        renames: [],
+        alias_only: false,
+        alias_node: .None,
+        span: f.half_node_span(half, dep),
+        half,
+        package: is_pkg,
+        default_export: .None
+    }
+    if (items.len() % 2) == 0 {
+        fail f.error_in(half, spec, "require options need values")
+    }
+    let seen: Set<str> = Set.new()
+    let pair_count = (items.len() - 1) / 2
+    for pi in 0..pair_count {
+        let opt_node = items[1 + pi * 2]
+        let val_node = items[2 + pi * 2]
+        let option = f.half_text_in(half, opt_node)
+        if !seen.insert(option.clone()) {
+            fail f.error_in(half, spec, "duplicate require option; only one :as alias and one :refer/:rename option are allowed")
+        }
+        if only && option != ":only" && option != ":rename" {
+            fail f.error_in(half, spec, ":use expects :only and optional :rename")
+        }
+        if option == ":only" && only {
+            result.import.refers = f.names_in(half, val_node)?
+        } else if option == ":as" || option == ":as-alias" {
+            if result.import.alias.is_some() {
+                fail f.error_in(half, spec, "only one :as alias is allowed")
+            }
+            result.alias_only = option == ":as-alias"
+            result.alias_node = .Some(val_node)
+            let .Some(an) = f.half_symbol_in(half, val_node) else {
+                fail f.error_in(half, val_node, ":as alias must be a supported namespace symbol; js is reserved")
+            }
+            if !light_cljs.source_provider.valid_namespace(an) && !(f.warning_mode && an == "js") {
+                fail f.error_in(half, val_node, ":as alias must be a supported namespace symbol; js is reserved")
+            }
+            result.import.alias = .Some(move an)
+        } else if option == ":refer" {
+            result.import.refers = f.names_in(half, val_node)?
+        } else if option == ":rename" {
+            result.renames = f.renames_in(half, val_node)?
+        } else if option == ":default" && result.package {
+            result.default_export = .Some(f.simple_symbol_in(half, val_node)?)
+        } else if option == ":default" {
+            fail f.error_in(half, opt_node, ":default requires a JavaScript package string")
+        } else if option == ":refer-macros" || option == ":include-macros" {
+            fail f.error_in(half, opt_node, "$option is retired; import macros and functions with ordinary :require and :refer from .lcljs/.cljs/.cljc sources")
+        } else {
+            fail f.error_in(half, spec, "unsupported require options")
+        }
+    }
+    if only && !seen.contains(":only") {
+        fail f.error_in(half, spec, ":use requires :only")
+    }
+    for i in 0..result.renames.len() {
+        let orig = result.renames[i].0
+        if !result.import.refers.contains(orig) {
+            fail f.error_in(half, spec, ":rename symbol $orig is not referred")
+        }
+    }
+    if result.alias_only && (items.len() != 3 || !result.import.refers.is_empty()) {
+        fail f.error_in(half, spec, ":as-alias cannot be combined with other options")
+    }
+    result
+}
+
+priv fn NamespaceSource.quoted_argument_in(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId,
+    operator: str
+) -> light_cljs.parser.NodeId fails { NamespaceCompileError } {
+    let prefix_quote: Option<light_cljs.parser.NodeId> = if half == .CompileTime {
+        if f.compile_half is .Some(ch) {
+            match ch.syntax.nodes[node.index].kind {
+                .Prefix { kind: .Quote, form } => .Some(form)
+                _ => .None
+            }
+        } else { .None }
+    } else {
+        match f.syntax.nodes[node.index].kind {
+            .Prefix { kind: .Quote, form } => .Some(form)
+            _ => .None
+        }
+    }
+    if prefix_quote is .Some(form) {
+        return form
+    }
+    if f.half_collection_in(half, node, .List) is .Some(parts) {
+        if parts.len() == 2 {
+            if f.half_symbol_in(half, parts[0]) is .Some(h) {
+                if h == "quote" { return parts[1] }
+            }
+        }
+    }
+    fail f.error_in(half, node, "Arguments to $operator must be quoted")
+}
+
+priv fn NamespaceSource.set_node_nil(mut f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) {
+    if half == .CompileTime {
+        if f.compile_half.is_some() {
+            let old = std.mem.replace(mut f.compile_half, .None)
+            if old is .Some(ch) {
+                ch.syntax.nodes[node.index].kind = .Nil
+                f.compile_half = .Some(move ch)
+            }
+            return
+        }
+    }
+    f.syntax.nodes[node.index].kind = .Nil
+}
+
+priv fn is_directive_keyword(kind: str) -> bool {
+    kind == ":require" || kind == ":use" || kind == ":import"
+        || kind == ":refer-clojure" || kind == ":refer-global"
+        || kind == ":require-global" || kind == ":require-macros" || kind == ":use-macros"
+}
+
+priv fn is_directive_op(op: str) -> bool {
+    op == "require" || op == "require-macros" || op == "use" || op == "use-macros"
+        || op == "import" || op == "refer-clojure" || op == "refer-global" || op == "require-global"
+}
+
+priv fn NamespaceSource.top_level_clauses_in(
+    mut f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId,
+    mut clauses: Vec<HeaderClause>
+) fails { NamespaceCompileError } {
+    let .Some(parts) = f.half_collection_in(half, node, .List) else {
+        return
+    }
+    if parts.is_empty() { return }
+    let .Some(raw_op) = f.half_symbol_in(half, parts[0]) else {
+        return
+    }
+    let op: str = match strip_leading_prefix(raw_op, "cljs.core/") {
+        .Some(s) => s
+        .None => match strip_leading_prefix(raw_op, "clojure.core/") {
+            .Some(s) => s
+            .None => raw_op
+        }
+    }
+    if op == "do" {
+        for i in 1..parts.len() {
+            f.top_level_clauses_in(half, parts[i], mut clauses)?
+        }
+        return
+    }
+    if op == "ns*" {
+        if parts.len() != 2 {
+            fail f.error_in(half, node, "ns* requires one namespace directive")
+        }
+        let .Some(dir) = f.half_collection_in(half, parts[1], .List) else {
+            fail f.error_in(half, parts[1], "ns* requires a literal namespace directive")
+        }
+        let kind = if dir.is_empty() { "" } else { f.half_text_in(half, dir[0]) }
+        if !is_directive_keyword(kind) {
+            fail f.error_in(half, parts[1], "unsupported ns* namespace directive")
+        }
+        let op_name = utf8_slice(kind, 1, kind.len())
+        let args: Vec<light_cljs.parser.NodeId> = []
+        for i in 1..dir.len() {
+            let arg = dir[i]
+            if f.half_is_keyword(half, arg) && (kind == ":refer-clojure" || kind == ":refer-global") {
+                args.push(arg)
+            } else {
+                args.push(f.quoted_argument_in(half, arg, op_name)?)
+            }
+        }
+        clauses.push(HeaderClause { clause_node: parts[1], kind, args })
+        f.set_node_nil(half, node)
+        return
+    }
+    if !is_directive_op(op) { return }
+    let args: Vec<light_cljs.parser.NodeId> = []
+    for i in 1..parts.len() {
+        let arg = parts[i]
+        if f.half_is_keyword(half, arg) && (op == "refer-clojure" || op == "refer-global") {
+            args.push(arg)
+        } else {
+            args.push(f.quoted_argument_in(half, arg, op)?)
+        }
+    }
+    clauses.push(HeaderClause { clause_node: node, kind: ":$op", args })
+    f.set_node_nil(half, node)
+}
+
+priv fn NamespaceSource.add_js_target_in(
+    mut f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId,
+    local: str,
+    move target: light_cljs.analyzer.JsRefer,
+    mut origins: Option<HeaderOrigins>
+) fails { NamespaceCompileError } {
+    for i in 0..f.resolution.js_refers.len() {
+        if f.resolution.js_refers[i].local == local {
+            if f.resolution.js_refers[i].target == target {
+                return
+            }
+            if origins is .Some(orig) {
+                if orig.js_refers.get_view(local) is .Some(prev) {
+                    if prev.half != half {
+                        let sp = f.half_node_span(half, node)
+                        let first = f.format_location(prev.half, prev.span)
+                        let second = f.format_location(half, sp)
+                        fail f.error_at_half(half, sp, "conflicting global refer $local: bound at $first and at $second")
+                    }
+                }
+            }
+            fail f.error_in(half, node, "conflicting global refer: $local")
+        }
+    }
+    if origins.is_some() {
+        let old_o = std.mem.replace(mut origins, .None)
+        if old_o is .Some(orig) {
+            if !orig.js_refers.contains(local) {
+                orig.js_refers.insert(local.clone(), OriginSpan { half, span: f.half_node_span(half, node) })
+            }
+            origins = .Some(move orig)
+        }
+    }
+    f.resolution.js_refers.push(light_cljs.analyzer.JsReferEntry { local: local.clone(), target: move target })
+}
+
+priv fn NamespaceSource.add_js_refer_in(
+    mut f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId,
+    local: str,
+    path: str,
+    mut origins: Option<HeaderOrigins>
+) fails { NamespaceCompileError } {
+    f.add_js_target_in(half, node, local, .Global(path.clone()), mut origins)?
+}
+
+priv fn NamespaceSource.add_package_in(
+    mut f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    node: light_cljs.parser.NodeId,
+    spec: RequireSpec,
+    mut origins: Option<HeaderOrigins>
+) fails { NamespaceCompileError } {
+    let pkg = spec.import.ns_name.clone()
+    let side_effect = spec.import.alias.is_none() && spec.import.refers.is_empty() && spec.default_export.is_none()
+    if !side_effect || half == .Runtime {
+        f.resolution.packages.push(light_cljs.analyzer.PackageRequire { name: pkg.clone(), side_effect })
+    }
+    if side_effect {
+        if half == .CompileTime && f.compile_half.is_some() {
+            let old_ch = std.mem.replace(mut f.compile_half, .None)
+            if old_ch is .Some(ch) {
+                ch.inert_packages.push((move pkg, spec.span))
+                f.compile_half = .Some(move ch)
+            }
+            return
+        }
+        f.inert_packages.push((move pkg, spec.span))
+        return
+    }
+    if spec.import.alias is .Some(alias) {
+        let alias_node = spec.alias_node ?? node
+        for i in 0..f.aliases.len() {
+            if f.aliases[i].alias == alias {
+                if origins is .Some(orig) {
+                    if orig.aliases.get_view(alias) is .Some(prev) {
+                        if prev.half != half {
+                            let sp = f.half_node_span(half, alias_node)
+                            let first = f.format_location(prev.half, prev.span)
+                            let second = f.format_location(half, sp)
+                            let prev_ns = f.aliases[i].target
+                            fail f.error_at_half(half, sp, "conflicting namespace alias $alias: bound to $prev_ns at $first and to \"$pkg\" at $second")
+                        }
+                    }
+                }
+                fail f.error_in(half, alias_node, "duplicate or conflicting namespace alias: $alias")
+            }
+        }
+        f.add_js_target_in(half, alias_node, alias, .Package { name: pkg.clone(), member: .None }, mut origins)?
+    }
+    if spec.default_export is .Some(local) {
+        f.add_js_target_in(half, node, local, .Package { name: pkg.clone(), member: .Some("default") }, mut origins)?
+    }
+    for i in 0..spec.import.refers.len() {
+        let original = spec.import.refers[i]
+        let local = find_rename(spec.renames.view_of(), original)
+        let member = light_cljs.analyzer.munge_js_member(original)
+        f.add_js_target_in(half, node, local, .Package { name: pkg.clone(), member: .Some(move member) }, mut origins)?
+    }
+}
+
+priv fn NamespaceSource.unwrap_metadata_node(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId {
+    let cur = node
+    loop {
+        let next: Option<light_cljs.parser.NodeId> = if half == .CompileTime {
+            if f.compile_half is .Some(ch) {
+                match ch.syntax.nodes[cur.index].kind {
+                    .Metadata { target, .. } => .Some(target)
+                    _ => .None
+                }
+            } else { .None }
+        } else {
+            match f.syntax.nodes[cur.index].kind {
+                .Metadata { target, .. } => .Some(target)
+                _ => .None
+            }
+        }
+        match next {
+            .Some(t) => cur = t
+            .None => break cur
+        }
+    }
+}
+
+priv fn NamespaceSource.validate_ns_header_in(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf
+) -> (light_cljs.parser.NodeId, Vec<light_cljs.parser.NodeId>, light_cljs.tokenizer.Span) fails { NamespaceCompileError } {
+    let roots_len = if half == .CompileTime {
+        if f.compile_half is .Some(ch) { ch.syntax.roots.len() } else { 0 }
+    } else {
+        f.syntax.roots.len()
+    }
+    if roots_len == 0 {
+        fail f.error_at_half(half, light_cljs.tokenizer.Span { start: 0, end: 0 }, "namespace source must begin with (ns NAME ...)")
+    }
+    let root = f.half_first_root(half)
+    let .Some(forms) = f.half_collection_in(half, root, .List) else {
+        fail f.error_in(half, root, "namespace source must begin with (ns NAME ...)")
+    }
+    if forms.is_empty() {
+        fail f.error_in(half, root, "namespace source must begin with (ns NAME ...)")
+    }
+    let head_ok = match f.half_symbol_in(half, forms[0]) {
+        .Some(h) => h == "ns"
+        .None => false
+    }
+    if !head_ok {
+        fail f.error_in(half, root, "namespace source must begin with (ns NAME ...)")
+    }
+    if forms.len() < 2 {
+        fail f.error_in(half, root, "ns requires a namespace name")
+    }
+    let declared = f.unwrap_metadata_node(half, forms[1])
+    let .Some(name) = f.half_symbol_in(half, declared) else {
+        fail f.error_in(half, declared, "namespace must use dot-separated ASCII names; js is reserved")
+    }
+    if !light_cljs.source_provider.valid_namespace(name) {
+        fail f.error_in(half, declared, "namespace must use dot-separated ASCII names; js is reserved")
+    }
+    if name != f.name {
+        fail f.error_in(half, declared, "declared namespace $name does not match requested namespace ${f.name}")
+    }
+    let name_span = f.half_node_span(half, declared)
+    (root, forms, name_span)
+}
+
+priv fn NamespaceSource.header_clauses_in(
+    f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    forms: [light_cljs.parser.NodeId]
+) -> Vec<HeaderClause> fails { NamespaceCompileError } {
+    let offset: u64 = 2
+    if offset < forms.len() && f.half_is_string(half, forms[offset]) {
+        offset += 1
+    }
+    if offset < forms.len() && f.half_collection_in(half, forms[offset], .Map).is_some() {
+        offset += 1
+    }
+    let seen: Set<str> = Set.new()
+    let clauses: Vec<HeaderClause> = []
+    for ci in offset..forms.len() {
+        let clause = f.unwrap_metadata_node(half, forms[ci])
+        let parts_opt: Option<Vec<light_cljs.parser.NodeId>> = match f.half_collection_in(half, clause, .List) {
+            .Some(v) => .Some(v)
+            .None => f.half_collection_in(half, clause, .Vector)
+        }
+        let .Some(parts) = parts_opt else {
+            fail f.error_in(half, clause, "unsupported namespace clause")
+        }
+        let kind = if parts.is_empty() { "" } else { f.half_text_in(half, parts[0]) }
+        if !seen.insert(kind.clone()) {
+            fail f.error_in(half, clause, "only one $kind clause is allowed per namespace")
+        }
+        let args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(if parts.len() > 0 { parts.len() - 1 } else { 0 })
+        for ai in 1..parts.len() { args.push(parts[ai]) }
+        clauses.push(HeaderClause { clause_node: clause, kind, args })
+    }
+    clauses
+}
+
+priv fn NamespaceSource.has_alias_target(f: NamespaceSource, alias: str, target: str) -> bool {
+    for i in 0..f.aliases.len() {
+        if f.aliases[i].alias == alias && f.aliases[i].target == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn NamespaceSource.read_clauses_in(
+    mut f: NamespaceSource,
+    half: light_cljs.analyzer.SourceHalf,
+    clauses: [HeaderClause],
+    mut origins: Option<HeaderOrigins>
+) fails { NamespaceCompileError } {
+    for ci in 0..clauses.len() {
+        let cl = clauses[ci]
+        let kind = cl.kind
+        let args = cl.args
+        if kind == ":require-global" {
+            for si in 0..args.len() {
+                let spec_node = args[si]
+                let parsed = f.read_spec_in(half, spec_node, false)?
+                if parsed.package {
+                    fail f.error_in(half, spec_node, "require-global expects a global name symbol; require JavaScript packages with :require")
+                }
+                if parsed.alias_only {
+                    fail f.error_in(half, spec_node, "require-global supports :as, :refer, and :rename")
+                }
+                let ns_n = parsed.import.ns_name.clone()
+                f.add_js_refer_in(half, spec_node, ns_n.clone(), ns_n.clone(), mut origins)?
+                if parsed.import.alias is .Some(al) {
+                    f.add_js_refer_in(half, spec_node, al, ns_n.clone(), mut origins)?
+                }
+                for ri in 0..parsed.import.refers.len() {
+                    let orig_n = parsed.import.refers[ri]
+                    let local = find_rename(parsed.renames.view_of(), orig_n)
+                    f.add_js_refer_in(half, spec_node, local, "$ns_n.$orig_n", mut origins)?
+                }
+            }
+        } else if kind == ":import" {
+            for si in 0..args.len() {
+                let spec_node = args[si]
+                let imported: Vec<str> = match f.half_symbol_in(half, spec_node) {
+                    .Some(name) => [name]
+                    .None => {
+                        let names_opt: Option<Vec<light_cljs.parser.NodeId>> = match f.half_collection_in(half, spec_node, .Vector) {
+                            .Some(v) => .Some(v)
+                            .None => f.half_collection_in(half, spec_node, .List)
+                        }
+                        let .Some(names) = names_opt else {
+                            fail f.error_in(half, spec_node, "import expects a symbol or [namespace constructors]")
+                        }
+                        if names.is_empty() {
+                            fail f.error_in(half, spec_node, "import expects a symbol or [namespace constructors]")
+                        }
+                        let .Some(imp_ns) = f.half_symbol_in(half, names[0]) else {
+                            fail f.error_in(half, names[0], "import namespace must be a symbol")
+                        }
+                        if !light_cljs.source_provider.valid_namespace(imp_ns) {
+                            fail f.error_in(half, names[0], "import namespace must be a symbol")
+                        }
+                        let list: Vec<str> = Vec.with_capacity(names.len() - 1)
+                        for ni in 1..names.len() {
+                            let s = f.simple_symbol_in(half, names[ni])?
+                            list.push("$imp_ns.$s")
+                        }
+                        list
+                    }
+                }
+                for qi in 0..imported.len() {
+                    let qual = imported[qi].clone()
+                    if !light_cljs.source_provider.valid_namespace(qual) {
+                        fail f.error_in(half, spec_node, "import name must be a dotted symbol")
+                    }
+                    let .Some((_, local)) = rsplit_once_dot(qual) else {
+                        continue
+                    }
+                    f.add_js_refer_in(half, spec_node, local.clone(), qual.clone(), mut origins)?
+                    f.add_js_refer_in(half, spec_node, qual.clone(), qual.clone(), mut origins)?
+                    let has_imp = for ii in 0..f.resolution.namespace_imports.len() {
+                        let ex = f.resolution.namespace_imports[ii]
+                        if ex.0 == local && ex.1 == qual { break true }
+                    } else { false }
+                    if !has_imp {
+                        f.resolution.namespace_imports.push((move local, move qual))
+                    }
+                }
+            }
+        } else if kind == ":refer-global" {
+            if (args.len() % 2) != 0 {
+                fail f.error_in(half, cl.clause_node, ":refer-global options need values")
+            }
+            let names_opt: Option<Vec<str>> = .None
+            let renames: Vec<(str, str)> = []
+            let opts_seen: Set<str> = Set.new()
+            let pc = args.len() / 2
+            for pi in 0..pc {
+                let onode = args[pi * 2]
+                let vnode = args[pi * 2 + 1]
+                let opt = f.half_text_in(half, onode)
+                if !opts_seen.insert(opt.clone()) {
+                    fail f.error_in(half, onode, "duplicate :refer-global option")
+                }
+                if opt == ":only" {
+                    names_opt = .Some(f.names_in(half, vnode)?)
+                } else if opt == ":rename" {
+                    renames = f.renames_in(half, vnode)?
+                } else {
+                    fail f.error_in(half, onode, ":refer-global supports :only and :rename")
+                }
+            }
+            let .Some(names) = names_opt else {
+                fail f.error_in(half, cl.clause_node, ":refer-global requires :only")
+            }
+            for ri in 0..renames.len() {
+                if !names.contains(renames[ri].0) {
+                    fail f.error_in(half, cl.clause_node, ":refer-global rename requires a referred name")
+                }
+            }
+            for ni in 0..names.len() {
+                let orig = names[ni]
+                let local = find_rename(renames.view_of(), orig)
+                let target: light_cljs.analyzer.JsRefer = .Global(orig.clone())
+                let dup = false
+                let skip_cross_half = false
+                for ji in 0..f.resolution.js_refers.len() {
+                    if f.resolution.js_refers[ji].local == local {
+                        if origins is .Some(o) {
+                            if o.js_refers.get_view(local) is .Some(prev) {
+                                if prev.half != half {
+                                    if f.resolution.js_refers[ji].target == target {
+                                        skip_cross_half = true
+                                        break
+                                    }
+                                    let sp = f.half_node_span(half, cl.clause_node)
+                                    let first = f.format_location(prev.half, prev.span)
+                                    let second = f.format_location(half, sp)
+                                    fail f.error_at_half(half, sp, "conflicting global refer $local: bound at $first and at $second")
+                                }
+                            }
+                        }
+                        dup = true
+                        break
+                    }
+                }
+                if skip_cross_half { continue }
+                if dup {
+                    fail f.error_in(half, cl.clause_node, "duplicate global refer")
+                }
+                if origins.is_some() {
+                    let old_o = std.mem.replace(mut origins, .None)
+                    if old_o is .Some(o) {
+                        if !o.js_refers.contains(local) {
+                            o.js_refers.insert(local.clone(), OriginSpan { half, span: f.half_node_span(half, cl.clause_node) })
+                        }
+                        origins = .Some(move o)
+                    }
+                }
+                f.resolution.js_refers.push(light_cljs.analyzer.JsReferEntry { local: move local, target: move target })
+            }
+        } else if kind == ":refer-clojure" {
+            if (args.len() % 2) != 0 {
+                fail f.error_in(half, cl.clause_node, ":refer-clojure options need values")
+            }
+            let opts_seen: Set<str> = Set.new()
+            let pc = args.len() / 2
+            for pi in 0..pc {
+                let onode = args[pi * 2]
+                let vnode = args[pi * 2 + 1]
+                let opt = f.half_text_in(half, onode)
+                if !opts_seen.insert(opt.clone()) {
+                    fail f.error_in(half, cl.clause_node, "duplicate :refer-clojure option")
+                }
+                if opt == ":exclude" {
+                    let names = f.names_in(half, vnode)?
+                    for ni in 0..names.len() {
+                        if !f.resolution.excludes.contains(names[ni]) {
+                            f.resolution.excludes.push(names[ni].clone())
+                        }
+                    }
+                } else if opt == ":rename" {
+                    let rename_span = f.half_node_span(half, vnode)
+                    let renames = f.renames_in(half, vnode)?
+                    for ri in 0..renames.len() {
+                        let original = renames[ri].0.clone()
+                        let local = renames[ri].1.clone()
+                        if !f.resolution.excludes.contains(original) {
+                            f.resolution.excludes.push(original.clone())
+                        }
+                        let already = for ei in 0..f.resolution.refers.len() {
+                            let er = f.resolution.refers[ei]
+                            if er.local == local && er.ns == "cljs.core" && er.original == original {
+                                break true
+                            }
+                        } else { false }
+                        if already { continue }
+                        if origins is .Some(o) {
+                            if o.core_refers.get_view(local) is .Some(prev) {
+                                if prev.half != half {
+                                    let first = f.format_location(prev.half, prev.span)
+                                    let second = f.format_location(half, rename_span)
+                                    fail f.error_at_half(half, rename_span, "conflicting refer $local: refers to cljs.core/${prev.original} at $first and to cljs.core/$original at $second")
+                                }
+                            }
+                        }
+                        if origins.is_some() {
+                            let old_o = std.mem.replace(mut origins, .None)
+                            if old_o is .Some(o) {
+                                if !o.core_refers.contains(local) {
+                                    o.core_refers.insert(local.clone(), CoreReferOrigin { half, span: rename_span, original: original.clone() })
+                                }
+                                f.resolution.refer_origins.push(light_cljs.analyzer.ReferOrigin { half, span: rename_span })
+                                origins = .Some(move o)
+                            }
+                        }
+                        f.resolution.refers.push(light_cljs.analyzer.ReferEntry { local: move local, ns: "cljs.core", original: move original })
+                    }
+                } else {
+                    fail f.error_in(half, cl.clause_node, "unsupported :refer-clojure option; use :exclude or :rename")
+                }
+            }
+        } else if kind == ":require-macros" || kind == ":use-macros" {
+            fail f.error_in(half, cl.clause_node, "$kind is retired; import macros and functions with ordinary :require from .lcljs/.cljs/.cljc sources")
+        } else if kind == ":require" || kind == ":use" {
+            for si in 0..args.len() {
+                let spec_node = args[si]
+                let parsed = f.read_spec_in(half, spec_node, kind == ":use")?
+                if parsed.package && !parsed.alias_only {
+                    f.add_package_in(half, spec_node, parsed, mut origins)?
+                    continue
+                }
+                if parsed.import.alias is .Some(alias) {
+                    let alias_node = parsed.alias_node ?? spec_node
+                    let alias_span = f.half_node_span(half, alias_node)
+                    for ji in 0..f.resolution.js_refers.len() {
+                        if f.resolution.js_refers[ji].local == alias {
+                            if f.resolution.js_refers[ji].target is .Package { name: prev_pkg, .. } {
+                                if origins is .Some(o) {
+                                    if o.js_refers.get_view(alias) is .Some(prev) {
+                                        if prev.half != half {
+                                            let first = f.format_location(prev.half, prev.span)
+                                            let second = f.format_location(half, alias_span)
+                                            fail f.error_at_half(half, alias_span, "conflicting namespace alias $alias: bound to \"$prev_pkg\" at $first and to ${parsed.import.ns_name} at $second")
+                                        }
+                                    }
+                                }
+                                fail f.error_in(half, alias_node, "duplicate or conflicting namespace alias: $alias")
+                            }
+                        }
+                    }
+                    let existing_idx: Option<u64> = for ai in 0..f.aliases.len() {
+                        if f.aliases[ai].alias == alias { break .Some(ai) }
+                    } else { .None }
+                    match existing_idx {
+                        .Some(ai) => {
+                            let previous = f.aliases[ai].target
+                            let rewritten = f.has_alias_target(parsed.import.ns_name, previous)
+                            if previous != parsed.import.ns_name && !rewritten {
+                                if origins is .Some(o) {
+                                    if o.aliases.get_view(alias) is .Some(prev) {
+                                        if prev.half != half {
+                                            let first = f.format_location(prev.half, prev.span)
+                                            let second = f.format_location(half, alias_span)
+                                            fail f.error_at_half(half, alias_span, "conflicting namespace alias $alias: bound to $previous at $first and to ${parsed.import.ns_name} at $second")
+                                        }
+                                    }
+                                }
+                                fail f.error_in(half, alias_node, "duplicate or conflicting namespace alias: $alias")
+                            }
+                        }
+                        .None => {
+                            if origins.is_some() {
+                                let old_o = std.mem.replace(mut origins, .None)
+                                if old_o is .Some(o) {
+                                    o.aliases.insert(alias.clone(), OriginSpan { half, span: alias_span })
+                                    origins = .Some(move o)
+                                }
+                            }
+                            f.aliases.push(light_cljs.analyzer.AliasPair { alias: alias.clone(), target: parsed.import.ns_name.clone() })
+                        }
+                    }
+                }
+                if !parsed.package && f.compile_half.is_some() && parsed.import.ns_name == f.name {
+                    continue
+                }
+                if !parsed.alias_only {
+                    let dup_spec = for ri in 0..f.runtime_specs.len() {
+                        let ex = f.runtime_specs[ri]
+                        if ex.import.ns_name == parsed.import.ns_name
+                            && ex.import.alias == parsed.import.alias
+                            && ex.import.refers == parsed.import.refers
+                            && ex.renames == parsed.renames
+                        {
+                            break true
+                        }
+                    } else { false }
+                    if dup_spec { continue }
+                    if origins.is_some() {
+                        let old_o = std.mem.replace(mut origins, .None)
+                        if old_o is .Some(o) {
+                            if !o.reqs.contains(parsed.import.ns_name) {
+                                o.reqs.insert(parsed.import.ns_name.clone(), OriginSpan { half, span: parsed.span })
+                            }
+                            origins = .Some(move o)
+                        }
+                    }
+                    f.reqs.push(parsed.import.ns_name.clone())
+                    f.require_spans.push((half, parsed.span))
+                    f.runtime_specs.push(move parsed)
+                }
+            }
+        } else {
+            fail f.error_in(half, cl.clause_node, "unsupported namespace clause")
+        }
+    }
+}
+
+priv fn NamespaceSource.check_alias_qualifier_conflicts(
+    f: NamespaceSource,
+    default_half: light_cljs.analyzer.SourceHalf,
+    root: light_cljs.parser.NodeId,
+    origins: Option<HeaderOrigins>
+) fails { NamespaceCompileError } {
+    for ai in 0..f.aliases.len() {
+        let alias = f.aliases[ai].alias
+        let target = f.aliases[ai].target
+        let rewrite = match strip_leading_prefix(alias, "clojure.") {
+            .Some(suffix) => match strip_leading_prefix(target, "cljs.") {
+                .Some(tsuf) => suffix == tsuf
+                .None => false
+            }
+            .None => false
+        }
+        if alias != target && !rewrite && (alias == f.name || f.reqs.contains(alias) || alias == "cljs.core" || alias == "clojure.core") {
+            if origins is .Some(o) {
+                if o.aliases.get_view(alias) is .Some(al_o) {
+                    if o.reqs.get_view(alias) is .Some(rq_o) {
+                        if al_o.half != rq_o.half {
+                            let first = f.format_location(al_o.half, al_o.span)
+                            let second = f.format_location(rq_o.half, rq_o.span)
+                            fail f.error_at_half(rq_o.half, rq_o.span, "namespace alias $alias conflicts with namespace qualifier $alias: alias at $first, require at $second")
+                        }
+                    }
+                    fail f.error_at_half(al_o.half, al_o.span, "namespace alias $alias conflicts with namespace qualifier $alias")
+                }
+            }
+            let root_end = f.half_node_span(default_half, root).end
+            let found_node = root
+            let src_text = f.half_source(default_half)
+            let nodes_len = if default_half == .CompileTime {
+                if f.compile_half is .Some(ch) { ch.syntax.nodes.len() } else { 0 }
+            } else {
+                f.syntax.nodes.len()
+            }
+            let ni = nodes_len
+            while ni > 0 {
+                ni -= 1
+                let nid = light_cljs.parser.NodeId { index: ni }
+                let sp = f.half_node_span(default_half, nid)
+                if sp.end <= root_end && f.half_is_symbol(default_half, nid) && utf8_slice(src_text, sp.start, sp.end) == alias {
+                    found_node = nid
+                    break
+                }
+            }
+            fail f.error_in(default_half, found_node, "namespace alias $alias conflicts with namespace qualifier $alias")
+        }
+    }
+}
+
+priv fn NamespaceSource.read_header(mut f: NamespaceSource) fails { NamespaceCompileError } {
+    if f.compile_half.is_some() {
+        let (cljc_root, cljc_forms, _) = f.validate_ns_header_in(.CompileTime)?
+        let cljc_clauses = f.header_clauses_in(.CompileTime, cljc_forms.view_of())?
+        let cljc_rest: Vec<light_cljs.parser.NodeId> = match f.compile_half {
+            .Some(ch) => {
+                let out: Vec<light_cljs.parser.NodeId> = []
+                for i in 1..ch.syntax.roots.len() { out.push(ch.syntax.roots[i]) }
+                out
+            }
+            .None => []
+        }
+        for i in 0..cljc_rest.len() {
+            f.top_level_clauses_in(.CompileTime, cljc_rest[i], mut cljc_clauses)?
+        }
+        let (rt_root, rt_forms, rt_name_span) = f.validate_ns_header_in(.Runtime)?
+        f.name_span = rt_name_span
+        let rt_clauses = f.header_clauses_in(.Runtime, rt_forms.view_of())?
+        let rt_rest: Vec<light_cljs.parser.NodeId> = []
+        for i in 1..f.syntax.roots.len() { rt_rest.push(f.syntax.roots[i]) }
+        for i in 0..rt_rest.len() {
+            f.top_level_clauses_in(.Runtime, rt_rest[i], mut rt_clauses)?
+        }
+        let origins: Option<HeaderOrigins> = .Some(HeaderOrigins.new())
+        f.read_clauses_in(.CompileTime, cljc_clauses.view_of(), mut origins)?
+        f.read_clauses_in(.Runtime, rt_clauses.view_of(), mut origins)?
+        f.check_alias_qualifier_conflicts(.Runtime, rt_root, origins)?
+        f.two_file_origins = move origins
+        return
+    }
+    let (root, forms, name_span) = f.validate_ns_header_in(.Runtime)?
+    f.name_span = name_span
+    let clauses = f.header_clauses_in(.Runtime, forms.view_of())?
+    let rest: Vec<light_cljs.parser.NodeId> = []
+    for i in 1..f.syntax.roots.len() { rest.push(f.syntax.roots[i]) }
+    for i in 0..rest.len() {
+        f.top_level_clauses_in(.Runtime, rest[i], mut clauses)?
+    }
+    let no_origins: Option<HeaderOrigins> = .None
+    f.read_clauses_in(.Runtime, clauses.view_of(), mut no_origins)?
+    f.check_alias_qualifier_conflicts(.Runtime, root, no_origins)?
+}
+
+priv fn NamespaceSource.bind_host_namespace(mut f: NamespaceSource, spec: RequireSpec) fails { NamespaceCompileError } {
+    let half = spec.half
+    let ns_n = spec.import.ns_name
+    let node = spec.alias_node ?? f.half_first_root(half)
+    let no_origins: Option<HeaderOrigins> = .None
+    f.add_js_refer_in(half, node, "goog", "goog", mut no_origins)?
+    f.add_js_refer_in(half, node, ns_n, ns_n, mut no_origins)?
+    if spec.import.alias is .Some(al) {
+        f.add_js_refer_in(half, node, al, ns_n, mut no_origins)?
+    }
+    for i in 0..spec.import.refers.len() {
+        let orig = spec.import.refers[i]
+        let local = find_rename(spec.renames.view_of(), orig)
+        f.add_js_refer_in(half, node, local, "$ns_n.$orig", mut no_origins)?
+    }
+}
+
+priv fn strs_contains(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn clone_require_spec(s: RequireSpec) -> RequireSpec {
+    let renames: Vec<(str, str)> = Vec.with_capacity(s.renames.len())
+    for i in 0..s.renames.len() {
+        renames.push((s.renames[i].0.clone(), s.renames[i].1.clone()))
+    }
+    RequireSpec {
+        import: MacroImport {
+            ns_name: s.import.ns_name.clone(),
+            alias: s.import.alias.clone(),
+            refers: clone_strs(s.import.refers.view_of())
+        },
+        renames,
+        alias_only: s.alias_only,
+        alias_node: s.alias_node,
+        span: s.span,
+        half: s.half,
+        package: s.package,
+        default_export: s.default_export.clone()
+    }
+}
+
+priv fn NamespaceSource.drop_host_namespaces(mut f: NamespaceSource, hosts: [str]) {
+    if hosts.is_empty() { return }
+    let unspanned = if f.reqs.len() > f.require_spans.len() { f.reqs.len() - f.require_spans.len() } else { 0 }
+    let old_reqs = std.mem.take(mut f.reqs)
+    let old_spans = std.mem.take(mut f.require_spans)
+    let sp_idx: u64 = 0
+    for i in 0..old_reqs.len() {
+        let name = old_reqs[i]
+        let has_sp = i >= unspanned && sp_idx < old_spans.len()
+        let sp_val: Option<(light_cljs.analyzer.SourceHalf, light_cljs.tokenizer.Span)> = if has_sp {
+            let v = old_spans[sp_idx]
+            sp_idx += 1
+            .Some(v)
+        } else {
+            .None
+        }
+        if !strs_contains(hosts, name) {
+            f.reqs.push(name.clone())
+            if sp_val is .Some(sv) {
+                f.require_spans.push(sv)
+            }
+        }
+    }
+    let old_aliases = std.mem.take(mut f.aliases)
+    for i in 0..old_aliases.len() {
+        if !strs_contains(hosts, old_aliases[i].target) {
+            f.aliases.push(old_aliases[i].clone())
+        }
+    }
+    let old_specs = std.mem.take(mut f.runtime_specs)
+    for i in 0..old_specs.len() {
+        if !strs_contains(hosts, old_specs[i].import.ns_name) {
+            f.runtime_specs.push(clone_require_spec(old_specs[i]))
+        }
+    }
+}
+
+priv fn NamespaceSource.rewrite_clojure_require(mut f: NamespaceSource, written: str, rewritten: str) {
+    for al in mut f.aliases {
+        if al.target == written {
+            al.target = rewritten.clone()
+        }
+    }
+    if !f.has_alias_target(written, rewritten) {
+        f.aliases.push(light_cljs.analyzer.AliasPair { alias: written.clone(), target: rewritten.clone() })
+    }
+    for sp in mut f.runtime_specs {
+        if sp.import.ns_name == written {
+            sp.import.ns_name = rewritten.clone()
+        }
+    }
+}
+
+priv fn bundled_rewrite(written: str, rewritten: str) -> bool {
+    light_cljs.compiler_libraries.source(written).is_none()
+        && light_cljs.compiler_libraries.source(rewritten).is_some()
+}
+
+priv struct SeenRefer {
+    half: light_cljs.analyzer.SourceHalf
+    span: light_cljs.tokenizer.Span
+    ns: str
+    orig: str
+}
+
+priv fn NamespaceSource.validate_two_file_refers(f: NamespaceSource) fails { NamespaceCompileError } {
+    let .Some(origins) = f.two_file_origins else { return }
+    let seen: Map<str, SeenRefer> = Map.new()
+    let ckeys = origins.core_refers.keys_view()
+    for i in 0..ckeys.len() {
+        let local = ckeys[i]
+        if origins.core_refers.get_view(local) is .Some(cr) {
+            seen.insert(local.clone(), SeenRefer { half: cr.half, span: cr.span, ns: "cljs.core", orig: cr.original.clone() })
+        }
+    }
+    for si in 0..f.runtime_specs.len() {
+        let spec = f.runtime_specs[si]
+        for ri in 0..spec.import.refers.len() {
+            let orig = spec.import.refers[ri]
+            let local = find_rename(spec.renames.view_of(), orig)
+            match seen.get_view(local) {
+                .Some(prev) => {
+                    if prev.ns == spec.import.ns_name && prev.orig == orig {
+                        continue
+                    }
+                    if prev.half != spec.half {
+                        let first = f.format_location(prev.half, prev.span)
+                        let second = f.format_location(spec.half, spec.span)
+                        fail f.error_at_half(spec.half, spec.span, "conflicting refer $local: refers to ${prev.ns}/${prev.orig} at $first and to ${spec.import.ns_name}/$orig at $second")
+                    }
+                }
+                .None => {
+                    seen.insert(local, SeenRefer {
+                        half: spec.half,
+                        span: spec.span,
+                        ns: spec.import.ns_name.clone(),
+                        orig: orig.clone()
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_file_syntax(
+    path: str,
+    source: str,
+    reader_conditionals: bool,
+    warning_mode: bool
+) -> (light_cljs.parser.SyntaxTree, Vec<light_cljs.compiler_reader.ReaderWarning>) fails { NamespaceCompileError } {
+    let bytes: [u8] = source
+    let parsed = light_cljs.compiler_reader.parse_retaining_discards(bytes) catch {
+        e => {
+            fail NamespaceCompileError.new(e.message()).at(path, source, e.span)
+        }
+    }
+    let tree = move parsed.tree
+    let discards = move parsed.discards
+    let warnings: Vec<light_cljs.compiler_reader.ReaderWarning> = []
+    if reader_conditionals {
+        if warning_mode {
+            light_cljs.compiler_reader.select_cljs_with_warnings(source, mut tree, mut discards, mut warnings) catch {
+                e => {
+                    fail NamespaceCompileError.new(e.message).at(path, source, e.span)
+                }
+            }
+        } else {
+            light_cljs.compiler_reader.select_cljs(source, mut tree, mut discards) catch {
+                e => {
+                    fail NamespaceCompileError.new(e.message).at(path, source, e.span)
+                }
+            }
+        }
+    }
+    (move tree, move warnings)
+}
+
+priv struct RawLoadedSource {
+    name: str
+    path: str
+    source: str
+    compile_half: Option<light_cljs.source_provider.CompileHalfText>
+    bundled: bool
+    warning_mode: bool
+}
+
+priv fn parse_loaded_source(item: RawLoadedSource) -> Result<NamespaceSource, NamespaceCompileError> {
+    try {
+        let compile_half: Option<CompileTimeHalf> = match item.compile_half {
+            .Some(ch) => {
+                let (cljc_syntax, cljc_warnings) = parse_file_syntax(ch.file, ch.source, true, item.warning_mode)?
+                .Some(CompileTimeHalf {
+                    path: ch.file.clone(),
+                    source: ch.source.clone(),
+                    syntax: move cljc_syntax,
+                    inert_packages: [],
+                    reader_warnings: move cljc_warnings
+                })
+            }
+            .None => .None
+        }
+        let rc = light_cljs.source_provider.allows_reader_conditionals(item.path)
+        let (syntax, reader_warnings) = parse_file_syntax(item.path, item.source, rc, item.warning_mode)?
+        let res = light_cljs.analyzer.NamespaceResolution.empty()
+        res.source_name = .Some(item.path.clone())
+        res.reader_conditionals = rc
+        res.bundled = item.bundled
+        let file = NamespaceSource {
+            name: item.name.clone(),
+            name_span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            path: item.path.clone(),
+            source: item.source.clone(),
+            syntax: move syntax,
+            compile_half: move compile_half,
+            aliases: [],
+            reqs: [],
+            require_spans: [],
+            runtime_specs: [],
+            resolution: move res,
+            warning_mode: item.warning_mode,
+            inert_packages: [],
+            reader_warnings: move reader_warnings,
+            two_file_origins: .None
+        }
+        file.read_header()?
+        move file
+    }
+}
+
+priv fn fetch_raw_source(
+    backend: light_cljs.source_provider.SourceBackend,
+    name: str,
+    warning_mode: bool,
+    mut raw_cache: Map<str, Option<light_cljs.source_provider.SourceInput>>,
+    mut raw_err_cache: Map<str, NamespaceCompileError>
+) -> Option<RawLoadedSource> needs { std.sys.Fs } fails { NamespaceCompileError } {
+    if raw_err_cache.get_view(name) is .Some(err) {
+        fail NamespaceCompileError {
+            message: err.message.clone(),
+            path: err.path.clone(),
+            has_span: err.has_span,
+            span: err.span,
+            has_line_col: err.has_line_col,
+            line: err.line,
+            col: err.col
+        }
+    }
+    let found: Option<light_cljs.source_provider.SourceInput> = match raw_cache.get_view(name) {
+        .Some(v) => match v {
+            .Some(si) => {
+                let ch: Option<light_cljs.source_provider.CompileHalfText> = match si.compile_half {
+                    .Some(c) => .Some(light_cljs.source_provider.CompileHalfText { file: c.file.clone(), source: c.source.clone() })
+                    .None => .None
+                }
+                .Some(light_cljs.source_provider.SourceInput { file: si.file.clone(), source: si.source.clone(), compile_half: ch })
+            }
+            .None => .None
+        }
+        .None => {
+            let loaded = try backend.load(name)
+            match loaded {
+                .Ok(opt) => {
+                    let copy_opt: Option<light_cljs.source_provider.SourceInput> = match opt {
+                        .Some(si) => {
+                            let ch: Option<light_cljs.source_provider.CompileHalfText> = match si.compile_half {
+                                .Some(c) => .Some(light_cljs.source_provider.CompileHalfText { file: c.file.clone(), source: c.source.clone() })
+                                .None => .None
+                            }
+                            .Some(light_cljs.source_provider.SourceInput { file: si.file.clone(), source: si.source.clone(), compile_half: ch })
+                        }
+                        .None => .None
+                    }
+                    raw_cache.insert(name.clone(), copy_opt)
+                    opt
+                }
+                .Err(le) => {
+                    let ce = NamespaceCompileError.new(le.message())
+                    raw_err_cache.insert(name.clone(), NamespaceCompileError {
+                        message: ce.message.clone(),
+                        path: .None,
+                        has_span: false,
+                        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+                        has_line_col: false,
+                        line: 0,
+                        col: 0
+                    })
+                    fail ce
+                }
+            }
+        }
+    }
+    match found {
+        .Some(si) => .Some(RawLoadedSource {
+            name: name.clone(),
+            path: move si.file,
+            source: move si.source,
+            compile_half: move si.compile_half,
+            bundled: false,
+            warning_mode
+        })
+        .None => match light_cljs.compiler_libraries.source(name) {
+            .Some(lib_src) => {
+                let rel = name.replace(".", "/")
+                .Some(RawLoadedSource {
+                    name: name.clone(),
+                    path: "<first-party>/$rel.cljs",
+                    source: move lib_src,
+                    compile_half: .None,
+                    bundled: true,
+                    warning_mode
+                })
+            }
+            .None => .None
+        }
+    }
+}
+
+priv fn provider_exists_cached(
+    backend: light_cljs.source_provider.SourceBackend,
+    name: str,
+    mut raw_cache: Map<str, Option<light_cljs.source_provider.SourceInput>>,
+    mut raw_err_cache: Map<str, NamespaceCompileError>
+) -> bool needs { std.sys.Fs } fails { NamespaceCompileError } {
+    if raw_err_cache.get_view(name) is .Some(err) {
+        fail NamespaceCompileError {
+            message: err.message.clone(),
+            path: err.path.clone(),
+            has_span: err.has_span,
+            span: err.span,
+            has_line_col: err.has_line_col,
+            line: err.line,
+            col: err.col
+        }
+    }
+    if raw_cache.get_view(name) is .Some(v) {
+        return v.is_some()
+    }
+    match try backend.load(name) {
+        .Ok(opt) => {
+            let exists = opt.is_some()
+            raw_cache.insert(name.clone(), move opt)
+            exists
+        }
+        .Err(le) => {
+            let ce = NamespaceCompileError.new(le.message())
+            raw_err_cache.insert(name.clone(), NamespaceCompileError {
+                message: ce.message.clone(),
+                path: .None,
+                has_span: false,
+                span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+                has_line_col: false,
+                line: 0,
+                col: 0
+            })
+            fail ce
+        }
+    }
+}
+
+priv fn finalize_parsed_source(
+    move file: NamespaceSource,
+    backend: light_cljs.source_provider.SourceBackend,
+    mut raw_cache: Map<str, Option<light_cljs.source_provider.SourceInput>>,
+    mut raw_err_cache: Map<str, NamespaceCompileError>
+) -> NamespaceSource needs { std.sys.Fs } fails { NamespaceCompileError } {
+    let host_namespaces: Vec<str> = []
+    let specs_len = file.runtime_specs.len()
+    for si in 0..specs_len {
+        let ns_n = file.runtime_specs[si].import.ns_name.clone()
+        if !ns_n.starts_with("goog.") { continue }
+        let exists = provider_exists_cached(backend, ns_n, mut raw_cache, mut raw_err_cache)?
+        if !exists {
+            let spec_copy = clone_require_spec(file.runtime_specs[si])
+            file.bind_host_namespace(spec_copy)?
+            host_namespaces.push(move ns_n)
+        }
+    }
+    file.drop_host_namespaces(host_namespaces.view_of())
+
+    let rewrites: Vec<(str, str)> = []
+    for dep in mut file.reqs {
+        if strip_leading_prefix(dep, "clojure.") is .Some(suffix) {
+            if dep != "clojure.core" {
+                let dep_exists = provider_exists_cached(backend, dep, mut raw_cache, mut raw_err_cache)?
+                if !dep_exists {
+                    let rewritten = "cljs.$suffix"
+                    let rw_exists = provider_exists_cached(backend, rewritten, mut raw_cache, mut raw_err_cache)?
+                    if rw_exists || bundled_rewrite(dep, rewritten) {
+                        rewrites.push((dep.clone(), rewritten.clone()))
+                        dep = move rewritten
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..rewrites.len() {
+        file.rewrite_clojure_require(rewrites[i].0, rewrites[i].1)
+    }
+    file.validate_two_file_refers()?
+    if file.name != "light.lazy" && !file.reqs.contains("light.lazy") {
+        if file.spells_loadable() is .Some((half, sp)) {
+            file.reqs.push("light.lazy")
+            file.require_spans.push((half, sp))
+        }
+    }
+    move file
+}
+
+priv fn missing_ns_error(name: str) -> NamespaceCompileError {
+    let rel = light_cljs.source_provider.namespace_to_relative(name)
+    NamespaceCompileError.new("namespace $name not found: expected $rel.lcljs, .cljs or .cljc in explicit source roots; if $name is a JavaScript package, require it as a string: [\"$name\" :as ...]")
+}
+
+priv struct Loader {
+    backend: light_cljs.source_provider.SourceBackend
+    states: Map<str, u8>
+    stack: Vec<str>
+    ordered: Vec<NamespaceSource>
+    warning_mode: bool
+    slots: light_cljs.scheduler.Slots
+    raw_cache: Map<str, Option<light_cljs.source_provider.SourceInput>>
+    raw_err_cache: Map<str, NamespaceCompileError>
+    parses: Map<str, Result<NamespaceSource, NamespaceCompileError>>
+}
+
+priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    if core_namespace(root) || ld.states.contains(root) {
+        return
+    }
+    let queued: Set<str> = Set.new()
+    let wave: Vec<str> = [root.clone()]
+    let _ = queued.insert(root.clone())
+    while !wave.is_empty() {
+        let cur_wave = std.mem.take(mut wave)
+        let raw_items: Vec<RawLoadedSource> = []
+        let raw_names: Vec<str> = []
+        for wi in 0..cur_wave.len() {
+            let name = cur_wave[wi]
+            let fetched = try fetch_raw_source(ld.backend, name, ld.warning_mode, mut ld.raw_cache, mut ld.raw_err_cache)
+            match fetched {
+                .Ok(.Some(raw)) => {
+                    raw_names.push(name.clone())
+                    raw_items.push(move raw)
+                }
+                .Ok(.None) => {
+                    ld.parses.insert(name.clone(), .Err(missing_ns_error(name)))
+                }
+                .Err(e) => {
+                    ld.parses.insert(name.clone(), .Err(move e))
+                }
+            }
+        }
+        let parsed_results = light_cljs.scheduler.map_indexed(raw_items.view_of(), ld.slots) { item =>
+            parse_loaded_source(item)
+        }
+        for pi in 0..parsed_results.len() {
+            let name = raw_names[pi]
+            let pr = std.mem.replace(mut parsed_results[pi], .Err(NamespaceCompileError.new("")))
+            match pr {
+                .Err(e) => {
+                    ld.parses.insert(name.clone(), .Err(move e))
+                }
+                .Ok(file) => {
+                    let fin = try finalize_parsed_source(move file, ld.backend, mut ld.raw_cache, mut ld.raw_err_cache)
+                    match fin {
+                        .Err(e) => {
+                            ld.parses.insert(name.clone(), .Err(move e))
+                        }
+                        .Ok(ready) => {
+                            for ri in 0..ready.reqs.len() {
+                                let dep = ready.reqs[ri]
+                                if !core_namespace(dep) && !ld.states.contains(dep) && !queued.contains(dep) {
+                                    let _ = queued.insert(dep.clone())
+                                    wave.push(dep.clone())
+                                }
+                            }
+                            ld.parses.insert(name.clone(), .Ok(move ready))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Loader.visit(mut ld: Loader, name: str) needs { std.sys.Fs } fails { NamespaceCompileError } {
+    if core_namespace(name) { return }
+    let st: u8 = ld.states.lookup(name) ?? 0u8
+    if st == 2u8 { return }
+    if st == 1u8 {
+        let start: u64 = for i in 0..ld.stack.len() {
+            if ld.stack[i] == name { break i }
+        } else { 0 }
+        let cycle: Vec<str> = []
+        for i in start..ld.stack.len() {
+            cycle.push(ld.stack[i].clone())
+        }
+        cycle.push(name.clone())
+        fail NamespaceCompileError.new("namespace dependency cycle: ${join_strs(cycle.view_of(), " -> ")}")
+    }
+    let parsed_opt = ld.parses.remove(name)
+    let file: NamespaceSource = match parsed_opt {
+        .Some(.Ok(f)) => move f
+        .Some(.Err(e)) => fail e
+        .None => {
+            let raw_opt = fetch_raw_source(ld.backend, name, ld.warning_mode, mut ld.raw_cache, mut ld.raw_err_cache)?
+            let .Some(raw) = raw_opt else {
+                fail missing_ns_error(name)
+            }
+            let parsed = match parse_loaded_source(raw) {
+                .Ok(f) => move f
+                .Err(e) => fail e
+            }
+            finalize_parsed_source(move parsed, ld.backend, mut ld.raw_cache, mut ld.raw_err_cache)?
+        }
+    }
+    ld.states.insert(name.clone(), 1u8)
+    ld.stack.push(name.clone())
+    let reqs_copy = clone_strs(file.reqs.view_of())
+    let spans_copy: Vec<(light_cljs.analyzer.SourceHalf, light_cljs.tokenizer.Span)> = Vec.with_capacity(file.require_spans.len())
+    for i in 0..file.require_spans.len() { spans_copy.push(file.require_spans[i]) }
+    for i in 0..reqs_copy.len() {
+        let dep = reqs_copy[i]
+        let vres = try ld.visit(dep)
+        if vres is .Err(e) {
+            let _ = ld.stack.pop() catch { std.NotFound { .. } => { assert false; "" } }
+            if e.path.is_none() && i < spans_copy.len() {
+                let (half, sp) = spans_copy[i]
+                fail e.at(file.half_path(half), file.half_source(half), sp)
+            }
+            fail e
+        }
+    }
+    let _ = ld.stack.pop() catch { std.NotFound { .. } => { assert false; "" } }
+    ld.states.insert(name.clone(), 2u8)
+    ld.ordered.push(move file)
+}
+
+priv fn Loader.load(mut ld: Loader, name: str) needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    if ld.slots.count > 1 {
+        ld.discover(name)
+    }
+    ld.visit(name)?
+    ld.parses = Map.new()
+}
+
+priv fn Loader.visit_lazy(mut ld: Loader, name: str, requester: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    if (ld.states.lookup(name) ?? 0u8) == 2u8 {
+        return
+    }
+    let req_ns = ld.ordered[requester].name.clone()
+    ld.stack.push(move req_ns)
+    let check = try fetch_raw_source(ld.backend, name, ld.warning_mode, mut ld.raw_cache, mut ld.raw_err_cache)
+    let load_res: Result<(), NamespaceCompileError> = match check {
+        .Ok(.None) => {
+            let rel = light_cljs.source_provider.namespace_to_relative(name)
+            .Err(NamespaceCompileError.new("lazy target namespace $name not found: expected $rel.lcljs, .cljs or .cljc in explicit source roots"))
+        }
+        .Ok(.Some(_)) => try ld.load(name)
+        .Err(e) => .Err(NamespaceCompileError {
+            message: e.message.clone(),
+            path: e.path.clone(),
+            has_span: e.has_span,
+            span: e.span,
+            has_line_col: e.has_line_col,
+            line: e.line,
+            col: e.col
+        })
+    }
+    let _ = ld.stack.pop() catch { std.NotFound { .. } => { assert false; "" } }
+    load_res?
+}
+
+priv fn source_warnings(
+    files: [NamespaceSource],
+    from: u64,
+    options: light_cljs.ir.AnalysisOptions,
+    mut warnings: Vec<light_cljs.ir.AnalysisWarning>
+) {
+    for si in from..files.len() {
+        let f = files[si]
+        if f.compile_half is .Some(ch) {
+            for i in 0..ch.inert_packages.len() {
+                let (pkg, sp) = ch.inert_packages[i]
+                warnings.push(light_cljs.ir.AnalysisWarning {
+                    kind: "package-require-no-effect",
+                    message: "requiring JavaScript package \"$pkg\" without :as, :refer or :default has no effect; the host loads packages",
+                    span: sp,
+                    source_index: si,
+                    file: .None,
+                    line: 0,
+                    col: 0,
+                    has_line_col: false,
+                    compile_half: true
+                })
+            }
+        }
+        for i in 0..f.inert_packages.len() {
+            let (pkg, sp) = f.inert_packages[i]
+            warnings.push(light_cljs.ir.AnalysisWarning {
+                kind: "package-require-no-effect",
+                message: "requiring JavaScript package \"$pkg\" without :as, :refer or :default has no effect; the host loads packages",
+                span: sp,
+                source_index: si,
+                file: .None,
+                line: 0,
+                col: 0,
+                has_line_col: false,
+                compile_half: false
+            })
+        }
+    }
+    if options.warning_mode {
+        for si in from..files.len() {
+            let f = files[si]
+            if f.compile_half is .Some(ch) {
+                for i in 0..ch.reader_warnings.len() {
+                    let w = ch.reader_warnings[i]
+                    warnings.push(light_cljs.ir.AnalysisWarning {
+                        kind: w.kind.clone(),
+                        message: w.message.clone(),
+                        span: w.span,
+                        source_index: si,
+                        file: .None,
+                        line: 0,
+                        col: 0,
+                        has_line_col: false,
+                        compile_half: true
+                    })
+                }
+            }
+            for i in 0..f.reader_warnings.len() {
+                let w = f.reader_warnings[i]
+                warnings.push(light_cljs.ir.AnalysisWarning {
+                    kind: w.kind.clone(),
+                    message: w.message.clone(),
+                    span: w.span,
+                    source_index: si,
+                    file: .None,
+                    line: 0,
+                    col: 0,
+                    has_line_col: false,
+                    compile_half: false
+                })
+            }
+            if !f.name.contains(".") {
+                warnings.push(light_cljs.ir.AnalysisWarning {
+                    kind: "single-segment-namespace",
+                    message: "${f.name} is a single segment namespace",
+                    span: f.name_span,
+                    source_index: si,
+                    file: .None,
+                    line: 0,
+                    col: 0,
+                    has_line_col: false,
+                    compile_half: false
+                })
+            }
+            for i in 0..f.runtime_specs.len() {
+                let spec = f.runtime_specs[i]
+                if spec.import.alias is .Some(al) {
+                    if al == "js" {
+                        let anode = spec.alias_node ?? f.half_first_root(spec.half)
+                        warnings.push(light_cljs.ir.AnalysisWarning {
+                            kind: "js-used-as-alias",
+                            message: "In [${spec.import.ns_name} :as js], the alias name js is reserved for JavaScript interop",
+                            span: f.half_node_span(spec.half, anode),
+                            source_index: si,
+                            file: .None,
+                            line: 0,
+                            col: 0,
+                            has_line_col: false,
+                            compile_half: spec.half == .CompileTime
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn locate_warnings(files: [NamespaceSource], mut warnings: Vec<light_cljs.ir.AnalysisWarning>) {
+    if warnings.is_empty() { return }
+    let cache: Map<(u64, bool), (str, light_cljs.parser.LineIndex)> = Map.new()
+    for w in mut warnings {
+        if w.source_index >= files.len() { continue }
+        let key = (w.source_index, w.compile_half)
+        if !cache.contains(key) {
+            let half: light_cljs.analyzer.SourceHalf = if w.compile_half { .CompileTime } else { .Runtime }
+            let f = files[w.source_index]
+            let p = f.half_path(half)
+            let s = f.half_source(half)
+            cache.insert(key, (p, light_cljs.parser.LineIndex.new(s)))
+        }
+        if cache.get_view(key) is .Some(entry) {
+            w.file = .Some(entry.0.clone())
+            if entry.1.line_column(w.span.start) is .Some((ln, col)) {
+                w.line = ln
+                w.col = col
+                w.has_line_col = true
+            }
+        }
+    }
+}
+
+priv fn prepare_source(file: NamespaceSource) -> light_cljs.analyzer.NamespaceResolution fails { NamespaceCompileError } {
+    let two_file = file.compile_half.is_some()
+    let resolution = file.resolution.duplicate()
+    for si in 0..file.runtime_specs.len() {
+        let spec = file.runtime_specs[si]
+        for ri in 0..spec.import.refers.len() {
+            let orig = spec.import.refers[ri]
+            let local = find_rename(spec.renames.view_of(), orig)
+            let exact = for ei in 0..resolution.refers.len() {
+                let er = resolution.refers[ei]
+                if er.local == local && er.ns == spec.import.ns_name && er.original == orig {
+                    break true
+                }
+            } else { false }
+            if exact { continue }
+            let conflict = for ei in 0..resolution.refers.len() {
+                if resolution.refers[ei].local == local { break true }
+            } else { false }
+            if conflict {
+                fail file.error_at_half(spec.half, spec.span, "duplicate or conflicting refer: $local")
+            }
+            if two_file {
+                resolution.refer_origins.push(light_cljs.analyzer.ReferOrigin { half: spec.half, span: spec.span })
+            }
+            resolution.refers.push(light_cljs.analyzer.ReferEntry {
+                local: move local,
+                ns: spec.import.ns_name.clone(),
+                original: orig.clone()
+            })
+        }
+    }
+    move resolution
+}
+
+priv fn format_located_err(files: [NamespaceSource], le: light_cljs.analyzer.LocatedAnalysisError) -> NamespaceCompileError {
+    if le.source_index < files.len() {
+        let f = files[le.source_index]
+        NamespaceCompileError.new(le.error.message()).at(f.half_path(le.half), f.half_source(le.half), le.error.span)
+    } else {
+        NamespaceCompileError.new(le.error.message())
+    }
+}
+
+priv fn visit_lazy_batch(
+    mut ld: Loader,
+    lazy_refs: [light_cljs.analyzer.LazySiteRef],
+    requester: u64,
+    options: light_cljs.ir.AnalysisOptions,
+    mut na: light_cljs.analyzer.NamespaceAnalysis
+) needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    if lazy_refs.is_empty() { return }
+    let loaded = ld.ordered.len()
+    for i in 0..lazy_refs.len() {
+        let lr = lazy_refs[i]
+        let vres = try ld.visit_lazy(lr.ns_name, requester)
+        if vres is .Err(e) {
+            if e.path.is_none() && requester < ld.ordered.len() {
+                let f = ld.ordered[requester]
+                fail e.at(f.half_path(lr.half), f.half_source(lr.half), lr.span)
+            }
+            fail e
+        }
+    }
+    let new_sw: Vec<light_cljs.ir.AnalysisWarning> = []
+    source_warnings(ld.ordered.view_of(), loaded, options, mut new_sw)
+    na.add_warnings(new_sw.view_of())
+}
+
+@derive(Copy)
+pub struct CompileConfig {
+    pub options: light_cljs.ir.AnalysisOptions
+    pub slots: light_cljs.scheduler.Slots
+    pub assertions_enabled: bool
+    pub scope_override: Option<u64>
+}
+
+pub fn CompileConfig.default_cfg() -> CompileConfig {
+    CompileConfig {
+        options: light_cljs.analyzer.default_options(),
+        slots: light_cljs.scheduler.SLOTS_ONE,
+        assertions_enabled: true,
+        scope_override: .None
+    }
+}
+
+pub fn analyze_entry_with_backend(
+    entry: str,
+    module_opt: Option<light_cljs.module.Module>,
+    move backend: light_cljs.source_provider.SourceBackend,
+    cfg: CompileConfig
+) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    if !light_cljs.source_provider.valid_namespace(entry) {
+        fail NamespaceCompileError.new("invalid entry namespace: use dot-separated ASCII names; js is reserved")
+    }
+    let ld = Loader {
+        backend: move backend,
+        states: Map.new(),
+        stack: [],
+        ordered: [],
+        warning_mode: cfg.options.warning_mode,
+        slots: cfg.slots,
+        raw_cache: Map.new(),
+        raw_err_cache: Map.new(),
+        parses: Map.new()
+    }
+    if module_opt is .Some(m) {
+        let m_entry = m.entry() catch {
+            light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+        }
+        if m_entry != entry {
+            fail NamespaceCompileError.new("module entry mismatch")
+        }
+        let roots = m.roots()
+        for ri in 0..roots.len() {
+            ld.load(roots[ri])?
+        }
+    } else {
+        ld.load(entry)?
+    }
+    if ld.ordered.is_empty() {
+        fail NamespaceCompileError.new("no source for namespace $entry")
+    }
+    let eager_end = ld.ordered.len() - 1
+    let is_single_eval = module_opt.is_none()
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
+    let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
+    source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
+    na.add_warnings(init_sw.view_of())
+
+    let drain_indices: Vec<u64> = []
+    let drain_head: u64 = 0
+    let index: u64 = 0
+    let loop_err: Option<NamespaceCompileError> = .None
+    let drain_failed = false
+
+    while true {
+        if index >= ld.ordered.len() {
+            if drain_head >= drain_indices.len() { break }
+            let src_idx = drain_indices[drain_head]
+            drain_head += 1
+            let dres = try na.drain_front()
+            match dres {
+                .Err(le) => {
+                    drain_failed = true
+                    loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                    break
+                }
+                .Ok(.Some(lrefs)) => {
+                    let vres = try visit_lazy_batch(mut ld, lrefs.view_of(), src_idx, cfg.options, mut na)
+                    if vres is .Err(e) {
+                        loop_err = .Some(move e)
+                        break
+                    }
+                }
+                .Ok(.None) => break
+            }
+            continue
+        }
+        let res_res = try prepare_source(ld.ordered[index])
+        let resolution = match res_res {
+            .Ok(r) => move r
+            .Err(e) => {
+                loop_err = .Some(move e)
+                break
+            }
+        }
+        let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match ld.ordered[index].compile_half {
+            .Some(ch) => .Some(light_cljs.analyzer.CompileHalfInput {
+                path: ch.path.clone(),
+                source: ch.source.clone(),
+                syntax: light_cljs.parser.SyntaxTree {
+                    nodes: clone_parser_nodes(ch.syntax.nodes.view_of()),
+                    roots: clone_node_ids(ch.syntax.roots.view_of())
+                }
+            })
+            .None => .None
+        }
+        let aliases_c: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(ld.ordered[index].aliases.len())
+        for ai in 0..ld.ordered[index].aliases.len() {
+            aliases_c.push(light_cljs.analyzer.AliasPair {
+                alias: ld.ordered[index].aliases[ai].alias.clone(),
+                target: ld.ordered[index].aliases[ai].target.clone()
+            })
+        }
+        let inp = light_cljs.analyzer.NamespaceInput {
+            name: ld.ordered[index].name.clone(),
+            source: ld.ordered[index].source.clone(),
+            syntax: light_cljs.parser.SyntaxTree {
+                nodes: clone_parser_nodes(ld.ordered[index].syntax.nodes.view_of()),
+                roots: clone_node_ids(ld.ordered[index].syntax.roots.view_of())
+            },
+            compile_half: move ch_in,
+            aliases: move aliases_c,
+            r#requires: clone_strs(ld.ordered[index].reqs.view_of()),
+            resolution: move resolution,
+            source_index: index,
+            drain_before: false
+        }
+        let is_entry = is_single_eval && index == eager_end
+        let ares = try na.analyze_one(inp, is_entry)
+        match ares {
+            .Err(le) => {
+                loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                break
+            }
+            .Ok(lrefs) => {
+                drain_indices.push(index)
+                let vres = try visit_lazy_batch(mut ld, lrefs.view_of(), index, cfg.options, mut na)
+                if vres is .Err(e) {
+                    loop_err = .Some(move e)
+                    break
+                }
+                index += 1
+                while na.pending_merges() > 6 && drain_head < drain_indices.len() {
+                    let src_idx = drain_indices[drain_head]
+                    drain_head += 1
+                    let dres = try na.drain_front()
+                    match dres {
+                        .Err(le) => {
+                            drain_failed = true
+                            loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                            break
+                        }
+                        .Ok(.Some(dlrefs)) => {
+                            let vres2 = try visit_lazy_batch(mut ld, dlrefs.view_of(), src_idx, cfg.options, mut na)
+                            if vres2 is .Err(e) {
+                                loop_err = .Some(move e)
+                                break
+                            }
+                        }
+                        .Ok(.None) => break
+                    }
+                }
+                if loop_err.is_some() { break }
+            }
+        }
+    }
+
+    if loop_err is .Some(err) {
+        if !drain_failed {
+            while na.pending_merges() > 0 {
+                let dres = try na.drain_front()
+                match dres {
+                    .Ok(.Some(_)) => ()
+                    .Ok(.None) => break
+                    .Err(le) => {
+                        err = format_located_err(ld.ordered.view_of(), le)
+                        break
+                    }
+                }
+            }
+        }
+        fail err
+    }
+
+    let finished = na.finish(eager_end, is_single_eval) catch {
+        le => fail format_located_err(ld.ordered.view_of(), le)
+    }
+    let prog = move finished.program
+    let warnings = move finished.warnings
+    locate_warnings(ld.ordered.view_of(), mut warnings)
+
+    if module_opt is .Some(m) {
+        m.link(mut prog) catch {
+            light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+        }
+    }
+
+    let pkgs: Vec<light_cljs.ir.ProgramPackage> = []
+    let files: Vec<SourceFileEntry> = Vec.with_capacity(ld.ordered.len())
+    let ch_entries: Vec<(u64, str, str)> = []
+    for i in 0..ld.ordered.len() {
+        let f = ld.ordered[i]
+        for pi in 0..f.resolution.packages.len() {
+            let p = f.resolution.packages[pi]
+            pkgs.push(light_cljs.ir.ProgramPackage { source_index: i, name: p.name.clone(), side_effect: p.side_effect })
+        }
+        files.push(SourceFileEntry { path: f.path.clone(), source: f.source.clone() })
+        if f.compile_half is .Some(ch) {
+            ch_entries.push((i, ch.path.clone(), ch.source.clone()))
+        }
+    }
+    prog.packages = move pkgs
+    if !ch_entries.is_empty() {
+        let ch_idxs: Vec<Option<u64>> = Vec.with_capacity(files.len())
+        for _ in 0..files.len() { ch_idxs.push(.None) }
+        for ci in 0..ch_entries.len() {
+            let (si, cp, cs) = ch_entries[ci]
+            let extra = files.len()
+            files.push(SourceFileEntry { path: move cp, source: move cs })
+            ch_idxs[si] = .Some(extra)
+        }
+        prog.compile_half_sources = move ch_idxs
+    }
+    CompiledProgram { program: move prog, files: move files, warnings: move warnings }
+}
+
+priv fn clone_parser_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
+    let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+pub fn analyze_namespace_entry_from_roots(
+    entry: str,
+    roots: [str],
+    cfg: CompileConfig
+) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let prov = light_cljs.source_provider.FileSourceProvider.from_roots(roots) catch {
+        le => fail NamespaceCompileError.new(le.message())
+    }
+    analyze_entry_with_backend(entry, .None, .Files(move prov), cfg)?
+}
+
+pub fn analyze_module_from_roots(
+    module: light_cljs.module.Module,
+    roots: [str],
+    cfg: CompileConfig
+) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let entry = module.entry() catch {
+        light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+    }
+    let prov = light_cljs.source_provider.FileSourceProvider.from_roots(roots) catch {
+        le => fail NamespaceCompileError.new(le.message())
+    }
+    let m_copy = light_cljs.module.Module {
+        entries: clone_strs(module.entries.view_of()),
+        has_init_fn: module.has_init_fn,
+        init_fn: module.init_fn.clone(),
+        exports: []
+    }
+    for i in 0..module.exports.len() {
+        m_copy.exports.push((module.exports[i].0.clone(), module.exports[i].1.clone()))
+    }
+    analyze_entry_with_backend(entry, .Some(move m_copy), .Files(move prov), cfg)?
+}
+
+pub fn compile_namespace(entry: str, roots: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let compiled = analyze_namespace_entry_from_roots(entry, roots, CompileConfig.default_cfg())?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(move compiled.program, light_cljs.application.ApplicationOptions.new(.None), ctx)
+    prep.emit_js_ctx(ctx)
+}
+
+pub fn compile_namespace_esm(entry: str, roots: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let m = light_cljs.module.Module { entries: [entry.clone()], has_init_fn: false, init_fn: "", exports: [] }
+    let compiled = analyze_module_from_roots(m, roots, CompileConfig.default_cfg())?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(move compiled.program, light_cljs.application.ApplicationOptions.new(.None), ctx)
+    prep.emit_esm_ctx(ctx)
+}
+
+test "clojure fallback and spells_loadable skip quoted forms" {
+    assert bundled_rewrite("clojure.string", "cljs.string") == false
+    assert bundled_rewrite("clojure.math", "cljs.math") == true
+    let t1 = light_cljs.parser.parse("(ns a) '(light.lazy/loadable b/x)")?
+    assert spells_loadable_tree(t1, "(ns a) '(light.lazy/loadable b/x)").is_none()
+    let t2 = light_cljs.parser.parse("(ns a) (light.lazy/loadable b/x)")?
+    assert spells_loadable_tree(t2, "(ns a) (light.lazy/loadable b/x)").is_some()
+}

@@ -787,8 +787,11 @@ priv fn an_type_form(
         }
     }
     let name = a.program.globals[global.index].name.clone()
+    an_record_or_check_two_file_binding(mut a, args[0], name, 0u8)?
     let constructor = an_bind_declared_global(mut a, "->$name", args[0], false)?
+    an_record_or_check_two_file_binding(mut a, args[0], "->$name", 0u8)?
     let map_constructor: Option<light_cljs.ir.GlobalId> = if record {
+        an_record_or_check_two_file_binding(mut a, args[0], "map->$name", 0u8)?
         .Some(an_bind_declared_global(mut a, "map->$name", args[0], false)?)
     } else { .None }
     let factories: Vec<light_cljs.ir.GlobalId> = [constructor]

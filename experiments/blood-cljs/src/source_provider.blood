@@ -1,0 +1,555 @@
+namespace light_cljs.source_provider
+
+// Port of `src/source_provider.rs`: namespace-to-path resolution with
+// `.lcljs` > `.cljs` > `.cljc` precedence, duplicate ambiguity detection,
+// and two-file `.cljc` compile-time half pairing.
+
+@derive(Copy, Eq, Show)
+pub enum Reload {
+    None
+    Namespace
+    All
+}
+
+@derive(Eq, Show)
+pub enum LoadError {
+    InvalidLibspec(str)
+    MissingNamespace(str)
+    MissingVar(str)
+    Cycle(Vec<str>)
+    AmbiguousSources(Vec<str>)
+    Provider(str)
+}
+
+pub fn LoadError.message(err: LoadError) -> str {
+    match err {
+        .InvalidLibspec(s) => "InvalidLibspec(\"$s\")"
+        .MissingNamespace(s) => "MissingNamespace(\"$s\")"
+        .MissingVar(s) => "MissingVar(\"$s\")"
+        .Cycle(xs) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("Cycle([")
+            for i in 0..xs.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_str("\"${xs[i]}\"")
+            }
+            b.push_str("])")
+            b.to_str() ?? "Cycle"
+        }
+        .AmbiguousSources(xs) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("AmbiguousSources([")
+            for i in 0..xs.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_str("\"${xs[i]}\"")
+            }
+            b.push_str("])")
+            b.to_str() ?? "AmbiguousSources"
+        }
+        .Provider(s) => s.clone()
+    }
+}
+
+pub struct LoadRequest {
+    pub ns_name: str
+    pub requesting_ns: str
+    pub requesting_file: Option<str>
+    pub reload: Reload
+}
+
+pub struct CompileHalfText {
+    pub file: str
+    pub source: str
+}
+
+pub struct SourceInput {
+    pub file: str
+    pub source: str
+    pub compile_half: Option<CompileHalfText>
+}
+
+pub fn SourceInput.new(move file: str, move source: str) -> SourceInput {
+    SourceInput { file, source, compile_half: .None }
+}
+
+pub struct Candidate {
+    pub path: str
+    pub present: bool
+}
+
+pub struct LocatedHalves {
+    pub primary: str
+    pub compile_half: Option<str>
+}
+
+pub const SOURCE_EXT_LCLJS: str = "lcljs"
+pub const SOURCE_EXT_CLJS: str = "cljs"
+pub const SOURCE_EXT_CLJC: str = "cljc"
+
+pub fn valid_namespace(name: str) -> bool {
+    if name == "js" || name.is_empty() {
+        return false
+    }
+    let bs: [u8] = name
+    let start: u64 = 0
+    while true {
+        if start >= bs.len() {
+            return false
+        }
+        let first = bs[start]
+        let head_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+        if !head_ok {
+            return false
+        }
+        let i = start + 1
+        while i < bs.len() && bs[i] != '.' {
+            let b = bs[i]
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+            if !ok {
+                return false
+            }
+            i += 1
+        }
+        if i == bs.len() {
+            return true
+        }
+        start = i + 1
+    }
+    false
+}
+
+pub fn allows_reader_conditionals(name: str) -> bool {
+    name.ends_with(".lcljs") || name.ends_with(".cljc")
+}
+
+pub fn is_cljc_path(path: str) -> bool {
+    path.ends_with(".cljc")
+}
+
+pub fn namespace_to_relative(name: str) -> str {
+    let bs: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '.' {
+            out.push_byte('/')
+        } else if b == '-' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn join_strings(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(items[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn io_err_msg(err: std.sys.IoError) -> str {
+    err.kind.message()
+}
+
+pub struct FileSourceProvider {
+    pub roots: Vec<str>
+}
+
+pub fn FileSourceProvider.new(move roots: Vec<str>) -> FileSourceProvider {
+    FileSourceProvider { roots }
+}
+
+pub fn FileSourceProvider.from_roots(roots: [str]) -> FileSourceProvider needs { std.sys.Fs } fails { LoadError } {
+    if roots.is_empty() {
+        fail .Provider("namespace compilation requires at least one explicit source root")
+    }
+    let out: Vec<str> = []
+    for i in 0..roots.len() {
+        let root = roots[i]
+        let canonical = std.sys.Fs.resolve(root) catch {
+            err => fail .Provider("cannot open source root $root: ${io_err_msg(err)}")
+        }
+        let st = std.sys.Fs.stat(canonical) catch {
+            err => fail .Provider("cannot open source root $root: ${io_err_msg(err)}")
+        }
+        if st.kind != .Dir {
+            fail .Provider("source root is not a directory: $root")
+        }
+        if !out.contains(canonical) {
+            out.push(move canonical)
+        }
+    }
+    FileSourceProvider { roots: out }
+}
+
+priv fn stat_follow_symlink(path: str) -> Option<(std.sys.FileKind, str)> needs { std.sys.Fs } fails { LoadError } {
+    let st = try std.sys.Fs.stat(path)
+    match st {
+        .Err(err) => {
+            if err.kind == .NotFound || err.kind == .NotDir {
+                return .None
+            }
+            fail .Provider("cannot inspect $path: ${io_err_msg(err)}")
+        }
+        .Ok(info) => {
+            if info.kind == .Symlink {
+                let resolved = std.sys.Fs.resolve(path) catch {
+                    err => {
+                        if err.kind == .NotFound || err.kind == .NotDir {
+                            return .None
+                        }
+                        fail .Provider("cannot resolve $path: ${io_err_msg(err)}")
+                    }
+                }
+                let target_st = try std.sys.Fs.stat(resolved)
+                match target_st {
+                    .Err(err) => {
+                        if err.kind == .NotFound || err.kind == .NotDir {
+                            return .None
+                        }
+                        fail .Provider("cannot inspect $resolved: ${io_err_msg(err)}")
+                    }
+                    .Ok(tinfo) => .Some((tinfo.kind, move resolved))
+                }
+            } else {
+                .Some((info.kind, ""))
+            }
+        }
+    }
+}
+
+priv fn locate_fs_extension(
+    p: FileSourceProvider
+    relative: str
+    ext: str
+    mut tried: Vec<Candidate>
+    trace: bool
+) -> Vec<str> needs { std.sys.Fs } fails { LoadError } {
+    let candidates: Vec<str> = []
+    let flavor = std.path.host_flavor()
+    for i in 0..p.roots.len() {
+        let path = std.path.join_in(flavor, p.roots[i], "$relative.$ext")
+        let inspected = stat_follow_symlink(path)?
+        match inspected {
+            .None => {
+                if trace {
+                    tried.push(Candidate { path: move path, present: false })
+                }
+            }
+            .Some((kind, resolved_sym)) => {
+                if kind == .File {
+                    if trace {
+                        tried.push(Candidate { path: path.clone(), present: true })
+                    }
+                    let canonical = if !resolved_sym.is_empty() {
+                        move resolved_sym
+                    } else {
+                        std.sys.Fs.resolve(path) catch {
+                            err => fail .Provider("cannot resolve $path: ${io_err_msg(err)}")
+                        }
+                    }
+                    if !candidates.contains(canonical) {
+                        candidates.push(move canonical)
+                    }
+                } else {
+                    if trace {
+                        tried.push(Candidate { path: path.clone(), present: false })
+                    }
+                    fail .Provider("namespace source is not a file: $path")
+                }
+            }
+        }
+    }
+    candidates
+}
+
+priv fn FileSourceProvider.locate_halves_inner(
+    p: FileSourceProvider
+    ns_name: str
+    mut tried: Vec<Candidate>
+    trace: bool
+) -> Option<LocatedHalves> needs { std.sys.Fs } fails { LoadError } {
+    if !valid_namespace(ns_name) {
+        fail .Provider("invalid namespace $ns_name")
+    }
+    let relative = namespace_to_relative(ns_name)
+    let exts: [str; 3] = [SOURCE_EXT_LCLJS, SOURCE_EXT_CLJS, SOURCE_EXT_CLJC]
+    let primary_opt: Option<str> = .None
+    for ei in 0..3 {
+        let cands = locate_fs_extension(p, relative, exts[ei], mut tried, trace)?
+        if cands.len() > 1 {
+            let joined = join_strings(cands.view_of(), ", ")
+            fail .Provider("ambiguous namespace $ns_name: $joined")
+        }
+        if cands.len() == 1 {
+            primary_opt = .Some(cands[0].clone())
+            break
+        }
+    }
+    let .Some(primary) = primary_opt else {
+        return .None
+    }
+    let compile_half: Option<str> = if is_cljc_path(primary) {
+        .None
+    } else {
+        let cands = locate_fs_extension(p, relative, SOURCE_EXT_CLJC, mut tried, trace)?
+        if cands.len() > 1 {
+            let joined = join_strings(cands.view_of(), ", ")
+            fail .Provider("ambiguous namespace $ns_name: $joined")
+        }
+        if cands.len() == 1 {
+            .Some(cands[0].clone())
+        } else {
+            .None
+        }
+    }
+    .Some(LocatedHalves { primary, compile_half })
+}
+
+pub fn FileSourceProvider.locate_halves(
+    p: FileSourceProvider
+    ns_name: str
+) -> Option<LocatedHalves> needs { std.sys.Fs } fails { LoadError } {
+    let tried: Vec<Candidate> = []
+    p.locate_halves_inner(ns_name, mut tried, false)?
+}
+
+pub fn FileSourceProvider.locate_halves_traced(
+    p: FileSourceProvider
+    ns_name: str
+    mut tried: Vec<Candidate>
+) -> Option<LocatedHalves> needs { std.sys.Fs } fails { LoadError } {
+    p.locate_halves_inner(ns_name, mut tried, true)?
+}
+
+priv fn read_utf8_file(path: str) -> str needs { std.sys.Fs } fails { LoadError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail .Provider("$path: ${kind.message()}")
+        std.Malformed { .. } => fail .Provider("$path: invalid UTF-8")
+    }
+}
+
+pub fn FileSourceProvider.load(
+    p: FileSourceProvider
+    ns_name: str
+) -> Option<SourceInput> needs { std.sys.Fs } fails { LoadError } {
+    let .Some(halves) = p.locate_halves(ns_name)? else {
+        return .None
+    }
+    let source = read_utf8_file(halves.primary)?
+    let compile_half: Option<CompileHalfText> = match halves.compile_half {
+        .Some(cljc_path) => {
+            let cljc_source = read_utf8_file(cljc_path)?
+            .Some(CompileHalfText { file: move cljc_path, source: move cljc_source })
+        }
+        .None => .None
+    }
+    .Some(SourceInput { file: move halves.primary, source, compile_half })
+}
+
+pub struct MemorySourceProvider {
+    pub files: Vec<(str, str)>
+    pub index: Map<str, Vec<u64>>
+}
+
+pub fn MemorySourceProvider.new(files: [(str, str)]) -> MemorySourceProvider {
+    let entries: Vec<(str, str)> = Vec.with_capacity(files.len())
+    let index: Map<str, Vec<u64>> = Map.new()
+    for i in 0..files.len() {
+        let (path, src) = files[i]
+        let idx = entries.len()
+        entries.push((path.clone(), src.clone()))
+        match index.get_view(path) {
+            .Some(existing) => {
+                let updated: Vec<u64> = Vec.with_capacity(existing.len() + 1)
+                for j in 0..existing.len() { updated.push(existing[j]) }
+                updated.push(idx)
+                index.insert(path.clone(), move updated)
+            }
+            .None => {
+                index.insert(path.clone(), [idx])
+            }
+        }
+    }
+    MemorySourceProvider { files: entries, index }
+}
+
+priv fn locate_mem_extension(
+    p: MemorySourceProvider
+    relative: str
+    ext: str
+) -> Vec<u64> {
+    let path = "$relative.$ext"
+    match p.index.get_view(path) {
+        .Some(idxs) => {
+            let out: Vec<u64> = Vec.with_capacity(idxs.len())
+            for i in 0..idxs.len() { out.push(idxs[i]) }
+            out
+        }
+        .None => []
+    }
+}
+
+priv fn ambiguous_mem_msg(p: MemorySourceProvider, ns_name: str, idxs: [u64]) -> str {
+    let names: Vec<str> = Vec.with_capacity(idxs.len())
+    for i in 0..idxs.len() {
+        names.push(p.files[idxs[i]].0.clone())
+    }
+    let joined = join_strings(names.view_of(), ", ")
+    "ambiguous namespace $ns_name: $joined"
+}
+
+pub fn MemorySourceProvider.load(
+    p: MemorySourceProvider
+    ns_name: str
+) -> Option<SourceInput> fails { LoadError } {
+    if !valid_namespace(ns_name) {
+        fail .Provider("invalid namespace $ns_name")
+    }
+    let relative = namespace_to_relative(ns_name)
+    let exts: [str; 3] = [SOURCE_EXT_LCLJS, SOURCE_EXT_CLJS, SOURCE_EXT_CLJC]
+    let primary_opt: Option<u64> = .None
+    for ei in 0..3 {
+        let cands = locate_mem_extension(p, relative, exts[ei])
+        if cands.len() > 1 {
+            fail .Provider(ambiguous_mem_msg(p, ns_name, cands.view_of()))
+        }
+        if cands.len() == 1 {
+            primary_opt = .Some(cands[0])
+            break
+        }
+    }
+    let .Some(primary_idx) = primary_opt else {
+        return .None
+    }
+    let p_file = p.files[primary_idx].0.clone()
+    let p_src = p.files[primary_idx].1.clone()
+    let compile_half: Option<CompileHalfText> = if is_cljc_path(p_file) {
+        .None
+    } else {
+        let cands = locate_mem_extension(p, relative, SOURCE_EXT_CLJC)
+        if cands.len() > 1 {
+            fail .Provider(ambiguous_mem_msg(p, ns_name, cands.view_of()))
+        }
+        if cands.len() == 1 {
+            let cidx = cands[0]
+            .Some(CompileHalfText { file: p.files[cidx].0.clone(), source: p.files[cidx].1.clone() })
+        } else {
+            .None
+        }
+    }
+    .Some(SourceInput { file: move p_file, source: move p_src, compile_half })
+}
+
+pub enum SourceBackend {
+    Files(FileSourceProvider)
+    Memory(MemorySourceProvider)
+}
+
+pub fn SourceBackend.load(
+    b: SourceBackend
+    ns_name: str
+) -> Option<SourceInput> needs { std.sys.Fs } fails { LoadError } {
+    match b {
+        .Files(p) => p.load(ns_name)?
+        .Memory(p) => p.load(ns_name)?
+    }
+}
+
+test "memory source provider matches file source provider precedence and ambiguity" {
+    let files: [(str, str); 18] = [
+        ("app/only_lcljs.lcljs", "(ns app.only-lcljs)"),
+        ("app/only_cljs.cljs", "(ns app.only-cljs)"),
+        ("app/only_cljc.cljc", "(ns app.only-cljc)"),
+        ("app/only_clj.clj", "(ns app.only-clj)"),
+        ("app/shadow.cljs", "(((broken"),
+        ("app/shadow.lcljs", "(ns app.shadow)"),
+        ("app/two_cljs.cljs", "(ns app.two-cljs)"),
+        ("app/two_cljs.cljc", "(ns app.two-cljs) ; cljc"),
+        ("app/two_lcljs.cljs", "(((broken"),
+        ("app/two_lcljs.lcljs", "(ns app.two-lcljs)"),
+        ("app/two_lcljs.cljc", "(ns app.two-lcljs) ; cljc"),
+        ("app/with_clj.cljs", "(ns app.with-clj)"),
+        ("app/with_clj.clj", "(((broken"),
+        ("app/dup.lcljs", "(ns app.dup) ; first"),
+        ("app/dup.lcljs", "(ns app.dup) ; second"),
+        ("app/dup_cljc.cljs", "(ns app.dup-cljc)"),
+        ("app/dup_cljc.cljc", "(ns app.dup-cljc) ; a"),
+        ("app/dup_cljc.cljc", "(ns app.dup-cljc) ; b")
+    ]
+    let p = MemorySourceProvider.new(files)
+    let only_lcljs = p.load("app.only-lcljs")? ?? SourceInput.new("", "")
+    assert only_lcljs.file == "app/only_lcljs.lcljs"
+    assert only_lcljs.compile_half.is_none()
+
+    let only_cljs = p.load("app.only-cljs")? ?? SourceInput.new("", "")
+    assert only_cljs.file == "app/only_cljs.cljs"
+    assert only_cljs.compile_half.is_none()
+
+    let only_cljc = p.load("app.only-cljc")? ?? SourceInput.new("", "")
+    assert only_cljc.file == "app/only_cljc.cljc"
+    assert only_cljc.compile_half.is_none()
+
+    assert p.load("app.only-clj")?.is_none()
+    assert p.load("app.missing")?.is_none()
+
+    let shadow = p.load("app.shadow")? ?? SourceInput.new("", "")
+    assert shadow.file == "app/shadow.lcljs"
+    assert shadow.source == "(ns app.shadow)"
+
+    let two_cljs = p.load("app.two-cljs")? ?? SourceInput.new("", "")
+    assert two_cljs.file == "app/two_cljs.cljs"
+    let .Some(ch1) = two_cljs.compile_half else { assert false; return }
+    assert ch1.file == "app/two_cljs.cljc"
+    assert ch1.source == "(ns app.two-cljs) ; cljc"
+
+    let two_lcljs = p.load("app.two-lcljs")? ?? SourceInput.new("", "")
+    assert two_lcljs.file == "app/two_lcljs.lcljs"
+    let .Some(ch2) = two_lcljs.compile_half else { assert false; return }
+    assert ch2.file == "app/two_lcljs.cljc"
+
+    let dup_err = try p.load("app.dup")
+    assert dup_err is .Err(.Provider("ambiguous namespace app.dup: app/dup.lcljs, app/dup.lcljs"))
+
+    let inv_err = try p.load("invalid..ns")
+    assert inv_err is .Err(.Provider("invalid namespace invalid..ns"))
+}
+
+pub fn exercise_file_source_provider() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    let dir = std.r#test.TempDir.with_prefix("blood-cljs-sp")?
+    let flavor = std.path.host_flavor()
+    let dir_path = dir.path()
+    let root_a = std.path.join_in(flavor, dir_path, "root-a")
+    let root_b = std.path.join_in(flavor, dir_path, "root-b")
+    let setup_res = try {
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root_a, "app"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root_b, "app"))?
+        std.sys.write_text(std.path.join_in(flavor, root_a, "app/shadow.cljs"), "(ns app.shadow)")?
+        std.sys.write_text(std.path.join_in(flavor, root_b, "app/shadow.lcljs"), "(ns app.shadow)")?
+        std.sys.write_text(std.path.join_in(flavor, root_a, "app/pair.cljc"), "(ns app.pair)")?
+        std.sys.write_text(std.path.join_in(flavor, root_b, "app/pair.cljs"), "(ns app.pair)")?
+    }
+    let check_res: Result<(), LoadError> = if setup_res.is_ok() {
+        try {
+            let p = FileSourceProvider.from_roots([root_a, root_b])?
+            let sh = p.load("app.shadow")? ?? SourceInput.new("", "")
+            assert sh.file.ends_with("app/shadow.lcljs")
+            assert sh.compile_half.is_none()
+            let pr = p.load("app.pair")? ?? SourceInput.new("", "")
+            assert pr.file.ends_with("app/pair.cljs")
+            match pr.compile_half {
+                .Some(ch) => assert ch.file.ends_with("app/pair.cljc")
+                .None => assert false
+            }
+        }
+    } else {
+        .Ok(())
+    }
+    dir.close()?
+    setup_res?
+    check_res?
+}

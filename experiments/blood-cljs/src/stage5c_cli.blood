@@ -309,6 +309,7 @@ priv fn analyze_case(c: CaseSpec) -> light_cljs.ir.Program fails { light_cljs.ir
             name: ns.name.clone()
             source: ns.source.clone()
             syntax: move tree
+            compile_half: .None
             aliases: move aliases
             r#requires: move reqs
             resolution: move res

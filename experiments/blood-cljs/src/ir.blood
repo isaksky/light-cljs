@@ -425,6 +425,13 @@ pub struct FieldBindingInfo {
 }
 
 @derive(Eq, Show)
+pub struct ProgramPackage {
+    pub source_index: u64
+    pub name: str
+    pub side_effect: bool
+}
+
+@derive(Eq, Show)
 pub struct RuntimeReaderNamespace {
     pub aliases: Vec<(str, str)>
     pub refers: Vec<(str, str, str)>
@@ -435,6 +442,7 @@ pub struct RuntimeReaderNamespace {
 pub struct Program {
     pub namespaces: Vec<str>
     pub reader_contexts: Map<str, RuntimeReaderNamespace>
+    pub namespace_imports: Map<str, Vec<(str, str)>>
     pub namespace_entries: Map<ExprId, str>
     pub compilation_uses: Vec<CompilationUse>
     pub exprs: Vec<Expr>
@@ -454,6 +462,7 @@ pub struct Program {
     pub namespace_requires: Vec<Vec<u64>>
     pub namespace_lazy_only: Vec<bool>
     pub compile_half_sources: Vec<Option<u64>>
+    pub packages: Vec<ProgramPackage>
     pub has_module: bool
     pub module_entries: Vec<str>
     pub has_module_init_fn: bool
@@ -468,6 +477,7 @@ pub fn Program.new() -> Program {
     Program {
         namespaces: [],
         reader_contexts: Map.new(),
+        namespace_imports: Map.new(),
         namespace_entries: Map.new(),
         compilation_uses: [],
         exprs: [],
@@ -487,6 +497,7 @@ pub fn Program.new() -> Program {
         namespace_requires: [],
         namespace_lazy_only: [],
         compile_half_sources: [],
+        packages: [],
         has_module: false,
         module_entries: [],
         has_module_init_fn: false,

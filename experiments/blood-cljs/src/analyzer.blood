@@ -67,15 +67,23 @@ priv fn register_namespace_context(mut a: Analyzer) {
     if replace_ctx {
         a.program.reader_contexts.insert(a.ns.clone(), move ctx)
     }
+    if !a.resolution.namespace_imports.is_empty() {
+        let imps: Vec<(str, str)> = Vec.with_capacity(a.resolution.namespace_imports.len())
+        for i in 0..a.resolution.namespace_imports.len() {
+            imps.push((a.resolution.namespace_imports[i].0.clone(), a.resolution.namespace_imports[i].1.clone()))
+        }
+        a.program.namespace_imports.insert(a.ns.clone(), move imps)
+    }
 }
 
-priv fn an_drain_deferred(mut a: Analyzer) fails { light_cljs.ir.AnalysisError } {
+priv fn an_drain_deferred(mut a: Analyzer) fails { LocatedAnalysisError } {
     if a.deferred.len() == 0 {
         return
     }
     let units = std.mem.take(mut a.deferred)
     let prev_du = a.deferred_unit
     let prev_top = a.top_level
+    let prev_ch = a.compile_half
     let prev_def = std.mem.replace(mut a.definition_name, .None)
     let prev_recur = a.recur_target
     let prev_rg = a.reader_gen
@@ -83,10 +91,11 @@ priv fn an_drain_deferred(mut a: Analyzer) fails { light_cljs.ir.AnalysisError }
     a.deferred_unit = true
     a.top_level = false
     a.recur_target = .None
-    let drain_err: Option<light_cljs.ir.AnalysisError> = .None
+    let drain_err: Option<LocatedAnalysisError> = .None
     for ui in 0..units.len() {
         let u = units[ui]
         a.definition_name = u.def_name
+        a.compile_half = u.compile_half
         if a.reader_gen.scope is .Some(d) {
             a.reader_gen = light_cljs.compiler_reader.NameGen.scoped_child(d, u.sub)
             a.native_gs = light_cljs.native_core_macros.MacroGensym.new_child(d, u.sub, 1)
@@ -147,19 +156,21 @@ priv fn an_drain_deferred(mut a: Analyzer) fails { light_cljs.ir.AnalysisError }
         match res {
             .Ok(_) => ()
             .Err(e) => {
-                drain_err = .Some(e)
+                let err_half: SourceHalf = if u.compile_half { .CompileTime } else { .Runtime }
+                drain_err = .Some(LocatedAnalysisError { source_index: a.source_index, half: err_half, error: e })
                 break
             }
         }
     }
     a.deferred_unit = prev_du
     a.top_level = prev_top
+    a.compile_half = prev_ch
     a.definition_name = move prev_def
     a.recur_target = prev_recur
     a.reader_gen = prev_rg
     a.native_gs = prev_gs
-    if drain_err is .Some(e) {
-        fail e
+    if drain_err is .Some(le) {
+        fail le
     }
 }
 
@@ -206,10 +217,13 @@ priv fn run_single_analysis_core(
     )
     a.assertions_enabled = assertions_enabled
     register_namespace_context(mut a)
-    let root_res = try {
+    let root_res: Result<light_cljs.ir.ExprId, light_cljs.ir.AnalysisError> = try {
         let root = an_body(mut a, prepared.roots, light_cljs.tokenizer.Span { start: 0, end: source.len() }, .Return)?
         an_read_discards_before(mut a, source.len())?
-        an_drain_deferred(mut a)?
+        match try an_drain_deferred(mut a) {
+            .Ok(_) => ()
+            .Err(le) => fail le.error
+        }
         root
     }
     core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
@@ -301,7 +315,7 @@ priv struct PendingNs {
     source: str
 }
 
-priv fn drain_one_pending(
+priv fn drain_one_pending_located(
     move p: PendingNs
     move program: light_cljs.ir.Program
     move store: light_cljs.name_index.NameIndexStore
@@ -309,7 +323,8 @@ priv fn drain_one_pending(
     move core_bindings: light_cljs.compiler_reader.CoreBindings
     mut arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
     mut all_warnings: Vec<light_cljs.ir.AnalysisWarning>
-) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings) fails { light_cljs.ir.AnalysisError } {
+    locate_warnings: bool
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings) fails { LocatedAnalysisError } {
     p.analyzer.program = move program
     p.analyzer.globals_store = move store
     p.analyzer.globals = globals
@@ -330,8 +345,640 @@ priv fn drain_one_pending(
         prior_w,
         w_start
     )
-    locate_single_source_warnings(.Some(p.fname), p.source, mut all_warnings, w_start)
+    if locate_warnings {
+        locate_single_source_warnings(.Some(p.fname), p.source, mut all_warnings, w_start)
+    }
     (move p.analyzer.program, move p.analyzer.globals_store, p.analyzer.globals, move p.analyzer.core_bindings)
+}
+
+priv fn drain_one_pending(
+    move p: PendingNs
+    move program: light_cljs.ir.Program
+    move store: light_cljs.name_index.NameIndexStore
+    globals: light_cljs.name_index.NameIndex
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    mut arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
+    mut all_warnings: Vec<light_cljs.ir.AnalysisWarning>
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings) fails { light_cljs.ir.AnalysisError } {
+    match try drain_one_pending_located(move p, move program, move store, globals, move core_bindings, mut arities, mut all_warnings, true) {
+        .Ok(res) => res
+        .Err(le) => fail le.error
+    }
+}
+
+priv fn lazy_refs_since(prog: light_cljs.ir.Program, first_lazy: u64) -> Vec<LazySiteRef> {
+    let out: Vec<LazySiteRef> = []
+    for i in first_lazy..prog.lazy_targets.len() {
+        let tgt = prog.lazy_targets[i]
+        let site = prog.exprs[tgt.site.index]
+        let ns_name = prog.lazy_namespaces[tgt.ns_index].clone()
+        let half: SourceHalf = if site.compile_half { .CompileTime } else { .Runtime }
+        out.push(LazySiteRef { ns_name, span: site.span, half })
+    }
+    out
+}
+
+priv fn lazy_target_error(
+    prog: light_cljs.ir.Program
+    index: Map<str, u64>
+    target: light_cljs.ir.LazyTarget
+) -> Option<str> {
+    let ns_name = prog.lazy_namespaces[target.ns_index]
+    if !index.contains(ns_name) {
+        return .Some("lazy target namespace $ns_name not found")
+    }
+    if target.global is .Some(g) {
+        if !prog.globals[g.index].declared {
+            return .Some("lazy target $ns_name/${prog.globals[g.index].name} is not defined")
+        }
+    }
+    .None
+}
+
+priv fn loadable_type_error(
+    prog: light_cljs.ir.Program
+    index: Map<str, u64>
+    target: light_cljs.ir.LazyTarget
+) -> Option<str> {
+    let site = prog.exprs[target.site.index]
+    let .Loadable { class, .. } = site.kind else {
+        return .None
+    }
+    let .Global(loadable_type) = prog.exprs[class.index].kind else {
+        return .None
+    }
+    let lazy_ok = match index.get_view("light.lazy") {
+        .Some(li) => li < site.source_index
+        .None => false
+    }
+    if !lazy_ok {
+        let ns_name = if site.source_index < prog.namespaces.len() {
+            prog.namespaces[site.source_index].clone()
+        } else {
+            "its namespace"
+        }
+        return .Some("light.lazy/loadable needs light.lazy loaded before $ns_name: require it there")
+    }
+    if !prog.globals[loadable_type.index].declared {
+        return .Some("light.lazy/Loadable is not defined")
+    }
+    .None
+}
+
+priv fn apply_entry_value_at(mut prog: light_cljs.ir.Program, entry: u64, entry_root: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    let body_id = entry_root
+    while prog.exprs[body_id.index].kind is .Do(items) {
+        if items.is_empty() { break }
+        let last = items[items.len() - 1]
+        if prog.exprs[last.index].kind is .Do(inner) {
+            if !inner.is_empty() {
+                body_id = last
+                continue
+            }
+        }
+        break
+    }
+    let .Do(body_items) = prog.exprs[body_id.index].kind else {
+        return light_cljs.ir.ExprId { index: prog.exprs.len() }
+    }
+    if body_items.is_empty() {
+        let nil_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
+        prog.exprs.push(light_cljs.ir.Expr {
+            kind: .Nil,
+            span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            context: .Return,
+            source_index: entry,
+            compile_half: false
+        })
+        return nil_id
+    }
+    let last_id = body_items[body_items.len() - 1]
+    let sp = prog.exprs[last_id.index].span
+    let gid = light_cljs.ir.GlobalId { index: prog.globals.len() }
+    prog.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false,
+        declared: false,
+        unbound: false,
+        constant: false,
+        boolean_tag: false,
+        define: false,
+        metadata: .None,
+        ns: prog.namespaces[entry].clone(),
+        name: "<entry value>",
+        span: sp,
+        source_index: entry
+    })
+    let target = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(gid),
+        span: sp,
+        context: .Value,
+        source_index: entry,
+        compile_half: false
+    })
+    let store = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .SetGlobal { target, value: last_id },
+        span: sp,
+        context: .Discard,
+        source_index: entry,
+        compile_half: false
+    })
+    prog.exprs[last_id.index].context = .Value
+    let b_old = std.mem.replace(mut prog.exprs[body_id.index].kind, .Nil)
+    if b_old is .Do(bs) {
+        let last_pos = bs.len() - 1
+        bs[last_pos] = store
+        prog.exprs[body_id.index].kind = .Do(bs)
+    }
+    let ret = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(gid),
+        span: sp,
+        context: .Return,
+        source_index: entry,
+        compile_half: false
+    })
+    ret
+}
+
+priv fn skip_ns_header_roots(nodes: [light_cljs.parser.Node], source: str, roots: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
+    let start_idx: u64 = if roots.len() > 0 {
+        match nodes[roots[0].index].kind {
+            .Collection { kind: .List, children } => {
+                if children.len() > 0 {
+                    let sp = nodes[children[0].index].span
+                    let head: view str = source[sp.start..sp.end]
+                    if head == "ns" { 1 } else { 0 }
+                } else { 0 }
+            }
+            _ => 0
+        }
+    } else { 0 }
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(roots.len() - start_idx)
+    for k in start_idx..roots.len() { out.push(roots[k]) }
+    out
+}
+
+pub struct NamespaceAnalysis {
+    pub program: light_cljs.ir.Program
+    pub warnings: Vec<light_cljs.ir.AnalysisWarning>
+    store: light_cljs.name_index.NameIndexStore
+    globals: light_cljs.name_index.NameIndex
+    core_bindings: light_cljs.compiler_reader.CoreBindings
+    arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
+    pending: Vec<Option<PendingNs>>
+    pending_head: u64
+    roots: Vec<light_cljs.ir.ExprId>
+    ns_requires: Vec<Vec<str>>
+    options: light_cljs.ir.AnalysisOptions
+    scope_override: Option<u64>
+    assertions_enabled: bool
+}
+
+pub fn NamespaceAnalysis.new(
+    options: light_cljs.ir.AnalysisOptions,
+    scope_override: Option<u64>,
+    assertions_enabled: bool
+) -> NamespaceAnalysis {
+    NamespaceAnalysis {
+        program: light_cljs.ir.Program.new(),
+        warnings: [],
+        store: light_cljs.name_index.NameIndexStore.new(),
+        globals: light_cljs.name_index.NameIndex.new(),
+        core_bindings: light_cljs.compiler_reader.CoreBindings.new(),
+        arities: Map.new(),
+        pending: [],
+        pending_head: 0,
+        roots: [],
+        ns_requires: [],
+        options,
+        scope_override,
+        assertions_enabled
+    }
+}
+
+pub fn NamespaceAnalysis.pending_merges(na: NamespaceAnalysis) -> u64 {
+    na.pending.len() - na.pending_head
+}
+
+pub fn NamespaceAnalysis.add_warnings(mut na: NamespaceAnalysis, items: [light_cljs.ir.AnalysisWarning]) {
+    for i in 0..items.len() {
+        na.warnings.push(items[i].clone())
+    }
+}
+
+pub fn NamespaceAnalysis.analyze_one(
+    mut na: NamespaceAnalysis,
+    inp: NamespaceInput,
+    is_entry_result: bool
+) -> Vec<LazySiteRef> fails { LocatedAnalysisError } {
+    let first_lazy = na.program.lazy_targets.len()
+    let combined_disc = match inp.compile_half {
+        .Some(cljc) => {
+            let b = std.bytes.Bytes.with_capacity(cljc.source.len() + 1 + inp.source.len())
+            b.push_str(cljc.source)
+            b.push_byte(0)
+            b.push_str(inp.source)
+            namespace_discriminator(inp.name, b.to_str() ?? inp.source)
+        }
+        .None => namespace_discriminator(inp.name, inp.source)
+    }
+    let ns_scope: Option<u64> = match na.scope_override {
+        .Some(s) => .Some(s)
+        .None => .Some(combined_disc)
+    }
+
+    let listed = for ni in 0..na.program.namespaces.len() {
+        if na.program.namespaces[ni] == inp.name { break true }
+    } else { false }
+    if !listed {
+        na.program.namespaces.push(inp.name.clone())
+    }
+
+    let default_err_sp = if inp.syntax.roots.len() > 0 {
+        inp.syntax.nodes[inp.syntax.roots[0].index].span
+    } else {
+        light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }
+    }
+
+    for ri in 0..inp.resolution.refers.len() {
+        let r = inp.resolution.refers[ri]
+        let is_core = r.ns == "cljs.core" || r.ns == "clojure.core"
+        let ok = if is_core {
+            light_cljs.core_fn_id.CoreFnId.resolve(r.original).is_some()
+                || light_cljs.compiler_names.core_macro(r.original)
+                || light_cljs.compiler_names.is_definition_macro(r.ns, r.original)
+        } else {
+            match na.store.get_str(na.globals, r.ns, r.original) {
+                .Some(g) => na.program.globals[g.index].declared
+                .None => false
+            }
+        }
+        if !ok {
+            let (err_half, err_sp): (SourceHalf, light_cljs.tokenizer.Span) = if ri < inp.resolution.refer_origins.len() {
+                (inp.resolution.refer_origins[ri].half, inp.resolution.refer_origins[ri].span)
+            } else {
+                (.Runtime, default_err_sp)
+            }
+            fail LocatedAnalysisError {
+                source_index: inp.source_index,
+                half: err_half,
+                error: light_cljs.ir.AnalysisError {
+                    kind: .UnresolvedSymbol("${r.ns}/${r.original} (:refer does not name a public Var or macro)"),
+                    span: err_sp
+                }
+            }
+        }
+    }
+
+    let aliases_c: Vec<AliasPair> = Vec.with_capacity(inp.aliases.len())
+    for ai in 0..inp.aliases.len() {
+        aliases_c.push(AliasPair { alias: inp.aliases[ai].alias.clone(), target: inp.aliases[ai].target.clone() })
+    }
+    let reqs_c: Vec<str> = Vec.with_capacity(inp.r#requires.len())
+    for ri in 0..inp.r#requires.len() { reqs_c.push(inp.r#requires[ri].clone()) }
+    let reqs_save: Vec<str> = Vec.with_capacity(inp.r#requires.len())
+    for ri in 0..inp.r#requires.len() { reqs_save.push(inp.r#requires[ri].clone()) }
+
+    let r_aliases: Vec<(str, str)> = Vec.with_capacity(aliases_c.len())
+    for ai in 0..aliases_c.len() { r_aliases.push((aliases_c[ai].alias.clone(), aliases_c[ai].target.clone())) }
+    let r_refers: Vec<(str, str, str)> = Vec.with_capacity(inp.resolution.refers.len())
+    for ri in 0..inp.resolution.refers.len() {
+        r_refers.push((inp.resolution.refers[ri].local.clone(), inp.resolution.refers[ri].ns.clone(), inp.resolution.refers[ri].original.clone()))
+    }
+    let r_excl: Vec<str> = Vec.with_capacity(inp.resolution.excludes.len())
+    for ei in 0..inp.resolution.excludes.len() { r_excl.push(inp.resolution.excludes[ei].clone()) }
+    na.program.reader_contexts.insert(inp.name.clone(), light_cljs.ir.RuntimeReaderNamespace {
+        aliases: move r_aliases,
+        refers: move r_refers,
+        excludes: move r_excl,
+        macros: []
+    })
+
+    let rt_prepared = compiler_syntax(inp.source, inp.syntax)
+    if inp.resolution.reader_conditionals {
+        let sel_tree = light_cljs.parser.SyntaxTree {
+            nodes: move rt_prepared.nodes,
+            roots: move rt_prepared.roots
+        }
+        let sel_discards = move rt_prepared.discards
+        match try light_cljs.compiler_reader.select_cljs(inp.source, mut sel_tree, mut sel_discards) {
+            .Ok(_) => ()
+            .Err(e) => fail LocatedAnalysisError {
+                source_index: inp.source_index,
+                half: .Runtime,
+                error: light_cljs.ir.AnalysisError {
+                    kind: .MacroExpansion(e.message),
+                    span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end }
+                }
+            }
+        }
+        rt_prepared = CompilerSyntaxOut {
+            nodes: move sel_tree.nodes,
+            roots: move sel_tree.roots,
+            discards: move sel_discards
+        }
+    }
+
+    let ctx: light_cljs.ir.ExprContext = if is_entry_result { .Return } else { .Discard }
+    let res_c = inp.resolution.duplicate()
+    let program = std.mem.replace(mut na.program, light_cljs.ir.Program.new())
+    let store = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
+    let globals = na.globals
+    let core_bindings = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+
+    let ns_root: light_cljs.ir.ExprId = light_cljs.ir.ExprId { index: 0 }
+    let fname = inp.resolution.source_name.clone() ?? inp.name.clone()
+    let err_out: Option<LocatedAnalysisError> = .None
+
+    let a_opt: Option<Analyzer> = match inp.compile_half {
+        .Some(cljc) => {
+            let cljc_prep = compiler_syntax(cljc.source, cljc.syntax)
+            let cljc_sel = light_cljs.parser.SyntaxTree {
+                nodes: move cljc_prep.nodes,
+                roots: move cljc_prep.roots
+            }
+            let cljc_sel_discards = move cljc_prep.discards
+            match try light_cljs.compiler_reader.select_cljs(cljc.source, mut cljc_sel, mut cljc_sel_discards) {
+                .Ok(_) => ()
+                .Err(e) => {
+                    na.program = move program
+                    na.store = move store
+                    na.globals = globals
+                    na.core_bindings = move core_bindings
+                    fail LocatedAnalysisError {
+                        source_index: inp.source_index,
+                        half: .CompileTime,
+                        error: light_cljs.ir.AnalysisError {
+                            kind: .MacroExpansion(e.message),
+                            span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end }
+                        }
+                    }
+                }
+            }
+            cljc_prep = CompilerSyntaxOut {
+                nodes: move cljc_sel.nodes,
+                roots: move cljc_sel.roots,
+                discards: move cljc_sel_discards
+            }
+            let rt_source_name = res_c.source_name.clone()
+            let rt_rc = res_c.reader_conditionals
+            let rt_path = rt_source_name.clone() ?? inp.name.clone()
+            res_c.source_name = .Some(cljc.path.clone())
+            res_c.reader_conditionals = true
+            let a = new_analyzer(
+                cljc.source,
+                move cljc_prep.nodes,
+                move cljc_prep.discards,
+                inp.name,
+                move aliases_c,
+                move reqs_c,
+                move res_c,
+                inp.source_index,
+                na.options,
+                move program,
+                move store,
+                globals,
+                move core_bindings,
+                ns_scope
+            )
+            a.assertions_enabled = na.assertions_enabled
+            a.in_namespace_analysis = true
+            a.compile_half = true
+            a.two_file_active = true
+            a.two_file_in_runtime = false
+            a.two_file_compile_path = cljc.path.clone()
+            a.two_file_compile_source = cljc.source.clone()
+            a.two_file_runtime_path = move rt_path
+            register_namespace_context(mut a)
+            let cljc_body_roots = skip_ns_header_roots(a.nodes.view_of(), cljc.source, cljc_prep.roots.view_of())
+            let rt_body_roots = skip_ns_header_roots(rt_prepared.nodes.view_of(), inp.source, rt_prepared.roots.view_of())
+            let cljc_ctx: light_cljs.ir.ExprContext = if rt_body_roots.len() > 0 { .Discard } else { ctx }
+            let cljc_res = try {
+                let cr = an_body(mut a, cljc_body_roots, light_cljs.tokenizer.Span { start: 0, end: cljc.source.len() }, cljc_ctx)?
+                an_read_discards_before(mut a, cljc.source.len())?
+                cr
+            }
+            match cljc_res {
+                .Err(e) => {
+                    err_out = .Some(LocatedAnalysisError { source_index: inp.source_index, half: .CompileTime, error: e })
+                }
+                .Ok(cljc_root) => {
+                    let has_cljc_forms = cljc_prep.roots.len() > 1
+                    a.two_file_in_runtime = true
+                    a.compile_half = false
+                    a.source = inp.source.clone()
+                    a.nodes = move rt_prepared.nodes
+                    a.discards = move rt_prepared.discards
+                    a.next_discard = 0
+                    a.generated = []
+                    a.spellings = []
+                    a.numbers = []
+                    a.reader_view = .None
+                    a.source_lines = .None
+                    a.source_obj = .None
+                    a.resolution.source_name = rt_source_name
+                    a.resolution.reader_conditionals = rt_rc
+                    if rt_body_roots.len() > 0 {
+                        let rt_res = try {
+                            let rr = an_body(mut a, rt_body_roots, light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)?
+                            an_read_discards_before(mut a, inp.source.len())?
+                            rr
+                        }
+                        match rt_res {
+                            .Err(e) => {
+                                err_out = .Some(LocatedAnalysisError { source_index: inp.source_index, half: .Runtime, error: e })
+                            }
+                            .Ok(rt_root) => {
+                                ns_root = if has_cljc_forms {
+                                    an_push(mut a, .Do([cljc_root, rt_root]), light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)
+                                } else {
+                                    rt_root
+                                }
+                            }
+                        }
+                    } else {
+                        let d_res = try an_read_discards_before(mut a, inp.source.len())
+                        match d_res {
+                            .Err(e) => {
+                                err_out = .Some(LocatedAnalysisError { source_index: inp.source_index, half: .Runtime, error: e })
+                            }
+                            .Ok(_) => {
+                                ns_root = cljc_root
+                            }
+                        }
+                    }
+                }
+            }
+            .Some(move a)
+        }
+        .None => {
+            let a = new_analyzer(
+                inp.source,
+                move rt_prepared.nodes,
+                move rt_prepared.discards,
+                inp.name,
+                move aliases_c,
+                move reqs_c,
+                move res_c,
+                inp.source_index,
+                na.options,
+                move program,
+                move store,
+                globals,
+                move core_bindings,
+                ns_scope
+            )
+            a.assertions_enabled = na.assertions_enabled
+            a.in_namespace_analysis = true
+            register_namespace_context(mut a)
+            let body_roots = skip_ns_header_roots(a.nodes.view_of(), inp.source, rt_prepared.roots.view_of())
+            let body_res = try {
+                let r = an_body(mut a, body_roots, light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)?
+                an_read_discards_before(mut a, inp.source.len())?
+                r
+            }
+            match body_res {
+                .Err(e) => {
+                    err_out = .Some(LocatedAnalysisError { source_index: inp.source_index, half: .Runtime, error: e })
+                }
+                .Ok(r) => {
+                    ns_root = r
+                }
+            }
+            .Some(move a)
+        }
+    }
+
+    let .Some(a) = a_opt else {
+        assert false
+        return []
+    }
+    if err_out is .Some(le) {
+        na.program = std.mem.replace(mut a.program, light_cljs.ir.Program.new())
+        na.store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
+        na.globals = a.globals
+        na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+        fail le
+    }
+    a.program.namespace_entries.insert(ns_root, inp.name.clone())
+    let range = ExprRange { start: a.first_expr, end: a.program.exprs.len() }
+    na.roots.push(ns_root)
+    na.ns_requires.push(move reqs_save)
+    na.program = std.mem.replace(mut a.program, light_cljs.ir.Program.new())
+    na.store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
+    na.globals = a.globals
+    na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    na.pending.push(.Some(PendingNs {
+        analyzer: move a,
+        range,
+        fname: move fname,
+        source: inp.source.clone()
+    }))
+    lazy_refs_since(na.program, first_lazy)
+}
+
+pub fn NamespaceAnalysis.drain_front(
+    mut na: NamespaceAnalysis
+) -> Option<Vec<LazySiteRef>> fails { LocatedAnalysisError } {
+    if na.pending_head >= na.pending.len() {
+        return .None
+    }
+    let first_lazy = na.program.lazy_targets.len()
+    let slot = std.mem.replace(mut na.pending[na.pending_head], .None)
+    na.pending_head += 1
+    let .Some(pn) = slot else {
+        return .None
+    }
+    let prog_in = std.mem.replace(mut na.program, light_cljs.ir.Program.new())
+    let store_in = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
+    let cb_in = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    let (p2, s2, g2, c2) = drain_one_pending_located(
+        move pn,
+        move prog_in,
+        move store_in,
+        na.globals,
+        move cb_in,
+        mut na.arities,
+        mut na.warnings,
+        false
+    )?
+    na.program = move p2
+    na.store = move s2
+    na.globals = g2
+    na.core_bindings = move c2
+    .Some(lazy_refs_since(na.program, first_lazy))
+}
+
+pub fn NamespaceAnalysis.finish(
+    move na: NamespaceAnalysis,
+    eager_end: u64,
+    evaluate: bool
+) -> AnalyzeResult fails { LocatedAnalysisError } {
+    let ns_index: Map<str, u64> = Map.new()
+    for i in 0..na.program.namespaces.len() {
+        ns_index.insert(na.program.namespaces[i].clone(), i)
+    }
+    for ti in 0..na.program.lazy_targets.len() {
+        let target = na.program.lazy_targets[ti]
+        if lazy_target_error(na.program, ns_index, target) is .Some(msg) {
+            let site = na.program.exprs[target.site.index]
+            let half: SourceHalf = if site.compile_half { .CompileTime } else { .Runtime }
+            fail LocatedAnalysisError {
+                source_index: site.source_index,
+                half,
+                error: light_cljs.ir.AnalysisError { kind: .LazyTarget(msg), span: site.span }
+            }
+        }
+    }
+    for ti in 0..na.program.lazy_targets.len() {
+        let target = na.program.lazy_targets[ti]
+        if loadable_type_error(na.program, ns_index, target) is .Some(msg) {
+            let site = na.program.exprs[target.site.index]
+            let half: SourceHalf = if site.compile_half { .CompileTime } else { .Runtime }
+            fail LocatedAnalysisError {
+                source_index: site.source_index,
+                half,
+                error: light_cljs.ir.AnalysisError { kind: .LazyTarget(msg), span: site.span }
+            }
+        }
+    }
+    let ns_reqs_idx: Vec<Vec<u64>> = Vec.with_capacity(na.ns_requires.len())
+    for i in 0..na.ns_requires.len() {
+        let names = na.ns_requires[i]
+        let out: Vec<u64> = []
+        for j in 0..names.len() {
+            if ns_index.lookup(names[j]) is .Some(idx) {
+                out.push(idx)
+            }
+        }
+        ns_reqs_idx.push(move out)
+    }
+    na.program.namespace_requires = move ns_reqs_idx
+    let lazy_only: Vec<bool> = Vec.with_capacity(na.roots.len())
+    for i in 0..na.roots.len() {
+        lazy_only.push(i > eager_end)
+    }
+    na.program.namespace_lazy_only = move lazy_only
+    if evaluate && eager_end + 1 < na.roots.len() {
+        let ev = apply_entry_value_at(mut na.program, eager_end, na.roots[eager_end])
+        na.roots.push(ev)
+    }
+    sort_warnings(mut na.warnings)
+    let total_root = {
+        let id = light_cljs.ir.ExprId { index: na.program.exprs.len() }
+        na.program.exprs.push(light_cljs.ir.Expr {
+            kind: .Do(move na.roots),
+            span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            context: .Return,
+            source_index: 0,
+            compile_half: false
+        })
+        id
+    }
+    na.program.root = total_root
+    AnalyzeResult { program: move na.program, warnings: move na.warnings }
 }
 
 pub fn analyze_namespaces(
@@ -393,7 +1040,7 @@ pub fn analyze_namespaces(
         }
         let reqs_c: Vec<str> = Vec.with_capacity(inp.r#requires.len())
         for ri in 0..inp.r#requires.len() { reqs_c.push(inp.r#requires[ri].clone()) }
-        let res_c = inp.resolution.clone()
+        let res_c = inp.resolution.duplicate()
         let err_sp = if prepared.roots.len() > 0 {
             prepared.nodes[prepared.roots[0].index].span
         } else {

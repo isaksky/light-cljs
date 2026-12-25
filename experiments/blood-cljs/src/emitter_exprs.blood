@@ -2494,10 +2494,44 @@ priv fn Emitter.collection_value(
     e.construct_exprs(prog, manifest, app, shared, fns, ctor, items.view_of(), .None)
 }
 
+priv fn Emitter.package_reference(mut e: Emitter, pkg: str, path: [str]) {
+    if !e.has_imports {
+        e.needs_package = true
+        e.output.push_str("pkg(")
+        let u16s = light_cljs.compiler_data.utf8_to_utf16(pkg)
+        e.string_units(u16s.view_of())
+        e.output.push_byte(')')
+        for i in 2..path.len() { e.member(path[i]) }
+        return
+    }
+    let idx: u64 = for i in 0..e.imports.len() {
+        if e.imports[i].package == pkg { break i }
+    } else {
+        let ni = e.imports.len()
+        e.imports.push(PackageImport { package: pkg.clone(), is_namespace: false, exports: [] })
+        ni
+    }
+    if path.len() <= 2 {
+        e.imports[idx].is_namespace = true
+        e.output.push_str(namespace_import_binding(pkg))
+        return
+    }
+    let exp = path[2]
+    if !e.imports[idx].exports.contains(exp) {
+        e.imports[idx].exports.push(exp.clone())
+    }
+    e.output.push_str(named_import_binding(pkg, exp))
+    for i in 3..path.len() { e.member(path[i]) }
+}
+
 priv fn Emitter.js_global_value(mut e: Emitter, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) {
     let .JsGlobal(g) = prog.exprs[id.index].kind else { assert false; return }
-    e.needs_host = true
     let path = prog.js_globals[g.index].path
+    if path.len() >= 2 && path[0] == light_cljs.ir.PACKAGE_REGISTRY {
+        e.package_reference(path[1], path)
+        return
+    }
+    e.needs_host = true
     e.output.push_str("host(\"${path[0]}\")")
     for i in 1..path.len() { e.member(path[i]) }
 }

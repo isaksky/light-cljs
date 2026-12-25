@@ -1149,6 +1149,7 @@ priv fn run_dump_analyze_ns_hex(stdin: str) -> u8 needs { std.sys.Stdio } {
                         name: ns_name,
                         source,
                         syntax: move tree,
+                        compile_half: .None,
                         aliases: move aliases,
                         r#requires: move r_reqs,
                         resolution: move res,

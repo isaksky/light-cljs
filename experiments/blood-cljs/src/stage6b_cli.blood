@@ -1,0 +1,332 @@
+namespace light_cljs.stage6b_cli
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 0 }
+}
+
+priv fn decode_hex(hex: str) -> str {
+    let hb: [u8] = hex
+    let out = std.bytes.Bytes.with_capacity(hb.len() / 2)
+    let i: u64 = 0
+    while i + 1 < hb.len() {
+        out.push_byte((hex_val(hb[i]) << 4) | hex_val(hb[i + 1]))
+        i += 2
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sha_hex(s: str) -> str {
+    light_cljs.sha256.hex(light_cljs.sha256.digest_str(s))
+}
+
+priv fn sanitize(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let sb: [u8] = s
+    for i in 0..sb.len() {
+        let b = sb[i]
+        if b == '\t' {
+            out.push_byte(' ')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            ()
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn join_strs(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(items[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_level(mode: str) -> light_cljs.opt_level.OptimizationLevel {
+    if mode == "none" { .None }
+    else if mode == "prepare" { .Prepare }
+    else { .Advanced }
+}
+
+priv fn format_warnings(warnings: [light_cljs.ir.AnalysisWarning]) -> str {
+    if warnings.is_empty() { return "-" }
+    let parts: Vec<str> = Vec.with_capacity(warnings.len())
+    for i in 0..warnings.len() {
+        let w = warnings[i]
+        let file = w.file.clone() ?? "-"
+        let ln: u64 = if w.has_line_col { w.line } else { 0 }
+        let col: u64 = if w.has_line_col { w.col } else { 0 }
+        parts.push("${w.kind}:$file:$ln:$col:${w.span.start}..${w.span.end}")
+    }
+    sanitize(join_strs(parts.view_of(), "|"))
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut b) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv struct SuiteCase {
+    name: str
+    mode: str
+    entry: str
+    warning_mode: bool
+    is_module: bool
+    files: Vec<(str, str)>
+}
+
+priv fn parse_suite_cases(stdin: str) -> Vec<SuiteCase> {
+    let cases: Vec<SuiteCase> = []
+    let has_cur = false
+    let cur = SuiteCase { name: "", mode: "none", entry: "", warning_mode: false, is_module: false, files: [] }
+    let lines = stdin.lines()
+    for li in 0..lines.len() {
+        let raw = lines[li]
+        let rb: [u8] = raw
+        let end = rb.len()
+        if end > 0 && rb[end - 1] == '\r' { end -= 1 }
+        if end == 0 { continue }
+        let line = std.text.from_utf8_slice(rb[0..end]) catch { std.Malformed { .. } => { assert false; "" } }
+        let parts = line.split("\t")
+        if parts.is_empty() { continue }
+        if parts[0] == "CASE" && parts.len() >= 6 {
+            has_cur = true
+            cur = SuiteCase {
+                name: parts[1].clone(),
+                mode: parts[2].clone(),
+                entry: parts[3].clone(),
+                warning_mode: parts[4] == "1",
+                is_module: parts[5] == "1",
+                files: []
+            }
+        } else if parts[0] == "FILE" && parts.len() >= 3 && has_cur {
+            cur.files.push((parts[1].clone(), decode_hex(parts[2])))
+        } else if parts[0] == "END" && has_cur {
+            has_cur = false
+            cases.push(move cur)
+            cur = SuiteCase { name: "", mode: "none", entry: "", warning_mode: false, is_module: false, files: [] }
+        }
+    }
+    cases
+}
+
+priv struct ProjectCase {
+    name: str
+    entry: str
+    root: str
+    mode: str
+    chunks: bool
+}
+
+priv fn parse_project_cases(stdin: str) -> Vec<ProjectCase> {
+    let out: Vec<ProjectCase> = []
+    let lines = stdin.lines()
+    for li in 0..lines.len() {
+        let raw = lines[li]
+        let rb: [u8] = raw
+        let end = rb.len()
+        if end > 0 && rb[end - 1] == '\r' { end -= 1 }
+        if end == 0 { continue }
+        let line = std.text.from_utf8_slice(rb[0..end]) catch { std.Malformed { .. } => { assert false; "" } }
+        let parts = line.split("\t")
+        if parts.len() >= 6 && parts[0] == "PROJ" {
+            out.push(ProjectCase {
+                name: parts[1].clone(),
+                entry: parts[2].clone(),
+                root: parts[3].clone(),
+                mode: parts[4].clone(),
+                chunks: parts[5] == "1"
+            })
+        }
+    }
+    out
+}
+
+priv fn run_suite() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let cases = parse_suite_cases(read_stdin_all())
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let out = std.bytes.Bytes.new()
+    for ci in 0..cases.len() {
+        let c = cases[ci]
+        let prov = light_cljs.source_provider.MemorySourceProvider.new(c.files.view_of())
+        let opts = light_cljs.analyzer.default_options()
+        opts.warning_mode = c.warning_mode
+        let cfg = light_cljs.compiler.CompileConfig {
+            options: opts,
+            slots: light_cljs.scheduler.SLOTS_ONE,
+            assertions_enabled: true,
+            scope_override: .None
+        }
+        let mod_opt: Option<light_cljs.module.Module> = if c.is_module {
+            .Some(light_cljs.module.Module { entries: [c.entry.clone()], has_init_fn: false, init_fn: "", exports: [] })
+        } else {
+            .None
+        }
+        let res = try light_cljs.compiler.analyze_entry_with_backend(c.entry, mod_opt, .Memory(move prov), cfg)
+        match res {
+            .Ok(compiled) => {
+                let ns_list = join_strs(compiled.program.namespaces.view_of(), ",")
+                let ws = format_warnings(compiled.warnings.view_of())
+                let prep = light_cljs.application.prepare_owned_application_ctx(
+                    move compiled.program,
+                    light_cljs.application.ApplicationOptions.new(parse_level(c.mode)),
+                    ctx
+                )
+                let js = prep.emit_js_ctx(ctx)
+                let esm = prep.emit_esm_ctx(ctx)
+                out.push_str("OK\t${c.name}\t${c.mode}\t$ns_list\t$ws\t${js.len()}\t${sha_hex(js)}\t${esm.len()}\t${sha_hex(esm)}\n")
+            }
+            .Err(err) => {
+                out.push_str("ERR\t${c.name}\t${c.mode}\t${sanitize(err.format())}\t-\n")
+            }
+        }
+    }
+    write_stdout(out)
+}
+
+priv fn run_projects() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let cases = parse_project_cases(read_stdin_all())
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let out = std.bytes.Bytes.new()
+    for ci in 0..cases.len() {
+        let p = cases[ci]
+        let m = light_cljs.module.Module { entries: [p.entry.clone()], has_init_fn: false, init_fn: "", exports: [] }
+        let cfg = light_cljs.compiler.CompileConfig.default_cfg()
+        let res = try light_cljs.compiler.analyze_module_from_roots(m, [p.root], cfg)
+        match res {
+            .Ok(compiled) => {
+                let ns_list = join_strs(compiled.program.namespaces.view_of(), ",")
+                let prep = light_cljs.application.prepare_owned_application_ctx(
+                    move compiled.program,
+                    light_cljs.application.ApplicationOptions.new(parse_level(p.mode)),
+                    ctx
+                )
+                if p.chunks {
+                    let (chunks, rep_opt) = prep.emit_chunks_reported_ctx(ctx)
+                    let manifest = chunks.manifest()
+                    let fsigs: Vec<str> = Vec.with_capacity(chunks.files.len())
+                    for fi in 0..chunks.files.len() {
+                        let cf = chunks.files[fi]
+                        fsigs.push("${cf.name}:${cf.source.len()}:${sha_hex(cf.source)}")
+                    }
+                    let rep_sig = match rep_opt {
+                        .Some(r) => {
+                            let s = r.format()
+                            "${s.len()}:${sha_hex(s)}"
+                        }
+                        .None => "-"
+                    }
+                    out.push_str("OK_CHUNK\t${p.name}\t${p.mode}\t$ns_list\t${manifest.len()}\t${sha_hex(manifest)}\t${join_strs(fsigs.view_of(), ",")}\t$rep_sig\n")
+                } else {
+                    let js = prep.emit_js_ctx(ctx)
+                    let esm = prep.emit_esm_ctx(ctx)
+                    out.push_str("OK\t${p.name}\t${p.mode}\t$ns_list\t${js.len()}\t${sha_hex(js)}\t${esm.len()}\t${sha_hex(esm)}\n")
+                }
+            }
+            .Err(err) => {
+                out.push_str("ERR\t${p.name}\t${p.mode}\t${sanitize(err.format())}\n")
+            }
+        }
+    }
+    write_stdout(out)
+}
+
+@overflow(wrap)
+priv fn run_bench(jobs: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let cases = parse_project_cases(read_stdin_all())
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let slots = light_cljs.scheduler.Slots.new(jobs) ?? light_cljs.scheduler.SLOTS_ONE
+    let run_once_checksum: u64 = 0
+    // Warmup
+    for ci in 0..cases.len() {
+        let p = cases[ci]
+        let m = light_cljs.module.Module { entries: [p.entry.clone()], has_init_fn: false, init_fn: "", exports: [] }
+        let cfg = light_cljs.compiler.CompileConfig {
+            options: light_cljs.analyzer.default_options(),
+            slots,
+            assertions_enabled: true,
+            scope_override: .None
+        }
+        let compiled = light_cljs.compiler.analyze_module_from_roots(m, [p.root], cfg) catch {
+            err => { std.sys.Stdio.eprintln(err.format()); return 1 }
+        }
+        let prep = light_cljs.application.prepare_owned_application_ctx(
+            move compiled.program,
+            light_cljs.application.ApplicationOptions.new(parse_level(p.mode)),
+            ctx
+        )
+        let _ = prep.emit_esm_ctx(ctx)
+    }
+    let start_ns = std.perf.now_ns()
+    for _ in 0..5 {
+        let sum: u64 = 0
+        for ci in 0..cases.len() {
+            let p = cases[ci]
+            let m = light_cljs.module.Module { entries: [p.entry.clone()], has_init_fn: false, init_fn: "", exports: [] }
+            let cfg = light_cljs.compiler.CompileConfig {
+                options: light_cljs.analyzer.default_options(),
+                slots,
+                assertions_enabled: true,
+                scope_override: .None
+            }
+            let compiled = light_cljs.compiler.analyze_module_from_roots(m, [p.root], cfg) catch {
+                err => { std.sys.Stdio.eprintln(err.format()); return 1 }
+            }
+            let prep = light_cljs.application.prepare_owned_application_ctx(
+                move compiled.program,
+                light_cljs.application.ApplicationOptions.new(parse_level(p.mode)),
+                ctx
+            )
+            let esm = prep.emit_esm_ctx(ctx)
+            sum += esm.len()
+        }
+        run_once_checksum = sum
+    }
+    let elapsed_ns = std.perf.now_ns() - start_ns
+    let whole_ms = elapsed_ns / 1000000
+    let frac_ms = (elapsed_ns % 1000000) / 1000
+    let frac_pad = if frac_ms < 10 { "00$frac_ms" } else if frac_ms < 100 { "0$frac_ms" } else { "$frac_ms" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("BENCH\tjobs=$jobs\tprojects=${cases.len()}\titers=5\ttotal_ms=$whole_ms.$frac_pad\tchecksum=$run_once_checksum\n")
+    write_stdout(out)
+}
+
+pub fn exercise_stage6b_helpers() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, light_cljs.source_provider.LoadError } {
+    light_cljs.source_provider.exercise_file_source_provider()?
+}
+
+pub fn run_stage6b_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if args.is_empty() { return 2 }
+    let cmd = args[0]
+    if cmd == "stage6b-suite" { return run_suite() }
+    if cmd == "stage6b-projects" { return run_projects() }
+    if cmd == "stage6b-bench" {
+        let jobs: u64 = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 1 } else { 1 }
+        return run_bench(jobs)
+    }
+    std.sys.Stdio.eprintln("unknown stage6b subcommand: $cmd")
+    2
+}

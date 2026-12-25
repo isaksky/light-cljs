@@ -1,0 +1,673 @@
+namespace light_cljs.compile_cli
+
+// Flag-defined CLI commands (`compile`, `release`, `debug lex|parse|analyze|compile`)
+// matching `src/main.rs` and `src/config_cli.rs::run_flag_build`.
+
+priv struct CliError {
+    msg: str
+}
+
+priv fn eprintln_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn write_stdout_str(s: str) -> u8 needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    try {
+        std.sys.Stdio.write_out(b)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn print_warnings(warnings: [light_cljs.ir.AnalysisWarning], esm: bool) needs { std.sys.Stdio } {
+    for i in 0..warnings.len() {
+        let w = warnings[i]
+        if esm && !(w.compile_half || w.kind != "package-require-no-effect") {
+            continue
+        }
+        if w.file is .Some(file) {
+            let ln: u64 = if w.has_line_col { w.line } else { 1 }
+            let col: u64 = if w.has_line_col { w.col } else { 1 }
+            eprintln_err("WARNING: $file:$ln:$col: ${w.message} [${w.kind}] (bytes ${w.span.start}..${w.span.end})")
+        } else {
+            eprintln_err("WARNING: ${w.message} [${w.kind}] (source ${w.source_index}, bytes ${w.span.start}..${w.span.end})")
+        }
+    }
+}
+
+priv fn split_once_byte(s: str, ch: u8) -> Option<(str, str)> {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == ch {
+            let l = std.text.from_utf8_slice(bs[0..i]) catch { std.Malformed { .. } => return .None }
+            let r = std.text.from_utf8_slice(bs[(i + 1)..bs.len()]) catch { std.Malformed { .. } => return .None }
+            return .Some((move l, move r))
+        }
+    }
+    .None
+}
+
+priv fn parse_opt_level(s: str) -> Option<light_cljs.opt_level.OptimizationLevel> {
+    if s == "none" { .Some(.None) }
+    else if s == "prepare" { .Some(.Prepare) }
+    else if s == "advanced" { .Some(.Advanced) }
+    else { .None }
+}
+
+priv fn is_hex_safe_url_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '_' || b == '~'
+        || b == '!' || b == '$' || b == '&' || b == '\''
+        || b == '(' || b == ')' || b == '*' || b == '+'
+        || b == ',' || b == ';' || b == '=' || b == '@'
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn url_segment(text: str) -> str {
+    let bs: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if is_hex_safe_url_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble((b >> 4) & 0xF))
+            out.push_byte(hex_upper_nibble(b & 0xF))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn split_slash_nonempty(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..bs.len() {
+        if bs[i] == '/' || bs[i] == '\\' {
+            if i > start {
+                let seg_res = try std.text.from_utf8_slice(bs[start..i])
+                if seg_res is .Ok(seg) {
+                    out.push(move seg)
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < bs.len() {
+        let seg_res = try std.text.from_utf8_slice(bs[start..bs.len()])
+        if seg_res is .Ok(seg) {
+            out.push(move seg)
+        }
+    }
+    out
+}
+
+priv fn source_url(path: str, base: str) -> str needs { std.sys.Fs } {
+    let canon_res = try std.sys.Fs.resolve(path)
+    match canon_res {
+        .Err(_) => {
+            let parts = split_slash_nonempty(path)
+            let out = std.bytes.Bytes.new()
+            for i in 0..parts.len() {
+                if i > 0 { out.push_byte('/') }
+                out.push_str(url_segment(parts[i]))
+            }
+            out.to_str() ?? path.clone()
+        }
+        .Ok(canon) => {
+            let p_parts = split_slash_nonempty(canon)
+            let b_parts = split_slash_nonempty(base)
+            let min_n = if p_parts.len() < b_parts.len() { p_parts.len() } else { b_parts.len() }
+            let common: u64 = 0
+            while common < min_n && p_parts[common] == b_parts[common] {
+                common += 1
+            }
+            let out = std.bytes.Bytes.new()
+            let up = b_parts.len() - common
+            for i in 0..up {
+                if i > 0 { out.push_byte('/') }
+                out.push_str("..")
+            }
+            for i in common..p_parts.len() {
+                if out.len() > 0 { out.push_byte('/') }
+                out.push_str(url_segment(p_parts[i]))
+            }
+            out.to_str() ?? ""
+        }
+    }
+}
+
+priv fn parent_dir_or_dot(path: str) -> str {
+    let p = std.path.parent_in(std.path.host_flavor(), path) catch {
+        std.NotFound { .. } => return "."
+    }
+    if p.is_empty() { "." } else { p }
+}
+
+priv fn file_name_of(path: str) -> Option<str> {
+    try { .Some(std.path.file_name_in(std.path.host_flavor(), path)?) } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    let sb: [u8] = s
+    let n = sb.len() - suffix.len()
+    try { .Some(std.text.from_utf8_slice(sb[0..n])?) } catch { std.Malformed { .. } => .None }
+}
+
+priv struct CliCompileFlags {
+    level: light_cljs.opt_level.OptimizationLevel
+    optimize_set: bool
+    size_report: bool
+    pseudo_names: bool
+    runtime_key: Option<str>
+    defines: Vec<str>
+    elide_asserts: Option<bool>
+    source_map: Option<str>
+    source_map_inline: bool
+    include_sources: bool
+    jobs: light_cljs.scheduler.Slots
+    esm: bool
+    out_dir: Option<str>
+    roots: Vec<str>
+    module: light_cljs.module.Module
+    options: light_cljs.ir.AnalysisOptions
+}
+
+priv fn CliCompileFlags.empty() -> CliCompileFlags {
+    CliCompileFlags {
+        level: .Prepare,
+        optimize_set: false,
+        size_report: false,
+        pseudo_names: false,
+        runtime_key: .None,
+        defines: [],
+        elide_asserts: .None,
+        source_map: .None,
+        source_map_inline: false,
+        include_sources: false,
+        jobs: light_cljs.scheduler.SLOTS_ONE,
+        esm: false,
+        out_dir: .None,
+        roots: [],
+        module: light_cljs.module.Module.empty(),
+        options: light_cljs.analyzer.default_options()
+    }
+}
+
+priv fn next_arg(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
+    if i >= args.len() {
+        fail CliError { msg: "$flag requires a value" }
+    }
+    let v = args[i].clone()
+    i += 1
+    v
+}
+
+priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag: str, allow_ns_flags: bool) -> bool fails { CliError } {
+    if flag == "--optimize" {
+        let val = next_arg(args, mut i, "--optimize")?
+        let .Some(lv) = parse_opt_level(val) else {
+            fail CliError { msg: "invalid optimization level $val: expected none, prepare or advanced" }
+        }
+        f.level = lv
+        f.optimize_set = true
+        return true
+    }
+    if flag == "--size-report" { f.size_report = true; return true }
+    if flag == "--pseudo-names" { f.pseudo_names = true; return true }
+    if flag == "--runtime-key" {
+        let k = next_arg(args, mut i, "--runtime-key")?
+        if k.is_empty() { fail CliError { msg: "--runtime-key requires a nonempty string" } }
+        f.runtime_key = .Some(move k)
+        return true
+    }
+    if flag == "--define" {
+        f.defines.push(next_arg(args, mut i, "--define")?)
+        return true
+    }
+    if flag == "--elide-asserts" { f.elide_asserts = .Some(true); return true }
+    if flag == "--no-elide-asserts" { f.elide_asserts = .Some(false); return true }
+    if flag == "--load-tests" || flag == "--no-load-tests" || flag == "--no-cache" {
+        return true
+    }
+    if flag == "--source-map" {
+        f.source_map = .Some(next_arg(args, mut i, "--source-map")?)
+        return true
+    }
+    if flag == "--source-map-inline" { f.source_map_inline = true; return true }
+    if flag == "--source-map-include-sources" { f.include_sources = true; return true }
+    if flag == "--warnings" { f.options.warning_mode = true; return true }
+    if flag == "--checked-arrays-warn" {
+        f.options.warning_mode = true
+        f.options.checked_arrays = true
+        f.options.array_checks = .Warn
+        return true
+    }
+    if flag == "--checked-arrays-error" {
+        f.options.warning_mode = true
+        f.options.checked_arrays = true
+        f.options.array_checks = .Error
+        return true
+    }
+    if flag == "--jobs" {
+        let raw = next_arg(args, mut i, "--jobs")?
+        let n = std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => fail CliError { msg: "--jobs requires a positive integer, got $raw" }
+            std.Overflow { .. } => fail CliError { msg: "--jobs requires a positive integer, got $raw" }
+        }
+        let .Some(sl) = light_cljs.scheduler.Slots.new(n) else {
+            fail CliError { msg: "--jobs requires a positive integer, got $raw" }
+        }
+        f.jobs = sl
+        return true
+    }
+    if allow_ns_flags {
+        if flag == "--esm" { f.esm = true; return true }
+        if flag == "--out-dir" {
+            f.out_dir = .Some(next_arg(args, mut i, "--out-dir")?)
+            return true
+        }
+        if flag == "--entry" {
+            f.module.entries.push(next_arg(args, mut i, "--entry")?)
+            return true
+        }
+        if flag == "--init-fn" {
+            if f.module.has_init_fn { fail CliError { msg: "--init-fn may only be specified once" } }
+            f.module.has_init_fn = true
+            f.module.init_fn = next_arg(args, mut i, "--init-fn")?
+            return true
+        }
+        if flag == "--export" {
+            let v = next_arg(args, mut i, "--export")?
+            let .Some((name, target)) = split_once_byte(v, '=') else {
+                fail CliError { msg: "--export requires NAME=NS/VAR" }
+            }
+            f.module.exports.push((move name, move target))
+            return true
+        }
+        if flag == "--source-paths" {
+            f.roots.push(next_arg(args, mut i, "--source-paths")?)
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_app_options(f: CliCompileFlags, prog: light_cljs.ir.Program) -> light_cljs.application.ApplicationOptions fails { CliError } {
+    let opts = light_cljs.application.ApplicationOptions.new(f.level)
+    opts.pseudo_names = f.pseudo_names
+    opts.runtime_key = f.runtime_key.clone()
+    for i in 0..f.defines.len() {
+        let d = light_cljs.defines.Define.parse(prog, f.defines[i]) catch {
+            e => fail CliError { msg: e.message() }
+        }
+        opts.defines.push(move d)
+    }
+    opts
+}
+
+priv fn emit_single_output(
+    f: CliCompileFlags,
+    prepared: light_cljs.application.PreparedApplication,
+    ctx: light_cljs.application.PrepareContext,
+    esm: bool,
+    sources: [light_cljs.compiler.SourceFileEntry]
+) -> (str, Option<str>) needs { std.sys.Fs } fails { CliError } {
+    if f.source_map.is_some() && f.source_map_inline {
+        fail CliError { msg: "--source-map and --source-map-inline exclude each other" }
+    }
+    if f.source_map.is_none() && !f.source_map_inline {
+        if f.include_sources {
+            fail CliError { msg: "--source-map-include-sources requires --source-map PATH or --source-map-inline" }
+        }
+        let code = if esm { prepared.emit_esm_ctx(ctx) } else { prepared.emit_js_ctx(ctx) }
+        return (move code, .None)
+    }
+    let (code, mapping) = if esm {
+        prepared.emit_esm_mapped_ctx(ctx)
+    } else {
+        prepared.emit_js_mapped_ctx(ctx)
+    }
+    let base_raw = match f.source_map {
+        .Some(mp) => parent_dir_or_dot(mp)
+        .None => "."
+    }
+    let base = std.sys.Fs.resolve(base_raw) catch { std.sys.IoError { .. } => base_raw.clone() }
+    let sm_files: Vec<light_cljs.source_map.SourceFile> = Vec.with_capacity(sources.len())
+    for i in 0..sources.len() {
+        let url = source_url(sources[i].path, base)
+        sm_files.push(light_cljs.source_map.SourceFile { url, text: sources[i].source.clone() })
+    }
+    let name_opt: Option<str> = match f.source_map {
+        .Some(mp) => file_name_of(mp)
+        .None => .None
+    }
+    let file_field: Option<str> = match name_opt {
+        .Some(nm) => strip_suffix_str(nm, ".map")
+        .None => .None
+    }
+    let json = mapping.to_json(file_field, sm_files.view_of(), f.include_sources)
+    let (url_str, map_out): (str, Option<str>) = match f.source_map {
+        .Some(mp) => match name_opt {
+            .Some(nm) => (url_segment(nm), .Some(json))
+            .None => fail CliError { msg: "--source-map needs a file name: $mp" }
+        }
+        .None => (light_cljs.source_map.data_url(json), .None)
+    }
+    let out = std.bytes.Bytes.with_capacity(code.len() + url_str.len() + 32)
+    out.push_str(code)
+    out.push_str("//# sourceMappingURL=")
+    out.push_str(url_str)
+    out.push_byte('\n')
+    (out.to_str() ?? "", move map_out)
+}
+
+priv fn write_chunk_files(out_dir: str, chunks: light_cljs.chunks.ChunkedOutput) needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { kind, .. } => fail CliError { msg: "cannot create $out_dir: ${kind.message()}" }
+    }
+    let flavor = std.path.host_flavor()
+    for i in 0..chunks.files.len() {
+        let cf = chunks.files[i]
+        let plain = match file_name_of(cf.name) {
+            .Some(nm) => nm == cf.name
+            .None => false
+        }
+        if !plain {
+            fail CliError { msg: "chunk file name ${cf.name} is not a plain file name" }
+        }
+        let target = std.path.join_in(flavor, out_dir, cf.name)
+        std.sys.write_text(target, cf.source) catch {
+            std.sys.IoError { kind, .. } => fail CliError { msg: "cannot write $target: ${kind.message()}" }
+        }
+    }
+    let manifest = chunks.manifest()
+    let mpath = std.path.join_in(flavor, out_dir, "chunks.json")
+    std.sys.write_text(mpath, manifest) catch {
+        std.sys.IoError { kind, .. } => fail CliError { msg: "cannot write $mpath: ${kind.message()}" }
+    }
+}
+
+priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let f = CliCompileFlags.empty()
+    let i: u64 = 1
+    let parse_res = try {
+        while i < args.len() {
+            let arg = args[i]
+            i += 1
+            if !parse_common_flag(mut f, args, mut i, arg, true)? {
+                fail CliError { msg: "unknown flag $arg for $cmd" }
+            }
+        }
+    }
+    if parse_res is .Err(CliError { msg }) {
+        eprintln_err("light-cljs $cmd: $msg")
+        return 1
+    }
+    if !release && f.out_dir.is_some() {
+        eprintln_err("light-cljs compile: reloadable dev build (--out-dir) is not yet ported (Stage 6C)")
+        return 1
+    }
+    if release {
+        if !f.optimize_set { f.level = .Advanced }
+        if f.elide_asserts.is_none() { f.elide_asserts = .Some(true) }
+    }
+    let entry_res = try f.module.entry()
+    let _entry = match entry_res {
+        .Ok(e) => e
+        .Err(light_cljs.module.ModuleError.Bad { message }) => {
+            eprintln_err("light-cljs $cmd: $message")
+            return 1
+        }
+    }
+    if !f.module.exports.is_empty() && !f.esm && f.out_dir.is_none() {
+        eprintln_err("light-cljs $cmd: --export requires --esm or --out-dir")
+        return 1
+    }
+    let esm = f.esm
+    if f.out_dir.is_some() {
+        if f.source_map.is_some() || f.source_map_inline || f.include_sources {
+            eprintln_err("light-cljs $cmd: --out-dir writes one ES module per chunk without source maps; it excludes --source-map, --source-map-inline and --source-map-include-sources")
+            return 1
+        }
+        esm = true
+    }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: f.options,
+        slots: f.jobs,
+        assertions_enabled: !(f.elide_asserts ?? false),
+        scope_override: .None
+    }
+    let compiled_res = try light_cljs.compiler.analyze_module_from_roots(f.module, f.roots.view_of(), cfg)
+    let compiled = match compiled_res {
+        .Ok(c) => move c
+        .Err(err) => {
+            eprintln_err("light-cljs $cmd: ${err.format()}")
+            return 1
+        }
+    }
+    if f.options.warning_mode {
+        print_warnings(compiled.warnings.view_of(), esm)
+    }
+    let app_opts_res = try build_app_options(f, compiled.program)
+    let app_opts = match app_opts_res {
+        .Ok(o) => move o
+        .Err(CliError { msg }) => {
+            eprintln_err("light-cljs $cmd: $msg")
+            return 1
+        }
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, app_opts, ctx)
+    if f.out_dir is .Some(out_dir) {
+        let (chunks, report_opt) = prepared.emit_chunks_reported_ctx(ctx)
+        let wres = try write_chunk_files(out_dir, chunks)
+        if wres is .Err(CliError { msg }) {
+            eprintln_err("light-cljs $cmd: $msg")
+            return 1
+        }
+        if f.size_report {
+            if report_opt is .Some(rep) {
+                std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => return 1 }
+            } else {
+                let rep = prepared.retention_ctx(ctx)
+                std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => return 1 }
+            }
+        }
+        return 0
+    }
+    let out_res = try emit_single_output(f, prepared, ctx, esm, compiled.files.view_of())
+    let (code, map_opt) = match out_res {
+        .Ok(pair) => pair
+        .Err(CliError { msg }) => {
+            eprintln_err("light-cljs $cmd: $msg")
+            return 1
+        }
+    }
+    if f.source_map is .Some(mp) {
+        if map_opt is .Some(json) {
+            let wm = try std.sys.write_text(mp, json)
+            if wm is .Err(std.sys.IoError { kind, .. }) {
+                eprintln_err("light-cljs $cmd: cannot write $mp: ${kind.message()}")
+                return 1
+            }
+        }
+    }
+    let rc = write_stdout_str(code)
+    if f.size_report {
+        let rep = prepared.retention_ctx(ctx)
+        std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => return 1 }
+    }
+    rc
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } fails { CliError } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut b) catch {
+            std.sys.IoError { kind, .. } => fail CliError { msg: kind.message() }
+        }
+        if n == 0 { break }
+    }
+    b.to_str() catch { std.Malformed { .. } => fail CliError { msg: "stdin is not valid UTF-8" } }
+}
+
+priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        eprintln_err("light-cljs: debug requires a subcommand: lex, parse, analyze, compile")
+        return 1
+    }
+    let mode = args[1]
+    if mode != "lex" && mode != "parse" && mode != "analyze" && mode != "compile" {
+        eprintln_err("light-cljs: unknown debug subcommand $mode; expected one of: lex, parse, analyze, compile")
+        return 1
+    }
+    let f = CliCompileFlags.empty()
+    f.level = .None
+    let input_kind: u8 = 0u8
+    let input_val: str = ""
+    let i: u64 = 2
+    let parse_res = try {
+        while i < args.len() {
+            let arg = args[i]
+            i += 1
+            if arg == "-e" {
+                if input_kind != 0u8 { fail CliError { msg: "debug $mode accepts at most one input" } }
+                input_kind = 1u8
+                input_val = next_arg(args, mut i, "-e")?
+            } else if arg == "-" {
+                if input_kind != 0u8 { fail CliError { msg: "debug $mode accepts at most one input" } }
+                input_kind = 2u8
+            } else if mode == "compile" && parse_common_flag(mut f, args, mut i, arg, false)? {
+                ()
+            } else if (mode == "analyze") && (arg == "--warnings" || arg == "--checked-arrays-warn" || arg == "--checked-arrays-error") {
+                let _ = parse_common_flag(mut f, args, mut i, arg, false)?
+            } else if arg.starts_with("-") {
+                fail CliError { msg: "unknown flag $arg for debug $mode" }
+            } else {
+                if input_kind != 0u8 { fail CliError { msg: "debug $mode accepts at most one input" } }
+                input_kind = 3u8
+                input_val = arg.clone()
+            }
+        }
+    }
+    if parse_res is .Err(CliError { msg }) {
+        eprintln_err("light-cljs: $msg")
+        return 1
+    }
+    let (source_name, source): (str, str) = if input_kind == 1u8 {
+        ("<text>.cljc", move input_val)
+    } else if input_kind == 3u8 {
+        let s = std.sys.Fs.read_text(input_val) catch {
+            std.sys.IoError { kind, .. } => { eprintln_err("light-cljs: $input_val: ${kind.message()}"); return 1 }
+            std.Malformed { .. } => { eprintln_err("light-cljs: $input_val: invalid UTF-8"); return 1 }
+        }
+        (move input_val, move s)
+    } else {
+        let s = read_stdin_all() catch {
+            CliError { msg } => { eprintln_err("light-cljs: $msg"); return 1 }
+        }
+        ("<stdin>.cljc", move s)
+    }
+    if mode == "lex" {
+        let bytes: [u8] = source
+        let tok = light_cljs.tokenizer.Tokenizer.new()
+        let out = std.bytes.Bytes.new()
+        let has_err = false
+        while tok.next(bytes) is .Some(t) {
+            if t.kind.lex_error().is_some() { has_err = true }
+            let slice = std.text.from_utf8_slice(bytes[t.span.start..t.span.end]) catch {
+                std.Malformed { .. } => { eprintln_err("light-cljs: invalid UTF-8 token slice"); return 1 }
+            }
+            out.push_str("${t.kind}\t${t.span.start}..${t.span.end}\t\"$slice\"\n")
+        }
+        let rc = write_stdout_str(out.to_str() ?? "")
+        if has_err { eprintln_err("light-cljs: lexical errors encountered"); return 1 }
+        return rc
+    }
+    let tree = light_cljs.parser.parse(source) catch {
+        err => {
+            let lines = light_cljs.parser.LineIndex.new(source)
+            let (ln, col) = lines.line_column(err.span.start) ?? (1, 1)
+            eprintln_err("light-cljs: $ln:$col: ${err.message()} (bytes ${err.span.start}..${err.span.end})")
+            return 1
+        }
+    }
+    if mode == "parse" {
+        let bytes: [u8] = source
+        let out = std.bytes.Bytes.new()
+        out.push_str("roots: [")
+        for ri in 0..tree.roots.len() {
+            if ri > 0 { out.push_str(", ") }
+            out.push_u64(tree.roots[ri].index)
+        }
+        out.push_str("]\n")
+        for ni in 0..tree.nodes.len() {
+            let n = tree.nodes[ni]
+            let slice = std.text.from_utf8_slice(bytes[n.span.start..n.span.end]) catch {
+                std.Malformed { .. } => { eprintln_err("light-cljs: invalid UTF-8 node slice"); return 1 }
+            }
+            out.push_str("$ni\t${n.kind}\t${n.span.start}..${n.span.end}\t\"$slice\"\n")
+        }
+        return write_stdout_str(out.to_str() ?? "")
+    }
+    let asserts_on = !(f.elide_asserts ?? false)
+    let ares = light_cljs.analyzer.analyze_named_with_warnings(source_name, source, tree, f.options, .None, asserts_on) catch {
+        err => {
+            let lines = light_cljs.parser.LineIndex.new(source)
+            let (ln, col) = lines.line_column(err.span.start) ?? (1, 1)
+            eprintln_err("light-cljs: $ln:$col: ${err.message()} (bytes ${err.span.start}..${err.span.end})")
+            return 1
+        }
+    }
+    print_warnings(ares.warnings.view_of(), false)
+    if mode == "analyze" {
+        return write_stdout_str("globals=${ares.program.globals.len()} exprs=${ares.program.exprs.len()} root=${ares.program.root.index}\n")
+    }
+    let app_opts = build_app_options(f, ares.program) catch {
+        CliError { msg } => { eprintln_err("light-cljs: $msg"); return 1 }
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, app_opts, ctx)
+    let sf = [light_cljs.compiler.SourceFileEntry { path: source_name, source }]
+    let (code, map_opt) = emit_single_output(f, prepared, ctx, false, sf) catch {
+        CliError { msg } => { eprintln_err("light-cljs: $msg"); return 1 }
+    }
+    if f.source_map is .Some(mp) {
+        if map_opt is .Some(json) {
+            std.sys.write_text(mp, json) catch {
+                std.sys.IoError { kind, .. } => { eprintln_err("light-cljs: cannot write $mp: ${kind.message()}"); return 1 }
+            }
+        }
+    }
+    let rc = write_stdout_str(code)
+    if f.size_report {
+        let rep = prepared.retention_ctx(ctx)
+        std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => return 1 }
+    }
+    rc
+}
+
+pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    run_build_cmd("compile", args.view_of(), false)
+}
+
+pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    run_build_cmd("release", args.view_of(), true)
+}
+
+pub fn run_debug_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_debug_cmd(args.view_of())
+}

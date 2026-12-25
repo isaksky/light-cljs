@@ -1,0 +1,57 @@
+namespace light_cljs.scheduler
+
+// Work-slot scheduling surface matching `src/scheduler.rs::Slots`,
+// backed by Blood's `std.tasks.Tasks` (`PoolTasks`).
+
+@derive(Copy, Eq, Show)
+pub struct Slots {
+    pub count: u64
+}
+
+pub const SLOTS_ONE: Slots = Slots { count: 1 }
+
+pub fn Slots.new(count: u64) -> Option<Slots> {
+    if count == 0 {
+        .None
+    } else {
+        .Some(Slots { count })
+    }
+}
+
+pub fn Slots.get(s: Slots) -> u64 {
+    s.count
+}
+
+pub fn Slots.workers(s: Slots) -> u64 {
+    if s.count > 0 { s.count - 1 } else { 0 }
+}
+
+pub fn map_indexed<T: std.Shareable, U: std.Portable>(
+    items: [T]
+    slots: Slots
+    f: |T| -> U from {}
+) -> Vec<U> needs { std.tasks.Tasks } {
+    if slots.count <= 1 || items.len() <= 1 {
+        let out: Vec<U> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            out.push(f(items[i]))
+        }
+        return out
+    }
+    std.tasks.par_map_dynamic(items, 1, f)
+}
+
+test "scheduler map_indexed matches between 1 slot and 4 slots" {
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<u64> = []
+        for i in 0..32 {
+            items.push(i + 1)
+        }
+        let s1 = map_indexed(items.view_of(), SLOTS_ONE) { x => x * x + 3 }
+        let s4 = map_indexed(items.view_of(), Slots { count: 4 }) { x => x * x + 3 }
+        assert s1.len() == s4.len()
+        for i in 0..s1.len() {
+            assert s1[i] == s4[i]
+        }
+    }
+}

@@ -1653,11 +1653,56 @@ pub fn write_package_import(mut out: std.bytes.Bytes, imp: PackageImport) {
     }
 }
 
+priv fn sources_contains(sources: [u64], target: u64) -> bool {
+    for i in 0..sources.len() {
+        if sources[i] == target { return true }
+    }
+    false
+}
+
+pub fn write_package_imports_ordered(
+    mut out: std.bytes.Bytes,
+    prog: light_cljs.ir.Program,
+    imports: [PackageImport],
+    filter_sources: bool,
+    sources: [u64]
+) {
+    let any_side_effect = for i in 0..prog.packages.len() {
+        if prog.packages[i].side_effect { break true }
+    } else { false }
+    let written: Set<str> = Set.new()
+    if any_side_effect {
+        for i in 0..prog.packages.len() {
+            let pkg = prog.packages[i]
+            if filter_sources && !sources_contains(sources, pkg.source_index) {
+                continue
+            }
+            if written.contains(pkg.name) {
+                continue
+            }
+            let found_imp: Option<u64> = for j in 0..imports.len() {
+                if imports[j].package == pkg.name { break .Some(j) }
+            } else { .None }
+            if found_imp is .Some(ji) {
+                write_package_import(mut out, imports[ji])
+                let _ = written.insert(pkg.name.clone())
+            } else if pkg.side_effect {
+                out.push_str("import ${quoted(pkg.name)};\n")
+                let _ = written.insert(pkg.name.clone())
+            }
+        }
+    }
+    for i in 0..imports.len() {
+        if !written.contains(imports[i].package) {
+            write_package_import(mut out, imports[i])
+        }
+    }
+}
+
 pub fn module_source(prog: light_cljs.ir.Program, imports: [PackageImport], expression: str) -> str {
     let out = std.bytes.Bytes.new()
-    for i in 0..imports.len() {
-        write_package_import(mut out, imports[i])
-    }
+    let empty_sources: [u64; 0] = []
+    write_package_imports_ordered(mut out, prog, imports, false, empty_sources)
     light_cljs.module.export_prefix(prog, mut out)
     let bs: [u8] = expression
     let end = bs.len()

@@ -763,11 +763,9 @@ priv fn insert_pkg_import(mut list: Vec<PackageImport>, imp: PackageImport) {
     }
 }
 
-priv fn chunk_package_imports(packages: [PackageImport]) -> str {
+priv fn chunk_package_imports(prog: light_cljs.ir.Program, packages: [PackageImport], chunk_namespaces: [u64]) -> str {
     let out = std.bytes.Bytes.new()
-    for i in 0..packages.len() {
-        write_package_import(mut out, packages[i])
-    }
+    write_package_imports_ordered(mut out, prog, packages, true, chunk_namespaces)
     out.to_str() ?? ""
 }
 
@@ -933,13 +931,15 @@ priv fn emit_chunk_file_source(
 ) -> (str, Vec<light_cljs.chunks.ChunkId>) {
     let space = if terse { "" } else { " " }
     let out = std.bytes.Bytes.new()
-    out.push_str(chunk_package_imports(packages))
+    out.push_str(chunk_package_imports(prog, packages, plan.chunks[cid].namespaces.view_of()))
     let order: Vec<u64> = Vec.with_capacity(import_buckets.len())
     for i in 0..import_buckets.len() { order.push(i) }
     order.sort_by({ a, b =>
         let ka = chunk_import_sort_key(plan, import_buckets[a].0)
         let kb = chunk_import_sort_key(plan, import_buckets[b].0)
-        if ka.0 != kb.0 { cmp_u64_ch(ka.0, kb.0) } else { cmp_u64_ch(ka.1, kb.1) }
+        if ka.0 != kb.0 { cmp_u64_ch(ka.0, kb.0) }
+        else if ka.1 != kb.1 { cmp_u64_ch(ka.1, kb.1) }
+        else { cmp_u64_ch(import_buckets[a].0.index, import_buckets[b].0.index) }
     })
     let imp_ids: Vec<light_cljs.chunks.ChunkId> = Vec.with_capacity(order.len())
     for oi in 0..order.len() {

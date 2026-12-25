@@ -448,6 +448,7 @@ priv fn analyze_chunk_case(c: ChunkCaseSpec) -> light_cljs.ir.Program fails { li
             name: ns.name.clone()
             source: ns.source.clone()
             syntax: move tree
+            compile_half: .None
             aliases: move aliases
             r#requires: move reqs
             resolution: move res

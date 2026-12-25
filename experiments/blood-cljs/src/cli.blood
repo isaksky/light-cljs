@@ -865,12 +865,28 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd.starts_with("stage5c-") {
         return light_cljs.stage5c_cli.run_stage5c_cmd(args)
     }
+    if cmd == "compile" {
+        return provide { std.tasks.PoolTasks } { light_cljs.compile_cli.run_compile_cmd(args) }
+    }
+    if cmd == "release" {
+        return provide { std.tasks.PoolTasks } { light_cljs.compile_cli.run_release_cmd(args) }
+    }
+    if cmd == "debug" {
+        return light_cljs.compile_cli.run_debug_command(args)
+    }
     if cmd == "stage6a-smoke-internal" {
         let _ = light_cljs.stage6a_cli.exercise_stage6a_helpers()
         return 0
     }
     if cmd.starts_with("stage6a-") {
         return light_cljs.stage6a_cli.run_stage6a_cmd(args)
+    }
+    if cmd == "stage6b-smoke-internal" {
+        let ok: Option<()> = try light_cljs.stage6b_cli.exercise_stage6b_helpers()
+        return if ok.is_some() { 0 } else { 1 }
+    }
+    if cmd.starts_with("stage6b-") {
+        return provide { std.tasks.PoolTasks } { light_cljs.stage6b_cli.run_stage6b_cmd(args) }
     }
     std.sys.Stdio.eprintln("unknown subcommand: $cmd")
     2

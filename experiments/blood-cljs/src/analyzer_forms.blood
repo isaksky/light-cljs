@@ -389,6 +389,7 @@ priv fn an_catalog_bundle(
         test_form: .None,
         is_def_init: false,
         is_macro: false,
+        compile_half: a.compile_half,
         sub,
         warnings_at: .None,
         meta_snapshot: [],
@@ -536,9 +537,130 @@ priv fn an_core_macro_name(a: Analyzer, target: str, shadow_core: bool) -> Optio
 
 priv fn is_seed_macro(name: str) -> bool {
     match name {
-        "let" | "fn" | "loop" | "letfn" | "defn" | "defn-" | "assert" => true
+        "let" | "fn" | "loop" | "letfn" | "defn" | "defn-" | "assert"
+        | "ns-publics" | "ns-interns" | "ns-imports" | "ns-refers" => true
         _ => false
     }
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+}
+
+priv fn an_global_is_private(a: Analyzer, g: light_cljs.ir.GlobalBinding) -> bool {
+    if g.metadata is .Some(m) {
+        if an_metadata_value(a, m, "private") is .Some(vid) {
+            return match a.program.exprs[vid.index].kind {
+                .Bool(true) => true
+                _ => false
+            }
+        }
+    }
+    false
+}
+
+priv fn an_expand_namespace_reflection(
+    a: Analyzer,
+    form: light_cljs.compiler_data.Form,
+    op: str,
+    name_obj: light_cljs.compiler_data.Name,
+    parts: [light_cljs.compiler_data.DatumId],
+    sp: light_cljs.tokenizer.Span
+) -> light_cljs.compiler_data.Form fails { light_cljs.ir.AnalysisError } {
+    let quoted_opt: Option<Vec<light_cljs.compiler_data.DatumId>> = if parts.len() == 2 {
+        form.arena.elements(parts[1])
+    } else {
+        .None
+    }
+    let .Some(quoted) = quoted_opt else {
+        fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("Argument to $op must be a quoted symbol"), span: sp }
+    }
+    if quoted.len() != 2 {
+        fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("Argument to $op must be a quoted symbol"), span: sp }
+    }
+    let q_ok = match form.arena.entries[quoted[0].index].kind {
+        .Symbol(qn) => qn.ns.is_none() && light_cljs.compiler_data.utf16_to_utf8_lossy(qn.name) == "quote"
+        _ => false
+    }
+    if !q_ok {
+        fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("Argument to $op must be a quoted symbol"), span: sp }
+    }
+    let ns_name = match form.arena.entries[quoted[1].index].kind {
+        .Symbol(sn) => light_cljs.compiler_data.utf16_to_utf8_lossy(sn.name)
+        _ => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("Argument to $op must be a quoted symbol"), span: sp }
+    }
+    let decls: Vec<(str, str)> = []
+    if op == "ns-refers" {
+        if a.program.reader_contexts.get_view(ns_name) is .Some(rc) {
+            for i in 0..rc.refers.len() {
+                let r = rc.refers[i]
+                decls.push((r.0.clone(), "${r.1}/${r.2}"))
+            }
+        }
+    } else if op == "ns-imports" {
+        if a.program.namespace_imports.get_view(ns_name) is .Some(imps) {
+            for i in 0..imps.len() {
+                decls.push((imps[i].0.clone(), imps[i].1.clone()))
+            }
+        }
+    } else {
+        for gi in 0..a.program.globals.len() {
+            let g = a.program.globals[gi]
+            if g.declared && g.ns == ns_name && (op == "ns-interns" || !an_global_is_private(a, g)) {
+                decls.push((g.name.clone(), "$ns_name/${g.name}"))
+            }
+        }
+        if ns_name == "cljs.core" || ns_name == "clojure.core" {
+            let cbs = light_cljs.core_tables.core_public_bindings()
+            for ci in 0..cbs.len() {
+                let local = cbs[ci].name
+                if light_cljs.core_fn_id.CoreFnId.resolve(local).is_some()
+                    || light_cljs.compiler_names.core_macro(local)
+                    || light_cljs.compiler_names.is_definition_macro("cljs.core", local)
+                {
+                    decls.push((local.clone(), "cljs.core/$local"))
+                }
+            }
+        }
+    }
+    decls.sort_by { x, y =>
+        let c1 = cmp_str_bytes(x.0, y.0)
+        if c1 == .Equal { cmp_str_bytes(x.1, y.1) } else { c1 }
+    }
+    let uniq: Vec<(str, str)> = []
+    for i in 0..decls.len() {
+        if uniq.is_empty() || uniq[uniq.len() - 1].0 != decls[i].0 || uniq[uniq.len() - 1].1 != decls[i].1 {
+            uniq.push((decls[i].0.clone(), decls[i].1.clone()))
+        }
+    }
+    let arena = form.arena.clone()
+    let map_entries: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(uniq.len() * 2)
+    for i in 0..uniq.len() {
+        let local = uniq[i].0
+        let qual = uniq[i].1
+        let q_sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, "quote"))
+        let l_sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, local))
+        map_entries.push(arena.list([q_sym, l_sym]))
+        if op == "ns-imports" {
+            map_entries.push(arena.symbol(light_cljs.compiler_data.Name.new(.Some("js"), qual)))
+        } else {
+            let .Some((tns, tlocal)) = an_split_once_byte(qual, '/') else {
+                fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("invalid reflected binding $qual"), span: sp }
+            }
+            let v_sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, "var"))
+            let q_target = arena.symbol(light_cljs.compiler_data.Name.new(.Some(tns), tlocal))
+            map_entries.push(arena.list([v_sym, q_target]))
+        }
+    }
+    let map_id = arena.map(move map_entries)
+    light_cljs.compiler_data.Form.from_expansion(move arena, map_id, form, name_obj)
 }
 
 priv fn an_expand_seed_macro(
@@ -548,6 +670,13 @@ priv fn an_expand_seed_macro(
 ) -> Option<light_cljs.compiler_data.Form> fails { light_cljs.ir.AnalysisError } {
     let sp = light_cljs.tokenizer.Span { start: form.spans[form.root.index].start, end: form.spans[form.root.index].end }
     let name_obj = light_cljs.compiler_data.Name.new(.Some("cljs.core"), core_name)
+    if core_name == "ns-publics" || core_name == "ns-interns" || core_name == "ns-imports" || core_name == "ns-refers" {
+        let root_d = form.data[form.root.index]
+        let .Some(parts) = form.arena.elements(root_d) else {
+            fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("expected collection"), span: sp }
+        }
+        return .Some(an_expand_namespace_reflection(a, form, core_name, name_obj, parts.view_of(), sp)?)
+    }
     let ext_opt: Option<light_cljs.compiler_data.Form> = match try light_cljs.compiler_destructuring.expand(form, name_obj, mut a.reader_gen) {
         .Ok(o) => o
         .Err(e) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion(e.message), span: sp }
@@ -1111,7 +1240,10 @@ priv fn an_body(
             exprs.push(an_non_tail_form(mut a, forms[i], .Discard)?)
         }
         if a.top_level && a.options.warning_mode && !a.in_namespace_analysis && a.deferred.len() > 0 {
-            an_drain_deferred(mut a)?
+            match try an_drain_deferred(mut a) {
+                .Ok(_) => ()
+                .Err(le) => fail le.error
+            }
         }
     }
     an_push(mut a, .Do(move exprs), span, context)
@@ -1925,6 +2057,8 @@ priv fn an_definition_inner(
         an_warn(mut a, args[0], "non-dynamic-earmuffed-var", "$name not declared dynamic and thus is not dynamically rebindable, but its name suggests otherwise. Please either indicate ^:dynamic $name or change the name")
     }
     let global = an_bind_declared_global(mut a, name, args[0], true)?
+    let def_is_macro = an_metadata_is(a, args[0], "macro", "true")
+    an_record_or_check_two_file_binding(mut a, args[0], name, if def_is_macro { 1u8 } else { 0u8 })?
     a.program.globals[global.index].constant = an_metadata_is(a, args[0], "const", "true")
     a.program.globals[global.index].boolean_tag = an_metadata_is(a, args[0], "tag", "boolean")
     let test_form = an_metadata_ref(a, args[0], "test")
@@ -2047,6 +2181,7 @@ priv fn an_definition_inner(
                             test_form,
                             is_def_init: true,
                             is_macro,
+                            compile_half: a.compile_half,
                             sub,
                             warnings_at: .None,
                             meta_snapshot: move meta_snap,

@@ -35,12 +35,46 @@ pub struct AliasPair {
     pub target: str
 }
 
+@derive(Copy, Eq, Show)
+pub enum SourceHalf {
+    CompileTime
+    Runtime
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReferOrigin {
+    pub half: SourceHalf
+    pub span: light_cljs.tokenizer.Span
+}
+
+@derive(Eq, Show)
+pub struct LocatedAnalysisError {
+    pub source_index: u64
+    pub half: SourceHalf
+    pub error: light_cljs.ir.AnalysisError
+}
+
+@derive(Eq, Show)
+pub struct LazySiteRef {
+    pub ns_name: str
+    pub span: light_cljs.tokenizer.Span
+    pub half: SourceHalf
+}
+
+pub struct CompileHalfInput {
+    pub path: str
+    pub source: str
+    pub syntax: light_cljs.parser.SyntaxTree
+}
+
 @derive(Eq, Show)
 pub struct NamespaceResolution {
     pub packages: Vec<PackageRequire>
     pub refers: Vec<ReferEntry>
+    pub refer_origins: Vec<ReferOrigin>
     pub excludes: Vec<str>
     pub js_refers: Vec<JsReferEntry>
+    pub namespace_imports: Vec<(str, str)>
     pub reader_conditionals: bool
     pub source_name: Option<str>
     pub bundled: bool
@@ -50,11 +84,59 @@ pub fn NamespaceResolution.empty() -> NamespaceResolution {
     NamespaceResolution {
         packages: [],
         refers: [],
+        refer_origins: [],
         excludes: [],
         js_refers: [],
+        namespace_imports: [],
         reader_conditionals: false,
         source_name: .None,
         bundled: false
+    }
+}
+
+pub fn NamespaceResolution.duplicate(r: NamespaceResolution) -> NamespaceResolution {
+    let packages: Vec<PackageRequire> = Vec.with_capacity(r.packages.len())
+    for i in 0..r.packages.len() {
+        packages.push(PackageRequire { name: r.packages[i].name.clone(), side_effect: r.packages[i].side_effect })
+    }
+    let refers: Vec<ReferEntry> = Vec.with_capacity(r.refers.len())
+    for i in 0..r.refers.len() {
+        refers.push(ReferEntry {
+            local: r.refers[i].local.clone(),
+            ns: r.refers[i].ns.clone(),
+            original: r.refers[i].original.clone()
+        })
+    }
+    let refer_origins: Vec<ReferOrigin> = Vec.with_capacity(r.refer_origins.len())
+    for i in 0..r.refer_origins.len() {
+        refer_origins.push(r.refer_origins[i])
+    }
+    let excludes: Vec<str> = Vec.with_capacity(r.excludes.len())
+    for i in 0..r.excludes.len() {
+        excludes.push(r.excludes[i].clone())
+    }
+    let js_refers: Vec<JsReferEntry> = Vec.with_capacity(r.js_refers.len())
+    for i in 0..r.js_refers.len() {
+        let tgt: JsRefer = match r.js_refers[i].target {
+            .Global(s) => .Global(s.clone())
+            .Package { name, member } => .Package { name: name.clone(), member: member.clone() }
+        }
+        js_refers.push(JsReferEntry { local: r.js_refers[i].local.clone(), target: move tgt })
+    }
+    let ns_imps: Vec<(str, str)> = Vec.with_capacity(r.namespace_imports.len())
+    for i in 0..r.namespace_imports.len() {
+        ns_imps.push((r.namespace_imports[i].0.clone(), r.namespace_imports[i].1.clone()))
+    }
+    NamespaceResolution {
+        packages,
+        refers,
+        refer_origins,
+        excludes,
+        js_refers,
+        namespace_imports: ns_imps,
+        reader_conditionals: r.reader_conditionals,
+        source_name: r.source_name.clone(),
+        bundled: r.bundled
     }
 }
 
@@ -62,11 +144,28 @@ pub struct NamespaceInput {
     pub name: str
     pub source: str
     pub syntax: light_cljs.parser.SyntaxTree
+    pub compile_half: Option<CompileHalfInput>
     pub aliases: Vec<AliasPair>
     pub r#requires: Vec<str>
     pub resolution: NamespaceResolution
     pub source_index: u64
     pub drain_before: bool
+}
+
+@overflow(wrap)
+pub fn namespace_discriminator(name: str, text: str) -> u64 {
+    let hash: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    let nb: [u8] = name
+    for i in 0..nb.len() {
+        hash = (hash ^ nb[i].to_u64()) * prime
+    }
+    hash = (hash ^ 255) * prime
+    let tb: [u8] = text
+    for i in 0..tb.len() {
+        hash = (hash ^ tb[i].to_u64()) * prime
+    }
+    if hash == 0 { 1 } else { hash }
 }
 
 @derive(Copy, Eq, Show)
@@ -110,6 +209,7 @@ priv struct DeferredUnit {
     test_form: Option<GeneratedRef>
     is_def_init: bool
     is_macro: bool
+    compile_half: bool
     sub: u64
     warnings_at: Option<u64>
     meta_snapshot: Vec<Option<light_cljs.ir.ExprId>>
@@ -165,6 +265,13 @@ priv struct Analyzer {
     macro_names: Set<str>
     source_values: Set<str>
     bootstrap_seed: bool
+    compile_half: bool
+    two_file_active: bool
+    two_file_in_runtime: bool
+    two_file_compile_path: str
+    two_file_compile_source: str
+    two_file_runtime_path: str
+    two_file_bindings: Map<str, (u8, light_cljs.tokenizer.Span)>
 }
 
 priv struct CompilerSyntaxOut {
@@ -309,7 +416,14 @@ priv fn new_analyzer(
         assertions_enabled: true,
         macro_names: Set.new(),
         source_values: Set.new(),
-        bootstrap_seed: false
+        bootstrap_seed: false,
+        compile_half: false,
+        two_file_active: false,
+        two_file_in_runtime: false,
+        two_file_compile_path: "",
+        two_file_compile_source: "",
+        two_file_runtime_path: "",
+        two_file_bindings: Map.new()
     }
 }
 
@@ -345,7 +459,7 @@ priv fn an_warn(mut a: Analyzer, node: light_cljs.parser.NodeId, kind: str, mess
         line: 0,
         col: 0,
         has_line_col: false,
-        compile_half: false
+        compile_half: a.compile_half
     })
 }
 
@@ -370,9 +484,50 @@ priv fn an_push(
         span,
         context,
         source_index: a.source_index,
-        compile_half: false
+        compile_half: a.compile_half
     })
     id
+}
+
+priv fn an_record_or_check_two_file_binding(
+    mut a: Analyzer,
+    node: light_cljs.parser.NodeId,
+    name: str,
+    kind: u8
+) fails { light_cljs.ir.AnalysisError } {
+    if !a.two_file_active {
+        return
+    }
+    let span = a.nodes[node.index].span
+    if !a.two_file_in_runtime {
+        let keep_existing = match a.two_file_bindings.get_view(name) {
+            .Some(prev) => prev.0 != kind
+            .None => false
+        }
+        if !keep_existing && !a.two_file_bindings.contains(name) {
+            a.two_file_bindings.insert(name.clone(), (kind, span))
+        }
+        return
+    }
+    let .Some(prev) = a.two_file_bindings.get_view(name) else {
+        return
+    }
+    let prev_kind = prev.0
+    let prev_span = prev.1
+    let c_lines = light_cljs.parser.LineIndex.new(a.two_file_compile_source)
+    let (l1, c1) = c_lines.line_column(prev_span.start) ?? (1, 1)
+    let r_lines = light_cljs.parser.LineIndex.new(a.source)
+    let (l2, c2) = r_lines.line_column(span.start) ?? (1, 1)
+    if prev_kind == kind {
+        fail light_cljs.ir.AnalysisError {
+            kind: .DuplicateDefinition("${a.ns}/$name is defined in both halves: at ${a.two_file_compile_path}:$l1:$c1 and at ${a.two_file_runtime_path}:$l2:$c2"),
+            span
+        }
+    }
+    fail light_cljs.ir.AnalysisError {
+        kind: .MacroExpansion("binding ${a.ns}/$name cannot change between an ordinary Var and a compile-time macro; use distinct names for the two phases (at ${a.two_file_compile_path}:$l1:$c1 and at ${a.two_file_runtime_path}:$l2:$c2)"),
+        span
+    }
 }
 
 priv fn an_own_string(mut a: Analyzer, move units: Vec<u16>) -> light_cljs.ir.StringId {
