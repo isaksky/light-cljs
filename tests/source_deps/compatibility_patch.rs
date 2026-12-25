@@ -1084,7 +1084,9 @@ fn removing_overrides_exposes_upstream_incompatibility() {
         let stderr = run_err(&app_dir, cmd, &env);
         assert!(
             stderr.contains(":require-macros is retired")
-                && stderr.contains("vendor/widgets/label.cljs"),
+                && stderr
+                    .replace('\\', "/")
+                    .contains("vendor/widgets/label.cljs"),
             "expected upstream label.cljs :require-macros failure for {cmd:?}, got:\n{stderr}"
         );
     }
@@ -1097,7 +1099,9 @@ fn removing_overrides_exposes_upstream_incompatibility() {
     let stderr = run_err(&app_dir, &["compile", "app"], &env);
     assert!(
         stderr.contains(":require-macros is retired")
-            && stderr.contains("vendor/widgets/label.cljs"),
+            && stderr
+                .replace('\\', "/")
+                .contains("vendor/widgets/label.cljs"),
         "expected upstream failure without compat library, got:\n{stderr}"
     );
 }
