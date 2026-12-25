@@ -11,7 +11,7 @@ Toolchain: `blood 0.0.22` | Scripts: Babashka (`bb`) | CLI: `experiments/blood-c
 | 7V | GC, ephemerons, cell handles & memory reclamation (`reclaim.rs`, `ephemerons.rs`, `cells.rs`) | Done | 2 core + tests + CLI ext (3 new Blood files) | 1,833 (+484 wire/CLI) | 3,251 | 10 lines / 317 B + 4 unit tests | 0 | `b759aae27` |
 | 7W | Wire numeric-loop JIT (`jit_plan` + `jit_arm64` + `host_jit`) into `vm_eval_core` + hot-loop tuning | Done | 2 core + tests + C host + CLI/cdylib | 1,315 (+511 core/CLI + 106 C) | 1,879 | 12 lines / 261 B + 2 unit tests | 0 | `53780ef72` |
 | 7X | Method JIT (`jit_calls_plan.rs`, `jit_method.rs`, `jit_method_rt.rs`) | Done | 3 core + tests + C host + CLI/cdylib | 3,825 (+276 core/CLI/C) | 9,838 | 14 lines / 346 B + 4 unit tests | 0 | `3cdfac457` |
-| 7Y | Direct session & compiler intrinsics (`compiler_intrinsics.rs`, `form_ops.rs`, `direct_session.rs`, `aot_runtime.rs`) | Done | 4 core + tests + CLI ext | 3,678 (+557 core/CLI) | 6,745 | 16 lines / 625 B + 5 unit tests | 0 | (this commit) |
+| 7Y | Direct session & compiler intrinsics (`compiler_intrinsics.rs`, `form_ops.rs`, `direct_session.rs`, `aot_runtime.rs`) | Done | 4 core + tests + CLI ext | 3,678 (+557 core/CLI) | 6,745 | 16 lines / 625 B + 5 unit tests | 0 | `42e0ac16c` |
 
 ## Stage 7U Details & Verification
 
@@ -187,7 +187,7 @@ Regression oracle speedups from Stage 7W hot-loop tuning:
 | `bbp.vm.jit_method_rt.method_try_enter` | 4,544 B (3.5% L1I) | 1,136 | 656 B | 82 | 16 |
 | `bbp.vm.jit_calls_plan.trace` | 11,776 B (9.0% L1I) | 2,944 | 464 B | 189 | 53 |
 
-## Stage 7Y Details & Verification
+## Stage 7Y Details & Verification (`42e0ac16c`)
 
 - **Files added / updated** (4,329 new lines across Blood + Rust oracle + Babashka runner; +557/-1 hook/CLI lines):
   - `experiments/blood-cljs/src/bbp/vm_compiler_intrinsics.blood` (674): pure-Blood (`0 needs`) compiler intrinsics & exact Murmur3 / Java-style string hashing matching `crates/bbp-vm/src/source_vm.rs:9878-9954` (`Intrinsic`, 256-entry direct-mapped `RuntimeKindSite` cache, `IntrinsicTable`, `imul32`, `rotl32`, `mix_k1`, `mix_h1`, `fmix`, `hash_int`, `mix_collection_hash`, `hash_units`, `hash_str_chars`, `hash_chars`, `string_java_hash_units`, `string_java_hash_str`, `hash_named_raw`, `hash_named`, `hash_ordered_words`, `hash_unordered_words`, `dense_slot`, `data_slot`, `class_index`, `fast_class_index`, `runtime_value`, `test_predicate`, `direct_count`, `vector_nth`, `deref_atom`, `reset_atom`, `meta_of`, `is_reduced`, `not_structural`, `string_parts`, `copy_reader_row`, `kind_in`, `install_intrinsics`, `try_intrinsic`).
