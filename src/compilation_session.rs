@@ -5819,9 +5819,7 @@ fn note_rank(
     rank: u8,
     source: usize,
 ) -> bool {
-    let ranks = seen
-        .entry(namespace.to_owned())
-        .or_insert([usize::MAX; 3]);
+    let ranks = seen.entry(namespace.to_owned()).or_insert([usize::MAX; 3]);
     let rank = rank as usize;
     if ranks[rank..].iter().any(|&at| at <= source) {
         return false;
