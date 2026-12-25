@@ -56,15 +56,15 @@ pub fn compile_code(job: &mut crate::source_vm::Job<'_>, what: &[u8], units: &[u
         job.heap.fault = crate::source_vm::Fault::MemoryLimit;
         return -1i64;
     }
-    if ((((part.functions).len() as i64) > (65536i64).wrapping_sub(((job.heap.code.functions).len() as i64))) || (((part.source_bytes).len() as i64) > (8388608i64).wrapping_sub(((job.heap.code.source_bytes).len() as i64)))) {
+    if ((((part.functions).len() as i64) > (1048576i64).wrapping_sub(((job.heap.code.functions).len() as i64))) || (((part.source_bytes).len() as i64) > (67108864i64).wrapping_sub(((job.heap.code.source_bytes).len() as i64)))) {
         job.heap.fault = crate::source_vm::Fault::MemoryLimit;
         return -1i64;
     }
-    if (((((part.sites).len() as i64) > (8388608i64).wrapping_sub(((job.heap.code.sites).len() as i64))) || (((part.site_sources).len() as i64) > (8388608i64).wrapping_sub(((job.heap.code.site_sources).len() as i64)))) || (((part.site_records).len() as i64) > (8388608i64).wrapping_sub(((job.heap.code.site_records).len() as i64)))) {
+    if (((((part.sites).len() as i64) > (67108864i64).wrapping_sub(((job.heap.code.sites).len() as i64))) || (((part.site_sources).len() as i64) > (67108864i64).wrapping_sub(((job.heap.code.site_sources).len() as i64)))) || (((part.site_records).len() as i64) > (67108864i64).wrapping_sub(((job.heap.code.site_records).len() as i64)))) {
         job.heap.fault = crate::source_vm::Fault::MemoryLimit;
         return -1i64;
     }
-    if (((((part.patterns).len() as i64) > (8388608i64).wrapping_sub(((job.heap.code.patterns).len() as i64))) || (((part.pattern_ops).len() as i64) > (8388608i64).wrapping_sub(((job.heap.code.pattern_ops).len() as i64)))) || (((part.units).len() as i64) > (8388608i64).wrapping_sub(((job.heap.code.units).len() as i64)))) {
+    if (((((part.patterns).len() as i64) > (67108864i64).wrapping_sub(((job.heap.code.patterns).len() as i64))) || (((part.pattern_ops).len() as i64) > (67108864i64).wrapping_sub(((job.heap.code.pattern_ops).len() as i64)))) || (((part.units).len() as i64) > (67108864i64).wrapping_sub(((job.heap.code.units).len() as i64)))) {
         job.heap.fault = crate::source_vm::Fault::MemoryLimit;
         return -1i64;
     }
@@ -284,7 +284,7 @@ pub fn compile_units(job: &mut crate::source_vm::Job<'_>, units: &mut bbp_rt::Ar
         } else { crate::source_vm::Fault::UnsupportedOperand };
         return -1i64;
     }
-    if ((((rows > (job.heap.limits.code).wrapping_sub(job.compiled_ops)) || (rows > (8388608i64).wrapping_sub(((job.heap.code.pattern_ops).len() as i64)))) || (((job.heap.code.patterns).len() as i64) >= 8388608i64)) || (((p.unit_count) as i64) > (8388608i64).wrapping_sub(((job.heap.code.units).len() as i64)))) {
+    if ((((rows > (job.heap.limits.code).wrapping_sub(job.compiled_ops)) || (rows > (67108864i64).wrapping_sub(((job.heap.code.pattern_ops).len() as i64)))) || (((job.heap.code.patterns).len() as i64) >= 67108864i64)) || (((p.unit_count) as i64) > (67108864i64).wrapping_sub(((job.heap.code.units).len() as i64)))) {
         job.heap.fault = crate::source_vm::Fault::MemoryLimit;
         return -1i64;
     }

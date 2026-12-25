@@ -152,3 +152,36 @@ mod phase_oracles {
         ]);
     }
 }
+
+#[test]
+fn es6_entries_iterator_works_for_maps_sets_and_deftype_across_levels() {
+    use light_cljs::{ApplicationOptions, OptimizationLevel, analyze, parse, prepare_application};
+    let source = r#"
+      (deftype Box [xs]
+        ISeqable
+        (-seq [_] (seq xs))
+        Object
+        (entries [this] (cljs.core/es6-entries-iterator this)))
+      (defn drain [it]
+        (loop [acc []]
+          (let [step (.next it)]
+            (if (.-done step)
+              acc
+              (let [v (.-value step)]
+                (recur (conj acc [(aget v 0) (aget v 1)])))))))
+      (let [m-entries (set (drain (cljs.core/es6-entries-iterator {:a 1 :b 2})))
+            s-entries (set (drain (cljs.core/es6-entries-iterator #{:x :y} true)))
+            b-entries (drain (.entries (->Box [[:k 10] [:m 20]])))]
+        (js/console.log (pr-str [(= m-entries #{[:a 1] [:b 2]})
+                                 (= s-entries #{[:x :x] [:y :y]})
+                                 b-entries])))"#;
+    let program = analyze(source, &parse(source).unwrap()).unwrap();
+    for level in OptimizationLevel::ALL {
+        let js = prepare_application(&program, ApplicationOptions::new(level)).emit_js();
+        assert_eq!(
+            crate::canonical_json::node_stdout(&js),
+            "[true true [[:k 10] [:m 20]]]\n",
+            "level={level:?}"
+        );
+    }
+}

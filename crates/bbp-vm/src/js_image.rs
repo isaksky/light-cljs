@@ -109,6 +109,7 @@ pub struct Output {
     pub excluded: bbp_rt::ArenaVec<i64>,
     pub handlers: bbp_rt::ArenaVec<Handler>,
     pub invalid: bool,
+    pub const_buckets: bbp_rt::ArenaVec<u32>,
 }
 impl Default for Output {
     fn default() -> Self {
@@ -138,6 +139,7 @@ impl Default for Output {
             excluded: bbp_rt::ArenaVec::new(),
             handlers: bbp_rt::ArenaVec::new(),
             invalid: false,
+            const_buckets: bbp_rt::ArenaVec::new(),
         }
     }
 }
@@ -152,12 +154,13 @@ pub fn begin_function(p: &mut crate::js_syntax::Tree, o: &mut Output, id: i64) {
     o.children_start = ((o.children).len() as i64);
     o.ops_start = ((o.ops).len() as i64);
     o.token = p.nodes[(f.node) as usize].tok;
+    o.const_buckets.clear();
 }
 
 pub fn emit(o: &mut Output, op: i64, arg: i64) -> i64 {
     let mut at: i64 = ((o.ops).len() as i64);
     let mut code: i64 = crate::export_schema::export_descriptor(op);
-    if ((((code < 0i64) || (arg < 0i64)) || (((code).wrapping_shr((16i64) as u32) == 2i64) && (arg > 65535i64))) || (at >= 1048576i64)) {
+    if ((((code < 0i64) || (arg < 0i64)) || (((code).wrapping_shr((16i64) as u32) == 2i64) && (arg > 65535i64))) || (at >= 16777216i64)) {
         o.invalid = true;
         return -1i64;
     }
@@ -224,30 +227,148 @@ pub fn numeric_value(p: &mut crate::js_syntax::Tree, mut tok: crate::js_lexer::T
     return value;
 }
 
+fn const_hash_scalar(tag: u32, a: u32, b: u32) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325u64;
+    h = (h ^ (tag as u64)).wrapping_mul(0x100000001b3u64);
+    h = (h ^ (a as u64)).wrapping_mul(0x100000001b3u64);
+    h = (h ^ (b as u64)).wrapping_mul(0x100000001b3u64);
+    h ^ (h >> 32)
+}
+
+fn const_hash_units(units: &[u16]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325u64;
+    h = (h ^ 4u64).wrapping_mul(0x100000001b3u64);
+    h = (h ^ (units.len() as u64)).wrapping_mul(0x100000001b3u64);
+    for &u in units.iter() {
+        h = (h ^ (u as u64)).wrapping_mul(0x100000001b3u64);
+    }
+    h ^ (h >> 32)
+}
+
+fn const_rehash(o: &mut Output, new_cap: usize) {
+    let mut buckets: bbp_rt::ArenaVec<u32> = bbp_rt::ArenaVec::new();
+    for _ in 0..new_cap {
+        buckets.push(0u32);
+    }
+    let mask = new_cap - 1;
+    let total = (o.constants.len() / 3) as i64;
+    let count = total - o.constants_start;
+    for local in 0..count {
+        let row = ((o.constants_start + local) * 3) as usize;
+        let tag = o.constants[row];
+        let a = o.constants[row + 1];
+        let b = o.constants[row + 2];
+        let h = if tag == 4u32 {
+            let start = a as usize;
+            let end = start + (b as usize);
+            const_hash_units(&o.units[start..end])
+        } else if tag == 1u32 || tag == 2u32 || tag == 3u32 || tag == 6u32 {
+            const_hash_scalar(tag, a, b)
+        } else {
+            continue;
+        };
+        let mut slot = (h as usize) & mask;
+        while buckets[slot] != 0u32 {
+            slot = (slot + 1) & mask;
+        }
+        buckets[slot] = (local + 1) as u32;
+    }
+    o.const_buckets = buckets;
+}
+
+fn const_ensure_capacity(o: &mut Output) {
+    let count = (o.constants.len() / 3) as i64 - o.constants_start;
+    let cap = o.const_buckets.len();
+    if cap == 0 {
+        for _ in 0..64 {
+            o.const_buckets.push(0u32);
+        }
+    } else if ((count + 1) as usize).saturating_mul(2) > cap {
+        const_rehash(o, cap * 2);
+    }
+}
+
+fn const_insert(o: &mut Output, local: i64, h: u64) {
+    let mask = o.const_buckets.len() - 1;
+    let mut slot = (h as usize) & mask;
+    while o.const_buckets[slot] != 0u32 {
+        slot = (slot + 1) & mask;
+    }
+    o.const_buckets[slot] = (local + 1) as u32;
+}
+
 pub fn finish_string(o: &mut Output, first: i64) -> i64 {
     let mut count: i64 = (((o.units).len() as i64)).wrapping_sub(first);
-    let mut limit: i64 = crate::gs_std_std::max__i64(o.constants_start, ((((o.constants).len() as i64) / 3i64)).wrapping_sub(24i64));
-    let mut i: i64 = (((o.constants).len() as i64) / 3i64);
-    while (i > limit) {
-        i = (i).wrapping_sub(1i64);
-        let mut row: i64 = (i).wrapping_mul(3i64);
-        if ((o.constants[(row) as usize] != 4u32) || (((o.constants[((row).wrapping_add(2i64)) as usize]) as i64) != count)) {
-            continue;
-        }
-        let mut base: i64 = ((o.constants[((row).wrapping_add(1i64)) as usize]) as i64);
-        if (&(&(o.units)[(base) as usize..((base).wrapping_add(count)) as usize])[..] == &(&(o.units)[(first) as usize..])[..]) {
-            (o.units).truncate_checked((first) as usize);
-            return (i).wrapping_sub(o.constants_start);
+    if o.const_buckets.len() > 0 {
+        let h = const_hash_units(&o.units[first as usize..]);
+        let mask = o.const_buckets.len() - 1;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let entry = o.const_buckets[slot];
+            if entry == 0u32 {
+                break;
+            }
+            let local = (entry - 1u32) as i64;
+            let row = ((o.constants_start + local) * 3) as usize;
+            if o.constants[row] == 4u32 && (o.constants[row + 2] as i64) == count {
+                let base = o.constants[row + 1] as usize;
+                if &o.units[base..base + count as usize] == &o.units[first as usize..] {
+                    o.units.truncate_checked(first as usize);
+                    return local;
+                }
+            }
+            slot = (slot + 1) & mask;
         }
     }
     return constant_index(o, 4i64, first, count);
 }
 
 pub fn constant_index(o: &mut Output, tag: i64, a: i64, b: i64) -> i64 {
+    let tag_u = tag as u32;
+    let a_u = a as u32;
+    let b_u = b as u32;
+    if tag_u == 1u32 || tag_u == 2u32 || tag_u == 3u32 || tag_u == 6u32 {
+        let h = const_hash_scalar(tag_u, a_u, b_u);
+        if o.const_buckets.len() > 0 {
+            let mask = o.const_buckets.len() - 1;
+            let mut slot = (h as usize) & mask;
+            loop {
+                let entry = o.const_buckets[slot];
+                if entry == 0u32 {
+                    break;
+                }
+                let local = (entry - 1u32) as i64;
+                let row = ((o.constants_start + local) * 3) as usize;
+                if o.constants[row] == tag_u && o.constants[row + 1] == a_u && o.constants[row + 2] == b_u {
+                    return local;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        const_ensure_capacity(o);
+        let mut i: i64 = ((((o.constants).len() as i64) / 3i64)).wrapping_sub(o.constants_start);
+        o.constants.push(tag_u);
+        o.constants.push(a_u);
+        o.constants.push(b_u);
+        const_insert(o, i, h);
+        return i;
+    }
+    if tag_u == 4u32 {
+        const_ensure_capacity(o);
+        let mut i: i64 = ((((o.constants).len() as i64) / 3i64)).wrapping_sub(o.constants_start);
+        o.constants.push(tag_u);
+        o.constants.push(a_u);
+        o.constants.push(b_u);
+        let start = a_u as usize;
+        let end = start + (b_u as usize);
+        let h = const_hash_units(&o.units[start..end]);
+        const_insert(o, i, h);
+        return i;
+    }
     let mut i: i64 = ((((o.constants).len() as i64) / 3i64)).wrapping_sub(o.constants_start);
-    { let _pv0 = ((tag) as u32); (o.constants).push(_pv0) };
-    { let _pv1 = ((a) as u32); (o.constants).push(_pv1) };
-    { let _pv2 = ((b) as u32); (o.constants).push(_pv2) };
+    o.constants.push(tag_u);
+    o.constants.push(a_u);
+    o.constants.push(b_u);
     return i;
 }
 
@@ -385,7 +506,7 @@ pub fn finish_function(p: &mut crate::js_syntax::Tree, o: &mut Output) {
         { let _a0 = f.name; add_name(p, o, _a0) };
     }
     let mut count: i64 = ((((o.constants).len() as i64) / 3i64)).wrapping_sub(o.constants_start);
-    if ((((o.invalid || (o.locals > 65535i64)) || (count > 65536i64)) || (((o.units).len() as i64) > 1048576i64)) || (((o.constants).len() as i64) > 3145728i64)) {
+    if ((((o.invalid || (o.locals > 65535i64)) || (count > 65536i64)) || (((o.units).len() as i64) > 16777216i64)) || (((o.constants).len() as i64) > 50331648i64)) {
         { let _a1 = x.tok; crate::js_syntax::fail_at(p, _a1, b"JavaScript program exceeds image limits" as &[u8], true) };
         return;
     }

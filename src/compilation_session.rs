@@ -2235,10 +2235,14 @@ pub(crate) struct CompilationSession {
     /// the session started ([`Self::absorb_namespaces`]), for the next
     /// [`Self::take_namespaces`].
     namespaces_absorbed: RefCell<Vec<crate::namespace_artifact::RegistryEntry>>,
-    /// Every namespace logged so far, with the [`placement_rank`] of the
-    /// most coordinator-bound placement that logged it: an entry is logged
-    /// again only from a placement of a higher rank (light-cljs-1006).
-    namespaces_seen: RefCell<std::collections::HashMap<String, u8>>,
+    /// Every namespace logged so far, with the earliest source index at
+    /// which each [`placement_rank`] logged it: an entry is logged again if
+    /// no placement of its rank or higher has logged it at or before this
+    /// source index (light-cljs-1006).
+    namespaces_seen: RefCell<std::collections::HashMap<String, [usize; 3]>>,
+    /// The source index of the namespace currently being analyzed on the
+    /// coordinator, used when flushing/taking namespace registry entries.
+    namespace_source: Cell<usize>,
     /// The build's unit pool, with `--jobs N` ([`UnitPool`]).
     pool: RefCell<Option<UnitPool>>,
     /// Number of macro isolates planned for the pool, including the
@@ -2453,6 +2457,7 @@ impl Default for CompilationSession {
             namespaces_ensured: Default::default(),
             namespaces_absorbed: Default::default(),
             namespaces_seen: Default::default(),
+            namespace_source: Default::default(),
             pool: Default::default(),
             #[cfg(light_native)]
             engine_pool_isolates: Default::default(),
@@ -3160,15 +3165,24 @@ impl CompilationSession {
             None => Ok(()),
         }
     }
+    pub(crate) fn set_namespace_source(&self, source: usize) {
+        self.namespace_source.set(source);
+    }
+    pub(crate) fn namespace_source(&self) -> usize {
+        self.namespace_source.get()
+    }
     /// The namespaces the compile-time registry gained since the last call
     /// or since [`Self::log_namespaces`], in the order it gained them: an
     /// artifact's [`crate::namespace_artifact::NamespaceArtifact::registry`].
-    pub fn take_namespaces(&self) -> Result<Vec<crate::namespace_artifact::RegistryEntry>, String> {
+    pub fn take_namespaces(
+        &self,
+        source: usize,
+    ) -> Result<Vec<crate::namespace_artifact::RegistryEntry>, String> {
         if !self.namespaces_logged.get() {
             return Ok(Vec::new());
         }
         if let Some(bootstrap) = self.bootstrap() {
-            self.flush_namespaces(bootstrap.evaluator.as_ref(), false)?;
+            self.flush_namespaces(bootstrap.evaluator.as_ref(), false, source)?;
         }
         Ok(std::mem::take(&mut *self.namespaces_absorbed.borrow_mut()))
     }
@@ -3181,6 +3195,7 @@ impl CompilationSession {
         &self,
         engine: &dyn MacroEvaluator,
         pooled: bool,
+        source: usize,
     ) -> Result<(), String> {
         if !self.namespaces_logged.get() {
             return Ok(());
@@ -3190,25 +3205,27 @@ impl CompilationSession {
         // gains it now all the same; with one job, the engine logs it again
         // when it touches one only such units added (light-cljs-1006).
         let logged = Self::take_namespaces_from(engine, pooled)?;
-        self.note_namespaces(logged, None);
+        self.note_namespaces(logged, None, source);
         Ok(())
     }
     /// Log `entries`, placed as `unit` places its analysis, those no
-    /// placement of at least its [`placement_rank`] has logged, so that a
-    /// namespace's artifact is the same at every `--jobs`: each entry is
-    /// where the registry of a coordinator that analyzes placements of that
-    /// rank, and none of a higher one, first gains the namespace.
+    /// placement of at least its [`placement_rank`] has logged at or before
+    /// `source`, so that a namespace's artifact is the same at every `--jobs`:
+    /// each entry is where the registry of a coordinator that analyzes
+    /// placements of that rank, and none of a higher one, first gains the
+    /// namespace.
     fn note_namespaces(
         &self,
         entries: Vec<crate::namespace_artifact::RegistryEntry>,
         unit: Option<crate::namespace_artifact::UnitDispatch>,
+        source: usize,
     ) {
         let rank = placement_rank(unit);
         let mut seen = self.namespaces_seen.borrow_mut();
         self.namespaces_absorbed.borrow_mut().extend(
             entries
                 .into_iter()
-                .filter(|entry| note_rank(&mut seen, &entry.namespace, rank))
+                .filter(|entry| note_rank(&mut seen, &entry.namespace, rank, source))
                 .map(|entry| crate::namespace_artifact::RegistryEntry { unit, ..entry }),
         );
     }
@@ -3218,18 +3235,19 @@ impl CompilationSession {
     /// it, so that its namespace's artifact is the same at every `--jobs`
     /// (light-cljs-1004), marked with the unit's `dispatch`, which
     /// installing reads (light-cljs-1005), those no placement of its rank or
-    /// a higher one logged ([`Self::note_namespaces`], light-cljs-1006). A
-    /// pool worker's registry is its own: the coordinator's does not gain
-    /// them.
+    /// a higher one logged at or before `source` ([`Self::note_namespaces`],
+    /// light-cljs-1006). A pool worker's registry is its own: the
+    /// coordinator's does not gain them.
     fn absorb_namespaces(
         &self,
         entries: Vec<crate::namespace_artifact::RegistryEntry>,
         dispatch: crate::namespace_artifact::UnitDispatch,
+        source: usize,
     ) -> Result<(), String> {
         if entries.is_empty() || !self.namespaces_logged.get() {
             return Ok(());
         }
-        self.note_namespaces(entries, Some(dispatch));
+        self.note_namespaces(entries, Some(dispatch), source);
         Ok(())
     }
     /// Whether this build analyzes on the coordinator, in its registry, a
@@ -3262,7 +3280,13 @@ impl CompilationSession {
     /// logs it again, as it would have after that analysis (light-cljs-1006).
     pub fn reserve_namespaces<'a>(
         &self,
-        entries: impl Iterator<Item = (&'a crate::namespace_artifact::RegistryEntry, Option<usize>)>,
+        entries: impl Iterator<
+            Item = (
+                &'a crate::namespace_artifact::RegistryEntry,
+                Option<usize>,
+                usize,
+            ),
+        >,
         program: &crate::arena::Arena<String>,
     ) -> Result<(), String> {
         // The program's namespaces before this position are in the
@@ -3270,9 +3294,9 @@ impl CompilationSession {
         let mut ensured = self.namespaces_ensured.get();
         let mut names = Vec::new();
         let mut seen = self.namespaces_seen.borrow_mut();
-        for (entry, position) in entries {
+        for (entry, position, source) in entries {
             let rank = placement_rank(entry.unit);
-            note_rank(&mut seen, &entry.namespace, rank);
+            note_rank(&mut seen, &entry.namespace, rank, source);
             // With engines in the pool, a unit the pool takes added its
             // namespaces to a worker's registry, not this one.
             if !self.analyzes_on_coordinator(entry.unit) {
@@ -3282,7 +3306,7 @@ impl CompilationSession {
                 if at > ensured {
                     for name in program.range(ensured..at) {
                         // In the registration's placement, as it adds them.
-                        note_rank(&mut seen, name, rank);
+                        note_rank(&mut seen, name, rank, source);
                         names.push(name.clone());
                     }
                 }
@@ -3295,7 +3319,9 @@ impl CompilationSession {
         let names: Vec<String> = names
             .into_iter()
             .map(|name| {
-                let pooled = seen.get(&name).is_some_and(|&rank| rank < COORDINATOR_RANK);
+                let pooled = seen
+                    .get(&name)
+                    .is_some_and(|ranks| ranks[COORDINATOR_RANK as usize] == usize::MAX);
                 format!("{}{name}", if pooled { 'p' } else { 'c' })
             })
             .collect();
@@ -3463,6 +3489,7 @@ impl CompilationSession {
             namespaces_ensured: Default::default(),
             namespaces_absorbed: Default::default(),
             namespaces_seen: Default::default(),
+            namespace_source: Default::default(),
             pool: Default::default(),
             #[cfg(light_native)]
             engine_pool_isolates: Default::default(),
@@ -5459,7 +5486,7 @@ impl CompilationSession {
                 kind: crate::analyzer::AnalysisErrorKind::MacroExpansion(error),
             })?;
         if !namespaces.is_empty() && self.namespaces_logged.get() {
-            self.note_namespaces(namespaces, None);
+            self.note_namespaces(namespaces, None, self.namespace_source.get());
         }
         self.shared
             .raise_charged(binding.expansions.get(), binding.generated_nodes.get());
@@ -5748,11 +5775,19 @@ impl CompilationSession {
             self.shared.fail(id, error.clone(), None);
             return Err(error);
         }
-        if !namespaces.is_empty()
-            && let Err(error) = self.absorb_namespaces(namespaces, dispatch)
-        {
-            self.shared.fail(id, error.clone(), None);
-            return Err(error);
+        if !namespaces.is_empty() {
+            let source = if take == Take::Drain {
+                self.shared
+                    .unit_source(id)
+                    .map(|s| s as usize)
+                    .unwrap_or_else(|| self.namespace_source.get())
+            } else {
+                self.namespace_source.get()
+            };
+            if let Err(error) = self.absorb_namespaces(namespaces, dispatch, source) {
+                self.shared.fail(id, error.clone(), None);
+                return Err(error);
+            }
         }
         (self.shared).raise_charged(binding.expansions.get(), binding.generated_nodes.get());
         Ok(())
@@ -5776,20 +5811,23 @@ fn placement_rank(unit: Option<crate::namespace_artifact::UnitDispatch>) -> u8 {
 /// The [`placement_rank`] of what the coordinator always analyzes.
 const COORDINATOR_RANK: u8 = 2;
 
-/// Note that a placement of `rank` logged `namespace`: whether none of
-/// that rank or a higher one had.
-fn note_rank(seen: &mut std::collections::HashMap<String, u8>, namespace: &str, rank: u8) -> bool {
-    match seen.get_mut(namespace) {
-        Some(logged) if *logged >= rank => false,
-        Some(logged) => {
-            *logged = rank;
-            true
-        }
-        None => {
-            seen.insert(namespace.to_owned(), rank);
-            true
-        }
+/// Note that a placement of `rank` logged `namespace` at `source`: whether none
+/// of that rank or a higher one had logged it at or before `source`.
+fn note_rank(
+    seen: &mut std::collections::HashMap<String, [usize; 3]>,
+    namespace: &str,
+    rank: u8,
+    source: usize,
+) -> bool {
+    let ranks = seen
+        .entry(namespace.to_owned())
+        .or_insert([usize::MAX; 3]);
+    let rank = rank as usize;
+    if ranks[rank..].iter().any(|&at| at <= source) {
+        return false;
     }
+    ranks[rank] = source;
+    true
 }
 
 /// Analyze unit `id` on the thread in slot `thread`, or wait for the thread

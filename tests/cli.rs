@@ -2058,11 +2058,12 @@ fn stats_reports_peak_rss_parsed_trees_and_queued_unit_ir_at_any_job_count() {
             &format!("{name}.cljs"),
             &format!(
                 "(ns app.{name})
+                 (defmacro push-item [v x] (list '.push v x))
                  (defn scale [x] (* x {index}))
                  (defn label [x] (str \"{name}-\" (scale x)))
                  (defn total [xs] (reduce + (map scale xs)))
                  (def answer (total [1 2 3]))
-                 (defn pushed [] (let [v (array)] (dotimes [i 2] (.push v i)) (vec v)))"
+                 (defn pushed [] (let [v (array)] (dotimes [i 2] (push-item v i)) (vec v)))"
             ),
         );
     }
@@ -2076,7 +2077,7 @@ fn stats_reports_peak_rss_parsed_trees_and_queued_unit_ir_at_any_job_count() {
     let args = ["compile", "--entry", "app.main", "--source-paths", root];
     let plain = light_cljs(&args);
     assert!(plain.status.success());
-    // Give a worker its own isolate so it can expand pushed's dotimes macro.
+    // Give a worker its own isolate so it can expand pushed's macro.
     for (jobs, limit) in [
         ("1", "67108864"),
         ("4", "67108864"),

@@ -442,6 +442,9 @@ pub fn run_numeric_loop(t: &mut NumericTrace, job: &mut crate::source_vm::Job<'_
 pub fn load_loop(t: &mut NumericTrace, job: &crate::source_vm::Job<'_>) -> bool {
     let mut regs: &mut [f64] = &mut (t.regs)[..];
     for &read in (t.reads)[..].iter() {
+        if ((read.slot < 0i64) || (read.slot >= ((job.locals).len() as i64))) {
+            return false;
+        }
         let mut v: crate::value::Value = job.locals[(read.slot) as usize];
         if crate::value::is_number(read.original) {
             if !(crate::value::is_number(v)) {
@@ -679,10 +682,9 @@ pub fn finish_loop(t: &mut NumericTrace, r: &Recorder, f: &crate::source_vm::Fun
 
 pub fn loop_backedge(cache: &mut LoopCache, job: &mut crate::source_vm::Job<'_>, lb: i64, f: &crate::source_vm::Function, header: i64, fuel: i64, work: i64, allow_exit: bool) -> (i64, i64) {
     if ((cache.header != header) || (cache.base != lb)) {
+        crate::source_vm::invalidate_loops(cache);
         cache.header = header;
         cache.base = lb;
-        cache.visited = false;
-        cache.active = false;
         return (0i64, 0i64);
     }
     if !(cache.visited) {

@@ -559,6 +559,15 @@ pub fn advance(c: &mut Cache, loops: &mut crate::numeric_loop::LoopCache, job: &
     if ((loops.realm != job.heap.identity) || (loops.reclaims != job.heap.reclaims)) {
         return false;
     }
+    if (((job.frames).len() as i64) == 0i64) {
+        crate::source_vm::invalidate_loops(loops);
+        return false;
+    }
+    let top = job.frames[(((job.frames).len() as i64).wrapping_sub(1i64)) as usize];
+    if ((top.pc != loops.header) || (top.local_base != loops.base)) {
+        crate::source_vm::invalidate_loops(loops);
+        return false;
+    }
     let t: &mut crate::numeric_loop::NumericTrace = &mut loops.scratch[(0i64) as usize].trace;
     if (t.calls && !(crate::numeric_calls::allow_call_loop(&*(job)))) {
         return false;

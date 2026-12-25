@@ -189,11 +189,11 @@ pub fn validate(bytes: &[u8]) -> Error {
     if (word(bytes, 4i64) != 7i64) {
         return Error::Version;
     }
-    if (((word(bytes, 8i64) > 8388608i64) || (word(bytes, 12i64) == 0i64)) || (word(bytes, 12i64) > 65536i64)) {
+    if (((word(bytes, 8i64) > 67108864i64) || (word(bytes, 12i64) == 0i64)) || (word(bytes, 12i64) > 1048576i64)) {
         return Error::Limits;
     }
     for &offset in ([16i64, 20i64, 24i64, 28i64])[..].iter() {
-        if (word(bytes, offset) > 1048576i64) {
+        if (word(bytes, offset) > 16777216i64) {
             return Error::Limits;
         }
     }
@@ -201,7 +201,7 @@ pub fn validate(bytes: &[u8]) -> Error {
     if (l.sites > ((bytes).len() as i64)) {
         return Error::Truncated;
     }
-    if ((({ let _a0 = l.tail; word(bytes, _a0) } > 1048576i64) || ({ let _a1 = (l.tail).wrapping_add(4i64); word(bytes, _a1) } > 1048576i64)) || ({ let _a2 = (l.tail).wrapping_add(8i64); word(bytes, _a2) } > 8388608i64)) {
+    if ((({ let _a0 = l.tail; word(bytes, _a0) } > 16777216i64) || ({ let _a1 = (l.tail).wrapping_add(4i64); word(bytes, _a1) } > 16777216i64)) || ({ let _a2 = (l.tail).wrapping_add(8i64); word(bytes, _a2) } > 67108864i64)) {
         return Error::Limits;
     }
     if (l.end > ((bytes).len() as i64)) {
@@ -547,7 +547,7 @@ pub fn validate_patterns(bytes: &[u8], mut p: PatternLayout, ni: i64, image: boo
     let mut np: i64 = { let _a0 = p.counts; word(bytes, _a0) };
     let mut nops: i64 = { let _a1 = (p.counts).wrapping_add(4i64); word(bytes, _a1) };
     let mut nu: i64 = { let _a2 = (p.counts).wrapping_add(8i64); word(bytes, _a2) };
-    if (((np > 1048576i64) || (nops > 1048576i64)) || (nu > 1048576i64)) {
+    if (((np > 16777216i64) || (nops > 16777216i64)) || (nu > 16777216i64)) {
         return Error::Limits;
     }
     if (p.end > ((bytes).len() as i64)) {

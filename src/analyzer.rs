@@ -724,6 +724,7 @@ pub enum CoreFnId {
     Iter,
     Es6IteratorSeq,
     Es6Iterator,
+    Es6EntriesIterator,
     Demunge,
     MungeStr,
     Munge,
@@ -1403,6 +1404,7 @@ impl CoreFnId {
             "iter" => Self::Iter,
             "es6-iterator-seq" => Self::Es6IteratorSeq,
             "es6-iterator" => Self::Es6Iterator,
+            "es6-entries-iterator" => Self::Es6EntriesIterator,
             "demunge" => Self::Demunge,
             "munge-str" => Self::MungeStr,
             "munge" => Self::Munge,
@@ -2276,6 +2278,7 @@ impl CoreFnId {
             Self::Iter => "iter",
             Self::Es6IteratorSeq => "es6IteratorSeq",
             Self::Es6Iterator => "es6Iterator",
+            Self::Es6EntriesIterator => "es6EntriesIterator",
             Self::Demunge => "demunge",
             Self::MungeStr => "mungeStr",
             Self::Munge => "munge",
@@ -4382,12 +4385,6 @@ fn analyze_input(
         aliases: &[],
         requires: &[],
         resolution: NamespaceResolution::default(),
-    });
-    #[cfg(light_bbp)]
-    let _names = (!crate::generated_names::scoped()).then(|| {
-        crate::generated_names::enter_namespace(crate::generated_names::namespace_discriminator(
-            namespace, source,
-        ))
     });
     // Whether the program analyzed from has the namespace, from the
     // session's index when there is one; a definition snapshot's program has
@@ -8258,6 +8255,10 @@ impl Analyzer<'_> {
         }
         let namespace = namespace.to_owned();
         let symbol = symbol.to_owned();
+        if self.metadata_is(id, "cljs.analyzer/no-resolve", "true") {
+            let global = self.reserve_global(&namespace, &symbol, id);
+            return Ok(ExprKind::Global(global));
+        }
         self.warn(
             id,
             "undeclared-var",

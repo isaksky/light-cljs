@@ -328,7 +328,7 @@ pub fn method_publish(cache: &mut crate::jit::Cache, bytes: &[u8]) -> u64 {
 }
 
 pub fn method_find_builtin(mut which: crate::realm::Builtin) -> u64 {
-    for i in 0i64..(467i64) {
+    for i in 0i64..(470i64) {
         if (crate::realm::BUILTINS[(i) as usize].which == which) {
             return ((i) as u64);
         }
@@ -588,7 +588,7 @@ pub extern "C" fn bbp_method_direct_builtin(
         || bid == 3u32
         || bid == 4u32
         || bid == 14u32
-        || (bid as i64) >= 467i64
+        || (bid as i64) >= 470i64
     {
         return crate::value::js_hole().word;
     }
@@ -1118,7 +1118,7 @@ pub extern "C" fn bbp_method_direct_construct(
             }
         } else if crate::source_vm::node(&*(owner.heap), cid).kind == 4i8 {
             let bid = crate::source_vm::node(&*(owner.heap), cid).function as i64;
-            if bid >= 0i64 && bid < 467i64 {
+            if bid >= 0i64 && bid < 470i64 {
                 let bw = crate::realm::BUILTINS[bid as usize].which;
                 match bw {
                     crate::realm::Builtin::Map
@@ -1539,7 +1539,7 @@ pub extern "C" fn bbp_method_direct_yield(op: i64, ctx: *mut crate::jit_method::
                         }
                     } else if ((crate::source_vm::node(&*(owner.heap), cid).kind == 4i8) && (argc_c <= 4i64)) {
                         let mut bid: u32 = crate::source_vm::node(&*(owner.heap), cid).function;
-                        if ((((bid != 3u32) && (bid != 4u32)) && (bid != 14u32)) && (((bid) as i64) < 467i64)) {
+                        if ((((bid != 3u32) && (bid != 4u32)) && (bid != 14u32)) && (((bid) as i64) < 470i64)) {
                             let mut bargs: bbp_rt::InlineVec<crate::value::Value, 4> = bbp_rt::InlineVec::new();
                             if (argc_c > 0i64) {
                                 { let _pv18 = crate::value::Value { word: g3, }; (bargs).push(_pv18) };

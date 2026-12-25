@@ -254,3 +254,37 @@ fn eduction_fixture_provenance_retains_complete_body_and_effects() {
     assert_eq!(original.source.matches("(assert ").count(), 1);
     assert_eq!(cases.len(), 22);
 }
+
+#[test]
+fn eduction_sequential_and_satisfies_match_across_optimization_levels() {
+    use light_cljs::{ApplicationOptions, OptimizationLevel, analyze, parse, prepare_application};
+    let source = r#"
+      (deftype S [x] ISequential)
+      (defrecord R [x] ISequential)
+      (def ed (eduction (map inc) [1 2 3]))
+      (def f (fn [x] (sequential? x)))
+      (js/console.log (pr-str
+        [(sequential? ed)
+         (f ed)
+         (satisfies? ISequential ed)
+         (seq? ed)
+         (counted? ed)
+         (coll? ed)
+         (vec ed)
+         (sequential? (map inc [1 2]))
+         (sequential? '(1))
+         (sequential? [1])
+         (sequential? nil)
+         (sequential? (S. 1))
+         (sequential? (R. 1))
+         (satisfies? ISequential (S. 1))
+         (sequential? (seq (range 3)))
+         (sequential? (seq #js [1 2]))]))"#;
+    let program = analyze(source, &parse(source).unwrap()).unwrap();
+    let expected = "[true true true false false false [2 3 4] true true true false true true true true true]\n";
+    for level in OptimizationLevel::ALL {
+        let js = prepare_application(&program, ApplicationOptions::new(level)).emit_js();
+        let output = node(&js);
+        assert_eq!(output, expected, "level={level:?}");
+    }
+}
