@@ -792,6 +792,8 @@ priv fn has_any_key_since(
     false
 }
 
+priv const MIN_PARALLEL_UNIT_NODES: u64 = 24
+
 pub fn NamespaceAnalysis.prepare_deferred_jobs(
     na: NamespaceAnalysis
     pending_index: u64
@@ -800,11 +802,11 @@ pub fn NamespaceAnalysis.prepare_deferred_jobs(
     if pending_index >= na.pending.len() { return [] }
     let .Some(pn) = na.pending[pending_index] else { return [] }
     if pn.analyzer.deferred.is_empty() { return [] }
-    // Snapshot only if at least one unit is macro-free and non-macro.
+    // Snapshot only if at least one non-trivial unit is macro-free and non-macro.
     let known_macros = na.known_macros()
     let any_eligible = for ui in 0..pn.analyzer.deferred.len() {
         let u = pn.analyzer.deferred[ui]
-        if !u.is_macro && light_cljs.compilation_session.is_deferred_unit_macro_free(
+        if !u.is_macro && u.form.nodes.len() >= MIN_PARALLEL_UNIT_NODES && light_cljs.compilation_session.is_deferred_unit_macro_free(
             u.form,
             known_macros,
             pn.analyzer.aliases.view_of(),
@@ -829,7 +831,7 @@ pub fn NamespaceAnalysis.prepare_deferred_jobs(
 
     for ui in 0..pn.analyzer.deferred.len() {
         let u = pn.analyzer.deferred[ui]
-        if u.is_macro { continue }
+        if u.is_macro || u.form.nodes.len() < MIN_PARALLEL_UNIT_NODES { continue }
         if !light_cljs.compilation_session.is_deferred_unit_macro_free(
             u.form,
             known_macros,
