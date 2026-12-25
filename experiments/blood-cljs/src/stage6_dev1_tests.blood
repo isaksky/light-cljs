@@ -1,0 +1,296 @@
+namespace light_cljs.stage6_dev1_tests
+
+// Stage 6W-1 tests and differential oracle driver for `light_cljs.eval_compiler`.
+
+priv fn always_true_req(_req: light_cljs.source_provider.LoadRequest) -> bool {
+    true
+}
+
+priv fn always_false_str(_ns: str) -> bool {
+    false
+}
+
+priv fn read_one(
+    mut c: light_cljs.eval_compiler.InteractiveCompiler
+    file: str
+    code: str
+) -> Result<light_cljs.eval_compiler.ReadFormResult, str> {
+    let src = light_cljs.source_provider.SourceInput.new(file.clone(), code.clone())
+    let cursor: u64 = 0
+    match c.next_form_with_warnings(src, mut cursor, false) {
+        .Ok(.Some(r)) => .Ok(move r)
+        .Ok(.None) => .Err("expected one form")
+        .Err(e) => .Err("unexpected read error: ${e.message}")
+    }
+}
+
+priv fn read_all_exec(
+    mut c: light_cljs.eval_compiler.InteractiveCompiler
+    file: str
+    code: str
+) -> Result<(), str> {
+    let src = light_cljs.source_provider.SourceInput.new(file.clone(), code.clone())
+    let cursor: u64 = 0
+    loop {
+        let next = match c.next_form_with_warnings(src, mut cursor, false) {
+            .Ok(.Some(r)) => move r
+            .Ok(.None) => return .Ok(())
+            .Err(e) => return .Err(e.message)
+        }
+        match c.directive(next, always_true_req) {
+            .Ok(.Some(d)) => {
+                if c.finish_directive(move d.staged) is .Err(msg) {
+                    return .Err(msg)
+                }
+            }
+            .Ok(.None) => {
+                let again_src = light_cljs.source_provider.SourceInput.new(file.clone(), next.source_text.clone())
+                let cur2 = next.span_start
+                match c.next_form_with_warnings(again_src, mut cur2, false) {
+                    .Ok(.Some(r2)) => {
+                        if c.analyze_form(r2) is .Err(e) {
+                            return .Err(e.message)
+                        }
+                    }
+                    .Ok(.None) => ()
+                    .Err(e) => return .Err(e.message)
+                }
+            }
+            .Err(e) => return .Err(e.message)
+        }
+    }
+}
+
+priv fn run_all_forms(
+    mut c: light_cljs.eval_compiler.InteractiveCompiler
+    file: str
+    code: str
+    hosted: (light_cljs.source_provider.LoadRequest) -> bool
+) -> Result<Vec<light_cljs.source_provider.LoadRequest>, str> {
+    let src = light_cljs.source_provider.SourceInput.new(file.clone(), code.clone())
+    let cursor: u64 = 0
+    let reqs: Vec<light_cljs.source_provider.LoadRequest> = []
+    loop {
+        let form_start = cursor
+        let next = match c.next_form_with_warnings(src, mut cursor, false) {
+            .Ok(.Some(r)) => move r
+            .Ok(.None) => return .Ok(move reqs)
+            .Err(e) => return .Err(e.message)
+        }
+        let next2_cur = form_start
+        let next2 = match c.next_form_with_warnings(src, mut next2_cur, false) {
+            .Ok(.Some(r)) => move r
+            .Ok(.None) => return .Err("re-read failed")
+            .Err(e) => return .Err(e.message)
+        }
+        match c.directive(next, hosted) {
+            .Ok(.Some(d)) => {
+                for i in 0..d.requests.len() {
+                    reqs.push(light_cljs.source_provider.LoadRequest {
+                        ns_name: d.requests[i].ns_name.clone()
+                        requesting_ns: d.requests[i].requesting_ns.clone()
+                        requesting_file: match d.requests[i].requesting_file {
+                            .Some(s) => .Some(s.clone())
+                            .None => .None
+                        }
+                        reload: d.requests[i].reload
+                    })
+                }
+                if c.finish_directive(move d.staged) is .Err(msg) {
+                    return .Err(msg)
+                }
+            }
+            .Ok(.None) => {
+                if c.analyze_form(next2) is .Err(e) {
+                    return .Err(e.message)
+                }
+            }
+            .Err(e) => return .Err(e.message)
+        }
+    }
+}
+
+test "stage6_dev1 NamePolicy canonical allow deny unrestricted" {
+    let p = light_cljs.eval_compiler.NamePolicy.default_policy()
+    assert p.permits(.Some("cljs.core"), "inc", true)
+    assert p.permits(.Some("clojure.core"), "inc", true)
+    assert p.permits(.None, "inc", true)
+    assert p.permits(.Some("js"), "console.log", true)
+
+    p.deny_name(.Some("clojure.core"), "eval")
+    assert !p.permits(.Some("cljs.core"), "eval", false)
+    assert !p.permits(.None, "eval", true)
+    assert p.permits(.Some("cljs.core"), "inc", true)
+
+    let a = light_cljs.eval_compiler.NamePolicy.default_policy()
+    a.allow_name(.None, "inc")
+    a.allow_name(.Some("demo.app"), "ok")
+    assert a.permits(.Some("cljs.core"), "inc", true)
+    assert a.permits(.Some("clojure.core"), "inc", true)
+    assert a.permits(.Some("demo.app"), "ok", true)
+    assert !a.permits(.Some("demo.app"), "secret", true)
+    assert a.permits(.Some("demo.app"), "secret", false)
+    assert a.permits_core(.Inc)
+    assert !a.permits_core(.Dec)
+
+    let u = light_cljs.eval_compiler.NamePolicy.default_policy()
+    u.deny_name(.Some("cljs.core"), "inc")
+    u.unrestricted = true
+    assert u.permits(.Some("cljs.core"), "inc", true)
+    assert u.permits_core(.Inc)
+}
+
+test "stage6_dev1 NamePolicy check_program denies core global js package" {
+    let c = light_cljs.eval_compiler.InteractiveCompiler.new()
+    c.policy.deny_name(.Some("cljs.core"), "inc")
+    let .Ok(r) = read_one(mut c, "t.cljs", "(inc 1)") else { assert false; return }
+    assert c.analyze_form(r).is_err()
+
+    let c2 = light_cljs.eval_compiler.InteractiveCompiler.new()
+    c2.policy.deny_name(.Some("js"), "Math.abs")
+    let .Ok(r2) = read_one(mut c2, "t.cljs", "(js/Math.abs -1)") else { assert false; return }
+    assert c2.analyze_form(r2).is_err()
+
+    let c3 = light_cljs.eval_compiler.InteractiveCompiler.new()
+    c3.policy.deny_name(.Some("js"), light_cljs.ir.PACKAGE_REGISTRY)
+    let p_ok = light_cljs.ir.Program.new()
+    let jg = light_cljs.ir.JsGlobal { path: [light_cljs.ir.PACKAGE_REGISTRY, "foo"] }
+    let jid = light_cljs.ir.JsGlobalId { index: 0 }
+    p_ok.js_globals.push(move jg)
+    p_ok.exprs.push(light_cljs.ir.Expr {
+        kind: .JsGlobal(jid)
+        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        source_index: 0
+        context: .Value
+        compile_half: false
+    })
+    assert c3.policy.check_program(p_ok, 0, Set.new()).is_err()
+}
+
+test "stage6_dev1 clojure_fallback" {
+    assert light_cljs.eval_compiler.clojure_fallback("clojure.string", always_false_str) == .None
+    assert light_cljs.eval_compiler.clojure_fallback("clojure.pprint", always_false_str) == .Some("cljs.pprint")
+    assert light_cljs.eval_compiler.clojure_fallback("clojure.core", always_false_str) == .None
+    assert light_cljs.eval_compiler.clojure_fallback("demo.app", always_false_str) == .None
+    assert light_cljs.eval_compiler.clojure_fallback("clojure.pprint", { ns => ns == "clojure.pprint" }) == .None
+    assert light_cljs.eval_compiler.clojure_fallback("clojure.set", { ns => ns == "cljs.set" }) == .Some("cljs.set")
+}
+
+test "stage6_dev1 ns directive flags aliases refers excludes goog fallback" {
+    let c = light_cljs.eval_compiler.InteractiveCompiler.new()
+    let src = "(ns ^:dev/once demo.a {:dev/always true :light-cljs/no-cache true} (:require [clojure.pprint :as pp] [goog.string :as gs]))"
+    let res = run_all_forms(mut c, "demo/a.cljs", src, always_true_req)
+    assert res.is_ok()
+    assert c.namespace() == "demo.a"
+    assert c.namespace_flag("demo.a", "once")
+    assert c.namespace_flag("demo.a", "always")
+    assert c.namespace_flag("demo.a", "no-cache")
+    let reqs = c.namespace_requires("demo.a")
+    let has_cljs_pp = for i in 0..reqs.len() {
+        if reqs[i] == "cljs.pprint" { break true }
+    } else { false }
+    assert has_cljs_pp
+    let has_goog = for i in 0..reqs.len() {
+        if reqs[i] == "goog.string" { break true }
+    } else { false }
+    assert !has_goog
+
+    let r_list: Vec<light_cljs.source_provider.LoadRequest> = match res {
+        .Ok(v) => move v
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert r_list.len() == 1
+    assert r_list[0].ns_name == "cljs.pprint"
+
+    let r_in = run_all_forms(mut c, "repl", "(in-ns 'demo.b)", always_true_req)
+    assert r_in.is_ok()
+    assert c.namespace() == "demo.b"
+
+    let r_rel = run_all_forms(mut c, "repl", "(require '[demo.a] :reload-all)", always_true_req)
+    let rl: Vec<light_cljs.source_provider.LoadRequest> = match r_rel {
+        .Ok(v) => move v
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert rl.len() == 1
+    assert rl[0].ns_name == "demo.a"
+    assert rl[0].reload == .All
+
+    let r_rel2 = run_all_forms(mut c, "repl", "(require '[demo.a :reload true])", always_true_req)
+    let rl2: Vec<light_cljs.source_provider.LoadRequest> = match r_rel2 {
+        .Ok(v) => move v
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert rl2.len() == 1
+    assert rl2[0].reload == .Namespace
+}
+
+test "stage6_dev1 analyze_form def defn defrecord dev_hooks rollback" {
+    let c = light_cljs.eval_compiler.InteractiveCompiler.new()
+    let code = "(ns demo.h)\n(def a 1)\n(defn f [x] (+ x a))\n(defrecord Point [x y])\n(defn ^:dev/before-load pre [] 1)\n(defn ^:dev/after-load-async post [] 2)\n"
+    let res = run_all_forms(mut c, "demo/h.cljs", code, always_true_req)
+    assert res.is_ok()
+    assert c.defines("demo.h", "a")
+    assert c.defines("demo.h", "f")
+    assert c.defines("demo.h", "Point")
+    assert c.defines("demo.h", "->Point")
+    assert c.defines("demo.h", "map->Point")
+    let (before, after) = c.dev_hooks(["demo.h"])
+    assert before.len() == 1 && before[0].name == "demo.h/pre" && !before[0].asynchronous
+    assert after.len() == 1 && after[0].name == "demo.h/post" && after[0].asynchronous
+
+    // Rollback check: take vars, define new temp var, restore -> old vars remain, temp var gone.
+    let take_set: Set<str> = Set.new()
+    let _ = take_set.insert("a")
+    let _ = take_set.insert("f")
+    let saved = c.take_namespace_vars("demo.h", take_set)
+    assert !c.defines("demo.h", "a")
+    assert !c.defines("demo.h", "f")
+    let .Ok(r_new) = read_one(mut c, "demo/h.cljs", "(def temp 99)") else { assert false; return }
+    assert c.analyze_form(r_new).is_ok()
+    assert c.defines("demo.h", "temp")
+    let discard: Set<str> = Set.new()
+    let _ = discard.insert("temp")
+    c.restore_namespace_vars("demo.h", move saved, discard, Set.new())
+    assert c.defines("demo.h", "a")
+    assert c.defines("demo.h", "f")
+    assert !c.defines("demo.h", "temp")
+}
+
+test "stage6_dev1 macroexpand once and full" {
+    let c = light_cljs.eval_compiler.InteractiveCompiler.new()
+    let .Ok(r1) = read_one(mut c, "m.cljs", "(when-not false 1)") else { assert false; return }
+    let res1 = c.macroexpand(move r1.form, true)
+    assert res1.is_ok()
+    let s1 = match res1 {
+        .Ok(f) => light_cljs.eval_compiler.datum_to_edn(f.arena, f.data[f.root.index])
+        .Err(_) => ""
+    }
+    assert s1.starts_with("(when ") || s1.starts_with("(if ")
+
+    let .Ok(r2) = read_one(mut c, "m.cljs", "(when-not false 1)") else { assert false; return }
+    let res2 = c.macroexpand(move r2.form, false)
+    assert res2.is_ok()
+    let s2 = match res2 {
+        .Ok(f) => light_cljs.eval_compiler.datum_to_edn(f.arena, f.data[f.root.index])
+        .Err(_) => ""
+    }
+    assert s2.starts_with("(if ")
+    assert !s2.contains("when")
+}
+
+test "stage6_dev1 helper read_all_exec smoke" {
+    let c = light_cljs.eval_compiler.InteractiveCompiler.new()
+    let res = read_all_exec(mut c, "s.cljs", "(ns demo.s)\n(def x 42)\n(defn y [] x)")
+    assert res.is_ok()
+    assert c.defines("demo.s", "x")
+    assert c.defines("demo.s", "y")
+}

@@ -751,17 +751,48 @@ priv fn add_dict_entry(mut doc: light_cljs.bencode.BencodeDoc, mut entries: Vec<
     entries.push(light_cljs.bencode.DictEntry { key: move kv, value })
 }
 
-priv fn send_reply(
-    fd: std.os.Fd,
-    req_doc: light_cljs.bencode.BencodeDoc,
-    req_id: light_cljs.bencode.BencodeId,
+priv struct MsgId {
+    pub tag: u8
+    pub text: str
+    pub num: i64
+}
+
+priv fn msg_id_from(req_doc: light_cljs.bencode.BencodeDoc, req_id: light_cljs.bencode.BencodeId) -> MsgId {
+    let .Some(mid) = req_doc.get(req_id, "id") else {
+        return MsgId { tag: 0, text: "", num: 0 }
+    }
+    match req_doc.nodes[mid.index] {
+        .Integer(n) => MsgId { tag: 2, text: "", num: n }
+        _ => match req_doc.as_str(mid) {
+            .Some(s) => MsgId { tag: 1, text: s.clone(), num: 0 }
+            .None => MsgId { tag: 0, text: "", num: 0 }
+        }
+    }
+}
+
+priv fn write_bencode_frame(writer: view std.sync.Shared<std.sync.Mutex<i32>>, bytes: [u8]) -> bool needs { std.sys.Net } {
+    writer.with_mutex { mut raw =>
+        let fd = std.os.from_raw(raw)
+        let ok = true
+        std.sys.Net.send(fd, bytes) catch { std.sys.IoError { .. } => ok = false }
+        raw = std.os.into_raw(move fd)
+        ok
+    }
+}
+
+priv fn send_reply_id(
+    writer: view std.sync.Shared<std.sync.Mutex<i32>>,
+    msg_id: MsgId,
     session: Option<str>,
     mut resp_doc: light_cljs.bencode.BencodeDoc,
     mut entries: Vec<light_cljs.bencode.DictEntry>
 ) needs { std.sys.Net } {
-    if req_doc.get(req_id, "id") is .Some(msg_id) {
-        let cloned = light_cljs.bencode.BencodeDoc.clone_node(mut resp_doc, req_doc, msg_id)
-        add_dict_entry(mut resp_doc, mut entries, "id", cloned)
+    if msg_id.tag == 1 {
+        let iv = resp_doc.add_text(msg_id.text)
+        add_dict_entry(mut resp_doc, mut entries, "id", iv)
+    } else if msg_id.tag == 2 {
+        let iv = resp_doc.add_int(msg_id.num)
+        add_dict_entry(mut resp_doc, mut entries, "id", iv)
     }
     if session is .Some(sid) {
         let sv = resp_doc.add_text(sid)
@@ -770,13 +801,12 @@ priv fn send_reply(
     let root = resp_doc.add_dict(std.mem.replace(mut entries, []))
     let buf = std.bytes.Bytes.new()
     resp_doc.write(root, mut buf)
-    std.sys.Net.send(fd, buf.view_of()) catch { std.sys.IoError { .. } => return }
+    let _ = write_bencode_frame(writer, buf.view_of())
 }
 
-priv fn send_status(
-    fd: std.os.Fd,
-    req_doc: light_cljs.bencode.BencodeDoc,
-    req_id: light_cljs.bencode.BencodeId,
+priv fn send_status_id(
+    writer: view std.sync.Shared<std.sync.Mutex<i32>>,
+    msg_id: MsgId,
     session: Option<str>,
     statuses: [str]
 ) needs { std.sys.Net } {
@@ -784,7 +814,167 @@ priv fn send_status(
     let sv = d.add_texts(statuses)
     let entries: Vec<light_cljs.bencode.DictEntry> = []
     add_dict_entry(mut d, mut entries, "status", sv)
-    send_reply(fd, req_doc, req_id, session, mut d, mut entries)
+    send_reply_id(writer, msg_id, session, mut d, mut entries)
+}
+
+priv fn send_reply(
+    writer: view std.sync.Shared<std.sync.Mutex<i32>>,
+    req_doc: light_cljs.bencode.BencodeDoc,
+    req_id: light_cljs.bencode.BencodeId,
+    session: Option<str>,
+    mut resp_doc: light_cljs.bencode.BencodeDoc,
+    mut entries: Vec<light_cljs.bencode.DictEntry>
+) needs { std.sys.Net } {
+    send_reply_id(writer, msg_id_from(req_doc, req_id), session, mut resp_doc, mut entries)
+}
+
+priv fn send_status(
+    writer: view std.sync.Shared<std.sync.Mutex<i32>>,
+    req_doc: light_cljs.bencode.BencodeDoc,
+    req_id: light_cljs.bencode.BencodeId,
+    session: Option<str>,
+    statuses: [str]
+) needs { std.sys.Net } {
+    send_status_id(writer, msg_id_from(req_doc, req_id), session, statuses)
+}
+
+priv fn format_located_diag(file: Option<str>, line: Option<u64>, col: Option<u64>, msg: str) -> str {
+    let parts: Vec<str> = []
+    if file is .Some(f) && !f.is_empty() { parts.push(f.clone()) }
+    if line is .Some(ln) && ln > 0 { parts.push("$ln") }
+    if col is .Some(cl) && cl > 0 { parts.push("$cl") }
+    if parts.is_empty() {
+        msg.clone()
+    } else {
+        "${std.text.join(parts, ":")}: $msg"
+    }
+}
+
+priv fn format_form_error(f: light_cljs.dev_server.EvalFormOutcome) -> str {
+    let fopt: Option<str> = if f.error_file.is_empty() { .None } else { .Some(f.error_file.clone()) }
+    let lopt: Option<u64> = if f.error_line > 0 { .Some(f.error_line) } else { .None }
+    let copt: Option<u64> = if f.error_col > 0 { .Some(f.error_col) } else { .None }
+    let text = format_located_diag(fopt, lopt, copt, f.error_msg)
+    if f.has_stack && f.stack.contains(f.error_msg) && text.len() >= f.error_msg.len() {
+        let base = text[0..(text.len() - f.error_msg.len())].clone()
+        text = "$base${f.stack}"
+    }
+    if f.has_data {
+        text.push("\n  data: ${f.data}")
+    }
+    text
+}
+
+priv struct NreplJob {
+    pub msg_id: MsgId
+    pub sid: str
+    pub file_name: str
+    pub placed_code: str
+    pub ns_override: Option<str>
+    pub load_file: bool
+}
+
+priv fn run_connected_eval_task(
+    move writer: std.sync.Shared<std.sync.Mutex<i32>>,
+    move shared: std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.DevServerState>>,
+    move notify: std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.NotifyHub>>,
+    move sessions: std.sync.Shared<std.sync.Mutex<Vec<light_cljs.dev_session.DevSession>>>,
+    move jobs: std.sync.Shared<std.sync.Mutex<Map<u64, NreplJob>>>,
+    job_id: u64
+) needs { std.sys.Net, std.sys.Fs } {
+    let job_opt = jobs.with_mutex { mut jm => jm.remove(job_id) }
+    std.sync.Shared.release_mutex(move jobs)
+    let .Some(job) = job_opt else {
+        std.sync.Shared.release_mutex(move sessions)
+        std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
+        std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.release_mutex(move writer)
+        return
+    }
+    let msg_id = job.msg_id
+    let sid = job.sid
+    let file_name = job.file_name
+    let placed_code = job.placed_code
+    let ns_override = job.ns_override
+    let load_file = job.load_file
+    let msg_id_opt: Option<str> = if msg_id.tag == 1 { .Some(msg_id.text.clone()) } else { .None }
+    let res = light_cljs.dev_server.eval_forms_connected(
+        shared,
+        notify,
+        sessions,
+        light_cljs.dev_server.EvalRequest {
+            sid: sid.clone()
+            file: file_name.clone()
+            text: placed_code.clone()
+            ns_override: clone_opt_str(ns_override)
+            restore_ns: load_file
+            msg_id: msg_id_opt
+            print: light_cljs.dev_server.PrintOptions.default_options()
+        }
+    )
+    let last_val: Option<str> = .None
+    for i in 0..res.forms.len() {
+        let f = res.forms[i]
+        for wi in 0..f.warnings.len() {
+            let w = f.warnings[wi]
+            let wtxt = "WARNING: ${format_located_diag(w.file, w.line, w.column, w.message)}\n"
+            let wd = light_cljs.bencode.BencodeDoc.new()
+            let wv = wd.add_text(wtxt)
+            let we: Vec<light_cljs.bencode.DictEntry> = []
+            add_dict_entry(mut wd, mut we, "err", wv)
+            send_reply_id(writer, msg_id, .Some(sid.clone()), mut wd, mut we)
+        }
+        if f.ok {
+            if load_file {
+                last_val = .Some(f.value.clone())
+            } else {
+                let d = light_cljs.bencode.BencodeDoc.new()
+                let vv = d.add_text(f.value)
+                let nv = d.add_text(f.ns_name)
+                let entries: Vec<light_cljs.bencode.DictEntry> = []
+                add_dict_entry(mut d, mut entries, "value", vv)
+                add_dict_entry(mut d, mut entries, "ns", nv)
+                send_reply_id(writer, msg_id, .Some(sid.clone()), mut d, mut entries)
+            }
+        } else {
+            last_val = .None
+            let etxt = "${format_form_error(f)}\n"
+            let d1 = light_cljs.bencode.BencodeDoc.new()
+            let ev = d1.add_text(etxt)
+            let e1: Vec<light_cljs.bencode.DictEntry> = []
+            add_dict_entry(mut d1, mut e1, "err", ev)
+            send_reply_id(writer, msg_id, .Some(sid.clone()), mut d1, mut e1)
+            let cls = "light-cljs/${f.phase}-error"
+            let d2 = light_cljs.bencode.BencodeDoc.new()
+            let exv = d2.add_text(cls)
+            let rexv = d2.add_text(cls)
+            let stv = d2.add_texts(["eval-error"])
+            let e2: Vec<light_cljs.bencode.DictEntry> = []
+            add_dict_entry(mut d2, mut e2, "ex", exv)
+            add_dict_entry(mut d2, mut e2, "root-ex", rexv)
+            add_dict_entry(mut d2, mut e2, "status", stv)
+            send_reply_id(writer, msg_id, .Some(sid.clone()), mut d2, mut e2)
+        }
+    }
+    if load_file {
+        if last_val is .Some(lv) {
+            let d = light_cljs.bencode.BencodeDoc.new()
+            let vv = d.add_text(lv)
+            let nv = d.add_text(res.ns_name)
+            let entries: Vec<light_cljs.bencode.DictEntry> = []
+            add_dict_entry(mut d, mut entries, "value", vv)
+            add_dict_entry(mut d, mut entries, "ns", nv)
+            send_reply_id(writer, msg_id, .Some(sid.clone()), mut d, mut entries)
+        }
+    }
+    if res.interrupted {
+        send_status_id(writer, msg_id, .Some(sid.clone()), ["interrupted"])
+    }
+    send_status_id(writer, msg_id, .Some(sid.clone()), ["done"])
+    std.sync.Shared.release_mutex(move sessions)
+    std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move writer)
 }
 
 priv fn resolve_req_ns(
@@ -818,7 +1008,7 @@ priv fn resolve_req_ns(
 }
 
 priv fn ensure_session(
-    fd: std.os.Fd,
+    writer: view std.sync.Shared<std.sync.Mutex<i32>>,
     req_doc: light_cljs.bencode.BencodeDoc,
     req_id: light_cljs.bencode.BencodeId,
     mut opened: Vec<str>,
@@ -831,7 +1021,7 @@ priv fn ensure_session(
             if exists {
                 return .Some(sid.clone())
             }
-            send_status(fd, req_doc, req_id, .Some(sid.clone()), ["error", "unknown-session", "done"])
+            send_status(writer, req_doc, req_id, .Some(sid.clone()), ["error", "unknown-session", "done"])
             return .None
         }
     }
@@ -872,7 +1062,7 @@ priv fn line_col_after(text: str, line: u64, col: u64) -> (u64, u64) {
 }
 
 priv fn handle_eval(
-    fd: std.os.Fd,
+    writer: view std.sync.Shared<std.sync.Mutex<i32>>,
     req_doc: light_cljs.bencode.BencodeDoc,
     req_id: light_cljs.bencode.BencodeId,
     load_file: bool,
@@ -882,7 +1072,7 @@ priv fn handle_eval(
     mut repl_opt: Option<light_cljs.repl_session.ReplSession>,
     source_roots: [str]
 ) needs { std.sys.Net, std.sys.Fs } {
-    let .Some(sid) = ensure_session(fd, req_doc, req_id, mut opened, mut own, shared) else { return }
+    let .Some(sid) = ensure_session(writer, req_doc, req_id, mut opened, mut own, shared) else { return }
     let code_key = if load_file { "file" } else { "code" }
     let code_opt: Option<str> = match req_doc.get(req_id, code_key) {
         .Some(cid) => req_doc.as_str(cid)
@@ -890,7 +1080,7 @@ priv fn handle_eval(
     }
     let .Some(code) = code_opt else {
         let what = if load_file { "no-file" } else { "no-code" }
-        send_status(fd, req_doc, req_id, .Some(sid), ["error", what, "done"])
+        send_status(writer, req_doc, req_id, .Some(sid), ["error", what, "done"])
         return
     }
     let file_name: str = if load_file {
@@ -928,8 +1118,8 @@ priv fn handle_eval(
                 let ev = d.add_text("$err\n")
                 let entries: Vec<light_cljs.bencode.DictEntry> = []
                 add_dict_entry(mut d, mut entries, "err", ev)
-                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d, mut entries)
-                send_status(fd, req_doc, req_id, .Some(sid), ["error", "done"])
+                send_reply(writer, req_doc, req_id, .Some(sid.clone()), mut d, mut entries)
+                send_status(writer, req_doc, req_id, .Some(sid), ["error", "done"])
                 return
             }
         }
@@ -972,7 +1162,7 @@ priv fn handle_eval(
                         let entries: Vec<light_cljs.bencode.DictEntry> = []
                         add_dict_entry(mut d, mut entries, "value", vv)
                         add_dict_entry(mut d, mut entries, "ns", nv)
-                        send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d, mut entries)
+                        send_reply(writer, req_doc, req_id, .Some(sid.clone()), mut d, mut entries)
                     }
                 } else {
                     last_val = .None
@@ -981,7 +1171,7 @@ priv fn handle_eval(
                     let ev = d1.add_text("${step.error}\n")
                     let e1: Vec<light_cljs.bencode.DictEntry> = []
                     add_dict_entry(mut d1, mut e1, "err", ev)
-                    send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d1, mut e1)
+                    send_reply(writer, req_doc, req_id, .Some(sid.clone()), mut d1, mut e1)
                     let d2 = light_cljs.bencode.BencodeDoc.new()
                     let exv = d2.add_text("light-cljs/eval-error")
                     let rexv = d2.add_text("light-cljs/eval-error")
@@ -990,7 +1180,7 @@ priv fn handle_eval(
                     add_dict_entry(mut d2, mut e2, "ex", exv)
                     add_dict_entry(mut d2, mut e2, "root-ex", rexv)
                     add_dict_entry(mut d2, mut e2, "status", stv)
-                    send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d2, mut e2)
+                    send_reply(writer, req_doc, req_id, .Some(sid.clone()), mut d2, mut e2)
                     break
                 }
             }
@@ -1001,7 +1191,7 @@ priv fn handle_eval(
                 let ev = d1.add_text("unexpected end of input\n")
                 let e1: Vec<light_cljs.bencode.DictEntry> = []
                 add_dict_entry(mut d1, mut e1, "err", ev)
-                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d1, mut e1)
+                send_reply(writer, req_doc, req_id, .Some(sid.clone()), mut d1, mut e1)
                 let d2 = light_cljs.bencode.BencodeDoc.new()
                 let exv = d2.add_text("light-cljs/compile-error")
                 let rexv = d2.add_text("light-cljs/compile-error")
@@ -1010,7 +1200,7 @@ priv fn handle_eval(
                 add_dict_entry(mut d2, mut e2, "ex", exv)
                 add_dict_entry(mut d2, mut e2, "root-ex", rexv)
                 add_dict_entry(mut d2, mut e2, "status", stv)
-                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d2, mut e2)
+                send_reply(writer, req_doc, req_id, .Some(sid.clone()), mut d2, mut e2)
                 break
             }
             .Error(msg) => {
@@ -1019,7 +1209,7 @@ priv fn handle_eval(
                 let ev = d1.add_text("$msg\n")
                 let e1: Vec<light_cljs.bencode.DictEntry> = []
                 add_dict_entry(mut d1, mut e1, "err", ev)
-                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d1, mut e1)
+                send_reply(writer, req_doc, req_id, .Some(sid.clone()), mut d1, mut e1)
                 let d2 = light_cljs.bencode.BencodeDoc.new()
                 let exv = d2.add_text("light-cljs/compile-error")
                 let rexv = d2.add_text("light-cljs/compile-error")
@@ -1028,7 +1218,7 @@ priv fn handle_eval(
                 add_dict_entry(mut d2, mut e2, "ex", exv)
                 add_dict_entry(mut d2, mut e2, "root-ex", rexv)
                 add_dict_entry(mut d2, mut e2, "status", stv)
-                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d2, mut e2)
+                send_reply(writer, req_doc, req_id, .Some(sid.clone()), mut d2, mut e2)
                 break
             }
         }
@@ -1045,7 +1235,7 @@ priv fn handle_eval(
                 let entries: Vec<light_cljs.bencode.DictEntry> = []
                 add_dict_entry(mut d, mut entries, "value", vv)
                 add_dict_entry(mut d, mut entries, "ns", nv)
-                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d, mut entries)
+                send_reply(writer, req_doc, req_id, .Some(sid.clone()), mut d, mut entries)
             }
         }
     }
@@ -1054,19 +1244,21 @@ priv fn handle_eval(
     shared.with_mutex { mut st =>
         st.repl_sessions.insert(sid.clone(), final_ns)
     }
-    send_status(fd, req_doc, req_id, .Some(sid), ["done"])
+    send_status(writer, req_doc, req_id, .Some(sid), ["done"])
 }
 
 priv fn handle_message(
-    fd: std.os.Fd,
+    writer: view std.sync.Shared<std.sync.Mutex<i32>>,
     req_doc: light_cljs.bencode.BencodeDoc,
     req_id: light_cljs.bencode.BencodeId,
     mut opened: Vec<str>,
     mut own: Option<str>,
     shared: view std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.DevServerState>>,
+    notify: view std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.NotifyHub>>,
+    sessions: view std.sync.Shared<std.sync.Mutex<Vec<light_cljs.dev_session.DevSession>>>,
     mut repl_opt: Option<light_cljs.repl_session.ReplSession>,
     source_roots: [str]
-) needs { std.sys.Net, std.sys.Fs } {
+) -> Option<(MsgId, str, str, str, Option<str>, bool)> needs { std.sys.Net, std.sys.Fs } {
     let op: str = match req_doc.get(req_id, "op") {
         .Some(oid) => req_doc.as_str(oid) ?? ""
         .None => ""
@@ -1117,8 +1309,8 @@ priv fn handle_message(
         add_dict_entry(mut d, mut entries, "versions", ver_id)
         add_dict_entry(mut d, mut entries, "aux", aux_id)
         add_dict_entry(mut d, mut entries, "status", st_id)
-        send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
-        return
+        send_reply(writer, req_doc, req_id, req_session, mut d, mut entries)
+        return .None
     }
     if op == "clone" {
         let (_, new_id) = shared.with_mutex { mut st =>
@@ -1132,12 +1324,13 @@ priv fn handle_message(
         let entries: Vec<light_cljs.bencode.DictEntry> = []
         add_dict_entry(mut d, mut entries, "new-session", nsv)
         add_dict_entry(mut d, mut entries, "status", stv)
-        send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
-        return
+        send_reply(writer, req_doc, req_id, req_session, mut d, mut entries)
+        return .None
     }
     if op == "close" {
-        let .Some(sid) = ensure_session(fd, req_doc, req_id, mut opened, mut own, shared) else { return }
+        let .Some(sid) = ensure_session(writer, req_doc, req_id, mut opened, mut own, shared) else { return .None }
         shared.with_mutex { mut st =>
+            let _ = st.interrupt_session(notify, sid, .None)
             let _ = st.close_session(sid)
         }
         let keep: Vec<str> = []
@@ -1146,8 +1339,8 @@ priv fn handle_message(
         }
         opened = move keep
         if own is .Some(o) && o == sid { own = .None }
-        send_status(fd, req_doc, req_id, .Some(sid), ["session-closed", "done"])
-        return
+        send_status(writer, req_doc, req_id, .Some(sid), ["session-closed", "done"])
+        return .None
     }
     if op == "ls-sessions" {
         let ids = shared.with_mutex { mut st => st.session_ids() }
@@ -1157,13 +1350,26 @@ priv fn handle_message(
         let entries: Vec<light_cljs.bencode.DictEntry> = []
         add_dict_entry(mut d, mut entries, "sessions", sv)
         add_dict_entry(mut d, mut entries, "status", stv)
-        send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
-        return
+        send_reply(writer, req_doc, req_id, req_session, mut d, mut entries)
+        return .None
     }
     if op == "interrupt" {
-        let .Some(sid) = ensure_session(fd, req_doc, req_id, mut opened, mut own, shared) else { return }
-        send_status(fd, req_doc, req_id, .Some(sid), ["session-idle", "done"])
-        return
+        let .Some(sid) = ensure_session(writer, req_doc, req_id, mut opened, mut own, shared) else { return .None }
+        let asked_opt: Option<str> = match req_doc.get(req_id, "interrupt-id") {
+            .Some(iid) => req_doc.as_str(iid)
+            .None => .None
+        }
+        let outcome = shared.with_mutex { mut st =>
+            st.interrupt_session(notify, sid, asked_opt)
+        }
+        if outcome == 1 {
+            send_status(writer, req_doc, req_id, .Some(sid), ["done"])
+        } else if outcome == 2 {
+            send_status(writer, req_doc, req_id, .Some(sid), ["error", "interrupt-id-mismatch", "done"])
+        } else {
+            send_status(writer, req_doc, req_id, .Some(sid), ["session-idle", "done"])
+        }
+        return .None
     }
     if op == "completions" {
         let ns_name = resolve_req_ns(req_doc, req_id, own, shared)
@@ -1193,8 +1399,8 @@ priv fn handle_message(
         let entries: Vec<light_cljs.bencode.DictEntry> = []
         add_dict_entry(mut d, mut entries, "completions", lv)
         add_dict_entry(mut d, mut entries, "status", stv)
-        send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
-        return
+        send_reply(writer, req_doc, req_id, req_session, mut d, mut entries)
+        return .None
     }
     if op == "lookup" {
         let ns_name = resolve_req_ns(req_doc, req_id, own, shared)
@@ -1258,12 +1464,75 @@ priv fn handle_message(
                 add_dict_entry(mut d, mut entries, "status", stv)
             }
         }
-        send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
-        return
+        send_reply(writer, req_doc, req_id, req_session, mut d, mut entries)
+        return .None
     }
     if op == "eval" || op == "load-file" {
-        handle_eval(fd, req_doc, req_id, op == "load-file", mut opened, mut own, shared, mut repl_opt, source_roots)
-        return
+        let load_file = op == "load-file"
+        let has_session = sessions.with_mutex { mut ss => !ss.is_empty() }
+        let use_connected = has_session && shared.with_mutex { mut st =>
+            if st.any_runtimes() {
+                true
+            } else {
+                match req_session {
+                    .Some(s) => match st.session_runtimes.lookup(s) {
+                        .Some(.Some(_)) => true
+                        _ => false
+                    }
+                    .None => false
+                }
+            }
+        }
+        if use_connected {
+            let .Some(sid) = ensure_session(writer, req_doc, req_id, mut opened, mut own, shared) else { return .None }
+            let code_key = if load_file { "file" } else { "code" }
+            let code_opt: Option<str> = match req_doc.get(req_id, code_key) {
+                .Some(cid) => req_doc.as_str(cid)
+                .None => .None
+            }
+            let .Some(code) = code_opt else {
+                let what = if load_file { "no-file" } else { "no-code" }
+                send_status(writer, req_doc, req_id, .Some(sid), ["error", what, "done"])
+                return .None
+            }
+            let file_name: str = if load_file {
+                match req_doc.get(req_id, "file-path") {
+                    .Some(fid) => req_doc.as_str(fid) ?? "<nrepl>"
+                    .None => match req_doc.get(req_id, "file-name") {
+                        .Some(fid) => req_doc.as_str(fid) ?? "<nrepl>"
+                        .None => "<nrepl>"
+                    }
+                }
+            } else {
+                match req_doc.get(req_id, "file") {
+                    .Some(fid) => req_doc.as_str(fid) ?? "<nrepl>"
+                    .None => "<nrepl>"
+                }
+            }
+            let line_opt: Option<u64> = if load_file { .None } else {
+                match req_doc.get_int(req_id, "line") {
+                    .Some(n) if n >= 1 => .Some(n.to_u64())
+                    _ => .None
+                }
+            }
+            let col_opt: Option<u64> = if load_file { .None } else {
+                match req_doc.get_int(req_id, "column") {
+                    .Some(n) if n >= 1 => .Some(n.to_u64())
+                    _ => .None
+                }
+            }
+            let placed_code = light_cljs.dev_repl.placed(code, line_opt, col_opt)
+            let ns_override: Option<str> = match req_doc.get(req_id, "ns") {
+                .Some(nid) => match req_doc.as_str(nid) {
+                    .Some(ns_s) if !ns_s.is_empty() => .Some(ns_s.clone())
+                    _ => .None
+                }
+                .None => .None
+            }
+            return .Some((msg_id_from(req_doc, req_id), move sid, move file_name, move placed_code, move ns_override, load_file))
+        }
+        handle_eval(writer, req_doc, req_id, load_file, mut opened, mut own, shared, mut repl_opt, source_roots)
+        return .None
     }
     let d = light_cljs.bencode.BencodeDoc.new()
     let stv = d.add_texts(["error", "unknown-op", "done"])
@@ -1271,15 +1540,20 @@ priv fn handle_message(
     let entries: Vec<light_cljs.bencode.DictEntry> = []
     add_dict_entry(mut d, mut entries, "status", stv)
     add_dict_entry(mut d, mut entries, "op", opv)
-    send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
+    send_reply(writer, req_doc, req_id, req_session, mut d, mut entries)
+    .None
 }
 
 pub fn serve_connection(
     fd_raw: i32,
     has_initial_d: bool,
-    move shared: std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.DevServerState>>
-) needs { std.sys.Net, std.sys.Fs } {
-    let fd = std.os.from_raw(fd_raw)
+    move shared: std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.DevServerState>>,
+    move notify: std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.NotifyHub>>,
+    move sessions: std.sync.Shared<std.sync.Mutex<Vec<light_cljs.dev_session.DevSession>>>
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    let writer = std.sync.Shared.new_mutex(fd_raw)
+    let jobs: std.sync.Shared<std.sync.Mutex<Map<u64, NreplJob>>> = std.sync.Shared.new_mutex(Map.new())
+    let next_job_id: u64 = 1
     let rx = std.bytes.Bytes.with_capacity(4096)
     if has_initial_d {
         rx.push_byte('d')
@@ -1293,33 +1567,64 @@ pub fn serve_connection(
     let own: Option<str> = .None
     let repl_opt: Option<light_cljs.repl_session.ReplSession> = .None
     let alive = true
-    while alive {
-        let doc = light_cljs.bencode.BencodeDoc.new()
-        let parsed = light_cljs.bencode.parse_prefix(mut doc, rx.view_of())
-        if parsed.tag == 0 {
-            let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch { std.sys.IoError { .. } => 0 }
-            if n == 0 { break }
-        } else if parsed.tag == 1 {
-            let next_rx = std.bytes.Bytes.new()
-            let cur_v = rx.view_of()
-            if parsed.consumed < cur_v.len() {
-                next_rx.push_bytes(cur_v[parsed.consumed..cur_v.len()])
-            }
-            rx = move next_rx
-            if !(doc.nodes[parsed.id.index] is .Dict(_)) {
-                alive = false
+    scope {
+        let eval_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        while alive {
+            let doc = light_cljs.bencode.BencodeDoc.new()
+            let parsed = light_cljs.bencode.parse_prefix(mut doc, rx.view_of())
+            if parsed.tag == 0 {
+                let fd_r = std.os.from_raw(fd_raw)
+                let n = std.sys.Net.recv_upto(fd_r, mut rx, 4096) catch { std.sys.IoError { .. } => 0 }
+                let _ = std.os.into_raw(move fd_r)
+                if n == 0 { break }
+            } else if parsed.tag == 1 {
+                let next_rx = std.bytes.Bytes.new()
+                let cur_v = rx.view_of()
+                if parsed.consumed < cur_v.len() {
+                    next_rx.push_bytes(cur_v[parsed.consumed..cur_v.len()])
+                }
+                rx = move next_rx
+                if !(doc.nodes[parsed.id.index] is .Dict(_)) {
+                    alive = false
+                } else {
+                    if handle_message(writer, doc, parsed.id, mut opened, mut own, shared, notify, sessions, mut repl_opt, source_roots.view_of()) is .Some(job) {
+                        let (mid_v, jsid, jfile, jcode, jns, jload) = move job
+                        let jid = next_job_id
+                        next_job_id += 1
+                        jobs.with_mutex { mut jm =>
+                            jm.insert(jid, NreplJob {
+                                msg_id: move mid_v
+                                sid: move jsid
+                                file_name: move jfile
+                                placed_code: move jcode
+                                ns_override: move jns
+                                load_file: jload
+                            })
+                        }
+                        let t = fork {
+                            run_connected_eval_task(writer.share(), shared.share(), notify.share(), sessions.share(), jobs.share(), jid)
+                        }
+                        eval_tasks.push_linear(move t)
+                    }
+                }
             } else {
-                handle_message(fd, doc, parsed.id, mut opened, mut own, shared, mut repl_opt, source_roots.view_of())
+                alive = false
             }
-        } else {
-            alive = false
+        }
+        shared.with_mutex { mut st =>
+            for i in 0..opened.len() {
+                let _ = st.interrupt_session(notify, opened[i], .None)
+                let _ = st.close_session(opened[i])
+            }
+        }
+        std.Vec.drain_with(move eval_tasks) { move t =>
+            t.join_ok()
         }
     }
-    shared.with_mutex { mut st =>
-        for i in 0..opened.len() {
-            let _ = st.close_session(opened[i])
-        }
-    }
-    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex(move jobs)
+    std.sync.Shared.release_mutex(move writer)
+    std.sys.Net.close_quiet(std.os.from_raw(fd_raw))
+    std.sync.Shared.release_mutex(move sessions)
+    std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
     std.sync.Shared.release_mutex(move shared)
 }

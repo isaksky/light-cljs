@@ -1,0 +1,239 @@
+namespace light_cljs.stage6_dev2_tests
+
+// Stage 6W-2 unit tests for `light_cljs.dev_session` and incremental `light_cljs.dev_watch`.
+
+priv fn write_file_in(dir: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join_in(std.path.host_flavor(), dir, rel)
+    if (try std.path.parent(full)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    light_cljs.fs_write.write_text_atomic(full, content)?
+}
+
+priv fn actions_has_error(actions: [light_cljs.dev_session.Action]) -> bool {
+    for i in 0..actions.len() {
+        if actions[i] is .Error(_) { return true }
+    }
+    false
+}
+
+priv fn load_units_of(actions: [light_cljs.dev_session.Action]) -> Vec<light_cljs.dev_session.Unit> {
+    let out: Vec<light_cljs.dev_session.Unit> = []
+    for i in 0..actions.len() {
+        if actions[i] is .Load(us) {
+            for j in 0..us.len() {
+                out.push(light_cljs.dev_session.Unit.clone_unit(us[j]))
+            }
+        }
+    }
+    out
+}
+
+test "stage6_dev2 DevSession source script and namespace_unit" {
+    provide { std.sys.Host } {
+        let opts = light_cljs.dev_session.DevSessionOptions.default_options()
+        let s = light_cljs.dev_session.DevSession.new(move opts)
+        s.set_page_key(light_cljs.dev_build.dev_key(.None, "demo.app"))
+        assert s.warning_mode()
+        assert s.namespace() == "cljs.user"
+        let _ = s.declare("light.dev", "inspect")
+        let src = light_cljs.source_provider.SourceInput.new("demo/app.cljs", "(ns demo.app)\n(def x 41)\n(defn inc-x [] (+ x 1))\n(inc-x)")
+        let actions = s.source(src)
+        assert !actions_has_error(actions.view_of())
+        let scr = light_cljs.dev_session.script(actions.view_of())
+        assert scr.contains("createNs")
+        assert scr.contains("demo.app")
+        assert scr.contains("__lightRuntime")
+
+        let units: Vec<light_cljs.dev_session.Unit> = []
+        for i in 0..actions.len() {
+            if actions[i] is .Invoke(u) {
+                units.push(light_cljs.dev_session.Unit.clone_unit(u))
+            }
+        }
+        assert units.len() >= 3
+        let (jf, mf) = light_cljs.dev_session.namespace_unit(
+            s, "demo.app", [], ["demo.app"], units.view_of(), false, { p => p.clone() }
+        )
+        assert jf.name == "demo.app.js"
+        assert mf.name == "demo.app.js.map"
+        assert jf.text.contains("globalThis.__lightDev")
+        assert jf.text.contains("sourceMappingURL=demo.app.js.map")
+        assert mf.text.contains("\"mappings\"")
+    }
+}
+
+test "stage6_dev2 DevSession load_namespace_file transactional reload and unbinds" {
+    provide { std.sys.Host } {
+        try {
+            let td = std.r#test.TempDir.with_prefix("light-s6d2-tx-")?
+            let root = td.path().clone()
+            let src_dir = std.path.join_in(std.path.host_flavor(), root, "src")
+            write_file_in(src_dir, "demo/u.cljs", "(ns demo.u)\n(def a 1)\n(def b 2)\n")?
+
+            let opts = light_cljs.dev_session.DevSessionOptions.default_options()
+            opts.roots = [src_dir.clone()]
+            opts.has_provider = true
+            let s = light_cljs.dev_session.DevSession.new(move opts)
+
+            let acts1 = s.load_namespace_file("demo.u", light_cljs.source_provider.SourceInput.new("demo/u.cljs", "(ns demo.u)\n(def a 1)\n(def b 2)\n"))
+            assert !actions_has_error(acts1.view_of())
+            assert s.compiler.defines("demo.u", "a")
+            assert s.compiler.defines("demo.u", "b")
+            assert s.unbinds("demo.u").is_empty()
+
+            // Failing reload rolls back cleanly (old vars preserved, temp var removed).
+            let acts_bad = s.load_namespace_file("demo.u", light_cljs.source_provider.SourceInput.new("demo/u.cljs", "(ns demo.u)\n(def temp 99)\n(def broken ("))
+            assert actions_has_error(acts_bad.view_of())
+            assert s.compiler.defines("demo.u", "a")
+            assert s.compiler.defines("demo.u", "b")
+            assert !s.compiler.defines("demo.u", "temp")
+
+            // Successful reload removing `b` emits delete statement in unbinds.
+            let acts2 = s.load_namespace_file("demo.u", light_cljs.source_provider.SourceInput.new("demo/u.cljs", "(ns demo.u)\n(def a 10)\n"))
+            assert !actions_has_error(acts2.view_of())
+            assert s.compiler.defines("demo.u", "a")
+            assert !s.compiler.defines("demo.u", "b")
+            let ub = s.unbinds("demo.u")
+            assert ub.contains("delete globalThis.__lightApplicationRoots")
+            assert ub.contains("demo.u/b")
+            let _ = load_units_of(acts2.view_of())
+            td.close()?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+    }
+}
+
+test "stage6_dev2 DevSession require cycle detection" {
+    provide { std.sys.Host } {
+        try {
+            let td = std.r#test.TempDir.with_prefix("light-s6d2-cyc-")?
+            let root = td.path().clone()
+            let src_dir = std.path.join_in(std.path.host_flavor(), root, "src")
+            write_file_in(src_dir, "demo/x.cljs", "(ns demo.x (:require [demo.y]))\n(def x 1)\n")?
+            write_file_in(src_dir, "demo/y.cljs", "(ns demo.y (:require [demo.x]))\n(def y 2)\n")?
+
+            let opts = light_cljs.dev_session.DevSessionOptions.default_options()
+            opts.roots = [src_dir.clone()]
+            opts.has_provider = true
+            let s = light_cljs.dev_session.DevSession.new(move opts)
+            let acts = s.source(light_cljs.source_provider.SourceInput.new("repl", "(require 'demo.x)"))
+            let found_cycle = false
+            for i in 0..acts.len() {
+                if acts[i] is .Error(e) && e.message.contains("cycle") {
+                    found_cycle = true
+                }
+            }
+            assert found_cycle
+            td.close()?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+    }
+}
+
+test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            try {
+                let td = std.r#test.TempDir.with_prefix("light-s6d2-watch-")?
+                let root = td.path().clone()
+                let flavor = std.path.host_flavor()
+                let src_dir = std.path.join_in(flavor, root, "src")
+                let out_dir = std.path.join_in(flavor, root, "out")
+                write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v \"v1\")\n(def temp 9)\n")?
+                write_file_in(src_dir, "demo/once.cljs", "(ns ^:dev/once demo.once)\n(def o \"o1\")\n")?
+                write_file_in(src_dir, "demo/always.cljs", "(ns ^:dev/always demo.always)\n(def a \"a1\")\n")?
+                write_file_in(src_dir, "demo/mac.cljs", "(ns demo.mac)\n(defmacro tag [] \"m1\")\n")?
+                write_file_in(src_dir, "demo/use_mac.cljs", "(ns demo.use-mac (:require [demo.mac :refer [tag]]))\n(def m (tag))\n")?
+                write_file_in(src_dir, "demo/app.cljs", "(ns demo.app (:require [demo.util] [demo.once] [demo.use-mac]))\n(def msg demo.util/v)\n")?
+                write_file_in(src_dir, "demo/entry.cljs", "(ns demo.entry (:require [demo.app] [demo.always]))\n(def root-msg demo.app/msg)\n")?
+
+                let wopts = light_cljs.dev_watch_cli.WatchOptions {
+                    entry: "demo.entry"
+                    module: light_cljs.module.Module { entries: ["demo.entry"], has_init_fn: false, init_fn: "", exports: [] }
+                    roots: [src_dir.clone()]
+                    deps: light_cljs.source_deps.DepsFlag { source: .Disabled, aliases: [] }
+                    out_dir: out_dir.clone()
+                    poll_ms: 50
+                    assertions: true
+                    serve: .None
+                    port_rule: .Exact
+                    serve_host: .None
+                    reload_dependents: false
+                    bundler: .Host
+                    nrepl: .None
+                    no_nrepl: true
+                    nrepl_port_dir: root.clone()
+                    http_port_file: .None
+                    mount: .None
+                    stats: false
+                    configuration: light_cljs.build_config.BuildConfiguration.new()
+                    blockers: []
+                    cache_dir: .None
+                    cache_retention: .None
+                    macro_limits: light_cljs.cli_help.MacroLimitFlags.empty()
+                    test_build: .None
+                }
+                let (ws, _) = match light_cljs.dev_watch.WatchBuildState.init(wopts, [src_dir.clone()], light_cljs.scheduler.SLOTS_ONE) {
+                    .Ok(pair) => move pair
+                    .Err(err) => { std.sys.Stdio.eprintln("INIT ERR: $err"); assert false; return }
+                }
+                assert ws.once.contains("demo.once")
+                assert ws.always.contains("demo.always")
+
+                // 1. Edit demo.util only -> demo.util + demo.always recompile; demo.app untouched.
+                let util_path = std.path.join_in(flavor, src_dir, "demo/util.cljs")
+                write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v \"v2\")\n")?
+                let r1 = ws.step([util_path.clone()], [])
+                assert r1.did_work && r1.error.is_none()
+                assert r1.recompiled.contains("demo.util")
+                assert r1.recompiled.contains("demo.always")
+                assert !r1.recompiled.contains("demo.app")
+                let util_js = std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.util.js"))?
+                assert util_js.contains("demo.util/temp")
+
+                // 2. Edit demo.once -> compiles to disk, excluded from SSE delta.
+                let once_path = std.path.join_in(flavor, src_dir, "demo/once.cljs")
+                write_file_in(src_dir, "demo/once.cljs", "(ns ^:dev/once demo.once)\n(def o \"o2\")\n")?
+                let r2 = ws.step([once_path], [])
+                assert r2.did_work && r2.error.is_none()
+                assert r2.recompiled.contains("demo.once")
+                let delta_has_once = for i in 0..r2.delta.len() {
+                    if r2.delta[i].ns_name == "demo.once" { break true }
+                } else { false }
+                assert !delta_has_once
+
+                // 3. Edit macro ns -> consumer demo.use-mac recompiled automatically.
+                let mac_path = std.path.join_in(flavor, src_dir, "demo/mac.cljs")
+                write_file_in(src_dir, "demo/mac.cljs", "(ns demo.mac)\n(defmacro tag [] \"m2\")\n")?
+                let r3 = ws.step([mac_path], [])
+                assert r3.did_work && r3.error.is_none()
+                assert r3.recompiled.contains("demo.mac")
+                assert r3.recompiled.contains("demo.use-mac")
+                let um_js = std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.use-mac.js"))?
+                assert um_js.contains("m2")
+
+                // 4. Compile error preserves previous demo.util.js and recovers on fix.
+                write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v (\n")?
+                let r4 = ws.step([util_path.clone()], [])
+                assert r4.did_work && r4.error.is_some()
+                let util_after_err = std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.util.js"))?
+                assert util_after_err.contains("v2")
+
+                write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v \"v3\")\n")?
+                let r5 = ws.step([util_path], [])
+                assert r5.did_work && r5.error.is_none()
+                let util_after_fix = std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.util.js"))?
+                assert util_after_fix.contains("v3")
+                td.close()?
+            } catch {
+                std.sys.IoError { .. } => assert false
+                std.Malformed { .. } => assert false
+            }
+        }
+    }
+}

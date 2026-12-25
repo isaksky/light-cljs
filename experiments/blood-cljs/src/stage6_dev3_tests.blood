@@ -1,0 +1,190 @@
+namespace light_cljs.stage6_dev3_tests
+
+// Unit tests for Stage 6W-3: dev_repl.declare, dev_repl.placed, dev_repl.compile,
+// and dev_server.interrupt_session (idle / mismatch / in-flight).
+
+test "dev_repl declare, placed, and compile" {
+    provide { std.sys.Host } {
+        let opts = light_cljs.dev_session.DevSessionOptions.default_options()
+        let session = light_cljs.dev_session.DevSession.new(move opts)
+        let d_res = light_cljs.dev_repl.declare(mut session)
+        assert d_res is .Ok(())
+        assert session.compiler.defines("light.dev", "runtimes")
+        assert session.compiler.defines("light.dev", "select!")
+        assert session.compiler.defines("light.dev", "repl")
+        assert session.compiler.defines("light.dev", "ref")
+        assert session.compiler.defines("light.dev", "inspect")
+
+        assert light_cljs.dev_repl.placed("(+ 1 2)", .None, .None) == "(+ 1 2)"
+        assert light_cljs.dev_repl.placed("x", .Some(3), .Some(4)) == "\n\n   x"
+        assert light_cljs.dev_repl.placed("x", .Some(0), .Some(0)) == "x"
+        assert light_cljs.dev_repl.placed("x", .Some(2000000), .Some(20000)) == "x"
+
+        let r_end = light_cljs.dev_repl.compile(mut session, "cljs.user", "<repl>", "   \n ", 0)
+        assert r_end is .End
+
+        let r_cmd = light_cljs.dev_repl.compile(mut session, "cljs.user", "<repl>", "(light.dev/runtimes)", 0)
+        match r_cmd {
+            .Form(cf) => {
+                assert cf.line == 1
+                assert cf.column == 1
+                assert cf.outcome is .Command(.Runtimes)
+            }
+            .End => assert false
+        }
+
+        let r_bad_cmd = light_cljs.dev_repl.compile(mut session, "cljs.user", "<repl>", "(light.dev/select! :bad)", 0)
+        match r_bad_cmd {
+            .Form(cf) => {
+                match cf.outcome {
+                    .Error { error, loads } => {
+                        assert error.message.contains("light.dev/select!")
+                        assert loads.is_empty()
+                    }
+                    _ => assert false
+                }
+            }
+            .End => assert false
+        }
+
+        let r_expr = light_cljs.dev_repl.compile(mut session, "cljs.user", "<repl>", "(+ 20 22)", 0)
+        match r_expr {
+            .Form(cf) => {
+                assert cf.ns_name == "cljs.user"
+                match cf.outcome {
+                    .Run { setup, loads, has_unit, unit } => {
+                        assert setup.is_empty()
+                        assert loads.is_empty()
+                        assert has_unit
+                        assert unit.ns_name == "cljs.user"
+                        assert !unit.js.contains("//# sourceURL=")
+                    }
+                    _ => assert false
+                }
+            }
+            .End => assert false
+        }
+
+        let r_err = light_cljs.dev_repl.compile(mut session, "cljs.user", "<repl>", "(+ 1", 0)
+        match r_err {
+            .Form(cf) => {
+                assert cf.cursor == 4
+                assert cf.outcome is .Error { .. }
+            }
+            .End => assert false
+        }
+    }
+}
+
+test "dev_server interrupt_session states and reply cancellation" {
+    let st = light_cljs.dev_server.DevServerState.new(
+        "/tmp",
+        "demo.app",
+        [],
+        light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: true }
+    )
+    let (sid, _) = st.open_session(.None)
+    let notify = std.sync.Shared.new_mutex(light_cljs.dev_server.NotifyHub.new())
+
+    // Idle
+    assert st.interrupt_session(notify, sid, .None) == 0
+
+    // Register an in-flight eval with id "ev-1" and pending reply channel "req-1"
+    let ch = std.sync.Channel.new<str>(1)
+    let sink = ch.sink()
+    notify.with_mutex { mut hub =>
+        hub.register_reply("req-1", 1, move sink)
+    }
+    st.session_eval.insert(sid.clone(), light_cljs.dev_server.SessionEvalState {
+        has_id: true
+        id: "ev-1"
+        req_id: "req-1"
+        rid: 1
+    })
+
+    // Mismatch leaves eval running
+    assert st.interrupt_session(notify, sid, .Some("wrong")) == 2
+    assert st.session_eval.contains(sid)
+    assert !st.interrupted_sessions.contains(sid)
+
+    // Matching interrupt cancels reply channel and records interrupted state
+    assert st.interrupt_session(notify, sid, .Some("ev-1")) == 1
+    assert !st.session_eval.contains(sid)
+    assert st.interrupted_sessions.contains(sid)
+    let recv_res = std.sync.Channel.recv_timeout(ch, 100000000)
+    assert recv_res is .Err(.Closed)
+    std.sync.Channel.release(move ch)
+
+    // Second interrupt is idle
+    assert st.interrupt_session(notify, sid, .None) == 0
+
+    std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
+}
+
+test "dev_repl compile multi-form with require emits loads and setup" {
+    provide { std.sys.Host } {
+        let tmp = match try std.r#test.TempDir.with_prefix("light-cljs-dev3-") {
+            .Ok(t) => move t
+            .Err(_) => { assert false; return }
+        }
+        let root = tmp.path().clone()
+        let demo_dir = std.path.join_in(std.path.host_flavor(), root, "demo")
+        let _ = try std.sys.Fs.make_dir_all(demo_dir)
+        let extra_path = std.path.join_in(std.path.host_flavor(), demo_dir, "extra.cljs")
+        let _ = try std.sys.write_text(extra_path, "(ns demo.extra)\n(defn hi [x] x)\n")
+
+        let opts = light_cljs.dev_session.DevSessionOptions.default_options()
+        opts.roots = [root.clone()]
+        opts.has_provider = true
+        let session = light_cljs.dev_session.DevSession.new(move opts)
+        let _ = light_cljs.dev_repl.declare(mut session)
+
+        let r_req = light_cljs.dev_repl.compile(mut session, "cljs.user", "<repl>", "(require '[demo.extra :as ex])", 0)
+        match r_req {
+            .Form(cf) => {
+                match cf.outcome {
+                    .Run { setup, loads, has_unit, unit: _ } => {
+                        assert !loads.is_empty()
+                        assert !setup.is_empty()
+                        assert !has_unit
+                        assert loads.contains("demo.extra")
+                    }
+                    _ => {
+                        tmp.close_quiet()
+                        assert false
+                        return
+                    }
+                }
+            }
+            .End => {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+        }
+        let r_call = light_cljs.dev_repl.compile(mut session, "cljs.user", "<repl>", "(ex/hi 7)", 0)
+        match r_call {
+            .Form(cf) => {
+                match cf.outcome {
+                    .Run { setup, loads, has_unit, unit } => {
+                        assert setup.is_empty()
+                        assert loads.is_empty()
+                        assert has_unit
+                        assert unit.js.contains("demo.extra")
+                    }
+                    _ => {
+                        tmp.close_quiet()
+                        assert false
+                        return
+                    }
+                }
+            }
+            .End => {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+        }
+        tmp.close_quiet()
+    }
+}

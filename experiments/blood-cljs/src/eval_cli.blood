@@ -355,11 +355,52 @@ priv fn has_ns_header(src: str) -> bool {
 }
 
 pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Fs } {
-    if src.contains("defmacro") || src.contains("macroexpand") || has_ns_header(src) {
+    if src.len() > opts.source_limit {
+        return .Err("compiler source byte limit exceeded")
+    }
+    if src.contains("defmacro") || src.contains("macroexpand") || has_ns_header(src) || src.contains("(require") {
         let roots = resolve_repl_roots(opts)
-        let s = light_cljs.repl_session.ReplSession.new(opts, roots.view_of())?
-        s.set_script_context(file_name, opts.arguments.view_of())
-        return s.eval_script_source(file_name, src)
+        let eopts = light_cljs.eval_session.EvalOptions.default_options()
+        eopts.has_provider = !roots.is_empty()
+        eopts.roots = move roots
+        eopts.max_source_bytes = opts.source_limit
+        eopts.max_output_bytes = opts.output_limit
+        eopts.print.length = opts.print.length
+        eopts.print.level = opts.print.level
+        eopts.assertions = !opts.elide_asserts
+        eopts.warning_mode = opts.warning_mode
+        eopts.unhandled_rejections = .Fail
+        let arg_copy: Vec<str> = Vec.with_capacity(opts.arguments.len())
+        for i in 0..opts.arguments.len() { arg_copy.push(opts.arguments[i].clone()) }
+        eopts.arguments = move arg_copy
+        let sess = match light_cljs.eval_session.EvalSession.new(move eopts) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e.format())
+        }
+        let inp = light_cljs.source_provider.SourceInput.new(file_name.clone(), src.clone())
+        let res = sess.eval_source(inp)
+        let stdout_bs = sess.take_stdout()
+        let stderr_bs = sess.take_stderr()
+        if opts.warning_mode {
+            let ws = sess.take_warnings()
+            if !ws.is_empty() {
+                let wb = std.bytes.Bytes.new()
+                for wi in 0..ws.len() {
+                    wb.push_str("WARNING: ${ws[wi].format()}\n")
+                }
+                let wbytes = std.bytes.Bytes.into_vec(move wb)
+                for b in wbytes { stderr_bs.push(b) }
+            }
+        }
+        let er = match res {
+            .Ok(r) => move r
+            .Err(e) => return .Err(e.format())
+        }
+        let rendered = match sess.print(er.value) {
+            .Ok(t) => move t
+            .Err(e) => return .Err(e.format())
+        }
+        return .Ok((move stdout_bs, move stderr_bs, move rendered))
     }
     eval_cljs_source(file_name, src, opts)
 }
@@ -694,6 +735,15 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Stdio, std.sys.
 }
 
 pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev1_oracle" {
+        return light_cljs.eval_compiler.run_dev1_oracle_cmd(args.view_of())
+    }
+    if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev2_oracle" {
+        return light_cljs.dev_session.run_dev2_smoke_cmd()
+    }
+    if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev4_oracle" {
+        return light_cljs.eval_session.run_dev4_oracle_cmd(args.view_of())
+    }
     let start: u64 = if repl { 1 } else { 0 }
     let rest: Vec<str> = []
     for i in start..args.len() { rest.push(args[i].clone()) }
