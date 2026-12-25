@@ -21,8 +21,18 @@ pub struct MacroHost {
     core_kinds_oid: u32
     prog_kinds_oid: u32
     config_map_oid: u32
+    rt_val: bbp.vm.value.Value
+    mh_val: bbp.vm.value.Value
+    invoke_fn: bbp.vm.value.Value
+    err_fmt_fn: bbp.vm.value.Value
+    macros_oid: u32
+    handles_gc_gen: u64
     synced_defs: Map<str, u64>
     pending_units: Vec<str>
+}
+
+pub struct MacroHostSnapshot {
+    pub snap: bbp.vm.snapshot.VmSnapshot
 }
 
 pub fn MacroHost.new() -> MacroHost {
@@ -40,8 +50,34 @@ pub fn MacroHost.new() -> MacroHost {
         core_kinds_oid: 0
         prog_kinds_oid: 0
         config_map_oid: 0
+        rt_val: bbp.vm.value.js_undefined()
+        mh_val: bbp.vm.value.js_undefined()
+        invoke_fn: bbp.vm.value.js_undefined()
+        err_fmt_fn: bbp.vm.value.js_undefined()
+        macros_oid: 0
+        handles_gc_gen: 0
         synced_defs: Map.new()
         pending_units: []
+    }
+}
+
+priv fn MacroHost.rebind_handles(mut mh: MacroHost) {
+    let rt = mh.vm.get_global("__lightRt")
+    let mh_v = mh.vm.get_global("__lightMacroHost")
+    mh.rt_val = rt
+    mh.mh_val = mh_v
+    mh.invoke_fn = mh.vm.heap.get_prop(mh_v, "invoke")
+    mh.err_fmt_fn = mh.vm.heap.get_prop(mh_v, "formatErr")
+    mh.macros_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "macros"))
+    mh.core_kinds_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "coreKinds"))
+    mh.prog_kinds_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "progKinds"))
+    mh.config_map_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "configMap"))
+    mh.handles_gc_gen = mh.vm.heap.gc_collections
+}
+
+priv fn MacroHost.ensure_handles(mut mh: MacroHost) {
+    if mh.handles_gc_gen != mh.vm.heap.gc_collections {
+        mh.rebind_handles()
     }
 }
 
@@ -94,6 +130,7 @@ priv fn MacroHost.ensure_emit_assets(mut mh: MacroHost) {
 pub fn MacroHost.set_config(mut mh: MacroHost, k: str, v: str) {
     mh.config_entries.insert(k.clone(), v.clone())
     if mh.booted {
+        mh.ensure_handles()
         let sv = mh.vm.heap.intern_str(v)
         mh.vm.heap.set_prop_own_flags(mh.config_map_oid.to_u64(), k, sv, true)
     }
@@ -168,6 +205,7 @@ priv fn record_do_kinds(mut mh: MacroHost, prog: light_cljs.ir.Program, ei: u64)
 
 priv fn set_prog_kind(mut mh: MacroHost, key: str, kind: str) {
     if mh.booted {
+        mh.ensure_handles()
         let sv = mh.vm.heap.intern_str(kind)
         mh.vm.heap.set_prop_own_flags(mh.prog_kinds_oid.to_u64(), key, sv, true)
     }
@@ -207,6 +245,7 @@ priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
     if mh.pending_units.is_empty() {
         return .Ok(())
     }
+    mh.ensure_handles()
     let units = std.mem.replace(mut mh.pending_units, [])
     for i in 0..units.len() {
         let unit = units[i]
@@ -222,12 +261,6 @@ pub fn MacroHost.has_macro(mh: MacroHost, ns: str, name: str) -> bool {
     mh.macros.contains("$ns/$name")
 }
 
-priv fn js_str_literal(s: str) -> str {
-    let b = std.bytes.Bytes.new()
-    light_cljs.source_map.json_string_into(mut b, s)
-    b.to_str() ?? "\"\""
-}
-
 priv fn split_macro_key(key: str) -> (str, str) {
     let bs: [u8] = key
     let slash: Option<u64> = for i in 0..bs.len() {
@@ -239,16 +272,14 @@ priv fn split_macro_key(key: str) -> (str, str) {
     }
 }
 
-priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
-    if mh.booted {
-        return .Ok(())
-    }
+priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
+    let vm = bbp.vm.eval_core.SessionVm.new()
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
     let boot = "globalThis.__lightRt = $rt_src; null;"
-    let r0 = mh.vm.eval_script(boot, BOOT_STEP_LIMIT)
+    let r0 = vm.eval_script(boot, BOOT_STEP_LIMIT)
     if r0.status != .Returned {
         let msg = if r0.status == .Thrown {
-            bbp.vm.eval_core.to_str_utf8(mh.vm.heap, r0.value)
+            bbp.vm.eval_core.to_str_utf8(vm.heap, r0.value)
         } else {
             "VM fault during macro host boot: ${r0.fault}"
         }
@@ -301,6 +332,7 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
     bridge_b.push_str(r"const args = [formVal, envVal]; for (let i = 1; i < items.length; i++) args.push(items[i]); ")
     bridge_b.push_str(r"const out = f.apply(null, args); ")
     bridge_b.push_str(r"return mh.toDesc(out, 0); }; ")
+    bridge_b.push_str(r"mh.formatErr = function(e) { return (r.compilerExceptionMessage && r.compilerExceptionMessage(e)) || String(e); }; ")
     bridge_b.push_str(r"globalThis.__lightMacroHost = mh; ")
     bridge_b.push_str(r"globalThis.lightCljsBuild = Object.freeze({ ")
     bridge_b.push_str(r"config: function(k) { return Object.prototype.hasOwnProperty.call(mh.configMap, k) ? mh.configMap[k] : null; }, ")
@@ -319,23 +351,20 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
     bridge_b.push_str(r"resource: function(p) { throw new Error('light.build/resource: unavailable for ' + p); }, ")
     bridge_b.push_str(r"optionalResource: function(p) { return null; } }); null;")
     let bridge_js = bridge_b.to_str() ?? "null;"
-    let r1 = mh.vm.eval_script(bridge_js, MACRO_STEP_LIMIT)
+    let r1 = vm.eval_script(bridge_js, MACRO_STEP_LIMIT)
     if r1.status != .Returned {
         let msg = if r1.status == .Thrown {
-            bbp.vm.eval_core.to_str_utf8(mh.vm.heap, r1.value)
+            bbp.vm.eval_core.to_str_utf8(vm.heap, r1.value)
         } else {
             "VM fault during macro host bridge init: ${r1.fault}"
         }
         return .Err(move msg)
     }
-    let mh_val = mh.vm.get_global("__lightMacroHost")
-    mh.core_kinds_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_val, "coreKinds"))
-    mh.prog_kinds_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_val, "progKinds"))
-    mh.config_map_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_val, "configMap"))
-    let v_fn = mh.vm.heap.intern_str("fn-var")
-    let v_var = mh.vm.heap.intern_str("var")
-    let v_mac = mh.vm.heap.intern_str("macro")
-    let core_oid = mh.core_kinds_oid.to_u64()
+    let mh_val = vm.get_global("__lightMacroHost")
+    let core_oid = bbp.vm.value.id(vm.heap.get_prop(mh_val, "coreKinds")).to_u64()
+    let v_fn = vm.heap.intern_str("fn-var")
+    let v_var = vm.heap.intern_str("var")
+    let v_mac = vm.heap.intern_str("macro")
     let bindings = light_cljs.core_tables.core_public_bindings()
     for bi in 0..bindings.len() {
         let bname = bindings[bi].name
@@ -348,13 +377,33 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
             || light_cljs.compiler_names.is_declaration_macro(bname)
             || light_cljs.compiler_names.is_definition_macro("cljs.core", bname)
         if is_fn {
-            mh.vm.heap.set_prop_own_flags(core_oid, bname, v_fn, true)
+            vm.heap.set_prop_own_flags(core_oid, bname, v_fn, true)
         } else if is_mac {
-            mh.vm.heap.set_prop_own_flags(core_oid, bname, v_mac, true)
+            vm.heap.set_prop_own_flags(core_oid, bname, v_mac, true)
         } else if provided {
-            mh.vm.heap.set_prop_own_flags(core_oid, bname, v_var, true)
+            vm.heap.set_prop_own_flags(core_oid, bname, v_var, true)
         }
     }
+    .Ok(move vm)
+}
+
+priv fn finalize_macro_host(move vm: bbp.vm.eval_core.SessionVm) -> MacroHost {
+    let mh = MacroHost.new()
+    mh.vm = move vm
+    mh.rebind_handles()
+    mh.ensure_emit_assets()
+    mh.booted = true
+    move mh
+}
+
+priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
+    if mh.booted {
+        mh.ensure_handles()
+        return .Ok(())
+    }
+    let vm = boot_base_macro_vm()?
+    mh.vm = move vm
+    mh.rebind_handles()
     let cfg_oid = mh.config_map_oid.to_u64()
     let ckeys = mh.config_entries.keys_view()
     for ci in 0..ckeys.len() {
@@ -367,6 +416,110 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
     mh.ensure_emit_assets()
     mh.booted = true
     .Ok(())
+}
+
+pub fn MacroHost.capture_snapshot() -> Result<MacroHostSnapshot, str> {
+    let vm = boot_base_macro_vm()?
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(vm, mut ctrl) else {
+        return .Err("macro host snapshot capture failed: ${ctrl.error}")
+    }
+    .Ok(MacroHostSnapshot { snap: move snap })
+}
+
+pub fn MacroHost.fork_from_snapshot(snap: MacroHostSnapshot) -> Result<MacroHost, str> {
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm) = bbp.vm.snapshot.fork(snap.snap, mut ctrl) else {
+        return .Err("macro host snapshot fork failed: ${ctrl.error}")
+    }
+    .Ok(finalize_macro_host(move vm))
+}
+
+pub fn MacroHost.from_bbps_bytes(bytes: [u8]) -> Result<MacroHost, str> {
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm) = bbp.vm.service_image.install_image(bytes, mut ctrl) else {
+        return .Err("macro host BBPS install failed: ${ctrl.error}")
+    }
+    .Ok(finalize_macro_host(move vm))
+}
+
+pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v2", rt_src, "bridge-v2")
+    if bbp.vm.runtime_cache.load_cached_image("mh-v2", key) is .Some(bytes) {
+        if MacroHost.from_bbps_bytes(bytes) is .Ok(mh) {
+            return .Ok(move mh)
+        }
+    }
+    let vm = boot_base_macro_vm()?
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
+        let img = bbp.vm.service_image.encode(snap)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v2", key, img)
+    }
+    .Ok(finalize_macro_host(move vm))
+}
+
+pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
+    let src_vm = if mh.booted {
+        let ctrl = bbp.vm.snapshot.SnapControl.default()
+        let .Some(snap) = bbp.vm.snapshot.capture(mh.vm, mut ctrl) else {
+            return .Err("macro host worker snapshot capture failed: ${ctrl.error}")
+        }
+        let fctrl = bbp.vm.snapshot.SnapControl.default()
+        let .Some(vm) = bbp.vm.snapshot.fork(snap, mut fctrl) else {
+            return .Err("macro host worker snapshot fork failed: ${fctrl.error}")
+        }
+        move vm
+    } else {
+        bbp.vm.eval_core.SessionVm.new()
+    }
+    let child = MacroHost.new()
+    child.booted = mh.booted
+    child.vm = move src_vm
+    child.manifest = if mh.manifest.is_some() { .Some(light_cljs.runtime_manifest.RuntimeManifest.empty()) } else { .None }
+    child.terse = if mh.terse.is_some() { .Some(light_cljs.terse.TerseRuntime.empty()) } else { .None }
+    let mkeys = mh.macros.items_view()
+    for i in 0..mkeys.len() { let _ = child.macros.insert(mkeys[i].clone()) }
+    let ukeys = mh.macro_units.keys_view()
+    for i in 0..ukeys.len() {
+        let k = ukeys[i]
+        if mh.macro_units.get_view(k) is .Some(v) { child.macro_units.insert(k.clone(), v.to_owned()) }
+    }
+    let skeys = mh.macro_sites.keys_view()
+    for i in 0..skeys.len() {
+        let k = skeys[i]
+        if mh.macro_sites.get_view(k) is .Some(t) { child.macro_sites.insert(k.clone(), (t.0.clone(), t.1, t.2)) }
+    }
+    for i in 0..mh.pending_macros.len() {
+        child.pending_macros.push((mh.pending_macros[i].0.clone(), mh.pending_macros[i].1.clone()))
+    }
+    let se_keys = mh.side_effect_exprs.items_view()
+    for i in 0..se_keys.len() { let _ = child.side_effect_exprs.insert(se_keys[i]) }
+    let ckeys = mh.config_entries.keys_view()
+    for i in 0..ckeys.len() {
+        let k = ckeys[i]
+        if mh.config_entries.get_view(k) is .Some(v) { child.config_entries.insert(k.clone(), v.to_owned()) }
+    }
+    let dkeys = mh.synced_defs.keys_view()
+    for i in 0..dkeys.len() {
+        let k = dkeys[i]
+        if mh.synced_defs.lookup(k) is .Some(v) { child.synced_defs.insert(k.clone(), v) }
+    }
+    for i in 0..mh.pending_units.len() { child.pending_units.push(mh.pending_units[i].clone()) }
+    if child.booted {
+        child.rebind_handles()
+    }
+    .Ok(move child)
+}
+
+pub fn MacroHost.collect_gc(mut mh: MacroHost) -> bbp.vm.reclaim.GcStats {
+    if !mh.booted {
+        return bbp.vm.reclaim.GcStats.empty()
+    }
+    let st = mh.vm.collect_gc()
+    mh.rebind_handles()
+    st
 }
 
 priv fn push_arr(mut h: bbp.vm.eval_core.VmHeap, move elems: Vec<bbp.vm.value.Value>) -> bbp.vm.value.Value {
@@ -572,8 +725,9 @@ pub fn vm_desc_to_datum(
 
 priv fn format_vm_err(mut mh: MacroHost, res: bbp.vm.eval_core.EvalResult, prefix: str) -> str {
     if res.status == .Thrown {
-        mh.vm.set_global("__lightMErr", res.value)
-        let er = mh.vm.eval_script(r"(globalThis.__lightRt.compilerExceptionMessage && globalThis.__lightRt.compilerExceptionMessage(globalThis.__lightMErr)) || String(globalThis.__lightMErr);", MACRO_STEP_LIMIT)
+        mh.ensure_handles()
+        let args: [bbp.vm.value.Value] = [res.value]
+        let er = mh.vm.call_fn(mh.err_fmt_fn, mh.mh_val, args, MACRO_STEP_LIMIT)
         if er.status == .Returned {
             return mh.vm.heap.str_as_utf8(er.value)
         }
@@ -661,14 +815,16 @@ priv fn MacroHost.flush_pending_macros(mut mh: MacroHost) -> Result<(), str> {
     if mh.pending_macros.is_empty() {
         return .Ok(())
     }
+    mh.ensure_handles()
     let pending = std.mem.replace(mut mh.pending_macros, [])
     for i in 0..pending.len() {
-        let key_lit = js_str_literal(pending[i].0)
         let unit = pending[i].1
-        let res = mh.vm.eval_script("globalThis.__lightMacroHost.macros[$key_lit] = ($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+        let res = mh.vm.eval_script("($unit)(globalThis.__lightRt);", MACRO_STEP_LIMIT)
         if res.status != .Returned {
             return .Err(format_vm_err(mut mh, res, "macro registration fault"))
         }
+        mh.ensure_handles()
+        mh.vm.heap.set_prop_own_flags(mh.macros_oid.to_u64(), pending[i].0, res.value, true)
     }
     .Ok(())
 }
@@ -727,12 +883,14 @@ pub fn MacroHost.expand_macro(
     mh.ensure_booted()?
     mh.sync_definitions(prog)?
     mh.flush_pending_macros()?
+    mh.ensure_handles()
+    mh.vm.heap.gc_inhibit += 1
+    let key_val = mh.vm.heap.intern_str(key)
     let form_desc = datum_to_vm_desc(mut mh.vm.heap, form.arena, form.data[form.root.index], true)
     let env_desc = datum_to_vm_desc(mut mh.vm.heap, env_arena, env_id, false)
-    mh.vm.set_global("__lightMForm", form_desc)
-    mh.vm.set_global("__lightMEnv", env_desc)
-    let key_lit = js_str_literal(key)
-    let res = mh.vm.eval_script("globalThis.__lightMacroHost.invoke($key_lit, globalThis.__lightMForm, globalThis.__lightMEnv);", MACRO_STEP_LIMIT)
+    mh.vm.heap.gc_inhibit -= 1
+    let args: [bbp.vm.value.Value] = [key_val, form_desc, env_desc]
+    let res = mh.vm.call_fn(mh.invoke_fn, mh.mh_val, args, MACRO_STEP_LIMIT)
     if res.status != .Returned {
         return .Err(format_vm_err(mut mh, res, "macro expansion fault"))
     }

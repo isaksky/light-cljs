@@ -1,0 +1,134 @@
+namespace bbp.vm.runtime_cache
+
+// Temp-directory disk cache for frozen BBPS v1 runtime images, keyed by a
+// 128-bit double FNV-1a digest of (kind, runtime source, options, image/snap versions).
+
+const FNV_OFFSET_A: u64 = 14695981039346656037
+const FNV_PRIME_A: u64 = 1099511628211
+const FNV_OFFSET_B: u64 = 14695981039346656037 ^ 0x9E3779B97F4A7C15
+const FNV_PRIME_B: u64 = 1099511628211
+
+@overflow(wrap)
+priv fn fnv_byte(h: u64, b: u8, prime: u64) -> u64 {
+    (h ^ b.to_u64()) * prime
+}
+
+@overflow(wrap)
+priv fn fnv_bytes(h: u64, data: [u8], prime: u64) -> u64 {
+    let acc = h
+    for b in data {
+        acc = (acc ^ b.to_u64()) * prime
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn fnv_u64(h: u64, v: u64, prime: u64) -> u64 {
+    let acc = h
+    let x = v
+    for _ in 0..8u64 {
+        acc = (acc ^ (x & 255)) * prime
+        x = x >> 8
+    }
+    acc
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let digits: [u8] = "0123456789abcdef"
+    let i: u64 = 0
+    while i < 16 {
+        let shift = (15 - i) * 4
+        let nib = (v >> shift) & 15
+        out.push_byte(digits[nib])
+        i += 1
+    }
+}
+
+pub fn cache_key_hex(kind: str, source: str, extra: str) -> str {
+    let kb: [u8] = kind
+    let sb: [u8] = source
+    let eb: [u8] = extra
+
+    let ha = FNV_OFFSET_A
+    ha = fnv_u64(ha, bbp.vm.service_image.FORMAT_VERSION.to_u64(), FNV_PRIME_A)
+    ha = fnv_u64(ha, bbp.vm.snapshot.SNAPSHOT_VERSION.to_u64(), FNV_PRIME_A)
+    ha = fnv_u64(ha, kb.len(), FNV_PRIME_A)
+    ha = fnv_bytes(ha, kb, FNV_PRIME_A)
+    ha = fnv_byte(ha, 0, FNV_PRIME_A)
+    ha = fnv_u64(ha, sb.len(), FNV_PRIME_A)
+    ha = fnv_bytes(ha, sb, FNV_PRIME_A)
+    ha = fnv_byte(ha, 1, FNV_PRIME_A)
+    ha = fnv_u64(ha, eb.len(), FNV_PRIME_A)
+    ha = fnv_bytes(ha, eb, FNV_PRIME_A)
+
+    let hb = FNV_OFFSET_B
+    hb = fnv_u64(hb, bbp.vm.snapshot.SNAPSHOT_VERSION.to_u64(), FNV_PRIME_B)
+    hb = fnv_u64(hb, bbp.vm.service_image.FORMAT_VERSION.to_u64(), FNV_PRIME_B)
+    hb = fnv_u64(hb, eb.len(), FNV_PRIME_B)
+    hb = fnv_bytes(hb, eb, FNV_PRIME_B)
+    hb = fnv_byte(hb, 2, FNV_PRIME_B)
+    hb = fnv_u64(hb, sb.len(), FNV_PRIME_B)
+    hb = fnv_bytes(hb, sb, FNV_PRIME_B)
+    hb = fnv_byte(hb, 3, FNV_PRIME_B)
+    hb = fnv_u64(hb, kb.len(), FNV_PRIME_B)
+    hb = fnv_bytes(hb, kb, FNV_PRIME_B)
+
+    let out = std.bytes.Bytes.with_capacity(32)
+    push_hex_u64(mut out, ha)
+    push_hex_u64(mut out, hb)
+    out.to_str() ?? "00000000000000000000000000000000"
+}
+
+pub fn temp_cache_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(v) if !v.is_empty() => move v
+        _ => match std.sys.Env.var("TMP") {
+            .Some(v) if !v.is_empty() => move v
+            _ => match std.sys.Env.var("TEMP") {
+                .Some(v) if !v.is_empty() => move v
+                _ => "/tmp"
+            }
+        }
+    }
+    let bs: [u8] = base
+    let end = bs.len()
+    while end > 1 && bs[end - 1] == '/' {
+        end -= 1
+    }
+    let trimmed = if end < bs.len() { base[0..end].clone() } else { move base }
+    std.path.join(trimmed, "light-cljs-blood-bbps")
+}
+
+pub fn image_filename(kind: str, key_hex: str) -> str {
+    "$kind-$key_hex.bbps"
+}
+
+pub fn load_cached_image(kind: str, key_hex: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let dir = temp_cache_dir()
+    let path = std.path.join(dir, image_filename(kind, key_hex))
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        return .None
+    }
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => .Some(move bytes)
+        .Err(_) => .None
+    }
+}
+
+pub fn save_cached_image(kind: str, key_hex: str, bytes: [u8]) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = temp_cache_dir()
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok { return false }
+    let path = std.path.join(dir, image_filename(kind, key_hex))
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

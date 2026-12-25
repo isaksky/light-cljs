@@ -29,6 +29,27 @@ priv fn push_val(mut out: std.bytes.Bytes, v: bbp.vm.value.Value) {
     out.push_u64_le(v.word)
 }
 
+@overflow(wrap)
+priv fn le_u16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+@overflow(wrap)
+priv fn le_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+@overflow(wrap)
+priv fn le_u64(data: [u8], at: u64) -> u64 {
+    let lo = le_u32(data, at).to_u64()
+    let hi = le_u32(data, at + 4).to_u64()
+    lo | (hi << 32)
+}
+
+@overflow(wrap)
 priv fn read_u8(data: [u8], mut at: u64) -> Option<u8> {
     if at >= data.len() { return .None }
     let b = data[at]
@@ -42,9 +63,10 @@ priv fn read_bool(data: [u8], mut at: u64) -> Option<bool> {
     .Some(b == 1)
 }
 
+@overflow(wrap)
 priv fn read_u16(data: [u8], mut at: u64) -> Option<u16> {
-    let (v, ok) = bbp.rt.pod.read_u16le(data, at.to_i64())
-    if !ok { return .None }
+    if at > data.len() || data.len() - at < 2 { return .None }
+    let v = le_u16(data, at)
     at += 2
     .Some(v)
 }
@@ -54,9 +76,10 @@ priv fn read_i16(data: [u8], mut at: u64) -> Option<i16> {
     .Some(v.to_i16())
 }
 
+@overflow(wrap)
 priv fn read_u32(data: [u8], mut at: u64) -> Option<u32> {
-    let (v, ok) = bbp.rt.pod.read_u32le(data, at.to_i64())
-    if !ok { return .None }
+    if at > data.len() || data.len() - at < 4 { return .None }
+    let v = le_u32(data, at)
     at += 4
     .Some(v)
 }
@@ -66,9 +89,10 @@ priv fn read_i32(data: [u8], mut at: u64) -> Option<i32> {
     .Some(v.to_i32())
 }
 
+@overflow(wrap)
 priv fn read_u64(data: [u8], mut at: u64) -> Option<u64> {
-    let (v, ok) = bbp.rt.pod.read_u64le(data, at.to_i64())
-    if !ok { return .None }
+    if at > data.len() || data.len() - at < 8 { return .None }
+    let v = le_u64(data, at)
     at += 8
     .Some(v)
 }
@@ -78,16 +102,12 @@ priv fn read_i64(data: [u8], mut at: u64) -> Option<i64> {
     .Some(v.to_i64())
 }
 
-priv fn read_f64(data: [u8], mut at: u64) -> Option<f64> {
-    let .Some(bits) = read_u64(data, mut at) else { return .None }
-    .Some(std.f64.from_bits(bits))
-}
-
 priv fn read_val(data: [u8], mut at: u64) -> Option<bbp.vm.value.Value> {
     let .Some(word) = read_u64(data, mut at) else { return .None }
     .Some(bbp.vm.value.Value { word })
 }
 
+@overflow(wrap)
 priv fn read_str(data: [u8], mut at: u64) -> Option<str> {
     let .Some(n32) = read_u32(data, mut at) else { return .None }
     let n = n32.to_u64()
@@ -711,15 +731,20 @@ priv fn write_vals(mut out: std.bytes.Bytes, vs: Vec<bbp.vm.value.Value>) {
     for v in vs { push_val(mut out, v) }
 }
 
+@overflow(wrap)
 priv fn read_vals(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.value.Value>> {
     let .Some(n32) = read_u32(data, mut at) else { return .None }
     let n = n32.to_u64()
     if n > (data.len() - at) / 8 { return .None }
+    let byte_len = n * 8
+    let s = data[at..(at + byte_len)]
     let out: Vec<bbp.vm.value.Value> = Vec.with_capacity(n)
+    let off: u64 = 0
     for _ in 0..n {
-        let .Some(v) = read_val(data, mut at) else { return .None }
-        out.push(v)
+        out.push(bbp.vm.value.Value { word: le_u64(s, off) })
+        off += 8
     }
+    at += byte_len
     .Some(move out)
 }
 
@@ -728,12 +753,14 @@ priv fn write_u8s(mut out: std.bytes.Bytes, vs: Vec<u8>) {
     out.push_bytes(vs)
 }
 
+@overflow(wrap)
 priv fn read_u8s(data: [u8], mut at: u64) -> Option<Vec<u8>> {
     let .Some(n32) = read_u32(data, mut at) else { return .None }
     let n = n32.to_u64()
     if n > data.len() - at { return .None }
+    let s = data[at..(at + n)]
     let out: Vec<u8> = Vec.with_capacity(n)
-    for i in at..(at + n) { out.push(data[i]) }
+    for b in s { out.push(b) }
     at += n
     .Some(move out)
 }
@@ -743,15 +770,20 @@ priv fn write_u16s(mut out: std.bytes.Bytes, vs: Vec<u16>) {
     for v in vs { out.push_u16_le(v) }
 }
 
+@overflow(wrap)
 priv fn read_u16s(data: [u8], mut at: u64) -> Option<Vec<u16>> {
     let .Some(n32) = read_u32(data, mut at) else { return .None }
     let n = n32.to_u64()
     if n > (data.len() - at) / 2 { return .None }
+    let byte_len = n * 2
+    let s = data[at..(at + byte_len)]
     let out: Vec<u16> = Vec.with_capacity(n)
+    let off: u64 = 0
     for _ in 0..n {
-        let .Some(v) = read_u16(data, mut at) else { return .None }
-        out.push(v)
+        out.push(le_u16(s, off))
+        off += 2
     }
+    at += byte_len
     .Some(move out)
 }
 
@@ -760,15 +792,20 @@ priv fn write_u32s(mut out: std.bytes.Bytes, vs: Vec<u32>) {
     for v in vs { out.push_u32_le(v) }
 }
 
+@overflow(wrap)
 priv fn read_u32s(data: [u8], mut at: u64) -> Option<Vec<u32>> {
     let .Some(n32) = read_u32(data, mut at) else { return .None }
     let n = n32.to_u64()
     if n > (data.len() - at) / 4 { return .None }
+    let byte_len = n * 4
+    let s = data[at..(at + byte_len)]
     let out: Vec<u32> = Vec.with_capacity(n)
+    let off: u64 = 0
     for _ in 0..n {
-        let .Some(v) = read_u32(data, mut at) else { return .None }
-        out.push(v)
+        out.push(le_u32(s, off))
+        off += 4
     }
+    at += byte_len
     .Some(move out)
 }
 
@@ -777,15 +814,20 @@ priv fn write_u64s(mut out: std.bytes.Bytes, vs: Vec<u64>) {
     for v in vs { out.push_u64_le(v) }
 }
 
+@overflow(wrap)
 priv fn read_u64s(data: [u8], mut at: u64) -> Option<Vec<u64>> {
     let .Some(n32) = read_u32(data, mut at) else { return .None }
     let n = n32.to_u64()
     if n > (data.len() - at) / 8 { return .None }
+    let byte_len = n * 8
+    let s = data[at..(at + byte_len)]
     let out: Vec<u64> = Vec.with_capacity(n)
+    let off: u64 = 0
     for _ in 0..n {
-        let .Some(v) = read_u64(data, mut at) else { return .None }
-        out.push(v)
+        out.push(le_u64(s, off))
+        off += 8
     }
+    at += byte_len
     .Some(move out)
 }
 
@@ -814,16 +856,22 @@ priv fn write_ranges(mut out: std.bytes.Bytes, vs: Vec<bbp.vm.snapshot.SnapRange
     }
 }
 
+@overflow(wrap)
 priv fn read_ranges(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.snapshot.SnapRange>> {
     let .Some(n32) = read_u32(data, mut at) else { return .None }
     let n = n32.to_u64()
     if n > (data.len() - at) / 8 { return .None }
+    let byte_len = n * 8
+    let s = data[at..(at + byte_len)]
     let out: Vec<bbp.vm.snapshot.SnapRange> = Vec.with_capacity(n)
+    let off: u64 = 0
     for _ in 0..n {
-        let .Some(start) = read_u32(data, mut at) else { return .None }
-        let .Some(len) = read_u32(data, mut at) else { return .None }
+        let start = le_u32(s, off)
+        let len = le_u32(s, off + 4)
         out.push(bbp.vm.snapshot.SnapRange { start, len })
+        off += 8
     }
+    at += byte_len
     .Some(move out)
 }
 
@@ -1251,7 +1299,502 @@ priv fn read_debug_code(data: [u8], mut at: u64, mut snap: bbp.vm.snapshot.VmSna
     true
 }
 
+@overflow(wrap)
+priv fn read_objs_vec(data: [u8], mut at: u64, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<Vec<bbp.vm.snapshot.SnapObj>> {
+    let .Some(obj_n32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let obj_n = obj_n32.to_u64()
+    if obj_n > (data.len() - at) / 54 { return fail_ctrl_none(mut ctrl, .Length) }
+    let byte_len = obj_n * 54
+    let s = data[at..(at + byte_len)]
+    let objs: Vec<bbp.vm.snapshot.SnapObj> = Vec.with_capacity(obj_n)
+    let off: u64 = 0
+    for _ in 0..obj_n {
+        let .Some(kind) = tag_to_obj_kind(s[off]) else { return fail_ctrl_none(mut ctrl, .Link) }
+        let flags = s[off + 1]
+        let proto = le_u32(s, off + 2)
+        let func_id = le_u32(s, off + 6)
+        let captures_start = le_u32(s, off + 10)
+        let captures_len = le_u32(s, off + 14)
+        let iter_idx = le_u32(s, off + 18)
+        let elems_start = le_u32(s, off + 22)
+        let elems_len = le_u32(s, off + 26)
+        let props_start = le_u32(s, off + 30)
+        let props_len = le_u32(s, off + 34)
+        let priv_start = le_u32(s, off + 38)
+        let priv_len = le_u32(s, off + 42)
+        let cell_val = bbp.vm.value.Value { word: le_u64(s, off + 46) }
+        objs.push(bbp.vm.snapshot.SnapObj {
+            kind, flags, proto, func_id, captures_start, captures_len, iter_idx
+            elems_start, elems_len, props_start, props_len, priv_start, priv_len, cell_val
+        })
+        off += 54
+    }
+    at += byte_len
+    .Some(move objs)
+}
+
+@overflow(wrap)
+priv fn read_strings_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.StrEntry>> {
+    let .Some(sn32) = read_u32(data, mut at) else { return .None }
+    let sn = sn32.to_u64()
+    if sn > (data.len() - at) / 16 { return .None }
+    let byte_len = sn * 16
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.StrEntry> = Vec.with_capacity(sn)
+    let off: u64 = 0
+    for _ in 0..sn {
+        out.push(bbp.vm.eval_core.StrEntry { start: le_u64(s, off), len: le_u64(s, off + 8) })
+        off += 16
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_map_pairs_vec(data: [u8], mut at: u64) -> Option<Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 16 { return .None }
+    let byte_len = n * 16
+    let s = data[at..(at + byte_len)]
+    let out: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push((bbp.vm.value.Value { word: le_u64(s, off) }, bbp.vm.value.Value { word: le_u64(s, off + 8) }))
+        off += 16
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_dates_vec(data: [u8], mut at: u64) -> Option<Vec<f64>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 8 { return .None }
+    let byte_len = n * 8
+    let s = data[at..(at + byte_len)]
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(std.f64.from_bits(le_u64(s, off)))
+        off += 8
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+priv fn read_regexps_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.RegExpState>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > 8388608 { return .None }
+    let out: Vec<bbp.vm.eval_core.RegExpState> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(pattern) = read_str(data, mut at) else { return .None }
+        let .Some(flags) = read_str(data, mut at) else { return .None }
+        let .Some(rf) = read_u8(data, mut at) else { return .None }
+        if rf > 63 { return .None }
+        let .Some(last_index) = read_i64(data, mut at) else { return .None }
+        out.push(bbp.vm.eval_core.RegExpState {
+            pattern: move pattern
+            flags: move flags
+            global: (rf & 1) != 0
+            ignore_case: (rf & 2) != 0
+            multiline: (rf & 4) != 0
+            dot_all: (rf & 8) != 0
+            unicode: (rf & 16) != 0
+            sticky: (rf & 32) != 0
+            last_index
+        })
+    }
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_bound_fns_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.snapshot.SnapBoundFn>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 24 { return .None }
+    let byte_len = n * 24
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.snapshot.SnapBoundFn> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(bbp.vm.snapshot.SnapBoundFn {
+            target: bbp.vm.value.Value { word: le_u64(s, off) }
+            bound_this: bbp.vm.value.Value { word: le_u64(s, off + 8) }
+            args_start: le_u32(s, off + 16)
+            args_len: le_u32(s, off + 20)
+        })
+        off += 24
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_proxies_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.ProxyState>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 17 { return .None }
+    let byte_len = n * 17
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.ProxyState> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let rev = s[off + 16]
+        if rev > 1 { return .None }
+        out.push(bbp.vm.eval_core.ProxyState {
+            target: bbp.vm.value.Value { word: le_u64(s, off) }
+            handler: bbp.vm.value.Value { word: le_u64(s, off + 8) }
+            revoked: rev == 1
+        })
+        off += 17
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_templates_vec(data: [u8], mut at: u64) -> Option<Vec<(u64, u32)>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 12 { return .None }
+    let byte_len = n * 12
+    let s = data[at..(at + byte_len)]
+    let out: Vec<(u64, u32)> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push((le_u64(s, off), le_u32(s, off + 8)))
+        off += 12
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_promises_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.snapshot.SnapPromise>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 18 { return .None }
+    let byte_len = n * 18
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.snapshot.SnapPromise> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let handled = s[off + 1]
+        if handled > 1 { return .None }
+        out.push(bbp.vm.snapshot.SnapPromise {
+            state: s[off]
+            handled: handled == 1
+            result: bbp.vm.value.Value { word: le_u64(s, off + 2) }
+            react_start: le_u32(s, off + 10)
+            react_len: le_u32(s, off + 14)
+        })
+        off += 18
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_reactions_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.PromiseReaction>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 26 { return .None }
+    let byte_len = n * 26
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.PromiseReaction> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let has_child = s[off + 9]
+        if has_child > 1 { return .None }
+        out.push(bbp.vm.eval_core.PromiseReaction {
+            mode: s[off]
+            async_id: le_u32(s, off + 1)
+            child_pid: le_u32(s, off + 5)
+            has_child: has_child == 1
+            on_fulfilled: bbp.vm.value.Value { word: le_u64(s, off + 10) }
+            on_rejected: bbp.vm.value.Value { word: le_u64(s, off + 18) }
+        })
+        off += 26
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_promise_closures_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.PromiseClosure>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 25 { return .None }
+    let byte_len = n * 25
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.PromiseClosure> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(bbp.vm.eval_core.PromiseClosure {
+            tag: s[off]
+            pid: le_u32(s, off + 1)
+            aux_oid: le_u32(s, off + 5)
+            idx: le_u32(s, off + 9)
+            counter_idx: le_u32(s, off + 13)
+            val: bbp.vm.value.Value { word: le_u64(s, off + 17) }
+        })
+        off += 25
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_bools_vec(data: [u8], mut at: u64) -> Option<Vec<bool>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > data.len() - at { return .None }
+    let s = data[at..(at + n)]
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for b in s {
+        if b > 1 { return .None }
+        out.push(b == 1)
+    }
+    at += n
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_microtasks_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.Microtask>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 48 { return .None }
+    let byte_len = n * 48
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.Microtask> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let is_rej = s[off + 1]
+        let has_child = s[off + 19]
+        if is_rej > 1 || has_child > 1 { return .None }
+        let reaction = bbp.vm.eval_core.PromiseReaction {
+            mode: s[off + 10]
+            async_id: le_u32(s, off + 11)
+            child_pid: le_u32(s, off + 15)
+            has_child: has_child == 1
+            on_fulfilled: bbp.vm.value.Value { word: le_u64(s, off + 20) }
+            on_rejected: bbp.vm.value.Value { word: le_u64(s, off + 28) }
+        }
+        out.push(bbp.vm.eval_core.Microtask {
+            kind: s[off]
+            is_rejected: is_rej == 1
+            value: bbp.vm.value.Value { word: le_u64(s, off + 2) }
+            reaction
+            target_pid: le_u32(s, off + 36)
+            fn_val: bbp.vm.value.Value { word: le_u64(s, off + 40) }
+        })
+        off += 48
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+priv fn read_suspended_asyncs_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.SuspendedAsync>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > 8388608 { return .None }
+    let out: Vec<bbp.vm.eval_core.SuspendedAsync> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(promise_oid) = read_u32(data, mut at) else { return .None }
+        let .Some(frame) = read_call_frame(data, mut at) else { return .None }
+        let .Some(locals) = read_vals(data, mut at) else { return .None }
+        let .Some(operands) = read_vals(data, mut at) else { return .None }
+        let .Some(handlers) = read_handlers(data, mut at) else { return .None }
+        let .Some(active) = read_bool(data, mut at) else { return .None }
+        out.push(bbp.vm.eval_core.SuspendedAsync {
+            promise_oid, frame: move frame, locals: move locals, operands: move operands, handlers: move handlers, active
+        })
+    }
+    .Some(move out)
+}
+
+priv fn read_generators_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.GeneratorState>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > 8388608 { return .None }
+    let out: Vec<bbp.vm.eval_core.GeneratorState> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(state) = read_u8(data, mut at) else { return .None }
+        let .Some(delegated_yield) = read_bool(data, mut at) else { return .None }
+        let .Some(frame) = read_call_frame(data, mut at) else { return .None }
+        let .Some(locals) = read_vals(data, mut at) else { return .None }
+        let .Some(operands) = read_vals(data, mut at) else { return .None }
+        let .Some(handlers) = read_handlers(data, mut at) else { return .None }
+        out.push(bbp.vm.eval_core.GeneratorState {
+            state, delegated_yield, frame: move frame, locals: move locals, operands: move operands, handlers: move handlers
+        })
+    }
+    .Some(move out)
+}
+
+priv fn read_async_gens_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.AsyncGenState>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > 8388608 { return .None }
+    let out: Vec<bbp.vm.eval_core.AsyncGenState> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(state) = read_u8(data, mut at) else { return .None }
+        let .Some(waiting_await) = read_bool(data, mut at) else { return .None }
+        let .Some(frame) = read_call_frame(data, mut at) else { return .None }
+        let .Some(locals) = read_vals(data, mut at) else { return .None }
+        let .Some(operands) = read_vals(data, mut at) else { return .None }
+        let .Some(handlers) = read_handlers(data, mut at) else { return .None }
+        let .Some(qn32) = read_u32(data, mut at) else { return .None }
+        let qn = qn32.to_u64()
+        if qn > (data.len() - at) / 13 { return .None }
+        let queue: Vec<bbp.vm.eval_core.AsyncGenRequest> = Vec.with_capacity(qn)
+        for _ in 0..qn {
+            let .Some(promise_oid) = read_u32(data, mut at) else { return .None }
+            let .Some(kind) = read_u8(data, mut at) else { return .None }
+            let .Some(arg) = read_val(data, mut at) else { return .None }
+            queue.push(bbp.vm.eval_core.AsyncGenRequest { promise_oid, kind, arg })
+        }
+        let .Some(queue_head) = read_u64(data, mut at) else { return .None }
+        out.push(bbp.vm.eval_core.AsyncGenState {
+            state, waiting_await, frame: move frame, locals: move locals, operands: move operands, handlers: move handlers, queue: move queue, queue_head
+        })
+    }
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_typed_arrays_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.TypedArrayState>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 25 { return .None }
+    let byte_len = n * 25
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.TypedArrayState> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(bbp.vm.eval_core.TypedArrayState {
+            elem_kind: s[off]
+            buf_oid: le_u32(s, off + 1)
+            buf_idx: le_u32(s, off + 5)
+            byte_offset: le_u64(s, off + 9)
+            length: le_u64(s, off + 17)
+        })
+        off += 25
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_functions_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.code.Function>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 57 { return .None }
+    let byte_len = n * 57
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.code.Function> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let ff = s[off + 28]
+        if ff > 63 { return .None }
+        out.push(bbp.vm.code.Function {
+            start: le_u32(s, off)
+            count: le_u32(s, off + 4)
+            constants: le_u32(s, off + 8)
+            children: le_u32(s, off + 12)
+            params: le_u32(s, off + 16)
+            locals: le_u32(s, off + 20)
+            captures: le_u32(s, off + 24)
+            strict: (ff & 1) != 0
+            kind: le_u64(s, off + 29).to_i64()
+            generator: (ff & 2) != 0
+            asynchronous: (ff & 4) != 0
+            name_start: le_u32(s, off + 37)
+            name_len: le_u32(s, off + 41)
+            length: le_u32(s, off + 45)
+            has_text: (ff & 8) != 0
+            text_start: le_u32(s, off + 49)
+            text_end: le_u32(s, off + 53)
+            simple: (ff & 16) != 0
+            eval: (ff & 32) != 0
+        })
+        off += 57
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_ins_vec(data: [u8], mut at: u64, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<Vec<bbp.vm.code.Ins>> {
+    let .Some(in32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let inn = in32.to_u64()
+    if inn > data.len() - at { return fail_ctrl_none(mut ctrl, .Length) }
+    let ins: Vec<bbp.vm.code.Ins> = Vec.with_capacity(inn)
+    for _ in 0..inn {
+        let .Some(op) = read_ins(data, mut at) else { return fail_ctrl_none(mut ctrl, .Code) }
+        ins.push(op)
+    }
+    .Some(move ins)
+}
+
+@overflow(wrap)
+priv fn read_sites_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.code.Site>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 20 { return .None }
+    let byte_len = n * 20
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.code.Site> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(bbp.vm.code.Site {
+            op: le_u32(s, off)
+            sources: le_u32(s, off + 4)
+            count: le_u32(s, off + 8)
+            record: le_u32(s, off + 12)
+            length: le_u32(s, off + 16)
+        })
+        off += 20
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_site_sources_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.code.SiteSource>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 7 { return .None }
+    let byte_len = n * 7
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.code.SiteSource> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let cell = s[off + 2]
+        if cell > 1 { return .None }
+        out.push(bbp.vm.code.SiteSource {
+            kind: s[off]
+            role: s[off + 1]
+            cell: cell == 1
+            index: le_u32(s, off + 3)
+        })
+        off += 7
+    }
+    at += byte_len
+    .Some(move out)
+}
+
 priv fn fail_ctrl(mut ctrl: bbp.vm.snapshot.SnapControl, err: bbp.vm.snapshot.SnapError) -> Option<bbp.vm.snapshot.VmSnapshot> {
+    if ctrl.error == .None {
+        ctrl.error = err
+    }
+    .None
+}
+
+priv fn fail_ctrl_none<T>(mut ctrl: bbp.vm.snapshot.SnapControl, err: bbp.vm.snapshot.SnapError) -> Option<T> {
     if ctrl.error == .None {
         ctrl.error = err
     }
@@ -1271,43 +1814,11 @@ pub fn decode(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.v
     if got_sum != want_sum { return fail_ctrl(mut ctrl, .Checksum) }
 
     let .Some(header) = read_header(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let .Some(obj_n32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let obj_n = obj_n32.to_u64()
-    if obj_n > (data.len() - at) / 54 { return fail_ctrl(mut ctrl, .Length) }
-    let objs: Vec<bbp.vm.snapshot.SnapObj> = Vec.with_capacity(obj_n)
-    for _ in 0..obj_n {
-        let .Some(kt) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(kind) = tag_to_obj_kind(kt) else { return fail_ctrl(mut ctrl, .Link) }
-        let .Some(flags) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(proto) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(func_id) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(captures_start) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(captures_len) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(iter_idx) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(elems_start) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(elems_len) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(props_start) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(props_len) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(priv_start) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(priv_len) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(cell_val) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        objs.push(bbp.vm.snapshot.SnapObj {
-            kind, flags, proto, func_id, captures_start, captures_len, iter_idx
-            elems_start, elems_len, props_start, props_len, priv_start, priv_len, cell_val
-        })
-    }
+    let .Some(objs) = read_objs_vec(data, mut at, mut ctrl) else { return .None }
     let .Some(elems) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(props) = read_props(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(priv_props) = read_props(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let .Some(sn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let sn = sn32.to_u64()
-    if sn > (data.len() - at) / 16 { return fail_ctrl(mut ctrl, .Length) }
-    let strings: Vec<bbp.vm.eval_core.StrEntry> = Vec.with_capacity(sn)
-    for _ in 0..sn {
-        let .Some(start) = read_u64(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(len) = read_u64(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        strings.push(bbp.vm.eval_core.StrEntry { start, len })
-    }
+    let .Some(strings) = read_strings_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(units) = read_u16s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(consts) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(captures) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
@@ -1315,270 +1826,32 @@ pub fn decode(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.v
     let .Some(sym_for_keys) = read_strs(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(sym_for_vals) = read_u32s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(map_ranges) = read_ranges(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let .Some(mp_n32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let mp_n = mp_n32.to_u64()
-    if mp_n > (data.len() - at) / 16 { return fail_ctrl(mut ctrl, .Length) }
-    let map_pairs: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = Vec.with_capacity(mp_n)
-    for _ in 0..mp_n {
-        let .Some(k) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(v) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        map_pairs.push((k, v))
-    }
-    let .Some(dn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let dn = dn32.to_u64()
-    if dn > (data.len() - at) / 8 { return fail_ctrl(mut ctrl, .Length) }
-    let dates: Vec<f64> = Vec.with_capacity(dn)
-    for _ in 0..dn {
-        let .Some(d) = read_f64(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        dates.push(d)
-    }
-    let .Some(rn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let rn = rn32.to_u64()
-    if rn > 8388608 { return fail_ctrl(mut ctrl, .Length) }
-    let regexps: Vec<bbp.vm.eval_core.RegExpState> = Vec.with_capacity(rn)
-    for _ in 0..rn {
-        let .Some(pattern) = read_str(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(flags) = read_str(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(rf) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        if rf > 63 { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(last_index) = read_i64(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        regexps.push(bbp.vm.eval_core.RegExpState {
-            pattern: move pattern
-            flags: move flags
-            global: (rf & 1) != 0
-            ignore_case: (rf & 2) != 0
-            multiline: (rf & 4) != 0
-            dot_all: (rf & 8) != 0
-            unicode: (rf & 16) != 0
-            sticky: (rf & 32) != 0
-            last_index
-        })
-    }
-    let .Some(bfn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let bfn = bfn32.to_u64()
-    if bfn > (data.len() - at) / 24 { return fail_ctrl(mut ctrl, .Length) }
-    let bound_fns: Vec<bbp.vm.snapshot.SnapBoundFn> = Vec.with_capacity(bfn)
-    for _ in 0..bfn {
-        let .Some(target) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(bound_this) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(args_start) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(args_len) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        bound_fns.push(bbp.vm.snapshot.SnapBoundFn { target, bound_this, args_start, args_len })
-    }
+    let .Some(map_pairs) = read_map_pairs_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(dates) = read_dates_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(regexps) = read_regexps_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(bound_fns) = read_bound_fns_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(bound_args) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let .Some(pxn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let pxn = pxn32.to_u64()
-    if pxn > (data.len() - at) / 17 { return fail_ctrl(mut ctrl, .Length) }
-    let proxies: Vec<bbp.vm.eval_core.ProxyState> = Vec.with_capacity(pxn)
-    for _ in 0..pxn {
-        let .Some(target) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(handler) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(revoked) = read_bool(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        proxies.push(bbp.vm.eval_core.ProxyState { target, handler, revoked })
-    }
+    let .Some(proxies) = read_proxies_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(buffer_ranges) = read_ranges(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(buffer_bytes) = read_u8s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let .Some(tn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let tn = tn32.to_u64()
-    if tn > (data.len() - at) / 12 { return fail_ctrl(mut ctrl, .Length) }
-    let templates: Vec<(u64, u32)> = Vec.with_capacity(tn)
-    for _ in 0..tn {
-        let .Some(k) = read_u64(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(oid) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        templates.push((k, oid))
-    }
-    let .Some(prn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let prn = prn32.to_u64()
-    if prn > (data.len() - at) / 18 { return fail_ctrl(mut ctrl, .Length) }
-    let promises: Vec<bbp.vm.snapshot.SnapPromise> = Vec.with_capacity(prn)
-    for _ in 0..prn {
-        let .Some(state) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(handled) = read_bool(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(result) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(react_start) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(react_len) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        promises.push(bbp.vm.snapshot.SnapPromise { state, handled, result, react_start, react_len })
-    }
-    let .Some(rrn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let rrn = rrn32.to_u64()
-    if rrn > (data.len() - at) / 26 { return fail_ctrl(mut ctrl, .Length) }
-    let promise_reactions: Vec<bbp.vm.eval_core.PromiseReaction> = Vec.with_capacity(rrn)
-    for _ in 0..rrn {
-        let .Some(r) = read_reaction(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        promise_reactions.push(r)
-    }
-    let .Some(pcn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let pcn = pcn32.to_u64()
-    if pcn > (data.len() - at) / 25 { return fail_ctrl(mut ctrl, .Length) }
-    let promise_closures: Vec<bbp.vm.eval_core.PromiseClosure> = Vec.with_capacity(pcn)
-    for _ in 0..pcn {
-        let .Some(tag) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(pid) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(aux_oid) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(idx) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(counter_idx) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(val) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        promise_closures.push(bbp.vm.eval_core.PromiseClosure { tag, pid, aux_oid, idx, counter_idx, val })
-    }
-    let .Some(sfn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let sfn = sfn32.to_u64()
-    if sfn > data.len() - at { return fail_ctrl(mut ctrl, .Length) }
-    let promise_settled_flags: Vec<bool> = Vec.with_capacity(sfn)
-    for _ in 0..sfn {
-        let .Some(fl) = read_bool(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        promise_settled_flags.push(fl)
-    }
+    let .Some(templates) = read_templates_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(promises) = read_promises_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(promise_reactions) = read_reactions_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(promise_closures) = read_promise_closures_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(promise_settled_flags) = read_bools_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(promise_counters) = read_u64s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let .Some(mtn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let mtn = mtn32.to_u64()
-    if mtn > (data.len() - at) / 48 { return fail_ctrl(mut ctrl, .Length) }
-    let microtasks: Vec<bbp.vm.eval_core.Microtask> = Vec.with_capacity(mtn)
-    for _ in 0..mtn {
-        let .Some(kind) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(is_rejected) = read_bool(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(value) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(reaction) = read_reaction(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(target_pid) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(fn_val) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        microtasks.push(bbp.vm.eval_core.Microtask { kind, is_rejected, value, reaction, target_pid, fn_val })
-    }
-    let .Some(san32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let san = san32.to_u64()
-    if san > 8388608 { return fail_ctrl(mut ctrl, .Length) }
-    let suspended_asyncs: Vec<bbp.vm.eval_core.SuspendedAsync> = Vec.with_capacity(san)
-    for _ in 0..san {
-        let .Some(promise_oid) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(frame) = read_call_frame(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(locals) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(operands) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(handlers) = read_handlers(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(active) = read_bool(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        suspended_asyncs.push(bbp.vm.eval_core.SuspendedAsync {
-            promise_oid, frame: move frame, locals: move locals, operands: move operands, handlers: move handlers, active
-        })
-    }
-    let .Some(gn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let gn = gn32.to_u64()
-    if gn > 8388608 { return fail_ctrl(mut ctrl, .Length) }
-    let generators: Vec<bbp.vm.eval_core.GeneratorState> = Vec.with_capacity(gn)
-    for _ in 0..gn {
-        let .Some(state) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(delegated_yield) = read_bool(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(frame) = read_call_frame(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(locals) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(operands) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(handlers) = read_handlers(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        generators.push(bbp.vm.eval_core.GeneratorState {
-            state, delegated_yield, frame: move frame, locals: move locals, operands: move operands, handlers: move handlers
-        })
-    }
-    let .Some(agn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let agn = agn32.to_u64()
-    if agn > 8388608 { return fail_ctrl(mut ctrl, .Length) }
-    let async_gens: Vec<bbp.vm.eval_core.AsyncGenState> = Vec.with_capacity(agn)
-    for _ in 0..agn {
-        let .Some(state) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(waiting_await) = read_bool(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(frame) = read_call_frame(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(locals) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(operands) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(handlers) = read_handlers(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(qn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let qn = qn32.to_u64()
-        if qn > (data.len() - at) / 13 { return fail_ctrl(mut ctrl, .Length) }
-        let queue: Vec<bbp.vm.eval_core.AsyncGenRequest> = Vec.with_capacity(qn)
-        for _ in 0..qn {
-            let .Some(promise_oid) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-            let .Some(kind) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-            let .Some(arg) = read_val(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-            queue.push(bbp.vm.eval_core.AsyncGenRequest { promise_oid, kind, arg })
-        }
-        let .Some(queue_head) = read_u64(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        async_gens.push(bbp.vm.eval_core.AsyncGenState {
-            state, waiting_await, frame: move frame, locals: move locals, operands: move operands, handlers: move handlers, queue: move queue, queue_head
-        })
-    }
-    let .Some(tan32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let tan = tan32.to_u64()
-    if tan > (data.len() - at) / 25 { return fail_ctrl(mut ctrl, .Length) }
-    let typed_arrays: Vec<bbp.vm.eval_core.TypedArrayState> = Vec.with_capacity(tan)
-    for _ in 0..tan {
-        let .Some(elem_kind) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(buf_oid) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(buf_idx) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(byte_offset) = read_u64(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(length) = read_u64(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        typed_arrays.push(bbp.vm.eval_core.TypedArrayState { elem_kind, buf_oid, buf_idx, byte_offset, length })
-    }
+    let .Some(microtasks) = read_microtasks_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(suspended_asyncs) = read_suspended_asyncs_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(generators) = read_generators_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(async_gens) = read_async_gens_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(typed_arrays) = read_typed_arrays_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(ta_protos) = read_u32s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-
-    // Live execution Code tables
-    let .Some(fn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let fnn = fn32.to_u64()
-    if fnn > (data.len() - at) / 57 { return fail_ctrl(mut ctrl, .Length) }
-    let functions: Vec<bbp.vm.code.Function> = Vec.with_capacity(fnn)
-    for _ in 0..fnn {
-        let .Some(start) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(count) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(constants) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(children) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(params) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(locals) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(captures) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(ff) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        if ff > 63 { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(kind) = read_i64(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(name_start) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(name_len) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(length) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(text_start) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(text_end) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        functions.push(bbp.vm.code.Function {
-            start, count, constants, children, params, locals, captures
-            strict: (ff & 1) != 0
-            kind
-            generator: (ff & 2) != 0
-            asynchronous: (ff & 4) != 0
-            name_start, name_len, length
-            has_text: (ff & 8) != 0
-            text_start, text_end
-            simple: (ff & 16) != 0
-            eval: (ff & 32) != 0
-        })
-    }
-    let .Some(in32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let inn = in32.to_u64()
-    if inn > data.len() - at { return fail_ctrl(mut ctrl, .Length) }
-    let ins: Vec<bbp.vm.code.Ins> = Vec.with_capacity(inn)
-    for _ in 0..inn {
-        let .Some(op) = read_ins(data, mut at) else { return fail_ctrl(mut ctrl, .Code) }
-        ins.push(op)
-    }
+    let .Some(functions) = read_functions_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(ins) = read_ins_vec(data, mut at, mut ctrl) else { return .None }
     let .Some(children) = read_u32s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(code_units) = read_u16s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let .Some(stn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let stn = stn32.to_u64()
-    if stn > (data.len() - at) / 20 { return fail_ctrl(mut ctrl, .Length) }
-    let sites: Vec<bbp.vm.code.Site> = Vec.with_capacity(stn)
-    for _ in 0..stn {
-        let .Some(op) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(sources) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(count) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(record) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(length) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        sites.push(bbp.vm.code.Site { op, sources, count, record, length })
-    }
-    let .Some(ssn32) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let ssn = ssn32.to_u64()
-    if ssn > (data.len() - at) / 7 { return fail_ctrl(mut ctrl, .Length) }
-    let site_sources: Vec<bbp.vm.code.SiteSource> = Vec.with_capacity(ssn)
-    for _ in 0..ssn {
-        let .Some(kind) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(role) = read_u8(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(cell) = read_bool(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        let .Some(index) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-        site_sources.push(bbp.vm.code.SiteSource { kind, role, cell, index })
-    }
+    let .Some(sites) = read_sites_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(site_sources) = read_site_sources_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(site_records) = read_u8s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
 
     let include_dbg = header.include_debug_code
@@ -1663,5 +1936,5 @@ pub fn freeze_js(source: [u8], step_limit: i64, mut ctrl: bbp.vm.snapshot.SnapCo
 
 pub fn install_image(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.eval_core.SessionVm> {
     let .Some(snap) = decode(data, mut ctrl) else { return .None }
-    bbp.vm.snapshot.fork(snap, mut ctrl)
+    bbp.vm.snapshot.into_session(move snap, mut ctrl)
 }

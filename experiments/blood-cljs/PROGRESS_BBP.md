@@ -12,6 +12,7 @@ Toolchain: `blood 0.0.22` | Scripts: Babashka (`bb`) | CLI: `experiments/blood-c
 | 7W | Wire numeric-loop JIT (`jit_plan` + `jit_arm64` + `host_jit`) into `vm_eval_core` + hot-loop tuning | Done | 2 core + tests + C host + CLI/cdylib | 1,315 (+511 core/CLI + 106 C) | 1,879 | 12 lines / 261 B + 2 unit tests | 0 | `53780ef72` |
 | 7X | Method JIT (`jit_calls_plan.rs`, `jit_method.rs`, `jit_method_rt.rs`) | Done | 3 core + tests + C host + CLI/cdylib | 3,825 (+276 core/CLI/C) | 9,838 | 14 lines / 346 B + 4 unit tests | 0 | `3cdfac457` |
 | 7Y | Direct session & compiler intrinsics (`compiler_intrinsics.rs`, `form_ops.rs`, `direct_session.rs`, `aot_runtime.rs`) | Done | 4 core + tests + CLI ext | 3,678 (+557 core/CLI) | 6,745 | 16 lines / 625 B + 5 unit tests | 0 | `42e0ac16c` |
+| 7Z | Systems wiring: `SessionVm.call_fn`, zero-copy `into_session`, fast BBPS decode, `vm_runtime_cache`, GC-safe `MacroHost` & `ReplSession` caching | Done | 1 core + tests + oracle + 7 wired/opt | 326 (+1,494/-369 wire/opt/CLI) | — | 11 lines / 283 B + 5 unit tests | 0 | this commit |
 
 ## Stage 7U Details & Verification
 
@@ -234,3 +235,60 @@ Regression oracle speedups from Stage 7W hot-loop tuning:
 | `bbp.vm.form_ops.form_hash` | 1,216 B | 128 B | 8 | 1 |
 | `bbp.vm.compiler_intrinsics.runtime_value` | 1,024 B | 48 B | 0 | 0 |
 | `bbp.vm.aot_runtime.aot_get_named` | 1,600 B | 144 B | 4 | 12 |
+
+## Stage 7Z Details & Verification
+
+- **Files added / updated** (399 new lines across Blood + Babashka oracle; +1,494/-369 across 7 existing Blood files):
+  - `experiments/blood-cljs/src/bbp/vm_eval_core.blood` (+64): `SessionVm.call_fn(callee, recv, args, step_limit)` avoiding JS parse/compile on repeated calls; handles uninitialized, synchronous builtins (`frames.is_empty()`), returned, thrown, and non-callable `bbp.vm.code.Fault.TypeError` cleanup cleanly.
+  - `experiments/blood-cljs/src/bbp/vm_snapshot.blood` (+245): `move_objs_from_snap` (moving `Prop`s via `std.mem.replace` with inline empty dummy `Prop`) and zero-copy `into_session(move snap, mut ctrl)` (moving 18 flat `Vec`s in O(1), `copied_bytes = 0`).
+  - `experiments/blood-cljs/src/bbp/vm_service_image.blood` (+586/-313): preserved BBPS v1 wire format (`encode` untouched); replaced per-element `pod.read_*` `Option` boxing with `@overflow(wrap)` direct LE slice readers (`le_u16`/`le_u32`/`le_u64`), bulk slice-once readers (`read_vals`, `read_u8s`, `read_u16s`, `read_u32s`, `read_u64s`, `read_ranges`), extracted fixed-size record readers (`read_objs_vec`, `read_strings_vec`, `read_map_pairs_vec`, `read_dates_vec`, `read_bound_fns_vec`, `read_proxies_vec`, `read_templates_vec`, `read_promises_vec`, `read_reactions_vec`, `read_promise_closures_vec`, `read_bools_vec`, `read_microtasks_vec`, `read_typed_arrays_vec`, `read_functions_vec`, `read_ins_vec`, `read_sites_vec`, `read_site_sources_vec`, plus async/generator/regexp readers); `install_image` now calls `into_session`.
+  - `experiments/blood-cljs/src/bbp/vm_direct_session.blood` (+4/-10): `from_service_image` and `RESTORE` use `install_image` instead of `decode` + `restore_into` (preserving exact error messages and `entry` refresh).
+  - `experiments/blood-cljs/src/bbp/vm_runtime_cache.blood` (134): 128-bit double FNV-1a `cache_key_hex` (versioned by `FORMAT_VERSION` and `SNAPSHOT_VERSION`), `temp_cache_dir`, `image_filename`, `load_cached_image`, and atomic `save_cached_image` (`std.sys.Fs.write_atomic`).
+  - `experiments/blood-cljs/src/macro_host.blood` (+193/-35): extracted `boot_base_macro_vm()` + `finalize_macro_host()`, added `mh.formatErr`, cached JS handles (`rt_val`, `mh_val`, `invoke_fn`, `err_fmt_fn`, `macros_oid`) with `handles_gc_gen`-guarded `rebind_handles()`/`ensure_handles()`, `gc_inhibit` around descriptor construction, direct `call_fn` in `expand_macro` & `format_vm_err`, direct `macros_oid` registration, `MacroHostSnapshot`, `capture_snapshot`, `fork_from_snapshot`, `from_bbps_bytes`, `boot_cached` (`"mh-v2"`/`"bridge-v2"`), `fork_worker`, and `collect_gc`. Existing public signatures unchanged.
+  - `experiments/blood-cljs/src/repl_session.blood` (+145/-28): extracted `boot_base_repl_vm()` + `finalize_repl_session()` (applying `install_repl_io()` and `EvalCliOptions` post-boot/fork so one cached BBPS image serves any options), cached JS handles (`commit_fn`, `set_err_fn`, `set_ns_fn`, `make_err_fn`) with `handles_gc_gen`-guarded `rebind_handles()`/`ensure_handles()`, `gc_inhibit` around interning in `remember_synthetic_error`, direct `call_fn` for commit/`sync_vm_ns`/`remember_synthetic_error`/thrown-error formatting, `ReplRuntimeSnapshot`, `capture_base_snapshot`, `from_snapshot`, `from_bbps_bytes`, `new_cached` (`"rt-v2"`/`"repl-base-v3"`), and `collect_gc`. Existing public signatures unchanged.
+  - `experiments/blood-cljs/src/bbp/stage7z_tests.blood` (192): 5 unit tests covering `SessionVm.call_fn`, zero-copy `into_session` + corruption rejection, `vm_runtime_cache`, `MacroHost` cached boot/fork/worker/GC rebind, and `ReplSession` cached boot/option isolation/GC rebind.
+  - `experiments/blood-cljs/src/bbp/stage7_systems_cli.blood` (+276/-2): added `stage7z-smoke`, `stage7z-parity`, `stage7z-bench` (wiring all new public APIs; `main` now needs `{ std.sys.Env, std.sys.Fs, std.sys.Stdio }`).
+  - `experiments/blood-cljs/scripts/stage7z_oracle.bb` (73): Babashka runner verifying smoke, cold-vs-cached/forked/GC parity, and benchmarks.
+- **Key bug caught by Stage 7Z tests**: `__lightReplSetErr` previously checked `r.compilerExceptionMessage ? r.compilerExceptionMessage(e) : String(e)`. Because `compilerExceptionMessage` returns `undefined` for ordinary `ex-info` errors (`src/js_runtime.js:16565`), `str_as_utf8(undefined)` produced `""`. Fixed to `(r.compilerExceptionMessage && r.compilerExceptionMessage(e)) || String(e)` and bumped the cache key extra from `"repl-base-v2"` to `"repl-base-v3"`.
+- **Follow-up outside Track 1 boundary**: `eval_cli.blood`, `dev_server.blood`, `dev_nrepl.blood`, and `stage7p_cli.blood` still construct cold sessions via `ReplSession.new`/`MacroHost.new`; switching them to `new_cached`/`boot_cached` lands after Track 2 merges.
+- **Verification Gate**:
+  - `blood check --all-errors`: `ok: check` (0 errors)
+  - `blood test`: **`262/262 passed`** (`38` executed, `224` cached, 0 failed/skipped/refused)
+  - `blood lint`: **`ok: 0 lint findings`**
+  - Builds: `target/blood_cljs` and `target/blood_bbp_systems` ok
+  - `stage7z_oracle.bb`: `stage7z-smoke ok ... mh_img=3031891 rt_img=2989449` | **`PASS stage7z-parity 11 lines, 283 bytes, 0 diffs`**
+  - All 10 regression oracles PASSED (**0 diffs**):
+    - `stage7u` (`10/538 B`; `js-cold-boot` `2.21×`, `js-snap-fork` `1.75×`, `rt-cold-boot` `1.06×`, `rt-snap-capture` `5.42×`, `rt-snap-fork-pure` `0.90×`, `rt-img-install` `37.586 ms` vs `6.203 ms` / `0.17×`)
+    - `stage7v` (`10/317 B`; `gc-buffer-200x16k` `1.182 ms` vs `2.004 ms` / `1.70×`)
+    - `stage7w` (`12/261 B`; `vm-loop-sum` `23.51×`, `vm-loop-sum-1m` `2.66×`, `vm-ta-read-sum` `3.17×`)
+    - `stage7x` (`14/346 B`; `vm-fib-rec` `6.58×`, `vm-tak` `12.42×`, `vm-mutual-rec` `5.44×`, `vm-loop-in-fn` `2.37×`)
+    - `stage7y` (`16/625 B`; `aot-ic-50k` `13.51×`, `direct-1000-calls` `0.89×`, `form-ops-10k` `0.96×`, `direct-rt-fork-eval` `59.633 ms` vs `10.708 ms` / `0.18×`)
+    - `stage7o` (`2/131 B` + `3/382 B`; `repl-20forms` **`11.712 ms` vs `11.718 ms` / `1.00×`**)
+    - `stage7p` (`10 cases / 178 B`; `macro-50x` `350.645 ms` vs `90.617 ms` / `0.26×`)
+    - `stage6p` (`8 cases / 658 B`; `test-warm` **`145.160 ms` vs `182.933 ms` / `1.26×`**)
+    - `stage6s` (4/4 suites; `node-test-warm-5x` `0.93×`, `config-release-warm-5x` `0.51×`)
+    - `stage6t` (6/6 suites; `compile-app-warm-5x` **`7.3 ms` vs `9.3 ms` / `1.28×`**)
+  - `cargo check --quiet`: exit 0; boundary `git diff --stat` empty.
+
+### Stage 7Z Benchmarks (Blood, `rt_image_bytes=2,989,449`)
+
+| Workload | Iterations | Total | Per-Iter | Checksum | Note |
+|---|---:|---:|---:|---:|---|
+| `rt-img-decode` | 5 | 27.935 ms | **5.59 ms** | 54725 | Eager full decode + FNV-1a checksum + validate |
+| `rt-img-install-eval` | 5 | 31.611 ms | **6.32 ms** | 10 | `into_session` adds **+0.73 ms** over `decode` |
+| `repl-cold-boot` | 2 | 216.534 ms | 108.27 ms | 4 | Full JS parse+eval of 929 KB runtime |
+| `repl-cached-boot` | 5 | 60.659 ms | **12.13 ms** | 10 | **`8.92×` faster** than cold boot |
+| `repl-snap-fork` | 10 | 22.142 ms | **2.21 ms** | 109510 | In-memory snapshot fork + `install_repl_io` |
+| `mh-cached-boot` | 5 | 51.501 ms | **10.30 ms** | 5 | Cached BBPS load + handle bind |
+| `mh-worker-fork` | 10 | 29.294 ms | **2.93 ms** | 10 | Full `MacroHost` worker snapshot fork |
+| `mh-expand-50x` | 50 | **2.184 ms** | **43.7 µs** | 150 | Direct `SessionVm.call_fn` bridge |
+| `repl-eval-20x` | 20 | **10.080 ms** | **0.50 ms** | 40 | Persistent session with `call_fn` commit |
+
+### Stage 7Z Static Profiles (`blood profile --static`, 0 nested-enum tag-remap traps)
+
+| Function | Code Size | Insns | Frame | Spills | Traps |
+|---|---:|---:|---:|---:|---:|
+| `bbp.vm.service_image.decode` (before) | 13,888 B | 3,472 | 0 B | 850 | 18 |
+| `bbp.vm.service_image.decode` (after) | **4,288 B** (3.3% L1I) | **1,072** | 3,152 B | **326** | **0** |
+| `light_cljs.macro_host.MacroHost.expand_macro` | 768 B (0.6% L1I) | 202 | 480 B | 6 | 3 |
+| `bbp.vm.eval_core.SessionVm.call_fn` | 960 B (0.7% L1I) | 5 | 496 B | 0 | 1 |

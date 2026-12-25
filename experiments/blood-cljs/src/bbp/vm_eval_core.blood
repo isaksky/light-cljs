@@ -5618,6 +5618,70 @@ pub fn SessionVm.eval_script(mut s: SessionVm, source: [u8], step_limit: i64) ->
     }
 }
 
+pub fn SessionVm.call_fn(
+    mut s: SessionVm
+    callee: bbp.vm.value.Value
+    recv: bbp.vm.value.Value
+    args: [bbp.vm.value.Value]
+    step_limit: i64
+) -> EvalResult {
+    if !s.initialized {
+        return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: s.heap.steps }
+    }
+    s.heap.threw = false
+    s.heap.fault = .None
+    s.heap.frames.clear()
+    s.heap.locals.clear()
+    s.heap.operands.clear()
+    s.heap.handlers.clear()
+    let limit = s.heap.steps + step_limit
+    if !push_call(mut s.heap, mut s.code, limit, callee, recv, args, false) {
+        let res = if s.heap.threw {
+            EvalResult { status: .Thrown, value: s.heap.thrown_val, fault: .None, steps: s.heap.steps }
+        } else {
+            let f = if s.heap.fault != .None { s.heap.fault } else { bbp.vm.code.Fault.TypeError }
+            EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: f, steps: s.heap.steps }
+        }
+        s.heap.frames.clear()
+        s.heap.locals.clear()
+        s.heap.operands.clear()
+        s.heap.handlers.clear()
+        s.heap.threw = false
+        s.heap.fault = .None
+        return res
+    }
+    if s.heap.frames.is_empty() {
+        let v = if !s.heap.operands.is_empty() {
+            pop_op(mut s.heap)
+        } else {
+            bbp.vm.value.js_undefined()
+        }
+        return EvalResult { status: .Returned, value: v, fault: .None, steps: s.heap.steps }
+    }
+    match run_until_depth(mut s.heap, mut s.code, limit, 0) {
+        .Some(res) => {
+            if res.status != .Returned {
+                s.heap.frames.clear()
+                s.heap.locals.clear()
+                s.heap.operands.clear()
+                s.heap.handlers.clear()
+                s.heap.threw = false
+                s.heap.fault = .None
+            }
+            res
+        }
+        .None => {
+            let v = if !s.heap.operands.is_empty() {
+                pop_op(mut s.heap)
+            } else {
+                bbp.vm.value.js_undefined()
+            }
+            let st = s.heap.steps
+            EvalResult { status: .Returned, value: v, fault: .None, steps: st }
+        }
+    }
+}
+
 pub fn SessionVm.take_stdout(mut s: SessionVm) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(s.heap.stdout_buf.len())
     for b in s.heap.stdout_buf { out.push(b) }

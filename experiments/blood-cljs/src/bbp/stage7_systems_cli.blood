@@ -1562,10 +1562,281 @@ priv fn cmd_stage7y_bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
 @overflow(wrap)
 priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+priv fn stage7z_macro_form(val: i64) -> (light_cljs.compiler_data.Form, light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId) {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let s = arena.symbol(light_cljs.compiler_data.Name.new(.None, "ping"))
+    let n = arena.integer(val)
+    let call_id = arena.list([s, n])
+    let sp = light_cljs.compiler_data.SpanRef { source_id: light_cljs.compiler_data.SourceId { id: 0 }, start: 0, end: 0 }
+    let form = light_cljs.compiler_data.Form.from_data(move arena, call_id, sp, .SuppliedData)
+    let env_arena = light_cljs.compiler_data.DatumArena.new()
+    let env_id = env_arena.map([])
+    (move form, move env_arena, env_id)
+}
+
+priv fn stage7z_form_str(form: light_cljs.compiler_data.Form) -> str {
+    let root = form.data[form.root.index]
+    let e = form.arena.entries[root.index]
+    match e.kind {
+        .Vector(cs) => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte('[')
+            for i in 0..cs.len() {
+                if i > 0 { b.push_byte(' ') }
+                let ce = form.arena.entries[cs[i].index]
+                match ce.kind {
+                    .Integer(n) => b.push_i64(n)
+                    .Keyword(nm) => {
+                        b.push_byte(':')
+                        b.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(nm.name))
+                    }
+                    .String(u) => b.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(u))
+                    _ => b.push_str("?")
+                }
+            }
+            b.push_byte(']')
+            b.to_str() ?? "[]"
+        }
+        _ => "?"
+    }
+}
+
+priv fn cmd_stage7z_smoke() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let key = bbp.vm.runtime_cache.cache_key_hex("s7z-smoke", "seed", "v1")
+    let fname = bbp.vm.runtime_cache.image_filename("s7z-smoke", key)
+    let dir = bbp.vm.runtime_cache.temp_cache_dir()
+    let payload: [u8] = [66, 66, 80, 83, 7, 9]
+    assert bbp.vm.runtime_cache.save_cached_image("s7z-smoke", key, payload)
+    let .Some(loaded) = bbp.vm.runtime_cache.load_cached_image("s7z-smoke", key) else { return 1 }
+    assert loaded.len() == payload.len() && loaded[5] == 9
+
+    let .Ok(mh_snap) = light_cljs.macro_host.MacroHost.capture_snapshot() else { return 1 }
+    let mh_img = bbp.vm.service_image.encode(mh_snap.snap)
+    let .Ok(mh_b) = light_cljs.macro_host.MacroHost.from_bbps_bytes(mh_img) else { return 1 }
+    let .Ok(mh_f) = light_cljs.macro_host.MacroHost.fork_from_snapshot(mh_snap) else { return 1 }
+    let _ = mh_b.collect_gc()
+    let _ = mh_f.collect_gc()
+
+    let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
+    let .Ok(rt_snap) = light_cljs.repl_session.ReplSession.capture_base_snapshot() else { return 1 }
+    let rt_img = bbp.vm.service_image.encode(rt_snap.snap)
+    let .Ok(rs_b) = light_cljs.repl_session.ReplSession.from_bbps_bytes(rt_img, opts, []) else { return 1 }
+    let .Ok(rs_f) = light_cljs.repl_session.ReplSession.from_snapshot(rt_snap, opts, []) else { return 1 }
+    let _ = rs_b.collect_gc()
+    let _ = rs_f.collect_gc()
+
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = s.eval_script("globalThis.inc = x => x + 1; 'ok';", 100000)
+    let inc = s.get_global("inc")
+    let args: [bbp.vm.value.Value] = [bbp.vm.value.number(41.0f64)]
+    let cr = s.call_fn(inc, bbp.vm.value.js_undefined(), args, 100000)
+    assert cr.status == .Returned && bbp.vm.value.num(cr.value).to_i64() == 42
+
+    let sc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(sn) = bbp.vm.snapshot.capture(s, mut sc) else { return 1 }
+    let mc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(mv) = bbp.vm.snapshot.into_session(move sn, mut mc) else { return 1 }
+    assert mc.copied_bytes == 0 && mv.heap.objs.len() > 0
+
+    out.push_str("stage7z-smoke ok dir=$dir file=$fname mh_img=${mh_img.len()} rt_img=${rt_img.len()}\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7z_parity() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let ping_js = "function(r) { return function(form, env, x) { return r.vectorFromArray([r.keyword(null, 'ok'), x, globalThis.lightCljsBuild.config(':mode')]); }; }"
+    let (form, env_arena, env_id) = stage7z_macro_form(42)
+    let prog = light_cljs.ir.Program.new()
+
+    // 1. MacroHost cold vs cached vs forked vs GC
+    let mh_cold = light_cljs.macro_host.MacroHost.new()
+    mh_cold.set_config(":mode", "prod")
+    mh_cold.register_cached_macro("demo.m/ping", ping_js, "demo.cljs", 0, 1)
+    let .Ok(mc_out) = mh_cold.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else { return 1 }
+    let mc_s = stage7z_form_str(mc_out)
+
+    let .Ok(mh_cached) = light_cljs.macro_host.MacroHost.boot_cached() else { return 1 }
+    mh_cached.set_config(":mode", "prod")
+    mh_cached.register_cached_macro("demo.m/ping", ping_js, "demo.cljs", 0, 1)
+    let .Ok(mh_out) = mh_cached.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else { return 1 }
+    let mh_s = stage7z_form_str(mh_out)
+
+    let .Ok(mh_worker) = mh_cached.fork_worker() else { return 1 }
+    mh_worker.set_config(":mode", "worker")
+    let .Ok(mw_out) = mh_worker.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else { return 1 }
+    let mw_s = stage7z_form_str(mw_out)
+
+    let _ = mh_cached.collect_gc()
+    let .Ok(mg_out) = mh_cached.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else { return 1 }
+    let mg_s = stage7z_form_str(mg_out)
+
+    assert mc_s == mh_s && mc_s == mg_s && mw_s == "[:ok 42 worker]"
+    out.push_str("mh-cold\t$mc_s\n")
+    out.push_str("mh-cached\t$mh_s\n")
+    out.push_str("mh-after-gc\t$mg_s\n")
+    out.push_str("mh-worker-isolated\t$mw_s\n")
+
+    // 2. ReplSession cold vs cached vs option-override vs GC
+    let opts_def = light_cljs.eval_cli.EvalCliOptions.new(true)
+    let opts_len2 = light_cljs.eval_cli.EvalCliOptions.new(true)
+    opts_len2.print.length = .Some(2)
+    opts_len2.elide_asserts = true
+
+    let .Ok(rc) = light_cljs.repl_session.ReplSession.new(opts_def, []) else { return 1 }
+    let .Ok(rh) = light_cljs.repl_session.ReplSession.new_cached(opts_def, []) else { return 1 }
+    let .Ok(rl) = light_cljs.repl_session.ReplSession.new_cached(opts_len2, []) else { return 1 }
+
+    let r_c1 = rc.eval_form_text("<t>", "(do (def x 10) [x (+ x 1) (+ x 2) (+ x 3)])", 1, 1)
+    let r_h1 = rh.eval_form_text("<t>", "(do (def x 10) [x (+ x 1) (+ x 2) (+ x 3)])", 1, 1)
+    let r_l1 = rl.eval_form_text("<t>", "(do (assert false \"skip\") [1 2 3 4])", 1, 1)
+    assert r_c1.ok && r_h1.ok && r_l1.ok
+    assert r_c1.printed == r_h1.printed
+
+    let _ = rh.vm.eval_script("for (let i = 0; i < 600; i++) ({ g: i }); 'ok';", 1000000)
+    let _ = rh.collect_gc()
+    let r_h2 = rh.eval_form_text("<t>", "(+ x 32)", 1, 1)
+    let r_h3 = rh.eval_form_text("<t>", "*1", 1, 1)
+    let r_h4 = rh.eval_form_text("<t>", "(throw (ex-info \"boom\" {:a 1}))", 1, 1)
+    let r_h5 = rh.eval_form_text("<t>", "(ex-message *e)", 1, 1)
+    rh.remember_synthetic_error("synth", "read", "<t>", 2, 3)
+    let r_h6 = rh.eval_form_text("<t>", "(ex-message *e)", 1, 1)
+    assert r_h2.ok && r_h3.ok && !r_h4.ok && r_h5.ok && r_h6.ok
+
+    out.push_str("repl-cold\t${r_c1.printed}\n")
+    out.push_str("repl-cached\t${r_h1.printed}\n")
+    out.push_str("repl-opts-override\t${r_l1.printed}\n")
+    out.push_str("repl-after-gc-eval\t${r_h2.printed}\n")
+    out.push_str("repl-after-gc-hist\t${r_h3.printed}\n")
+    out.push_str("repl-after-gc-err\t${r_h5.printed}\n")
+    out.push_str("repl-after-gc-synth\t${r_h6.printed}\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7z_bench() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
+
+    // Warm caches and capture snapshots.
+    let .Ok(rt_snap) = light_cljs.repl_session.ReplSession.capture_base_snapshot() else { return 1 }
+    let rt_img = bbp.vm.service_image.encode(rt_snap.snap)
+    let .Ok(_warm_rt) = light_cljs.repl_session.ReplSession.new_cached(opts, []) else { return 1 }
+    let .Ok(_warm_mh) = light_cljs.macro_host.MacroHost.boot_cached() else { return 1 }
+    out.push_str("INFO rt_image_bytes=${rt_img.len()}\n")
+
+    // 1. rt-img-decode (5 iters)
+    let dec_sum: u64 = 0
+    let t0 = std.sys.Clock.now()
+    for _ in 0..5u64 {
+        let ctrl = bbp.vm.snapshot.SnapControl.default()
+        let .Some(sn) = bbp.vm.service_image.decode(rt_img, mut ctrl) else { return 1 }
+        dec_sum += sn.objs.len()
+    }
+    let d_dec = std.sys.Clock.now() - t0
+
+    // 2. rt-img-install-eval (5 iters)
+    let inst_sum: u64 = 0
+    let t1 = std.sys.Clock.now()
+    for _ in 0..5u64 {
+        let ctrl = bbp.vm.snapshot.SnapControl.default()
+        let .Some(vm) = bbp.vm.service_image.install_image(rt_img, mut ctrl) else { return 1 }
+        let pr = vm.call_fn(vm.get_global("__lightReplCommit"), bbp.vm.value.js_undefined(), [bbp.vm.value.number(42.0f64)], 1000000)
+        assert pr.status == .Returned
+        inst_sum += vm.heap.str_len(pr.value)
+    }
+    let d_inst = std.sys.Clock.now() - t1
+
+    // 3. repl-cold-boot (2 iters)
+    let rc_sum: u64 = 0
+    let t2 = std.sys.Clock.now()
+    for _ in 0..2u64 {
+        let .Ok(s) = light_cljs.repl_session.ReplSession.new(opts, []) else { return 1 }
+        let r = s.eval_form_text("<b.cljs>", "(+ 20 22)", 1, 1)
+        assert r.ok && r.printed == "42"
+        rc_sum += r.printed.len()
+    }
+    let d_rc = std.sys.Clock.now() - t2
+
+    // 4. repl-cached-boot (5 iters)
+    let rh_sum: u64 = 0
+    let t3 = std.sys.Clock.now()
+    for _ in 0..5u64 {
+        let .Ok(s) = light_cljs.repl_session.ReplSession.new_cached(opts, []) else { return 1 }
+        let r = s.eval_form_text("<b.cljs>", "(+ 20 22)", 1, 1)
+        assert r.ok && r.printed == "42"
+        rh_sum += r.printed.len()
+    }
+    let d_rh = std.sys.Clock.now() - t3
+
+    // 5. repl-snap-fork (10 iters)
+    let rf_sum: u64 = 0
+    let t4 = std.sys.Clock.now()
+    for _ in 0..10u64 {
+        let .Ok(s) = light_cljs.repl_session.ReplSession.from_snapshot(rt_snap, opts, []) else { return 1 }
+        rf_sum += s.vm.heap.objs.len()
+    }
+    let d_rf = std.sys.Clock.now() - t4
+
+    // 6. mh-cached-boot (5 iters)
+    let mh_sum: u64 = 0
+    let t5 = std.sys.Clock.now()
+    for _ in 0..5u64 {
+        let .Ok(mh) = light_cljs.macro_host.MacroHost.boot_cached() else { return 1 }
+        mh_sum += mh.macros.len() + 1
+    }
+    let d_mh = std.sys.Clock.now() - t5
+
+    // 7. mh-worker-fork (10 iters) & mh-expand-50x
+    let ping_js = "function(r) { return function(form, env, x) { return r.vectorFromArray([r.keyword(null, 'ok'), x]); }; }"
+    let (form, env_arena, env_id) = stage7z_macro_form(7)
+    let prog = light_cljs.ir.Program.new()
+    let .Ok(mh0) = light_cljs.macro_host.MacroHost.boot_cached() else { return 1 }
+    mh0.register_cached_macro("demo.m/ping", ping_js, "demo.cljs", 0, 1)
+    let .Ok(_m0) = mh0.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else { return 1 }
+
+    let wf_sum: u64 = 0
+    let t6 = std.sys.Clock.now()
+    for _ in 0..10u64 {
+        let .Ok(w) = mh0.fork_worker() else { return 1 }
+        wf_sum += w.macros.len()
+    }
+    let d_wf = std.sys.Clock.now() - t6
+
+    let ex_sum: u64 = 0
+    let t7 = std.sys.Clock.now()
+    for _ in 0..50u64 {
+        let .Ok(mo) = mh0.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else { return 1 }
+        ex_sum += mo.arena.entries.len()
+    }
+    let d_ex = std.sys.Clock.now() - t7
+
+    // 8. repl-eval-20x
+    let .Ok(rs) = light_cljs.repl_session.ReplSession.new_cached(opts, []) else { return 1 }
+    let ev_sum: u64 = 0
+    let t8 = std.sys.Clock.now()
+    for _ in 0..20u64 {
+        let r = rs.eval_form_text("<b.cljs>", "(+ 20 22)", 1, 1)
+        assert r.ok && r.printed == "42"
+        ev_sum += r.printed.len()
+    }
+    let d_ev = std.sys.Clock.now() - t8
+
+    out.push_str("BENCH rt-img-decode "); push_ms(mut out, d_dec); out.push_str(" $dec_sum\n")
+    out.push_str("BENCH rt-img-install-eval "); push_ms(mut out, d_inst); out.push_str(" $inst_sum\n")
+    out.push_str("BENCH repl-cold-boot "); push_ms(mut out, d_rc); out.push_str(" $rc_sum\n")
+    out.push_str("BENCH repl-cached-boot "); push_ms(mut out, d_rh); out.push_str(" $rh_sum\n")
+    out.push_str("BENCH repl-snap-fork "); push_ms(mut out, d_rf); out.push_str(" $rf_sum\n")
+    out.push_str("BENCH mh-cached-boot "); push_ms(mut out, d_mh); out.push_str(" $mh_sum\n")
+    out.push_str("BENCH mh-worker-fork "); push_ms(mut out, d_wf); out.push_str(" $wf_sum\n")
+    out.push_str("BENCH mh-expand-50x "); push_ms(mut out, d_ex); out.push_str(" $ex_sum\n")
+    out.push_str("BENCH repl-eval-20x "); push_ms(mut out, d_ev); out.push_str(" $ev_sum\n")
+    write_stdout(out)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     if args.is_empty() {
-        std.sys.Stdio.eprintln("usage: blood_bbp_systems <stage7u-parity|stage7u-bench|stage7u-smoke|stage7v-parity|stage7v-bench|stage7v-smoke|stage7w-pure-bench|stage7y-smoke|stage7y-parity|stage7y-bench>")
+        std.sys.Stdio.eprintln("usage: blood_bbp_systems <stage7u-parity|stage7u-bench|stage7u-smoke|stage7v-parity|stage7v-bench|stage7v-smoke|stage7w-pure-bench|stage7y-smoke|stage7y-parity|stage7y-bench|stage7z-smoke|stage7z-parity|stage7z-bench>")
         return 2
     }
     let cmd = args[0]
@@ -1580,6 +1851,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         if cmd == "stage7y-smoke" { return cmd_stage7y_smoke() }
         if cmd == "stage7y-parity" { return cmd_stage7y_parity() }
         if cmd == "stage7y-bench" { return cmd_stage7y_bench() }
+        if cmd == "stage7z-smoke" { return cmd_stage7z_smoke() }
+        if cmd == "stage7z-parity" { return cmd_stage7z_parity() }
+        if cmd == "stage7z-bench" { return cmd_stage7z_bench() }
     }
     std.sys.Stdio.eprintln("unknown command: $cmd")
     2

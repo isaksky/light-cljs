@@ -59,6 +59,29 @@ pub struct ReplSession {
     loading_stack: Vec<str>
     roots: Vec<str>
     opts: light_cljs.eval_cli.EvalCliOptions
+    commit_fn: bbp.vm.value.Value
+    set_err_fn: bbp.vm.value.Value
+    set_ns_fn: bbp.vm.value.Value
+    make_err_fn: bbp.vm.value.Value
+    handles_gc_gen: u64
+}
+
+pub struct ReplRuntimeSnapshot {
+    pub snap: bbp.vm.snapshot.VmSnapshot
+}
+
+priv fn ReplSession.rebind_handles(mut s: ReplSession) {
+    s.commit_fn = s.vm.get_global("__lightReplCommit")
+    s.set_err_fn = s.vm.get_global("__lightReplSetErr")
+    s.set_ns_fn = s.vm.get_global("__lightReplSetNs")
+    s.make_err_fn = s.vm.get_global("__lightReplMakeErr")
+    s.handles_gc_gen = s.vm.heap.gc_collections
+}
+
+priv fn ReplSession.ensure_handles(mut s: ReplSession) {
+    if s.handles_gc_gen != s.vm.heap.gc_collections {
+        s.rebind_handles()
+    }
 }
 
 priv fn js_str_literal(s: str) -> str {
@@ -78,7 +101,7 @@ priv fn drain_out(mut s: ReplSession, mut out: Vec<u8>, mut err: Vec<u8>) {
     append_buf(mut err, e)
 }
 
-pub fn ReplSession.new(opts: light_cljs.eval_cli.EvalCliOptions, roots: [str]) -> Result<ReplSession, str> {
+priv fn boot_base_repl_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     let vm = bbp.vm.eval_core.SessionVm.new()
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
     let boot = "globalThis.__lightRt = $rt_src; null;"
@@ -91,29 +114,16 @@ pub fn ReplSession.new(opts: light_cljs.eval_cli.EvalCliOptions, roots: [str]) -
         }
         return .Err(move msg)
     }
-    vm.install_repl_io()
-    let plen = match opts.print.length {
-        .Some(n) => "$n"
-        .None => "null"
-    }
-    let plev = match opts.print.level {
-        .Some(n) => "$n"
-        .None => "null"
-    }
-    let asserts = if opts.elide_asserts { "false" } else { "true" }
     let init_b = std.bytes.Bytes.new()
     init_b.push_str(r"const rt = globalThis.__lightRt; const c = rt.core; ")
-    init_b.push_str(r"c.printFn = globalThis.__lightHostWriteOut; ")
-    init_b.push_str(r"c.printErrFn = globalThis.__lightHostWriteErr; ")
     init_b.push_str(r"c.printReadably = true; c.printNewline = true; ")
-    init_b.push_str("c.printLength = $plen; ")
-    init_b.push_str("c.printLevel = $plev; ")
+    init_b.push_str(r"c.printLength = null; c.printLevel = null; ")
     init_b.push_str(r"c.sourceFile = '<stdin>.cljc'; ")
     init_b.push_str(r"c.commandLineArgs = rt.listFromArray([]); ")
-    init_b.push_str("c.assertions = $asserts; ")
+    init_b.push_str(r"c.assertions = true; ")
     init_b.push_str(r"c.currentNs = c.createNs(rt.symbol(null, 'cljs.user')); ")
     init_b.push_str(r"globalThis.__lightReplCommit = (v) => { const core = globalThis.__lightRt.core; core.replThree = core.replTwo; core.replTwo = core.replOne; core.replOne = v; return core.printForHost(v); }; ")
-    init_b.push_str(r"globalThis.__lightReplSetErr = (e) => { const r = globalThis.__lightRt; r.core.replError = e; return r.compilerExceptionMessage ? r.compilerExceptionMessage(e) : String(e); }; ")
+    init_b.push_str(r"globalThis.__lightReplSetErr = (e) => { const r = globalThis.__lightRt; r.core.replError = e; return (r.compilerExceptionMessage && r.compilerExceptionMessage(e)) || String(e); }; ")
     init_b.push_str(r"globalThis.__lightReplSetNs = (name) => { const r = globalThis.__lightRt; r.core.currentNs = r.core.createNs(r.symbol(null, name)); return null; }; ")
     init_b.push_str(r"globalThis.__lightReplMakeErr = (msg, phase, file, line, col) => { const r = globalThis.__lightRt; const entries = [r.keyword(null, 'phase'), r.keyword(null, phase)]; if (file != null) { entries.push(r.keyword(null, 'file'), file, r.keyword(null, 'line'), line, r.keyword(null, 'column'), col); } r.core.replError = r.core.exInfo(msg, r.mapFromArray(entries)); return null; }; ")
     init_b.push_str(r"globalThis.console = { log: (...a) => { globalThis.__lightHostWriteOut(a.map(v => String(v)).join(' ') + '\n'); }, info: (...a) => { globalThis.__lightHostWriteOut(a.map(v => String(v)).join(' ') + '\n'); }, warn: (...a) => { globalThis.__lightHostWriteErr(a.map(v => String(v)).join(' ') + '\n'); }, error: (...a) => { globalThis.__lightHostWriteErr(a.map(v => String(v)).join(' ') + '\n'); } }; ")
@@ -125,6 +135,34 @@ pub fn ReplSession.new(opts: light_cljs.eval_cli.EvalCliOptions, roots: [str]) -
             bbp.vm.eval_core.to_str_utf8(vm.heap, r1.value)
         } else {
             "VM fault during REPL init: ${r1.fault}"
+        }
+        return .Err(move msg)
+    }
+    .Ok(move vm)
+}
+
+priv fn finalize_repl_session(
+    move vm: bbp.vm.eval_core.SessionVm
+    opts: light_cljs.eval_cli.EvalCliOptions
+    roots: [str]
+) -> Result<ReplSession, str> {
+    vm.install_repl_io()
+    let plen = match opts.print.length {
+        .Some(n) => "$n"
+        .None => "null"
+    }
+    let plev = match opts.print.level {
+        .Some(n) => "$n"
+        .None => "null"
+    }
+    let asserts = if opts.elide_asserts { "false" } else { "true" }
+    let cfg_js = "(() => { const c = globalThis.__lightRt.core; c.printFn = globalThis.__lightHostWriteOut; c.printErrFn = globalThis.__lightHostWriteErr; c.printLength = $plen; c.printLevel = $plev; c.assertions = $asserts; return null; })();"
+    let r1 = vm.eval_script(cfg_js, FORM_STEP_LIMIT)
+    if r1.status != .Returned {
+        let msg = if r1.status == .Thrown {
+            bbp.vm.eval_core.to_str_utf8(vm.heap, r1.value)
+        } else {
+            "VM fault during REPL config: ${r1.fault}"
         }
         return .Err(move msg)
     }
@@ -147,7 +185,7 @@ pub fn ReplSession.new(opts: light_cljs.eval_cli.EvalCliOptions, roots: [str]) -
         stats: opts.stats
         engine: opts.engine.clone()
     }
-    .Ok(ReplSession {
+    let s = ReplSession {
         vm: move vm
         manifest: light_cljs.runtime_manifest.RuntimeManifest.empty()
         terse: light_cljs.terse.TerseRuntime.empty()
@@ -158,7 +196,78 @@ pub fn ReplSession.new(opts: light_cljs.eval_cli.EvalCliOptions, roots: [str]) -
         loading_stack: []
         roots: move root_vec
         opts: move opts_copy
-    })
+        commit_fn: bbp.vm.value.js_undefined()
+        set_err_fn: bbp.vm.value.js_undefined()
+        set_ns_fn: bbp.vm.value.js_undefined()
+        make_err_fn: bbp.vm.value.js_undefined()
+        handles_gc_gen: 0
+    }
+    s.rebind_handles()
+    .Ok(move s)
+}
+
+pub fn ReplSession.new(opts: light_cljs.eval_cli.EvalCliOptions, roots: [str]) -> Result<ReplSession, str> {
+    let vm = boot_base_repl_vm()?
+    finalize_repl_session(move vm, opts, roots)
+}
+
+pub fn ReplSession.capture_base_snapshot() -> Result<ReplRuntimeSnapshot, str> {
+    let vm = boot_base_repl_vm()?
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(vm, mut ctrl) else {
+        return .Err("REPL base snapshot capture failed: ${ctrl.error}")
+    }
+    .Ok(ReplRuntimeSnapshot { snap: move snap })
+}
+
+pub fn ReplSession.from_snapshot(
+    snap: ReplRuntimeSnapshot
+    opts: light_cljs.eval_cli.EvalCliOptions
+    roots: [str]
+) -> Result<ReplSession, str> {
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm) = bbp.vm.snapshot.fork(snap.snap, mut ctrl) else {
+        return .Err("REPL base snapshot fork failed: ${ctrl.error}")
+    }
+    finalize_repl_session(move vm, opts, roots)
+}
+
+pub fn ReplSession.from_bbps_bytes(
+    bytes: [u8]
+    opts: light_cljs.eval_cli.EvalCliOptions
+    roots: [str]
+) -> Result<ReplSession, str> {
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm) = bbp.vm.service_image.install_image(bytes, mut ctrl) else {
+        return .Err("REPL BBPS install failed: ${ctrl.error}")
+    }
+    finalize_repl_session(move vm, opts, roots)
+}
+
+pub fn ReplSession.new_cached(
+    opts: light_cljs.eval_cli.EvalCliOptions
+    roots: [str]
+) -> Result<ReplSession, str> needs { std.sys.Env, std.sys.Fs } {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let key = bbp.vm.runtime_cache.cache_key_hex("rt-v2", rt_src, "repl-base-v3")
+    if bbp.vm.runtime_cache.load_cached_image("rt-v2", key) is .Some(bytes) {
+        if ReplSession.from_bbps_bytes(bytes, opts, roots) is .Ok(s) {
+            return .Ok(move s)
+        }
+    }
+    let vm = boot_base_repl_vm()?
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
+        let img = bbp.vm.service_image.encode(snap)
+        let _ = bbp.vm.runtime_cache.save_cached_image("rt-v2", key, img)
+    }
+    finalize_repl_session(move vm, opts, roots)
+}
+
+pub fn ReplSession.collect_gc(mut s: ReplSession) -> bbp.vm.reclaim.GcStats {
+    let st = s.vm.collect_gc()
+    s.rebind_handles()
+    st
 }
 
 priv fn ReplSession.current_context(s: ReplSession) -> NsContext {
@@ -173,13 +282,16 @@ priv fn ReplSession.save_context(mut s: ReplSession, ns_name: str, move ctx: NsC
 }
 
 priv fn ReplSession.sync_vm_ns(mut s: ReplSession, ns_name: str) {
-    let lit = js_str_literal(ns_name)
-    let _ = s.vm.eval_script("globalThis.__lightReplSetNs($lit);", FORM_STEP_LIMIT)
+    s.ensure_handles()
+    let nv = s.vm.heap.intern_str(ns_name)
+    let args: [bbp.vm.value.Value] = [nv]
+    let _ = s.vm.call_fn(s.set_ns_fn, bbp.vm.value.js_undefined(), args, FORM_STEP_LIMIT)
 }
 
 priv fn ReplSession.commit_value(mut s: ReplSession, val: bbp.vm.value.Value) -> Result<str, str> {
-    s.vm.set_global("__lightReplVal", val)
-    let r = s.vm.eval_script("globalThis.__lightReplCommit(globalThis.__lightReplVal);", FORM_STEP_LIMIT)
+    s.ensure_handles()
+    let args: [bbp.vm.value.Value] = [val]
+    let r = s.vm.call_fn(s.commit_fn, bbp.vm.value.js_undefined(), args, FORM_STEP_LIMIT)
     match r.status {
         .Returned => .Ok(s.vm.heap.str_as_utf8(r.value))
         .Thrown => .Err(bbp.vm.eval_core.to_str_utf8(s.vm.heap, r.value))
@@ -195,10 +307,14 @@ pub fn ReplSession.remember_synthetic_error(
     line_no: u64
     col_no: u64
 ) {
-    let m_lit = js_str_literal(msg)
-    let p_lit = js_str_literal(phase)
-    let f_lit = js_str_literal(file_name)
-    let _ = s.vm.eval_script("globalThis.__lightReplMakeErr($m_lit, $p_lit, $f_lit, $line_no, $col_no);", FORM_STEP_LIMIT)
+    s.ensure_handles()
+    s.vm.heap.gc_inhibit += 1
+    let mv = s.vm.heap.intern_str(msg)
+    let pv = s.vm.heap.intern_str(phase)
+    let fv = s.vm.heap.intern_str(file_name)
+    s.vm.heap.gc_inhibit -= 1
+    let args: [bbp.vm.value.Value] = [mv, pv, fv, bbp.vm.value.number(line_no.to_f64()), bbp.vm.value.number(col_no.to_f64())]
+    let _ = s.vm.call_fn(s.make_err_fn, bbp.vm.value.js_undefined(), args, FORM_STEP_LIMIT)
 }
 
 priv fn fmt_diag(file_name: str, line_no: u64, col_no: u64, msg: str, start: u64, end: u64) -> str {
@@ -638,8 +754,9 @@ priv fn ReplSession.eval_form_internal(
             ReplStepOutput { ok: true, printed: move printed, error: "", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
         }
         .Thrown => {
-            s.vm.set_global("__lightReplErr", res.value)
-            let er = s.vm.eval_script("globalThis.__lightReplSetErr(globalThis.__lightReplErr);", FORM_STEP_LIMIT)
+            s.ensure_handles()
+            let args: [bbp.vm.value.Value] = [res.value]
+            let er = s.vm.call_fn(s.set_err_fn, bbp.vm.value.js_undefined(), args, FORM_STEP_LIMIT)
             let raw_msg = if er.status == .Returned {
                 s.vm.heap.str_as_utf8(er.value)
             } else {

@@ -542,14 +542,11 @@ pub fn DirectSession.from_service_image(
         return (move s, m)
     }
     let ctrl = bbp.vm.snapshot.SnapControl.default()
-    let .Some(snap) = bbp.vm.service_image.decode(image_bytes, mut ctrl) else {
+    let .Some(vm) = bbp.vm.service_image.install_image(image_bytes, mut ctrl) else {
         let m = set_reply_bytes(mut s, TAG_FAULT, "Invalid service image", 0)
         return (move s, m)
     }
-    if !bbp.vm.snapshot.restore_into(snap, mut s.vm, mut ctrl) {
-        let m = set_reply_bytes(mut s, TAG_FAULT, "Service image restore failed", 0)
-        return (move s, m)
-    }
+    s.vm = move vm
     bbp.vm.eval_core.install_host_call_builtin(mut s.vm.heap)
     let gv = bbp.vm.value.object(s.vm.heap.global_id.to_i64())
     let entry = s.vm.heap.get_prop(gv, entry_name)
@@ -817,14 +814,11 @@ pub fn DirectSession.step(mut s: DirectSession, req: [u8], max_ticks: i64) -> Di
                 }
                 let payload = slice_bytes(req, 7)
                 let ctrl = bbp.vm.snapshot.SnapControl.default()
-                let .Some(snap) = bbp.vm.service_image.decode(payload, mut ctrl) else {
+                let .Some(vm) = bbp.vm.service_image.install_image(payload, mut ctrl) else {
                     s.state = .Closed
                     return set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP project snapshot", 0)
                 }
-                if !bbp.vm.snapshot.restore_into(snap, mut s.vm, mut ctrl) {
-                    s.state = .Closed
-                    return set_reply_bytes(mut s, TAG_FAULT, "Restore failed", 0)
-                }
+                s.vm = move vm
                 bbp.vm.eval_core.install_host_call_builtin(mut s.vm.heap)
                 let gv = bbp.vm.value.object(s.vm.heap.global_id.to_i64())
                 s.entry = s.vm.heap.get_prop(gv, s.entry_name)

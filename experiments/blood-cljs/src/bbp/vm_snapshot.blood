@@ -1221,6 +1221,251 @@ pub fn fork(snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.vm.eval_core.
     })
 }
 
+priv fn empty_prop() -> bbp.vm.eval_core.Prop {
+    bbp.vm.eval_core.Prop {
+        key: ""
+        sym: 0
+        value: bbp.vm.value.js_undefined()
+        getter: bbp.vm.value.js_undefined()
+        setter: bbp.vm.value.js_undefined()
+        writable: false
+        enumerable: false
+        configurable: false
+    }
+}
+
+priv fn move_objs_from_snap(
+    snap_objs: [SnapObj]
+    snap_elems: [bbp.vm.value.Value]
+    mut src_props: Vec<bbp.vm.eval_core.Prop>
+    mut src_priv_props: Vec<bbp.vm.eval_core.Prop>
+) -> Vec<bbp.vm.eval_core.Obj> {
+    let objs: Vec<bbp.vm.eval_core.Obj> = Vec.with_capacity(snap_objs.len())
+    for so in snap_objs {
+        let proto: Option<u32> = if (so.flags & FLAG_HAS_PROTO) != 0 { .Some(so.proto) } else { .None }
+        let elems: Vec<bbp.vm.value.Value> = if so.elems_len == 0 {
+            []
+        } else {
+            let st = so.elems_start.to_u64()
+            let ln = so.elems_len.to_u64()
+            let v: Vec<bbp.vm.value.Value> = Vec.with_capacity(ln)
+            for i in st..(st + ln) { v.push(snap_elems[i]) }
+            move v
+        }
+        let props: Vec<bbp.vm.eval_core.Prop> = if so.props_len == 0 {
+            []
+        } else {
+            let st = so.props_start.to_u64()
+            let ln = so.props_len.to_u64()
+            let v: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(ln)
+            for i in st..(st + ln) { v.push(std.mem.replace(mut src_props[i], empty_prop())) }
+            move v
+        }
+        let priv_props: Vec<bbp.vm.eval_core.Prop> = if so.priv_len == 0 {
+            []
+        } else {
+            let st = so.priv_start.to_u64()
+            let ln = so.priv_len.to_u64()
+            let v: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(ln)
+            for i in st..(st + ln) { v.push(std.mem.replace(mut src_priv_props[i], empty_prop())) }
+            move v
+        }
+        objs.push(bbp.vm.eval_core.Obj {
+            kind: so.kind
+            proto
+            func_id: so.func_id
+            captures_start: so.captures_start.to_u64()
+            captures_len: so.captures_len.to_u64()
+            cell_val: so.cell_val
+            cell_init: (so.flags & FLAG_CELL_INIT) != 0
+            cell_immutable: (so.flags & FLAG_CELL_IMMUTABLE) != 0
+            extensible: (so.flags & FLAG_EXTENSIBLE) != 0
+            frozen: (so.flags & FLAG_FROZEN) != 0
+            sealed: (so.flags & FLAG_SEALED) != 0
+            iter_idx: so.iter_idx.to_u64()
+            elems: move elems
+            props: move props
+            priv_props: move priv_props
+        })
+    }
+    move objs
+}
+
+pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.vm.eval_core.SessionVm> {
+    if !snap.validated && !validate(snap, mut ctrl) {
+        return .None
+    }
+    let hd = snap.header
+    let inc = hd.include_debug_code
+    let buf_bytes = snap.buffer_bytes.len()
+    let obj_count = snap.objs.len()
+    let str_count = snap.strings.len()
+    let unit_count = snap.units.len()
+
+    let code = bbp.vm.code.Code {
+        source_bytes: if inc { std.mem.replace(mut snap.source_bytes, []) } else { [] }
+        functions: std.mem.replace(mut snap.functions, [])
+        constants: if inc { std.mem.replace(mut snap.code_constants, []) } else { [] }
+        children: std.mem.replace(mut snap.children, [])
+        units: std.mem.replace(mut snap.code_units, [])
+        strings: if inc { std.mem.replace(mut snap.code_strings, []) } else { [] }
+        valid: hd.code_valid
+        error: .None
+        error_pc: -1
+        ins: std.mem.replace(mut snap.ins, [])
+        decoded: hd.code_decoded
+        depths: if inc { std.mem.replace(mut snap.depths, []) } else { [] }
+        deep_depths: if inc { std.mem.replace(mut snap.deep_depths, []) } else { [] }
+        spans: if inc { std.mem.replace(mut snap.spans, []) } else { [] }
+        span_meta: if inc { std.mem.replace(mut snap.span_meta, []) } else { [] }
+        image: if inc { std.mem.replace(mut snap.image, []) } else { [] }
+        cold: if inc { std.mem.replace(mut snap.cold, []) } else { [] }
+        aot_enabled: hd.code_aot_enabled
+        heights: if inc { std.mem.replace(mut snap.heights, []) } else { [] }
+        sites: std.mem.replace(mut snap.sites, [])
+        site_sources: std.mem.replace(mut snap.site_sources, [])
+        site_records: std.mem.replace(mut snap.site_records, [])
+        patterns: if inc { std.mem.replace(mut snap.patterns, []) } else { [] }
+        pattern_ops: if inc { std.mem.replace(mut snap.pattern_ops, []) } else { [] }
+    }
+
+    let src_props = std.mem.replace(mut snap.props, [])
+    let src_priv_props = std.mem.replace(mut snap.priv_props, [])
+    let objs = move_objs_from_snap(snap.objs, snap.elems, mut src_props, mut src_priv_props)
+
+    let sym_keys = std.mem.replace(mut snap.sym_for_keys, [])
+    let sym_for: Map<str, u32> = Map.new()
+    for i in 0..sym_keys.len() {
+        sym_for.insert(std.mem.replace(mut sym_keys[i], ""), snap.sym_for_vals[i])
+    }
+    let map_entries: Vec<Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>> = Vec.with_capacity(snap.map_ranges.len())
+    for mr in snap.map_ranges {
+        let st = mr.start.to_u64()
+        let ln = mr.len.to_u64()
+        let v: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = Vec.with_capacity(ln)
+        for i in st..(st + ln) { v.push(snap.map_pairs[i]) }
+        map_entries.push(move v)
+    }
+    let bound_fns: Vec<bbp.vm.eval_core.BoundFnState> = Vec.with_capacity(snap.bound_fns.len())
+    for bf in snap.bound_fns {
+        let st = bf.args_start.to_u64()
+        let ln = bf.args_len.to_u64()
+        let args: Vec<bbp.vm.value.Value> = Vec.with_capacity(ln)
+        for i in st..(st + ln) { args.push(snap.bound_args[i]) }
+        bound_fns.push(bbp.vm.eval_core.BoundFnState { target: bf.target, bound_this: bf.bound_this, bound_args: move args })
+    }
+    let buffers: Vec<Vec<u8>> = Vec.with_capacity(snap.buffer_ranges.len())
+    for br in snap.buffer_ranges {
+        let st = br.start.to_u64()
+        let ln = br.len.to_u64()
+        let v: Vec<u8> = Vec.with_capacity(ln)
+        for i in st..(st + ln) { v.push(snap.buffer_bytes[i]) }
+        buffers.push(move v)
+    }
+    let promises: Vec<bbp.vm.eval_core.PromiseState> = Vec.with_capacity(snap.promises.len())
+    for pr in snap.promises {
+        let st = pr.react_start.to_u64()
+        let ln = pr.react_len.to_u64()
+        let rs: Vec<bbp.vm.eval_core.PromiseReaction> = Vec.with_capacity(ln)
+        for i in st..(st + ln) { rs.push(snap.promise_reactions[i]) }
+        promises.push(bbp.vm.eval_core.PromiseState { state: pr.state, result: pr.result, handled: pr.handled, reactions: move rs })
+    }
+
+    let live_ent = if obj_count > str_count { obj_count } else { str_count }
+    let gc_th = if live_ent * 2 > bbp.vm.reclaim.DEFAULT_MIN_OBJS { live_ent * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_OBJS }
+    let gc_uth = if unit_count * 2 > bbp.vm.reclaim.DEFAULT_MIN_UNITS { unit_count * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_UNITS }
+    let gc_bth = if buf_bytes * 2 > bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES { buf_bytes * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES }
+    let heap = bbp.vm.eval_core.VmHeap {
+        strings: std.mem.replace(mut snap.strings, [])
+        units: std.mem.replace(mut snap.units, [])
+        consts: std.mem.replace(mut snap.consts, [])
+        objs: move objs
+        captures: std.mem.replace(mut snap.captures, [])
+        symbols: std.mem.replace(mut snap.symbols, [])
+        sym_for: move sym_for
+        map_entries: move map_entries
+        dates: std.mem.replace(mut snap.dates, [])
+        regexps: std.mem.replace(mut snap.regexps, [])
+        bound_fns: move bound_fns
+        proxies: std.mem.replace(mut snap.proxies, [])
+        buffers: move buffers
+        templates: std.mem.replace(mut snap.templates, [])
+        promises: move promises
+        promise_closures: std.mem.replace(mut snap.promise_closures, [])
+        promise_settled_flags: std.mem.replace(mut snap.promise_settled_flags, [])
+        promise_counters: std.mem.replace(mut snap.promise_counters, [])
+        microtasks: std.mem.replace(mut snap.microtasks, [])
+        microtask_head: hd.microtask_head
+        suspended_asyncs: std.mem.replace(mut snap.suspended_asyncs, [])
+        generators: std.mem.replace(mut snap.generators, [])
+        async_gens: std.mem.replace(mut snap.async_gens, [])
+        typed_arrays: std.mem.replace(mut snap.typed_arrays, [])
+        stdout_buf: []
+        stderr_buf: []
+        prng_state: hd.prng_state
+        clock_ms: std.f64.from_bits(hd.clock_ms_bits)
+        global_id: hd.global_id
+        obj_proto: hd.obj_proto
+        arr_proto: hd.arr_proto
+        fn_proto: hd.fn_proto
+        str_proto: hd.str_proto
+        num_proto: hd.num_proto
+        bool_proto: hd.bool_proto
+        sym_proto: hd.sym_proto
+        map_proto: hd.map_proto
+        set_proto: hd.set_proto
+        date_proto: hd.date_proto
+        regexp_proto: hd.regexp_proto
+        bigint_proto: hd.bigint_proto
+        ab_proto: hd.ab_proto
+        dv_proto: hd.dv_proto
+        promise_proto: hd.promise_proto
+        gen_proto: hd.gen_proto
+        async_iter_proto: hd.async_iter_proto
+        async_gen_proto: hd.async_gen_proto
+        ta_proto: hd.ta_proto
+        ta_protos: std.mem.replace(mut snap.ta_protos, [])
+        err_proto: hd.err_proto
+        type_err_proto: hd.type_err_proto
+        range_err_proto: hd.range_err_proto
+        syntax_err_proto: hd.syntax_err_proto
+        ref_err_proto: hd.ref_err_proto
+        uri_err_proto: hd.uri_err_proto
+        eval_err_proto: hd.eval_err_proto
+        eval_fn_oid: hd.eval_fn_oid
+        locals: []
+        operands: []
+        frames: []
+        handlers: []
+        steps: hd.steps
+        fault: .None
+        threw: false
+        thrown_val: bbp.vm.value.js_undefined()
+        gc_enabled: true
+        gc_inhibit: 0
+        gc_min_objs: bbp.vm.reclaim.DEFAULT_MIN_OBJS
+        gc_min_units: bbp.vm.reclaim.DEFAULT_MIN_UNITS
+        gc_min_buf_bytes: bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES
+        gc_threshold: gc_th
+        gc_units_threshold: gc_uth
+        gc_buf_bytes: buf_bytes
+        gc_buf_bytes_threshold: gc_bth
+        gc_collections: 0
+        gc_reclaimed_objs: 0
+        gc_reclaimed_units: 0
+        jit_enabled: true
+        slice_limit: 0
+        effect_pending: false
+        effect_arg: bbp.vm.value.js_undefined()
+    }
+    ctrl.copied_bytes = 0
+    .Some(bbp.vm.eval_core.SessionVm {
+        heap: move heap
+        code: move code
+        initialized: true
+    })
+}
+
 pub fn fork_timed(snap: VmSnapshot, mut ctrl: SnapControl) -> Option<(bbp.vm.eval_core.SessionVm, u64, u64, u64)> needs { std.sys.Clock } {
     if !snap.validated && !validate(snap, mut ctrl) {
         return .None

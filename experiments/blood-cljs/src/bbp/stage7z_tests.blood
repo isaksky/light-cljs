@@ -1,0 +1,192 @@
+namespace light_cljs.bbp.stage7z_tests
+
+test "stage7z SessionVm.call_fn handles returned, thrown, builtin, and uninitialized" {
+    let empty_vm = bbp.vm.eval_core.SessionVm.new()
+    let r_uninit = empty_vm.call_fn(bbp.vm.value.js_undefined(), bbp.vm.value.js_undefined(), [], 1000)
+    assert r_uninit.status == .Faulted && r_uninit.fault == .InvalidState
+
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let boot = vm.eval_script(r"
+        globalThis.obj = { base: 10, add(a, b) { return this.base + a + b; } };
+        globalThis.boom = function(msg) { throw new Error(msg); };
+        globalThis.abs = Math.abs;
+        'ok';
+    ", 1000000)
+    assert boot.status == .Returned
+
+    let obj = vm.get_global("obj")
+    let add_fn = vm.heap.get_prop(obj, "add")
+    let add_args: [bbp.vm.value.Value] = [bbp.vm.value.number(5.0f64), bbp.vm.value.number(7.0f64)]
+    let r_ok = vm.call_fn(add_fn, obj, add_args, 100000)
+    assert r_ok.status == .Returned && bbp.vm.value.num(r_ok.value).to_i64() == 22
+
+    let abs_fn = vm.get_global("abs")
+    let abs_args: [bbp.vm.value.Value] = [bbp.vm.value.number(-19.0f64)]
+    let r_bi = vm.call_fn(abs_fn, bbp.vm.value.js_undefined(), abs_args, 100000)
+    assert r_bi.status == .Returned && bbp.vm.value.num(r_bi.value).to_i64() == 19
+
+    let boom_fn = vm.get_global("boom")
+    let msg_v = vm.heap.intern_str("kaboom")
+    let boom_args: [bbp.vm.value.Value] = [msg_v]
+    let r_err = vm.call_fn(boom_fn, bbp.vm.value.js_undefined(), boom_args, 100000)
+    assert r_err.status == .Thrown && bbp.vm.eval_core.to_str_utf8(vm.heap, r_err.value).contains("kaboom")
+
+    // VM remains clean after thrown call.
+    let r_after = vm.call_fn(add_fn, obj, add_args, 100000)
+    assert r_after.status == .Returned && bbp.vm.value.num(r_after.value).to_i64() == 22
+
+    // Non-callable target faults cleanly without leaving dirty frames.
+    let r_bad = vm.call_fn(bbp.vm.value.number(42.0f64), bbp.vm.value.js_undefined(), [], 100000)
+    assert r_bad.status == .Faulted && r_bad.fault == .TypeError
+    let r_after2 = vm.call_fn(add_fn, obj, add_args, 100000)
+    assert r_after2.status == .Returned && bbp.vm.value.num(r_after2.value).to_i64() == 22
+}
+
+test "stage7z into_session zero-copy move matches fork" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let r0 = s.eval_script(r"
+        globalThis.cfg = { a: 42, label: 'zero-copy-longer-than-23-bytes-string' };
+        globalThis.arr = [10, 20, 30];
+        globalThis.mp = new Map([['k', 99]]);
+        globalThis.sym = Symbol.for('stage7z.sym');
+        globalThis.fn = function(x) { return globalThis.cfg.a + x; };
+        'ok';
+    ", 10000000)
+    assert r0.status == .Returned
+    let c1 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(s, mut c1) else { assert false; return }
+    let img = bbp.vm.service_image.encode(snap)
+
+    let c2 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(forked) = bbp.vm.snapshot.fork(snap, mut c2) else { assert false; return }
+    let c3 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(moved) = bbp.vm.snapshot.into_session(move snap, mut c3) else { assert false; return }
+    assert c3.copied_bytes == 0
+
+    let chk = "globalThis.cfg.label + '|' + globalThis.arr.join(',') + '|' + globalThis.mp.get('k') + '|' + Symbol.keyFor(globalThis.sym) + '|' + globalThis.fn(8);"
+    let rf = forked.eval_script(chk, 1000000)
+    let rm = moved.eval_script(chk, 1000000)
+    assert rf.status == .Returned && rm.status == .Returned
+    assert forked.heap.str_as_utf8(rf.value) == moved.heap.str_as_utf8(rm.value)
+
+    // Corrupt checksum / bad bytes rejected cleanly by fast decode.
+    let bad = img.clone()
+    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 255
+    let cb = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.service_image.install_image(bad, mut cb) is .None && cb.error == .Checksum
+}
+
+test "stage7z runtime_cache keys, filenames, save, and load" {
+    provide { std.sys.Host } {
+        let k1 = bbp.vm.runtime_cache.cache_key_hex("rt-v2", "abc", "x")
+        let k2 = bbp.vm.runtime_cache.cache_key_hex("rt-v2", "abd", "x")
+        let k3 = bbp.vm.runtime_cache.cache_key_hex("mh-v2", "abc", "x")
+        assert k1.len() == 32 && k1 != k2 && k1 != k3
+        assert bbp.vm.runtime_cache.image_filename("rt-v2", k1) == "rt-v2-$k1.bbps"
+
+        let dir = bbp.vm.runtime_cache.temp_cache_dir()
+        assert !dir.is_empty() && dir.ends_with("light-cljs-blood-bbps")
+        let payload: [u8] = [66, 66, 80, 83, 1, 2, 3, 4]
+        let test_key = bbp.vm.runtime_cache.cache_key_hex("s7z-unit", "payload-v1", "test")
+        assert bbp.vm.runtime_cache.save_cached_image("s7z-unit", test_key, payload)
+        let .Some(got) = bbp.vm.runtime_cache.load_cached_image("s7z-unit", test_key) else {
+            assert false
+            return
+        }
+        assert got.len() == payload.len() && got[0] == 66 && got[7] == 4
+    }
+}
+
+test "stage7z MacroHost cached boot, snapshot fork, worker fork, and GC rebind" {
+    provide { std.sys.Host } {
+        let .Ok(mh_snap) = light_cljs.macro_host.MacroHost.capture_snapshot() else { assert false; return }
+        let .Ok(mh_f) = light_cljs.macro_host.MacroHost.fork_from_snapshot(mh_snap) else { assert false; return }
+        let .Ok(mh_c) = light_cljs.macro_host.MacroHost.boot_cached() else { assert false; return }
+
+        let img = bbp.vm.service_image.encode(mh_snap.snap)
+        let .Ok(mh_b) = light_cljs.macro_host.MacroHost.from_bbps_bytes(img) else { assert false; return }
+        let _ = mh_f
+        let _ = mh_b
+
+        mh_c.set_config(":mode", "fast")
+        mh_c.register_cached_macro(
+            "demo.m/ping",
+            "function(r) { return function(form, env, x) { return r.vectorFromArray([r.keyword(null, 'ok'), x, globalThis.lightCljsBuild.config(':mode')]); }; }",
+            "demo.cljs",
+            0,
+            1
+        )
+        let arena = light_cljs.compiler_data.DatumArena.new()
+        let sym_ping = arena.symbol(light_cljs.compiler_data.Name.new(.None, "ping"))
+        let num_42 = arena.integer(42)
+        let call_id = arena.list([sym_ping, num_42])
+        let sp = light_cljs.compiler_data.SpanRef { source_id: light_cljs.compiler_data.SourceId { id: 0 }, start: 0, end: 0 }
+        let form = light_cljs.compiler_data.Form.from_data(move arena, call_id, sp, .SuppliedData)
+        let env_arena = light_cljs.compiler_data.DatumArena.new()
+        let env_id = env_arena.map([])
+        let prog = light_cljs.ir.Program.new()
+
+        let .Ok(out1) = mh_c.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else {
+            assert false
+            return
+        }
+        assert out1.arena.entries.len() >= 4
+
+        let .Ok(worker) = mh_c.fork_worker() else { assert false; return }
+        worker.set_config(":mode", "worker")
+        let .Ok(out_w) = worker.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else {
+            assert false
+            return
+        }
+        let _ = out_w
+
+        // Churn garbage + trigger GC, then verify handles rebind cleanly.
+        let _ = mh_c.collect_gc()
+        mh_c.set_config(":mode", "after-gc")
+        let .Ok(out2) = mh_c.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else {
+            assert false
+            return
+        }
+        assert out2.arena.entries.len() >= 4
+    }
+}
+
+test "stage7z ReplSession cached boot, option isolation, and GC rebind" {
+    provide { std.sys.Host } {
+        let opts_a = light_cljs.eval_cli.EvalCliOptions.new(true)
+        let opts_b = light_cljs.eval_cli.EvalCliOptions.new(true)
+        opts_b.print.length = .Some(2)
+        opts_b.elide_asserts = true
+
+        let .Ok(base) = light_cljs.repl_session.ReplSession.capture_base_snapshot() else { assert false; return }
+        let img = bbp.vm.service_image.encode(base.snap)
+        let .Ok(sa) = light_cljs.repl_session.ReplSession.from_snapshot(base, opts_a, []) else { assert false; return }
+        let .Ok(sb) = light_cljs.repl_session.ReplSession.from_bbps_bytes(img, opts_b, []) else { assert false; return }
+        let .Ok(sc) = light_cljs.repl_session.ReplSession.new_cached(opts_a, []) else { assert false; return }
+
+        // Same base image serves different EvalCliOptions cleanly.
+        let ra = sa.eval_form_text("<t>", "[1 2 3 4]", 1, 1)
+        assert ra.ok && ra.printed == "[1 2 3 4]"
+        let rb = sb.eval_form_text("<t>", "[1 2 3 4]", 1, 1)
+        assert rb.ok && rb.printed == "[1 2 ...]"
+        let rba = sb.eval_form_text("<t>", "(do (assert false \"nope\") :survived)", 1, 1)
+        assert rba.ok && rba.printed == ":survived"
+
+        // Churn + GC + handle rebind check.
+        assert sc.eval_form_text("<t>", "(def base-v 10)", 1, 1).ok
+        let _ = sc.vm.eval_script("for (let i = 0; i < 600; i++) ({ pad: i }); 'ok';", 1000000)
+        let _ = sc.collect_gc()
+        let rc1 = sc.eval_form_text("<t>", "(+ base-v 32)", 1, 1)
+        assert rc1.ok && rc1.printed == "42"
+        let rc2 = sc.eval_form_text("<t>", "*1", 1, 1)
+        assert rc2.ok && rc2.printed == "42"
+        let rc3 = sc.eval_form_text("<t>", "(throw (ex-info \"gc-boom\" {}))", 1, 1)
+        assert !rc3.ok && rc3.error.contains("gc-boom")
+        let rc4 = sc.eval_form_text("<t>", "(ex-message *e)", 1, 1)
+        assert rc4.ok && rc4.printed == "\"gc-boom\""
+        sc.remember_synthetic_error("synth-err", "analysis", "<t>", 3, 4)
+        let rc5 = sc.eval_form_text("<t>", "(ex-message *e)", 1, 1)
+        assert rc5.ok && rc5.printed == "\"synth-err\""
+        assert sc.eval_form_text("<t>", "(in-ns 's7z.ns)", 1, 1).ok && sc.ns == "s7z.ns"
+    }
+}
