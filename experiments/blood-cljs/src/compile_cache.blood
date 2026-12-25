@@ -7,7 +7,7 @@ namespace light_cljs.compile_cache
 pub const DEFAULT_DIR: str = ".light-cljs/cache"
 pub const LOOKUP_WINDOW_MAX_NS: u64 = 48
 pub const LOOKUP_WINDOW_MAX_BYTES: u64 = 33554432
-pub const PUBLISH_BATCH_MAX: u64 = 32
+pub const PUBLISH_BATCH_MAX: u64 = 64
 
 pub struct LookupWindowItem {
     pub text: str
@@ -922,7 +922,7 @@ pub fn CompileCache.flush_publishes(mut c: CompileCache) needs { std.sys.Fs, std
     }
     if !idx_items.is_empty() {
         let idx_ok = try {
-            c.store.publish_index_batch(idx_items.view_of())?
+            c.store.publish_index_batch(idx_items.view_of(), c.slots)?
             true
         } catch {
             std.sys.IoError { .. } => false

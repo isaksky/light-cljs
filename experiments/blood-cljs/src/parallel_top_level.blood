@@ -251,7 +251,7 @@ pub fn ParallelTopLevel.indexed_len(p: ParallelTopLevel) -> u64 {
 
 pub fn ParallelTopLevel.admit_engine_workers(mut p: ParallelTopLevel, admitted: u64) {
     p.engine_workers = admitted
-    p.max_in_flight_engine = if admitted > 1 { admitted - 1 } else { 0 }
+    p.max_in_flight_engine = admitted * 2
 }
 
 pub fn ParallelTopLevel.max_dep_for(p: ParallelTopLevel, j: u64) -> u64 {

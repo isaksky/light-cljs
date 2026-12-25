@@ -575,33 +575,84 @@ pub fn Store.write_raw_object_unlocked(
 pub fn Store.publish_index_batch(
     s: Store
     items: [(str, Entry)]
-) needs { std.sys.Fs } fails { std.sys.IoError } {
+    slots: light_cljs.scheduler.Slots
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     if items.is_empty() { return }
+    let deduped: Vec<(str, Entry)> = []
+    let seen: Map<str, u64> = Map.new()
+    for bi in 0..items.len() {
+        let nm = items[bi].0
+        if seen.lookup(nm) is .Some(pos) {
+            deduped[pos] = (nm.clone(), items[bi].1.clone_entry())
+        } else {
+            seen.insert(nm.clone(), deduped.len())
+            deduped.push((nm.clone(), items[bi].1.clone_entry()))
+        }
+    }
     std.sys.Fs.make_dir_all(s.indexes_dir())?
+    let store_dir = s.dir.clone()
+    let batch_err: Option<std.sys.IoError> = .None
     std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
-        for bi in 0..items.len() {
-            let ns_name = items[bi].0
-            let entry = items[bi].1
-            let idx: Index = match read_index_file(s.index_path(ns_name)) {
-                .Ok(existing) => move existing
-                .Err(_) => {
-                    let fresh = Index.empty()
-                    fresh.ns_name = ns_name.clone()
-                    move fresh
+        if slots.count <= 1 || deduped.len() <= 1 {
+            for bi in 0..deduped.len() {
+                let ns_name = deduped[bi].0
+                let entry = deduped[bi].1
+                let idx: Index = match read_index_file(s.index_path(ns_name)) {
+                    .Ok(existing) => move existing
+                    .Err(_) => {
+                        let fresh = Index.empty()
+                        fresh.ns_name = ns_name.clone()
+                        move fresh
+                    }
+                }
+                let kept: Vec<Entry> = [entry.clone_entry()]
+                for i in 0..idx.entries.len() {
+                    let old = idx.entries[i]
+                    if old.key != entry.key && old.artifact != entry.artifact {
+                        kept.push(old.clone_entry())
+                    }
+                }
+                idx.entries = move kept
+                let idx_bytes = encode_index(idx)
+                std.sys.Fs.write_atomic(s.index_path(ns_name), idx_bytes.view_of())?
+            }
+        } else {
+            let results = std.tasks.for_n_bounded(deduped.len(), slots.count) { bi =>
+                let st = Store.open(store_dir)
+                let ns_name = deduped[bi].0
+                let entry = deduped[bi].1
+                try {
+                    let idx: Index = match read_index_file(st.index_path(ns_name)) {
+                        .Ok(existing) => move existing
+                        .Err(_) => {
+                            let fresh = Index.empty()
+                            fresh.ns_name = ns_name.clone()
+                            move fresh
+                        }
+                    }
+                    let kept: Vec<Entry> = [entry.clone_entry()]
+                    for i in 0..idx.entries.len() {
+                        let old = idx.entries[i]
+                        if old.key != entry.key && old.artifact != entry.artifact {
+                            kept.push(old.clone_entry())
+                        }
+                    }
+                    idx.entries = move kept
+                    let idx_bytes = encode_index(idx)
+                    std.sys.Fs.write_atomic(st.index_path(ns_name), idx_bytes.view_of())?
                 }
             }
-            let kept: Vec<Entry> = [entry.clone_entry()]
-            for i in 0..idx.entries.len() {
-                let old = idx.entries[i]
-                if old.key != entry.key && old.artifact != entry.artifact {
-                    kept.push(old.clone_entry())
+            for ri in 0..results.len() {
+                if std.mem.replace(mut results[ri], .Ok(())) is .Err(err) {
+                    batch_err = .Some(move err)
+                    break
                 }
             }
-            idx.entries = move kept
-            let idx_bytes = encode_index(idx)
-            std.sys.Fs.write_atomic(s.index_path(ns_name), idx_bytes.view_of())?
         }
     }?
+    if batch_err is .Some(err) {
+        fail err
+    }
 }
 
 pub fn Store.trim(s: Store, retention: Retention, in_use: [light_cljs.sha256.Digest]) -> Trimmed needs { std.sys.Fs } fails { std.sys.IoError } {

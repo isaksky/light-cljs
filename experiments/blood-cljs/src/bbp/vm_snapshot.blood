@@ -1171,10 +1171,11 @@ priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.O
     let gc_th = if live_ent * 2 > bbp.vm.reclaim.DEFAULT_MIN_OBJS { live_ent * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_OBJS }
     let gc_uth = if snap.units.len() * 2 > bbp.vm.reclaim.DEFAULT_MIN_UNITS { snap.units.len() * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_UNITS }
     let gc_bth = if buf_bytes * 2 > bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES { buf_bytes * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES }
-    bbp.vm.eval_core.VmHeap {
+    let heap = bbp.vm.eval_core.VmHeap {
         strings: copy_vec(snap.strings)
         units: copy_vec(snap.units)
         consts: copy_vec(snap.consts)
+        const_keys: []
         objs: move objs
         captures: copy_vec(snap.captures)
         symbols: move symbols
@@ -1254,6 +1255,8 @@ priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.O
         effect_pending: false
         effect_arg: bbp.vm.value.js_undefined()
     }
+    heap.sync_const_keys()
+    move heap
 }
 
 pub fn fork(snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.vm.eval_core.SessionVm> {
@@ -1456,6 +1459,7 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
         strings: std.mem.replace(mut snap.strings, [])
         units: std.mem.replace(mut snap.units, [])
         consts: std.mem.replace(mut snap.consts, [])
+        const_keys: []
         objs: move objs
         captures: std.mem.replace(mut snap.captures, [])
         symbols: std.mem.replace(mut snap.symbols, [])
@@ -1535,6 +1539,7 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
         effect_pending: false
         effect_arg: bbp.vm.value.js_undefined()
     }
+    heap.sync_const_keys()
     ctrl.copied_bytes = 0
     .Some(bbp.vm.eval_core.SessionVm {
         heap: move heap
@@ -1630,6 +1635,8 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
     replace_vec_copy(mut h.strings, snap.strings)
     replace_vec_copy(mut h.units, snap.units)
     replace_vec_copy(mut h.consts, snap.consts)
+    h.const_keys.clear()
+    h.sync_const_keys()
     replace_vec_copy(mut h.captures, snap.captures)
 
     let n_objs = snap.objs.len()

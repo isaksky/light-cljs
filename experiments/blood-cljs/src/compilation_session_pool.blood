@@ -15,6 +15,7 @@ namespace light_cljs.compilation_session
 
 pub struct EngineSnapshot {
     pub bbps_image: Vec<u8>
+    pub vm_snap: Option<light_cljs.macro_host.MacroHostSnapshot>
     pub macro_version: u64
     pub known_macros: Set<str>
     pub config_entries: Vec<(str, str)>
@@ -26,6 +27,7 @@ pub struct EngineSnapshot {
 pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
     EngineSnapshot {
         bbps_image: []
+        vm_snap: .None
         macro_version
         known_macros: Set.new()
         config_entries: []
@@ -42,11 +44,12 @@ pub fn EngineSnapshot.from_macro_host(
     prefix_bundles: u64
     prefix_env_bundles: u64
 ) -> Result<EngineSnapshot, str> {
-    let bbps_image = mh.snapshot_bbps()?
+    let live_snap = mh.capture_live_snapshot()?
     let known_macros = mh.clone_known_macros()
     let config_entries = mh.config_pairs()
     .Ok(EngineSnapshot {
-        bbps_image: move bbps_image
+        bbps_image: []
+        vm_snap: .Some(move live_snap)
         macro_version
         known_macros: move known_macros
         config_entries: move config_entries
@@ -102,10 +105,19 @@ pub fn EngineWorkerSlot.inactive(slot_id: u64, caps: EngineWorkerCapabilities) -
 /// Activate an engine worker isolate by forking a `MacroHost` from `snap.bbps_image`.
 /// Returns `false` cleanly while `!slot.capabilities.bbps_fork_available` or on invalid image.
 pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool {
-    if !slot.capabilities.bbps_fork_available || snap.bbps_image.is_empty() {
+    if !slot.capabilities.bbps_fork_available {
         return false
     }
-    let .Ok(host) = light_cljs.macro_host.MacroHost.from_bbps_bytes(snap.bbps_image) else {
+    let host_res: Result<light_cljs.macro_host.MacroHost, str> = match snap.vm_snap {
+        .Some(ms) => light_cljs.macro_host.MacroHost.fork_from_snapshot(ms)
+        .None => {
+            if snap.bbps_image.is_empty() {
+                return false
+            }
+            light_cljs.macro_host.MacroHost.from_bbps_bytes(snap.bbps_image)
+        }
+    }
+    let .Ok(host) = host_res else {
         return false
     }
     for i in 0..snap.config_entries.len() {

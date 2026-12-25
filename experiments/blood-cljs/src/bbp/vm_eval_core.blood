@@ -244,6 +244,7 @@ pub struct VmHeap {
     pub strings: Vec<StrEntry>
     pub units: Vec<u16>
     pub consts: Vec<bbp.vm.value.Value>
+    pub const_keys: Vec<str>
     pub objs: Vec<Obj>
     pub captures: Vec<bbp.vm.value.Value>
     pub symbols: Vec<str>
@@ -435,6 +436,21 @@ pub fn VmHeap.intern_u16(mut h: VmHeap, src: [u16]) -> bbp.vm.value.Value {
 pub fn VmHeap.intern_str(mut h: VmHeap, s: str) -> bbp.vm.value.Value {
     let units = light_cljs.compiler_data.utf8_to_utf16(s)
     h.intern_u16(units)
+}
+
+pub fn VmHeap.sync_const_keys(mut h: VmHeap) {
+    let start = h.const_keys.len()
+    let end = h.consts.len()
+    if start >= end { return }
+    h.const_keys.reserve(end - start)
+    for i in start..end {
+        let cv = h.consts[i]
+        if bbp.vm.value.is_string(cv) {
+            h.const_keys.push(h.str_as_utf8(cv))
+        } else {
+            h.const_keys.push("")
+        }
+    }
 }
 
 pub fn VmHeap.str_as_utf8(h: VmHeap, v: bbp.vm.value.Value) -> str {
@@ -1513,6 +1529,7 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
         strings: []
         units: []
         consts: []
+        const_keys: []
         objs: []
         captures: []
         symbols: []
@@ -1600,6 +1617,7 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
     }
     h.consts.reserve(code.constants.len())
     for c in code.constants { h.consts.push(c) }
+    h.sync_const_keys()
     // Pre-seed well-known symbols matching bbp-vm IDs
     let _ = h.intern_symbol("Symbol.iterator")
     let _ = h.intern_symbol("Symbol.asyncIterator")
@@ -5278,17 +5296,40 @@ priv fn run_until_depth_inner(
             }
             .GetNamed { k } => {
                 let obj = pop_op(mut h)
-                let kv = h.consts[cbase + k.to_u64()]
-                if bbp.vm.value.is_object(obj) && is_str_length_key(h, kv) {
+                let cidx = cbase + k.to_u64()
+                let kv = h.consts[cidx]
+                if bbp.vm.value.is_object(obj) {
                     let oid = bbp.vm.value.id(obj).to_u64()
                     if oid < h.objs.len() {
-                        if h.objs[oid].kind is .Array {
-                            h.operands.push(bbp.vm.value.number(h.objs[oid].elems.len().to_f64()))
-                            continue
+                        let okind = h.objs[oid].kind
+                        if is_str_length_key(h, kv) {
+                            if okind is .Array {
+                                h.operands.push(bbp.vm.value.number(h.objs[oid].elems.len().to_f64()))
+                                continue
+                            }
+                            if okind is .JsTypedArray {
+                                h.operands.push(bbp.vm.value.number(h.typed_arrays[h.objs[oid].func_id.to_u64()].length.to_f64()))
+                                continue
+                            }
                         }
-                        if h.objs[oid].kind is .JsTypedArray {
-                            h.operands.push(bbp.vm.value.number(h.typed_arrays[h.objs[oid].func_id.to_u64()].length.to_f64()))
-                            continue
+                        if okind is .Plain || okind is .Closure || okind is .Builtin || okind is .BoundFn || okind is .Error {
+                            if cidx < h.const_keys.len() {
+                                let ck = h.const_keys[cidx]
+                                if !ck.is_empty() {
+                                    match find_prop_chain(h, obj, ck, -1) {
+                                        .Some((foid, pi)) => {
+                                            if bbp.vm.value.is_hole(h.objs[foid].props[pi].getter) {
+                                                h.operands.push(h.objs[foid].props[pi].value)
+                                                continue
+                                            }
+                                        }
+                                        .None => {
+                                            h.operands.push(bbp.vm.value.js_undefined())
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5318,7 +5359,28 @@ priv fn run_until_depth_inner(
             .SetNamed { k, .. } => {
                 let val = pop_op(mut h)
                 let obj = pop_op(mut h)
-                let kv = h.consts[cbase + k.to_u64()]
+                let cidx = cbase + k.to_u64()
+                if bbp.vm.value.is_object(obj) {
+                    let oid = bbp.vm.value.id(obj).to_u64()
+                    if oid < h.objs.len() {
+                        let okind = h.objs[oid].kind
+                        if !(okind is .JsProxy) && !(okind is .JsRegExp) && !(okind is .Array) && !(okind is .Arguments) {
+                            if cidx < h.const_keys.len() {
+                                let ck = h.const_keys[cidx]
+                                if !ck.is_empty() {
+                                    if h.get_prop_own_idx(oid, ck) is .Some(pi) {
+                                        if !h.objs[oid].frozen && h.objs[oid].props[pi].writable && bbp.vm.value.is_hole(h.objs[oid].props[pi].setter) {
+                                            h.objs[oid].props[pi].value = val
+                                            h.operands.push(val)
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let kv = h.consts[cidx]
                 h.threw = false
                 h.set_prop_val(mut code, step_limit, obj, kv, val)
                 if h.threw || h.fault != .None {
@@ -5353,13 +5415,24 @@ priv fn run_until_depth_inner(
             }
             .Global => h.operands.push(bbp.vm.value.object(h.global_id.to_i64()))
             .GetGlobal { k, throws } => {
-                let key = to_str_utf8(h, h.consts[cbase + k.to_u64()])
+                let cidx = cbase + k.to_u64()
                 let gv = bbp.vm.value.object(h.global_id.to_i64())
-                if throws && !h.has_prop(gv, key) {
-                    let err = h.make_error_obj(h.ref_err_proto, "ReferenceError", "$key is not defined")
-                    if raise_val(mut h, err, stop_depth) is .Some(res) { return .Some(res) }
+                if cidx < h.const_keys.len() && !h.const_keys[cidx].is_empty() {
+                    let key = h.const_keys[cidx]
+                    if throws && !h.has_prop(gv, key) {
+                        let err = h.make_error_obj(h.ref_err_proto, "ReferenceError", "$key is not defined")
+                        if raise_val(mut h, err, stop_depth) is .Some(res) { return .Some(res) }
+                    } else {
+                        h.operands.push(h.get_prop(gv, key))
+                    }
                 } else {
-                    h.operands.push(h.get_prop(gv, key))
+                    let key = to_str_utf8(h, h.consts[cidx])
+                    if throws && !h.has_prop(gv, key) {
+                        let err = h.make_error_obj(h.ref_err_proto, "ReferenceError", "$key is not defined")
+                        if raise_val(mut h, err, stop_depth) is .Some(res) { return .Some(res) }
+                    } else {
+                        h.operands.push(h.get_prop(gv, key))
+                    }
                 }
             }
             _ => {
@@ -5438,7 +5511,7 @@ pub fn run_code(mut code: bbp.vm.code.Code, step_limit: i64) -> (VmHeap, EvalRes
 
 priv fn empty_heap(fault: bbp.vm.code.Fault) -> VmHeap {
     VmHeap {
-        strings: [], units: [], consts: [], objs: [], captures: []
+        strings: [], units: [], consts: [], const_keys: [], objs: [], captures: []
         symbols: [], sym_for: Map.new(), map_entries: [], dates: [], regexps: [], bound_fns: []
         proxies: [], buffers: [], templates: []
         promises: [], promise_closures: [], promise_settled_flags: [], promise_counters: []
@@ -5546,6 +5619,7 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
             h.consts.push(cv)
         }
     }
+    h.sync_const_keys()
     dst.children.reserve(src.children.len())
     for ch in src.children {
         dst.children.push(ch + fn_off.to_u32())

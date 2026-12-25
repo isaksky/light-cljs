@@ -646,6 +646,17 @@ pub fn MacroHost.collect_gc(mut mh: MacroHost) -> bbp.vm.reclaim.GcStats {
     st
 }
 
+pub fn MacroHost.capture_live_snapshot(mut mh: MacroHost) -> Result<MacroHostSnapshot, str> {
+    mh.ensure_booted()?
+    mh.flush_pending_units()?
+    mh.flush_pending_macros()?
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(mh.vm, mut ctrl) else {
+        return .Err("macro host snapshot capture failed: ${ctrl.error}")
+    }
+    .Ok(MacroHostSnapshot { snap: move snap })
+}
+
 pub fn MacroHost.snapshot_bbps(mut mh: MacroHost) -> Result<Vec<u8>, str> {
     mh.ensure_booted()?
     mh.flush_pending_units()?

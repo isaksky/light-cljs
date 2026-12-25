@@ -2740,14 +2740,56 @@ priv fn analyze_entry_with_backend_config_parallel(
                 if pt.has_ready_engine_candidate(index, ld.ordered.len(), file_descs.view_of(), known_macros, macro_ver, 0, cfg.options.warning_mode, empty_skips) {
                     let eng_cursor = na.engine_cursor()
                     let eng_stale = cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_cursor != eng_cursor || cached_eng_epoch != pt.foreign_mutation_epoch
-                    if eng_stale && na.pending_merges() == 0 {
-                        if na.capture_engine_snapshot() is .Ok(esnap) {
-                            let old_e = std.mem.replace(mut cached_eng, light_cljs.parallel_top_level.EngineSnapOpt.some(std.sync.Shared.new(move esnap)))
-                            old_e.release()
-                            cached_eng_cursor = eng_cursor
-                            cached_eng_macro_ver = macro_ver
-                            cached_eng_epoch = pt.foreign_mutation_epoch
-                            pt.admit_engine_workers(max_eng)
+                    if eng_stale {
+                        if na.pending_merges() > 0 {
+                            while na.pending_merges() > 0 {
+                                let src_idx = if drain_head < drain_indices.len() {
+                                    let si = drain_indices[drain_head]
+                                    drain_head += 1
+                                    si
+                                } else {
+                                    index
+                                }
+                                let pidx = na.pending_head()
+                                if pidx >= deferred_submitted_up_to {
+                                    cached_wave = submit_pending_deferred_batch(
+                                        mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
+                                        move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch
+                                    )
+                                }
+                                wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                                let pre = deferred_results.remove(pidx) ?? Map.new()
+                                match na.drain_front_with_results(mut pre, pt.foreign_mutation_epoch) {
+                                    .Err(le) => {
+                                        drain_failed = true
+                                        loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                                        break
+                                    }
+                                    .Ok((.Some(lrefs), merged, fallbacks)) => {
+                                        session.note_deferred_merged(merged, fallbacks)
+                                        known_macros_init = false
+                                        let vres = try visit_lazy_batch(mut ld, lrefs.view_of(), src_idx, cfg.options, mut na)
+                                        if vres is .Err(e) {
+                                            loop_err = .Some(move e)
+                                            break
+                                        }
+                                        sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+                                    }
+                                    .Ok((.None, _, _)) => break
+                                }
+                            }
+                            if loop_err.is_some() { break }
+                        }
+                        if na.pending_merges() == 0 {
+                            let eng_cursor2 = na.engine_cursor()
+                            if na.capture_engine_snapshot() is .Ok(esnap) {
+                                let old_e = std.mem.replace(mut cached_eng, light_cljs.parallel_top_level.EngineSnapOpt.some(std.sync.Shared.new(move esnap)))
+                                old_e.release()
+                                cached_eng_cursor = eng_cursor2
+                                cached_eng_macro_ver = na.macro_version()
+                                cached_eng_epoch = pt.foreign_mutation_epoch
+                                pt.admit_engine_workers(max_eng)
+                            }
                         }
                     }
                 }

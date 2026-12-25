@@ -38,13 +38,27 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
 }
 
 /// UTF-16 code units to UTF-8, replacing lone surrogates with U+FFFD.
+@overflow(wrap)
 pub fn utf16_to_utf8_lossy(units: [u16]) -> str {
-    let out = std.bytes.Bytes.with_capacity(units.len())
+    let n = units.len()
+    let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
-    while i < units.len() {
+    while i < n {
         let u = units[i]
-        if u >= 0xD800 && u <= 0xDBFF {
-            if i + 1 < units.len() {
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+            i += 1
+        } else {
+            break
+        }
+    }
+    while i < n {
+        let u = units[i]
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+            i += 1
+        } else if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 < n {
                 let lo = units[i + 1]
                 if lo >= 0xDC00 && lo <= 0xDFFF {
                     let cp: u32 = 0x10000 + ((u.to_u32() - 0xD800) << 10) + (lo.to_u32() - 0xDC00)
@@ -67,13 +81,27 @@ pub fn utf16_to_utf8_lossy(units: [u16]) -> str {
 }
 
 /// UTF-16 code units to UTF-8, rejecting lone surrogates.
+@overflow(wrap)
 pub fn utf16_to_utf8_strict(units: [u16]) -> Option<str> {
-    let out = std.bytes.Bytes.with_capacity(units.len())
+    let n = units.len()
+    let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
-    while i < units.len() {
+    while i < n {
         let u = units[i]
-        if u >= 0xD800 && u <= 0xDBFF {
-            if i + 1 >= units.len() {
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+            i += 1
+        } else {
+            break
+        }
+    }
+    while i < n {
+        let u = units[i]
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+            i += 1
+        } else if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 >= n {
                 return .None
             }
             let lo = units[i + 1]
