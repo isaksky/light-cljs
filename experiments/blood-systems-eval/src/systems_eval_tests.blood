@@ -1,0 +1,22 @@
+namespace systems_eval.tests
+
+test "nan-boxed bytecode vm matches exact expected results" {
+    let fib = systems_eval.vm.run(systems_eval.vm.build_fib_program(20.0))
+    assert systems_eval.vm.val_as_f64(fib.value).to_i64() == 6765
+
+    let lp = systems_eval.vm.run(systems_eval.vm.build_loop_program(1000.0))
+    assert systems_eval.vm.val_as_f64(lp.value).to_i64() == 1497500
+
+    let sv = systems_eval.vm.run(systems_eval.vm.build_sieve_program(1000.0))
+    assert systems_eval.vm.val_as_f64(sv.value).to_i64() == 168
+}
+
+test "map_jit arm64 codegen executes and passes dot-product checks" {
+    let out = provide { std.Unsafe } {
+        provide { systems_eval.jit.JitSys } {
+            systems_eval.jit.run_jit_demo(10_000, 1024, 3)
+        }
+    }
+    assert out.starts_with("blood_jit ")
+    assert out.contains("sum_val=49995000")
+}

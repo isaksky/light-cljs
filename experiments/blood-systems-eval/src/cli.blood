@@ -1,0 +1,54 @@
+namespace systems_eval.cli
+
+priv fn bench_vm_workload(name: str, prog: systems_eval.vm.Program, rounds: u64) -> str {
+    // Warmup
+    let expected = systems_eval.vm.run(prog)
+    let times_ns: Vec<u64> = []
+    for _ in 0..rounds {
+        let t0 = std.perf.now_ns()
+        let r = systems_eval.vm.run(prog)
+        let dt = std.perf.now_ns() - t0
+        assert r.value == expected.value
+        assert r.ops == expected.ops
+        times_ns.push(dt)
+    }
+    times_ns.sort()
+    let med_ns = times_ns[times_ns.len() / 2]
+    let med_ms = med_ns.to_f64() / 1_000_000.0
+    let mops_s = expected.ops.to_f64() / (med_ns.to_f64() / 1_000.0)
+    let ms_scaled = (med_ms * 100.0 + 0.5).to_u64()
+    let ms_w = ms_scaled / 100
+    let ms_f = ms_scaled % 100
+    let ms_pad = if ms_f < 10 { "0${ms_f}" } else { "${ms_f}" }
+    let mops_scaled = (mops_s * 10.0 + 0.5).to_u64()
+    let mops_w = mops_scaled / 10
+    let mops_f = mops_scaled % 10
+    let val_num = systems_eval.vm.val_as_f64(expected.value).to_i64()
+    "blood_vm workload=${name} result=${val_num} ops=${expected.ops} median_ms=${ms_w}.${ms_pad} mops_s=${mops_w}.${mops_f}\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let mode = if args.is_empty() { "all" } else { args[0] }
+    let out = std.bytes.Bytes.new()
+
+    if mode == "vm" || mode == "all" {
+        out.push_str(bench_vm_workload("fib32", systems_eval.vm.build_fib_program(32.0), 5))
+        out.push_str(bench_vm_workload("loop20m", systems_eval.vm.build_loop_program(20_000_000.0), 5))
+        out.push_str(bench_vm_workload("sieve500k", systems_eval.vm.build_sieve_program(500_000.0), 5))
+    }
+    if mode == "jit" || mode == "all" {
+        let line = provide { std.Unsafe } {
+            provide { systems_eval.jit.JitSys } {
+                systems_eval.jit.run_jit_demo(100_000_000, 1_000_000, 7)
+            }
+        }
+        out.push_str("${line}\n")
+    }
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}

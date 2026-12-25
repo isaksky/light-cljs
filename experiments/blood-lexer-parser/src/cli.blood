@@ -691,10 +691,83 @@ priv fn run_check_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+priv fn run_bench_parallel(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let repeats: u64 = 10
+    let rounds: u64 = 7
+    let chunk_len: u64 = 16
+    let list_file: str = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repeats" && i + 1 < args.len() {
+            repeats = std.num.parse_u64(args[i + 1]) ?? 10
+            i += 2
+        } else if a == "--rounds" && i + 1 < args.len() {
+            rounds = std.num.parse_u64(args[i + 1]) ?? 7
+            i += 2
+        } else if a == "--chunk" && i + 1 < args.len() {
+            chunk_len = std.num.parse_u64(args[i + 1]) ?? 16
+            i += 2
+        } else {
+            list_file = a.clone()
+            i += 1
+        }
+    }
+    let list_opt: Option<str> = try std.sys.Fs.read_text(list_file)
+    let .Some(list_text) = list_opt else {
+        std.sys.Stdio.eprintln("failed to read list file $list_file")
+        return 1
+    }
+    let base_sources: Vec<str> = []
+    for line in list_text.lines() {
+        if line.is_empty() { continue }
+        let s_opt: Option<str> = try std.sys.Fs.read_text(line)
+        let .Some(s) = s_opt else {
+            std.sys.Stdio.eprintln("failed to read $line")
+            return 1
+        }
+        base_sources.push(move s)
+    }
+    let sources: Vec<str> = Vec.with_capacity<str>(base_sources.len() * repeats)
+    let total_bytes: u64 = 0
+    for _ in 0..repeats {
+        for s in base_sources {
+            total_bytes += s.len()
+            sources.push(s.clone())
+        }
+    }
+    let width = std.tasks.Tasks.width()
+    let expected = light_cljs.parallel.run_parallel_pass(sources, chunk_len)
+    let times_ms: Vec<f64> = []
+    for _ in 0..rounds {
+        let t0 = std.perf.now_ns()
+        let got = light_cljs.parallel.run_parallel_pass(sources, chunk_len)
+        let dt_ns = std.perf.now_ns() - t0
+        assert got.checksum == expected.checksum
+        assert got.nodes == expected.nodes
+        times_ms.push(dt_ns.to_f64() / 1_000_000.0)
+    }
+    times_ms.sort_by { a, b =>
+        if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    let med_ms = times_ms[times_ms.len() / 2]
+    let mb_s = (total_bytes.to_f64() / 1_000_000.0) / (med_ms / 1000.0)
+    let med_scaled = (med_ms * 100.0 + 0.5).to_u64()
+    let med_w = med_scaled / 100
+    let med_f = med_scaled % 100
+    let med_pad = if med_f < 10 { "0${med_f}" } else { "${med_f}" }
+    let mb_str = format_f64_1(mb_s)
+    let out = std.bytes.Bytes.new()
+    out.push_str("blood threads=${width} files=${sources.len()} bytes=${total_bytes} nodes=${expected.nodes} defs=${expected.defs} syms=${expected.symbols} kws=${expected.keywords} reqs=${expected.require_count} checksum=${expected.checksum} median_ms=${med_w}.${med_pad} mb_s=${mb_str}\n")
+    write_stdout(out)
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.is_empty() {
-        std.sys.Stdio.eprintln("usage: light_cljs_blood <bench-tokenizer|bench-parser|dump-tokens|dump-ast|diff-hex-tokens|diff-hex-ast|check-file> [args...]")
+        std.sys.Stdio.eprintln("usage: light_cljs_blood <bench-tokenizer|bench-parser|bench-parallel|dump-tokens|dump-ast|diff-hex-tokens|diff-hex-ast|check-file> [args...]")
         return 2
     }
     let cmd = args[0]
@@ -703,6 +776,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
     if cmd == "bench-parser" {
         return run_bench_parser(args)
+    }
+    if cmd == "bench-parallel" {
+        return provide { std.tasks.PoolTasks } { run_bench_parallel(args) }
     }
     if cmd == "dump-tokens" {
         return run_diff_files(args, "tokens")

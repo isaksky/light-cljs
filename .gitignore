@@ -23,3 +23,4 @@ crates/big-boy-pants-js/scripts/.goose-smoke-*/
 crates/big-boy-pants-js/scripts/.goose-compiler-*/
 .blood/
 experiments/blood-lexer-parser/target/
+experiments/blood-systems-eval/target/

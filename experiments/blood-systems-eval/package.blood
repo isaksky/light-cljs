@@ -1,0 +1,13 @@
+Package {
+    name: "blood_systems_eval"
+    entry: "systems_eval.cli.main"
+    ffi: Ffi {
+        symbols: [
+            "mmap"
+            "munmap"
+            "pthread_jit_write_protect_np"
+            "sys_icache_invalidate"
+            "@indirect"
+        ]
+    }
+}
