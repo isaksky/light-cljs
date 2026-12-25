@@ -1189,7 +1189,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 - **Regressions**: `stage7j_oracle.bb` **PASS 40 lines / 2,369 B, 0 diffs** (`vm-loop-sum` 10.313 ms vs 4.350 ms / 0.42×; `vm-fib-rec` 5.990 ms vs 2.262 ms / 0.38×; `vm-closure-obj` 2.274 ms vs 1.132 ms / 0.50×); `stage7l_oracle.bb` **PASS 54 builtins + 15 cljs-e2e, 0 diffs** (`vm-builtins-arr` **0.304 ms** vs 0.480 ms / **1.58× faster**, `vm-cljs-reduce` 1.443 ms vs 1.324 ms / **0.92×**); `stage6m_oracle.bb` **PASS repl-help 57/3,646 B + smoke 3/195 B + rust-unit**.
 - **Benchmarks**: `vm-proxy-get` **1.210 ms** vs Rust 1.314 ms (**1.09× faster**, `checksum=6000`); `vm-str-replace-re` **1.241 ms** vs Rust 1.184 ms (**0.95×**, `checksum=2800`).
 
-## Stage 7N Details & Verification
+## Stage 7N Details & Verification (`fd7d347d6`)
 
 - **Files** (177 new Blood LOC + 318 net ext + 115 `bb` + 358 Rust oracle): `src/bbp/vm_eval_core.blood` (+149 net: `empty_heap`, `SessionVm`, `rebase_ins`, `append_session_code` rebasing string & BigInt constants + child/fn/ins offsets, `eval_script` w/ error recovery, `take_stdout`/`take_stderr`), `src/source_provider.blood` (+12: `SourceBackend.Overlay`), `src/eval_cli.blood` (+145 net: `parse_main_target`, `edn_str_literal`, `edn_args_list`, `*file*`/`*command-line-args*` bindings, `resolve_eval_roots` w/ `ConfigFile.discover(".")`, live multi-ns `eval_cljs_main` for `-m`), `src/cli.blood` (+11 net: `PoolTasks` provider for `eval_cli` + `stage7n-`), `src/bbp/stage7n_tests.blood` (46), `src/stage7n_cli.blood` (131), `scripts/stage7n_oracle.bb` (115), `examples/blood_stage7n_oracle.rs` (358). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Checks**: `blood check --all-errors` ok, `blood test` 191/191 passed, `blood lint` 0 findings, `cargo check --quiet` ok.
@@ -1202,6 +1202,20 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 - **Regression (`stage7m_oracle.bb`)**: **PASS js 22/22 (1,839 B) + cli-eval 16/16 (135 B), 0 diffs** (`vm-proxy-get` 1.328 ms vs 1.160 ms / 0.87×; `vm-str-replace-re` 1.222 ms vs 1.130 ms / 0.92×).
 - **Benchmark**: `vm-session-multi` **0.125 ms** vs Rust 0.245 ms (**1.96× faster**, `checksum=2500`).
 
+## Stage 7O Details & Verification
+
+- **Files** (895 new Blood LOC + 870 net ext + 157 `bb` + 380 Rust oracle): `src/bbp/vm_eval_core.blood` (+100 net: `ObjKind.{JsArrayBuffer,JsDataView}`, `buffers`/`ab_proto`/`dv_proto`/`prng_state`/`clock_ms`, `call_sync_nt`, `.ArrayIter` & custom `[Symbol.iterator]` in `.GetIterator`, `Function.name` in `make_closure` + `name_start` rebasing in `append_session_code`, `SessionVm.{set_global,get_global,install_repl_io}`), `src/bbp/vm_eval_builtins.blood` (+444 net: `ArrayBuffer`/`DataView`, `RegExp.prototype` getters, `Array.prototype.{at,flatMap}`, `Map`/`Set` `{keys,values,entries}`, `Date.now`, `Math.random`, `B_HOST_WRITE_OUT`/`B_HOST_WRITE_ERR`, `Reflect.construct` `newTarget`, `arr_copy_elems` `.ArrayIter`, `B_OBJ_DEFINE_PROP` accessor flags), `src/analyzer.blood` (+185: `InteractiveState`, `analyze_interactive_step` w/ O(1) persistent `NameIndex` rollback), `src/repl_session.blood` (661: `ReplSession` booting full 929 KB `dev_runtime_source()` once onto `SessionVm`, incremental `emit_interactive_unit` eval, `*1`/`*2`/`*3`/`*e`/`*file*`/`*command-line-args*`/`*ns*`, `in-ns`, `ns`, `require` w/ file loading, error recovery), `src/eval_cli.blood` (+148 net: live `run_repl_cli`), `src/cli.blood` (+5), `src/bbp/stage7o_tests.blood` (104), `src/stage7o_cli.blood` (130), `scripts/stage7o_oracle.bb` (157), `examples/blood_stage7o_oracle.rs` (380). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Checks**: `blood check --all-errors` ok, `blood test` 194/194 passed, `blood lint` 0 findings, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum tag-remap traps)**:
+  - `bbp.vm.eval_core.run_until_depth`: 10,752 B / 2,688 insns / frame=1,472 B / spills=256 / traps=46.
+  - `light_cljs.repl_session.ReplSession.eval_form_text`: 12 B / 3 insns / frame=0 B / spills=0 / traps=0.
+  - `light_cljs.analyzer.analyze_interactive_step`: 6,204 B / 1,551 insns / frame=0 B / spills=136 / traps=3.
+- **Oracle (`stage7o_oracle.bb`)**: **2/2 PASS, 0 diffs**:
+  - `boot`: **2 lines, 131 B, 0 diffs** (builtins + full 929 KB `DEV_RUNTIME` boot vs Rust `bbp-vm`).
+  - `cli-repl`: **3 sessions, 382 B, 0 diffs** (`repl-core`, `repl-errors-ns`, `repl-require-print`) directly comparing `target/blood_cljs repl` vs `target/release/light-cljs repl`.
+- **Regressions**: `stage7n_oracle.bb` **PASS** (session 12/756 B + cli-eval-n 8/238 B, 0 diffs; `vm-session-multi` **0.135 ms** vs 0.253 ms / **1.87× faster**); `stage7m_oracle.bb` **PASS** (js 22/1,839 B + cli-eval 16/135 B, 0 diffs; `vm-proxy-get` **1.158 ms** vs 1.189 ms / **1.03× faster**, `vm-str-replace-re` 1.237 ms vs 1.167 ms / 0.94×).
+- **Benchmark**: `repl-20forms` **12.087 ms** vs Rust 7.051 ms (**0.58×**, `checksum=360`).
+
 ## Remaining Work
 
-- Stage 7O+: Interactive `repl` loop, `artifact_capture`/`artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, GC, snapshot, direct session; remaining `crates/bbp-vm` (~86.3k Rust LOC).
+- Stage 7P+: Pure-Blood user `defmacro` host, `artifact_capture`/`artifact_install`/`compile_cache`, `parallel_top_level`, `compilation_session`, GC, snapshot, direct session; remaining `crates/bbp-vm` (~86.3k Rust LOC).

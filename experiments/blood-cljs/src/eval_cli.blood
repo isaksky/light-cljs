@@ -502,6 +502,155 @@ priv fn flush_stderr_bytes(stderr_bytes: [u8]) needs { std.sys.Stdio } {
     }
 }
 
+priv fn resolve_repl_roots(opts: EvalCliOptions) -> Vec<str> needs { std.sys.Fs } {
+    if !opts.roots.is_empty() {
+        let out: Vec<str> = []
+        for r in opts.roots { out.push(r.clone()) }
+        return move out
+    }
+    if light_cljs.config_file.ConfigFile.discover(".") is .Some(cfg_path) {
+        let cf_res = try light_cljs.config_file.ConfigFile.read(cfg_path, { _ => .None })
+        if cf_res is .Ok(cf) {
+            if cf.setting(.SourcePaths) is .Some(sv) {
+                match sv.kind {
+                    .Vector(vs) | .Set(vs) => {
+                        let out: Vec<str> = []
+                        for v in vs {
+                            if v.as_str() is .Some(rs) {
+                                out.push(cf.resolve(rs))
+                            }
+                        }
+                        if !out.is_empty() { return move out }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    []
+}
+
+priv fn is_incomplete_parse_err(err: light_cljs.parser.ParseError) -> bool {
+    match err.kind {
+        .UnexpectedEof(_) => true
+        .Lexical(lex) => lex is .UnterminatedString || lex is .UnterminatedRegex
+        _ => false
+    }
+}
+
+priv fn advance_line_col(bs: [u8], mut line: u64, mut col: u64) {
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == '\r' {
+            if i + 1 < bs.len() && bs[i + 1] == '\n' { i += 1 }
+            line += 1
+            col = 1
+        } else if bs[i] == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+}
+
+priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let roots = resolve_repl_roots(opts)
+    let session = match light_cljs.repl_session.ReplSession.new(opts, roots.view_of()) {
+        .Ok(s) => move s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+    let eof = false
+    loop {
+        if !eof {
+            let chunk = std.bytes.Bytes.new()
+            let read_res: Option<u64> = try std.sys.Stdio.read_in(mut chunk)
+            match read_res {
+                .Some(0) => { eof = true }
+                .Some(_) => {
+                    buf.push_bytes(chunk.view_of())
+                    if buf.len() > session.vm.heap.units.len() + 67108864 {
+                        std.sys.Stdio.eprintln("compiler source byte limit exceeded")
+                        return 1
+                    }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("failed to read stdin")
+                    return 1
+                }
+            }
+        }
+        let all_bs = buf.view_of()
+        loop {
+            if cursor >= all_bs.len() { break }
+            let rest = all_bs[cursor..all_bs.len()]
+            let p = light_cljs.parser.Parser.new().retaining_discards()
+            match try p.read_form(rest) {
+                .Ok(.Some(id)) => {
+                    let sp = p.nodes[id.index].span
+                    advance_line_col(rest[0..sp.start], mut line, mut col)
+                    let form_line = line
+                    let form_col = col
+                    let form_src = match try std.text.from_utf8_slice(rest[sp.start..sp.end]) {
+                        .Ok(s) => move s
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("source must be valid UTF-8")
+                            return 1
+                        }
+                    }
+                    advance_line_col(rest[sp.start..sp.end], mut line, mut col)
+                    cursor += sp.end
+                    let step = session.eval_form_text("<stdin>.cljc", form_src, form_line, form_col)
+                    let _ = write_bytes_to(step.stderr_bytes.view_of(), true)
+                    let _ = write_bytes_to(step.stdout_bytes.view_of(), false)
+                    if step.ok {
+                        let out = std.bytes.Bytes.new()
+                        out.push_str(step.printed)
+                        out.push_byte('\n')
+                        if !write_bytes_to(out.view_of(), false) { return 1 }
+                    } else {
+                        std.sys.Stdio.eprintln("light-cljs: ${step.error}")
+                    }
+                }
+                .Ok(.None) => {
+                    advance_line_col(rest, mut line, mut col)
+                    cursor = all_bs.len()
+                    break
+                }
+                .Err(err) => {
+                    if !eof && is_incomplete_parse_err(err) {
+                        break
+                    }
+                    let msg = "<stdin>.cljc:$line:$col: ${err.message()} (bytes ${err.span.start}..${err.span.end})"
+                    std.sys.Stdio.eprintln("light-cljs: $msg")
+                    session.remember_synthetic_error(msg, "read", "<stdin>.cljc", line, col)
+                    let skip = for i in 0..rest.len() {
+                        if rest[i] == '\n' { break i + 1 }
+                    } else { rest.len() }
+                    advance_line_col(rest[0..skip], mut line, mut col)
+                    cursor += skip
+                }
+            }
+        }
+        if cursor >= all_bs.len() {
+            buf.clear()
+            cursor = 0
+        }
+        if eof && cursor == 0 {
+            break
+        }
+    }
+    0
+}
+
 pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let start: u64 = if repl { 1 } else { 0 }
     let rest: Vec<str> = []
@@ -522,8 +671,7 @@ pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std
         }
         .Ok(.Some(opts)) => {
             if repl {
-                std.sys.Stdio.eprintln("light-cljs repl execution requires the interactive loop (Stage 7O)")
-                return 2
+                return run_repl_cli(opts)
             }
             if opts.input is .Main(target) {
                 return match eval_cljs_main(target, opts) {

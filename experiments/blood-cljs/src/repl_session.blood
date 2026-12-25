@@ -1,0 +1,661 @@
+namespace light_cljs.repl_session
+
+// Pure-Blood interactive REPL session backed by a single persistent `SessionVm`
+// running `dev_runtime_source()`, incremental `analyze_interactive_step`, and
+// `emit_interactive_unit`.
+
+const BOOT_STEP_LIMIT: i64 = 200000000
+const FORM_STEP_LIMIT: i64 = 100000000
+
+pub struct ReplStepOutput {
+    pub ok: bool
+    pub printed: str
+    pub error: str
+    pub stdout_bytes: Vec<u8>
+    pub stderr_bytes: Vec<u8>
+}
+
+priv struct NsContext {
+    aliases: Vec<light_cljs.analyzer.AliasPair>
+    r#requires: Vec<str>
+    resolution: light_cljs.analyzer.NamespaceResolution
+}
+
+priv fn NsContext.empty() -> NsContext {
+    NsContext {
+        aliases: []
+        r#requires: []
+        resolution: light_cljs.analyzer.NamespaceResolution.empty()
+    }
+}
+
+priv fn NsContext.duplicate(c: NsContext) -> NsContext {
+    let aliases: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(c.aliases.len())
+    for i in 0..c.aliases.len() {
+        aliases.push(light_cljs.analyzer.AliasPair {
+            alias: c.aliases[i].alias.clone()
+            target: c.aliases[i].target.clone()
+        })
+    }
+    let reqs: Vec<str> = Vec.with_capacity(c.r#requires.len())
+    for i in 0..c.r#requires.len() {
+        reqs.push(c.r#requires[i].clone())
+    }
+    NsContext {
+        aliases: move aliases
+        r#requires: move reqs
+        resolution: light_cljs.analyzer.NamespaceResolution.duplicate(c.resolution)
+    }
+}
+
+pub struct ReplSession {
+    pub vm: bbp.vm.eval_core.SessionVm
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    terse: light_cljs.terse.TerseRuntime
+    pub ns: str
+    ns_contexts: Map<str, NsContext>
+    state: light_cljs.analyzer.InteractiveState
+    loaded_namespaces: Set<str>
+    loading_stack: Vec<str>
+    roots: Vec<str>
+    opts: light_cljs.eval_cli.EvalCliOptions
+}
+
+priv fn js_str_literal(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    light_cljs.source_map.json_string_into(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn append_buf(mut dst: Vec<u8>, src: [u8]) {
+    for b in src { dst.push(b) }
+}
+
+priv fn drain_out(mut s: ReplSession, mut out: Vec<u8>, mut err: Vec<u8>) {
+    let o = s.vm.take_stdout()
+    let e = s.vm.take_stderr()
+    append_buf(mut out, o)
+    append_buf(mut err, e)
+}
+
+pub fn ReplSession.new(opts: light_cljs.eval_cli.EvalCliOptions, roots: [str]) -> Result<ReplSession, str> {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let boot = "globalThis.__lightRt = $rt_src; null;"
+    let r0 = vm.eval_script(boot, BOOT_STEP_LIMIT)
+    if r0.status != .Returned {
+        let msg = if r0.status == .Thrown {
+            bbp.vm.eval_core.to_str_utf8(vm.heap, r0.value)
+        } else {
+            "VM fault during runtime boot: ${r0.fault}"
+        }
+        return .Err(move msg)
+    }
+    vm.install_repl_io()
+    let plen = match opts.print.length {
+        .Some(n) => "$n"
+        .None => "null"
+    }
+    let plev = match opts.print.level {
+        .Some(n) => "$n"
+        .None => "null"
+    }
+    let asserts = if opts.elide_asserts { "false" } else { "true" }
+    let init_b = std.bytes.Bytes.new()
+    init_b.push_str(r"const rt = globalThis.__lightRt; const c = rt.core; ")
+    init_b.push_str(r"c.printFn = globalThis.__lightHostWriteOut; ")
+    init_b.push_str(r"c.printErrFn = globalThis.__lightHostWriteErr; ")
+    init_b.push_str(r"c.printReadably = true; c.printNewline = true; ")
+    init_b.push_str("c.printLength = $plen; ")
+    init_b.push_str("c.printLevel = $plev; ")
+    init_b.push_str(r"c.sourceFile = '<stdin>.cljc'; ")
+    init_b.push_str(r"c.commandLineArgs = rt.listFromArray([]); ")
+    init_b.push_str("c.assertions = $asserts; ")
+    init_b.push_str(r"c.currentNs = c.createNs(rt.symbol(null, 'cljs.user')); ")
+    init_b.push_str(r"globalThis.__lightReplCommit = (v) => { const core = globalThis.__lightRt.core; core.replThree = core.replTwo; core.replTwo = core.replOne; core.replOne = v; return core.printForHost(v); }; ")
+    init_b.push_str(r"globalThis.__lightReplSetErr = (e) => { const r = globalThis.__lightRt; r.core.replError = e; return r.compilerExceptionMessage ? r.compilerExceptionMessage(e) : String(e); }; ")
+    init_b.push_str(r"globalThis.__lightReplSetNs = (name) => { const r = globalThis.__lightRt; r.core.currentNs = r.core.createNs(r.symbol(null, name)); return null; }; ")
+    init_b.push_str(r"globalThis.__lightReplMakeErr = (msg, phase, file, line, col) => { const r = globalThis.__lightRt; const entries = [r.keyword(null, 'phase'), r.keyword(null, phase)]; if (file != null) { entries.push(r.keyword(null, 'file'), file, r.keyword(null, 'line'), line, r.keyword(null, 'column'), col); } r.core.replError = r.core.exInfo(msg, r.mapFromArray(entries)); return null; }; ")
+    init_b.push_str(r"globalThis.console = { log: (...a) => { globalThis.__lightHostWriteOut(a.map(v => String(v)).join(' ') + '\n'); }, info: (...a) => { globalThis.__lightHostWriteOut(a.map(v => String(v)).join(' ') + '\n'); }, warn: (...a) => { globalThis.__lightHostWriteErr(a.map(v => String(v)).join(' ') + '\n'); }, error: (...a) => { globalThis.__lightHostWriteErr(a.map(v => String(v)).join(' ') + '\n'); } }; ")
+    init_b.push_str("null;")
+    let init_js = init_b.to_str() ?? "null;"
+    let r1 = vm.eval_script(init_js, FORM_STEP_LIMIT)
+    if r1.status != .Returned {
+        let msg = if r1.status == .Thrown {
+            bbp.vm.eval_core.to_str_utf8(vm.heap, r1.value)
+        } else {
+            "VM fault during REPL init: ${r1.fault}"
+        }
+        return .Err(move msg)
+    }
+    let root_vec: Vec<str> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() { root_vec.push(roots[i].clone()) }
+    let opts_copy = light_cljs.eval_cli.EvalCliOptions {
+        input: .None
+        roots: []
+        deps_mode: opts.deps_mode
+        deps_file: opts.deps_file.clone()
+        deps_aliases: []
+        arguments: []
+        memory_limit: opts.memory_limit
+        stack_limit: opts.stack_limit
+        source_limit: opts.source_limit
+        output_limit: opts.output_limit
+        print: opts.print
+        elide_asserts: opts.elide_asserts
+        warning_mode: opts.warning_mode
+        stats: opts.stats
+        engine: opts.engine.clone()
+    }
+    .Ok(ReplSession {
+        vm: move vm
+        manifest: light_cljs.runtime_manifest.RuntimeManifest.embedded()
+        terse: light_cljs.terse.TerseRuntime.embedded()
+        ns: "cljs.user"
+        ns_contexts: Map.new()
+        state: light_cljs.analyzer.InteractiveState.new()
+        loaded_namespaces: Set.new()
+        loading_stack: []
+        roots: move root_vec
+        opts: move opts_copy
+    })
+}
+
+priv fn ReplSession.current_context(s: ReplSession) -> NsContext {
+    match s.ns_contexts.get_view(s.ns) {
+        .Some(c) => NsContext.duplicate(c)
+        .None => NsContext.empty()
+    }
+}
+
+priv fn ReplSession.save_context(mut s: ReplSession, ns_name: str, move ctx: NsContext) {
+    s.ns_contexts.insert(ns_name.clone(), move ctx)
+}
+
+priv fn ReplSession.sync_vm_ns(mut s: ReplSession, ns_name: str) {
+    let lit = js_str_literal(ns_name)
+    let _ = s.vm.eval_script("globalThis.__lightReplSetNs($lit);", FORM_STEP_LIMIT)
+}
+
+priv fn ReplSession.commit_value(mut s: ReplSession, val: bbp.vm.value.Value) -> Result<str, str> {
+    s.vm.set_global("__lightReplVal", val)
+    let r = s.vm.eval_script("globalThis.__lightReplCommit(globalThis.__lightReplVal);", FORM_STEP_LIMIT)
+    match r.status {
+        .Returned => .Ok(s.vm.heap.str_as_utf8(r.value))
+        .Thrown => .Err(bbp.vm.eval_core.to_str_utf8(s.vm.heap, r.value))
+        .Faulted => .Err("VM fault: ${r.fault}")
+    }
+}
+
+pub fn ReplSession.remember_synthetic_error(
+    mut s: ReplSession
+    msg: str
+    phase: str
+    file_name: str
+    line_no: u64
+    col_no: u64
+) {
+    let m_lit = js_str_literal(msg)
+    let p_lit = js_str_literal(phase)
+    let f_lit = js_str_literal(file_name)
+    let _ = s.vm.eval_script("globalThis.__lightReplMakeErr($m_lit, $p_lit, $f_lit, $line_no, $col_no);", FORM_STEP_LIMIT)
+}
+
+priv fn fmt_diag(file_name: str, line_no: u64, col_no: u64, msg: str, start: u64, end: u64) -> str {
+    "$file_name:$line_no:$col_no: $msg (bytes $start..$end)"
+}
+
+priv fn node_slice(src: str, span: light_cljs.tokenizer.Span) -> str {
+    let bs: [u8] = src
+    std.text.from_utf8_slice(bs[span.start..span.end]) catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+priv fn unwrap_quoted_sym(tree: light_cljs.parser.SyntaxTree, id: light_cljs.parser.NodeId, src: str) -> Option<str> {
+    match tree.nodes[id.index].kind {
+        .Prefix { kind: .Quote, form: inner } => {
+            if tree.nodes[inner.index].kind is .Symbol {
+                .Some(node_slice(src, tree.nodes[inner.index].span))
+            } else { .None }
+        }
+        .Collection { kind: .List, children } => {
+            if children.len() == 2 && tree.nodes[children[0].index].kind is .Symbol && node_slice(src, tree.nodes[children[0].index].span) == "quote" {
+                if tree.nodes[children[1].index].kind is .Symbol {
+                    .Some(node_slice(src, tree.nodes[children[1].index].span))
+                } else { .None }
+            } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn list_head_name(tree: light_cljs.parser.SyntaxTree, id: light_cljs.parser.NodeId, src: str) -> Option<str> {
+    match tree.nodes[id.index].kind {
+        .Collection { kind: .List, children } => {
+            if children.is_empty() { return .None }
+            if tree.nodes[children[0].index].kind is .Symbol {
+                .Some(node_slice(src, tree.nodes[children[0].index].span))
+            } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv struct ParsedReqSpec {
+    ns_name: str
+    alias: Option<str>
+    refers: Vec<(str, str)>
+}
+
+priv fn parse_req_spec_node(
+    tree: light_cljs.parser.SyntaxTree
+    id: light_cljs.parser.NodeId
+    src: str
+) -> Result<ParsedReqSpec, str> {
+    match tree.nodes[id.index].kind {
+        .Symbol => .Ok(ParsedReqSpec { ns_name: node_slice(src, tree.nodes[id.index].span), alias: .None, refers: [] })
+        .Collection { kind: .Vector | .List, children } => {
+            if children.is_empty() { return .Err("empty :require libspec") }
+            if !(tree.nodes[children[0].index].kind is .Symbol) {
+                return .Err("expected namespace symbol in :require libspec")
+            }
+            let ns_name = node_slice(src, tree.nodes[children[0].index].span)
+            let alias: Option<str> = .None
+            let raw_refers: Vec<str> = []
+            let renames: Map<str, str> = Map.new()
+            let i: u64 = 1
+            while i < children.len() {
+                let opt_node = tree.nodes[children[i].index]
+                let opt = if opt_node.kind is .Keyword { node_slice(src, opt_node.span) } else { "" }
+                i += 1
+                if opt == ":as" || opt == ":as-alias" {
+                    if i >= children.len() || !(tree.nodes[children[i].index].kind is .Symbol) {
+                        return .Err("expected symbol after $opt")
+                    }
+                    alias = .Some(node_slice(src, tree.nodes[children[i].index].span))
+                    i += 1
+                } else if opt == ":refer" {
+                    if i >= children.len() { return .Err("expected vector after :refer") }
+                    match tree.nodes[children[i].index].kind {
+                        .Collection { kind: .Vector | .List, children: rcs } => {
+                            for rc in rcs {
+                                if tree.nodes[rc.index].kind is .Symbol {
+                                    raw_refers.push(node_slice(src, tree.nodes[rc.index].span))
+                                }
+                            }
+                        }
+                        _ => return .Err("expected vector after :refer")
+                    }
+                    i += 1
+                } else if opt == ":rename" {
+                    if i >= children.len() { return .Err("expected map after :rename") }
+                    match tree.nodes[children[i].index].kind {
+                        .Collection { kind: .Map, children: mcs } => {
+                            let pairs = mcs.len() / 2
+                            for pi in 0..pairs {
+                                let k = node_slice(src, tree.nodes[mcs[pi * 2].index].span)
+                                let v = node_slice(src, tree.nodes[mcs[pi * 2 + 1].index].span)
+                                renames.insert(move k, move v)
+                            }
+                        }
+                        _ => return .Err("expected map after :rename")
+                    }
+                    i += 1
+                } else if opt == ":reload" || opt == ":reload-all" || opt == ":include-macros" || opt == ":refer-macros" {
+                    if opt == ":include-macros" && i < children.len() { i += 1 }
+                    if opt == ":refer-macros" && i < children.len() { i += 1 }
+                } else if opt == ":exclude" && i < children.len() {
+                    i += 1
+                }
+            }
+            let refers: Vec<(str, str)> = []
+            for rn in raw_refers {
+                let local = renames.lookup(rn) ?? rn.clone()
+                refers.push((move local, rn.clone()))
+            }
+            .Ok(ParsedReqSpec { ns_name: move ns_name, alias: move alias, refers: move refers })
+        }
+        _ => .Err("invalid :require libspec")
+    }
+}
+
+priv fn ReplSession.ensure_ns_loaded(
+    mut s: ReplSession
+    target_ns: str
+) -> Result<(), str> needs { std.sys.Fs } {
+    if target_ns == "cljs.core" || target_ns == "clojure.core" {
+        return .Ok(())
+    }
+    if s.loaded_namespaces.contains(target_ns) {
+        return .Ok(())
+    }
+    if s.roots.is_empty() {
+        return .Err("no source provider for $target_ns")
+    }
+    for active in s.loading_stack {
+        if active == target_ns {
+            return .Err("cyclic namespace dependency involving $target_ns")
+        }
+    }
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots(s.roots.view_of()) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let loaded_opt = match try prov.load(target_ns) {
+        .Ok(o) => move o
+        .Err(e) => return .Err(e.message())
+    }
+    let .Some(inp) = loaded_opt else {
+        return .Err("namespace not found: $target_ns")
+    }
+    let saved_ns = s.ns.clone()
+    s.loading_stack.push(target_ns.clone())
+    let file_src = inp.source
+    let file_path = inp.file
+    let bytes: [u8] = file_src
+    let parser = light_cljs.parser.Parser.new().retaining_discards()
+    let lines = light_cljs.parser.LineIndex.new(file_src)
+    let form_spans: Vec<light_cljs.tokenizer.Span> = []
+    let parse_err: Option<str> = .None
+    loop {
+        match try parser.read_form(bytes) {
+            .Ok(.Some(id)) => form_spans.push(parser.nodes[id.index].span)
+            .Ok(.None) => break
+            .Err(e) => {
+                parse_err = .Some(e.message())
+                break
+            }
+        }
+    }
+    if parse_err is .Some(pe) {
+        let _ = s.loading_stack.pop() catch { std.NotFound { .. } => { assert false; "" } }
+        s.ns = move saved_ns
+        s.sync_vm_ns(s.ns)
+        return .Err("$file_path: $pe")
+    }
+    let load_err: Option<str> = .None
+    for sp in form_spans {
+        let fsrc = node_slice(file_src, sp)
+        let (ln, col) = lines.line_column(sp.start) ?? (1, 1)
+        let res = s.eval_form_internal(file_path, fsrc, ln, col, false)
+        if !res.ok {
+            load_err = .Some(move res.error)
+            break
+        }
+    }
+    let _ = s.loading_stack.pop() catch { std.NotFound { .. } => { assert false; "" } }
+    s.ns = move saved_ns
+    s.sync_vm_ns(s.ns)
+    if load_err is .Some(le) {
+        return .Err(move le)
+    }
+    let _ = s.loaded_namespaces.insert(target_ns.clone())
+    .Ok(())
+}
+
+priv fn apply_req_spec_to_ctx(mut ctx: NsContext, spec: ParsedReqSpec) {
+    let exists = for r in ctx.r#requires {
+        if r == spec.ns_name { break true }
+    } else { false }
+    if !exists {
+        ctx.r#requires.push(spec.ns_name.clone())
+    }
+    if spec.alias is .Some(a) {
+        let replaced = for i in 0..ctx.aliases.len() {
+            if ctx.aliases[i].alias == a {
+                ctx.aliases[i] = light_cljs.analyzer.AliasPair { alias: a.clone(), target: spec.ns_name.clone() }
+                break true
+            }
+        } else { false }
+        if !replaced {
+            ctx.aliases.push(light_cljs.analyzer.AliasPair { alias: a.clone(), target: spec.ns_name.clone() })
+        }
+    }
+    for (local, orig) in spec.refers {
+        ctx.resolution.refers.push(light_cljs.analyzer.ReferEntry {
+            local: local.clone()
+            ns: spec.ns_name.clone()
+            original: orig.clone()
+        })
+    }
+}
+
+priv fn ReplSession.eval_form_internal(
+    mut s: ReplSession
+    file_name: str
+    form_src: str
+    line_no: u64
+    col_no: u64
+    commit_repl_history: bool
+) -> ReplStepOutput needs { std.sys.Fs } {
+    let out_bytes: Vec<u8> = []
+    let err_bytes: Vec<u8> = []
+    let tree = match try light_cljs.parser.parse_bytes(form_src) {
+        .Ok(t) => move t
+        .Err(e) => {
+            let msg = fmt_diag(file_name, line_no, col_no, e.message(), e.span.start, e.span.end)
+            if commit_repl_history {
+                s.remember_synthetic_error(msg, "read", file_name, line_no, col_no)
+            }
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+    }
+    if tree.roots.is_empty() {
+        let printed = if commit_repl_history {
+            match s.commit_value(bbp.vm.value.js_null()) {
+                .Ok(p) => move p
+                .Err(e) => return ReplStepOutput { ok: false, printed: "", error: move e, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+            }
+        } else { "nil" }
+        drain_out(mut s, mut out_bytes, mut err_bytes)
+        return ReplStepOutput { ok: true, printed: move printed, error: "", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+    }
+    let root_id = tree.roots[0]
+    let head_opt = list_head_name(tree, root_id, form_src)
+    if head_opt is .Some(head) {
+        if head == "in-ns" {
+            let .Collection { children, .. } = tree.nodes[root_id.index].kind else {
+                return ReplStepOutput { ok: false, printed: "", error: "invalid in-ns", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+            }
+            if children.len() != 2 {
+                let msg = fmt_diag(file_name, line_no, col_no, "in-ns requires a quoted namespace symbol", 0, form_src.len())
+                if commit_repl_history { s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no) }
+                drain_out(mut s, mut out_bytes, mut err_bytes)
+                return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+            }
+            let .Some(target_ns) = unwrap_quoted_sym(tree, children[1], form_src) else {
+                let msg = fmt_diag(file_name, line_no, col_no, "in-ns requires a quoted namespace symbol", 0, form_src.len())
+                if commit_repl_history { s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no) }
+                drain_out(mut s, mut out_bytes, mut err_bytes)
+                return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+            }
+            s.ns = move target_ns
+            s.sync_vm_ns(s.ns)
+            let printed = if commit_repl_history {
+                match s.commit_value(bbp.vm.value.js_null()) {
+                    .Ok(p) => move p
+                    .Err(e) => return ReplStepOutput { ok: false, printed: "", error: move e, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+                }
+            } else { "nil" }
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            return ReplStepOutput { ok: true, printed: move printed, error: "", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+        if head == "ns" {
+            let .Collection { children, .. } = tree.nodes[root_id.index].kind else {
+                return ReplStepOutput { ok: false, printed: "", error: "invalid ns", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+            }
+            if children.len() < 2 || !(tree.nodes[children[1].index].kind is .Symbol) {
+                let msg = fmt_diag(file_name, line_no, col_no, "ns requires a namespace symbol", 0, form_src.len())
+                if commit_repl_history { s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no) }
+                drain_out(mut s, mut out_bytes, mut err_bytes)
+                return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+            }
+            let target_ns = node_slice(form_src, tree.nodes[children[1].index].span)
+            let ctx = NsContext.empty()
+            let req_specs: Vec<ParsedReqSpec> = []
+            for ci in 2..children.len() {
+                match tree.nodes[children[ci].index].kind {
+                    .Collection { kind: .List, children: cl } => {
+                        if !cl.is_empty() && tree.nodes[cl[0].index].kind is .Keyword {
+                            let kw = node_slice(form_src, tree.nodes[cl[0].index].span)
+                            if kw == ":require" || kw == ":require-macros" {
+                                for si in 1..cl.len() {
+                                    match parse_req_spec_node(tree, cl[si], form_src) {
+                                        .Ok(sp) => req_specs.push(move sp)
+                                        .Err(e) => {
+                                            let msg = fmt_diag(file_name, line_no, col_no, e, 0, form_src.len())
+                                            if commit_repl_history { s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no) }
+                                            drain_out(mut s, mut out_bytes, mut err_bytes)
+                                            return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            s.ns = target_ns.clone()
+            s.save_context(target_ns, NsContext.duplicate(ctx))
+            s.sync_vm_ns(s.ns)
+            for sp in req_specs {
+                if s.ensure_ns_loaded(sp.ns_name) is .Err(le) {
+                    let msg = fmt_diag(file_name, line_no, col_no, le, 0, form_src.len())
+                    if commit_repl_history { s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no) }
+                    drain_out(mut s, mut out_bytes, mut err_bytes)
+                    return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+                }
+                apply_req_spec_to_ctx(mut ctx, sp)
+            }
+            s.save_context(target_ns, move ctx)
+            s.sync_vm_ns(s.ns)
+            let printed = if commit_repl_history {
+                match s.commit_value(bbp.vm.value.js_null()) {
+                    .Ok(p) => move p
+                    .Err(e) => return ReplStepOutput { ok: false, printed: "", error: move e, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+                }
+            } else { "nil" }
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            return ReplStepOutput { ok: true, printed: move printed, error: "", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+        if head == "require" || head == "cljs.core/require" || head == "clojure.core/require" {
+            let .Collection { children, .. } = tree.nodes[root_id.index].kind else {
+                return ReplStepOutput { ok: false, printed: "", error: "invalid require", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+            }
+            let ctx = s.current_context()
+            let cur_ns = s.ns.clone()
+            for ci in 1..children.len() {
+                let spec_node = match tree.nodes[children[ci].index].kind {
+                    .Prefix { kind: .Quote, form: inner } => inner
+                    .Collection { kind: .List, children: cl } => {
+                        if cl.len() == 2 && tree.nodes[cl[0].index].kind is .Symbol && node_slice(form_src, tree.nodes[cl[0].index].span) == "quote" {
+                            cl[1]
+                        } else {
+                            children[ci]
+                        }
+                    }
+                    _ => children[ci]
+                }
+                let sp = match parse_req_spec_node(tree, spec_node, form_src) {
+                    .Ok(p) => move p
+                    .Err(e) => {
+                        let msg = fmt_diag(file_name, line_no, col_no, e, 0, form_src.len())
+                        if commit_repl_history { s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no) }
+                        drain_out(mut s, mut out_bytes, mut err_bytes)
+                        return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+                    }
+                }
+                if s.ensure_ns_loaded(sp.ns_name) is .Err(le) {
+                    let msg = fmt_diag(file_name, line_no, col_no, le, 0, form_src.len())
+                    if commit_repl_history { s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no) }
+                    drain_out(mut s, mut out_bytes, mut err_bytes)
+                    return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+                }
+                apply_req_spec_to_ctx(mut ctx, sp)
+            }
+            s.save_context(cur_ns, move ctx)
+            let printed = if commit_repl_history {
+                match s.commit_value(bbp.vm.value.js_null()) {
+                    .Ok(p) => move p
+                    .Err(e) => return ReplStepOutput { ok: false, printed: "", error: move e, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+                }
+            } else { "nil" }
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            return ReplStepOutput { ok: true, printed: move printed, error: "", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+    }
+    let ctx = s.current_context()
+    let aopts = light_cljs.ir.AnalysisOptions {
+        warning_mode: s.opts.warning_mode
+        checked_arrays: false
+        array_checks: .Off
+    }
+    let ares = match try light_cljs.analyzer.analyze_interactive_step(
+        mut s.state,
+        file_name,
+        form_src,
+        tree,
+        s.ns,
+        ctx.aliases.view_of(),
+        ctx.r#requires.view_of(),
+        ctx.resolution,
+        aopts,
+        !s.opts.elide_asserts
+    ) {
+        .Ok(a) => move a
+        .Err(e) => {
+            let msg = fmt_diag(file_name, line_no, col_no, e.message(), e.span.start, e.span.end)
+            if commit_repl_history {
+                s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no)
+            }
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+    }
+    let unit = light_cljs.emitter.emit_interactive_unit(ares.program, s.manifest, s.terse)
+    let call_js = "($unit)(globalThis.__lightRt);"
+    let res = s.vm.eval_script(call_js, FORM_STEP_LIMIT)
+    match res.status {
+        .Returned => {
+            let printed = if commit_repl_history {
+                match s.commit_value(res.value) {
+                    .Ok(p) => move p
+                    .Err(e) => {
+                        drain_out(mut s, mut out_bytes, mut err_bytes)
+                        return ReplStepOutput { ok: false, printed: "", error: move e, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+                    }
+                }
+            } else { "" }
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            ReplStepOutput { ok: true, printed: move printed, error: "", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+        .Thrown => {
+            s.vm.set_global("__lightReplErr", res.value)
+            let er = s.vm.eval_script("globalThis.__lightReplSetErr(globalThis.__lightReplErr);", FORM_STEP_LIMIT)
+            let raw_msg = if er.status == .Returned {
+                s.vm.heap.str_as_utf8(er.value)
+            } else {
+                bbp.vm.eval_core.to_str_utf8(s.vm.heap, res.value)
+            }
+            let msg = fmt_diag(file_name, line_no, col_no, raw_msg, 0, form_src.len())
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+        .Faulted => {
+            let msg = fmt_diag(file_name, line_no, col_no, "VM fault: ${res.fault}", 0, form_src.len())
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+    }
+}
+
+pub fn ReplSession.eval_form_text(
+    mut s: ReplSession
+    file_name: str
+    form_src: str
+    line_no: u64
+    col_no: u64
+) -> ReplStepOutput needs { std.sys.Fs } {
+    s.eval_form_internal(file_name, form_src, line_no, col_no, true)
+}

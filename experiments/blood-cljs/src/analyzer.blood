@@ -1168,6 +1168,191 @@ pub fn analyze_namespaces(
     AnalyzeResult { program: move program, warnings: move all_warnings }
 }
 
+pub struct InteractiveState {
+    pub globals: Vec<light_cljs.ir.GlobalBinding>
+    pub namespaces: Vec<str>
+    pub globals_store: light_cljs.name_index.NameIndexStore
+    pub globals_index: light_cljs.name_index.NameIndex
+    pub protocols: Map<light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>>
+    pub record_constructors: Set<light_cljs.ir.GlobalId>
+    pub record_fields: Map<light_cljs.ir.GlobalId, u64>
+    pub core_bindings: light_cljs.compiler_reader.CoreBindings
+    pub scope_counter: u64
+}
+
+pub fn InteractiveState.new() -> InteractiveState {
+    InteractiveState {
+        globals: []
+        namespaces: []
+        globals_store: light_cljs.name_index.NameIndexStore.new()
+        globals_index: light_cljs.name_index.NameIndex.new()
+        protocols: Map.new()
+        record_constructors: Set.new()
+        record_fields: Map.new()
+        core_bindings: light_cljs.compiler_reader.CoreBindings.new()
+        scope_counter: 0
+    }
+}
+
+priv fn clone_global_binding_nometa(g: light_cljs.ir.GlobalBinding) -> light_cljs.ir.GlobalBinding {
+    light_cljs.ir.GlobalBinding {
+        type_descriptor: g.type_descriptor
+        declared: g.declared
+        unbound: g.unbound
+        constant: g.constant
+        define: g.define
+        boolean_tag: g.boolean_tag
+        metadata: .None
+        ns: g.ns.clone()
+        name: g.name.clone()
+        span: g.span
+        source_index: g.source_index
+    }
+}
+
+priv fn clone_protocol_methods(src: [light_cljs.ir.ProtocolMethod]) -> Vec<light_cljs.ir.ProtocolMethod> {
+    let out: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let m = src[i]
+        let arities: Vec<u64> = Vec.with_capacity(m.arities.len())
+        for j in 0..m.arities.len() { arities.push(m.arities[j]) }
+        out.push(light_cljs.ir.ProtocolMethod {
+            global: m.global
+            key: m.key.clone()
+            arities: move arities
+            variadic: m.variadic
+        })
+    }
+    out
+}
+
+priv fn clone_protocols_map(
+    src: Map<light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>>
+) -> Map<light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>> {
+    let out: Map<light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.get_view(k) is .Some(ms) {
+            out.insert(k, clone_protocol_methods(ms.view_of()))
+        }
+    }
+    out
+}
+
+priv fn clone_global_id_set(src: Set<light_cljs.ir.GlobalId>) -> Set<light_cljs.ir.GlobalId> {
+    let out: Set<light_cljs.ir.GlobalId> = Set.new()
+    let items = src.items_view()
+    for i in 0..items.len() { let _ = out.insert(items[i]) }
+    out
+}
+
+priv fn clone_record_fields_map(src: Map<light_cljs.ir.GlobalId, u64>) -> Map<light_cljs.ir.GlobalId, u64> {
+    let out: Map<light_cljs.ir.GlobalId, u64> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.lookup(k) is .Some(v) {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+pub fn analyze_interactive_step(
+    mut state: InteractiveState
+    name: str
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    ns: str
+    aliases: [AliasPair]
+    r#requires: [str]
+    resolution: NamespaceResolution
+    options: light_cljs.ir.AnalysisOptions
+    assertions_enabled: bool
+) -> AnalyzeResult fails { light_cljs.ir.AnalysisError } {
+    let prepared = compiler_syntax(source, syntax)
+    let prog = light_cljs.ir.Program.new()
+    for i in 0..state.namespaces.len() {
+        prog.namespaces.push(state.namespaces[i].clone())
+    }
+    for i in 0..state.globals.len() {
+        prog.globals.push(clone_global_binding_nometa(state.globals[i]))
+    }
+    prog.protocols = clone_protocols_map(state.protocols)
+    prog.record_constructors = clone_global_id_set(state.record_constructors)
+    let alias_vec: Vec<AliasPair> = Vec.with_capacity(aliases.len())
+    for i in 0..aliases.len() {
+        alias_vec.push(AliasPair { alias: aliases[i].alias.clone(), target: aliases[i].target.clone() })
+    }
+    let req_vec: Vec<str> = Vec.with_capacity(r#requires.len())
+    for i in 0..r#requires.len() {
+        req_vec.push(r#requires[i].clone())
+    }
+    let res = NamespaceResolution.duplicate(resolution)
+    res.source_name = .Some(name.clone())
+    let old_index = state.globals_index
+    let store = std.mem.replace(mut state.globals_store, light_cljs.name_index.NameIndexStore.new())
+    let cb = std.mem.replace(mut state.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    let next_scope = state.scope_counter + 1
+    let a = new_analyzer(
+        source,
+        move prepared.nodes,
+        move prepared.discards,
+        ns,
+        move alias_vec,
+        move req_vec,
+        move res,
+        0,
+        options,
+        move prog,
+        move store,
+        old_index,
+        move cb,
+        .Some(next_scope)
+    )
+    a.assertions_enabled = assertions_enabled
+    a.record_fields = clone_record_fields_map(state.record_fields)
+    register_namespace_context(mut a)
+    let root_res: Result<light_cljs.ir.ExprId, light_cljs.ir.AnalysisError> = try {
+        let root = an_body(mut a, prepared.roots, light_cljs.tokenizer.Span { start: 0, end: source.len() }, .Return)?
+        an_read_discards_before(mut a, source.len())?
+        match try an_drain_deferred(mut a) {
+            .Ok(_) => ()
+            .Err(le) => fail le.error
+        }
+        root
+    }
+    state.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    state.globals_store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
+    let root = match root_res {
+        .Ok(r) => r
+        .Err(err) => {
+            state.globals_index = old_index
+            fail err
+        }
+    }
+    a.program.root = root
+    an_collect_expression_warnings(mut a)
+    locate_single_source_warnings(.Some(name.clone()), source, mut a.warnings, 0)
+    let new_globals: Vec<light_cljs.ir.GlobalBinding> = Vec.with_capacity(a.program.globals.len())
+    for i in 0..a.program.globals.len() {
+        new_globals.push(clone_global_binding_nometa(a.program.globals[i]))
+    }
+    let new_ns: Vec<str> = Vec.with_capacity(a.program.namespaces.len())
+    for i in 0..a.program.namespaces.len() {
+        new_ns.push(a.program.namespaces[i].clone())
+    }
+    state.globals = move new_globals
+    state.namespaces = move new_ns
+    state.globals_index = a.globals
+    state.protocols = clone_protocols_map(a.program.protocols)
+    state.record_constructors = clone_global_id_set(a.program.record_constructors)
+    state.record_fields = clone_record_fields_map(a.record_fields)
+    state.scope_counter = next_scope
+    AnalyzeResult { program: move a.program, warnings: move a.warnings }
+}
+
 test "analyzer handles literals, let, fn, core macros, and warnings" {
     let src = "(def x (+ 1 2)) (let [a 10 b 20] (and a (+ b x)))"
     let tree = light_cljs.parser.parse(src)?

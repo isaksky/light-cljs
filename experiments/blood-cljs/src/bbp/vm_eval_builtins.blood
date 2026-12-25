@@ -230,6 +230,101 @@ const B_REFLECT_DELETE: u32 = 294
 const B_CONSOLE_LOG: u32 = 295
 const B_CONSOLE_ERR: u32 = 296
 
+// Stage 7O: ArrayBuffer, DataView, RegExp getters, Array.at/flatMap, Map/Set iters, Date.now, Math.random, REPL IO (310..349)
+const B_ARRAY_BUFFER: u32 = 310
+const B_AB_P_BYTE_LEN: u32 = 311
+const B_DATA_VIEW: u32 = 312
+const B_DV_P_BYTE_LEN: u32 = 313
+const B_DV_P_GET_INT32: u32 = 314
+const B_DV_P_SET_INT32: u32 = 315
+const B_DV_P_GET_UINT32: u32 = 316
+const B_DV_P_SET_UINT32: u32 = 317
+const B_DV_P_GET_FLOAT64: u32 = 318
+const B_DV_P_SET_FLOAT64: u32 = 319
+const B_DV_P_GET_UINT8: u32 = 320
+const B_DV_P_SET_UINT8: u32 = 321
+const B_RE_G_SOURCE: u32 = 322
+const B_RE_G_FLAGS: u32 = 323
+const B_RE_G_GLOBAL: u32 = 324
+const B_RE_G_IGNORE_CASE: u32 = 325
+const B_RE_G_MULTILINE: u32 = 326
+const B_RE_G_DOT_ALL: u32 = 327
+const B_RE_G_UNICODE: u32 = 328
+const B_RE_G_STICKY: u32 = 329
+const B_ARR_P_AT: u32 = 330
+const B_ARR_P_FLAT_MAP: u32 = 331
+const B_MAP_P_KEYS: u32 = 332
+const B_MAP_P_VALUES: u32 = 333
+const B_MAP_P_ENTRIES: u32 = 334
+const B_SET_P_KEYS: u32 = 335
+const B_SET_P_VALUES: u32 = 336
+const B_SET_P_ENTRIES: u32 = 337
+const B_ITER_SELF: u32 = 338
+const B_DATE_NOW: u32 = 339
+const B_MATH_RANDOM: u32 = 340
+const B_HOST_WRITE_OUT: u32 = 341
+const B_HOST_WRITE_ERR: u32 = 342
+
+pub fn install_repl_io_builtins(mut h: bbp.vm.eval_core.VmHeap) {
+    let gid = h.global_id
+    def_method(mut h, gid, "__lightHostWriteOut", B_HOST_WRITE_OUT)
+    def_method(mut h, gid, "__lightHostWriteErr", B_HOST_WRITE_ERR)
+}
+
+priv fn def_getter(mut h: bbp.vm.eval_core.VmHeap, oid: u32, name: str, bid: u32) {
+    let gv = h.alloc_builtin(bid)
+    h.define_accessor_prop_flags(oid.to_u64(), name, -1, gv, bbp.vm.value.js_hole(), false)
+}
+
+@overflow(wrap)
+priv fn xorshift64_next(mut st: u64) -> u64 {
+    let x = if st == 0 { 0x9E3779B97F4A7C15 } else { st }
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    st = x
+    x * 2685821657736338717
+}
+
+priv fn dv_read_u32(buf: [u8], off: u64, little: bool) -> u32 {
+    if little {
+        buf[off].to_u32()
+            | (buf[off + 1].to_u32() << 8)
+            | (buf[off + 2].to_u32() << 16)
+            | (buf[off + 3].to_u32() << 24)
+    } else {
+        (buf[off].to_u32() << 24)
+            | (buf[off + 1].to_u32() << 16)
+            | (buf[off + 2].to_u32() << 8)
+            | buf[off + 3].to_u32()
+    }
+}
+
+priv fn dv_write_u32(mut buf: Vec<u8>, off: u64, v: u32, little: bool) {
+    if little {
+        buf[off] = (v & 0xFF).to_u8()
+        buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+        buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
+        buf[off + 3] = ((v >> 24) & 0xFF).to_u8()
+    } else {
+        buf[off] = ((v >> 24) & 0xFF).to_u8()
+        buf[off + 1] = ((v >> 16) & 0xFF).to_u8()
+        buf[off + 2] = ((v >> 8) & 0xFF).to_u8()
+        buf[off + 3] = (v & 0xFF).to_u8()
+    }
+}
+
+priv fn make_array_iter_obj(mut h: bbp.vm.eval_core.VmHeap, move elems: Vec<bbp.vm.value.Value>) -> bbp.vm.value.Value {
+    let it_id = h.alloc_obj(.ArrayIter, .Some(h.obj_proto))
+    h.objs[it_id.to_u64()].elems = move elems
+    h.objs[it_id.to_u64()].iter_idx = 0
+    h.objs[it_id.to_u64()].cell_init = false
+    let next_id = h.alloc_obj(.NativeIterNext, .Some(h.fn_proto))
+    h.set_prop_own_flags(it_id.to_u64(), "next", bbp.vm.value.object(next_id.to_i64()), false)
+    def_sym_method(mut h, it_id, 0, B_ITER_SELF)
+    bbp.vm.value.object(it_id.to_i64())
+}
+
 priv fn def_method(mut h: bbp.vm.eval_core.VmHeap, oid: u32, name: str, bid: u32) {
     let fv = h.alloc_builtin(bid)
     h.set_prop_own_flags(oid.to_u64(), name, fv, false)
@@ -341,6 +436,8 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, h.arr_proto, "some", B_ARR_P_SOME)
     def_method(mut h, h.arr_proto, "every", B_ARR_P_EVERY)
     def_method(mut h, h.arr_proto, "flat", B_ARR_P_FLAT)
+    def_method(mut h, h.arr_proto, "flatMap", B_ARR_P_FLAT_MAP)
+    def_method(mut h, h.arr_proto, "at", B_ARR_P_AT)
     def_method(mut h, h.arr_proto, "sort", B_ARR_P_SORT)
     def_method(mut h, h.arr_proto, "toString", B_ARR_P_TO_STRING)
 
@@ -426,6 +523,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, math_id, "pow", B_MATH_POW)
     def_method(mut h, math_id, "sqrt", B_MATH_SQRT)
     def_method(mut h, math_id, "log2", B_MATH_LOG2)
+    def_method(mut h, math_id, "random", B_MATH_RANDOM)
     h.set_prop_own_flags(math_id.to_u64(), "PI", bbp.vm.value.number(3.141592653589793f64), false)
     h.set_prop_own_flags(math_id.to_u64(), "E", bbp.vm.value.number(2.718281828459045f64), false)
     h.set_prop_own_flags(math_id.to_u64(), "LN2", bbp.vm.value.number(0.6931471805599453f64), false)
@@ -440,6 +538,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     h.set_prop_own_flags(h.date_proto.to_u64(), "constructor", date_ctor, false)
     def_method(mut h, dcid, "parse", B_DATE_PARSE)
     def_method(mut h, dcid, "UTC", B_DATE_UTC)
+    def_method(mut h, dcid, "now", B_DATE_NOW)
     h.set_prop_own_flags(gid.to_u64(), "Date", date_ctor, false)
     def_method(mut h, h.date_proto, "getTime", B_DATE_P_GET_TIME)
     def_method(mut h, h.date_proto, "valueOf", B_DATE_P_GET_TIME)
@@ -475,6 +574,14 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, h.regexp_proto, "test", B_RE_P_TEST)
     def_method(mut h, h.regexp_proto, "exec", B_RE_P_EXEC)
     def_method(mut h, h.regexp_proto, "toString", B_RE_P_TO_STR)
+    def_getter(mut h, h.regexp_proto, "source", B_RE_G_SOURCE)
+    def_getter(mut h, h.regexp_proto, "flags", B_RE_G_FLAGS)
+    def_getter(mut h, h.regexp_proto, "global", B_RE_G_GLOBAL)
+    def_getter(mut h, h.regexp_proto, "ignoreCase", B_RE_G_IGNORE_CASE)
+    def_getter(mut h, h.regexp_proto, "multiline", B_RE_G_MULTILINE)
+    def_getter(mut h, h.regexp_proto, "dotAll", B_RE_G_DOT_ALL)
+    def_getter(mut h, h.regexp_proto, "unicode", B_RE_G_UNICODE)
+    def_getter(mut h, h.regexp_proto, "sticky", B_RE_G_STICKY)
 
     // BigInt + BigInt.prototype
     let bi_ctor = h.alloc_builtin(B_BIGINT)
@@ -513,7 +620,10 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, h.map_proto, "delete", B_MAP_P_DELETE)
     def_method(mut h, h.map_proto, "clear", B_MAP_P_CLEAR)
     def_method(mut h, h.map_proto, "forEach", B_MAP_P_FOR_EACH)
-    def_sym_method(mut h, h.map_proto, 0, B_MAP_P_ITER)
+    def_method(mut h, h.map_proto, "keys", B_MAP_P_KEYS)
+    def_method(mut h, h.map_proto, "values", B_MAP_P_VALUES)
+    def_method(mut h, h.map_proto, "entries", B_MAP_P_ENTRIES)
+    def_sym_method(mut h, h.map_proto, 0, B_MAP_P_ENTRIES)
 
     let wm_ctor = h.alloc_builtin(B_WEAK_MAP)
     h.set_prop_own_flags(bbp.vm.value.id(wm_ctor).to_u64(), "prototype", bbp.vm.value.object(h.map_proto.to_i64()), false)
@@ -528,7 +638,10 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, h.set_proto, "delete", B_SET_P_DELETE)
     def_method(mut h, h.set_proto, "clear", B_SET_P_CLEAR)
     def_method(mut h, h.set_proto, "forEach", B_SET_P_FOR_EACH)
-    def_sym_method(mut h, h.set_proto, 0, B_SET_P_ITER)
+    def_method(mut h, h.set_proto, "keys", B_SET_P_KEYS)
+    def_method(mut h, h.set_proto, "values", B_SET_P_VALUES)
+    def_method(mut h, h.set_proto, "entries", B_SET_P_ENTRIES)
+    def_sym_method(mut h, h.set_proto, 0, B_SET_P_VALUES)
 
     let ws_ctor = h.alloc_builtin(B_WEAK_SET)
     h.set_prop_own_flags(bbp.vm.value.id(ws_ctor).to_u64(), "prototype", bbp.vm.value.object(h.set_proto.to_i64()), false)
@@ -564,6 +677,27 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, con_id, "warn", B_CONSOLE_ERR)
     def_method(mut h, con_id, "error", B_CONSOLE_ERR)
     h.set_prop_own_flags(gid.to_u64(), "console", bbp.vm.value.object(con_id.to_i64()), false)
+
+    // ArrayBuffer + DataView
+    let ab_ctor = h.alloc_builtin(B_ARRAY_BUFFER)
+    h.set_prop_own_flags(bbp.vm.value.id(ab_ctor).to_u64(), "prototype", bbp.vm.value.object(h.ab_proto.to_i64()), false)
+    h.set_prop_own_flags(h.ab_proto.to_u64(), "constructor", ab_ctor, false)
+    def_getter(mut h, h.ab_proto, "byteLength", B_AB_P_BYTE_LEN)
+    h.set_prop_own_flags(gid.to_u64(), "ArrayBuffer", ab_ctor, false)
+
+    let dv_ctor = h.alloc_builtin(B_DATA_VIEW)
+    h.set_prop_own_flags(bbp.vm.value.id(dv_ctor).to_u64(), "prototype", bbp.vm.value.object(h.dv_proto.to_i64()), false)
+    h.set_prop_own_flags(h.dv_proto.to_u64(), "constructor", dv_ctor, false)
+    def_getter(mut h, h.dv_proto, "byteLength", B_DV_P_BYTE_LEN)
+    def_method(mut h, h.dv_proto, "getInt32", B_DV_P_GET_INT32)
+    def_method(mut h, h.dv_proto, "setInt32", B_DV_P_SET_INT32)
+    def_method(mut h, h.dv_proto, "getUint32", B_DV_P_GET_UINT32)
+    def_method(mut h, h.dv_proto, "setUint32", B_DV_P_SET_UINT32)
+    def_method(mut h, h.dv_proto, "getFloat64", B_DV_P_GET_FLOAT64)
+    def_method(mut h, h.dv_proto, "setFloat64", B_DV_P_SET_FLOAT64)
+    def_method(mut h, h.dv_proto, "getUint8", B_DV_P_GET_UINT8)
+    def_method(mut h, h.dv_proto, "setUint8", B_DV_P_SET_UINT8)
+    h.set_prop_own_flags(gid.to_u64(), "DataView", dv_ctor, false)
 
     // Error hierarchy
     let err_ctor = h.alloc_builtin(B_ERROR)
@@ -968,6 +1102,14 @@ priv fn arr_copy_elems(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> Vec
             for (k, _) in h.map_entries[mid] { out.push(k) }
             return move out
         }
+        if h.objs[oid].kind is .ArrayIter {
+            let start = h.objs[oid].iter_idx
+            let n = h.objs[oid].elems.len()
+            if start >= n { return [] }
+            let out: Vec<bbp.vm.value.Value> = Vec.with_capacity(n - start)
+            for i in start..n { out.push(h.objs[oid].elems[i]) }
+            return move out
+        }
     }
     []
 }
@@ -1362,7 +1504,22 @@ pub fn call_builtin(
             if has_get || has_set {
                 let g = if has_get { h.get_prop(a2, "get") } else { bbp.vm.value.js_hole() }
                 let s = if has_set { h.get_prop(a2, "set") } else { bbp.vm.value.js_hole() }
-                h.define_accessor_prop(oid, key, sym_id, g, s)
+                let has_e = h.has_prop(a2, "enumerable")
+                let e = if has_e { bbp.vm.eval_core.to_bool(h, h.get_prop(a2, "enumerable")) } else { false }
+                let has_c = h.has_prop(a2, "configurable")
+                let c = if has_c { bbp.vm.eval_core.to_bool(h, h.get_prop(a2, "configurable")) } else { false }
+                let idx_opt = if is_sym { h.get_prop_own_sym_idx(oid, sym_id) } else { h.get_prop_own_idx(oid, key) }
+                if idx_opt is .Some(pi) {
+                    if has_get { h.objs[oid].props[pi].getter = g }
+                    if has_set { h.objs[oid].props[pi].setter = s }
+                    if has_e { h.objs[oid].props[pi].enumerable = e }
+                    if has_c { h.objs[oid].props[pi].configurable = c }
+                } else {
+                    let p = bbp.vm.eval_core.make_prop(if is_sym { "" } else { key }, sym_id, bbp.vm.value.js_undefined(), bbp.vm.eval_core.PropAttrs { writable: true, enumerable: e, configurable: c })
+                    p.getter = g
+                    p.setter = s
+                    h.objs[oid].props.push(move p)
+                }
             } else {
                 let v = if h.has_prop(a2, "value") { h.get_prop(a2, "value") } else { bbp.vm.value.js_undefined() }
                 let w = if h.has_prop(a2, "writable") { bbp.vm.eval_core.to_bool(h, h.get_prop(a2, "writable")) } else { false }
@@ -1515,6 +1672,8 @@ pub fn call_builtin(
                 .JsSet => "Set"
                 .JsDate => "Date"
                 .JsRegExp => "RegExp"
+                .JsArrayBuffer => "ArrayBuffer"
+                .JsDataView => "DataView"
                 .Error => "Error"
                 _ => "Object"
             }
@@ -1893,6 +2052,36 @@ pub fn call_builtin(
                 }
             }
             bbp.vm.value.object(out_id.to_i64())
+        }
+        B_ARR_P_FLAT_MAP => {
+            let out_id = new_arr(mut h)
+            let elems = arr_copy_elems(h, recv)
+            for i in 0..elems.len() {
+                if bbp.vm.value.is_hole(elems[i]) { continue }
+                let cargs: [bbp.vm.value.Value] = [elems[i], bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(mv) => {
+                        if bbp.vm.value.is_object(mv) && h.objs[bbp.vm.value.id(mv).to_u64()].kind is .Array {
+                            for sub in arr_copy_elems(h, mv) {
+                                if !bbp.vm.value.is_hole(sub) { h.objs[out_id.to_u64()].elems.push(sub) }
+                            }
+                        } else {
+                            h.objs[out_id.to_u64()].elems.push(mv)
+                        }
+                    }
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_ARR_P_AT => {
+            let elems = arr_copy_elems(h, recv)
+            let n = elems.len().to_i64()
+            let idx = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
+            let k = if idx < 0 { n + idx } else { idx }
+            if k < 0 || k >= n { return bbp.vm.value.js_undefined() }
+            let ev = elems[k.to_u64()]
+            if bbp.vm.value.is_hole(ev) { bbp.vm.value.js_undefined() } else { ev }
         }
         B_ARR_P_SORT => {
             let oid = bbp.vm.value.id(recv).to_u64()
@@ -2313,8 +2502,17 @@ pub fn call_builtin(
             bbp.vm.value.number(if x < 0.0f64 || x.is_nan() { std.f64.NAN } else { bbp.rt.math.pow_f64(x, 0.5f64) })
         }
         B_MATH_LOG2 => bbp.vm.value.number(bbp.vm.math_core.math_log2(bbp.vm.eval_core.to_number(h, a0)))
+        B_MATH_RANDOM => {
+            let r = xorshift64_next(mut h.prng_state)
+            bbp.vm.value.number(((r >> 11).to_f64()) * (1.0f64 / 9007199254740992.0f64))
+        }
 
         // --- Date ---
+        B_DATE_NOW => {
+            let t = h.clock_ms
+            h.clock_ms = t + 1.0f64
+            bbp.vm.value.number(t)
+        }
         B_DATE_PARSE => bbp.vm.value.number(bbp.vm.date_strings.parse_date_u16(u16_slice_str(h, a0)))
         B_DATE_UTC => {
             let ns: [f64; 7] = [0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
@@ -2377,6 +2575,35 @@ pub fn call_builtin(
             let re = h.regexps[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
             h.intern_str("/${re.pattern}/${re.flags}")
         }
+        B_RE_G_SOURCE => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsRegExp) {
+                return h.intern_str("(?:)")
+            }
+            let re = h.regexps[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            h.intern_str(if re.pattern.is_empty() { "(?:)" } else { re.pattern.clone() })
+        }
+        B_RE_G_FLAGS => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsRegExp) {
+                return h.intern_str("")
+            }
+            let re = h.regexps[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            h.intern_str(re.flags.clone())
+        }
+        B_RE_G_GLOBAL | B_RE_G_IGNORE_CASE | B_RE_G_MULTILINE | B_RE_G_DOT_ALL | B_RE_G_UNICODE | B_RE_G_STICKY => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsRegExp) {
+                return bbp.vm.value.js_undefined()
+            }
+            let re = h.regexps[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let flag = match bid {
+                B_RE_G_GLOBAL => re.global
+                B_RE_G_IGNORE_CASE => re.ignore_case
+                B_RE_G_MULTILINE => re.multiline
+                B_RE_G_DOT_ALL => re.dot_all
+                B_RE_G_UNICODE => re.unicode
+                _ => re.sticky
+            }
+            bbp.vm.value.boolean(flag)
+        }
 
         // --- BigInt ---
         B_BI_AS_INT_N => {
@@ -2430,7 +2657,8 @@ pub fn call_builtin(
         }
         B_REFLECT_CONSTRUCT => {
             let cargs = arr_copy_elems(h, a1)
-            match h.call_sync(code, step_limit, a0, bbp.vm.value.js_undefined(), cargs, true) {
+            let nt = if args.len() >= 3 && !bbp.vm.value.is_undefined(a2) { a2 } else { a0 }
+            match h.call_sync_nt(code, step_limit, a0, bbp.vm.value.js_undefined(), cargs, true, nt) {
                 .Ok(v) => v
                 .Err(er) => propagate_err(mut h, er)
             }
@@ -2559,6 +2787,217 @@ pub fn call_builtin(
             bbp.vm.value.js_undefined()
         }
         B_MAP_P_ITER | B_SET_P_ITER => recv
+        B_ITER_SELF => recv
+        B_MAP_P_KEYS => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            let elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(h.map_entries[mid].len())
+            for (k, _) in h.map_entries[mid] { elems.push(k) }
+            make_array_iter_obj(mut h, move elems)
+        }
+        B_MAP_P_VALUES => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            let elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(h.map_entries[mid].len())
+            for (_, v) in h.map_entries[mid] { elems.push(v) }
+            make_array_iter_obj(mut h, move elems)
+        }
+        B_MAP_P_ENTRIES => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            let n = h.map_entries[mid].len()
+            let elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(n)
+            for i in 0..n {
+                let (k, v) = h.map_entries[mid][i]
+                let pid = new_arr(mut h)
+                h.objs[pid.to_u64()].elems.push(k)
+                h.objs[pid.to_u64()].elems.push(v)
+                elems.push(bbp.vm.value.object(pid.to_i64()))
+            }
+            make_array_iter_obj(mut h, move elems)
+        }
+        B_SET_P_KEYS | B_SET_P_VALUES => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            let elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(h.map_entries[mid].len())
+            for (k, _) in h.map_entries[mid] { elems.push(k) }
+            make_array_iter_obj(mut h, move elems)
+        }
+        B_SET_P_ENTRIES => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            let n = h.map_entries[mid].len()
+            let elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(n)
+            for i in 0..n {
+                let (k, _) = h.map_entries[mid][i]
+                let pid = new_arr(mut h)
+                h.objs[pid.to_u64()].elems.push(k)
+                h.objs[pid.to_u64()].elems.push(k)
+                elems.push(bbp.vm.value.object(pid.to_i64()))
+            }
+            make_array_iter_obj(mut h, move elems)
+        }
+
+        // --- ArrayBuffer & DataView ---
+        B_ARRAY_BUFFER => {
+            if !constructing {
+                return h.throw_error(h.type_err_proto, "TypeError", "Constructor ArrayBuffer requires 'new'")
+            }
+            let len_i = bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0))
+            if len_i < 0 {
+                return h.throw_error(h.range_err_proto, "RangeError", "Invalid array buffer length")
+            }
+            let len = len_i.to_u64()
+            let buf: Vec<u8> = Vec.with_capacity(len)
+            for _ in 0..len { buf.push(0) }
+            let bidx = h.buffers.len().to_u32()
+            h.buffers.push(move buf)
+            let oid = h.alloc_obj(.JsArrayBuffer, .Some(h.ab_proto))
+            h.objs[oid.to_u64()].func_id = bidx
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_AB_P_BYTE_LEN => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsArrayBuffer) {
+                return bbp.vm.value.number(0.0f64)
+            }
+            let bidx = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            bbp.vm.value.number(h.buffers[bidx].len().to_f64())
+        }
+        B_DATA_VIEW => {
+            if !constructing {
+                return h.throw_error(h.type_err_proto, "TypeError", "Constructor DataView requires 'new'")
+            }
+            if !bbp.vm.value.is_object(a0) || !(h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsArrayBuffer) {
+                return h.throw_error(h.type_err_proto, "TypeError", "First argument to DataView constructor must be an ArrayBuffer")
+            }
+            let bidx = h.objs[bbp.vm.value.id(a0).to_u64()].func_id
+            let blen = h.buffers[bidx.to_u64()].len()
+            let off: u64 = if bbp.vm.value.is_undefined(a1) { 0 } else { bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a1)).to_u64() }
+            if off > blen {
+                return h.throw_error(h.range_err_proto, "RangeError", "Start offset is outside the bounds of the buffer")
+            }
+            let view_len: u64 = if bbp.vm.value.is_undefined(a2) { blen - off } else { bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a2)).to_u64() }
+            if off + view_len > blen {
+                return h.throw_error(h.range_err_proto, "RangeError", "Invalid DataView length")
+            }
+            let oid = h.alloc_obj(.JsDataView, .Some(h.dv_proto))
+            h.objs[oid.to_u64()].func_id = bidx
+            h.objs[oid.to_u64()].captures_start = off
+            h.objs[oid.to_u64()].captures_len = view_len
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_DV_P_BYTE_LEN => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsDataView) {
+                return bbp.vm.value.number(0.0f64)
+            }
+            bbp.vm.value.number(h.objs[bbp.vm.value.id(recv).to_u64()].captures_len.to_f64())
+        }
+        B_DV_P_GET_INT32 | B_DV_P_GET_UINT32 => {
+            let dv_id = bbp.vm.value.id(recv).to_u64()
+            let bidx = h.objs[dv_id].func_id.to_u64()
+            let base = h.objs[dv_id].captures_start
+            let vlen = h.objs[dv_id].captures_len
+            let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
+            if off + 4 > vlen {
+                return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
+            }
+            let little = bbp.vm.eval_core.to_bool(h, a1)
+            let u = dv_read_u32(h.buffers[bidx].view_of(), base + off, little)
+            if bid == B_DV_P_GET_INT32 {
+                bbp.vm.value.number(bbp.vm.eval_core.signed32(u.to_i64()).to_f64())
+            } else {
+                bbp.vm.value.number(u.to_f64())
+            }
+        }
+        B_DV_P_SET_INT32 | B_DV_P_SET_UINT32 => {
+            let dv_id = bbp.vm.value.id(recv).to_u64()
+            let bidx = h.objs[dv_id].func_id.to_u64()
+            let base = h.objs[dv_id].captures_start
+            let vlen = h.objs[dv_id].captures_len
+            let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
+            if off + 4 > vlen {
+                return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
+            }
+            let u = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a1)).to_u32()
+            let little = bbp.vm.eval_core.to_bool(h, a2)
+            dv_write_u32(mut h.buffers[bidx], base + off, u, little)
+            bbp.vm.value.js_undefined()
+        }
+        B_DV_P_GET_FLOAT64 => {
+            let dv_id = bbp.vm.value.id(recv).to_u64()
+            let bidx = h.objs[dv_id].func_id.to_u64()
+            let base = h.objs[dv_id].captures_start
+            let vlen = h.objs[dv_id].captures_len
+            let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
+            if off + 8 > vlen {
+                return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
+            }
+            let little = bbp.vm.eval_core.to_bool(h, a1)
+            let b = h.buffers[bidx].view_of()
+            let bits: u64 = if little {
+                let lo = dv_read_u32(b, base + off, true).to_u64()
+                let hi = dv_read_u32(b, base + off + 4, true).to_u64()
+                lo | (hi << 32)
+            } else {
+                let hi = dv_read_u32(b, base + off, false).to_u64()
+                let lo = dv_read_u32(b, base + off + 4, false).to_u64()
+                (hi << 32) | lo
+            }
+            bbp.vm.value.number(f64.from_bits(bits))
+        }
+        B_DV_P_SET_FLOAT64 => {
+            let dv_id = bbp.vm.value.id(recv).to_u64()
+            let bidx = h.objs[dv_id].func_id.to_u64()
+            let base = h.objs[dv_id].captures_start
+            let vlen = h.objs[dv_id].captures_len
+            let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
+            if off + 8 > vlen {
+                return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
+            }
+            let bits = bbp.vm.eval_core.to_number(h, a1).to_bits()
+            let little = bbp.vm.eval_core.to_bool(h, a2)
+            let lo = (bits & 0xFFFFFFFF).to_u32()
+            let hi = ((bits >> 32) & 0xFFFFFFFF).to_u32()
+            if little {
+                dv_write_u32(mut h.buffers[bidx], base + off, lo, true)
+                dv_write_u32(mut h.buffers[bidx], base + off + 4, hi, true)
+            } else {
+                dv_write_u32(mut h.buffers[bidx], base + off, hi, false)
+                dv_write_u32(mut h.buffers[bidx], base + off + 4, lo, false)
+            }
+            bbp.vm.value.js_undefined()
+        }
+        B_DV_P_GET_UINT8 => {
+            let dv_id = bbp.vm.value.id(recv).to_u64()
+            let bidx = h.objs[dv_id].func_id.to_u64()
+            let base = h.objs[dv_id].captures_start
+            let vlen = h.objs[dv_id].captures_len
+            let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
+            if off >= vlen {
+                return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
+            }
+            bbp.vm.value.number(h.buffers[bidx][base + off].to_f64())
+        }
+        B_DV_P_SET_UINT8 => {
+            let dv_id = bbp.vm.value.id(recv).to_u64()
+            let bidx = h.objs[dv_id].func_id.to_u64()
+            let base = h.objs[dv_id].captures_start
+            let vlen = h.objs[dv_id].captures_len
+            let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
+            if off >= vlen {
+                return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
+            }
+            h.buffers[bidx][base + off] = (bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a1)) & 0xFF).to_u8()
+            bbp.vm.value.js_undefined()
+        }
+
+        // --- REPL host raw IO ---
+        B_HOST_WRITE_OUT | B_HOST_WRITE_ERR => {
+            let sv = h.to_str_val_call(code, step_limit, a0)
+            if h.threw || h.fault != .None { return bbp.vm.value.js_null() }
+            let bs: [u8] = h.str_as_utf8(sv)
+            if bid == B_HOST_WRITE_OUT {
+                for b in bs { h.stdout_buf.push(b) }
+            } else {
+                for b in bs { h.stderr_buf.push(b) }
+            }
+            bbp.vm.value.js_null()
+        }
 
         // --- Symbol ---
         B_SYM_FOR => h.symbol_for(bbp.vm.eval_core.to_str_utf8(h, a0))
