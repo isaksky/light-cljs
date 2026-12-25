@@ -387,7 +387,7 @@ fn map_line(line: &str, units: &[SentUnit], out_dir: &Path) -> (String, bool) {
             .rfind([' ', '(', '@', '\t'])
             .map_or(0, |index| index + 1);
         let name_start = before[start..]
-            .rfind('/')
+            .rfind(['/', '\\'])
             .map_or(start, |index| start + index + 1);
         let name = &line[name_start..at + 3];
         let rest = &line[at + 4..];

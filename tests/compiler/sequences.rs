@@ -11,7 +11,7 @@ use std::{
 fn node(source: &str) -> String {
     let javascript = compile(source).unwrap_or_else(|error| panic!("{source}: {error}"));
     let script = format!("console.log(JSON.stringify({javascript}));");
-    let output = if script.len() > 131_072 {
+    let output = if script.len() > 8_192 {
         let mut child = Command::new("node")
             .arg("--max-old-space-size=96")
             .stdin(Stdio::piped())

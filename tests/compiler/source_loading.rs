@@ -1055,8 +1055,9 @@ fn two_file_ns_header_errors_report_both_files_and_positions() {
         let made = loaded(&roots, "app.main");
         let err = error(&made);
         assert!(err.message.contains("conflicting refer x"), "{err}");
-        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
-        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        let msg_norm = err.message.replace('\\', "/");
+        assert!(msg_norm.contains("app/foo.cljc:2:"), "{err}");
+        assert!(msg_norm.contains("app/foo.cljs:2:"), "{err}");
     }
 
     // 4. Conflicting :refer-clojure :rename across halves names both files.
@@ -1077,8 +1078,9 @@ fn two_file_ns_header_errors_report_both_files_and_positions() {
         let made = loaded(&roots, "app.main");
         let err = error(&made);
         assert!(err.message.contains("conflicting refer size"), "{err}");
-        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
-        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        let msg_norm = err.message.replace('\\', "/");
+        assert!(msg_norm.contains("app/foo.cljc:2:"), "{err}");
+        assert!(msg_norm.contains("app/foo.cljs:2:"), "{err}");
     }
 
     // 5. Conflicting :import global across halves names both files.
@@ -1099,8 +1101,9 @@ fn two_file_ns_header_errors_report_both_files_and_positions() {
         let made = loaded(&roots, "app.main");
         let err = error(&made);
         assert!(err.message.contains("conflicting global refer M"), "{err}");
-        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
-        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        let msg_norm = err.message.replace('\\', "/");
+        assert!(msg_norm.contains("app/foo.cljc:2:"), "{err}");
+        assert!(msg_norm.contains("app/foo.cljs:2:"), "{err}");
     }
 
     // 6. Retired macro clauses remain errors in both halves (including self-require).
@@ -1257,8 +1260,9 @@ fn two_file_duplicate_definitions_and_phase_conflicts_report_both_files() {
                 .contains("binding app.foo/clash cannot change between an ordinary Var and a compile-time macro"),
             "{err}"
         );
-        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
-        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        let msg_norm = err.message.replace('\\', "/");
+        assert!(msg_norm.contains("app/foo.cljc:2:"), "{err}");
+        assert!(msg_norm.contains("app/foo.cljs:2:"), "{err}");
     }
 }
 

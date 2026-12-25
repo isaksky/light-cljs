@@ -1476,7 +1476,7 @@ fn nrepl_in_ns_load_file_lookup_and_reload_for_two_file_namespaces() {
     ));
     let rt_def_file = text(rt_def.get("info").unwrap(), "file");
     assert!(
-        rt_def_file.ends_with("app/two.lcljs"),
+        rt_def_file.replace('\\', "/").ends_with("app/two.lcljs"),
         "expected app/two.lcljs, got {rt_def_file}"
     );
 
