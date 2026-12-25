@@ -372,31 +372,8 @@ fn materialize_case(case: &PortingCase) -> (TempDir, Vec<PathBuf>) {
 /// Replace the canonical temp directory (or single source root) with `/...` so
 /// documented diagnostic lines match verbatim.
 fn normalize_paths(text: &str, dir: &Path, roots: &[PathBuf]) -> String {
-    let base = if roots.len() == 1 {
-        light_cljs::canonical_path::canonicalize(&roots[0]).unwrap()
-    } else {
-        light_cljs::canonical_path::canonicalize(dir).unwrap()
-    };
-    let mut out = text.replace(&base.display().to_string(), "/...");
-    let raw_base = if roots.len() == 1 { &roots[0] } else { dir };
-    out = out.replace(&raw_base.display().to_string(), "/...");
-    #[cfg(windows)]
-    {
-        let mut normalized = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(pos) = rest.find("/...\\") {
-            normalized.push_str(&rest[..pos]);
-            rest = &rest[pos..];
-            let end = rest
-                .find(|c: char| matches!(c, ':' | ')' | '"' | '\n' | ' '))
-                .unwrap_or(rest.len());
-            normalized.push_str(&rest[..end].replace('\\', "/"));
-            rest = &rest[end..];
-        }
-        normalized.push_str(rest);
-        out = normalized;
-    }
-    out
+    let base = if roots.len() == 1 { &roots[0] } else { dir };
+    crate::diagnostic_paths::replace_root(text, base, "/...")
 }
 
 #[test]
