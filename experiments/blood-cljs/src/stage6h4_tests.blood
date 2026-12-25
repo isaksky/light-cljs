@@ -1,0 +1,80 @@
+namespace light_cljs.stage6h4_tests
+
+test "arena push, freeze, snapshot, set, truncate across leaves" {
+    let a = light_cljs.arena.Arena.new<u64>()
+    assert a.is_empty()
+    for i in 0..300u64 {
+        a.push(i * 2)
+    }
+    a.freeze()
+    assert a.frozen() == 300
+    assert a.is_flat()
+    for i in 300..520u64 {
+        a.push(i * 2)
+    }
+    let snap = a.snapshot()
+    a.set(10, 9999)
+    a.set(400, 8888)
+    let changed = a.changed_entries(snap, a.len())
+    assert changed.len() == 2 && changed[0] == 10 && changed[1] == 400
+    assert snap.get_cloned(10) == .Some(20u64)
+    assert a.get_cloned(10) == .Some(9999u64)
+    a.truncate(150)
+    assert a.len() == 150
+    assert a.last_view() is .Some(v) && v == 298u64
+}
+
+test "layered map and set match reference map across compactions" {
+    let lm = light_cljs.layered.Layered.new<u64, u64>()
+    let ref_m: Map<u64, u64> = Map.new()
+    for i in 0..1400u64 {
+        let k = i % 700
+        let _ = lm.insert(k, i * 3)
+        ref_m.insert(k, i * 3)
+        if i % 5 == 0 {
+            let dk = i % 200
+            let _ = lm.remove(dk)
+            let _ = ref_m.remove(dk)
+        }
+    }
+    assert lm.len() == ref_m.len()
+    for k in 0..700u64 {
+        let rv = ref_m.lookup(k)
+        match rv {
+            .Some(v) => assert lm.get_view(k) is .Some(lv) && lv == v
+            .None => assert !lm.contains(k)
+        }
+    }
+    let ls = light_cljs.layered.LayeredSet.new<str>()
+    assert ls.insert("alpha")
+    assert !ls.insert("alpha")
+    assert ls.contains("alpha")
+    assert ls.len() == 1
+    assert ls.remove("alpha")
+    assert !ls.remove("alpha")
+    assert ls.is_empty()
+}
+
+test "compile_trace recorder exclusive time and report lines" {
+    let rec = light_cljs.compile_trace.Recorder.new(0, 0)
+    let _ = rec.push_frame(.TopLevel, 0, 100000)
+    rec.engine_enter(200000)
+    let _ = rec.push_frame(.Unit, 7, 300000)
+    rec.engine_enter(350000)
+    rec.engine_exit(450000, "evalMacro")
+    rec.pop_frame(500000)
+    rec.engine_exit(600000, "evalMacro")
+    rec.pop_frame(700000)
+    let tr = rec.finish(1000000)
+    assert tr.wall_ns == 1000000
+    assert tr.stage(.TopLevel).time_ns == 400000
+    assert tr.stage(.TopLevel).engine_ns == 200000
+    assert tr.stage(.Unit).time_ns == 200000
+    assert tr.stage(.Unit).engine_ns == 100000
+    assert tr.stage(.Other).time_ns == 400000
+    assert tr.exclusive_total_ns() == tr.wall_ns
+    assert tr.namespaces[0].top_level_wait_ns == 200000
+    let lines = tr.report_lines()
+    assert lines.len() >= 25
+    assert lines[0].0 == "trace.wall-ms" && lines[0].1 == "1.0"
+}

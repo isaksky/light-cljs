@@ -1,0 +1,231 @@
+namespace light_cljs.arena
+
+// Port of `src/arena.rs`: append-mostly chunked ID table with `LEAF_SIZE = 64`.
+// In Blood (zero hidden RC), frozen chunks are flat 64-entry buckets for O(1) lookup,
+// and `snapshot` produces an isolated deep copy when a caller needs a frozen view.
+
+pub const LEAF_SIZE: u64 = 64
+
+pub struct Arena<T> {
+    chunks: Vec<Vec<T>>
+    starts: Vec<u64>
+    frozen_len: u64
+    tail: Vec<T>
+}
+
+pub fn Arena.new<T>() -> Arena<T> {
+    Arena {
+        chunks: []
+        starts: []
+        frozen_len: 0
+        tail: []
+    }
+}
+
+pub fn Arena.len<T>(a: Arena<T>) -> u64 {
+    a.frozen_len + a.tail.len()
+}
+
+pub fn Arena.is_empty<T>(a: Arena<T>) -> bool {
+    a.frozen_len == 0 && a.tail.is_empty()
+}
+
+pub fn Arena.frozen<T>(a: Arena<T>) -> u64 {
+    a.frozen_len
+}
+
+pub fn Arena.push<T>(mut a: Arena<T>, move value: T) {
+    a.tail.push(move value)
+}
+
+pub fn Arena.is_flat<T>(a: Arena<T>) -> bool {
+    a.frozen_len == 0 || a.chunks.len() * LEAF_SIZE >= a.frozen_len
+}
+
+priv fn find_chunk<T>(a: Arena<T>, id: u64) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = a.starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if a.starts[mid] <= id {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    (lo, id - a.starts[lo])
+}
+
+pub fn Arena.get_view<T>(a: Arena<T>, id: u64) -> Option<view T> from { a } {
+    if id >= a.frozen_len {
+        return a.tail.get_view(id - a.frozen_len)
+    }
+    let bucket = id >> 6
+    if bucket < a.chunks.len() && a.starts[bucket] <= id {
+        let off = id - a.starts[bucket]
+        let leaf = a.chunks[bucket]
+        if off < leaf.len() {
+            return leaf.get_view(off)
+        }
+    }
+    let (ci, off) = find_chunk(a, id)
+    a.chunks[ci].get_view(off)
+}
+
+pub fn Arena.get_cloned<T: std.Clone>(a: Arena<T>, id: u64) -> Option<T> {
+    if id >= a.frozen_len {
+        return a.tail.get_cloned(id - a.frozen_len)
+    }
+    let bucket = id >> 6
+    if bucket < a.chunks.len() && a.starts[bucket] <= id {
+        let off = id - a.starts[bucket]
+        if off < a.chunks[bucket].len() {
+            return a.chunks[bucket].get_cloned(off)
+        }
+    }
+    let (ci, off) = find_chunk(a, id)
+    a.chunks[ci].get_cloned(off)
+}
+
+pub fn Arena.set<T>(mut a: Arena<T>, id: u64, move value: T) {
+    if id >= a.frozen_len {
+        a.tail[id - a.frozen_len] = move value
+        return
+    }
+    let (ci, off) = find_chunk(a, id)
+    a.chunks[ci][off] = move value
+}
+
+pub fn Arena.first_view<T>(a: Arena<T>) -> Option<view T> from { a } {
+    a.get_view(0)
+}
+
+pub fn Arena.last_view<T>(a: Arena<T>) -> Option<view T> from { a } {
+    let n = a.len()
+    if n == 0 { return .None }
+    a.get_view(n - 1)
+}
+
+pub fn Arena.freeze<T>(mut a: Arena<T>) {
+    if a.tail.is_empty() { return }
+    let rev: Vec<T> = Vec.with_capacity(a.tail.len())
+    loop {
+        let v = a.tail.pop() catch { std.NotFound { .. } => break }
+        rev.push(move v)
+    }
+    let leaf: Vec<T> = Vec.with_capacity(LEAF_SIZE)
+    let leaf_start = a.frozen_len
+    loop {
+        let v = rev.pop() catch { std.NotFound { .. } => break }
+        leaf.push(move v)
+        if leaf.len() == LEAF_SIZE {
+            a.starts.push(leaf_start)
+            a.chunks.push(move leaf)
+            leaf = Vec.with_capacity(LEAF_SIZE)
+            a.frozen_len += LEAF_SIZE
+            leaf_start = a.frozen_len
+        }
+    }
+    if !leaf.is_empty() {
+        let n = leaf.len()
+        a.starts.push(leaf_start)
+        a.chunks.push(move leaf)
+        a.frozen_len += n
+    }
+}
+
+pub fn Arena.unfreeze<T>(mut a: Arena<T>) {
+    if a.chunks.is_empty() { return }
+    let c_rev: Vec<Vec<T>> = Vec.with_capacity(a.chunks.len())
+    loop {
+        let ch = a.chunks.pop() catch { std.NotFound { .. } => break }
+        c_rev.push(move ch)
+    }
+    let t_rev: Vec<T> = Vec.with_capacity(a.tail.len())
+    loop {
+        let v = a.tail.pop() catch { std.NotFound { .. } => break }
+        t_rev.push(move v)
+    }
+    let out: Vec<T> = Vec.with_capacity(a.frozen_len + t_rev.len())
+    let e_rev: Vec<T> = Vec.with_capacity(LEAF_SIZE)
+    loop {
+        let ch = c_rev.pop() catch { std.NotFound { .. } => break }
+        e_rev.clear()
+        loop {
+            let v = ch.pop() catch { std.NotFound { .. } => break }
+            e_rev.push(move v)
+        }
+        loop {
+            let v = e_rev.pop() catch { std.NotFound { .. } => break }
+            out.push(move v)
+        }
+    }
+    loop {
+        let v = t_rev.pop() catch { std.NotFound { .. } => break }
+        out.push(move v)
+    }
+    a.starts.clear()
+    a.frozen_len = 0
+    a.tail = move out
+}
+
+pub fn Arena.truncate<T>(mut a: Arena<T>, len: u64) {
+    if len < a.frozen_len {
+        a.unfreeze()
+    }
+    let target = if len > a.frozen_len { len - a.frozen_len } else { 0 }
+    while a.tail.len() > target {
+        let _ = a.tail.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+pub fn Arena.snapshot<T: std.Clone>(a: Arena<T>) -> Arena<T> {
+    let chunks: Vec<Vec<T>> = Vec.with_capacity(a.chunks.len())
+    for ci in 0..a.chunks.len() {
+        let n = a.chunks[ci].len()
+        let copy: Vec<T> = Vec.with_capacity(n)
+        for i in 0..n {
+            if a.chunks[ci].get_cloned(i) is .Some(v) {
+                copy.push(move v)
+            }
+        }
+        chunks.push(move copy)
+    }
+    let starts: Vec<u64> = Vec.with_capacity(a.starts.len())
+    for s in a.starts { starts.push(s) }
+    let tail: Vec<T> = Vec.with_capacity(a.tail.len())
+    for i in 0..a.tail.len() {
+        if a.tail.get_cloned(i) is .Some(v) {
+            tail.push(move v)
+        }
+    }
+    Arena { chunks, starts, frozen_len: a.frozen_len, tail }
+}
+
+pub fn Arena.changed_entries<T: std.Eq>(a: Arena<T>, before: Arena<T>, limit: u64) -> Vec<u64> {
+    let al = a.len()
+    let bl = before.len()
+    let n1 = if limit < al { limit } else { al }
+    let n = if n1 < bl { n1 } else { bl }
+    let changed: Vec<u64> = []
+    for i in 0..n {
+        match (a.get_view(i), before.get_view(i)) {
+            (.Some(av), .Some(bv)) => {
+                if av != bv { changed.push(i) }
+            }
+            _ => changed.push(i)
+        }
+    }
+    changed
+}
+
+pub fn Arena.to_vec<T: std.Clone>(a: Arena<T>) -> Vec<T> {
+    let n = a.len()
+    let out: Vec<T> = Vec.with_capacity(n)
+    for i in 0..n {
+        if a.get_cloned(i) is .Some(v) {
+            out.push(move v)
+        }
+    }
+    out
+}
