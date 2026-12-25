@@ -5,9 +5,9 @@ namespace light_cljs.compile_cache
 // `compile_stats` (port of the core serial path of `src/compile_cache.rs`).
 
 pub const DEFAULT_DIR: str = ".light-cljs/cache"
-pub const LOOKUP_WINDOW_MAX_NS: u64 = 16
+pub const LOOKUP_WINDOW_MAX_NS: u64 = 48
 pub const LOOKUP_WINDOW_MAX_BYTES: u64 = 33554432
-pub const PUBLISH_BATCH_MAX: u64 = 8
+pub const PUBLISH_BATCH_MAX: u64 = 32
 
 pub struct LookupWindowItem {
     pub text: str
@@ -38,12 +38,6 @@ priv struct ValidatedCand {
     key: light_cljs.cache_key.FrontEndKey
     artifact_digest: light_cljs.sha256.Digest
     has_macros_hint: bool
-}
-
-priv struct CandReadEntry {
-    win_idx: u64
-    cand: light_cljs.artifact_store.Entry
-    bytes: Vec<u8>
 }
 
 priv fn clone_prefix_fields(
@@ -564,6 +558,11 @@ pub fn CompileCache.install_refused(mut c: CompileCache, reason: str) {
     c.note_miss("refused", reason)
 }
 
+priv struct LoadedCand {
+    bytes: Vec<u8>
+    manifest: light_cljs.artifact_codec.Manifest
+}
+
 pub fn CompileCache.lookup_batched(
     mut c: CompileCache
     loader: light_cljs.dependency_manifest.LoaderRecord
@@ -591,12 +590,12 @@ pub fn CompileCache.lookup_batched(
 
     let t0 = std.sys.Clock.now()
     let win_max = if window.len() < LOOKUP_WINDOW_MAX_NS { window.len() } else { LOOKUP_WINDOW_MAX_NS }
-    let reads: Vec<CandReadEntry> = []
+    let specs: Vec<light_cljs.artifact_store.Entry> = []
     let ranges: Vec<(u64, u64)> = []
     let total_bytes: u64 = 0
     let active_win: u64 = 0
 
-    // Stage A1: Bounded serial Fs reads for candidate artifacts in window order.
+    // Stage A1: Serial metadata-only candidate collection in window order.
     for w in 0..win_max {
         let src_idx = cur_idx + w
         if src_idx >= loader.sources.len() { break }
@@ -607,39 +606,52 @@ pub fn CompileCache.lookup_batched(
             .Err(_) => []
         }
         if cands.is_empty() { break }
-        let start = reads.len()
+        let start = specs.len()
         for ci in 0..cands.len() {
-            if total_bytes >= LOOKUP_WINDOW_MAX_BYTES && !reads.is_empty() { break }
+            if total_bytes >= LOOKUP_WINDOW_MAX_BYTES && !specs.is_empty() { break }
             let cand = cands[ci]
-            match c.store.read_object(cand, c.limits.max_bytes) {
-                .Ok(bs) => {
-                    total_bytes += bs.len()
-                    c.counts.bytes_read += bs.len()
-                    reads.push(CandReadEntry { win_idx: w, cand: cand.clone_entry(), bytes: move bs })
-                }
-                .Err(_) => ()
-            }
+            total_bytes += cand.bytes
+            specs.push(cand.clone_entry())
         }
-        let end = reads.len()
+        let end = specs.len()
         if end == start { break }
         ranges.push((start, end))
         active_win += 1
         if total_bytes >= LOOKUP_WINDOW_MAX_BYTES { break }
     }
-    if active_win == 0 || reads.is_empty() {
+    if active_win == 0 || specs.is_empty() {
         c.counts.validate_time_ns += std.sys.Clock.now() - t0
         return c.lookup_namespace(loader, window[0].text, window[0].compile_half_text)
     }
 
-    // Stage A2: Parallel manifest parsing across PoolTasks.
+    // Stage A2: Parallel object read + SHA-256 verify + manifest parse across PoolTasks.
     let limits_copy = c.limits
-    let raw_bufs: Vec<Vec<u8>> = Vec.with_capacity(reads.len())
-    for r in mut reads {
-        let b = std.mem.replace(mut r.bytes, [])
-        raw_bufs.push(move b)
+    let store_dir = c.store.dir.clone()
+    let loaded = std.tasks.for_n_bounded(specs.len(), c.slots.count) { i =>
+        let st = light_cljs.artifact_store.Store.open(store_dir)
+        let res: Option<LoadedCand> = match st.read_object(specs[i], limits_copy.max_bytes) {
+            .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                .Ok(m) => .Some(LoadedCand { bytes: move bs, manifest: move m })
+                .Err(_) => .None
+            }
+            .Err(_) => .None
+        }
+        move res
     }
-    let parsed_manifests = std.tasks.for_n_bounded(raw_bufs.len(), c.slots.count) { i =>
-        try light_cljs.artifact_codec_decode.read_manifest(raw_bufs[i].view_of(), limits_copy)
+    let raw_bufs: Vec<Vec<u8>> = Vec.with_capacity(loaded.len())
+    let parsed_manifests: Vec<Option<light_cljs.artifact_codec.Manifest>> = Vec.with_capacity(loaded.len())
+    for lslot in mut loaded {
+        match std.mem.replace(mut lslot, .None) {
+            .Some(lc) => {
+                c.counts.bytes_read += lc.bytes.len()
+                raw_bufs.push(move lc.bytes)
+                parsed_manifests.push(.Some(move lc.manifest))
+            }
+            .None => {
+                raw_bufs.push([])
+                parsed_manifests.push(.None)
+            }
+        }
     }
 
     // Stage B: Serial chain validation pushing speculative prefix+keys.
@@ -653,7 +665,7 @@ pub fn CompileCache.lookup_batched(
         let matched = false
         for ri in r_start..r_end {
             match parsed_manifests[ri] {
-                .Ok(m) => {
+                .Some(m) => {
                     if m.ns_name != name { continue }
                     let no_cache = m.fields.no_cache
                     let always = m.fields.always
@@ -663,7 +675,7 @@ pub fn CompileCache.lookup_batched(
                     let _ = c.prefix.push_stored(loader, pf, hint)
                     let cht: Option<str> = match window[w].compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
                     let key = c.keys.next_on_prefix(c.environment, c.prefix, id, window[w].text, cht, c.entry)
-                    let cand = reads[ri].cand
+                    let cand = specs[ri]
                     if key.digest != cand.key || m.fields.front_end_key.digest != key.digest {
                         c.prefix.pop()
                         continue
@@ -684,7 +696,7 @@ pub fn CompileCache.lookup_batched(
                     matched = true
                     break
                 }
-                .Err(_) => continue
+                .None => continue
             }
         }
         if !matched { break }
@@ -858,29 +870,76 @@ pub fn CompileCache.flush_publishes(mut c: CompileCache) needs { std.sys.Fs, std
     if c.pending_publishes.is_empty() { return }
     let t0 = std.sys.Clock.now()
     let batch = std.mem.take(mut c.pending_publishes)
-    let encoded = std.tasks.for_n_bounded(batch.len(), c.slots.count) { i =>
-        try light_cljs.artifact_codec.encode(batch[i].artifact, batch[i].fields)
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all(c.store.objects_dir())?
+        std.sys.Fs.make_dir_all(c.store.indexes_dir())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
     }
-    let pub_ts = std.sys.Clock.now() / 1000000000
-    for i in 0..batch.len() {
-        let nm = batch[i].ns_name
-        match encoded[i] {
+    if !dirs_ok {
+        for i in 0..batch.len() {
+            c.counts.unpublished.push((batch[i].ns_name.clone(), "the cache cannot be written"))
+        }
+        c.counts.write_time_ns += std.sys.Clock.now() - t0
+        return
+    }
+    let store_dir = c.store.dir.clone()
+    let written = std.tasks.for_n_bounded(batch.len(), c.slots.count) { i =>
+        let r: Result<(light_cljs.sha256.Digest, u64), str> = match try light_cljs.artifact_codec.encode(batch[i].artifact, batch[i].fields) {
             .Ok(bs) => {
-                let entry_res = try c.store.publish_raw_object(nm, batch[i].key_digest, bs.view_of(), batch[i].names, pub_ts)
-                match entry_res {
-                    .Ok(entry) => {
-                        c.counts.published += 1
-                        c.counts.bytes_written += entry.bytes
-                        c.in_use.push(entry.artifact)
-                        c.artifacts[batch[i].artifact_slot] = .Some(entry.artifact)
-                    }
-                    .Err(_) => {
-                        c.counts.unpublished.push((nm.clone(), "the cache cannot be written"))
-                    }
+                let st = light_cljs.artifact_store.Store.open(store_dir)
+                match try st.write_raw_object_unlocked(bs.view_of()) {
+                    .Ok(dig) => .Ok((dig, bs.len()))
+                    .Err(_) => .Err("the cache cannot be written")
                 }
             }
-            .Err(err) => {
-                c.counts.unpublished.push((nm.clone(), err.msg.clone()))
+            .Err(err) => .Err(err.msg.clone())
+        }
+        move r
+    }
+    let pub_ts = std.sys.Clock.now() / 1000000000
+    let idx_items: Vec<(str, light_cljs.artifact_store.Entry)> = []
+    let ok_slots: Vec<u64> = []
+    for i in 0..batch.len() {
+        let nm = batch[i].ns_name
+        match written[i] {
+            .Ok((dig, nbytes)) => {
+                let entry = light_cljs.artifact_store.Entry {
+                    key: batch[i].key_digest
+                    artifact: dig
+                    bytes: nbytes
+                    published: pub_ts
+                    names: clone_gen_names(batch[i].names)
+                }
+                idx_items.push((nm.clone(), move entry))
+                ok_slots.push(i)
+            }
+            .Err(msg) => {
+                c.counts.unpublished.push((nm.clone(), msg.clone()))
+            }
+        }
+    }
+    if !idx_items.is_empty() {
+        let idx_ok = try {
+            c.store.publish_index_batch(idx_items.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if idx_ok {
+            for k in 0..ok_slots.len() {
+                let bi = ok_slots[k]
+                let entry = idx_items[k].1
+                c.counts.published += 1
+                c.counts.bytes_written += entry.bytes
+                c.in_use.push(entry.artifact)
+                c.artifacts[batch[bi].artifact_slot] = .Some(entry.artifact)
+            }
+        } else {
+            for k in 0..ok_slots.len() {
+                let bi = ok_slots[k]
+                c.counts.unpublished.push((batch[bi].ns_name.clone(), "the cache cannot be written"))
             }
         }
     }

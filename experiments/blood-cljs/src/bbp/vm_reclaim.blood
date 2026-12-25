@@ -646,6 +646,7 @@ priv fn empty_obj() -> bbp.vm.eval_core.Obj {
         iter_idx: 0
         elems: []
         props: []
+        prop_idx: Map.new()
         priv_props: []
     }
 }

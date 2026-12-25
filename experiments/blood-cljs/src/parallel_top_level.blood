@@ -124,6 +124,7 @@ pub linear struct TopLevelWorkItem {
     pub is_entry: bool
     pub snap_index: u64
     pub snap_globals_len: u64
+    pub eng_cursor: u64
     pub snap_macro_version: u64
     pub snap_env_bundles: u64
     pub snap_data_readers: u64
@@ -144,6 +145,7 @@ pub fn TopLevelWorkItem.new(
     flags: TopLevelWorkFlags
     snap_index: u64
     snap_globals_len: u64
+    eng_cursor: u64
     snap_macro_version: u64
     snap_env_bundles: u64
     snap_data_readers: u64
@@ -158,6 +160,7 @@ pub fn TopLevelWorkItem.new(
         is_entry: flags.is_entry
         snap_index
         snap_globals_len
+        eng_cursor
         snap_macro_version
         snap_env_bundles
         snap_data_readers
@@ -855,6 +858,7 @@ pub fn execute_plain_top_level_work(
         is_entry: item_is_entry
         snap_index: item_snap_index
         snap_globals_len: item_snap_globals_len
+        eng_cursor: _item_eng_cursor
         snap_macro_version: item_snap_macro_version
         snap_env_bundles: item_snap_env_bundles
         snap_data_readers: item_snap_data_readers
@@ -920,6 +924,7 @@ pub fn execute_engine_top_level_work(
         is_entry: item_is_entry
         snap_index: item_snap_index
         snap_globals_len: item_snap_globals_len
+        eng_cursor: _item_eng_cursor
         snap_macro_version: item_snap_macro_version
         snap_env_bundles: item_snap_env_bundles
         snap_data_readers: item_snap_data_readers

@@ -2654,8 +2654,7 @@ priv fn analyze_entry_with_backend_config_parallel(
 
     let worker_n = cfg.slots.workers()
     let max_eng: u64 = if worker_n > 1 {
-        let m = worker_n - 1
-        if m > 4 { 4 } else { m }
+        if worker_n > 8 { 8 } else { worker_n }
     } else { 0 }
     let session = light_cljs.compilation_session.CompilationSession.with_bbps_engine(cfg.slots, max_eng)
     let session_caps = session.caps
@@ -2676,7 +2675,7 @@ priv fn analyze_entry_with_backend_config_parallel(
     let cached_wave_macro_ver: u64 = 0
     let cached_wave_epoch: u64 = 0
     let cached_eng: light_cljs.parallel_top_level.EngineSnapOpt = light_cljs.parallel_top_level.EngineSnapOpt.none()
-    let cached_eng_globals: u64 = 0
+    let cached_eng_cursor: u64 = 0
     let cached_eng_macro_ver: u64 = 0
     let cached_eng_epoch: u64 = 0
     let deferred_submitted_up_to: u64 = 0
@@ -2739,12 +2738,13 @@ priv fn analyze_entry_with_backend_config_parallel(
             }
             if max_eng > 0 && na.has_macros() {
                 if pt.has_ready_engine_candidate(index, ld.ordered.len(), file_descs.view_of(), known_macros, macro_ver, 0, cfg.options.warning_mode, empty_skips) {
-                    let eng_stale = cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_globals != na.globals_len() || cached_eng_epoch != pt.foreign_mutation_epoch
+                    let eng_cursor = na.engine_cursor()
+                    let eng_stale = cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_cursor != eng_cursor || cached_eng_epoch != pt.foreign_mutation_epoch
                     if eng_stale && na.pending_merges() == 0 {
                         if na.capture_engine_snapshot() is .Ok(esnap) {
                             let old_e = std.mem.replace(mut cached_eng, light_cljs.parallel_top_level.EngineSnapOpt.some(std.sync.Shared.new(move esnap)))
                             old_e.release()
-                            cached_eng_globals = na.globals_len()
+                            cached_eng_cursor = eng_cursor
                             cached_eng_macro_ver = macro_ver
                             cached_eng_epoch = pt.foreign_mutation_epoch
                             pt.admit_engine_workers(max_eng)
@@ -2808,6 +2808,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                                         },
                                         cached_wave_index,
                                         snap_globals_len,
+                                        if needs_engine { cached_eng_cursor } else { 0 },
                                         macro_ver,
                                         0,
                                         0,
@@ -3419,8 +3420,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
     // Phase 2: Mixed/Cold parallel analysis + deferred unit pool + batched parallel cache encode/decode.
     let worker_n = cfg.slots.workers()
     let max_eng: u64 = if worker_n > 1 {
-        let m = worker_n - 1
-        if m > 4 { 4 } else { m }
+        if worker_n > 8 { 8 } else { worker_n }
     } else { 0 }
     let session = light_cljs.compilation_session.CompilationSession.with_bbps_engine(cfg.slots, max_eng)
     let session_caps = session.caps
@@ -3446,7 +3446,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
     let cached_wave_macro_ver: u64 = 0
     let cached_wave_epoch: u64 = 0
     let cached_eng: light_cljs.parallel_top_level.EngineSnapOpt = light_cljs.parallel_top_level.EngineSnapOpt.none()
-    let cached_eng_globals: u64 = 0
+    let cached_eng_cursor: u64 = 0
     let cached_eng_macro_ver: u64 = 0
     let cached_eng_epoch: u64 = 0
     let known_macros: Set<str> = Set.new()
@@ -3538,12 +3538,13 @@ priv fn analyze_entry_with_backend_cached_parallel(
             }
             if max_eng > 0 && na.has_macros() {
                 if pt.has_ready_engine_candidate(index, ld.ordered.len(), file_descs.view_of(), known_macros, macro_ver, 0, cfg.options.warning_mode, skip_names) {
-                    let eng_stale = cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_globals != na.globals_len() || cached_eng_epoch != pt.foreign_mutation_epoch
+                    let eng_cursor = na.engine_cursor()
+                    let eng_stale = cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_cursor != eng_cursor || cached_eng_epoch != pt.foreign_mutation_epoch
                     if eng_stale && na.pending_merges() == 0 {
                         if na.capture_engine_snapshot() is .Ok(esnap) {
                             let old_e = std.mem.replace(mut cached_eng, light_cljs.parallel_top_level.EngineSnapOpt.some(std.sync.Shared.new(move esnap)))
                             old_e.release()
-                            cached_eng_globals = na.globals_len()
+                            cached_eng_cursor = eng_cursor
                             cached_eng_macro_ver = macro_ver
                             cached_eng_epoch = pt.foreign_mutation_epoch
                             pt.admit_engine_workers(max_eng)
@@ -3607,6 +3608,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                         },
                                         cached_wave_index,
                                         snap_globals_len,
+                                        if needs_engine { cached_eng_cursor } else { 0 },
                                         macro_ver,
                                         0,
                                         0,
@@ -3894,7 +3896,7 @@ pub fn analyze_entry_with_backend_cached_config(
                 entry: is_entry
                 options: cfg.options
             }
-            match na.install_cached_namespace_with_macros(art, isrc, index, mut install_idx) {
+            match na.install_cached_namespace_validated_with_macros(art, isrc, index, mut install_idx) {
                 .Ok(_) => {
                     cache.record_hit(has_macros || na.program.declares_macros(f_view.name))
                     installed_hit = true

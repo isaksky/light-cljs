@@ -976,6 +976,14 @@ pub fn NamespaceAnalysis.set_macro_base_bbps(mut na: NamespaceAnalysis, bytes: [
     na.macro_host.set_base_bbps(bytes)
 }
 
+pub fn NamespaceAnalysis.engine_cursor(na: NamespaceAnalysis) -> u64 {
+    if na.macro_host.uses_classify() {
+        na.program.globals.len()
+    } else {
+        na.macro_version
+    }
+}
+
 pub fn NamespaceAnalysis.capture_engine_snapshot(
     mut na: NamespaceAnalysis
 ) -> Result<light_cljs.compilation_session.EngineSnapshot, str> {
@@ -993,7 +1001,7 @@ pub fn NamespaceAnalysis.capture_engine_snapshot(
     light_cljs.compilation_session.EngineSnapshot.from_macro_host(
         mut na.macro_host,
         na.macro_version,
-        na.program.globals.len(),
+        na.engine_cursor(),
         0,
         0
     )

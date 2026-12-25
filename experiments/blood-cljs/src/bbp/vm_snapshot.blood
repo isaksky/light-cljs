@@ -1107,8 +1107,13 @@ priv fn rebuild_objs_from_snap(snap: VmSnapshot) -> Vec<bbp.vm.eval_core.Obj> {
             iter_idx: so.iter_idx.to_u64()
             elems: move elems
             props: move props
+            prop_idx: Map.new()
             priv_props: move priv_props
         })
+        if so.props_len >= 16 {
+            let last_i = objs.len() - 1
+            objs[last_i].rebuild_prop_idx()
+        }
     }
     move objs
 }
@@ -1330,8 +1335,13 @@ priv fn move_objs_from_snap(
             iter_idx: so.iter_idx.to_u64()
             elems: move elems
             props: move props
+            prop_idx: Map.new()
             priv_props: move priv_props
         })
+        if so.props_len >= 16 {
+            let last_i = objs.len() - 1
+            objs[last_i].rebuild_prop_idx()
+        }
     }
     move objs
 }
@@ -1650,11 +1660,13 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
             for j in st..(st + ln) { h.objs[i].elems.push(snap.elems[j]) }
         }
         h.objs[i].props.clear()
+        h.objs[i].prop_idx.clear()
         if so.props_len > 0 {
             let st = so.props_start.to_u64()
             let ln = so.props_len.to_u64()
             h.objs[i].props.reserve(ln)
             for j in st..(st + ln) { h.objs[i].props.push(clone_prop(snap.props[j])) }
+            if ln >= 16 { h.objs[i].rebuild_prop_idx() }
         }
         h.objs[i].priv_props.clear()
         if so.priv_len > 0 {
@@ -1711,8 +1723,13 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
                 iter_idx: so.iter_idx.to_u64()
                 elems: move elems
                 props: move props
+                prop_idx: Map.new()
                 priv_props: move priv_props
             })
+            if so.props_len >= 16 {
+                let last_i = h.objs.len() - 1
+                h.objs[last_i].rebuild_prop_idx()
+            }
         }
     }
 

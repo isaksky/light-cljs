@@ -1890,7 +1890,7 @@ pub fn call_builtin(
                     let p = bbp.vm.eval_core.make_prop(if is_sym { "" } else { key }, sym_id, bbp.vm.value.js_undefined(), bbp.vm.eval_core.PropAttrs { writable: true, enumerable: e, configurable: c })
                     p.getter = g
                     p.setter = s
-                    h.objs[oid].props.push(move p)
+                    h.obj_push_prop(oid, move p)
                 }
             } else {
                 let v = if h.has_prop(a2, "value") { h.get_prop(a2, "value") } else { bbp.vm.value.js_undefined() }
@@ -1904,7 +1904,7 @@ pub fn call_builtin(
                     if h.has_prop(a2, "enumerable") { h.objs[oid].props[pi].enumerable = e }
                     if h.has_prop(a2, "configurable") { h.objs[oid].props[pi].configurable = c }
                 } else {
-                    h.objs[oid].props.push(bbp.vm.eval_core.make_prop(key, sym_id, v, bbp.vm.eval_core.PropAttrs { writable: w, enumerable: e, configurable: c }))
+                    h.obj_push_prop(oid, bbp.vm.eval_core.make_prop(key, sym_id, v, bbp.vm.eval_core.PropAttrs { writable: w, enumerable: e, configurable: c }))
                 }
             }
             a0

@@ -167,6 +167,7 @@ pub struct Obj {
     pub iter_idx: u64
     pub elems: Vec<bbp.vm.value.Value>
     pub props: Vec<Prop>
+    pub prop_idx: Map<str, u64>
     pub priv_props: Vec<Prop>
 }
 
@@ -359,7 +360,34 @@ priv fn new_obj_rec(kind: ObjKind, proto: Option<u32>) -> Obj {
         iter_idx: 0
         elems: []
         props: []
+        prop_idx: Map.new()
         priv_props: []
+    }
+}
+
+pub fn Obj.rebuild_prop_idx(mut o: Obj) {
+    o.prop_idx.clear()
+    if o.props.len() >= 16 {
+        for i in 0..o.props.len() {
+            if o.props[i].sym < 0 {
+                o.prop_idx.insert(o.props[i].key.clone(), i)
+            }
+        }
+    }
+}
+
+pub fn VmHeap.obj_push_prop(mut h: VmHeap, oid: u64, move p: Prop) {
+    let idx = h.objs[oid].props.len()
+    let k_opt: Option<str> = if p.sym < 0 && !h.objs[oid].prop_idx.is_empty() {
+        .Some(p.key.clone())
+    } else {
+        .None
+    }
+    h.objs[oid].props.push(move p)
+    if k_opt is .Some(k) {
+        h.objs[oid].prop_idx.insert(move k, idx)
+    } else if h.objs[oid].prop_idx.is_empty() && h.objs[oid].props.len() >= 16 {
+        h.objs[oid].rebuild_prop_idx()
     }
 }
 
@@ -835,6 +863,9 @@ pub fn VmHeap.proto_of_val(h: VmHeap, obj: bbp.vm.value.Value) -> Option<u32> {
 }
 
 pub fn VmHeap.get_prop_own_idx(h: VmHeap, oid: u64, key: str) -> Option<u64> {
+    if !h.objs[oid].prop_idx.is_empty() {
+        return h.objs[oid].prop_idx.lookup(key)
+    }
     for i in 0..h.objs[oid].props.len() {
         if h.objs[oid].props[i].sym < 0 && h.objs[oid].props[i].key == key {
             return .Some(i)
@@ -1176,7 +1207,7 @@ pub fn VmHeap.set_prop_own_flags(mut h: VmHeap, oid: u64, key: str, val: bbp.vm.
             h.objs[oid].props[pi].value = val
         }
     } else if h.objs[oid].extensible && !h.objs[oid].frozen {
-        h.objs[oid].props.push(make_prop(key.clone(), -1, val, PropAttrs { writable: true, enumerable, configurable: true }))
+        h.obj_push_prop(oid, make_prop(key.clone(), -1, val, PropAttrs { writable: true, enumerable, configurable: true }))
     }
 }
 
@@ -1191,7 +1222,7 @@ pub fn VmHeap.set_prop_sym(mut h: VmHeap, oid: u64, sym_id: i64, val: bbp.vm.val
             h.objs[oid].props[pi].value = val
         }
     } else if h.objs[oid].extensible && !h.objs[oid].frozen {
-        h.objs[oid].props.push(make_prop("", sym_id, val, PropAttrs { writable: true, enumerable, configurable: true }))
+        h.obj_push_prop(oid, make_prop("", sym_id, val, PropAttrs { writable: true, enumerable, configurable: true }))
     }
 }
 
@@ -1205,7 +1236,7 @@ pub fn VmHeap.define_accessor_prop_flags(mut h: VmHeap, oid: u64, key: str, sym_
         let p = make_prop(if sym_id >= 0 { "" } else { key.clone() }, sym_id, bbp.vm.value.js_undefined(), PropAttrs { writable: true, enumerable, configurable: true })
         p.getter = getter
         p.setter = setter
-        h.objs[oid].props.push(move p)
+        h.obj_push_prop(oid, move p)
     }
 }
 
@@ -1317,6 +1348,9 @@ pub fn VmHeap.delete_prop(mut h: VmHeap, obj: bbp.vm.value.Value, key: str) -> b
         let _ = h.objs[oid].props.pop() catch {
             std.NotFound { .. } => make_prop("", -1, bbp.vm.value.js_undefined(), PropAttrs { writable: true, enumerable: true, configurable: true })
         }
+        if !h.objs[oid].prop_idx.is_empty() {
+            h.objs[oid].rebuild_prop_idx()
+        }
     }
     true
 }
@@ -1346,6 +1380,9 @@ pub fn VmHeap.delete_prop_sym(mut h: VmHeap, obj: bbp.vm.value.Value, sym_id: i6
         }
         let _ = h.objs[oid].props.pop() catch {
             std.NotFound { .. } => make_prop("", -1, bbp.vm.value.js_undefined(), PropAttrs { writable: true, enumerable: true, configurable: true })
+        }
+        if !h.objs[oid].prop_idx.is_empty() {
+            h.objs[oid].rebuild_prop_idx()
         }
     }
     true

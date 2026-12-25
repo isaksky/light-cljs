@@ -289,7 +289,7 @@ pub fn run_pool_worker(
                     }
                     let ready = eng_slot.can_run_engine()
                         && eng_slot.macro_version == tl_item.snap_macro_version
-                        && eng_slot.prefix_cursor == tl_item.snap_globals_len
+                        && eng_slot.prefix_cursor == tl_item.eng_cursor
                     if !ready {
                         let forked = tl_item.engine_snap.try_fork_slot(mut eng_slot)
                         if !forked {
