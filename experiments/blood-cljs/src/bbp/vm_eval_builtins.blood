@@ -4130,6 +4130,11 @@ pub fn call_builtin(
             bbp.vm.value.object(it_id.to_i64())
         }
 
+        900 => {
+            h.effect_pending = true
+            h.effect_arg = if args.len() > 0 { args[0] } else { bbp.vm.value.js_undefined() }
+            bbp.vm.value.js_undefined()
+        }
         _ => bbp.vm.value.js_undefined()
     }
 }

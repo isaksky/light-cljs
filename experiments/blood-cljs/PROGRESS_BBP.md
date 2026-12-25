@@ -10,8 +10,8 @@ Toolchain: `blood 0.0.22` | Scripts: Babashka (`bb`) | CLI: `experiments/blood-c
 | 7U | Heap snapshot, BBPS v1 binary service image & sub-ms fast fork (`snapshot.rs`, `service_image.rs`) | Done | 2 core + tests + systems CLI (4 new files) | 3,865 | 6,845 | 10 lines / 538 B + 4 unit tests | 0 | `28aadc8b1` |
 | 7V | GC, ephemerons, cell handles & memory reclamation (`reclaim.rs`, `ephemerons.rs`, `cells.rs`) | Done | 2 core + tests + CLI ext (3 new Blood files) | 1,833 (+484 wire/CLI) | 3,251 | 10 lines / 317 B + 4 unit tests | 0 | `b759aae27` |
 | 7W | Wire numeric-loop JIT (`jit_plan` + `jit_arm64` + `host_jit`) into `vm_eval_core` + hot-loop tuning | Done | 2 core + tests + C host + CLI/cdylib | 1,315 (+511 core/CLI + 106 C) | 1,879 | 12 lines / 261 B + 2 unit tests | 0 | `53780ef72` |
-| 7X | Method JIT (`jit_calls_plan.rs`, `jit_method.rs`, `jit_method_rt.rs`) | Done | 3 core + tests + C host + CLI/cdylib | 3,825 (+276 core/CLI/C) | 9,838 | 14 lines / 346 B + 4 unit tests | 0 | (this commit) |
-| 7Y | Direct session & compiler intrinsics (`compiler_intrinsics.rs`, `form_ops.rs`, `direct_session.rs`, `aot_runtime.rs`) | Pending | — | — | 6,745 | — | — | — |
+| 7X | Method JIT (`jit_calls_plan.rs`, `jit_method.rs`, `jit_method_rt.rs`) | Done | 3 core + tests + C host + CLI/cdylib | 3,825 (+276 core/CLI/C) | 9,838 | 14 lines / 346 B + 4 unit tests | 0 | `3cdfac457` |
+| 7Y | Direct session & compiler intrinsics (`compiler_intrinsics.rs`, `form_ops.rs`, `direct_session.rs`, `aot_runtime.rs`) | Done | 4 core + tests + CLI ext | 3,678 (+557 core/CLI) | 6,745 | 16 lines / 625 B + 5 unit tests | 0 | (this commit) |
 
 ## Stage 7U Details & Verification
 
@@ -186,3 +186,51 @@ Regression oracle speedups from Stage 7W hot-loop tuning:
 | `bbp.vm.jit_method.compile_method_arm64` | 21,260 B (16.2% L1I) | 5,315 | 480 B | 345 | 49 |
 | `bbp.vm.jit_method_rt.method_try_enter` | 4,544 B (3.5% L1I) | 1,136 | 656 B | 82 | 16 |
 | `bbp.vm.jit_calls_plan.trace` | 11,776 B (9.0% L1I) | 2,944 | 464 B | 189 | 53 |
+
+## Stage 7Y Details & Verification
+
+- **Files added / updated** (4,329 new lines across Blood + Rust oracle + Babashka runner; +557/-1 hook/CLI lines):
+  - `experiments/blood-cljs/src/bbp/vm_compiler_intrinsics.blood` (674): pure-Blood (`0 needs`) compiler intrinsics & exact Murmur3 / Java-style string hashing matching `crates/bbp-vm/src/source_vm.rs:9878-9954` (`Intrinsic`, 256-entry direct-mapped `RuntimeKindSite` cache, `IntrinsicTable`, `imul32`, `rotl32`, `mix_k1`, `mix_h1`, `fmix`, `hash_int`, `mix_collection_hash`, `hash_units`, `hash_str_chars`, `hash_chars`, `string_java_hash_units`, `string_java_hash_str`, `hash_named_raw`, `hash_named`, `hash_ordered_words`, `hash_unordered_words`, `dense_slot`, `data_slot`, `class_index`, `fast_class_index`, `runtime_value`, `test_predicate`, `direct_count`, `vector_nth`, `deref_atom`, `reset_atom`, `meta_of`, `is_reduced`, `not_structural`, `string_parts`, `copy_reader_row`, `kind_in`, `install_intrinsics`, `try_intrinsic`).
+  - `experiments/blood-cljs/src/bbp/vm_form_ops.blood` (1,080): pure-Blood (`0 needs`) persistent form & struct runtime (`FormKind`, `Rejected`, `FormHandle`, `FormNode`, `StructTypeDef`, `FormStore`, `List`/`Vector`/`MapEntry`/`Map`/`Set`/`Symbol`/`Keyword`/`Queue`, records `flavor=1` & mutable structs `flavor=2`, `form_predicate` ops `47/58/59/62/64/83..88/103/122`, `form_equal`, `struct_equal`, `form_hash` incl. Keyword `+0x9e3779b9`, `struct_hash`, `hash_value`, `identity_hash`, `form_count`/`get`/`contains`/`assoc`/`record_as_map`/`remove`/`conj`/`empty`/`keys`/`meta`/`exported_meta`, `initializer_slot` ops `77/78/79`, `seal_value`, `seal_reachable`, `compare_values`).
+  - `experiments/blood-cljs/src/bbp/vm_aot_runtime.blood` (613): pure-Blood (`0 needs`) AOT runtime (`AotPropIC`, `AotDeoptFrame`, `ThisMode`, `AotRuntime`, `aot_capture_fault`, `aot_get_named` IC hit/miss/populate, `aot_set_named`, `aot_get_global_miss`, `aot_get_elem`/`set_elem`, `aot_append`/`append_hole`, `aot_set_proto`, `aot_delete`, `aot_in`, `aot_instanceof`, `aot_to_string`, `aot_to_property_key`, `aot_this`, `aot_require_object`/`require_coercible`/`check_spread`, `aot_own_keys`, `aot_is_enumerable`, `aot_copy_data`, `aot_array_iter_step`, `aot_record_deopt_frame`, `aot_finish_deopt` mid-function bytecode resume).
+  - `experiments/blood-cljs/src/bbp/vm_direct_session.blood` (938): pure-Blood (`0 needs`) synchronous `DirectSession` state machine (`TAG_*` matching `direct_session.rs:27-36`, JSON codec + compact binary codec aligned to `session_wire.rs:35-44` with `0=Null, 1=False, 2=True, 3=I32, 4=F64, 5=String, 6=Utf16, 8=Array, 9=Object`, `from_script`/`from_service_image`, `step` incl. `FORK <cap>` & `RESTORE<bytes>`, zero-wire `prepare_direct`/`run_direct`/`step_grow_direct`/`step_continue_direct`/`call_envelope`, re-entrant `TAG_HOST` callbacks + self-handled `["objectBytes"]`/`["collect"]`, GC-safe `collect_session_gc` relocating `cells`/`entry`/`last_result`/`effect_arg`, and `entry_name` refresh on `RESTORE`).
+  - Cooperative preemption & host-effect hooks: `vm_eval_core.blood` (+63: `slice_limit`, `effect_pending`, `effect_arg`, `deliver_effect_reply`, `install_host_call_builtin` bid `900`, `start_call_frame`, `run_eval_slice`, `is_instanceof_pub`), `vm_eval_builtins.blood` (+5: bid `900` `__bbpHostCall`), `vm_snapshot.blood` (+6: field init/reset), `stage7_systems_cli.blood` (+484: `stage7y-smoke`, `stage7y-parity`, `stage7y-bench`).
+  - `experiments/blood-cljs/src/bbp/stage7y_tests.blood` (373): 5 unit tests covering intrinsics/Murmur3, form ops/records/mutable structs/sealing, AOT ICs/object ops/deopt resume, `DirectSession` JSON+binary+host+`objectBytes`/`collect`+GC relocation+preemption+`FORK`/`RESTORE`, and booting full 929 KB `dev_runtime_source()` in `DirectSession`.
+  - `examples/blood_stage7y_oracle.rs` (578) + `experiments/blood-cljs/scripts/stage7y_oracle.bb` (73): 16-line differential parity oracle (incl. exact 15-byte binary frame `08020000000307000000030e000000`, CLJS runtime hashes, `FORK`/`RESTORE` isolation, and 929 KB `dev_runtime_source()` in `DirectSession`) + 5 head-to-head benchmarks against Rust `bbp-vm`.
+- **Key fix discovered in testing**: When `__bbpHostCall(['collect'])` compacted `VmHeap.objs`, `s.entry` / `s.last_result` / `s.vm.heap.effect_arg` needed to be included in `collect_with_roots` alongside `CellTable` (`collect_session_gc`); also `run_ticks` needed to handle `EvalResult.status == .Returned` directly (returned by `op_return`).
+- **Verification Gate**:
+  - `blood check --all-errors`: `ok: check` (0 errors)
+  - `blood test`: **`237/237 passed`** (0 failed, 0 skipped, 0 refused)
+  - `blood lint`: **`ok: 0 lint findings`**
+  - `stage7y_oracle.bb`: `stage7y-smoke ok intrinsics=1 forms=19 aot_hits=0 direct_fork_bytes=41249` | **`PASS stage7y-parity 16 lines, 625 bytes, 0 diffs`**
+  - All 8 regression oracles PASSED (**0 diffs**):
+    - `stage7x` (`14/346 B`, `vm-fib-rec` `0.196 ms` = `7.02×`, `vm-tak` `0.288 ms` = `13.06×`, `vm-mutual-rec` `0.486 ms` = `5.57×`, `vm-loop-in-fn` `1.230 ms` = `2.37×`)
+    - `stage7w` (`12/261 B`, `vm-loop-sum` `0.063 ms` = `24.38×`, `vm-loop-sum-1m` `0.833 ms` = `2.72×`, `vm-ta-read-sum` `1.931 ms` = `2.99×`)
+    - `stage7v` (`10/317 B`, `gc-buffer-200x16k` `1.172 ms` = `1.45×`)
+    - `stage7u` (`10/538 B`, `rt-snap-fork-pure` `0.479 ms/fork` = `1.56×`, `rt-snap-restore` `0.187 ms`, `rt-snap-capture` `2.831 ms` = `8.28×`)
+    - `stage7j` (`40/2,369 B`, `vm-loop-sum` `1.123 ms` = `3.90×`)
+    - `stage7r` (`31/987 B` + `4 cases / 24 B`, `vm-gen-sum` `2.131 ms` = `1.89×`, `vm-typed-array` `2.960 ms` = `2.49×`)
+    - `stage7o` (`2/131 B` + `3/382 B`, `repl-20forms` `11.679 ms` = `0.61×`)
+    - `stage7t` (`28/764 B`, `vm-eval-compile` `0.853 ms` = `8.95×`, `vm-new-function` `1.010 ms` = `7.33×`)
+  - `cargo check --quiet`: exit 0; `git diff --stat src/ crates/ experiments/blood-cljs/PROGRESS.md experiments/blood-cljs/src/cli.blood experiments/blood-cljs/package.blood` empty.
+
+### Stage 7Y Benchmarks (Blood vs Rust)
+
+| Workload | Blood | Rust | Ratio (Rust/Blood) | Note |
+|---|---:|---:|---:|---|
+| `direct-1000-calls` (binary wire) | **0.075 ms** | 0.148 ms | **1.97× faster** | `checksum=1499500` |
+| `direct-host-200-rt` (JSON wire) | 0.169 ms | **0.107 ms** | 0.63× | `checksum=59900` |
+| `form-ops-10k` (Murmur3 + named) | **0.119 ms** | 0.124 ms | **1.04× faster** | `checksum=95324199` |
+| `aot-ic-50k` (monomorphic IC) | **0.432 ms** | 5.928 ms | **13.72× faster** | Blood `AotRuntime` IC vs Rust JS loop (`checksum=350000`) |
+| `direct-rt-fork-eval` (10× full decode+eval) | 57.631 ms | **8.538 ms** | 0.15× | `image_bytes`: Blood `2,980,429 B` (30% smaller) vs Rust `4,273,914 B`; Blood eagerly decodes+validates+checksums full image (`rt-snap-fork-pure` in-memory is `0.479 ms/fork`, `1.56×` faster) (`checksum=90`) |
+
+### Stage 7Y Static Profiles (`blood profile --static`, 0 nested-enum tag-remap traps)
+
+| Function | Code Size | Frame | Spills | Traps |
+|---|---:|---:|---:|---:|
+| `bbp.vm.eval_core.run_until_depth_inner` | 14,976 B | **0 B** | 282 | 86 |
+| `bbp.vm.direct_session.DirectSession.step` | 3,364 B | 4,192 B | 11 | 4 |
+| `bbp.vm.direct_session.DirectSession.step_grow_direct` | 256 B | 0 B | 0 | 0 |
+| `bbp.vm.form_ops.form_hash` | 1,216 B | 128 B | 8 | 1 |
+| `bbp.vm.compiler_intrinsics.runtime_value` | 1,024 B | 48 B | 0 | 0 |
+| `bbp.vm.aot_runtime.aot_get_named` | 1,600 B | 144 B | 4 | 12 |

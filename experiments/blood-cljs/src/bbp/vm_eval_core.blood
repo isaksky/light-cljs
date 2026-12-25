@@ -318,6 +318,9 @@ pub struct VmHeap {
     pub gc_reclaimed_objs: u64
     pub gc_reclaimed_units: u64
     pub jit_enabled: bool
+    pub slice_limit: i64
+    pub effect_pending: bool
+    pub effect_arg: bbp.vm.value.Value
 }
 
 @derive(Copy, Eq)
@@ -1548,6 +1551,9 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
         gc_reclaimed_objs: 0
         gc_reclaimed_units: 0
         jit_enabled: true
+        slice_limit: 0
+        effect_pending: false
+        effect_arg: bbp.vm.value.js_undefined()
     }
     h.units.reserve(code.units.len())
     for u in code.units { h.units.push(u) }
@@ -4892,6 +4898,9 @@ priv fn run_until_depth_inner(
         if h.frames.len() <= stop_depth {
             return .None
         }
+        if h.effect_pending || (h.slice_limit > 0 && h.steps >= h.slice_limit) {
+            return .None
+        }
         if h.steps >= step_limit {
             return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InstructionLimit, steps: h.steps })
         }
@@ -5412,6 +5421,9 @@ priv fn empty_heap(fault: bbp.vm.code.Fault) -> VmHeap {
         gc_buf_bytes_threshold: bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES
         gc_collections: 0, gc_reclaimed_objs: 0, gc_reclaimed_units: 0
         jit_enabled: false
+        slice_limit: 0
+        effect_pending: false
+        effect_arg: bbp.vm.value.js_undefined()
     }
 }
 
@@ -5703,4 +5715,55 @@ pub fn SessionVm.set_gc_thresholds(mut s: SessionVm, min_objs: u64, min_units: u
 
 pub fn SessionVm.heap_metrics(s: SessionVm) -> bbp.vm.reclaim.HeapMetrics {
     bbp.vm.reclaim.heap_metrics(s.heap)
+}
+
+pub fn VmHeap.deliver_effect_reply(mut h: VmHeap, reply: bbp.vm.value.Value) -> bool {
+    if !h.effect_pending || h.operands.is_empty() {
+        return false
+    }
+    let last = h.operands.len() - 1
+    h.operands[last] = reply
+    h.effect_pending = false
+    h.effect_arg = bbp.vm.value.js_undefined()
+    true
+}
+
+pub fn install_host_call_builtin(mut h: VmHeap) {
+    let bv = h.alloc_builtin(900)
+    h.set_prop_own_flags(h.global_id.to_u64(), "__bbpHostCall", bv, false)
+}
+
+pub fn start_call_frame(
+    mut h: VmHeap,
+    mut code: bbp.vm.code.Code,
+    step_limit: i64,
+    callee: bbp.vm.value.Value,
+    recv: bbp.vm.value.Value,
+    args: [bbp.vm.value.Value]
+) -> bool {
+    h.threw = false
+    h.fault = .None
+    h.effect_pending = false
+    h.effect_arg = bbp.vm.value.js_undefined()
+    h.frames.clear()
+    h.locals.clear()
+    h.operands.clear()
+    h.handlers.clear()
+    push_call(mut h, mut code, step_limit, callee, recv, args, false)
+}
+
+pub fn run_eval_slice(
+    mut h: VmHeap,
+    mut code: bbp.vm.code.Code,
+    step_limit: i64,
+    slice_steps: i64
+) -> Option<EvalResult> {
+    h.slice_limit = if slice_steps > 0 { h.steps + slice_steps } else { 0 }
+    let res = run_until_depth(mut h, mut code, step_limit, 0)
+    h.slice_limit = 0
+    res
+}
+
+pub fn is_instanceof_pub(h: VmHeap, lhs: bbp.vm.value.Value, rhs: bbp.vm.value.Value) -> bool {
+    is_instanceof(h, lhs, rhs)
 }

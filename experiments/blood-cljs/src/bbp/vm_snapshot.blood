@@ -1200,6 +1200,9 @@ priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.O
         gc_reclaimed_objs: 0
         gc_reclaimed_units: 0
         jit_enabled: true
+        slice_limit: 0
+        effect_pending: false
+        effect_arg: bbp.vm.value.js_undefined()
     }
 }
 
@@ -1510,4 +1513,7 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
     h.gc_reclaimed_objs = 0
     h.gc_reclaimed_units = 0
     h.jit_enabled = true
+    h.slice_limit = 0
+    h.effect_pending = false
+    h.effect_arg = bbp.vm.value.js_undefined()
 }
