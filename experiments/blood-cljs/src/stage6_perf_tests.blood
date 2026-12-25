@@ -121,3 +121,82 @@ test "stage4a parser empty collections, lazy children, conditionals and discards
     }
     assert mism
 }
+
+priv fn fmt_rust_num(v: f64) -> str {
+    let b = std.bytes.Bytes.new()
+    light_cljs.emitter.rust_f64_into(mut b, v)
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+test "stage4b core_value_is_fn bitset matches all 721 core operations rows" {
+    let ops = light_cljs.core_operations.load_operations()?
+    assert ops.len() == 721
+    for i in 0..ops.len() {
+        let expected = ops[i].value == light_cljs.core_operations.FN
+        assert light_cljs.emitter.core_value_is_fn(i) == expected
+    }
+    assert !light_cljs.emitter.core_value_is_fn(ops.len())
+    assert !light_cljs.emitter.core_value_is_fn(9999)
+}
+
+test "stage4b write_string_str and write_root_name match utf16 path" {
+    let samples: [str; 8] = [
+        "",
+        "plain_ascii_ident",
+        "quote\"slash\\nl\n\r\t\u{0007}",
+        "foo$$LKEYbar$$LHASHbaz$$LNAMESqux",
+        "line\u{2028}para\u{2029}end",
+        "caf\u{00e9} \u{4e2d}\u{6587}",
+        "emoji \u{1f600} ok",
+        "a$$LKEY$$LHASHb"
+    ]
+    for s in samples {
+        let units = light_cljs.emitter.str_to_utf16(s)
+        let b1 = std.bytes.Bytes.new()
+        let b2 = std.bytes.Bytes.new()
+        light_cljs.emitter.write_string_units(mut b1, units.view_of(), true)
+        light_cljs.emitter.write_string_str(mut b2, s, true)
+        assert b1.view_of() == b2.view_of()
+
+        let b3 = std.bytes.Bytes.new()
+        let b4 = std.bytes.Bytes.new()
+        light_cljs.emitter.write_string_units(mut b3, units.view_of(), false)
+        light_cljs.emitter.write_string_str(mut b4, s, false)
+        assert b3.view_of() == b4.view_of()
+    }
+    let b_root = std.bytes.Bytes.new()
+    light_cljs.emitter.write_root_name(mut b_root, "my.ns", "fn$$LKEY")
+    let b_ref = std.bytes.Bytes.new()
+    let combined = light_cljs.emitter.str_to_utf16("my.ns/fn$$LKEY")
+    light_cljs.emitter.write_string_units(mut b_ref, combined.view_of(), true)
+    assert b_root.view_of() == b_ref.view_of()
+}
+
+test "stage4b rust_f64_into integer fast path parity" {
+    assert fmt_rust_num(0.0) == "0"
+    assert fmt_rust_num(-0.0) == "-0"
+    assert fmt_rust_num(1.0) == "1"
+    assert fmt_rust_num(-42.0) == "-42"
+    assert fmt_rust_num(9007199254740991.0) == "9007199254740991"
+    assert fmt_rust_num(-9007199254740991.0) == "-9007199254740991"
+    assert fmt_rust_num(9007199254740992.0) == "9007199254740992"
+    assert fmt_rust_num(3.14) == "3.14"
+    assert fmt_rust_num(1e20) == "100000000000000000000"
+    assert fmt_rust_num(0.0 / 0.0) == "NaN"
+    assert fmt_rust_num(std.f64.INFINITY) == "Infinity"
+    assert fmt_rust_num(std.f64.NEG_INFINITY) == "-Infinity"
+}
+
+test "stage4b original_name zero-alloc ASCII parser" {
+    let prog = light_cljs.ir.Program.new()
+    prog.globals.push(light_cljs.ir.GlobalBinding { type_descriptor: false, declared: true, unbound: false, constant: false, define: false, boolean_tag: false, metadata: .None, ns: "app.core", name: "hello", span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0 })
+    assert light_cljs.emitter.original_name(prog, "g0") == .Some("hello")
+    assert light_cljs.emitter.original_name(prog, "g1") == .None
+    assert light_cljs.emitter.original_name(prog, "g0x") == .None
+    assert light_cljs.emitter.original_name(prog, "g") == .None
+    assert light_cljs.emitter.original_name(prog, "g0_1") == .Some("hello")
+    prog.locals.push(light_cljs.ir.LocalBinding { name: "x", span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0 })
+    assert light_cljs.emitter.original_name(prog, "l0") == .Some("x")
+    assert light_cljs.emitter.original_name(prog, "l0_2") == .Some("x")
+    assert light_cljs.emitter.original_name(prog, "l1") == .None
+}

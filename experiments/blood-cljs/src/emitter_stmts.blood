@@ -192,410 +192,19 @@ priv fn Emitter.emit_expr(
             if context == .Return { e.return_close() }
             e.output.push_str(";\n")
         }
-        .WithOutStr(body) => {
-            e.indentation()
-            e.output.push_str("{ let text = \"\"; const savedPrint = ")
-            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printFn"))
-            e.output.push_str(", savedNewline = ")
-            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printNewline"))
-            e.output.push_str(";\n")
-            e.indent += 1
-            e.indentation()
-            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printFn"))
-            e.output.push_str(" = value => { text += value == null ? \"\" : value; }; ")
-            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printNewline"))
-            e.output.push_str(" = true;\n")
-            e.indentation()
-            e.output.push_str("try {\n")
-            e.indent += 1
-            e.emit(prog, manifest, app, shared, fns, body, .Discard)
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("} finally { ")
-            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printFn"))
-            e.output.push_str(" = savedPrint; ")
-            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printNewline"))
-            e.output.push_str(" = savedNewline; }\n")
-            if context == .Return {
-                e.indentation()
-                e.return_open()
-                e.output.push_str("text")
-                e.return_close()
-                e.output.push_str(";\n")
-            }
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("}\n")
-        }
-        .Binding { bindings, body } => {
-            e.indentation()
-            e.output.push_str("{\n")
-            e.indent += 1
-            for i in 0..bindings.len() {
-                let target = bindings[i].first
-                e.note_core_method_write(prog, target)
-                e.indentation()
-                e.output.push_str("const saved$i = ")
-                if e.compiler_binding(prog, target) {
-                    e.output.push_str("globalThis.__lightSaveCompilerBinding(")
-                    e.binding_name(prog, target)
-                    e.output.push_byte(')')
-                } else {
-                    e.value(prog, manifest, app, shared, fns, target)
-                }
-                e.output.push_str("; let installed$i = false;\n")
-            }
-            for i in 0..bindings.len() {
-                e.indentation()
-                e.output.push_str("const temporary$i = ")
-                e.value(prog, manifest, app, shared, fns, bindings[i].second)
-                e.output.push_str(";\n")
-            }
-            e.indentation()
-            e.output.push_str("try {\n")
-            e.indent += 1
-            for i in 0..bindings.len() {
-                let target = bindings[i].first
-                e.indentation()
-                if e.compiler_binding(prog, target) {
-                    e.output.push_str("globalThis.__lightBindCompilerRoot(")
-                    e.binding_name(prog, target)
-                    e.output.push_str(", temporary$i);\n")
-                } else {
-                    let asg_start = e.output.len()
-                    e.assignable(prog, manifest, app, shared, fns, target)
-                    if e.assigns_through_setter_at(asg_start) {
-                        e.output.push_str("$$(temporary$i);\n")
-                    } else {
-                        e.output.push_str(" = temporary$i;\n")
-                    }
-                }
-                e.indentation()
-                e.output.push_str("installed$i = true;\n")
-            }
-            e.emit(prog, manifest, app, shared, fns, body, context)
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("} finally {\n")
-            e.indent += 1
-            let ri = bindings.len()
-            while ri > 0 {
-                ri -= 1
-                let target = bindings[ri].first
-                e.indentation()
-                e.output.push_str("if (installed$ri) ")
-                if e.compiler_binding(prog, target) {
-                    e.output.push_str("globalThis.__lightRestoreCompilerBinding(")
-                    e.binding_name(prog, target)
-                    e.output.push_str(", saved$ri);\n")
-                } else {
-                    let asg_start = e.output.len()
-                    e.assignable(prog, manifest, app, shared, fns, target)
-                    if e.assigns_through_setter_at(asg_start) {
-                        e.output.push_str("$$(saved$ri);\n")
-                    } else {
-                        e.output.push_str(" = saved$ri;\n")
-                    }
-                }
-            }
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("}\n")
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("}\n")
-        }
-        .Loop { target, bindings, body } => {
-            e.indentation()
-            e.output.push_str("{\n")
-            e.indent += 1
-            for bi in 0..bindings.len() {
-                let loc = bindings[bi].local
-                let init = bindings[bi].init
-                if e.lifts(prog, app, shared, init) {
-                    e.indentation()
-                    e.output.push_str("let ")
-                    e.local(loc)
-                    e.output.push_str(";\n")
-                    e.lifted(prog, manifest, app, shared, fns, init, true, loc.index)
-                    continue
-                }
-                let head = e.lift_head(prog, manifest, app, shared, fns, init)
-                let kw = e.local_declaration_keyword(prog, shared, loc)
-                e.indentation()
-                e.output.push_str(kw)
-                e.local(loc)
-                e.output.push_str(" = ")
-                e.value(prog, manifest, app, shared, fns, init)
-                e.output.push_str(";\n")
-                e.head_written(head)
-                e.local_callback(prog, manifest, app, loc, init)
-            }
-            let outer_active = e.compiler_edit_active
-            let outer_site = e.compiler_edit_site
-            let outer_target = e.compiler_edit_target
-            if e.compiler_collections {
-                match e.map_edit(prog, manifest, app, target, bindings.view_of(), body) {
-                    .Some((es, et)) => {
-                        e.compiler_edit_active = true
-                        e.compiler_edit_site = es
-                        e.compiler_edit_target = et
-                    }
-                    .None => e.compiler_edit_active = false
-                }
-            }
-            e.iteration(prog, manifest, app, shared, fns, target, body, context)
-            e.compiler_edit_active = outer_active
-            e.compiler_edit_site = outer_site
-            e.compiler_edit_target = outer_target
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("}\n")
-        }
-        .Recur { target, args } => {
-            e.indentation()
-            e.output.push_str("{\n")
-            e.indent += 1
-            for i in 0..args.len() {
-                e.indentation()
-                e.output.push_str("const next$i = ")
-                e.value(prog, manifest, app, shared, fns, args[i])
-                e.output.push_str(";\n")
-            }
-            for i in 0..args.len() {
-                e.indentation()
-                e.output.push_str("r${target.index}_$i = next$i;\n")
-            }
-            let slots = prog.recur_targets[target.index].argument_slots
-            for i in 0..slots.len() {
-                if slots[i] is .Some(slot) {
-                    e.indentation()
-                    e.output.push_str("if (arguments.length > $slot) arguments[$slot] = next$i;\n")
-                }
-            }
-            if e.field_resets.contains(target) {
-                e.indentation()
-                e.output.push_str("self${target.index} = null;\n")
-            }
-            if e.capture_resets.contains(target) {
-                e.indentation()
-                e.output.push_str("captures${target.index} = null;\n")
-            }
-            e.indentation()
-            let found_label: Option<u32> = if app.has_shapes && e.has_direct {
-                let li = e.loop_labels.len()
-                let res: Option<u32> = .None
-                while li > 0 {
-                    li -= 1
-                    if e.loop_labels[li].0 == target {
-                        res = .Some(e.loop_labels[li].1)
-                        break
-                    }
-                }
-                res
-            } else { .None }
-            match found_label {
-                .Some(lbl) => e.output.push_str("continue recur_$lbl;\n")
-                .None => e.output.push_str("continue recur${target.index};\n")
-            }
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("}\n")
-        }
+        .WithOutStr(body) => e.emit_with_out_str(prog, manifest, app, shared, fns, body, context)
+        .Binding { bindings, body } => e.emit_binding(prog, manifest, app, shared, fns, bindings.view_of(), body, context)
+        .Loop { target, bindings, body } => e.emit_loop(prog, manifest, app, shared, fns, target, bindings.view_of(), body, context)
+        .Recur { target, args } => e.emit_recur(prog, manifest, app, shared, fns, target, args.view_of())
         .Throw(val) => {
             e.indentation()
             e.output.push_str("throw ")
             e.value(prog, manifest, app, shared, fns, val)
             e.output.push_str(";\n")
         }
-        .Try { body, catches, finally_expr } => {
-            if catches.is_empty() && finally_expr.is_none() {
-                e.emit(prog, manifest, app, shared, fns, body, context)
-                return
-            }
-            e.indentation()
-            e.output.push_str("try {\n")
-            e.indent += 1
-            e.emit(prog, manifest, app, shared, fns, body, context)
-            e.indent -= 1
-            e.indentation()
-            e.output.push_byte('}')
-            if !catches.is_empty() {
-                e.output.push_str(" catch (caught) {\n")
-                e.indent += 1
-                for i in 0..catches.len() {
-                    let c = catches[i]
-                    e.indentation()
-                    e.output.push_str(if i == 0 { "if (" } else { "else if (" })
-                    match c.class {
-                        .Some(cls) => {
-                            e.output.push_str("caught instanceof ")
-                            e.value(prog, manifest, app, shared, fns, cls)
-                        }
-                        .None => e.output.push_str("true")
-                    }
-                    e.output.push_str(") {\n")
-                    e.indent += 1
-                    let kw = e.local_declaration_keyword(prog, shared, c.binding)
-                    e.indentation()
-                    e.output.push_str(kw)
-                    e.local(c.binding)
-                    e.output.push_str(" = caught;\n")
-                    e.emit(prog, manifest, app, shared, fns, c.body, context)
-                    e.indent -= 1
-                    e.indentation()
-                    e.output.push_str("}\n")
-                }
-                e.indentation()
-                e.output.push_str("else { throw caught; }\n")
-                e.indent -= 1
-                e.indentation()
-                e.output.push_byte('}')
-            }
-            if finally_expr is .Some(fin) {
-                e.output.push_str(" finally {\n")
-                e.indent += 1
-                e.emit(prog, manifest, app, shared, fns, fin, .Discard)
-                e.indent -= 1
-                e.indentation()
-                e.output.push_byte('}')
-            }
-            e.output.push_byte('\n')
-        }
-        .Case { strict, keyword_tests, test_expr, branches, default_branch } => {
-            e.indentation()
-            e.output.push_str("{ const caseValue = ")
-            e.value(prog, manifest, app, shared, fns, test_expr)
-            e.output.push_str(";\n")
-            e.indent += 1
-            let is_sw = strict || keyword_tests
-            if is_sw {
-                e.indentation()
-                if keyword_tests {
-                    e.output.push_str("switch (")
-                    e.keyword_case_name(manifest, app, "null")
-                    e.output.push_str(") {\n")
-                } else {
-                    e.output.push_str("switch (caseValue) {\n")
-                }
-                e.indent += 1
-            }
-            for i in 0..branches.len() {
-                let c_id = branches[i].first
-                let b_id = branches[i].second
-                e.indentation()
-                if is_sw {
-                    e.output.push_str("case ")
-                    if keyword_tests {
-                        let .Keyword(lit) = prog.exprs[c_id.index].kind else { assert false; return }
-                        let sp = light_cljs.folding_eval.spelling(prog, lit)
-                        e.string_units(sp.view_of())
-                    } else {
-                        e.value(prog, manifest, app, shared, fns, c_id)
-                    }
-                    e.output.push_str(": {\n")
-                } else {
-                    e.output.push_str(if i == 0 { "if (" } else { "else if (" })
-                    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("equal"))
-                    e.output.push_str("(caseValue, ")
-                    e.value(prog, manifest, app, shared, fns, c_id)
-                    e.output.push_str(")) {\n")
-                }
-                e.indent += 1
-                e.emit(prog, manifest, app, shared, fns, b_id, context)
-                if is_sw {
-                    e.indentation()
-                    e.output.push_str("break;\n")
-                }
-                e.indent -= 1
-                e.indentation()
-                e.output.push_str("}\n")
-            }
-            e.indentation()
-            e.output.push_str(if is_sw { "default: {\n" } else if branches.is_empty() { "{\n" } else { "else {\n" })
-            e.indent += 1
-            match default_branch {
-                .Some(def_id) => e.emit(prog, manifest, app, shared, fns, def_id, context)
-                .None => {
-                    e.indentation()
-                    e.output.push_str("throw new Error(\"No matching clause: \" + ")
-                    if keyword_tests {
-                        e.output.push_byte('(')
-                        e.keyword_case_name(manifest, app, "\"\"")
-                        e.output.push_str("));\n")
-                    } else {
-                        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("displayStr"))
-                        e.output.push_str("(caseValue));\n")
-                    }
-                }
-            }
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("}\n")
-            if is_sw {
-                e.indent -= 1
-                e.indentation()
-                e.output.push_str("}\n")
-            }
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("}\n")
-        }
-        .If { test_expr, yes, no } => {
-            if e.membership(prog, app, test_expr) is .Some(mem) {
-                e.membership_switch(prog, manifest, app, shared, fns, mem, yes, no, context)
-                return
-            }
-            let guard = e.implements_with_meta_local_em(prog, app, test_expr)
-            if e.lifts(prog, app, shared, test_expr) {
-                let op = e.lifted_operand(prog, manifest, app, shared, fns, test_expr)
-                e.indentation()
-                e.output.push_str("if (")
-                let js_t = app.has_inference && e.has_direct && app.inference.value(test_expr).truth_is_js()
-                if js_t {
-                    e.output.push_str("operand$op")
-                } else {
-                    e.truth_open()
-                    e.output.push_str("operand$op)")
-                }
-                e.output.push_str(") {\n")
-                e.indent += 1
-                if guard is .Some((loc, false)) { e.non_fn_locals.push(loc) }
-                e.emit(prog, manifest, app, shared, fns, yes, context)
-                if guard is .Some((_, false)) { let _ = e.non_fn_locals.pop() catch { std.NotFound { .. } => light_cljs.ir.LocalId { index: 0 } } }
-                e.indent -= 1
-                e.indentation()
-                e.output.push_str("} else {\n")
-                e.indent += 1
-                if guard is .Some((loc, true)) { e.non_fn_locals.push(loc) }
-                e.emit(prog, manifest, app, shared, fns, no, context)
-                if guard is .Some((_, true)) { let _ = e.non_fn_locals.pop() catch { std.NotFound { .. } => light_cljs.ir.LocalId { index: 0 } } }
-                e.indent -= 1
-                e.indentation()
-                e.output.push_str("}\n")
-            } else {
-                let head = e.lift_head(prog, manifest, app, shared, fns, test_expr)
-                e.indentation()
-                e.output.push_str("if (")
-                e.condition(prog, manifest, app, shared, fns, test_expr)
-                e.output.push_str(") {\n")
-                e.head_written(head)
-                e.indent += 1
-                if guard is .Some((loc, false)) { e.non_fn_locals.push(loc) }
-                e.emit(prog, manifest, app, shared, fns, yes, context)
-                if guard is .Some((_, false)) { let _ = e.non_fn_locals.pop() catch { std.NotFound { .. } => light_cljs.ir.LocalId { index: 0 } } }
-                e.indent -= 1
-                e.indentation()
-                e.output.push_str("} else {\n")
-                e.indent += 1
-                if guard is .Some((loc, true)) { e.non_fn_locals.push(loc) }
-                e.emit(prog, manifest, app, shared, fns, no, context)
-                if guard is .Some((_, true)) { let _ = e.non_fn_locals.pop() catch { std.NotFound { .. } => light_cljs.ir.LocalId { index: 0 } } }
-                e.indent -= 1
-                e.indentation()
-                e.output.push_str("}\n")
-            }
-        }
+        .Try { body, catches, finally_expr } => e.emit_try(prog, manifest, app, shared, fns, body, catches.view_of(), finally_expr, context)
+        .Case { strict, keyword_tests, test_expr, branches, default_branch } => e.emit_case(prog, manifest, app, shared, fns, strict, keyword_tests, test_expr, branches.view_of(), default_branch, context)
+        .If { test_expr, yes, no } => e.emit_if(prog, manifest, app, shared, fns, test_expr, yes, no, context)
         .Do(exprs) => {
             if exprs.is_empty() && context == .Return {
                 e.indentation()
@@ -614,7 +223,8 @@ priv fn Emitter.emit_expr(
         .ThisAs { binding, body } => {
             let kw = e.local_declaration_keyword(prog, shared, binding)
             e.indentation()
-            e.output.push_str("{ ${kw}")
+            e.output.push_str("{ ")
+            e.output.push_str(kw)
             e.local(binding)
             e.output.push_str(" = (this == null ? globalThis : Object(this));\n")
             e.indent += 1
@@ -623,76 +233,8 @@ priv fn Emitter.emit_expr(
             e.indentation()
             e.output.push_str("}\n")
         }
-        .Let { bindings, body } => {
-            e.indentation()
-            e.output.push_str("{\n")
-            e.indent += 1
-            let nf_base = e.non_fn_locals.len()
-            for bi in 0..bindings.len() {
-                let loc = bindings[bi].local
-                let init = bindings[bi].init
-                let non_fn = e.is_non_fn_binding(prog, app, loc, init)
-                if e.has_local_function(app, loc) {
-                    e.local_entries(prog, manifest, app, shared, fns, loc, false)
-                } else if e.lifts(prog, app, shared, init) {
-                    e.indentation()
-                    e.output.push_str("let ")
-                    e.local(loc)
-                    e.output.push_str(";\n")
-                    e.lifted(prog, manifest, app, shared, fns, init, true, loc.index)
-                } else {
-                    let head = e.lift_head(prog, manifest, app, shared, fns, init)
-                    let kw = e.local_declaration_keyword(prog, shared, loc)
-                    e.indentation()
-                    e.output.push_str(kw)
-                    e.local(loc)
-                    e.output.push_str(" = ")
-                    e.value(prog, manifest, app, shared, fns, init)
-                    e.output.push_str(";\n")
-                    e.head_written(head)
-                    e.local_callback(prog, manifest, app, loc, init)
-                }
-                if non_fn { e.non_fn_locals.push(loc) }
-            }
-            e.top_statement = top
-            e.emit(prog, manifest, app, shared, fns, body, context)
-            while e.non_fn_locals.len() > nf_base { let _ = e.non_fn_locals.pop() catch { std.NotFound { .. } => break } }
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("}\n")
-        }
-        .LetFn { bindings, body } => {
-            e.indentation()
-            e.output.push_str("{\n")
-            e.indent += 1
-            for bi in 0..bindings.len() {
-                let loc = bindings[bi].local
-                if e.has_local_function(app, loc) { continue }
-                e.indentation()
-                e.output.push_str("let ")
-                e.local(loc)
-                e.output.push_str(";\n")
-            }
-            for bi in 0..bindings.len() {
-                let loc = bindings[bi].local
-                let init = bindings[bi].init
-                if e.has_local_function(app, loc) {
-                    e.local_entries(prog, manifest, app, shared, fns, loc, false)
-                    continue
-                }
-                e.indentation()
-                e.local(loc)
-                e.output.push_str(" = ")
-                e.value(prog, manifest, app, shared, fns, init)
-                e.output.push_str(";\n")
-                e.local_callback(prog, manifest, app, loc, init)
-            }
-            e.top_statement = top
-            e.emit(prog, manifest, app, shared, fns, body, context)
-            e.indent -= 1
-            e.indentation()
-            e.output.push_str("}\n")
-        }
+        .Let { bindings, body } => e.emit_let(prog, manifest, app, shared, fns, bindings.view_of(), body, context, top)
+        .LetFn { bindings, body } => e.emit_let_fn(prog, manifest, app, shared, fns, bindings.view_of(), body, context, top)
         .Def { .. } => {
             if top && context == .Discard && e.declares_in_place(prog, app, id) {
                 e.declared_def(prog, manifest, app, shared, fns, id)
@@ -737,6 +279,639 @@ priv fn Emitter.emit_expr(
     }
 }
 
+@cold
+priv fn Emitter.emit_with_out_str(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    body: light_cljs.ir.ExprId
+    context: light_cljs.ir.ExprContext
+) {
+    e.indentation()
+    e.output.push_str("{ let text = \"\"; const savedPrint = ")
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printFn"))
+    e.output.push_str(", savedNewline = ")
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printNewline"))
+    e.output.push_str(";\n")
+    e.indent += 1
+    e.indentation()
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printFn"))
+    e.output.push_str(" = value => { text += value == null ? \"\" : value; }; ")
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printNewline"))
+    e.output.push_str(" = true;\n")
+    e.indentation()
+    e.output.push_str("try {\n")
+    e.indent += 1
+    e.emit(prog, manifest, app, shared, fns, body, .Discard)
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("} finally { ")
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printFn"))
+    e.output.push_str(" = savedPrint; ")
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("printNewline"))
+    e.output.push_str(" = savedNewline; }\n")
+    if context == .Return {
+        e.indentation()
+        e.return_open()
+        e.output.push_str("text")
+        e.return_close()
+        e.output.push_str(";\n")
+    }
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+}
+
+@cold
+priv fn Emitter.emit_binding(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    bindings: [light_cljs.ir.ExprPair]
+    body: light_cljs.ir.ExprId
+    context: light_cljs.ir.ExprContext
+) {
+    e.indentation()
+    e.output.push_str("{\n")
+    e.indent += 1
+    for i in 0..bindings.len() {
+        let target = bindings[i].first
+        e.note_core_method_write(prog, target)
+        e.indentation()
+        e.output.push_str("const saved")
+        e.output.push_u64(i)
+        e.output.push_str(" = ")
+        if e.compiler_binding(prog, target) {
+            e.output.push_str("globalThis.__lightSaveCompilerBinding(")
+            e.binding_name(prog, target)
+            e.output.push_byte(')')
+        } else {
+            e.value(prog, manifest, app, shared, fns, target)
+        }
+        e.output.push_str("; let installed")
+        e.output.push_u64(i)
+        e.output.push_str(" = false;\n")
+    }
+    for i in 0..bindings.len() {
+        e.indentation()
+        e.output.push_str("const temporary")
+        e.output.push_u64(i)
+        e.output.push_str(" = ")
+        e.value(prog, manifest, app, shared, fns, bindings[i].second)
+        e.output.push_str(";\n")
+    }
+    e.indentation()
+    e.output.push_str("try {\n")
+    e.indent += 1
+    for i in 0..bindings.len() {
+        let target = bindings[i].first
+        e.indentation()
+        if e.compiler_binding(prog, target) {
+            e.output.push_str("globalThis.__lightBindCompilerRoot(")
+            e.binding_name(prog, target)
+            e.output.push_str(", temporary")
+            e.output.push_u64(i)
+            e.output.push_str(");\n")
+        } else {
+            let asg_start = e.output.len()
+            e.assignable(prog, manifest, app, shared, fns, target)
+            if e.assigns_through_setter_at(asg_start) {
+                e.output.push_str("$$(temporary")
+                e.output.push_u64(i)
+                e.output.push_str(");\n")
+            } else {
+                e.output.push_str(" = temporary")
+                e.output.push_u64(i)
+                e.output.push_str(";\n")
+            }
+        }
+        e.indentation()
+        e.output.push_str("installed")
+        e.output.push_u64(i)
+        e.output.push_str(" = true;\n")
+    }
+    e.emit(prog, manifest, app, shared, fns, body, context)
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("} finally {\n")
+    e.indent += 1
+    let ri = bindings.len()
+    while ri > 0 {
+        ri -= 1
+        let target = bindings[ri].first
+        e.indentation()
+        e.output.push_str("if (installed")
+        e.output.push_u64(ri)
+        e.output.push_str(") ")
+        if e.compiler_binding(prog, target) {
+            e.output.push_str("globalThis.__lightRestoreCompilerBinding(")
+            e.binding_name(prog, target)
+            e.output.push_str(", saved")
+            e.output.push_u64(ri)
+            e.output.push_str(");\n")
+        } else {
+            let asg_start = e.output.len()
+            e.assignable(prog, manifest, app, shared, fns, target)
+            if e.assigns_through_setter_at(asg_start) {
+                e.output.push_str("$$(saved")
+                e.output.push_u64(ri)
+                e.output.push_str(");\n")
+            } else {
+                e.output.push_str(" = saved")
+                e.output.push_u64(ri)
+                e.output.push_str(";\n")
+            }
+        }
+    }
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+}
+
+@inline(never)
+priv fn Emitter.emit_loop(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    target: light_cljs.ir.RecurTargetId
+    bindings: [light_cljs.ir.LocalInit]
+    body: light_cljs.ir.ExprId
+    context: light_cljs.ir.ExprContext
+) {
+    e.indentation()
+    e.output.push_str("{\n")
+    e.indent += 1
+    for bi in 0..bindings.len() {
+        let loc = bindings[bi].local
+        let init = bindings[bi].init
+        if e.lifts(prog, app, shared, init) {
+            e.indentation()
+            e.output.push_str("let ")
+            e.local(loc)
+            e.output.push_str(";\n")
+            e.lifted(prog, manifest, app, shared, fns, init, true, loc.index)
+            continue
+        }
+        let head = e.lift_head(prog, manifest, app, shared, fns, init)
+        let kw = e.local_declaration_keyword(prog, shared, loc)
+        e.indentation()
+        e.output.push_str(kw)
+        e.local(loc)
+        e.output.push_str(" = ")
+        e.value(prog, manifest, app, shared, fns, init)
+        e.output.push_str(";\n")
+        e.head_written(head)
+        e.local_callback(prog, manifest, app, loc, init)
+    }
+    let outer_active = e.compiler_edit_active
+    let outer_site = e.compiler_edit_site
+    let outer_target = e.compiler_edit_target
+    if e.compiler_collections {
+        match e.map_edit(prog, manifest, app, target, bindings, body) {
+            .Some((es, et)) => {
+                e.compiler_edit_active = true
+                e.compiler_edit_site = es
+                e.compiler_edit_target = et
+            }
+            .None => e.compiler_edit_active = false
+        }
+    }
+    e.iteration(prog, manifest, app, shared, fns, target, body, context)
+    e.compiler_edit_active = outer_active
+    e.compiler_edit_site = outer_site
+    e.compiler_edit_target = outer_target
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+}
+
+@inline(never)
+priv fn Emitter.emit_recur(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    target: light_cljs.ir.RecurTargetId
+    args: [light_cljs.ir.ExprId]
+) {
+    e.indentation()
+    e.output.push_str("{\n")
+    e.indent += 1
+    for i in 0..args.len() {
+        e.indentation()
+        e.output.push_str("const next")
+        e.output.push_u64(i)
+        e.output.push_str(" = ")
+        e.value(prog, manifest, app, shared, fns, args[i])
+        e.output.push_str(";\n")
+    }
+    for i in 0..args.len() {
+        e.indentation()
+        e.output.push_byte('r')
+        e.output.push_u64(target.index)
+        e.output.push_byte('_')
+        e.output.push_u64(i)
+        e.output.push_str(" = next")
+        e.output.push_u64(i)
+        e.output.push_str(";\n")
+    }
+    let slots = prog.recur_targets[target.index].argument_slots
+    for i in 0..slots.len() {
+        if slots[i] is .Some(slot) {
+            e.indentation()
+            e.output.push_str("if (arguments.length > ")
+            e.output.push_u64(slot)
+            e.output.push_str(") arguments[")
+            e.output.push_u64(slot)
+            e.output.push_str("] = next")
+            e.output.push_u64(i)
+            e.output.push_str(";\n")
+        }
+    }
+    if e.field_resets.contains(target) {
+        e.indentation()
+        e.output.push_str("self")
+        e.output.push_u64(target.index)
+        e.output.push_str(" = null;\n")
+    }
+    if e.capture_resets.contains(target) {
+        e.indentation()
+        e.output.push_str("captures")
+        e.output.push_u64(target.index)
+        e.output.push_str(" = null;\n")
+    }
+    e.indentation()
+    let found_label: Option<u32> = if app.has_shapes && e.has_direct {
+        let li = e.loop_labels.len()
+        let res: Option<u32> = .None
+        while li > 0 {
+            li -= 1
+            if e.loop_labels[li].0 == target {
+                res = .Some(e.loop_labels[li].1)
+                break
+            }
+        }
+        res
+    } else { .None }
+    match found_label {
+        .Some(lbl) => {
+            e.output.push_str("continue recur_")
+            e.output.push_u64(lbl.to_u64())
+            e.output.push_str(";\n")
+        }
+        .None => {
+            e.output.push_str("continue recur")
+            e.output.push_u64(target.index)
+            e.output.push_str(";\n")
+        }
+    }
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+}
+
+@cold
+priv fn Emitter.emit_try(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    body: light_cljs.ir.ExprId
+    catches: [light_cljs.ir.CatchClause]
+    finally_expr: Option<light_cljs.ir.ExprId>
+    context: light_cljs.ir.ExprContext
+) {
+    if catches.is_empty() && finally_expr.is_none() {
+        e.emit(prog, manifest, app, shared, fns, body, context)
+        return
+    }
+    e.indentation()
+    e.output.push_str("try {\n")
+    e.indent += 1
+    e.emit(prog, manifest, app, shared, fns, body, context)
+    e.indent -= 1
+    e.indentation()
+    e.output.push_byte('}')
+    if !catches.is_empty() {
+        e.output.push_str(" catch (caught) {\n")
+        e.indent += 1
+        for i in 0..catches.len() {
+            let c = catches[i]
+            e.indentation()
+            e.output.push_str(if i == 0 { "if (" } else { "else if (" })
+            match c.class {
+                .Some(cls) => {
+                    e.output.push_str("caught instanceof ")
+                    e.value(prog, manifest, app, shared, fns, cls)
+                }
+                .None => e.output.push_str("true")
+            }
+            e.output.push_str(") {\n")
+            e.indent += 1
+            let kw = e.local_declaration_keyword(prog, shared, c.binding)
+            e.indentation()
+            e.output.push_str(kw)
+            e.local(c.binding)
+            e.output.push_str(" = caught;\n")
+            e.emit(prog, manifest, app, shared, fns, c.body, context)
+            e.indent -= 1
+            e.indentation()
+            e.output.push_str("}\n")
+        }
+        e.indentation()
+        e.output.push_str("else { throw caught; }\n")
+        e.indent -= 1
+        e.indentation()
+        e.output.push_byte('}')
+    }
+    if finally_expr is .Some(fin) {
+        e.output.push_str(" finally {\n")
+        e.indent += 1
+        e.emit(prog, manifest, app, shared, fns, fin, .Discard)
+        e.indent -= 1
+        e.indentation()
+        e.output.push_byte('}')
+    }
+    e.output.push_byte('\n')
+}
+
+@cold
+priv fn Emitter.emit_case(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    strict: bool
+    keyword_tests: bool
+    test_expr: light_cljs.ir.ExprId
+    branches: [light_cljs.ir.ExprPair]
+    default_branch: Option<light_cljs.ir.ExprId>
+    context: light_cljs.ir.ExprContext
+) {
+    e.indentation()
+    e.output.push_str("{ const caseValue = ")
+    e.value(prog, manifest, app, shared, fns, test_expr)
+    e.output.push_str(";\n")
+    e.indent += 1
+    let is_sw = strict || keyword_tests
+    if is_sw {
+        e.indentation()
+        if keyword_tests {
+            e.output.push_str("switch (")
+            e.keyword_case_name(manifest, app, "null")
+            e.output.push_str(") {\n")
+        } else {
+            e.output.push_str("switch (caseValue) {\n")
+        }
+        e.indent += 1
+    }
+    for i in 0..branches.len() {
+        let c_id = branches[i].first
+        let b_id = branches[i].second
+        e.indentation()
+        if is_sw {
+            e.output.push_str("case ")
+            if keyword_tests {
+                let .Keyword(lit) = prog.exprs[c_id.index].kind else { assert false; return }
+                let sp = light_cljs.folding_eval.spelling(prog, lit)
+                e.string_units(sp.view_of())
+            } else {
+                e.value(prog, manifest, app, shared, fns, c_id)
+            }
+            e.output.push_str(": {\n")
+        } else {
+            e.output.push_str(if i == 0 { "if (" } else { "else if (" })
+            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("equal"))
+            e.output.push_str("(caseValue, ")
+            e.value(prog, manifest, app, shared, fns, c_id)
+            e.output.push_str(")) {\n")
+        }
+        e.indent += 1
+        e.emit(prog, manifest, app, shared, fns, b_id, context)
+        if is_sw {
+            e.indentation()
+            e.output.push_str("break;\n")
+        }
+        e.indent -= 1
+        e.indentation()
+        e.output.push_str("}\n")
+    }
+    e.indentation()
+    e.output.push_str(if is_sw { "default: {\n" } else if branches.is_empty() { "{\n" } else { "else {\n" })
+    e.indent += 1
+    match default_branch {
+        .Some(def_id) => e.emit(prog, manifest, app, shared, fns, def_id, context)
+        .None => {
+            e.indentation()
+            e.output.push_str("throw new Error(\"No matching clause: \" + ")
+            if keyword_tests {
+                e.output.push_byte('(')
+                e.keyword_case_name(manifest, app, "\"\"")
+                e.output.push_str("));\n")
+            } else {
+                e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("displayStr"))
+                e.output.push_str("(caseValue));\n")
+            }
+        }
+    }
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+    if is_sw {
+        e.indent -= 1
+        e.indentation()
+        e.output.push_str("}\n")
+    }
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+}
+
+@inline(never)
+priv fn Emitter.emit_if(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    test_expr: light_cljs.ir.ExprId
+    yes: light_cljs.ir.ExprId
+    no: light_cljs.ir.ExprId
+    context: light_cljs.ir.ExprContext
+) {
+    if e.membership(prog, app, test_expr) is .Some(mem) {
+        e.membership_switch(prog, manifest, app, shared, fns, mem, yes, no, context)
+        return
+    }
+    let guard = e.implements_with_meta_local_em(prog, app, test_expr)
+    if e.lifts(prog, app, shared, test_expr) {
+        let op = e.lifted_operand(prog, manifest, app, shared, fns, test_expr)
+        e.indentation()
+        e.output.push_str("if (")
+        let js_t = app.has_inference && e.has_direct && app.inference.value(test_expr).truth_is_js()
+        if js_t {
+            e.output.push_str("operand")
+            e.output.push_u64(op)
+        } else {
+            e.truth_open()
+            e.output.push_str("operand")
+            e.output.push_u64(op)
+            e.output.push_byte(')')
+        }
+        e.output.push_str(") {\n")
+        e.indent += 1
+        if guard is .Some((loc, false)) { e.non_fn_locals.push(loc) }
+        e.emit(prog, manifest, app, shared, fns, yes, context)
+        if guard is .Some((_, false)) { let _ = e.non_fn_locals.pop() catch { std.NotFound { .. } => light_cljs.ir.LocalId { index: 0 } } }
+        e.indent -= 1
+        e.indentation()
+        e.output.push_str("} else {\n")
+        e.indent += 1
+        if guard is .Some((loc, true)) { e.non_fn_locals.push(loc) }
+        e.emit(prog, manifest, app, shared, fns, no, context)
+        if guard is .Some((_, true)) { let _ = e.non_fn_locals.pop() catch { std.NotFound { .. } => light_cljs.ir.LocalId { index: 0 } } }
+        e.indent -= 1
+        e.indentation()
+        e.output.push_str("}\n")
+    } else {
+        let head = e.lift_head(prog, manifest, app, shared, fns, test_expr)
+        e.indentation()
+        e.output.push_str("if (")
+        e.condition(prog, manifest, app, shared, fns, test_expr)
+        e.output.push_str(") {\n")
+        e.head_written(head)
+        e.indent += 1
+        if guard is .Some((loc, false)) { e.non_fn_locals.push(loc) }
+        e.emit(prog, manifest, app, shared, fns, yes, context)
+        if guard is .Some((_, false)) { let _ = e.non_fn_locals.pop() catch { std.NotFound { .. } => light_cljs.ir.LocalId { index: 0 } } }
+        e.indent -= 1
+        e.indentation()
+        e.output.push_str("} else {\n")
+        e.indent += 1
+        if guard is .Some((loc, true)) { e.non_fn_locals.push(loc) }
+        e.emit(prog, manifest, app, shared, fns, no, context)
+        if guard is .Some((_, true)) { let _ = e.non_fn_locals.pop() catch { std.NotFound { .. } => light_cljs.ir.LocalId { index: 0 } } }
+        e.indent -= 1
+        e.indentation()
+        e.output.push_str("}\n")
+    }
+}
+
+@inline(never)
+priv fn Emitter.emit_let(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    bindings: [light_cljs.ir.LocalInit]
+    body: light_cljs.ir.ExprId
+    context: light_cljs.ir.ExprContext
+    top: bool
+) {
+    e.indentation()
+    e.output.push_str("{\n")
+    e.indent += 1
+    let nf_base = e.non_fn_locals.len()
+    for bi in 0..bindings.len() {
+        let loc = bindings[bi].local
+        let init = bindings[bi].init
+        let non_fn = e.is_non_fn_binding(prog, app, loc, init)
+        if e.has_local_function(app, loc) {
+            e.local_entries(prog, manifest, app, shared, fns, loc, false)
+        } else if e.lifts(prog, app, shared, init) {
+            e.indentation()
+            e.output.push_str("let ")
+            e.local(loc)
+            e.output.push_str(";\n")
+            e.lifted(prog, manifest, app, shared, fns, init, true, loc.index)
+        } else {
+            let head = e.lift_head(prog, manifest, app, shared, fns, init)
+            let kw = e.local_declaration_keyword(prog, shared, loc)
+            e.indentation()
+            e.output.push_str(kw)
+            e.local(loc)
+            e.output.push_str(" = ")
+            e.value(prog, manifest, app, shared, fns, init)
+            e.output.push_str(";\n")
+            e.head_written(head)
+            e.local_callback(prog, manifest, app, loc, init)
+        }
+        if non_fn { e.non_fn_locals.push(loc) }
+    }
+    e.top_statement = top
+    e.emit(prog, manifest, app, shared, fns, body, context)
+    while e.non_fn_locals.len() > nf_base { let _ = e.non_fn_locals.pop() catch { std.NotFound { .. } => break } }
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+}
+
+@cold
+priv fn Emitter.emit_let_fn(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    bindings: [light_cljs.ir.LocalInit]
+    body: light_cljs.ir.ExprId
+    context: light_cljs.ir.ExprContext
+    top: bool
+) {
+    e.indentation()
+    e.output.push_str("{\n")
+    e.indent += 1
+    for bi in 0..bindings.len() {
+        let loc = bindings[bi].local
+        if e.has_local_function(app, loc) { continue }
+        e.indentation()
+        e.output.push_str("let ")
+        e.local(loc)
+        e.output.push_str(";\n")
+    }
+    for bi in 0..bindings.len() {
+        let loc = bindings[bi].local
+        let init = bindings[bi].init
+        if e.has_local_function(app, loc) {
+            e.local_entries(prog, manifest, app, shared, fns, loc, false)
+            continue
+        }
+        e.indentation()
+        e.local(loc)
+        e.output.push_str(" = ")
+        e.value(prog, manifest, app, shared, fns, init)
+        e.output.push_str(";\n")
+        e.local_callback(prog, manifest, app, loc, init)
+    }
+    e.top_statement = top
+    e.emit(prog, manifest, app, shared, fns, body, context)
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+}
+
 priv fn Emitter.emit_value_stmt(
     mut e: Emitter
     prog: light_cljs.ir.Program
@@ -773,7 +948,11 @@ pub fn Emitter.iteration(
     let frame = prog.recur_targets[target.index]
     for i in 0..frame.params.len() {
         e.indentation()
-        e.output.push_str("let r${target.index}_$i = ")
+        e.output.push_str("let r")
+        e.output.push_u64(target.index)
+        e.output.push_byte('_')
+        e.output.push_u64(i)
+        e.output.push_str(" = ")
         e.local(frame.params[i])
         e.output.push_str(";\n")
     }
@@ -783,9 +962,13 @@ pub fn Emitter.iteration(
         let lbl = e.lifts
         e.lifts += 1
         e.loop_labels.push((target, lbl.to_u32()))
-        e.output.push_str("recur_$lbl: while (true) {\n")
+        e.output.push_str("recur_")
+        e.output.push_u64(lbl)
+        e.output.push_str(": while (true) {\n")
     } else {
-        e.output.push_str("recur${target.index}: while (true) {\n")
+        e.output.push_str("recur")
+        e.output.push_u64(target.index)
+        e.output.push_str(": while (true) {\n")
     }
     e.indent += 1
     for i in 0..frame.params.len() {
@@ -795,12 +978,18 @@ pub fn Emitter.iteration(
         e.local(frame.params[i])
         if frame.receiver_from_this && i == 0 {
             if e.native_protocol_target == .Some(target) {
-                e.output.push_str(" = receiver${target.index};\n")
+                e.output.push_str(" = receiver")
+                e.output.push_u64(target.index)
+                e.output.push_str(";\n")
             } else {
                 e.output.push_str(" = this;\n")
             }
         } else {
-            e.output.push_str(" = r${target.index}_$i;\n")
+            e.output.push_str(" = r")
+            e.output.push_u64(target.index)
+            e.output.push_byte('_')
+            e.output.push_u64(i)
+            e.output.push_str(";\n")
         }
     }
     e.emit(prog, manifest, app, shared, fns, body, context)

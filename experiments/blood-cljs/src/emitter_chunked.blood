@@ -650,6 +650,7 @@ priv fn run_chunk_tasks(
             shared_exposed: []
             unit_root: .None
             constant_slice: if slice { .Some(tid) } else { .None }
+            track_runtime: true
         }
         let e = Emitter.new(prog, app, shared, setup, register_namespaces)
         e.has_chunks = true
@@ -1263,6 +1264,7 @@ pub fn emit_chunked_with_slots(
                 shared_exposed: []
                 unit_root: .None
                 constant_slice: .None
+                track_runtime: true
             }
             let re = Emitter.new(prog, app, shared, reg_setup, true)
             re.runtime = move merged_rt
