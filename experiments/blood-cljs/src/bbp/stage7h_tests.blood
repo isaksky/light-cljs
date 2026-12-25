@@ -1,0 +1,69 @@
+namespace bbp.stage7h_tests
+
+priv fn compile_js(src: str, strict: bool) -> Vec<u8> {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = strict
+    let out: Vec<u8> = []
+    let bytes: [u8] = src
+    let ok = bbp.vm.js_lower.compile(mut p, bytes, mut out)
+    assert ok
+    move out
+}
+
+test "vm_code load_bytes basic, fusion, and invalid rejection" {
+    let gsp = compile_js("function f(a, b, o) { 'use strict'; let g = arguments; if (a === b) return o.x; return g.length; }", false)
+    let code = bbp.vm.code.Code.default()
+    assert bbp.vm.code.load_bytes(mut code, gsp)
+    assert code.valid && code.error == .None && code.decoded == code.functions.len().to_i64()
+    assert code.functions.len() >= 2 && code.ins.len() > 0 && code.heights.len() == code.functions.len()
+
+    let has_args_store = for ins in code.ins {
+        if ins is .ArgumentsStore { .. } { break true }
+    } else { false }
+    let has_seq = for ins in code.ins {
+        if ins is .StrictEqJumpUnless { .. } || ins is .StrictEqNotBranch { .. } || ins is .StrictEqNot { .. } { break true }
+    } else { false }
+    assert has_args_store && has_seq
+
+    let bad = bbp.vm.code.Code.default()
+    assert !bbp.vm.code.load_bytes(mut bad, "BAD!")
+    assert !bad.valid && bad.error == .Empty && bad.error_pc == -1
+}
+
+test "vm_code span writer run-length encoding and SpanReader/Limits defaults" {
+    let out: Vec<u8> = []
+    let w = bbp.vm.code.SpanWriter {
+        meta: bbp.vm.code.SpanMeta { offset: 0, base: 0 }
+        previous: 0
+        start: 0
+        end: 0
+        count: 0
+    }
+    bbp.vm.code.add_span(mut out, mut w, 10, 15)
+    bbp.vm.code.add_span(mut out, mut w, 10, 15)
+    bbp.vm.code.add_span(mut out, mut w, 20, 26)
+    bbp.vm.code.flush_span(mut out, mut w)
+    assert w.meta.base == 10 && out.len() >= 4
+    let r = bbp.vm.code.SpanReader { at: 0, start: 0, end: 0, until: out.len().to_i64() }
+    let lim = bbp.vm.code.Limits.default()
+    assert r.until == out.len().to_i64() && lim.stack == 1048576
+}
+
+test "vm_code load rejects invalid image and sorts deep_depths" {
+    let img = bbp.vm.program.Image.new()
+    let c = bbp.vm.code.Code.default()
+    assert !bbp.vm.code.load(mut c, img) && c.error == .Empty
+    c.deep_depths.push(bbp.vm.code.DeepDepth { pc: 50, depth: 300 })
+    c.deep_depths.push(bbp.vm.code.DeepDepth { pc: 10, depth: 260 })
+    c.deep_depths.push(bbp.vm.code.DeepDepth { pc: 30, depth: 280 })
+    bbp.vm.code.sort_deep_depths(mut c)
+    assert c.deep_depths[0].pc == 10 && c.deep_depths[1].pc == 30 && c.deep_depths[2].pc == 50
+    let _hk = bbp.vm.code.HandlerKind.Catch
+    let _ht = bbp.vm.code.Hint.Default
+    let _ft = bbp.vm.code.Fault.None
+    let _ce = bbp.vm.code.CoreError.None
+    let _cx = bbp.vm.code.ColdExit.Continue
+    let _sr = bbp.vm.code.SourceRange { start: 0, count: 0, identity: -1 }
+    let _loc = bbp.vm.code.Location { source: 4294967295, start: 0, end: 0 }
+}
