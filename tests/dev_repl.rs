@@ -1780,7 +1780,9 @@ fn repl_in_ns_require_reload_stacks_and_errors_for_two_file_namespaces() {
     fs::write(&late_cljc, "(ns app.late)\n(defn broken [\n").unwrap();
     let bad_cljc = repl.eval("(require '[app.late :as late] :reload)");
     assert!(
-        bad_cljc.iter().any(|l| l.contains("app/late.cljc")),
+        bad_cljc
+            .iter()
+            .any(|l| l.replace('\\', "/").contains("app/late.cljc")),
         "expected error naming app/late.cljc, got {bad_cljc:#?}"
     );
     fs::write(
@@ -1791,7 +1793,9 @@ fn repl_in_ns_require_reload_stacks_and_errors_for_two_file_namespaces() {
     fs::write(&late_lcljs, "(ns app.late)\n(defn show [\n").unwrap();
     let bad_lcljs = repl.eval("(require '[app.late :as late] :reload)");
     assert!(
-        bad_lcljs.iter().any(|l| l.contains("app/late.lcljs")),
+        bad_lcljs
+            .iter()
+            .any(|l| l.replace('\\', "/").contains("app/late.lcljs")),
         "expected error naming app/late.lcljs, got {bad_lcljs:#?}"
     );
 }
