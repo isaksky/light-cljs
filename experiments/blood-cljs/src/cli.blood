@@ -1003,8 +1003,19 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             light_cljs.stage6m_cli.run_stage6m_cmd(args)
         }
     }
+    if args.len() == 1 && (cmd == "--help" || cmd == "-h") {
+        return light_cljs.cli_help.print_full_help()
+    }
     if cmd == "repl" {
         return light_cljs.eval_cli.run_eval_cli(true, args)
+    }
+    if cmd == "watch" {
+        return light_cljs.dev_watch_cli.run_watch_cli(args)
+    }
+    if cmd.starts_with("stage6n-") {
+        return provide { std.sys.Clock.Live } {
+            light_cljs.stage6n_cli.run_stage6n_cmd(args)
+        }
     }
     if cmd.starts_with("stage6i-") {
         return provide { std.sys.Clock.Live } {

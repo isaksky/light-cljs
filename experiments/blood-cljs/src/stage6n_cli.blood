@@ -1,0 +1,91 @@
+namespace light_cljs.stage6n_cli
+
+@overflow(wrap)
+priv fn add_wrap(a: u64, b: u64) -> u64 { a + b }
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn cmd_smoke() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let ml = light_cljs.cli_help.MacroLimitFlags.empty()
+    let idx: u64 = 0
+    let ml_ok = ml.accept("--macro-memory-limit", ["16384"], mut idx) == .Ok(true) && ml.memory_limit == .Some(16384)
+    idx = 0
+    let c1 = light_cljs.cli_help.count_flag("--jobs", ["8"], mut idx) == .Ok(8)
+    idx = 0
+    let c2 = light_cljs.cli_help.count_flag("--jobs", ["0"], mut idx).is_err()
+    idx = 0
+    let c3 = light_cljs.cli_help.cache_retention(["3"], mut idx) == .Ok(3)
+    let cf_ok = c1 && c2 && c3
+    let args: Vec<str> = [
+        "--entry", "app.core", "--source-paths", "src", "--out-dir", "out",
+        "--poll-ms", "150", "--serve", "9630", "--no-nrepl", "--no-cache"
+    ]
+    let parse_ok = match light_cljs.dev_watch_cli.parse_watch_args(args) {
+        .Ok(o) => o.entry == "app.core" && o.poll_ms == 150 && o.serve == .Some(9630) && o.no_nrepl && o.cache_dir.is_none()
+        .Err(_) => false
+    }
+    let errs_ok = light_cljs.dev_watch_cli.parse_watch_args(["--entry", "app.core", "--out-dir", "out"]).is_err()
+        && light_cljs.dev_watch_cli.parse_watch_args(["--entry", "app.core", "--source-paths", "src", "--out-dir", "out", "--bundler", "nope"]).is_err()
+        && light_cljs.dev_watch_cli.parse_watch_args(["--entry", "app.core", "--source-paths", "src", "--out-dir", "out", "--watch"]).is_err()
+        && light_cljs.dev_watch_cli.parse_watch_args(["--entry", "app.core", "--source-paths", "src", "--out-dir", "out", "--config-merge", "{}"]).is_err()
+    let syn_len = light_cljs.dev_watch_cli.watch_help().len()
+    out.push_str("cli_help ml=$ml_ok cf=$cf_ok\n")
+    out.push_str("dev_watch parse=$parse_ok errs=$errs_ok help_len=$syn_len\n")
+    write_stdout(out)
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let args: Vec<str> = [
+        "--entry", "app.core", "--source-paths", "src", "--source-paths", "test",
+        "--out-dir", "out", "--poll-ms", "200", "--elide-asserts", "--no-load-tests",
+        "--serve", "9630", "--serve-host", "127.0.0.1", "--reload-dependents",
+        "--nrepl", "7888", "--stats", "--cache-retention", "4",
+        "--macro-memory-limit", "67108864", "--config", "app/env=:dev"
+    ]
+    let best: u64 = std.u64.MAX
+    let chk: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0
+        for _ in 0..1000u64 {
+            if light_cljs.dev_watch_cli.parse_watch_args(args) is .Ok(o) {
+                acc = add_wrap(acc, o.poll_ms + o.roots.len() + o.cache_retention.unwrap_or(0))
+            }
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk = acc
+        if dt < best { best = dt }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("bench watch-parse-args ms=")
+    push_ms(mut out, best)
+    out.push_str(" checksum=$chk\n")
+    write_stdout(out)
+}
+
+pub fn run_stage6n_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let cmd = args[0].clone()
+    if cmd == "stage6n-smoke" { return cmd_smoke() }
+    if cmd == "stage6n-bench" { return cmd_bench() }
+    std.sys.Stdio.eprintln("unknown stage6n command: $cmd")
+    2
+}
