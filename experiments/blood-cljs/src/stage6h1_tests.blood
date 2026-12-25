@@ -1,0 +1,102 @@
+namespace light_cljs.stage6h1_tests
+
+test "generated_names validation, reservation, taken, and scope" {
+    let ok = light_cljs.generated_names.GeneratedNames {
+        from: light_cljs.generated_names.Counters { syntax_quote: 1, anonymous: 2, binding: 3, destructure: 4 }
+        to: light_cljs.generated_names.Counters { syntax_quote: 5, anonymous: 6, binding: 7, destructure: 8 }
+        gensym_to: 9
+        gensyms: [[71, 95, 95, 49]]
+    }
+    assert (try ok.validate()).is_ok()
+
+    let bad_win = light_cljs.generated_names.GeneratedNames {
+        from: light_cljs.generated_names.Counters { syntax_quote: 10, anonymous: 1, binding: 0, destructure: 0 }
+        to: light_cljs.generated_names.Counters { syntax_quote: 5, anonymous: 2, binding: 0, destructure: 0 }
+        gensym_to: 0
+        gensyms: []
+    }
+    assert (try bad_win.validate()).is_err()
+
+    let bad_lim = light_cljs.generated_names.GeneratedNames {
+        from: light_cljs.generated_names.Counters.zero()
+        to: light_cljs.generated_names.Counters { syntax_quote: light_cljs.generated_names.GENERATED_NAME_LIMIT + 1, anonymous: 0, binding: 0, destructure: 0 }
+        gensym_to: 0
+        gensyms: []
+    }
+    assert (try bad_lim.validate()).is_err()
+
+    let bad_g = light_cljs.generated_names.GeneratedNames {
+        from: light_cljs.generated_names.Counters.zero()
+        to: light_cljs.generated_names.Counters.zero()
+        gensym_to: light_cljs.generated_names.GENERATED_NAME_LIMIT + 1
+        gensyms: []
+    }
+    assert (try bad_g.validate()).is_err()
+
+    let res = light_cljs.generated_names.Reservation.of([ok.clone_names(), bad_win])
+    assert res.to.syntax_quote == 5 && res.gensym_to == 9 && res.gensyms.len() == 1
+
+    let taken = light_cljs.generated_names.Taken.new()
+    taken.take(ok.from, ok.to)
+    assert taken.overlap(light_cljs.generated_names.Counters { syntax_quote: 4, anonymous: 0, binding: 0, destructure: 0 }, light_cljs.generated_names.Counters { syntax_quote: 6, anonymous: 0, binding: 0, destructure: 0 }) is .Some(s) && s == "syntax-quote"
+    assert taken.overlap(light_cljs.generated_names.Counters { syntax_quote: 5, anonymous: 6, binding: 7, destructure: 8 }, light_cljs.generated_names.Counters { syntax_quote: 9, anonymous: 9, binding: 9, destructure: 9 }).is_none()
+
+    let d1 = light_cljs.generated_names.namespace_discriminator("a", "x")
+    let d2 = light_cljs.generated_names.namespace_discriminator("b", "x")
+    assert d1 != light_cljs.generated_names.BOOTSTRAP_SCOPE && d1 != d2
+    assert light_cljs.generated_names.reader_definition_discriminator("#t", "u") != light_cljs.generated_names.namespace_metadata_discriminator("#t", "u")
+
+    let sc = light_cljs.generated_names.NameScope.new_namespace(5)
+    assert sc.next_syntax_quote().format() == "5_1"
+    assert sc.next_binding().format() == "5_0_1"
+    let ch = sc.child()
+    assert ch.prefix == "5_2"
+    assert sc.next_anonymous().format() == "5_2"
+    assert sc.next_destructure().format() == "5_0_3"
+    assert sc.gensym("g") == "g5_1"
+    assert sc.reader_gensym_prefix() == "5_0_"
+}
+
+test "artifact_store index/output codecs and parse_hex" {
+    let d = light_cljs.sha256.digest_str("x")
+    assert light_cljs.artifact_store.parse_hex(light_cljs.sha256.hex(d)) is .Some(pd) && pd == d
+    assert light_cljs.artifact_store.parse_hex(light_cljs.sha256.hex(d).upper()).is_none()
+    assert light_cljs.artifact_store.parse_hex(".tmp-1-2-3").is_none()
+
+    let idx = light_cljs.artifact_store.Index {
+        ns_name: "app.ünï"
+        entries: [
+            light_cljs.artifact_store.Entry {
+                key: light_cljs.sha256.digest_str("k1")
+                artifact: light_cljs.sha256.digest_str("a1")
+                bytes: 3000
+                published: 3u64 << 40
+                names: light_cljs.generated_names.GeneratedNames {
+                    from: light_cljs.generated_names.Counters { syntax_quote: 1, anonymous: 2, binding: 3, destructure: 4 }
+                    to: light_cljs.generated_names.Counters { syntax_quote: 10, anonymous: 20, binding: 30, destructure: 40 }
+                    gensym_to: 7
+                    gensyms: [[71, 95, 95, 49]]
+                }
+            }
+        ]
+    }
+    let raw = light_cljs.artifact_store.encode_index(idx)
+    let .Some(dec) = light_cljs.artifact_store.decode_index(raw.view_of()) else { assert false; return }
+    assert dec == idx
+    let empty_raw = light_cljs.artifact_store.encode_index(light_cljs.artifact_store.Index.empty())
+    assert light_cljs.artifact_store.decode_index(empty_raw.view_of()) is .Some(e) && e == light_cljs.artifact_store.Index.empty()
+
+    let bad = raw.clone()
+    bad[12] ^= 0x40
+    assert light_cljs.artifact_store.decode_index(bad.view_of()).is_none()
+    assert light_cljs.artifact_store.decode_index(raw.view_of()[0..(raw.len() - 1)]).is_none()
+
+    let okey = light_cljs.sha256.digest_str("output")
+    let out_raw = light_cljs.artifact_store.encode_output(okey, [("app.main.js", "export default 1;\n"), ("chunks.json", "{}")])
+    let .Some(files) = light_cljs.artifact_store.decode_output(out_raw.view_of(), okey) else { assert false; return }
+    assert files.len() == 2 && files[0].0 == "app.main.js" && files[1].1 == "{}"
+    assert light_cljs.artifact_store.decode_output(out_raw.view_of(), light_cljs.sha256.digest_str("other")).is_none()
+    let obad = out_raw.clone()
+    obad[8] ^= 0x01
+    assert light_cljs.artifact_store.decode_output(obad.view_of(), okey).is_none()
+}

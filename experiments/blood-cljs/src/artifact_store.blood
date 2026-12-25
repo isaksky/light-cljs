@@ -1,0 +1,777 @@
+namespace light_cljs.artifact_store
+
+// Port of `src/artifact_store.rs`: content-addressed disk store, binary
+// `LCLJSIDX` / `LCLJSOUT` codecs, locking, and retention trimming.
+
+pub const STORE_VERSION: u32 = 1
+pub const MAX_OUTPUT_BYTES: u64 = 1u64 << 30
+priv const MAX_INDEX_BYTES: u64 = 64u64 << 20
+priv const INDEX_MAGIC: str = "LCLJSIDX"
+priv const OUTPUT_MAGIC: str = "LCLJSOUT"
+priv const TEMP_PREFIX: str = ".tmp-"
+priv const LEASE_PREFIX: str = ".lease-"
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: light_cljs.sha256.Digest
+    pub artifact: light_cljs.sha256.Digest
+    pub bytes: u64
+    pub published: u64
+    pub names: light_cljs.generated_names.GeneratedNames
+}
+
+pub fn Entry.clone_entry(e: Entry) -> Entry {
+    Entry {
+        key: e.key
+        artifact: e.artifact
+        bytes: e.bytes
+        published: e.published
+        names: e.names.clone_names()
+    }
+}
+
+@derive(Eq, Show)
+pub struct Index {
+    pub ns_name: str
+    pub entries: Vec<Entry>
+}
+
+pub fn Index.empty() -> Index {
+    Index { ns_name: "", entries: [] }
+}
+
+pub fn Index.clone_index(idx: Index) -> Index {
+    let es: Vec<Entry> = Vec.with_capacity(idx.entries.len())
+    for i in 0..idx.entries.len() {
+        es.push(idx.entries[i].clone_entry())
+    }
+    Index { ns_name: idx.ns_name.clone(), entries: move es }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Retention {
+    pub per_namespace: u64
+    pub max_bytes: u64
+    pub grace_ns: u64
+}
+
+pub fn Retention.default_retention() -> Retention {
+    Retention {
+        per_namespace: 3
+        max_bytes: 1u64 << 30
+        grace_ns: 600_000_000_000
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Trimmed {
+    pub evicted: u64
+    pub evicted_bytes: u64
+    pub retained: u64
+    pub retained_bytes: u64
+    pub temporaries: u64
+    pub orphans: u64
+}
+
+pub fn Trimmed.zero() -> Trimmed {
+    Trimmed { evicted: 0, evicted_bytes: 0, retained: 0, retained_bytes: 0, temporaries: 0, orphans: 0 }
+}
+
+@derive(Eq, Show)
+pub enum ReadError {
+    Missing
+    TooLarge(u64)
+    Size { expected: u64, found: u64 }
+    Integrity
+    Io(str)
+}
+
+pub fn ReadError.format(e: ReadError) -> str {
+    match e {
+        .Missing => "the artifact is missing"
+        .TooLarge(bytes) => "the artifact's $bytes bytes exceed the limit"
+        .Size { expected, found } => "the artifact is $found bytes, its index says $expected"
+        .Integrity => "the artifact fails its content hash"
+        .Io(msg) => "the artifact cannot be read: $msg"
+    }
+}
+
+@derive(Eq, Show)
+pub enum IndexError {
+    Missing
+    Damaged
+    Io(str)
+}
+
+pub fn IndexError.format(e: IndexError) -> str {
+    match e {
+        .Missing => "no artifact was published"
+        .Damaged => "its index is damaged"
+        .Io(msg) => "its index cannot be read: $msg"
+    }
+}
+
+pub fn parse_hex(name: str) -> Option<light_cljs.sha256.Digest> {
+    let .Some(d) = light_cljs.cache_key.parse_hex_digest(name) else {
+        return .None
+    }
+    if light_cljs.sha256.hex(d) == name { .Some(d) } else { .None }
+}
+
+// -- Binary reader ----------------------------------------------------------
+
+@derive(Copy)
+priv struct Reader {
+    data: [u8]
+    pos: u64
+}
+
+priv fn Reader.rem(r: Reader) -> u64 {
+    r.data.len() - r.pos
+}
+
+priv fn Reader.take_slice(mut r: Reader, n: u64) -> Option<[u8]> {
+    if n > r.rem() { return .None }
+    let start = r.pos
+    r.pos += n
+    .Some(r.data[start..(start + n)])
+}
+
+@overflow(wrap)
+priv fn Reader.read_u32(mut r: Reader) -> Option<u32> {
+    let .Some(b) = r.take_slice(4) else { return .None }
+    .Some(
+        b[0].to_u32()
+            | (b[1].to_u32() << 8)
+            | (b[2].to_u32() << 16)
+            | (b[3].to_u32() << 24)
+    )
+}
+
+@overflow(wrap)
+priv fn Reader.read_u64(mut r: Reader) -> Option<u64> {
+    let .Some(b) = r.take_slice(8) else { return .None }
+    .Some(
+        b[0].to_u64()
+            | (b[1].to_u64() << 8)
+            | (b[2].to_u64() << 16)
+            | (b[3].to_u64() << 24)
+            | (b[4].to_u64() << 32)
+            | (b[5].to_u64() << 40)
+            | (b[6].to_u64() << 48)
+            | (b[7].to_u64() << 56)
+    )
+}
+
+@overflow(wrap)
+priv fn read_be32_at(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+priv fn Reader.read_digest(mut r: Reader) -> Option<light_cljs.sha256.Digest> {
+    let .Some(b) = r.take_slice(32) else { return .None }
+    .Some(light_cljs.sha256.Digest {
+        d0: read_be32_at(b, 0), d1: read_be32_at(b, 4), d2: read_be32_at(b, 8), d3: read_be32_at(b, 12),
+        d4: read_be32_at(b, 16), d5: read_be32_at(b, 20), d6: read_be32_at(b, 24), d7: read_be32_at(b, 28)
+    })
+}
+
+priv fn push_digest(mut out: std.bytes.Bytes, d: light_cljs.sha256.Digest) {
+    for i in 0..8 {
+        out.push_u32_be(d.word(i))
+    }
+}
+
+priv fn matches_magic(bytes: [u8], magic: str) -> bool {
+    let mb: [u8] = magic
+    if bytes.len() != mb.len() { return false }
+    for i in 0..mb.len() {
+        if bytes[i] != mb[i] { return false }
+    }
+    true
+}
+
+// -- Index binary codec (`LCLJSIDX`) ----------------------------------------
+
+pub fn encode_index(index: Index) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(INDEX_MAGIC)
+    out.push_u32_le(STORE_VERSION)
+    let nb: [u8] = index.ns_name
+    out.push_u32_le(nb.len().to_u32())
+    out.push_bytes(nb)
+    out.push_u32_le(index.entries.len().to_u32())
+    for i in 0..index.entries.len() {
+        let e = index.entries[i]
+        push_digest(mut out, e.key)
+        push_digest(mut out, e.artifact)
+        out.push_u64_le(e.bytes)
+        out.push_u64_le(e.published)
+        let n = e.names
+        out.push_u64_le(n.from.syntax_quote)
+        out.push_u64_le(n.from.anonymous)
+        out.push_u64_le(n.from.binding)
+        out.push_u64_le(n.from.destructure)
+        out.push_u64_le(n.to.syntax_quote)
+        out.push_u64_le(n.to.anonymous)
+        out.push_u64_le(n.to.binding)
+        out.push_u64_le(n.to.destructure)
+        out.push_u64_le(n.gensym_to)
+        out.push_u32_le(n.gensyms.len().to_u32())
+        for gi in 0..n.gensyms.len() {
+            let g = n.gensyms[gi]
+            out.push_u32_le(g.len().to_u32())
+            for ui in 0..g.len() {
+                out.push_u16_le(g[ui])
+            }
+        }
+    }
+    let h = light_cljs.sha256.digest(out.view_of())
+    push_digest(mut out, h)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+pub fn decode_index(bytes: [u8]) -> Option<Index> {
+    if bytes.len() < 32 { return .None }
+    let body_len = bytes.len() - 32
+    let body = bytes[0..body_len]
+    let tail = bytes[body_len..bytes.len()]
+    let tr = Reader { data: tail, pos: 0 }
+    let .Some(expected_hash) = tr.read_digest() else { return .None }
+    if light_cljs.sha256.digest(body) != expected_hash { return .None }
+
+    let r = Reader { data: body, pos: 0 }
+    let .Some(magic) = r.take_slice(8) else { return .None }
+    if !matches_magic(magic, INDEX_MAGIC) { return .None }
+    let .Some(ver) = r.read_u32() else { return .None }
+    if ver != STORE_VERSION { return .None }
+    let .Some(ns_len_u32) = r.read_u32() else { return .None }
+    let .Some(ns_raw) = r.take_slice(ns_len_u32.to_u64()) else { return .None }
+    let ns_name = std.text.from_utf8_slice(ns_raw) catch { std.Malformed { .. } => return .None }
+    let .Some(count_u32) = r.read_u32() else { return .None }
+    let count = count_u32.to_u64()
+    if count > r.rem() / 156 { return .None }
+
+    let entries: Vec<Entry> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(key) = r.read_digest() else { return .None }
+        let .Some(artifact) = r.read_digest() else { return .None }
+        let .Some(size) = r.read_u64() else { return .None }
+        let .Some(published) = r.read_u64() else { return .None }
+        let .Some(fsq) = r.read_u64() else { return .None }
+        let .Some(fan) = r.read_u64() else { return .None }
+        let .Some(fb) = r.read_u64() else { return .None }
+        let .Some(fd) = r.read_u64() else { return .None }
+        let .Some(tsq) = r.read_u64() else { return .None }
+        let .Some(tan) = r.read_u64() else { return .None }
+        let .Some(tb) = r.read_u64() else { return .None }
+        let .Some(td) = r.read_u64() else { return .None }
+        let .Some(gto) = r.read_u64() else { return .None }
+        let .Some(sp_u32) = r.read_u32() else { return .None }
+        let spellings = sp_u32.to_u64()
+        if spellings > r.rem() / 4 { return .None }
+        let gensyms: Vec<Vec<u16>> = Vec.with_capacity(spellings)
+        for _ in 0..spellings {
+            let .Some(ulen_u32) = r.read_u32() else { return .None }
+            let ulen = ulen_u32.to_u64()
+            if ulen > r.rem() / 2 { return .None }
+            let .Some(raw) = r.take_slice(ulen * 2) else { return .None }
+            let units: Vec<u16> = Vec.with_capacity(ulen)
+            for ui in 0..ulen {
+                let u = raw[ui * 2].to_u16() | (raw[ui * 2 + 1].to_u16() << 8)
+                units.push(u)
+            }
+            gensyms.push(move units)
+        }
+        entries.push(Entry {
+            key
+            artifact
+            bytes: size
+            published
+            names: light_cljs.generated_names.GeneratedNames {
+                from: light_cljs.generated_names.Counters { syntax_quote: fsq, anonymous: fan, binding: fb, destructure: fd }
+                to: light_cljs.generated_names.Counters { syntax_quote: tsq, anonymous: tan, binding: tb, destructure: td }
+                gensym_to: gto
+                gensyms: move gensyms
+            }
+        })
+    }
+    if r.rem() != 0 { return .None }
+    .Some(Index { ns_name: move ns_name, entries: move entries })
+}
+
+// -- Output binary codec (`LCLJSOUT`) ---------------------------------------
+
+pub fn encode_output(key: light_cljs.sha256.Digest, files: [(str, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(OUTPUT_MAGIC)
+    out.push_u32_le(STORE_VERSION)
+    push_digest(mut out, key)
+    out.push_u32_le(files.len().to_u32())
+    for i in 0..files.len() {
+        let nb: [u8] = files[i].0
+        let tb: [u8] = files[i].1
+        out.push_u32_le(nb.len().to_u32())
+        out.push_bytes(nb)
+        out.push_u64_le(tb.len())
+        out.push_bytes(tb)
+    }
+    let h = light_cljs.sha256.digest(out.view_of())
+    push_digest(mut out, h)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_output(bytes: [u8], key: light_cljs.sha256.Digest) -> Option<Vec<(str, str)>> {
+    if bytes.len() < 32 { return .None }
+    let body_len = bytes.len() - 32
+    let body = bytes[0..body_len]
+    let tail = bytes[body_len..bytes.len()]
+    let tr = Reader { data: tail, pos: 0 }
+    let .Some(expected_hash) = tr.read_digest() else { return .None }
+    if light_cljs.sha256.digest(body) != expected_hash { return .None }
+
+    let r = Reader { data: body, pos: 0 }
+    let .Some(magic) = r.take_slice(8) else { return .None }
+    if !matches_magic(magic, OUTPUT_MAGIC) { return .None }
+    let .Some(ver) = r.read_u32() else { return .None }
+    if ver != STORE_VERSION { return .None }
+    let .Some(got_key) = r.read_digest() else { return .None }
+    if got_key != key { return .None }
+    let .Some(count_u32) = r.read_u32() else { return .None }
+    let count = count_u32.to_u64()
+    if count > r.rem() / 12 { return .None }
+
+    let files: Vec<(str, str)> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(nlen_u32) = r.read_u32() else { return .None }
+        let .Some(nraw) = r.take_slice(nlen_u32.to_u64()) else { return .None }
+        let name = std.text.from_utf8_slice(nraw) catch { std.Malformed { .. } => return .None }
+        let .Some(tlen) = r.read_u64() else { return .None }
+        let .Some(traw) = r.take_slice(tlen) else { return .None }
+        let text = std.text.from_utf8_slice(traw) catch { std.Malformed { .. } => return .None }
+        files.push((move name, move text))
+    }
+    if r.rem() != 0 { return .None }
+    .Some(move files)
+}
+
+// -- Store filesystem operations --------------------------------------------
+
+priv fn join_path(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+pub struct Store {
+    pub dir: str
+    pub root: str
+}
+
+pub fn Store.open(dir: str) -> Store {
+    Store {
+        dir: dir.clone()
+        root: join_path(dir, "v$STORE_VERSION")
+    }
+}
+
+pub fn Store.objects_dir(s: Store) -> str { join_path(s.root, "objects") }
+pub fn Store.indexes_dir(s: Store) -> str { join_path(s.root, "index") }
+pub fn Store.outputs_dir(s: Store) -> str { join_path(s.root, "outputs") }
+pub fn Store.lock_path(s: Store) -> str { join_path(s.root, "lock") }
+
+pub fn Store.object_path(s: Store, artifact: light_cljs.sha256.Digest) -> str {
+    join_path(s.objects_dir(), light_cljs.sha256.hex(artifact))
+}
+
+pub fn Store.index_path(s: Store, ns_name: str) -> str {
+    join_path(s.indexes_dir(), light_cljs.sha256.hex(light_cljs.sha256.digest_str(ns_name)))
+}
+
+pub fn Store.output_path(s: Store, key: light_cljs.sha256.Digest) -> str {
+    join_path(s.outputs_dir(), light_cljs.sha256.hex(key))
+}
+
+pub fn Store.read_output(s: Store, key: light_cljs.sha256.Digest, limit: u64) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+    let path = s.output_path(key)
+    let bytes = std.sys.Fs.read_regular_bounded(path, limit) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if bytes.len() > limit { return .None }
+    decode_output(bytes.view_of(), key)
+}
+
+priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn trim_outputs_locked(s: Store, retention: Retention, keep_key: light_cljs.sha256.Digest) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(s.outputs_dir()) catch {
+        std.sys.IoError { .. } => return
+    }
+    let items: Vec<(bool, i64, str)> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.starts_with(TEMP_PREFIX) || name.starts_with(LEASE_PREFIX) {
+            continue
+        }
+        if parse_hex(name) is .Some(d) {
+            let p = join_path(s.outputs_dir(), name)
+            let mtime: i64 = match try std.sys.Fs.lstat(p) {
+                .Ok(st) => st.modified.ns
+                .Err(_) => 0
+            }
+            items.push((d == keep_key, mtime, move p))
+        }
+    }
+    items.sort_by({ a, b =>
+        if a.0 != b.0 { if a.0 { .Less } else { .Greater } }
+        else if a.1 > b.1 { .Less }
+        else if a.1 < b.1 { .Greater }
+        else { light_cljs.build_config.cmp_str_bytes(b.2, a.2) }
+    })
+    let keep = if retention.per_namespace > 1 { retention.per_namespace } else { 1 }
+    for i in keep..items.len() {
+        let removed = try_remove_file(items[i].2)
+        if !removed { continue }
+    }
+}
+
+pub fn Store.write_output(
+    s: Store,
+    key: light_cljs.sha256.Digest,
+    files: [(str, str)],
+    retention: Retention,
+    limit: u64
+) -> Option<u64> needs { std.sys.Fs } {
+    let bytes = encode_output(key, files)
+    if bytes.len() > limit { return .None }
+    std.sys.Fs.make_dir_all(s.outputs_dir()) catch { std.sys.IoError { .. } => return .None }
+    let res = std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
+        std.sys.Fs.write_atomic(s.output_path(key), bytes.view_of())?
+        trim_outputs_locked(s, retention, key)
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let _ = res
+    .Some(bytes.len())
+}
+
+priv fn read_index_file(path: str) -> Result<Index, IndexError> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        err => {
+            if err.kind == .NotFound { return .Err(.Missing) }
+            return .Err(.Io(light_cljs.config_file.format_io_kind(err.kind)))
+        }
+    }
+    if st.len > MAX_INDEX_BYTES { return .Err(.Damaged) }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_INDEX_BYTES) catch {
+        err => {
+            if err.kind == .NotFound { return .Err(.Missing) }
+            return .Err(.Io(light_cljs.config_file.format_io_kind(err.kind)))
+        }
+    }
+    match decode_index(bytes.view_of()) {
+        .Some(idx) => .Ok(move idx)
+        .None => .Err(.Damaged)
+    }
+}
+
+pub fn Store.read_index(s: Store, ns_name: str) -> Result<Index, IndexError> needs { std.sys.Fs } {
+    let idx = match read_index_file(s.index_path(ns_name)) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(move e)
+    }
+    if idx.ns_name != ns_name { return .Err(.Damaged) }
+    .Ok(move idx)
+}
+
+pub fn Store.write_index_unlocked(s: Store, idx: Index) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(s.indexes_dir())?
+    let bytes = encode_index(idx)
+    std.sys.Fs.write_atomic(s.index_path(idx.ns_name), bytes.view_of())?
+}
+
+pub fn Store.read_object(s: Store, entry: Entry, max_bytes: u64) -> Result<Vec<u8>, ReadError> needs { std.sys.Fs } {
+    if entry.bytes > max_bytes { return .Err(.TooLarge(entry.bytes)) }
+    let path = s.object_path(entry.artifact)
+    let st = std.sys.Fs.lstat(path) catch {
+        err => {
+            if err.kind == .NotFound { return .Err(.Missing) }
+            return .Err(.Io(light_cljs.config_file.format_io_kind(err.kind)))
+        }
+    }
+    if st.len != entry.bytes {
+        return .Err(.Size { expected: entry.bytes, found: st.len })
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, max_bytes) catch {
+        err => {
+            if err.kind == .NotFound { return .Err(.Missing) }
+            return .Err(.Io(light_cljs.config_file.format_io_kind(err.kind)))
+        }
+    }
+    if bytes.len() != entry.bytes {
+        return .Err(.Size { expected: entry.bytes, found: bytes.len() })
+    }
+    if light_cljs.sha256.digest(bytes.view_of()) != entry.artifact {
+        return .Err(.Integrity)
+    }
+    .Ok(std.bytes.Bytes.into_vec(move bytes))
+}
+
+pub fn Store.publish_raw_object(s: Store, ns_name: str, key: light_cljs.sha256.Digest, bytes: [u8], names: light_cljs.generated_names.GeneratedNames, published: u64) -> Entry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let artifact = light_cljs.sha256.digest(bytes)
+    let entry = Entry {
+        key
+        artifact
+        bytes: bytes.len()
+        published
+        names: names.clone_names()
+    }
+    std.sys.Fs.make_dir_all(s.objects_dir())?
+    std.sys.Fs.make_dir_all(s.indexes_dir())?
+    std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
+        let idx: Index = match read_index_file(s.index_path(ns_name)) {
+            .Ok(existing) => move existing
+            .Err(_) => {
+                let fresh = Index.empty()
+                fresh.ns_name = ns_name.clone()
+                move fresh
+            }
+        }
+        let kept: Vec<Entry> = [entry.clone_entry()]
+        for i in 0..idx.entries.len() {
+            let old = idx.entries[i]
+            if old.key != entry.key && old.artifact != entry.artifact {
+                kept.push(old.clone_entry())
+            }
+        }
+        idx.entries = move kept
+        std.sys.Fs.write_atomic(s.object_path(entry.artifact), bytes)?
+        let idx_bytes = encode_index(idx)
+        std.sys.Fs.write_atomic(s.index_path(ns_name), idx_bytes.view_of())?
+    }?
+    move entry
+}
+
+pub fn Store.trim(s: Store, retention: Retention, in_use: [light_cljs.sha256.Digest]) -> Trimmed needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = std.sys.Fs.exists(s.root) catch { std.sys.IoError { .. } => false }
+    if !exists { return Trimmed.zero() }
+    std.sys.Fs.make_dir_all(s.objects_dir())?
+    std.sys.Fs.make_dir_all(s.indexes_dir())?
+    let trimmed = Trimmed.zero()
+    let used_set: Set<light_cljs.sha256.Digest> = Set.new()
+    for i in 0..in_use.len() { let _ = used_set.insert(in_use[i]) }
+
+    std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
+        let objects: Map<light_cljs.sha256.Digest, u64> = Map.new()
+        let obj_list = std.sys.Fs.list(s.objects_dir())?
+        for i in 0..obj_list.len() {
+            let name = obj_list[i].name
+            if name.starts_with(TEMP_PREFIX) {
+                continue
+            }
+            if parse_hex(name) is .Some(d) {
+                let sz: u64 = match try std.sys.Fs.lstat(join_path(s.objects_dir(), name)) {
+                    .Ok(st) => st.len
+                    .Err(_) => 0
+                }
+                objects.insert(d, sz)
+            }
+        }
+
+        let before_indexes: Vec<Index> = []
+        let after_indexes: Vec<Index> = []
+        let idx_list = std.sys.Fs.list(s.indexes_dir())?
+        for i in 0..idx_list.len() {
+            let name = idx_list[i].name
+            if name.starts_with(TEMP_PREFIX) { continue }
+            if parse_hex(name).is_none() { continue }
+            let ip = join_path(s.indexes_dir(), name)
+            match read_index_file(ip) {
+                .Ok(idx) => {
+                    if light_cljs.sha256.hex(light_cljs.sha256.digest_str(idx.ns_name)) == name {
+                        before_indexes.push(idx.clone_index())
+                        after_indexes.push(move idx)
+                    } else {
+                        if !try_remove_file(ip) { continue }
+                    }
+                }
+                .Err(_) => {
+                    if !try_remove_file(ip) { continue }
+                }
+            }
+        }
+
+        // Per-namespace newest-first keeping in-use entries first.
+        for idx_mut in mut after_indexes {
+            let live: Vec<Entry> = []
+            let es = std.mem.take(mut idx_mut.entries)
+            for ei in 0..es.len() {
+                let e = es[ei]
+                if objects.lookup(e.artifact) is .Some(sz) {
+                    if sz == e.bytes { live.push(e.clone_entry()) }
+                }
+            }
+            live.sort_by({ a, b =>
+                if a.published > b.published { .Less }
+                else if a.published < b.published { .Greater }
+                else {
+                    let ha = light_cljs.sha256.hex(a.artifact)
+                    let hb = light_cljs.sha256.hex(b.artifact)
+                    light_cljs.build_config.cmp_str_bytes(hb, ha)
+                }
+            })
+            let used_cnt: u64 = 0
+            for ei in 0..live.len() {
+                if used_set.contains(live[ei].artifact) { used_cnt += 1 }
+            }
+            let room: u64 = if retention.per_namespace > used_cnt { retention.per_namespace - used_cnt } else { 0 }
+            let kept: Vec<Entry> = []
+            for ei in 0..live.len() {
+                let e = live[ei]
+                if used_set.contains(e.artifact) {
+                    kept.push(e.clone_entry())
+                } else if room > 0 {
+                    room -= 1
+                    kept.push(e.clone_entry())
+                }
+            }
+            idx_mut.entries = move kept
+        }
+
+        // Enforce global max_bytes: evict non-in-use oldest first, then in-use oldest.
+        let total: u64 = 0
+        let age_rows: Vec<(bool, u64, str, u64, light_cljs.sha256.Digest)> = []
+        for ii in 0..after_indexes.len() {
+            let es = after_indexes[ii].entries
+            for ei in 0..es.len() {
+                let e = es[ei]
+                total += e.bytes
+                age_rows.push((used_set.contains(e.artifact), e.published, light_cljs.sha256.hex(e.artifact), ii, e.artifact))
+            }
+        }
+        age_rows.sort_by({ a, b =>
+            if a.0 != b.0 { if a.0 { .Greater } else { .Less } }
+            else if a.1 < b.1 { .Less }
+            else if a.1 > b.1 { .Greater }
+            else { light_cljs.build_config.cmp_str_bytes(a.2, b.2) }
+        })
+        for ri in 0..age_rows.len() {
+            if total <= retention.max_bytes { break }
+            let ii = age_rows[ri].3
+            let art = age_rows[ri].4
+            let es = after_indexes[ii].entries
+            let next_es: Vec<Entry> = []
+            for ei in 0..es.len() {
+                if es[ei].artifact == art {
+                    total -= es[ei].bytes
+                } else {
+                    next_es.push(es[ei].clone_entry())
+                }
+            }
+            after_indexes[ii].entries = move next_es
+        }
+
+        let referenced: Set<light_cljs.sha256.Digest> = Set.new()
+        let evicted_set: Set<light_cljs.sha256.Digest> = Set.new()
+        for ii in 0..after_indexes.len() {
+            let bef = before_indexes[ii]
+            let aft = after_indexes[ii]
+            for ei in 0..bef.entries.len() { let _ = evicted_set.insert(bef.entries[ei].artifact) }
+            for ei in 0..aft.entries.len() { let _ = referenced.insert(aft.entries[ei].artifact) }
+            if aft.entries.is_empty() {
+                if !try_remove_file(s.index_path(aft.ns_name)) { continue }
+            } else if bef != aft {
+                s.write_index_unlocked(aft)?
+            }
+        }
+        let okv = objects.keys_view()
+        for ki in 0..okv.len() {
+            let art = okv[ki]
+            let sz = objects.lookup(art) ?? 0
+            if referenced.contains(art) {
+                trimmed.retained += 1
+                trimmed.retained_bytes += sz
+            } else {
+                let rm = try std.sys.Fs.remove(s.object_path(art))
+                if rm is .Ok(_) {
+                    if evicted_set.contains(art) {
+                        trimmed.evicted += 1
+                        trimmed.evicted_bytes += sz
+                    } else {
+                        trimmed.orphans += 1
+                    }
+                }
+            }
+        }
+    }?
+    trimmed
+}
+
+pub struct Snapshot {
+    pub indexes: Vec<Index>
+    pub reservation: light_cljs.generated_names.Reservation
+}
+
+pub fn Snapshot.candidates(sn: Snapshot, ns_name: str) -> Result<Vec<Entry>, IndexError> {
+    for i in 0..sn.indexes.len() {
+        if sn.indexes[i].ns_name == ns_name {
+            let out: Vec<Entry> = Vec.with_capacity(sn.indexes[i].entries.len())
+            for j in 0..sn.indexes[i].entries.len() {
+                out.push(sn.indexes[i].entries[j].clone_entry())
+            }
+            return .Ok(move out)
+        }
+    }
+    .Err(.Missing)
+}
+
+pub fn Snapshot.lookup(sn: Snapshot, ns_name: str, key: light_cljs.sha256.Digest) -> Option<Entry> {
+    for i in 0..sn.indexes.len() {
+        if sn.indexes[i].ns_name == ns_name {
+            let es = sn.indexes[i].entries
+            for j in 0..es.len() {
+                if es[j].key == key {
+                    return .Some(es[j].clone_entry())
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn Store.snapshot_all(s: Store) -> Snapshot needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(s.indexes_dir()) catch {
+        std.sys.IoError { .. } => return Snapshot { indexes: [], reservation: light_cljs.generated_names.Reservation.empty() }
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with(TEMP_PREFIX) && parse_hex(name).is_some() {
+            names.push(name.clone())
+        }
+    }
+    names.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    let indexes: Vec<Index> = []
+    let all_gen: Vec<light_cljs.generated_names.GeneratedNames> = []
+    for i in 0..names.len() {
+        let p = join_path(s.indexes_dir(), names[i])
+        if read_index_file(p) is .Ok(idx) {
+            if light_cljs.sha256.hex(light_cljs.sha256.digest_str(idx.ns_name)) == names[i] {
+                for j in 0..idx.entries.len() {
+                    all_gen.push(idx.entries[j].names.clone_names())
+                }
+                indexes.push(move idx)
+            }
+        }
+    }
+    let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
+    Snapshot { indexes, reservation }
+}
