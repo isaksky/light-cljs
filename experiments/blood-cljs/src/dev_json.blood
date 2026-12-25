@@ -1,0 +1,406 @@
+namespace light_cljs.dev_json
+
+// Port of `Json` codec (`MAX_JSON_DEPTH = 512`) from `src/dev_server.rs`.
+// Flat arena representation avoids recursive drop overhead.
+
+pub const MAX_JSON_DEPTH: u64 = 512
+
+@derive(Copy, Eq, Hash, Show)
+pub struct JsonId {
+    pub index: u64
+}
+
+pub struct JsonMember {
+    pub key: str
+    pub value: JsonId
+}
+
+pub enum JsonKind {
+    Null
+    Bool(bool)
+    Number(f64)
+    String(str)
+    Array(Vec<JsonId>)
+    Object(Vec<JsonMember>)
+}
+
+pub struct JsonDoc {
+    pub nodes: Vec<JsonKind>
+}
+
+pub fn JsonDoc.new() -> JsonDoc {
+    JsonDoc { nodes: [] }
+}
+
+priv fn push_node(mut doc: JsonDoc, move kind: JsonKind) -> JsonId {
+    let id = JsonId { index: doc.nodes.len() }
+    doc.nodes.push(move kind)
+    id
+}
+
+pub fn JsonDoc.get(doc: JsonDoc, id: JsonId, key: str) -> Option<JsonId> {
+    match doc.nodes[id.index] {
+        .Object(members) => {
+            for i in 0..members.len() {
+                if members[i].key == key {
+                    return .Some(members[i].value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn JsonDoc.as_str(doc: JsonDoc, id: JsonId) -> Option<str> {
+    match doc.nodes[id.index] {
+        .String(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn JsonDoc.eq_nodes(a_doc: JsonDoc, a: JsonId, b_doc: JsonDoc, b: JsonId) -> bool {
+    match (a_doc.nodes[a.index], b_doc.nodes[b.index]) {
+        (.Null, .Null) => true
+        (.Bool(av), .Bool(bv)) => av == bv
+        (.Number(av), .Number(bv)) => av == bv
+        (.String(av), .String(bv)) => av == bv
+        (.Array(ai), .Array(bi)) => {
+            if ai.len() != bi.len() { return false }
+            for i in 0..ai.len() {
+                if !JsonDoc.eq_nodes(a_doc, ai[i], b_doc, bi[i]) { return false }
+            }
+            true
+        }
+        (.Object(am), .Object(bm)) => {
+            if am.len() != bm.len() { return false }
+            for i in 0..am.len() {
+                if am[i].key != bm[i].key { return false }
+                if !JsonDoc.eq_nodes(a_doc, am[i].value, b_doc, bm[i].value) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn JsonDoc.write(doc: JsonDoc, id: JsonId, mut out: std.bytes.Bytes) {
+    match doc.nodes[id.index] {
+        .Null => out.push_str("null")
+        .Bool(v) => out.push_str(if v { "true" } else { "false" })
+        .Number(v) => {
+            if !v.is_finite() {
+                out.push_str("null")
+            } else {
+                let tmp = std.bytes.Bytes.new()
+                bbp.rt.fmt.fmt_f64(mut tmp, v)
+                let tb: [u8] = tmp
+                let n = tb.len()
+                if n >= 2 && tb[n - 2] == '.' && tb[n - 1] == '0' {
+                    out.push_bytes(tb[0..(n - 2)])
+                } else {
+                    out.push_bytes(tb)
+                }
+            }
+        }
+        .String(s) => light_cljs.source_map.json_string_into(mut out, s)
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                doc.write(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object(members) => {
+            out.push_byte('{')
+            for i in 0..members.len() {
+                if i > 0 { out.push_byte(',') }
+                light_cljs.source_map.json_string_into(mut out, members[i].key)
+                out.push_byte(':')
+                doc.write(members[i].value, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+@derive(Copy)
+struct Parser {
+    text: [u8]
+    at: u64
+}
+
+priv fn err_at(p: Parser, msg: str) -> str {
+    "invalid JSON at byte ${p.at}: $msg"
+}
+
+priv fn skip_ws(mut p: Parser) {
+    while p.at < p.text.len() {
+        let b = p.text[p.at]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p.at += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn match_literal(mut p: Parser, mut doc: JsonDoc, word: str, move kind: JsonKind) -> Result<JsonId, str> {
+    let wb: [u8] = word
+    if p.text.len() - p.at < wb.len() {
+        return .Err(err_at(p, "unexpected character"))
+    }
+    for i in 0..wb.len() {
+        if p.text[p.at + i] != wb[i] {
+            return .Err(err_at(p, "unexpected character"))
+        }
+    }
+    p.at += wb.len()
+    .Ok(push_node(mut doc, move kind))
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10).to_u32()) }
+    .None
+}
+
+priv fn parse_hex4(mut p: Parser) -> Result<u32, str> {
+    if p.text.len() - p.at < 4 {
+        return .Err(err_at(p, "expected four hex digits"))
+    }
+    let acc: u32 = 0
+    for i in 0..4u64 {
+        match hex_val(p.text[p.at + i]) {
+            .Some(d) => acc = (acc << 4) | d
+            .None => return .Err(err_at(p, "expected four hex digits"))
+        }
+    }
+    p.at += 4
+    .Ok(acc)
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn parse_string(mut p: Parser) -> Result<str, str> {
+    p.at += 1
+    let out = std.bytes.Bytes.new()
+    loop {
+        let start = p.at
+        while p.at < p.text.len() {
+            let b = p.text[p.at]
+            if b == '"' || b == '\\' || b < 0x20 {
+                break
+            }
+            p.at += 1
+        }
+        if p.at > start {
+            out.push_bytes(p.text[start..p.at])
+        }
+        if p.at >= p.text.len() {
+            return .Err(err_at(p, "unterminated string"))
+        }
+        let b = p.text[p.at]
+        if b == '"' {
+            p.at += 1
+            return match try out.to_str() {
+                .Ok(s) => .Ok(s)
+                .Err(_) => .Err(err_at(p, "invalid utf8"))
+            }
+        }
+        if b == '\\' {
+            p.at += 1
+            if p.at >= p.text.len() {
+                return .Err(err_at(p, "unterminated string"))
+            }
+            let esc = p.text[p.at]
+            p.at += 1
+            match esc {
+                '"' => out.push_byte('"')
+                '\\' => out.push_byte('\\')
+                '/' => out.push_byte('/')
+                'b' => out.push_byte(8)
+                'f' => out.push_byte(12)
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                'u' => {
+                    let unit = match parse_hex4(mut p) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    let cp: u32 = if unit >= 0xD800 && unit < 0xDC00 && p.text.len() - p.at >= 2 && p.text[p.at] == '\\' && p.text[p.at + 1] == 'u' {
+                        let saved = p.at
+                        p.at += 2
+                        let low = match parse_hex4(mut p) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                        if low >= 0xDC00 && low < 0xE000 {
+                            0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                        } else {
+                            p.at = saved
+                            0xFFFD
+                        }
+                    } else if unit >= 0xD800 && unit < 0xE000 {
+                        0xFFFD
+                    } else {
+                        unit
+                    }
+                    push_utf8_cp(mut out, cp)
+                }
+                _ => return .Err(err_at(p, "invalid escape"))
+            }
+        } else {
+            return .Err(err_at(p, "control character in a string"))
+        }
+    }
+}
+
+priv fn consume_digits(mut p: Parser) -> bool {
+    let begun = p.at
+    while p.at < p.text.len() && p.text[p.at] >= '0' && p.text[p.at] <= '9' {
+        p.at += 1
+    }
+    p.at > begun
+}
+
+priv fn parse_number(mut p: Parser, mut doc: JsonDoc) -> Result<JsonId, str> {
+    let start = p.at
+    if p.at < p.text.len() && p.text[p.at] == '-' {
+        p.at += 1
+    }
+    if p.at < p.text.len() && p.text[p.at] == '0' {
+        p.at += 1
+    } else if !consume_digits(mut p) {
+        return .Err(err_at(p, "expected a digit"))
+    }
+    if p.at < p.text.len() && p.text[p.at] == '.' {
+        p.at += 1
+        if !consume_digits(mut p) {
+            return .Err(err_at(p, "expected a digit"))
+        }
+    }
+    if p.at < p.text.len() && (p.text[p.at] == 'e' || p.text[p.at] == 'E') {
+        p.at += 1
+        if p.at < p.text.len() && (p.text[p.at] == '+' || p.text[p.at] == '-') {
+            p.at += 1
+        }
+        if !consume_digits(mut p) {
+            return .Err(err_at(p, "expected a digit"))
+        }
+    }
+    let slice = p.text[start..p.at]
+    let (v, ok) = bbp.rt.parse_flt.parse_flt(slice)
+    if !ok {
+        return .Err(err_at(p, "invalid number"))
+    }
+    .Ok(push_node(mut doc, .Number(v)))
+}
+
+priv fn parse_value(mut p: Parser, mut doc: JsonDoc, depth: u64) -> Result<JsonId, str> {
+    if depth > MAX_JSON_DEPTH {
+        return .Err(err_at(p, "nested too deeply"))
+    }
+    skip_ws(mut p)
+    if p.at >= p.text.len() {
+        return .Err(err_at(p, "unexpected end"))
+    }
+    let b = p.text[p.at]
+    if b == 'n' { return match_literal(mut p, mut doc, "null", .Null) }
+    if b == 't' { return match_literal(mut p, mut doc, "true", .Bool(true)) }
+    if b == 'f' { return match_literal(mut p, mut doc, "false", .Bool(false)) }
+    if b == '"' {
+        let s = match parse_string(mut p) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(push_node(mut doc, .String(move s)))
+    }
+    if b == '[' {
+        p.at += 1
+        let items: Vec<JsonId> = []
+        skip_ws(mut p)
+        if p.at < p.text.len() && p.text[p.at] == ']' {
+            p.at += 1
+            return .Ok(push_node(mut doc, .Array(move items)))
+        }
+        loop {
+            let item = match parse_value(mut p, mut doc, depth + 1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            items.push(item)
+            skip_ws(mut p)
+            if p.at >= p.text.len() {
+                return .Err(err_at(p, "expected , or ]"))
+            }
+            let sep = p.text[p.at]
+            if sep == ',' {
+                p.at += 1
+            } else if sep == ']' {
+                p.at += 1
+                return .Ok(push_node(mut doc, .Array(move items)))
+            } else {
+                return .Err(err_at(p, "expected , or ]"))
+            }
+        }
+    }
+    if b == '{' {
+        p.at += 1
+        let members: Vec<JsonMember> = []
+        skip_ws(mut p)
+        if p.at < p.text.len() && p.text[p.at] == '}' {
+            p.at += 1
+            return .Ok(push_node(mut doc, .Object(move members)))
+        }
+        loop {
+            skip_ws(mut p)
+            if p.at >= p.text.len() || p.text[p.at] != '"' {
+                return .Err(err_at(p, "expected a member name"))
+            }
+            let key = match parse_string(mut p) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            skip_ws(mut p)
+            if p.at >= p.text.len() || p.text[p.at] != ':' {
+                return .Err(err_at(p, "expected :"))
+            }
+            p.at += 1
+            let val = match parse_value(mut p, mut doc, depth + 1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            members.push(JsonMember { key: move key, value: val })
+            skip_ws(mut p)
+            if p.at >= p.text.len() {
+                return .Err(err_at(p, "expected , or }"))
+            }
+            let sep = p.text[p.at]
+            if sep == ',' {
+                p.at += 1
+            } else if sep == '}' {
+                p.at += 1
+                return .Ok(push_node(mut doc, .Object(move members)))
+            } else {
+                return .Err(err_at(p, "expected , or }"))
+            }
+        }
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        return parse_number(mut p, mut doc)
+    }
+    .Err(err_at(p, "unexpected character"))
+}
+
+pub fn parse(mut doc: JsonDoc, text: str) -> Result<JsonId, str> {
+    let bytes: [u8] = text
+    let p = Parser { text: bytes, at: 0 }
+    let id = match parse_value(mut p, mut doc, 0) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    skip_ws(mut p)
+    if p.at != p.text.len() {
+        return .Err(err_at(p, "unexpected text after the value"))
+    }
+    .Ok(id)
+}

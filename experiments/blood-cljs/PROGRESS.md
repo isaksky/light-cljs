@@ -31,8 +31,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6H-3 | `namespace_artifact`, `artifact_codec` (byte-for-byte `LCLJSART` v16 codec) | Done | 3 core + `stage6h3_tests` + `stage6h3_cli` + `cli` | 5,650 (incl. tests + cli) | ~5,871 | 3 suites (errors 16, synthetic 59 ExprKinds raw=2,661 B, real-cache 3/3 byte-for-byte) | 0 | `a2b4143ce` |
 | 6H-4 | `arena`, `layered`, `compile_trace` (`LCLJS` trace v2 TSV, `--stats`, explicit `Recorder`) | Done | 3 core + `stage6h4_tests` + `stage6h4_cli` + `cli` | 1,384 (incl. tests + cli) | 4,286 | 4 suites (arena 4, trace-tsv 32+40 stat, layered-smoke, recorder-smoke) | 0 | `6639eae63` |
 | 6I | `form_bridge`, `build_services` (`light.build` protocol + `BUILD_OBJECT` JS) | Done | 2 core + `stage6i_tests` + `stage6i_cli` + `build_config` + `cli` | 938 (incl. tests + cli) | 557 | 5 suites (build-object 2,217 B, public-api 9, exact-smoke 7, protocol 16, cargo test) | 0 | `d2aadfd6b` |
-| 6J | `test_runner` pure core (`source_namespaces`, `matching`, `test_namespaces`, `runner_sources`, `build_runner_sources`, `TestBuild`) | Done | 1 core + `stage6j_tests` + `stage6j_cli` + `cli` | 621 (incl. tests + cli) | ~400 (pure core) | 6 suites (discover, miss, test-ns, matching 20, runner-sources 4,067 B, write-runner) | 0 | (this commit) |
-| 6K+ | `bencode`, `dev_json`, `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL | Pending | 0 / 10+ | 0 | ~21,500+ | — | — | — |
+| 6J | `test_runner` pure core (`source_namespaces`, `matching`, `test_namespaces`, `runner_sources`, `build_runner_sources`, `TestBuild`) | Done | 1 core + `stage6j_tests` + `stage6j_cli` + `cli` | 621 (incl. tests + cli) | ~400 (pure core) | 6 suites (discover, miss, test-ns, matching 20, runner-sources 4,067 B, write-runner) | 0 | `722c676e8` |
+| 6K | `dev_nrepl` Bencode codec & `dev_server` JSON codec (`bencode.blood`, `dev_json.blood`) | Done | 2 core + `stage6k_tests` + `stage6k_cli` + `cli` | 985 (incl. tests + cli) | ~550 (codecs) | 2 suites (bencode 20 lines/540 B, json 24 lines/855 B) | 0 | (this commit) |
+| 6L+ | `dev_server` pure helpers, `repl_connect`, `test_cli`, `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL | Pending | 0 / 10+ | 0 | ~21,000+ | — | — | — |
 | 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
 | 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | `2d20bd93d` |
 | 7C | Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match`) | Done | 6 new `src/bbp/` + `stage7c_cli` | 3,601 | 2,950 | 76 compile + 71 match (147 lines, 3.9 KB) | 0 | `8c2c1dc03` |
@@ -112,6 +113,8 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7G | `byteset-find` (`find_any` on 2 KB buffer × 2,000 rounds, 5 iters) | 2.386 ms | **1.402 ms** | 0.59× (`checksum=4094000`) |
 | 7G | `parse-int` (`parse_int` 19-digit signed × 20,000 rounds, 5 iters) | **0.283 ms** | **0.281 ms** | **0.99×** (parity; `checksum=18446744073709477616`) |
 | 6J | `test-runner-match` (8 JS regexes × 50 ns names × 5 rounds, 5 iters) | **0.368 ms** | 45.989 ms | **124.97× faster** (pure-Blood Stage 7C RegExp vs JS heap/call; `checksum=1000`) |
+| 6K | `bencode-roundtrip` (91 B nREPL dict parse+write × 2,000 rounds, 5 iters) | **1.276 ms** | 1.783 ms | **1.40× faster** (`checksum=182000`) |
+| 6K | `json-roundtrip` (110 B REPL reply parse+write × 2,000 rounds, 5 iters) | **1.420 ms** | 1.519 ms | **1.07× faster** (`checksum=220000`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -992,7 +995,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `primitives`: 9 lines, 487 B (`min`/`max`/`abs` incl. NaN/`-0.0`/`i64::MIN`, `parse_flt`, bitops, `Rng`, `sort_by`, `reverse_slice`), 0 diffs.
 - **Benchmarks**: `byteset-find` 2.386 ms vs Rust 1.402 ms (0.59×, `checksum=4094000`); `parse-int` **0.283 ms** vs Rust 0.281 ms (**0.99× parity**, `checksum=18446744073709477616`).
 
-## Stage 6J Details & Verification
+## Stage 6J Details & Verification (`722c676e8`)
 
 - **Files** (621 Blood LOC + 98 `bb` + 139 Rust oracle): `src/test_runner.blood` (357), `src/stage6j_tests.blood` (59), `src/stage6j_cli.blood` (205), `src/cli.blood` (+5: wired `stage6j-`), `scripts/stage6j_oracle.bb` (98), `examples/blood_stage6j_oracle.rs` (139). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Design**: `matching` uses our pure-Blood Stage 7C JS RegExp engine (`vm_regexp_compile.compile_budgeted` + `vm_regexp_match.search_u16`) directly without spinning up a JS evaluator heap per pattern; `source_namespaces` walks roots deterministically (skipping `.` / `-` entries, non-file symlinks, dotted stems/dirs, deduping `.lcljs`/`.cljs`/`.cljc`).
@@ -1010,8 +1013,23 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `write-runner`: `wrote1=2 wrote2=0` (idempotent).
 - **Benchmark**: `test-runner-match` **0.368 ms** vs Rust 45.989 ms (**124.97× faster**, `checksum=1000`).
 
+## Stage 6K Details & Verification
+
+- **Files** (985 Blood LOC + 64 `bb` + 169 Rust oracle): `src/bencode.blood` (296), `src/dev_json.blood` (406), `src/stage6k_tests.blood` (54), `src/stage6k_cli.blood` (229), `src/cli.blood` (+5: wired `stage6k-`), `scripts/stage6k_oracle.bb` (64), `examples/blood_stage6k_oracle.rs` (169). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Design**: Flat arena-backed `BencodeDoc`/`BencodeId` and `JsonDoc`/`JsonId` (avoids recursive drop overhead and nested-enum tag-remap traps). `dev_json.JsonDoc.write` reuses `source_map.json_string_into` and strips trailing `.0` from `bbp.rt.fmt.fmt_f64` to match Rust `Display for f64` byte-for-byte.
+- **Checks**: `blood check --all-errors` ok, `blood test` 160/160 passed, `blood lint` 0 findings, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum traps)**:
+  - `light_cljs.bencode.parse` (3 fns, 2.7 KiB): top `parse_value` 1,464 B / frame=128 B / spills=8 / traps=3
+  - `light_cljs.bencode.BencodeDoc.write`: 1,216 B / 304 insns / frame=112 B / spills=10 / traps=1
+  - `light_cljs.dev_json.parse` (3 fns, 6.9 KiB): top `parse_string` 3,776 B / frame=256 B / spills=4 / traps=5
+  - `light_cljs.dev_json.JsonDoc.write`: 3,020 B / 755 insns / frame=240 B / spills=10 / traps=4
+- **Oracle (`stage6k_oracle.bb`)**: **2/2 PASS, 0 diffs**:
+  - `bencode`: 20 lines, 540 B (roundtrips, `OPS`, limits, depth 70, EOF/truncated/key errors), 0 diffs.
+  - `json`: 24 lines, 855 B (roundtrips, escapes, Unicode/surrogates/lone surrogates, depth 520, syntax errors), 0 diffs.
+- **Benchmarks**: `bencode-roundtrip` **1.276 ms** vs Rust 1.783 ms (**1.40× faster**, `checksum=182000`); `json-roundtrip` **1.420 ms** vs Rust 1.519 ms (**1.07× faster**, `checksum=220000`).
+
 ## Remaining Work
 
-- Stage 6K: `dev_nrepl` Bencode codec & `dev_server` JSON codec (`bencode.blood`, `dev_json.blood`).
-- Stage 6L+: `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL/test modes.
+- Stage 6L: `dev_server` pure helpers, `repl_connect` form framing, `test_cli` flag parser + `test --help`.
+- Stage 6M+: `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL/test modes.
 - Stage 7H+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, snapshot/fork, direct session — ~99.5k Rust LOC), replacing any temporary Stage 6 FFI bridge.
