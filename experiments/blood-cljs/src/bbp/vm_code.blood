@@ -1212,3 +1212,32 @@ pub fn sort_deep_depths(mut code: Code) {
         if a.pc < b.pc { .Less } else if a.pc > b.pc { .Greater } else { .Equal }
     })
 }
+
+pub fn op_depth(code: Code, pc: i64) -> i64 {
+    if pc < 0 || pc.to_u64() >= code.depths.len() {
+        return -1
+    }
+    let raw = code.depths[pc.to_u64()]
+    if raw == 0 {
+        return -1
+    }
+    if raw < 255 {
+        return raw.to_i64() - 1
+    }
+    let target = pc.to_u32()
+    let lo: u64 = 0
+    let hi = code.deep_depths.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mp = code.deep_depths[mid].pc
+        if mp == target {
+            return code.deep_depths[mid].depth.to_i64()
+        }
+        if mp < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    -1
+}

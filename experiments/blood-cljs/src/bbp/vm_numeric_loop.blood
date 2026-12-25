@@ -44,6 +44,10 @@ pub struct LoopCache {
     pub native_attempted: bool
     pub native_failed: bool
     pub native_page: i64
+    pub method_enabled: bool
+    pub method_ready: bool
+    pub method_state: Vec<u8>
+    pub method_hot: Vec<u16>
     pub trace: bbp.vm.numeric_loop_types.NumericTrace
     pub member_keys: Vec<str>
     pub table_oids: Vec<u32>
@@ -62,9 +66,22 @@ pub fn LoopCache.new() -> LoopCache {
         native_attempted: false
         native_failed: false
         native_page: -1
+        method_enabled: false
+        method_ready: false
+        method_state: []
+        method_hot: []
         trace: bbp.vm.numeric_loop_types.NumericTrace.new()
         member_keys: []
         table_oids: []
+    }
+}
+
+pub fn LoopCache.enable_method_jit(mut c: LoopCache, num_fns: u64) {
+    c.method_enabled = true
+    c.method_ready = false
+    while c.method_state.len() < num_fns {
+        c.method_state.push(0)
+        c.method_hot.push(0)
     }
 }
 
@@ -95,6 +112,7 @@ pub fn LoopCache.invalidate(mut c: LoopCache) {
     c.native_attempted = false
     c.native_failed = false
     c.native_page = -1
+    c.method_ready = false
     c.trace.reads.clear()
     c.trace.writes.clear()
     c.trace.cycles.clear()

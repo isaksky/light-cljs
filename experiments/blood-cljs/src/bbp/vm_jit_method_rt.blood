@@ -1,0 +1,700 @@
+namespace bbp.vm.jit_method_rt
+
+// Pure-Blood Method JIT runtime (`crates/bbp-vm/src/jit_method_rt.rs`).
+// Manages mmap'd MethodCtxBuf, native function table, closure->fid map,
+// globals/consts/captures sync, on-demand compilation, and unified execution
+// combining Stage 7W numeric-loop JIT + Stage 7X ARM64/x64 Method JIT.
+
+@derive(Copy, Eq)
+pub struct MethodStats {
+    pub compiled: u64
+    pub entries: u64
+    pub direct_calls: u64
+    pub retries: u64
+    pub deopts: u64
+    pub skipped: u64
+    pub native_steps: u64
+    pub cache_hits: u64
+}
+
+pub fn MethodStats.empty() -> MethodStats {
+    MethodStats {
+        compiled: 0
+        entries: 0
+        direct_calls: 0
+        retries: 0
+        deopts: 0
+        skipped: 0
+        native_steps: 0
+        cache_hits: 0
+    }
+}
+
+@derive(Copy, Eq)
+priv struct MmapBuf {
+    addr: u64
+    cap_bytes: u64
+}
+
+priv fn MmapBuf.empty() -> MmapBuf {
+    MmapBuf { addr: 0, cap_bytes: 0 }
+}
+
+priv fn mmap_rw(bytes: u64) -> u64 needs { bbp.host.sys.BbpHostSys } {
+    if bytes == 0 { return 0 }
+    let prot = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
+    let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
+    let p = bbp.host.sys.BbpHostSys.mmap(0, bytes, prot, flags, -1, 0)
+    if p == 0 || p == bbp.host.sys.MAP_FAILED { 0 } else { p }
+}
+
+priv fn ensure_u64_buf(mut buf: MmapBuf, need_slots: u64) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let want_bytes = if need_slots == 0 { 64 } else { need_slots * 8 }
+    if buf.addr != 0 && buf.cap_bytes >= want_bytes {
+        return true
+    }
+    let rounded: u64 = 4096
+    while rounded < want_bytes {
+        rounded = rounded * 2
+    }
+    let new_addr = mmap_rw(rounded)
+    if new_addr == 0 { return false }
+    if buf.addr != 0 {
+        let old_slots = buf.cap_bytes / 8
+        let src = std.ffi.MutPtr.from_raw<u64>(buf.addr)
+        let dst = std.ffi.MutPtr.from_raw<u64>(new_addr)
+        for i in 0..old_slots {
+            dst.write_at(i, src.read_at(i))
+        }
+        bbp.host.jit.drop_page(buf.addr, buf.cap_bytes.to_i64())
+    }
+    buf.addr = new_addr
+    buf.cap_bytes = rounded
+    true
+}
+
+priv fn drop_buf(mut buf: MmapBuf) needs { bbp.host.sys.BbpHostSys } {
+    if buf.addr != 0 {
+        bbp.host.jit.drop_page(buf.addr, buf.cap_bytes.to_i64())
+        buf.addr = 0
+        buf.cap_bytes = 0
+    }
+}
+
+pub struct MethodCache {
+    pub pool: bbp.host.jit.SharedCodePool
+    pub loops: bbp.vm.numeric_jit.JitCache
+    pub trampoline_addr: u64
+    ctx_buf: MmapBuf
+    fn_table_buf: MmapBuf
+    closure_fid_buf: MmapBuf
+    globals_buf: MmapBuf
+    consts_buf: MmapBuf
+    cap_raw_buf: MmapBuf
+    cap_read_buf: MmapBuf
+    obj_cap_start_buf: MmapBuf
+    pub fn_ptrs: Vec<u64>
+    pub globals: bbp.vm.jit_method.GlobalNameTable
+    cap_cell_indices: Vec<(u64, u32)>
+    last_reclaims: u64
+    last_objs_len: u64
+    last_consts_len: u64
+    last_caps_len: u64
+    typeof_ready: bool
+    typeof_reclaims: u64
+    code_sig: u64
+    code_fns: u64
+    code_ins_len: u64
+    code_consts_len: u64
+    initialized: bool
+    pub stats: MethodStats
+}
+
+pub fn MethodCache.new() -> MethodCache {
+    MethodCache {
+        pool: bbp.host.jit.SharedCodePool.new()
+        loops: bbp.vm.numeric_jit.JitCache.new()
+        trampoline_addr: 0
+        ctx_buf: MmapBuf.empty()
+        fn_table_buf: MmapBuf.empty()
+        closure_fid_buf: MmapBuf.empty()
+        globals_buf: MmapBuf.empty()
+        consts_buf: MmapBuf.empty()
+        cap_raw_buf: MmapBuf.empty()
+        cap_read_buf: MmapBuf.empty()
+        obj_cap_start_buf: MmapBuf.empty()
+        fn_ptrs: []
+        globals: bbp.vm.jit_method.GlobalNameTable.new()
+        cap_cell_indices: []
+        last_reclaims: 0
+        last_objs_len: 0
+        last_consts_len: 0
+        last_caps_len: 0
+        typeof_ready: false
+        typeof_reclaims: 0
+        code_sig: 0
+        code_fns: 0
+        code_ins_len: 0
+        code_consts_len: 0
+        initialized: false
+        stats: MethodStats.empty()
+    }
+}
+
+@overflow(wrap)
+priv fn hash_code_sig(code: bbp.vm.code.Code) -> u64 {
+    let h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    h = (h ^ code.source_bytes.len()) * prime
+    for b in code.source_bytes {
+        h = (h ^ b.to_u64()) * prime
+    }
+    if !code.functions.is_empty() {
+        h = (h ^ code.functions[0].count.to_u64()) * prime
+        h = (h ^ code.functions[0].locals.to_u64()) * prime
+    }
+    h
+}
+
+priv fn MethodCache.reset_code_state(mut mc: MethodCache, sig: u64, code: bbp.vm.code.Code) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    mc.fn_ptrs.clear()
+    mc.globals.names.clear()
+    mc.globals.index.clear()
+    mc.cap_cell_indices.clear()
+    mc.last_reclaims = 0
+    mc.last_objs_len = 0
+    mc.last_consts_len = 0
+    mc.last_caps_len = 0
+    mc.typeof_ready = false
+    mc.typeof_reclaims = 0
+    mc.code_sig = sig
+    mc.code_fns = code.functions.len()
+    mc.code_ins_len = code.ins.len()
+    mc.code_consts_len = code.constants.len()
+    if mc.fn_table_buf.addr != 0 {
+        let slots = mc.fn_table_buf.cap_bytes / 8
+        let ft = std.ffi.MutPtr.from_raw<u64>(mc.fn_table_buf.addr)
+        for i in 0..slots {
+            ft.write_at(i, 0)
+        }
+    }
+}
+
+priv fn MethodCache.sync_code_identity(mut mc: MethodCache, code: bbp.vm.code.Code) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let sig = hash_code_sig(code)
+    let mismatch = mc.code_sig != sig
+        || code.functions.len() < mc.code_fns
+        || code.ins.len() < mc.code_ins_len
+        || code.constants.len() < mc.code_consts_len
+    if mismatch {
+        mc.reset_code_state(sig, code)
+    } else {
+        mc.code_fns = code.functions.len()
+        mc.code_ins_len = code.ins.len()
+        mc.code_consts_len = code.constants.len()
+    }
+}
+
+pub fn MethodCache.destroy(mut mc: MethodCache) needs { bbp.host.sys.BbpHostSys } {
+    mc.pool.destroy()
+    mc.loops.destroy()
+    drop_buf(mut mc.ctx_buf)
+    drop_buf(mut mc.fn_table_buf)
+    drop_buf(mut mc.closure_fid_buf)
+    drop_buf(mut mc.globals_buf)
+    drop_buf(mut mc.consts_buf)
+    drop_buf(mut mc.cap_raw_buf)
+    drop_buf(mut mc.cap_read_buf)
+    drop_buf(mut mc.obj_cap_start_buf)
+    mc.trampoline_addr = 0
+    mc.fn_ptrs.clear()
+    mc.cap_cell_indices.clear()
+    mc.initialized = false
+}
+
+pub fn method_ensure_init(mut mc: MethodCache, code: bbp.vm.code.Code) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !mc.initialized {
+        if !ensure_u64_buf(mut mc.ctx_buf, bbp.vm.jit_method.CTX_SLOTS) {
+            return false
+        }
+        let tbuf: Vec<u8> = []
+        if bbp.host.jit.is_arm64() {
+            bbp.vm.jit_method.emit_trampoline_arm64(mut tbuf)
+        } else {
+            bbp.vm.jit_method.emit_trampoline_x64(mut tbuf)
+        }
+        let taddr = mc.pool.publish_code(tbuf)
+        if taddr == 0 { return false }
+        mc.trampoline_addr = taddr
+        mc.initialized = true
+    }
+    let nf = code.functions.len()
+    if mc.fn_ptrs.len() < nf {
+        if !ensure_u64_buf(mut mc.fn_table_buf, nf) { return false }
+        let ft = std.ffi.MutPtr.from_raw<u64>(mc.fn_table_buf.addr)
+        while mc.fn_ptrs.len() < nf {
+            let idx = mc.fn_ptrs.len()
+            mc.fn_ptrs.push(0)
+            ft.write_at(idx, 0)
+        }
+    }
+    true
+}
+
+pub fn method_compile_fn(
+    mut mc: MethodCache,
+    mut lc: bbp.vm.numeric_loop.LoopCache,
+    code: bbp.vm.code.Code,
+    fid: u64
+) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !method_ensure_init(mut mc, code) || fid >= mc.fn_ptrs.len() {
+        return 0
+    }
+    let existing = mc.fn_ptrs[fid]
+    if existing >= 4096 {
+        mc.stats.cache_hits += 1
+        return existing
+    }
+    if existing == 1 {
+        return 0
+    }
+    while lc.method_state.len() <= fid {
+        lc.method_state.push(0)
+        lc.method_hot.push(0)
+    }
+    if !bbp.vm.jit_method.eligible(code, fid.to_i64()) {
+        mc.fn_ptrs[fid] = 1
+        lc.method_state[fid] = 1
+        mc.stats.skipped += 1
+        return 0
+    }
+    let buf: Vec<u8> = []
+    let meta = if bbp.host.jit.is_arm64() {
+        bbp.vm.jit_method.compile_method_arm64(code, fid.to_i64(), mut mc.globals, mut buf)
+    } else {
+        bbp.vm.jit_method.compile_method_x64(code, fid.to_i64(), mut mc.globals, mut buf)
+    }
+    if !meta.ok || buf.is_empty() {
+        mc.fn_ptrs[fid] = 1
+        lc.method_state[fid] = 1
+        mc.stats.skipped += 1
+        return 0
+    }
+    let addr = mc.pool.publish_code(buf)
+    if addr == 0 {
+        mc.fn_ptrs[fid] = 1
+        lc.method_state[fid] = 1
+        mc.stats.skipped += 1
+        return 0
+    }
+    mc.fn_ptrs[fid] = addr
+    let ft = std.ffi.MutPtr.from_raw<u64>(mc.fn_table_buf.addr)
+    ft.write_at(fid, addr)
+    lc.method_state[fid] = 2
+    mc.stats.compiled += 1
+    addr
+}
+
+priv fn method_prepare_fn(
+    mut mc: MethodCache,
+    mut lc: bbp.vm.numeric_loop.LoopCache,
+    code: bbp.vm.code.Code,
+    fid: u64
+) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !method_ensure_init(mut mc, code) || fid >= mc.fn_ptrs.len() {
+        return 0
+    }
+    let ptr = mc.fn_ptrs[fid]
+    if ptr >= 4096 {
+        return ptr
+    }
+    if ptr == 1 {
+        return 0
+    }
+    method_compile_fn(mut mc, mut lc, code, fid)
+}
+
+priv fn find_global_str_word(mut h: bbp.vm.eval_core.VmHeap, s: str) -> u64 {
+    h.intern_str(s).word
+}
+
+priv fn method_sync_context(
+    mut mc: MethodCache,
+    mut h: bbp.vm.eval_core.VmHeap,
+    code: bbp.vm.code.Code
+) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let ctx = std.ffi.MutPtr.from_raw<u64>(mc.ctx_buf.addr)
+    let objs_changed = !mc.typeof_ready
+        || h.gc_collections != mc.last_reclaims
+        || h.objs.len() != mc.last_objs_len
+        || h.captures.len() != mc.last_caps_len
+
+    if objs_changed {
+        let nobj = h.objs.len()
+        if !ensure_u64_buf(mut mc.closure_fid_buf, nobj) { return false }
+        if !ensure_u64_buf(mut mc.obj_cap_start_buf, nobj) { return false }
+        let cf = std.ffi.MutPtr.from_raw<u64>(mc.closure_fid_buf.addr)
+        let ocs = std.ffi.MutPtr.from_raw<u64>(mc.obj_cap_start_buf.addr)
+        let ncaps = h.captures.len()
+        if !ensure_u64_buf(mut mc.cap_raw_buf, ncaps) { return false }
+        if !ensure_u64_buf(mut mc.cap_read_buf, ncaps) { return false }
+        let craw = std.ffi.MutPtr.from_raw<u64>(mc.cap_raw_buf.addr)
+        let cread = std.ffi.MutPtr.from_raw<u64>(mc.cap_read_buf.addr)
+        let hole = bbp.vm.value.js_hole().word
+        mc.cap_cell_indices.clear()
+
+        for ci in 0..ncaps {
+            let cv = h.captures[ci]
+            craw.write_at(ci, cv.word)
+            if bbp.vm.value.is_object(cv) {
+                let coid = bbp.vm.value.id(cv).to_u64()
+                if coid < nobj && (h.objs[coid].kind is .Cell) {
+                    mc.cap_cell_indices.push((ci, coid.to_u32()))
+                    if h.objs[coid].cell_init {
+                        cread.write_at(ci, h.objs[coid].cell_val.word)
+                    } else {
+                        cread.write_at(ci, hole)
+                    }
+                } else {
+                    cread.write_at(ci, hole)
+                }
+            } else {
+                cread.write_at(ci, hole)
+            }
+        }
+
+        let nfn = code.functions.len()
+        for oid in 0..nobj {
+            if h.objs[oid].kind is .Closure {
+                let fid = h.objs[oid].func_id.to_u64()
+                if fid < nfn {
+                    let f = code.functions[fid]
+                    if f.kind < 2 && !f.generator && !f.asynchronous && !f.eval {
+                        cf.write_at(oid, fid + 1)
+                    } else {
+                        cf.write_at(oid, 0)
+                    }
+                } else {
+                    cf.write_at(oid, 0)
+                }
+                if h.objs[oid].captures_len > 0 {
+                    ocs.write_at(oid, h.objs[oid].captures_start + 1)
+                } else {
+                    ocs.write_at(oid, 0)
+                }
+            } else {
+                cf.write_at(oid, 0)
+                ocs.write_at(oid, 0)
+            }
+        }
+        mc.last_objs_len = nobj
+        mc.last_caps_len = ncaps
+    } else if !mc.cap_cell_indices.is_empty() {
+        let cread = std.ffi.MutPtr.from_raw<u64>(mc.cap_read_buf.addr)
+        let hole = bbp.vm.value.js_hole().word
+        for (ci, coid) in mc.cap_cell_indices {
+            let uoid = coid.to_u64()
+            if uoid < h.objs.len() && (h.objs[uoid].kind is .Cell) && h.objs[uoid].cell_init {
+                cread.write_at(ci, h.objs[uoid].cell_val.word)
+            } else {
+                cread.write_at(ci, hole)
+            }
+        }
+    }
+
+    if !mc.typeof_ready || h.gc_collections != mc.last_reclaims || h.consts.len() != mc.last_consts_len {
+        let nc = h.consts.len()
+        if !ensure_u64_buf(mut mc.consts_buf, nc) { return false }
+        let cp = std.ffi.MutPtr.from_raw<u64>(mc.consts_buf.addr)
+        for i in 0..nc {
+            cp.write_at(i, h.consts[i].word)
+        }
+        mc.last_consts_len = nc
+    }
+
+    if !mc.typeof_ready || mc.typeof_reclaims != h.gc_collections {
+        let names: [str] = ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"]
+        for i in 0..names.len() {
+            ctx.write_at(bbp.vm.jit_method.CTX_STR_TYPEOF_BASE + i, find_global_str_word(mut h, names[i]))
+        }
+        mc.typeof_ready = true
+        mc.typeof_reclaims = h.gc_collections
+    }
+
+    let ng = mc.globals.names.len()
+    if ng > 0 {
+        if !ensure_u64_buf(mut mc.globals_buf, ng) { return false }
+        let gp = std.ffi.MutPtr.from_raw<u64>(mc.globals_buf.addr)
+        let goid = h.global_id.to_u64()
+        let hole = bbp.vm.value.js_hole().word
+        for i in 0..ng {
+            let key = mc.globals.names[i]
+            match h.get_prop_own_idx(goid, key) {
+                .Some(pi) => {
+                    let prop = h.objs[goid].props[pi]
+                    if bbp.vm.value.is_hole(prop.getter) && bbp.vm.value.is_hole(prop.setter)
+                        && !bbp.vm.value.is_hole(prop.value) {
+                        gp.write_at(i, prop.value.word)
+                    } else {
+                        gp.write_at(i, hole)
+                    }
+                }
+                .None => gp.write_at(i, hole)
+            }
+        }
+    }
+
+    mc.last_reclaims = h.gc_collections
+    ctx.write_at(bbp.vm.jit_method.CTX_FN_TABLE_PTR, mc.fn_table_buf.addr)
+    ctx.write_at(bbp.vm.jit_method.CTX_FN_TABLE_LEN, mc.fn_ptrs.len())
+    ctx.write_at(bbp.vm.jit_method.CTX_GLOBALS_PTR, mc.globals_buf.addr)
+    ctx.write_at(bbp.vm.jit_method.CTX_GLOBALS_LEN, ng)
+    ctx.write_at(bbp.vm.jit_method.CTX_CLOSURE_FID_PTR, mc.closure_fid_buf.addr)
+    ctx.write_at(bbp.vm.jit_method.CTX_CLOSURE_FID_LEN, h.objs.len())
+    ctx.write_at(bbp.vm.jit_method.CTX_CONSTS_PTR, mc.consts_buf.addr)
+    ctx.write_at(bbp.vm.jit_method.CTX_CONSTS_LEN, h.consts.len())
+    ctx.write_at(bbp.vm.jit_method.CTX_CAP_RAW_PTR, mc.cap_raw_buf.addr)
+    ctx.write_at(bbp.vm.jit_method.CTX_CAP_READ_PTR, mc.cap_read_buf.addr)
+    ctx.write_at(bbp.vm.jit_method.CTX_OBJ_CAP_START_PTR, mc.obj_cap_start_buf.addr)
+    ctx.write_at(bbp.vm.jit_method.CTX_OBJ_CAP_LEN, h.objs.len())
+    true
+}
+
+pub fn method_try_enter(
+    mut mc: MethodCache,
+    mut lc: bbp.vm.numeric_loop.LoopCache,
+    mut h: bbp.vm.eval_core.VmHeap,
+    code: bbp.vm.code.Code,
+    step_limit: i64
+) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !bbp.host.jit.is_arm64() || !h.jit_enabled || h.frames.is_empty() {
+        return false
+    }
+    let top = h.frames.len() - 1
+    let fr = h.frames[top]
+    if fr.constructing || fr.argc > 6 || fr.fid >= code.functions.len() {
+        return false
+    }
+    let f = code.functions[fr.fid]
+    if f.kind >= 2 || f.generator || f.asynchronous || f.eval {
+        return false
+    }
+    let left = step_limit - h.steps
+    if left <= 0 {
+        return false
+    }
+    let code_ptr = method_prepare_fn(mut mc, mut lc, code, fr.fid)
+    if code_ptr == 0 {
+        return false
+    }
+
+    let ctx = std.ffi.MutPtr.from_raw<u64>(mc.ctx_buf.addr)
+    let arg_start = fr.local_base + f.locals.to_u64()
+    let undef = bbp.vm.value.js_undefined().word
+
+    for _attempt in 0..8u64 {
+        if !method_sync_context(mut mc, mut h, code) {
+            return false
+        }
+        ctx.write_at(bbp.vm.jit_method.CTX_STATUS, 0)
+        ctx.write_at(bbp.vm.jit_method.CTX_WANT_COMPILE_FID, 0)
+        ctx.write_at(bbp.vm.jit_method.CTX_STEPS_LEFT, left.to_u64())
+        ctx.write_at(bbp.vm.jit_method.CTX_STEPS_INITIAL, left.to_u64())
+        ctx.write_at(bbp.vm.jit_method.CTX_DEPTH, 0)
+        ctx.write_at(bbp.vm.jit_method.CTX_MAX_DEPTH, bbp.vm.jit_method.METHOD_MAX_DEPTH.to_u64())
+        ctx.write_at(bbp.vm.jit_method.CTX_ENTRY_CALLEE, fr.callee.word)
+        ctx.write_at(bbp.vm.jit_method.CTX_ENTRY_RECEIVER, fr.receiver.word)
+        ctx.write_at(bbp.vm.jit_method.CTX_ENTRY_ARGC, fr.argc)
+        for j in 0..6u64 {
+            let av = if j < fr.argc && arg_start + j < h.locals.len() {
+                h.locals[arg_start + j].word
+            } else {
+                undef
+            }
+            ctx.write_at(bbp.vm.jit_method.CTX_ENTRY_ARG0 + j, av)
+        }
+
+        let st = bbp.host.jit.call_jit(mc.trampoline_addr, mc.ctx_buf.addr, code_ptr, 0, 0, 0, 0)
+        mc.stats.entries += 1
+        if st == 0 {
+            let ret_w = ctx.read_at(bbp.vm.jit_method.CTX_RET_VAL)
+            let sl = ctx.read_at(bbp.vm.jit_method.CTX_STEPS_LEFT).to_i64()
+            let raw_used = left - sl
+            let used = if raw_used > 0 { raw_used } else { 1 }
+            h.steps += used
+            mc.stats.native_steps += used.to_u64()
+            let _ = h.frames.pop() catch { std.NotFound { .. } => return false }
+            while h.locals.len() > fr.local_base {
+                let _ = h.locals.pop() catch { std.NotFound { .. } => break }
+            }
+            while h.operands.len() > fr.operand_base {
+                let _ = h.operands.pop() catch { std.NotFound { .. } => break }
+            }
+            h.operands.push(bbp.vm.value.Value { word: ret_w })
+            return true
+        }
+        if st == 1 {
+            let want = ctx.read_at(bbp.vm.jit_method.CTX_WANT_COMPILE_FID)
+            if want > 0 {
+                let wfid = want - 1
+                if method_compile_fn(mut mc, mut lc, code, wfid) != 0 {
+                    mc.stats.retries += 1
+                    continue
+                }
+            }
+            mc.stats.deopts += 1
+            return false
+        }
+        if st == 2 {
+            h.steps = step_limit
+            h.fault = .InstructionLimit
+            return true
+        }
+        mc.stats.deopts += 1
+        return false
+    }
+    mc.stats.deopts += 1
+    false
+}
+
+pub fn evaluate_method_jit(
+    mut mc: MethodCache,
+    mut h: bbp.vm.eval_core.VmHeap,
+    mut code: bbp.vm.code.Code,
+    step_limit: i64
+) -> bbp.vm.eval_core.EvalResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let lc = bbp.vm.numeric_loop.LoopCache.new()
+    mc.sync_code_identity(code)
+    lc.enable_method_jit(code.functions.len())
+    loop {
+        if lc.method_ready && !h.frames.is_empty() {
+            lc.method_ready = false
+            let entered = method_try_enter(mut mc, mut lc, mut h, code, step_limit)
+            if entered {
+                if h.fault != .None {
+                    return bbp.vm.eval_core.EvalResult {
+                        status: .Faulted
+                        value: bbp.vm.value.js_undefined()
+                        fault: h.fault
+                        steps: h.steps
+                    }
+                }
+                if h.frames.is_empty() {
+                    let rv = if !h.operands.is_empty() {
+                        h.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+                    } else {
+                        bbp.vm.value.js_undefined()
+                    }
+                    return bbp.vm.eval_core.EvalResult {
+                        status: .Returned
+                        value: rv
+                        fault: .None
+                        steps: h.steps
+                    }
+                }
+                continue
+            }
+        }
+        if lc.native_ready && !h.frames.is_empty() {
+            let ran_native = bbp.vm.numeric_jit.advance(mut mc.loops, mut lc, mut h, step_limit)
+            if !ran_native && lc.native_failed {
+                let _ = bbp.vm.numeric_loop.run_numeric_loop(mut lc, mut h, step_limit - h.steps)
+            }
+            lc.native_ready = false
+        }
+        match bbp.vm.eval_core.run_until_depth_jit_step(mut h, mut code, step_limit, 0, mut lc) {
+            .Some(res) => return res
+            .None => {
+                if (lc.method_ready || lc.native_ready) && !h.frames.is_empty() {
+                    continue
+                }
+                let rv = if !h.operands.is_empty() {
+                    h.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+                } else {
+                    bbp.vm.value.js_undefined()
+                }
+                return bbp.vm.eval_core.EvalResult {
+                    status: .Returned
+                    value: rv
+                    fault: .None
+                    steps: h.steps
+                }
+            }
+        }
+    }
+}
+
+pub fn run_code_method_jit(
+    mut code: bbp.vm.code.Code,
+    step_limit: i64,
+    mut mc: MethodCache
+) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let (h, ok) = bbp.vm.eval_core.prepare_run_code(mut code, step_limit)
+    if !ok {
+        return (move h, bbp.vm.eval_core.EvalResult {
+            status: .Faulted
+            value: bbp.vm.value.js_undefined()
+            fault: .InvalidState
+            steps: 0
+        })
+    }
+    mc.typeof_ready = false
+    let res = evaluate_method_jit(mut mc, mut h, mut code, step_limit)
+    (move h, res)
+}
+
+pub fn eval_js_method_jit(
+    source: [u8],
+    step_limit: i64,
+    mut mc: MethodCache
+) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = false
+    let gsp: Vec<u8> = []
+    if !bbp.vm.js_lower.compile(mut p, source, mut gsp) {
+        return (bbp.vm.eval_core.empty_heap_pub(.SyntaxError), bbp.vm.eval_core.EvalResult {
+            status: .Faulted
+            value: bbp.vm.value.js_undefined()
+            fault: .SyntaxError
+            steps: 0
+        })
+    }
+    let code = bbp.vm.code.Code.default()
+    if !bbp.vm.code.load_bytes(mut code, gsp) {
+        return (bbp.vm.eval_core.empty_heap_pub(.InvalidState), bbp.vm.eval_core.EvalResult {
+            status: .Faulted
+            value: bbp.vm.value.js_undefined()
+            fault: .InvalidState
+            steps: 0
+        })
+    }
+    run_code_method_jit(mut code, step_limit, mut mc)
+}
+
+pub fn eval_script_method_jit(
+    mut s: bbp.vm.eval_core.SessionVm,
+    source: [u8],
+    step_limit: i64,
+    mut mc: MethodCache
+) -> bbp.vm.eval_core.EvalResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let (ok, limit) = bbp.vm.eval_core.prepare_session_script(mut s, source, step_limit)
+    if !ok {
+        return bbp.vm.eval_core.EvalResult {
+            status: .Faulted
+            value: bbp.vm.value.js_undefined()
+            fault: s.heap.fault
+            steps: s.heap.steps
+        }
+    }
+    let res = evaluate_method_jit(mut mc, mut s.heap, mut s.code, limit)
+    if res.status != .Returned {
+        s.heap.frames.clear()
+        s.heap.locals.clear()
+        s.heap.operands.clear()
+        s.heap.handlers.clear()
+        s.heap.threw = false
+        s.heap.fault = .None
+    }
+    res
+}

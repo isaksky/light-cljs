@@ -4753,7 +4753,7 @@ priv fn fast_call_closure_from_stack(mut h: VmHeap, code: bbp.vm.code.Code, base
     if cid >= h.objs.len() || !(h.objs[cid].kind is .Closure) { return false }
     let fid = h.objs[cid].func_id.to_u64()
     let f = code.functions[fid]
-    if f.kind != 0 || f.generator || f.asynchronous { return false }
+    if f.kind >= 2 || f.generator || f.asynchronous { return false }
     let lb = h.locals.len()
     let n_locals = f.locals.to_u64()
     let n_params = f.params.to_u64()
@@ -4839,6 +4839,28 @@ priv fn fast_set_indexed_num(mut h: VmHeap, obj: bbp.vm.value.Value, k: bbp.vm.v
             h.objs[oid].elems[idx] = val
             return true
         }
+    }
+    false
+}
+
+priv fn note_method_call(mut lc: bbp.vm.numeric_loop.LoopCache, fid: u64) -> bool {
+    while lc.method_state.len() <= fid {
+        lc.method_state.push(0)
+        lc.method_hot.push(0)
+    }
+    let st = lc.method_state[fid]
+    if st == 2 {
+        lc.method_ready = true
+        return true
+    }
+    if st == 1 {
+        return false
+    }
+    let cnt = lc.method_hot[fid] + 1
+    lc.method_hot[fid] = cnt
+    if cnt >= 16 {
+        lc.method_ready = true
+        return true
     }
     false
 }
@@ -5107,6 +5129,9 @@ priv fn run_until_depth_inner(
                 let base = h.operands.len() - n - 1
                 let callee = h.operands[base]
                 if fast_call_closure_from_stack(mut h, code, base, n, callee) {
+                    if jit_yield && lc.method_enabled && note_method_call(mut lc, h.frames[h.frames.len() - 1].fid) {
+                        return .None
+                    }
                     continue
                 }
                 let args: Vec<bbp.vm.value.Value> = Vec.with_capacity(n)
@@ -5124,8 +5149,19 @@ priv fn run_until_depth_inner(
                 let args: Vec<bbp.vm.value.Value> = Vec.with_capacity(n)
                 for i in 0..n { args.push(h.operands[base + 2 + i]) }
                 while h.operands.len() > base { let _ = pop_op(mut h) }
+                let prev_frames = h.frames.len()
                 if !push_call(mut h, mut code, step_limit, callee, recv, args, false) {
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
+                } else if jit_yield && lc.method_enabled && h.frames.len() > prev_frames {
+                    let nfr = h.frames[h.frames.len() - 1]
+                    let nf = code.functions[nfr.fid]
+                    if nf.kind < 2 && !nf.generator && !nf.asynchronous && !nf.eval
+                        && bbp.vm.value.is_object(nfr.callee)
+                        && (h.objs[bbp.vm.value.id(nfr.callee).to_u64()].kind is .Closure) {
+                        if note_method_call(mut lc, nfr.fid) {
+                            return .None
+                        }
+                    }
                 }
             }
             .Callee => h.operands.push(h.frames[top].callee)
@@ -5502,6 +5538,22 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
     for ss in src.site_sources { dst.site_sources.push(ss) }
     dst.site_records.reserve(src.site_records.len())
     for sr in src.site_records { dst.site_records.push(sr) }
+    dst.heights.reserve(src.heights.len())
+    for ht in src.heights { dst.heights.push(ht) }
+    dst.depths.reserve(src.depths.len())
+    for dp in src.depths { dst.depths.push(dp) }
+    if !src.deep_depths.is_empty() {
+        dst.deep_depths.reserve(src.deep_depths.len())
+        for dd in src.deep_depths {
+            dst.deep_depths.push(bbp.vm.code.DeepDepth {
+                pc: dd.pc + ins_off.to_u32()
+                depth: dd.depth
+            })
+        }
+        if dst.deep_depths.len() > 1 {
+            bbp.vm.code.sort_deep_depths(mut dst)
+        }
+    }
     fn_off
 }
 
