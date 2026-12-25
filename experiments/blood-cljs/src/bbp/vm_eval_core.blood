@@ -42,6 +42,7 @@ pub enum ObjKind {
     JsPromise
     PromiseClosure
     JsGenerator
+    JsAsyncGenerator
     Error
 }
 
@@ -64,8 +65,26 @@ pub struct GeneratorState {
 }
 
 @derive(Copy, Eq)
+pub struct AsyncGenRequest {
+    pub promise_oid: u32
+    pub kind: u8
+    pub arg: bbp.vm.value.Value
+}
+
+pub struct AsyncGenState {
+    pub state: u8
+    pub waiting_await: bool
+    pub frame: CallFrame
+    pub locals: Vec<bbp.vm.value.Value>
+    pub operands: Vec<bbp.vm.value.Value>
+    pub handlers: Vec<ExHandler>
+    pub queue: Vec<AsyncGenRequest>
+    pub queue_head: u64
+}
+
+@derive(Copy, Eq)
 pub struct PromiseReaction {
-    pub is_async_resume: bool
+    pub mode: u8
     pub async_id: u32
     pub child_pid: u32
     pub has_child: bool
@@ -193,6 +212,7 @@ pub enum HandlerKind {
     PendingJump
     Async
     Gen
+    AsyncGen
 }
 
 @derive(Copy, Eq)
@@ -242,6 +262,7 @@ pub struct VmHeap {
     pub microtask_head: u64
     pub suspended_asyncs: Vec<SuspendedAsync>
     pub generators: Vec<GeneratorState>
+    pub async_gens: Vec<AsyncGenState>
     pub typed_arrays: Vec<TypedArrayState>
     pub stdout_buf: Vec<u8>
     pub stderr_buf: Vec<u8>
@@ -264,6 +285,8 @@ pub struct VmHeap {
     pub dv_proto: u32
     pub promise_proto: u32
     pub gen_proto: u32
+    pub async_iter_proto: u32
+    pub async_gen_proto: u32
     pub ta_proto: u32
     pub ta_protos: Vec<u32>
     pub err_proto: u32
@@ -1453,6 +1476,7 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
         microtask_head: 0
         suspended_asyncs: []
         generators: []
+        async_gens: []
         typed_arrays: []
         stdout_buf: []
         stderr_buf: []
@@ -1475,6 +1499,8 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
         dv_proto: 0
         promise_proto: 0
         gen_proto: 0
+        async_iter_proto: 0
+        async_gen_proto: 0
         ta_proto: 0
         ta_protos: []
         err_proto: 0
@@ -1522,6 +1548,9 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
     h.dv_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
     h.promise_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
     h.gen_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    h.async_iter_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    h.async_gen_proto = h.alloc_obj(.Plain, .Some(h.async_iter_proto))
+    h.set_prop_sym(h.async_gen_proto.to_u64(), 2, h.intern_str("AsyncGenerator"), false)
     h.ta_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
     for _ in 0..11u64 {
         let tp = h.alloc_obj(.Plain, .Some(h.ta_proto))
@@ -1627,13 +1656,46 @@ pub fn is_callable_val(h: VmHeap, v: bbp.vm.value.Value) -> bool {
 
 priv fn empty_reaction() -> PromiseReaction {
     PromiseReaction {
-        is_async_resume: false
+        mode: 0
         async_id: 0
         child_pid: 0
         has_child: false
         on_fulfilled: bbp.vm.value.js_undefined()
         on_rejected: bbp.vm.value.js_undefined()
     }
+}
+
+priv fn promise_attach_reaction(mut h: VmHeap, pid: u32, rx: PromiseReaction) {
+    let idx = pid.to_u64()
+    if idx >= h.promises.len() { return }
+    h.promises[idx].handled = true
+    let st = h.promises[idx].state
+    if st == 0 {
+        h.promises[idx].reactions.push(rx)
+    } else {
+        let rv = h.promises[idx].result
+        h.microtasks.push(Microtask {
+            kind: 0
+            is_rejected: st == 2
+            value: rv
+            reaction: rx
+            target_pid: 0
+            fn_val: bbp.vm.value.js_undefined()
+        })
+    }
+}
+
+pub fn cmp_str_u16(h: VmHeap, a: bbp.vm.value.Value, b: bbp.vm.value.Value) -> i64 {
+    let la = h.str_len(a)
+    let lb = h.str_len(b)
+    let lim = if la < lb { la } else { lb }
+    for i in 0..lim {
+        let ua = h.str_unit(a, i)
+        let ub = h.str_unit(b, i)
+        if ua < ub { return -1 }
+        if ua > ub { return 1 }
+    }
+    if la < lb { -1 } else if la > lb { 1 } else { 0 }
 }
 
 pub fn alloc_promise(mut h: VmHeap) -> bbp.vm.value.Value {
@@ -1748,29 +1810,15 @@ pub fn promise_perform_then(
 ) {
     let idx = pid.to_u64()
     if idx >= h.promises.len() { return }
-    h.promises[idx].handled = true
     let rx = PromiseReaction {
-        is_async_resume: false
+        mode: 0
         async_id: 0
         child_pid
         has_child
         on_fulfilled: on_ful
         on_rejected: on_rej
     }
-    let st = h.promises[idx].state
-    if st == 0 {
-        h.promises[idx].reactions.push(rx)
-    } else {
-        let rv = h.promises[idx].result
-        h.microtasks.push(Microtask {
-            kind: 0
-            is_rejected: st == 2
-            value: rv
-            reaction: rx
-            target_pid: 0
-            fn_val: bbp.vm.value.js_undefined()
-        })
-    }
+    promise_attach_reaction(mut h, pid, rx)
 }
 
 pub fn make_resolving_pair(mut h: VmHeap, pid: u32) -> (bbp.vm.value.Value, bbp.vm.value.Value) {
@@ -2158,6 +2206,24 @@ priv fn raise_val(mut h: VmHeap, exc: bbp.vm.value.Value, stop_depth: u64) -> Op
             h.generators[gid].handlers.clear()
             return .Some(EvalResult { status: .Thrown, value: exc, fault: .None, steps: h.steps })
         }
+        if hd.kind is .AsyncGen {
+            let ag_obj = hd.value
+            let agid = h.objs[bbp.vm.value.id(ag_obj).to_u64()].func_id.to_u64()
+            let _ = h.handlers.pop() catch { std.NotFound { .. } => hd }
+            while h.frames.len() > hd.frame {
+                let pf = h.frames.pop() catch { std.NotFound { .. } => break }
+                while h.operands.len() > pf.operand_base { let _ = pop_op(mut h) }
+                while h.locals.len() > pf.local_base {
+                    let _ = h.locals.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+                }
+            }
+            h.async_gens[agid].state = 3
+            h.async_gens[agid].waiting_await = false
+            h.async_gens[agid].locals.clear()
+            h.async_gens[agid].operands.clear()
+            h.async_gens[agid].handlers.clear()
+            return .Some(EvalResult { status: .Thrown, value: exc, fault: .None, steps: h.steps })
+        }
         let _ = h.handlers.pop() catch { std.NotFound { .. } => hd }
     }
 }
@@ -2166,6 +2232,7 @@ priv fn return_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, val: 
     let top = h.frames.len() - 1
     let async_outer: Option<bbp.vm.value.Value> = .None
     let gen_outer: Option<bbp.vm.value.Value> = .None
+    let async_gen_outer: Option<bbp.vm.value.Value> = .None
     while !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame == top {
         let hidx = h.handlers.len() - 1
         if h.handlers[hidx].kind is .Finally {
@@ -2183,6 +2250,9 @@ priv fn return_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, val: 
         if h.handlers[hidx].kind is .Gen {
             gen_outer = .Some(h.handlers[hidx].value)
         }
+        if h.handlers[hidx].kind is .AsyncGen {
+            async_gen_outer = .Some(h.handlers[hidx].value)
+        }
         let hd = h.handlers[hidx]
         let _ = h.handlers.pop() catch { std.NotFound { .. } => hd }
     }
@@ -2190,6 +2260,15 @@ priv fn return_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, val: 
     while h.operands.len() > frame.operand_base { let _ = pop_op(mut h) }
     while h.locals.len() > frame.local_base {
         let _ = h.locals.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+    }
+    if async_gen_outer is .Some(ag_obj) {
+        let agid = h.objs[bbp.vm.value.id(ag_obj).to_u64()].func_id.to_u64()
+        h.async_gens[agid].state = 3
+        h.async_gens[agid].waiting_await = false
+        h.async_gens[agid].locals.clear()
+        h.async_gens[agid].operands.clear()
+        h.async_gens[agid].handlers.clear()
+        return .Some(EvalResult { status: .Returned, value: val, fault: .None, steps: h.steps })
     }
     if gen_outer is .Some(gen_obj) {
         let gid = h.objs[bbp.vm.value.id(gen_obj).to_u64()].func_id.to_u64()
@@ -2793,104 +2872,66 @@ priv fn exec_cold_ins(
             let x = pop_op(mut h)
             h.operands.push(bbp.vm.value.boolean(bbp.vm.value.is_object(x)))
         }
-        .GetIterator { .. } => {
+        .GetIterator { asynchronous } => {
             let iterable = pop_op(mut h)
-            if bbp.vm.value.is_object(iterable) {
-                let src_id = bbp.vm.value.id(iterable).to_u64()
-                if h.objs[src_id].kind is .ArrayIter {
-                    let next_id = h.alloc_obj(.NativeIterNext, .Some(h.fn_proto))
-                    let rec_id = h.alloc_obj(.Plain, .Some(h.obj_proto))
-                    h.set_prop_own_flags(rec_id.to_u64(), "iterator", iterable, true)
-                    h.set_prop_own_flags(rec_id.to_u64(), "next", bbp.vm.value.object(next_id.to_i64()), true)
-                    h.operands.push(bbp.vm.value.object(rec_id.to_i64()))
+            if asynchronous {
+                if bbp.vm.value.is_null(iterable) || bbp.vm.value.is_undefined(iterable) {
+                    let _ = h.throw_error(h.type_err_proto, "TypeError", "value is not async iterable")
+                    if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                     return .None
                 }
-                if !(h.objs[src_id].kind is .JsMap) && !(h.objs[src_id].kind is .JsSet)
-                    && !(h.objs[src_id].kind is .Array) && !(h.objs[src_id].kind is .Arguments) {
-                    if find_prop_chain(h, iterable, "", 0) is .Some((poid, pi)) {
-                        let iter_fn = h.objs[poid].props[pi].value
-                        if bbp.vm.value.is_object(iter_fn) {
-                            let ik = h.objs[bbp.vm.value.id(iter_fn).to_u64()].kind
-                            if ik is .Closure || ik is .BoundFn || ik is .Builtin {
-                                match h.call_sync(code, step_limit, iter_fn, iterable, [], false) {
-                                    .Ok(iter_obj) => {
-                                        let next_k = h.intern_str("next")
-                                        let next_fn = h.get_prop_val(code, step_limit, iter_obj, next_k)
-                                        if h.threw || h.fault != .None { return .None }
-                                        let rec_id = h.alloc_obj(.Plain, .Some(h.obj_proto))
-                                        h.set_prop_own_flags(rec_id.to_u64(), "iterator", iter_obj, true)
-                                        h.set_prop_own_flags(rec_id.to_u64(), "next", next_fn, true)
-                                        h.operands.push(bbp.vm.value.object(rec_id.to_i64()))
-                                        return .None
-                                    }
-                                    .Err(er) => {
-                                        if er.status == .Thrown {
-                                            h.threw = true
-                                            h.thrown_val = er.value
-                                            return .None
-                                        }
-                                        return .Some(er)
-                                    }
-                                }
+                let saved_threw = h.threw
+                let saved_thrown = h.thrown_val
+                h.threw = false
+                let method = h.get_prop_val(code, step_limit, iterable, bbp.vm.value.symbol_value(1))
+                if h.threw || h.fault != .None {
+                    if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
+                    return .None
+                }
+                h.threw = saved_threw
+                h.thrown_val = saved_thrown
+                if !bbp.vm.value.is_undefined(method) && !bbp.vm.value.is_null(method) {
+                    if !is_callable_val(h, method) {
+                        let _ = h.throw_error(h.type_err_proto, "TypeError", "value is not async iterable")
+                        if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
+                        return .None
+                    }
+                    let empty_args: [bbp.vm.value.Value; 0] = []
+                    match h.call_sync(code, step_limit, method, iterable, empty_args, false) {
+                        .Ok(iter_obj) => {
+                            if !bbp.vm.value.is_object(iter_obj) {
+                                let _ = h.throw_error(h.type_err_proto, "TypeError", "iterator must be an object")
+                                if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
+                                return .None
                             }
+                            let next_k = h.intern_str("next")
+                            let next_fn = h.get_prop_val(code, step_limit, iter_obj, next_k)
+                            if h.threw || h.fault != .None {
+                                if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
+                                return .None
+                            }
+                            let rec_id = h.alloc_obj(.Plain, .Some(h.obj_proto))
+                            h.set_prop_own_flags(rec_id.to_u64(), "iterator", iter_obj, true)
+                            h.set_prop_own_flags(rec_id.to_u64(), "next", next_fn, true)
+                            h.set_prop_own_flags(rec_id.to_u64(), "sync", bbp.vm.value.boolean(false), true)
+                            h.operands.push(bbp.vm.value.object(rec_id.to_i64()))
+                            return .None
+                        }
+                        .Err(er) => {
+                            if er.status == .Thrown {
+                                h.threw = true
+                                h.thrown_val = er.value
+                                if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
+                                return .None
+                            }
+                            return .Some(er)
                         }
                     }
                 }
             }
-            let it_id = h.alloc_obj(.ArrayIter, .None)
-            if bbp.vm.value.is_object(iterable) {
-                let src_id = bbp.vm.value.id(iterable).to_u64()
-                if h.objs[src_id].kind is .JsMap {
-                    let mid = h.objs[src_id].func_id.to_u64()
-                    let entry_count = h.map_entries[mid].len()
-                    for ei in 0..entry_count {
-                        let (mk, mv) = h.map_entries[mid][ei]
-                        let pair_id = h.alloc_obj(.Array, .Some(h.arr_proto))
-                        h.objs[pair_id.to_u64()].elems.push(mk)
-                        h.objs[pair_id.to_u64()].elems.push(mv)
-                        h.objs[it_id.to_u64()].elems.push(bbp.vm.value.object(pair_id.to_i64()))
-                    }
-                    h.objs[it_id.to_u64()].iter_idx = 0
-                    h.objs[it_id.to_u64()].cell_init = false
-                } else if h.objs[src_id].kind is .JsTypedArray {
-                    let ta = h.typed_arrays[h.objs[src_id].func_id.to_u64()]
-                    for ei in 0..ta.length {
-                        let tv = ta_get_elem(mut h, ta, ei)
-                        h.objs[it_id.to_u64()].elems.push(tv)
-                    }
-                    h.objs[it_id.to_u64()].iter_idx = 0
-                    h.objs[it_id.to_u64()].cell_init = false
-                } else if h.objs[src_id].kind is .JsSet {
-                    let mid = h.objs[src_id].func_id.to_u64()
-                    let entry_count = h.map_entries[mid].len()
-                    for ei in 0..entry_count {
-                        let (mk, _) = h.map_entries[mid][ei]
-                        h.objs[it_id.to_u64()].elems.push(mk)
-                    }
-                    h.objs[it_id.to_u64()].iter_idx = 0
-                    h.objs[it_id.to_u64()].cell_init = false
-                } else {
-                    h.objs[it_id.to_u64()].func_id = bbp.vm.value.id(iterable)
-                    h.objs[it_id.to_u64()].iter_idx = 0
-                    h.objs[it_id.to_u64()].cell_init = true
-                }
-            } else if bbp.vm.value.is_string(iterable) {
-                let slen = h.str_len(iterable)
-                for si in 0..slen {
-                    let ch: [u16] = [h.str_unit(iterable, si)]
-                    let sv = h.intern_u16(ch)
-                    h.objs[it_id.to_u64()].elems.push(sv)
-                }
-                h.objs[it_id.to_u64()].iter_idx = 0
-                h.objs[it_id.to_u64()].cell_init = false
-            } else {
-                return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .TypeError, steps: h.steps })
+            if get_sync_iterator_record(mut h, code, step_limit, stop_depth, iterable, asynchronous) is .Some(res) {
+                return .Some(res)
             }
-            let next_id = h.alloc_obj(.NativeIterNext, .Some(h.fn_proto))
-            let rec_id = h.alloc_obj(.Plain, .Some(h.obj_proto))
-            h.set_prop_own_flags(rec_id.to_u64(), "iterator", bbp.vm.value.object(it_id.to_i64()), true)
-            h.set_prop_own_flags(rec_id.to_u64(), "next", bbp.vm.value.object(next_id.to_i64()), true)
-            h.operands.push(bbp.vm.value.object(rec_id.to_i64()))
         }
         .ForInStart => {
             let v = pop_op(mut h)
@@ -3194,7 +3235,7 @@ priv fn exec_cold_ins(
         }
         .GeneratorStart { .. } => {}
         .GeneratorInitialYield => {
-            if gen_initial_yield(mut h, stop_depth, top) is .Some(res) {
+            if gen_initial_yield(mut h, code, stop_depth, top) is .Some(res) {
                 return .Some(res)
             }
         }
@@ -3244,10 +3285,135 @@ priv fn empty_suspended_async() -> SuspendedAsync {
     }
 }
 
+priv fn get_sync_iterator_record(
+    mut h: VmHeap,
+    code: bbp.vm.code.Code,
+    step_limit: i64,
+    stop_depth: u64,
+    iterable: bbp.vm.value.Value,
+    set_sync_flag: bool
+) -> Option<EvalResult> {
+    if bbp.vm.value.is_null(iterable) || bbp.vm.value.is_undefined(iterable) {
+        let _ = h.throw_error(h.type_err_proto, "TypeError", "value is not iterable")
+        return handle_call_fail(mut h, stop_depth)
+    }
+    if bbp.vm.value.is_object(iterable) {
+        let src_id = bbp.vm.value.id(iterable).to_u64()
+        if h.objs[src_id].kind is .ArrayIter {
+            let next_id = h.alloc_obj(.NativeIterNext, .Some(h.fn_proto))
+            let rec_id = h.alloc_obj(.Plain, .Some(h.obj_proto))
+            h.set_prop_own_flags(rec_id.to_u64(), "iterator", iterable, true)
+            h.set_prop_own_flags(rec_id.to_u64(), "next", bbp.vm.value.object(next_id.to_i64()), true)
+            if set_sync_flag {
+                h.set_prop_own_flags(rec_id.to_u64(), "sync", bbp.vm.value.boolean(true), true)
+            }
+            h.operands.push(bbp.vm.value.object(rec_id.to_i64()))
+            return .None
+        }
+        if !(h.objs[src_id].kind is .JsMap) && !(h.objs[src_id].kind is .JsSet)
+            && !(h.objs[src_id].kind is .Array) && !(h.objs[src_id].kind is .Arguments)
+            && !(h.objs[src_id].kind is .JsTypedArray) {
+            if find_prop_chain(h, iterable, "", 0) is .Some((poid, pi)) {
+                let iter_fn = h.objs[poid].props[pi].value
+                if bbp.vm.value.is_object(iter_fn) {
+                    let ik = h.objs[bbp.vm.value.id(iter_fn).to_u64()].kind
+                    if ik is .Closure || ik is .BoundFn || ik is .Builtin {
+                        match h.call_sync(code, step_limit, iter_fn, iterable, [], false) {
+                            .Ok(iter_obj) => {
+                                let next_k = h.intern_str("next")
+                                let next_fn = h.get_prop_val(code, step_limit, iter_obj, next_k)
+                                if h.threw || h.fault != .None {
+                                    return handle_call_fail(mut h, stop_depth)
+                                }
+                                let rec_id = h.alloc_obj(.Plain, .Some(h.obj_proto))
+                                h.set_prop_own_flags(rec_id.to_u64(), "iterator", iter_obj, true)
+                                h.set_prop_own_flags(rec_id.to_u64(), "next", next_fn, true)
+                                if set_sync_flag {
+                                    h.set_prop_own_flags(rec_id.to_u64(), "sync", bbp.vm.value.boolean(true), true)
+                                }
+                                h.operands.push(bbp.vm.value.object(rec_id.to_i64()))
+                                return .None
+                            }
+                            .Err(er) => {
+                                if er.status == .Thrown {
+                                    h.threw = true
+                                    h.thrown_val = er.value
+                                    return handle_call_fail(mut h, stop_depth)
+                                }
+                                return .Some(er)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let it_id = h.alloc_obj(.ArrayIter, .None)
+    if bbp.vm.value.is_object(iterable) {
+        let src_id = bbp.vm.value.id(iterable).to_u64()
+        if h.objs[src_id].kind is .JsMap {
+            let mid = h.objs[src_id].func_id.to_u64()
+            let entry_count = h.map_entries[mid].len()
+            for ei in 0..entry_count {
+                let (mk, mv) = h.map_entries[mid][ei]
+                let pair_id = h.alloc_obj(.Array, .Some(h.arr_proto))
+                h.objs[pair_id.to_u64()].elems.push(mk)
+                h.objs[pair_id.to_u64()].elems.push(mv)
+                h.objs[it_id.to_u64()].elems.push(bbp.vm.value.object(pair_id.to_i64()))
+            }
+            h.objs[it_id.to_u64()].iter_idx = 0
+            h.objs[it_id.to_u64()].cell_init = false
+        } else if h.objs[src_id].kind is .JsTypedArray {
+            let ta = h.typed_arrays[h.objs[src_id].func_id.to_u64()]
+            for ei in 0..ta.length {
+                let tv = ta_get_elem(mut h, ta, ei)
+                h.objs[it_id.to_u64()].elems.push(tv)
+            }
+            h.objs[it_id.to_u64()].iter_idx = 0
+            h.objs[it_id.to_u64()].cell_init = false
+        } else if h.objs[src_id].kind is .JsSet {
+            let mid = h.objs[src_id].func_id.to_u64()
+            let entry_count = h.map_entries[mid].len()
+            for ei in 0..entry_count {
+                let (mk, _) = h.map_entries[mid][ei]
+                h.objs[it_id.to_u64()].elems.push(mk)
+            }
+            h.objs[it_id.to_u64()].iter_idx = 0
+            h.objs[it_id.to_u64()].cell_init = false
+        } else {
+            h.objs[it_id.to_u64()].func_id = bbp.vm.value.id(iterable)
+            h.objs[it_id.to_u64()].iter_idx = 0
+            h.objs[it_id.to_u64()].cell_init = true
+        }
+    } else if bbp.vm.value.is_string(iterable) {
+        let slen = h.str_len(iterable)
+        for si in 0..slen {
+            let ch: [u16] = [h.str_unit(iterable, si)]
+            let sv = h.intern_u16(ch)
+            h.objs[it_id.to_u64()].elems.push(sv)
+        }
+        h.objs[it_id.to_u64()].iter_idx = 0
+        h.objs[it_id.to_u64()].cell_init = false
+    } else {
+        let _ = h.throw_error(h.type_err_proto, "TypeError", "value is not iterable")
+        return handle_call_fail(mut h, stop_depth)
+    }
+    let next_id = h.alloc_obj(.NativeIterNext, .Some(h.fn_proto))
+    let rec_id = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    h.set_prop_own_flags(rec_id.to_u64(), "iterator", bbp.vm.value.object(it_id.to_i64()), true)
+    h.set_prop_own_flags(rec_id.to_u64(), "next", bbp.vm.value.object(next_id.to_i64()), true)
+    if set_sync_flag {
+        h.set_prop_own_flags(rec_id.to_u64(), "sync", bbp.vm.value.boolean(true), true)
+    }
+    h.operands.push(bbp.vm.value.object(rec_id.to_i64()))
+    .None
+}
+
 priv fn await_suspended(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, stop_depth: u64, top: u64) -> Option<EvalResult> {
     let awaited = pop_op(mut h)
     let hi = h.handlers.len()
     let found_ah: Option<u64> = .None
+    let is_async_gen = false
     while hi > 0 {
         hi -= 1
         if h.handlers[hi].frame != top { break }
@@ -3255,17 +3421,25 @@ priv fn await_suspended(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, 
             found_ah = .Some(hi)
             break
         }
+        if h.handlers[hi].kind is .AsyncGen {
+            found_ah = .Some(hi)
+            is_async_gen = true
+            break
+        }
     }
     let .Some(ah_idx) = found_ah else {
         return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps })
     }
-    let outer_p = h.handlers[ah_idx].value
+    let outer_val = h.handlers[ah_idx].value
     let awaited_pid: u32 = if bbp.vm.value.is_object(awaited) && (h.objs[bbp.vm.value.id(awaited).to_u64()].kind is .JsPromise) {
         h.objs[bbp.vm.value.id(awaited).to_u64()].func_id
     } else {
         let wp = alloc_promise(mut h)
         let wp_pid = h.objs[bbp.vm.value.id(wp).to_u64()].func_id
         promise_resolve_with(mut h, code, step_limit, wp_pid, awaited)
+        if h.fault != .None {
+            return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps })
+        }
         wp_pid
     }
     let frame = h.frames.pop() catch { std.NotFound { .. } => return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps }) }
@@ -3284,6 +3458,10 @@ priv fn await_suspended(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, 
     let det_h_rev: Vec<ExHandler> = []
     while !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame == top {
         let hd = h.handlers.pop() catch { std.NotFound { .. } => break }
+        if is_async_gen {
+            if hd.kind is .AsyncGen { continue }
+            hd.operand_base = hd.operand_base - frame.operand_base
+        }
         hd.frame = 0
         det_h_rev.push(hd)
     }
@@ -3295,43 +3473,48 @@ priv fn await_suspended(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, 
     }
     frame.local_base = 0
     frame.operand_base = 0
+    if is_async_gen {
+        let ag_oid = bbp.vm.value.id(outer_val)
+        let agid = h.objs[ag_oid.to_u64()].func_id.to_u64()
+        h.async_gens[agid].state = 2
+        h.async_gens[agid].waiting_await = true
+        h.async_gens[agid].frame = frame
+        h.async_gens[agid].locals = move det_locals
+        h.async_gens[agid].operands = move det_ops
+        h.async_gens[agid].handlers = move det_handlers
+        let rx = PromiseReaction {
+            mode: 2
+            async_id: agid.to_u32()
+            child_pid: ag_oid
+            has_child: false
+            on_fulfilled: bbp.vm.value.js_undefined()
+            on_rejected: bbp.vm.value.js_undefined()
+        }
+        promise_attach_reaction(mut h, awaited_pid, rx)
+        return .Some(EvalResult { status: .Returned, value: outer_val, fault: .None, steps: h.steps })
+    }
     let async_id = h.suspended_asyncs.len().to_u32()
     h.suspended_asyncs.push(SuspendedAsync {
-        promise_oid: bbp.vm.value.id(outer_p)
+        promise_oid: bbp.vm.value.id(outer_val)
         frame
         locals: move det_locals
         operands: move det_ops
         handlers: move det_handlers
         active: true
     })
-    let ap = awaited_pid.to_u64()
-    h.promises[ap].handled = true
     let rx = PromiseReaction {
-        is_async_resume: true
+        mode: 1
         async_id
         child_pid: 0
         has_child: false
         on_fulfilled: bbp.vm.value.js_undefined()
         on_rejected: bbp.vm.value.js_undefined()
     }
-    let st = h.promises[ap].state
-    if st == 0 {
-        h.promises[ap].reactions.push(rx)
-    } else {
-        let rv = h.promises[ap].result
-        h.microtasks.push(Microtask {
-            kind: 0
-            is_rejected: st == 2
-            value: rv
-            reaction: rx
-            target_pid: 0
-            fn_val: bbp.vm.value.js_undefined()
-        })
-    }
+    promise_attach_reaction(mut h, awaited_pid, rx)
     if h.frames.is_empty() && stop_depth == 0 {
-        return .Some(EvalResult { status: .Returned, value: outer_p, fault: .None, steps: h.steps })
+        return .Some(EvalResult { status: .Returned, value: outer_val, fault: .None, steps: h.steps })
     }
-    h.operands.push(outer_p)
+    h.operands.push(outer_val)
     .None
 }
 
@@ -3348,7 +3531,7 @@ pub fn run_jobs(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64) -> EvalR
             h.microtask_head = 0
         }
         if task.kind == 0 {
-            if task.reaction.is_async_resume {
+            if task.reaction.mode == 1 {
                 let aid = task.reaction.async_id.to_u64()
                 if aid >= h.suspended_asyncs.len() || !h.suspended_asyncs[aid].active {
                     continue
@@ -3368,6 +3551,39 @@ pub fn run_jobs(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64) -> EvalR
                     h.operands.push(task.value)
                 }
                 let _ = run_until_depth(mut h, code, limit, 0)
+                if h.fault != .None {
+                    return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
+                }
+            } else if task.reaction.mode == 2 {
+                let agid = task.reaction.async_id.to_u64()
+                let gen_val = bbp.vm.value.object(task.reaction.child_pid.to_i64())
+                if agid >= h.async_gens.len() { continue }
+                h.async_gens[agid].waiting_await = false
+                let rkind: u8 = if task.is_rejected { 2 } else { 0 }
+                async_gen_run_step(mut h, code, limit, agid, gen_val, true, task.value, rkind)
+                if h.fault != .None {
+                    return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
+                }
+                async_gen_drain(mut h, code, limit, agid, gen_val)
+                if h.fault != .None {
+                    return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
+                }
+            } else if task.reaction.mode == 3 {
+                let agid = task.reaction.async_id.to_u64()
+                let gen_val = bbp.vm.value.object(task.reaction.child_pid.to_i64())
+                if agid >= h.async_gens.len() { continue }
+                h.async_gens[agid].waiting_await = false
+                let req = pop_async_gen_req(mut h, agid)
+                if task.is_rejected {
+                    promise_reject(mut h, req.promise_oid, task.value)
+                } else {
+                    let ir = make_iter_result(mut h, task.value, true)
+                    promise_resolve_with(mut h, code, limit, req.promise_oid, ir)
+                }
+                if h.fault != .None {
+                    return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
+                }
+                async_gen_drain(mut h, code, limit, agid, gen_val)
                 if h.fault != .None {
                     return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
                 }
@@ -3632,8 +3848,9 @@ priv fn make_iter_result(mut h: VmHeap, val: bbp.vm.value.Value, done: bool) -> 
     bbp.vm.value.object(oid.to_i64())
 }
 
-priv fn gen_initial_yield(mut h: VmHeap, stop_depth: u64, top: u64) -> Option<EvalResult> {
+priv fn gen_initial_yield(mut h: VmHeap, code: bbp.vm.code.Code, stop_depth: u64, top: u64) -> Option<EvalResult> {
     let frame = h.frames.pop() catch { std.NotFound { .. } => return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps }) }
+    let is_async = code.functions[frame.fid].asynchronous
     let n_loc = h.locals.len() - frame.local_base
     let det_locals: Vec<bbp.vm.value.Value> = Vec.with_capacity(n_loc)
     for i in 0..n_loc { det_locals.push(h.locals[frame.local_base + i]) }
@@ -3661,18 +3878,35 @@ priv fn gen_initial_yield(mut h: VmHeap, stop_depth: u64, top: u64) -> Option<Ev
     }
     frame.local_base = 0
     frame.operand_base = 0
-    let gid = h.generators.len().to_u32()
-    h.generators.push(GeneratorState {
-        state: 0
-        delegated_yield: false
-        frame
-        locals: move det_locals
-        operands: move det_ops
-        handlers: move det_handlers
-    })
-    let oid = h.alloc_obj(.JsGenerator, .Some(h.gen_proto))
-    h.objs[oid.to_u64()].func_id = gid
-    let gval = bbp.vm.value.object(oid.to_i64())
+    let gval = if is_async {
+        let agid = h.async_gens.len().to_u32()
+        h.async_gens.push(AsyncGenState {
+            state: 0
+            waiting_await: false
+            frame
+            locals: move det_locals
+            operands: move det_ops
+            handlers: move det_handlers
+            queue: []
+            queue_head: 0
+        })
+        let oid = h.alloc_obj(.JsAsyncGenerator, .Some(h.async_gen_proto))
+        h.objs[oid.to_u64()].func_id = agid
+        bbp.vm.value.object(oid.to_i64())
+    } else {
+        let gid = h.generators.len().to_u32()
+        h.generators.push(GeneratorState {
+            state: 0
+            delegated_yield: false
+            frame
+            locals: move det_locals
+            operands: move det_ops
+            handlers: move det_handlers
+        })
+        let oid = h.alloc_obj(.JsGenerator, .Some(h.gen_proto))
+        h.objs[oid.to_u64()].func_id = gid
+        bbp.vm.value.object(oid.to_i64())
+    }
     if h.frames.is_empty() && stop_depth == 0 {
         return .Some(EvalResult { status: .Returned, value: gval, fault: .None, steps: h.steps })
     }
@@ -3684,11 +3918,17 @@ priv fn gen_yield(mut h: VmHeap, stop_depth: u64, top: u64, star: bool) -> Optio
     let yv = pop_op(mut h)
     let hi = h.handlers.len()
     let found_gh: Option<u64> = .None
+    let is_async_gen = false
     while hi > 0 {
         hi -= 1
         if h.handlers[hi].frame != top { break }
         if h.handlers[hi].kind is .Gen {
             found_gh = .Some(hi)
+            break
+        }
+        if h.handlers[hi].kind is .AsyncGen {
+            found_gh = .Some(hi)
+            is_async_gen = true
             break
         }
     }
@@ -3713,7 +3953,7 @@ priv fn gen_yield(mut h: VmHeap, stop_depth: u64, top: u64, star: bool) -> Optio
     let det_h_rev: Vec<ExHandler> = []
     while !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame == top {
         let hd = h.handlers.pop() catch { std.NotFound { .. } => break }
-        if hd.kind is .Gen {
+        if (hd.kind is .Gen) || (hd.kind is .AsyncGen) {
             continue
         }
         hd.operand_base = hd.operand_base - frame.operand_base
@@ -3728,6 +3968,15 @@ priv fn gen_yield(mut h: VmHeap, stop_depth: u64, top: u64, star: bool) -> Optio
     }
     frame.local_base = 0
     frame.operand_base = 0
+    if is_async_gen {
+        h.async_gens[gid].state = 1
+        h.async_gens[gid].waiting_await = false
+        h.async_gens[gid].frame = frame
+        h.async_gens[gid].locals = move det_locals
+        h.async_gens[gid].operands = move det_ops
+        h.async_gens[gid].handlers = move det_handlers
+        return .Some(EvalResult { status: .Returned, value: yv, fault: .None, steps: h.steps })
+    }
     h.generators[gid].state = 1
     h.generators[gid].delegated_yield = star
     h.generators[gid].frame = frame
@@ -3739,6 +3988,194 @@ priv fn gen_yield(mut h: VmHeap, stop_depth: u64, top: u64, star: bool) -> Optio
     }
     h.operands.push(yv)
     .None
+}
+
+priv fn pop_async_gen_req(mut h: VmHeap, agid: u64) -> AsyncGenRequest {
+    let head = h.async_gens[agid].queue_head
+    let req = h.async_gens[agid].queue[head]
+    h.async_gens[agid].queue_head = head + 1
+    if h.async_gens[agid].queue_head == h.async_gens[agid].queue.len() {
+        h.async_gens[agid].queue.clear()
+        h.async_gens[agid].queue_head = 0
+    }
+    req
+}
+
+priv fn async_gen_run_step(
+    mut h: VmHeap,
+    code: bbp.vm.code.Code,
+    step_limit: i64,
+    agid: u64,
+    gen_val: bbp.vm.value.Value,
+    is_await_resume: bool,
+    resume_val: bbp.vm.value.Value,
+    resume_kind: u8
+) {
+    let stop_depth = h.frames.len()
+    let lb = h.locals.len()
+    let ob = h.operands.len()
+    let hd_base = h.handlers.len()
+    let prev_state = h.async_gens[agid].state
+    let frame = h.async_gens[agid].frame
+    let locs = std.mem.take(mut h.async_gens[agid].locals)
+    let ops = std.mem.take(mut h.async_gens[agid].operands)
+    let hds = std.mem.take(mut h.async_gens[agid].handlers)
+    h.async_gens[agid].state = 2
+    frame.local_base = lb
+    frame.operand_base = ob
+    h.handlers.push(ExHandler {
+        frame: stop_depth
+        target_pc: 0
+        operand_base: ob
+        kind: .AsyncGen
+        value: gen_val
+    })
+    for hd in hds {
+        h.handlers.push(ExHandler {
+            frame: stop_depth
+            target_pc: hd.target_pc
+            operand_base: ob + hd.operand_base
+            kind: hd.kind
+            value: hd.value
+        })
+    }
+    h.frames.push(frame)
+    for lv in locs { h.locals.push(lv) }
+    for ov in ops { h.operands.push(ov) }
+    h.threw = false
+    h.fault = .None
+    let res_opt: Option<EvalResult> = if is_await_resume {
+        if resume_kind == 2 {
+            match raise_val(mut h, resume_val, stop_depth) {
+                .Some(er) => .Some(er)
+                .None => run_until_depth(mut h, code, step_limit, stop_depth)
+            }
+        } else {
+            h.operands.push(resume_val)
+            run_until_depth(mut h, code, step_limit, stop_depth)
+        }
+    } else {
+        if prev_state == 1 {
+            h.operands.push(resume_val)
+            h.operands.push(bbp.vm.value.number(resume_kind.to_f64()))
+        }
+        run_until_depth(mut h, code, step_limit, stop_depth)
+    }
+    while h.frames.len() > stop_depth {
+        let _ = h.frames.pop() catch { std.NotFound { .. } => break }
+    }
+    while h.locals.len() > lb {
+        let _ = h.locals.pop() catch { std.NotFound { .. } => break }
+    }
+    while h.operands.len() > ob {
+        let _ = pop_op(mut h)
+    }
+    while h.handlers.len() > hd_base {
+        let _ = h.handlers.pop() catch { std.NotFound { .. } => break }
+    }
+    if h.async_gens[agid].waiting_await {
+        return
+    }
+    let req = pop_async_gen_req(mut h, agid)
+    match res_opt {
+        .Some(er) => {
+            if er.status == .Faulted {
+                h.fault = er.fault
+                return
+            }
+            if er.status == .Thrown {
+                h.async_gens[agid].state = 3
+                promise_reject(mut h, req.promise_oid, er.value)
+            } else {
+                let done = h.async_gens[agid].state != 1
+                if done { h.async_gens[agid].state = 3 }
+                let ir = make_iter_result(mut h, er.value, done)
+                promise_resolve_with(mut h, code, step_limit, req.promise_oid, ir)
+            }
+        }
+        .None => {
+            h.async_gens[agid].state = 3
+            let ir = make_iter_result(mut h, bbp.vm.value.js_undefined(), true)
+            promise_resolve_with(mut h, code, step_limit, req.promise_oid, ir)
+        }
+    }
+}
+
+priv fn async_gen_drain(
+    mut h: VmHeap,
+    code: bbp.vm.code.Code,
+    step_limit: i64,
+    agid: u64,
+    gen_val: bbp.vm.value.Value
+) {
+    while h.async_gens[agid].queue_head < h.async_gens[agid].queue.len()
+        && !h.async_gens[agid].waiting_await
+        && h.fault == .None {
+        let req = h.async_gens[agid].queue[h.async_gens[agid].queue_head]
+        let st = h.async_gens[agid].state
+        if st == 3 || (st == 0 && req.kind != 0) {
+            h.async_gens[agid].state = 3
+            h.async_gens[agid].locals.clear()
+            h.async_gens[agid].operands.clear()
+            h.async_gens[agid].handlers.clear()
+            if req.kind == 1 {
+                h.async_gens[agid].waiting_await = true
+                let awaited_pid: u32 = if bbp.vm.value.is_object(req.arg) && (h.objs[bbp.vm.value.id(req.arg).to_u64()].kind is .JsPromise) {
+                    h.objs[bbp.vm.value.id(req.arg).to_u64()].func_id
+                } else {
+                    let wp = alloc_promise(mut h)
+                    let wp_pid = h.objs[bbp.vm.value.id(wp).to_u64()].func_id
+                    promise_resolve_with(mut h, code, step_limit, wp_pid, req.arg)
+                    if h.fault != .None { return }
+                    wp_pid
+                }
+                let rx = PromiseReaction {
+                    mode: 3
+                    async_id: agid.to_u32()
+                    child_pid: bbp.vm.value.id(gen_val)
+                    has_child: false
+                    on_fulfilled: bbp.vm.value.js_undefined()
+                    on_rejected: bbp.vm.value.js_undefined()
+                }
+                promise_attach_reaction(mut h, awaited_pid, rx)
+                break
+            } else {
+                let _ = pop_async_gen_req(mut h, agid)
+                if req.kind == 2 {
+                    promise_reject(mut h, req.promise_oid, req.arg)
+                } else {
+                    let ir = make_iter_result(mut h, bbp.vm.value.js_undefined(), true)
+                    promise_resolve_with(mut h, code, step_limit, req.promise_oid, ir)
+                }
+            }
+        } else {
+            async_gen_run_step(mut h, code, step_limit, agid, gen_val, false, req.arg, req.kind)
+        }
+    }
+}
+
+pub fn async_gen_enqueue(
+    mut h: VmHeap,
+    code: bbp.vm.code.Code,
+    step_limit: i64,
+    recv: bbp.vm.value.Value,
+    kind: u8,
+    arg: bbp.vm.value.Value
+) -> bbp.vm.value.Value {
+    let p = alloc_promise(mut h)
+    let pid = h.objs[bbp.vm.value.id(p).to_u64()].func_id
+    if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsAsyncGenerator) {
+        let err = h.make_error_obj(h.type_err_proto, "TypeError", "not an async generator")
+        promise_reject(mut h, pid, err)
+        return p
+    }
+    let agid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+    h.async_gens[agid].queue.push(AsyncGenRequest { promise_oid: pid, kind, arg })
+    let qlen = h.async_gens[agid].queue.len() - h.async_gens[agid].queue_head
+    if qlen == 1 && !h.async_gens[agid].waiting_await && h.async_gens[agid].state != 2 {
+        async_gen_drain(mut h, code, step_limit, agid, recv)
+    }
+    p
 }
 
 pub fn gen_resume(
@@ -4218,13 +4655,13 @@ priv fn empty_heap(fault: bbp.vm.code.Fault) -> VmHeap {
         proxies: [], buffers: [], templates: []
         promises: [], promise_closures: [], promise_settled_flags: [], promise_counters: []
         microtasks: [], microtask_head: 0, suspended_asyncs: []
-        generators: [], typed_arrays: []
+        generators: [], async_gens: [], typed_arrays: []
         stdout_buf: [], stderr_buf: []
         prng_state: 0x9E3779B97F4A7C15, clock_ms: 1700000000000.0f64
         global_id: 0, obj_proto: 0, arr_proto: 0, fn_proto: 0
         str_proto: 0, num_proto: 0, bool_proto: 0, sym_proto: 0
         map_proto: 0, set_proto: 0, date_proto: 0, regexp_proto: 0, bigint_proto: 0
-        ab_proto: 0, dv_proto: 0, promise_proto: 0, gen_proto: 0, ta_proto: 0, ta_protos: []
+        ab_proto: 0, dv_proto: 0, promise_proto: 0, gen_proto: 0, async_iter_proto: 0, async_gen_proto: 0, ta_proto: 0, ta_protos: []
         err_proto: 0, type_err_proto: 0, range_err_proto: 0, syntax_err_proto: 0, ref_err_proto: 0
         locals: [], operands: [], frames: [], handlers: [], steps: 0, fault
         threw: false, thrown_val: bbp.vm.value.js_undefined()
