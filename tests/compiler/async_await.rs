@@ -132,7 +132,7 @@ fn namespace_program(entry: &str, files: &[(&str, &str)]) -> light_cljs::Program
 /// Run the ES module `module` in Node and return what it prints.
 fn execute_module(module: &str) -> String {
     let node = std::env::var_os("NODE").unwrap_or_else(|| "node".into());
-    let output = if module.len() > 131_072 {
+    let output = if module.len() > 8_192 {
         let mut child = Command::new(node)
             .arg("--input-type=module")
             .stdin(Stdio::piped())

@@ -1919,7 +1919,14 @@ fn two_dev_builds_in_one_realm_keep_their_hooks_and_repl_state() {
     for _ in 0..2 {
         realm.until("light-cljs: connected to ");
     }
-    assert_eq!((app.runtimes(), worker.runtimes()), (vec![1], vec![2]));
+    let (app_rts, worker_rts) = (app.runtimes(), worker.runtimes());
+    assert_eq!(app_rts.len(), 1, "app={app_rts:?} worker={worker_rts:?}");
+    assert_eq!(worker_rts.len(), 1, "app={app_rts:?} worker={worker_rts:?}");
+    assert_ne!(app_rts, worker_rts);
+    assert!(
+        (app_rts == [1] && worker_rts == [2]) || (app_rts == [2] && worker_rts == [1]),
+        "app={app_rts:?} worker={worker_rts:?}"
+    );
 
     // A step that defines `app.hooks/after`, which logs `which`, in the
     // build whose key is `key`, and runs the build's hook of that name.

@@ -168,7 +168,7 @@ fn the_features_example_builds_from_its_directory_and_below_it() {
             status(&stderr)[2],
             format!(
                 "[:features] Build completed: {}",
-                project.join("out/dev").display()
+                project.join("out").join("dev").display()
             )
         );
         let dev = listing(&project.join("out/dev"));
@@ -457,7 +457,11 @@ fn several_builds_run_in_the_order_named_and_stop_at_the_first_failure() {
             "light-cljs - config: {}\n[:broken] Compiling ...\nlight-cljs release broken: {}:3:2: \
              unresolved symbol: no-such-function (bytes 18..34)\n",
             project.join("light-cljs.edn").display(),
-            project.join("src/app/broken.cljs").display()
+            project
+                .join("src")
+                .join("app")
+                .join("broken.cljs")
+                .display()
         )
     );
     assert!(!project.join("out").exists());

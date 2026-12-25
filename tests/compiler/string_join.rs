@@ -36,7 +36,7 @@ fn both(host: &mut MacroHost, source: &str, expected: &str) {
         );
     }
     let script = format!("console.log({js});");
-    let output = if script.len() > 131_072 {
+    let output = if script.len() > 8_192 {
         let mut child = Command::new("node")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
