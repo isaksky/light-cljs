@@ -71,17 +71,17 @@ test "stage6u DevServerState runtime registry and target_runtime" {
         [],
         light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: true }
     )
-    assert st.target_runtime(.None) is .Err(_)
-    assert st.target_runtime(.Some(1)) is .Err(_)
-    st.runtimes.push(light_cljs.dev_server.ConnectedRuntime { id: 1, agent: "node/1", pending_events: [] })
-    st.runtimes.push(light_cljs.dev_server.ConnectedRuntime { id: 2, agent: "node/2", pending_events: [] })
-    assert st.target_runtime(.None) == .Ok(2)
-    assert st.target_runtime(.Some(1)) == .Ok(1)
-    assert st.target_runtime(.Some(99)) is .Err(_)
+    assert st.target_runtime_on(0, .None) is .Err(_)
+    assert st.target_runtime_on(0, .Some(1)) is .Err(_)
+    st.mounts[0].runtimes.push(light_cljs.dev_server.ConnectedRuntime { id: 1, agent: "node/1", pending_events: [] })
+    st.mounts[0].runtimes.push(light_cljs.dev_server.ConnectedRuntime { id: 2, agent: "node/2", pending_events: [] })
+    assert st.target_runtime_on(0, .None) == .Ok(2)
+    assert st.target_runtime_on(0, .Some(1)) == .Ok(1)
+    assert st.target_runtime_on(0, .Some(99)) is .Err(_)
     let (sid, ns) = st.open_session(.None)
     assert ns == "demo.app"
     assert st.session_runtimes.contains(sid)
     assert st.close_session(sid)
     assert !st.session_runtimes.contains(sid)
-    assert !st.events.is_empty()
+    assert !st.mounts[0].events.is_empty()
 }

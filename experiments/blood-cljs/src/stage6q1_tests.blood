@@ -32,7 +32,8 @@ test "stage6q1 content_type, etag, parse_segments, and load_message" {
     assert msg == "{\"op\":\"load\",\"step\":2,\"replay\":false,\"units\":[{\"namespace\":\"demo.app\",\"file\":\"demo.app.js\",\"js\":\"console.log(1);\",\"requires\":[\"demo.util\"]}],\"before-load\":[],\"after-load\":[],\"once\":[],\"always\":[],\"dependents\":false}"
 
     let ds = light_cljs.dev_server.DevServerState.new("/tmp", "demo.app", [], light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: false })
-    ds.set_initial_build(
+    ds.set_initial_build_on(
+        0,
         [
             light_cljs.dev_server_util.LoadUnit { ns_name: "demo.util", file: "demo.util.js", js: "u1", reqs: [] }
             light_cljs.dev_server_util.LoadUnit { ns_name: "demo.app", file: "demo.app.js", js: "a1", reqs: ["demo.util"] }
@@ -41,9 +42,10 @@ test "stage6q1 content_type, etag, parse_segments, and load_message" {
         [],
         false
     )
-    assert ds.step == 0
-    assert ds.events.is_empty()
-    ds.publish_build(
+    assert ds.mounts[0].step == 0
+    assert ds.mounts[0].events.is_empty()
+    ds.publish_build_on(
+        0,
         [
             light_cljs.dev_server_util.LoadUnit { ns_name: "demo.util", file: "demo.util.js", js: "u2", reqs: [] }
             light_cljs.dev_server_util.LoadUnit { ns_name: "demo.app", file: "demo.app.js", js: "a1", reqs: ["demo.util"] }
@@ -52,11 +54,11 @@ test "stage6q1 content_type, etag, parse_segments, and load_message" {
         [],
         false
     )
-    assert ds.step == 1
-    assert ds.events.len() == 1
-    assert ds.events[0].1.contains("\"step\":1")
-    assert ds.events[0].1.contains("\"namespace\":\"demo.util\"")
-    assert !ds.events[0].1.contains("\"namespace\":\"demo.app\"")
+    assert ds.mounts[0].step == 1
+    assert ds.mounts[0].events.len() == 1
+    assert ds.mounts[0].events[0].1.contains("\"step\":1")
+    assert ds.mounts[0].events[0].1.contains("\"namespace\":\"demo.util\"")
+    assert !ds.mounts[0].events[0].1.contains("\"namespace\":\"demo.app\"")
 }
 
 test "stage6q1 scan_roots and diff_stamps detect changes" {
@@ -107,13 +109,14 @@ test "stage6q1 live dev_server serves index, 304, bundle, 404, 405, and /repl" {
                             .Err(_) => { tmp.close_quiet(); assert false; return }
                         }
                         let st = light_cljs.dev_server.DevServerState.new(out_dir, "demo.app", [], light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: false })
-                        st.set_initial_build(
+                        st.set_initial_build_on(
+                            0,
                             [light_cljs.dev_server_util.LoadUnit { ns_name: "demo.app", file: "demo.app.js", js: "console.log(1);\n//# sourceMappingURL=demo.app.js.map\n", reqs: [] }],
                             [],
                             [],
                             false
                         )
-                        assert st.step == 0
+                        assert st.mounts[0].step == 0
                         let shared = std.sync.Shared.new_mutex(move st)
                         scope {
                             let t = fork { light_cljs.dev_server.serve_loop(listener, .None, shared.share(), []) }

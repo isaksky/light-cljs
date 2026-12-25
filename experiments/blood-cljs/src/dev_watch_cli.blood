@@ -355,7 +355,7 @@ pub fn run_watch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
         return light_cljs.config_cli.run_missing_build_id("watch")
     }
     match parse_watch_args(rest) {
-        .Ok(opts) => light_cljs.dev_watch.run_watch(opts)
+        .Ok(opts) => light_cljs.dev_watch.run_watch(move opts)
         .Err(msg) => {
             std.sys.Stdio.eprintln("light-cljs watch: $msg")
             1

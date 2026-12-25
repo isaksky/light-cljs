@@ -1440,15 +1440,16 @@ pub fn run_watch_config_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, 
             let _ = write_stdout_str(out.to_str() ?? "")
             0
         } else {
-            if settings_list.len() > 1 {
-                fail fail_words(words, "watching multiple builds in one process is not yet ported")
+            let opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions> = Vec.with_capacity(settings_list.len())
+            for bi in 0..settings_list.len() {
+                if replaced {
+                    check_directories(cf, settings_list[bi], merges.view_of(), flags, words)?
+                }
+                let watch_opts = watch_options_from_settings(cf, settings_list[bi], flags, words)?
+                opts_list.push(move watch_opts)
             }
-            if replaced {
-                check_directories(cf, settings_list[0], merges.view_of(), flags, words)?
-            }
-            let watch_opts = watch_options_from_settings(cf, settings_list[0], flags, words)?
             eprintln("light-cljs - config: $path")
-            light_cljs.dev_watch.run_watch(watch_opts)
+            light_cljs.dev_watch.run_watch_many(opts_list)
         }
     }
     match res {

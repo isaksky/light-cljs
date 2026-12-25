@@ -803,12 +803,17 @@ priv fn resolve_req_ns(
         .None => clone_opt_str(own)
     }
     shared.with_mutex { mut st =>
-        if req_sid is .Some(sid) {
-            if st.session_ns(sid) is .Some(ns_v) {
-                return ns_v
+        let bm: u64 = match req_sid {
+            .Some(sid) => {
+                if st.session_ns(sid) is .Some(ns_v) {
+                    return ns_v
+                }
+                st.session_mount(sid)
             }
+            .None => 0
         }
-        if st.entry.is_empty() { "cljs.user" } else { st.entry.clone() }
+        let entry = st.mounts[bm].entry
+        if entry.is_empty() { "cljs.user" } else { entry.clone() }
     }
 }
 
@@ -1166,7 +1171,7 @@ priv fn handle_message(
             .Some(pid) => req_doc.as_str(pid) ?? ""
             .None => ""
         }
-        let idx = shared.with_mutex { mut st => NreplIndex.clone_index(st.index) }
+        let idx = shared.with_mutex { mut st => st.session_index_clone(req_session) }
         let found = completions(idx, ns_name, prefix)
         let d = light_cljs.bencode.BencodeDoc.new()
         let list_items: Vec<light_cljs.bencode.BencodeId> = Vec.with_capacity(found.len())
@@ -1205,7 +1210,7 @@ priv fn handle_message(
         } else {
             move sym_a
         }
-        let idx = shared.with_mutex { mut st => NreplIndex.clone_index(st.index) }
+        let idx = shared.with_mutex { mut st => st.session_index_clone(req_session) }
         let d = light_cljs.bencode.BencodeDoc.new()
         let entries: Vec<light_cljs.bencode.DictEntry> = []
         match lookup(idx, ns_name, symbol) {

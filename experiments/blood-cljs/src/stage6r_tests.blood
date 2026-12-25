@@ -61,7 +61,7 @@ test "stage6r dev_server mount routing and Connection.bind" {
                             [],
                             light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: false }
                         )
-                        st.set_mount(.Some("app"))
+                        st.set_mount_on(0, .Some("app"))
                         let shared = std.sync.Shared.new_mutex(move st)
                         scope {
                             let srv = fork { light_cljs.dev_server.serve_loop(lraw, .None, shared.share(), []) }
