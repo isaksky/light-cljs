@@ -357,6 +357,7 @@ priv fn run_graph() -> u8 needs { std.sys.Stdio } {
                         source_root_entries: []
                         library_notes: Map.new()
                         absent_default_dirs: []
+                        declared_path_targets: []
                     })
                     source_roots: []
                     inactive_hint: .None

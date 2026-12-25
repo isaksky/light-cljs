@@ -22,11 +22,12 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6C-1 | Reloadable dev build (`dev_build.blood`, `dev_client_data.blood`, `NamespaceUnits`, `compile --entry ... --out-dir DIR`) | Done | 3 new files + emitter/ir/cli | 1,069 | 1,349 (+469 JS) | 8 suite + 23 projects + 8 CLI (39 checks) | 0 | `f9653e031` |
 | 6C-2 | Config (`BuildConfiguration`, `config_file`, `config_file_schema`, `print_config`, `config_cli`) | Done | 6 new files + compile_cli/cli | 5,193 | ~5,400 | 30 build-config + 54 config-file + 12 CLI (96 checks) | 0 | `55b5c5ef8` |
 | 6D | Local deps (`library_manifest`, `local_resolver`, `dependency_graph`, `source_deps`, `deps_tree`, `deps_cli`) | Done | 7 new files + config/compile/cli | 5,672 | 7,641 | 51 manifest + 14 local + 19 graph + 13 activation + 16 CLI (113 checks) | 0 | `659090e5e` |
-| 6E+ | Git/Maven deps, cache (`cache_key`, `compile_cache`, `compilation_session`), watch/server/REPL | Pending | 0 / 10+ | 0 | ~20,000+ | — | — | — |
+| 6E-1 | `git_resolver`, `resolution_cache` (schema v2 binary codec) | Done | 4 new files (`git_resolver`, `resolution_cache`, tests, cli) + `source_deps`/`stage6d_cli`/`cli` | 2,827 (incl. tests + cli) | 3,327 | 28 git + 4 cache + cross-hit (33 checks) | 0 | (this commit) |
+| 6E+ | Maven/JAR (`jar_extractor`, `maven_pom`, `maven_resolver`), cache (`cache_key`, `compile_cache`, `compilation_session`), watch/server/REPL | Pending | 0 / 10+ | 0 | ~20,000+ | — | — | — |
 | 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
 | 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | `2d20bd93d` |
 | 7C | Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match`) | Done | 6 new `src/bbp/` + `stage7c_cli` | 3,601 | 2,950 | 76 compile + 71 match (147 lines, 3.9 KB) | 0 | `8c2c1dc03` |
-| 7D | Complete BBP JS compiler (`js_parser`, `js_bind`, `js_ops`, `js_eval`, `js_expr`, `js_lower`) | Done | 7 new `src/bbp/` + `stage7d_cli` (+ `kind_name`) | 5,552 (incl. tests + cli) | 4,358 | 26 repo + 79 corpus (105 lines, 11.25 KB) | 0 | (this commit) |
+| 7D | Complete BBP JS compiler (`js_parser`, `js_bind`, `js_ops`, `js_eval`, `js_expr`, `js_lower`) | Done | 7 new `src/bbp/` + `stage7d_cli` (+ `kind_name`) | 5,552 (incl. tests + cli) | 4,358 | 26 repo + 79 corpus (105 lines, 11.25 KB) | 0 | `8609cf453` |
 | 7E+ | Remaining `crates/bbp-vm` (bytecode VM, builtins, GC, ARM64 JIT, snapshot, direct session) | Pending | 24 / 116 | 0 | ~102,500 | — | — | — |
 
 ## Codebase Dependency Map Summary
@@ -76,6 +77,8 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7D | `js-compile-runtime` (1.16 MB `src/js_runtime.js` -> 4.84 MB GSP, 2,729 fns, 153,911 ops) | **73.853 ms** | 74.599 ms | **1.01× faster** (`checksum=4275460254379878379`) |
 | 7D | `js-compile-repo` (12 smaller repo JS files × 10) | **32.567 ms** | 30.658 ms | **0.94×** (XOR checksum=0; per-file FNV verified in `repo`) |
 | 7D | `js-compile-corpus` (70 corpus snippets × 20) | **4.624 ms** | 4.716 ms | **1.02× faster** (`checksum=10625893342240266016`) |
+| 6E-1 | `git-warm-hit` (200 warm `resolve_library` calls w/ tag + subdir, 5 iters after warmup) | **15.927 ms** | 21.293 ms | **1.34× faster** (`checksum=8200`) |
+| 6E-1 | `cache-codec` (500 encode+decode round-trips, Blood only) | **25.565 ms** | — | `checksum=3492000` |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -780,7 +783,22 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - Replaced multi-bool public APIs with flat enums (`StoreMode`, `ReadSelectedMode`) and `priv fn pattern_store_inner` so `blood lint` passed with 0 findings on the first fix.
   - `DynamicFunction` `parameter_units` ends right after `"\n)"` (confirmed via `crates/bbp-vm/src/runtime_compile.rs`).
 
+## Stage 6E-1 Details & Verification
+
+- **Files**: `git_resolver.blood` (1,404), `resolution_cache.blood` (981), `stage6e1_tests.blood` (103), `stage6e1_cli.blood` (339), plus `source_deps.blood` (`declared_path_targets`), `stage6d_cli.blood`, `cli.blood` (`stage6e1-`), `scripts/stage6e1_oracle.bb` (137), and `examples/blood_stage6e1_oracle.rs` (271). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Checks**: `blood check --all-errors` ok, `blood test` 116/116 passed, `blood lint` 0 findings, `blood build -o target/blood_cljs` ok, `cargo check` ok.
+- **Static profiles (0 nested-enum traps)**:
+  - `light_cljs.git_resolver.GitResolver.resolve_checkout`: 10,296 B / frame=4,192 B / spills=280 / traps=0
+  - `light_cljs.resolution_cache.encode_entry`: 9,884 B / frame=384 B / spills=238 / traps=4
+  - `light_cljs.resolution_cache.decode_entry`: 2,048 B / frame=1,440 B / spills=23 / traps=0
+- **Oracle (`stage6e1_oracle.bb`)**: **3/3 PASS, 0 diffs**:
+  - `git` (28 lines, 5,617 B): validation errors, SHA-256 `Fingerprint` keys, cold fetch + warm hit (full SHA, short SHA, annotated tag, `:deps/root` subdir manifest), missing subdir/src, tag mismatch/missing, exact marker contents, symlink escape confinement, and missing `git` binary.
+  - `cache` (4 lines, 401 B): slot key digests, cross-decode of Rust-written `.res` file, `validate()`, **byte-for-byte identical `.res` re-encode**, bitflip/truncation/wrong-root rejections.
+  - `rust-hit-blood-cache`: Rust accepted Blood-encoded `.res` as `ResolutionCacheStatus::Hit`.
+- **Benchmarks**: `git-warm-hit` **15.927 ms** vs Rust 21.293 ms (**1.34× faster**, `checksum=8200`); `cache-codec` **25.565 ms** (500 encode+decode round-trips, `checksum=3492000`).
+
 ## Remaining Work
 
-- Stage 6E: Git/Maven resolvers (`git_resolver`, `resolution_cache`, `jar_extractor`, `maven_resolver`, `maven_pom`), cache/session (`cache_policy`, `cache_key`, `compile_cache`, `compilation_session`, `parallel_top_level`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
+- Stage 6E-2: `jar_extractor`, `maven_pom`, `maven_resolver` (~8,810 Rust LOC).
+- Stage 6F+: Wire Git/Maven/JAR/resolution_cache into `source_deps.blood` & `deps_cli.blood`, port infrastructure leaves, cache/session (`cache_policy`, `cache_key`, `compile_cache`, `compilation_session`, `parallel_top_level`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
 - Stage 7E+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, ARM64 JIT, snapshot/fork, direct session — ~102.5k Rust LOC), replacing any temporary Stage 6 FFI bridge.

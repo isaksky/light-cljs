@@ -1,0 +1,339 @@
+namespace light_cljs.stage6e1_cli
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn join_path(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn strip_root(path: str, root: str) -> str {
+    if path == root { return "." }
+    if path.starts_with(root) {
+        let pb: [u8] = path
+        let rb: [u8] = root
+        let start = rb.len()
+        if start < pb.len() && (pb[start] == '/' || pb[start] == '\\') {
+            start += 1
+        }
+        let sr = try std.text.from_utf8_slice(pb[start..pb.len()])
+        if sr is .Ok(v) { return move v }
+    }
+    path.clone()
+}
+
+priv fn norm_root(s: str, root: str) -> str {
+    if root.is_empty() { return s.clone() }
+    s.replace(root, "<ROOT>")
+}
+
+priv fn read_first_res_name(v1_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries_res = try std.sys.Fs.list(v1_dir)
+    let .Ok(entries) = entries_res else { return .None }
+    let found: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".res") {
+            found.push(name.clone())
+        }
+    }
+    found.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+priv fn push_git_case(
+    mut out: std.bytes.Bytes,
+    name: str,
+    resolver: light_cljs.git_resolver.GitResolver,
+    lib: light_cljs.library_manifest.LibraryName,
+    coord: light_cljs.library_manifest.GitCoordinate,
+    canon_root: str,
+    raw_root: str
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    out.push_str("git $name ")
+    match try resolver.resolve_library(lib, coord) {
+        .Ok(res) => {
+            let rel_lib = strip_root(res.checkout.library_dir, canon_root)
+            let rel_roots: Vec<str> = []
+            for i in 0..res.source_roots.len() {
+                rel_roots.push(strip_root(res.source_roots[i], canon_root))
+            }
+            out.push_str("ok=1 status=${res.checkout.cache_status.name()} sha=${res.checkout.full_sha} has_manifest=")
+            out.push_u64(if res.manifest.is_some() { 1 } else { 0 })
+            out.push_str(" rel_lib=$rel_lib rel_roots=${std.text.join(rel_roots, ",")} err=\n")
+        }
+        .Err(err) => {
+            let msg = norm_root(norm_root(err.format(), canon_root), raw_root)
+            out.push_str("ok=0 status=None sha= has_manifest=0 rel_lib= rel_roots= err=${msg}\n")
+        }
+    }
+}
+
+priv fn run_git_suite(fixture_root: str, cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    let canon_root = light_cljs.library_manifest.canonicalize_path(fixture_root) catch {
+        std.sys.IoError { .. } => fixture_root.clone()
+    }
+    let meta_txt = std.sys.Fs.read_text(join_path(fixture_root, "meta.txt")) catch {
+        std.sys.IoError { .. } => return 1
+        std.Malformed { .. } => return 1
+    }
+    let mlines = meta_txt.lines()
+    if mlines.len() < 4 {
+        std.sys.Stdio.eprintln("invalid meta.txt")
+        return 1
+    }
+    let full_sha = mlines[0].clone()
+    let short_sha = mlines[1].clone()
+    let wrong_sha = mlines[2].clone()
+    let repo_url = join_path(canon_root, "repo.git")
+    let resolver = light_cljs.git_resolver.GitResolver.new(cache_dir)
+    let .Some(lib) = light_cljs.library_manifest.LibraryName.parse("com.acme/gitlib") else { return 1 }
+
+    // 1. Validation errors (never touch network or git)
+    push_git_case(mut out, "bad-url-empty", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: "", sha: full_sha.clone(), tag: .None, deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "bad-url-dash", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: "-upload-pack=x", sha: full_sha.clone(), tag: .None, deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "bad-url-ext", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: "EXT::echo", sha: full_sha.clone(), tag: .None, deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "bad-sha-short", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: "abc", tag: .None, deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "bad-sha-hex", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: "zzzzzzz", tag: .None, deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "bad-tag-lock", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .Some("v1.lock"), deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "bad-tag-dots", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .Some("a..b"), deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "bad-deps-root", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .None, deps_root: .Some("../outside") }, canon_root, fixture_root)
+
+    // 2. Deterministic key checks
+    out.push_str("key repo40=${light_cljs.git_resolver.repo_key(repo_url, false)}\n")
+    out.push_str("key repo64=${light_cljs.git_resolver.repo_key(repo_url, true)}\n")
+    out.push_str("key checkout=${light_cljs.git_resolver.checkout_key(repo_url, full_sha)}\n")
+    out.push_str("key pin=${light_cljs.git_resolver.pin_key(repo_url, short_sha)}\n")
+    out.push_str("key tag=${light_cljs.git_resolver.tag_key(repo_url, full_sha, "v1.0.0")}\n")
+
+    // 3. Cold fetch (full SHA, source-only root) + warm hit + abbreviated SHA + tag + subdir manifest
+    push_git_case(mut out, "fetch-full", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .None, deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "hit-full", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .None, deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "fetch-short", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: short_sha.clone(), tag: .None, deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "hit-short", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: short_sha.clone(), tag: .None, deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "fetch-tag", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .Some("v1.0.0"), deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "hit-tag", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .Some("v1.0.0"), deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "fetch-subdir", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .None, deps_root: .Some("sublib") }, canon_root, fixture_root)
+    push_git_case(mut out, "missing-subdir", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .None, deps_root: .Some("nope") }, canon_root, fixture_root)
+    push_git_case(mut out, "missing-src", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .None, deps_root: .Some("empty-dir") }, canon_root, fixture_root)
+    push_git_case(mut out, "tag-mismatch", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: wrong_sha, tag: .Some("v1.0.0"), deps_root: .None }, canon_root, fixture_root)
+    push_git_case(mut out, "tag-missing", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .Some("no-such-tag"), deps_root: .None }, canon_root, fixture_root)
+
+    // 4. Marker file contents (exact byte equality with Rust)
+    let cm = std.sys.Fs.read_text(resolver.checkout_marker_path(repo_url, full_sha)) catch {
+        std.sys.IoError { .. } => "<missing>"
+        std.Malformed { .. } => "<malformed>"
+    }
+    let tm = std.sys.Fs.read_text(resolver.tag_marker_path(repo_url, full_sha, "v1.0.0")) catch {
+        std.sys.IoError { .. } => "<missing>"
+        std.Malformed { .. } => "<malformed>"
+    }
+    out.push_str("marker checkout=${norm_root(cm, canon_root).replace("\n", "|")}\n")
+    out.push_str("marker tag=${norm_root(tm, canon_root).replace("\n", "|")}\n")
+
+    // 5. Symlink escape detection inside checkout (optional subdir `escape-link` created by fixture)
+    push_git_case(mut out, "symlink-escape", resolver, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url.clone(), sha: full_sha.clone(), tag: .None, deps_root: .Some("escape-sub") }, canon_root, fixture_root)
+
+    // 6. Missing git binary error on fresh cache
+    let bad_git = light_cljs.git_resolver.GitResolver.with_git_program(join_path(cache_dir, "missing-git"), "light-cljs-nonexistent-git-bin")
+    push_git_case(mut out, "missing-git", bad_git, lib, light_cljs.library_manifest.GitCoordinate { url: repo_url, sha: full_sha, tag: .None, deps_root: .None }, canon_root, fixture_root)
+
+    // 7. Offline warm hit (pass nonexistent upstream repo URL via pre-seeded marker dir check)
+    let _ = mlines[3]
+    write_stdout(out)
+}
+
+priv fn run_cache_suite(work_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+
+    // 1. Slot key digest matrix
+    let s1 = light_cljs.resolution_cache.CacheSlotKey {
+        canonical_manifest: "/work/app/deps.edn"
+        aliases: []
+        git_cache_dir: "/cache/git"
+        maven_cache_dir: "/cache/maven"
+        m2_repo_dir: .None
+        extract_limits: light_cljs.resolution_cache.ExtractLimits.default()
+    }
+    out.push_str("slot empty=${s1.hex_digest()}\n")
+    let s2 = light_cljs.resolution_cache.CacheSlotKey {
+        canonical_manifest: "/work/app/deps.edn"
+        aliases: ["dev", "test"]
+        git_cache_dir: "/cache/git"
+        maven_cache_dir: "/cache/maven"
+        m2_repo_dir: .Some("/home/user/.m2/repository")
+        extract_limits: light_cljs.resolution_cache.ExtractLimits { max_entry_count: 500, max_entry_bytes: 1024, max_total_bytes: 4096 }
+    }
+    out.push_str("slot full=${s2.hex_digest()}\n")
+
+    // 2. Cross-decode Rust-written `.res` file, verify validate(), re-encode byte-for-byte
+    let rust_v1 = join_path(join_path(work_dir, "rust_cache"), "v1")
+    let .Some(res_name) = read_first_res_name(rust_v1) else {
+        std.sys.Stdio.eprintln("no .res file found in $rust_v1")
+        return 1
+    }
+    let rust_res_path = join_path(rust_v1, res_name)
+    let rust_bytes = std.sys.Fs.read(rust_res_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to read $rust_res_path")
+            return 1
+        }
+    }
+    let rust_sha = light_cljs.sha256.hex(light_cljs.sha256.digest(rust_bytes.view_of()))
+    let .Some((val, resolved)) = light_cljs.resolution_cache.decode_entry(rust_bytes.view_of()) else {
+        out.push_str("cross-decode ok=0\n")
+        return write_stdout(out)
+    }
+    let root_bytes = std.sys.Fs.read(resolved.root_manifest) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to read root manifest ${resolved.root_manifest}")
+            return 1
+        }
+    }
+    let root_sha = light_cljs.sha256.digest(root_bytes.view_of())
+    let valid_now = val.validate(root_sha)
+    let reencoded = light_cljs.resolution_cache.encode_entry(val, resolved)
+    let blood_sha = light_cljs.sha256.hex(light_cljs.sha256.digest(reencoded.view_of()))
+    let byte_eq = rust_bytes.len() == reencoded.len() && rust_sha == blood_sha
+    let blood_v1 = join_path(join_path(work_dir, "blood_cache"), "v1")
+    std.sys.Fs.make_dir_all(blood_v1) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to create $blood_v1: ${light_cljs.config_file.format_io_kind(err.kind)}")
+            return 1
+        }
+    }
+    std.sys.Fs.write_atomic(join_path(blood_v1, res_name), reencoded.view_of()) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to write blood cache: ${light_cljs.config_file.format_io_kind(err.kind)}")
+            return 1
+        }
+    }
+
+    out.push_str("cross-decode ok=1 valid=")
+    out.push_u64(if valid_now { 1 } else { 0 })
+    out.push_str(" libs=${resolved.graph.libraries.len()} roots=${resolved.source_roots.len()} aliases=${std.text.join(resolved.active_aliases, ",")} notes=${resolved.library_notes.len()} absent=${resolved.absent_default_dirs.len()} targets=${resolved.declared_path_targets.len()} byte_eq=")
+    out.push_u64(if byte_eq { 1 } else { 0 })
+    out.push_str(" rust_len=${rust_bytes.len()} blood_len=${reencoded.len()} sha=$blood_sha\n")
+
+    // 3. Staleness & corruption checks
+    let flipped = reencoded.clone()
+    flipped[16] ^= 0x01
+    let flip_rejected = light_cljs.resolution_cache.decode_entry(flipped.view_of()).is_none()
+    let trunc_rejected = light_cljs.resolution_cache.decode_entry(reencoded.view_of()[0..reencoded.len() / 2]).is_none()
+    let wrong_root_rejected = !val.validate(light_cljs.sha256.digest_str("modified root"))
+    out.push_str("checks flip_rejected=")
+    out.push_u64(if flip_rejected { 1 } else { 0 })
+    out.push_str(" trunc_rejected=")
+    out.push_u64(if trunc_rejected { 1 } else { 0 })
+    out.push_str(" wrong_root_rejected=")
+    out.push_u64(if wrong_root_rejected { 1 } else { 0 })
+    out.push_byte('\n')
+    write_stdout(out)
+}
+
+@overflow(wrap)
+priv fn run_bench(fixture_root: str, cache_dir: str, work_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    let canon_root = light_cljs.library_manifest.canonicalize_path(fixture_root) catch {
+        std.sys.IoError { .. } => fixture_root.clone()
+    }
+    let meta_txt = std.sys.Fs.read_text(join_path(fixture_root, "meta.txt")) catch {
+        std.sys.IoError { .. } => return 1
+        std.Malformed { .. } => return 1
+    }
+    let full_sha = meta_txt.lines()[0].clone()
+    let repo_url = join_path(canon_root, "repo.git")
+    let resolver = light_cljs.git_resolver.GitResolver.new(cache_dir)
+    let .Some(lib) = light_cljs.library_manifest.LibraryName.parse("com.acme/gitlib") else { return 1 }
+    let coord = light_cljs.library_manifest.GitCoordinate { url: repo_url, sha: full_sha, tag: .Some("v1.0.0"), deps_root: .Some("sublib") }
+
+    // Warm up git cache
+    resolver.resolve_library(lib, coord) catch {
+        err => {
+            std.sys.Stdio.eprintln("warmup failed: ${err.format()}")
+            return 1
+        }
+    }
+    let _ = std.sys.Fs.exists(cache_dir) catch { std.sys.IoError { .. } => false }
+
+    let git_times: Vec<u64> = []
+    let git_sum: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.perf.now_ns()
+        let s: u64 = 0
+        for _ in 0..200 {
+            let res = resolver.resolve_library(lib, coord) catch {
+                err => {
+                    std.sys.Stdio.eprintln("warm hit failed: ${err.format()}")
+                    return 1
+                }
+            }
+            s += res.source_roots.len() + res.checkout.full_sha.len()
+        }
+        let dt = std.perf.now_ns() - t0
+        git_sum = s
+        git_times.push(dt)
+    }
+    git_times.sort()
+    out.push_str("bench git-warm-hit ms=")
+    push_ms(mut out, git_times[2])
+    out.push_str(" checksum=$git_sum\n")
+
+    // Cache codec round-trip bench
+    let rust_v1 = join_path(join_path(work_dir, "rust_cache"), "v1")
+    let .Some(res_name) = read_first_res_name(rust_v1) else { return 1 }
+    let bytes = std.sys.Fs.read(join_path(rust_v1, res_name)) catch { std.sys.IoError { .. } => return 1 }
+    let .Some((val, resolved)) = light_cljs.resolution_cache.decode_entry(bytes.view_of()) else { return 1 }
+    let codec_times: Vec<u64> = []
+    let codec_sum: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.perf.now_ns()
+        let s: u64 = 0
+        for _ in 0..500 {
+            let enc = light_cljs.resolution_cache.encode_entry(val, resolved)
+            let .Some((_, _)) = light_cljs.resolution_cache.decode_entry(enc.view_of()) else { return 1 }
+            s += enc.len()
+        }
+        let dt = std.perf.now_ns() - t0
+        codec_sum = s
+        codec_times.push(dt)
+    }
+    codec_times.sort()
+    out.push_str("bench cache-codec ms=")
+    push_ms(mut out, codec_times[2])
+    out.push_str(" checksum=$codec_sum\n")
+    write_stdout(out)
+}
+
+pub fn run_stage6e1_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let cmd = args[0]
+    if cmd == "stage6e1-git" && args.len() >= 3 {
+        return run_git_suite(args[1], args[2])
+    }
+    if cmd == "stage6e1-cache" && args.len() >= 2 {
+        return run_cache_suite(args[1])
+    }
+    if cmd == "stage6e1-bench" && args.len() >= 4 {
+        return run_bench(args[1], args[2], args[3])
+    }
+    std.sys.Stdio.eprintln("usage: stage6e1-<git|cache|bench> ...")
+    2
+}

@@ -1,0 +1,981 @@
+namespace light_cljs.resolution_cache
+
+// Port of `src/resolution_cache.rs` (exact binary schema v2 + SHA-256 checksum parity).
+
+pub const DEFAULT_MAX_ENTRY_COUNT: u64 = 100_000
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024
+
+priv const CACHE_VERSION_DIR: str = "v1"
+priv const MAGIC: str = "LCLJS_RES_CACHE\0"
+priv const SCHEMA_VERSION: u32 = 2
+priv const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_VEC_LEN: u64 = 100_000
+priv const MAX_TREE_DEPTH: u64 = 256
+
+@derive(Copy, Eq)
+pub struct ExtractLimits {
+    pub max_entry_count: u64
+    pub max_entry_bytes: u64
+    pub max_total_bytes: u64
+}
+
+pub fn ExtractLimits.default() -> ExtractLimits {
+    ExtractLimits {
+        max_entry_count: DEFAULT_MAX_ENTRY_COUNT
+        max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES
+        max_total_bytes: DEFAULT_MAX_TOTAL_BYTES
+    }
+}
+
+pub struct CacheSlotKey {
+    pub canonical_manifest: str
+    pub aliases: Vec<str>
+    pub git_cache_dir: str
+    pub maven_cache_dir: str
+    pub m2_repo_dir: Option<str>
+    pub extract_limits: ExtractLimits
+}
+
+priv fn enc_u8(mut out: std.bytes.Bytes, v: u8) { out.push_byte(v) }
+priv fn enc_bool(mut out: std.bytes.Bytes, v: bool) { out.push_byte(if v { 1 } else { 0 }) }
+priv fn enc_u32(mut out: std.bytes.Bytes, v: u32) { out.push_u32_le(v) }
+priv fn enc_u64(mut out: std.bytes.Bytes, v: u64) { out.push_u64_le(v) }
+
+priv fn enc_i64(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_le(v.to_u64())
+}
+
+priv fn enc_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    enc_u32(mut out, bs.len().to_u32())
+    out.push_bytes(bs)
+}
+
+priv fn enc_opt_str(mut out: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .None => enc_u8(mut out, 0)
+        .Some(t) => {
+            enc_u8(mut out, 1)
+            enc_str(mut out, t)
+        }
+    }
+}
+
+pub fn CacheSlotKey.hex_digest(k: CacheSlotKey) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let hdr: [u8] = "light-cljs resolution cache slot v1\0"
+    buf.push_bytes(hdr)
+    enc_str(mut buf, k.canonical_manifest)
+    enc_u32(mut buf, k.aliases.len().to_u32())
+    for i in 0..k.aliases.len() {
+        enc_str(mut buf, k.aliases[i])
+    }
+    enc_str(mut buf, k.git_cache_dir)
+    enc_str(mut buf, k.maven_cache_dir)
+    enc_opt_str(mut buf, k.m2_repo_dir)
+    enc_u64(mut buf, k.extract_limits.max_entry_count)
+    enc_u64(mut buf, k.extract_limits.max_entry_bytes)
+    enc_u64(mut buf, k.extract_limits.max_total_bytes)
+    light_cljs.sha256.hex(light_cljs.sha256.digest(buf.view_of()))
+}
+
+priv fn system_time_parts(ns: i64) -> (i64, u32) {
+    if ns >= 0 {
+        (ns / 1_000_000_000, (ns % 1_000_000_000).to_u32())
+    } else {
+        let mag: u64 = if ns == std.i64.MIN { 9223372036854775808 } else { (0 - ns).to_u64() }
+        let secs = (mag / 1_000_000_000).to_i64()
+        let nanos = (mag % 1_000_000_000).to_u32()
+        (-secs, nanos)
+    }
+}
+
+pub struct FileStampCheck {
+    pub path: str
+    pub len: u64
+    pub modified_secs: i64
+    pub modified_nanos: u32
+}
+
+pub fn FileStampCheck.capture(path: str) -> Option<FileStampCheck> needs { std.sys.Fs } {
+    let .Ok(st) = light_cljs.library_manifest.stat_metadata(path) else { return .None }
+    if st.kind != .File { return .None }
+    let (secs, nanos) = system_time_parts(st.modified.ns)
+    .Some(FileStampCheck { path: path.clone(), len: st.len, modified_secs: secs, modified_nanos: nanos })
+}
+
+pub fn FileStampCheck.matches(c: FileStampCheck) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = light_cljs.library_manifest.stat_metadata(c.path) else { return false }
+    if st.kind != .File || st.len != c.len { return false }
+    let (secs, nanos) = system_time_parts(st.modified.ns)
+    secs == c.modified_secs && nanos == c.modified_nanos
+}
+
+pub struct ValidationInputs {
+    pub root_manifest_sha256: light_cljs.sha256.Digest
+    pub local_manifests: Vec<(str, light_cljs.sha256.Digest)>
+    pub absent_local_manifests: Vec<str>
+    pub absent_default_dirs: Vec<str>
+    pub declared_path_targets: Vec<(str, str)>
+    pub required_dirs: Vec<str>
+    pub required_files: Vec<FileStampCheck>
+}
+
+pub fn ValidationInputs.validate(v: ValidationInputs, current_root_sha256: light_cljs.sha256.Digest) -> bool needs { std.sys.Fs } {
+    if v.root_manifest_sha256 != current_root_sha256 { return false }
+    for i in 0..v.local_manifests.len() {
+        let p = v.local_manifests[i].0
+        let expected = v.local_manifests[i].1
+        let .Ok(bytes) = try std.sys.Fs.read(p) else { return false }
+        if light_cljs.sha256.digest(bytes.view_of()) != expected { return false }
+    }
+    for i in 0..v.absent_local_manifests.len() {
+        match try std.sys.Fs.lstat(v.absent_local_manifests[i]) {
+            .Err(err) => { if err.kind != .NotFound { return false } }
+            .Ok(_) => return false
+        }
+    }
+    for i in 0..v.absent_default_dirs.len() {
+        match light_cljs.library_manifest.stat_metadata(v.absent_default_dirs[i]) {
+            .Err(err) => { if err.kind != .NotFound { return false } }
+            .Ok(_) => return false
+        }
+    }
+    for i in 0..v.declared_path_targets.len() {
+        let raw = v.declared_path_targets[i].0
+        let expected = v.declared_path_targets[i].1
+        match try light_cljs.library_manifest.canonicalize_path(raw) {
+            .Ok(actual) => { if actual != expected { return false } }
+            .Err(_) => return false
+        }
+    }
+    for i in 0..v.required_dirs.len() {
+        let .Ok(st) = light_cljs.library_manifest.stat_metadata(v.required_dirs[i]) else { return false }
+        if st.kind != .Dir { return false }
+    }
+    for i in 0..v.required_files.len() {
+        if !v.required_files[i].matches() { return false }
+    }
+    true
+}
+
+priv fn join_path(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+pub fn default_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var(light_cljs.git_resolver.DEPS_CACHE_ENV) is .Some(root) {
+        if !root.is_empty() { return join_path(root, "resolution") }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return join_path(join_path(join_path(xdg, "light-cljs"), "deps"), "resolution") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() { return join_path(join_path(join_path(join_path(home, ".cache"), "light-cljs"), "deps"), "resolution") }
+    }
+    "/tmp/light-cljs-deps-cache/resolution"
+}
+
+pub fn entry_path(cache_dir: str, slot_key: CacheSlotKey) -> str {
+    join_path(join_path(cache_dir, CACHE_VERSION_DIR), "${slot_key.hex_digest()}.res")
+}
+
+// ---------------------------------------------------------------------------
+// Encoder
+
+priv fn enc_digest(mut out: std.bytes.Bytes, d: light_cljs.sha256.Digest) {
+    for i in 0..32 {
+        out.push_byte(d.byte(i))
+    }
+}
+
+priv fn enc_library_name(mut out: std.bytes.Bytes, lib: light_cljs.library_manifest.LibraryName) {
+    enc_str(mut out, lib.format())
+}
+
+priv fn enc_git_coordinate(mut out: std.bytes.Bytes, git: light_cljs.library_manifest.GitCoordinate) {
+    enc_str(mut out, git.url)
+    enc_str(mut out, git.sha)
+    enc_opt_str(mut out, git.tag)
+    enc_opt_str(mut out, git.deps_root)
+}
+
+priv fn enc_resolved_coordinate(mut out: std.bytes.Bytes, coord: light_cljs.dependency_graph.ResolvedCoordinate) {
+    match coord {
+        .Local(p) => { enc_u8(mut out, 0); enc_str(mut out, p) }
+        .Git(g) => { enc_u8(mut out, 1); enc_git_coordinate(mut out, g) }
+        .Maven(m) => { enc_u8(mut out, 2); enc_str(mut out, m.version) }
+    }
+}
+
+priv fn enc_declaration_site(mut out: std.bytes.Bytes, site: Option<light_cljs.dependency_graph.DeclarationSite>) {
+    match site {
+        .None => enc_u8(mut out, 0)
+        .Some(ds) => {
+            enc_u8(mut out, 1)
+            enc_str(mut out, ds.file)
+            match ds.span {
+                .None => enc_u8(mut out, 0)
+                .Some(sp) => {
+                    enc_u8(mut out, 1)
+                    enc_u64(mut out, sp.start)
+                    enc_u64(mut out, sp.end)
+                    enc_u64(mut out, sp.line)
+                    enc_u64(mut out, sp.column)
+                }
+            }
+        }
+    }
+}
+
+priv fn enc_dependency_step(mut out: std.bytes.Bytes, step: light_cljs.dependency_graph.DependencyStep) {
+    enc_library_name(mut out, step.library)
+    enc_resolved_coordinate(mut out, step.declared_coordinate)
+    enc_resolved_coordinate(mut out, step.selected_coordinate)
+    enc_declaration_site(mut out, step.declared_at)
+}
+
+priv fn enc_selection_reason(mut out: std.bytes.Bytes, reason: light_cljs.dependency_graph.SelectionReason) {
+    let tag: u8 = match reason { .RootPin => 0, .OverridePin => 1, .Transitive => 2 }
+    enc_u8(mut out, tag)
+}
+
+priv fn enc_exclusion_origin(mut out: std.bytes.Bytes, origin: light_cljs.dependency_graph.ExclusionOrigin) {
+    match origin {
+        .RootDependency(lib) => { enc_u8(mut out, 0); enc_library_name(mut out, lib) }
+        .OverridePin(lib) => { enc_u8(mut out, 1); enc_library_name(mut out, lib) }
+        .TransitiveEdge { parent, target } => {
+            enc_u8(mut out, 2)
+            enc_library_name(mut out, parent)
+            enc_library_name(mut out, target)
+        }
+    }
+}
+
+priv fn enc_tree_node(mut out: std.bytes.Bytes, node: light_cljs.dependency_graph.DependencyTreeNode) {
+    match node {
+        .Selected { library, declared_coordinate, selected_coordinate, selection, repeated, overridden, children } => {
+            enc_u8(mut out, 0)
+            enc_library_name(mut out, library)
+            enc_resolved_coordinate(mut out, declared_coordinate)
+            enc_resolved_coordinate(mut out, selected_coordinate)
+            enc_selection_reason(mut out, selection)
+            enc_bool(mut out, repeated)
+            enc_bool(mut out, overridden)
+            enc_u32(mut out, children.len().to_u32())
+            for i in 0..children.len() {
+                enc_tree_node(mut out, children[i])
+            }
+        }
+        .Excluded { library, coordinate, pattern, excluded_by } => {
+            enc_u8(mut out, 1)
+            enc_library_name(mut out, library)
+            enc_resolved_coordinate(mut out, coordinate)
+            enc_library_name(mut out, pattern)
+            enc_exclusion_origin(mut out, excluded_by)
+        }
+        .SkippedPlatform { library, version, scope } => {
+            enc_u8(mut out, 2)
+            enc_library_name(mut out, library)
+            enc_opt_str(mut out, version)
+            enc_opt_str(mut out, scope)
+        }
+    }
+}
+
+priv fn enc_library_root_origin(mut out: std.bytes.Bytes, detail: light_cljs.source_deps.LibraryRootOrigin) {
+    match detail {
+        .LocalManifest { declared_path, defaulted } => {
+            enc_u8(mut out, 0)
+            enc_str(mut out, declared_path)
+            enc_bool(mut out, defaulted)
+        }
+        .LocalSourceOnly => enc_u8(mut out, 1)
+        .GitManifest { declared_path, defaulted } => {
+            enc_u8(mut out, 2)
+            enc_str(mut out, declared_path)
+            enc_bool(mut out, defaulted)
+        }
+        .GitSourceOnly => enc_u8(mut out, 3)
+        .MavenJar { version } => {
+            enc_u8(mut out, 4)
+            enc_str(mut out, version)
+        }
+    }
+}
+
+priv fn enc_source_root_origin(mut out: std.bytes.Bytes, origin: light_cljs.source_deps.SourceRootOrigin) {
+    match origin {
+        .CliFlag => enc_u8(mut out, 0)
+        .ConfigFile { path, build } => {
+            enc_u8(mut out, 1)
+            enc_str(mut out, path)
+            enc_opt_str(mut out, build)
+        }
+        .ProjectManifest { manifest, declared_path, defaulted, alias } => {
+            enc_u8(mut out, 2)
+            enc_str(mut out, manifest)
+            enc_str(mut out, declared_path)
+            enc_bool(mut out, defaulted)
+            enc_opt_str(mut out, alias)
+        }
+        .Library { library, coordinate, detail } => {
+            enc_u8(mut out, 3)
+            enc_library_name(mut out, library)
+            enc_resolved_coordinate(mut out, coordinate)
+            enc_library_root_origin(mut out, detail)
+        }
+    }
+}
+
+priv fn enc_validation(mut out: std.bytes.Bytes, v: ValidationInputs) {
+    enc_digest(mut out, v.root_manifest_sha256)
+    enc_u32(mut out, v.local_manifests.len().to_u32())
+    for i in 0..v.local_manifests.len() {
+        enc_str(mut out, v.local_manifests[i].0)
+        enc_digest(mut out, v.local_manifests[i].1)
+    }
+    enc_u32(mut out, v.absent_local_manifests.len().to_u32())
+    for i in 0..v.absent_local_manifests.len() {
+        enc_str(mut out, v.absent_local_manifests[i])
+    }
+    enc_u32(mut out, v.absent_default_dirs.len().to_u32())
+    for i in 0..v.absent_default_dirs.len() {
+        enc_str(mut out, v.absent_default_dirs[i])
+    }
+    enc_u32(mut out, v.declared_path_targets.len().to_u32())
+    for i in 0..v.declared_path_targets.len() {
+        enc_str(mut out, v.declared_path_targets[i].0)
+        enc_str(mut out, v.declared_path_targets[i].1)
+    }
+    enc_u32(mut out, v.required_dirs.len().to_u32())
+    for i in 0..v.required_dirs.len() {
+        enc_str(mut out, v.required_dirs[i])
+    }
+    enc_u32(mut out, v.required_files.len().to_u32())
+    for i in 0..v.required_files.len() {
+        let f = v.required_files[i]
+        enc_str(mut out, f.path)
+        enc_u64(mut out, f.len)
+        enc_i64(mut out, f.modified_secs)
+        enc_u32(mut out, f.modified_nanos)
+    }
+}
+
+priv fn enc_resolved_dependencies(mut out: std.bytes.Bytes, resolved: light_cljs.source_deps.ResolvedDependencies) {
+    enc_str(mut out, resolved.root_manifest)
+    enc_str(mut out, resolved.root_dir)
+    enc_u32(mut out, resolved.active_aliases.len().to_u32())
+    for i in 0..resolved.active_aliases.len() {
+        enc_str(mut out, resolved.active_aliases[i])
+    }
+    enc_u32(mut out, resolved.graph.root_dependencies.len().to_u32())
+    for i in 0..resolved.graph.root_dependencies.len() {
+        enc_library_name(mut out, resolved.graph.root_dependencies[i])
+    }
+    enc_u32(mut out, resolved.graph.libraries.len().to_u32())
+    for i in 0..resolved.graph.libraries.len() {
+        let sel = resolved.graph.libraries[i]
+        enc_library_name(mut out, sel.library)
+        enc_resolved_coordinate(mut out, sel.coordinate)
+        enc_selection_reason(mut out, sel.selection)
+        enc_u32(mut out, sel.via.len().to_u32())
+        for j in 0..sel.via.len() {
+            enc_dependency_step(mut out, sel.via[j])
+        }
+        enc_u32(mut out, sel.duplicate_via.len().to_u32())
+        for j in 0..sel.duplicate_via.len() {
+            let chain = sel.duplicate_via[j]
+            enc_u32(mut out, chain.len().to_u32())
+            for k in 0..chain.len() {
+                enc_dependency_step(mut out, chain[k])
+            }
+        }
+        enc_u32(mut out, sel.displaced.len().to_u32())
+        for j in 0..sel.displaced.len() {
+            let disp = sel.displaced[j]
+            enc_resolved_coordinate(mut out, disp.coordinate)
+            enc_u32(mut out, disp.via.len().to_u32())
+            for k in 0..disp.via.len() {
+                enc_dependency_step(mut out, disp.via[k])
+            }
+            enc_declaration_site(mut out, disp.declared_at)
+        }
+        enc_u32(mut out, sel.dependencies.len().to_u32())
+        for j in 0..sel.dependencies.len() {
+            enc_library_name(mut out, sel.dependencies[j])
+        }
+    }
+    enc_u32(mut out, resolved.graph.excluded_edges.len().to_u32())
+    for i in 0..resolved.graph.excluded_edges.len() {
+        let ex = resolved.graph.excluded_edges[i]
+        enc_library_name(mut out, ex.library)
+        enc_resolved_coordinate(mut out, ex.coordinate)
+        enc_u32(mut out, ex.parent_via.len().to_u32())
+        for j in 0..ex.parent_via.len() {
+            enc_dependency_step(mut out, ex.parent_via[j])
+        }
+        enc_declaration_site(mut out, ex.declared_at)
+    }
+    enc_u32(mut out, resolved.graph.tree.len().to_u32())
+    for i in 0..resolved.graph.tree.len() {
+        enc_tree_node(mut out, resolved.graph.tree[i])
+    }
+    enc_u32(mut out, resolved.graph.unused_overrides.len().to_u32())
+    for i in 0..resolved.graph.unused_overrides.len() {
+        enc_library_name(mut out, resolved.graph.unused_overrides[i].0)
+        enc_resolved_coordinate(mut out, resolved.graph.unused_overrides[i].1)
+    }
+    enc_u32(mut out, resolved.source_roots.len().to_u32())
+    for i in 0..resolved.source_roots.len() {
+        enc_str(mut out, resolved.source_roots[i])
+    }
+    enc_u32(mut out, resolved.source_root_entries.len().to_u32())
+    for i in 0..resolved.source_root_entries.len() {
+        let entry = resolved.source_root_entries[i]
+        enc_str(mut out, entry.path)
+        enc_source_root_origin(mut out, entry.origin)
+        enc_u32(mut out, entry.also_from.len().to_u32())
+        for j in 0..entry.also_from.len() {
+            enc_source_root_origin(mut out, entry.also_from[j])
+        }
+    }
+    let note_keys: Vec<light_cljs.library_manifest.LibraryName> = []
+    let raw_keys = resolved.library_notes.keys_view()
+    for i in 0..raw_keys.len() {
+        note_keys.push(raw_keys[i].clone_lib())
+    }
+    note_keys.sort_by({ a, b => light_cljs.library_manifest.cmp_library_name(a, b) })
+    enc_u32(mut out, note_keys.len().to_u32())
+    for i in 0..note_keys.len() {
+        let lib = note_keys[i]
+        enc_library_name(mut out, lib)
+        if resolved.library_notes.get_view(lib) is .Some(note) {
+            let tag: u8 = match note { .MavenPomOnly => 0, .MavenJarNoCljsSources => 1 }
+            enc_u8(mut out, tag)
+        }
+    }
+}
+
+pub fn encode_entry(validation: ValidationInputs, resolved: light_cljs.source_deps.ResolvedDependencies) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let magic_bytes: [u8] = MAGIC
+    out.push_bytes(magic_bytes)
+    enc_u32(mut out, SCHEMA_VERSION)
+    enc_validation(mut out, validation)
+    enc_resolved_dependencies(mut out, resolved)
+    let checksum = light_cljs.sha256.digest(out.view_of())
+    enc_digest(mut out, checksum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Decoder
+
+@derive(Copy)
+priv struct Decoder {
+    pos: u64
+    end: u64
+}
+
+priv fn dec_take(mut d: Decoder, data: [u8], len: u64) -> Option<[u8]> {
+    if d.end - d.pos < len { return .None }
+    let start = d.pos
+    d.pos += len
+    .Some(data[start..d.pos])
+}
+
+priv fn dec_u8(mut d: Decoder, data: [u8]) -> Option<u8> {
+    let .Some(s) = dec_take(mut d, data, 1) else { return .None }
+    .Some(s[0])
+}
+
+priv fn dec_bool(mut d: Decoder, data: [u8]) -> Option<bool> {
+    let .Some(b) = dec_u8(mut d, data) else { return .None }
+    match b { 0 => .Some(false), 1 => .Some(true), _ => .None }
+}
+
+priv fn dec_u32(mut d: Decoder, data: [u8]) -> Option<u32> {
+    let .Some(s) = dec_take(mut d, data, 4) else { return .None }
+    .Some(s[0].to_u32() | (s[1].to_u32() << 8) | (s[2].to_u32() << 16) | (s[3].to_u32() << 24))
+}
+
+priv fn dec_u64(mut d: Decoder, data: [u8]) -> Option<u64> {
+    let .Some(s) = dec_take(mut d, data, 8) else { return .None }
+    let v: u64 = 0
+    for i in 0..8 {
+        v |= s[i].to_u64() << (i * 8)
+    }
+    .Some(v)
+}
+
+priv fn dec_i64(mut d: Decoder, data: [u8]) -> Option<i64> {
+    let .Some(u) = dec_u64(mut d, data) else { return .None }
+    .Some(u.to_i64())
+}
+
+priv fn load_be32(s: [u8], off: u64) -> u32 {
+    (s[off].to_u32() << 24) | (s[off + 1].to_u32() << 16) | (s[off + 2].to_u32() << 8) | s[off + 3].to_u32()
+}
+
+priv fn dec_digest(mut d: Decoder, data: [u8]) -> Option<light_cljs.sha256.Digest> {
+    let .Some(s) = dec_take(mut d, data, 32) else { return .None }
+    .Some(light_cljs.sha256.Digest {
+        d0: load_be32(s, 0)
+        d1: load_be32(s, 4)
+        d2: load_be32(s, 8)
+        d3: load_be32(s, 12)
+        d4: load_be32(s, 16)
+        d5: load_be32(s, 20)
+        d6: load_be32(s, 24)
+        d7: load_be32(s, 28)
+    })
+}
+
+priv fn dec_count(mut d: Decoder, data: [u8]) -> Option<u64> {
+    let .Some(c) = dec_u32(mut d, data) else { return .None }
+    let n = c.to_u64()
+    if n > MAX_VEC_LEN { return .None }
+    .Some(n)
+}
+
+priv fn dec_str(mut d: Decoder, data: [u8]) -> Option<str> {
+    let .Some(c) = dec_u32(mut d, data) else { return .None }
+    let .Some(s) = dec_take(mut d, data, c.to_u64()) else { return .None }
+    let sr = try std.text.from_utf8_slice(s)
+    match sr { .Ok(v) => .Some(move v), .Err(_) => .None }
+}
+
+priv fn dec_opt_str(mut d: Decoder, data: [u8]) -> Option<Option<str>> {
+    let .Some(tag) = dec_u8(mut d, data) else { return .None }
+    match tag {
+        0 => .Some(.None)
+        1 => {
+            let .Some(s) = dec_str(mut d, data) else { return .None }
+            .Some(.Some(move s))
+        }
+        _ => .None
+    }
+}
+
+priv fn dec_library_name(mut d: Decoder, data: [u8]) -> Option<light_cljs.library_manifest.LibraryName> {
+    let .Some(s) = dec_str(mut d, data) else { return .None }
+    light_cljs.library_manifest.LibraryName.parse(s)
+}
+
+priv fn dec_resolved_coordinate(mut d: Decoder, data: [u8]) -> Option<light_cljs.dependency_graph.ResolvedCoordinate> {
+    let .Some(tag) = dec_u8(mut d, data) else { return .None }
+    match tag {
+        0 => {
+            let .Some(p) = dec_str(mut d, data) else { return .None }
+            .Some(.Local(move p))
+        }
+        1 => {
+            let .Some(url) = dec_str(mut d, data) else { return .None }
+            let .Some(sha) = dec_str(mut d, data) else { return .None }
+            let .Some(tag_s) = dec_opt_str(mut d, data) else { return .None }
+            let .Some(dr) = dec_opt_str(mut d, data) else { return .None }
+            .Some(.Git(light_cljs.library_manifest.GitCoordinate { url: move url, sha: move sha, tag: move tag_s, deps_root: move dr }))
+        }
+        2 => {
+            let .Some(version) = dec_str(mut d, data) else { return .None }
+            .Some(.Maven(light_cljs.library_manifest.MavenCoordinate { version: move version }))
+        }
+        _ => .None
+    }
+}
+
+priv fn dec_declaration_site(mut d: Decoder, data: [u8]) -> Option<Option<light_cljs.dependency_graph.DeclarationSite>> {
+    let .Some(tag) = dec_u8(mut d, data) else { return .None }
+    match tag {
+        0 => .Some(.None)
+        1 => {
+            let .Some(file) = dec_str(mut d, data) else { return .None }
+            let .Some(stag) = dec_u8(mut d, data) else { return .None }
+            let span: Option<light_cljs.library_manifest.ManifestSpan> = match stag {
+                0 => .None
+                1 => {
+                    let .Some(start) = dec_u64(mut d, data) else { return .None }
+                    let .Some(end) = dec_u64(mut d, data) else { return .None }
+                    let .Some(line) = dec_u64(mut d, data) else { return .None }
+                    let .Some(column) = dec_u64(mut d, data) else { return .None }
+                    .Some(light_cljs.library_manifest.ManifestSpan { start, end, line, column })
+                }
+                _ => return .None
+            }
+            .Some(.Some(light_cljs.dependency_graph.DeclarationSite { file: move file, span }))
+        }
+        _ => .None
+    }
+}
+
+priv fn dec_dependency_step(mut d: Decoder, data: [u8]) -> Option<light_cljs.dependency_graph.DependencyStep> {
+    let .Some(library) = dec_library_name(mut d, data) else { return .None }
+    let .Some(declared_coordinate) = dec_resolved_coordinate(mut d, data) else { return .None }
+    let .Some(selected_coordinate) = dec_resolved_coordinate(mut d, data) else { return .None }
+    let .Some(declared_at) = dec_declaration_site(mut d, data) else { return .None }
+    .Some(light_cljs.dependency_graph.DependencyStep { library: move library, declared_coordinate: move declared_coordinate, selected_coordinate: move selected_coordinate, declared_at: move declared_at })
+}
+
+priv fn dec_selection_reason(mut d: Decoder, data: [u8]) -> Option<light_cljs.dependency_graph.SelectionReason> {
+    let .Some(tag) = dec_u8(mut d, data) else { return .None }
+    match tag {
+        0 => .Some(.RootPin)
+        1 => .Some(.OverridePin)
+        2 => .Some(.Transitive)
+        _ => .None
+    }
+}
+
+priv fn dec_exclusion_origin(mut d: Decoder, data: [u8]) -> Option<light_cljs.dependency_graph.ExclusionOrigin> {
+    let .Some(tag) = dec_u8(mut d, data) else { return .None }
+    match tag {
+        0 => {
+            let .Some(l) = dec_library_name(mut d, data) else { return .None }
+            .Some(.RootDependency(move l))
+        }
+        1 => {
+            let .Some(l) = dec_library_name(mut d, data) else { return .None }
+            .Some(.OverridePin(move l))
+        }
+        2 => {
+            let .Some(parent) = dec_library_name(mut d, data) else { return .None }
+            let .Some(target) = dec_library_name(mut d, data) else { return .None }
+            .Some(.TransitiveEdge { parent: move parent, target: move target })
+        }
+        _ => .None
+    }
+}
+
+priv fn dec_tree_node(mut d: Decoder, data: [u8], depth: u64) -> Option<light_cljs.dependency_graph.DependencyTreeNode> {
+    if depth > MAX_TREE_DEPTH { return .None }
+    let .Some(tag) = dec_u8(mut d, data) else { return .None }
+    match tag {
+        0 => {
+            let .Some(library) = dec_library_name(mut d, data) else { return .None }
+            let .Some(declared_coordinate) = dec_resolved_coordinate(mut d, data) else { return .None }
+            let .Some(selected_coordinate) = dec_resolved_coordinate(mut d, data) else { return .None }
+            let .Some(selection) = dec_selection_reason(mut d, data) else { return .None }
+            let .Some(repeated) = dec_bool(mut d, data) else { return .None }
+            let .Some(overridden) = dec_bool(mut d, data) else { return .None }
+            let .Some(cc) = dec_count(mut d, data) else { return .None }
+            let children: Vec<light_cljs.dependency_graph.DependencyTreeNode> = Vec.with_capacity(cc)
+            for _ in 0..cc {
+                let .Some(ch) = dec_tree_node(mut d, data, depth + 1) else { return .None }
+                children.push(move ch)
+            }
+            .Some(.Selected { library: move library, declared_coordinate: move declared_coordinate, selected_coordinate: move selected_coordinate, selection, repeated, overridden, children: move children })
+        }
+        1 => {
+            let .Some(library) = dec_library_name(mut d, data) else { return .None }
+            let .Some(coordinate) = dec_resolved_coordinate(mut d, data) else { return .None }
+            let .Some(pattern) = dec_library_name(mut d, data) else { return .None }
+            let .Some(excluded_by) = dec_exclusion_origin(mut d, data) else { return .None }
+            .Some(.Excluded { library: move library, coordinate: move coordinate, pattern: move pattern, excluded_by: move excluded_by })
+        }
+        2 => {
+            let .Some(library) = dec_library_name(mut d, data) else { return .None }
+            let .Some(version) = dec_opt_str(mut d, data) else { return .None }
+            let .Some(scope) = dec_opt_str(mut d, data) else { return .None }
+            .Some(.SkippedPlatform { library: move library, version: move version, scope: move scope })
+        }
+        _ => .None
+    }
+}
+
+priv fn dec_library_root_origin(mut d: Decoder, data: [u8]) -> Option<light_cljs.source_deps.LibraryRootOrigin> {
+    let .Some(tag) = dec_u8(mut d, data) else { return .None }
+    match tag {
+        0 => {
+            let .Some(dp) = dec_str(mut d, data) else { return .None }
+            let .Some(def) = dec_bool(mut d, data) else { return .None }
+            .Some(.LocalManifest { declared_path: move dp, defaulted: def })
+        }
+        1 => .Some(.LocalSourceOnly)
+        2 => {
+            let .Some(dp) = dec_str(mut d, data) else { return .None }
+            let .Some(def) = dec_bool(mut d, data) else { return .None }
+            .Some(.GitManifest { declared_path: move dp, defaulted: def })
+        }
+        3 => .Some(.GitSourceOnly)
+        4 => {
+            let .Some(v) = dec_str(mut d, data) else { return .None }
+            .Some(.MavenJar { version: move v })
+        }
+        _ => .None
+    }
+}
+
+priv fn dec_source_root_origin(mut d: Decoder, data: [u8]) -> Option<light_cljs.source_deps.SourceRootOrigin> {
+    let .Some(tag) = dec_u8(mut d, data) else { return .None }
+    match tag {
+        0 => .Some(.CliFlag)
+        1 => {
+            let .Some(p) = dec_str(mut d, data) else { return .None }
+            let .Some(b) = dec_opt_str(mut d, data) else { return .None }
+            .Some(.ConfigFile { path: move p, build: move b })
+        }
+        2 => {
+            let .Some(manifest) = dec_str(mut d, data) else { return .None }
+            let .Some(dp) = dec_str(mut d, data) else { return .None }
+            let .Some(def) = dec_bool(mut d, data) else { return .None }
+            let .Some(alias) = dec_opt_str(mut d, data) else { return .None }
+            .Some(.ProjectManifest { manifest: move manifest, declared_path: move dp, defaulted: def, alias: move alias })
+        }
+        3 => {
+            let .Some(library) = dec_library_name(mut d, data) else { return .None }
+            let .Some(coordinate) = dec_resolved_coordinate(mut d, data) else { return .None }
+            let .Some(detail) = dec_library_root_origin(mut d, data) else { return .None }
+            .Some(.Library { library: move library, coordinate: move coordinate, detail: move detail })
+        }
+        _ => .None
+    }
+}
+
+priv fn dec_validation(mut d: Decoder, data: [u8]) -> Option<ValidationInputs> {
+    let .Some(root_manifest_sha256) = dec_digest(mut d, data) else { return .None }
+    let .Some(c1) = dec_count(mut d, data) else { return .None }
+    let local_manifests: Vec<(str, light_cljs.sha256.Digest)> = Vec.with_capacity(c1)
+    for _ in 0..c1 {
+        let .Some(p) = dec_str(mut d, data) else { return .None }
+        let .Some(dg) = dec_digest(mut d, data) else { return .None }
+        local_manifests.push((move p, dg))
+    }
+    let .Some(c2) = dec_count(mut d, data) else { return .None }
+    let absent_local_manifests: Vec<str> = Vec.with_capacity(c2)
+    for _ in 0..c2 {
+        let .Some(p) = dec_str(mut d, data) else { return .None }
+        absent_local_manifests.push(move p)
+    }
+    let .Some(c3) = dec_count(mut d, data) else { return .None }
+    let absent_default_dirs: Vec<str> = Vec.with_capacity(c3)
+    for _ in 0..c3 {
+        let .Some(p) = dec_str(mut d, data) else { return .None }
+        absent_default_dirs.push(move p)
+    }
+    let .Some(c4) = dec_count(mut d, data) else { return .None }
+    let declared_path_targets: Vec<(str, str)> = Vec.with_capacity(c4)
+    for _ in 0..c4 {
+        let .Some(raw) = dec_str(mut d, data) else { return .None }
+        let .Some(canon) = dec_str(mut d, data) else { return .None }
+        declared_path_targets.push((move raw, move canon))
+    }
+    let .Some(c5) = dec_count(mut d, data) else { return .None }
+    let required_dirs: Vec<str> = Vec.with_capacity(c5)
+    for _ in 0..c5 {
+        let .Some(p) = dec_str(mut d, data) else { return .None }
+        required_dirs.push(move p)
+    }
+    let .Some(c6) = dec_count(mut d, data) else { return .None }
+    let required_files: Vec<FileStampCheck> = Vec.with_capacity(c6)
+    for _ in 0..c6 {
+        let .Some(path) = dec_str(mut d, data) else { return .None }
+        let .Some(len) = dec_u64(mut d, data) else { return .None }
+        let .Some(secs) = dec_i64(mut d, data) else { return .None }
+        let .Some(nanos) = dec_u32(mut d, data) else { return .None }
+        required_files.push(FileStampCheck { path: move path, len, modified_secs: secs, modified_nanos: nanos })
+    }
+    .Some(ValidationInputs {
+        root_manifest_sha256
+        local_manifests: move local_manifests
+        absent_local_manifests: move absent_local_manifests
+        absent_default_dirs: move absent_default_dirs
+        declared_path_targets: move declared_path_targets
+        required_dirs: move required_dirs
+        required_files: move required_files
+    })
+}
+
+priv fn dec_resolved_dependencies(mut d: Decoder, data: [u8]) -> Option<light_cljs.source_deps.ResolvedDependencies> {
+    let .Some(root_manifest) = dec_str(mut d, data) else { return .None }
+    let .Some(root_dir) = dec_str(mut d, data) else { return .None }
+    let .Some(ac) = dec_count(mut d, data) else { return .None }
+    let active_aliases: Vec<str> = Vec.with_capacity(ac)
+    for _ in 0..ac {
+        let .Some(a) = dec_str(mut d, data) else { return .None }
+        active_aliases.push(move a)
+    }
+    let .Some(rdc) = dec_count(mut d, data) else { return .None }
+    let root_dependencies: Vec<light_cljs.library_manifest.LibraryName> = Vec.with_capacity(rdc)
+    for _ in 0..rdc {
+        let .Some(l) = dec_library_name(mut d, data) else { return .None }
+        root_dependencies.push(move l)
+    }
+    let .Some(lc) = dec_count(mut d, data) else { return .None }
+    let libraries: Vec<light_cljs.dependency_graph.SelectedLibrary> = Vec.with_capacity(lc)
+    for _ in 0..lc {
+        let .Some(library) = dec_library_name(mut d, data) else { return .None }
+        let .Some(coordinate) = dec_resolved_coordinate(mut d, data) else { return .None }
+        let .Some(selection) = dec_selection_reason(mut d, data) else { return .None }
+        let .Some(vl) = dec_count(mut d, data) else { return .None }
+        let via: Vec<light_cljs.dependency_graph.DependencyStep> = Vec.with_capacity(vl)
+        for _ in 0..vl {
+            let .Some(st) = dec_dependency_step(mut d, data) else { return .None }
+            via.push(move st)
+        }
+        let .Some(dupl) = dec_count(mut d, data) else { return .None }
+        let duplicate_via: Vec<Vec<light_cljs.dependency_graph.DependencyStep>> = Vec.with_capacity(dupl)
+        for _ in 0..dupl {
+            let .Some(cl) = dec_count(mut d, data) else { return .None }
+            let chain: Vec<light_cljs.dependency_graph.DependencyStep> = Vec.with_capacity(cl)
+            for _ in 0..cl {
+                let .Some(st) = dec_dependency_step(mut d, data) else { return .None }
+                chain.push(move st)
+            }
+            duplicate_via.push(move chain)
+        }
+        let .Some(displ) = dec_count(mut d, data) else { return .None }
+        let displaced: Vec<light_cljs.dependency_graph.DisplacedRequest> = Vec.with_capacity(displ)
+        for _ in 0..displ {
+            let .Some(dcoord) = dec_resolved_coordinate(mut d, data) else { return .None }
+            let .Some(dvl) = dec_count(mut d, data) else { return .None }
+            let dvia: Vec<light_cljs.dependency_graph.DependencyStep> = Vec.with_capacity(dvl)
+            for _ in 0..dvl {
+                let .Some(st) = dec_dependency_step(mut d, data) else { return .None }
+                dvia.push(move st)
+            }
+            let .Some(dat) = dec_declaration_site(mut d, data) else { return .None }
+            displaced.push(light_cljs.dependency_graph.DisplacedRequest { coordinate: move dcoord, via: move dvia, declared_at: move dat })
+        }
+        let .Some(depl) = dec_count(mut d, data) else { return .None }
+        let dependencies: Vec<light_cljs.library_manifest.LibraryName> = Vec.with_capacity(depl)
+        for _ in 0..depl {
+            let .Some(l) = dec_library_name(mut d, data) else { return .None }
+            dependencies.push(move l)
+        }
+        libraries.push(light_cljs.dependency_graph.SelectedLibrary {
+            library: move library
+            coordinate: move coordinate
+            selection
+            via: move via
+            duplicate_via: move duplicate_via
+            displaced: move displaced
+            dependencies: move dependencies
+        })
+    }
+    let .Some(exc) = dec_count(mut d, data) else { return .None }
+    let excluded_edges: Vec<light_cljs.dependency_graph.ExcludedEdge> = Vec.with_capacity(exc)
+    for _ in 0..exc {
+        let .Some(library) = dec_library_name(mut d, data) else { return .None }
+        let .Some(coordinate) = dec_resolved_coordinate(mut d, data) else { return .None }
+        let .Some(pl) = dec_count(mut d, data) else { return .None }
+        let parent_via: Vec<light_cljs.dependency_graph.DependencyStep> = Vec.with_capacity(pl)
+        for _ in 0..pl {
+            let .Some(st) = dec_dependency_step(mut d, data) else { return .None }
+            parent_via.push(move st)
+        }
+        let .Some(dat) = dec_declaration_site(mut d, data) else { return .None }
+        excluded_edges.push(light_cljs.dependency_graph.ExcludedEdge { library: move library, coordinate: move coordinate, parent_via: move parent_via, declared_at: move dat })
+    }
+    let .Some(tc) = dec_count(mut d, data) else { return .None }
+    let tree: Vec<light_cljs.dependency_graph.DependencyTreeNode> = Vec.with_capacity(tc)
+    for _ in 0..tc {
+        let .Some(node) = dec_tree_node(mut d, data, 0) else { return .None }
+        tree.push(move node)
+    }
+    let .Some(uoc) = dec_count(mut d, data) else { return .None }
+    let unused_overrides: Vec<(light_cljs.library_manifest.LibraryName, light_cljs.dependency_graph.ResolvedCoordinate)> = Vec.with_capacity(uoc)
+    for _ in 0..uoc {
+        let .Some(lib) = dec_library_name(mut d, data) else { return .None }
+        let .Some(coord) = dec_resolved_coordinate(mut d, data) else { return .None }
+        unused_overrides.push((move lib, move coord))
+    }
+    let .Some(rc) = dec_count(mut d, data) else { return .None }
+    let source_roots: Vec<str> = Vec.with_capacity(rc)
+    for _ in 0..rc {
+        let .Some(r) = dec_str(mut d, data) else { return .None }
+        source_roots.push(move r)
+    }
+    let .Some(ec) = dec_count(mut d, data) else { return .None }
+    let source_root_entries: Vec<light_cljs.source_deps.SourceRootEntry> = Vec.with_capacity(ec)
+    for _ in 0..ec {
+        let .Some(path) = dec_str(mut d, data) else { return .None }
+        let .Some(origin) = dec_source_root_origin(mut d, data) else { return .None }
+        let .Some(xc) = dec_count(mut d, data) else { return .None }
+        let also_from: Vec<light_cljs.source_deps.SourceRootOrigin> = Vec.with_capacity(xc)
+        for _ in 0..xc {
+            let .Some(extra) = dec_source_root_origin(mut d, data) else { return .None }
+            also_from.push(move extra)
+        }
+        source_root_entries.push(light_cljs.source_deps.SourceRootEntry { path: move path, origin: move origin, also_from: move also_from })
+    }
+    let .Some(nc) = dec_count(mut d, data) else { return .None }
+    let library_notes: Map<light_cljs.library_manifest.LibraryName, light_cljs.source_deps.LibrarySourceNote> = Map.new()
+    for _ in 0..nc {
+        let .Some(lib) = dec_library_name(mut d, data) else { return .None }
+        let .Some(nt) = dec_u8(mut d, data) else { return .None }
+        let note: light_cljs.source_deps.LibrarySourceNote = match nt {
+            0 => .MavenPomOnly
+            1 => .MavenJarNoCljsSources
+            _ => return .None
+        }
+        library_notes.insert(move lib, note)
+    }
+    .Some(light_cljs.source_deps.ResolvedDependencies {
+        root_manifest: move root_manifest
+        root_dir: move root_dir
+        active_aliases: move active_aliases
+        graph: light_cljs.dependency_graph.ResolvedGraph {
+            root_dependencies: move root_dependencies
+            libraries: move libraries
+            excluded_edges: move excluded_edges
+            tree: move tree
+            unused_overrides: move unused_overrides
+        }
+        source_roots: move source_roots
+        source_root_entries: move source_root_entries
+        library_notes: move library_notes
+        absent_default_dirs: []
+        declared_path_targets: []
+    })
+}
+
+pub fn decode_entry(bytes: [u8]) -> Option<(ValidationInputs, light_cljs.source_deps.ResolvedDependencies)> {
+    if bytes.len() < MAGIC.len() + 4 + 32 { return .None }
+    let payload_end = bytes.len() - 32
+    let payload = bytes[0..payload_end]
+    let computed = light_cljs.sha256.digest(payload)
+    for i in 0..32 {
+        if bytes[payload_end + i] != computed.byte(i) { return .None }
+    }
+    let d = Decoder { pos: 0, end: payload_end }
+    let magic_bytes: [u8] = MAGIC
+    let .Some(hdr) = dec_take(mut d, payload, magic_bytes.len()) else { return .None }
+    for i in 0..magic_bytes.len() {
+        if hdr[i] != magic_bytes[i] { return .None }
+    }
+    let .Some(version) = dec_u32(mut d, payload) else { return .None }
+    if version != SCHEMA_VERSION { return .None }
+    let .Some(validation) = dec_validation(mut d, payload) else { return .None }
+    let .Some(resolved) = dec_resolved_dependencies(mut d, payload) else { return .None }
+    if d.pos != d.end { return .None }
+    resolved.absent_default_dirs = []
+    for i in 0..validation.absent_default_dirs.len() {
+        resolved.absent_default_dirs.push(validation.absent_default_dirs[i].clone())
+    }
+    resolved.declared_path_targets = []
+    for i in 0..validation.declared_path_targets.len() {
+        resolved.declared_path_targets.push((validation.declared_path_targets[i].0.clone(), validation.declared_path_targets[i].1.clone()))
+    }
+    .Some((move validation, move resolved))
+}
+
+pub fn load_valid(cache_dir: str, slot_key: CacheSlotKey, current_root_sha256: light_cljs.sha256.Digest) -> Option<light_cljs.source_deps.ResolvedDependencies> needs { std.sys.Fs } {
+    let path = entry_path(cache_dir, slot_key)
+    let .Ok(st) = light_cljs.library_manifest.stat_metadata(path) else { return .None }
+    if st.kind != .File || st.len > MAX_CACHE_FILE_BYTES { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    let .Some((validation, resolved)) = decode_entry(bytes.view_of()) else { return .None }
+    if !validation.validate(current_root_sha256) { return .None }
+    .Some(move resolved)
+}
+
+pub fn store_best_effort(cache_dir: str, slot_key: CacheSlotKey, validation: ValidationInputs, resolved: light_cljs.source_deps.ResolvedDependencies) needs { std.sys.Fs } {
+    let version_dir = join_path(cache_dir, CACHE_VERSION_DIR)
+    if (try std.sys.Fs.make_dir_all(version_dir)).is_err() { return }
+    let bytes = encode_entry(validation, resolved)
+    let final_path = entry_path(cache_dir, slot_key)
+    let wrote = try std.sys.Fs.write_atomic(final_path, bytes.view_of())
+    let _ = wrote.is_ok()
+}

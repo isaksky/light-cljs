@@ -916,6 +916,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd.starts_with("stage7d-") {
         return light_cljs.stage7d_cli.run_stage7d_cmd(args)
     }
+    if cmd.starts_with("stage6e1-") {
+        return provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    light_cljs.stage6e1_cli.run_stage6e1_cmd(args)
+                }
+            }
+        }
+    }
     std.sys.Stdio.eprintln("unknown subcommand: $cmd")
     2
 }

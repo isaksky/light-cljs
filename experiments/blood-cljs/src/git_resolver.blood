@@ -1,0 +1,1404 @@
+namespace light_cljs.git_resolver
+
+// Port of `src/git_resolver.rs`: pinned Git source library resolution, tag
+// verification, `:deps/root` selection, symlink confinement, and atomic
+// immutable checkout caching sharing exact SHA-256 keys & marker files with Rust.
+
+pub const DEPS_CACHE_ENV: str = "LIGHT_CLJS_DEPS_CACHE"
+priv const CACHE_VERSION_DIR: str = "v1"
+priv const CHECKOUT_MARKER_FILE: str = ".light-cljs-checkout"
+priv const CHECKOUT_MARKER_HEADER: str = "light-cljs-git-checkout-v1"
+priv const PIN_HEADER: str = "light-cljs-git-pin-v1"
+priv const TAG_HEADER: str = "light-cljs-git-tag-v1"
+priv const TREE_SUBDIR: str = "tree"
+priv const TEMP_INDEX_FILE: str = ".tmp-index"
+priv const MAX_GIT_OUTPUT_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum CacheStatus {
+    Hit
+    Fetched
+}
+
+pub fn CacheStatus.name(s: CacheStatus) -> str {
+    match s {
+        .Hit => "Hit"
+        .Fetched => "Fetched"
+    }
+}
+
+pub struct ResolvedGitCheckout {
+    pub checkout_dir: str
+    pub library_dir: str
+    pub full_sha: str
+    pub cache_status: CacheStatus
+}
+
+pub struct ResolvedGitLibrary {
+    pub checkout: ResolvedGitCheckout
+    pub manifest: Option<light_cljs.library_manifest.LibraryManifest>
+    pub source_roots: Vec<str>
+}
+
+pub enum GitResolveError {
+    InvalidUrl { url: str, reason: str }
+    InvalidSha { sha: str, reason: str }
+    InvalidTag { tag: str, reason: str }
+    InvalidDepsRoot { deps_root: str, reason: str }
+    GitNotFound { program: str, message: str }
+    GitCommandFailed { args: Vec<str>, status: Option<i32>, stderr: str }
+    CommitNotFound { url: str, sha: str, detail: str }
+    TagNotFound { url: str, tag: str, expected_sha: str }
+    TagMismatch { url: str, tag: str, expected_sha: str, actual_sha: str }
+    MissingDepsRoot { url: str, sha: str, deps_root: str, checkout_dir: str }
+    DepsRootNotDirectory { url: str, sha: str, deps_root: str, resolved_path: str }
+    PathEscapesCheckout { kind: str, declared_path: str, checkout_dir: str, resolved_path: str }
+    MissingSourceOnlySrc { url: str, sha: str, library_dir: str, expected_src: str }
+    Manifest(light_cljs.library_manifest.ManifestError)
+    LocalSource(light_cljs.local_resolver.LocalResolveError)
+    Io { path: str, message: str }
+}
+
+priv fn dq(s: str) -> str {
+    light_cljs.build_config.debug_quote(s)
+}
+
+pub fn GitResolveError.format(e: GitResolveError) -> str {
+    match e {
+        .InvalidUrl { url, reason } => "invalid :git/url ${dq(url)}: $reason"
+        .InvalidSha { sha, reason } => "invalid :git/sha ${dq(sha)}: $reason"
+        .InvalidTag { tag, reason } => "invalid :git/tag ${dq(tag)}: $reason"
+        .InvalidDepsRoot { deps_root, reason } => "invalid :deps/root ${dq(deps_root)}: $reason"
+        .GitNotFound { program, message } => "git executable ${dq(program)} was not found ($message); install Git to resolve pinned Git dependencies"
+        .GitCommandFailed { args, status, stderr } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("git ")
+            b.push_str(std.text.join(args, " "))
+            b.push_str(" failed")
+            if status is .Some(code) {
+                b.push_str(" (exit code ")
+                b.push_i64(code.to_i64())
+                b.push_byte(')')
+            }
+            let trimmed = stderr.trim()
+            if !trimmed.is_empty() {
+                b.push_str(": ")
+                b.push_str(trimmed)
+            }
+            b.to_str() ?? "git failed"
+        }
+        .CommitNotFound { url, sha, detail } => {
+            let trimmed = detail.trim()
+            if trimmed.is_empty() {
+                "commit $sha was not found in Git repository $url"
+            } else {
+                "commit $sha was not found in Git repository $url: $trimmed"
+            }
+        }
+        .TagNotFound { url, tag, expected_sha } => "Git tag ${dq(tag)} was not found in $url (expected commit $expected_sha)"
+        .TagMismatch { url, tag, expected_sha, actual_sha } => "Git tag ${dq(tag)} in $url resolves to $actual_sha, which does not match pinned :git/sha $expected_sha"
+        .MissingDepsRoot { url, sha, deps_root, checkout_dir } => ":deps/root ${dq(deps_root)} does not exist in Git checkout of $url at $sha (checkout $checkout_dir)"
+        .DepsRootNotDirectory { url, sha, deps_root, resolved_path } => ":deps/root ${dq(deps_root)} in Git checkout of $url at $sha is not a directory ($resolved_path)"
+        .PathEscapesCheckout { kind, declared_path, checkout_dir, resolved_path } => "$kind ${dq(declared_path)} escapes Git checkout $checkout_dir (resolved to $resolved_path)"
+        .MissingSourceOnlySrc { url, sha, library_dir, expected_src } => "Git library from $url at $sha ($library_dir) has no ${light_cljs.library_manifest.FILE_NAME} and no default ${dq(light_cljs.library_manifest.DEFAULT_SOURCE_PATH)} directory at $expected_src"
+        .Manifest(me) => me.format()
+        .LocalSource(le) => le.format()
+        .Io { path, message } => "$path: $message"
+    }
+}
+
+priv fn join_path(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn eq_ignore_ascii_case(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len() != bb.len() { return false }
+    for i in 0..a.len() {
+        let ca = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn all_hex(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if !is_ascii_hex_byte(b) { return false }
+    }
+    true
+}
+
+priv fn is_full_hex_sha(sha: str) -> bool {
+    (sha.len() == 40 || sha.len() == 64) && all_hex(sha)
+}
+
+priv fn contains_ctl_or_bad_url(url: str) -> bool {
+    let bs: [u8] = url
+    for b in bs {
+        if b == 0 || b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+pub fn validate_git_url(url: str) fails { GitResolveError } {
+    if url.trim().is_empty() || contains_ctl_or_bad_url(url) {
+        fail .InvalidUrl { url: url.clone(), reason: "must be a non-empty single-line URL string" }
+    }
+    if url.starts_with("-") {
+        fail .InvalidUrl { url: url.clone(), reason: "URL must not start with '-'" }
+    }
+    let ub: [u8] = url
+    if ub.len() >= 5 && eq_ignore_ascii_case(ub[0..5], "ext::") {
+        fail .InvalidUrl { url: url.clone(), reason: "the Git ext:: protocol is not allowed" }
+    }
+}
+
+pub fn normalize_git_sha(sha: str) -> str fails { GitResolveError } {
+    let len = sha.len()
+    let valid_len = (len >= 7 && len <= 40) || len == 64
+    if !valid_len || !all_hex(sha) {
+        fail .InvalidSha { sha: sha.clone(), reason: "must be 7-40 or 64 hexadecimal characters" }
+    }
+    to_ascii_lower(sha)
+}
+
+priv fn has_bad_tag_byte(tag: str) -> bool {
+    let bs: [u8] = tag
+    for b in bs {
+        if b < 0x20 || b == 0x7f || is_ascii_ws(b) { return true }
+        if b == ':' || b == '*' || b == '?' || b == '[' || b == '~' || b == '^' || b == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+pub fn validate_git_tag(tag: str) fails { GitResolveError } {
+    if tag.trim().is_empty() {
+        fail .InvalidTag { tag: tag.clone(), reason: "must be a non-empty tag name" }
+    }
+    if tag.starts_with("-") || tag.starts_with("/") || tag.starts_with(".") || tag.ends_with("/") || tag.ends_with(".") || tag.ends_with(".lock") {
+        fail .InvalidTag { tag: tag.clone(), reason: "is not a valid Git tag name" }
+    }
+    if tag.contains("..") || tag.contains("//") || tag.contains("@{") || has_bad_tag_byte(tag) {
+        fail .InvalidTag { tag: tag.clone(), reason: "contains characters disallowed in Git tag names" }
+    }
+    for seg in tag.split("/") {
+        if seg.is_empty() || seg.starts_with(".") || seg.ends_with(".lock") {
+            fail .InvalidTag { tag: tag.clone(), reason: "contains an invalid path segment for a Git tag name" }
+        }
+    }
+}
+
+priv fn has_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b == 0 { return true }
+    }
+    false
+}
+
+pub fn validate_deps_root(deps_root: str) fails { GitResolveError } {
+    if deps_root.is_empty() || has_nul(deps_root) {
+        fail .InvalidDepsRoot { deps_root: deps_root.clone(), reason: "must be a non-empty relative path" }
+    }
+    if !light_cljs.library_manifest.is_safe_relative_subpath(deps_root) {
+        fail .InvalidDepsRoot { deps_root: deps_root.clone(), reason: "must stay within the repository (relative path without '..')" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache key computation & marker records (identical SHA-256 framing to Rust)
+
+pub fn repo_key(url: str, is_sha256: bool) -> str {
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs.git.repo.v1")
+    fp.text(url)
+    fp.flag(is_sha256)
+    light_cljs.sha256.hex(fp.finish())
+}
+
+pub fn checkout_key(url: str, full_sha: str) -> str {
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs.git.checkout.v1")
+    fp.text(url)
+    fp.text(full_sha)
+    light_cljs.sha256.hex(fp.finish())
+}
+
+pub fn pin_key(url: str, requested_sha: str) -> str {
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs.git.pin.v1")
+    fp.text(url)
+    fp.text(requested_sha)
+    light_cljs.sha256.hex(fp.finish())
+}
+
+pub fn tag_key(url: str, full_sha: str, tag: str) -> str {
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs.git.tag.v1")
+    fp.text(url)
+    fp.text(full_sha)
+    fp.text(tag)
+    light_cljs.sha256.hex(fp.finish())
+}
+
+pub fn format_checkout_marker(url: str, full_sha: str) -> str {
+    "${CHECKOUT_MARKER_HEADER}\nurl=$url\nsha=$full_sha\n"
+}
+
+pub fn format_pin_record(url: str, requested_sha: str, full_sha: str) -> str {
+    "${PIN_HEADER}\nurl=$url\nrequested=$requested_sha\nsha=$full_sha\n"
+}
+
+pub fn format_tag_record(url: str, full_sha: str, tag: str) -> str {
+    "${TAG_HEADER}\nurl=$url\nsha=$full_sha\ntag=$tag\n"
+}
+
+priv fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    let sr = try std.text.from_utf8_slice(sb[pb.len()..sb.len()])
+    match sr {
+        .Ok(v) => .Some(move v)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = try std.sys.Fs.read(path)
+    let .Ok(bs) = bytes else { return .None }
+    let sr = try std.text.from_utf8_slice(bs.view_of())
+    match sr {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_valid_pin_record(path: str, expected_url: str, expected_requested: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = read_text_opt(path) else { return .None }
+    let lines = text.lines()
+    if lines.len() != 4 { return .None }
+    if lines[0] != PIN_HEADER { return .None }
+    let .Some(u) = strip_prefix(lines[1], "url=") else { return .None }
+    if u != expected_url { return .None }
+    let .Some(req) = strip_prefix(lines[2], "requested=") else { return .None }
+    if req != expected_requested { return .None }
+    let .Some(full_sha) = strip_prefix(lines[3], "sha=") else { return .None }
+    if !is_full_hex_sha(full_sha) || !full_sha.starts_with(expected_requested) { return .None }
+    .Some(move full_sha)
+}
+
+priv struct TagSpec {
+    url: str
+    tag: str
+    expected_sha: str
+}
+
+priv fn is_valid_tag_record(path: str, spec: TagSpec) -> bool needs { std.sys.Fs } {
+    let .Some(text) = read_text_opt(path) else { return false }
+    text == format_tag_record(spec.url, spec.expected_sha, spec.tag)
+}
+
+priv fn is_valid_checkout(dir: str, expected_url: str, expected_full_sha: str) -> bool needs { std.sys.Fs } {
+    let dm = try std.sys.Fs.lstat(dir)
+    let .Ok(dstat) = dm else { return false }
+    if dstat.kind != .Dir { return false }
+    let tree_dir = join_path(dir, TREE_SUBDIR)
+    let tm = try std.sys.Fs.lstat(tree_dir)
+    let .Ok(tstat) = tm else { return false }
+    if tstat.kind != .Dir { return false }
+    let marker_path = join_path(dir, CHECKOUT_MARKER_FILE)
+    let mm = try std.sys.Fs.lstat(marker_path)
+    let .Ok(mstat) = mm else { return false }
+    if mstat.kind != .File { return false }
+    let .Some(text) = read_text_opt(marker_path) else { return false }
+    text == format_checkout_marker(expected_url, expected_full_sha)
+}
+
+// ---------------------------------------------------------------------------
+// Path confinement helpers
+
+priv fn is_absolute_path_text(text: str) -> bool {
+    if text.starts_with("/") || text.starts_with("\\") { return true }
+    let bs: [u8] = text
+    if bs.len() >= 2 && bs[1] == ':' && is_ascii_alpha(bs[0]) { return true }
+    std.path.is_abs_in(std.path.host_flavor(), text)
+}
+
+priv fn path_has_prefix(path: str, prefix: str) -> bool {
+    if path == prefix { return true }
+    let pb: [u8] = path
+    let xb: [u8] = prefix
+    if pb.len() <= xb.len() { return false }
+    if !path.starts_with(prefix) { return false }
+    if xb.len() > 0 && (xb[xb.len() - 1] == '/' || xb[xb.len() - 1] == '\\') {
+        return true
+    }
+    pb[xb.len()] == '/' || pb[xb.len()] == '\\'
+}
+
+priv fn split_path_segments(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rb: [u8] = raw
+    let start: u64 = 0
+    for i in 0..rb.len() {
+        if rb[i] == '/' || rb[i] == '\\' {
+            if i > start {
+                let sr = try std.text.from_utf8_slice(rb[start..i])
+                if sr is .Ok(seg) {
+                    if seg != "." { out.push(move seg) }
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < rb.len() {
+        let sr = try std.text.from_utf8_slice(rb[start..rb.len()])
+        if sr is .Ok(seg) {
+            if seg != "." { out.push(move seg) }
+        }
+    }
+    out
+}
+
+priv fn join_relative_segments(base: str, raw: str) -> str {
+    let out = base.clone()
+    let segs = split_path_segments(raw)
+    for i in 0..segs.len() {
+        out = join_path(out, segs[i])
+    }
+    out
+}
+
+priv fn read_link_path(path: str) -> Option<str> needs { std.os.Libc } {
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => return .None }
+    let leaf = std.path.file_name(path) catch { std.NotFound { .. } => return .None }
+    if leaf.is_empty() { return .None }
+    let dir_res = try std.os.DirFd.open_dir(parent)
+    let .Ok(dir) = dir_res else { return .None }
+    let buf: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0..4096 { buf.push(0) }
+    let len_res = try std.os.readlinkat(dir, leaf, mut buf.items.slice_mut(0, 4096))
+    dir.close_quiet()
+    let .Ok(n) = len_res else { return .None }
+    let sr = try std.text.from_utf8_slice(buf.view_of()[0..n])
+    match sr {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+priv fn escaping_symlink_target(candidate: str, checkout_dir: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let current = candidate.clone()
+    for _ in 0..40 {
+        let m_res = try std.sys.Fs.lstat(current)
+        let .Ok(meta) = m_res else { return .None }
+        if meta.kind != .Symlink { return .None }
+        let .Some(target) = read_link_path(current) else { return .None }
+        let resolved = if is_absolute_path_text(target) {
+            target
+        } else {
+            let parent = std.path.parent(current) catch { std.NotFound { .. } => checkout_dir }
+            join_path(parent, target)
+        }
+        let normalized = light_cljs.source_deps.lexical_normalize(resolved)
+        if !path_has_prefix(normalized, checkout_dir) {
+            return .Some(move normalized)
+        }
+        current = move normalized
+    }
+    .None
+}
+
+priv fn escape_diagnostic_path(base: str, segs: [str], start_idx: u64, checkout_dir: str) -> str {
+    let full = base.clone()
+    for i in start_idx..segs.len() {
+        full = join_path(full, segs[i])
+    }
+    let normalized = light_cljs.source_deps.lexical_normalize(full)
+    if !path_has_prefix(normalized, checkout_dir) {
+        normalized
+    } else {
+        base
+    }
+}
+
+pub struct ConfinedPaths {
+    pub checkout_dir: str
+    pub base_dir: str
+}
+
+pub fn check_confined_relative_candidate(
+    kind: str,
+    paths: ConfinedPaths,
+    declared_path: str
+) -> str needs { std.sys.Fs, std.os.Libc } fails { GitResolveError } {
+    let checkout_dir = paths.checkout_dir
+    let base_dir = paths.base_dir
+    if is_absolute_path_text(declared_path) {
+        fail .PathEscapesCheckout {
+            kind: kind.clone()
+            declared_path: declared_path.clone()
+            checkout_dir: checkout_dir.clone()
+            resolved_path: declared_path.clone()
+        }
+    }
+    let current = base_dir.clone()
+    let all_exist = true
+    let segs = split_path_segments(declared_path)
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg == ".." {
+            if all_exist {
+                let m_res = light_cljs.library_manifest.stat_metadata(current)
+                let is_dir = match m_res { .Ok(st) => st.kind == .Dir, .Err(_) => false }
+                if !is_dir {
+                    all_exist = false
+                    current = join_path(current, "..")
+                    continue
+                }
+                current = std.path.parent(current) catch { std.NotFound { .. } => current.clone() }
+                if !path_has_prefix(current, checkout_dir) {
+                    let resolved = escape_diagnostic_path(current, segs.view_of(), i + 1, checkout_dir)
+                    fail .PathEscapesCheckout {
+                        kind: kind.clone()
+                        declared_path: declared_path.clone()
+                        checkout_dir: checkout_dir.clone()
+                        resolved_path: move resolved
+                    }
+                }
+            } else {
+                current = join_path(current, "..")
+                let lexical = light_cljs.source_deps.lexical_normalize(current)
+                if !path_has_prefix(lexical, checkout_dir) {
+                    let resolved = escape_diagnostic_path(lexical, segs.view_of(), i + 1, checkout_dir)
+                    fail .PathEscapesCheckout {
+                        kind: kind.clone()
+                        declared_path: declared_path.clone()
+                        checkout_dir: checkout_dir.clone()
+                        resolved_path: move resolved
+                    }
+                }
+            }
+            continue
+        }
+        current = join_path(current, seg)
+        if all_exist {
+            match try light_cljs.library_manifest.canonicalize_path(current) {
+                .Ok(canonical) => {
+                    if !path_has_prefix(canonical, checkout_dir) {
+                        let resolved = escape_diagnostic_path(canonical, segs.view_of(), i + 1, checkout_dir)
+                        fail .PathEscapesCheckout {
+                            kind: kind.clone()
+                            declared_path: declared_path.clone()
+                            checkout_dir: checkout_dir.clone()
+                            resolved_path: move resolved
+                        }
+                    }
+                    current = move canonical
+                }
+                .Err(_) => {
+                    if escaping_symlink_target(current, checkout_dir) is .Some(escaped) {
+                        let resolved = escape_diagnostic_path(escaped, segs.view_of(), i + 1, checkout_dir)
+                        fail .PathEscapesCheckout {
+                            kind: kind.clone()
+                            declared_path: declared_path.clone()
+                            checkout_dir: checkout_dir.clone()
+                            resolved_path: move resolved
+                        }
+                    }
+                    all_exist = false
+                }
+            }
+        }
+    }
+    current
+}
+
+pub fn resolve_confined_manifest_source_roots(
+    owner: light_cljs.local_resolver.LibraryOwner,
+    checkout_dir: str,
+    library_dir: str,
+    manifest: light_cljs.library_manifest.LibraryManifest
+) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { GitResolveError } {
+    if manifest.paths_defaulted {
+        let candidate = join_path(library_dir, light_cljs.library_manifest.DEFAULT_SOURCE_PATH)
+        match light_cljs.library_manifest.stat_metadata(candidate) {
+            .Ok(st) => {
+                if st.kind != .Dir {
+                    fail .LocalSource(.SourceRootNotDirectory {
+                        owner: owner.clone_owner()
+                        declared_path: light_cljs.library_manifest.DEFAULT_SOURCE_PATH
+                        resolved_path: move candidate
+                        manifest: .Some(manifest.path.clone())
+                        span: .None
+                        via: []
+                    })
+                }
+                let canonical = light_cljs.library_manifest.canonicalize_path(candidate) catch {
+                    err => fail .Io { path: candidate.clone(), message: "cannot canonicalize source root: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+                }
+                if !path_has_prefix(canonical, checkout_dir) {
+                    fail .PathEscapesCheckout {
+                        kind: "source path"
+                        declared_path: light_cljs.library_manifest.DEFAULT_SOURCE_PATH
+                        checkout_dir: checkout_dir.clone()
+                        resolved_path: move canonical
+                    }
+                }
+                return [move canonical]
+            }
+            .Err(err) => {
+                if err.kind == .NotFound { return [] }
+                fail .Io { path: candidate, message: "cannot inspect source directory: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+            }
+        }
+    }
+    let roots: Vec<str> = Vec.with_capacity(manifest.paths.len())
+    for i in 0..manifest.paths.len() {
+        let entry_path = manifest.paths[i].path
+        let .Some(span) = manifest.paths[i].span else {
+            fail .Io { path: manifest.path.clone(), message: "missing span on explicit :paths entry" }
+        }
+        let candidate = check_confined_relative_candidate("source path", ConfinedPaths { checkout_dir: checkout_dir.clone(), base_dir: library_dir.clone() }, entry_path)?
+        match light_cljs.library_manifest.stat_metadata(candidate) {
+            .Ok(st) => {
+                if st.kind != .Dir {
+                    fail .LocalSource(.SourceRootNotDirectory {
+                        owner: owner.clone_owner()
+                        declared_path: entry_path.clone()
+                        resolved_path: move candidate
+                        manifest: .Some(manifest.path.clone())
+                        span: .Some(span)
+                        via: []
+                    })
+                }
+                let canonical = light_cljs.library_manifest.canonicalize_path(candidate) catch {
+                    err => fail .Io { path: candidate.clone(), message: "cannot canonicalize source root: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+                }
+                if !path_has_prefix(canonical, checkout_dir) {
+                    fail .PathEscapesCheckout {
+                        kind: "source path"
+                        declared_path: entry_path.clone()
+                        checkout_dir: checkout_dir.clone()
+                        resolved_path: move canonical
+                    }
+                }
+                roots.push(move canonical)
+            }
+            .Err(err) => {
+                if err.kind == .NotFound {
+                    fail .LocalSource(.MissingSourceRoot {
+                        owner: owner.clone_owner()
+                        declared_path: entry_path.clone()
+                        resolved_path: move candidate
+                        manifest: manifest.path.clone()
+                        span
+                        via: []
+                    })
+                }
+                fail .Io { path: candidate, message: "cannot inspect source directory: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+            }
+        }
+    }
+    roots
+}
+
+// ---------------------------------------------------------------------------
+// Recursive cleanup, atomic writes, and bare-repo health checks
+
+priv fn remove_path_any(path: str) needs { std.sys.Fs, std.os.Libc } fails { GitResolveError } {
+    let m_res = try std.sys.Fs.lstat(path)
+    let st = match m_res {
+        .Ok(s) => s
+        .Err(err) => {
+            if err.kind == .NotFound { return }
+            fail .Io { path: path.clone(), message: "cannot inspect path for cleanup: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+        }
+    }
+    if st.kind == .Dir {
+        let entries = std.sys.Fs.list(path) catch {
+            err => fail .Io { path: path.clone(), message: "cannot scan directory for cleanup: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+        }
+        for i in 0..entries.len() {
+            let child = join_path(path, entries[i].name)
+            remove_path_any(child)?
+        }
+        let rd = try std.os.rmdir(path)
+        if rd is .Err(errno) {
+            fail .Io { path: path.clone(), message: "cannot remove stale cache entry: errno ${errno.code}" }
+        }
+    } else {
+        let rm = try std.sys.Fs.remove(path)
+        if rm is .Err(err) {
+            if err.kind != .NotFound {
+                fail .Io { path: path.clone(), message: "cannot remove stale cache entry: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+            }
+        }
+    }
+}
+
+priv fn remove_path_quiet(path: str) needs { std.sys.Fs, std.os.Libc } {
+    match try remove_path_any(path) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn write_all_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { GitResolveError } {
+    let data: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes { data.push(b) }
+    std.sys.Fs.write(path, data) catch {
+        err => fail .Io { path: path.clone(), message: "cannot write checkout marker file: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+    }
+}
+
+priv fn write_atomic_file(target: str, bytes: [u8]) needs { std.sys.Fs } fails { GitResolveError } {
+    std.sys.Fs.write_atomic(target, bytes) catch {
+        err => fail .Io { path: target.clone(), message: "cannot atomically publish cache file: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+    }
+}
+
+priv fn next_temp_seq() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn quarantine_and_remove(parent: str, target: str, key: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { GitResolveError } {
+    let pid = std.os.current_pid()
+    let seq = next_temp_seq()
+    let quarantine = join_path(parent, ".corrupt-$key-$pid-$seq")
+    let r = try std.sys.Fs.rename(target, quarantine)
+    if r.is_ok() {
+        remove_path_quiet(quarantine)
+        return
+    }
+    remove_path_any(target)?
+}
+
+priv fn is_valid_bare_repo(bare_dir: str, is_sha256: bool) -> bool needs { std.sys.Fs } {
+    let head = join_path(bare_dir, "HEAD")
+    let config = join_path(bare_dir, "config")
+    let objects = join_path(bare_dir, "objects")
+    let refs = join_path(bare_dir, "refs")
+    let h_ok = match try std.sys.Fs.lstat(head) { .Ok(s) => s.kind == .File, .Err(_) => false }
+    let c_ok = match try std.sys.Fs.lstat(config) { .Ok(s) => s.kind == .File, .Err(_) => false }
+    let o_ok = match try std.sys.Fs.lstat(objects) { .Ok(s) => s.kind == .Dir, .Err(_) => false }
+    let r_ok = match try std.sys.Fs.lstat(refs) { .Ok(s) => s.kind == .Dir, .Err(_) => false }
+    if !h_ok || !c_ok || !o_ok || !r_ok { return false }
+    let .Some(head_text) = read_text_opt(head) else { return false }
+    let .Some(config_text) = read_text_opt(config) else { return false }
+    if head_text.trim().is_empty() || config_text.trim().is_empty() { return false }
+    let shallow = join_path(bare_dir, "shallow")
+    match try std.sys.Fs.lstat(shallow) {
+        .Ok(meta) => {
+            if meta.kind != .File { return false }
+            let .Some(text) = read_text_opt(shallow) else { return false }
+            let expected_len: u64 = if is_sha256 { 64 } else { 40 }
+            for line in text.lines() {
+                let trimmed = line.trim()
+                if trimmed.is_empty() { continue }
+                if trimmed.len() != expected_len || !all_hex(trimmed) {
+                    return false
+                }
+            }
+        }
+        .Err(err) => {
+            if err.kind != .NotFound { return false }
+        }
+    }
+    true
+}
+
+priv fn is_loose_object_fanout_dir(dir: str, name: str) -> bool {
+    let base = std.path.file_name(dir) catch { std.NotFound { .. } => return false }
+    if base != "objects" || name.len() != 2 { return false }
+    all_hex(name)
+}
+
+priv fn cleanup_stale_git_locks(bare_dir: str) needs { std.sys.Fs } fails { GitResolveError } {
+    let stack: Vec<str> = [bare_dir.clone()]
+    while !stack.is_empty() {
+        let dir = stack.pop() catch { std.NotFound { .. } => break }
+        let entries_res = try std.sys.Fs.list(dir)
+        let entries = match entries_res {
+            .Ok(es) => move es
+            .Err(err) => {
+                if err.kind == .NotFound { continue }
+                fail .Io { path: dir.clone(), message: "cannot scan cached bare Git repository: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+            }
+        }
+        for i in 0..entries.len() {
+            let name = entries[i].name
+            let path = join_path(dir, name)
+            let st_res = try std.sys.Fs.lstat(path)
+            let .Ok(st) = st_res else { continue }
+            if st.kind == .Symlink { continue }
+            if st.kind == .Dir {
+                if !is_loose_object_fanout_dir(dir, name) {
+                    stack.push(move path)
+                }
+            } else if st.kind == .File && name.ends_with(".lock") {
+                let rm = try std.sys.Fs.remove(path)
+                if rm is .Err(err) {
+                    if err.kind != .NotFound {
+                        fail .Io { path: path.clone(), message: "cannot remove stale Git lock file: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cleanup_stale_checkout_temps(checkouts_dir: str, key: str, keep: str) needs { std.sys.Fs, std.os.Libc } {
+    let prefix = ".tmp-$key-"
+    let entries_res = try std.sys.Fs.list(checkouts_dir)
+    let .Ok(entries) = entries_res else { return }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with(prefix) { continue }
+        let path = join_path(checkouts_dir, name)
+        if !keep.is_empty() && path == keep { continue }
+        remove_path_quiet(path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Git subprocess execution (argument arrays only, sanitized environment)
+
+priv struct GitOutput {
+    success: bool
+    status: Option<i32>
+    stdout: str
+    stderr: str
+}
+
+priv fn is_cleared_git_env(name: str) -> bool {
+    name == "GIT_DIR"
+        || name == "GIT_WORK_TREE"
+        || name == "GIT_COMMON_DIR"
+        || name == "GIT_OBJECT_DIRECTORY"
+        || name == "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+        || name == "GIT_INDEX_FILE"
+        || name == "GIT_NAMESPACE"
+        || name == "GIT_SUPER_PREFIX"
+        || name == "GIT_PREFIX"
+}
+
+priv fn bytes_lossy_utf8(bs: [u8]) -> str {
+    let sr = try std.text.from_utf8_slice(bs)
+    if sr is .Ok(s) { return move s }
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b < 128 { out.push_byte(b) } else { out.push_str("\u{FFFD}") }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn git_failed(args: [str], output: GitOutput) -> GitResolveError {
+    let ac: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0..args.len() { ac.push(args[i].clone()) }
+    .GitCommandFailed { args: move ac, status: output.status, stderr: output.stderr.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// GitResolver
+
+pub struct GitResolver {
+    pub cache_dir: str
+    pub git_program: str
+}
+
+pub fn GitResolver.new(cache_dir: str) -> GitResolver {
+    GitResolver { cache_dir: cache_dir.clone(), git_program: "git" }
+}
+
+pub fn GitResolver.with_git_program(cache_dir: str, program: str) -> GitResolver {
+    GitResolver { cache_dir: cache_dir.clone(), git_program: program.clone() }
+}
+
+pub fn default_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var(DEPS_CACHE_ENV) is .Some(root) {
+        if !root.is_empty() { return join_path(root, "git") }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return join_path(join_path(join_path(xdg, "light-cljs"), "deps"), "git") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() { return join_path(join_path(join_path(join_path(home, ".cache"), "light-cljs"), "deps"), "git") }
+    }
+    "/tmp/light-cljs-deps-cache/git"
+}
+
+pub fn GitResolver.from_env() -> GitResolver needs { std.sys.Env } {
+    GitResolver.new(default_cache_dir())
+}
+
+pub fn GitResolver.store_dir(r: GitResolver) -> str {
+    join_path(r.cache_dir, CACHE_VERSION_DIR)
+}
+
+priv fn locks_dir(r: GitResolver) -> str { join_path(r.store_dir(), "locks") }
+priv fn repos_dir(r: GitResolver) -> str { join_path(r.store_dir(), "repos") }
+priv fn checkouts_dir(r: GitResolver) -> str { join_path(r.store_dir(), "checkouts") }
+priv fn pins_dir(r: GitResolver) -> str { join_path(r.store_dir(), "pins") }
+priv fn tags_dir(r: GitResolver) -> str { join_path(r.store_dir(), "tags") }
+
+pub fn GitResolver.checkout_dir_for(r: GitResolver, url: str, full_sha: str) -> str {
+    let key = checkout_key(url, to_ascii_lower(full_sha))
+    join_path(checkouts_dir(r), key)
+}
+
+pub fn GitResolver.checkout_marker_path(r: GitResolver, url: str, full_sha: str) -> str {
+    join_path(r.checkout_dir_for(url, full_sha), CHECKOUT_MARKER_FILE)
+}
+
+pub fn GitResolver.tag_marker_path(r: GitResolver, url: str, full_sha: str, tag: str) -> str {
+    join_path(tags_dir(r), tag_key(url, to_ascii_lower(full_sha), tag))
+}
+
+priv fn prepare_store_dirs(r: GitResolver) needs { std.sys.Fs } fails { GitResolveError } {
+    let dirs: Vec<str> = [locks_dir(r), repos_dir(r), checkouts_dir(r), pins_dir(r), tags_dir(r)]
+    for i in 0..dirs.len() {
+        let dir = dirs[i]
+        std.sys.Fs.make_dir_all(dir) catch {
+            err => fail .Io { path: dir.clone(), message: "cannot create Git cache directory: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+        }
+    }
+}
+
+priv fn try_read_cached_checkout(r: GitResolver, url: str, requested_sha: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let direct_dir = join_path(checkouts_dir(r), checkout_key(url, requested_sha))
+    if is_valid_checkout(direct_dir, url, requested_sha) {
+        return .Some((join_path(direct_dir, TREE_SUBDIR), requested_sha.clone()))
+    }
+    let pin_path = join_path(pins_dir(r), pin_key(url, requested_sha))
+    let .Some(full_sha) = read_valid_pin_record(pin_path, url, requested_sha) else { return .None }
+    let checkout_dir = join_path(checkouts_dir(r), checkout_key(url, full_sha))
+    if is_valid_checkout(checkout_dir, url, full_sha) {
+        return .Some((join_path(checkout_dir, TREE_SUBDIR), move full_sha))
+    }
+    .None
+}
+
+priv fn try_read_cached(r: GitResolver, url: str, requested_sha: str, tag: Option<str>) -> Option<(str, str)> needs { std.sys.Fs } {
+    let .Some((tree_dir, full_sha)) = try_read_cached_checkout(r, url, requested_sha) else { return .None }
+    if tag is .Some(t) {
+        let tag_path = join_path(tags_dir(r), tag_key(url, full_sha, t))
+        if !is_valid_tag_record(tag_path, TagSpec { url: url.clone(), tag: t.clone(), expected_sha: full_sha.clone() }) {
+            return .None
+        }
+    }
+    .Some((move tree_dir, move full_sha))
+}
+
+priv fn run_git(r: GitResolver, args: [str], extra_env: [(str, str)]) -> GitOutput needs { std.sys.Env, std.sys.Process } fails { GitResolveError } {
+    let env_entries: Vec<str> = []
+    let inherited = std.sys.Env.vars()
+    for i in 0..inherited.len() {
+        let k = inherited[i].0
+        let v = inherited[i].1
+        if !is_cleared_git_env(k) && k != "GIT_TERMINAL_PROMPT" {
+            env_entries.push("$k=$v")
+        }
+    }
+    env_entries.push("GIT_TERMINAL_PROMPT=0")
+    for i in 0..extra_env.len() {
+        env_entries.push("${extra_env[i].0}=${extra_env[i].1}")
+    }
+    let cmd = std.sys.command(r.git_program)
+    cmd.env = .Some(move env_entries)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.ext.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let res = try std.sys.run_bytes(cmd, MAX_GIT_OUTPUT_BYTES)
+    let out = match res {
+        .Ok(bo) => move bo
+        .Err(err) => {
+            if err.kind == .NotFound {
+                fail .GitNotFound { program: r.git_program.clone(), message: light_cljs.config_file.format_io_kind(err.kind) }
+            }
+            fail .Io { path: r.git_program.clone(), message: "cannot execute git: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+        }
+    }
+    if out.spawn is .Some(serr) {
+        if serr.kind == .NotFound {
+            fail .GitNotFound { program: r.git_program.clone(), message: light_cljs.config_file.format_io_kind(serr.kind) }
+        }
+        fail .Io { path: r.git_program.clone(), message: "cannot execute git: ${light_cljs.config_file.format_io_kind(serr.kind)}" }
+    }
+    let (success, status): (bool, Option<i32>) = match out.status {
+        .Code { code } => (code == 0, .Some(code.to_i32()))
+        .Signal { .. } | .Unknown => (false, .None)
+    }
+    GitOutput {
+        success
+        status
+        stdout: bytes_lossy_utf8(out.stdout.view_of())
+        stderr: bytes_lossy_utf8(out.stderr.view_of())
+    }
+}
+
+priv fn ensure_bare_repo(r: GitResolver, bare_dir: str, is_sha256: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { GitResolveError } {
+    if is_valid_bare_repo(bare_dir, is_sha256) {
+        cleanup_stale_git_locks(bare_dir)?
+        return
+    }
+    if (try std.sys.Fs.lstat(bare_dir)).is_ok() {
+        remove_path_any(bare_dir)?
+    }
+    let args: Vec<str> = ["init", "--bare"]
+    if is_sha256 {
+        args.push("--object-format=sha256")
+    }
+    args.push(bare_dir.clone())
+    let no_env: [(str, str); 0] = []
+    let output = run_git(r, args.view_of(), no_env)?
+    if !output.success {
+        fail git_failed(args.view_of(), output)
+    }
+}
+
+priv fn rev_parse_commit(r: GitResolver, bare_dir: str, rev: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process } fails { GitResolveError } {
+    let args: Vec<str> = ["--git-dir", bare_dir.clone(), "rev-parse", "--verify", "$rev^{commit}"]
+    let no_env: [(str, str); 0] = []
+    let output = run_git(r, args.view_of(), no_env)?
+    if output.success {
+        let full_sha = to_ascii_lower(output.stdout.trim())
+        if is_full_hex_sha(full_sha) {
+            return .Ok(move full_sha)
+        }
+    }
+    .Err(output.stderr)
+}
+
+priv fn fetch_and_peel_tag(r: GitResolver, bare_dir: str, spec: TagSpec) -> str needs { std.sys.Env, std.sys.Process } fails { GitResolveError } {
+    let url = spec.url
+    let tag = spec.tag
+    let expected_sha = spec.expected_sha
+    let tag_ref = "refs/tags/$tag"
+    let args: Vec<str> = ["--git-dir", bare_dir.clone(), "fetch", "--no-tags", "--depth=1", "--", url.clone(), tag_ref.clone()]
+    let no_env: [(str, str); 0] = []
+    let output = run_git(r, args.view_of(), no_env)?
+    if !output.success {
+        if to_ascii_lower(output.stderr).contains("couldn't find remote ref") {
+            fail .TagNotFound { url: url.clone(), tag: tag.clone(), expected_sha: expected_sha.clone() }
+        }
+        let probe_args: Vec<str> = ["--git-dir", bare_dir.clone(), "ls-remote", "--tags", "--", url.clone(), move tag_ref]
+        let probe = run_git(r, probe_args.view_of(), no_env)?
+        if probe.success && probe.stdout.trim().is_empty() {
+            fail .TagNotFound { url: url.clone(), tag: tag.clone(), expected_sha: expected_sha.clone() }
+        }
+        fail git_failed(args.view_of(), output)
+    }
+    match rev_parse_commit(r, bare_dir, "FETCH_HEAD")? {
+        .Ok(commit_sha) => move commit_sha
+        .Err(_) => {
+            let raw_args: Vec<str> = ["--git-dir", bare_dir.clone(), "rev-parse", "--verify", "FETCH_HEAD"]
+            let raw = run_git(r, raw_args.view_of(), no_env)?
+            let actual = raw.stdout.trim()
+            let actual_desc = if actual.is_empty() { "a non-commit Git object" } else { "non-commit object $actual" }
+            fail .TagMismatch { url: url.clone(), tag: tag.clone(), expected_sha: expected_sha.clone(), actual_sha: move actual_desc }
+        }
+    }
+}
+
+priv fn fetch_and_resolve_commit(r: GitResolver, bare_dir: str, url: str, requested_sha: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { GitResolveError } {
+    if rev_parse_commit(r, bare_dir, requested_sha)? is .Ok(full_sha) {
+        if full_sha.starts_with(requested_sha) { return full_sha }
+    }
+    let no_env: [(str, str); 0] = []
+    if is_full_hex_sha(requested_sha) {
+        let args: Vec<str> = ["--git-dir", bare_dir.clone(), "fetch", "--no-tags", "--depth=1", "--", url.clone(), requested_sha.clone()]
+        let output = run_git(r, args.view_of(), no_env)?
+        if output.success {
+            if rev_parse_commit(r, bare_dir, requested_sha)? is .Ok(full_sha) {
+                if full_sha.starts_with(requested_sha) { return full_sha }
+            }
+        } else {
+            cleanup_stale_git_locks(bare_dir)?
+        }
+    }
+    let args: Vec<str> = ["--git-dir", bare_dir.clone(), "fetch", "--tags"]
+    if (try std.sys.Fs.exists(join_path(bare_dir, "shallow"))) is .Ok(true) {
+        args.push("--unshallow")
+    }
+    args.push("--")
+    args.push(url.clone())
+    args.push("+refs/heads/*:refs/remotes/origin/*")
+    args.push("+refs/tags/*:refs/tags/*")
+    let output = run_git(r, args.view_of(), no_env)?
+    if !output.success {
+        fail git_failed(args.view_of(), output)
+    }
+    if rev_parse_commit(r, bare_dir, requested_sha)? is .Ok(full_sha) {
+        if full_sha.starts_with(requested_sha) { return full_sha }
+    }
+    let head_args: Vec<str> = ["--git-dir", bare_dir.clone(), "fetch", "--no-tags"]
+    if (try std.sys.Fs.exists(join_path(bare_dir, "shallow"))) is .Ok(true) {
+        head_args.push("--unshallow")
+    }
+    head_args.push("--")
+    head_args.push(url.clone())
+    head_args.push("HEAD")
+    let _ = run_git(r, head_args.view_of(), no_env)?
+    match rev_parse_commit(r, bare_dir, requested_sha)? {
+        .Ok(full_sha) => {
+            if full_sha.starts_with(requested_sha) {
+                move full_sha
+            } else {
+                fail .CommitNotFound { url: url.clone(), sha: requested_sha.clone(), detail: "resolved unexpected commit $full_sha" }
+            }
+        }
+        .Err(stderr) => fail .CommitNotFound { url: url.clone(), sha: requested_sha.clone(), detail: move stderr }
+    }
+}
+
+priv fn create_staging_dir(parent: str, key: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { GitResolveError } {
+    let pid = std.os.current_pid()
+    let seq = next_temp_seq()
+    loop (attempt: u64 = 0) {
+        let path = join_path(parent, ".tmp-$key-$pid-${seq + attempt}")
+        match try std.sys.Fs.create_dir(path) {
+            .Ok(_) => return path
+            .Err(err) => {
+                if err.kind == .Exists { continue(attempt + 1) }
+                fail .Io { path: path.clone(), message: "cannot create staging directory: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+            }
+        }
+    }
+}
+
+priv fn publish_checkout(r: GitResolver, bare_dir: str, url: str, full_sha: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { GitResolveError } {
+    let key = checkout_key(url, full_sha)
+    let cdir = checkouts_dir(r)
+    let final_dir = join_path(cdir, key)
+    if is_valid_checkout(final_dir, url, full_sha) {
+        cleanup_stale_checkout_temps(cdir, key, "")
+        return join_path(final_dir, TREE_SUBDIR)
+    }
+    let staging_path = create_staging_dir(cdir, key)?
+    defer remove_path_quiet(staging_path)
+    let stage_tree = join_path(staging_path, TREE_SUBDIR)
+    std.sys.Fs.create_dir(stage_tree) catch {
+        err => fail .Io { path: stage_tree.clone(), message: "cannot create staging tree directory: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+    }
+    let temp_index = join_path(staging_path, TEMP_INDEX_FILE)
+    let index_env: [(str, str)] = [("GIT_INDEX_FILE", temp_index.clone())]
+    let read_tree_args: Vec<str> = ["--git-dir", bare_dir.clone(), "read-tree", full_sha.clone()]
+    let rt_out = run_git(r, read_tree_args.view_of(), index_env)?
+    if !rt_out.success {
+        fail git_failed(read_tree_args.view_of(), rt_out)
+    }
+    let checkout_args: Vec<str> = ["--git-dir", bare_dir.clone(), "--work-tree", stage_tree.clone(), "checkout-index", "-a", "-f"]
+    let ci_out = run_git(r, checkout_args.view_of(), index_env)?
+    if !ci_out.success {
+        fail git_failed(checkout_args.view_of(), ci_out)
+    }
+    if (try std.sys.Fs.exists(temp_index)) is .Ok(true) {
+        std.sys.Fs.remove(temp_index) catch {
+            err => fail .Io { path: temp_index.clone(), message: "cannot remove temporary Git index: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+        }
+    }
+    let marker_path = join_path(staging_path, CHECKOUT_MARKER_FILE)
+    let marker_content = format_checkout_marker(url, full_sha)
+    let mb: [u8] = marker_content
+    write_all_new(marker_path, mb)?
+    if (try std.sys.Fs.lstat(final_dir)).is_ok() {
+        if is_valid_checkout(final_dir, url, full_sha) {
+            cleanup_stale_checkout_temps(cdir, key, staging_path)
+            return join_path(final_dir, TREE_SUBDIR)
+        }
+        quarantine_and_remove(cdir, final_dir, key)?
+    }
+    match try std.sys.Fs.rename(staging_path, final_dir) {
+        .Ok(_) => {
+            cleanup_stale_checkout_temps(cdir, key, "")
+            join_path(final_dir, TREE_SUBDIR)
+        }
+        .Err(err) => {
+            if is_valid_checkout(final_dir, url, full_sha) {
+                join_path(final_dir, TREE_SUBDIR)
+            } else {
+                fail .Io { path: final_dir, message: "cannot atomically publish Git checkout: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+            }
+        }
+    }
+}
+
+priv fn finalize_checkout(
+    url: str,
+    tree_dir: str,
+    full_sha: str,
+    deps_root: Option<str>,
+    cache_status: CacheStatus
+) -> ResolvedGitCheckout needs { std.sys.Fs, std.os.Libc } fails { GitResolveError } {
+    let canonical_checkout = light_cljs.library_manifest.canonicalize_path(tree_dir) catch {
+        err => fail .Io { path: tree_dir.clone(), message: "cannot canonicalize cached Git checkout: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+    }
+    let library_dir = match deps_root {
+        .None => canonical_checkout.clone()
+        .Some(raw_root) => {
+            let candidate = join_relative_segments(canonical_checkout, raw_root)
+            match light_cljs.library_manifest.stat_metadata(candidate) {
+                .Ok(st) => {
+                    if st.kind != .Dir {
+                        fail .DepsRootNotDirectory {
+                            url: url.clone()
+                            sha: full_sha.clone()
+                            deps_root: raw_root.clone()
+                            resolved_path: move candidate
+                        }
+                    }
+                }
+                .Err(err) => {
+                    if err.kind == .NotFound {
+                        if escaping_symlink_target(candidate, canonical_checkout) is .Some(escaped) {
+                            fail .PathEscapesCheckout {
+                                kind: ":deps/root"
+                                declared_path: raw_root.clone()
+                                checkout_dir: canonical_checkout.clone()
+                                resolved_path: move escaped
+                            }
+                        }
+                        fail .MissingDepsRoot {
+                            url: url.clone()
+                            sha: full_sha.clone()
+                            deps_root: raw_root.clone()
+                            checkout_dir: canonical_checkout.clone()
+                        }
+                    }
+                    fail .Io { path: candidate, message: "cannot inspect :deps/root directory: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+                }
+            }
+            let canonical_sub = light_cljs.library_manifest.canonicalize_path(candidate) catch {
+                err => fail .Io { path: candidate.clone(), message: "cannot canonicalize :deps/root directory: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+            }
+            if !path_has_prefix(canonical_sub, canonical_checkout) {
+                fail .PathEscapesCheckout {
+                    kind: ":deps/root"
+                    declared_path: raw_root.clone()
+                    checkout_dir: canonical_checkout.clone()
+                    resolved_path: move canonical_sub
+                }
+            }
+            move canonical_sub
+        }
+    }
+    ResolvedGitCheckout {
+        checkout_dir: move canonical_checkout
+        library_dir: move library_dir
+        full_sha: full_sha.clone()
+        cache_status
+    }
+}
+
+pub fn GitResolver.resolve_checkout(
+    r: GitResolver,
+    coordinate: light_cljs.library_manifest.GitCoordinate
+) -> ResolvedGitCheckout needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { GitResolveError } {
+    validate_git_url(coordinate.url)?
+    let requested_sha = normalize_git_sha(coordinate.sha)?
+    if coordinate.tag is .Some(t) {
+        validate_git_tag(t)?
+    }
+    if coordinate.deps_root is .Some(dr) {
+        validate_deps_root(dr)?
+    }
+    if try_read_cached(r, coordinate.url, requested_sha, coordinate.tag) is .Some((tree_dir, full_sha)) {
+        return finalize_checkout(coordinate.url, tree_dir, full_sha, coordinate.deps_root, .Hit)?
+    }
+    prepare_store_dirs(r)?
+    let is_sha256 = requested_sha.len() == 64
+    let repo_id = repo_key(coordinate.url, is_sha256)
+    let lock_path = join_path(locks_dir(r), "repo-$repo_id.lock")
+    if (try std.sys.Fs.exists(lock_path)) is .Ok(false) {
+        let empty: Vec<u8> = []
+        std.sys.Fs.write(lock_path, empty) catch {
+            err => fail .Io { path: lock_path.clone(), message: "cannot create Git cache lock: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+        }
+    }
+    std.sys.Fs.with_lock(lock_path, .Exclusive) {
+        if try_read_cached(r, coordinate.url, requested_sha, coordinate.tag) is .Some((tree_dir, full_sha)) {
+            finalize_checkout(coordinate.url, tree_dir, full_sha, coordinate.deps_root, .Hit)?
+        } else {
+            let existing = try_read_cached(r, coordinate.url, requested_sha, .None)
+            let bare_dir = join_path(repos_dir(r), repo_id)
+            ensure_bare_repo(r, bare_dir, is_sha256)?
+            let (tree_dir, full_sha): (str, str) = match existing {
+                .Some((td, fs)) => match coordinate.tag {
+                    .Some(tag) => {
+                        let tag_sha = fetch_and_peel_tag(r, bare_dir, TagSpec { url: coordinate.url.clone(), tag: tag.clone(), expected_sha: fs.clone() })?
+                        if tag_sha != fs {
+                            fail .TagMismatch {
+                                url: coordinate.url.clone()
+                                tag: tag.clone()
+                                expected_sha: fs.clone()
+                                actual_sha: move tag_sha
+                            }
+                        }
+                        let tpath = join_path(tags_dir(r), tag_key(coordinate.url, fs, tag))
+                        let tcontent = format_tag_record(coordinate.url, fs, tag)
+                        let tb: [u8] = tcontent
+                        write_atomic_file(tpath, tb)?
+                        (td, fs)
+                    }
+                    .None => (td, fs)
+                }
+                .None => match coordinate.tag {
+                    .Some(tag) => {
+                        let tag_sha = fetch_and_peel_tag(r, bare_dir, TagSpec { url: coordinate.url.clone(), tag: tag.clone(), expected_sha: requested_sha.clone() })?
+                        if !tag_sha.starts_with(requested_sha) {
+                            fail .TagMismatch {
+                                url: coordinate.url.clone()
+                                tag: tag.clone()
+                                expected_sha: requested_sha.clone()
+                                actual_sha: move tag_sha
+                            }
+                        }
+                        let td = publish_checkout(r, bare_dir, coordinate.url, tag_sha)?
+                        if requested_sha != tag_sha {
+                            let ppath = join_path(pins_dir(r), pin_key(coordinate.url, requested_sha))
+                            let pcontent = format_pin_record(coordinate.url, requested_sha, tag_sha)
+                            let pb: [u8] = pcontent
+                            write_atomic_file(ppath, pb)?
+                        }
+                        let tpath = join_path(tags_dir(r), tag_key(coordinate.url, tag_sha, tag))
+                        let tcontent = format_tag_record(coordinate.url, tag_sha, tag)
+                        let tb: [u8] = tcontent
+                        write_atomic_file(tpath, tb)?
+                        (td, tag_sha)
+                    }
+                    .None => {
+                        let fs = fetch_and_resolve_commit(r, bare_dir, coordinate.url, requested_sha)?
+                        let td = publish_checkout(r, bare_dir, coordinate.url, fs)?
+                        if requested_sha != fs {
+                            let ppath = join_path(pins_dir(r), pin_key(coordinate.url, requested_sha))
+                            let pcontent = format_pin_record(coordinate.url, requested_sha, fs)
+                            let pb: [u8] = pcontent
+                            write_atomic_file(ppath, pb)?
+                        }
+                        (td, fs)
+                    }
+                }
+            }
+            finalize_checkout(coordinate.url, tree_dir, full_sha, coordinate.deps_root, .Fetched)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: lock_path.clone(), message: "cannot acquire Git cache lock: ${light_cljs.config_file.format_io_kind(kind)}" }
+        ge => fail ge
+    }
+}
+
+pub fn GitResolver.resolve_library(
+    r: GitResolver,
+    library: light_cljs.library_manifest.LibraryName,
+    coordinate: light_cljs.library_manifest.GitCoordinate
+) -> ResolvedGitLibrary needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { GitResolveError } {
+    let checkout = r.resolve_checkout(coordinate)?
+    let manifest_path = join_path(checkout.library_dir, light_cljs.library_manifest.FILE_NAME)
+    match try std.sys.Fs.lstat(manifest_path) {
+        .Ok(meta) => {
+            let canonical_manifest = match try light_cljs.library_manifest.canonicalize_path(manifest_path) {
+                .Ok(p) => move p
+                .Err(err) => {
+                    if meta.kind == .Symlink {
+                        if escaping_symlink_target(manifest_path, checkout.checkout_dir) is .Some(escaped) {
+                            fail .PathEscapesCheckout {
+                                kind: "${light_cljs.library_manifest.FILE_NAME} manifest"
+                                declared_path: light_cljs.library_manifest.FILE_NAME
+                                checkout_dir: checkout.checkout_dir.clone()
+                                resolved_path: move escaped
+                            }
+                        }
+                    }
+                    fail .Io { path: manifest_path, message: "cannot inspect manifest file: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+                }
+            }
+            if !path_has_prefix(canonical_manifest, checkout.checkout_dir) {
+                fail .PathEscapesCheckout {
+                    kind: "${light_cljs.library_manifest.FILE_NAME} manifest"
+                    declared_path: light_cljs.library_manifest.FILE_NAME
+                    checkout_dir: checkout.checkout_dir.clone()
+                    resolved_path: move canonical_manifest
+                }
+            }
+            let manifest = light_cljs.library_manifest.LibraryManifest.read(canonical_manifest) catch {
+                me => fail .Manifest(move me)
+            }
+            let source_roots = resolve_confined_manifest_source_roots(.Library(library.clone_lib()), checkout.checkout_dir, checkout.library_dir, manifest)?
+            ResolvedGitLibrary { checkout: move checkout, manifest: .Some(move manifest), source_roots: move source_roots }
+        }
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail .Io { path: manifest_path, message: "cannot inspect manifest file: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+            }
+            let src_path = join_path(checkout.library_dir, light_cljs.library_manifest.DEFAULT_SOURCE_PATH)
+            match light_cljs.library_manifest.stat_metadata(src_path) {
+                .Ok(st) => {
+                    if st.kind != .Dir {
+                        fail .LocalSource(.SourceRootNotDirectory {
+                            owner: .Library(library.clone_lib())
+                            declared_path: light_cljs.library_manifest.DEFAULT_SOURCE_PATH
+                            resolved_path: move src_path
+                            manifest: .None
+                            span: .None
+                            via: []
+                        })
+                    }
+                    let canonical_src = light_cljs.library_manifest.canonicalize_path(src_path) catch {
+                        cerr => fail .Io { path: src_path.clone(), message: "cannot canonicalize source root: ${light_cljs.config_file.format_io_kind(cerr.kind)}" }
+                    }
+                    if !path_has_prefix(canonical_src, checkout.checkout_dir) {
+                        fail .PathEscapesCheckout {
+                            kind: "source path"
+                            declared_path: light_cljs.library_manifest.DEFAULT_SOURCE_PATH
+                            checkout_dir: checkout.checkout_dir.clone()
+                            resolved_path: move canonical_src
+                        }
+                    }
+                    ResolvedGitLibrary { checkout: move checkout, manifest: .None, source_roots: [move canonical_src] }
+                }
+                .Err(serr) => {
+                    if serr.kind == .NotFound {
+                        fail .MissingSourceOnlySrc {
+                            url: coordinate.url.clone()
+                            sha: checkout.full_sha.clone()
+                            library_dir: checkout.library_dir.clone()
+                            expected_src: move src_path
+                        }
+                    }
+                    fail .Io { path: src_path, message: "cannot inspect source directory: ${light_cljs.config_file.format_io_kind(serr.kind)}" }
+                }
+            }
+        }
+    }
+}

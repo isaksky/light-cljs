@@ -402,6 +402,7 @@ pub struct ResolvedDependencies {
     pub source_root_entries: Vec<SourceRootEntry>
     pub library_notes: Map<light_cljs.library_manifest.LibraryName, LibrarySourceNote>
     pub absent_default_dirs: Vec<str>
+    pub declared_path_targets: Vec<(str, str)>
 }
 
 pub struct ResolveOptions {
@@ -622,6 +623,7 @@ pub fn resolve_manifest_with_options(manifest_path: str, options: ResolveOptions
         source_root_entries: move source_root_entries
         library_notes: Map.new()
         absent_default_dirs: move absent_vec
+        declared_path_targets: []
     }
 }
 
