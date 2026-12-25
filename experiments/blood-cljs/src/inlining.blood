@@ -96,7 +96,8 @@ priv fn child_roles(
     prog: light_cljs.ir.Program,
     id: light_cljs.ir.ExprId,
     block: bool,
-    mut out: Vec<(light_cljs.ir.ExprId, bool)>
+    mut out: Vec<(light_cljs.ir.ExprId, bool)>,
+    mut children: Vec<light_cljs.ir.ExprId>
 ) {
     let kind = prog.exprs[id.index].kind
     match kind {
@@ -125,7 +126,7 @@ priv fn child_roles(
             }
         }
         _ => {
-            let children: Vec<light_cljs.ir.ExprId> = []
+            children.clear()
             light_cljs.ir.push_children(kind, mut children)
             out.reserve(children.len())
             for i in 0..children.len() {
@@ -135,10 +136,12 @@ priv fn child_roles(
     }
 }
 
-priv fn scan_inline_serial(
+priv fn scan_inline_range(
     prog: light_cljs.ir.Program,
     shapes: light_cljs.call_shapes.CallShapes,
-    top: [light_cljs.ir.ExprId]
+    top: [light_cljs.ir.ExprId],
+    start: u64,
+    end: u64
 ) -> InlineScan {
     let count = prog.exprs.len()
     let visited = light_cljs.bitset.BitSet.new(count)
@@ -149,11 +152,12 @@ priv fn scan_inline_serial(
     let fn_owners: Map<u32, u32> = Map.new()
     let def_positions: Map<u32, u32> = Map.new()
     let roles: Vec<(light_cljs.ir.ExprId, bool)> = []
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
     let pending: Vec<(light_cljs.ir.ExprId, bool, bool, u32)> = []
     let has_shared = false
     let any_multi = false
 
-    for index in 0..top.len() {
+    for index in start..end {
         let form = top[index]
         if visited.contains(form.index) {
             has_shared = true
@@ -201,7 +205,7 @@ priv fn scan_inline_serial(
             }
             pending.push((id, true, is_block, cur_owner))
             roles.clear()
-            child_roles(prog, id, is_block, mut roles)
+            child_roles(prog, id, is_block, mut roles, mut children_buf)
             let inner = if kind is .Fn { .. } { id.index.to_u32() } else { cur_owner }
             let ri = roles.len()
             while ri > 0 {
@@ -230,6 +234,83 @@ priv fn scan_inline_serial(
 
     InlineScan {
         reached: move visited,
+        direct_calls: move direct_calls,
+        fn_owners: move fn_owners,
+        def_positions: move def_positions,
+        fact_sites: move fact_sites,
+        has_shared
+    }
+}
+
+priv fn scan_inline_serial(
+    prog: light_cljs.ir.Program,
+    shapes: light_cljs.call_shapes.CallShapes,
+    top: [light_cljs.ir.ExprId]
+) -> InlineScan {
+    scan_inline_range(prog, shapes, top, 0, top.len())
+}
+
+priv fn scan_inline_with_slots(
+    prog: light_cljs.ir.Program,
+    shapes: light_cljs.call_shapes.CallShapes,
+    top: [light_cljs.ir.ExprId],
+    slots: light_cljs.scheduler.Slots
+) -> InlineScan needs { std.tasks.Tasks } {
+    let count = prog.exprs.len()
+    if slots.count <= 1 || count < 4096 || top.len() < 64 {
+        return scan_inline_serial(prog, shapes, top)
+    }
+    let num_slices = slots.count * 2
+    if num_slices > top.len() { num_slices = top.len() }
+    let chunk = (top.len() + num_slices - 1) / num_slices
+    let actual = (top.len() + chunk - 1) / chunk
+    let slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > top.len() { en = top.len() }
+        scan_inline_range(prog, shapes, top, st, en)
+    }
+    let global_reached = light_cljs.bitset.BitSet.new(count)
+    let overlaps = false
+    for sidx in 0..slices.len() {
+        let wlen = slices[sidx].reached.words.len()
+        for wi in 0..wlen {
+            if (global_reached.words[wi] & slices[sidx].reached.words[wi]) != 0 {
+                overlaps = true
+                break
+            }
+        }
+        if overlaps { break }
+        let _ = global_reached.union_with(slices[sidx].reached)
+    }
+    if overlaps {
+        return scan_inline_serial(prog, shapes, top)
+    }
+    let direct_calls: Vec<DirectCallInfo> = []
+    let fn_owners: Map<u32, u32> = Map.new()
+    let def_positions: Map<u32, u32> = Map.new()
+    let fact_sites = light_cljs.bitset.BitSet.new(count)
+    let has_shared = false
+    for sidx in 0..slices.len() {
+        let sl = slices[sidx]
+        if sl.has_shared { has_shared = true }
+        for ci in 0..sl.direct_calls.len() {
+            direct_calls.push(sl.direct_calls[ci])
+        }
+        let fkeys = sl.fn_owners.keys_view()
+        for fi in 0..fkeys.len() {
+            let fk = fkeys[fi]
+            if sl.fn_owners.get_cloned(fk) is .Some(v) { fn_owners.insert(fk, v) }
+        }
+        let dkeys = sl.def_positions.keys_view()
+        for di in 0..dkeys.len() {
+            let dk = dkeys[di]
+            if sl.def_positions.get_cloned(dk) is .Some(v) { def_positions.insert(dk, v) }
+        }
+        let _ = fact_sites.union_with(sl.fact_sites)
+    }
+    InlineScan {
+        reached: move global_reached,
         direct_calls: move direct_calls,
         fn_owners: move fn_owners,
         def_positions: move def_positions,
@@ -793,20 +874,21 @@ priv fn count_reads(reads: [u32], target: u32) -> u64 {
 }
 
 /// Inline qualifying calls using precomputed `CallShapes` and `ProgramFacts`,
-/// reporting both inline count and whether any fact-inspected site changed.
-pub fn inline_with_facts_checked(
+/// running the read-only pre-scan across `slots` CPU work slots.
+pub fn inline_with_facts_checked_with_slots(
     mut prog: light_cljs.ir.Program,
     shapes: light_cljs.call_shapes.CallShapes,
     mut growth: u64,
     mut built: Vec<bool>,
     facts: light_cljs.program_facts.ProgramFacts,
-    ops: [light_cljs.core_operations.Operation]
-) -> InlineResult {
+    ops: [light_cljs.core_operations.Operation],
+    slots: light_cljs.scheduler.Slots
+) -> InlineResult needs { std.tasks.Tasks } {
     let count = prog.exprs.len()
     let top: Vec<light_cljs.ir.ExprId> = []
     light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
 
-    let scan = scan_inline_serial(prog, shapes, top)
+    let scan = scan_inline_with_slots(prog, shapes, top, slots)
     let (definitions, fenced) = light_cljs.folding.sole_definitions_and_fenced(prog, scan.reached)
 
     if built.len() < count {
@@ -1077,6 +1159,21 @@ pub fn inline_with_facts_checked(
     }
 
     InlineResult { inlined, invalidated_facts }
+}
+
+/// Inline qualifying calls using precomputed `CallShapes` and `ProgramFacts`,
+/// reporting both inline count and whether any fact-inspected site changed.
+pub fn inline_with_facts_checked(
+    mut prog: light_cljs.ir.Program,
+    shapes: light_cljs.call_shapes.CallShapes,
+    mut growth: u64,
+    mut built: Vec<bool>,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation]
+) -> InlineResult {
+    provide { light_cljs.program_facts.SerialTasks } {
+        inline_with_facts_checked_with_slots(mut prog, shapes, mut growth, mut built, facts, ops, light_cljs.scheduler.SLOTS_ONE)
+    }
 }
 
 pub fn inline_with_facts(

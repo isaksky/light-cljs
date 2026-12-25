@@ -125,8 +125,18 @@ pub fn Emitter.direct_call(
                 _ => e.value(prog, manifest, app, shared, fns, callee)
             }
         }
-        .Some(.Global { global, method }) => e.output.push_str("g${global.index}_$method")
-        .Some(.Scoped { local, method }) => e.output.push_str("l${local.index}_$method")
+        .Some(.Global { global, method }) => {
+            e.output.push_byte('g')
+            e.output.push_u64(global.index)
+            e.output.push_byte('_')
+            e.output.push_u64(method)
+        }
+        .Some(.Scoped { local, method }) => {
+            e.output.push_byte('l')
+            e.output.push_u64(local.index)
+            e.output.push_byte('_')
+            e.output.push_u64(method)
+        }
         .Some(.Hoisted { function, method }) => {
             let num = e.hoisted_method(prog, manifest, app, shared, fns, function, method)
             e.constant_reference(num)
@@ -200,6 +210,7 @@ pub fn Emitter.scope_flags(
     if e.scope_flags_mode == FLAG_SPARSE {
         if e.owned_scope_flags.lookup(id) is .Some(v) { return v }
         let pending: Vec<(light_cljs.ir.ExprId, bool)> = [(id, false)]
+        let kids: Vec<light_cljs.ir.ExprId> = []
         while pending.len() > 0 {
             let (cur, expanded) = pending.pop() ?? (id, false)
             if e.owned_scope_flags.contains(cur) { continue }
@@ -210,7 +221,7 @@ pub fn Emitter.scope_flags(
             }
             if expanded {
                 let comp = SCOPE_DONE | stmt_scope_flag(prog, cur)
-                let kids: Vec<light_cljs.ir.ExprId> = []
+                kids.clear()
                 light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut kids)
                 for ki in 0..kids.len() {
                     comp = comp | (e.owned_scope_flags.lookup(kids[ki]) ?? 0)
@@ -218,7 +229,7 @@ pub fn Emitter.scope_flags(
                 e.owned_scope_flags.insert(cur, comp)
             } else {
                 pending.push((cur, true))
-                let kids: Vec<light_cljs.ir.ExprId> = []
+                kids.clear()
                 light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut kids)
                 for ki in 0..kids.len() {
                     if !e.owned_scope_flags.contains(kids[ki]) {
@@ -232,6 +243,7 @@ pub fn Emitter.scope_flags(
     // Owned dense stored in owned_scope_flags as sparse map for simplicity/speed.
     if e.owned_scope_flags.lookup(id) is .Some(v) { return v }
     let pending: Vec<(light_cljs.ir.ExprId, bool)> = [(id, false)]
+    let kids: Vec<light_cljs.ir.ExprId> = []
     while pending.len() > 0 {
         let (cur, expanded) = pending.pop() ?? (id, false)
         if e.owned_scope_flags.contains(cur) { continue }
@@ -242,7 +254,7 @@ pub fn Emitter.scope_flags(
         }
         if expanded {
             let comp = SCOPE_DONE | stmt_scope_flag(prog, cur)
-            let kids: Vec<light_cljs.ir.ExprId> = []
+            kids.clear()
             light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut kids)
             for ki in 0..kids.len() {
                 comp = comp | (e.owned_scope_flags.lookup(kids[ki]) ?? 0)
@@ -250,7 +262,7 @@ pub fn Emitter.scope_flags(
             e.owned_scope_flags.insert(cur, comp)
         } else {
             pending.push((cur, true))
-            let kids: Vec<light_cljs.ir.ExprId> = []
+            kids.clear()
             light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut kids)
             for ki in 0..kids.len() {
                 if !e.owned_scope_flags.contains(kids[ki]) {
@@ -298,7 +310,9 @@ priv fn Emitter.hoisted_let(
             let init = bindings[bi].init
             let non_fn = e.is_non_fn_binding(prog, app, loc, init)
             let op = e.operands.live
-            e.output.push_str("operand$op = ")
+            e.output.push_str("operand")
+            e.output.push_u64(op)
+            e.output.push_str(" = ")
             e.value(prog, manifest, app, shared, fns, init)
             e.output.push_str(", ")
             e.operands.live = op + 1
@@ -543,15 +557,23 @@ priv fn Emitter.case_value(
     let op = e.operands.live
     e.operands.live = op + 1
     if op + 1 > e.operands.declared { e.operands.declared = op + 1 }
-    e.output.push_str("(operand$op = ")
+    e.output.push_str("(operand")
+    e.output.push_u64(op)
+    e.output.push_str(" = ")
     if keyword_tests {
         if !e.has_constants {
             e.value(prog, manifest, app, shared, fns, test_expr)
-            e.output.push_str(", operand$op = ")
+            e.output.push_str(", operand")
+            e.output.push_u64(op)
+            e.output.push_str(" = ")
             e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("isKeyword"))
-            e.output.push_str("(operand$op) ? ")
+            e.output.push_str("(operand")
+            e.output.push_u64(op)
+            e.output.push_str(") ? ")
             e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("str"))
-            e.output.push_str("(operand$op).slice(1) : null")
+            e.output.push_str("(operand")
+            e.output.push_u64(op)
+            e.output.push_str(").slice(1) : null")
         } else {
             e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("keywordFqn"))
             e.output.push_byte('(')
@@ -568,14 +590,20 @@ priv fn Emitter.case_value(
         if keyword_tests {
             let .Keyword(lit) = prog.exprs[c_id.index].kind else { assert false; return }
             let sp = light_cljs.folding_eval.spelling(prog, lit)
-            e.output.push_str("operand$op === ")
+            e.output.push_str("operand")
+            e.output.push_u64(op)
+            e.output.push_str(" === ")
             e.string_units(sp.view_of())
         } else if strict {
-            e.output.push_str("operand$op === ")
+            e.output.push_str("operand")
+            e.output.push_u64(op)
+            e.output.push_str(" === ")
             e.value(prog, manifest, app, shared, fns, c_id)
         } else {
             e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("equal"))
-            e.output.push_str("(operand$op, ")
+            e.output.push_str("(operand")
+            e.output.push_u64(op)
+            e.output.push_str(", ")
             e.value(prog, manifest, app, shared, fns, c_id)
             e.output.push_byte(')')
         }
@@ -1526,7 +1554,8 @@ priv fn Emitter.value_expr(
     e.note_runtime_expr(prog.exprs[id.index].kind)
     if e.has_substitute && e.substitute_expr == id {
         e.substituted = true
-        e.output.push_str("operand${e.substitute_op}")
+        e.output.push_str("operand")
+        e.output.push_u64(e.substitute_op)
         return
     }
     if e.short_circuit(prog, app, id, true) is .Some((init, other, is_and)) {
@@ -2397,8 +2426,7 @@ priv fn Emitter.wrapper_value(
         .WithMeta { value, metadata } => {
             let is_core = composite_of(prog, prog.exprs[id.index].kind).is_some()
             if is_core && e.non_function_with_meta(prog, app, value) {
-                let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("collectionWithMeta", .None), e.site, .Call)
-                e.output.push_str(text)
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("collectionWithMeta", .None), .Call)
             } else {
                 e.rt(manifest, app, if is_core {
                     light_cljs.runtime_slice.RuntimeName.core("withMeta")
@@ -2481,8 +2509,8 @@ priv fn Emitter.collection_value(
     match kind {
         .Vector(items) => {
             if e.has_direct && items.len() <= 32 {
-                let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("vectorOfTail", .None), e.site, .Call)
-                e.output.push_str("$text([")
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("vectorOfTail", .None), .Call)
+                e.output.push_str("([")
                 e.arguments(prog, manifest, app, shared, fns, items.view_of())
                 e.output.push_str("])")
                 return
@@ -2891,7 +2919,9 @@ priv fn Emitter.call_value(
             e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("mapValueAt"))
             e.output.push_byte('(')
             e.value(prog, manifest, app, shared, fns, map_id)
-            e.output.push_str(", $index)")
+            e.output.push_str(", ")
+            e.output.push_u64(index)
+            e.output.push_byte(')')
             return
         }
     }
@@ -2902,19 +2932,23 @@ priv fn Emitter.call_value(
     if e.has_direct && app.has_repeated_updates {
         if app.repeated_updates.lookup(id) is .Some(run) {
             let .Map(items) = prog.exprs[run.base.index].kind else { assert false; return }
-            let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("repeatUpdateLiteral", .None), e.site, .Call)
-            e.output.push_str("$text([")
+            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("repeatUpdateLiteral", .None), .Call)
+            e.output.push_str("([")
             e.arguments(prog, manifest, app, shared, fns, items.view_of())
-            e.output.push_str("], ${run.slot}, ")
+            e.output.push_str("], ")
+            e.output.push_u64(run.slot)
+            e.output.push_str(", ")
             e.value(prog, manifest, app, shared, fns, run.updater)
-            e.output.push_str(", ${run.count})")
+            e.output.push_str(", ")
+            e.output.push_u64(run.count)
+            e.output.push_byte(')')
             return
         }
     }
     if e.has_direct && app.has_keyword_assocs {
         if app.keyword_assocs.get_view(id) is .Some(batch) {
-            let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("assocKeywords", .None), e.site, .Call)
-            e.output.push_str("$text(")
+            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("assocKeywords", .None), .Call)
+            e.output.push_byte('(')
             e.arguments(prog, manifest, app, shared, fns, batch.view_of())
             e.output.push_byte(')')
             return
@@ -2922,8 +2956,8 @@ priv fn Emitter.call_value(
     }
     if e.has_direct && app.has_cond_edits {
         if app.cond_edits.lookup(id) is .Some(entry) {
-            let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), e.site, .Call)
-            e.output.push_str("$text(")
+            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), .Call)
+            e.output.push_byte('(')
             e.arguments(prog, manifest, app, shared, fns, args.view_of())
             e.output.push_byte(')')
             return
@@ -2962,8 +2996,7 @@ priv fn Emitter.call_value(
             let saved_site = e.site
             e.site = .Some(callee)
             if !e.has_direct { e.needs_runtime = true }
-            let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.core(core.runtime_name()), e.site, .Call)
-            e.output.push_str(text)
+            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.core(core.runtime_name()), .Call)
             e.site = saved_site
             e.output.push_byte('(')
             e.arguments(prog, manifest, app, shared, fns, args.view_of())
@@ -3005,7 +3038,8 @@ priv fn Emitter.call_value(
     e.value(prog, manifest, app, shared, fns, callee)
     e.cell_callee = saved_cc
     if spec_opt is .Some(arity) {
-        e.output.push_str(".cljs$$core$$IFn$$_invoke$$arity$$$arity")
+        e.output.push_str(".cljs$$core$$IFn$$_invoke$$arity$$")
+        e.output.push_u64(arity)
     }
     if prog.exprs[callee.index].kind is .JsGlobal(_) {
         e.output.push_str(")(")

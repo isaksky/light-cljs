@@ -778,6 +778,52 @@ priv fn isqrt_u64(n: u64) -> u64 {
     x
 }
 
+pub fn SharedTables.new_with_slots(
+    prog: light_cljs.ir.Program,
+    app: Application,
+    has_direct: bool,
+    slots: light_cljs.scheduler.Slots
+) -> SharedTables needs { std.tasks.Tasks } {
+    if slots.count <= 1 || !has_direct || prog.exprs.len() < 4096 {
+        return SharedTables.new(prog, app, has_direct)
+    }
+    let parts = std.tasks.for_n_bounded(3, slots.count) { tid =>
+        if tid == 0 {
+            let (exposed, assignable) = scan_local_flags(prog, LocalScanFlags { compute_exposed: true, compute_assignable: has_direct })
+            let empty_sf: Vec<u8> = []
+            let empty_cc: Vec<ConstantClass> = []
+            (move exposed, move assignable, move empty_sf, move empty_cc)
+        } else if tid == 1 {
+            let e1: Vec<bool> = []
+            let e2: Vec<bool> = []
+            let empty_cc: Vec<ConstantClass> = []
+            (move e1, move e2, compute_scope_flags(prog), move empty_cc)
+        } else {
+            let e1: Vec<bool> = []
+            let e2: Vec<bool> = []
+            let empty_sf: Vec<u8> = []
+            (move e1, move e2, move empty_sf, compute_constant_classes(prog, app.direct.view_of()))
+        }
+    }
+    let dispatchers: Map<str, light_cljs.ir.GlobalId> = Map.new()
+    prog.protocols.for_each({ _, methods =>
+        for i in 0..methods.len() { dispatchers.insert(methods[i].key.clone(), methods[i].global) }
+    })
+    let exposed = std.mem.replace(mut parts[0].0, [])
+    let assignable = std.mem.replace(mut parts[0].1, [])
+    let sf = std.mem.replace(mut parts[1].2, [])
+    let cc = std.mem.replace(mut parts[2].3, [])
+    SharedTables {
+        js_exposed_locals: move exposed
+        assignable_locals: move assignable
+        has_dispatchers: true
+        dispatchers: move dispatchers
+        scope_flags: move sf
+        constant_classes: move cc
+        ops: []
+    }
+}
+
 pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direct: bool) -> SharedTables {
     let (exposed, assignable) = scan_local_flags(prog, LocalScanFlags { compute_exposed: true, compute_assignable: has_direct })
     if !has_direct {
@@ -813,6 +859,7 @@ priv fn compute_scope_flags(prog: light_cljs.ir.Program) -> Vec<u8> {
     let flags: Vec<u8> = Vec.with_capacity(n)
     for _ in 0..n { flags.push(0) }
     let pending: Vec<(light_cljs.ir.ExprId, bool)> = []
+    let kids: Vec<light_cljs.ir.ExprId> = []
     for root in 0..n {
         if (flags[root] & SCOPE_DONE) != 0 { continue }
         pending.push((light_cljs.ir.ExprId { index: root }, false))
@@ -826,13 +873,13 @@ priv fn compute_scope_flags(prog: light_cljs.ir.Program) -> Vec<u8> {
             }
             if expanded {
                 let comp = SCOPE_DONE | stmt_scope_flag(prog, id)
-                let kids: Vec<light_cljs.ir.ExprId> = []
+                kids.clear()
                 light_cljs.ir.push_children(prog.exprs[id.index].kind, mut kids)
                 for ki in 0..kids.len() { comp = comp | flags[kids[ki].index] }
                 flags[id.index] = comp
             } else {
                 pending.push((id, true))
-                let kids: Vec<light_cljs.ir.ExprId> = []
+                kids.clear()
                 light_cljs.ir.push_children(prog.exprs[id.index].kind, mut kids)
                 for ki in 0..kids.len() {
                     if (flags[kids[ki].index] & SCOPE_DONE) == 0 {
@@ -857,7 +904,7 @@ priv fn compute_constant_classes(prog: light_cljs.ir.Program, replaced: [str]) -
     classes
 }
 
-pub fn expr_weight(prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId, mut memo: Vec<u32>, mut stack: Vec<(light_cljs.ir.ExprId, bool)>) -> u64 {
+pub fn expr_weight(prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId, mut memo: Vec<u32>, mut stack: Vec<(light_cljs.ir.ExprId, bool)>, mut kids: Vec<light_cljs.ir.ExprId>) -> u64 {
     if memo[root.index] != 0 { return memo[root.index].to_u64() }
     stack.clear()
     stack.push((root, false))
@@ -866,7 +913,7 @@ pub fn expr_weight(prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId, mut 
         if memo[id.index] != 0 { continue }
         if expanded {
             let sum: u32 = 1
-            let kids: Vec<light_cljs.ir.ExprId> = []
+            kids.clear()
             light_cljs.ir.push_children(prog.exprs[id.index].kind, mut kids)
             let mx: u32 = 0xFFFFFFFF
             for ki in 0..kids.len() {
@@ -876,7 +923,7 @@ pub fn expr_weight(prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId, mut 
             memo[id.index] = sum
         } else {
             stack.push((id, true))
-            let kids: Vec<light_cljs.ir.ExprId> = []
+            kids.clear()
             light_cljs.ir.push_children(prog.exprs[id.index].kind, mut kids)
             for ki in 0..kids.len() {
                 if memo[kids[ki].index] == 0 { stack.push((kids[ki], false)) }
@@ -1060,7 +1107,114 @@ priv struct SliceOutput {
     truth_used: bool
 }
 
-priv fn run_parallel_stage1(
+priv fn merge_parallel_pkg_import(mut list: Vec<PackageImport>, move imp: PackageImport) {
+    let idx: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i].package == imp.package { idx = .Some(i); break }
+    }
+    let pos = match idx {
+        .Some(i) => i
+        .None => {
+            let np = list.len()
+            list.push(PackageImport { package: imp.package.clone(), is_namespace: false, exports: [] })
+            np
+        }
+    }
+    if imp.is_namespace { list[pos].is_namespace = true }
+    for ei in 0..imp.exports.len() {
+        if !list[pos].exports.contains(imp.exports[ei]) {
+            list[pos].exports.push(imp.exports[ei].clone())
+        }
+    }
+}
+
+priv fn emit_one_parallel_slice(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    items: [TopItem]
+    sidx: u64
+    rng: ByteRange
+    slice_weight: u64
+    module: bool
+    mapped: bool
+    slice: bool
+    register_namespaces: bool
+) -> SliceOutput {
+    let setup = Setup {
+        demand_roots: false
+        application_roots: false
+        module
+        mapped
+        has_app: true
+        has_direct: slice
+        use_shared_tables: true
+        has_function_names: mapped
+        has_shared_exposed: false
+        shared_exposed: []
+        unit_root: .None
+        constant_slice: if slice { .Some(sidx) } else { .None }
+        track_runtime: true
+    }
+    let e = Emitter.new(prog, app, shared, setup, register_namespaces)
+    let est = slice_weight * 48
+    let cap = if est < 2048 { 2048 } else if est > 524288 { 524288 } else { est }
+    e.output.reserve(cap)
+    if slice { e.has_declared_in_place = true }
+    e.has_operands = true
+    e.operands = Operands.new(false)
+    for ii in rng.start..rng.end {
+        let item = items[ii]
+        match item.kind {
+            .NamespaceEntry => {
+                let prev = e.site
+                e.site = .Some(item.id)
+                e.mark_at(prog, .Some(item.id))
+                e.namespace_entry(prog, manifest, app, item.id)
+                e.site = prev
+            }
+            .ReturnNull => {
+                let prev = e.site
+                e.site = .Some(item.id)
+                e.mark_at(prog, .Some(item.id))
+                e.indentation()
+                e.return_open()
+                e.output.push_str("null")
+                e.return_close()
+                e.output.push_str(";\n")
+                e.site = prev
+            }
+            .Form => {
+                if slice { e.top_statement = true }
+                e.emit(prog, manifest, app, shared, fns, item.id, item.context)
+                e.top_statement = false
+            }
+        }
+    }
+    let ops_decl = e.operands.declared
+    SliceOutput {
+        output: move e.output
+        raw_segments: move e.raw_segments
+        has_marks: e.has_marks
+        marks: move e.marks
+        runtime: move e.runtime
+        core_cells: move e.core_cells
+        imports: move e.imports
+        declared_in_place: move e.declared_in_place
+        operands_declared: ops_decl
+        record_kit_sites: move e.record_kit_sites
+        constants: move e.constants.entries
+        has_raw_js: e.has_raw_js
+        needs_runtime: e.needs_runtime
+        needs_host: e.needs_host
+        needs_package: e.needs_package
+        truth_used: e.truth_used
+    }
+}
+
+priv fn run_parallel_stage1_with_slots(
     prog: light_cljs.ir.Program
     manifest: light_cljs.runtime_manifest.RuntimeManifest
     app: Application
@@ -1068,172 +1222,60 @@ priv fn run_parallel_stage1(
     fns: FunctionNames
     items: [TopItem]
     ranges: [ByteRange]
+    slice_costs: [u64]
     module: bool
     mapped: bool
     slice: bool
     register_namespaces: bool
-) -> Vec<SliceOutput> {
-    let outs: Vec<SliceOutput> = Vec.with_capacity(ranges.len())
-    for sidx in 0..ranges.len() {
-        let rng = ranges[sidx]
-        let setup = Setup {
-            demand_roots: false
-            application_roots: false
-            module
-            mapped
-            has_app: true
-            has_direct: slice
-            use_shared_tables: true
-            has_function_names: mapped
-            has_shared_exposed: false
-            shared_exposed: []
-            unit_root: .None
-            constant_slice: if slice { .Some(sidx) } else { .None }
-            track_runtime: true
+    slots: light_cljs.scheduler.Slots
+) -> Vec<SliceOutput> needs { std.tasks.Tasks } {
+    if slots.count <= 1 || ranges.len() <= 1 {
+        let outs: Vec<SliceOutput> = Vec.with_capacity(ranges.len())
+        for sidx in 0..ranges.len() {
+            outs.push(emit_one_parallel_slice(
+                prog, manifest, app, shared, fns, items,
+                sidx, ranges[sidx], slice_costs[sidx],
+                module, mapped, slice, register_namespaces
+            ))
         }
-        let e = Emitter.new(prog, app, shared, setup, register_namespaces)
-        if slice { e.has_declared_in_place = true }
-        e.has_operands = true
-        e.operands = Operands.new(false)
-        for ii in rng.start..rng.end {
-            let item = items[ii]
-            match item.kind {
-                .NamespaceEntry => {
-                    let prev = e.site
-                    e.site = .Some(item.id)
-                    e.mark_at(prog, .Some(item.id))
-                    e.namespace_entry(prog, manifest, app, item.id)
-                    e.site = prev
-                }
-                .ReturnNull => {
-                    let prev = e.site
-                    e.site = .Some(item.id)
-                    e.mark_at(prog, .Some(item.id))
-                    e.indentation()
-                    e.return_open()
-                    e.output.push_str("null")
-                    e.return_close()
-                    e.output.push_str(";\n")
-                    e.site = prev
-                }
-                .Form => {
-                    if slice { e.top_statement = true }
-                    e.emit(prog, manifest, app, shared, fns, item.id, item.context)
-                    e.top_statement = false
-                }
-            }
-        }
-        let ops_decl = e.operands.declared
-        outs.push(SliceOutput {
-            output: move e.output
-            raw_segments: move e.raw_segments
-            has_marks: e.has_marks
-            marks: move e.marks
-            runtime: move e.runtime
-            core_cells: move e.core_cells
-            imports: move e.imports
-            declared_in_place: move e.declared_in_place
-            operands_declared: ops_decl
-            record_kit_sites: move e.record_kit_sites
-            constants: move e.constants.entries
-            has_raw_js: e.has_raw_js
-            needs_runtime: e.needs_runtime
-            needs_host: e.needs_host
-            needs_package: e.needs_package
-            truth_used: e.truth_used
-        })
+        return outs
     }
-    outs
+    std.tasks.for_n_bounded(ranges.len(), slots.count) { sidx =>
+        emit_one_parallel_slice(
+            prog, manifest, app, shared, fns, items,
+            sidx, ranges[sidx], slice_costs[sidx],
+            module, mapped, slice, register_namespaces
+        )
+    }
 }
 
-pub fn emit_application_parallel(
-    prog: light_cljs.ir.Program
-    manifest: light_cljs.runtime_manifest.RuntimeManifest
-    tr: light_cljs.terse.TerseRuntime
-    app: Application
-    opts: EmitOptions
-) -> (EmittedCode, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
-    let module = opts.module
-    let mapped = opts.mapped
-    let count_lkeys = opts.count_lkeys
-    let force = opts.force
-    let slice = app.has_direct
-    let terse = slice && app.terse
-    if !(prog.exprs[prog.root.index].kind is .Do(_)) {
-        let (code, rt, mp) = emit_application(prog, manifest, tr, app, opts)
-        return (.Single(code), move rt, move mp)
-    }
-    let items: Vec<TopItem> = []
-    flatten_top(prog, prog.root, .Return, mut items)
-    if !force && items.len() < PARALLEL_FORM_THRESHOLD {
-        let (code, rt, mp) = emit_application(prog, manifest, tr, app, opts)
-        return (.Single(code), move rt, move mp)
-    }
-    let memo: Vec<u32> = Vec.with_capacity(prog.exprs.len())
-    for _ in 0..prog.exprs.len() { memo.push(0) }
-    let stack: Vec<(light_cljs.ir.ExprId, bool)> = []
-    let weights: Vec<u64> = Vec.with_capacity(items.len())
-    let total_w: u64 = 0
-    let active: u64 = 0
-    for i in 0..items.len() {
-        let it = items[i]
-        let w: u64 = match it.kind {
-            .NamespaceEntry | .ReturnNull => 1
-            .Form => {
-                let discard_nil_def = slice && it.context == .Discard && !prog.namespace_entries.contains(it.id) && match prog.exprs[it.id.index].kind {
-                    .Nil => true
-                    .Def { init, test_expr, once, .. } => init.is_none() && test_expr.is_none() && !once
-                    _ => false
-                }
-                if discard_nil_def { 0 } else { expr_weight(prog, it.id, mut memo, mut stack) }
-            }
-        }
-        if w > 0 { active += 1; total_w += w }
-        weights.push(w)
-    }
-    let target_slices = if force { active } else { release_slice_count(total_w, active) }
-    if target_slices <= 1 {
-        let (code, rt, mp) = emit_application(prog, manifest, tr, app, opts)
-        return (.Single(code), move rt, move mp)
-    }
-    let ranges = partition_slices(weights.view_of(), target_slices)
-    let shared = SharedTables.new(prog, app, slice)
-    let fns = if mapped { FunctionNames.new(prog, 0) } else { FunctionNames.empty() }
-    let reg_ns = !slice
-    let outs = run_parallel_stage1(prog, manifest, app, shared, fns, items.view_of(), ranges.view_of(), module, mapped, slice, reg_ns)
-    let merged_rt = light_cljs.runtime_slice.RuntimeRoots.new()
-    for i in 0..outs.len() { merged_rt.extend(outs[i].runtime) }
-    if slice && !merged_rt.is_empty() { record_application_roots_into(manifest, mut merged_rt, app) }
-    if slice && merged_rt.reach_reflection(manifest) {
-        reg_ns = true
-        outs = run_parallel_stage1(prog, manifest, app, shared, fns, items.view_of(), ranges.view_of(), module, mapped, slice, true)
-        merged_rt = light_cljs.runtime_slice.RuntimeRoots.new()
-        for i in 0..outs.len() { merged_rt.extend(outs[i].runtime) }
-        if !merged_rt.is_empty() { record_application_roots_into(manifest, mut merged_rt, app) }
-    }
-    let merged_cells: Vec<(str, light_cljs.runtime_slice.RuntimeName)> = []
-    let merged_declared: Set<str> = Set.new()
-    let max_ops: u64 = 0
-    let has_raw_js = false
-    let needs_runtime = false
-    let needs_host = false
-    let needs_package = false
-    let truth_used = false
-    for i in 0..outs.len() {
-        for ci in 0..outs[i].core_cells.len() {
-            let (nm, init_rn) = outs[i].core_cells[ci]
-            let found = for ei in 0..merged_cells.len() { if merged_cells[ei].0 == nm { break true } } else { false }
-            if !found { merged_cells.push((nm.clone(), light_cljs.runtime_slice.RuntimeName.direct(init_rn.binding, init_rn.member))) }
-        }
-        let ditems = outs[i].declared_in_place.items_view()
-        for di in 0..ditems.len() { let _ = merged_declared.insert(ditems[di].clone()) }
-        if outs[i].operands_declared > max_ops { max_ops = outs[i].operands_declared }
-        if outs[i].has_raw_js { has_raw_js = true }
-        if outs[i].needs_runtime { needs_runtime = true }
-        if outs[i].needs_host { needs_host = true }
-        if outs[i].needs_package { needs_package = true }
-        if outs[i].truth_used { truth_used = true }
-    }
+priv struct MergedConstants {
+    canon_lazy: Vec<bool>
+    canon_composites: u64
+    canon_functions: u64
+    canon_decls: std.bytes.Bytes
+    canon_marks: light_cljs.source_map.Marks
+    call_changes: Map<u64, Vec<(u64, bool)>>
+    remaps: Vec<Vec<u64>>
+}
+
+priv struct ConstantHead {
+    canon_numbers: Map<ConstantKey, u64>
+    canon_lazy: Vec<bool>
+    canon_composites: u64
+    canon_functions: u64
+    canon_decls: std.bytes.Bytes
+    canon_marks: light_cljs.source_map.Marks
+    canon_rk: Vec<RecordKitSite>
+    call_changes: Map<u64, Vec<(u64, bool)>>
+    remaps: Vec<Vec<u64>>
+}
+
+priv fn merge_parallel_constants_head(
+    mut outs: Vec<SliceOutput>
+    slice: bool
+    mapped: bool
+) -> ConstantHead {
     let canon_numbers: Map<ConstantKey, u64> = Map.new()
     let call_changes: Map<u64, Vec<(u64, bool)>> = Map.new()
     let canon_lazy: Vec<bool> = []
@@ -1294,12 +1336,21 @@ pub fn emit_application_parallel(
                     }
                     entries[lid].value = move rw
                 }
-                let decl = if entries[lid].is_lazy {
-                    "  let c$cid; const k$cid = () => c$cid ??= "
+                let start_decl = canon_decls.len()
+                if entries[lid].is_lazy {
+                    canon_decls.push_str("  let c")
+                    canon_decls.push_u64(cid)
+                    canon_decls.push_str("; const k")
+                    canon_decls.push_u64(cid)
+                    canon_decls.push_str(" = () => c")
+                    canon_decls.push_u64(cid)
+                    canon_decls.push_str(" ??= ")
                 } else {
-                    "  const k$cid = "
+                    canon_decls.push_str("  const k")
+                    canon_decls.push_u64(cid)
+                    canon_decls.push_str(" = ")
                 }
-                let at = canon_decls.len() + decl.len()
+                let at = canon_decls.len()
                 if outs[sidx].has_marks {
                     let emarks = std.mem.replace(mut entries[lid].marks, [])
                     canon_marks.absorb_detached(outs[sidx].marks, move emarks, at)
@@ -1308,7 +1359,7 @@ pub fn emit_application_parallel(
                     let hs = entries[lid].record_kit_sites[rki]
                     canon_rk.push(RecordKitSite { range: ByteRange { start: hs.range.start + at, end: hs.range.end + at }, expr: hs.expr, prefix: hs.prefix, sole: hs.sole })
                 }
-                canon_decls.push_str(decl)
+                let _ = start_decl
                 canon_decls.push_str(entries[lid].value)
                 canon_decls.push_str(";\n")
             }
@@ -1318,59 +1369,181 @@ pub fn emit_application_parallel(
     } else {
         for _ in 0..outs.len() { remaps.push([]) }
     }
-    let any_rk = !canon_rk.is_empty() || for i in 0..outs.len() { if !outs[i].record_kit_sites.is_empty() { break true } } else { false }
+    ConstantHead {
+        canon_numbers
+        canon_lazy
+        canon_composites
+        canon_functions
+        canon_decls
+        canon_marks
+        canon_rk
+        call_changes
+        remaps
+    }
+}
+
+priv fn collect_field_keywords(
+    prog: light_cljs.ir.Program
+    outs: [SliceOutput]
+    canon_rk: [RecordKitSite]
+    mut head: ConstantHead
+    mut merged_rt: light_cljs.runtime_slice.RuntimeRoots
+) -> Map<str, u64> {
+    let fkw: Map<str, u64> = Map.new()
+    let all_exprs: Vec<light_cljs.ir.ExprId> = []
+    for si in 0..outs.len() {
+        for ri in 0..outs[si].record_kit_sites.len() { all_exprs.push(outs[si].record_kit_sites[ri].expr) }
+    }
+    for ri in 0..canon_rk.len() { all_exprs.push(canon_rk[ri].expr) }
+    for ei in 0..all_exprs.len() {
+        let expr = all_exprs[ei]
+        let .DefType { layout, .. } = prog.exprs[expr.index].kind else { assert false; continue }
+        let lv = layout.view()
+        for fi in 0..lv.fields.len() {
+            let field = lv.fields[fi]
+            if fkw.contains(field) { continue }
+            let key = ConstantKey.Keyword { has_ns: false, ns: [], name: str_to_utf16(field) }
+            let cid = match head.canon_numbers.lookup(key) {
+                .Some(n) => n
+                .None => {
+                    let num = head.canon_lazy.len()
+                    let kw = light_cljs.runtime_slice.RuntimeName.direct("keyword", .None)
+                    merged_rt.record(kw, .Some(expr), .Value)
+                    head.canon_decls.push_str("  const k")
+                    head.canon_decls.push_u64(num)
+                    head.canon_decls.push_str(" = ")
+                    write_runtime_name(mut head.canon_decls, kw)
+                    head.canon_decls.push_str("(null, ")
+                    write_string_str(mut head.canon_decls, field, true)
+                    head.canon_decls.push_str(");\n")
+                    head.canon_lazy.push(false)
+                    head.canon_numbers.insert(move key, num)
+                    num
+                }
+            }
+            fkw.insert(field.clone(), cid)
+        }
+    }
+    fkw
+}
+
+priv fn merge_parallel_constants(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    mut outs: Vec<SliceOutput>
+    mut merged_rt: light_cljs.runtime_slice.RuntimeRoots
+    slice: bool
+    mapped: bool
+    slots: light_cljs.scheduler.Slots
+) -> MergedConstants needs { std.tasks.Tasks } {
+    let head = merge_parallel_constants_head(mut outs, slice, mapped)
+    let any_rk = !head.canon_rk.is_empty() || for i in 0..outs.len() { if !outs[i].record_kit_sites.is_empty() { break true } } else { false }
     if slice && any_rk {
         let kits = record_kit_parts(merged_rt.record_kits(manifest), app.has_inference, app.inference)
         if kits.any() {
-            let fkw: Map<str, u64> = Map.new()
-            if kits.lookup || kits.assoc {
-                let all_exprs: Vec<light_cljs.ir.ExprId> = []
-                for si in 0..outs.len() {
-                    for ri in 0..outs[si].record_kit_sites.len() { all_exprs.push(outs[si].record_kit_sites[ri].expr) }
-                }
-                for ri in 0..canon_rk.len() { all_exprs.push(canon_rk[ri].expr) }
-                for ei in 0..all_exprs.len() {
-                    let expr = all_exprs[ei]
-                    let .DefType { layout, .. } = prog.exprs[expr.index].kind else { assert false; continue }
-                    let lv = layout.view()
-                    for fi in 0..lv.fields.len() {
-                        let field = lv.fields[fi]
-                        if fkw.contains(field) { continue }
-                        let key = ConstantKey.Keyword { has_ns: false, ns: [], name: str_to_utf16(field) }
-                        let cid = match canon_numbers.lookup(key) {
-                            .Some(n) => n
-                            .None => {
-                                let num = canon_lazy.len()
-                                let kw = light_cljs.runtime_slice.RuntimeName.direct("keyword", .None)
-                                let kw_s = kw.format()
-                                merged_rt.record(kw, .Some(expr), .Value)
-                                canon_decls.push_str("  const k$num = $kw_s(null, ")
-                                write_string_str(mut canon_decls, field, true)
-                                canon_decls.push_str(");\n")
-                                canon_lazy.push(false)
-                                canon_numbers.insert(move key, num)
-                                num
-                            }
+            let fkw: Map<str, u64> = if kits.lookup || kits.assoc {
+                collect_field_keywords(prog, outs.view_of(), head.canon_rk.view_of(), mut head, mut merged_rt)
+            } else { Map.new() }
+            if slots.count > 1 && outs.len() > 1 {
+                let spliced = std.tasks.for_n_bounded(outs.len(), slots.count) { si =>
+                    let added_rt = light_cljs.runtime_slice.RuntimeRoots.new()
+                    let out_b = outs[si].output.view_of()
+                    if outs[si].record_kit_sites.is_empty() {
+                        let empty_raw: Vec<ByteRange> = []
+                        let empty_ml: Vec<light_cljs.source_map.Mark> = []
+                        (std.bytes.Bytes.new(), move empty_raw, move empty_ml, move added_rt, false)
+                    } else {
+                        let buf = std.bytes.Bytes.with_capacity(out_b.len() + outs[si].record_kit_sites.len() * 512)
+                        buf.push_bytes(out_b)
+                        let raw_copy: Vec<ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
+                        for ri in 0..outs[si].raw_segments.len() { raw_copy.push(outs[si].raw_segments[ri]) }
+                        let ml: Vec<light_cljs.source_map.Mark> = if outs[si].has_marks {
+                            let mc: Vec<light_cljs.source_map.Mark> = Vec.with_capacity(outs[si].marks.list.len())
+                            for mi in 0..outs[si].marks.list.len() { mc.push(outs[si].marks.list[mi]) }
+                            mc
+                        } else { [] }
+                        let sites_c: Vec<RecordKitSite> = Vec.with_capacity(outs[si].record_kit_sites.len())
+                        for ri in 0..outs[si].record_kit_sites.len() {
+                            let s = outs[si].record_kit_sites[ri]
+                            sites_c.push(RecordKitSite { range: s.range, expr: s.expr, prefix: s.prefix, sole: s.sole })
                         }
-                        fkw.insert(field.clone(), cid)
+                        splice_record_kits_into(prog, manifest, mut buf, mut raw_copy, outs[si].has_marks, mut ml, sites_c.view_of(), kits, fkw, mut added_rt)
+                        (move buf, move raw_copy, move ml, move added_rt, true)
+                    }
+                }
+                for si in 0..spliced.len() {
+                    if spliced[si].4 {
+                        outs[si].record_kit_sites = []
+                        outs[si].output = std.mem.replace(mut spliced[si].0, std.bytes.Bytes.new())
+                        outs[si].raw_segments = std.mem.replace(mut spliced[si].1, [])
+                        if outs[si].has_marks {
+                            outs[si].marks.list = std.mem.replace(mut spliced[si].2, [])
+                        }
+                        merged_rt.extend(spliced[si].3)
+                    }
+                }
+            } else {
+                for out_s in mut outs {
+                    if !out_s.record_kit_sites.is_empty() {
+                        let sites = std.mem.replace(mut out_s.record_kit_sites, [])
+                        let ml: Vec<light_cljs.source_map.Mark> = if out_s.has_marks { std.mem.replace(mut out_s.marks.list, []) } else { [] }
+                        splice_record_kits_into(prog, manifest, mut out_s.output, mut out_s.raw_segments, out_s.has_marks, mut ml, sites.view_of(), kits, fkw, mut merged_rt)
+                        if out_s.has_marks { out_s.marks.list = move ml }
                     }
                 }
             }
-            for si in 0..outs.len() {
-                if !outs[si].record_kit_sites.is_empty() {
-                    let sites = std.mem.replace(mut outs[si].record_kit_sites, [])
-                    let ml: Vec<light_cljs.source_map.Mark> = if outs[si].has_marks { std.mem.replace(mut outs[si].marks.list, []) } else { [] }
-                    splice_record_kits_into(prog, manifest, mut outs[si].output, mut outs[si].raw_segments, outs[si].has_marks, mut ml, sites.view_of(), kits, fkw, mut merged_rt)
-                    if outs[si].has_marks { outs[si].marks.list = move ml }
-                }
-            }
-            if !canon_rk.is_empty() {
+            if !head.canon_rk.is_empty() {
                 let empty_raw: Vec<ByteRange> = []
-                splice_record_kits_into(prog, manifest, mut canon_decls, mut empty_raw, mapped, mut canon_marks.list, canon_rk.view_of(), kits, fkw, mut merged_rt)
+                splice_record_kits_into(prog, manifest, mut head.canon_decls, mut empty_raw, mapped, mut head.canon_marks.list, head.canon_rk.view_of(), kits, fkw, mut merged_rt)
             }
         }
     }
-    let embed = if slice { !merged_rt.is_empty() } else { !prog.namespace_entries.is_empty() || needs_runtime }
+    MergedConstants {
+        canon_lazy: move head.canon_lazy
+        canon_composites: head.canon_composites
+        canon_functions: head.canon_functions
+        canon_decls: move head.canon_decls
+        canon_marks: move head.canon_marks
+        call_changes: move head.call_changes
+        remaps: move head.remaps
+    }
+}
+
+priv struct ParallelHeader {
+    header_s: str
+    header_marks: light_cljs.source_map.Marks
+    embedding: light_cljs.runtime_slice.RuntimeEmbedding
+    runtime_bytes: u64
+    has_unit_bytes: bool
+    unit_bytes: Vec<u64>
+    has_h_seg: bool
+    h_seg: ByteRange
+    has_prt: bool
+    prt_kept: Vec<bool>
+    prt_bindings: Vec<str>
+}
+
+priv fn build_parallel_header(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    app: Application
+    mut merged_rt: light_cljs.runtime_slice.RuntimeRoots
+    mut merged_cells: Vec<(str, light_cljs.runtime_slice.RuntimeName)>
+    merged_declared: Set<str>
+    canon_decls: std.bytes.Bytes
+    move canon_marks: light_cljs.source_map.Marks
+    max_ops: u64
+    slice: bool
+    terse: bool
+    mapped: bool
+    embed: bool
+    reg_ns: bool
+    needs_host: bool
+    needs_package: bool
+    truth_used: bool
+) -> ParallelHeader {
     let reg_text = if embed {
         if slice { merged_rt.record(light_cljs.runtime_slice.RuntimeName.direct(RUNTIME_KEY_UNIT, .None), .None, .Keep) }
         if reg_ns {
@@ -1433,9 +1606,12 @@ pub fn emit_application_parallel(
                 stmt.push_str("  const [")
                 for bi in 0..bindings.len() {
                     if bi > 0 { stmt.push_str(", ") }
-                    stmt.push_str("rt$$${bindings[bi]}")
+                    stmt.push_str("rt$$")
+                    stmt.push_str(bindings[bi])
                 }
-                stmt.push_str("] = $ftrim;\n")
+                stmt.push_str("] = ")
+                stmt.push_str(ftrim)
+                stmt.push_str(";\n")
                 let foff = find_factory_start_bytes(stmt.view_of())
                 if mapped {
                     let fb: [u8] = factory
@@ -1471,7 +1647,11 @@ pub fn emit_application_parallel(
     let after_rt = header.len()
     for ci in 0..merged_cells.len() {
         let (cn, init_rn) = merged_cells[ci]
-        header.push_str("  let core$$$cn = ${init_rn.format()};\n")
+        header.push_str("  let core$$")
+        header.push_str(cn)
+        header.push_str(" = ")
+        write_runtime_name(mut header, init_rn)
+        header.push_str(";\n")
     }
     let constants_at = header.len()
     header.push_bytes(canon_decls.view_of())
@@ -1479,6 +1659,7 @@ pub fn emit_application_parallel(
     header.push_str(reg_text)
     let after_reg = header.len()
     if needs_host || needs_package { header.push_str(helpers_text(HelperFlags { host: needs_host, package: needs_package })) }
+    let nm_buf = std.bytes.Bytes.with_capacity(24)
     for gid in 0..prog.globals.len() {
         if gid < app.globals.len() && !app.globals[gid] { continue }
         let handled = false
@@ -1487,14 +1668,30 @@ pub fn emit_application_parallel(
                 .Entries { function, dispatcher, .. } => {
                     handled = true
                     if dispatcher {
-                        let nm = "g$gid"
-                        if !merged_declared.contains(nm) { header.push_str("  let $nm;\n") }
+                        nm_buf.clear()
+                        nm_buf.push_byte('g')
+                        nm_buf.push_u64(gid)
+                        let nm = nm_buf.to_str() ?? ""
+                        if !merged_declared.contains(nm) {
+                            header.push_str("  let ")
+                            header.push_str(nm)
+                            header.push_str(";\n")
+                        }
                     }
                     let .Fn { methods, .. } = prog.exprs[function.index].kind else { assert false; continue }
                     for mi in 0..methods.len() {
                         if app.shapes.entry_used(light_cljs.ir.GlobalId { index: gid }, mi) {
-                            let nm = "g${gid}_$mi"
-                            if !merged_declared.contains(nm) { header.push_str("  let $nm;\n") }
+                            nm_buf.clear()
+                            nm_buf.push_byte('g')
+                            nm_buf.push_u64(gid)
+                            nm_buf.push_byte('_')
+                            nm_buf.push_u64(mi)
+                            let nm = nm_buf.to_str() ?? ""
+                            if !merged_declared.contains(nm) {
+                                header.push_str("  let ")
+                                header.push_str(nm)
+                                header.push_str(";\n")
+                            }
                         }
                     }
                 }
@@ -1502,15 +1699,23 @@ pub fn emit_application_parallel(
             }
         }
         if !handled {
-            let nm = "g$gid"
-            if !merged_declared.contains(nm) { header.push_str("  let $nm;\n") }
+            nm_buf.clear()
+            nm_buf.push_byte('g')
+            nm_buf.push_u64(gid)
+            let nm = nm_buf.to_str() ?? ""
+            if !merged_declared.contains(nm) {
+                header.push_str("  let ")
+                header.push_str(nm)
+                header.push_str(";\n")
+            }
         }
     }
     if max_ops > 0 {
         header.push_str("  let ")
         for oi in 0..max_ops {
             if oi > 0 { header.push_str(", ") }
-            header.push_str("operand$oi")
+            header.push_str("operand")
+            header.push_u64(oi)
         }
         header.push_str(";\n")
     }
@@ -1530,105 +1735,35 @@ pub fn emit_application_parallel(
             }
         }
     }
-    let s_texts: Vec<str> = Vec.with_capacity(outs.len())
-    for si in 0..outs.len() {
-        let out_b = std.mem.replace(mut outs[si].output, std.bytes.Bytes.new())
-        let stxt = std.bytes.Bytes.into_str(move out_b) ?? ""
-        if call_changes.get_view(si) is .Some(ch) {
-            let (rw, anc) = rewrite_slice_k_names(stxt, outs[si].raw_segments.view_of(), "k${si}_", remaps[si].view_of(), ch.view_of())
-            for ri in 0..outs[si].raw_segments.len() {
-                let ln = outs[si].raw_segments[ri].end - outs[si].raw_segments[ri].start
-                let ns = light_cljs.terse.renamed_offset(anc.view_of(), outs[si].raw_segments[ri].start)
-                outs[si].raw_segments[ri] = ByteRange { start: ns, end: ns + ln }
-            }
-            if outs[si].has_marks {
-                outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(anc.view_of(), off)) })
-            }
-            remaps[si] = []
-            stxt = move rw
-        }
-        if mapped && outs[si].has_marks {
-            let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
-            for ri in 0..outs[si].raw_segments.len() {
-                tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
-            }
-            let names = light_cljs.terse.scanned_names(stxt, tr_raw.view_of())
-            for ni in 0..names.len() {
-                if original_name(prog, names[ni].word) is .Some(orig) {
-                    outs[si].marks.named(names[ni].start, false, 0, 0, orig)
-                }
-            }
-        }
-        s_texts.push(move stxt)
+    ParallelHeader {
+        header_s
+        header_marks
+        embedding
+        runtime_bytes
+        has_unit_bytes
+        unit_bytes
+        has_h_seg
+        h_seg
+        has_prt
+        prt_kept
+        prt_bindings
     }
-    let lazy_cnt: u64 = 0
-    for i in 0..canon_lazy.len() { if canon_lazy[i] { lazy_cnt += 1 } }
-    let pool = light_cljs.runtime_slice.ConstantPool {
-        entries: canon_lazy.len()
-        composites: canon_composites
-        functions: canon_functions
-        lazy: lazy_cnt
-        bytes: canon_decls.len()
-    }
-    let exp_prefix = if module && prog.has_module {
-        let epb = std.bytes.Bytes.new()
-        light_cljs.module.export_prefix(prog, mut epb)
-        std.bytes.Bytes.into_str(move epb) ?? ""
-    } else {
-        ""
-    }
-    if terse {
-        let canon_k: Vec<str> = Vec.with_capacity(canon_lazy.len())
-        for i in 0..canon_lazy.len() { canon_k.push("k$i") }
-        let tslices: Vec<light_cljs.terse.TerseSlice> = Vec.with_capacity(outs.len() + 1)
-        tslices.push(light_cljs.terse.TerseSlice {
-            source: header_s
-            raw: []
-            has_marks: mapped
-            marks: move header_marks
-            has_k_prefix: false
-            k_prefix: ""
-            remap: []
-        })
-        for si in 0..outs.len() {
-            let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
-            for ri in 0..outs[si].raw_segments.len() {
-                tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
-            }
-            tslices.push(light_cljs.terse.TerseSlice {
-                source: s_texts[si].clone()
-                raw: move tr_raw
-                has_marks: mapped
-                marks: std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())
-                has_k_prefix: true
-                k_prefix: "k${si}_"
-                remap: clone_u64s(remaps[si].view_of())
-            })
-        }
-        let prt_opt: Option<light_cljs.terse.ParallelRuntime> = if has_prt {
-            .Some(light_cljs.terse.ParallelRuntime { kept: move prt_kept, bindings: move prt_bindings, can_nest: module })
-        } else { .None }
-        let tout = light_cljs.terse.terse_program_slices(
-            tr, manifest, tslices, canon_k.view_of(),
-            prt_opt, exp_prefix,
-            light_cljs.terse.SliceEmitOpts { is_module: module, mapped, count_lkeys }
-        )
-        runtime_bytes = tout.runtime_bytes
-        unit_bytes = move tout.unit_bytes
-        has_unit_bytes = tout.has_unit_bytes
-        let rt_rep = light_cljs.runtime_slice.EmittedRuntime { roots: move merged_rt, embedding, bytes: runtime_bytes, has_unit_bytes, unit_bytes: move unit_bytes, constants: pool }
-        if mapped {
-            let jb = std.bytes.Bytes.with_capacity(tout.total_len)
-            for pi in 0..tout.pieces.len() { jb.push_str(tout.pieces[pi]) }
-            let joined = std.bytes.Bytes.into_str(move jb) ?? ""
-            let mp: Option<light_cljs.source_map.SourceMapping> = if tout.has_marks { .Some(tout.marks.finish(joined)) } else { .None }
-            return (.Single(move joined), move rt_rep, move mp)
-        }
-        return (.Pieces { pieces: move tout.pieces, total_len: tout.total_len, has_lkey_counts: count_lkeys, lkey_counts: move tout.lkey_counts }, move rt_rep, .None)
-    }
-    let open_prefix = if module && prog.has_module { "$exp_prefix$PRELUDE_OPEN" } else { PRELUDE_OPEN }
-    let close_suffix = if module { "})();\n" } else { "})()\n" }
-    let final_h = header_s
+}
+
+priv fn finalize_non_terse_slices(
+    mut s_texts: Vec<str>
+    mut outs: Vec<SliceOutput>
+    mut remaps: Vec<Vec<u64>>
+    move header_s: str
+    move header_marks: light_cljs.source_map.Marks
+    has_raw_js: bool
+    has_h_seg: bool
+    h_seg: ByteRange
+    slice: bool
+    mapped: bool
+    slots: light_cljs.scheduler.Slots
+) -> (str, light_cljs.source_map.Marks, Vec<(str, light_cljs.source_map.Marks)>) needs { std.tasks.Tasks } {
+    let final_h = move header_s
     let final_hm = move header_marks
     let final_bodies: Vec<(str, light_cljs.source_map.Marks)> = []
     if has_raw_js {
@@ -1651,43 +1786,2726 @@ pub fn emit_application_parallel(
         let (rh, hanc) = light_cljs.terse.rename_compiler_names(final_h, hskip.view_of(), { w => "$hy$w" })
         if mapped { final_hm.relocate({ off => .Some(light_cljs.terse.renamed_offset(hanc.view_of(), off)) }) }
         final_h = move rh
-        for si in 0..outs.len() {
-            let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
-            for ri in 0..outs[si].raw_segments.len() {
-                tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
-            }
-            let kp = "k${si}_"
-            let rm = remaps[si]
-            let (rb, banc) = light_cljs.terse.rename_compiler_names(s_texts[si], tr_raw.view_of(), { w =>
-                if slice && w.starts_with(kp) {
-                    let wb: [u8] = w
-                    let kpb: [u8] = kp
-                    let rest = std.text.from_utf8_slice(wb[kpb.len()..wb.len()]) catch { std.Malformed { .. } => { assert false; "" } }
-                    let lo: Option<u64> = try std.num.parse_u64(rest)
-                    if lo is .Some(lv) {
-                        if lv < rm.len() { "${hy}k${rm[lv]}" } else { "$hy$w" }
+        if slots.count > 1 && outs.len() > 1 {
+            let renamed_bodies = std.tasks.for_n_bounded(outs.len(), slots.count) { si =>
+                let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
+                for ri in 0..outs[si].raw_segments.len() {
+                    tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
+                }
+                let kp = "k${si}_"
+                let rm = remaps[si]
+                let (rb, banc) = light_cljs.terse.rename_compiler_names(s_texts[si], tr_raw.view_of(), { w =>
+                    if slice && w.starts_with(kp) {
+                        let wb: [u8] = w
+                        let kpb: [u8] = kp
+                        let rest = std.text.from_utf8_slice(wb[kpb.len()..wb.len()]) catch { std.Malformed { .. } => { assert false; "" } }
+                        let lo: Option<u64> = try std.num.parse_u64(rest)
+                        if lo is .Some(lv) {
+                            if lv < rm.len() { "${hy}k${rm[lv]}" } else { "$hy$w" }
+                        } else { "$hy$w" }
                     } else { "$hy$w" }
-                } else { "$hy$w" }
-            })
-            if mapped { outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(banc.view_of(), off)) }) }
-            final_bodies.push((move rb, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
+                })
+                (move rb, move banc)
+            }
+            for si in 0..renamed_bodies.len() {
+                if mapped {
+                    outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(renamed_bodies[si].1.view_of(), off)) })
+                }
+                let rb = std.mem.replace(mut renamed_bodies[si].0, "")
+                final_bodies.push((move rb, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
+            }
+        } else {
+            for si in 0..outs.len() {
+                let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
+                for ri in 0..outs[si].raw_segments.len() {
+                    tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
+                }
+                let kp = "k${si}_"
+                let rm = remaps[si]
+                let (rb, banc) = light_cljs.terse.rename_compiler_names(s_texts[si], tr_raw.view_of(), { w =>
+                    if slice && w.starts_with(kp) {
+                        let wb: [u8] = w
+                        let kpb: [u8] = kp
+                        let rest = std.text.from_utf8_slice(wb[kpb.len()..wb.len()]) catch { std.Malformed { .. } => { assert false; "" } }
+                        let lo: Option<u64> = try std.num.parse_u64(rest)
+                        if lo is .Some(lv) {
+                            if lv < rm.len() { "${hy}k${rm[lv]}" } else { "$hy$w" }
+                        } else { "$hy$w" }
+                    } else { "$hy$w" }
+                })
+                if mapped { outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(banc.view_of(), off)) }) }
+                final_bodies.push((move rb, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
+            }
         }
     } else if slice {
-        for si in 0..outs.len() {
-            if !remaps[si].is_empty() {
-                let empty_ch: [(u64, bool); 0] = []
-                let (rw, anc) = rewrite_slice_k_names(s_texts[si], outs[si].raw_segments.view_of(), "k${si}_", remaps[si].view_of(), empty_ch)
-                if mapped { outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(anc.view_of(), off)) }) }
-                final_bodies.push((move rw, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
-            } else {
-                final_bodies.push((s_texts[si].clone(), std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
+        let empty_ch: [(u64, bool); 0] = []
+        if slots.count > 1 && outs.len() > 1 {
+            let rewritten = std.tasks.for_n_bounded(outs.len(), slots.count) { si =>
+                if remaps[si].is_empty() {
+                    let empty_anc: Vec<light_cljs.terse.Anchor> = []
+                    ("", move empty_anc, false)
+                } else {
+                    let (rw, anc) = rewrite_slice_k_names(s_texts[si], outs[si].raw_segments.view_of(), "k${si}_", remaps[si].view_of(), empty_ch)
+                    (move rw, move anc, true)
+                }
+            }
+            for si in 0..rewritten.len() {
+                if rewritten[si].2 {
+                    if mapped { outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(rewritten[si].1.view_of(), off)) }) }
+                    let rw = std.mem.replace(mut rewritten[si].0, "")
+                    final_bodies.push((move rw, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
+                } else {
+                    let txt = std.mem.replace(mut s_texts[si], "")
+                    final_bodies.push((move txt, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
+                }
+            }
+        } else {
+            for si in 0..outs.len() {
+                if !remaps[si].is_empty() {
+                    let (rw, anc) = rewrite_slice_k_names(s_texts[si], outs[si].raw_segments.view_of(), "k${si}_", remaps[si].view_of(), empty_ch)
+                    if mapped { outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(anc.view_of(), off)) }) }
+                    final_bodies.push((move rw, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
+                } else {
+                    let txt = std.mem.replace(mut s_texts[si], "")
+                    final_bodies.push((move txt, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
+                }
             }
         }
     } else {
         for si in 0..outs.len() {
-            final_bodies.push((s_texts[si].clone(), std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
+            let txt = std.mem.replace(mut s_texts[si], "")
+            final_bodies.push((move txt, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
         }
     }
+    (move final_h, move final_hm, move final_bodies)
+}
+
+priv struct ParallelPlan {
+    items: Vec<TopItem>
+    ranges: Vec<ByteRange>
+    slice_costs: Vec<u64>
+    should_parallel: bool
+}
+
+priv fn plan_parallel_application(prog: light_cljs.ir.Program, slice: bool, force: bool) -> ParallelPlan {
+    if !(prog.exprs[prog.root.index].kind is .Do(_)) {
+        return ParallelPlan { items: [], ranges: [], slice_costs: [], should_parallel: false }
+    }
+    let items: Vec<TopItem> = []
+    flatten_top(prog, prog.root, .Return, mut items)
+    if !force && items.len() < PARALLEL_FORM_THRESHOLD {
+        return ParallelPlan { items: [], ranges: [], slice_costs: [], should_parallel: false }
+    }
+    let memo: Vec<u32> = Vec.with_capacity(prog.exprs.len())
+    for _ in 0..prog.exprs.len() { memo.push(0) }
+    let stack: Vec<(light_cljs.ir.ExprId, bool)> = []
+    let kids: Vec<light_cljs.ir.ExprId> = []
+    let weights: Vec<u64> = Vec.with_capacity(items.len())
+    let total_w: u64 = 0
+    let active: u64 = 0
+    for i in 0..items.len() {
+        let it = items[i]
+        let w: u64 = match it.kind {
+            .NamespaceEntry | .ReturnNull => 1
+            .Form => {
+                let discard_nil_def = slice && it.context == .Discard && !prog.namespace_entries.contains(it.id) && match prog.exprs[it.id.index].kind {
+                    .Nil => true
+                    .Def { init, test_expr, once, .. } => init.is_none() && test_expr.is_none() && !once
+                    _ => false
+                }
+                if discard_nil_def { 0 } else { expr_weight(prog, it.id, mut memo, mut stack, mut kids) }
+            }
+        }
+        if w > 0 { active += 1; total_w += w }
+        weights.push(w)
+    }
+    let target_slices = if force { active } else { release_slice_count(total_w, active) }
+    if target_slices <= 1 {
+        return ParallelPlan { items: [], ranges: [], slice_costs: [], should_parallel: false }
+    }
+    let ranges = partition_slices(weights.view_of(), target_slices)
+    let slice_costs: Vec<u64> = Vec.with_capacity(ranges.len())
+    for ri in 0..ranges.len() {
+        let sum: u64 = 0
+        for wi in ranges[ri].start..ranges[ri].end { sum += weights[wi] }
+        slice_costs.push(sum)
+    }
+    ParallelPlan { items, ranges, slice_costs, should_parallel: true }
+}
+
+priv struct SliceMeta {
+    merged_cells: Vec<(str, light_cljs.runtime_slice.RuntimeName)>
+    merged_imports: Vec<PackageImport>
+    merged_declared: Set<str>
+    max_ops: u64
+    has_raw_js: bool
+    needs_runtime: bool
+    needs_host: bool
+    needs_package: bool
+    truth_used: bool
+}
+
+priv fn merge_parallel_slice_meta(mut outs: Vec<SliceOutput>, module: bool) -> SliceMeta {
+    let merged_cells: Vec<(str, light_cljs.runtime_slice.RuntimeName)> = []
+    let merged_imports: Vec<PackageImport> = []
+    let merged_declared: Set<str> = Set.new()
+    let max_ops: u64 = 0
+    let has_raw_js = false
+    let needs_runtime = false
+    let needs_host = false
+    let needs_package = false
+    let truth_used = false
+    for out_s in mut outs {
+        out_s.runtime = light_cljs.runtime_slice.RuntimeRoots.new()
+        let cells = std.mem.replace(mut out_s.core_cells, [])
+        for ci in 0..cells.len() {
+            let (nm, init_rn) = cells[ci]
+            let found = for ei in 0..merged_cells.len() { if merged_cells[ei].0 == nm { break true } } else { false }
+            if !found { merged_cells.push((nm.clone(), light_cljs.runtime_slice.RuntimeName.direct(init_rn.binding, init_rn.member))) }
+        }
+        if module {
+            let imps = std.mem.replace(mut out_s.imports, [])
+            for ii in 0..imps.len() {
+                merge_parallel_pkg_import(mut merged_imports, imps[ii].clone())
+            }
+        }
+        let ditems = out_s.declared_in_place.items_view()
+        for di in 0..ditems.len() { let _ = merged_declared.insert(ditems[di].clone()) }
+        if out_s.operands_declared > max_ops { max_ops = out_s.operands_declared }
+        if out_s.has_raw_js { has_raw_js = true }
+        if out_s.needs_runtime { needs_runtime = true }
+        if out_s.needs_host { needs_host = true }
+        if out_s.needs_package { needs_package = true }
+        if out_s.truth_used { truth_used = true }
+    }
+    SliceMeta {
+        merged_cells
+        merged_imports
+        merged_declared
+        max_ops
+        has_raw_js
+        needs_runtime
+        needs_host
+        needs_package
+        truth_used
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast byte-level parallel terse_program_slices_with_slots (mirrors terse.blood)
+
+@derive(Copy, Eq, Show)
+priv struct FtWordStat {
+    count: u64
+    slice_idx: u64
+    tok_pos: u64
+    tie: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct FtFreqOrder {
+    idx: u64
+    count: u64
+    first: u64
+}
+
+@derive(Eq, Show)
+priv struct FtUnitMark {
+    offset: u64
+    source: u64
+    name: Option<str>
+}
+
+@derive(Eq, Show)
+priv struct FtRawComment {
+    at: u64
+    text: str
+    newline_before: bool
+}
+
+@derive(Eq, Hash, Show)
+priv struct FtScopeWordKey {
+    scope: u64
+    name: str
+}
+
+priv const FT_WORD_BIT: u32 = 0x80000000
+priv const FT_NO_LOCAL: u32 = 0xFFFFFFFF
+
+priv fn ft_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn ft_cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn ft_cmp_word_pos(a: FtWordStat, b: FtWordStat) -> Ordering {
+    let c1 = ft_cmp_u64(a.slice_idx, b.slice_idx)
+    if c1 != .Equal { return c1 }
+    let c2 = ft_cmp_u64(a.tok_pos, b.tok_pos)
+    if c2 != .Equal { return c2 }
+    ft_cmp_u32(a.tie, b.tie)
+}
+
+priv fn ft_is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn ft_is_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn ft_is_ascii_alnum(b: u8) -> bool { ft_is_ascii_alpha(b) || ft_is_ascii_digit(b) }
+priv fn ft_is_ascii_range(bs: [u8], s: u64, e: u64) -> bool {
+    for i in s..e {
+        if bs[i] >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn ft_slice_str(src: str, start: u64, end: u64) -> str {
+    let v: view str = src[start..end]
+    v.to_owned()
+}
+
+priv fn ft_eq_bytes(bs: [u8], s: u64, e: u64, pat: [u8]) -> bool {
+    let plen = pat.len()
+    if e - s != plen { return false }
+    for i in 0..plen {
+        if bs[s + i] != pat[i] { return false }
+    }
+    true
+}
+
+priv fn ft_starts_bytes(bs: [u8], s: u64, e: u64, pat: [u8]) -> bool {
+    let plen = pat.len()
+    if e - s < plen { return false }
+    for i in 0..plen {
+        if bs[s + i] != pat[i] { return false }
+    }
+    true
+}
+
+priv fn ft_tok_eq_byte(bs: [u8], tok: light_cljs.js_syntax.Token, ch: u8) -> bool {
+    let s = tok.start.to_u64()
+    tok.end.to_u64() - s == 1 && bs[s] == ch
+}
+
+priv fn ft_tok_is_punct_byte(bs: [u8], tok: light_cljs.js_syntax.Token, ch: u8) -> bool {
+    tok.kind == .Punct && ft_tok_eq_byte(bs, tok, ch)
+}
+
+priv fn ft_tok_eq_ascii(bs: [u8], tok: light_cljs.js_syntax.Token, pat: [u8]) -> bool {
+    ft_eq_bytes(bs, tok.start.to_u64(), tok.end.to_u64(), pat)
+}
+
+priv fn ft_digits_only_range(bs: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    for i in from..to {
+        if !ft_is_ascii_digit(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn ft_numbered_tail_range(bs: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    for i in from..to {
+        let b = bs[i]
+        if !ft_is_ascii_digit(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn ft_compiler_name_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    if n == 0 { return false }
+    match bs[s] {
+        'l' => ft_numbered_tail_range(bs, s + 1, e) || ft_eq_bytes(bs, s, e, "lazy$$")
+        'g' => ft_numbered_tail_range(bs, s + 1, e) || (n >= 3 && bs[e - 1] == '$' && ft_digits_only_range(bs, s + 1, e - 1))
+        'k' | 'm' | 'a' => ft_numbered_tail_range(bs, s + 1, e)
+        'c' => {
+            ft_numbered_tail_range(bs, s + 1, e)
+                || ft_starts_bytes(bs, s, e, "core$$")
+                || ft_eq_bytes(bs, s, e, "caught")
+                || ft_eq_bytes(bs, s, e, "caseValue")
+                || (ft_starts_bytes(bs, s, e, "captures") && ft_numbered_tail_range(bs, s + 8, e))
+        }
+        'r' => {
+            ft_numbered_tail_range(bs, s + 1, e)
+                || n == 2 && bs[s + 1] == 't'
+                || ft_starts_bytes(bs, s, e, "rt$$")
+                || (ft_starts_bytes(bs, s, e, "recur") && ft_numbered_tail_range(bs, s + 5, e))
+                || (ft_starts_bytes(bs, s, e, "receiver") && ft_numbered_tail_range(bs, s + 8, e))
+        }
+        'o' => ft_starts_bytes(bs, s, e, "operand") && ft_numbered_tail_range(bs, s + 7, e)
+        't' => ft_eq_bytes(bs, s, e, "truth") || ft_eq_bytes(bs, s, e, "text") || (ft_starts_bytes(bs, s, e, "temporary") && ft_numbered_tail_range(bs, s + 9, e))
+        's' => {
+            ft_eq_bytes(bs, s, e, "savedPrint")
+                || ft_eq_bytes(bs, s, e, "savedNewline")
+                || (ft_starts_bytes(bs, s, e, "saved") && ft_numbered_tail_range(bs, s + 5, e))
+                || (ft_starts_bytes(bs, s, e, "self") && ft_numbered_tail_range(bs, s + 4, e))
+        }
+        'n' => {
+            ft_starts_bytes(bs, s, e, "nativeCore$$")
+                || ft_starts_bytes(bs, s, e, "nativeCoreGetter$$")
+                || (ft_starts_bytes(bs, s, e, "next") && ft_numbered_tail_range(bs, s + 4, e))
+        }
+        'i' => ft_starts_bytes(bs, s, e, "installed") && ft_numbered_tail_range(bs, s + 9, e)
+        'f' => n == 1
+        'h' => ft_eq_bytes(bs, s, e, "host")
+        'p' => ft_eq_bytes(bs, s, e, "pkg")
+        '_' => ft_eq_bytes(bs, s, e, "__lightSessionRuntime") || (ft_starts_bytes(bs, s, e, "__lightUnitReify") && ft_numbered_tail_range(bs, s + 16, e))
+        _ => false
+    }
+}
+
+priv fn ft_operand_local(name: str) -> bool {
+    let bs: [u8] = name
+    ft_starts_bytes(bs, 0, bs.len(), "operand") && ft_digits_only_range(bs, 7, bs.len())
+}
+
+priv fn ft_reserved_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    if n < 2 || n > 10 { return false }
+    match bs[s] {
+        'a' => ft_eq_bytes(bs, s, e, "await")
+        'b' => ft_eq_bytes(bs, s, e, "break")
+        'c' => ft_eq_bytes(bs, s, e, "case") || ft_eq_bytes(bs, s, e, "catch") || ft_eq_bytes(bs, s, e, "class") || ft_eq_bytes(bs, s, e, "const") || ft_eq_bytes(bs, s, e, "continue")
+        'd' => ft_eq_bytes(bs, s, e, "debugger") || ft_eq_bytes(bs, s, e, "default") || ft_eq_bytes(bs, s, e, "delete") || (n == 2 && bs[s + 1] == 'o')
+        'e' => ft_eq_bytes(bs, s, e, "else") || ft_eq_bytes(bs, s, e, "enum") || ft_eq_bytes(bs, s, e, "export") || ft_eq_bytes(bs, s, e, "extends")
+        'f' => ft_eq_bytes(bs, s, e, "false") || ft_eq_bytes(bs, s, e, "finally") || ft_eq_bytes(bs, s, e, "for") || ft_eq_bytes(bs, s, e, "function")
+        'i' => (n == 2 && (bs[s + 1] == 'f' || bs[s + 1] == 'n')) || ft_eq_bytes(bs, s, e, "import") || ft_eq_bytes(bs, s, e, "instanceof") || ft_eq_bytes(bs, s, e, "implements") || ft_eq_bytes(bs, s, e, "interface")
+        'l' => ft_eq_bytes(bs, s, e, "let")
+        'n' => ft_eq_bytes(bs, s, e, "new") || ft_eq_bytes(bs, s, e, "null")
+        'p' => ft_eq_bytes(bs, s, e, "package") || ft_eq_bytes(bs, s, e, "private") || ft_eq_bytes(bs, s, e, "protected") || ft_eq_bytes(bs, s, e, "public")
+        'r' => ft_eq_bytes(bs, s, e, "return")
+        's' => ft_eq_bytes(bs, s, e, "static") || ft_eq_bytes(bs, s, e, "super") || ft_eq_bytes(bs, s, e, "switch")
+        't' => ft_eq_bytes(bs, s, e, "this") || ft_eq_bytes(bs, s, e, "throw") || ft_eq_bytes(bs, s, e, "true") || ft_eq_bytes(bs, s, e, "try") || ft_eq_bytes(bs, s, e, "typeof")
+        'v' => ft_eq_bytes(bs, s, e, "var") || ft_eq_bytes(bs, s, e, "void")
+        'w' => ft_eq_bytes(bs, s, e, "while") || ft_eq_bytes(bs, s, e, "with")
+        'y' => ft_eq_bytes(bs, s, e, "yield")
+        _ => false
+    }
+}
+
+priv fn ft_is_before_expr_punct_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    if n == 1 {
+        return match bs[s] {
+            '(' | '[' | '{' | ',' | ';' | '=' | '?' | ':' | '!' | '~' | '+' | '-' | '*' | '/' | '%' | '<' | '>' | '&' | '|' | '^' => true
+            _ => false
+        }
+    }
+    if n == 2 {
+        let a = bs[s]
+        let b = bs[s + 1]
+        if b == '=' {
+            return a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '&' || a == '|' || a == '^' || a == '<' || a == '>' || a == '=' || a == '!'
+        }
+        return (a == '=' && b == '>') || (a == '*' && b == '*') || (a == '<' && b == '<') || (a == '>' && b == '>') || (a == '&' && b == '&') || (a == '|' && b == '|') || (a == '?' && b == '?')
+    }
+    if n == 3 {
+        return ft_eq_bytes(bs, s, e, "**=") || ft_eq_bytes(bs, s, e, "<<=") || ft_eq_bytes(bs, s, e, ">>=")
+            || ft_eq_bytes(bs, s, e, "&&=") || ft_eq_bytes(bs, s, e, "||=") || ft_eq_bytes(bs, s, e, "??=")
+            || ft_eq_bytes(bs, s, e, "===") || ft_eq_bytes(bs, s, e, "!==") || ft_eq_bytes(bs, s, e, ">>>")
+            || ft_eq_bytes(bs, s, e, "...")
+    }
+    n == 4 && ft_eq_bytes(bs, s, e, ">>>=")
+}
+
+priv fn ft_is_kw_before_expr_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    if n < 2 || n > 10 { return false }
+    match bs[s] {
+        'r' => ft_eq_bytes(bs, s, e, "return")
+        't' => ft_eq_bytes(bs, s, e, "typeof") || ft_eq_bytes(bs, s, e, "throw")
+        'v' => ft_eq_bytes(bs, s, e, "void")
+        'd' => ft_eq_bytes(bs, s, e, "delete") || (n == 2 && bs[s + 1] == 'o')
+        'c' => ft_eq_bytes(bs, s, e, "case")
+        'i' => (n == 2 && bs[s + 1] == 'n') || ft_eq_bytes(bs, s, e, "instanceof")
+        'e' => ft_eq_bytes(bs, s, e, "else")
+        _ => false
+    }
+}
+
+priv fn ft_canonical_k_bytes(src: str, bs: [u8], s: u64, e: u64, has_prefix: bool, k_prefix: str, kpb: [u8], remap: [u64], canon_k_names: [str]) -> str {
+    if has_prefix && ft_starts_bytes(bs, s, e, kpb) {
+        let ts = s + kpb.len()
+        if ts < e && ft_digits_only_range(bs, ts, e) {
+            let local: u64 = 0
+            let ok = for i in ts..e {
+                let d = (bs[i] - '0').to_u64()
+                if local > (std.u64.MAX - d) / 10 { break false }
+                local = local * 10 + d
+            } else { true }
+            if ok && local < remap.len() {
+                let canon = remap[local]
+                if canon < canon_k_names.len() {
+                    return canon_k_names[canon].clone()
+                }
+            }
+        }
+    }
+    ft_slice_str(src, s, e)
+}
+
+priv fn ft_canonical_k_str(word: str, has_prefix: bool, k_prefix: str, remap: [u64], canon_k_names: [str]) -> str {
+    if !has_prefix { return word.clone() }
+    light_cljs.terse.canonical_k_word(word, has_prefix, k_prefix, remap, canon_k_names)
+}
+
+priv fn ft_filter_sort_raw(raw_in: [light_cljs.terse.ByteRange]) -> Vec<light_cljs.terse.ByteRange> {
+    if raw_in.is_empty() { return [] }
+    let raw: Vec<light_cljs.terse.ByteRange> = []
+    for r in raw_in {
+        if r.start < r.end { raw.push(r) }
+    }
+    raw.sort_by({ a, b => ft_cmp_u64(a.start, b.start) })
+    raw
+}
+
+priv fn ft_count_non_ascii_range(bs: [u8], s: u64, e: u64) -> u64 {
+    let c: u64 = 0
+    for i in s..e {
+        if bs[i] >= 0x80 { c += 1 }
+    }
+    c
+}
+
+priv fn ft_slash_starts_regex(bs: [u8], tokens: [light_cljs.js_syntax.Token], part: [u32], idx: u64) -> Option<bool> {
+    if idx == 0 { return .Some(true) }
+    let prev = tokens[idx - 1]
+    let ps = prev.start.to_u64()
+    let pe = prev.end.to_u64()
+    let is_member = idx >= 2 && tokens[idx - 2].kind == .Punct && {
+        let p2 = tokens[idx - 2]
+        ft_tok_is_punct_byte(bs, p2, '.') || ft_tok_eq_ascii(bs, p2, "?.")
+    }
+    match prev.kind {
+        .Number | .Str | .Template | .TemplateTail | .Regex | .Private => .Some(false)
+        .TemplateHead | .TemplateMiddle => .Some(true)
+        .Name => {
+            if is_member { return .Some(false) }
+            if ft_eq_bytes(bs, ps, pe, "this") || ft_eq_bytes(bs, ps, pe, "super") || ft_eq_bytes(bs, ps, pe, "null") || ft_eq_bytes(bs, ps, pe, "true") || ft_eq_bytes(bs, ps, pe, "false") {
+                return .Some(false)
+            }
+            if ft_eq_bytes(bs, ps, pe, "return") || ft_eq_bytes(bs, ps, pe, "typeof") || ft_eq_bytes(bs, ps, pe, "instanceof")
+                || ft_eq_bytes(bs, ps, pe, "in") || ft_eq_bytes(bs, ps, pe, "new") || ft_eq_bytes(bs, ps, pe, "delete")
+                || ft_eq_bytes(bs, ps, pe, "void") || ft_eq_bytes(bs, ps, pe, "throw") || ft_eq_bytes(bs, ps, pe, "case")
+                || ft_eq_bytes(bs, ps, pe, "do") || ft_eq_bytes(bs, ps, pe, "else")
+            {
+                return .Some(true)
+            }
+            if ft_eq_bytes(bs, ps, pe, "of") || ft_eq_bytes(bs, ps, pe, "async") || ft_eq_bytes(bs, ps, pe, "get")
+                || ft_eq_bytes(bs, ps, pe, "set") || ft_eq_bytes(bs, ps, pe, "let") || ft_eq_bytes(bs, ps, pe, "yield")
+                || ft_eq_bytes(bs, ps, pe, "await")
+            {
+                return .None
+            }
+            if ft_reserved_bytes(bs, ps, pe) { .None } else { .Some(false) }
+        }
+        .Punct => {
+            if ft_tok_eq_byte(bs, prev, ']') {
+                .Some(false)
+            } else if ft_tok_eq_byte(bs, prev, ')') {
+                let open = part[idx - 1]
+                if open == light_cljs.js_syntax.NO_PARTNER || open == 0 { return .Some(false) }
+                let oi = open.to_u64()
+                let op_prev = tokens[oi - 1]
+                let ops = op_prev.start.to_u64()
+                let ope = op_prev.end.to_u64()
+                let ctrl = op_prev.kind == .Name && (ft_eq_bytes(bs, ops, ope, "if") || ft_eq_bytes(bs, ops, ope, "for") || ft_eq_bytes(bs, ops, ope, "while") || ft_eq_bytes(bs, ops, ope, "with"))
+                let op_member = oi >= 2 && tokens[oi - 2].kind == .Punct && {
+                    let p2 = tokens[oi - 2]
+                    ft_tok_is_punct_byte(bs, p2, '.') || ft_tok_eq_ascii(bs, p2, "?.")
+                }
+                .Some(ctrl && !op_member)
+            } else if ft_tok_eq_byte(bs, prev, '}') || ft_eq_bytes(bs, ps, pe, "++") || ft_eq_bytes(bs, ps, pe, "--") {
+                .None
+            } else {
+                .Some(true)
+            }
+        }
+    }
+}
+
+priv fn ft_raw_gap_comments(
+    source: str
+    bs: [u8]
+    raw: [light_cljs.terse.ByteRange]
+    gap_start: u64
+    gap_end: u64
+    at_idx: u64
+    mut comments: Vec<FtRawComment>
+) -> bool {
+    let needs_full = false
+    if gap_end - gap_start < 2 { return false }
+    let has_slash = for k in gap_start..gap_end {
+        if bs[k] == '/' { break true }
+    } else { false }
+    if !has_slash { return false }
+    let nl = false
+    let at = gap_start
+    while at < gap_end {
+        let b = bs[at]
+        if b == '\n' || b == '\r' {
+            nl = true
+            at += 1
+        } else if b == '/' && at + 1 < gap_end && bs[at + 1] == '/' {
+            let ce = at
+            while ce < gap_end && bs[ce] != '\n' && bs[ce] != '\r' { ce += 1 }
+            let ctext = ft_slice_str(source, at, ce)
+            let found_r: Option<light_cljs.terse.ByteRange> = for r in raw {
+                if r.end > at {
+                    if r.start <= at { break .Some(r) } else { break .None }
+                }
+            } else { .None }
+            match found_r {
+                .Some(fr) => {
+                    comments.push(FtRawComment { at: at_idx, text: move ctext, newline_before: nl })
+                    if ce > fr.end { needs_full = true }
+                }
+                .None => needs_full = true
+            }
+            at = ce
+        } else if b == '/' && at + 1 < gap_end && bs[at + 1] == '*' {
+            let ce = gap_end
+            let k = at + 2
+            while k + 1 < gap_end {
+                if bs[k] == '*' && bs[k + 1] == '/' { ce = k + 2; break }
+                k += 1
+            }
+            let ctext = ft_slice_str(source, at, ce)
+            let has_nl = for ci in at..ce {
+                if bs[ci] == '\n' || bs[ci] == '\r' { break true }
+            } else { false }
+            let found_r: Option<light_cljs.terse.ByteRange> = for r in raw {
+                if r.end > at {
+                    if r.start <= at { break .Some(r) } else { break .None }
+                }
+            } else { .None }
+            match found_r {
+                .Some(fr) => {
+                    comments.push(FtRawComment { at: at_idx, text: move ctext, newline_before: nl })
+                    if ce > fr.end { needs_full = true }
+                }
+                .None => needs_full = true
+            }
+            if has_nl { nl = true }
+            at = ce
+        } else {
+            at += 1
+        }
+    }
+    needs_full
+}
+
+priv fn ft_raw_tokens(
+    source: str
+    tokens: [light_cljs.js_syntax.Token]
+    part: [u32]
+    raw: [light_cljs.terse.ByteRange]
+) -> Option<(Vec<bool>, Vec<FtRawComment>)> {
+    let ntoks = tokens.len()
+    let in_raw: Vec<bool> = Vec.with_capacity(ntoks)
+    for _ in 0..ntoks { in_raw.push(false) }
+    let comments: Vec<FtRawComment> = []
+    if raw.is_empty() { return .Some((move in_raw, move comments)) }
+    let bs: [u8] = source
+    let needs_full = false
+    for i in 1..raw.len() {
+        if raw[i - 1].end > raw[i].start { needs_full = true }
+    }
+    let rpos: u64 = 0
+    let non_ascii_in_raw_str: u64 = 0
+    let gap_start: u64 = 0
+    for idx in 0..ntoks {
+        let tok = tokens[idx]
+        let ts = tok.start.to_u64()
+        let te = tok.end.to_u64()
+        if ft_raw_gap_comments(source, bs, raw, gap_start, ts, idx, mut comments) {
+            needs_full = true
+        }
+        gap_start = te
+        while rpos < raw.len() && raw[rpos].end <= ts { rpos += 1 }
+        if rpos < raw.len() {
+            let r = raw[rpos]
+            if r.start <= ts {
+                if te > r.end { return .None }
+                in_raw[idx] = true
+                if tok.kind == .Str { non_ascii_in_raw_str += ft_count_non_ascii_range(bs, ts, te) }
+            } else if r.start < te {
+                return .None
+            }
+        }
+        if in_raw[idx] || (idx > 0 && in_raw[idx - 1]) {
+            if in_raw[idx] {
+                let adj_open = idx + 2 < ntoks
+                    && ft_tok_is_punct_byte(bs, tokens[idx], '<')
+                    && ft_tok_is_punct_byte(bs, tokens[idx + 1], '!') && tokens[idx].end == tokens[idx + 1].start
+                    && tokens[idx + 2].kind == .Punct && ft_starts_bytes(bs, tokens[idx + 2].start.to_u64(), tokens[idx + 2].end.to_u64(), "--") && tokens[idx + 1].end == tokens[idx + 2].start
+                let adj_close = idx + 1 < ntoks
+                    && tokens[idx].kind == .Punct && ft_eq_bytes(bs, tokens[idx].start.to_u64(), tokens[idx].end.to_u64(), "--")
+                    && tokens[idx + 1].kind == .Punct && ft_starts_bytes(bs, tokens[idx + 1].start.to_u64(), tokens[idx + 1].end.to_u64(), ">") && tokens[idx].end == tokens[idx + 1].start
+                if adj_open || adj_close { return .None }
+            }
+            let is_slash = tok.kind == .Regex || (tok.kind == .Punct && ts < te && bs[ts] == '/')
+            if is_slash {
+                let expected = tok.kind == .Regex
+                match ft_slash_starts_regex(bs, tokens, part, idx) {
+                    .Some(v) if v == expected => {}
+                    _ => return .None
+                }
+            }
+        }
+        if !in_raw[idx] && !needs_full {
+            match tok.kind {
+                .Punct => {}
+                .Name => {
+                    if !ft_is_ascii_range(bs, ts, te) && !light_cljs.terse.scanned_names(ft_slice_str(source, ts, te), []).is_empty() { return .None }
+                }
+                .Str => {
+                    if bs[ts] != '"' {
+                        let txt = ft_slice_str(source, ts, te)
+                        if txt.contains("\"") { needs_full = true }
+                        else if !light_cljs.terse.scanned_names(txt, []).is_empty() { return .None }
+                    }
+                }
+                .Number => {
+                    let simple = for c in bs[ts..te] {
+                        if !ft_is_ascii_digit(c) && c != '.' { break false }
+                    } else { true }
+                    if !simple {
+                        if te < bs.len() && bs[te] == '$' { needs_full = true }
+                        else if !light_cljs.terse.scanned_names(ft_slice_str(source, ts, te), []).is_empty() { return .None }
+                    }
+                }
+                .Private => {
+                    if !light_cljs.terse.scanned_names(ft_slice_str(source, ts, te), []).is_empty() { return .None }
+                }
+                _ => needs_full = true
+            }
+        }
+    }
+    if ft_raw_gap_comments(source, bs, raw, gap_start, bs.len(), ntoks, mut comments) {
+        needs_full = true
+    }
+    let total_raw_non_ascii: u64 = 0
+    for r in raw { total_raw_non_ascii += ft_count_non_ascii_range(bs, r.start, r.end) }
+    if total_raw_non_ascii != non_ascii_in_raw_str { return .None }
+    if needs_full {
+        let scanned = light_cljs.terse.scanned_names(source, raw)
+        let si: u64 = 0
+        for idx in 0..ntoks {
+            if !in_raw[idx] && tokens[idx].kind == .Name && ft_compiler_name_bytes(bs, tokens[idx].start.to_u64(), tokens[idx].end.to_u64()) {
+                if si >= scanned.len() { return .None }
+                let sc = scanned[si]
+                if sc.start != tokens[idx].start.to_u64() || sc.end != tokens[idx].end.to_u64() { return .None }
+                si += 1
+            }
+        }
+        if si != scanned.len() { return .None }
+    }
+    .Some((move in_raw, move comments))
+}
+
+priv fn ft_captured_by_units(text: str, spelled: Set<str>) -> bool {
+    let toks_try = try light_cljs.js_syntax.lex_section(text, 0, text.len(), false)
+    let toks = match toks_try {
+        .Ok(t) => t
+        .Err(_) => return true
+    }
+    let bs: [u8] = text
+    for tok in toks {
+        if tok.kind == .Name {
+            let ts = tok.start.to_u64()
+            let te = tok.end.to_u64()
+            if ft_eq_bytes(bs, ts, te, "eval") { return true }
+            for bi in ts..te {
+                if bs[bi] == '\\' { return true }
+            }
+        }
+    }
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !(ft_is_ascii_alnum(bs[i]) || bs[i] == '_' || bs[i] == '$') { i += 1 }
+        let start = i
+        while i < n && (ft_is_ascii_alnum(bs[i]) || bs[i] == '_' || bs[i] == '$') { i += 1 }
+        if i > start {
+            if spelled.contains(ft_slice_str(text, start, i)) { return true }
+        }
+    }
+    false
+}
+
+priv struct FtCandidates {
+    names: Vec<str>
+    gen: light_cljs.js_syntax.NameGenerator
+}
+
+priv fn FtCandidates.new() -> FtCandidates {
+    FtCandidates { names: [], gen: light_cljs.js_syntax.NameGenerator.new() }
+}
+
+priv fn FtCandidates.get(mut c: FtCandidates, at: u64, is_excluded: (str) -> bool) -> str {
+    while c.names.len() <= at {
+        let nm = ""
+        while true {
+            let cand = c.gen.next()
+            if !is_excluded(cand) { nm = cand; break }
+        }
+        c.names.push(nm)
+    }
+    c.names[at].clone()
+}
+
+priv fn ft_constrained_short_names_stats(
+    stats: Map<str, FtWordStat>
+    is_excluded: (str) -> bool
+    avoid: Map<str, Set<str>>
+) -> Map<str, str> {
+    let names: Map<str, str> = Map.new()
+    let order_words: Vec<str> = []
+    let order_stats: Vec<FtWordStat> = []
+    stats.for_each({ word, st =>
+        order_words.push(word.clone())
+        order_stats.push(st)
+    })
+    let order: Vec<u64> = Vec.with_capacity(order_words.len())
+    for i in 0..order_words.len() { order.push(i) }
+    order.sort_by({ a, b =>
+        let sa = order_stats[a]
+        let sb = order_stats[b]
+        if sa.count > sb.count { .Less }
+        else if sa.count < sb.count { .Greater }
+        else { ft_cmp_word_pos(sa, sb) }
+    })
+    let gen = light_cljs.js_syntax.NameGenerator.new()
+    let generated: Vec<str> = []
+    let taken: Vec<bool> = []
+    let free: u64 = 0
+    let chosen: Vec<u64> = Vec.with_capacity(order.len())
+    for pos in 0..order.len() {
+        let word = order_words[order[pos]]
+        let has_av = avoid.contains(word)
+        while free < taken.len() && taken[free] { free += 1 }
+        let at = free
+        while true {
+            if at == generated.len() {
+                let nm = ""
+                while true {
+                    let cand = gen.next()
+                    if !is_excluded(cand) { nm = cand; break }
+                }
+                generated.push(nm)
+                taken.push(false)
+            }
+            let av_hit = has_av && match avoid.get_view(word) {
+                .Some(s) => s.contains(generated[at])
+                .None => false
+            }
+            if !taken[at] && !av_hit { break }
+            at += 1
+        }
+        taken[at] = true
+        chosen.push(at)
+    }
+    let max_len: u64 = 0
+    for c in chosen {
+        let ln = generated[c].len()
+        if ln > max_len { max_len = ln }
+    }
+    let batches: Vec<Vec<u64>> = Vec.with_capacity(max_len + 1)
+    for _ in 0..(max_len + 1) { batches.push([]) }
+    for pos in 0..order.len() {
+        let word = order_words[order[pos]]
+        let no_av = match avoid.get_view(word) { .Some(s) => s.len() == 0, .None => true }
+        if no_av {
+            let ln = generated[chosen[pos]].len()
+            batches[ln].push(pos)
+        }
+    }
+    for batch in batches {
+        if batch.is_empty() { continue }
+        let slots_v: Vec<u64> = Vec.with_capacity(batch.len())
+        for pos in batch { slots_v.push(chosen[pos]) }
+        slots_v.sort()
+        let ws = batch.clone()
+        ws.sort_by({ a, b => ft_cmp_word_pos(order_stats[order[a]], order_stats[order[b]]) })
+        for i in 0..ws.len() { chosen[ws[i]] = slots_v[i] }
+    }
+    for pos in 0..order.len() {
+        names.insert(order_words[order[pos]].clone(), generated[chosen[pos]].clone())
+    }
+    names
+}
+
+priv fn ft_constrained_scope_assign(
+    order: [u64]
+    avoided: Set<str>
+    mut candidates: FtCandidates
+    is_excluded: (str) -> bool
+    has_own: (u64) -> bool
+    own_contains: (u64, str) -> bool
+    first_of: (u64) -> FtWordStat
+) -> Vec<(u64, str)> {
+    let taken: Vec<bool> = []
+    let free: u64 = 0
+    let chosen: Vec<u64> = Vec.with_capacity(order.len())
+    let owns: Vec<bool> = Vec.with_capacity(order.len())
+    for pos in 0..order.len() {
+        let local = order[pos]
+        let has_o = has_own(local)
+        owns.push(has_o)
+        while free < taken.len() && taken[free] { free += 1 }
+        let at = free
+        while true {
+            if at == taken.len() { taken.push(false) }
+            else if taken[at] { at += 1; continue }
+            let nm = candidates.get(at, is_excluded)
+            if avoided.contains(nm) { taken[at] = true; at += 1; continue }
+            if !has_o || !own_contains(local, nm) { break }
+            at += 1
+        }
+        taken[at] = true
+        chosen.push(at)
+    }
+    let max_len: u64 = 0
+    for c in chosen {
+        let ln = candidates.get(c, is_excluded).len()
+        if ln > max_len { max_len = ln }
+    }
+    let batches: Vec<Vec<u64>> = Vec.with_capacity(max_len + 1)
+    for _ in 0..(max_len + 1) { batches.push([]) }
+    for pos in 0..chosen.len() {
+        let ln = candidates.get(chosen[pos], is_excluded).len()
+        batches[ln].push(pos)
+    }
+    for batch in batches {
+        if batch.is_empty() { continue }
+        let slots_v: Vec<u64> = Vec.with_capacity(batch.len())
+        for pos in batch { slots_v.push(chosen[pos]) }
+        slots_v.sort()
+        let positions = batch.clone()
+        positions.sort_by({ a, b => ft_cmp_word_pos(first_of(order[a]), first_of(order[b])) })
+        let any_own = for pos in positions { if owns[pos] { break true } } else { false }
+        if !any_own {
+            for i in 0..positions.len() { chosen[positions[i]] = slots_v[i] }
+            continue
+        }
+        let used: Vec<bool> = Vec.with_capacity(slots_v.len())
+        for _ in 0..slots_v.len() { used.push(false) }
+        let first_unused: u64 = 0
+        let assigned: Vec<(u64, u64)> = []
+        let ok_all = for pos in positions {
+            while first_unused < used.len() && used[first_unused] { first_unused += 1 }
+            let pick: Option<u64> = if !owns[pos] {
+                .Some(first_unused)
+            } else {
+                for si in first_unused..slots_v.len() {
+                    if !used[si] && !own_contains(order[pos], candidates.get(slots_v[si], is_excluded)) { break .Some(si) }
+                } else { .None }
+            }
+            match pick {
+                .Some(si) => { used[si] = true; assigned.push((pos, slots_v[si])) }
+                .None => break false
+            }
+        } else { true }
+        if ok_all {
+            for (pos, sl) in assigned { chosen[pos] = sl }
+        }
+    }
+    let out: Vec<(u64, str)> = Vec.with_capacity(order.len())
+    for pos in 0..order.len() { out.push((order[pos], candidates.get(chosen[pos], is_excluded))) }
+    out
+}
+
+priv struct FtLocals {
+    of_token: Vec<u32>
+    count: Vec<u32>
+    first: Vec<u32>
+    starts: Vec<u32>
+    crossing: Vec<Vec<u32>>
+    words: Vec<str>
+}
+
+priv fn FtLocals.none(ntoks: u64) -> FtLocals {
+    let of_token: Vec<u32> = Vec.with_capacity(ntoks)
+    for _ in 0..ntoks { of_token.push(FT_NO_LOCAL) }
+    FtLocals { of_token, count: [], first: [], starts: [0], crossing: [], words: [] }
+}
+
+priv fn FtLocals.build(
+    source: str
+    bs: [u8]
+    tokens: [light_cljs.js_syntax.Token]
+    in_raw: [bool]
+    res: light_cljs.js_syntax.Resolution
+    has_k_prefix: bool
+    k_prefix: str
+    kpb: [u8]
+    remap: [u64]
+    canon_k_names: [str]
+) -> FtLocals {
+    let nd = res.declarations.len()
+    let named: Vec<bool> = Vec.with_capacity(nd)
+    for i in 0..nd {
+        let d = res.declarations[i]
+        named.push(d.scope != 0 && d.token.is_some() && light_cljs.terse.compiler_name(d.name) && !ft_operand_local(d.name))
+    }
+    for i in 0..res.occurrences.len() {
+        if res.occurrences[i] is .Some(occ) {
+            if occ.declaration is .Some(di) {
+                if in_raw[i] || occ.shorthand { named[di] = false }
+            }
+        }
+    }
+    let spelled_idx: Map<str, u64> = Map.new()
+    let spelled_lists: Vec<Vec<u64>> = []
+    for i in 0..nd {
+        let nm = res.declarations[i].name
+        if light_cljs.terse.compiler_name(nm) {
+            match spelled_idx.lookup(nm) {
+                .Some(li) => spelled_lists[li].push(i)
+                .None => {
+                    let li = spelled_lists.len()
+                    spelled_lists.push([i])
+                    spelled_idx.insert(nm.clone(), li)
+                }
+            }
+        }
+    }
+    let init_set: Set<u64> = Set.new()
+    for pe in res.parameter_expressions { let _ = init_set.insert(pe) }
+    let shadowed: Set<FtScopeWordKey> = Set.new()
+    let misread: Set<str> = Set.new()
+    for i in 0..nd {
+        let d = res.declarations[i]
+        let multi = match spelled_idx.lookup(d.name) {
+            .Some(li) => spelled_lists[li].len() > 1
+            .None => false
+        }
+        if multi { let _ = shadowed.insert(FtScopeWordKey { scope: d.scope, name: d.name.clone() }) }
+        if init_set.contains(d.scope) && light_cljs.terse.compiler_name(d.name) {
+            let _ = misread.insert(d.name.clone())
+        }
+    }
+    for occ_opt in res.occurrences {
+        if occ_opt is .Some(occ) {
+            if occ.declaration is .Some(di) {
+                let nm = res.declarations[di].name
+                let target = res.declarations[di].scope
+                if target == occ.scope { continue }
+                let multi = match spelled_idx.lookup(nm) {
+                    .Some(li) => spelled_lists[li].len() > 1
+                    .None => false
+                }
+                if !multi { continue }
+                let cur = occ.scope
+                while cur != target && cur != light_cljs.js_syntax.NO_SCOPE {
+                    if shadowed.contains(FtScopeWordKey { scope: cur, name: nm.clone() }) {
+                        let _ = misread.insert(nm.clone())
+                        break
+                    }
+                    cur = res.parents[cur]
+                }
+            }
+        }
+    }
+    for nm in misread.items_view() {
+        if spelled_idx.lookup(nm.clone()) is .Some(li) {
+            for di in spelled_lists[li].view_of() { named[di] = false }
+        }
+    }
+    let nscopes = res.parents.len()
+    let declaring: Vec<u32> = Vec.with_capacity(nscopes)
+    for _ in 0..nscopes { declaring.push(FT_NO_LOCAL) }
+    let local_of: Vec<u32> = Vec.with_capacity(nd)
+    for _ in 0..nd { local_of.push(FT_NO_LOCAL) }
+    let starts: Vec<u32> = []
+    let nlocals: u32 = 0
+    for i in 0..nd {
+        if named[i] {
+            let sc = res.declarations[i].scope
+            if declaring[sc] == FT_NO_LOCAL {
+                declaring[sc] = starts.len().to_u32()
+                starts.push(nlocals)
+            }
+            local_of[i] = nlocals
+            nlocals += 1
+        }
+    }
+    starts.push(nlocals)
+    let up: Vec<u64> = Vec.with_capacity(nscopes)
+    for sc in 0..nscopes {
+        let par = res.parents[sc]
+        if declaring[sc] != FT_NO_LOCAL { up.push(sc) }
+        else if par == light_cljs.js_syntax.NO_SCOPE { up.push(light_cljs.js_syntax.NO_SCOPE) }
+        else { up.push(up[par]) }
+    }
+    let n_decl_scopes = starts.len() - 1
+    let crossing: Vec<Vec<u32>> = Vec.with_capacity(n_decl_scopes)
+    for _ in 0..n_decl_scopes { crossing.push([]) }
+    let recorded: Set<u64> = Set.new()
+    let words: Vec<str> = []
+    let numbers: Map<str, u32> = Map.new()
+    let of_token: Vec<u32> = Vec.with_capacity(tokens.len())
+    for _ in 0..tokens.len() { of_token.push(FT_NO_LOCAL) }
+    let count: Vec<u32> = Vec.with_capacity(nlocals.to_u64())
+    let first: Vec<u32> = Vec.with_capacity(nlocals.to_u64())
+    for _ in 0..nlocals.to_u64() {
+        count.push(0)
+        first.push(0xFFFFFFFF)
+    }
+    for i in 0..res.occurrences.len() {
+        let .Some(occ) = res.occurrences[i] else { continue }
+        let ts = tokens[i].start.to_u64()
+        let te = tokens[i].end.to_u64()
+        if in_raw[i] || !ft_compiler_name_bytes(bs, ts, te) { continue }
+        let loc: u32 = match occ.declaration { .Some(di) => local_of[di], .None => FT_NO_LOCAL }
+        let key: u32 = 0
+        let target: u64 = light_cljs.js_syntax.NO_SCOPE
+        if loc == FT_NO_LOCAL {
+            let word = ft_canonical_k_bytes(source, bs, ts, te, has_k_prefix, k_prefix, kpb, remap, canon_k_names)
+            let num: u32 = match numbers.lookup(word) {
+                .Some(n) => n
+                .None => {
+                    let n = words.len().to_u32()
+                    words.push(word.clone())
+                    numbers.insert(move word, n)
+                    n
+                }
+            }
+            key = FT_WORD_BIT | num
+        } else {
+            of_token[i] = loc
+            let lu = loc.to_u64()
+            count[lu] += 1
+            if i.to_u32() < first[lu] { first[lu] = i.to_u32() }
+            let di = occ.declaration ?? 0
+            key = loc
+            target = res.declarations[di].scope
+        }
+        let sc = up[occ.scope]
+        while sc != target && sc != light_cljs.js_syntax.NO_SCOPE {
+            let rkey = (sc << 32) | key.to_u64()
+            if !recorded.insert(rkey) { break }
+            crossing[declaring[sc].to_u64()].push(key)
+            let par = res.parents[sc]
+            sc = if par == light_cljs.js_syntax.NO_SCOPE { light_cljs.js_syntax.NO_SCOPE } else { up[par] }
+        }
+    }
+    FtLocals { of_token, count, first, starts, crossing, words }
+}
+
+priv fn FtLocals.assign_names(
+    loc: FtLocals
+    words_map: Map<str, str>
+    mut candidates: FtCandidates
+    is_excluded: (str) -> bool
+) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(loc.count.len())
+    for _ in 0..loc.count.len() { names.push("") }
+    for sc in 0..loc.crossing.len() {
+        let s = loc.starts[sc].to_u64()
+        let e = loc.starts[sc + 1].to_u64()
+        let order: Vec<u64> = Vec.with_capacity(e - s)
+        for l in s..e { order.push(l) }
+        order.sort_by({ a, b =>
+            if loc.count[a] > loc.count[b] { .Less }
+            else if loc.count[a] < loc.count[b] { .Greater }
+            else { ft_cmp_u32(loc.first[a], loc.first[b]) }
+        })
+        let avoided: Set<str> = Set.new()
+        for key in loc.crossing[sc] {
+            let nm = if (key & FT_WORD_BIT) == 0 {
+                names[key.to_u64()].clone()
+            } else {
+                let wi = (key & (FT_WORD_BIT ^ 0xFFFFFFFF)).to_u64()
+                words_map.lookup(loc.words[wi]) ?? ""
+            }
+            let _ = avoided.insert(move nm)
+        }
+        let chosen: Vec<str> = Vec.with_capacity(order.len())
+        let at: u64 = 0
+        for _ in 0..order.len() {
+            while avoided.contains(candidates.get(at, is_excluded)) { at += 1 }
+            chosen.push(candidates.get(at, is_excluded))
+            at += 1
+        }
+        let batch: u64 = 0
+        while batch < chosen.len() {
+            let ln = chosen[batch].len()
+            let end = batch
+            while end < chosen.len() && chosen[end].len() == ln { end += 1 }
+            let sub: Vec<u64> = Vec.with_capacity(end - batch)
+            for k in batch..end { sub.push(order[k]) }
+            sub.sort_by({ a, b => ft_cmp_u32(loc.first[a], loc.first[b]) })
+            for k in batch..end { order[k] = sub[k - batch] }
+            batch = end
+        }
+        for i in 0..order.len() { names[order[i]] = std.mem.replace(mut chosen[i], "") }
+    }
+    names
+}
+
+priv fn ft_boundary_top_decls(
+    bs: [u8]
+    tokens: [light_cljs.js_syntax.Token]
+    in_raw: [bool]
+    comments: [FtRawComment]
+    statements: [light_cljs.js_syntax.StatementRange]
+) -> (Option<u8>, Option<u8>) {
+    // Returns decl tag: 1 = var, 2 = let, 3 = const
+    if tokens.is_empty() || statements.is_empty() { return (.None, .None) }
+    let stmts: Vec<light_cljs.js_syntax.StatementRange> = statements.to_vec()
+    stmts.sort_by({ a, b =>
+        let c = ft_cmp_u64(a.keyword, b.keyword)
+        if c != .Equal { c } else { ft_cmp_u64(a.semi, b.semi) }
+    })
+    let has_leading = for c in comments { if c.at == 0 { break true } } else { false }
+    let has_trailing = for c in comments { if c.at == tokens.len() { break true } } else { false }
+    let first: Option<u8> = if !has_leading && !in_raw[0] && stmts[0].keyword == 0 {
+        let t0 = tokens[0]
+        if ft_tok_eq_ascii(bs, t0, "var") { .Some(1) }
+        else if ft_tok_eq_ascii(bs, t0, "let") { .Some(2) }
+        else if ft_tok_eq_ascii(bs, t0, "const") { .Some(3) }
+        else { .None }
+    } else { .None }
+    let last_idx = tokens.len() - 1
+    let last: Option<u8> = if !has_trailing && !in_raw[last_idx] {
+        let matched: Option<u64> = for st in stmts { if st.semi == last_idx { break .Some(st.keyword) } } else { .None }
+        match matched {
+            .Some(kw_idx) => {
+                if !in_raw[kw_idx] {
+                    let tk = tokens[kw_idx]
+                    let is_var = ft_tok_eq_ascii(bs, tk, "var")
+                    let ok_var = !is_var || kw_idx == 0 || (tokens[kw_idx - 1].kind == .Punct && {
+                        let pt = tokens[kw_idx - 1]
+                        ft_tok_eq_byte(bs, pt, ';') || ft_tok_eq_byte(bs, pt, '{') || ft_tok_eq_byte(bs, pt, '}')
+                    })
+                    if ok_var && is_var { .Some(1) }
+                    else if ft_tok_eq_ascii(bs, tk, "let") { .Some(2) }
+                    else if ft_tok_eq_ascii(bs, tk, "const") { .Some(3) }
+                    else { .None }
+                } else { .None }
+            }
+            .None => .None
+        }
+    } else { .None }
+    (first, last)
+}
+
+priv struct FtSliceLexed {
+    tokens: Vec<light_cljs.js_syntax.Token>
+    partners: Vec<u32>
+    in_raw: Vec<bool>
+    comments: Vec<FtRawComment>
+    locals: FtLocals
+    joins: Vec<light_cljs.js_syntax.Join>
+    resolved_ok: bool
+    captured_by_units: bool
+    first_top_decl: Option<u8>
+    last_top_decl: Option<u8>
+    word_stats: Map<str, FtWordStat>
+    excluded: Set<str>
+    top_decls: Set<str>
+    disqualified: Set<str>
+    occ_words: Set<str>
+}
+
+priv fn ft_lex_one_slice(
+    sl: light_cljs.terse.TerseSlice
+    sidx: u64
+    check_capture: bool
+    spelled: Set<str>
+    canon_k_names: [str]
+) -> Option<FtSliceLexed> {
+    let source = sl.source
+    if source.len() >= 0xFFFFFFFF { return .None }
+    let bs: [u8] = source
+    let kpb: [u8] = sl.k_prefix
+    let raw = ft_filter_sort_raw(sl.raw.view_of())
+    let t_res = try light_cljs.js_syntax.lex_section(source, 0, source.len(), false)
+    let tokens = match t_res {
+        .Ok(ts) => ts
+        .Err(_) => return .None
+    }
+    if tokens.len() >= 0xFFFFFFFF { return .None }
+    let part = light_cljs.js_syntax.partners(source, tokens.view_of())
+    let (in_raw, comments) = match ft_raw_tokens(source, tokens.view_of(), part.view_of(), raw.view_of()) {
+        .Some(pair) => pair
+        .None => return .None
+    }
+    let captured = check_capture && for r in raw {
+        if ft_captured_by_units(ft_slice_str(source, r.start, r.end), spelled) { break true }
+    } else { false }
+    let res_try = try light_cljs.js_syntax.resolve(source, tokens.view_of())
+    let locals = FtLocals.none(tokens.len())
+    let joins: Vec<light_cljs.js_syntax.Join> = []
+    let resolved_ok = false
+    let first_top_decl: Option<u8> = .None
+    let last_top_decl: Option<u8> = .None
+    let top_decls: Set<str> = Set.new()
+    let disqualified: Set<str> = Set.new()
+    let occ_words: Set<str> = Set.new()
+    match res_try {
+        .Ok(res) => {
+            locals = FtLocals.build(source, bs, tokens.view_of(), in_raw.view_of(), res, sl.has_k_prefix, sl.k_prefix, kpb, sl.remap.view_of(), canon_k_names)
+            for d in res.declarations {
+                if d.scope == 0 && d.token.is_some() && light_cljs.terse.compiler_name(d.name) && !ft_operand_local(d.name) {
+                    let _ = top_decls.insert(ft_canonical_k_str(d.name, sl.has_k_prefix, sl.k_prefix, sl.remap.view_of(), canon_k_names))
+                }
+            }
+            for i in 0..res.occurrences.len() {
+                if res.occurrences[i] is .Some(occ) {
+                    let ts = tokens[i].start.to_u64()
+                    let te = tokens[i].end.to_u64()
+                    if !ft_compiler_name_bytes(bs, ts, te) { continue }
+                    let word = ft_canonical_k_bytes(source, bs, ts, te, sl.has_k_prefix, sl.k_prefix, kpb, sl.remap.view_of(), canon_k_names)
+                    if in_raw[i] || occ.shorthand {
+                        let _ = disqualified.insert(move word)
+                    } else if locals.of_token[i] == FT_NO_LOCAL {
+                        let _ = occ_words.insert(move word)
+                    }
+                }
+            }
+            joins = light_cljs.js_syntax.joined_declarations(source, tokens.view_of(), res.statements.view_of())
+            let (fd, ld) = ft_boundary_top_decls(bs, tokens.view_of(), in_raw.view_of(), comments.view_of(), res.statements.view_of())
+            first_top_decl = fd
+            last_top_decl = ld
+            resolved_ok = true
+        }
+        .Err(_) => {
+            for _ in 0..tokens.len() { joins.push(.Keep) }
+        }
+    }
+    for i in 0..tokens.len() {
+        if joins[i] == .Comma && (in_raw[i] || in_raw[i + 1]) {
+            joins[i] = .Keep
+            joins[i + 1] = .Keep
+        }
+    }
+    let wstats: Map<str, FtWordStat> = Map.new()
+    let excluded: Set<str> = Set.new()
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if tok.kind == .Name {
+            let ts = tok.start.to_u64()
+            let te = tok.end.to_u64()
+            if ft_compiler_name_bytes(bs, ts, te) && !in_raw[i] {
+                if locals.of_token[i] == FT_NO_LOCAL {
+                    let word = ft_canonical_k_bytes(source, bs, ts, te, sl.has_k_prefix, sl.k_prefix, kpb, sl.remap.view_of(), canon_k_names)
+                    match wstats.lookup(word) {
+                        .Some(st) => wstats.insert(move word, FtWordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+                        .None => wstats.insert(move word, FtWordStat { count: 1, slice_idx: sidx, tok_pos: i, tie: 0 })
+                    }
+                }
+            } else {
+                let rw = ft_slice_str(source, ts, te)
+                let _ = excluded.insert(move rw)
+            }
+        }
+    }
+    .Some(FtSliceLexed {
+        tokens
+        partners: part
+        in_raw
+        comments
+        locals
+        joins
+        resolved_ok
+        captured_by_units: captured
+        first_top_decl
+        last_top_decl
+        word_stats: wstats
+        excluded
+        top_decls
+        disqualified
+        occ_words
+    })
+}
+
+priv struct FtRewriteState {
+    partners: Vec<u32>
+    dropped: Vec<bool>
+    cleared: Vec<bool>
+    dotted_start: Vec<u32>
+    dotted_end: Vec<u32>
+}
+
+priv fn FtRewriteState.prev(rw: FtRewriteState, idx: u64) -> Option<u64> {
+    let i = idx
+    while i > 0 {
+        i -= 1
+        if !rw.dropped[i] { return .Some(i) }
+    }
+    .None
+}
+
+priv fn FtRewriteState.next(rw: FtRewriteState, ntoks: u64, idx: u64) -> Option<u64> {
+    for i in (idx + 1)..ntoks {
+        if !rw.dropped[i] { return .Some(i) }
+    }
+    .None
+}
+
+priv fn FtRewriteState.top_level(rw: FtRewriteState, open: u64, close: u64, mut out: Vec<u64>) {
+    out.clear()
+    let i = open + 1
+    while i < close {
+        while i < close && rw.dropped[i] { i += 1 }
+        if i >= close { break }
+        out.push(i)
+        let p = rw.partners[i]
+        if p != light_cljs.js_syntax.NO_PARTNER && p.to_u64() > i && p.to_u64() < close {
+            i = p.to_u64() + 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn FtRewriteState.kw_eq(rw: FtRewriteState, bs: [u8], tokens: [light_cljs.js_syntax.Token], idx: u64, matched: bool) -> bool {
+    if !matched { return false }
+    match rw.prev(idx) {
+        .Some(p) => {
+            let pt = tokens[p]
+            !(ft_tok_is_punct_byte(bs, pt, '.') || (pt.kind == .Punct && ft_tok_eq_ascii(bs, pt, "?.")))
+        }
+        .None => true
+    }
+}
+
+priv fn FtRewriteState.operand(rw: FtRewriteState, source: str, bs: [u8], tokens: [light_cljs.js_syntax.Token], idx: u64) -> bool {
+    if rw.dotted_end[idx] > 0 { return true }
+    let t = tokens[idx]
+    let ts = t.start.to_u64()
+    let te = t.end.to_u64()
+    match t.kind {
+        .Name => {
+            (!ft_reserved_bytes(bs, ts, te) || ft_eq_bytes(bs, ts, te, "this") || ft_eq_bytes(bs, ts, te, "super"))
+                && !ft_eq_bytes(bs, ts, te, "of") && !ft_eq_bytes(bs, ts, te, "async")
+                && !ft_eq_bytes(bs, ts, te, "get") && !ft_eq_bytes(bs, ts, te, "set")
+                && !ft_eq_bytes(bs, ts, te, "static")
+        }
+        .Str | .Template | .TemplateTail | .Regex => true
+        .Punct => {
+            if ft_tok_eq_byte(bs, t, ']') { true }
+            else if ft_tok_eq_byte(bs, t, ')') { !light_cljs.js_syntax.closes_control_head(source, tokens, rw.partners.view_of(), idx) }
+            else { false }
+        }
+        _ => false
+    }
+}
+
+priv fn FtRewriteState.is_group(rw: FtRewriteState, bs: [u8], tokens: [light_cljs.js_syntax.Token], open: u64) -> bool {
+    match rw.prev(open) {
+        .None => true
+        .Some(p) => {
+            if rw.dotted_end[p] > 0 { false }
+            else if tokens[p].kind == .Punct { ft_is_before_expr_punct_bytes(bs, tokens[p].start.to_u64(), tokens[p].end.to_u64()) }
+            else {
+                let pt = tokens[p]
+                !tokens[open].newline_before && pt.kind == .Name && rw.kw_eq(bs, tokens, p, ft_is_kw_before_expr_bytes(bs, pt.start.to_u64(), pt.end.to_u64()))
+            }
+        }
+    }
+}
+
+priv fn FtRewriteState.holds_byte_or_in(rw: FtRewriteState, bs: [u8], tokens: [light_cljs.js_syntax.Token], open: u64, close: u64, check_in: bool, mut buf: Vec<u64>) -> bool {
+    rw.top_level(open, close, mut buf)
+    for idx in buf {
+        if rw.dotted_end[idx] == 0 {
+            let t = tokens[idx]
+            if check_in {
+                if t.kind == .Name && ft_tok_eq_ascii(bs, t, "in") { return true }
+            } else if t.kind == .Punct && ft_tok_eq_byte(bs, t, ',') {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn FtRewriteState.is_simple(rw: FtRewriteState, bs: [u8], tokens: [light_cljs.js_syntax.Token], open: u64, close: u64, mut buf: Vec<u64>) -> bool {
+    rw.top_level(open, close, mut buf)
+    if buf.is_empty() { return false }
+    let first = buf[0]
+    let tok = tokens[first]
+    let ts = tok.start.to_u64()
+    let te = tok.end.to_u64()
+    let starts = match tok.kind {
+        .Name => {
+            (!ft_reserved_bytes(bs, ts, te) || ft_eq_bytes(bs, ts, te, "this"))
+                && !ft_eq_bytes(bs, ts, te, "async") && !ft_eq_bytes(bs, ts, te, "let")
+                && !ft_eq_bytes(bs, ts, te, "yield") && !ft_eq_bytes(bs, ts, te, "await")
+                && !ft_eq_bytes(bs, ts, te, "of")
+        }
+        .Str => {
+            let next_is_close = match rw.next(tokens.len(), first) { .Some(nx) => nx == close, .None => false }
+            let prev_is_stmt = match rw.prev(open) {
+                .None => true
+                .Some(p) => ft_tok_is_punct_byte(bs, tokens[p], ';') || ft_tok_is_punct_byte(bs, tokens[p], '{')
+            }
+            !next_is_close || !prev_is_stmt
+        }
+        .Number => true
+        _ => false
+    }
+    if !starts { return false }
+    let member = false
+    for k in 1..buf.len() {
+        let idx = buf[k]
+        if member {
+            if tokens[idx].kind != .Name { return false }
+            member = false
+            continue
+        }
+        let tk = tokens[idx]
+        if ft_tok_is_punct_byte(bs, tk, '.') {
+            member = true
+        } else if (ft_tok_is_punct_byte(bs, tk, '(') || ft_tok_is_punct_byte(bs, tk, '[')) && rw.partners[idx] != light_cljs.js_syntax.NO_PARTNER && rw.partners[idx].to_u64() < close {
+        } else {
+            return false
+        }
+    }
+    !member
+}
+
+priv fn FtRewriteState.is_fn_expr(rw: FtRewriteState, bs: [u8], tokens: [light_cljs.js_syntax.Token], open: u64, close: u64, mut buf: Vec<u64>) -> bool {
+    rw.top_level(open, close, mut buf)
+    let pos: u64 = 0
+    if pos >= buf.len() { return false }
+    if tokens[buf[pos]].kind == .Name && ft_tok_eq_ascii(bs, tokens[buf[pos]], "async") {
+        pos += 1
+        if pos >= buf.len() { return false }
+    }
+    if tokens[buf[pos]].kind != .Name || !ft_tok_eq_ascii(bs, tokens[buf[pos]], "function") { return false }
+    pos += 1
+    if pos >= buf.len() { return false }
+    let nt = tokens[buf[pos]]
+    if nt.kind == .Name && !ft_reserved_bytes(bs, nt.start.to_u64(), nt.end.to_u64()) {
+        pos += 1
+        if pos >= buf.len() { return false }
+    }
+    let cur = buf[pos]
+    if !ft_tok_is_punct_byte(bs, tokens[cur], '(') || rw.partners[cur] == light_cljs.js_syntax.NO_PARTNER || rw.partners[cur].to_u64() >= close {
+        return false
+    }
+    pos += 1
+    if pos >= buf.len() { return false }
+    let body = buf[pos]
+    ft_tok_is_punct_byte(bs, tokens[body], '{') && rw.partners[body] != light_cljs.js_syntax.NO_PARTNER && rw.partners[body].to_u64() < close && pos + 1 == buf.len()
+}
+
+priv fn FtRewriteState.unwrap(mut rw: FtRewriteState, open: u64, close: u64, mut buf: Vec<u64>) {
+    rw.dropped[open] = true
+    rw.dropped[close] = true
+    rw.top_level(open, close, mut buf)
+    for idx in buf { rw.cleared[idx] = true }
+}
+
+priv fn FtRewriteState.run(mut rw: FtRewriteState, source: str, bs: [u8], tokens: [light_cljs.js_syntax.Token], in_raw: [bool], commented: [bool]) {
+    let n = tokens.len()
+    let buf: Vec<u64> = []
+    for i in 0..n {
+        let p = rw.partners[i]
+        if !ft_tok_is_punct_byte(bs, tokens[i], '[') || p == light_cljs.js_syntax.NO_PARTNER || p.to_u64() != i + 2 {
+            continue
+        }
+        if in_raw[i] || in_raw[i + 1] || in_raw[i + 2] { continue }
+        let key = tokens[i + 1]
+        if key.kind != .Str || i == 0 || !rw.operand(source, bs, tokens, i - 1) { continue }
+        let ks = key.start.to_u64() + 1
+        let ke = key.end.to_u64() - 1
+        let is_id = ke > ks && (ft_is_ascii_alpha(bs[ks]) || bs[ks] == '_' || bs[ks] == '$') && for j in (ks + 1)..ke {
+            if !(ft_is_ascii_alnum(bs[j]) || bs[j] == '_' || bs[j] == '$') { break false }
+        } else { true }
+        if is_id && !ft_compiler_name_bytes(bs, ks, ke) {
+            rw.dotted_start[i] = ks.to_u32()
+            rw.dotted_end[i] = ke.to_u32()
+            rw.dropped[i + 1] = true
+            rw.dropped[i + 2] = true
+        }
+    }
+    let open = n
+    while open > 0 {
+        open -= 1
+        let close_u = rw.partners[open]
+        if !ft_tok_is_punct_byte(bs, tokens[open], '(') || close_u == light_cljs.js_syntax.NO_PARTNER {
+            continue
+        }
+        let close = close_u.to_u64()
+        let nxt = rw.next(n, open)
+        if (match nxt { .Some(v) => v == close, .None => false }) { continue }
+        if nxt is .Some(inner) {
+            let ip = rw.partners[inner]
+            if ft_tok_is_punct_byte(bs, tokens[inner], '(')
+                && ip != light_cljs.js_syntax.NO_PARTNER
+                && (match rw.prev(close) { .Some(pv) => pv == ip.to_u64(), .None => false })
+                && (match rw.next(n, inner) { .Some(nv) => nv != ip.to_u64(), .None => true })
+                && !rw.holds_byte_or_in(bs, tokens, inner, ip.to_u64(), false, mut buf)
+                && !in_raw[inner]
+                && !in_raw[ip.to_u64()]
+                && !commented[inner + 1]
+            {
+                rw.unwrap(inner, ip.to_u64(), mut buf)
+            }
+        }
+        if in_raw[open] || in_raw[close] || commented[open + 1] || !rw.is_group(bs, tokens, open) {
+            continue
+        }
+        let before_opt = rw.prev(open)
+        let after_opt = rw.next(n, close)
+        let after_punct_ok = match after_opt {
+            .None => true
+            .Some(ai) => {
+                let at = tokens[ai]
+                at.kind == .Punct && {
+                    let b = bs[at.start.to_u64()]
+                    at.end - at.start == 1 && (b == ';' || b == ',' || b == ')' || b == ']' || b == '}')
+                }
+            }
+        }
+        let fn_after_ok = after_punct_ok || match after_opt {
+            .None => true
+            .Some(ai) => {
+                let at = tokens[ai]
+                at.kind == .Punct && (ft_tok_eq_byte(bs, at, '?') || ft_tok_eq_byte(bs, at, ':') || ft_tok_eq_ascii(bs, at, "&&") || ft_tok_eq_ascii(bs, at, "||") || ft_tok_eq_ascii(bs, at, "??"))
+            }
+        }
+        let fn_before_ok = match before_opt {
+            .None => false
+            .Some(bi) => {
+                let bt = tokens[bi]
+                let is_p = bt.kind == .Punct && (ft_tok_eq_byte(bs, bt, '(') || ft_tok_eq_byte(bs, bt, '[') || ft_tok_eq_byte(bs, bt, ',') || ft_tok_eq_byte(bs, bt, '=') || ft_tok_eq_byte(bs, bt, '?') || ft_tok_eq_ascii(bs, bt, "&&") || ft_tok_eq_ascii(bs, bt, "||") || ft_tok_eq_ascii(bs, bt, "??"))
+                is_p || (bt.kind == .Name && rw.kw_eq(bs, tokens, bi, ft_tok_eq_ascii(bs, bt, "return") || ft_tok_eq_ascii(bs, bt, "throw")))
+            }
+        }
+        let eq_before = match before_opt {
+            .Some(bi) => ft_tok_eq_byte(bs, tokens[bi], '=')
+            .None => false
+        }
+        let ret_before = match before_opt {
+            .Some(bi) => {
+                let bt = tokens[bi]
+                bt.kind == .Name && rw.kw_eq(bs, tokens, bi, ft_tok_eq_ascii(bs, bt, "return") || ft_tok_eq_ascii(bs, bt, "throw"))
+            }
+            .None => false
+        }
+        let ret_after_ok = match after_opt {
+            .None => true
+            .Some(ai) => ft_tok_is_punct_byte(bs, tokens[ai], ';') || ft_tok_is_punct_byte(bs, tokens[ai], '}')
+        }
+        let should_unwrap = rw.is_simple(bs, tokens, open, close, mut buf)
+            || (rw.is_fn_expr(bs, tokens, open, close, mut buf) && fn_before_ok && fn_after_ok)
+            || (eq_before && after_punct_ok && !rw.holds_byte_or_in(bs, tokens, open, close, false, mut buf) && !rw.holds_byte_or_in(bs, tokens, open, close, true, mut buf))
+            || (ret_before && ret_after_ok)
+        if should_unwrap {
+            rw.unwrap(open, close, mut buf)
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct FtPrev {
+    ends_statement: bool
+    restricted: bool
+    last: u8
+    plain_number: bool
+    regex: bool
+    p0: u8
+    p1: u8
+}
+
+@derive(Copy, Eq, Show)
+priv struct FtWriterEnd {
+    prev: Option<FtPrev>
+    ends_with_newline: bool
+    ends_with_slash: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct FtFirstTok {
+    kind: light_cljs.js_syntax.Kind
+    shape_start: u32
+    shape_end: u32
+    is_lit_byte: bool
+    lit_byte: u8
+    is_comment: bool
+    newline_before: bool
+}
+
+priv fn ft_word_byte(b: u8) -> bool {
+    light_cljs.js_syntax.identifier_part(b) || b == '\\'
+}
+
+priv fn ft_may_end_statement(kind: light_cljs.js_syntax.Kind, bs: [u8], s: u64, e: u64) -> bool {
+    match kind {
+        .Name => {
+            !ft_reserved_bytes(bs, s, e)
+                || ft_eq_bytes(bs, s, e, "this") || ft_eq_bytes(bs, s, e, "super")
+                || ft_eq_bytes(bs, s, e, "null") || ft_eq_bytes(bs, s, e, "true")
+                || ft_eq_bytes(bs, s, e, "false") || ft_eq_bytes(bs, s, e, "debugger")
+        }
+        .Punct => {
+            let n = e - s
+            if n == 1 { let b = bs[s]; b == ')' || b == ']' || b == '}' }
+            else if n == 2 { (bs[s] == '+' && bs[s + 1] == '+') || (bs[s] == '-' && bs[s + 1] == '-') }
+            else { false }
+        }
+        .TemplateHead | .TemplateMiddle => false
+        _ => true
+    }
+}
+
+priv fn ft_may_start_statement(kind: light_cljs.js_syntax.Kind, bs: [u8], s: u64, e: u64) -> bool {
+    match kind {
+        .Name => {
+            !ft_eq_bytes(bs, s, e, "in") && !ft_eq_bytes(bs, s, e, "instanceof")
+                && !ft_eq_bytes(bs, s, e, "else") && !ft_eq_bytes(bs, s, e, "catch")
+                && !ft_eq_bytes(bs, s, e, "finally")
+        }
+        .Punct => {
+            let n = e - s
+            if n == 1 { let b = bs[s]; b == '{' || b == '!' || b == '~' }
+            else if n == 2 { (bs[s] == '+' && bs[s + 1] == '+') || (bs[s] == '-' && bs[s + 1] == '-') }
+            else { false }
+        }
+        .TemplateMiddle | .TemplateTail => false
+        _ => true
+    }
+}
+
+priv fn ft_token_sep_byte(previous: FtPrev, ends_nl: bool, kind: light_cljs.js_syntax.Kind, bs: [u8], s: u64, e: u64, newline_before: bool) -> u8 {
+    if ends_nl { return 0 }
+    let first = bs[s]
+    let not_semi_brace = !(e - s == 1 && (first == ';' || first == '}'))
+    let line = newline_before && ((previous.restricted && not_semi_brace) || (previous.ends_statement && ft_may_start_statement(kind, bs, s, e)))
+    if line { return '\n' }
+    let space = (ft_word_byte(previous.last) && ft_word_byte(first))
+        || (previous.last == '+' && first == '+')
+        || (previous.last == '-' && first == '-')
+        || (previous.last == '/' && (first == '/' || first == '*'))
+        || (previous.regex && ft_word_byte(first))
+        || (previous.plain_number && first == '.')
+        || (previous.last == '<' && first == '!')
+        || (previous.p0 == '-' && previous.p1 == '-' && first == '>')
+    if space { ' ' } else { 0 }
+}
+
+priv fn ft_write_token_bytes(
+    mut out: std.bytes.Bytes
+    prev: Option<FtPrev>
+    kind: light_cljs.js_syntax.Kind
+    shape_bs: [u8]
+    ss: u64
+    se: u64
+    text_bs: [u8]
+    ts: u64
+    te: u64
+    newline_before: bool
+) -> FtPrev {
+    if prev is .Some(previous) {
+        let olen = out.len()
+        let ends_nl = olen > 0 && out.view_of()[olen - 1] == '\n'
+        let sep = ft_token_sep_byte(previous, ends_nl, kind, shape_bs, ss, se, newline_before)
+        if sep != 0 { out.push_byte(sep) }
+    }
+    out.push_bytes(text_bs[ts..te])
+    let dlen = se - ss
+    let p0: u8 = ' '
+    let p1: u8 = ' '
+    if kind == .Punct && dlen <= 2 {
+        if dlen >= 1 { p0 = shape_bs[ss] }
+        if dlen >= 2 { p1 = shape_bs[ss + 1] }
+    }
+    let all_digits = if kind == .Number {
+        for i in ss..se {
+            if !ft_is_ascii_digit(shape_bs[i]) { break false }
+        } else { true }
+    } else { false }
+    let restricted = kind == .Name && (
+        ft_eq_bytes(shape_bs, ss, se, "return")
+            || ft_eq_bytes(shape_bs, ss, se, "throw")
+            || ft_eq_bytes(shape_bs, ss, se, "break")
+            || ft_eq_bytes(shape_bs, ss, se, "continue")
+            || ft_eq_bytes(shape_bs, ss, se, "yield")
+    )
+    FtPrev {
+        ends_statement: ft_may_end_statement(kind, shape_bs, ss, se)
+        restricted
+        last: shape_bs[se - 1]
+        plain_number: all_digits
+        regex: kind == .Regex
+        p0
+        p1
+    }
+}
+
+priv fn ft_write_comment(mut out: std.bytes.Bytes, text: str, newline_before: bool) {
+    let olen = out.len()
+    if newline_before && olen > 0 && out.view_of()[olen - 1] != '\n' {
+        out.push_byte('\n')
+    } else if olen > 0 && out.view_of()[olen - 1] == '/' {
+        out.push_byte(' ')
+    }
+    out.push_str(text)
+    if text.starts_with("//") { out.push_byte('\n') }
+}
+
+priv fn ft_boundary_sep_byte(prev: FtWriterEnd, next: FtFirstTok, next_src_bs: [u8]) -> u8 {
+    if next.is_comment {
+        if next.newline_before && !prev.ends_with_newline { '\n' }
+        else if prev.ends_with_slash { ' ' }
+        else { 0 }
+    } else {
+        match prev.prev {
+            .Some(previous) => {
+                if next.is_lit_byte {
+                    let one: [u8; 1] = [next.lit_byte]
+                    ft_token_sep_byte(previous, prev.ends_with_newline, next.kind, one, 0, 1, true)
+                } else {
+                    ft_token_sep_byte(previous, prev.ends_with_newline, next.kind, next_src_bs, next.shape_start.to_u64(), next.shape_end.to_u64(), true)
+                }
+            }
+            .None => 0
+        }
+    }
+}
+
+priv fn ft_bytes_ends_nl_or_sp(out: std.bytes.Bytes, before: u64) -> u64 {
+    if before < out.len() {
+        let b = out.view_of()[before]
+        if b == ' ' || b == '\n' { before + 1 } else { before }
+    } else { before }
+}
+
+priv fn ft_bsearch_written(written: [(u64, u64)], offset: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = written.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if written[mid].0 < offset { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < written.len() { .Some(written[lo].1) } else { .None }
+}
+
+priv struct FtSliceRewritten {
+    text: str
+    written: Vec<(u64, u64)>
+    lkey_counts: light_cljs.runtime_key.StemCounts
+    first_token: Option<FtFirstTok>
+    writer_end: Option<FtWriterEnd>
+    ends_with_droppable_semi: bool
+    first_top_decl: Option<u8>
+    last_top_decl: Option<u8>
+}
+
+priv fn ft_rewrite_one_slice(
+    sl: light_cljs.terse.TerseSlice
+    lexed: FtSliceLexed
+    global_names: Map<str, str>
+    excluded: Set<str>
+    rt: light_cljs.terse.TerseRuntime
+    use_nested: bool
+    canon_k_names: [str]
+    count_lkeys: bool
+) -> FtSliceRewritten {
+    let source = sl.source
+    let bs: [u8] = source
+    let kpb: [u8] = sl.k_prefix
+    let cands = FtCandidates.new()
+    let lnames = lexed.locals.assign_names(
+        global_names
+        mut cands
+        { nm: str => excluded.contains(nm) || (use_nested && rt.keeps_name(nm)) }
+    )
+    let n = lexed.tokens.len()
+    let commented: Vec<bool> = Vec.with_capacity(n + 1)
+    for _ in 0..(n + 1) { commented.push(false) }
+    for c in lexed.comments { commented[c.at] = true }
+    let dropped = light_cljs.js_syntax.redundant_semicolons(source, lexed.tokens.view_of(), lexed.partners.view_of())
+    for i in 0..n { if lexed.in_raw[i] { dropped[i] = false } }
+    let cleared: Vec<bool> = Vec.with_capacity(n)
+    let dotted_start: Vec<u32> = Vec.with_capacity(n)
+    let dotted_end: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        cleared.push(false)
+        dotted_start.push(0)
+        dotted_end.push(0)
+    }
+    let rw_st = FtRewriteState { partners: lexed.partners.clone(), dropped, cleared, dotted_start, dotted_end }
+    rw_st.run(source, bs, lexed.tokens.view_of(), lexed.in_raw.view_of(), commented.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let prev: Option<FtPrev> = .None
+    let written: Vec<(u64, u64)> = if sl.has_marks { Vec.with_capacity(n) } else { [] }
+    let cpos: u64 = 0
+    let first_token: Option<FtFirstTok> = .None
+    let has_last = false
+    let last_written: u64 = 0
+    let comma_b: [u8; 1] = [',']
+    let dot_b: [u8; 1] = ['.']
+
+    for idx in 0..n {
+        let tok = lexed.tokens[idx]
+        while cpos < lexed.comments.len() && lexed.comments[cpos].at == idx {
+            let cm = lexed.comments[cpos]
+            cpos += 1
+            if first_token.is_none() {
+                first_token = .Some(FtFirstTok { kind: .Punct, shape_start: 0, shape_end: 0, is_lit_byte: false, lit_byte: 0, is_comment: true, newline_before: cm.newline_before })
+            }
+            ft_write_comment(mut out, cm.text, cm.newline_before)
+        }
+        if rw_st.dropped[idx] || lexed.joins[idx] == .Drop { continue }
+        has_last = true
+        last_written = idx
+        let before = out.len()
+        let newline = tok.newline_before && !rw_st.cleared[idx]
+        if lexed.joins[idx] == .Comma {
+            if first_token.is_none() {
+                first_token = .Some(FtFirstTok { kind: .Punct, shape_start: 0, shape_end: 0, is_lit_byte: true, lit_byte: ',', is_comment: false, newline_before: newline })
+            }
+            prev = .Some(ft_write_token_bytes(mut out, prev, .Punct, comma_b, 0, 1, comma_b, 0, 1, newline))
+            if sl.has_marks { written.push((tok.start.to_u64(), ft_bytes_ends_nl_or_sp(out, before))) }
+            continue
+        }
+        if rw_st.dotted_end[idx] > 0 {
+            let ps = rw_st.dotted_start[idx].to_u64()
+            let pe = rw_st.dotted_end[idx].to_u64()
+            if first_token.is_none() {
+                first_token = .Some(FtFirstTok { kind: .Punct, shape_start: 0, shape_end: 0, is_lit_byte: true, lit_byte: '.', is_comment: false, newline_before: newline })
+            }
+            prev = .Some(ft_write_token_bytes(mut out, prev, .Punct, dot_b, 0, 1, dot_b, 0, 1, newline))
+            prev = .Some(ft_write_token_bytes(mut out, prev, .Name, bs, ps, pe, bs, ps, pe, false))
+            if sl.has_marks { written.push((tok.start.to_u64(), ft_bytes_ends_nl_or_sp(out, before))) }
+            continue
+        }
+        let ts = tok.start.to_u64()
+        let te = tok.end.to_u64()
+        if tok.kind == .Name && !lexed.in_raw[idx] && ft_compiler_name_bytes(bs, ts, te) {
+            if first_token.is_none() {
+                first_token = .Some(FtFirstTok { kind: .Name, shape_start: tok.start, shape_end: tok.end, is_lit_byte: false, lit_byte: 0, is_comment: false, newline_before: newline })
+            }
+            let l = lexed.locals.of_token[idx]
+            let rname: str = if l == FT_NO_LOCAL {
+                let canon = ft_canonical_k_bytes(source, bs, ts, te, sl.has_k_prefix, sl.k_prefix, kpb, sl.remap.view_of(), canon_k_names)
+                global_names.lookup(canon) ?? canon
+            } else {
+                lnames[l.to_u64()].clone()
+            }
+            let rb: [u8] = rname
+            prev = .Some(ft_write_token_bytes(mut out, prev, .Name, bs, ts, te, rb, 0, rb.len(), newline))
+        } else {
+            if first_token.is_none() {
+                first_token = .Some(FtFirstTok { kind: tok.kind, shape_start: tok.start, shape_end: tok.end, is_lit_byte: false, lit_byte: 0, is_comment: false, newline_before: newline })
+            }
+            prev = .Some(ft_write_token_bytes(mut out, prev, tok.kind, bs, ts, te, bs, ts, te, newline))
+        }
+        if sl.has_marks { written.push((ts, ft_bytes_ends_nl_or_sp(out, before))) }
+    }
+    let had_trailing = false
+    while cpos < lexed.comments.len() {
+        let cm = lexed.comments[cpos]
+        cpos += 1
+        had_trailing = true
+        if first_token.is_none() {
+            first_token = .Some(FtFirstTok { kind: .Punct, shape_start: 0, shape_end: 0, is_lit_byte: false, lit_byte: 0, is_comment: true, newline_before: cm.newline_before })
+        }
+        ft_write_comment(mut out, cm.text, cm.newline_before)
+    }
+    let ends_drop_semi = !had_trailing && has_last && last_written > 0
+        && lexed.joins[last_written] == .Keep
+        && rw_st.dotted_end[last_written] == 0
+        && !lexed.in_raw[last_written]
+        && ft_tok_is_punct_byte(bs, lexed.tokens[last_written], ';')
+        && {
+            let pt = lexed.tokens[last_written - 1]
+            let body = match pt.kind {
+                .Name => ft_tok_eq_ascii(bs, pt, "else") || ft_tok_eq_ascii(bs, pt, "do")
+                .Punct => ft_tok_eq_byte(bs, pt, ':') || (ft_tok_eq_byte(bs, pt, ')') && light_cljs.js_syntax.closes_control_head(source, lexed.tokens.view_of(), rw_st.partners.view_of(), last_written - 1))
+                _ => false
+            }
+            !body
+        }
+    let olen = out.len()
+    let wend: Option<FtWriterEnd> = if olen == 0 {
+        .None
+    } else {
+        let ov = out.view_of()
+        .Some(FtWriterEnd {
+            prev
+            ends_with_newline: ov[olen - 1] == '\n'
+            ends_with_slash: ov[olen - 1] == '/'
+        })
+    }
+    let text = std.bytes.Bytes.into_str(move out) ?? ""
+    let lc = if count_lkeys { light_cljs.runtime_key.StemCounts.of(text) } else { light_cljs.runtime_key.StemCounts.new() }
+    FtSliceRewritten {
+        text
+        written
+        lkey_counts: lc
+        first_token
+        writer_end: wend
+        ends_with_droppable_semi: ends_drop_semi
+        first_top_decl: lexed.first_top_decl
+        last_top_decl: lexed.last_top_decl
+    }
+}
+
+priv fn ft_decl_kw_str(k: light_cljs.terse_runtime_data.DeclKind) -> str {
+    match k { .None => "", .Const => "const", .Let => "let" }
+}
+
+priv fn ft_split_space_insert(mut set: Set<str>, names: str) {
+    if names.is_empty() { return }
+    for part in names.split(" ") {
+        if !part.is_empty() { let _ = set.insert(part.clone()) }
+    }
+}
+
+priv fn ft_unit_lines_decode(encoded: str) -> Vec<(u64, u64)> {
+    let bs: [u8] = encoded
+    let n = bs.len()
+    let pos: u64 = 0
+    let out: Vec<(u64, u64)> = []
+    let at0: i64 = 0
+    let at1: i64 = 0
+    while pos < n {
+        let v0: u64 = 0
+        let s0: u32 = 0
+        let ok0 = false
+        while pos < n {
+            let b = bs[pos]; pos += 1
+            let d: u64 = if b >= 'A' && b <= 'Z' { (b - 'A').to_u64() }
+                else if b >= 'a' && b <= 'z' { (b - 'a' + 26).to_u64() }
+                else if b >= '0' && b <= '9' { (b - '0' + 52).to_u64() }
+                else if b == '+' { 62 } else { 63 }
+            v0 = v0 | ((d & 31) << s0); s0 += 5
+            if (d & 32) == 0 { ok0 = true; break }
+        }
+        if !ok0 { break }
+        let mag0 = (v0 >> 1).cast_signed()
+        let delta0 = if (v0 & 1) == 1 { 0 - mag0 } else { mag0 }
+        let v1: u64 = 0
+        let s1: u32 = 0
+        let ok1 = false
+        while pos < n {
+            let b = bs[pos]; pos += 1
+            let d: u64 = if b >= 'A' && b <= 'Z' { (b - 'A').to_u64() }
+                else if b >= 'a' && b <= 'z' { (b - 'a' + 26).to_u64() }
+                else if b >= '0' && b <= '9' { (b - '0' + 52).to_u64() }
+                else if b == '+' { 62 } else { 63 }
+            v1 = v1 | ((d & 31) << s1); s1 += 5
+            if (d & 32) == 0 { ok1 = true; break }
+        }
+        if !ok1 { break }
+        let mag1 = (v1 >> 1).cast_signed()
+        let delta1 = if (v1 & 1) == 1 { 0 - mag1 } else { mag1 }
+        at0 += delta0; at1 += delta1
+        out.push((at0.cast_unsigned(), at1.cast_unsigned()))
+    }
+    out
+}
+
+priv fn ft_placeholders(text: str) -> Vec<light_cljs.terse.Placeholder> {
+    let bs: [u8] = text
+    let n = bs.len()
+    let out: Vec<light_cljs.terse.Placeholder> = []
+    let at: u64 = 0
+    while at < n {
+        let start: Option<u64> = for i in at..n { if bs[i] == 1 { break .Some(i) } } else { .None }
+        let .Some(s) = start else { break }
+        let end_opt: Option<u64> = for i in (s + 1)..n { if bs[i] == 2 { break .Some(i) } } else { .None }
+        let .Some(e) = end_opt else { break }
+        let idx: u64 = 0
+        for i in (s + 1)..e { idx = idx * 10 + (bs[i] - '0').to_u64() }
+        out.push(light_cljs.terse.Placeholder { start: s, end: e + 1, index: idx })
+        at = e + 1
+    }
+    out
+}
+
+priv fn ft_write_units_with(
+    rt: light_cljs.terse.TerseRuntime
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    mut out: std.bytes.Bytes
+    kept: [bool]
+    resolve_name: (u64) -> str
+    record_marks: bool
+    mut marks: Vec<FtUnitMark>
+) -> Vec<u64> {
+    let unit_bytes: Vec<u64> = Vec.with_capacity(rt.units.len())
+    for _ in 0..rt.units.len() { unit_bytes.push(0) }
+    let closes = light_cljs.terse_runtime_data.DeclKind.None
+    for id in 0..rt.units.len() {
+        if !kept[id] { continue }
+        let unit = rt.units[id]
+        let start = out.len()
+        let at: u64 = 0
+        if unit.opens != .None && unit.opens == closes {
+            let cur_len = out.len()
+            if cur_len > 0 {
+                let slice_mut = out.slice_mut(cur_len - 1, cur_len)
+                slice_mut[0] = ','
+            }
+            let kw = ft_decl_kw_str(unit.opens)
+            let ub: [u8] = unit.text
+            let skip_sp: u64 = if kw.len() < ub.len() && ub[kw.len()] == ' ' { 1 } else { 0 }
+            at = kw.len() + skip_sp
+        }
+        let line_marks = if record_marks { ft_unit_lines_decode(unit.lines) } else { [] }
+        let lm_pos: u64 = 0
+        let first_name: Option<str> = if record_marks && !manifest.units[id].declares.is_empty() {
+            .Some(manifest.units[id].declares[0].clone())
+        } else { .None }
+        let phs = ft_placeholders(unit.text)
+        let ub: [u8] = unit.text
+        for ph in phs {
+            if ph.start < at { continue }
+            if record_marks {
+                while lm_pos < line_marks.len() && line_marks[lm_pos].0 < ph.start {
+                    let (off, src_off) = line_marks[lm_pos]; lm_pos += 1
+                    let delta = if off > at { off - at } else { 0 }
+                    marks.push(FtUnitMark { offset: out.len() + delta, source: src_off, name: std.mem.replace(mut first_name, .None) })
+                }
+            }
+            out.push_bytes(ub[at..ph.start])
+            if record_marks {
+                while lm_pos < line_marks.len() && line_marks[lm_pos].0 < ph.end {
+                    let (off, src_off) = line_marks[lm_pos]; lm_pos += 1
+                    let delta = if off > ph.start { off - ph.start } else { 0 }
+                    marks.push(FtUnitMark { offset: out.len() + delta, source: src_off, name: std.mem.replace(mut first_name, .None) })
+                }
+            }
+            out.push_str(resolve_name(ph.index))
+            at = ph.end
+        }
+        if record_marks {
+            while lm_pos < line_marks.len() {
+                let (off, src_off) = line_marks[lm_pos]; lm_pos += 1
+                let delta = if off > at { off - at } else { 0 }
+                marks.push(FtUnitMark { offset: out.len() + delta, source: src_off, name: std.mem.replace(mut first_name, .None) })
+            }
+        }
+        out.push_bytes(ub[at..ub.len()])
+        unit_bytes[id] = out.len() - start
+        closes = unit.closes
+    }
+    unit_bytes
+}
+
+priv fn ft_starts_decl_kw(text: str, kw: u8) -> bool {
+    let tb: [u8] = text
+    let klen: u64 = if kw == 3 { 5 } else { 3 }
+    if tb.len() <= klen { return false }
+    let ok = if kw == 3 { ft_starts_bytes(tb, 0, tb.len(), "const") }
+        else if kw == 2 { ft_starts_bytes(tb, 0, tb.len(), "let") }
+        else { ft_starts_bytes(tb, 0, tb.len(), "var") }
+    ok && (tb[klen] == ' ' || tb[klen] == '[' || tb[klen] == '{')
+}
+
+priv fn ft_strip_leading_bytes(s: str, count: u64) -> str {
+    let sb: [u8] = s
+    if count >= sb.len() { "" } else { ft_slice_str(s, count, sb.len()) }
+}
+
+priv fn ft_pop_trailing_byte(s: str) -> str {
+    let sb: [u8] = s
+    if sb.is_empty() { "" } else { ft_slice_str(s, 0, sb.len() - 1) }
+}
+
+priv fn ft_replace_trailing_with_comma(s: str) -> str {
+    let sb: [u8] = s
+    if sb.is_empty() { return "," }
+    let out = std.bytes.Bytes.with_capacity(sb.len())
+    out.push_bytes(sb[0..(sb.len() - 1)])
+    out.push_byte(',')
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn terse_program_slices_with_slots(
+    rt: light_cljs.terse.TerseRuntime
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    mut slices: Vec<light_cljs.terse.TerseSlice>
+    canon_k_names: [str]
+    runtime_opt: Option<light_cljs.terse.ParallelRuntime>
+    package_imports: str
+    opts: light_cljs.terse.SliceEmitOpts
+    slots: light_cljs.scheduler.Slots
+) -> light_cljs.terse.ParallelTerseOutput needs { std.tasks.Tasks } {
+    let has_runtime = runtime_opt.is_some()
+    let runtime = match runtime_opt {
+        .Some(r) => r
+        .None => light_cljs.terse.ParallelRuntime { kept: [], bindings: [], can_nest: false }
+    }
+    let is_module = opts.is_module
+    let mapped = opts.mapped
+    let count_lkeys = opts.count_lkeys
+    let spelled: Set<str> = Set.new()
+    if has_runtime && runtime.can_nest {
+        for ui in 0..manifest.units.len() {
+            if runtime.kept[ui] {
+                for b in manifest.units[ui].declares {
+                    if rt.keeps_name(b) { let _ = spelled.insert(b.clone()) }
+                }
+            }
+        }
+    }
+    let check_capture = has_runtime && runtime.can_nest
+    let lexed_opts: Vec<Option<FtSliceLexed>> = if slots.count > 1 && slices.len() > 1 {
+        std.tasks.for_n_bounded(slices.len(), slots.count) { sidx =>
+            ft_lex_one_slice(slices[sidx], sidx, check_capture, spelled, canon_k_names)
+        }
+    } else {
+        let acc: Vec<Option<FtSliceLexed>> = Vec.with_capacity(slices.len())
+        for sidx in 0..slices.len() {
+            acc.push(ft_lex_one_slice(slices[sidx], sidx, check_capture, spelled, canon_k_names))
+        }
+        acc
+    }
+    let need_fallback = for sidx in 0..lexed_opts.len() {
+        if lexed_opts[sidx].is_none() { break true }
+    } else { false }
+    if need_fallback {
+        return light_cljs.terse.terse_program_slices(rt, manifest, slices, canon_k_names, runtime_opt, package_imports, opts)
+    }
+    let lexed_slices: Vec<FtSliceLexed> = Vec.with_capacity(lexed_opts.len())
+    for opt in move lexed_opts {
+        if opt is .Some(lx) { lexed_slices.push(move lx) }
+    }
+
+    let gstats: Map<str, FtWordStat> = Map.new()
+    let excluded: Set<str> = Set.new()
+    let top_decls: Set<str> = Set.new()
+    let disqualified: Set<str> = Set.new()
+    let occ_words: Set<str> = Set.new()
+    let any_captured = false
+    let all_resolved = true
+    for sl in lexed_slices {
+        if sl.captured_by_units { any_captured = true }
+        if !sl.resolved_ok { all_resolved = false }
+        sl.word_stats.for_each({ w, st =>
+            match gstats.lookup(w) {
+                .Some(prev) => gstats.insert(w.clone(), FtWordStat { count: prev.count + st.count, slice_idx: prev.slice_idx, tok_pos: prev.tok_pos, tie: prev.tie })
+                .None => gstats.insert(w.clone(), st)
+            }
+        })
+        for x in sl.excluded.items_view() { let _ = excluded.insert(x.clone()) }
+        for x in sl.top_decls.items_view() { let _ = top_decls.insert(x.clone()) }
+        for x in sl.disqualified.items_view() { let _ = disqualified.insert(x.clone()) }
+        for x in sl.occ_words.items_view() { let _ = occ_words.insert(x.clone()) }
+    }
+    let use_nested = has_runtime && runtime.can_nest && !any_captured && all_resolved
+        && !(for sp in spelled.items_view() { if excluded.contains(sp.clone()) { break true } } else { false })
+        && !(for b in runtime.bindings { if rt.keeps_name(b) && disqualified.contains("rt$$$b") { break true } } else { false })
+    let avoid: Map<str, Set<str>> = Map.new()
+    if has_runtime {
+        let rt_first_tok: u64 = if !lexed_slices.is_empty() && lexed_slices[0].tokens.len() > 1 {
+            let t1 = lexed_slices[0].tokens[1]
+            let s0b: [u8] = slices[0].source
+            if t1.kind == .Name && ft_tok_eq_ascii(s0b, t1, "truth") { 2 } else { 0 }
+        } else { 0 }
+        for pos in 0..runtime.bindings.len() {
+            let word = "rt$$${runtime.bindings[pos]}"
+            let _ = top_decls.insert(word.clone())
+            let rt_pos = FtWordStat { count: 1, slice_idx: 0, tok_pos: rt_first_tok, tie: (pos + 1).to_u32() }
+            match gstats.lookup(word) {
+                .Some(prev) => {
+                    let best = if ft_cmp_word_pos(rt_pos, prev) == .Less { rt_pos } else { prev }
+                    gstats.insert(word, FtWordStat { count: prev.count + 1, slice_idx: best.slice_idx, tok_pos: best.tok_pos, tie: best.tie })
+                }
+                .None => gstats.insert(word, rt_pos)
+            }
+        }
+        if use_nested {
+            for ui in 0..rt.units.len() {
+                if !runtime.kept[ui] { continue }
+                for av in rt.units[ui].avoid {
+                    if !rt.keeps_name(rt.bindings[av.binding]) {
+                        let rword = "rt$$${rt.bindings[av.binding]}"
+                        let cur = avoid.lookup(rword) ?? Set.new()
+                        ft_split_space_insert(mut cur, av.names)
+                        avoid.insert(rword, cur)
+                    }
+                }
+            }
+        }
+    }
+
+    let global_names: Map<str, str> = Map.new()
+    let non_top_names_for_rooted: Vec<str> = []
+    if all_resolved {
+        let non_top_stats: Map<str, FtWordStat> = Map.new()
+        let top_words: Vec<str> = []
+        let top_stats: Vec<FtWordStat> = []
+        gstats.for_each({ w, st =>
+            if top_decls.contains(w) && !disqualified.contains(w) {
+                top_words.push(w.clone())
+                top_stats.push(st)
+            } else {
+                non_top_stats.insert(w.clone(), st)
+            }
+        })
+        global_names = ft_constrained_short_names_stats(
+            non_top_stats
+            { nm: str => excluded.contains(nm) || (use_nested && (rt.keeps_name(nm) || rt.is_global(nm))) }
+            avoid
+        )
+        let top_avoided: Set<str> = Set.new()
+        global_names.for_each({ w, short =>
+            if use_nested { non_top_names_for_rooted.push(short.clone()) }
+            if occ_words.contains(w) { let _ = top_avoided.insert(short.clone()) }
+        })
+        let order: Vec<u64> = Vec.with_capacity(top_words.len())
+        for i in 0..top_words.len() { order.push(i) }
+        order.sort_by({ a, b =>
+            let sa = top_stats[a]
+            let sb = top_stats[b]
+            if sa.count > sb.count { .Less }
+            else if sa.count < sb.count { .Greater }
+            else { ft_cmp_word_pos(sa, sb) }
+        })
+        let cands = FtCandidates.new()
+        let assigned = ft_constrained_scope_assign(
+            order.view_of()
+            top_avoided
+            mut cands
+            { nm: str => excluded.contains(nm) || (use_nested && (rt.keeps_name(nm) || rt.is_global(nm))) }
+            { idx => match avoid.get_view(top_words[idx]) { .Some(st) => st.len() > 0, .None => false } }
+            { idx, nm => match avoid.get_view(top_words[idx]) { .Some(st) => st.contains(nm), .None => false } }
+            { idx => top_stats[idx] }
+        )
+        for (idx, short) in assigned {
+            global_names.insert(top_words[idx].clone(), short.clone())
+        }
+    } else {
+        global_names = ft_constrained_short_names_stats(
+            gstats
+            { nm: str => excluded.contains(nm) || (use_nested && (rt.keeps_name(nm) || rt.is_global(nm))) }
+            avoid
+        )
+    }
+
+    let prefix_b = std.bytes.Bytes.new()
+    if is_module { prefix_b.push_str(package_imports) }
+    let wrapper_start = prefix_b.len()
+    let prefix_marks = light_cljs.source_map.Marks.new()
+    let alias_nonempty = false
+    let rt_bytes: u64 = 0
+    let has_ub = false
+    let ub_out: Vec<u64> = []
+    if has_runtime {
+        if use_nested {
+            let nbind = rt.bindings.len()
+            let named: Vec<Option<str>> = Vec.with_capacity(nbind)
+            for _ in 0..nbind { named.push(.None) }
+            let aliased: Vec<(u64, str)> = []
+            for b in runtime.bindings {
+                let bi = rt.binding_index(b)
+                let rw = "rt$$$b"
+                if rt.keeps_name(rt.bindings[bi]) {
+                    if global_names.lookup(rw) is .Some(sh) { aliased.push((bi, sh)) }
+                } else {
+                    named[bi] = global_names.lookup(rw)
+                }
+            }
+            let rooted: Set<str> = Set.new()
+            for opt in named { if opt is .Some(s) { let _ = rooted.insert(s.clone()) } }
+            for s in non_top_names_for_rooted { let _ = rooted.insert(s.clone()) }
+            let ucount: Vec<u64> = Vec.with_capacity(nbind)
+            let useen: Vec<u64> = Vec.with_capacity(nbind)
+            for _ in 0..nbind { ucount.push(0); useen.push(0xFFFFFFFFFFFFFFFF) }
+            let seen: u64 = 0
+            let int_avoid: Map<u64, Set<str>> = Map.new()
+            for ui in 0..rt.units.len() {
+                if !runtime.kept[ui] { continue }
+                for ph in ft_placeholders(rt.units[ui].text) {
+                    ucount[ph.index] += 1
+                    if useen[ph.index] == 0xFFFFFFFFFFFFFFFF { useen[ph.index] = seen; seen += 1 }
+                }
+                for av in rt.units[ui].avoid {
+                    let cur = int_avoid.lookup(av.binding) ?? Set.new()
+                    ft_split_space_insert(mut cur, av.names)
+                    int_avoid.insert(av.binding, cur)
+                }
+            }
+            let internal: Vec<FtFreqOrder> = []
+            for i in 0..nbind {
+                if ucount[i] > 0 && named[i].is_none() && !rt.keeps_name(rt.bindings[i]) {
+                    internal.push(FtFreqOrder { idx: i, count: ucount[i], first: useen[i] })
+                }
+            }
+            internal.sort_by({ a, b =>
+                if a.count > b.count { .Less }
+                else if a.count < b.count { .Greater }
+                else { ft_cmp_u64(a.first, b.first) }
+            })
+            let ugen = light_cljs.js_syntax.NameGenerator.new()
+            let ugen_list: Vec<str> = []
+            let utaken: Vec<bool> = []
+            let ufree: u64 = 0
+            let uchosen: Vec<Option<u64>> = Vec.with_capacity(nbind)
+            for _ in 0..nbind { uchosen.push(.None) }
+            for item in internal {
+                let has_av = int_avoid.contains(item.idx)
+                while ufree < utaken.len() && utaken[ufree] { ufree += 1 }
+                let at = ufree
+                while true {
+                    if at == ugen_list.len() {
+                        let nm = ""
+                        while true {
+                            let cand = ugen.next()
+                            if !excluded.contains(cand) && !rt.keeps_name(cand) && !rt.is_global(cand) && !rooted.contains(cand) { nm = cand; break }
+                        }
+                        ugen_list.push(nm)
+                        utaken.push(false)
+                    }
+                    let av_hit = has_av && match int_avoid.get_view(item.idx) { .Some(s) => s.contains(ugen_list[at]), .None => false }
+                    if !utaken[at] && !av_hit { break }
+                    at += 1
+                }
+                utaken[at] = true
+                uchosen[item.idx] = .Some(at)
+            }
+            let rt_buf = std.bytes.Bytes.new()
+            rt_buf.push_str("(()=>{")
+            let umarks: Vec<FtUnitMark> = []
+            if mapped {
+                let prol: view str = manifest.source[manifest.prologue.start..manifest.prologue.end]
+                umarks.push(FtUnitMark { offset: 0, source: prol.to_owned().find("(() =>") ?? 0, name: .None })
+            }
+            let raw_ub = ft_write_units_with(
+                rt, manifest, mut rt_buf, runtime.kept.view_of(),
+                { idx =>
+                    match named[idx] {
+                        .Some(nm) => nm.clone()
+                        .None => match uchosen[idx] {
+                            .Some(gi) => ugen_list[gi].clone()
+                            .None => rt.bindings[idx].clone()
+                        }
+                    }
+                },
+                mapped, mut umarks
+            )
+            let units_end = wrapper_start + rt_buf.len()
+            rt_buf.push_str("return(()=>{")
+            let program_body_start = wrapper_start + rt_buf.len()
+            for ai in 0..aliased.len() {
+                rt_buf.push_str(if ai == 0 { "const " } else { "," })
+                rt_buf.push_str(aliased[ai].1)
+                rt_buf.push_byte('=')
+                rt_buf.push_str(rt.bindings[aliased[ai].0])
+            }
+            if !aliased.is_empty() { rt_buf.push_byte(';'); alias_nonempty = true }
+            prefix_b.push_bytes(rt_buf.view_of())
+            if mapped {
+                for um in umarks {
+                    match um.name {
+                        .Some(nm) => prefix_marks.named(wrapper_start + um.offset, true, light_cljs.source_map.RUNTIME, um.source, nm)
+                        .None => prefix_marks.position(wrapper_start + um.offset, light_cljs.source_map.RUNTIME, um.source)
+                    }
+                }
+                prefix_marks.unmapped(units_end)
+                prefix_marks.unmapped(program_body_start)
+            }
+            let bytes = light_cljs.runtime_slice.written_unit_bytes(rt, move raw_ub)
+            let total_b: u64 = 0
+            for b in bytes { total_b += b }
+            rt_bytes = total_b
+            ub_out = bytes
+            has_ub = true
+        } else {
+            prefix_b.push_str("(()=>{")
+            if !runtime.bindings.is_empty() {
+                prefix_b.push_str("const[")
+                for pos in 0..runtime.bindings.len() {
+                    if pos > 0 { prefix_b.push_byte(',') }
+                    let rw = "rt$$${runtime.bindings[pos]}"
+                    prefix_b.push_str(global_names.lookup(rw) ?? rw)
+                }
+                prefix_b.push_str("]=")
+            }
+            let factory_start = prefix_b.len()
+            let (factory, fmarks) = light_cljs.terse.terse_slice_marks(rt, manifest, runtime.kept.view_of(), runtime.bindings.view_of())
+            let (_, raw_ub) = light_cljs.terse.terse_slice(rt, manifest, runtime.kept.view_of(), runtime.bindings.view_of())
+            let fb: [u8] = factory
+            let lead: u64 = 0
+            while lead < fb.len() && (fb[lead] == ' ' || fb[lead] == '\n' || fb[lead] == '\r' || fb[lead] == '\t') { lead += 1 }
+            let tail = fb.len()
+            while tail > lead && (fb[tail - 1] == ' ' || fb[tail - 1] == '\n' || fb[tail - 1] == '\r' || fb[tail - 1] == '\t') { tail -= 1 }
+            let trimmed = ft_slice_str(factory, lead, tail)
+            prefix_b.push_str(trimmed)
+            prefix_b.push_byte(';')
+            if mapped {
+                for um in fmarks {
+                    let pos = factory_start + if um.offset > lead { um.offset - lead } else { 0 }
+                    match um.name {
+                        .Some(nm) => prefix_marks.named(pos, true, light_cljs.source_map.RUNTIME, um.source, nm)
+                        .None => prefix_marks.position(pos, light_cljs.source_map.RUNTIME, um.source)
+                    }
+                }
+                prefix_marks.unmapped(prefix_b.len())
+            }
+            ub_out = light_cljs.runtime_slice.written_unit_bytes(rt, move raw_ub)
+            has_ub = true
+            rt_bytes = light_cljs.runtime_key.written_len(trimmed)
+        }
+    } else {
+        prefix_b.push_str("(()=>{")
+    }
+    let prefix = std.bytes.Bytes.into_str(move prefix_b) ?? ""
+
+    let rewritten: Vec<FtSliceRewritten> = if slots.count > 1 && slices.len() > 1 {
+        std.tasks.for_n_bounded(slices.len(), slots.count) { sidx =>
+            ft_rewrite_one_slice(slices[sidx], lexed_slices[sidx], global_names, excluded, rt, use_nested, canon_k_names, count_lkeys)
+        }
+    } else {
+        let acc: Vec<FtSliceRewritten> = Vec.with_capacity(slices.len())
+        for sidx in 0..slices.len() {
+            acc.push(ft_rewrite_one_slice(slices[sidx], lexed_slices[sidx], global_names, excluded, rt, use_nested, canon_k_names, count_lkeys))
+        }
+        acc
+    }
+
+    let lkey_counts = if count_lkeys { light_cljs.runtime_key.StemCounts.of(prefix) } else { light_cljs.runtime_key.StemCounts.new() }
+    let joined_texts: Vec<str> = Vec.with_capacity(rewritten.len())
+    let joined_marks: Vec<light_cljs.source_map.Marks> = Vec.with_capacity(rewritten.len())
+    let joined_has_marks: Vec<bool> = Vec.with_capacity(rewritten.len())
+    let joined_first_tok: Vec<Option<FtFirstTok>> = Vec.with_capacity(rewritten.len())
+    let joined_wend: Vec<Option<FtWriterEnd>> = Vec.with_capacity(rewritten.len())
+    let joined_drop_semi: Vec<bool> = Vec.with_capacity(rewritten.len())
+    let joined_first_decl: Vec<Option<u8>> = Vec.with_capacity(rewritten.len())
+    let joined_last_decl: Vec<Option<u8>> = Vec.with_capacity(rewritten.len())
+    let joined_sidx: Vec<u64> = Vec.with_capacity(rewritten.len())
+
+    for sidx in 0..rewritten.len() {
+        if count_lkeys {
+            let lc = std.mem.replace(mut rewritten[sidx].lkey_counts, light_cljs.runtime_key.StemCounts.new())
+            lkey_counts.merge(move lc)
+        }
+        let has_m = slices[sidx].has_marks
+        if !rewritten[sidx].text.is_empty() || has_m {
+            let txt = std.mem.replace(mut rewritten[sidx].text, "")
+            let mk = std.mem.replace(mut slices[sidx].marks, light_cljs.source_map.Marks.new())
+            if has_m {
+                let end_len = txt.len()
+                let wr = std.mem.replace(mut rewritten[sidx].written, [])
+                mk.relocate({ offset => .Some(ft_bsearch_written(wr.view_of(), offset) ?? end_len) })
+            }
+            joined_texts.push(move txt)
+            joined_marks.push(move mk)
+            joined_has_marks.push(has_m)
+            joined_first_tok.push(rewritten[sidx].first_token)
+            joined_wend.push(rewritten[sidx].writer_end)
+            joined_drop_semi.push(rewritten[sidx].ends_with_droppable_semi)
+            joined_first_decl.push(rewritten[sidx].first_top_decl)
+            joined_last_decl.push(rewritten[sidx].last_top_decl)
+            joined_sidx.push(sidx)
+        }
+    }
+    if alias_nonempty {
+        let first_ne: Option<u64> = for i in 0..joined_texts.len() {
+            if !joined_texts[i].is_empty() { break .Some(i) }
+        } else { .None }
+        if first_ne is .Some(fi) {
+            if (match joined_first_decl[fi] { .Some(k) => k == 3, .None => false }) && ft_starts_decl_kw(joined_texts[fi], 3) {
+                let tb: [u8] = joined_texts[fi]
+                let strip: u64 = if 5 < tb.len() && tb[5] == ' ' { 6 } else { 5 }
+                prefix = ft_replace_trailing_with_comma(prefix)
+                joined_texts[fi] = ft_strip_leading_bytes(joined_texts[fi], strip)
+                if joined_has_marks[fi] {
+                    joined_marks[fi].relocate({ offset => .Some(if offset > strip { offset - strip } else { 0 }) })
+                }
+            }
+        }
+    }
+
+    let pieces: Vec<str> = [move prefix]
+    let total_len = pieces[0].len()
+    let last_ne_opt: Option<u64> = .None
+    for i in 0..joined_texts.len() {
+        if !joined_texts[i].is_empty() { last_ne_opt = .Some(i) }
+    }
+    let prev_end: Option<FtWriterEnd> = .None
+    let prev_decl: Option<u8> = .None
+    for i in 0..joined_texts.len() {
+        if joined_texts[i].is_empty() {
+            if mapped && joined_has_marks[i] {
+                prefix_marks.absorb(std.mem.replace(mut joined_marks[i], light_cljs.source_map.Marks.new()), total_len)
+            }
+            continue
+        }
+        let cur_text = std.mem.replace(mut joined_texts[i], "")
+        let cur_marks = std.mem.replace(mut joined_marks[i], light_cljs.source_map.Marks.new())
+        let joined_decl = false
+        if prev_decl is .Some(kw) {
+            if joined_first_decl[i] is .Some(nkw) {
+                let prev_piece = pieces[pieces.len() - 1]
+                if kw == nkw && prev_piece.ends_with(";") && ft_starts_decl_kw(cur_text, kw) {
+                    let kw_len: u64 = if kw == 3 { 5 } else { 3 }
+                    let cb: [u8] = cur_text
+                    let strip: u64 = if kw_len < cb.len() && cb[kw_len] == ' ' { kw_len + 1 } else { kw_len }
+                    pieces[pieces.len() - 1] = ft_replace_trailing_with_comma(prev_piece)
+                    cur_text = ft_strip_leading_bytes(cur_text, strip)
+                    if joined_has_marks[i] {
+                        cur_marks.relocate({ offset => .Some(if offset > strip { offset - strip } else { 0 }) })
+                    }
+                    joined_decl = true
+                }
+            }
+        }
+        if !joined_decl {
+            if prev_end is .Some(pe) {
+                if joined_first_tok[i] is .Some(nt) {
+                    let src_bs: [u8] = slices[joined_sidx[i]].source
+                    let sep = ft_boundary_sep_byte(pe, nt, src_bs)
+                    if sep != 0 {
+                        let lp = pieces.len() - 1
+                        let prev_s = std.mem.replace(mut pieces[lp], "")
+                        let psb = std.bytes.Bytes.with_capacity(prev_s.len() + 1)
+                        psb.push_str(prev_s)
+                        psb.push_byte(sep)
+                        pieces[lp] = std.bytes.Bytes.into_str(move psb) ?? ""
+                        total_len += 1
+                    }
+                }
+            }
+        }
+        if (match last_ne_opt { .Some(li) => li == i, .None => false }) && joined_drop_semi[i] && cur_text.ends_with(";") {
+            cur_text = ft_pop_trailing_byte(cur_text)
+            if joined_has_marks[i] {
+                let new_end = cur_text.len()
+                cur_marks.relocate({ offset => .Some(if offset < new_end { offset } else { new_end }) })
+            }
+        }
+        if mapped && joined_has_marks[i] {
+            prefix_marks.absorb(move cur_marks, total_len)
+        }
+        total_len += cur_text.len()
+        prev_end = joined_wend[i]
+        prev_decl = joined_last_decl[i]
+        pieces.push(move cur_text)
+    }
+    let suffix_exact = if use_nested {
+        if is_module { "})()})();\n" } else { "})()})()\n" }
+    } else {
+        if is_module { "})();\n" } else { "})()\n" }
+    }
+    total_len += suffix_exact.len()
+    pieces.push(suffix_exact)
+    light_cljs.terse.ParallelTerseOutput {
+        pieces
+        total_len
+        has_marks: mapped
+        marks: prefix_marks
+        lkey_counts
+        runtime_bytes: rt_bytes
+        has_unit_bytes: has_ub
+        unit_bytes: ub_out
+    }
+}
+
+priv fn pack_parallel_terse(
+    tr: light_cljs.terse.TerseRuntime
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    mut outs: Vec<SliceOutput>
+    mut s_texts: Vec<str>
+    mut remaps: Vec<Vec<u64>>
+    move header_s: str
+    move header_marks: light_cljs.source_map.Marks
+    move merged_rt: light_cljs.runtime_slice.RuntimeRoots
+    embedding: light_cljs.runtime_slice.RuntimeEmbedding
+    pool: light_cljs.runtime_slice.ConstantPool
+    has_prt: bool
+    move prt_kept: Vec<bool>
+    move prt_bindings: Vec<str>
+    exp_prefix: str
+    module: bool
+    mapped: bool
+    count_lkeys: bool
+    slots: light_cljs.scheduler.Slots
+) -> (EmittedCode, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) needs { std.tasks.Tasks } {
+    let canon_k: Vec<str> = Vec.with_capacity(pool.entries)
+    for i in 0..pool.entries {
+        let kb = std.bytes.Bytes.with_capacity(12)
+        kb.push_byte('k')
+        kb.push_u64(i)
+        canon_k.push(std.bytes.Bytes.into_str(move kb) ?? "")
+    }
+    let tslices: Vec<light_cljs.terse.TerseSlice> = Vec.with_capacity(outs.len() + 1)
+    tslices.push(light_cljs.terse.TerseSlice {
+        source: move header_s
+        raw: []
+        has_marks: mapped
+        marks: move header_marks
+        has_k_prefix: false
+        k_prefix: ""
+        remap: []
+    })
+    for si in 0..outs.len() {
+        let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
+        for ri in 0..outs[si].raw_segments.len() {
+            tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
+        }
+        let stxt = std.mem.replace(mut s_texts[si], "")
+        let rm = std.mem.replace(mut remaps[si], [])
+        let kpb = std.bytes.Bytes.with_capacity(12)
+        kpb.push_byte('k')
+        kpb.push_u64(si)
+        kpb.push_byte('_')
+        tslices.push(light_cljs.terse.TerseSlice {
+            source: move stxt
+            raw: move tr_raw
+            has_marks: mapped
+            marks: std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())
+            has_k_prefix: true
+            k_prefix: std.bytes.Bytes.into_str(move kpb) ?? ""
+            remap: move rm
+        })
+    }
+    let prt_opt: Option<light_cljs.terse.ParallelRuntime> = if has_prt {
+        .Some(light_cljs.terse.ParallelRuntime { kept: move prt_kept, bindings: move prt_bindings, can_nest: module })
+    } else { .None }
+    let tout = terse_program_slices_with_slots(
+        tr, manifest, mut tslices, canon_k.view_of(),
+        prt_opt, exp_prefix,
+        light_cljs.terse.SliceEmitOpts { is_module: module, mapped, count_lkeys },
+        slots
+    )
+    let rt_rep = light_cljs.runtime_slice.EmittedRuntime {
+        roots: move merged_rt
+        embedding
+        bytes: tout.runtime_bytes
+        has_unit_bytes: tout.has_unit_bytes
+        unit_bytes: move tout.unit_bytes
+        constants: pool
+    }
+    if mapped {
+        let jb = std.bytes.Bytes.with_capacity(tout.total_len)
+        for pi in 0..tout.pieces.len() { jb.push_str(tout.pieces[pi]) }
+        let joined = std.bytes.Bytes.into_str(move jb) ?? ""
+        let mp: Option<light_cljs.source_map.SourceMapping> = if tout.has_marks { .Some(tout.marks.finish(joined)) } else { .None }
+        (.Single(move joined), move rt_rep, move mp)
+    } else {
+        (.Pieces { pieces: move tout.pieces, total_len: tout.total_len, has_lkey_counts: count_lkeys, lkey_counts: move tout.lkey_counts }, move rt_rep, .None)
+    }
+}
+
+priv fn pack_parallel_non_terse(
+    move final_h: str
+    move final_hm: light_cljs.source_map.Marks
+    mut final_bodies: Vec<(str, light_cljs.source_map.Marks)>
+    move merged_rt: light_cljs.runtime_slice.RuntimeRoots
+    embedding: light_cljs.runtime_slice.RuntimeEmbedding
+    runtime_bytes: u64
+    has_unit_bytes: bool
+    move unit_bytes: Vec<u64>
+    pool: light_cljs.runtime_slice.ConstantPool
+    exp_prefix: str
+    module: bool
+    mapped: bool
+) -> (EmittedCode, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
+    let open_prefix = if module && !exp_prefix.is_empty() { "$exp_prefix$PRELUDE_OPEN" } else { PRELUDE_OPEN }
+    let close_suffix = if module { "})();\n" } else { "})()\n" }
     let rt_rep = light_cljs.runtime_slice.EmittedRuntime { roots: move merged_rt, embedding, bytes: runtime_bytes, has_unit_bytes, unit_bytes: move unit_bytes, constants: pool }
     if mapped {
         let jb = std.bytes.Bytes.new()
@@ -1707,15 +4525,216 @@ pub fn emit_application_parallel(
         let tlen = open_prefix.len()
         let pieces: Vec<str> = [open_prefix]
         if !final_h.is_empty() { tlen += final_h.len(); pieces.push(move final_h) }
-        for bi in 0..final_bodies.len() {
-            if !final_bodies[bi].0.is_empty() {
-                tlen += final_bodies[bi].0.len()
-                pieces.push(final_bodies[bi].0.clone())
+        for fb in mut final_bodies {
+            let bp = std.mem.replace(mut fb.0, "")
+            if !bp.is_empty() {
+                tlen += bp.len()
+                pieces.push(move bp)
             }
         }
         tlen += close_suffix.len()
         pieces.push(close_suffix)
         (.Pieces { pieces: move pieces, total_len: tlen, has_lkey_counts: false, lkey_counts: light_cljs.runtime_key.StemCounts.new() }, move rt_rep, .None)
+    }
+}
+
+priv fn make_constant_pool(mc: MergedConstants) -> light_cljs.runtime_slice.ConstantPool {
+    let lazy_cnt: u64 = 0
+    for i in 0..mc.canon_lazy.len() { if mc.canon_lazy[i] { lazy_cnt += 1 } }
+    light_cljs.runtime_slice.ConstantPool {
+        entries: mc.canon_lazy.len()
+        composites: mc.canon_composites
+        functions: mc.canon_functions
+        lazy: lazy_cnt
+        bytes: mc.canon_decls.len()
+    }
+}
+
+priv fn build_exp_prefix(prog: light_cljs.ir.Program, merged_imports: [PackageImport], module: bool) -> str {
+    if module {
+        let epb = std.bytes.Bytes.new()
+        let empty_sources: [u64; 0] = []
+        write_package_imports_ordered(mut epb, prog, merged_imports, false, empty_sources)
+        if prog.has_module {
+            light_cljs.module.export_prefix(prog, mut epb)
+        }
+        std.bytes.Bytes.into_str(move epb) ?? ""
+    } else {
+        ""
+    }
+}
+
+pub fn emit_application_parallel_with_slots(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    app: Application
+    opts: EmitOptions
+    slots: light_cljs.scheduler.Slots
+) -> (EmittedCode, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) needs { std.tasks.Tasks } {
+    let module = opts.module
+    let mapped = opts.mapped
+    let count_lkeys = opts.count_lkeys
+    let slice = app.has_direct
+    let terse = slice && app.terse
+    let plan = plan_parallel_application(prog, slice, opts.force)
+    if !plan.should_parallel {
+        let (code, rt, mp) = emit_application(prog, manifest, tr, app, opts)
+        return (.Single(code), move rt, move mp)
+    }
+    let shared = SharedTables.new_with_slots(prog, app, slice, slots)
+    let fns = if mapped { FunctionNames.new(prog, 0) } else { FunctionNames.empty() }
+    let reg_ns = !slice
+    let outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, reg_ns, slots)
+    let merged_rt = light_cljs.runtime_slice.RuntimeRoots.new()
+    for i in 0..outs.len() { merged_rt.extend(outs[i].runtime) }
+    if slice && !merged_rt.is_empty() { record_application_roots_into(manifest, mut merged_rt, app) }
+    if slice && merged_rt.reach_reflection(manifest) {
+        reg_ns = true
+        outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, true, slots)
+        merged_rt = light_cljs.runtime_slice.RuntimeRoots.new()
+        for i in 0..outs.len() { merged_rt.extend(outs[i].runtime) }
+        if !merged_rt.is_empty() { record_application_roots_into(manifest, mut merged_rt, app) }
+    }
+    let meta = merge_parallel_slice_meta(mut outs, module)
+    let mc = merge_parallel_constants(prog, manifest, app, mut outs, mut merged_rt, slice, mapped, slots)
+    let pool = make_constant_pool(mc)
+    let embed = if slice { !merged_rt.is_empty() } else { !prog.namespace_entries.is_empty() || meta.needs_runtime }
+    let hdr = build_parallel_header(
+        prog, manifest, tr, app, mut merged_rt, mut meta.merged_cells, meta.merged_declared,
+        mc.canon_decls, move mc.canon_marks, meta.max_ops, slice, terse, mapped,
+        embed, reg_ns, meta.needs_host, meta.needs_package, meta.truth_used
+    )
+    let s_texts: Vec<str> = Vec.with_capacity(outs.len())
+    for out_s in mut outs {
+        let out_b = std.mem.replace(mut out_s.output, std.bytes.Bytes.new())
+        s_texts.push(std.bytes.Bytes.into_str(move out_b) ?? "")
+    }
+    let call_changes = move mc.call_changes
+    let remaps = move mc.remaps
+    if !call_changes.is_empty() {
+        if slots.count > 1 && outs.len() > 1 {
+            let changed_idxs: Vec<u64> = []
+            for si in 0..outs.len() {
+                if call_changes.contains(si) { changed_idxs.push(si) }
+            }
+            let rws = std.tasks.for_n_bounded(changed_idxs.len(), slots.count) { ci =>
+                let si = changed_idxs[ci]
+                match call_changes.get_view(si) {
+                    .Some(ch_v) => rewrite_slice_k_names(s_texts[si], outs[si].raw_segments.view_of(), "k${si}_", remaps[si].view_of(), ch_v.view_of())
+                    .None => {
+                        let empty_anc: Vec<light_cljs.terse.Anchor> = []
+                        ("", move empty_anc)
+                    }
+                }
+            }
+            for ci in 0..changed_idxs.len() {
+                let si = changed_idxs[ci]
+                let anc = rws[ci].1.view_of()
+                for ri in 0..outs[si].raw_segments.len() {
+                    let ln = outs[si].raw_segments[ri].end - outs[si].raw_segments[ri].start
+                    let ns = light_cljs.terse.renamed_offset(anc, outs[si].raw_segments[ri].start)
+                    outs[si].raw_segments[ri] = ByteRange { start: ns, end: ns + ln }
+                }
+                if outs[si].has_marks {
+                    outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(anc, off)) })
+                }
+                remaps[si] = []
+                s_texts[si] = std.mem.replace(mut rws[ci].0, "")
+            }
+        } else {
+            for si in 0..outs.len() {
+                if call_changes.get_view(si) is .Some(ch) {
+                    let (rw, anc) = rewrite_slice_k_names(s_texts[si], outs[si].raw_segments.view_of(), "k${si}_", remaps[si].view_of(), ch.view_of())
+                    for ri in 0..outs[si].raw_segments.len() {
+                        let ln = outs[si].raw_segments[ri].end - outs[si].raw_segments[ri].start
+                        let ns = light_cljs.terse.renamed_offset(anc.view_of(), outs[si].raw_segments[ri].start)
+                        outs[si].raw_segments[ri] = ByteRange { start: ns, end: ns + ln }
+                    }
+                    if outs[si].has_marks {
+                        outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(anc.view_of(), off)) })
+                    }
+                    remaps[si] = []
+                    s_texts[si] = move rw
+                }
+            }
+        }
+    }
+    if mapped {
+        if slots.count > 1 && outs.len() > 1 {
+            let found_names = std.tasks.for_n_bounded(outs.len(), slots.count) { si =>
+                let local_marks: Vec<(u64, str)> = []
+                if outs[si].has_marks {
+                    let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
+                    for ri in 0..outs[si].raw_segments.len() {
+                        tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
+                    }
+                    let names = light_cljs.terse.scanned_names(s_texts[si], tr_raw.view_of())
+                    for ni in 0..names.len() {
+                        if original_name(prog, names[ni].word) is .Some(orig) {
+                            local_marks.push((names[ni].start, move orig))
+                        }
+                    }
+                }
+                local_marks
+            }
+            for si in 0..found_names.len() {
+                if outs[si].has_marks {
+                    for mi in 0..found_names[si].len() {
+                        let orig = std.mem.replace(mut found_names[si][mi].1, "")
+                        outs[si].marks.named(found_names[si][mi].0, false, 0, 0, orig)
+                    }
+                }
+            }
+        } else {
+            for si in 0..outs.len() {
+                if outs[si].has_marks {
+                    let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
+                    for ri in 0..outs[si].raw_segments.len() {
+                        tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
+                    }
+                    let names = light_cljs.terse.scanned_names(s_texts[si], tr_raw.view_of())
+                    for ni in 0..names.len() {
+                        if original_name(prog, names[ni].word) is .Some(orig) {
+                            outs[si].marks.named(names[ni].start, false, 0, 0, orig)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let exp_prefix = build_exp_prefix(prog, meta.merged_imports.view_of(), module)
+    if terse {
+        return pack_parallel_terse(
+            tr, manifest, mut outs, mut s_texts, mut remaps,
+            move hdr.header_s, move hdr.header_marks, move merged_rt,
+            hdr.embedding, pool, hdr.has_prt, move hdr.prt_kept, move hdr.prt_bindings,
+            exp_prefix, module, mapped, count_lkeys, slots
+        )
+    }
+    let (final_h, final_hm, final_bodies) = finalize_non_terse_slices(
+        mut s_texts, mut outs, mut remaps,
+        move hdr.header_s, move hdr.header_marks,
+        meta.has_raw_js, hdr.has_h_seg, hdr.h_seg,
+        slice, mapped, slots
+    )
+    pack_parallel_non_terse(
+        move final_h, move final_hm, mut final_bodies,
+        move merged_rt, hdr.embedding, hdr.runtime_bytes,
+        hdr.has_unit_bytes, move hdr.unit_bytes, pool,
+        exp_prefix, module, mapped
+    )
+}
+
+pub fn emit_application_parallel(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    app: Application
+    opts: EmitOptions
+) -> (EmittedCode, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
+    provide { light_cljs.program_facts.SerialTasks } {
+        emit_application_parallel_with_slots(prog, manifest, tr, app, opts, light_cljs.scheduler.SLOTS_ONE)
     }
 }
 
