@@ -549,6 +549,57 @@ priv fn push_ascii_u16(mut out: Vec<u16>, s: str) {
     }
 }
 
+priv fn push_exact_f64_int_u16(mut out: Vec<u16>, v: f64) {
+    let bits = v.to_bits()
+    let neg = (bits >> 63) != 0
+    let exp_raw = ((bits >> 52) & 0x7ff).to_i64()
+    let frac = bits & 0x000f_ffff_ffff_ffff
+    if neg { out.push('-') }
+    if exp_raw == 0 {
+        out.push('0')
+        push_ascii_u16(mut out, ".0")
+        return
+    }
+    let exp2 = exp_raw - 1023 - 52
+    let mant = (1 << 52) | frac
+    if exp2 <= 0 {
+        let shifted = mant >> ((-exp2).to_u64())
+        let s: str = ""
+        std.text.push_u64(mut s, shifted)
+        push_ascii_u16(mut out, s)
+        push_ascii_u16(mut out, ".0")
+        return
+    }
+    // Decimal digits in little-endian base 10.
+    let digits: Vec<u8> = []
+    let tmp = mant
+    while tmp > 0 {
+        digits.push((tmp % 10).to_u8())
+        tmp /= 10
+    }
+    let shifts = exp2.to_u64()
+    for _ in 0..shifts {
+        let carry: u8 = 0
+        for i in 0..digits.len() {
+            let x = digits[i] * 2 + carry
+            if x >= 10 {
+                digits[i] = x - 10
+                carry = 1
+            } else {
+                digits[i] = x
+                carry = 0
+            }
+        }
+        if carry != 0 { digits.push(1) }
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(('0' + digits[i]).to_u16())
+    }
+    push_ascii_u16(mut out, ".0")
+}
+
 priv fn write_diag(arena: DatumArena, id: DatumId, mut out: Vec<u16>) {
     match arena.entries[id.index].kind {
         .Nil => push_ascii_u16(mut out, "nil")
@@ -566,10 +617,7 @@ priv fn write_diag(arena: DatumArena, id: DatumId, mut out: Vec<u16>) {
             } else if v == std.f64.NEG_INFINITY {
                 push_ascii_u16(mut out, "##-Inf")
             } else if v.fract() == 0.0 {
-                let s: str = ""
-                std.text.push_i64(mut s, v.to_i64())
-                push_ascii_u16(mut out, s)
-                push_ascii_u16(mut out, ".0")
+                push_exact_f64_int_u16(mut out, v)
             } else {
                 let s = "$v"
                 push_ascii_u16(mut out, s)

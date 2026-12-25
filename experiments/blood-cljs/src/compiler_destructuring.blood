@@ -85,7 +85,7 @@ priv fn fresh(
     mut arena: light_cljs.compiler_data.DatumArena,
     mut gen: light_cljs.compiler_reader.NameGen
 ) -> light_cljs.compiler_data.DatumId {
-    let n = gen.next_destructure()
+    let n = gen.next_destructure_id()
     sym(mut arena, "compiler_destructure__${n}__auto__")
 }
 

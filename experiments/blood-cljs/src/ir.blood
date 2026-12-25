@@ -417,12 +417,33 @@ pub struct AnalysisOptions {
     pub array_checks: CheckedArrays
 }
 
+@derive(Copy, Eq, Show)
+pub struct FieldBindingInfo {
+    pub target: RecurTargetId
+    pub mutable: bool
+}
+
+@derive(Eq, Show)
+pub struct RuntimeReaderNamespace {
+    pub aliases: Vec<(str, str)>
+    pub refers: Vec<(str, str, str)>
+    pub excludes: Vec<str>
+    pub macros: Vec<str>
+}
+
 pub struct Program {
     pub namespaces: Vec<str>
+    pub reader_contexts: Map<str, RuntimeReaderNamespace>
+    pub namespace_entries: Map<ExprId, str>
     pub compilation_uses: Vec<CompilationUse>
     pub exprs: Vec<Expr>
     pub locals: Vec<LocalBinding>
     pub recur_targets: Vec<RecurTarget>
+    pub protocols: Map<GlobalId, Vec<ProtocolMethod>>
+    pub record_constructors: Set<GlobalId>
+    pub field_bindings: Map<LocalId, FieldBindingInfo>
+    pub type_methods: Set<RecurTargetId>
+    pub macro_functions: Set<ExprId>
     pub globals: Vec<GlobalBinding>
     pub js_globals: Vec<JsGlobal>
     pub strings: Vec<Vec<u16>>
@@ -438,10 +459,17 @@ pub struct Program {
 pub fn Program.new() -> Program {
     Program {
         namespaces: [],
+        reader_contexts: Map.new(),
+        namespace_entries: Map.new(),
         compilation_uses: [],
         exprs: [],
         locals: [],
         recur_targets: [],
+        protocols: Map.new(),
+        record_constructors: Set.new(),
+        field_bindings: Map.new(),
+        type_methods: Set.new(),
+        macro_functions: Set.new(),
         globals: [],
         js_globals: [],
         strings: [],

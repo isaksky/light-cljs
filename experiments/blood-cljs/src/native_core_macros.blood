@@ -26,16 +26,21 @@ pub fn is_native(name: str) -> bool {
 @derive(Copy)
 pub struct MacroGensym {
     pub scope: Option<u64>
+    pub sub: u64
     pub next_id: u64
     pub stand_in_mode: bool
 }
 
 pub fn MacroGensym.new(scope: Option<u64>, next_id: u64) -> MacroGensym {
-    MacroGensym { scope, next_id, stand_in_mode: false }
+    MacroGensym { scope, sub: 0, next_id, stand_in_mode: false }
+}
+
+pub fn MacroGensym.new_child(scope: u64, sub: u64, next_id: u64) -> MacroGensym {
+    MacroGensym { scope: .Some(scope), sub, next_id, stand_in_mode: false }
 }
 
 pub fn MacroGensym.stand_ins() -> MacroGensym {
-    MacroGensym { scope: .None, next_id: 1, stand_in_mode: true }
+    MacroGensym { scope: .None, sub: 0, next_id: 1, stand_in_mode: true }
 }
 
 priv fn alloc_name(mut gs: MacroGensym, prefix: str) -> str {
@@ -45,7 +50,7 @@ priv fn alloc_name(mut gs: MacroGensym, prefix: str) -> str {
         return "${prefix}__stand_in_${n}__"
     }
     match gs.scope {
-        .Some(d) => "${prefix}${d}_${n}"
+        .Some(d) => if gs.sub > 0 { "${prefix}${d}_${gs.sub}_${n}" } else { "${prefix}${d}_${n}" }
         .None => "${prefix}${n}"
     }
 }

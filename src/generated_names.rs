@@ -555,6 +555,12 @@ pub(crate) fn enter_namespace(discriminator: u64) -> ScopeGuard {
     enter(discriminator.to_string().into())
 }
 
+#[doc(hidden)]
+pub fn with_namespace_scope<T>(discriminator: u64, f: impl FnOnce() -> T) -> T {
+    let _guard = enter_namespace(discriminator);
+    f()
+}
+
 /// The scope the compiler's bootstrap macros are read and analyzed in, the
 /// same in every compilation and on every thread, and no namespace's.
 pub(crate) const BOOTSTRAP_SCOPE: u64 = 0;

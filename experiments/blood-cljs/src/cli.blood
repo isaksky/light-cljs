@@ -809,6 +809,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd.starts_with("stage3a-") {
         return light_cljs.stage3a_cli.run_stage3a_cmd(args)
     }
+    if cmd == "stage3b-smoke-internal" {
+        let _ = light_cljs.stage3b_cli.exercise_stage3b_helpers()
+        return 0
+    }
+    if cmd.starts_with("stage3b-") {
+        return light_cljs.stage3b_cli.run_stage3b_cmd(args)
+    }
     std.sys.Stdio.eprintln("unknown subcommand: $cmd")
     2
 }

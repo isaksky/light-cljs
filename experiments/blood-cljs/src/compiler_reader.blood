@@ -374,9 +374,11 @@ pub fn select_cljs_with_warnings(
 // Part B: NameGen, NamespaceView, Lowerer (semantic reader)
 // =============================================================================
 
-/// Unscoped generated-name counters matching `src/generated_names.rs`.
+/// Generated-name counters matching `src/generated_names.rs` (scoped or unscoped).
 @derive(Copy, Eq, Show)
 pub struct NameGen {
+    pub scope: Option<u64>
+    pub sub: u64
     pub syntax_quote: u64
     pub anonymous: u64
     pub binding: u64
@@ -384,7 +386,15 @@ pub struct NameGen {
 }
 
 pub fn NameGen.new() -> NameGen {
-    NameGen { syntax_quote: 1, anonymous: 1, binding: 0, destructure: 0 }
+    NameGen { scope: .None, sub: 0, syntax_quote: 1, anonymous: 1, binding: 0, destructure: 0 }
+}
+
+pub fn NameGen.scoped(discriminator: u64) -> NameGen {
+    NameGen { scope: .Some(discriminator), sub: 0, syntax_quote: 1, anonymous: 1, binding: 1, destructure: 1 }
+}
+
+pub fn NameGen.scoped_child(discriminator: u64, sub: u64) -> NameGen {
+    NameGen { scope: .Some(discriminator), sub, syntax_quote: 1, anonymous: 1, binding: 1, destructure: 1 }
 }
 
 pub fn NameGen.next_syntax_quote(mut g: NameGen) -> u64 {
@@ -409,6 +419,48 @@ pub fn NameGen.next_destructure(mut g: NameGen) -> u64 {
     let n = g.destructure
     g.destructure += 1
     n
+}
+
+pub fn NameGen.next_syntax_quote_id(mut g: NameGen) -> str {
+    let n = g.next_syntax_quote()
+    match g.scope {
+        .Some(d) => if g.sub > 0 { "${d}_${g.sub}_${n}" } else { "${d}_${n}" }
+        .None => "$n"
+    }
+}
+
+pub fn NameGen.next_anonymous_id(mut g: NameGen) -> str {
+    let n = g.next_syntax_quote()
+    match g.scope {
+        .Some(d) => if g.sub > 0 { "${d}_${g.sub}_${n}" } else { "${d}_${n}" }
+        .None => {
+            // Unscoped uses its own `anonymous` counter.
+            g.syntax_quote -= 1
+            let a = g.next_anonymous()
+            "$a"
+        }
+    }
+}
+
+pub fn NameGen.next_binding_id(mut g: NameGen) -> str {
+    let n = g.next_binding()
+    match g.scope {
+        .Some(d) => if g.sub > 0 { "${d}_${g.sub}_0_${n}" } else { "${d}_0_${n}" }
+        .None => "$n"
+    }
+}
+
+pub fn NameGen.next_destructure_id(mut g: NameGen) -> str {
+    match g.scope {
+        .Some(d) => {
+            let n = g.next_binding()
+            if g.sub > 0 { "${d}_${g.sub}_0_${n}" } else { "${d}_0_${n}" }
+        }
+        .None => {
+            let n = g.next_destructure()
+            "$n"
+        }
+    }
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -627,7 +679,7 @@ priv fn rust_fmt_name_debug(n: light_cljs.compiler_data.Name) -> str {
 }
 
 priv struct AnonState {
-    unique: u64
+    unique: str
     names: Map<i64, light_cljs.compiler_data.DatumId>
     rest: Option<light_cljs.compiler_data.DatumId>
     max: u64
@@ -1466,7 +1518,7 @@ priv fn lower_syntax_quote(
                 if st.gensyms.get_cloned(raw_name) is .Some(existing) {
                     existing
                 } else {
-                    let num = name_gen.next_syntax_quote()
+                    let num = name_gen.next_syntax_quote_id()
                     let units: Vec<u16> = Vec.with_capacity(raw_name.name.len() + 24)
                     for i in 0..(raw_name.name.len() - 1) {
                         units.push(raw_name.name[i])
@@ -1897,7 +1949,7 @@ priv fn lower_anonymous(
     if st.anonymous.is_some() {
         fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
     }
-    let unique = name_gen.next_anonymous()
+    let unique = name_gen.next_anonymous_id()
     st.anonymous = .Some(AnonState { unique, names: Map.new(), rest: .None, max: 0 })
     let outer_supp = st.suppress_arguments
     st.suppress_arguments = 0

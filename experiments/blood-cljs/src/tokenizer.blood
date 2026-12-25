@@ -1,7 +1,7 @@
 namespace light_cljs.tokenizer
 
 /// Half-open byte span `[start, end)` into the original UTF-8 source.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub struct Span {
     pub start: u64
     pub end: u64

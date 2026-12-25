@@ -134,7 +134,7 @@ pub fn fresh(
     mut arena: light_cljs.compiler_data.DatumArena,
     mut gen: light_cljs.compiler_reader.NameGen
 ) -> light_cljs.compiler_data.DatumId {
-    let id = gen.next_binding()
+    let id = gen.next_binding_id()
     symbol(mut arena, "binding__${id}__auto__")
 }
 

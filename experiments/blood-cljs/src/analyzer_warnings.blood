@@ -1,0 +1,524 @@
+namespace light_cljs.analyzer
+
+// Diagnostic type inference, expression warnings, arity tracking, and sorting
+// matching `src/analyzer.rs:3297-3676` and `6695-6773`.
+
+priv fn diag_array() -> u8 { 1 }
+priv fn diag_boolean() -> u8 { 2 }
+priv fn diag_number() -> u8 { 4 }
+priv fn diag_object() -> u8 { 8 }
+priv fn diag_string() -> u8 { 16 }
+priv fn diag_nil() -> u8 { 32 }
+priv fn diag_any() -> u8 { 128 }
+
+@derive(Copy, Eq, Show)
+pub struct AritySpec {
+    pub fixed: u64
+    pub variadic: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExprRange {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn diagnostic_type_name(kind: u8) -> str {
+    if (kind & diag_any()) != 0 || kind == 0 {
+        return "any"
+    }
+    let names: Vec<str> = []
+    if (kind & diag_array()) != 0 { names.push("array") }
+    if (kind & diag_boolean()) != 0 { names.push("boolean") }
+    if (kind & diag_nil()) != 0 { names.push("clj-nil") }
+    if (kind & diag_number()) != 0 { names.push("number") }
+    if (kind & diag_object()) != 0 { names.push("object") }
+    if (kind & diag_string()) != 0 { names.push("string") }
+    if names.len() == 1 {
+        names[0].clone()
+    } else {
+        let b = std.bytes.Bytes.new()
+        b.push_str("#{")
+        for i in 0..names.len() {
+            if i > 0 { b.push_byte(' ') }
+            b.push_str(names[i])
+        }
+        b.push_byte('}')
+        b.to_str() ?? "any"
+    }
+}
+
+priv fn diagnostic_type(
+    program: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId,
+    locals: Map<light_cljs.ir.LocalId, u8>,
+    depth: u64
+) -> u8 {
+    if depth > 128 {
+        return diag_any()
+    }
+    match program.exprs[id.index].kind {
+        .Number(_) => diag_number()
+        .String(_) => diag_string()
+        .Bool(_) | .BooleanHint(_) | .InstanceOf { .. } => diag_boolean()
+        .Nil => diag_nil()
+        .Local(local) => locals.get_cloned(local) ?? diag_any()
+        .WithMeta { value, .. } => diagnostic_type(program, value, locals, depth + 1)
+        .Let { body, .. } | .LetFn { body, .. } | .Loop { body, .. } | .ThisAs { body, .. } => {
+            diagnostic_type(program, body, locals, depth + 1)
+        }
+        .Do(items) => {
+            if items.len() == 0 {
+                diag_nil()
+            } else {
+                diagnostic_type(program, items[items.len() - 1], locals, depth + 1)
+            }
+        }
+        .If { yes, no, .. } => {
+            diagnostic_type(program, yes, locals, depth + 1) | diagnostic_type(program, no, locals, depth + 1)
+        }
+        .Throw(_) | .Recur { .. } => 0
+        .Try { body, catches, .. } => {
+            let acc = diagnostic_type(program, body, locals, depth + 1)
+            for i in 0..catches.len() {
+                acc |= diagnostic_type(program, catches[i].body, locals, depth + 1)
+            }
+            acc
+        }
+        .Call { callee, .. } => match program.exprs[callee.index].kind {
+            .CoreFn(core) => match core {
+                .Add | .Subtract | .Multiply | .Divide | .Inc | .Dec | .Count => diag_number()
+                .Array | .IntoArray => diag_array()
+                .JsObj => diag_object()
+                _ => diag_any()
+            }
+            _ => diag_any()
+        }
+        .JsTemplate { segments, .. } => {
+            if segments.len() == 1 && segments[0] == "({})" {
+                diag_object()
+            } else if segments.len() > 0 && segments[0] == "({" && segments[segments.len() - 1] == "})" {
+                diag_object()
+            } else {
+                diag_any()
+            }
+        }
+        _ => diag_any()
+    }
+}
+
+priv fn extend_arities(
+    program: light_cljs.ir.Program,
+    start: u64,
+    end: u64,
+    mut arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
+) {
+    for idx in start..end {
+        match program.exprs[idx].kind {
+            .DefType { layout, .. } => {
+                if layout.view().constructor is .Some(g) {
+                    let list = arities.get_cloned(g) ?? []
+                    list.push(AritySpec { fixed: layout.view().fields.len(), variadic: false })
+                    arities.insert(g, move list)
+                }
+            }
+            .Def { global, init: .Some(init_in), .. } => {
+                let init = init_in
+                loop {
+                    match program.exprs[init.index].kind {
+                        .WithMeta { value, .. } => init = value
+                        _ => break
+                    }
+                }
+                match program.exprs[init.index].kind {
+                    .Fn { methods, .. } => {
+                        let list = arities.get_cloned(global) ?? []
+                        for mi in 0..methods.len() {
+                            list.push(AritySpec {
+                                fixed: methods[mi].params.len(),
+                                variadic: methods[mi].rest.is_some()
+                            })
+                        }
+                        arities.insert(global, move list)
+                    }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn record_local_kind(
+    mut locals: Map<light_cljs.ir.LocalId, u8>,
+    local: light_cljs.ir.LocalId,
+    kind: u8
+) -> bool {
+    match locals.get_cloned(local) {
+        .None => {
+            locals.insert(local, kind)
+            true
+        }
+        .Some(prev) => {
+            let next = prev | kind
+            if next != prev {
+                locals.insert(local, next)
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+@derive(Eq, Hash)
+priv struct ArrayWarnKey {
+    compile_half: bool
+    start: u64
+    end: u64
+    message: str
+}
+
+priv fn join_type_names(types: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..types.len() {
+        if i > 0 { b.push_byte(' ') }
+        b.push_str(diagnostic_type_name(types[i]))
+    }
+    b.to_str() ?? ""
+}
+
+priv fn push_arith_warn(
+    mut warnings: Vec<light_cljs.ir.AnalysisWarning>,
+    expr: light_cljs.ir.Expr,
+    op_str: str,
+    types: [u8]
+) {
+    let joined = join_type_names(types)
+    warnings.push(light_cljs.ir.AnalysisWarning {
+        kind: "invalid-arithmetic",
+        message: "cljs.core/$op_str, all arguments must be numbers, got [$joined] instead",
+        span: expr.span,
+        source_index: expr.source_index,
+        file: .None,
+        line: 0,
+        col: 0,
+        has_line_col: false,
+        compile_half: expr.compile_half
+    })
+}
+
+priv fn expression_warnings(
+    program: light_cljs.ir.Program,
+    ranges: [ExprRange],
+    declarations: [ExprRange],
+    source_index: u64,
+    checked: Set<light_cljs.ir.ExprId>,
+    mut arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>,
+    mut warnings: Vec<light_cljs.ir.AnalysisWarning>,
+    prior_warnings: u64,
+    dedup_from: u64
+) {
+    let locals: Map<light_cljs.ir.LocalId, u8> = Map.new()
+    let max_iters = program.locals.len() * 8 + 1
+    for _ in 0..max_iters {
+        let changed = false
+        for ri in 0..ranges.len() {
+            let r = ranges[ri]
+            for ei in r.start..r.end {
+                match program.exprs[ei].kind {
+                    .Let { bindings, .. } | .Loop { bindings, .. } => {
+                        for bi in 0..bindings.len() {
+                            let kind = diagnostic_type(program, bindings[bi].init, locals, 0)
+                            if record_local_kind(mut locals, bindings[bi].local, kind) {
+                                changed = true
+                            }
+                        }
+                    }
+                    .Recur { target, args } => {
+                        let params = program.recur_targets[target.index].params
+                        let n = if params.len() < args.len() { params.len() } else { args.len() }
+                        for pi in 0..n {
+                            let kind = diagnostic_type(program, args[pi], locals, 0)
+                            if record_local_kind(mut locals, params[pi], kind) {
+                                changed = true
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    for di in 0..declarations.len() {
+        extend_arities(program, declarations[di].start, declarations[di].end, mut arities)
+    }
+    let assignment_targets: Set<light_cljs.ir.ExprId> = Set.new()
+    if !checked.is_empty() {
+        for ri in 0..ranges.len() {
+            let r = ranges[ri]
+            for ei in r.start..r.end {
+                match program.exprs[ei].kind {
+                    .SetGlobal { target, .. } => {
+                        let _ = assignment_targets.insert(target)
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    let seen_built = false
+    let seen_array_warnings: Set<ArrayWarnKey> = Set.new()
+    for ri in 0..ranges.len() {
+        let r = ranges[ri]
+        for ei in r.start..r.end {
+            let expr = program.exprs[ei]
+            if expr.source_index != source_index {
+                continue
+            }
+            let warn_kind: Option<str> = .None
+            let warn_msg: str = ""
+            match expr.kind {
+                .Call { callee, args } => {
+                    match program.exprs[callee.index].kind {
+                        .CoreFn(core) => match core {
+                            .Add | .Subtract | .Multiply | .Divide => {
+                                let types: Vec<u8> = Vec.with_capacity(args.len() + 1)
+                                if core == .Divide && args.len() == 1 {
+                                    types.push(diag_number())
+                                }
+                                for ai in 0..args.len() {
+                                    types.push(diagnostic_type(program, args[ai], locals, 0))
+                                }
+                                let op_str = match core {
+                                    .Add => "+"
+                                    .Subtract => "-"
+                                    .Multiply => "*"
+                                    _ => "/"
+                                }
+                                let bad_mask = diag_any() | diag_number() | diag_nil()
+                                if types.len() <= 2 {
+                                    let bad = for ti in 0..types.len() {
+                                        let k = types[ti]
+                                        if (k & bad_mask) == 0 && k != 0 { break true }
+                                    } else { false }
+                                    if bad {
+                                        push_arith_warn(mut warnings, expr, op_str, types)
+                                    }
+                                } else {
+                                    let pair0: [u8; 2] = [types[0], types[1]]
+                                    let bad0 = ((pair0[0] & bad_mask) == 0 && pair0[0] != 0)
+                                        || ((pair0[1] & bad_mask) == 0 && pair0[1] != 0)
+                                    if bad0 {
+                                        push_arith_warn(mut warnings, expr, op_str, pair0)
+                                    }
+                                    for ti in 2..types.len() {
+                                        let k = types[ti]
+                                        if (k & bad_mask) == 0 && k != 0 {
+                                            let pair_t: [u8; 2] = [diag_number(), k]
+                                            push_arith_warn(mut warnings, expr, op_str, pair_t)
+                                        }
+                                    }
+                                }
+                            }
+                            _ => ()
+                        }
+                        .Global(global) => {
+                            if arities.get_view(global) is .Some(alist) {
+                                if alist.len() > 0 {
+                                    let ok = for ai in 0..alist.len() {
+                                        let spec = alist[ai]
+                                        if args.len() == spec.fixed || (spec.variadic && args.len() >= spec.fixed) {
+                                            break true
+                                        }
+                                    } else { false }
+                                    if !ok {
+                                        let b = program.globals[global.index]
+                                        warn_kind = .Some("fn-arity")
+                                        warn_msg = "Wrong number of args (${args.len()}) passed to ${b.ns}/${b.name}"
+                                    }
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                _ => ()
+            }
+            let eid = light_cljs.ir.ExprId { index: ei }
+            if checked.contains(eid) {
+                let has_indexed = false
+                let receiver = light_cljs.ir.ExprId { index: 0 }
+                let indices: Vec<light_cljs.ir.ExprId> = []
+                let val_opt: Option<light_cljs.ir.ExprId> = .None
+                match expr.kind {
+                    .JsIndex { receiver: recv, indices: idxs } => {
+                        has_indexed = true
+                        receiver = recv
+                        for k in 0..idxs.len() { indices.push(idxs[k]) }
+                    }
+                    .SetGlobal { target, value } => {
+                        match program.exprs[target.index].kind {
+                            .JsIndex { receiver: recv, indices: idxs } => {
+                                has_indexed = true
+                                receiver = recv
+                                for k in 0..idxs.len() { indices.push(idxs[k]) }
+                                val_opt = .Some(value)
+                            }
+                            _ => ()
+                        }
+                    }
+                    .Call { callee, args } => {
+                        match program.exprs[callee.index].kind {
+                            .CoreFn(.CheckedAGet) | .CoreFn(.CheckedAGetStrict) => {
+                                if args.len() >= 1 {
+                                    has_indexed = true
+                                    receiver = args[0]
+                                    for k in 1..args.len() { indices.push(args[k]) }
+                                }
+                            }
+                            .CoreFn(.CheckedASet) | .CoreFn(.CheckedASetStrict) => {
+                                if args.len() >= 2 {
+                                    has_indexed = true
+                                    receiver = args[0]
+                                    for k in 1..(args.len() - 1) { indices.push(args[k]) }
+                                    val_opt = .Some(args[args.len() - 1])
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    _ => ()
+                }
+                if has_indexed {
+                    let is_assign_target = val_opt.is_none() && assignment_targets.contains(eid)
+                    if !is_assign_target {
+                        let types: Vec<u8> = [diagnostic_type(program, receiver, locals, 0)]
+                        for k in 0..indices.len() {
+                            types.push(diagnostic_type(program, indices[k], locals, 0))
+                        }
+                        let bad_recv = (types[0] & (diag_array() | diag_any())) == 0
+                        let bad_idx = for k in 1..types.len() {
+                            if (types[k] & (diag_number() | diag_any())) == 0 { break true }
+                        } else { false }
+                        if bad_recv || bad_idx {
+                            let is_set = val_opt.is_some()
+                            let op_name = if is_set { "aset" } else { "aget" }
+                            if val_opt is .Some(v) {
+                                types.push(diagnostic_type(program, v, locals, 0))
+                            }
+                            let required = if is_set {
+                                "an array, followed by numeric indices, followed by a value"
+                            } else {
+                                "an array followed by numeric indices"
+                            }
+                            let alt = if is_set {
+                                "set"
+                            } else if indices.len() > 1 {
+                                "getValueByKeys"
+                            } else {
+                                "get"
+                            }
+                            let joined = join_type_names(types)
+                            warn_kind = .Some("invalid-array-access")
+                            warn_msg = "cljs.core/$op_name, arguments must be $required, got [$joined] instead (consider goog.object/$alt for object access)"
+                        }
+                    }
+                }
+            }
+            if warn_kind is .Some(wk) {
+                let emit = true
+                if wk == "invalid-array-access" {
+                    if !seen_built {
+                        seen_built = true
+                        let start = if dedup_from < warnings.len() { dedup_from } else { warnings.len() }
+                        let prior = if prior_warnings < start { prior_warnings } else { start }
+                        for wi in 0..prior {
+                            let w = warnings[wi]
+                            if w.kind == "invalid-array-access" && w.source_index == source_index {
+                                let _ = seen_array_warnings.insert(ArrayWarnKey {
+                                    compile_half: w.compile_half,
+                                    start: w.span.start,
+                                    end: w.span.end,
+                                    message: w.message.clone()
+                                })
+                            }
+                        }
+                        for wi in start..warnings.len() {
+                            let w = warnings[wi]
+                            if w.kind == "invalid-array-access" && w.source_index == source_index {
+                                let _ = seen_array_warnings.insert(ArrayWarnKey {
+                                    compile_half: w.compile_half,
+                                    start: w.span.start,
+                                    end: w.span.end,
+                                    message: w.message.clone()
+                                })
+                            }
+                        }
+                    }
+                    emit = seen_array_warnings.insert(ArrayWarnKey {
+                        compile_half: expr.compile_half,
+                        start: expr.span.start,
+                        end: expr.span.end,
+                        message: warn_msg.clone()
+                    })
+                }
+                if emit {
+                    warnings.push(light_cljs.ir.AnalysisWarning {
+                        kind: wk,
+                        message: warn_msg,
+                        span: expr.span,
+                        source_index: expr.source_index,
+                        file: .None,
+                        line: 0,
+                        col: 0,
+                        has_line_col: false,
+                        compile_half: expr.compile_half
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn sort_warnings(mut warnings: Vec<light_cljs.ir.AnalysisWarning>) {
+    if warnings.len() <= 1 {
+        return
+    }
+    warnings.sort_by { a, b =>
+        if a.source_index != b.source_index {
+            if a.source_index < b.source_index { .Less } else { .Greater }
+        } else if a.compile_half != b.compile_half {
+            if a.compile_half { .Less } else { .Greater }
+        } else if a.span.start != b.span.start {
+            if a.span.start < b.span.start { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn locate_single_source_warnings(
+    file: Option<str>,
+    source: str,
+    mut warnings: Vec<light_cljs.ir.AnalysisWarning>,
+    start_idx: u64
+) {
+    if start_idx >= warnings.len() {
+        return
+    }
+    let lines = light_cljs.parser.LineIndex.new(source)
+    for i in start_idx..warnings.len() {
+        if file is .Some(f) {
+            warnings[i].file = .Some(f.clone())
+        }
+        if lines.line_column(warnings[i].span.start) is .Some((ln, col)) {
+            warnings[i].line = ln
+            warnings[i].col = col
+            warnings[i].has_line_col = true
+        }
+    }
+}

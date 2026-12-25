@@ -2658,7 +2658,8 @@ pub enum MethodDispatch {
 /// Which file of a namespace a form, diagnostic, warning, or deferred unit
 /// originated from. For a single-file namespace this is always [`Self::Runtime`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum SourceHalf {
+#[doc(hidden)]
+pub enum SourceHalf {
     CompileTime,
     #[default]
     Runtime,
@@ -3252,7 +3253,8 @@ struct Environment {
 
 /// The host value bound to a local name by a namespace directive.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum JsRefer {
+#[doc(hidden)]
+pub enum JsRefer {
     /// A dotted host path, resolved exactly like `js/path`.
     Global(String),
     /// A JavaScript package in [`PACKAGE_REGISTRY`], or one of its exports.
@@ -3260,13 +3262,15 @@ pub(crate) enum JsRefer {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PackageRequire {
+#[doc(hidden)]
+pub struct PackageRequire {
     pub name: String,
     pub side_effect: bool,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct NamespaceResolution {
+#[doc(hidden)]
+pub struct NamespaceResolution {
     pub packages: Vec<PackageRequire>,
     pub refers: Vec<(String, String, String)>,
     /// For a two-file namespace, parallel `(half, span)` origin for each entry
@@ -4645,7 +4649,8 @@ pub(crate) fn analyze_namespaces_prepared(
     )
 }
 
-pub(crate) fn analyze_namespaces_prepared_with_warnings(
+#[doc(hidden)]
+pub fn analyze_namespaces_prepared_with_warnings(
     inputs: &[NamespaceInput<'_>],
     macro_host: &mut MacroHost,
     options: AnalysisOptions,

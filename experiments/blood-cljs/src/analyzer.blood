@@ -1,0 +1,516 @@
+namespace light_cljs.analyzer
+
+// Public analyzer entrypoints matching `src/analyzer.rs` (`analyze`,
+// `analyze_with_warnings`, `analyze_named_with_warnings`, `analyze_compiler_form`,
+// and `analyze_namespaces`).
+
+pub struct AnalyzeResult {
+    pub program: light_cljs.ir.Program
+    pub warnings: Vec<light_cljs.ir.AnalysisWarning>
+}
+
+pub fn default_options() -> light_cljs.ir.AnalysisOptions {
+    light_cljs.ir.AnalysisOptions {
+        warning_mode: false,
+        checked_arrays: false,
+        array_checks: .Off
+    }
+}
+
+priv fn an_collect_expression_warnings(mut a: Analyzer) {
+    let range = ExprRange { start: a.first_expr, end: a.program.exprs.len() }
+    let arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>> = Map.new()
+    expression_warnings(
+        a.program,
+        [range],
+        [ExprRange { start: 0, end: a.program.exprs.len() }],
+        a.source_index,
+        a.checked_array_exprs,
+        mut arities,
+        mut a.warnings,
+        0,
+        0
+    )
+    sort_warnings(mut a.warnings)
+}
+
+priv fn register_namespace_context(mut a: Analyzer) {
+    let listed = for ni in 0..a.program.namespaces.len() {
+        if a.program.namespaces[ni] == a.ns { break true }
+    } else { false }
+    if !listed {
+        a.program.namespaces.push(a.ns.clone())
+    }
+    let aliases: Vec<(str, str)> = Vec.with_capacity(a.aliases.len())
+    for i in 0..a.aliases.len() {
+        aliases.push((a.aliases[i].alias.clone(), a.aliases[i].target.clone()))
+    }
+    let refers: Vec<(str, str, str)> = Vec.with_capacity(a.resolution.refers.len())
+    for i in 0..a.resolution.refers.len() {
+        let r = a.resolution.refers[i]
+        refers.push((r.local.clone(), r.ns.clone(), r.original.clone()))
+    }
+    let excludes: Vec<str> = Vec.with_capacity(a.resolution.excludes.len())
+    for i in 0..a.resolution.excludes.len() {
+        excludes.push(a.resolution.excludes[i].clone())
+    }
+    let ctx = light_cljs.ir.RuntimeReaderNamespace {
+        aliases: move aliases,
+        refers: move refers,
+        excludes: move excludes,
+        macros: []
+    }
+    let replace_ctx = match a.program.reader_contexts.get_view(a.ns) {
+        .Some(old) => old != ctx
+        .None => true
+    }
+    if replace_ctx {
+        a.program.reader_contexts.insert(a.ns.clone(), move ctx)
+    }
+}
+
+priv fn an_drain_deferred(mut a: Analyzer) fails { light_cljs.ir.AnalysisError } {
+    if a.deferred.len() == 0 {
+        return
+    }
+    let units = std.mem.take(mut a.deferred)
+    let prev_du = a.deferred_unit
+    let prev_top = a.top_level
+    let prev_def = std.mem.replace(mut a.definition_name, .None)
+    let prev_recur = a.recur_target
+    let prev_rg = a.reader_gen
+    let prev_gs = a.native_gs
+    a.deferred_unit = true
+    a.top_level = false
+    a.recur_target = .None
+    let drain_err: Option<light_cljs.ir.AnalysisError> = .None
+    for ui in 0..units.len() {
+        let u = units[ui]
+        a.definition_name = u.def_name
+        if a.reader_gen.scope is .Some(d) {
+            a.reader_gen = light_cljs.compiler_reader.NameGen.scoped_child(d, u.sub)
+            a.native_gs = light_cljs.native_core_macros.MacroGensym.new_child(d, u.sub, 1)
+        }
+        let res = try {
+            let saved_meta: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(a.program.globals.len())
+            for gi in 0..a.program.globals.len() {
+                saved_meta.push(a.program.globals[gi].metadata)
+            }
+            if u.is_def_init {
+                for gi in 0..u.meta_snapshot.len() {
+                    a.program.globals[gi].metadata = u.meta_snapshot[gi]
+                }
+            }
+            let nid = an_import_form(mut a, move u.form)?
+            let full_span = light_cljs.tokenizer.Span { start: 0, end: a.source.len() }
+            let body_root = an_body(mut a, [nid], full_span, .Return)?
+            for gi in 0..saved_meta.len() {
+                a.program.globals[gi].metadata = saved_meta[gi]
+            }
+            if u.is_def_init && u.is_macro {
+                let unwrapped = light_cljs.ir.unwrap_do(a.program, body_root)
+                match a.program.exprs[unwrapped.index].kind {
+                    .Fn { .. } => { let _ = a.program.macro_functions.insert(unwrapped) }
+                    _ => ()
+                }
+            }
+            a.program.exprs[u.placeholder.index].kind = .Do([body_root])
+        }
+        match res {
+            .Ok(_) => ()
+            .Err(e) => {
+                drain_err = .Some(e)
+                break
+            }
+        }
+    }
+    a.deferred_unit = prev_du
+    a.top_level = prev_top
+    a.definition_name = move prev_def
+    a.recur_target = prev_recur
+    a.reader_gen = prev_rg
+    a.native_gs = prev_gs
+    if drain_err is .Some(e) {
+        fail e
+    }
+}
+
+priv fn run_single_analysis(
+    name: Option<str>,
+    source: str,
+    syntax: light_cljs.parser.SyntaxTree,
+    options: light_cljs.ir.AnalysisOptions,
+    scope: Option<u64>,
+    assertions_enabled: bool
+) -> AnalyzeResult fails { light_cljs.ir.AnalysisError } {
+    let core_bindings = light_cljs.compiler_reader.CoreBindings.new()
+    run_single_analysis_core(name, source, syntax, options, scope, assertions_enabled, mut core_bindings)?
+}
+
+priv fn run_single_analysis_core(
+    name: Option<str>,
+    source: str,
+    syntax: light_cljs.parser.SyntaxTree,
+    options: light_cljs.ir.AnalysisOptions,
+    scope: Option<u64>,
+    assertions_enabled: bool,
+    mut core_bindings: light_cljs.compiler_reader.CoreBindings
+) -> AnalyzeResult fails { light_cljs.ir.AnalysisError } {
+    let prepared = compiler_syntax(source, syntax)
+    let res = NamespaceResolution.empty()
+    res.source_name = name.clone()
+    let cb = std.mem.replace(mut core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    let a = new_analyzer(
+        source,
+        move prepared.nodes,
+        move prepared.discards,
+        "cljs.user",
+        [],
+        [],
+        move res,
+        0,
+        options,
+        light_cljs.ir.Program.new(),
+        light_cljs.name_index.NameIndexStore.new(),
+        light_cljs.name_index.NameIndex.new(),
+        move cb,
+        scope
+    )
+    a.assertions_enabled = assertions_enabled
+    register_namespace_context(mut a)
+    let root_res = try {
+        let root = an_body(mut a, prepared.roots, light_cljs.tokenizer.Span { start: 0, end: source.len() }, .Return)?
+        an_read_discards_before(mut a, source.len())?
+        an_drain_deferred(mut a)?
+        root
+    }
+    core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    a.program.root = root_res?
+    an_collect_expression_warnings(mut a)
+    locate_single_source_warnings(name, source, mut a.warnings, 0)
+    AnalyzeResult { program: move a.program, warnings: move a.warnings }
+}
+
+pub fn analyze_with_warnings_core(
+    source: str,
+    syntax: light_cljs.parser.SyntaxTree,
+    options: light_cljs.ir.AnalysisOptions,
+    scope: Option<u64>,
+    assertions_enabled: bool,
+    mut core_bindings: light_cljs.compiler_reader.CoreBindings
+) -> AnalyzeResult fails { light_cljs.ir.AnalysisError } {
+    run_single_analysis_core(.None, source, syntax, options, scope, assertions_enabled, mut core_bindings)?
+}
+
+pub fn analyze(
+    source: str,
+    syntax: light_cljs.parser.SyntaxTree
+) -> light_cljs.ir.Program fails { light_cljs.ir.AnalysisError } {
+    run_single_analysis(.None, source, syntax, default_options(), .None, true)?.program
+}
+
+pub fn analyze_with_warnings(
+    source: str,
+    syntax: light_cljs.parser.SyntaxTree,
+    options: light_cljs.ir.AnalysisOptions,
+    scope: Option<u64>,
+    assertions_enabled: bool
+) -> AnalyzeResult fails { light_cljs.ir.AnalysisError } {
+    run_single_analysis(.None, source, syntax, options, scope, assertions_enabled)?
+}
+
+pub fn analyze_named_with_warnings(
+    name: str,
+    source: str,
+    syntax: light_cljs.parser.SyntaxTree,
+    options: light_cljs.ir.AnalysisOptions,
+    scope: Option<u64>,
+    assertions_enabled: bool
+) -> AnalyzeResult fails { light_cljs.ir.AnalysisError } {
+    run_single_analysis(.Some(name.clone()), source, syntax, options, scope, assertions_enabled)?
+}
+
+pub fn analyze_compiler_form(
+    move form: light_cljs.compiler_data.Form,
+    source_text: str,
+    source_name: Option<str>,
+    options: light_cljs.ir.AnalysisOptions,
+    scope: Option<u64>
+) -> AnalyzeResult fails { light_cljs.ir.AnalysisError } {
+    let res = NamespaceResolution.empty()
+    res.source_name = source_name.clone()
+    let core_bindings = light_cljs.compiler_reader.CoreBindings.new()
+    let a = new_analyzer(
+        source_text,
+        [],
+        [],
+        "cljs.user",
+        [],
+        [],
+        move res,
+        0,
+        options,
+        light_cljs.ir.Program.new(),
+        light_cljs.name_index.NameIndexStore.new(),
+        light_cljs.name_index.NameIndex.new(),
+        move core_bindings,
+        scope
+    )
+    let nid = an_import_form(mut a, move form)?
+    register_namespace_context(mut a)
+    let root = an_body(mut a, [nid], light_cljs.tokenizer.Span { start: 0, end: source_text.len() }, .Return)?
+    a.program.root = root
+    an_collect_expression_warnings(mut a)
+    AnalyzeResult { program: move a.program, warnings: move a.warnings }
+}
+
+pub fn analyze_namespaces(
+    inputs: [NamespaceInput],
+    options: light_cljs.ir.AnalysisOptions,
+    scope: Option<u64>
+) -> AnalyzeResult fails { light_cljs.ir.AnalysisError } {
+    let program = light_cljs.ir.Program.new()
+    let store = light_cljs.name_index.NameIndexStore.new()
+    let globals = light_cljs.name_index.NameIndex.new()
+    let core_bindings = light_cljs.compiler_reader.CoreBindings.new()
+    let all_warnings: Vec<light_cljs.ir.AnalysisWarning> = []
+    let root_exprs: Vec<light_cljs.ir.ExprId> = []
+    let arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>> = Map.new()
+    let pending_a: Option<Analyzer> = .None
+    let pending_range: ExprRange = ExprRange { start: 0, end: 0 }
+    let pending_fname: str = ""
+    let pending_source: str = ""
+
+    for ii in 0..inputs.len() {
+        let inp = inputs[ii]
+        let prepared = if inp.resolution.reader_conditionals {
+            let sel_tree = light_cljs.parser.SyntaxTree {
+                nodes: clone_nodes(inp.syntax.nodes),
+                roots: clone_node_ids(inp.syntax.roots)
+            }
+            let sel_discards: Vec<light_cljs.parser.NodeId> = []
+            match try light_cljs.compiler_reader.select_cljs(inp.source, mut sel_tree, mut sel_discards) {
+                .Ok(_) => ()
+                .Err(e) => fail light_cljs.ir.AnalysisError {
+                    kind: .MacroExpansion(e.message),
+                    span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end }
+                }
+            }
+            compiler_syntax(inp.source, sel_tree)
+        } else {
+            compiler_syntax(inp.source, inp.syntax)
+        }
+        let listed = for ni in 0..program.namespaces.len() {
+            if program.namespaces[ni] == inp.name { break true }
+        } else { false }
+        if !listed {
+            program.namespaces.push(inp.name.clone())
+        }
+        let aliases_c: Vec<AliasPair> = Vec.with_capacity(inp.aliases.len())
+        for ai in 0..inp.aliases.len() {
+            aliases_c.push(AliasPair { alias: inp.aliases[ai].alias.clone(), target: inp.aliases[ai].target.clone() })
+        }
+        let reqs_c: Vec<str> = Vec.with_capacity(inp.r#requires.len())
+        for ri in 0..inp.r#requires.len() { reqs_c.push(inp.r#requires[ri].clone()) }
+        let res_c = inp.resolution.clone()
+        let err_sp = if prepared.roots.len() > 0 {
+            prepared.nodes[prepared.roots[0].index].span
+        } else {
+            light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }
+        }
+        // Validate :refer entries before body analysis
+        for ri in 0..res_c.refers.len() {
+            let r = res_c.refers[ri]
+            let is_core = r.ns == "cljs.core" || r.ns == "clojure.core"
+            let ok = if is_core {
+                light_cljs.core_fn_id.CoreFnId.resolve(r.original).is_some()
+                    || light_cljs.compiler_names.core_macro(r.original)
+                    || light_cljs.compiler_names.is_definition_macro(r.ns, r.original)
+            } else {
+                match store.get_str(globals, r.ns, r.original) {
+                    .Some(g) => program.globals[g.index].declared
+                    .None => false
+                }
+            }
+            if !ok {
+                fail light_cljs.ir.AnalysisError {
+                    kind: .UnresolvedSymbol("${r.ns}/${r.original} (:refer does not name a public Var or macro)"),
+                    span: err_sp
+                }
+            }
+        }
+        let r_aliases: Vec<(str, str)> = Vec.with_capacity(aliases_c.len())
+        for ai in 0..aliases_c.len() { r_aliases.push((aliases_c[ai].alias.clone(), aliases_c[ai].target.clone())) }
+        let r_refers: Vec<(str, str, str)> = Vec.with_capacity(res_c.refers.len())
+        for ri in 0..res_c.refers.len() {
+            r_refers.push((res_c.refers[ri].local.clone(), res_c.refers[ri].ns.clone(), res_c.refers[ri].original.clone()))
+        }
+        let r_excl: Vec<str> = Vec.with_capacity(res_c.excludes.len())
+        for ei in 0..res_c.excludes.len() { r_excl.push(res_c.excludes[ei].clone()) }
+        program.reader_contexts.insert(inp.name.clone(), light_cljs.ir.RuntimeReaderNamespace {
+            aliases: move r_aliases,
+            refers: move r_refers,
+            excludes: move r_excl,
+            macros: []
+        })
+        let ns_scope: Option<u64> = scope
+        let a = new_analyzer(
+            inp.source,
+            move prepared.nodes,
+            move prepared.discards,
+            inp.name,
+            move aliases_c,
+            move reqs_c,
+            move res_c,
+            inp.source_index,
+            options,
+            move program,
+            move store,
+            globals,
+            move core_bindings,
+            ns_scope
+        )
+        // Skip leading (ns ...) form when present
+        let start_idx: u64 = if prepared.roots.len() > 0 {
+            match a.nodes[prepared.roots[0].index].kind {
+                .Collection { kind: .List, children } => {
+                    if children.len() > 0 && an_spelling(a, children[0]) == "ns" { 1 } else { 0 }
+                }
+                _ => 0
+            }
+        } else { 0 }
+        let body_roots: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(prepared.roots.len() - start_idx)
+        for k in start_idx..prepared.roots.len() { body_roots.push(prepared.roots[k]) }
+        let ctx: light_cljs.ir.ExprContext = if ii + 1 == inputs.len() { .Return } else { .Discard }
+        register_namespace_context(mut a)
+        a.in_namespace_analysis = true
+        let ns_root = an_body(mut a, body_roots, light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)?
+        an_read_discards_before(mut a, inp.source.len())?
+        a.program.namespace_entries.insert(ns_root, inp.name.clone())
+        let range = ExprRange { start: a.first_expr, end: a.program.exprs.len() }
+        root_exprs.push(ns_root)
+        program = std.mem.replace(mut a.program, light_cljs.ir.Program.new())
+        store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
+        globals = a.globals
+        core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+        let fname = inp.resolution.source_name.clone() ?? inp.name.clone()
+        // Drain previous pending namespace (DRAIN_LAG = 1 matching `src/analyzer.rs:4691`).
+        if std.mem.replace(mut pending_a, .Some(move a)) is .Some(pa) {
+            let pr = pending_range
+            let pf = pending_fname
+            let ps = pending_source
+            pa.program = move program
+            pa.globals_store = move store
+            pa.globals = globals
+            pa.core_bindings = move core_bindings
+            an_drain_deferred(mut pa)?
+            let drained_range = ExprRange { start: pr.start, end: pa.program.exprs.len() }
+            let prior_w = all_warnings.len()
+            let w_start = all_warnings.len()
+            for wi in 0..pa.warnings.len() { all_warnings.push(pa.warnings[wi].clone()) }
+            expression_warnings(
+                pa.program,
+                [pr, drained_range],
+                [pr, drained_range],
+                pa.source_index,
+                pa.checked_array_exprs,
+                mut arities,
+                mut all_warnings,
+                prior_w,
+                w_start
+            )
+            locate_single_source_warnings(.Some(pf), ps, mut all_warnings, w_start)
+            program = move pa.program
+            store = move pa.globals_store
+            globals = pa.globals
+            core_bindings = move pa.core_bindings
+        }
+        pending_range = range
+        pending_fname = move fname
+        pending_source = inp.source.clone()
+    }
+    if pending_a is .Some(pa) {
+        let pr = pending_range
+        let pf = pending_fname
+        let ps = pending_source
+        pa.program = move program
+        pa.globals_store = move store
+        pa.globals = globals
+        pa.core_bindings = move core_bindings
+        an_drain_deferred(mut pa)?
+        let drained_range = ExprRange { start: pr.start, end: pa.program.exprs.len() }
+        let prior_w = all_warnings.len()
+        let w_start = all_warnings.len()
+        for wi in 0..pa.warnings.len() { all_warnings.push(pa.warnings[wi].clone()) }
+        expression_warnings(
+            pa.program,
+            [pr, drained_range],
+            [pr, drained_range],
+            pa.source_index,
+            pa.checked_array_exprs,
+            mut arities,
+            mut all_warnings,
+            prior_w,
+            w_start
+        )
+        locate_single_source_warnings(.Some(pf), ps, mut all_warnings, w_start)
+        program = move pa.program
+        store = move pa.globals_store
+        globals = pa.globals
+        core_bindings = move pa.core_bindings
+    }
+    sort_warnings(mut all_warnings)
+    let total_root = {
+        let id = light_cljs.ir.ExprId { index: program.exprs.len() }
+        program.exprs.push(light_cljs.ir.Expr {
+            kind: .Do(move root_exprs),
+            span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            context: .Return,
+            source_index: 0,
+            compile_half: false
+        })
+        id
+    }
+    program.root = total_root
+    AnalyzeResult { program: move program, warnings: move all_warnings }
+}
+
+test "analyzer handles literals, let, fn, core macros, and warnings" {
+    let src = "(def x (+ 1 2)) (let [a 10 b 20] (and a (+ b x)))"
+    let tree = light_cljs.parser.parse(src)?
+    let opts = default_options()
+    opts.warning_mode = true
+    let res = analyze_with_warnings(src, tree, opts, .Some(7), true)?
+    assert res.program.globals.len() == 1
+    assert res.program.globals[0].name == "x"
+    assert res.program.globals[0].ns == "cljs.user"
+    assert res.warnings.len() == 0
+}
+
+test "analyzer validates namespaces and ECMAScript globals" {
+    assert valid_namespace("cljs.core")
+    assert valid_namespace("my-app.foo_bar")
+    assert !valid_namespace("js")
+    assert !valid_namespace("123.bad")
+    assert is_ecmascript_global("Promise")
+    assert is_ecmascript_global("Math")
+    assert !is_ecmascript_global("NotAGlobal")
+    assert munge_js_member("foo-bar?") == "foo_bar_QMARK_"
+    assert protocol_member("cljs$$core$$ISeq$$_first$$arity$$1")
+}
+
+test "analyzer reports arithmetic and arity warnings" {
+    let src = "(fn* ([a] a) ([a b] b) ([a & r] r)) (+ \"hi\" 2)"
+    let tree = light_cljs.parser.parse(src)?
+    let opts = default_options()
+    opts.warning_mode = true
+    let res = analyze_with_warnings(src, tree, opts, .Some(7), true)?
+    let has_overload = false
+    let has_arith = false
+    for i in 0..res.warnings.len() {
+        if res.warnings[i].kind == "overload-arity" { has_overload = true }
+        if res.warnings[i].kind == "invalid-arithmetic" { has_arith = true }
+    }
+    assert has_overload
+    assert has_arith
+}
