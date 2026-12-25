@@ -7,47 +7,116 @@ use crate::{
     parser::{ErrorKind, NodeKind, NumberKind, StringValue},
 };
 
+#[inline(always)]
+fn starts_with_digit(text: &str) -> bool {
+    let first = text.as_bytes()[0];
+    if first < 0x80 {
+        first.is_ascii_digit()
+    } else if matches!(first, 0xd9..=0xef) {
+        starts_with_unicode_digit(text)
+    } else {
+        false
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn starts_with_unicode_digit(text: &str) -> bool {
+    text.chars().next().is_some_and(char_classes::unicode_digit)
+}
+
 fn numeric(ch: char) -> bool {
     ch.is_ascii_digit() || char_classes::unicode_digit(ch)
 }
 
+#[inline(always)]
 pub(crate) fn symbol(text: &str) -> bool {
-    if text.is_empty() || text.ends_with(':') || text.starts_with("::") {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes[bytes.len() - 1] == b':' || bytes.starts_with(b"::") {
         return false;
     }
-    if text == "/" {
-        return true;
+    if bytes.len() <= 16 {
+        if bytes == b"/" {
+            return true;
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' {
+                return qualified_symbol(text, i);
+            }
+            i += 1;
+        }
+        true
+    } else {
+        symbol_long(text)
     }
+}
+
+#[inline(never)]
+fn qualified_symbol(text: &str, slash: usize) -> bool {
+    let bytes = text.as_bytes();
+    let namespace = &bytes[..slash];
+    let name = &text[slash + 1..];
+    let name_bytes = name.as_bytes();
+    !namespace.is_empty()
+        && namespace[namespace.len() - 1] != b':'
+        && !name_bytes.is_empty()
+        && !starts_with_digit(name)
+        && (name_bytes == b"/" || !name.contains('/'))
+}
+
+#[inline(never)]
+fn symbol_long(text: &str) -> bool {
     if let Some((namespace, name)) = text.split_once('/') {
-        !namespace.is_empty()
-            && !namespace.ends_with(':')
-            && !name.is_empty()
-            && !numeric(name.chars().next().unwrap())
-            && (name == "/" || !name.contains('/'))
+        let ns_bytes = namespace.as_bytes();
+        let name_bytes = name.as_bytes();
+        !ns_bytes.is_empty()
+            && ns_bytes[ns_bytes.len() - 1] != b':'
+            && !name_bytes.is_empty()
+            && !starts_with_digit(name)
+            && (name_bytes == b"/" || !name.contains('/'))
     } else {
         true
     }
 }
 
+#[inline(always)]
 pub(crate) fn atom(text: &str) -> Result<NodeKind, ErrorKind> {
-    match text {
-        "nil" => return Ok(NodeKind::Nil),
-        "true" => return Ok(NodeKind::Boolean(true)),
-        "false" => return Ok(NodeKind::Boolean(false)),
-        _ => {}
-    }
-    if let Some(keyword) = text.strip_prefix(':') {
-        return if symbol(keyword) {
-            Ok(NodeKind::Keyword {
-                auto_resolve: keyword.starts_with(':'),
-            })
-        } else {
-            Err(ErrorKind::InvalidKeyword)
-        };
-    }
-    let mut chars = text.chars();
-    let first = chars.next().unwrap();
-    if numeric(first) || (matches!(first, '+' | '-') && chars.next().is_some_and(numeric)) {
+    let bytes = text.as_bytes();
+    let first = bytes[0];
+    if first < 0x80 {
+        match first {
+            b':' => {
+                let keyword = &text[1..];
+                return if symbol(keyword) {
+                    Ok(NodeKind::Keyword {
+                        auto_resolve: keyword.as_bytes()[0] == b':',
+                    })
+                } else {
+                    Err(ErrorKind::InvalidKeyword)
+                };
+            }
+            b'0'..=b'9' => {
+                return number(text)
+                    .map(NodeKind::Number)
+                    .ok_or(ErrorKind::InvalidNumber);
+            }
+            b'+' | b'-' => {
+                if bytes.len() == 1 {
+                    return Ok(NodeKind::Symbol);
+                }
+                if starts_with_digit(&text[1..]) {
+                    return number(text)
+                        .map(NodeKind::Number)
+                        .ok_or(ErrorKind::InvalidNumber);
+                }
+            }
+            b'n' if bytes == b"nil" => return Ok(NodeKind::Nil),
+            b't' if bytes == b"true" => return Ok(NodeKind::Boolean(true)),
+            b'f' if bytes == b"false" => return Ok(NodeKind::Boolean(false)),
+            _ => {}
+        }
+    } else if matches!(first, 0xd9..=0xef) && starts_with_unicode_digit(text) {
         return number(text)
             .map(NodeKind::Number)
             .ok_or(ErrorKind::InvalidNumber);
@@ -112,7 +181,25 @@ fn decimal(text: &str) -> bool {
     i == bytes.len()
 }
 
+#[inline(always)]
 fn number(text: &str) -> Option<NumberKind> {
+    let bytes = text.as_bytes();
+    let bytes = match bytes.first() {
+        Some(b'+' | b'-') => &bytes[1..],
+        _ => bytes,
+    };
+    if !bytes.is_empty()
+        && (bytes.len() == 1 || bytes[0] != b'0')
+        && bytes.iter().all(u8::is_ascii_digit)
+    {
+        return Some(NumberKind::Integer);
+    }
+    number_slow(text)
+}
+
+#[cold]
+#[inline(never)]
+fn number_slow(text: &str) -> Option<NumberKind> {
     let text = text.strip_prefix(['+', '-']).unwrap_or(text);
     if let Some((numerator, denominator)) = text.split_once('/') {
         return (digits(numerator.as_bytes())
@@ -199,11 +286,18 @@ fn escape_terminator(ch: char) -> bool {
         || matches!(ch, '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{205f}' | '\u{3000}')
 }
 
+#[inline(always)]
 pub(crate) fn string(source: &str, span: Range<usize>) -> Result<StringValue, Range<usize>> {
     let text = &source[span.clone()];
     if !text.as_bytes().iter().any(|b| matches!(b, b'\\' | b'\r')) {
         return Ok(StringValue::Source(span));
     }
+    string_decoded(text, span.start)
+}
+
+#[cold]
+#[inline(never)]
+fn string_decoded(text: &str, start: usize) -> Result<StringValue, Range<usize>> {
     let mut value = Vec::new();
     let mut chars = text.char_indices().peekable();
     while let Some((offset, ch)) = chars.next() {
@@ -218,7 +312,7 @@ pub(crate) fn string(source: &str, span: Range<usize>) -> Result<StringValue, Ra
         } else if ch != '\\' {
             value.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
         } else {
-            let error = || span.start + offset..span.start + offset + 1;
+            let error = || start + offset..start + offset + 1;
             let (_, escape) = chars.next().ok_or_else(error)?;
             let decoded = match escape {
                 't' => b'\t' as u16,
