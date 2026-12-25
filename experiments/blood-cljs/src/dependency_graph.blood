@@ -1,0 +1,1686 @@
+namespace light_cljs.dependency_graph
+
+// Port of `src/dependency_graph.rs`.
+
+@derive(Eq, Hash)
+pub enum ResolvedCoordinate {
+    Local(str)
+    Git(light_cljs.library_manifest.GitCoordinate)
+    Maven(light_cljs.library_manifest.MavenCoordinate)
+}
+
+pub fn ResolvedCoordinate.clone_coord(c: ResolvedCoordinate) -> ResolvedCoordinate {
+    match c {
+        .Local(p) => .Local(p.clone())
+        .Git(g) => .Git(g.clone_git())
+        .Maven(m) => .Maven(light_cljs.library_manifest.MavenCoordinate { version: m.version.clone() })
+    }
+}
+
+pub fn ResolvedCoordinate.local_dir(c: ResolvedCoordinate) -> Option<str> {
+    if c is .Local(p) { .Some(p.clone()) } else { .None }
+}
+
+priv fn normalize_deps_root(raw: Option<str>) -> str {
+    let .Some(r) = raw else { return "" }
+    let rb: [u8] = r
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..rb.len() {
+        if rb[i] == '/' || rb[i] == '\\' {
+            if i > start {
+                let sr = try std.text.from_utf8_slice(rb[start..i])
+                if sr is .Ok(seg) {
+                    if seg != "." { parts.push(move seg) }
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < rb.len() {
+        let sr = try std.text.from_utf8_slice(rb[start..rb.len()])
+        if sr is .Ok(seg) {
+            if seg != "." { parts.push(move seg) }
+        }
+    }
+    if parts.is_empty() { "" } else { std.text.join(parts, "/") }
+}
+
+pub fn ResolvedCoordinate.key_str(c: ResolvedCoordinate) -> str {
+    match c {
+        .Local(p) => "L:${p.len()}:$p"
+        .Git(g) => {
+            let dr = normalize_deps_root(g.deps_root)
+            "G:${g.url.len()}:${g.url}:${g.sha.len()}:${g.sha}:${dr.len()}:$dr"
+        }
+        .Maven(m) => "M:${m.version.len()}:${m.version}"
+    }
+}
+
+pub fn ResolvedCoordinate.same_pin(a: ResolvedCoordinate, b: ResolvedCoordinate) -> bool {
+    a.key_str() == b.key_str()
+}
+
+pub fn ResolvedCoordinate.format(c: ResolvedCoordinate) -> str {
+    match c {
+        .Local(p) => "{:local/root ${light_cljs.build_config.debug_quote(p)}}"
+        .Git(g) => g.format()
+        .Maven(m) => m.format()
+    }
+}
+
+pub fn cmp_resolved_coordinate(a: ResolvedCoordinate, b: ResolvedCoordinate) -> Ordering {
+    match a {
+        .Local(pa) => match b {
+            .Local(pb) => light_cljs.build_config.cmp_str_bytes(pa, pb)
+            _ => .Less
+        }
+        .Git(ga) => match b {
+            .Local(_) => .Greater
+            .Git(gb) => light_cljs.library_manifest.cmp_git_coordinate(ga, gb)
+            .Maven(_) => .Less
+        }
+        .Maven(ma) => match b {
+            .Maven(mb) => light_cljs.build_config.cmp_str_bytes(ma.version, mb.version)
+            _ => .Greater
+        }
+    }
+}
+
+@derive(Eq, Hash)
+pub struct DeclarationSite {
+    pub file: str
+    pub span: Option<light_cljs.library_manifest.ManifestSpan>
+}
+
+pub fn DeclarationSite.clone_site(s: DeclarationSite) -> DeclarationSite {
+    DeclarationSite { file: s.file.clone(), span: s.span }
+}
+
+pub fn DeclarationSite.format(s: DeclarationSite) -> str {
+    match s.span {
+        .Some(sp) => {
+            let (ln, col) = sp.line_column()
+            "${s.file}:$ln:$col"
+        }
+        .None => s.file.clone()
+    }
+}
+
+priv fn clone_opt_site(s: Option<DeclarationSite>) -> Option<DeclarationSite> {
+    match s { .Some(ds) => .Some(ds.clone_site()), .None => .None }
+}
+
+pub struct DependencyEdge {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub coordinate: ResolvedCoordinate
+    pub exclusions: Vec<light_cljs.library_manifest.LibraryName>
+    pub declared_at: Option<DeclarationSite>
+}
+
+pub fn DependencyEdge.clone_edge(e: DependencyEdge) -> DependencyEdge {
+    let ex: Vec<light_cljs.library_manifest.LibraryName> = Vec.with_capacity(e.exclusions.len())
+    for i in 0..e.exclusions.len() { ex.push(e.exclusions[i].clone_lib()) }
+    DependencyEdge {
+        library: e.library.clone_lib()
+        coordinate: e.coordinate.clone_coord()
+        exclusions: move ex
+        declared_at: clone_opt_site(e.declared_at)
+    }
+}
+
+pub struct OverridePin {
+    pub coordinate: ResolvedCoordinate
+    pub exclusions: Vec<light_cljs.library_manifest.LibraryName>
+    pub declared_at: Option<DeclarationSite>
+}
+
+pub struct RootSpec {
+    pub project_dir: Option<str>
+    pub dependencies: Vec<DependencyEdge>
+    pub overrides: Vec<(light_cljs.library_manifest.LibraryName, OverridePin)>
+}
+
+@derive(Eq, Hash)
+pub struct SkippedPlatformEdge {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub version: Option<str>
+    pub scope: Option<str>
+}
+
+pub fn SkippedPlatformEdge.clone_skip(s: SkippedPlatformEdge) -> SkippedPlatformEdge {
+    SkippedPlatformEdge {
+        library: s.library.clone_lib()
+        version: match s.version { .Some(v) => .Some(v.clone()), .None => .None }
+        scope: match s.scope { .Some(sc) => .Some(sc.clone()), .None => .None }
+    }
+}
+
+priv fn cmp_skipped(a: SkippedPlatformEdge, b: SkippedPlatformEdge) -> Ordering {
+    let o1 = light_cljs.library_manifest.cmp_library_name(a.library, b.library)
+    if o1 != .Equal { return o1 }
+    let o2 = light_cljs.library_manifest.cmp_option_str(a.version, b.version)
+    if o2 != .Equal { return o2 }
+    light_cljs.library_manifest.cmp_option_str(a.scope, b.scope)
+}
+
+pub struct CoordinateMetadata {
+    pub dependencies: Vec<DependencyEdge>
+    pub skipped_platform: Vec<SkippedPlatformEdge>
+}
+
+@derive(Eq, Hash)
+pub struct DependencyStep {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub declared_coordinate: ResolvedCoordinate
+    pub selected_coordinate: ResolvedCoordinate
+    pub declared_at: Option<DeclarationSite>
+}
+
+pub fn DependencyStep.clone_step(s: DependencyStep) -> DependencyStep {
+    DependencyStep {
+        library: s.library.clone_lib()
+        declared_coordinate: s.declared_coordinate.clone_coord()
+        selected_coordinate: s.selected_coordinate.clone_coord()
+        declared_at: clone_opt_site(s.declared_at)
+    }
+}
+
+priv fn clone_steps(vs: [DependencyStep]) -> Vec<DependencyStep> {
+    let out: Vec<DependencyStep> = Vec.with_capacity(vs.len())
+    for i in 0..vs.len() { out.push(vs[i].clone_step()) }
+    out
+}
+
+priv fn steps_eq(a: [DependencyStep], b: [DependencyStep]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SelectionReason {
+    RootPin
+    OverridePin
+    Transitive
+}
+
+@derive(Eq, Hash)
+pub struct DisplacedRequest {
+    pub coordinate: ResolvedCoordinate
+    pub via: Vec<DependencyStep>
+    pub declared_at: Option<DeclarationSite>
+}
+
+pub struct SelectedLibrary {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub coordinate: ResolvedCoordinate
+    pub selection: SelectionReason
+    pub via: Vec<DependencyStep>
+    pub duplicate_via: Vec<Vec<DependencyStep>>
+    pub displaced: Vec<DisplacedRequest>
+    pub dependencies: Vec<light_cljs.library_manifest.LibraryName>
+}
+
+@derive(Eq, Hash)
+pub struct ExcludedEdge {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub coordinate: ResolvedCoordinate
+    pub parent_via: Vec<DependencyStep>
+    pub declared_at: Option<DeclarationSite>
+}
+
+@derive(Eq, Hash)
+pub enum ExclusionOrigin {
+    RootDependency(light_cljs.library_manifest.LibraryName)
+    OverridePin(light_cljs.library_manifest.LibraryName)
+    TransitiveEdge {
+        parent: light_cljs.library_manifest.LibraryName
+        target: light_cljs.library_manifest.LibraryName
+    }
+}
+
+pub fn ExclusionOrigin.clone_origin(o: ExclusionOrigin) -> ExclusionOrigin {
+    match o {
+        .RootDependency(l) => .RootDependency(l.clone_lib())
+        .OverridePin(l) => .OverridePin(l.clone_lib())
+        .TransitiveEdge { parent, target } => .TransitiveEdge { parent: parent.clone_lib(), target: target.clone_lib() }
+    }
+}
+
+pub fn ExclusionOrigin.format(o: ExclusionOrigin) -> str {
+    match o {
+        .RootDependency(l) => "root ${l.format()}"
+        .OverridePin(l) => ":override-deps ${l.format()}"
+        .TransitiveEdge { parent, target } => "${parent.format()} -> ${target.format()}"
+    }
+}
+
+pub enum DependencyTreeNode {
+    Selected {
+        library: light_cljs.library_manifest.LibraryName
+        declared_coordinate: ResolvedCoordinate
+        selected_coordinate: ResolvedCoordinate
+        selection: SelectionReason
+        repeated: bool
+        overridden: bool
+        children: Vec<DependencyTreeNode>
+    }
+    Excluded {
+        library: light_cljs.library_manifest.LibraryName
+        coordinate: ResolvedCoordinate
+        pattern: light_cljs.library_manifest.LibraryName
+        excluded_by: ExclusionOrigin
+    }
+    SkippedPlatform {
+        library: light_cljs.library_manifest.LibraryName
+        version: Option<str>
+        scope: Option<str>
+    }
+}
+
+pub struct ResolvedGraph {
+    pub root_dependencies: Vec<light_cljs.library_manifest.LibraryName>
+    pub libraries: Vec<SelectedLibrary>
+    pub excluded_edges: Vec<ExcludedEdge>
+    pub tree: Vec<DependencyTreeNode>
+    pub unused_overrides: Vec<(light_cljs.library_manifest.LibraryName, ResolvedCoordinate)>
+}
+
+pub struct ConflictBranch {
+    pub coordinate: ResolvedCoordinate
+    pub via: Vec<DependencyStep>
+    pub declared_at: Option<DeclarationSite>
+}
+
+pub fn format_via(via: [DependencyStep]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("project")
+    for i in 0..via.len() {
+        b.push_str(" -> ")
+        b.push_str(via[i].library.format())
+    }
+    b.to_str() ?? "project"
+}
+
+pub fn ConflictBranch.format(cb: ConflictBranch) -> str {
+    let base = "${cb.coordinate.format()} via ${format_via(cb.via.view_of())}"
+    match cb.declared_at {
+        .Some(site) => "$base (${site.format()})"
+        .None => base
+    }
+}
+
+pub struct CycleNode {
+    pub owner: light_cljs.local_resolver.LibraryOwner
+    pub coordinate: Option<ResolvedCoordinate>
+}
+
+pub fn CycleNode.format(n: CycleNode) -> str {
+    match n.coordinate {
+        .Some(c) => "${n.owner.format()} (${c.format()})"
+        .None => n.owner.format()
+    }
+}
+
+// Flat error enum (no Box<*ErrorKind> wrapper).
+pub enum GraphResolveError {
+    DuplicateRootDependency {
+        library: light_cljs.library_manifest.LibraryName
+        first: ResolvedCoordinate
+        second: ResolvedCoordinate
+    }
+    VersionConflict {
+        library: light_cljs.library_manifest.LibraryName
+        first: ConflictBranch
+        second: ConflictBranch
+    }
+    Cycle {
+        cycle: Vec<CycleNode>
+        via: Vec<DependencyStep>
+        declared_at: Option<DeclarationSite>
+    }
+    Metadata {
+        library: light_cljs.library_manifest.LibraryName
+        coordinate: ResolvedCoordinate
+        via: Vec<DependencyStep>
+        source: str
+    }
+}
+
+priv fn cycle_matched_by_local_dir(cycle: [CycleNode]) -> bool {
+    if cycle.len() < 2 { return false }
+    cycle[0].owner != cycle[cycle.len() - 1].owner
+}
+
+pub fn GraphResolveError.format(e: GraphResolveError) -> str {
+    match e {
+        .DuplicateRootDependency { library, first, second } => {
+            "duplicate root dependency for ${library.format()}: ${first.format()} vs ${second.format()}"
+        }
+        .VersionConflict { library, first, second } => {
+            "conflicting transitive coordinates for ${library.format()}:\n  ${first.format()}\n  ${second.format()}\nPin ${library.format()} explicitly in the project's deps.edn :deps or exclude one branch to resolve this conflict."
+        }
+        .Cycle { cycle, via, declared_at } => {
+            let b = std.bytes.Bytes.new()
+            if declared_at is .Some(site) {
+                b.push_str("${site.format()}: ")
+            }
+            b.push_str("dependency cycle: ")
+            let show_coords = cycle_matched_by_local_dir(cycle.view_of())
+            for i in 0..cycle.len() {
+                if i > 0 { b.push_str(" -> ") }
+                if show_coords {
+                    b.push_str(cycle[i].format())
+                } else {
+                    b.push_str(cycle[i].owner.format())
+                }
+            }
+            let first_is_proj = !cycle.is_empty() && cycle[0].owner is .Project
+            if !first_is_proj && !via.is_empty() {
+                b.push_str(" (via ${format_via(via.view_of())})")
+            }
+            b.to_str() ?? ""
+        }
+        .Metadata { library, coordinate, via, source } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("failed to load metadata for ${library.format()} (${coordinate.format()}) via ${format_via(via.view_of())}")
+            if !via.is_empty() {
+                if via[via.len() - 1].declared_at is .Some(site) {
+                    b.push_str(" (declared at ${site.format()})")
+                }
+            }
+            b.push_str(": $source")
+            b.to_str() ?? ""
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exclusion & set helpers (kept sorted for canonical keys and deterministic order)
+
+priv fn exclusion_pattern_matches(pattern: light_cljs.library_manifest.LibraryName, target: light_cljs.library_manifest.LibraryName) -> bool {
+    (pattern.group == "*" || pattern.group == target.group)
+        && (pattern.artifact == "*" || pattern.artifact == target.artifact)
+}
+
+priv fn exclusions_match(exclusions: [light_cljs.library_manifest.LibraryName], target: light_cljs.library_manifest.LibraryName) -> bool {
+    for i in 0..exclusions.len() {
+        if exclusion_pattern_matches(exclusions[i], target) { return true }
+    }
+    false
+}
+
+priv fn exclusions_at_least_as_permissive(
+    prev: [light_cljs.library_manifest.LibraryName],
+    next: [light_cljs.library_manifest.LibraryName]
+) -> bool {
+    for i in 0..prev.len() {
+        let matched = for j in 0..next.len() {
+            if exclusion_pattern_matches(next[j], prev[i]) { break true }
+        } else { false }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn sort_dedup_libs(mut xs: Vec<light_cljs.library_manifest.LibraryName>) {
+    xs.sort_by({ a, b => light_cljs.library_manifest.cmp_library_name(a, b) })
+    let out: Vec<light_cljs.library_manifest.LibraryName> = []
+    for i in 0..xs.len() {
+        if out.is_empty() || out[out.len() - 1] != xs[i] {
+            out.push(xs[i].clone_lib())
+        }
+    }
+    xs = move out
+}
+
+priv fn clone_libs(xs: [light_cljs.library_manifest.LibraryName]) -> Vec<light_cljs.library_manifest.LibraryName> {
+    let out: Vec<light_cljs.library_manifest.LibraryName> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i].clone_lib()) }
+    out
+}
+
+priv fn libs_eq(a: [light_cljs.library_manifest.LibraryName], b: [light_cljs.library_manifest.LibraryName]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn libs_key(xs: [light_cljs.library_manifest.LibraryName]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..xs.len() {
+        let s = xs[i].format()
+        b.push_str("${s.len()}:$s;")
+    }
+    b.to_str() ?? ""
+}
+
+priv fn opt_site_key(s: Option<DeclarationSite>) -> str {
+    match s {
+        .None => "N"
+        .Some(ds) => match ds.span {
+            .None => "F:${ds.file.len()}:${ds.file}"
+            .Some(sp) => "S:${ds.file.len()}:${ds.file}:${sp.start}:${sp.end}:${sp.line}:${sp.column}"
+        }
+    }
+}
+
+priv fn step_key_str(s: DependencyStep) -> str {
+    let ln = s.library.format()
+    let dk = s.declared_coordinate.key_str()
+    let sk = s.selected_coordinate.key_str()
+    let ok = opt_site_key(s.declared_at)
+    "${ln.len()}:$ln|${dk.len()}:$dk|${sk.len()}:$sk|$ok;"
+}
+
+priv fn cache_key_str(lib: light_cljs.library_manifest.LibraryName, coord: ResolvedCoordinate) -> str {
+    let ln = lib.format()
+    let ck = coord.key_str()
+    "${ln.len()}:$ln|${ck.len()}:$ck"
+}
+
+priv fn extend_sorted_libs(mut target: Vec<light_cljs.library_manifest.LibraryName>, extra: [light_cljs.library_manifest.LibraryName]) {
+    if extra.is_empty() { return }
+    for i in 0..extra.len() { target.push(extra[i].clone_lib()) }
+    sort_dedup_libs(mut target)
+}
+
+// ---------------------------------------------------------------------------
+// Core BFS resolution, cycle check, and tree building
+
+struct CoordinatePin {
+    coordinate: ResolvedCoordinate
+    selection: SelectionReason
+}
+
+struct RootEdgePlan {
+    library: light_cljs.library_manifest.LibraryName
+    step: DependencyStep
+    direct_exclusions: Vec<light_cljs.library_manifest.LibraryName>
+    exclusions: Vec<light_cljs.library_manifest.LibraryName>
+}
+
+struct QueueItem {
+    library: light_cljs.library_manifest.LibraryName
+    via: Vec<DependencyStep>
+    exclusions: Vec<light_cljs.library_manifest.LibraryName>
+}
+
+priv fn detect_path_cycle(
+    project_dir: Option<str>,
+    parent_via: [DependencyStep],
+    child_library: light_cljs.library_manifest.LibraryName,
+    child_coord: ResolvedCoordinate
+) -> Option<Vec<CycleNode>> {
+    let child_local = child_coord.local_dir()
+    if project_dir is .Some(pdir) {
+        if child_local == .Some(pdir.clone()) {
+            let cycle: Vec<CycleNode> = Vec.with_capacity(parent_via.len() + 2)
+            cycle.push(CycleNode { owner: .Project, coordinate: .Some(.Local(pdir.clone())) })
+            for i in 0..parent_via.len() {
+                cycle.push(CycleNode { owner: .Library(parent_via[i].library.clone_lib()), coordinate: .Some(parent_via[i].selected_coordinate.clone_coord()) })
+            }
+            cycle.push(CycleNode { owner: .Library(child_library.clone_lib()), coordinate: .Some(child_coord.clone_coord()) })
+            return .Some(move cycle)
+        }
+    }
+    let cycle_start: Option<u64> = for i in 0..parent_via.len() {
+        let step = parent_via[i]
+        let same_lib = step.library == child_library
+        let same_dir = match child_local {
+            .Some(tdir) => step.selected_coordinate.local_dir() == .Some(tdir.clone())
+            .None => false
+        }
+        if same_lib || same_dir { break .Some(i) }
+    } else { .None }
+    let .Some(cs) = cycle_start else { return .None }
+    let cycle: Vec<CycleNode> = Vec.with_capacity(parent_via.len() - cs + 1)
+    for i in cs..parent_via.len() {
+        cycle.push(CycleNode { owner: .Library(parent_via[i].library.clone_lib()), coordinate: .Some(parent_via[i].selected_coordinate.clone_coord()) })
+    }
+    cycle.push(CycleNode { owner: .Library(child_library.clone_lib()), coordinate: .Some(child_coord.clone_coord()) })
+    .Some(move cycle)
+}
+
+struct CycleStackEntry {
+    owner: light_cljs.local_resolver.LibraryOwner
+    coordinate: Option<ResolvedCoordinate>
+    local_dir: Option<str>
+}
+
+struct SafeState {
+    exclusions: Vec<light_cljs.library_manifest.LibraryName>
+    libs: Vec<light_cljs.library_manifest.LibraryName>
+    local_dirs: Vec<str>
+}
+
+struct CycleChecker {
+    stack: Vec<CycleStackEntry>
+    safe_states: Map<light_cljs.library_manifest.LibraryName, Vec<SafeState>>
+}
+
+priv fn libs_contains(libs: [light_cljs.library_manifest.LibraryName], target: light_cljs.library_manifest.LibraryName) -> bool {
+    for i in 0..libs.len() {
+        if libs[i] == target { return true }
+    }
+    false
+}
+
+priv fn strs_contains(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn safe_intersects_stack(libs: [light_cljs.library_manifest.LibraryName], local_dirs: [str], stack: [CycleStackEntry]) -> bool {
+    for i in 0..stack.len() {
+        let entry = stack[i]
+        if entry.owner is .Library(nm) {
+            if libs_contains(libs, nm) { return true }
+        }
+        if entry.local_dir is .Some(ld) {
+            if strs_contains(local_dirs, ld) { return true }
+        }
+    }
+    false
+}
+
+priv fn cc_visit(
+    mut c: CycleChecker,
+    libraries: [SelectedLibrary],
+    library_indices: Map<light_cljs.library_manifest.LibraryName, u64>,
+    override_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    metadata_cache: Map<str, Vec<DependencyEdge>>,
+    library: light_cljs.library_manifest.LibraryName,
+    mut via: Vec<DependencyStep>,
+    exclusions: [light_cljs.library_manifest.LibraryName]
+) -> (Vec<light_cljs.library_manifest.LibraryName>, Vec<str>) fails { GraphResolveError } {
+    if c.safe_states.get_view(library) is .Some(states) {
+        for si in 0..states.len() {
+            let st = states[si]
+            if exclusions_at_least_as_permissive(st.exclusions.view_of(), exclusions)
+                && !safe_intersects_stack(st.libs.view_of(), st.local_dirs.view_of(), c.stack.view_of()) {
+                return (clone_libs(st.libs.view_of()), st.local_dirs.clone())
+            }
+        }
+    }
+    let .Some(index) = library_indices.lookup(library) else {
+        return ([], [])
+    }
+    let coord = libraries[index].coordinate.clone_coord()
+    let local_dir = coord.local_dir()
+    c.stack.push(CycleStackEntry {
+        owner: .Library(library.clone_lib())
+        coordinate: .Some(coord.clone_coord())
+        local_dir: match local_dir { .Some(d) => .Some(d.clone()), .None => .None }
+    })
+    let reach_libs: Vec<light_cljs.library_manifest.LibraryName> = [library.clone_lib()]
+    let reach_dirs: Vec<str> = match local_dir { .Some(d) => [d.clone()], .None => [] }
+    let ckey = cache_key_str(library, coord)
+    let outgoing: Vec<DependencyEdge> = match metadata_cache.get_view(ckey) {
+        .Some(es) => {
+            let copy: Vec<DependencyEdge> = Vec.with_capacity(es.len())
+            for i in 0..es.len() { copy.push(es[i].clone_edge()) }
+            move copy
+        }
+        .None => []
+    }
+    for i in 0..outgoing.len() {
+        let edge = outgoing[i]
+        if exclusions_match(exclusions, edge.library) { continue }
+        let .Some(cidx) = library_indices.lookup(edge.library) else { continue }
+        let ccoord = libraries[cidx].coordinate.clone_coord()
+        let cldir = ccoord.local_dir()
+        via.push(DependencyStep {
+            library: edge.library.clone_lib()
+            declared_coordinate: edge.coordinate.clone_coord()
+            selected_coordinate: ccoord.clone_coord()
+            declared_at: clone_opt_site(edge.declared_at)
+        })
+        let cycle_start: Option<u64> = for si in 0..c.stack.len() {
+            let se = c.stack[si]
+            let same_lib = match se.owner { .Project => false, .Library(nm) => nm == edge.library }
+            let same_dir = match cldir {
+                .Some(td) => se.local_dir == .Some(td.clone())
+                .None => false
+            }
+            if same_lib || same_dir { break .Some(si) }
+        } else { .None }
+        if cycle_start is .Some(cs) {
+            let cycle: Vec<CycleNode> = []
+            for si in cs..c.stack.len() {
+                let se = c.stack[si]
+                cycle.push(CycleNode {
+                    owner: se.owner.clone_owner()
+                    coordinate: match se.coordinate { .Some(co) => .Some(co.clone_coord()), .None => .None }
+                })
+            }
+            cycle.push(CycleNode { owner: .Library(edge.library.clone_lib()), coordinate: .Some(ccoord.clone_coord()) })
+            let err: GraphResolveError = .Cycle { cycle: move cycle, via: clone_steps(via.view_of()), declared_at: clone_opt_site(edge.declared_at) }
+            let p1 = try via.pop()
+            let p2 = try c.stack.pop()
+            assert p1.is_ok() && p2.is_ok()
+            fail err
+        }
+        let next_excl = clone_libs(exclusions)
+        extend_sorted_libs(mut next_excl, edge.exclusions.view_of())
+        if override_exclusions.get_view(edge.library) is .Some(extra) {
+            extend_sorted_libs(mut next_excl, extra.view_of())
+        }
+        let child_res = try cc_visit(mut c, libraries, library_indices, override_exclusions, metadata_cache, edge.library, mut via, next_excl.view_of())
+        let p_via = try via.pop()
+        assert p_via.is_ok()
+        match child_res {
+            .Err(err) => {
+                let p_stk = try c.stack.pop()
+                assert p_stk.is_ok()
+                fail err
+            }
+            .Ok((clibs, cdirs)) => {
+                for j in 0..clibs.len() {
+                    if !reach_libs.contains(clibs[j]) { reach_libs.push(clibs[j].clone_lib()) }
+                }
+                for j in 0..cdirs.len() {
+                    if !reach_dirs.contains(cdirs[j]) { reach_dirs.push(cdirs[j].clone()) }
+                }
+            }
+        }
+    }
+    let p_end = try c.stack.pop()
+    assert p_end.is_ok()
+    let prev_states = match c.safe_states.remove(library) {
+        .Some(v) => move v
+        .None => []
+    }
+    let already = for i in 0..prev_states.len() {
+        if libs_eq(prev_states[i].exclusions.view_of(), exclusions) { break true }
+    } else { false }
+    if !already {
+        prev_states.push(SafeState {
+            exclusions: clone_libs(exclusions)
+            libs: clone_libs(reach_libs.view_of())
+            local_dirs: reach_dirs.clone()
+        })
+    }
+    c.safe_states.insert(library.clone_lib(), move prev_states)
+    (move reach_libs, move reach_dirs)
+}
+
+priv fn check_graph_cycles(
+    project_dir: Option<str>,
+    root_edges: [RootEdgePlan],
+    libraries: [SelectedLibrary],
+    library_indices: Map<light_cljs.library_manifest.LibraryName, u64>,
+    override_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    metadata_cache: Map<str, Vec<DependencyEdge>>
+) fails { GraphResolveError } {
+    let init_stack: Vec<CycleStackEntry> = [CycleStackEntry {
+        owner: .Project
+        coordinate: match project_dir { .Some(d) => .Some(.Local(d.clone())), .None => .None }
+        local_dir: match project_dir { .Some(d) => .Some(d.clone()), .None => .None }
+    }]
+    let checker = CycleChecker {
+        stack: move init_stack
+        safe_states: Map.new()
+    }
+    for i in 0..root_edges.len() {
+        let re = root_edges[i]
+        let via: Vec<DependencyStep> = [re.step.clone_step()]
+        let _ = cc_visit(mut checker, libraries, library_indices, override_exclusions, metadata_cache, re.library, mut via, re.exclusions.view_of())?
+    }
+}
+
+priv fn record_covered_exclusions(
+    mut covered: Map<light_cljs.library_manifest.LibraryName, Vec<Vec<light_cljs.library_manifest.LibraryName>>>,
+    library: light_cljs.library_manifest.LibraryName,
+    exclusions: [light_cljs.library_manifest.LibraryName]
+) {
+    let existing = match covered.remove(library) { .Some(v) => move v, .None => [] }
+    for i in 0..existing.len() {
+        if exclusions_at_least_as_permissive(existing[i].view_of(), exclusions) {
+            covered.insert(library.clone_lib(), move existing)
+            return
+        }
+    }
+    let kept: Vec<Vec<light_cljs.library_manifest.LibraryName>> = []
+    for i in 0..existing.len() {
+        if !exclusions_at_least_as_permissive(exclusions, existing[i].view_of()) {
+            kept.push(clone_libs(existing[i].view_of()))
+        }
+    }
+    kept.push(clone_libs(exclusions))
+    covered.insert(library.clone_lib(), move kept)
+}
+
+priv fn is_subgraph_covered(
+    covered: Map<light_cljs.library_manifest.LibraryName, Vec<Vec<light_cljs.library_manifest.LibraryName>>>,
+    reachable_edges: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    library: light_cljs.library_manifest.LibraryName,
+    exclusions: [light_cljs.library_manifest.LibraryName]
+) -> bool {
+    let .Some(sets) = covered.get_view(library) else { return false }
+    let empty: [light_cljs.library_manifest.LibraryName; 0] = []
+    let reachable: [light_cljs.library_manifest.LibraryName] = match reachable_edges.get_view(library) {
+        .Some(v) => v.view_of()
+        .None => empty
+    }
+    for i in 0..sets.len() {
+        let prev = sets[i].view_of()
+        if exclusions_at_least_as_permissive(prev, exclusions) { return true }
+        let all_ok = for j in 0..reachable.len() {
+            let target = reachable[j]
+            if exclusions_match(prev, target) && !exclusions_match(exclusions, target) {
+                break false
+            }
+        } else { true }
+        if all_ok { return true }
+    }
+    false
+}
+
+priv fn compute_reachable_edges(
+    libraries: [SelectedLibrary],
+    library_indices: Map<light_cljs.library_manifest.LibraryName, u64>,
+    metadata_cache: Map<str, Vec<DependencyEdge>>
+) -> Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>> {
+    let result: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>> = Map.new()
+    for i in 0..libraries.len() {
+        let root_lib = libraries[i].library.clone_lib()
+        let reachable: Vec<light_cljs.library_manifest.LibraryName> = []
+        let reach_set: Set<light_cljs.library_manifest.LibraryName> = Set.new()
+        let seen: Set<light_cljs.library_manifest.LibraryName> = Set.new()
+        let q: Vec<light_cljs.library_manifest.LibraryName> = [root_lib.clone_lib()]
+        let _ = seen.insert(root_lib.clone_lib())
+        let q_head: u64 = 0
+        while q_head < q.len() {
+            let cur = q[q_head].clone_lib()
+            q_head += 1
+            let .Some(idx) = library_indices.lookup(cur) else { continue }
+            let ckey = cache_key_str(cur, libraries[idx].coordinate)
+            let .Some(edges) = metadata_cache.get_view(ckey) else { continue }
+            for ei in 0..edges.len() {
+                let target = edges[ei].library
+                if reach_set.insert(target.clone_lib()) { reachable.push(target.clone_lib()) }
+                if seen.insert(target.clone_lib()) { q.push(target.clone_lib()) }
+            }
+        }
+        result.insert(move root_lib, move reachable)
+    }
+    result
+}
+
+priv fn join_step_keys(keys: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..keys.len() { b.push_str(keys[i]) }
+    b.to_str() ?? ""
+}
+
+priv fn append_exclusion_rules(
+    mut rules: Vec<(light_cljs.library_manifest.LibraryName, ExclusionOrigin)>,
+    patterns: [light_cljs.library_manifest.LibraryName],
+    origin: ExclusionOrigin
+) {
+    let sorted = clone_libs(patterns)
+    sort_dedup_libs(mut sorted)
+    for i in 0..sorted.len() {
+        let pat = sorted[i]
+        let found = for j in 0..rules.len() {
+            if rules[j].0 == pat { break true }
+        } else { false }
+        if !found {
+            rules.push((pat.clone_lib(), origin.clone_origin()))
+        }
+    }
+}
+
+priv fn clone_rules(rules: [(light_cljs.library_manifest.LibraryName, ExclusionOrigin)]) -> Vec<(light_cljs.library_manifest.LibraryName, ExclusionOrigin)> {
+    let out: Vec<(light_cljs.library_manifest.LibraryName, ExclusionOrigin)> = Vec.with_capacity(rules.len())
+    for i in 0..rules.len() { out.push((rules[i].0.clone_lib(), rules[i].1.clone_origin())) }
+    out
+}
+
+priv fn find_matching_exclusion(
+    rules: [(light_cljs.library_manifest.LibraryName, ExclusionOrigin)],
+    target: light_cljs.library_manifest.LibraryName
+) -> Option<(light_cljs.library_manifest.LibraryName, ExclusionOrigin)> {
+    for i in 0..rules.len() {
+        if exclusion_pattern_matches(rules[i].0, target) {
+            return .Some((rules[i].0.clone_lib(), rules[i].1.clone_origin()))
+        }
+    }
+    .None
+}
+
+priv fn tree_node_lib_and_tag(node: DependencyTreeNode) -> (light_cljs.library_manifest.LibraryName, u8) {
+    match node {
+        .Selected { library, .. } => (library.clone_lib(), 0)
+        .Excluded { library, .. } => (library.clone_lib(), 1)
+        .SkippedPlatform { library, .. } => (library.clone_lib(), 2)
+    }
+}
+
+struct TreeBuilder {
+    covered_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<Vec<light_cljs.library_manifest.LibraryName>>>
+    via_keys: Vec<str>
+    primary_emitted: Set<light_cljs.library_manifest.LibraryName>
+    branch_exclusion_visited: Set<str>
+}
+
+priv fn tb_child_exclusions(
+    override_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    exclusions: [light_cljs.library_manifest.LibraryName],
+    edge: DependencyEdge
+) -> Vec<light_cljs.library_manifest.LibraryName> {
+    let next = clone_libs(exclusions)
+    extend_sorted_libs(mut next, edge.exclusions.view_of())
+    if override_exclusions.get_view(edge.library) is .Some(extra) {
+        extend_sorted_libs(mut next, extra.view_of())
+    }
+    next
+}
+
+priv fn tb_may_newly_exclude(
+    primary_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    reachable_edges: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    parent: light_cljs.library_manifest.LibraryName,
+    child: light_cljs.library_manifest.LibraryName,
+    next_excl: [light_cljs.library_manifest.LibraryName]
+) -> bool {
+    if next_excl.is_empty() { return false }
+    let .Some(reachable) = reachable_edges.get_view(child) else { return false }
+    for i in 0..reachable.len() {
+        let target = reachable[i]
+        if exclusions_match(next_excl, target) {
+            let p_hit = match primary_exclusions.get_view(parent) {
+                .Some(p) => exclusions_match(p.view_of(), target)
+                .None => false
+            }
+            let c_hit = match primary_exclusions.get_view(child) {
+                .Some(c) => exclusions_match(c.view_of(), target)
+                .None => false
+            }
+            if !p_hit && !c_hit { return true }
+        }
+    }
+    false
+}
+
+priv fn tb_branch_key(lib: light_cljs.library_manifest.LibraryName, excl: [light_cljs.library_manifest.LibraryName]) -> str {
+    let ln = lib.format()
+    "${ln.len()}:$ln|${libs_key(excl)}"
+}
+
+priv fn tb_descend_prepared(
+    mut tb: TreeBuilder,
+    libraries: [SelectedLibrary],
+    library_indices: Map<light_cljs.library_manifest.LibraryName, u64>,
+    override_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    primary_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    metadata_cache: Map<str, Vec<DependencyEdge>>,
+    skipped_platform_cache: Map<str, Vec<SkippedPlatformEdge>>,
+    primary_via_keys: [str],
+    primary_prefixes: Set<str>,
+    reachable_edges: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    parent: light_cljs.library_manifest.LibraryName,
+    edge: DependencyEdge,
+    child_step: DependencyStep,
+    child_key: str,
+    next_excl: Vec<light_cljs.library_manifest.LibraryName>,
+    rules: [(light_cljs.library_manifest.LibraryName, ExclusionOrigin)]
+) -> DependencyTreeNode {
+    let next_rules = clone_rules(rules)
+    append_exclusion_rules(mut next_rules, edge.exclusions.view_of(), .TransitiveEdge { parent: parent.clone_lib(), target: edge.library.clone_lib() })
+    if override_exclusions.get_view(edge.library) is .Some(extra) {
+        append_exclusion_rules(mut next_rules, extra.view_of(), .OverridePin(edge.library.clone_lib()))
+    }
+    tb.via_keys.push(child_key.clone())
+    let node = tb_build_selected(
+        mut tb, libraries, library_indices, override_exclusions, primary_exclusions,
+        metadata_cache, skipped_platform_cache, primary_via_keys, primary_prefixes, reachable_edges,
+        child_step, next_excl.view_of(), next_rules.view_of()
+    )
+    let p_vk = try tb.via_keys.pop()
+    assert p_vk.is_ok()
+    node
+}
+
+priv fn tb_descend_edge(
+    mut tb: TreeBuilder,
+    libraries: [SelectedLibrary],
+    library_indices: Map<light_cljs.library_manifest.LibraryName, u64>,
+    override_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    primary_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    metadata_cache: Map<str, Vec<DependencyEdge>>,
+    skipped_platform_cache: Map<str, Vec<SkippedPlatformEdge>>,
+    primary_via_keys: [str],
+    primary_prefixes: Set<str>,
+    reachable_edges: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    parent: light_cljs.library_manifest.LibraryName,
+    edge: DependencyEdge,
+    exclusions: [light_cljs.library_manifest.LibraryName],
+    rules: [(light_cljs.library_manifest.LibraryName, ExclusionOrigin)]
+) -> DependencyTreeNode {
+    let cidx = library_indices.lookup(edge.library) ?? 0
+    let ccoord = libraries[cidx].coordinate.clone_coord()
+    let cstep = DependencyStep {
+        library: edge.library.clone_lib()
+        declared_coordinate: edge.coordinate.clone_coord()
+        selected_coordinate: move ccoord
+        declared_at: clone_opt_site(edge.declared_at)
+    }
+    let ckey = step_key_str(cstep)
+    let next_excl = tb_child_exclusions(override_exclusions, exclusions, edge)
+    tb_descend_prepared(
+        mut tb, libraries, library_indices, override_exclusions, primary_exclusions,
+        metadata_cache, skipped_platform_cache, primary_via_keys, primary_prefixes, reachable_edges,
+        parent, edge, cstep, ckey, next_excl, rules
+    )
+}
+
+priv fn tb_build_selected(
+    mut tb: TreeBuilder,
+    libraries: [SelectedLibrary],
+    library_indices: Map<light_cljs.library_manifest.LibraryName, u64>,
+    override_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    primary_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    metadata_cache: Map<str, Vec<DependencyEdge>>,
+    skipped_platform_cache: Map<str, Vec<SkippedPlatformEdge>>,
+    primary_via_keys: [str],
+    primary_prefixes: Set<str>,
+    reachable_edges: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    step: DependencyStep,
+    exclusions: [light_cljs.library_manifest.LibraryName],
+    rules: [(light_cljs.library_manifest.LibraryName, ExclusionOrigin)]
+) -> DependencyTreeNode {
+    let index = library_indices.lookup(step.library) ?? 0
+    let selection = libraries[index].selection
+    let cur_via_key = join_step_keys(tb.via_keys.view_of())
+    let is_primary = primary_via_keys[index] == cur_via_key && !tb.primary_emitted.contains(step.library)
+    let overridden = !step.declared_coordinate.same_pin(step.selected_coordinate)
+    let ckey = cache_key_str(step.library, libraries[index].coordinate)
+    let outgoing: Vec<DependencyEdge> = match metadata_cache.get_view(ckey) {
+        .Some(es) => {
+            let copy: Vec<DependencyEdge> = Vec.with_capacity(es.len())
+            for i in 0..es.len() { copy.push(es[i].clone_edge()) }
+            move copy
+        }
+        .None => []
+    }
+    let children: Vec<DependencyTreeNode> = []
+    if is_primary {
+        let _ = tb.primary_emitted.insert(step.library.clone_lib())
+        for i in 0..outgoing.len() {
+            let edge = outgoing[i]
+            match find_matching_exclusion(rules, edge.library) {
+                .Some((pat, ex_by)) => {
+                    children.push(.Excluded {
+                        library: edge.library.clone_lib()
+                        coordinate: edge.coordinate.clone_coord()
+                        pattern: move pat
+                        excluded_by: move ex_by
+                    })
+                }
+                .None => {
+                    children.push(tb_descend_edge(
+                        mut tb, libraries, library_indices, override_exclusions, primary_exclusions,
+                        metadata_cache, skipped_platform_cache, primary_via_keys, primary_prefixes, reachable_edges,
+                        step.library, edge, exclusions, rules
+                    ))
+                }
+            }
+        }
+        if skipped_platform_cache.get_view(ckey) is .Some(skipped) {
+            for i in 0..skipped.len() {
+                let it = skipped[i]
+                children.push(.SkippedPlatform {
+                    library: it.library.clone_lib()
+                    version: match it.version { .Some(v) => .Some(v.clone()), .None => .None }
+                    scope: match it.scope { .Some(s) => .Some(s.clone()), .None => .None }
+                })
+            }
+        }
+    } else {
+        let explored_new_perm = false
+        for i in 0..outgoing.len() {
+            let edge = outgoing[i]
+            match find_matching_exclusion(rules, edge.library) {
+                .Some((pat, ex_by)) => {
+                    let excluded_at_primary = match primary_exclusions.get_view(step.library) {
+                        .Some(pe) => exclusions_match(pe.view_of(), edge.library)
+                        .None => false
+                    }
+                    if !excluded_at_primary {
+                        children.push(.Excluded {
+                            library: edge.library.clone_lib()
+                            coordinate: edge.coordinate.clone_coord()
+                            pattern: move pat
+                            excluded_by: move ex_by
+                        })
+                    }
+                }
+                .None => {
+                    let cidx = library_indices.lookup(edge.library) ?? 0
+                    let ccoord = libraries[cidx].coordinate.clone_coord()
+                    let cstep = DependencyStep {
+                        library: edge.library.clone_lib()
+                        declared_coordinate: edge.coordinate.clone_coord()
+                        selected_coordinate: move ccoord
+                        declared_at: clone_opt_site(edge.declared_at)
+                    }
+                    let child_key = step_key_str(cstep)
+                    tb.via_keys.push(child_key.clone())
+                    let on_primary_prefix = primary_prefixes.contains(join_step_keys(tb.via_keys.view_of()))
+                    let p_vk = try tb.via_keys.pop()
+    assert p_vk.is_ok()
+                    let directly_unlocked = match tb.covered_exclusions.get_view(step.library) {
+                        .Some(sets) => {
+                            let covered_open = for si in 0..sets.len() {
+                                if !exclusions_match(sets[si].view_of(), edge.library) { break true }
+                            } else { false }
+                            !covered_open
+                        }
+                        .None => true
+                    }
+                    let next_excl = tb_child_exclusions(override_exclusions, exclusions, edge)
+                    let may_unlock_deeper = !is_subgraph_covered(tb.covered_exclusions, reachable_edges, edge.library, next_excl.view_of())
+                    let bkey = tb_branch_key(edge.library, next_excl.view_of())
+                    let may_newly_exclude = tb_may_newly_exclude(primary_exclusions, reachable_edges, step.library, edge.library, next_excl.view_of())
+                        && !tb.branch_exclusion_visited.contains(bkey)
+                    if !on_primary_prefix && !directly_unlocked && !may_unlock_deeper && !may_newly_exclude {
+                        continue
+                    }
+                    if directly_unlocked || may_unlock_deeper {
+                        explored_new_perm = true
+                    }
+                    if may_newly_exclude {
+                        let _ = tb.branch_exclusion_visited.insert(move bkey)
+                    }
+                    let cnode = tb_descend_prepared(
+                        mut tb, libraries, library_indices, override_exclusions, primary_exclusions,
+                        metadata_cache, skipped_platform_cache, primary_via_keys, primary_prefixes, reachable_edges,
+                        step.library, edge, cstep, child_key, next_excl, rules
+                    )
+                    let keep = match cnode {
+                        .Selected { repeated, children: cc, .. } => !repeated || !cc.is_empty() || directly_unlocked
+                        _ => true
+                    }
+                    if keep { children.push(move cnode) }
+                }
+            }
+        }
+        if explored_new_perm || !is_subgraph_covered(tb.covered_exclusions, reachable_edges, step.library, exclusions) {
+            record_covered_exclusions(mut tb.covered_exclusions, step.library, exclusions)
+        }
+    }
+    children.sort_by({ a, b =>
+        let (la, ta) = tree_node_lib_and_tag(a)
+        let (lb, tb_tag) = tree_node_lib_and_tag(b)
+        let ol = light_cljs.library_manifest.cmp_library_name(la, lb)
+        if ol != .Equal { ol } else if ta < tb_tag { .Less } else if ta > tb_tag { .Greater } else { .Equal }
+    })
+    .Selected {
+        library: step.library.clone_lib()
+        declared_coordinate: step.declared_coordinate.clone_coord()
+        selected_coordinate: step.selected_coordinate.clone_coord()
+        selection
+        repeated: !is_primary
+        overridden
+        children: move children
+    }
+}
+
+priv fn build_dependency_tree(
+    root_edges: [RootEdgePlan],
+    libraries: [SelectedLibrary],
+    library_indices: Map<light_cljs.library_manifest.LibraryName, u64>,
+    override_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    primary_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>>,
+    metadata_cache: Map<str, Vec<DependencyEdge>>,
+    skipped_platform_cache: Map<str, Vec<SkippedPlatformEdge>>
+) -> Vec<DependencyTreeNode> {
+    let covered: Map<light_cljs.library_manifest.LibraryName, Vec<Vec<light_cljs.library_manifest.LibraryName>>> = Map.new()
+    let pkeys = primary_exclusions.keys_view()
+    for i in 0..pkeys.len() {
+        let lib = pkeys[i]
+        if primary_exclusions.get_view(lib) is .Some(excl) {
+            record_covered_exclusions(mut covered, lib, excl.view_of())
+        }
+    }
+    let primary_via_keys: Vec<str> = Vec.with_capacity(libraries.len())
+    let primary_prefixes: Set<str> = Set.new()
+    for i in 0..libraries.len() {
+        let sel = libraries[i]
+        let prefix_acc = std.bytes.Bytes.new()
+        for j in 0..sel.via.len() {
+            prefix_acc.push_str(step_key_str(sel.via[j]))
+            let _ = primary_prefixes.insert(prefix_acc.to_str() ?? "")
+        }
+        primary_via_keys.push(prefix_acc.to_str() ?? "")
+        if !sel.via.is_empty() {
+            let first = sel.via[0]
+            let re_idx: Option<u64> = for ri in 0..root_edges.len() {
+                if root_edges[ri].library == first.library { break .Some(ri) }
+            } else { .None }
+            if re_idx is .Some(ri) {
+                let path_excl = clone_libs(root_edges[ri].exclusions.view_of())
+                record_covered_exclusions(mut covered, first.library, path_excl.view_of())
+                let wi: u64 = 0
+                while wi + 1 < sel.via.len() {
+                    let par = sel.via[wi]
+                    let ch = sel.via[wi + 1]
+                    let .Some(pidx) = library_indices.lookup(par.library) else { break }
+                    let pckey = cache_key_str(par.library, libraries[pidx].coordinate)
+                    if metadata_cache.get_view(pckey) is .Some(es) {
+                        let m_idx: Option<u64> = for ei in 0..es.len() {
+                            if es[ei].library == ch.library && es[ei].coordinate == ch.declared_coordinate && es[ei].declared_at == ch.declared_at {
+                                break .Some(ei)
+                            }
+                        } else {
+                            for ei in 0..es.len() {
+                                if es[ei].library == ch.library && es[ei].coordinate.same_pin(ch.declared_coordinate) && es[ei].declared_at == ch.declared_at {
+                                    break .Some(ei)
+                                }
+                            } else { .None }
+                        }
+                        if m_idx is .Some(ei) {
+                            extend_sorted_libs(mut path_excl, es[ei].exclusions.view_of())
+                        }
+                    }
+                    if override_exclusions.get_view(ch.library) is .Some(extra) {
+                        extend_sorted_libs(mut path_excl, extra.view_of())
+                    }
+                    record_covered_exclusions(mut covered, ch.library, path_excl.view_of())
+                    wi += 1
+                }
+            }
+        }
+    }
+    let reachable_edges = compute_reachable_edges(libraries, library_indices, metadata_cache)
+    let tb = TreeBuilder {
+        covered_exclusions: move covered
+        via_keys: []
+        primary_emitted: Set.new()
+        branch_exclusion_visited: Set.new()
+    }
+    let nodes: Vec<DependencyTreeNode> = Vec.with_capacity(root_edges.len())
+    for i in 0..root_edges.len() {
+        let re = root_edges[i]
+        tb.branch_exclusion_visited = Set.new()
+        let rules: Vec<(light_cljs.library_manifest.LibraryName, ExclusionOrigin)> = []
+        append_exclusion_rules(mut rules, re.direct_exclusions.view_of(), .RootDependency(re.library.clone_lib()))
+        if override_exclusions.get_view(re.library) is .Some(extra) {
+            append_exclusion_rules(mut rules, extra.view_of(), .OverridePin(re.library.clone_lib()))
+        }
+        tb.via_keys.clear()
+        tb.via_keys.push(step_key_str(re.step))
+        let node = tb_build_selected(
+            mut tb, libraries, library_indices, override_exclusions, primary_exclusions,
+            metadata_cache, skipped_platform_cache, primary_via_keys.view_of(), primary_prefixes, reachable_edges,
+            re.step, re.exclusions.view_of(), rules.view_of()
+        )
+        let p_vk = try tb.via_keys.pop()
+    assert p_vk.is_ok()
+        nodes.push(move node)
+    }
+    nodes
+}
+
+pub fn resolve_graph_with(
+    root: RootSpec,
+    load_selected: (light_cljs.library_manifest.LibraryName, ResolvedCoordinate, [DependencyStep]) -> Result<CoordinateMetadata, str>
+) -> ResolvedGraph fails { GraphResolveError } {
+    let seen_root: Map<light_cljs.library_manifest.LibraryName, ResolvedCoordinate> = Map.new()
+    for i in 0..root.dependencies.len() {
+        let dep = root.dependencies[i]
+        if seen_root.get_view(dep.library) is .Some(first) {
+            fail .DuplicateRootDependency {
+                library: dep.library.clone_lib()
+                first: first.clone_coord()
+                second: dep.coordinate.clone_coord()
+            }
+        }
+        seen_root.insert(dep.library.clone_lib(), dep.coordinate.clone_coord())
+    }
+    let sorted_root_idx: Vec<u64> = Vec.with_capacity(root.dependencies.len())
+    for i in 0..root.dependencies.len() { sorted_root_idx.push(i) }
+    sorted_root_idx.sort_by({ a, b => light_cljs.library_manifest.cmp_library_name(root.dependencies[a].library, root.dependencies[b].library) })
+
+    let override_map: Map<light_cljs.library_manifest.LibraryName, u64> = Map.new()
+    let override_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>> = Map.new()
+    for i in 0..root.overrides.len() {
+        let lib = root.overrides[i].0
+        override_map.insert(lib.clone_lib(), i)
+        if !root.overrides[i].1.exclusions.is_empty() {
+            let ex = clone_libs(root.overrides[i].1.exclusions.view_of())
+            sort_dedup_libs(mut ex)
+            override_exclusions.insert(lib.clone_lib(), move ex)
+        }
+    }
+
+    let pins: Map<light_cljs.library_manifest.LibraryName, CoordinatePin> = Map.new()
+    for si in 0..sorted_root_idx.len() {
+        let dep = root.dependencies[sorted_root_idx[si]]
+        match override_map.lookup(dep.library) {
+            .Some(oi) => pins.insert(dep.library.clone_lib(), CoordinatePin {
+                coordinate: root.overrides[oi].1.coordinate.clone_coord()
+                selection: .OverridePin
+            })
+            .None => pins.insert(dep.library.clone_lib(), CoordinatePin {
+                coordinate: dep.coordinate.clone_coord()
+                selection: .RootPin
+            })
+        }
+    }
+    for i in 0..root.overrides.len() {
+        let lib = root.overrides[i].0
+        if !pins.contains(lib) {
+            pins.insert(lib.clone_lib(), CoordinatePin {
+                coordinate: root.overrides[i].1.coordinate.clone_coord()
+                selection: .OverridePin
+            })
+        }
+    }
+
+    let libraries: Vec<SelectedLibrary> = []
+    let library_indices: Map<light_cljs.library_manifest.LibraryName, u64> = Map.new()
+    let active_deps: Vec<Vec<light_cljs.library_manifest.LibraryName>> = []
+    let explored_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<Vec<light_cljs.library_manifest.LibraryName>>> = Map.new()
+    let primary_exclusions: Map<light_cljs.library_manifest.LibraryName, Vec<light_cljs.library_manifest.LibraryName>> = Map.new()
+    let metadata_cache: Map<str, Vec<DependencyEdge>> = Map.new()
+    let skipped_platform_cache: Map<str, Vec<SkippedPlatformEdge>> = Map.new()
+    let excluded_edges: Vec<ExcludedEdge> = []
+    let root_dependencies: Vec<light_cljs.library_manifest.LibraryName> = Vec.with_capacity(sorted_root_idx.len())
+    let root_edge_plans: Vec<RootEdgePlan> = Vec.with_capacity(sorted_root_idx.len())
+    let queue: Vec<QueueItem> = []
+
+    for si in 0..sorted_root_idx.len() {
+        let dep = root.dependencies[sorted_root_idx[si]]
+        let .Some(pin) = pins.get_view(dep.library) else { continue }
+        let eff = pin.coordinate.clone_coord()
+        let sel_reason = pin.selection
+        let step = DependencyStep {
+            library: dep.library.clone_lib()
+            declared_coordinate: dep.coordinate.clone_coord()
+            selected_coordinate: eff.clone_coord()
+            declared_at: clone_opt_site(dep.declared_at)
+        }
+        let via: Vec<DependencyStep> = [step.clone_step()]
+        if root.project_dir is .Some(pdir) {
+            if eff.local_dir() == .Some(pdir.clone()) {
+                let cycle: Vec<CycleNode> = [
+                    CycleNode { owner: .Project, coordinate: .Some(.Local(pdir.clone())) },
+                    CycleNode { owner: .Library(dep.library.clone_lib()), coordinate: .Some(move eff) }
+                ]
+                fail .Cycle { cycle: move cycle, via: move via, declared_at: clone_opt_site(dep.declared_at) }
+            }
+        }
+        let direct_excl = clone_libs(dep.exclusions.view_of())
+        sort_dedup_libs(mut direct_excl)
+        let excl = clone_libs(direct_excl.view_of())
+        if override_exclusions.get_view(dep.library) is .Some(extra) {
+            extend_sorted_libs(mut excl, extra.view_of())
+        }
+        let displaced: Vec<DisplacedRequest> = []
+        if !dep.coordinate.same_pin(eff) {
+            displaced.push(DisplacedRequest {
+                coordinate: dep.coordinate.clone_coord()
+                via: clone_steps(via.view_of())
+                declared_at: clone_opt_site(dep.declared_at)
+            })
+        }
+        let idx = libraries.len()
+        library_indices.insert(dep.library.clone_lib(), idx)
+        primary_exclusions.insert(dep.library.clone_lib(), clone_libs(excl.view_of()))
+        libraries.push(SelectedLibrary {
+            library: dep.library.clone_lib()
+            coordinate: move eff
+            selection: sel_reason
+            via: clone_steps(via.view_of())
+            duplicate_via: []
+            displaced: move displaced
+            dependencies: []
+        })
+        active_deps.push([])
+        root_dependencies.push(dep.library.clone_lib())
+        root_edge_plans.push(RootEdgePlan {
+            library: dep.library.clone_lib()
+            step: move step
+            direct_exclusions: move direct_excl
+            exclusions: clone_libs(excl.view_of())
+        })
+        explored_exclusions.insert(dep.library.clone_lib(), [clone_libs(excl.view_of())])
+        queue.push(QueueItem {
+            library: dep.library.clone_lib()
+            via: move via
+            exclusions: move excl
+        })
+    }
+
+    let q_head: u64 = 0
+    while q_head < queue.len() {
+        let item_lib = queue[q_head].library.clone_lib()
+        let item_via = clone_steps(queue[q_head].via.view_of())
+        let item_excl = clone_libs(queue[q_head].exclusions.view_of())
+        q_head += 1
+        let .Some(parent_index) = library_indices.lookup(item_lib) else { continue }
+        let parent_coord = libraries[parent_index].coordinate.clone_coord()
+        let ckey = cache_key_str(item_lib, parent_coord)
+
+        let outgoing: Vec<DependencyEdge> = match metadata_cache.get_view(ckey) {
+            .Some(cached) => {
+                let copy: Vec<DependencyEdge> = Vec.with_capacity(cached.len())
+                for i in 0..cached.len() { copy.push(cached[i].clone_edge()) }
+                move copy
+            }
+            .None => {
+                let loaded = match load_selected(item_lib, parent_coord, item_via.view_of()) {
+                    .Ok(m) => move m
+                    .Err(src_err) => fail .Metadata {
+                        library: move item_lib
+                        coordinate: move parent_coord
+                        via: move item_via
+                        source: move src_err
+                    }
+                }
+                let edges = loaded.dependencies
+                edges.sort_by({ a, b =>
+                    let ol = light_cljs.library_manifest.cmp_library_name(a.library, b.library)
+                    if ol != .Equal { ol } else { cmp_resolved_coordinate(a.coordinate, b.coordinate) }
+                })
+                let skipped = loaded.skipped_platform
+                skipped.sort_by({ a, b => cmp_skipped(a, b) })
+                let dedup_skip: Vec<SkippedPlatformEdge> = []
+                for i in 0..skipped.len() {
+                    if dedup_skip.is_empty() || dedup_skip[dedup_skip.len() - 1] != skipped[i] {
+                        dedup_skip.push(skipped[i].clone_skip())
+                    }
+                }
+                skipped_platform_cache.insert(ckey.clone(), move dedup_skip)
+                let cached_copy: Vec<DependencyEdge> = Vec.with_capacity(edges.len())
+                for i in 0..edges.len() { cached_copy.push(edges[i].clone_edge()) }
+                metadata_cache.insert(move ckey, move cached_copy)
+                move edges
+            }
+        }
+
+        for ei in 0..outgoing.len() {
+            let edge = outgoing[ei]
+            if exclusions_match(item_excl.view_of(), edge.library) {
+                let excl_edge = ExcludedEdge {
+                    library: edge.library.clone_lib()
+                    coordinate: edge.coordinate.clone_coord()
+                    parent_via: clone_steps(item_via.view_of())
+                    declared_at: clone_opt_site(edge.declared_at)
+                }
+                if !excluded_edges.contains(excl_edge) {
+                    excluded_edges.push(move excl_edge)
+                }
+                continue
+            }
+            let pin_view = pins.get_view(edge.library)
+            let has_pin = pin_view.is_some()
+            let eff_coord = match pin_view {
+                .Some(p) => p.coordinate.clone_coord()
+                .None => edge.coordinate.clone_coord()
+            }
+            let pin_sel: SelectionReason = match pin_view {
+                .Some(p) => p.selection
+                .None => .Transitive
+            }
+            let step = DependencyStep {
+                library: edge.library.clone_lib()
+                declared_coordinate: edge.coordinate.clone_coord()
+                selected_coordinate: eff_coord.clone_coord()
+                declared_at: clone_opt_site(edge.declared_at)
+            }
+            let next_via = clone_steps(item_via.view_of())
+            next_via.push(move step)
+
+            if detect_path_cycle(root.project_dir, item_via.view_of(), edge.library, eff_coord) is .Some(cycle) {
+                fail .Cycle { cycle: move cycle, via: move next_via, declared_at: clone_opt_site(edge.declared_at) }
+            }
+            if !active_deps[parent_index].contains(edge.library) {
+                active_deps[parent_index].push(edge.library.clone_lib())
+            }
+            match library_indices.lookup(edge.library) {
+                .Some(eidx) => {
+                    let existing_coord = libraries[eidx].coordinate.clone_coord()
+                    if !has_pin && !existing_coord.same_pin(eff_coord) {
+                        let first_decl: Option<DeclarationSite> = if !libraries[eidx].via.is_empty() {
+                            clone_opt_site(libraries[eidx].via[libraries[eidx].via.len() - 1].declared_at)
+                        } else { .None }
+                        fail .VersionConflict {
+                            library: edge.library.clone_lib()
+                            first: ConflictBranch {
+                                coordinate: move existing_coord
+                                via: clone_steps(libraries[eidx].via.view_of())
+                                declared_at: move first_decl
+                            }
+                            second: ConflictBranch {
+                                coordinate: move eff_coord
+                                via: move next_via
+                                declared_at: clone_opt_site(edge.declared_at)
+                            }
+                        }
+                    }
+                    let last_i = next_via.len() - 1
+                    next_via[last_i].selected_coordinate = existing_coord.clone_coord()
+                    let is_dup_primary = steps_eq(libraries[eidx].via.view_of(), next_via.view_of())
+                    let in_dups = for di in 0..libraries[eidx].duplicate_via.len() {
+                        if steps_eq(libraries[eidx].duplicate_via[di].view_of(), next_via.view_of()) { break true }
+                    } else { false }
+                    if !is_dup_primary && !in_dups {
+                        libraries[eidx].duplicate_via.push(clone_steps(next_via.view_of()))
+                    }
+                    if has_pin && !edge.coordinate.same_pin(existing_coord) {
+                        let req = DisplacedRequest {
+                            coordinate: edge.coordinate.clone_coord()
+                            via: clone_steps(next_via.view_of())
+                            declared_at: clone_opt_site(edge.declared_at)
+                        }
+                        if !libraries[eidx].displaced.contains(req) {
+                            libraries[eidx].displaced.push(move req)
+                        }
+                    }
+                }
+                .None => {
+                    let displaced: Vec<DisplacedRequest> = []
+                    if has_pin && !edge.coordinate.same_pin(eff_coord) {
+                        displaced.push(DisplacedRequest {
+                            coordinate: edge.coordinate.clone_coord()
+                            via: clone_steps(next_via.view_of())
+                            declared_at: clone_opt_site(edge.declared_at)
+                        })
+                    }
+                    let idx = libraries.len()
+                    library_indices.insert(edge.library.clone_lib(), idx)
+                    libraries.push(SelectedLibrary {
+                        library: edge.library.clone_lib()
+                        coordinate: move eff_coord
+                        selection: pin_sel
+                        via: clone_steps(next_via.view_of())
+                        duplicate_via: []
+                        displaced: move displaced
+                        dependencies: []
+                    })
+                    active_deps.push([])
+                }
+            }
+            let next_excl = clone_libs(item_excl.view_of())
+            extend_sorted_libs(mut next_excl, edge.exclusions.view_of())
+            if override_exclusions.get_view(edge.library) is .Some(extra) {
+                extend_sorted_libs(mut next_excl, extra.view_of())
+            }
+            if !primary_exclusions.contains(edge.library) {
+                primary_exclusions.insert(edge.library.clone_lib(), clone_libs(next_excl.view_of()))
+            }
+            let prev_sets = match explored_exclusions.remove(edge.library) { .Some(v) => move v, .None => [] }
+            let dominated = for si in 0..prev_sets.len() {
+                if exclusions_at_least_as_permissive(prev_sets[si].view_of(), next_excl.view_of()) { break true }
+            } else { false }
+            if !dominated {
+                let kept: Vec<Vec<light_cljs.library_manifest.LibraryName>> = []
+                for si in 0..prev_sets.len() {
+                    if !exclusions_at_least_as_permissive(next_excl.view_of(), prev_sets[si].view_of()) {
+                        kept.push(clone_libs(prev_sets[si].view_of()))
+                    }
+                }
+                kept.push(clone_libs(next_excl.view_of()))
+                explored_exclusions.insert(edge.library.clone_lib(), move kept)
+                queue.push(QueueItem {
+                    library: edge.library.clone_lib()
+                    via: move next_via
+                    exclusions: move next_excl
+                })
+            } else {
+                explored_exclusions.insert(edge.library.clone_lib(), move prev_sets)
+            }
+        }
+    }
+
+    check_graph_cycles(root.project_dir, root_edge_plans.view_of(), libraries.view_of(), library_indices, override_exclusions, metadata_cache)?
+
+    for i in 0..libraries.len() {
+        let deps = clone_libs(active_deps[i].view_of())
+        deps.sort_by({ a, b => light_cljs.library_manifest.cmp_library_name(a, b) })
+        libraries[i].dependencies = move deps
+    }
+
+    let tree = build_dependency_tree(
+        root_edge_plans.view_of(),
+        libraries.view_of(),
+        library_indices,
+        override_exclusions,
+        primary_exclusions,
+        metadata_cache,
+        skipped_platform_cache
+    )
+
+    let unused_overrides: Vec<(light_cljs.library_manifest.LibraryName, ResolvedCoordinate)> = []
+    for i in 0..root.overrides.len() {
+        let lib = root.overrides[i].0
+        if !library_indices.contains(lib) {
+            unused_overrides.push((lib.clone_lib(), root.overrides[i].1.coordinate.clone_coord()))
+        }
+    }
+    unused_overrides.sort_by({ a, b => light_cljs.library_manifest.cmp_library_name(a.0, b.0) })
+
+    ResolvedGraph {
+        root_dependencies: move root_dependencies
+        libraries: move libraries
+        excluded_edges: move excluded_edges
+        tree: move tree
+        unused_overrides: move unused_overrides
+    }
+}
+
+pub fn edges_from_manifest(
+    manifest: light_cljs.library_manifest.LibraryManifest,
+    resolve_local: (light_cljs.library_manifest.Dependency, str) -> str
+) -> Vec<DependencyEdge> {
+    let edges: Vec<DependencyEdge> = Vec.with_capacity(manifest.deps.len())
+    for i in 0..manifest.deps.len() {
+        let dep = manifest.deps[i]
+        let coord: ResolvedCoordinate = match dep.coordinate {
+            .Local(l) => .Local(resolve_local(dep, l.root))
+            .Git(g) => .Git(g.clone_git())
+            .Maven(m) => .Maven(light_cljs.library_manifest.MavenCoordinate { version: m.version.clone() })
+        }
+        let ex: Vec<light_cljs.library_manifest.LibraryName> = Vec.with_capacity(dep.exclusions.len())
+        for j in 0..dep.exclusions.len() { ex.push(dep.exclusions[j].library.clone_lib()) }
+        edges.push(DependencyEdge {
+            library: dep.library.clone_lib()
+            coordinate: move coord
+            exclusions: move ex
+            declared_at: .Some(DeclarationSite { file: manifest.path.clone(), span: .Some(dep.coordinate_span) })
+        })
+    }
+    edges
+}
+
+pub fn overrides_from_manifest(
+    manifest: light_cljs.library_manifest.LibraryManifest,
+    resolve_local: (light_cljs.library_manifest.Dependency, str) -> str
+) -> Vec<(light_cljs.library_manifest.LibraryName, OverridePin)> {
+    let out: Vec<(light_cljs.library_manifest.LibraryName, OverridePin)> = []
+    for i in 0..manifest.override_deps.len() {
+        let dep = manifest.override_deps[i]
+        let coord: ResolvedCoordinate = match dep.coordinate {
+            .Local(l) => .Local(resolve_local(dep, l.root))
+            .Git(g) => .Git(g.clone_git())
+            .Maven(m) => .Maven(light_cljs.library_manifest.MavenCoordinate { version: m.version.clone() })
+        }
+        let ex: Vec<light_cljs.library_manifest.LibraryName> = Vec.with_capacity(dep.exclusions.len())
+        for j in 0..dep.exclusions.len() { ex.push(dep.exclusions[j].library.clone_lib()) }
+        let pin = OverridePin {
+            coordinate: move coord
+            exclusions: move ex
+            declared_at: .Some(DeclarationSite { file: manifest.path.clone(), span: .Some(dep.coordinate_span) })
+        }
+        let found: Option<u64> = for j in 0..out.len() {
+            if out[j].0 == dep.library { break .Some(j) }
+        } else { .None }
+        match found {
+            .Some(j) => { out[j] = (dep.library.clone_lib(), move pin) }
+            .None => out.push((dep.library.clone_lib(), move pin))
+        }
+    }
+    out
+}
+
+test "dependency_graph resolves diamond with root pin and per-path exclusion" {
+    let .Some(la) = light_cljs.library_manifest.LibraryName.parse("g/a") else { assert false; return }
+    let .Some(lb) = light_cljs.library_manifest.LibraryName.parse("g/b") else { assert false; return }
+    let .Some(lc) = light_cljs.library_manifest.LibraryName.parse("g/c") else { assert false; return }
+    let root = RootSpec {
+        project_dir: .None
+        dependencies: [
+            DependencyEdge { library: la.clone_lib(), coordinate: .Maven(light_cljs.library_manifest.MavenCoordinate { version: "1.0" }), exclusions: [lc.clone_lib()], declared_at: .None },
+            DependencyEdge { library: lb.clone_lib(), coordinate: .Maven(light_cljs.library_manifest.MavenCoordinate { version: "1.0" }), exclusions: [], declared_at: .None }
+        ]
+        overrides: []
+    }
+    let g = resolve_graph_with(root, { lib, _coord, _via =>
+        if lib == la || lib == lb {
+            .Ok(CoordinateMetadata {
+                dependencies: [DependencyEdge { library: lc.clone_lib(), coordinate: .Maven(light_cljs.library_manifest.MavenCoordinate { version: "2.0" }), exclusions: [], declared_at: .None }]
+                skipped_platform: []
+            })
+        } else {
+            .Ok(CoordinateMetadata { dependencies: [], skipped_platform: [] })
+        }
+    })?
+    assert g.libraries.len() == 3
+    assert g.excluded_edges.len() == 1
+}
+
+test "dependency_graph detects cycle across direct roots" {
+    let .Some(la) = light_cljs.library_manifest.LibraryName.parse("g/a") else { assert false; return }
+    let .Some(lb) = light_cljs.library_manifest.LibraryName.parse("g/b") else { assert false; return }
+    let root = RootSpec {
+        project_dir: .None
+        dependencies: [
+            DependencyEdge { library: la.clone_lib(), coordinate: .Maven(light_cljs.library_manifest.MavenCoordinate { version: "1" }), exclusions: [], declared_at: .None },
+            DependencyEdge { library: lb.clone_lib(), coordinate: .Maven(light_cljs.library_manifest.MavenCoordinate { version: "1" }), exclusions: [], declared_at: .None }
+        ]
+        overrides: []
+    }
+    let r = try resolve_graph_with(root, { lib, _coord, _via =>
+        if lib == la {
+            .Ok(CoordinateMetadata {
+                dependencies: [DependencyEdge { library: lb.clone_lib(), coordinate: .Maven(light_cljs.library_manifest.MavenCoordinate { version: "1" }), exclusions: [], declared_at: .None }]
+                skipped_platform: []
+            })
+        } else {
+            .Ok(CoordinateMetadata {
+                dependencies: [DependencyEdge { library: la.clone_lib(), coordinate: .Maven(light_cljs.library_manifest.MavenCoordinate { version: "1" }), exclusions: [], declared_at: .None }]
+                skipped_platform: []
+            })
+        }
+    })
+    assert r.is_err()
+}

@@ -158,6 +158,7 @@ priv fn define_name(text: str) -> str {
 
 priv struct CmdFlags {
     roots: Vec<str>
+    deps: light_cljs.source_deps.DepsFlag
     out_dir: Option<str>
     module: light_cljs.module.Module
     optimize_set: bool
@@ -186,6 +187,7 @@ priv struct CmdFlags {
 priv fn CmdFlags.empty() -> CmdFlags {
     CmdFlags {
         roots: [],
+        deps: light_cljs.source_deps.DepsFlag.unset(),
         out_dir: .None,
         module: light_cljs.module.Module.empty(),
         optimize_set: false,
@@ -261,6 +263,8 @@ priv fn parse_cmd_flags(cmd: str, release: bool, builds_len: u64, args: [str], s
             f.module.exports.push((move nm, move target))
         } else if flag == "--source-paths" {
             f.roots.push(next_val(args, mut i, words, "--source-paths requires a directory")?)
+        } else if f.deps.accept(flag, args, mut i) catch { err => fail fail_words(words, err.msg) } {
+            ()
         } else if flag == "--out-dir" {
             f.out_dir = .Some(next_val(args, mut i, words, "--out-dir requires a directory")?)
         } else if flag == "--optimize" {
@@ -515,13 +519,34 @@ priv fn check_directories(
     }
 }
 
+priv fn alias_value_kind(aliases: [str]) -> light_cljs.config_file.ValueKind {
+    let vs: Vec<light_cljs.config_file.Value> = Vec.with_capacity(aliases.len())
+    for i in 0..aliases.len() {
+        vs.push(light_cljs.config_file.Value.default_of(.Keyword(aliases[i].clone())))
+    }
+    .Map([(
+        light_cljs.config_file.Value.default_of(.Keyword("aliases")),
+        light_cljs.config_file.Value.default_of(.Vector(move vs))
+    )])
+}
+
+priv fn alias_flags_text(aliases: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..aliases.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_str("--deps-alias :${aliases[i]}")
+    }
+    out.to_str() ?? ""
+}
+
 priv fn apply_flags(
     cf: light_cljs.config_file.ConfigFile,
     mut s: light_cljs.config_file.BuildSettings,
     merges: [light_cljs.config_file.ConfigMerge],
     release: bool,
     f: CmdFlags,
-    words: str
+    words: str,
+    printing: bool
 ) fails { CmdError } {
     if !f.roots.is_empty() {
         let typed = std.bytes.Bytes.new()
@@ -532,6 +557,50 @@ priv fn apply_flags(
             vals.push(light_cljs.config_file.Value.default_of(.String(f.roots[i].clone())))
         }
         s.set_by_flag(.SourcePaths, .Vector(move vals), typed.to_str() ?? "")
+    }
+    match f.deps.source {
+        .Disabled => {
+            s.set_by_flag(.Deps, .Boolean(false), "--no-deps")
+        }
+        .File(path) => {
+            let flag_s = "--deps-file $path"
+            let default_manifest = cf.resolve(light_cljs.library_manifest.FILE_NAME)
+            if printing && cf.resolve(path) != default_manifest {
+                fail fail_words(words, "$flag_s: a light-cljs.edn reads ${light_cljs.library_manifest.FILE_NAME} in the project directory, so --print-config cannot print another manifest path")
+            }
+            if !f.deps.aliases.is_empty() {
+                let full_flag = "$flag_s ${alias_flags_text(f.deps.aliases.view_of())}"
+                s.set_by_flag(.Deps, alias_value_kind(f.deps.aliases.view_of()), full_flag)
+            } else {
+                let existing = s.deps_config()
+                let kind: light_cljs.config_file.ValueKind = if existing.aliases.is_empty() {
+                    .Boolean(true)
+                } else {
+                    alias_value_kind(existing.aliases.view_of())
+                }
+                s.set_by_flag(.Deps, move kind, flag_s)
+            }
+        }
+        .Enabled => {
+            if !f.deps.aliases.is_empty() {
+                let full_flag = "--deps ${alias_flags_text(f.deps.aliases.view_of())}"
+                s.set_by_flag(.Deps, alias_value_kind(f.deps.aliases.view_of()), full_flag)
+            } else {
+                let existing = s.deps_config()
+                let kind: light_cljs.config_file.ValueKind = if existing.aliases.is_empty() {
+                    .Boolean(true)
+                } else {
+                    alias_value_kind(existing.aliases.view_of())
+                }
+                s.set_by_flag(.Deps, move kind, "--deps")
+            }
+        }
+        .Unset => {
+            if !f.deps.aliases.is_empty() {
+                let full_flag = alias_flags_text(f.deps.aliases.view_of())
+                s.set_by_flag(.Deps, alias_value_kind(f.deps.aliases.view_of()), full_flag)
+            }
+        }
     }
     let has_mod = !f.module.entries.is_empty() || f.module.has_init_fn || !f.module.exports.is_empty()
     if has_mod {
@@ -712,24 +781,25 @@ priv fn run_one_build(
     cmd: str
 ) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CmdError } {
     let words = "$cmd ${s.name}"
-    if s.deps_config().enabled {
-        fail fail_words(words, ":deps resolution is not yet ported (Stage 6D)")
-    }
     let is_test = validate_test_target(s, f, words)?
     if is_test {
         fail fail_words(words, "test targets (:node-test / :browser-test) are not yet ported")
     }
-    let roots: Vec<str> = []
+    let project_roots: Vec<str> = []
     if f.roots.is_empty() {
         if s.get(.SourcePaths) is .Some(sv) {
             if sv.kind is .Vector(ps) {
                 for i in 0..ps.len() {
-                    if ps[i].as_str() is .Some(pt) { roots.push(cf.resolve(pt)) }
+                    if ps[i].as_str() is .Some(pt) { project_roots.push(cf.resolve(pt)) }
                 }
             }
         }
     } else {
-        for i in 0..f.roots.len() { roots.push(cf.resolve(f.roots[i])) }
+        for i in 0..f.roots.len() { project_roots.push(cf.resolve(f.roots[i])) }
+    }
+    let activation = light_cljs.source_deps.select_activation(s.deps_config(), f.deps, cf.project)
+    let (roots, _resolved_deps) = light_cljs.source_deps.resolve_and_merge_roots(project_roots.view_of(), activation) catch {
+        err => fail fail_words(words, err.format())
     }
     if roots.is_empty() {
         fail fail_words(words, "build :${s.name} has no source paths; add :source-paths or pass --source-paths")
@@ -914,7 +984,7 @@ pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                     check_directories(cf, settings_list[bi], merges.view_of(), flags, words)?
                 }
                 let _ = validate_test_target(settings_list[bi], flags, words)?
-                apply_flags(cf, mut settings_list[bi], merges.view_of(), release, flags, words)?
+                apply_flags(cf, mut settings_list[bi], merges.view_of(), release, flags, words, true)?
                 if bi > 0 { out.push_byte('\n') }
                 out.push_str(cf.print_config(settings_list[bi], merges.view_of(), false))
             }

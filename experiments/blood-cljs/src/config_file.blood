@@ -1675,6 +1675,10 @@ pub fn ConfigFile.setting(cf: ConfigFile, s: Setting) -> Option<Value> {
     }
 }
 
+pub fn ConfigFile.deps_config(cf: ConfigFile) -> DepsConfig {
+    deps_config_from_value(cf.setting(.Deps))
+}
+
 pub fn ConfigFile.origin(cf: ConfigFile, v: Value, merges: [ConfigMerge]) -> SettingOrigin {
     origin_of(cf.lines, cf.has_light, cf.light_lines, merges, v, .None)
 }

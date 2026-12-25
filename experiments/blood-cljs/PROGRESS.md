@@ -20,8 +20,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6A | `application.rs`, `compact_expressions`, `RetentionReport.format`, `DeferredUnit` `test_form` + `declared_snapshot` | Done | 3 core + stage6a_cli (4 new files) | 4,475 | 5,730 | 34 suite × 4 + 19 chunk × 4 + 112 fixtures × 4 (1,000 checks) | 0 | `df8e12f0b` |
 | 6B | Embedded libraries, `source_provider`, `scheduler` (`PoolTasks`), `compiler`, real CLI (`compile`, `release`, `debug`) | Done | 7 new files (incl. `compiler_libraries_data`) | 4,246 | ~8,050 | 96 suite + 99 project + 22 CLI (217 checks) | 0 | `155becfc2` |
 | 6C-1 | Reloadable dev build (`dev_build.blood`, `dev_client_data.blood`, `NamespaceUnits`, `compile --entry ... --out-dir DIR`) | Done | 3 new files + emitter/ir/cli | 1,069 | 1,349 (+469 JS) | 8 suite + 23 projects + 8 CLI (39 checks) | 0 | `f9653e031` |
-| 6C-2 | Config (`BuildConfiguration`, `config_file`, `config_file_schema`, `print_config`, `config_cli`) | Done | 6 new files + compile_cli/cli | 5,193 | ~5,400 | 30 build-config + 54 config-file + 12 CLI (96 checks) | 0 | (this commit) |
-| 6D+ | Deps (`library_manifest`, `local_resolver`, `dependency_graph`, `source_deps`), cache (`cache_key`, `compile_cache`, `compilation_session`), watch/server/REPL | Pending | 0 / 10+ | 0 | ~24,000+ | — | — | — |
+| 6C-2 | Config (`BuildConfiguration`, `config_file`, `config_file_schema`, `print_config`, `config_cli`) | Done | 6 new files + compile_cli/cli | 5,193 | ~5,400 | 30 build-config + 54 config-file + 12 CLI (96 checks) | 0 | `55b5c5ef8` |
+| 6D | Local deps (`library_manifest`, `local_resolver`, `dependency_graph`, `source_deps`, `deps_tree`, `deps_cli`) | Done | 7 new files + config/compile/cli | 5,672 | 7,641 | 51 manifest + 14 local + 19 graph + 13 activation + 16 CLI (113 checks) | 0 | (this commit) |
+| 6E+ | Git/Maven deps, cache (`cache_key`, `compile_cache`, `compilation_session`), watch/server/REPL | Pending | 0 / 10+ | 0 | ~20,000+ | — | — | — |
 | 7 | `crates/bbp-{tables,rt,host,vm}` JS runtime | Pending | 0 / 138 | 0 | 130,603 | — | — | — |
 
 ## Codebase Dependency Map Summary
@@ -55,7 +56,8 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 6A | Full `analyze + prepare_application + emit_js` (`:prepare` + `:advanced`, 112 fixtures, 5 iters after 1 warmup) | **929.250 ms** | 524.735 ms (477.311 ms prep+emit) | 1.77× slower (`checksum=112637080`) |
 | 6B | Multi-file `parse -> load -> analyze -> prepare -> emit :advanced` (23 real projects, 5 iters after 1 warmup, `--jobs 1` / `--jobs 4`) | **399.693–423.199 ms** / **406.128–462.942 ms** | 514.551–535.440 ms / 543.478–571.550 ms | **1.27–1.29× faster** (`--jobs 1`) / **1.23–1.34× faster** (`--jobs 4`, `checksum=1418438`) |
 | 6C-1 | Reloadable dev build `compile -> emit_dev_build_on` (23 real projects, 5 iters after 1 warmup, `--jobs 1` / `--jobs 4`) | **1,140.980 ms** / **920.550 ms** | 204.096 ms / 200.949 ms | 5.59× / 4.58× slower (1.24× `PoolTasks` speedup at 4 slots; `checksum=22567373`; optimization headroom noted) |
-| 6C-2 | Config parse, validate, `#light-cljs/env`, `LIGHT_CLJS`, `--config-merge`, `settings`, `print_config` (54 cases, 50 iters after warmup) | **27.924 ms** | 27.320 ms | **1.02×** (parity; `checksum=14672`) |
+| 6C-2 | Config parse, validate, `#light-cljs/env`, `LIGHT_CLJS`, `--config-merge`, `settings`, `print_config` (54 cases, 50 iters after warmup) | **27.331–27.924 ms** | 27.320–27.520 ms | **0.99–1.02×** (parity; `checksum=14672`) |
+| 6D | `deps.edn` manifest parse + validate (51 cases, 50 iters after warmup) | **2.262 ms** | 3.100 ms | **1.37× faster** (`checksum=2791`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -540,7 +542,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
     - Stage 6A (`stage6a_oracle.bb`): 136/136 suite + 416/416 chunks + 448/448 corpus (0 diffs; Blood **1,096.402 ms** vs Rust 578.097 ms).
     - Stage 6B (`stage6b_oracle.bb`): 96/96 suite + 99/99 projects + 22/22 CLI (0 diffs; Blood **411.686 ms** vs Rust 514.706 ms = **1.25× faster** at `--jobs 1`; Blood **413.306 ms** vs Rust 537.239 ms = **1.30× faster** at `--jobs 4`).
 
-## Stage 6C-2 Details & Verification
+## Stage 6C-2 Details & Verification (`55b5c5ef8`)
 
 - **Files created in `experiments/blood-cljs/src/`** (5,193 new Blood LOC vs ~5,400 Rust LOC across `BuildConfiguration` in `src/build_services.rs:464-735`, `src/config_file.rs` 3,853, `src/config_file/print_config.rs` 386, and the config-file CLI subset of `src/config_cli.rs`):
   - `build_config.blood` (554), `config_file.blood` (1,727), `config_file_schema.blood` (1,378), `config_print.blood` (344), `config_cli.blood` (937), `stage6c_config_cli.blood` (253).
@@ -567,6 +569,39 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - Regression oracles (0 diffs):
     - Stage 6B (`stage6b_oracle.bb`): 96/96 suite + 99/99 projects + 22/22 CLI (0 diffs; Blood **418.283 ms** vs Rust 515.593 ms = **1.23× faster** at `--jobs 1`; Blood **424.356 ms** vs Rust 549.466 ms = **1.29× faster** at `--jobs 4`).
     - Stage 6C-1 (`stage6c_dev_oracle.bb`): 8/8 suite + 23/23 projects + 8/8 CLI (0 diffs; Blood **903.070 ms** vs Rust 183.896 ms at `--jobs 1`; Blood **923.697 ms** vs Rust 202.315 ms at `--jobs 4`).
+
+## Stage 6D Details & Verification
+
+- **Files created in `experiments/blood-cljs/src/`** (5,672 new Blood LOC vs 7,641 Rust LOC across `src/canonical_path.rs` 56, `src/library_manifest.rs` 1,830, `src/local_resolver.rs` 1,083, `src/dependency_graph.rs` 1,922, `src/source_deps.rs` 2,087, `src/deps_tree.rs` 281, `src/deps_cli.rs` 382):
+  - `library_manifest.blood` (1,563), `local_resolver.blood` (739), `dependency_graph.blood` (1,686), `source_deps.blood` (642), `deps_tree.blood` (189), `deps_cli.blood` (363), `stage6d_cli.blood` (490).
+- **Existing Blood files updated**:
+  - `config_file.blood` (`ConfigFile.deps_config`),
+  - `compile_cli.blood` (wired `DepsFlag` + `resolve_and_merge_roots`),
+  - `config_cli.blood` (wired `DepsFlag` + `apply_flags` `:deps` overrides + replaced Stage 6D stub with `select_activation` + `resolve_and_merge_roots`),
+  - `cli.blood` (wired `deps` and `stage6d-`).
+- **Zero Rust `src/` edits** (`git diff --stat src/` empty).
+- **Oracle & runner**: `examples/blood_stage6d_oracle.rs` (623 LOC), `experiments/blood-cljs/scripts/stage6d_oracle.bb` (535 LOC).
+- **Checks**:
+  - `cd experiments/blood-cljs && blood check --all-errors && blood test && blood lint && blood build -o target/blood_cljs`: `ok: check`, `93/93 passed` (5 new Stage 6D unit tests across `library_manifest`, `local_resolver`, `dependency_graph`), **`ok: 0 lint findings`**, `ok: built light_cljs.cli.main -> target/blood_cljs`.
+  - `cargo check && cargo test --lib -- library_manifest local_resolver dependency_graph source_deps deps_tree`: clean (`1 passed; 0 failed`).
+- **Static profile (`blood profile light_cljs.cli.main --static --fn ...`)**:
+  - `light_cljs.library_manifest.LibraryManifest.from_source_with_aliases`: 12,224 B / frame=2,656 B / spills=427 / traps=10
+  - `light_cljs.local_resolver.resolve_manifest_source_roots_with_aliases`: 2,624 B / frame=1,312 B / spills=50 / traps=0 (`resolve_manifest_source_roots`: 768 B / frame=576 B / spills=4 / traps=0)
+  - `light_cljs.dependency_graph.resolve_graph_with`: 25,408 B / frame=4,192 B / spills=658 / traps=28 (closures 92–200 B)
+  - `light_cljs.deps_tree.DepsInspectionReport.render`: 15,004 B / frame=2,656 B / spills=878 / traps=7 (closure 140 B)
+  - Zero nested-enum tag-remap traps (`LocalResolveError` and `GraphResolveError` flat).
+- **Differential oracles**:
+  - Stage 6D (`stage6d_oracle.bb`): **113 / 113 checks PASS (0 diffs)**:
+    - `manifest`: **51/51 PASS (0 diffs)** (default/empty `:paths`, local/git/maven coords, 64-hex SHA, `:exclusions`, active & inactive aliases, unknown top-level keys, `#:ns{}` incl. `:_/local`, duplicate/odd-map/conditional/auto-kw/tagged/meta/anon-fn/quote/read-eval/mixed-coords/snapshot/range/typo/missing-alias errors).
+    - `local`: **14/14 PASS (0 diffs)** (chain + diamond + symlink + source-only `src`, omitted `:paths`, missing/not-dir/cycle/self-cycle/conflict/unsupported Git & Maven).
+    - `graph`: **19/19 PASS (0 diffs)** (BFS, diamonds, git tag ignored & `:deps/root` normalization, root pins, `:override-deps` + unused overrides, exact & wildcard exclusions, unlocking/newly-excluding repeated branches, transitive & override exclusions, skipped platform dedup, conflicts, direct/indirect/local-dir cycles, full Unicode `DepsInspectionReport.render()`).
+    - `activation`: **13/13 PASS (0 diffs)** (`select_activation` precedence, `DepsFlag::accept`, `merge_source_roots_with_origins`).
+    - `cli`: **16/16 PASS (0 diffs)** (real binary-vs-binary: `deps --help`, standalone, config inactive, build ID, `--mode release`, `--deps-alias`, `--no-deps`, `--config-merge`, `--deps-file`, `--source-paths`, `compile --print-config --deps*`, real `compile app --no-cache` and `release app --no-cache` resolving namespaces across local `:deps` + source-only `src` libs byte-for-byte!).
+  - Stage 6D benchmark (51 `deps.edn` cases × 50 iters after warmup, `checksum=2791`): Blood **2.262 ms** vs Rust **3.100 ms** (**1.37× faster**).
+  - Regression oracles (0 diffs across all 3):
+    - Stage 6B (`stage6b_oracle.bb`): 96/96 suite + 99/99 projects + 22/22 CLI (0 diffs; Blood **415.380 ms** vs Rust 512.474 ms = **1.23× faster** at `--jobs 1`; Blood **414.232 ms** vs Rust 553.699 ms = **1.34× faster** at `--jobs 4`).
+    - Stage 6C-1 (`stage6c_dev_oracle.bb`): 8/8 suite + 23/23 projects + 8/8 CLI (0 diffs; Blood **1,152.777 ms** vs Rust 202.018 ms at `--jobs 1`; Blood **941.310 ms** vs Rust 221.390 ms at `--jobs 4`).
+    - Stage 6C-2 (`stage6c_config_oracle.bb`): 30/30 build-config + 54/54 config-file + 12/12 CLI (0 diffs; Blood **27.331 ms** vs Rust 27.520 ms = **1.01× faster**).
 
 ## Blood `v0.0.22` Caveats Hit
 
@@ -639,7 +674,15 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `ConfigMerge.dev_rule` triggered `LenderKilled` on tuple destructuring from a fixed array of `(Setting, str)` — replaced with index-based `if/else`.
   - Made `BuildConfiguration.get` `priv` to satisfy `unwired_export`.
 
+- **Stage 6D lessons**:
+  - `std.sys.Fs.stat` is `lstat` and `std.sys.Fs.resolve` folds missing trailing components onto cwd; `library_manifest.blood` exposes `stat_lstat`, `stat_metadata`, and `canonicalize_path` (verifying `stat_metadata` succeeds first).
+  - `parser.blood` `NodeKind.NamespacedMap` names its span field `namespace_span` (`namespace` is reserved), and `ParseError.message()` prints `ErrorKind.InvalidKeyword` — stripped `"ErrorKind."` in `library_manifest.read_document` for exact Rust parity.
+  - `std.text.Char.check(cp)` returns `Option<Char>` (`.Some`/`.None`), not `Result`.
+  - Using `Tagged { tag: str, value: Vec<Value> }` avoids `Box` deref syntax (`*value`).
+  - Splitting read-only maps out of `CycleChecker` and `TreeBuilder` eliminates all `moved_read_param` errors and avoids cloning `metadata_cache` during graph cycle checks and tree rendering.
+  - Checked `.pop()` results with `let popped = try v.pop(); assert popped.is_ok()` to satisfy `silent_try_discard` lint cleanly.
+
 ## Remaining Work
 
-- Stage 6D: Dependency resolution & cache (`library_manifest`, `local_resolver`, `dependency_graph`, `source_deps`, `cache_key`, `compile_cache`, `compilation_session`, `parallel_top_level`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
+- Stage 6E: Git/Maven resolvers (or cache/session first: `cache_policy`, `cache_key`, `compile_cache`, `compilation_session`, `parallel_top_level`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
 - Stage 7: Port `crates/bbp-{tables,rt,host,vm}` (130,603 LOC) to pure Blood (`MAP_JIT` + `@indirect` pattern from `experiments/blood-systems-eval/src/jit.blood`), replacing any temporary Stage 6 FFI bridge.

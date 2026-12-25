@@ -1,0 +1,363 @@
+namespace light_cljs.deps_cli
+
+// Port of `src/deps_cli.rs` (`light-cljs deps ...`).
+
+const USAGE: str = "light-cljs deps [ID] [--mode dev|release] [--config-merge DATA ...] [--source-paths DIR ...] [--deps | --deps-file PATH | --deps-alias ALIAS ... | --no-deps]
+
+Inspect resolved source dependencies, selected coordinates, overrides,
+exclusions, skipped platform coordinates, repeated nodes, and effective source
+root origins without compiling.
+
+  ID                   Optional build id from light-cljs.edn (with or without
+                       leading ':'); inspects that build's effective :deps and
+                       :source-paths
+  --mode dev|release   Build mode when inspecting a build ID (default: dev)
+  --config-merge DATA  Deep-merge an EDN map or file over build ID (repeatable)
+  --source-paths DIR   Project source root, repeatable; without ID, skips
+                       light-cljs.edn discovery and resolves against cwd
+  --deps               Resolve deps.edn (next to light-cljs.edn when configured,
+                       or in the current directory otherwise)
+  --deps-file PATH     Resolve PATH instead of deps.edn
+  --deps-alias ALIAS   Apply root alias ALIAS (:extra-paths, :extra-deps,
+                       :override-deps) from deps.edn (repeatable, in order)
+  --no-deps            Disable :deps resolution and print only project roots
+
+When light-cljs.edn is present and :deps is not enabled (nor activated on the
+CLI), deps.edn is not read. When no light-cljs.edn is found, deps.edn in the
+current directory (or --deps-file PATH) is inspected unless --no-deps is given."
+
+struct DepsCliError {
+    msg: str
+}
+
+priv fn eprintln(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn write_stdout_str(s: str) -> u8 needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    try {
+        std.sys.Stdio.write_out(b)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn env_lookup(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+pub fn removed_flag_replacement(flag: str) -> Option<str> {
+    if flag == "--eval" { .Some("use -e, -m or a FILE") }
+    else if flag == "--repl" { .Some("use repl or cljs-repl --connect HOST:PORT") }
+    else if flag == "--text" { .Some("use -e EXPR") }
+    else if flag == "--main" { .Some("use -m NAMESPACE[/FUNCTION]") }
+    else if flag == "--compile" { .Some("use compile, release or debug compile") }
+    else if flag == "--watch" { .Some("use watch") }
+    else if flag == "--parse" { .Some("use debug parse") }
+    else if flag == "--analyze" { .Some("use debug analyze") }
+    else if flag == "--reloadable" { .Some("use compile --entry NAMESPACE --source-paths DIR --out-dir DIR") }
+    else if flag == "--source-root" { .Some("use --source-paths") }
+    else if flag == "--macro-expansions" || flag == "--macro-nodes" || flag == "--macro-timeout-ms"
+        || flag == "--macro-poll-budget" || flag == "--timeout-ms" || flag == "--poll-budget" {
+        .Some("this limit was removed, so drop the flag: only the memory limit remains")
+    } else {
+        .None
+    }
+}
+
+struct DepsCliFlags {
+    build_id: Option<str>
+    mode: Option<light_cljs.config_file.BuildMode>
+    merges: Vec<str>
+    source_paths: Vec<str>
+    deps: light_cljs.source_deps.DepsFlag
+}
+
+priv fn parse_flags(args: [str]) -> Option<DepsCliFlags> needs { std.sys.Stdio } fails { DepsCliError } {
+    for i in 0..args.len() {
+        if args[i] == "--" { break }
+        if args[i] == "--help" || args[i] == "-h" {
+            let _ = write_stdout_str("$USAGE\n")
+            return .None
+        }
+    }
+    let flags = DepsCliFlags {
+        build_id: .None
+        mode: .None
+        merges: []
+        source_paths: []
+        deps: light_cljs.source_deps.DepsFlag.unset()
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let text = args[i]
+        i += 1
+        if text == "--mode" {
+            if flags.mode.is_some() { fail DepsCliError { msg: "--mode may only be given once" } }
+            if i >= args.len() { fail DepsCliError { msg: "--mode requires dev or release" } }
+            let val = args[i]
+            i += 1
+            if val == "dev" {
+                flags.mode = .Some(.Dev)
+            } else if val == "release" {
+                flags.mode = .Some(.Release)
+            } else {
+                fail DepsCliError { msg: "--mode expects dev or release, got ${light_cljs.build_config.debug_quote(val)}" }
+            }
+        } else if text == "--config-merge" {
+            if i >= args.len() { fail DepsCliError { msg: "--config-merge requires EDN text or a file path" } }
+            flags.merges.push(args[i].clone())
+            i += 1
+        } else if text == "--source-paths" {
+            if i >= args.len() { fail DepsCliError { msg: "--source-paths requires a directory" } }
+            flags.source_paths.push(args[i].clone())
+            i += 1
+        } else if flags.deps.accept(text, args, mut i) catch { err => fail DepsCliError { msg: err.msg } } {
+            ()
+        } else if text.starts_with("-") {
+            match removed_flag_replacement(text) {
+                .Some(hint) => fail DepsCliError { msg: "$text is not a flag of deps ($hint)" }
+                .None => fail DepsCliError { msg: "$text is not a flag of deps (see light-cljs deps --help)" }
+            }
+        } else {
+            if flags.build_id.is_some() {
+                fail DepsCliError { msg: "deps accepts at most one build id, got unexpected argument ${light_cljs.build_config.debug_quote(text)}" }
+            }
+            flags.build_id = .Some(text.clone())
+        }
+    }
+    .Some(move flags)
+}
+
+priv fn find_build(cf: light_cljs.config_file.ConfigFile, path: str, typed: str) -> light_cljs.config_file.BuildId fails { DepsCliError } {
+    let name = if typed.starts_with(":") {
+        let tb: [u8] = typed
+        let sr = try std.text.from_utf8_slice(tb[1..tb.len()])
+        if sr is .Ok(v) { move v } else { "" }
+    } else {
+        typed.clone()
+    }
+    match cf.find_build(name) {
+        .Some(bid) => bid
+        .None => {
+            let names: Vec<str> = []
+            for i in 0..cf.builds.len() { names.push(":${cf.builds[i].name}") }
+            fail DepsCliError { msg: "no build :$name in $path (defined: ${std.text.join(names, ", ")})" }
+        }
+    }
+}
+
+priv fn config_source_paths(
+    cf: light_cljs.config_file.ConfigFile,
+    config_path: str,
+    build: Option<str>
+) -> Vec<(str, light_cljs.source_deps.SourceRootOrigin)> {
+    let out: Vec<(str, light_cljs.source_deps.SourceRootOrigin)> = []
+    let .Some(val) = cf.setting(.SourcePaths) else { return out }
+    let origin: light_cljs.source_deps.SourceRootOrigin = .ConfigFile {
+        path: config_path.clone()
+        build: match build { .Some(b) => .Some(b.clone()), .None => .None }
+    }
+    match val.kind {
+        .Vector(vs) | .Set(vs) => {
+            for i in 0..vs.len() {
+                if vs[i].as_str() is .Some(root) {
+                    out.push((cf.resolve(root), origin.clone_origin()))
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+priv fn resolve_report(
+    config: Option<light_cljs.deps_tree.ConfigContext>,
+    project_roots: [(str, light_cljs.source_deps.SourceRootOrigin)],
+    activation: light_cljs.source_deps.Activation,
+    inactive_hint: Option<str>,
+    missing_default_manifest_hint: bool
+) -> light_cljs.deps_tree.DepsInspectionReport needs { std.sys.Fs } fails { DepsCliError } {
+    let resolved_opt: Option<light_cljs.source_deps.ResolvedDependencies> = .None
+    let resolved_entries: Vec<light_cljs.source_deps.SourceRootEntry> = []
+    match activation {
+        .Off => ()
+        .Manifest { manifest, aliases } => {
+            if missing_default_manifest_hint {
+                let exists = std.sys.Fs.exists(manifest) catch { std.sys.IoError { .. } => false }
+                if !exists {
+                    fail DepsCliError { msg: "no ${light_cljs.library_manifest.FILE_NAME} found at $manifest; create a ${light_cljs.library_manifest.FILE_NAME} or pass --deps-file PATH" }
+                }
+            }
+            let opts = light_cljs.source_deps.ResolveOptions { aliases: aliases.clone() }
+            let resolved = light_cljs.source_deps.resolve_manifest_with_options(manifest, opts) catch {
+                err => fail DepsCliError { msg: err.format() }
+            }
+            for i in 0..resolved.source_root_entries.len() {
+                resolved_entries.push(resolved.source_root_entries[i].clone_entry())
+            }
+            resolved_opt = .Some(move resolved)
+        }
+    }
+    let source_roots = light_cljs.source_deps.merge_source_roots_with_origins(project_roots, resolved_entries.view_of())
+    let cfg_copy: Option<light_cljs.deps_tree.ConfigContext> = match config {
+        .Some(c) => .Some(light_cljs.deps_tree.ConfigContext {
+            path: c.path.clone()
+            build: match c.build { .Some((id, mode)) => .Some((id.clone(), mode)), .None => .None }
+        })
+        .None => .None
+    }
+    let hint_copy: Option<str> = match inactive_hint {
+        .Some(h) => .Some(h.clone())
+        .None => .None
+    }
+    light_cljs.deps_tree.DepsInspectionReport {
+        config: move cfg_copy
+        resolved: move resolved_opt
+        source_roots: move source_roots
+        inactive_hint: move hint_copy
+    }
+}
+
+priv fn run_deps_inner(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { DepsCliError } {
+    let .Some(flags) = parse_flags(args)? else { return 0 }
+    let cwd = std.sys.Fs.resolve(".") catch {
+        err => fail DepsCliError { msg: light_cljs.config_file.format_io_kind(err.kind) }
+    }
+    let report = match flags.build_id {
+        .Some(typed_id) => {
+            let mode: light_cljs.config_file.BuildMode = match flags.mode {
+                .Some(m) => m
+                .None => .Dev
+            }
+            let .Some(config_path) = light_cljs.config_file.ConfigFile.discover(cwd) else {
+                fail DepsCliError { msg: "no ${light_cljs.config_file.FILE_NAME} in $cwd or any parent directory; omit the build id to inspect ${light_cljs.library_manifest.FILE_NAME} directly" }
+            }
+            let cf = light_cljs.config_file.ConfigFile.read(config_path, { nm => env_lookup(nm) }) catch {
+                err => fail DepsCliError { msg: err.format() }
+            }
+            let bid = find_build(cf, config_path, typed_id)?
+            let merges: Vec<light_cljs.config_file.ConfigMerge> = Vec.with_capacity(flags.merges.len())
+            for mi in 0..flags.merges.len() {
+                let m = light_cljs.config_file.ConfigMerge.parse(mi + 1, flags.merges[mi], cf.project, { nm => env_lookup(nm) }) catch {
+                    err => fail DepsCliError { msg: err.format() }
+                }
+                merges.push(move m)
+            }
+            let settings = cf.settings_before_flags(bid, mode, merges.view_of()) catch {
+                err => fail DepsCliError { msg: err.format() }
+            }
+            let build_name = settings.name.clone()
+            let project_roots: Vec<(str, light_cljs.source_deps.SourceRootOrigin)> = if flags.source_paths.is_empty() {
+                config_source_paths(cf, config_path, .Some(build_name.clone()))
+            } else {
+                let out: Vec<(str, light_cljs.source_deps.SourceRootOrigin)> = Vec.with_capacity(flags.source_paths.len())
+                for i in 0..flags.source_paths.len() { out.push((cf.resolve(flags.source_paths[i]), .CliFlag)) }
+                move out
+            }
+            let activation = light_cljs.source_deps.select_activation(settings.deps_config(), flags.deps, cf.project)
+            let inactive_hint: Option<str> = if activation.is_active() {
+                .None
+            } else if flags.deps.is_disabled() {
+                .Some("disabled by --no-deps")
+            } else {
+                .Some("enable :deps for build :$build_name in ${light_cljs.config_file.FILE_NAME} or pass --deps, --deps-file, or --deps-alias")
+            }
+            resolve_report(
+                .Some(light_cljs.deps_tree.ConfigContext { path: move config_path, build: .Some((move build_name, mode)) }),
+                project_roots.view_of(),
+                activation,
+                inactive_hint,
+                false
+            )?
+        }
+        .None => {
+            if flags.mode.is_some() { fail DepsCliError { msg: "--mode requires a build id from light-cljs.edn" } }
+            if !flags.merges.is_empty() { fail DepsCliError { msg: "--config-merge requires a build id from light-cljs.edn" } }
+            if !flags.source_paths.is_empty() {
+                let project_roots: Vec<(str, light_cljs.source_deps.SourceRootOrigin)> = Vec.with_capacity(flags.source_paths.len())
+                for i in 0..flags.source_paths.len() { project_roots.push((flags.source_paths[i].clone(), .CliFlag)) }
+                let base_cfg = if flags.deps.is_disabled() {
+                    light_cljs.config_file.DepsConfig.disabled()
+                } else {
+                    light_cljs.config_file.DepsConfig { enabled: true, aliases: [] }
+                }
+                let activation = light_cljs.source_deps.select_activation(base_cfg, flags.deps, cwd)
+                let inactive_hint: Option<str> = if activation.is_active() { .None } else { .Some("disabled by --no-deps") }
+                let missing_hint = flags.deps.source is .Unset
+                resolve_report(.None, project_roots.view_of(), activation, inactive_hint, missing_hint)?
+            } else {
+                match light_cljs.config_file.ConfigFile.discover(cwd) {
+                    .Some(config_path) => {
+                        let cf = light_cljs.config_file.ConfigFile.read(config_path, { nm => env_lookup(nm) }) catch {
+                            err => fail DepsCliError { msg: err.format() }
+                        }
+                        let project_roots = config_source_paths(cf, config_path, .None)
+                        let activation = light_cljs.source_deps.select_activation(cf.deps_config(), flags.deps, cf.project)
+                        let inactive_hint: Option<str> = if activation.is_active() {
+                            .None
+                        } else if flags.deps.is_disabled() {
+                            .Some("disabled by --no-deps")
+                        } else {
+                            let builds_with_deps: Vec<str> = []
+                            let empty_m: [light_cljs.config_file.ConfigMerge; 0] = []
+                            for bi in 0..cf.builds.len() {
+                                let bname = cf.builds[bi].name
+                                let .Some(bid) = cf.find_build(bname) else { continue }
+                                let dev_on = match try cf.settings_before_flags(bid, .Dev, empty_m) {
+                                    .Ok(bs) => bs.deps_config().enabled
+                                    .Err(_) => false
+                                }
+                                let rel_on = match try cf.settings_before_flags(bid, .Release, empty_m) {
+                                    .Ok(bs) => bs.deps_config().enabled
+                                    .Err(_) => false
+                                }
+                                if dev_on || rel_on { builds_with_deps.push(":$bname") }
+                            }
+                            if builds_with_deps.is_empty() {
+                                .Some("enable :deps in ${light_cljs.config_file.FILE_NAME} or pass --deps, --deps-file, or --deps-alias")
+                            } else {
+                                .Some("pass a build id (${std.text.join(builds_with_deps, ", ")}) or pass --deps, --deps-file, or --deps-alias")
+                            }
+                        }
+                        resolve_report(
+                            .Some(light_cljs.deps_tree.ConfigContext { path: move config_path, build: .None }),
+                            project_roots.view_of(),
+                            activation,
+                            inactive_hint,
+                            false
+                        )?
+                    }
+                    .None => {
+                        let base_cfg = if flags.deps.is_disabled() {
+                            light_cljs.config_file.DepsConfig.disabled()
+                        } else {
+                            light_cljs.config_file.DepsConfig { enabled: true, aliases: [] }
+                        }
+                        let activation = light_cljs.source_deps.select_activation(base_cfg, flags.deps, cwd)
+                        let inactive_hint: Option<str> = if activation.is_active() { .None } else { .Some("disabled by --no-deps") }
+                        let missing_hint = flags.deps.source is .Unset
+                        let empty_roots: [(str, light_cljs.source_deps.SourceRootOrigin); 0] = []
+                        resolve_report(.None, empty_roots, activation, inactive_hint, missing_hint)?
+                    }
+                }
+            }
+        }
+    }
+    write_stdout_str(report.render())
+}
+
+pub fn run_deps_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    match try run_deps_inner(rest.view_of()) {
+        .Ok(code) => code
+        .Err(DepsCliError { msg }) => {
+            eprintln(msg)
+            1
+        }
+    }
+}

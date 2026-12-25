@@ -186,6 +186,7 @@ priv struct CliCompileFlags {
     esm: bool
     out_dir: Option<str>
     roots: Vec<str>
+    deps: light_cljs.source_deps.DepsFlag
     module: light_cljs.module.Module
     options: light_cljs.ir.AnalysisOptions
 }
@@ -206,6 +207,7 @@ priv fn CliCompileFlags.empty() -> CliCompileFlags {
         esm: false,
         out_dir: .None,
         roots: [],
+        deps: light_cljs.source_deps.DepsFlag.unset(),
         module: light_cljs.module.Module.empty(),
         options: light_cljs.analyzer.default_options()
     }
@@ -311,6 +313,9 @@ priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag:
         }
         if flag == "--source-paths" {
             f.roots.push(next_arg(args, mut i, "--source-paths")?)
+            return true
+        }
+        if f.deps.accept(flag, args, mut i) catch { err => fail CliError { msg: err.msg } } {
             return true
         }
     }
@@ -460,13 +465,28 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         }
         esm = true
     }
+    let cwd = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => {
+            eprintln_err("light-cljs $cmd: ${light_cljs.config_file.format_io_kind(kind)}")
+            return 1
+        }
+    }
+    let activation = light_cljs.source_deps.select_activation(light_cljs.config_file.DepsConfig.disabled(), f.deps, cwd)
+    let merge_res = try light_cljs.source_deps.resolve_and_merge_roots(f.roots.view_of(), activation)
+    let (eff_roots, _resolved_deps) = match merge_res {
+        .Ok(pair) => pair
+        .Err(err) => {
+            eprintln_err("light-cljs $cmd: ${err.format()}")
+            return 1
+        }
+    }
     let cfg = light_cljs.compiler.CompileConfig {
         options: f.options,
         slots: f.jobs,
         assertions_enabled: !(f.elide_asserts ?? false),
         scope_override: .None
     }
-    let compiled_res = try light_cljs.compiler.analyze_module_from_roots(f.module, f.roots.view_of(), cfg)
+    let compiled_res = try light_cljs.compiler.analyze_module_from_roots(f.module, eff_roots.view_of(), cfg)
     let compiled = match compiled_res {
         .Ok(c) => move c
         .Err(err) => {

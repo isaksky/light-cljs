@@ -1,0 +1,642 @@
+namespace light_cljs.source_deps
+
+// Port of `src/source_deps.rs` (activation, root merging, and local graph resolution).
+
+pub struct DepsFlagError {
+    pub msg: str
+}
+
+pub enum DepsSourceFlag {
+    Unset
+    Enabled
+    File(str)
+    Disabled
+}
+
+pub struct DepsFlag {
+    pub source: DepsSourceFlag
+    pub aliases: Vec<str>
+}
+
+pub fn DepsFlag.unset() -> DepsFlag {
+    DepsFlag { source: .Unset, aliases: [] }
+}
+
+pub fn DepsFlag.enabled() -> DepsFlag {
+    DepsFlag { source: .Enabled, aliases: [] }
+}
+
+pub fn DepsFlag.disabled() -> DepsFlag {
+    DepsFlag { source: .Disabled, aliases: [] }
+}
+
+pub fn DepsFlag.is_disabled(f: DepsFlag) -> bool {
+    f.source is .Disabled
+}
+
+pub fn DepsFlag.is_enabled_explicitly(f: DepsFlag) -> bool {
+    match f.source {
+        .Enabled | .File(_) => true
+        _ => !f.aliases.is_empty()
+    }
+}
+
+pub fn DepsFlag.is_set(f: DepsFlag) -> bool {
+    !(f.source is .Unset) || !f.aliases.is_empty()
+}
+
+pub fn DepsFlag.accept(mut f: DepsFlag, flag: str, args: [str], mut idx: u64) -> bool fails { DepsFlagError } {
+    if flag == "--deps" {
+        match f.source {
+            .Disabled => fail DepsFlagError { msg: "--deps and --no-deps exclude each other" }
+            .File(_) => fail DepsFlagError { msg: "--deps and --deps-file exclude each other" }
+            _ => { f.source = .Enabled }
+        }
+        return true
+    }
+    if flag == "--no-deps" {
+        match f.source {
+            .Enabled => fail DepsFlagError { msg: "--deps and --no-deps exclude each other" }
+            .File(_) => fail DepsFlagError { msg: "--deps-file and --no-deps exclude each other" }
+            _ => {
+                if !f.aliases.is_empty() {
+                    fail DepsFlagError { msg: "--deps-alias and --no-deps exclude each other" }
+                }
+                f.source = .Disabled
+            }
+        }
+        return true
+    }
+    if flag == "--deps-file" {
+        match f.source {
+            .Disabled => fail DepsFlagError { msg: "--deps-file and --no-deps exclude each other" }
+            .Enabled => fail DepsFlagError { msg: "--deps and --deps-file exclude each other" }
+            .File(_) => fail DepsFlagError { msg: "--deps-file may only be given once" }
+            .Unset => {
+                if idx >= args.len() { fail DepsFlagError { msg: "--deps-file requires a path" } }
+                let val = args[idx].clone()
+                idx += 1
+                if val.is_empty() { fail DepsFlagError { msg: "--deps-file requires a nonempty path" } }
+                f.source = .File(move val)
+            }
+        }
+        return true
+    }
+    if flag == "--deps-alias" {
+        if f.source is .Disabled {
+            fail DepsFlagError { msg: "--deps-alias and --no-deps exclude each other" }
+        }
+        if idx >= args.len() { fail DepsFlagError { msg: "--deps-alias requires an alias name" } }
+        let raw = args[idx].clone()
+        idx += 1
+        let alias = light_cljs.library_manifest.parse_alias_name(raw) catch {
+            err => fail DepsFlagError { msg: "--deps-alias: ${err.msg}" }
+        }
+        if !f.aliases.contains(alias) { f.aliases.push(move alias) }
+        return true
+    }
+    false
+}
+
+pub enum Activation {
+    Off
+    Manifest { manifest: str, aliases: Vec<str> }
+}
+
+pub fn Activation.is_active(a: Activation) -> bool {
+    a is .Manifest { .. }
+}
+
+pub fn lexical_normalize(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let is_abs = std.path.is_abs_in(flavor, path)
+    let pb: [u8] = path
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..pb.len() {
+        if pb[i] == '/' || pb[i] == '\\' {
+            if i > start {
+                let sr = try std.text.from_utf8_slice(pb[start..i])
+                if sr is .Ok(seg) {
+                    if seg == "." {
+                        ()
+                    } else if seg == ".." {
+                        if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                            let popped = try parts.pop()
+                            assert popped.is_ok()
+                        } else if !is_abs {
+                            parts.push("..")
+                        }
+                    } else {
+                        parts.push(move seg)
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < pb.len() {
+        let sr = try std.text.from_utf8_slice(pb[start..pb.len()])
+        if sr is .Ok(seg) {
+            if seg == "." {
+                ()
+            } else if seg == ".." {
+                if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                    let popped = try parts.pop()
+                    assert popped.is_ok()
+                } else if !is_abs {
+                    parts.push("..")
+                }
+            } else {
+                parts.push(move seg)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if is_abs { out.push_byte('/') }
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('/') }
+        out.push_str(parts[i])
+    }
+    if out.len() == 0 { "." } else { out.to_str() ?? "." }
+}
+
+pub fn resolve_under(base_dir: str, path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let joined = if std.path.is_abs_in(flavor, path) {
+        path.clone()
+    } else {
+        std.path.join_in(flavor, base_dir, path)
+    }
+    lexical_normalize(joined)
+}
+
+pub fn select_activation(config: light_cljs.config_file.DepsConfig, cli: DepsFlag, base_dir: str) -> Activation {
+    let aliases = if !cli.aliases.is_empty() { cli.aliases.clone() } else { config.aliases.clone() }
+    match cli.source {
+        .Disabled => .Off
+        .File(path) => .Manifest { manifest: resolve_under(base_dir, path), aliases: move aliases }
+        .Enabled => .Manifest { manifest: resolve_under(base_dir, light_cljs.library_manifest.FILE_NAME), aliases: move aliases }
+        .Unset => {
+            if !cli.aliases.is_empty() || config.enabled {
+                .Manifest { manifest: resolve_under(base_dir, light_cljs.library_manifest.FILE_NAME), aliases: move aliases }
+            } else {
+                .Off
+            }
+        }
+    }
+}
+
+pub fn merge_source_roots(project_roots: [str], resolved_roots: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let merged: Vec<str> = []
+    let seen_canon: Set<str> = Set.new()
+    let seen_raw: Set<str> = Set.new()
+    for i in 0..project_roots.len() {
+        let root = project_roots[i]
+        match try light_cljs.library_manifest.canonicalize_path(root) {
+            .Ok(canon) => {
+                if seen_canon.insert(move canon) {
+                    let _ = seen_raw.insert(root.clone())
+                    merged.push(root.clone())
+                }
+            }
+            .Err(_) => {
+                if seen_raw.insert(root.clone()) { merged.push(root.clone()) }
+            }
+        }
+    }
+    for i in 0..resolved_roots.len() {
+        let root = resolved_roots[i]
+        let canon = light_cljs.library_manifest.canonicalize_path(root) catch {
+            std.sys.IoError { .. } => root.clone()
+        }
+        if seen_canon.insert(move canon) && seen_raw.insert(root.clone()) {
+            merged.push(root.clone())
+        }
+    }
+    merged
+}
+
+@derive(Eq, Hash)
+pub enum LibraryRootOrigin {
+    LocalManifest { declared_path: str, defaulted: bool }
+    LocalSourceOnly
+    GitManifest { declared_path: str, defaulted: bool }
+    GitSourceOnly
+    MavenJar { version: str }
+}
+
+pub fn LibraryRootOrigin.clone_detail(d: LibraryRootOrigin) -> LibraryRootOrigin {
+    match d {
+        .LocalManifest { declared_path, defaulted } => .LocalManifest { declared_path: declared_path.clone(), defaulted }
+        .LocalSourceOnly => .LocalSourceOnly
+        .GitManifest { declared_path, defaulted } => .GitManifest { declared_path: declared_path.clone(), defaulted }
+        .GitSourceOnly => .GitSourceOnly
+        .MavenJar { version } => .MavenJar { version: version.clone() }
+    }
+}
+
+@derive(Eq, Hash)
+pub enum SourceRootOrigin {
+    CliFlag
+    ConfigFile { path: str, build: Option<str> }
+    ProjectManifest { manifest: str, declared_path: str, defaulted: bool, alias: Option<str> }
+    Library {
+        library: light_cljs.library_manifest.LibraryName
+        coordinate: light_cljs.dependency_graph.ResolvedCoordinate
+        detail: LibraryRootOrigin
+    }
+}
+
+pub fn SourceRootOrigin.clone_origin(o: SourceRootOrigin) -> SourceRootOrigin {
+    match o {
+        .CliFlag => .CliFlag
+        .ConfigFile { path, build } => .ConfigFile {
+            path: path.clone()
+            build: match build { .Some(b) => .Some(b.clone()), .None => .None }
+        }
+        .ProjectManifest { manifest, declared_path, defaulted, alias } => .ProjectManifest {
+            manifest: manifest.clone()
+            declared_path: declared_path.clone()
+            defaulted
+            alias: match alias { .Some(a) => .Some(a.clone()), .None => .None }
+        }
+        .Library { library, coordinate, detail } => .Library {
+            library: library.clone_lib()
+            coordinate: coordinate.clone_coord()
+            detail: detail.clone_detail()
+        }
+    }
+}
+
+pub fn SourceRootOrigin.format(o: SourceRootOrigin) -> str {
+    match o {
+        .CliFlag => "--source-paths"
+        .ConfigFile { build, .. } => match build {
+            .Some(id) => "light-cljs.edn :source-paths (build :$id)"
+            .None => "light-cljs.edn :source-paths"
+        }
+        .ProjectManifest { declared_path, defaulted, alias, .. } => match alias {
+            .Some(a) => "deps.edn :aliases :$a :extra-paths ${light_cljs.build_config.debug_quote(declared_path)}"
+            .None => {
+                if defaulted {
+                    "deps.edn default ${light_cljs.build_config.debug_quote(declared_path)}"
+                } else {
+                    "deps.edn :paths ${light_cljs.build_config.debug_quote(declared_path)}"
+                }
+            }
+        }
+        .Library { library, detail, .. } => {
+            let ls = library.format()
+            match detail {
+                .LocalManifest { declared_path, defaulted } => {
+                    if defaulted { "$ls (local default ${light_cljs.build_config.debug_quote(declared_path)})" }
+                    else { "$ls (local :paths ${light_cljs.build_config.debug_quote(declared_path)})" }
+                }
+                .LocalSourceOnly => "$ls (local source-only ${light_cljs.build_config.debug_quote(light_cljs.library_manifest.DEFAULT_SOURCE_PATH)})"
+                .GitManifest { declared_path, defaulted } => {
+                    if defaulted { "$ls (git default ${light_cljs.build_config.debug_quote(declared_path)})" }
+                    else { "$ls (git :paths ${light_cljs.build_config.debug_quote(declared_path)})" }
+                }
+                .GitSourceOnly => "$ls (git source-only ${light_cljs.build_config.debug_quote(light_cljs.library_manifest.DEFAULT_SOURCE_PATH)})"
+                .MavenJar { version } => "$ls (maven jar $version)"
+            }
+        }
+    }
+}
+
+pub struct SourceRootEntry {
+    pub path: str
+    pub origin: SourceRootOrigin
+    pub also_from: Vec<SourceRootOrigin>
+}
+
+pub fn SourceRootEntry.clone_entry(e: SourceRootEntry) -> SourceRootEntry {
+    let extras: Vec<SourceRootOrigin> = Vec.with_capacity(e.also_from.len())
+    for i in 0..e.also_from.len() { extras.push(e.also_from[i].clone_origin()) }
+    SourceRootEntry { path: e.path.clone(), origin: e.origin.clone_origin(), also_from: move extras }
+}
+
+priv fn entry_record_additional(mut e: SourceRootEntry, origin: SourceRootOrigin) {
+    if e.origin != origin && !e.also_from.contains(origin) {
+        e.also_from.push(origin.clone_origin())
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LibrarySourceNote {
+    MavenPomOnly
+    MavenJarNoCljsSources
+}
+
+pub fn LibrarySourceNote.format(n: LibrarySourceNote) -> str {
+    match n {
+        .MavenPomOnly => "packaging: pom"
+        .MavenJarNoCljsSources => "no ClojureScript sources"
+    }
+}
+
+pub fn merge_source_roots_with_origins(
+    project_roots: [(str, SourceRootOrigin)],
+    resolved_roots: [SourceRootEntry]
+) -> Vec<SourceRootEntry> needs { std.sys.Fs } {
+    let merged: Vec<SourceRootEntry> = []
+    let by_canon: Map<str, u64> = Map.new()
+    let by_raw: Map<str, u64> = Map.new()
+    for i in 0..project_roots.len() {
+        let root = project_roots[i].0
+        let origin = project_roots[i].1.clone_origin()
+        match try light_cljs.library_manifest.canonicalize_path(root) {
+            .Ok(canon) => match by_canon.lookup(canon) {
+                .Some(idx) => entry_record_additional(mut merged[idx], origin)
+                .None => {
+                    let idx = merged.len()
+                    by_canon.insert(move canon, idx)
+                    if !by_raw.contains(root) { by_raw.insert(root.clone(), idx) }
+                    merged.push(SourceRootEntry { path: root.clone(), origin: move origin, also_from: [] })
+                }
+            }
+            .Err(_) => match by_raw.lookup(root) {
+                .Some(idx) => entry_record_additional(mut merged[idx], origin)
+                .None => {
+                    let idx = merged.len()
+                    by_raw.insert(root.clone(), idx)
+                    merged.push(SourceRootEntry { path: root.clone(), origin: move origin, also_from: [] })
+                }
+            }
+        }
+    }
+    for i in 0..resolved_roots.len() {
+        let entry = resolved_roots[i].clone_entry()
+        let canon = light_cljs.library_manifest.canonicalize_path(entry.path) catch {
+            std.sys.IoError { .. } => entry.path.clone()
+        }
+        let existing_idx: Option<u64> = match by_canon.lookup(canon) {
+            .Some(idx) => .Some(idx)
+            .None => by_raw.lookup(entry.path)
+        }
+        match existing_idx {
+            .Some(idx) => {
+                entry_record_additional(mut merged[idx], entry.origin.clone_origin())
+                for j in 0..entry.also_from.len() {
+                    entry_record_additional(mut merged[idx], entry.also_from[j].clone_origin())
+                }
+            }
+            .None => {
+                let idx = merged.len()
+                by_canon.insert(move canon, idx)
+                by_raw.insert(entry.path.clone(), idx)
+                merged.push(move entry)
+            }
+        }
+    }
+    merged
+}
+
+pub struct ResolvedDependencies {
+    pub root_manifest: str
+    pub root_dir: str
+    pub active_aliases: Vec<str>
+    pub graph: light_cljs.dependency_graph.ResolvedGraph
+    pub source_roots: Vec<str>
+    pub source_root_entries: Vec<SourceRootEntry>
+    pub library_notes: Map<light_cljs.library_manifest.LibraryName, LibrarySourceNote>
+    pub absent_default_dirs: Vec<str>
+}
+
+pub struct ResolveOptions {
+    pub aliases: Vec<str>
+}
+
+pub fn ResolveOptions.new() -> ResolveOptions {
+    ResolveOptions { aliases: [] }
+}
+
+pub enum ResolveError {
+    Local(light_cljs.local_resolver.LocalResolveError)
+    Graph(light_cljs.dependency_graph.GraphResolveError)
+    Msg(str)
+}
+
+pub fn ResolveError.format(e: ResolveError) -> str {
+    match e {
+        .Local(le) => le.format()
+        .Graph(ge) => ge.format()
+        .Msg(s) => s.clone()
+    }
+}
+
+priv fn resolve_local_candidate(declaring_dir: str, declared_root: str) -> str needs { std.sys.Fs } {
+    let cand = std.path.join_in(std.path.host_flavor(), declaring_dir, declared_root)
+    light_cljs.library_manifest.canonicalize_path(cand) catch {
+        std.sys.IoError { .. } => lexical_normalize(cand)
+    }
+}
+
+priv fn load_local_metadata(
+    library: light_cljs.library_manifest.LibraryName,
+    dir: str,
+    mut selected_roots: Map<str, Vec<(str, LibraryRootOrigin)>>,
+    mut absent_default_dirs: Set<str>
+) -> Result<light_cljs.dependency_graph.CoordinateMetadata, str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    match light_cljs.library_manifest.stat_metadata(dir) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return .Err(":local/root path is not a directory: $dir")
+            }
+        }
+        .Err(err) => {
+            if err.kind == .NotFound {
+                return .Err(":local/root directory does not exist: $dir")
+            }
+            return .Err("$dir: cannot inspect local root: ${light_cljs.config_file.format_io_kind(err.kind)}")
+        }
+    }
+    let canonical_dir = light_cljs.library_manifest.canonicalize_path(dir) catch {
+        err => return .Err("$dir: cannot canonicalize local root: ${light_cljs.config_file.format_io_kind(err.kind)}")
+    }
+    let manifest_path = std.path.join_in(flavor, canonical_dir, light_cljs.library_manifest.FILE_NAME)
+    let ckey = "${library.format()}|L:${dir.len()}:$dir"
+    match light_cljs.library_manifest.stat_lstat(manifest_path) {
+        .Ok(_) => {
+            let manifest = light_cljs.library_manifest.LibraryManifest.read(manifest_path) catch {
+                me => return .Err(me.format())
+            }
+            let empty_via: [light_cljs.local_resolver.DependencyStep; 0] = []
+            let declared = light_cljs.local_resolver.resolve_manifest_source_roots(.Library(library.clone_lib()), canonical_dir, manifest, empty_via) catch {
+                le => return .Err(le.format())
+            }
+            let lib_roots: Vec<(str, LibraryRootOrigin)> = Vec.with_capacity(declared.len())
+            let has_default = false
+            for i in 0..declared.len() {
+                let p = declared[i].0.clone()
+                let orig: LibraryRootOrigin = match declared[i].1 {
+                    .Explicit { declared_path, .. } => .LocalManifest { declared_path: declared_path.clone(), defaulted: false }
+                    .ManifestDefault { .. } => {
+                        has_default = true
+                        .LocalManifest { declared_path: light_cljs.library_manifest.DEFAULT_SOURCE_PATH, defaulted: true }
+                    }
+                    .SourceOnlyDefault => .LocalSourceOnly
+                }
+                lib_roots.push((move p, move orig))
+            }
+            if manifest.paths_defaulted && !has_default {
+                let _ = absent_default_dirs.insert(lexical_normalize(std.path.join_in(flavor, canonical_dir, light_cljs.library_manifest.DEFAULT_SOURCE_PATH)))
+            }
+            selected_roots.insert(move ckey, move lib_roots)
+            let edges = light_cljs.dependency_graph.edges_from_manifest(manifest, { _d, lr => resolve_local_candidate(canonical_dir, lr) })
+            .Ok(light_cljs.dependency_graph.CoordinateMetadata { dependencies: move edges, skipped_platform: [] })
+        }
+        .Err(err) => {
+            if err.kind != .NotFound {
+                return .Err("$manifest_path: cannot inspect manifest: ${light_cljs.config_file.format_io_kind(err.kind)}")
+            }
+            let src_path = std.path.join_in(flavor, canonical_dir, light_cljs.library_manifest.DEFAULT_SOURCE_PATH)
+            match light_cljs.library_manifest.stat_metadata(src_path) {
+                .Ok(st) => {
+                    if st.kind != .Dir {
+                        let empty_via: [light_cljs.local_resolver.DependencyStep; 0] = []
+                        let le: light_cljs.local_resolver.LocalResolveError = .SourceRootNotDirectory {
+                            owner: .Library(library.clone_lib())
+                            declared_path: light_cljs.library_manifest.DEFAULT_SOURCE_PATH
+                            resolved_path: move src_path
+                            manifest: .None
+                            span: .None
+                            via: []
+                        }
+                        let _ = empty_via
+                        return .Err(le.format())
+                    }
+                    let canon_src = light_cljs.library_manifest.canonicalize_path(src_path) catch {
+                        cerr => return .Err("$src_path: cannot canonicalize source root: ${light_cljs.config_file.format_io_kind(cerr.kind)}")
+                    }
+                    selected_roots.insert(move ckey, [(move canon_src, .LocalSourceOnly)])
+                    .Ok(light_cljs.dependency_graph.CoordinateMetadata { dependencies: [], skipped_platform: [] })
+                }
+                .Err(serr) => {
+                    if serr.kind == .NotFound {
+                        return .Err("local library $canonical_dir has no ${light_cljs.library_manifest.FILE_NAME} and no default ${light_cljs.build_config.debug_quote(light_cljs.library_manifest.DEFAULT_SOURCE_PATH)} directory at $src_path")
+                    }
+                    .Err("$src_path: cannot inspect source directory: ${light_cljs.config_file.format_io_kind(serr.kind)}")
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_manifest_with_options(manifest_path: str, options: ResolveOptions) -> ResolvedDependencies needs { std.sys.Fs } fails { ResolveError } {
+    let (canonical_manifest, root_dir) = light_cljs.local_resolver.canonicalize_manifest_path(manifest_path) catch {
+        le => fail .Local(move le)
+    }
+    let root_manifest = light_cljs.library_manifest.LibraryManifest.read_with_aliases(canonical_manifest, options.aliases.view_of()) catch {
+        me => fail .Local(.Manifest(move me))
+    }
+    let empty_via: [light_cljs.local_resolver.DependencyStep; 0] = []
+    let root_declared = light_cljs.local_resolver.resolve_manifest_source_roots_with_aliases(.Project, root_dir, root_manifest, empty_via) catch {
+        le => fail .Local(move le)
+    }
+    let absent_default_dirs: Set<str> = Set.new()
+    let root_has_default = for i in 0..root_declared.len() {
+        if root_declared[i].1 is .ManifestDefault { .. } { break true }
+    } else { false }
+    if root_manifest.paths_defaulted && !root_has_default {
+        let _ = absent_default_dirs.insert(lexical_normalize(std.path.join_in(std.path.host_flavor(), root_dir, light_cljs.library_manifest.DEFAULT_SOURCE_PATH)))
+    }
+    let root_edges = light_cljs.dependency_graph.edges_from_manifest(root_manifest, { _d, lr => resolve_local_candidate(root_dir, lr) })
+    let root_overrides = light_cljs.dependency_graph.overrides_from_manifest(root_manifest, { _d, lr => resolve_local_candidate(root_dir, lr) })
+    let root_spec = light_cljs.dependency_graph.RootSpec {
+        project_dir: .Some(root_dir.clone())
+        dependencies: move root_edges
+        overrides: move root_overrides
+    }
+    let selected_roots: Map<str, Vec<(str, LibraryRootOrigin)>> = Map.new()
+    let graph = light_cljs.dependency_graph.resolve_graph_with(root_spec, { lib, coord, _via =>
+        match coord {
+            .Local(dir) => load_local_metadata(lib, dir, mut selected_roots, mut absent_default_dirs)
+            _ => .Err("coordinate ${coord.format()} is not supported by the local source resolver yet")
+        }
+    }) catch {
+        ge => fail .Graph(move ge)
+    }
+
+    let source_roots: Vec<str> = []
+    let source_root_entries: Vec<SourceRootEntry> = []
+    let entry_indices: Map<str, u64> = Map.new()
+    for i in 0..root_declared.len() {
+        let root = root_declared[i].0.clone()
+        let (decl_path, defaulted): (str, bool) = match root_declared[i].1 {
+            .Explicit { declared_path, .. } => (declared_path.clone(), false)
+            _ => (light_cljs.library_manifest.DEFAULT_SOURCE_PATH, true)
+        }
+        let alias_c: Option<str> = match root_declared[i].2 { .Some(a) => .Some(a.clone()), .None => .None }
+        let origin: SourceRootOrigin = .ProjectManifest {
+            manifest: canonical_manifest.clone()
+            declared_path: move decl_path
+            defaulted
+            alias: move alias_c
+        }
+        match entry_indices.lookup(root) {
+            .Some(idx) => entry_record_additional(mut source_root_entries[idx], origin)
+            .None => {
+                let idx = source_root_entries.len()
+                entry_indices.insert(root.clone(), idx)
+                source_roots.push(root.clone())
+                source_root_entries.push(SourceRootEntry { path: move root, origin: move origin, also_from: [] })
+            }
+        }
+    }
+    for i in 0..graph.libraries.len() {
+        let sel = graph.libraries[i]
+        let ckey = "${sel.library.format()}|${sel.coordinate.key_str()}"
+        if selected_roots.get_view(ckey) is .Some(lroots) {
+            for j in 0..lroots.len() {
+                let root = lroots[j].0.clone()
+                let origin: SourceRootOrigin = .Library {
+                    library: sel.library.clone_lib()
+                    coordinate: sel.coordinate.clone_coord()
+                    detail: lroots[j].1.clone_detail()
+                }
+                match entry_indices.lookup(root) {
+                    .Some(idx) => entry_record_additional(mut source_root_entries[idx], origin)
+                    .None => {
+                        let idx = source_root_entries.len()
+                        entry_indices.insert(root.clone(), idx)
+                        source_roots.push(root.clone())
+                        source_root_entries.push(SourceRootEntry { path: move root, origin: move origin, also_from: [] })
+                    }
+                }
+            }
+        }
+    }
+    let absent_vec: Vec<str> = []
+    let aitems = absent_default_dirs.items_view()
+    for i in 0..aitems.len() { absent_vec.push(aitems[i].clone()) }
+    absent_vec.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    ResolvedDependencies {
+        root_manifest: move canonical_manifest
+        root_dir: move root_dir
+        active_aliases: root_manifest.active_aliases.clone()
+        graph: move graph
+        source_roots: move source_roots
+        source_root_entries: move source_root_entries
+        library_notes: Map.new()
+        absent_default_dirs: move absent_vec
+    }
+}
+
+pub fn resolve_and_merge_roots(project_roots: [str], activation: Activation) -> (Vec<str>, Option<ResolvedDependencies>) needs { std.sys.Fs } fails { ResolveError } {
+    match activation {
+        .Off => {
+            let copy: Vec<str> = Vec.with_capacity(project_roots.len())
+            for i in 0..project_roots.len() { copy.push(project_roots[i].clone()) }
+            (move copy, .None)
+        }
+        .Manifest { manifest, aliases } => {
+            let opts = ResolveOptions { aliases: aliases.clone() }
+            let resolved = resolve_manifest_with_options(manifest, opts)?
+            let merged = merge_source_roots(project_roots, resolved.source_roots.view_of())
+            (move merged, .Some(move resolved))
+        }
+    }
+}
