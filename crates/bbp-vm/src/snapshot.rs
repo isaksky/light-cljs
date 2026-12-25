@@ -624,7 +624,7 @@ pub fn validate__Snapshot(s: &Snapshot, c: &mut Control, cold: &[u32], applicati
         if ((n.kind == 3i8) && (((n.length > 2u32) || ((n.length == 1u32) && crate::source_vm::immutable(&n))) || ((n.length == 2u32) && (!(crate::source_vm::immutable(&n)) || !(crate::source_vm::initialized(&n)))))) {
             return { let _a75 = Error::Link; reject(c, _a75) };
         }
-        if ((n.kind == 1i8) && ((((n.length) as i64) > l.values) || (n.length > 4294967295u32))) {
+        if ((n.kind == 1i8) && ((((n.length) as i64) > l.values))) {
             return { let _a76 = Error::Allocator; reject(c, _a76) };
         }
         if ((n.kind == 1i8) && (((crate::source_vm::array_flags(&n) > 15u32) || (((n.function & 2u32) != 0u32) && !(crate::source_vm::initialized(&n)))) || (((n.function & 12u32) != 0u32) && ((crate::source_vm::initialized(&n) || !(crate::source_vm::non_extensible(&n))) || ((n.function & 4u32) == 0u32))))) {
@@ -917,7 +917,7 @@ pub fn code_valid__Snapshot(s: &Snapshot, c: &mut Control, cold: &[u32], prefix:
         if ((id < ((cold).len() as i64)) && (bbp_rt::idx_nobc(&(cold)[..], (id) as usize) != 0u32)) {
             continue;
         }
-        if (((((((((((((f.count <= 0u32) || !(range(((f.start) as i64), ((f.count) as i64), total))) || !(range(((f.constants) as i64), 0i64, ((s.code_constants).len() as i64)))) || !(range(((f.children) as i64), 0i64, ((s.children).len() as i64)))) || (f.params < 0u32)) || (f.params > f.locals)) || (f.locals > 65535u32)) || (f.captures < 0u32)) || (f.captures > 65535u32)) || (f.kind < 0i64)) || (f.kind > 4i64)) || !(range(((f.name_start) as i64), ((f.name_len) as i64), ((s.code_units).len() as i64)))) || (f.length > 65535u32)) {
+        if (((((((((((((f.count <= 0u32) || !(range(((f.start) as i64), ((f.count) as i64), total))) || !(range(((f.constants) as i64), 0i64, ((s.code_constants).len() as i64)))) || !(range(((f.children) as i64), 0i64, ((s.children).len() as i64))))) || (f.params > f.locals)) || (f.locals > 65535u32))) || (f.captures > 65535u32)) || (f.kind < 0i64)) || (f.kind > 4i64)) || !(range(((f.name_start) as i64), ((f.name_len) as i64), ((s.code_units).len() as i64)))) || (f.length > 65535u32)) {
             return { let _a7 = Error::Code; reject(c, _a7) };
         }
         if ((f.has_text && ((((f.text_start >= f.text_end) || !(range(((f.text_start) as i64), (((f.text_end).wrapping_sub(f.text_start)) as i64), ((s.code_bytes).len() as i64)))) || !({ let _a8 = ((f.text_start) as i64); crate::program::boundary(&(s.code_bytes)[..], _a8) })) || !({ let _a9 = ((f.text_end) as i64); crate::program::boundary(&(s.code_bytes)[..], _a9) }))) || (!(f.has_text) && ((f.text_start != 0u32) || (f.text_end != 0u32)))) {
@@ -2303,19 +2303,19 @@ pub fn native_valid__Snapshot(s: &Snapshot, mut f: crate::continuations::SavedFr
         crate::source_vm::Native::ArrayMethod { which: m__which, } => {
             struct _Payload { which: crate::realm::Builtin, }
             let m = _Payload { which: m__which, };
-            ({ let _a8 = f.input; object_of__Snapshot(s, _a8, -1i64) } && (!(crate::array_mutators::array_mutator(m.which)) || (((f.index >= 0i64) && (f.argument_count >= 0i64)) && ((((f.pc >= 0u32) && (f.pc <= 2u32)) || ((m.which == crate::realm::Builtin::ArrayFrom) && ((f.pc == 3u32) || (f.pc == 4u32)))) || ((crate::array_copy::copier_species(m.which) && (f.pc >= 5u32)) && (f.pc <= 7u32))))))
+            ({ let _a8 = f.input; object_of__Snapshot(s, _a8, -1i64) } && (!(crate::array_mutators::array_mutator(m.which)) || (((f.index >= 0i64) && (f.argument_count >= 0i64)) && ((((f.pc <= 2u32)) || ((m.which == crate::realm::Builtin::ArrayFrom) && ((f.pc == 3u32) || (f.pc == 4u32)))) || ((crate::array_copy::copier_species(m.which) && (f.pc >= 5u32)) && (f.pc <= 7u32))))))
         },
         crate::source_vm::Native::ArrayCallbacks { which: a__which, } => {
             struct _Payload { which: crate::realm::Builtin, }
             let a = _Payload { which: a__which, };
-            ((((((({ let _a9 = f.input; object_of__Snapshot(s, _a9, -1i64) } && (f.pc >= 0u32)) && (f.pc <= 13u32)) && ((f.pc < 9u32) || (a.which == crate::realm::Builtin::ArrayPrototypeFlatMap))) && ((f.pc < 5u32) || crate::array_callbacks::callbacks_species(a.which))) && (f.argument_count >= 0i64)) && (f.index >= -1i64)) && (((!(crate::array_callbacks::callbacks_species(a.which)) || (f.pc == 0u32)) || ((f.pc >= 5u32) && (f.pc <= 7u32))) || { let _a10 = f.output; object_of__Snapshot(s, _a10, -1i64) }))
+            ((((((({ let _a9 = f.input; object_of__Snapshot(s, _a9, -1i64) }) && (f.pc <= 13u32)) && ((f.pc < 9u32) || (a.which == crate::realm::Builtin::ArrayPrototypeFlatMap))) && ((f.pc < 5u32) || crate::array_callbacks::callbacks_species(a.which))) && (f.argument_count >= 0i64)) && (f.index >= -1i64)) && (((!(crate::array_callbacks::callbacks_species(a.which)) || (f.pc == 0u32)) || ((f.pc >= 5u32) && (f.pc <= 7u32))) || { let _a10 = f.output; object_of__Snapshot(s, _a10, -1i64) }))
         },
         crate::source_vm::Native::GetIterator => (((((f.pc >= 1u32) && (f.pc <= 4u32)) && (f.index >= 0i64)) && (f.index <= 2i64)) && ((f.pc != 3u32) || { let _a11 = f.input; object_of__Snapshot(s, _a11, -1i64) })),
         crate::source_vm::Native::BuiltinIterator { which: m__which, } => {
             struct _Payload { which: crate::realm::Builtin, }
             let m = _Payload { which: m__which, };
             if (m.which == crate::realm::Builtin::ArrayIteratorPrototypeNext) {
-                ((((((f.pc >= 0u32) && (f.pc <= 1u32)) && (f.index >= 0i64)) && { let _a12 = f.input; object_of__Snapshot(s, _a12, 23i64) }) && (s.nodes[(crate::value::id(f.input)) as usize].function <= 2u32)) && { let _a13 = f.receiver; object_of__Snapshot(s, _a13, -1i64) })
+                ((((((f.pc <= 1u32)) && (f.index >= 0i64)) && { let _a12 = f.input; object_of__Snapshot(s, _a12, 23i64) }) && (s.nodes[(crate::value::id(f.input)) as usize].function <= 2u32)) && { let _a13 = f.receiver; object_of__Snapshot(s, _a13, -1i64) })
             } else { ((m.which == crate::realm::Builtin::StringPrototypeIterator) && (f.pc == 0u32)) }
         },
         crate::source_vm::Native::ForIn => (((f.pc >= 1u32) && (f.pc <= 3u32)) && { let _a14 = f.input; object_of__Snapshot(s, _a14, 16i64) }),
@@ -2326,8 +2326,8 @@ pub fn native_valid__Snapshot(s: &Snapshot, mut f: crate::continuations::SavedFr
                 { let _a16 = ((p.method) as i64); enumeration_frame_valid__Snapshot(s, f, _a16) }
             } else { { let _a17 = ((p.method) as i64); property_frame_valid__Snapshot(s, f, _a17) } })
         },
-        crate::source_vm::Native::Forward { .. } => ((((((f.pc >= 0u32) && (f.pc <= 3u32)) && { let _a18 = f.callee; object_of__Snapshot(s, _a18, -1i64) }) && ((f.pc == 3u32) || { let _a19 = f.input; object_of__Snapshot(s, _a19, -1i64) })) && (f.index >= 0i64)) && crate::value::is_number(f.output)),
-        crate::source_vm::Native::Bind => (((((f.pc >= 0u32) && (f.pc <= 2u32)) && { let _a20 = f.callee; object_of__Snapshot(s, _a20, -1i64) }) && { let _a21 = f.receiver; object_of__Snapshot(s, _a21, 25i64) }) && crate::value::is_number(f.output)),
+        crate::source_vm::Native::Forward { .. } => ((((((f.pc <= 3u32)) && { let _a18 = f.callee; object_of__Snapshot(s, _a18, -1i64) }) && ((f.pc == 3u32) || { let _a19 = f.input; object_of__Snapshot(s, _a19, -1i64) })) && (f.index >= 0i64)) && crate::value::is_number(f.output)),
+        crate::source_vm::Native::Bind => (((((f.pc <= 2u32)) && { let _a20 = f.callee; object_of__Snapshot(s, _a20, -1i64) }) && { let _a21 = f.receiver; object_of__Snapshot(s, _a21, 25i64) }) && crate::value::is_number(f.output)),
         crate::source_vm::Native::FunctionText => (((f.pc == 0u32) && { let _a22 = f.callee; object_of__Snapshot(s, _a22, -1i64) }) && callable_kind(((s.nodes[(crate::value::id(f.callee)) as usize].kind) as i64))),
         crate::source_vm::Native::DynamicFunction => ((((((f.pc == 0u32) || (((f.pc == 1u32) && { let _a23 = f.output; object_of__Snapshot(s, _a23, 2i64) }) && crate::value::is_object(f.receiver))) && (f.argument_count >= 0i64)) && (f.index >= 0i64)) && (f.index <= f.argument_count)) && (crate::value::is_undefined(f.receiver) || { let _a24 = f.receiver; object_of__Snapshot(s, _a24, -1i64) })),
         crate::source_vm::Native::ErrorConstruct { which: e__which, } => {
@@ -2335,7 +2335,7 @@ pub fn native_valid__Snapshot(s: &Snapshot, mut f: crate::continuations::SavedFr
             let e = _Payload { which: e__which, };
             ((((crate::realm::error_type(e.which) >= 0i64) && (((f.pc == 0u32) || (f.pc == 2u32)) || (f.pc == 3u32))) && { let _a25 = f.output; object_of__Snapshot(s, _a25, 13i64) }) && ((f.pc == 0u32) || { let _a26 = f.receiver; object_of__Snapshot(s, _a26, -1i64) }))
         },
-        crate::source_vm::Native::ErrorText => ((((f.pc >= 0u32) && (f.pc <= 1u32)) && { let _a27 = f.receiver; object_of__Snapshot(s, _a27, -1i64) }) && ((f.pc == 0u32) || crate::value::is_string(f.input))),
+        crate::source_vm::Native::ErrorText => ((((f.pc <= 1u32)) && { let _a27 = f.receiver; object_of__Snapshot(s, _a27, -1i64) }) && ((f.pc == 0u32) || crate::value::is_string(f.input))),
         crate::source_vm::Native::Descriptor { which: d__which, } => {
             struct _Payload { which: crate::realm::Builtin, }
             let d = _Payload { which: d__which, };
@@ -2343,7 +2343,7 @@ pub fn native_valid__Snapshot(s: &Snapshot, mut f: crate::continuations::SavedFr
                 ((crate::descriptors::own_descriptor_reads(d.which) && { let _a28 = f.input; object_of__Snapshot(s, _a28, 24i64) }) && (crate::value::is_string(f.output) || crate::value::is_symbol(f.output)))
             } else if ((f.pc == 4u32) || (f.pc == 5u32)) {
                 (crate::descriptors::descriptor_native(d.which) && { let _a29 = d.which; definition_frame_valid__Snapshot(s, f, _a29) })
-            } else { (((((crate::descriptors::descriptor_native(d.which) && (f.pc >= 0u32)) && (f.pc <= 3u32)) && { let _a30 = f.input; object_of__Snapshot(s, _a30, -1i64) }) && if (d.which == crate::realm::Builtin::ObjectDefineProperties) {
+            } else { (((((crate::descriptors::descriptor_native(d.which)) && (f.pc <= 3u32)) && { let _a30 = f.input; object_of__Snapshot(s, _a30, -1i64) }) && if (d.which == crate::realm::Builtin::ObjectDefineProperties) {
                     ((((f.pc != 0u32) && { let _a31 = f.output; object_of__Snapshot(s, _a31, 16i64) }) && (f.argument_count >= 0i64)) && (f.argument_count < ((crate::source_vm::key_count(&s.nodes[(crate::value::id(f.output)) as usize])) as i64)))
                 } else if (f.pc == 0u32) {
                     crate::value::is_undefined(f.output)
@@ -2682,7 +2682,7 @@ pub fn regexp_frame_valid__Snapshot(s: &Snapshot, mut f: crate::continuations::S
     }
     if (which == crate::realm::Builtin::RegExp) {
         let mut proto: bool = ((f.index & 8i64) != 0i64);
-        return ((((((f.pc >= 0u32) && (f.pc <= 6u32)) && (f.index >= 0i64)) && (f.index <= 15i64)) && (proto == (f.pc >= 5u32))) && if proto {
+        return ((((((f.pc <= 6u32)) && (f.index >= 0i64)) && (f.index <= 15i64)) && (proto == (f.pc >= 5u32))) && if proto {
             { let _a0 = f.callee; object_of__Snapshot(s, _a0, -1i64) }
         } else { (crate::value::is_undefined(f.callee) || { let _a1 = f.callee; object_of__Snapshot(s, _a1, -1i64) }) });
     }
@@ -2694,12 +2694,12 @@ pub fn regexp_frame_valid__Snapshot(s: &Snapshot, mut f: crate::continuations::S
     }
     if ((which == crate::realm::Builtin::StringPrototypeReplace) || (which == crate::realm::Builtin::StringPrototypeReplaceAll)) {
         let mut len: i64 = { let _a4 = f.receiver; string_units__Snapshot(s, _a4) };
-        return ((((((((f.pc >= 0u32) && (f.pc <= 8u32)) && crate::value::is_number(f.output)) && (f.index >= 0i64)) && (f.argument_count >= 0i64)) && ((f.pc < 5u32) || (len >= 0i64))) && ((f.pc < 6u32) || crate::value::is_string(f.input))) && ((f.pc < 7u32) || (((crate::value::is_string(f.callee) || { let _a5 = f.callee; object_of__Snapshot(s, _a5, -1i64) }) && (f.argument_count <= len)) && (f.index <= if (f.pc == 7u32) {
+        return ((((((((f.pc <= 8u32)) && crate::value::is_number(f.output)) && (f.index >= 0i64)) && (f.argument_count >= 0i64)) && ((f.pc < 5u32) || (len >= 0i64))) && ((f.pc < 6u32) || crate::value::is_string(f.input))) && ((f.pc < 7u32) || (((crate::value::is_string(f.callee) || { let _a5 = f.callee; object_of__Snapshot(s, _a5, -1i64) }) && (f.argument_count <= len)) && (f.index <= if (f.pc == 7u32) {
             (len).wrapping_add(1i64)
         } else { len }))));
     }
     if (which == crate::realm::Builtin::RegExpPrototypeReplace) {
-        return ((((((((f.pc >= 0u32) && (f.pc <= 17u32)) && { let _a6 = f.receiver; object_of__Snapshot(s, _a6, -1i64) }) && crate::value::is_number(f.output)) && (f.argument_count >= 0i64)) && ((f.pc <= 0u32) || crate::value::is_string(f.input))) && (((f.pc <= 1u32) || crate::value::is_string(f.callee)) || { let _a7 = f.callee; object_of__Snapshot(s, _a7, -1i64) })) && if (f.pc < 10u32) {
+        return ((((((((f.pc <= 17u32)) && { let _a6 = f.receiver; object_of__Snapshot(s, _a6, -1i64) }) && crate::value::is_number(f.output)) && (f.argument_count >= 0i64)) && ((f.pc <= 0u32) || crate::value::is_string(f.input))) && (((f.pc <= 1u32) || crate::value::is_string(f.callee)) || { let _a7 = f.callee; object_of__Snapshot(s, _a7, -1i64) })) && if (f.pc < 10u32) {
             ((f.index >= 0i64) && (f.index <= 3i64))
         } else { (((f.index >= 0i64) && (f.index <= f.argument_count)) && ((f.pc == 10u32) || (f.index < f.argument_count))) });
     }
@@ -2707,7 +2707,7 @@ pub fn regexp_frame_valid__Snapshot(s: &Snapshot, mut f: crate::continuations::S
         return false;
     }
     if (which == crate::realm::Builtin::RegExpPrototypeFlags) {
-        return ((((f.pc >= 0u32) && (f.pc < 8u32)) && (f.argument_count >= 0i64)) && (f.argument_count < (1i64).wrapping_shl((f.pc) as u32)));
+        return ((((f.pc < 8u32)) && (f.argument_count >= 0i64)) && (f.argument_count < (1i64).wrapping_shl((f.pc) as u32)));
     }
     return ((which == crate::realm::Builtin::RegExpPrototypeToString) && ((f.pc == 0u32) || ((f.pc == 1u32) && crate::value::is_string(f.input))));
 }
@@ -2768,7 +2768,7 @@ pub fn symbols_frame_valid__Snapshot(s: &Snapshot, mut f: crate::continuations::
 
 pub fn collection_frame_valid__Snapshot(s: &Snapshot, mut f: crate::continuations::SavedFrame, mut which: crate::realm::Builtin) -> bool {
     let mut flavor: i64 = crate::collections::constructor_flavor(which);
-    if (((((flavor < 0i64) || !({ let _a0 = f.receiver; object_of__Snapshot(s, _a0, 35i64) })) || (((s.nodes[(crate::value::id(f.receiver)) as usize].length) as i64) != flavor)) || (f.pc < 0u32)) || (f.pc > 11u32)) {
+    if (((((flavor < 0i64) || !({ let _a0 = f.receiver; object_of__Snapshot(s, _a0, 35i64) })) || (((s.nodes[(crate::value::id(f.receiver)) as usize].length) as i64) != flavor))) || (f.pc > 11u32)) {
         return false;
     }
     if (f.pc == 0u32) {
@@ -3247,7 +3247,7 @@ pub fn validate__View(s: &View<'_>, c: &mut Control, cold: &[u32], application: 
         if ((n.kind == 3i8) && (((n.length > 2u32) || ((n.length == 1u32) && crate::source_vm::immutable(&n))) || ((n.length == 2u32) && (!(crate::source_vm::immutable(&n)) || !(crate::source_vm::initialized(&n)))))) {
             return { let _a75 = Error::Link; reject(c, _a75) };
         }
-        if ((n.kind == 1i8) && ((((n.length) as i64) > l.values) || (n.length > 4294967295u32))) {
+        if ((n.kind == 1i8) && ((((n.length) as i64) > l.values))) {
             return { let _a76 = Error::Allocator; reject(c, _a76) };
         }
         if ((n.kind == 1i8) && (((crate::source_vm::array_flags(&n) > 15u32) || (((n.function & 2u32) != 0u32) && !(crate::source_vm::initialized(&n)))) || (((n.function & 12u32) != 0u32) && ((crate::source_vm::initialized(&n) || !(crate::source_vm::non_extensible(&n))) || ((n.function & 4u32) == 0u32))))) {
@@ -3540,7 +3540,7 @@ pub fn code_valid__View(s: &View<'_>, c: &mut Control, cold: &[u32], prefix: &[c
         if ((id < ((cold).len() as i64)) && (bbp_rt::idx_nobc(&(cold)[..], (id) as usize) != 0u32)) {
             continue;
         }
-        if (((((((((((((f.count <= 0u32) || !(range(((f.start) as i64), ((f.count) as i64), total))) || !(range(((f.constants) as i64), 0i64, ((s.code_constants).len() as i64)))) || !(range(((f.children) as i64), 0i64, ((s.children).len() as i64)))) || (f.params < 0u32)) || (f.params > f.locals)) || (f.locals > 65535u32)) || (f.captures < 0u32)) || (f.captures > 65535u32)) || (f.kind < 0i64)) || (f.kind > 4i64)) || !(range(((f.name_start) as i64), ((f.name_len) as i64), ((s.code_units).len() as i64)))) || (f.length > 65535u32)) {
+        if (((((((((((((f.count <= 0u32) || !(range(((f.start) as i64), ((f.count) as i64), total))) || !(range(((f.constants) as i64), 0i64, ((s.code_constants).len() as i64)))) || !(range(((f.children) as i64), 0i64, ((s.children).len() as i64))))) || (f.params > f.locals)) || (f.locals > 65535u32))) || (f.captures > 65535u32)) || (f.kind < 0i64)) || (f.kind > 4i64)) || !(range(((f.name_start) as i64), ((f.name_len) as i64), ((s.code_units).len() as i64)))) || (f.length > 65535u32)) {
             return { let _a7 = Error::Code; reject(c, _a7) };
         }
         if ((f.has_text && ((((f.text_start >= f.text_end) || !(range(((f.text_start) as i64), (((f.text_end).wrapping_sub(f.text_start)) as i64), ((s.code_bytes).len() as i64)))) || !({ let _a8 = ((f.text_start) as i64); crate::program::boundary(s.code_bytes, _a8) })) || !({ let _a9 = ((f.text_end) as i64); crate::program::boundary(s.code_bytes, _a9) }))) || (!(f.has_text) && ((f.text_start != 0u32) || (f.text_end != 0u32)))) {
@@ -4827,19 +4827,19 @@ pub fn native_valid__View(s: &View<'_>, mut f: crate::continuations::SavedFrame,
         crate::source_vm::Native::ArrayMethod { which: m__which, } => {
             struct _Payload { which: crate::realm::Builtin, }
             let m = _Payload { which: m__which, };
-            ({ let _a8 = f.input; object_of__View(s, _a8, -1i64) } && (!(crate::array_mutators::array_mutator(m.which)) || (((f.index >= 0i64) && (f.argument_count >= 0i64)) && ((((f.pc >= 0u32) && (f.pc <= 2u32)) || ((m.which == crate::realm::Builtin::ArrayFrom) && ((f.pc == 3u32) || (f.pc == 4u32)))) || ((crate::array_copy::copier_species(m.which) && (f.pc >= 5u32)) && (f.pc <= 7u32))))))
+            ({ let _a8 = f.input; object_of__View(s, _a8, -1i64) } && (!(crate::array_mutators::array_mutator(m.which)) || (((f.index >= 0i64) && (f.argument_count >= 0i64)) && ((((f.pc <= 2u32)) || ((m.which == crate::realm::Builtin::ArrayFrom) && ((f.pc == 3u32) || (f.pc == 4u32)))) || ((crate::array_copy::copier_species(m.which) && (f.pc >= 5u32)) && (f.pc <= 7u32))))))
         },
         crate::source_vm::Native::ArrayCallbacks { which: a__which, } => {
             struct _Payload { which: crate::realm::Builtin, }
             let a = _Payload { which: a__which, };
-            ((((((({ let _a9 = f.input; object_of__View(s, _a9, -1i64) } && (f.pc >= 0u32)) && (f.pc <= 13u32)) && ((f.pc < 9u32) || (a.which == crate::realm::Builtin::ArrayPrototypeFlatMap))) && ((f.pc < 5u32) || crate::array_callbacks::callbacks_species(a.which))) && (f.argument_count >= 0i64)) && (f.index >= -1i64)) && (((!(crate::array_callbacks::callbacks_species(a.which)) || (f.pc == 0u32)) || ((f.pc >= 5u32) && (f.pc <= 7u32))) || { let _a10 = f.output; object_of__View(s, _a10, -1i64) }))
+            ((((((({ let _a9 = f.input; object_of__View(s, _a9, -1i64) }) && (f.pc <= 13u32)) && ((f.pc < 9u32) || (a.which == crate::realm::Builtin::ArrayPrototypeFlatMap))) && ((f.pc < 5u32) || crate::array_callbacks::callbacks_species(a.which))) && (f.argument_count >= 0i64)) && (f.index >= -1i64)) && (((!(crate::array_callbacks::callbacks_species(a.which)) || (f.pc == 0u32)) || ((f.pc >= 5u32) && (f.pc <= 7u32))) || { let _a10 = f.output; object_of__View(s, _a10, -1i64) }))
         },
         crate::source_vm::Native::GetIterator => (((((f.pc >= 1u32) && (f.pc <= 4u32)) && (f.index >= 0i64)) && (f.index <= 2i64)) && ((f.pc != 3u32) || { let _a11 = f.input; object_of__View(s, _a11, -1i64) })),
         crate::source_vm::Native::BuiltinIterator { which: m__which, } => {
             struct _Payload { which: crate::realm::Builtin, }
             let m = _Payload { which: m__which, };
             if (m.which == crate::realm::Builtin::ArrayIteratorPrototypeNext) {
-                ((((((f.pc >= 0u32) && (f.pc <= 1u32)) && (f.index >= 0i64)) && { let _a12 = f.input; object_of__View(s, _a12, 23i64) }) && (s.nodes[(crate::value::id(f.input)) as usize].function <= 2u32)) && { let _a13 = f.receiver; object_of__View(s, _a13, -1i64) })
+                ((((((f.pc <= 1u32)) && (f.index >= 0i64)) && { let _a12 = f.input; object_of__View(s, _a12, 23i64) }) && (s.nodes[(crate::value::id(f.input)) as usize].function <= 2u32)) && { let _a13 = f.receiver; object_of__View(s, _a13, -1i64) })
             } else { ((m.which == crate::realm::Builtin::StringPrototypeIterator) && (f.pc == 0u32)) }
         },
         crate::source_vm::Native::ForIn => (((f.pc >= 1u32) && (f.pc <= 3u32)) && { let _a14 = f.input; object_of__View(s, _a14, 16i64) }),
@@ -4850,8 +4850,8 @@ pub fn native_valid__View(s: &View<'_>, mut f: crate::continuations::SavedFrame,
                 { let _a16 = ((p.method) as i64); enumeration_frame_valid__View(s, f, _a16) }
             } else { { let _a17 = ((p.method) as i64); property_frame_valid__View(s, f, _a17) } })
         },
-        crate::source_vm::Native::Forward { .. } => ((((((f.pc >= 0u32) && (f.pc <= 3u32)) && { let _a18 = f.callee; object_of__View(s, _a18, -1i64) }) && ((f.pc == 3u32) || { let _a19 = f.input; object_of__View(s, _a19, -1i64) })) && (f.index >= 0i64)) && crate::value::is_number(f.output)),
-        crate::source_vm::Native::Bind => (((((f.pc >= 0u32) && (f.pc <= 2u32)) && { let _a20 = f.callee; object_of__View(s, _a20, -1i64) }) && { let _a21 = f.receiver; object_of__View(s, _a21, 25i64) }) && crate::value::is_number(f.output)),
+        crate::source_vm::Native::Forward { .. } => ((((((f.pc <= 3u32)) && { let _a18 = f.callee; object_of__View(s, _a18, -1i64) }) && ((f.pc == 3u32) || { let _a19 = f.input; object_of__View(s, _a19, -1i64) })) && (f.index >= 0i64)) && crate::value::is_number(f.output)),
+        crate::source_vm::Native::Bind => (((((f.pc <= 2u32)) && { let _a20 = f.callee; object_of__View(s, _a20, -1i64) }) && { let _a21 = f.receiver; object_of__View(s, _a21, 25i64) }) && crate::value::is_number(f.output)),
         crate::source_vm::Native::FunctionText => (((f.pc == 0u32) && { let _a22 = f.callee; object_of__View(s, _a22, -1i64) }) && callable_kind(((s.nodes[(crate::value::id(f.callee)) as usize].kind) as i64))),
         crate::source_vm::Native::DynamicFunction => ((((((f.pc == 0u32) || (((f.pc == 1u32) && { let _a23 = f.output; object_of__View(s, _a23, 2i64) }) && crate::value::is_object(f.receiver))) && (f.argument_count >= 0i64)) && (f.index >= 0i64)) && (f.index <= f.argument_count)) && (crate::value::is_undefined(f.receiver) || { let _a24 = f.receiver; object_of__View(s, _a24, -1i64) })),
         crate::source_vm::Native::ErrorConstruct { which: e__which, } => {
@@ -4859,7 +4859,7 @@ pub fn native_valid__View(s: &View<'_>, mut f: crate::continuations::SavedFrame,
             let e = _Payload { which: e__which, };
             ((((crate::realm::error_type(e.which) >= 0i64) && (((f.pc == 0u32) || (f.pc == 2u32)) || (f.pc == 3u32))) && { let _a25 = f.output; object_of__View(s, _a25, 13i64) }) && ((f.pc == 0u32) || { let _a26 = f.receiver; object_of__View(s, _a26, -1i64) }))
         },
-        crate::source_vm::Native::ErrorText => ((((f.pc >= 0u32) && (f.pc <= 1u32)) && { let _a27 = f.receiver; object_of__View(s, _a27, -1i64) }) && ((f.pc == 0u32) || crate::value::is_string(f.input))),
+        crate::source_vm::Native::ErrorText => ((((f.pc <= 1u32)) && { let _a27 = f.receiver; object_of__View(s, _a27, -1i64) }) && ((f.pc == 0u32) || crate::value::is_string(f.input))),
         crate::source_vm::Native::Descriptor { which: d__which, } => {
             struct _Payload { which: crate::realm::Builtin, }
             let d = _Payload { which: d__which, };
@@ -4867,7 +4867,7 @@ pub fn native_valid__View(s: &View<'_>, mut f: crate::continuations::SavedFrame,
                 ((crate::descriptors::own_descriptor_reads(d.which) && { let _a28 = f.input; object_of__View(s, _a28, 24i64) }) && (crate::value::is_string(f.output) || crate::value::is_symbol(f.output)))
             } else if ((f.pc == 4u32) || (f.pc == 5u32)) {
                 (crate::descriptors::descriptor_native(d.which) && { let _a29 = d.which; definition_frame_valid__View(s, f, _a29) })
-            } else { (((((crate::descriptors::descriptor_native(d.which) && (f.pc >= 0u32)) && (f.pc <= 3u32)) && { let _a30 = f.input; object_of__View(s, _a30, -1i64) }) && if (d.which == crate::realm::Builtin::ObjectDefineProperties) {
+            } else { (((((crate::descriptors::descriptor_native(d.which)) && (f.pc <= 3u32)) && { let _a30 = f.input; object_of__View(s, _a30, -1i64) }) && if (d.which == crate::realm::Builtin::ObjectDefineProperties) {
                     ((((f.pc != 0u32) && { let _a31 = f.output; object_of__View(s, _a31, 16i64) }) && (f.argument_count >= 0i64)) && (f.argument_count < ((crate::source_vm::key_count(&s.nodes[(crate::value::id(f.output)) as usize])) as i64)))
                 } else if (f.pc == 0u32) {
                     crate::value::is_undefined(f.output)
@@ -5206,7 +5206,7 @@ pub fn regexp_frame_valid__View(s: &View<'_>, mut f: crate::continuations::Saved
     }
     if (which == crate::realm::Builtin::RegExp) {
         let mut proto: bool = ((f.index & 8i64) != 0i64);
-        return ((((((f.pc >= 0u32) && (f.pc <= 6u32)) && (f.index >= 0i64)) && (f.index <= 15i64)) && (proto == (f.pc >= 5u32))) && if proto {
+        return ((((((f.pc <= 6u32)) && (f.index >= 0i64)) && (f.index <= 15i64)) && (proto == (f.pc >= 5u32))) && if proto {
             { let _a0 = f.callee; object_of__View(s, _a0, -1i64) }
         } else { (crate::value::is_undefined(f.callee) || { let _a1 = f.callee; object_of__View(s, _a1, -1i64) }) });
     }
@@ -5218,12 +5218,12 @@ pub fn regexp_frame_valid__View(s: &View<'_>, mut f: crate::continuations::Saved
     }
     if ((which == crate::realm::Builtin::StringPrototypeReplace) || (which == crate::realm::Builtin::StringPrototypeReplaceAll)) {
         let mut len: i64 = { let _a4 = f.receiver; string_units__View(s, _a4) };
-        return ((((((((f.pc >= 0u32) && (f.pc <= 8u32)) && crate::value::is_number(f.output)) && (f.index >= 0i64)) && (f.argument_count >= 0i64)) && ((f.pc < 5u32) || (len >= 0i64))) && ((f.pc < 6u32) || crate::value::is_string(f.input))) && ((f.pc < 7u32) || (((crate::value::is_string(f.callee) || { let _a5 = f.callee; object_of__View(s, _a5, -1i64) }) && (f.argument_count <= len)) && (f.index <= if (f.pc == 7u32) {
+        return ((((((((f.pc <= 8u32)) && crate::value::is_number(f.output)) && (f.index >= 0i64)) && (f.argument_count >= 0i64)) && ((f.pc < 5u32) || (len >= 0i64))) && ((f.pc < 6u32) || crate::value::is_string(f.input))) && ((f.pc < 7u32) || (((crate::value::is_string(f.callee) || { let _a5 = f.callee; object_of__View(s, _a5, -1i64) }) && (f.argument_count <= len)) && (f.index <= if (f.pc == 7u32) {
             (len).wrapping_add(1i64)
         } else { len }))));
     }
     if (which == crate::realm::Builtin::RegExpPrototypeReplace) {
-        return ((((((((f.pc >= 0u32) && (f.pc <= 17u32)) && { let _a6 = f.receiver; object_of__View(s, _a6, -1i64) }) && crate::value::is_number(f.output)) && (f.argument_count >= 0i64)) && ((f.pc <= 0u32) || crate::value::is_string(f.input))) && (((f.pc <= 1u32) || crate::value::is_string(f.callee)) || { let _a7 = f.callee; object_of__View(s, _a7, -1i64) })) && if (f.pc < 10u32) {
+        return ((((((((f.pc <= 17u32)) && { let _a6 = f.receiver; object_of__View(s, _a6, -1i64) }) && crate::value::is_number(f.output)) && (f.argument_count >= 0i64)) && ((f.pc <= 0u32) || crate::value::is_string(f.input))) && (((f.pc <= 1u32) || crate::value::is_string(f.callee)) || { let _a7 = f.callee; object_of__View(s, _a7, -1i64) })) && if (f.pc < 10u32) {
             ((f.index >= 0i64) && (f.index <= 3i64))
         } else { (((f.index >= 0i64) && (f.index <= f.argument_count)) && ((f.pc == 10u32) || (f.index < f.argument_count))) });
     }
@@ -5231,7 +5231,7 @@ pub fn regexp_frame_valid__View(s: &View<'_>, mut f: crate::continuations::Saved
         return false;
     }
     if (which == crate::realm::Builtin::RegExpPrototypeFlags) {
-        return ((((f.pc >= 0u32) && (f.pc < 8u32)) && (f.argument_count >= 0i64)) && (f.argument_count < (1i64).wrapping_shl((f.pc) as u32)));
+        return ((((f.pc < 8u32)) && (f.argument_count >= 0i64)) && (f.argument_count < (1i64).wrapping_shl((f.pc) as u32)));
     }
     return ((which == crate::realm::Builtin::RegExpPrototypeToString) && ((f.pc == 0u32) || ((f.pc == 1u32) && crate::value::is_string(f.input))));
 }
@@ -5292,7 +5292,7 @@ pub fn symbols_frame_valid__View(s: &View<'_>, mut f: crate::continuations::Save
 
 pub fn collection_frame_valid__View(s: &View<'_>, mut f: crate::continuations::SavedFrame, mut which: crate::realm::Builtin) -> bool {
     let mut flavor: i64 = crate::collections::constructor_flavor(which);
-    if (((((flavor < 0i64) || !({ let _a0 = f.receiver; object_of__View(s, _a0, 35i64) })) || (((s.nodes[(crate::value::id(f.receiver)) as usize].length) as i64) != flavor)) || (f.pc < 0u32)) || (f.pc > 11u32)) {
+    if (((((flavor < 0i64) || !({ let _a0 = f.receiver; object_of__View(s, _a0, 35i64) })) || (((s.nodes[(crate::value::id(f.receiver)) as usize].length) as i64) != flavor))) || (f.pc > 11u32)) {
         return false;
     }
     if (f.pc == 0u32) {

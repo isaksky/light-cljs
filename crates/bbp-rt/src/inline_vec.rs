@@ -169,8 +169,8 @@ impl<T: Clone, const N: usize> InlineVec<T, N> {
             self.len = new_len as u32;
             return;
         }
-        for i in cur..new_len {
-            self.data[i].write(val.clone());
+        for slot in &mut self.data[cur..new_len] {
+            slot.write(val.clone());
         }
         self.len = new_len as u32;
     }

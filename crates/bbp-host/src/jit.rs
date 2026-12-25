@@ -465,7 +465,9 @@ mod arm64_method {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_jit_method_start(ctx: *mut u64) -> i64 {
+/// # Safety
+/// The context must be a live MethodCtx with valid entry code and callbacks.
+pub unsafe extern "C" fn bbp_rt_jit_method_start(ctx: *mut u64) -> i64 {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         unsafe { arm64_method::bbp_jit_method_start_asm(ctx) }
@@ -590,14 +592,13 @@ mod shared_method {
         let page_size = super::bbp_rt_jit_page_size().max(4096);
         if let Some((addr, used, size)) = st.chunks.last_mut() {
             let aligned = (*used + 15) & !15;
-            if aligned + len <= *size {
-                if super::bbp_rt_jit_write_chunk(*addr, aligned, bytes, len) {
+            if aligned + len <= *size
+                && super::bbp_rt_jit_write_chunk(*addr, aligned, bytes, len) {
                     let out = *addr + aligned as u64;
                     *used = aligned + len;
                     st.total_bytes += len;
                     return out;
                 }
-            }
         }
         let want = (65536i64).max(((len + page_size - 1) / page_size) * page_size);
         if st.total_bytes + want > SHARED_CODE_BUDGET {
@@ -943,7 +944,7 @@ mod tests {
         ctx[120 / 8] = mock_yield as *const () as usize as u64; // direct_yield_fn
         ctx[360 / 8] = bbp_rt_jit_method_yield_addr(); // yield_fn
 
-        let rc = bbp_rt_jit_method_start(ctx.as_mut_ptr());
+        let rc = unsafe { bbp_rt_jit_method_start(ctx.as_mut_ptr()) };
         assert_eq!(rc, 0);
         assert_eq!(ctx[344 / 8], 83); // 41 * 2 + 1
 
@@ -953,7 +954,7 @@ mod tests {
             3
         }
         ctx[120 / 8] = mock_deopt as *const () as usize as u64;
-        let rc2 = bbp_rt_jit_method_start(ctx.as_mut_ptr());
+        let rc2 = unsafe { bbp_rt_jit_method_start(ctx.as_mut_ptr()) };
         assert_eq!(rc2, 3);
 
         bbp_rt_jit_drop(chunk, capacity);

@@ -389,8 +389,8 @@ pub fn each_statement(p: &mut crate::js_syntax::Tree, o: &mut crate::js_image::O
     { let _a1 = x.b; crate::js_expr::value(p, o, _a1) };
     let mut it: crate::js_expr::Iterator = crate::js_expr::Iterator { object: 0i64, next: 0i64, result: 0i64, asynchronous: false, sync: -1i64, };
     let mut close: i64 = -1i64;
-    let mut start: i64 = 0i64;
-    let mut finish: i64 = -1i64;
+    let mut start: i64;
+    let mut finish: i64;
     if of_loop {
         it = { let _a2 = ((x.flags & 16i64) != 0i64); crate::js_expr::iterator(o, _a2) };
         start = o.pc;

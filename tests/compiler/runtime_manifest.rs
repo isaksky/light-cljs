@@ -1742,9 +1742,9 @@ fn kind_hooks_are_installed_wherever_their_kind_can_be_built() {
         // `mapKinds` (`recordTypes.brands`, `maps.records`) answer those
         // stores for records from the brand, so their targets build those
         // kinds.
-        for unit in 0..manifest.units.len() {
-            if wrapped_binding(body(unit)) == Some(store)
-                && let Some(effect) = &manifest.units[unit].effect
+        for (index, unit) in manifest.units.iter().enumerate() {
+            if wrapped_binding(body(index)) == Some(store)
+                && let Some(effect) = &unit.effect
             {
                 writers.extend(effect.targets.iter().copied());
             }
@@ -2494,8 +2494,8 @@ fn protocol_lookups_take_keys_resolved_at_load() {
         (0..installed.len()).collect::<Vec<_>>()
     );
     let mut sites = 0;
-    for unit in 0..manifest.units.len() {
-        let text = body(unit);
+    for (index, unit) in manifest.units.iter().enumerate() {
+        let text = body(index);
         for lookup in [
             "protocolHooks.programMethod?.(",
             "protocolHooks.builtin?.(",
@@ -2516,7 +2516,7 @@ fn protocol_lookups_take_keys_resolved_at_load() {
                 assert!(
                     !key.starts_with('"'),
                     "`{}` passes a key's text: {}",
-                    manifest.units[unit].name,
+                    unit.name,
                     &arguments[..arguments.find(')').unwrap_or(arguments.len())]
                 );
                 sites += 1;
@@ -2526,7 +2526,7 @@ fn protocol_lookups_take_keys_resolved_at_load() {
             assert!(
                 installed.contains_key(&number),
                 "`{}` reads `methodKeys[{number}]`, which nothing installs",
-                manifest.units[unit].name
+                unit.name
             );
         }
     }

@@ -39,7 +39,9 @@ unsafe fn rt_mut<'a>(handle: u64) -> &'a mut DirectRuntime {
     unsafe { &mut *(handle as usize as *mut DirectRuntime) }
 }
 
-pub fn create(
+/// # Safety
+/// A non-null image must be readable for image_len bytes and remain live until release.
+pub unsafe fn create(
     image_ptr: *const u8,
     image_len: i64,
     memory_limit: i64,
@@ -107,7 +109,9 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-pub fn post_req(
+/// # Safety
+/// The channel must be live and the input buffers readable for their supplied lengths.
+pub unsafe fn post_req(
     handle: u64,
     p0: *const u8,
     n0: i64,
@@ -216,7 +220,9 @@ pub fn wait_rep(handle: u64, timeout_ms: i32) -> i32 {
     }
 }
 
-pub fn read_rep(
+/// # Safety
+/// The handle must be live and the outputs writable. Consume the returned slices before modifying or releasing the channel.
+pub unsafe fn read_rep(
     handle: u64,
     out_tag: *mut i32,
     out_used: *mut i64,
@@ -286,7 +292,9 @@ pub fn consume_rep(handle: u64) {
     }
 }
 
-pub fn read_abort(handle: u64, out_aborted: *mut i32, out_msg: *mut *const u8, out_len: *mut i64) {
+/// # Safety
+/// The handle must be live and the outputs writable. Consume the returned slices before modifying or releasing the channel.
+pub unsafe fn read_abort(handle: u64, out_aborted: *mut i32, out_msg: *mut *const u8, out_len: *mut i64) {
     if handle == 0 {
         return;
     }

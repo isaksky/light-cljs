@@ -70,7 +70,7 @@ pub fn array_search_step(job: &mut crate::source_vm::Job<'_>, mut frame: crate::
                 return;
             }
             let mut len: f64 = ((frame.argument_count) as f64);
-            let mut k: f64 = 0.0f64;
+            let mut k: f64;
             if (b == crate::realm::Builtin::ArrayPrototypeLastIndexOf) {
                 k = if !(crate::value::flag(frame.output)) {
                     (len - 1.0f64)
