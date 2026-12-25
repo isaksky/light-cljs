@@ -147,12 +147,12 @@ pub fn build_dev_once(
             blockers: move bs
             retention: ret
         }
-        match try light_cljs.compiler.analyze_module_from_roots_cached(mod_copy, eff_roots, cfg, copts) {
+        match try light_cljs.compiler.analyze_module_from_roots_cached_with_config(mod_copy, eff_roots, cfg, copts, opts.configuration) {
             .Ok(cc) => .Ok(move cc.compiled)
             .Err(err) => .Err(move err)
         }
     } else {
-        try light_cljs.compiler.analyze_module_from_roots(mod_copy, eff_roots, cfg)
+        try light_cljs.compiler.analyze_module_from_roots_with_config(mod_copy, eff_roots, cfg, opts.configuration)
     }
     let compiled = match compiled_res {
         .Ok(c) => move c

@@ -1052,6 +1052,22 @@ pub fn finish(
     move gensyms: Vec<Vec<u16>>
     gensym_to: u64
 ) -> Result<light_cljs.namespace_artifact.NamespaceArtifact, str> {
+    finish_with_macros(start, program, store, names, warnings, root, source_index, input, move gensyms, gensym_to, [])
+}
+
+pub fn finish_with_macros(
+    start: CaptureStart
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    warnings: [light_cljs.ir.AnalysisWarning]
+    root: light_cljs.ir.ExprId
+    source_index: u64
+    input: CaptureInput
+    move gensyms: Vec<Vec<u16>>
+    gensym_to: u64
+    move macros: Vec<light_cljs.namespace_artifact.MacroDeclaration>
+) -> Result<light_cljs.namespace_artifact.NamespaceArtifact, str> {
     if source_index >= program.namespaces.len() || program.namespaces[source_index] != input.ns_name {
         return .Err("the namespace's source index is not its position in the program")
     }
@@ -1143,6 +1159,7 @@ pub fn finish(
     }
     let root_ref = c_expr(c, root)?
     let decls = c_tables(mut c, start, program, store, names, input.ns_name)?
+    decls.macros = move macros
     let patches = c_patches(mut c, start, program, store, names)?
     for ai in 0..input.aliases.len() {
         decls.aliases.push(light_cljs.namespace_artifact.StrPair {

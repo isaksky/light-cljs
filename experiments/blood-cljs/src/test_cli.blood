@@ -408,6 +408,13 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
         .Some(n) => light_cljs.scheduler.Slots.new(n) ?? light_cljs.scheduler.SLOTS_ONE
         .None => light_cljs.scheduler.SLOTS_ONE
     }
+    let bcfg = light_cljs.build_config.BuildConfiguration.new()
+    for ci in 0..opts.configs.len() {
+        let c = opts.configs[ci]
+        bcfg.insert_text(c) catch {
+            err => return .Err("--config $c: ${err.msg}")
+        }
+    }
     let cfg = light_cljs.compiler.CompileConfig {
         options: light_cljs.analyzer.default_options()
         slots
@@ -428,12 +435,12 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
             blockers: move bs
             retention: ret
         }
-        match try light_cljs.compiler.analyze_module_from_roots_cached(m, roots.view_of(), cfg, copts) {
+        match try light_cljs.compiler.analyze_module_from_roots_cached_with_config(m, roots.view_of(), cfg, copts, bcfg) {
             .Ok(cc) => .Ok(move cc.compiled)
             .Err(err) => .Err(move err)
         }
     } else {
-        try light_cljs.compiler.analyze_module_from_roots(m, roots.view_of(), cfg)
+        try light_cljs.compiler.analyze_module_from_roots_with_config(m, roots.view_of(), cfg, bcfg)
     }
     let compiled = match move compiled_res {
         .Ok(c) => move c

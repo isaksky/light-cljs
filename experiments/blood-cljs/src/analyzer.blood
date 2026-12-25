@@ -34,6 +34,48 @@ priv fn an_collect_expression_warnings(mut a: Analyzer) {
     sort_warnings(mut a.warnings)
 }
 
+priv fn strs_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn an_refresh_reader_macros(mut a: Analyzer) {
+    let ms = a.macro_host.source_macro_names(a.ns)
+    let update: Option<light_cljs.ir.RuntimeReaderNamespace> = match a.program.reader_contexts.get_view(a.ns) {
+        .Some(old) => {
+            if strs_equal(old.macros.view_of(), ms.view_of()) {
+                .None
+            } else {
+                let aliases: Vec<(str, str)> = Vec.with_capacity(old.aliases.len())
+                for i in 0..old.aliases.len() {
+                    aliases.push((old.aliases[i].0.clone(), old.aliases[i].1.clone()))
+                }
+                let refers: Vec<(str, str, str)> = Vec.with_capacity(old.refers.len())
+                for i in 0..old.refers.len() {
+                    refers.push((old.refers[i].0.clone(), old.refers[i].1.clone(), old.refers[i].2.clone()))
+                }
+                let excludes: Vec<str> = Vec.with_capacity(old.excludes.len())
+                for i in 0..old.excludes.len() {
+                    excludes.push(old.excludes[i].clone())
+                }
+                .Some(light_cljs.ir.RuntimeReaderNamespace {
+                    aliases: move aliases
+                    refers: move refers
+                    excludes: move excludes
+                    macros: move ms
+                })
+            }
+        }
+        .None => .None
+    }
+    if update is .Some(ctx) {
+        a.program.reader_contexts.insert(a.ns.clone(), move ctx)
+    }
+}
+
 priv fn register_namespace_context(mut a: Analyzer) {
     let listed = for ni in 0..a.program.namespaces.len() {
         if a.program.namespaces[ni] == a.ns { break true }
@@ -58,7 +100,7 @@ priv fn register_namespace_context(mut a: Analyzer) {
         aliases: move aliases,
         refers: move refers,
         excludes: move excludes,
-        macros: []
+        macros: a.macro_host.source_macro_names(a.ns)
     }
     let replace_ctx = match a.program.reader_contexts.get_view(a.ns) {
         .Some(old) => old != ctx
@@ -332,6 +374,7 @@ priv fn drain_one_pending_located(
     p.analyzer.core_bindings = move core_bindings
     p.analyzer.macro_host = move macro_host
     an_drain_deferred(mut p.analyzer)?
+    an_refresh_reader_macros(mut p.analyzer)
     let drained_range = ExprRange { start: p.range.start, end: p.analyzer.program.exprs.len() }
     let prior_w = all_warnings.len()
     let w_start = all_warnings.len()
@@ -661,7 +704,7 @@ pub fn NamespaceAnalysis.analyze_one(
         aliases: move r_aliases,
         refers: move r_refers,
         excludes: move r_excl,
-        macros: []
+        macros: na.macro_host.source_macro_names(inp.name)
     })
 
     let rt_prepared = compiler_syntax(inp.source, inp.syntax)
@@ -926,6 +969,16 @@ pub fn NamespaceAnalysis.drain_front(
     .Some(lazy_refs_since(na.program, first_lazy))
 }
 
+pub fn NamespaceAnalysis.set_build_config(
+    mut na: NamespaceAnalysis
+    cfg: light_cljs.build_config.BuildConfiguration
+) {
+    let entries = cfg.entries_view()
+    for i in 0..entries.len() {
+        na.macro_host.set_config(entries[i].0, entries[i].1)
+    }
+}
+
 pub fn NamespaceAnalysis.begin_capture(
     na: NamespaceAnalysis,
     source_index: u64
@@ -954,6 +1007,133 @@ pub fn NamespaceAnalysis.capture_namespace(
         [],
         0
     )
+}
+
+pub fn NamespaceAnalysis.capture_namespace_with_macros(
+    na: NamespaceAnalysis,
+    start: light_cljs.artifact_capture.CaptureStart,
+    source_index: u64,
+    input: light_cljs.artifact_capture.CaptureInput
+) -> Result<light_cljs.namespace_artifact.NamespaceArtifact, str> {
+    if source_index >= na.roots.len() {
+        return .Err("namespace root $source_index is missing")
+    }
+    let mnames = na.macro_host.source_macro_names(input.ns_name)
+    let macros: Vec<light_cljs.namespace_artifact.MacroDeclaration> = Vec.with_capacity(mnames.len())
+    for i in 0..mnames.len() {
+        let mname = mnames[i]
+        let key = "${input.ns_name}/$mname"
+        let unit_js = na.macro_host.macro_unit_js(key) ?? ""
+        let (site_src, s0, s1): (str, u64, u64) = match na.macro_host.macro_site(key) {
+            .Some((sp, a0, a1)) => {
+                if sp == input.path && a0 <= a1 && a1 <= input.source_length {
+                    (move sp, a0, a1)
+                } else {
+                    match input.compile_half {
+                        .Some((cp, clen)) if sp == cp && a0 <= a1 && a1 <= clen => (move sp, a0, a1)
+                        _ => (input.path.clone(), 0, 0)
+                    }
+                }
+            }
+            .None => (input.path.clone(), 0, 0)
+        }
+        macros.push(light_cljs.namespace_artifact.MacroDeclaration {
+            name: mname.clone()
+            generation: 0
+            metadata: light_cljs.namespace_artifact.Datum.new(.Nil)
+            definition: light_cljs.namespace_artifact.Site {
+                source: move site_src
+                bytes: light_cljs.namespace_artifact.Bytes { start: s0.to_u32(), end: s1.to_u32() }
+            }
+            code: light_cljs.namespace_artifact.RelocatableCode {
+                text: move unit_js
+                units: []
+            }
+            view: light_cljs.namespace_artifact.RegistrationView.empty()
+        })
+    }
+    light_cljs.artifact_capture.finish_with_macros(
+        start,
+        na.program,
+        na.store,
+        na.globals,
+        na.warnings.view_of(),
+        na.roots[source_index],
+        source_index,
+        input,
+        [],
+        0,
+        move macros
+    )
+}
+
+priv fn collect_top_level_side_effects(
+    prog: light_cljs.ir.Program
+    root: light_cljs.ir.ExprId
+    mut out: Set<u64>
+) {
+    let stack: Vec<light_cljs.ir.ExprId> = [root]
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { std.NotFound { .. } => break }
+        if cur.index >= prog.exprs.len() { continue }
+        match prog.exprs[cur.index].kind {
+            .Do(xs) => {
+                for i in 0..xs.len() {
+                    stack.push(xs[i])
+                }
+            }
+            .ExtendType { .. } => {
+                let _ = out.insert(cur.index)
+            }
+            .Call { callee, args } => {
+                if args.len() >= 3 && callee.index < prog.exprs.len() {
+                    if prog.exprs[callee.index].kind is .CoreFn(.AddMethod) {
+                        let _ = out.insert(cur.index)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
+    mut na: NamespaceAnalysis,
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact,
+    source: light_cljs.artifact_install.InstallSource,
+    source_index: u64,
+    mut index: light_cljs.artifact_install.InstallIndex
+) -> Result<u64, str> {
+    let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(artifact.declarations.macros.len())
+    for mi in 0..artifact.declarations.macros.len() {
+        let m = artifact.declarations.macros[mi]
+        saved_macros.push((
+            m.name.clone(),
+            m.code.text.clone(),
+            m.definition.source.clone(),
+            m.definition.bytes.start.to_u64(),
+            m.definition.bytes.end.to_u64()
+        ))
+    }
+    let ns_name = source.ns_name.clone()
+    let outcome = light_cljs.artifact_install.install_with_macros(
+        artifact,
+        source,
+        source_index,
+        mut na.program,
+        mut na.store,
+        mut na.globals,
+        mut index,
+        mut na.warnings
+    )?
+    for mi in 0..saved_macros.len() {
+        let (mname, unit_js, site_src, s0, s1) = saved_macros[mi]
+        na.macro_host.register_cached_macro("$ns_name/$mname", unit_js, site_src, s0, s1)
+    }
+    collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
+    na.roots.push(outcome.root)
+    na.ns_requires.push(move outcome.reqs)
+    .Ok(outcome.warnings_added)
 }
 
 pub fn NamespaceAnalysis.install_cached_namespace(
@@ -1170,7 +1350,7 @@ pub fn analyze_namespaces(
             aliases: move r_aliases,
             refers: move r_refers,
             excludes: move r_excl,
-            macros: []
+            macros: macro_host.source_macro_names(inp.name)
         })
         let ns_scope: Option<u64> = scope
         let a = new_analyzer(

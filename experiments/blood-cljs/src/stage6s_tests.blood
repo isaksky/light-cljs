@@ -1,0 +1,123 @@
+namespace light_cljs.stage6s_tests
+
+priv fn eval_js_to_str(js: str) -> str {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(js, 100000000)
+    assert r.status == .Returned
+    bbp.vm.eval_core.to_str_utf8(vm.heap, r.value)
+}
+
+test "stage6s source_macro_names sorting and declares_macros" {
+    let mh = light_cljs.macro_host.MacroHost.new()
+    mh.register_cached_macro("demo.mac/zeta", "() => null", "src/demo/mac.cljs", 0, 1)
+    mh.register_cached_macro("demo.mac/alpha", "() => null", "src/demo/mac.cljs", 0, 1)
+    mh.register_cached_macro("other.ns/beta", "() => null", "src/other/ns.cljs", 0, 1)
+    let names = mh.source_macro_names("demo.mac")
+    assert names.len() == 2
+    assert names[0] == "alpha"
+    assert names[1] == "zeta"
+    let prog = light_cljs.ir.Program.new()
+    assert !prog.declares_macros("demo.mac")
+    prog.reader_contexts.insert("demo.mac", light_cljs.ir.RuntimeReaderNamespace {
+        aliases: []
+        refers: []
+        excludes: []
+        macros: names
+    })
+    assert prog.declares_macros("demo.mac")
+    assert !prog.declares_macros("other.ns")
+}
+
+priv fn run_macro_cache_roundtrip() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("lcljs_s6s_") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let src_dir = std.path.join(tmp.path(), "src")
+    let demo_dir = std.path.join(src_dir, "demo")
+    let cache_dir = std.path.join(tmp.path(), "cache")
+    std.sys.Fs.make_dir_all(demo_dir) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err("mkdir: ${kind.message()}") }
+    }
+
+    let mac_path = std.path.join(demo_dir, "mac.cljs")
+    let app_path = std.path.join(demo_dir, "app.cljs")
+    let mac_src = "(ns demo.mac (:require [light.build :as b]))\n(defmulti tag-it (fn [k] k))\n(defmethod tag-it :a [_] \"alpha\")\n(defmethod tag-it :default [_] \"other\")\n(defmacro emit-val [suffix] (let [m (b/config :app/mode)] (str (tag-it :a) \":\" (if m (name m) \"none\") suffix)))\n"
+    let app_src = "(ns demo.app (:require [demo.mac :refer [emit-val]]))\n(def out (emit-val \"\"))\n(println out)\n"
+    std.sys.write_text(mac_path, mac_src) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text(app_path, app_src) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled: true
+        scope_override: .None
+    }
+    let m = light_cljs.module.Module { entries: ["demo.app"], has_init_fn: false, init_fn: "", exports: [] }
+    let bcfg1 = light_cljs.build_config.BuildConfiguration.new()
+    bcfg1.insert("app/mode", ":dev") catch { _ => { tmp.close_quiet(); return .Err("bad cfg1") } }
+    let copts1 = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+
+    // Cold build publishes macro namespace and app namespace.
+    let r1 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(m, [src_dir.clone()], cfg, copts1, bcfg1) catch {
+        err => { tmp.close_quiet(); return .Err("cold: ${err.format()}") }
+    }
+    if r1.cache_counts.published < 2 || !r1.compiled.program.declares_macros("demo.mac") {
+        tmp.close_quiet(); return .Err("cold published=${r1.cache_counts.published}")
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let p1 = light_cljs.application.prepare_owned_application_ctx(move r1.compiled.program, light_cljs.application.ApplicationOptions.new(.Prepare), ctx)
+    let js1 = p1.emit_js_ctx(ctx)
+    if !js1.contains("\"alpha:dev\"") { tmp.close_quiet(); return .Err("cold js missing alpha:dev") }
+
+    // Warm build hits cache for every namespace without re-analyzing.
+    let copts2 = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let r2 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(m, [src_dir.clone()], cfg, copts2, bcfg1) catch {
+        err => { tmp.close_quiet(); return .Err("warm: ${err.format()}") }
+    }
+    if r2.cache_counts.hits < 2 || r2.cache_counts.published != 0 || !r2.compiled.program.declares_macros("demo.mac") {
+        tmp.close_quiet(); return .Err("warm hits=${r2.cache_counts.hits} pub=${r2.cache_counts.published}")
+    }
+
+    // Edit app only -> cached demo.mac lazily boots and runs defmethod tag-it!
+    let app_src2 = "(ns demo.app (:require [demo.mac :refer [emit-val]]))\n(def out (emit-val \"!\"))\n(println out)\n"
+    std.sys.write_text(app_path, app_src2) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    let copts3 = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let r3 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(m, [src_dir.clone()], cfg, copts3, bcfg1) catch {
+        err => { tmp.close_quiet(); return .Err("edit: ${err.format()}") }
+    }
+    if r3.cache_counts.hits < 1 || r3.cache_counts.published != 1 {
+        tmp.close_quiet(); return .Err("edit hits=${r3.cache_counts.hits} pub=${r3.cache_counts.published}")
+    }
+    let p3 = light_cljs.application.prepare_owned_application_ctx(move r3.compiled.program, light_cljs.application.ApplicationOptions.new(.Prepare), ctx)
+    let js3 = p3.emit_js_ctx(ctx)
+    if !js3.contains("\"alpha:dev!\"") { tmp.close_quiet(); return .Err("edit js missing alpha:dev!") }
+
+    // Changing BuildConfiguration invalidates cache and expands new value.
+    let bcfg2 = light_cljs.build_config.BuildConfiguration.new()
+    bcfg2.insert("app/mode", ":prod") catch { _ => { tmp.close_quiet(); return .Err("bad cfg2") } }
+    let copts4 = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let r4 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(m, [src_dir.clone()], cfg, copts4, bcfg2) catch {
+        err => { tmp.close_quiet(); return .Err("cfg2: ${err.format()}") }
+    }
+    if r4.cache_counts.hits != 0 || r4.cache_counts.published < 2 {
+        tmp.close_quiet(); return .Err("cfg2 hits=${r4.cache_counts.hits} pub=${r4.cache_counts.published}")
+    }
+    let p4 = light_cljs.application.prepare_owned_application_ctx(move r4.compiled.program, light_cljs.application.ApplicationOptions.new(.Prepare), ctx)
+    let js4 = p4.emit_js_ctx(ctx)
+    if !js4.contains("\"alpha:prod!\"") { tmp.close_quiet(); return .Err("cfg2 js missing alpha:prod!") }
+
+    let _ = eval_js_to_str("1 + 1")
+    tmp.close_quiet()
+    .Ok(())
+}
+
+test "stage6s macro artifact cache roundtrip with defmethod and config invalidation" {
+    let r = provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                run_macro_cache_roundtrip()
+            }
+        }
+    }
+    assert r is .Ok(_)
+}

@@ -62,8 +62,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 7T | Pure-Blood runtime JS compiler (`DirectEval`, indirect `eval`, `new Function`, `URIError`/`EvalError`, catchable `ReferenceError`) | Done | 6 ext + `stage7t_tests` + `stage7t_cli` + `stage7t_oracle.bb` + `blood_stage7t_oracle.rs` | 152 new + 288 net ext | ~422 (`runtime_compile.rs` + eval/fn) | 1 suite (`js-eval-fn` 28 lines/764 B) | 0 | `4290e9fc0` |
 | 6Q-1 | Pure-Blood live `dev_server` (HTTP/1.1 + ETag/304 + `/__light_bundle.js` + SSE `/events` + `POST /reply` + stateful `POST /repl`) and `dev_watch` CLI | Done | 2 core + 3 ext + `stage6q1_tests` + `stage6q1_oracle.bb` | 1,615 new + 18 net ext | ~1,800 (HTTP/SSE/watch subset) | `http-initial` (18/2.90 MB) + `sse-initial` (1,883 B) + `sse-reload` + `live-reload` + `repl-http` | 0 | `536947a10` |
 | 6Q-2 | Pure-Blood live `dev_nrepl` (all 9 ops, `.nrepl-port`, `'d'` sniff + `--nrepl PORT`), `std.sys.Poll`-backed `dev_server`, aligned `POST /repl`, and live `cljs-repl` client | Done | 1 core (`dev_nrepl`) + 8 ext + `stage6q2_tests` + `stage6q2_oracle.bb` | 1,468 new + 619 net ext | ~2,000 (`dev_nrepl.rs` + `repl_connect.rs`) | `cljs-repl-help` (28,282 B) + `nrepl-port-file` + `nrepl-describe` (290 B) + `nrepl-lifecycle` (8 ops) + `nrepl-completions` (410 B) + `nrepl-lookup` (888 B) + `nrepl-eval` + `cljs-repl-cli` | 0 | `d409c2af2` |
-| 6R | Pure-Blood config-driven `watch ID`, auto-discovered `cljs-repl ID`, and `:node-test`/`:browser-test` builds (`:autorun`) | Done | 8 ext + `stage6r_tests` + `stage6r_oracle.bb` | 109 new + 751 net ext (+269 `bb`) | ~1,100 (`config_cli`/`dev_watch`/`dev_server` subset) | `watch-print-config` (5/4,398 B) + `node-test-compile` (4,064 B) + `node-test-release` (176,493 vs 176,489 B) + `node-test-fail` + `browser-test-compile` (4,155 B) + `cljs-repl-stopped`/`missing` + `watch-port-files` + `config-watch-http` + `cljs-repl-app` | 0 | (this commit) |
-| 6S+ | `dev_session`, `dev_repl`, `parallel_top_level`, `namespace_publication`, `compilation_session`, parallel `compile_cache` (Stage 7U+ `src/bbp/` owned by `feat/blood-bbp-systems`) | Pending | — | 0 | ~24,000+ | — | — | — |
+| 6R | Pure-Blood config-driven `watch ID`, auto-discovered `cljs-repl ID`, and `:node-test`/`:browser-test` builds (`:autorun`) | Done | 8 ext + `stage6r_tests` + `stage6r_oracle.bb` | 109 new + 751 net ext (+269 `bb`) | ~1,100 (`config_cli`/`dev_watch`/`dev_server` subset) | `watch-print-config` (5/4,398 B) + `node-test-compile` (4,064 B) + `node-test-release` (176,493 vs 176,489 B) + `node-test-fail` + `browser-test-compile` (4,155 B) + `cljs-repl-stopped`/`missing` + `watch-port-files` + `config-watch-http` + `cljs-repl-app` | 0 | `40e9ca66a` |
+| 6S | `reader_contexts.macros` parity, end-to-end `BuildConfiguration` (`:config`/`--config`/`load-tests`), persistent `compile_cache` in `config_cli`, and lazy macro-namespace caching (`MacroDeclaration` capture/install) | Done | 12 ext (`macro_host`, `analyzer`, `analyzer_forms`, `artifact_capture`, `artifact_install`, `compile_cache`, `compiler`, `config_cli`, `compile_cli`, `dev_watch`, `test_cli`, `stage6o2_cli`) + `stage6s_tests` + `stage6s_oracle.bb` | 123 new + 492 net ext (+229 `bb`) | ~1,200 (`reader_contexts`/config/macro-cache subset) | `reader-macros-parity` (3 ns/887 B) + `advanced-macros-exact` (173 B) + `build-config-load-tests` (incl. 152,642 B exact `--load-tests`) + `macro-cache-warm-edit` (5 sub-checks) | 0 | (this commit) |
+| 6T+ | `dev_session`, `dev_repl`, `parallel_top_level`, `namespace_publication`, `compilation_session`, parallel `compile_cache` (Stage 7U+ `src/bbp/` owned by `feat/blood-bbp-systems`) | Pending | — | 0 | ~24,000+ | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -172,7 +173,9 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 6Q-1 | `dev-server-http` (100× `/__light_bundle.js` + 100× `/demo.app.js`, pre-edit) | 4,689.148 ms | **160.101 ms** | 0.03× (15 ms `WouldBlock` poll sleep + bundle byte-copy loop; `checksum=96428700`) |
 | 6Q-2 | `dev-server-http` (100× `/__light_bundle.js` + 100× `/demo.app.js`, `Poll` + `push_bytes`) | **172.183 ms** (203.893 ms in 6Q-1 reg) | 156.480 ms (185.481 ms in 6Q-1 reg) | **0.91×** (**27.2× faster** than 6Q-1; `checksum=96445300` / `96428700`) |
 | 6Q-2 | `nrepl-ops-100` (100× `describe` + `completions` on persistent TCP socket) | **17.689 ms** | 19.967 ms | **1.13× faster** (`checksum=38300`) |
-| 6R | `node-test-compile` (5× `compile unit` `:node-test` dev + `:autorun`, incl. CLI spawn) | 2,896.337 ms | **448.892 ms** | 0.15× (`checksum=20320`) |
+| 6R | `node-test-compile` (5× `compile unit` `:node-test` dev + `:autorun`, incl. CLI spawn) | 2,896.337 ms (2,634.834 ms in 6S reg) | **448.892 ms** (430.728 ms in 6S reg) | 0.15–0.16× (`checksum=20320`) |
+| 6S | `node-test-warm-5x` (5× warm `compile unit` w/ macros & `--config`, incl. CLI spawn) | 2,813.073 ms | **390.130 ms** | 0.14× (dominated by dev emitter; `checksum=20320`) |
+| 6S | `config-release-warm-5x` (5× warm `release app` w/ macros & `--config`, incl. CLI spawn) | 220.113 ms | **31.030 ms** | 0.14× (44 ms/CLI run; `checksum=165`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -1432,7 +1435,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage6c_dev_oracle.bb`: suite 8/8, projects 23/23, cli 8/8 (`jobs=1`: 935.885 ms vs 206.165 ms; `jobs=4`: 788.246 ms vs 212.683 ms; `checksum=22567373`).
 - **Benchmarks**: `dev-server-http` Blood **172.183 ms** vs Rust **156.480 ms** (**0.91×**, **27.2× faster** than Stage 6Q-1's 4,689.148 ms, `checksum=96445300`); `nrepl-ops-100` Blood **17.689 ms** vs Rust **19.967 ms** (**1.13× faster**, `checksum=38300`).
 
-## Stage 6R Details & Verification
+## Stage 6R Details & Verification (`40e9ca66a`)
 
 - **Files** (109 new Blood LOC + 832 insertions / 81 deletions across 8 modified files + 269 `bb` oracle): `src/config_cli.blood` (+518/-: `ConfigCmd`, watch flags/refusals/`apply_flags`, `build_test_config`, `watch_options_from_settings`, `run_watch_config_cmd`, `run_cljs_repl_config_cmd`, dev `warning_mode = false`), `src/dev_server.blood` (+160/-: `mount` routing + `301` redirect, `parse_repl_bind_cmd`, `bind_server_with_rule` `.NextFree`, `builds` on `POST /repl open`, `(light.dev/repl :ID)`), `src/repl_connect.blood` (+132/-: `ECONNREFUSED` handling for codes 61/111, `Connection.bind`, shared `run_repl_loop`), `src/dev_watch.blood` (+67/-: `tb.write_runner()`, `TestBuild.run_node` autorun, `bind_server_with_rule`, `set_mount`, `http.port` write/cleanup, `opts.mount` passed to `emit_dev_build_bundle_on`), `src/test_runner.blood` (+20: `TestBuild.run_node`), `src/dev_watch_cli.blood` (+11: `test_build` field, routing `watch ID` / missing ID), `src/analyzer_forms.blood` (+2/-1: `an_resolve_user_macro(a, nm).is_some()` in `an_form` `allows_decl`), `src/cli.blood` (+1/-1: `cljs-repl` routed to `config_cli.run_cljs_repl_config_cmd`), `src/stage6r_tests.blood` (109), `scripts/stage6r_oracle.bb` (269). Zero Rust `src/` or `crates/` edits; zero edits to `experiments/blood-cljs/src/bbp/`.
 - **Fixes during verification**:
@@ -1463,6 +1466,41 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage6n_oracle.bb`: all 7 checks PASS (`watch-parse-args` 0.475 ms, `checksum=206000`).
   - `stage7p_oracle.bb`: `cli-macros` 10/178 B (`macro-50x` 124.177 ms vs 37.744 ms, `checksum=3725`).
 - **Benchmark**: `node-test-compile` (5× `compile unit`) Blood 2,896.337 ms vs Rust 448.892 ms (0.15×, `checksum=20320`).
+
+## Stage 6S Details & Verification
+
+- **Files** (123 new Blood LOC + 561 insertions / 70 deletions across 12 modified files + 229 `bb` oracle; `Program.declares_macros` was already present in `ir.blood:828`):
+  - `src/macro_host.blood` (+115/-: `macro_units`, `macro_sites`, `pending_macros`, `source_macro_names`, `macro_unit_js`, `macro_site`, `ensure_emit_assets`, `flush_pending_macros`, `register_macro_at`, `register_cached_macro`; `expand_macro` boots lazily and runs `sync_definitions` before `flush_pending_macros`).
+  - `src/analyzer.blood` (+186/-: `strs_equal`, `an_refresh_reader_macros`, `source_macro_names` wired into `register_namespace_context`/`analyze_one`/`analyze_namespaces`/`drain_one_pending_located`, `set_build_config`, `capture_namespace_with_macros`, `collect_top_level_side_effects`, `install_cached_namespace_with_macros`).
+  - `src/analyzer_forms.blood` (+8/-: `an_defmacro_form` calls `register_macro_at` with `compile_half` path + `an_refresh_reader_macros`).
+  - `src/artifact_capture.blood` (+17: `finish_with_macros`, `finish` delegates), `src/artifact_install.blood` (+15: `InstallMode.WithMacros`, `install_with_macros`, keeping `Strict`/`IrOnly` unchanged).
+  - `src/compile_cache.blood` (+13/-: bumped compiler ID to `"light-cljs-blood-stage6s"`, `open_with_config`), `src/compiler.blood` (+92/-: `*_with_config` entrypoints keeping `CompileConfig` unchanged for `src/bbp/stage7q_tests.blood`, full lookup/capture/install of macro namespaces).
+  - `src/config_cli.blood` (+134/-: `build_configuration_from_settings`, `cache_options_from_settings`, wired into `run_one_build` & `watch_options_from_settings`), `src/compile_cli.blood` (+32/-: `--load-tests`/`--no-load-tests`/`--config` + `apply_load_tests`), `src/dev_watch.blood` (+4/-: passes `opts.configuration`), `src/test_cli.blood` (+11/-: parses `opts.configs` into `BuildConfiguration`), `src/stage6o2_cli.blood` (+3/-1: `cmd_run` applies `load-tests=false` to match `release`), `src/stage6s_tests.blood` (123), `scripts/stage6s_oracle.bb` (229).
+  - Zero Rust `src/` or `crates/` edits; zero edits to `experiments/blood-cljs/src/bbp/`.
+- **Fixes during verification**:
+  1. `config_cli.blood:964` (`??` unwraps `Option<u64>` to `u64` -> explicit `match`), `stage6s_tests.blood` (`provide { Host/Clock.Live/PoolTasks }` helper, `tmp.path()`, retired `:require-macros` -> `:require`, `emit-val` taking `suffix` so macro expansion produces `"alpha:dev!"`/`"alpha:prod!"`).
+  2. `stage6o2_cli.blood`: `stage6o2_oracle.bb` runs `release --entry ... --cache-dir` (which now keys artifacts with `:light-cljs/load-tests false`, matching Rust) and then `stage6o2-run`; updated `cmd_run` to pass `apply_load_tests(false)` so warm cache lookup matches.
+  3. Perf insight: `node-test-warm-5x` (2,813.073 ms) vs `config-release-warm-5x` (220.113 ms, 44 ms/CLI run) confirms dev-build time is dominated by `emit_dev_build_on`, not parsing/analysis.
+- **Checks**: `blood check --all-errors` ok, `blood test` 225/225 passed (27 executed, 198 cached), `blood lint` 0 findings, `blood build light_cljs.cli.main -o target/blood_cljs` ok, `cargo check --quiet` ok, `git diff --stat src/ crates/ experiments/blood-cljs/src/bbp/` empty.
+- **Static profiles (0 nested-enum tag-remap traps)**:
+  - `light_cljs.macro_host.MacroHost.expand_macro`: **1,152 B / 288 insns / frame=608 B / spills=7 / traps=2** (`vec=1B`).
+  - `light_cljs.compiler.analyze_entry_with_backend_cached_config`: **13,792 B / 3,448 insns / frame=96 B / spills=307 / traps=15** (`vec=1B`).
+  - `light_cljs.config_cli.run_one_build`: **10,944 B / 2,736 insns / frame=96 B / spills=383 / traps=3** (`vec=1B`).
+- **Oracle (`stage6s_oracle.bb`)**: **ALL PASS, 0 diffs**:
+  - `reader-macros-parity`: `clojure.template`, `cljs.test`, `demo.macros` `registerReaderNamespace` bindings (**887 bytes, 0 diffs**).
+  - `advanced-macros-exact`: **173 B** byte-for-byte vs Rust, stdout `"m1:42"`, **0 diffs**.
+  - `build-config-load-tests`: default `:esm` release strips `deftest` (byte-for-byte), `--load-tests` keeps `deftest` (**152,642 B** byte-for-byte), flag-defined `compile --config`, `test --config`, **0 diffs**.
+  - `macro-cache-warm-edit`: cold/warm/edit-leaf (lazy `demo.macros` + `cljs.test`)/edit-macro/config-bump, **0 diffs**.
+- **Regressions (8/8 PASS, 0 diffs)**:
+  - `stage6c_config_oracle.bb`: `build-config` 30/30, `config-file` 54/54, `cli` 12/12 (`28.400 ms` vs `27.801 ms`, `checksum=14672`).
+  - `stage6o1_oracle.bb`: `roundtrip-e2e` 50,520 B, `blood-art-in-rust` 2/2, `rust-art-in-blood` 50,520 B (`artifact-decode-install` 5.232 ms vs 0.618 ms).
+  - `stage6o2_oracle.bb`: `cli-cache` 4 modes (50,178 B), warm `hits=4`, blocker `hits=2 bypass=2`, `cli-edit` 50,178 B (`cache-cold` 3.813 ms, `cache-warm` **1.072 ms** vs Rust 10.837 ms / 4.095 ms).
+  - `stage6p_oracle.bb`: `cli-test` 8/658 B (`test-cold` 350.757 ms vs 150.702 ms; `test-warm` **309.135 ms** vs 114.348 ms).
+  - `stage6q1_oracle.bb`: all 5 checks PASS (`dev-server-http` **164.756 ms** vs 157.101 ms / **0.95×**, `checksum=96428700`).
+  - `stage6q2_oracle.bb`: all 8 checks PASS (`dev-server-http` **157.140 ms** vs 156.172 ms / **0.99×**, `nrepl-ops-100` **17.880 ms** vs 18.690 ms / **1.05× faster**).
+  - `stage6r_oracle.bb`: all 10 checks PASS (`node-test-compile` **2,634.834 ms** vs 430.728 ms / 0.16×, `checksum=20320`).
+  - `stage7p_oracle.bb`: `cli-macros` 10/178 B (`macro-50x` 120.880 ms vs 40.386 ms, `checksum=3725`).
+- **Benchmarks**: `node-test-warm-5x` Blood 2,813.073 ms vs Rust 390.130 ms (0.14×, `checksum=20320`); `config-release-warm-5x` Blood 220.113 ms vs Rust 31.030 ms (0.14×, `checksum=165`).
 
 ## Remaining Work
 

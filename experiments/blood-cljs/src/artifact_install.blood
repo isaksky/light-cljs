@@ -144,6 +144,7 @@ pub struct InstallSource {
 pub enum InstallMode {
     Strict
     IrOnly
+    WithMacros
 }
 
 pub struct InstallOutcome {
@@ -381,6 +382,7 @@ priv fn resolve_artifact(
                 return .Err("the compilation has no compile-time session")
             }
         }
+        .WithMacros => ()
     }
     let wkinds: Vec<str> = Vec.with_capacity(artifact.diagnostics.warnings.len())
     for wi in 0..artifact.diagnostics.warnings.len() {
@@ -1169,6 +1171,19 @@ pub fn install_ir_only(
     mut warnings: Vec<light_cljs.ir.AnalysisWarning>
 ) -> Result<InstallOutcome, str> {
     install_inner(artifact, source, source_index, mut program, mut store, mut names, mut index, mut warnings, false, .IrOnly)
+}
+
+pub fn install_with_macros(
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact
+    source: InstallSource
+    source_index: u64
+    mut program: light_cljs.ir.Program
+    mut store: light_cljs.name_index.NameIndexStore
+    mut names: light_cljs.name_index.NameIndex
+    mut index: InstallIndex
+    mut warnings: Vec<light_cljs.ir.AnalysisWarning>
+) -> Result<InstallOutcome, str> {
+    install_inner(artifact, source, source_index, mut program, mut store, mut names, mut index, mut warnings, false, .WithMacros)
 }
 
 pub fn install_validated(

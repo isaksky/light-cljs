@@ -2200,6 +2200,16 @@ pub fn analyze_entry_with_backend(
     move backend: light_cljs.source_provider.SourceBackend,
     cfg: CompileConfig
 ) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    analyze_entry_with_backend_config(entry, module_opt, move backend, cfg, light_cljs.build_config.BuildConfiguration.new())?
+}
+
+pub fn analyze_entry_with_backend_config(
+    entry: str,
+    module_opt: Option<light_cljs.module.Module>,
+    move backend: light_cljs.source_provider.SourceBackend,
+    cfg: CompileConfig,
+    build_cfg: light_cljs.build_config.BuildConfiguration
+) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
     if !light_cljs.source_provider.valid_namespace(entry) {
         fail NamespaceCompileError.new("invalid entry namespace: use dot-separated ASCII names; js is reserved")
     }
@@ -2234,6 +2244,7 @@ pub fn analyze_entry_with_backend(
     let eager_end = ld.ordered.len() - 1
     let is_single_eval = module_opt.is_none()
     let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
+    na.set_build_config(build_cfg)
     let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
     source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
     na.add_warnings(init_sw.view_of())
@@ -2428,6 +2439,15 @@ pub fn analyze_module_from_roots(
     roots: [str],
     cfg: CompileConfig
 ) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    analyze_module_from_roots_with_config(module, roots, cfg, light_cljs.build_config.BuildConfiguration.new())?
+}
+
+pub fn analyze_module_from_roots_with_config(
+    module: light_cljs.module.Module,
+    roots: [str],
+    cfg: CompileConfig,
+    build_cfg: light_cljs.build_config.BuildConfiguration
+) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
     let entry = module.entry() catch {
         light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
     }
@@ -2443,7 +2463,7 @@ pub fn analyze_module_from_roots(
     for i in 0..module.exports.len() {
         m_copy.exports.push((module.exports[i].0.clone(), module.exports[i].1.clone()))
     }
-    analyze_entry_with_backend(entry, .Some(move m_copy), .Files(move prov), cfg)?
+    analyze_entry_with_backend_config(entry, .Some(move m_copy), .Files(move prov), cfg, build_cfg)?
 }
 
 pub struct CachedCompileResult {
@@ -2525,6 +2545,17 @@ pub fn analyze_entry_with_backend_cached(
     cfg: CompileConfig,
     cache_opts: light_cljs.compile_cache.CacheOptions
 ) -> CachedCompileResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NamespaceCompileError } {
+    analyze_entry_with_backend_cached_config(entry, module_opt, move backend, cfg, cache_opts, light_cljs.build_config.BuildConfiguration.new())?
+}
+
+pub fn analyze_entry_with_backend_cached_config(
+    entry: str,
+    module_opt: Option<light_cljs.module.Module>,
+    move backend: light_cljs.source_provider.SourceBackend,
+    cfg: CompileConfig,
+    cache_opts: light_cljs.compile_cache.CacheOptions,
+    build_cfg: light_cljs.build_config.BuildConfiguration
+) -> CachedCompileResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NamespaceCompileError } {
     if !light_cljs.source_provider.valid_namespace(entry) {
         fail NamespaceCompileError.new("invalid entry namespace: use dot-separated ASCII names; js is reserved")
     }
@@ -2559,11 +2590,12 @@ pub fn analyze_entry_with_backend_cached(
     let eager_end = ld.ordered.len() - 1
     let is_single_eval = module_opt.is_none()
     let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
+    na.set_build_config(build_cfg)
     let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
     source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
     na.add_warnings(init_sw.view_of())
 
-    let cache = light_cljs.compile_cache.CompileCache.open(cache_opts, cfg.options, entry)
+    let cache = light_cljs.compile_cache.CompileCache.open_with_config(cache_opts, cfg.options, build_cfg.fingerprint(), entry)
     let install_idx = light_cljs.artifact_install.InstallIndex.new()
     let loader_rec = light_cljs.dependency_manifest.LoaderRecord.empty()
     let index: u64 = 0
@@ -2603,25 +2635,23 @@ pub fn analyze_entry_with_backend_cached(
         let is_entry = is_single_eval && index == eager_end
 
         let installed_hit = false
-        if !has_macros {
-            let lout = cache.lookup_namespace(loader_rec, f_view.source, ch_text)
-            if lout is .Hit(art) {
-                let isrc = light_cljs.artifact_install.InstallSource {
-                    ns_name: f_view.name.clone()
-                    path: f_view.path.clone()
-                    text: f_view.source.clone()
-                    compile_half: ch_install
-                    entry: is_entry
-                    options: cfg.options
+        let lout = cache.lookup_namespace(loader_rec, f_view.source, ch_text)
+        if lout is .Hit(art) {
+            let isrc = light_cljs.artifact_install.InstallSource {
+                ns_name: f_view.name.clone()
+                path: f_view.path.clone()
+                text: f_view.source.clone()
+                compile_half: ch_install
+                entry: is_entry
+                options: cfg.options
+            }
+            match na.install_cached_namespace_with_macros(art, isrc, index, mut install_idx) {
+                .Ok(_) => {
+                    cache.record_hit(has_macros || na.program.declares_macros(f_view.name))
+                    installed_hit = true
                 }
-                match na.install_cached_namespace_ir_only(art, isrc, index, mut install_idx) {
-                    .Ok(_) => {
-                        cache.record_hit(false)
-                        installed_hit = true
-                    }
-                    .Err(reason) => {
-                        cache.install_refused(reason)
-                    }
+                .Err(reason) => {
+                    cache.install_refused(reason)
                 }
             }
         }
@@ -2719,11 +2749,9 @@ pub fn analyze_entry_with_backend_cached(
                     }
                 }
                 if loop_err.is_some() { break }
-                let art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> = if has_macros {
-                    .Err("macro namespace is not cached")
-                } else {
-                    na.capture_namespace(cap_start, index, cap_in)
-                }
+                let ns_has_macros = has_macros || na.program.declares_macros(ld.ordered[index].name)
+                let art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> =
+                    na.capture_namespace_with_macros(cap_start, index, cap_in)
                 let cht_pub: Option<str> = match ld.ordered[index].compile_half {
                     .Some(ch) => .Some(ch.source.clone())
                     .None => .None
@@ -2733,7 +2761,7 @@ pub fn analyze_entry_with_backend_cached(
                     ld.ordered[index].source,
                     cht_pub,
                     na.program.namespaces.view_of(),
-                    has_macros,
+                    ns_has_macros,
                     move art_res
                 )
                 install_idx.extend(na.program)
@@ -2798,6 +2826,16 @@ pub fn analyze_module_from_roots_cached(
     cfg: CompileConfig,
     cache_opts: light_cljs.compile_cache.CacheOptions
 ) -> CachedCompileResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NamespaceCompileError } {
+    analyze_module_from_roots_cached_with_config(module, roots, cfg, cache_opts, light_cljs.build_config.BuildConfiguration.new())?
+}
+
+pub fn analyze_module_from_roots_cached_with_config(
+    module: light_cljs.module.Module,
+    roots: [str],
+    cfg: CompileConfig,
+    cache_opts: light_cljs.compile_cache.CacheOptions,
+    build_cfg: light_cljs.build_config.BuildConfiguration
+) -> CachedCompileResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NamespaceCompileError } {
     let entry = module.entry() catch {
         light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
     }
@@ -2813,7 +2851,7 @@ pub fn analyze_module_from_roots_cached(
     for i in 0..module.exports.len() {
         m_copy.exports.push((module.exports[i].0.clone(), module.exports[i].1.clone()))
     }
-    analyze_entry_with_backend_cached(entry, .Some(move m_copy), .Files(move prov), cfg, cache_opts)?
+    analyze_entry_with_backend_cached_config(entry, .Some(move m_copy), .Files(move prov), cfg, cache_opts, build_cfg)?
 }
 
 pub fn compile_namespace(entry: str, roots: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {

@@ -193,6 +193,8 @@ priv struct CliCompileFlags {
     no_cache: bool
     cache_blockers: Vec<str>
     cache_retention: Option<u64>
+    load_tests: Option<bool>
+    configuration: light_cljs.build_config.BuildConfiguration
 }
 
 priv fn CliCompileFlags.empty() -> CliCompileFlags {
@@ -217,7 +219,9 @@ priv fn CliCompileFlags.empty() -> CliCompileFlags {
         cache_dir: .None,
         no_cache: false,
         cache_blockers: [],
-        cache_retention: .None
+        cache_retention: .None,
+        load_tests: .None,
+        configuration: light_cljs.build_config.BuildConfiguration.new()
     }
 }
 
@@ -254,9 +258,8 @@ priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag:
     }
     if flag == "--elide-asserts" { f.elide_asserts = .Some(true); return true }
     if flag == "--no-elide-asserts" { f.elide_asserts = .Some(false); return true }
-    if flag == "--load-tests" || flag == "--no-load-tests" {
-        return true
-    }
+    if flag == "--load-tests" { f.load_tests = .Some(true); return true }
+    if flag == "--no-load-tests" { f.load_tests = .Some(false); return true }
     if flag == "--no-cache" {
         f.no_cache = true
         return true
@@ -278,7 +281,14 @@ priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag:
         f.cache_retention = .Some(n)
         return true
     }
-    if flag == "--config" || flag == "--macro-memory-limit" {
+    if flag == "--config" {
+        let val = next_arg(args, mut i, flag)?
+        f.configuration.insert_text(val) catch {
+            err => fail CliError { msg: "--config $val: ${err.msg}" }
+        }
+        return true
+    }
+    if flag == "--macro-memory-limit" {
         let _ = next_arg(args, mut i, flag)?
         return true
     }
@@ -509,6 +519,14 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             return 1
         }
     }
+    match f.load_tests {
+        .Some(load) => light_cljs.cli_help.apply_load_tests(mut f.configuration, load)
+        .None => {
+            if release {
+                light_cljs.cli_help.apply_load_tests(mut f.configuration, false)
+            }
+        }
+    }
     let cfg = light_cljs.compiler.CompileConfig {
         options: f.options,
         slots: f.jobs,
@@ -529,12 +547,12 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             }
             retention: ret
         }
-        match try light_cljs.compiler.analyze_module_from_roots_cached(f.module, eff_roots.view_of(), cfg, copts) {
+        match try light_cljs.compiler.analyze_module_from_roots_cached_with_config(f.module, eff_roots.view_of(), cfg, copts, f.configuration) {
             .Ok(cc) => .Ok(move cc.compiled)
             .Err(err) => .Err(move err)
         }
     } else {
-        try light_cljs.compiler.analyze_module_from_roots(f.module, eff_roots.view_of(), cfg)
+        try light_cljs.compiler.analyze_module_from_roots_with_config(f.module, eff_roots.view_of(), cfg, f.configuration)
     }
     let compiled = match compiled_res {
         .Ok(c) => move c

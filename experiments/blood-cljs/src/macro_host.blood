@@ -13,6 +13,9 @@ pub struct MacroHost {
     manifest: Option<light_cljs.runtime_manifest.RuntimeManifest>
     terse: Option<light_cljs.terse.TerseRuntime>
     pub macros: Set<str>
+    macro_units: Map<str, str>
+    macro_sites: Map<str, (str, u64, u64)>
+    pending_macros: Vec<(str, str)>
     pub side_effect_exprs: Set<u64>
     config_entries: Map<str, str>
     core_kinds_oid: u32
@@ -29,6 +32,9 @@ pub fn MacroHost.new() -> MacroHost {
         manifest: .None
         terse: .None
         macros: Set.new()
+        macro_units: Map.new()
+        macro_sites: Map.new()
+        pending_macros: []
         side_effect_exprs: Set.new()
         config_entries: Map.new()
         core_kinds_oid: 0
@@ -36,6 +42,52 @@ pub fn MacroHost.new() -> MacroHost {
         config_map_oid: 0
         synced_defs: Map.new()
         pending_units: []
+    }
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+}
+
+pub fn MacroHost.source_macro_names(mh: MacroHost, ns: str) -> Vec<str> {
+    let prefix = "$ns/"
+    let plen = prefix.len()
+    let items = mh.macros.items_view()
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let k = items[i]
+        if k.starts_with(prefix) {
+            out.push(k[plen..k.len()].clone())
+        }
+    }
+    out.sort_by { a, b => cmp_str_bytes(a, b) }
+    out
+}
+
+pub fn MacroHost.macro_unit_js(mh: MacroHost, key: str) -> Option<str> {
+    mh.macro_units.get_cloned(key)
+}
+
+pub fn MacroHost.macro_site(mh: MacroHost, key: str) -> Option<(str, u64, u64)> {
+    match mh.macro_sites.get_view(key) {
+        .Some(t) => .Some((t.0.clone(), t.1, t.2))
+        .None => .None
+    }
+}
+
+priv fn MacroHost.ensure_emit_assets(mut mh: MacroHost) {
+    if mh.manifest.is_none() {
+        mh.manifest = .Some(light_cljs.runtime_manifest.RuntimeManifest.embedded())
+    }
+    if mh.terse.is_none() {
+        mh.terse = .Some(light_cljs.terse.TerseRuntime.embedded())
     }
 }
 
@@ -312,8 +364,7 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
             mh.vm.heap.set_prop_own_flags(cfg_oid, ck, sv, true)
         }
     }
-    mh.manifest = .Some(light_cljs.runtime_manifest.RuntimeManifest.embedded())
-    mh.terse = .Some(light_cljs.terse.TerseRuntime.embedded())
+    mh.ensure_emit_assets()
     mh.booted = true
     .Ok(())
 }
@@ -606,24 +657,63 @@ pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program
     .Ok(())
 }
 
+priv fn MacroHost.flush_pending_macros(mut mh: MacroHost) -> Result<(), str> {
+    if mh.pending_macros.is_empty() {
+        return .Ok(())
+    }
+    let pending = std.mem.replace(mut mh.pending_macros, [])
+    for i in 0..pending.len() {
+        let key_lit = js_str_literal(pending[i].0)
+        let unit = pending[i].1
+        let res = mh.vm.eval_script("globalThis.__lightMacroHost.macros[$key_lit] = ($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+        if res.status != .Returned {
+            return .Err(format_vm_err(mut mh, res, "macro registration fault"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn MacroHost.register_macro_at(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    fn_expr: light_cljs.ir.ExprId
+    site_path: str
+    span_start: u64
+    span_end: u64
+) -> Result<(), str> {
+    mh.ensure_emit_assets()
+    let .Some(manifest) = mh.manifest else { return .Err("macro host assets unavailable") }
+    let .Some(terse) = mh.terse else { return .Err("macro host assets unavailable") }
+    let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, fn_expr)
+    let _ = mh.macros.insert(key.clone())
+    mh.macro_units.insert(key.clone(), unit.clone())
+    mh.macro_sites.insert(key.clone(), (site_path.clone(), span_start, span_end))
+    mh.pending_macros.push((key.clone(), move unit))
+    .Ok(())
+}
+
 pub fn MacroHost.register_macro(
     mut mh: MacroHost
     key: str
     prog: light_cljs.ir.Program
     fn_expr: light_cljs.ir.ExprId
 ) -> Result<(), str> {
-    mh.ensure_booted()?
-    mh.sync_definitions(prog)?
-    let .Some(manifest) = mh.manifest else { return .Err("macro host not booted") }
-    let .Some(terse) = mh.terse else { return .Err("macro host not booted") }
-    let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, fn_expr)
-    let key_lit = js_str_literal(key)
-    let res = mh.vm.eval_script("globalThis.__lightMacroHost.macros[$key_lit] = ($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
-    if res.status != .Returned {
-        return .Err(format_vm_err(mut mh, res, "macro registration fault"))
-    }
+    mh.register_macro_at(key, prog, fn_expr, "", 0, 0)
+}
+
+pub fn MacroHost.register_cached_macro(
+    mut mh: MacroHost
+    key: str
+    unit_js: str
+    site_path: str
+    span_start: u64
+    span_end: u64
+) {
     let _ = mh.macros.insert(key.clone())
-    .Ok(())
+    mh.macro_units.insert(key.clone(), unit_js.clone())
+    mh.macro_sites.insert(key.clone(), (site_path.clone(), span_start, span_end))
+    mh.pending_macros.push((key.clone(), unit_js.clone()))
 }
 
 pub fn MacroHost.expand_macro(
@@ -636,6 +726,7 @@ pub fn MacroHost.expand_macro(
 ) -> Result<light_cljs.compiler_data.Form, str> {
     mh.ensure_booted()?
     mh.sync_definitions(prog)?
+    mh.flush_pending_macros()?
     let form_desc = datum_to_vm_desc(mut mh.vm.heap, form.arena, form.data[form.root.index], true)
     let env_desc = datum_to_vm_desc(mut mh.vm.heap, env_arena, env_id, false)
     mh.vm.set_global("__lightMForm", form_desc)

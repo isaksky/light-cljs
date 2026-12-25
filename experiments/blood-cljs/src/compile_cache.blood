@@ -134,7 +134,7 @@ priv fn options_digest(opts: light_cljs.ir.AnalysisOptions) -> light_cljs.sha256
 
 priv fn blood_compiler_id() -> light_cljs.sha256.Digest {
     let spec = light_cljs.cache_key.CompilerIdSpec {
-        build_id: light_cljs.sha256.digest("light-cljs-blood-stage6o2")
+        build_id: light_cljs.sha256.digest("light-cljs-blood-stage6s")
         core_table_hash: light_cljs.cache_key.core_table()
         interactive: false
         script_engine: .None
@@ -195,6 +195,15 @@ pub fn CompileCache.open(
     analysis: light_cljs.ir.AnalysisOptions
     entry: str
 ) -> CompileCache needs { std.sys.Fs, std.sys.Clock } {
+    CompileCache.open_with_config(opts, analysis, light_cljs.cache_key.empty_config(), entry)
+}
+
+pub fn CompileCache.open_with_config(
+    opts: CacheOptions
+    analysis: light_cljs.ir.AnalysisOptions
+    config_digest: light_cljs.sha256.Digest
+    entry: str
+) -> CompileCache needs { std.sys.Fs, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
     let store = light_cljs.artifact_store.Store.open(opts.dir)
     let snapshot = store.snapshot_all()
@@ -203,7 +212,7 @@ pub fn CompileCache.open(
     let env = light_cljs.cache_key.KeyEnvironment {
         compiler: blood_compiler_id()
         options: options_digest(analysis)
-        config: light_cljs.cache_key.empty_config()
+        config: config_digest
     }
     CompileCache {
         store

@@ -876,6 +876,106 @@ priv fn validate_test_target(s: light_cljs.config_file.BuildSettings, f: CmdFlag
     true
 }
 
+priv fn build_configuration_from_settings(
+    s: light_cljs.config_file.BuildSettings,
+    f: CmdFlags,
+    release: bool,
+    has_test: bool,
+    words: str
+) -> light_cljs.build_config.BuildConfiguration fails { CmdError } {
+    let bcfg = light_cljs.build_config.BuildConfiguration.new()
+    if s.get(.Config) is .Some(cv) {
+        if cv.kind is .Map(entries) {
+            for ei in 0..entries.len() {
+                if entries[ei].0.as_keyword() is .Some(key) {
+                    bcfg.insert(key, entries[ei].1.to_edn()) catch {
+                        err => fail fail_words(words, ":config :$key: ${err.msg}")
+                    }
+                }
+            }
+        }
+    }
+    let fent = f.configuration.entries_view()
+    for fi in 0..fent.len() {
+        let k = fent[fi].0
+        let v = fent[fi].1
+        bcfg.set(k, v) catch {
+            err => fail fail_words(words, "--config $k=$v: ${err.msg}")
+        }
+    }
+    let load_tests: Option<bool> = match f.load_tests {
+        .Some(l) => .Some(l)
+        .None => match s.slot(.LoadTests) {
+            .Some(slot) => match slot.origin.source {
+                .Default => .None
+                _ => .Some(slot.value.kind is .Boolean(true))
+            }
+            .None => .None
+        }
+    }
+    match load_tests {
+        .Some(load) => light_cljs.cli_help.apply_load_tests(mut bcfg, load)
+        .None => {
+            if release && !has_test {
+                light_cljs.cli_help.apply_load_tests(mut bcfg, false)
+            }
+        }
+    }
+    bcfg
+}
+
+priv fn cache_options_from_settings(
+    cf: light_cljs.config_file.ConfigFile,
+    s: light_cljs.config_file.BuildSettings,
+    f: CmdFlags
+) -> Option<light_cljs.compile_cache.CacheOptions> {
+    let dir: str = if f.no_cache {
+        return .None
+    } else if f.cache_dir is .Some(d) {
+        cf.resolve(d)
+    } else if setting_kw(s, .CacheLevel) == .Some("off") {
+        return .None
+    } else {
+        let root = setting_str(s, .CacheRoot) ?? ".light-cljs"
+        std.path.join_in(std.path.host_flavor(), cf.resolve(root), "cache")
+    }
+    let blockers: Vec<str> = []
+    if s.get(.BuildCacheBlockers) is .Some(bv) {
+        match bv.kind {
+            .Vector(elems) | .Set(elems) => {
+                for i in 0..elems.len() {
+                    if elems[i].kind is .Symbol(nm) {
+                        if !blockers.contains(nm) {
+                            blockers.push(nm.clone())
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    for i in 0..f.cache_blockers.len() {
+        let nm = f.cache_blockers[i]
+        if !blockers.contains(nm) {
+            blockers.push(nm.clone())
+        }
+    }
+    let ret = light_cljs.artifact_store.Retention.default_retention()
+    let ret_opt: Option<u64> = match f.cache_retention {
+        .Some(n) => .Some(n)
+        .None => setting_count(s, .CacheRetention)
+    }
+    match ret_opt {
+        .Some(n) => { ret.per_namespace = n }
+        .None => ()
+    }
+    .Some(light_cljs.compile_cache.CacheOptions {
+        dir
+        blockers: move blockers
+        retention: ret
+    })
+}
+
 priv fn run_one_build(
     cf: light_cljs.config_file.ConfigFile,
     s: light_cljs.config_file.BuildSettings,
@@ -960,10 +1060,22 @@ priv fn run_one_build(
         assertions_enabled: !elide,
         scope_override: .None
     }
+    let bcfg = build_configuration_from_settings(s, f, release, test_opt.is_some(), words)?
+    let copts_opt = cache_options_from_settings(cf, s, f)
     eprintln("[:${s.name}] Compiling ...")
     let t0 = std.perf.now_ns()
-    let compiled = light_cljs.compiler.analyze_module_from_roots(mod_plan, roots.view_of(), cfg) catch {
-        err => fail fail_words(words, err.format())
+    let compiled = match move copts_opt {
+        .Some(copts) => {
+            let cc = light_cljs.compiler.analyze_module_from_roots_cached_with_config(mod_plan, roots.view_of(), cfg, copts, bcfg) catch {
+                err => fail fail_words(words, err.format())
+            }
+            move cc.compiled
+        }
+        .None => {
+            light_cljs.compiler.analyze_module_from_roots_with_config(mod_plan, roots.view_of(), cfg, bcfg) catch {
+                err => fail fail_words(words, err.format())
+            }
+        }
     }
     if aopts.warning_mode {
         light_cljs.compile_cli.print_warnings(compiled.warnings.view_of(), true)
@@ -1225,16 +1337,12 @@ priv fn watch_options_from_settings(
     }
     let reload_dependents = f.reload_dependents || setting_kw(s, .ReloadStrategy) == .Some("full")
     let elide = f.elide_asserts ?? setting_bool(s, .ElideAsserts)
-    let eff_cache: Option<str> = if f.no_cache {
-        .None
-    } else {
-        match f.cache_dir {
-            .Some(d) => .Some(d.clone())
-            .None => .None
-        }
+    let bcfg = build_configuration_from_settings(s, f, false, test_opt.is_some(), words)?
+    let copts_opt = cache_options_from_settings(cf, s, f)
+    let (eff_cache, blockers, cache_ret): (Option<str>, Vec<str>, Option<u64>) = match move copts_opt {
+        .Some(co) => (.Some(move co.dir), move co.blockers, .Some(co.retention.per_namespace))
+        .None => (.None, [], .None)
     }
-    let blockers: Vec<str> = Vec.with_capacity(f.cache_blockers.len())
-    for i in 0..f.cache_blockers.len() { blockers.push(f.cache_blockers[i].clone()) }
     light_cljs.dev_watch_cli.WatchOptions {
         entry
         module: move mod_plan
@@ -1254,10 +1362,10 @@ priv fn watch_options_from_settings(
         http_port_file: .Some(move http_port_file)
         mount: .Some(s.name.clone())
         stats: false
-        configuration: light_cljs.build_config.BuildConfiguration.new()
+        configuration: move bcfg
         blockers: move blockers
         cache_dir: move eff_cache
-        cache_retention: f.cache_retention
+        cache_retention: cache_ret
         macro_limits: light_cljs.cli_help.MacroLimitFlags.empty()
         test_build: move test_opt
     }

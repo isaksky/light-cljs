@@ -928,11 +928,17 @@ priv fn an_defmacro_form(
     a.top_level = prev_top
     let fn_expr = fn_res?
     let mkey = "${a.ns}/${lowering.name}"
-    match a.macro_host.register_macro(mkey, a.program, fn_expr) {
+    let site_path: str = if a.compile_half {
+        a.two_file_compile_path.clone()
+    } else {
+        a.resolution.source_name.clone() ?? a.ns.clone()
+    }
+    match a.macro_host.register_macro_at(mkey, a.program, fn_expr, site_path, sp.start, sp.end) {
         .Ok(_) => ()
         .Err(msg) => fail an_error(a, id, .MacroExpansion(msg))
     }
     let _ = a.macro_names.insert(lowering.name.clone())
+    an_refresh_reader_macros(mut a)
     an_push(mut a, .Nil, sp, context)
 }
 
