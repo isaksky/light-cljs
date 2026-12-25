@@ -1,0 +1,1035 @@
+namespace bbp.vm.js_bind
+
+priv fn eq_str(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    bbp.vm.js_syntax.bytes_eq(a, bs)
+}
+
+pub fn build_scopes(mut p: bbp.vm.js_syntax.Tree) -> bool {
+    p.scopes.push(bbp.vm.js_syntax.Scope.default())
+    p.bindings.push(bbp.vm.js_syntax.Binding {
+        kind: .Var
+        name: bbp.vm.js_lexer.Token.empty()
+        scope: 0
+        owner: 0
+        slot: -1
+        next: 0
+        node: 0
+        cell: false
+        fixed: false
+        global: false
+        referenced: false
+        initialized: false
+        ready: 0
+        eval_target: 0
+        lexical: false
+        reassigned: false
+    })
+    p.captures.push(bbp.vm.js_syntax.Capture { binding: 0, slot: 0, next: 0 })
+    let root = p.root
+    enter_function(mut p, root, 0, bbp.vm.js_lexer.Token.empty())
+    p.message.len() == 0
+}
+
+priv fn enter_function(mut p: bbp.vm.js_syntax.Tree, n: i64, outer: i64, name: bbp.vm.js_lexer.Token) {
+    let nu = n.to_u64()
+    if p.functions.len().to_i64() >= 1048576 {
+        let tok = p.nodes[nu].tok
+        bbp.vm.js_syntax.fail_at(mut p, tok, "Too many functions", true)
+        return
+    }
+    let x_kind = p.nodes[nu].kind
+    let x_tok = p.nodes[nu].tok
+    let x_a = p.nodes[nu].a
+    let x_b = p.nodes[nu].b
+    let x_c = p.nodes[nu].c
+    let x_flags = p.nodes[nu].flags
+    let id = p.functions.len().to_i64()
+    let idu = id.to_u64()
+    let script = x_kind == .Script
+    let parent: i64 = if outer == 0 { -1 } else { p.scopes[outer.to_u64()].owner }
+    let body: i64 = if script { n } else { x_c }
+    let directive = (x_flags & 524288) == 0 && strict_directive(p, body)
+    let inherited = if parent < 0 { p.inherited_strict } else { p.functions[parent.to_u64()].strict }
+    let strict = directive || (x_flags & 65536) != 0 || inherited
+    let arrow = (x_flags & 1) != 0
+    let title = if !script && x_a != 0 { p.nodes[x_a.to_u64()].tok } else { name }
+    let scope = open_scope(mut p, outer, id)
+    p.functions.push(bbp.vm.js_syntax.Function {
+        node: n
+        parent
+        scope
+        body
+        params: 0
+        length: 0
+        locals: 0
+        simple: true
+        captures: 0
+        first_capture: 0
+        last_capture: 0
+        strict
+        arrow
+        mapped: false
+        name: title
+        arguments: 0
+        receiver: 0
+        target: 0
+        result: -1
+        self_name: 0
+        class_node: 0
+        fields: 0
+        home: 0
+    })
+    p.nodes[nu].ref_slot = id
+    if script {
+        p.nodes[nu].scope = scope
+        let res_slot = local(mut p, id)
+        p.functions[idu].result = res_slot
+        walk_list(mut p, x_a, scope)
+        return
+    }
+    if x_a != 0 && (x_flags & 2) == 0 && !(p.mode == .DynamicFunction && parent < 0) {
+        let self_scope = open_scope(mut p, outer, id)
+        p.scopes[scope.to_u64()].parent = self_scope
+        let i = bind_name(mut p, self_scope, x_a, .Self_, n, -1, 0)
+        p.functions[idu].self_name = i
+    }
+    let param = x_b
+    let simple = true
+    let length: i64 = 0
+    let short = false
+    let count: i64 = 0
+    while param != 0 {
+        let pu = param.to_u64()
+        let kind = p.nodes[pu].kind
+        if kind != .Name {
+            simple = false
+        }
+        if kind == .Assignment || kind == .Spread {
+            short = true
+        }
+        if !short {
+            length += 1
+        }
+        if kind != .Spread {
+            count += 1
+        }
+        param = p.nodes[pu].next
+    }
+    if !simple && directive {
+        bbp.vm.js_syntax.fail_at(mut p, x_tok, "Illegal use strict directive with non-simple parameters", false)
+        return
+    }
+    p.functions[idu].simple = simple
+    p.functions[idu].length = length
+    p.functions[idu].params = count
+    p.functions[idu].locals = count
+    param = x_b
+    let pos: i64 = 0
+    while param != 0 {
+        let pu = param.to_u64()
+        let param_end = p.nodes[pu].end
+        let next = p.nodes[pu].next
+        bind_pattern(mut p, scope, param, .Parameter, param, if simple { pos } else { -1 }, if simple { 0 } else { param_end })
+        pos += 1
+        param = next
+    }
+    if (x_flags & 524288) != 0 {
+        walk(mut p, body, scope)
+    } else {
+        let bu = body.to_u64()
+        p.nodes[bu].scope = scope
+        let first = p.nodes[bu].a
+        walk_list(mut p, first, scope)
+    }
+}
+
+priv fn strict_directive(p: bbp.vm.js_syntax.Tree, body: i64) -> bool {
+    let n = p.nodes[body.to_u64()].a
+    while n != 0 && p.nodes[n.to_u64()].kind == .Expression {
+        let nu = n.to_u64()
+        let lit_idx = p.nodes[nu].a.to_u64()
+        if p.nodes[lit_idx].kind != .Literal || p.nodes[lit_idx].tok.kind != .String || (p.nodes[lit_idx].flags & 1024) != 0 {
+            break
+        }
+        let s = bbp.vm.js_syntax.text(p, p.nodes[lit_idx].tok)
+        if eq_str(s, "\"use strict\"") || eq_str(s, "'use strict'") {
+            return true
+        }
+        n = p.nodes[nu].next
+    }
+    false
+}
+
+pub fn open_scope(mut p: bbp.vm.js_syntax.Tree, parent: i64, owner: i64) -> i64 {
+    let id = p.scopes.len().to_i64()
+    p.scopes.push(bbp.vm.js_syntax.Scope { parent, owner, head: 0, tail: 0, environment: 0, variables: false })
+    id
+}
+
+priv fn local(mut p: bbp.vm.js_syntax.Tree, owner: i64) -> i64 {
+    let ou = owner.to_u64()
+    let slot = p.functions[ou].locals
+    p.functions[ou].locals = slot + 1
+    slot
+}
+
+priv fn walk_list(mut p: bbp.vm.js_syntax.Tree, n: i64, scope: i64) {
+    let item = n
+    while item != 0 && p.message.len() == 0 {
+        walk(mut p, item, scope)
+        item = p.nodes[item.to_u64()].next
+    }
+}
+
+priv fn walk(mut p: bbp.vm.js_syntax.Tree, n: i64, enclosing: i64) {
+    if n == 0 || !bbp.vm.js_syntax.enter(mut p) {
+        return
+    }
+    let nu = n.to_u64()
+    let x_kind = p.nodes[nu].kind
+    let x_tok = p.nodes[nu].tok
+    let x_a = p.nodes[nu].a
+    let x_b = p.nodes[nu].b
+    let x_c = p.nodes[nu].c
+    let x_d = p.nodes[nu].d
+    let x_flags = p.nodes[nu].flags
+    let owner = p.scopes[enclosing.to_u64()].owner
+    let scope = enclosing
+    if x_kind == .Block || x_kind == .For || x_kind == .ForEach || x_kind == .Switch || x_kind == .Catch || x_kind == .Class {
+        scope = open_scope(mut p, enclosing, owner)
+    }
+    p.nodes[nu].scope = scope
+    match x_kind {
+        .Name | .This | .NewTarget => {
+            p.nodes[nu].flags |= 2097152
+        }
+        .With => {
+            if p.functions[owner.to_u64()].strict {
+                bbp.vm.js_syntax.fail_at(mut p, x_tok, "with is not allowed in strict mode", false)
+            }
+            walk(mut p, x_a, enclosing)
+            let body = open_scope(mut p, enclosing, owner)
+            let environment = internal_binding(mut p, body, false)
+            p.scopes[body.to_u64()].environment = environment
+            p.nodes[nu].scope = body
+            p.nodes[nu].binding = environment
+            walk(mut p, x_b, body)
+        }
+        .Declaration => {
+            let k: bbp.vm.js_syntax.BindingKind = {
+                let s = bbp.vm.js_syntax.text(p, x_tok)
+                if eq_str(s, "const") {
+                    .Const
+                } else if eq_str(s, "let") {
+                    .Let
+                } else {
+                    .Var
+                }
+            }
+            let home = if k == .Var { p.functions[owner.to_u64()].scope } else { scope }
+            let part = x_a
+            while part != 0 {
+                let pu = part.to_u64()
+                let item_a = p.nodes[pu].a
+                let item_b = p.nodes[pu].b
+                let item_end = p.nodes[pu].end
+                let item_next = p.nodes[pu].next
+                p.nodes[pu].scope = scope
+                bind_pattern(mut p, home, item_a, k, part, -1, if k == .Var { 0 } else { item_end })
+                let item_au = item_a.to_u64()
+                if k == .Var && p.nodes[item_au].kind == .Name && (scope != home || (p.mode == .DirectEval && owner == 0 && !p.functions[owner.to_u64()].strict)) {
+                    p.nodes[item_au].scope = scope
+                    p.nodes[item_au].flags |= 2097152
+                }
+                if item_b != 0 && (p.nodes[item_b.to_u64()].kind == .Function || p.nodes[item_b.to_u64()].kind == .Class) && p.nodes[item_au].kind == .Name {
+                    let item_bu = item_b.to_u64()
+                    let item_a_tok = p.nodes[item_au].tok
+                    if p.nodes[item_bu].kind == .Class {
+                        let inner = open_scope(mut p, scope, owner)
+                        p.nodes[item_bu].scope = inner
+                        walk_class(mut p, item_b, inner, scope, item_a_tok)
+                    } else {
+                        p.nodes[item_bu].scope = scope
+                        enter_function(mut p, item_b, scope, item_a_tok)
+                    }
+                } else {
+                    walk(mut p, item_b, scope)
+                }
+                part = item_next
+            }
+        }
+        .Function => {
+            if (x_flags & 2) != 0 {
+                let _ = bind_name(mut p, scope, x_a, .Function, n, -1, 0)
+            }
+            enter_function(mut p, n, scope, bbp.vm.js_lexer.Token.empty())
+        }
+        .Class => {
+            walk_class(mut p, n, scope, enclosing, bbp.vm.js_lexer.Token.empty())
+        }
+        .Property | .Field => {
+            if (x_flags & 128) != 0 {
+                walk(mut p, x_a, scope)
+            }
+            if (x_flags & 4096) != 0 {
+                let _ = bind_name(mut p, scope, x_a, .Private, n, -1, 0)
+            }
+            if x_b != 0 && p.nodes[x_b.to_u64()].kind == .Function && (x_flags & 128) == 0 {
+                p.nodes[x_b.to_u64()].scope = scope
+                let key_tok = p.nodes[x_a.to_u64()].tok
+                enter_function(mut p, x_b, scope, key_tok)
+            } else {
+                walk(mut p, x_b, scope)
+            }
+        }
+        .Catch => {
+            bind_pattern(mut p, scope, x_a, .Catch, n, -1, 0)
+            walk(mut p, x_b, scope)
+        }
+        .Member => {
+            walk(mut p, x_a, scope)
+            if (x_flags & 4224) != 0 {
+                p.nodes[x_b.to_u64()].flags |= x_flags & 4096
+                walk(mut p, x_b, scope)
+            }
+        }
+        .Call | .Construct | .Switch | .Case => {
+            if x_kind == .Call && p.nodes[x_a.to_u64()].kind == .Super {
+                p.nodes[x_a.to_u64()].flags |= 131072
+            }
+            walk(mut p, x_a, if x_kind == .Switch { enclosing } else { scope })
+            walk_list(mut p, x_b, scope)
+        }
+        .Array | .Object | .Template => {
+            walk_list(mut p, x_a, scope)
+        }
+        .Block => {
+            walk_list(mut p, x_a, scope)
+        }
+        .Label => {
+            walk(mut p, x_b, scope)
+        }
+        .Super | .Break | .Continue | .Literal | .Empty | .Debugger | .Hole => {}
+        .ForEach => {
+            if p.nodes[x_a.to_u64()].kind != .Declaration {
+                mark_written(mut p, x_a)
+            }
+            walk(mut p, x_a, scope)
+            walk(mut p, x_b, scope)
+            walk(mut p, x_c, scope)
+        }
+        .Assignment | .Update => {
+            mark_written(mut p, x_a)
+            walk(mut p, x_a, scope)
+            walk(mut p, x_b, scope)
+        }
+        _ => {
+            walk(mut p, x_a, scope)
+            walk(mut p, x_b, scope)
+            walk(mut p, x_c, scope)
+            walk(mut p, x_d, scope)
+        }
+    }
+    p.depth -= 1
+}
+
+pub fn internal_binding(mut p: bbp.vm.js_syntax.Tree, scope: i64, cell: bool) -> i64 {
+    let owner = p.scopes[scope.to_u64()].owner
+    let slot = local(mut p, owner)
+    install_binding(mut p, bbp.vm.js_syntax.Binding {
+        kind: .Internal
+        name: bbp.vm.js_lexer.Token.empty()
+        scope
+        owner
+        slot
+        next: 0
+        node: 0
+        cell
+        fixed: true
+        global: false
+        referenced: false
+        initialized: false
+        ready: 0
+        eval_target: 0
+        lexical: false
+        reassigned: false
+    })
+}
+
+pub fn install_binding(mut p: bbp.vm.js_syntax.Tree, move b: bbp.vm.js_syntax.Binding) -> i64 {
+    let scope_u = b.scope.to_u64()
+    let i = p.bindings.len().to_i64()
+    p.bindings.push(move b)
+    let tail = p.scopes[scope_u].tail
+    if tail == 0 {
+        p.scopes[scope_u].head = i
+    } else {
+        p.bindings[tail.to_u64()].next = i
+    }
+    p.scopes[scope_u].tail = i
+    i
+}
+
+priv fn bind_pattern(mut p: bbp.vm.js_syntax.Tree, scope: i64, n: i64, what: bbp.vm.js_syntax.BindingKind, definition: i64, slot: i64, ready: i64) {
+    if n == 0 || p.message.len() != 0 {
+        return
+    }
+    let nu = n.to_u64()
+    let x_kind = p.nodes[nu].kind
+    let x_tok = p.nodes[nu].tok
+    let x_a = p.nodes[nu].a
+    let x_b = p.nodes[nu].b
+    let x_flags = p.nodes[nu].flags
+    let x_next = p.nodes[nu].next
+    p.nodes[nu].scope = scope
+    if x_kind == .Name {
+        let _ = bind_name(mut p, scope, n, what, definition, slot, ready)
+        return
+    }
+    if x_kind == .Assignment && eq_str(bbp.vm.js_syntax.text(p, x_tok), "=") {
+        bind_pattern(mut p, scope, x_a, what, definition, -1, ready)
+        walk(mut p, x_b, scope)
+        return
+    }
+    if x_kind == .Property {
+        if (x_flags & 128) != 0 {
+            walk(mut p, x_a, scope)
+        }
+        bind_pattern(mut p, scope, x_b, what, definition, -1, ready)
+        return
+    }
+    if x_kind == .Spread {
+        if x_next != 0 || p.nodes[x_a.to_u64()].kind == .Assignment {
+            bbp.vm.js_syntax.fail_at(mut p, x_tok, "Invalid rest binding", false)
+            return
+        }
+        bind_pattern(mut p, scope, x_a, what, definition, -1, ready)
+        return
+    }
+    if x_kind == .Array || x_kind == .Object {
+        let part = x_a
+        while part != 0 {
+            bind_pattern(mut p, scope, part, what, definition, -1, ready)
+            part = p.nodes[part.to_u64()].next
+        }
+        return
+    }
+    if x_kind != .Hole {
+        bbp.vm.js_syntax.fail_at(mut p, x_tok, "Invalid binding pattern", false)
+    }
+}
+
+priv fn bind_name(mut p: bbp.vm.js_syntax.Tree, scope: i64, n: i64, what: bbp.vm.js_syntax.BindingKind, definition: i64, slot: i64, ready: i64) -> i64 {
+    let owner = p.scopes[scope.to_u64()].owner
+    let ou = owner.to_u64()
+    let f_strict = p.functions[ou].strict
+    let f_simple = p.functions[ou].simple
+    let f_arrow = p.functions[ou].arrow
+    let f_scope = p.functions[ou].scope
+    let f_node = p.functions[ou].node
+    let nu = n.to_u64()
+    let tok = p.nodes[nu].tok
+    let invalid = false
+    {
+        let s = bbp.vm.js_syntax.text(p, tok)
+        invalid = what != .Private && (bbp.vm.js_syntax.keyword(s) || eq_str(s, "__rt") || (f_strict && (eq_str(s, "arguments") || eq_str(s, "eval") || strict_word(s))))
+    }
+    if invalid {
+        bbp.vm.js_syntax.fail_at(mut p, tok, "Invalid binding identifier", false)
+        return 0
+    }
+    p.nodes[nu].scope = scope
+    let existing = name_in(p, scope, tok, what == .Private)
+    if existing != 0 {
+        let eu = existing.to_u64()
+        let prior_kind = p.bindings[eu].kind
+        let old_var = prior_kind == .Var || prior_kind == .Parameter || prior_kind == .Function
+        if old_var && (what == .Var || what == .Function) {
+            if prior_kind == .Parameter {
+                p.bindings[eu].reassigned = true
+            }
+            if what == .Function {
+                p.bindings[eu].node = definition
+                p.bindings[eu].kind = what
+            }
+        } else if prior_kind == .Parameter && what == .Parameter && !f_strict && f_simple && !f_arrow {
+            p.bindings[eu].slot = slot
+        } else {
+            let msg: Vec<u8> = []
+            let prefix: [u8] = "Duplicate binding '"
+            for b in prefix {
+                msg.push(b)
+            }
+            let s = bbp.vm.js_syntax.text(p, tok)
+            for b in s {
+                msg.push(b)
+            }
+            msg.push(39)
+            bbp.vm.js_syntax.fail_at(mut p, tok, msg.view_of(), false)
+            return 0
+        }
+        p.nodes[nu].binding = existing
+        return existing
+    }
+    let root = scope == f_scope && p.nodes[f_node.to_u64()].kind == .Script
+    let global = root && (p.mode == .Script || (!f_strict && (what == .Var || what == .Function) && p.mode == .IndirectEval))
+    let place: i64 = if global || what == .Self_ {
+        -1
+    } else if slot >= 0 {
+        slot
+    } else {
+        local(mut p, owner)
+    }
+    let fixed = what == .Const || what == .Self_
+    let id = install_binding(mut p, bbp.vm.js_syntax.Binding {
+        kind: what
+        name: tok
+        scope
+        owner
+        slot: place
+        next: 0
+        node: definition
+        cell: false
+        fixed
+        global
+        referenced: false
+        initialized: false
+        ready
+        eval_target: 0
+        lexical: false
+        reassigned: false
+    })
+    p.nodes[nu].binding = id
+    id
+}
+
+priv fn strict_word(s: [u8]) -> bool {
+    eq_str(s, "let") || eq_str(s, "yield") || eq_str(s, "implements") || eq_str(s, "interface") || eq_str(s, "package") || eq_str(s, "private") || eq_str(s, "protected") || eq_str(s, "public") || eq_str(s, "static")
+}
+
+pub fn name_in(p: bbp.vm.js_syntax.Tree, scope: i64, name: bbp.vm.js_lexer.Token, private_name: bool) -> i64 {
+    let i = p.scopes[scope.to_u64()].head
+    while i != 0 {
+        let bu = i.to_u64()
+        let b_eval_target = p.bindings[bu].eval_target
+        let b_kind = p.bindings[bu].kind
+        let b_name = p.bindings[bu].name
+        if b_eval_target == 0 && b_kind != .Receiver && b_kind != .Target && b_kind != .Internal && b_kind != .Home && ((b_kind == .Private) == private_name) && same_identifier(p, name, b_name) {
+            return i
+        }
+        i = p.bindings[bu].next
+    }
+    0
+}
+
+pub fn same_identifier(p: bbp.vm.js_syntax.Tree, a: bbp.vm.js_lexer.Token, b: bbp.vm.js_lexer.Token) -> bool {
+    if !a.escaped && !b.escaped {
+        return bbp.vm.js_syntax.bytes_eq(bbp.vm.js_syntax.text(p, a), bbp.vm.js_syntax.text(p, b))
+    }
+    let x: Vec<u16> = []
+    let y: Vec<u16> = []
+    if !bbp.vm.js_lexer.decode(mut x, bbp.vm.js_syntax.text(p, a), .Strict) {
+        return false
+    }
+    if !bbp.vm.js_lexer.decode(mut y, bbp.vm.js_syntax.text(p, b), .Strict) {
+        return false
+    }
+    if x.len() != y.len() {
+        return false
+    }
+    for i in 0..x.len() {
+        if x[i] != y[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn walk_class(mut p: bbp.vm.js_syntax.Tree, n: i64, scope: i64, outer: i64, inferred: bbp.vm.js_lexer.Token) {
+    let nu = n.to_u64()
+    let x_a = p.nodes[nu].a
+    let x_b = p.nodes[nu].b
+    let x_c = p.nodes[nu].c
+    let x_end = p.nodes[nu].end
+    let x_flags = p.nodes[nu].flags
+    let title = inferred
+    let fields = internal_binding(mut p, scope, true)
+    if x_a != 0 {
+        title = p.nodes[x_a.to_u64()].tok
+        if (x_flags & 2) != 0 {
+            let _ = bind_name(mut p, outer, x_a, .Let, n, -1, x_end)
+        }
+        let name = bbp.vm.js_syntax.add(mut p, .Name, title, 0, 0, 0, 0, 0)
+        let inner = bind_name(mut p, scope, name, .Const, n, -1, x_end)
+        p.nodes[nu].binding = inner
+        p.bindings[inner.to_u64()].cell = true
+    }
+    walk(mut p, x_b, scope)
+    let ctor: i64 = 0
+    let need_static = false
+    let item = x_c
+    while item != 0 && p.message.len() == 0 {
+        let iu = item.to_u64()
+        let e_kind = p.nodes[iu].kind
+        let e_tok = p.nodes[iu].tok
+        let e_a = p.nodes[iu].a
+        let e_b = p.nodes[iu].b
+        let e_flags = p.nodes[iu].flags
+        let e_next = p.nodes[iu].next
+        let key_tok = p.nodes[e_a.to_u64()].tok
+        if e_kind == .StaticBlock {
+            need_static = true
+            item = e_next
+            continue
+        }
+        if (e_flags & 131072) != 0 {
+            if ctor != 0 || (e_flags & 120) != 0 {
+                bbp.vm.js_syntax.fail_at(mut p, e_tok, "Invalid or duplicate class constructor", false)
+                return
+            }
+            ctor = e_b
+        } else if (e_flags & 128) == 0 {
+            let bad = {
+                let k = bbp.vm.js_syntax.text(p, key_tok)
+                ((e_flags & 2048) != 0 && eq_str(k, "prototype") && (e_flags & 4096) == 0) || (eq_str(k, "constructor") && ((e_flags & 4096) != 0 || e_kind == .Field))
+            }
+            if bad {
+                bbp.vm.js_syntax.fail_at(mut p, key_tok, "Invalid class element name", false)
+                return
+            }
+        }
+        if (e_flags & 4096) != 0 {
+            let previous = name_in(p, scope, key_tok, true)
+            if previous != 0 {
+                let old_node = p.bindings[previous.to_u64()].node
+                let old_u = old_node.to_u64()
+                if ((e_flags ^ p.nodes[old_u].flags) & 2144) != 96 || p.nodes[old_u].d != 0 {
+                    bbp.vm.js_syntax.fail_at(mut p, key_tok, "Duplicate private name", false)
+                    return
+                }
+                p.nodes[old_u].d = item
+                p.nodes[e_a.to_u64()].binding = previous
+            } else {
+                let _ = bind_name(mut p, scope, e_a, .Private, item, -1, 0)
+            }
+        }
+        if (e_flags & 2048) != 0 && (e_kind == .Field || (e_flags & 4096) != 0) {
+            need_static = true
+        }
+        item = e_next
+    }
+    if p.message.len() != 0 {
+        return
+    }
+    if ctor == 0 {
+        let ctor_flags: i64 = 8519680 | (if x_b != 0 { 262144 } else { 0 })
+        ctor = class_function(mut p, n, ctor_flags)
+    }
+    p.nodes[nu].d = ctor
+    p.nodes[ctor.to_u64()].scope = scope
+    p.nodes[ctor.to_u64()].binding = fields
+    enter_function(mut p, ctor, scope, title)
+    if p.message.len() != 0 {
+        return
+    }
+    let id = p.nodes[ctor.to_u64()].ref_slot
+    p.functions[id.to_u64()].fields = fields
+    p.functions[id.to_u64()].class_node = n
+    let _ = capture(mut p, id, fields)
+    let initializer = class_function(mut p, n, 16777216)
+    p.nodes[nu].ref_slot = initializer
+    p.nodes[initializer.to_u64()].binding = fields
+    enter_function(mut p, initializer, scope, bbp.vm.js_lexer.Token.empty())
+    if p.message.len() != 0 {
+        return
+    }
+    let instance = p.nodes[initializer.to_u64()].ref_slot
+    p.functions[instance.to_u64()].class_node = n
+    let statics: i64 = -1
+    if need_static {
+        let static_fn = class_function(mut p, n, 16779264)
+        p.nodes[initializer.to_u64()].next = static_fn
+        enter_function(mut p, static_fn, scope, bbp.vm.js_lexer.Token.empty())
+        if p.message.len() != 0 {
+            return
+        }
+        statics = p.nodes[static_fn.to_u64()].ref_slot
+        p.functions[statics.to_u64()].class_node = n
+    }
+    item = x_c
+    while item != 0 && p.message.len() == 0 {
+        let iu = item.to_u64()
+        let e_kind = p.nodes[iu].kind
+        let e_a = p.nodes[iu].a
+        let e_b = p.nodes[iu].b
+        let e_flags = p.nodes[iu].flags
+        let e_next = p.nodes[iu].next
+        let key_tok = p.nodes[e_a.to_u64()].tok
+        let key_binding = p.nodes[e_a.to_u64()].binding
+        let holder = if (e_flags & 2048) != 0 || e_kind == .StaticBlock { statics } else { instance }
+        if e_kind == .StaticBlock {
+            let h_scope = p.functions[holder.to_u64()].scope
+            walk(mut p, e_a, h_scope)
+            item = e_next
+            continue
+        }
+        if (e_flags & 128) != 0 {
+            walk(mut p, e_a, scope)
+        }
+        if e_kind == .Field || (e_flags & 4096) != 0 {
+            if (e_flags & 4096) != 0 {
+                let _ = capture(mut p, holder, key_binding)
+            }
+            if (e_flags & 128) != 0 || e_kind != .Field {
+                let slot = internal_binding(mut p, scope, false)
+                p.nodes[iu].ref_slot = slot
+                let _ = capture(mut p, holder, slot)
+            }
+        }
+        if e_kind == .Field {
+            let h_scope = p.functions[holder.to_u64()].scope
+            walk(mut p, e_b, h_scope)
+        } else if e_b != ctor {
+            p.nodes[e_b.to_u64()].scope = scope
+            let fn_name = if (e_flags & 128) == 0 { key_tok } else { bbp.vm.js_lexer.Token.empty() }
+            enter_function(mut p, e_b, scope, fn_name)
+        }
+        item = e_next
+    }
+}
+
+priv fn class_function(mut p: bbp.vm.js_syntax.Tree, class_idx: i64, flags: i64) -> i64 {
+    let cu = class_idx.to_u64()
+    let tok = p.nodes[cu].tok
+    let end = p.nodes[cu].end
+    let body = bbp.vm.js_syntax.add(mut p, .Block, tok, 0, 0, 0, 0, 0)
+    bbp.vm.js_syntax.add(mut p, .Function, tok, 0, 0, body, end, 65540 | flags)
+}
+
+pub fn capture(mut p: bbp.vm.js_syntax.Tree, owner: i64, binding: i64) -> i64 {
+    let bu = binding.to_u64()
+    let b_global = p.bindings[bu].global
+    let b_owner = p.bindings[bu].owner
+    let b_name = p.bindings[bu].name
+    if b_global || owner == b_owner {
+        return -1
+    }
+    let id = owner
+    let result: i64 = -1
+    while id != b_owner && id >= 0 {
+        let prev = capture_slot(p, id, binding)
+        if prev >= 0 {
+            if id == owner {
+                return prev
+            }
+            break
+        }
+        let idu = id.to_u64()
+        let f_captures = p.functions[idu].captures
+        let f_last = p.functions[idu].last_capture
+        let f_parent = p.functions[idu].parent
+        if f_captures >= 65535 {
+            bbp.vm.js_syntax.fail_at(mut p, b_name, "Too many captures", true)
+            return -1
+        }
+        let index = p.captures.len().to_i64()
+        p.captures.push(bbp.vm.js_syntax.Capture { binding, slot: f_captures, next: 0 })
+        if f_last == 0 {
+            p.functions[idu].first_capture = index
+        } else {
+            p.captures[f_last.to_u64()].next = index
+        }
+        p.functions[idu].last_capture = index
+        p.functions[idu].captures = f_captures + 1
+        if id == owner {
+            result = f_captures
+        }
+        id = f_parent
+    }
+    result
+}
+
+pub fn capture_slot(p: bbp.vm.js_syntax.Tree, id: i64, binding: i64) -> i64 {
+    let i = p.functions[id.to_u64()].first_capture
+    while i != 0 {
+        let item = p.captures[i.to_u64()]
+        if item.binding == binding {
+            return item.slot
+        }
+        i = item.next
+    }
+    -1
+}
+
+priv fn mark_written(mut p: bbp.vm.js_syntax.Tree, n: i64) {
+    let nu = n.to_u64()
+    let kind = p.nodes[nu].kind
+    if kind == .Array || kind == .Object {
+        let i = p.nodes[nu].a
+        while i != 0 {
+            mark_written(mut p, i)
+            i = p.nodes[i.to_u64()].next
+        }
+    } else if kind == .Property {
+        let b = p.nodes[nu].b
+        mark_written(mut p, b)
+    } else if kind == .Spread || kind == .Assignment {
+        let a = p.nodes[nu].a
+        mark_written(mut p, a)
+    } else {
+        p.nodes[nu].flags |= 4194304
+    }
+}
+
+pub fn bind_super(mut p: bbp.vm.js_syntax.Tree, n: i64, owner: i64) {
+    let nu = n.to_u64()
+    let x_tok = p.nodes[nu].tok
+    let x_flags = p.nodes[nu].flags
+    let home = owner
+    while home >= 0 && p.functions[home.to_u64()].arrow {
+        home = p.functions[home.to_u64()].parent
+    }
+    if home < 0 {
+        bbp.vm.js_syntax.fail_at(mut p, x_tok, "super outside a method", false)
+        return
+    }
+    let hu = home.to_u64()
+    let f_node = p.functions[hu].node
+    let f_scope = p.functions[hu].scope
+    let f_home = p.functions[hu].home
+    let f_fields = p.functions[hu].fields
+    let flags = p.nodes[f_node.to_u64()].flags
+    if (flags & 4) == 0 && f_home == 0 {
+        bbp.vm.js_syntax.fail_at(mut p, x_tok, "super outside a method", false)
+        return
+    }
+    if f_home == 0 {
+        let id = install_binding(mut p, bbp.vm.js_syntax.Binding {
+            kind: .Home
+            name: bbp.vm.js_lexer.Token.empty()
+            scope: f_scope
+            owner: home
+            slot: -1
+            next: 0
+            node: 0
+            cell: false
+            fixed: false
+            global: false
+            referenced: false
+            initialized: false
+            ready: 0
+            eval_target: 0
+            lexical: false
+            reassigned: false
+        })
+        p.functions[hu].home = id
+    }
+    let current = p.functions[hu].home
+    let receiver = implicit(mut p, home, .Receiver, x_tok)
+    p.nodes[nu].binding = receiver
+    p.nodes[nu].a = current
+    let _ = capture(mut p, owner, receiver)
+    let _ = capture(mut p, owner, current)
+    if (x_flags & 131072) != 0 {
+        if (flags & 262144) == 0 && !(p.nodes[f_node.to_u64()].kind == .Script && f_fields != 0) {
+            bbp.vm.js_syntax.fail_at(mut p, x_tok, "super() outside a derived constructor", false)
+            return
+        }
+        let target = implicit(mut p, home, .Target, x_tok)
+        p.nodes[nu].b = target
+        let _ = capture(mut p, owner, target)
+        p.nodes[nu].c = f_fields
+        let _ = capture(mut p, owner, f_fields)
+    }
+}
+
+pub fn implicit(mut p: bbp.vm.js_syntax.Tree, id: i64, kind: bbp.vm.js_syntax.BindingKind, tok: bbp.vm.js_lexer.Token) -> i64 {
+    let iu = id.to_u64()
+    let previous = if kind == .Arguments {
+        p.functions[iu].arguments
+    } else if kind == .Target {
+        p.functions[iu].target
+    } else {
+        p.functions[iu].receiver
+    }
+    if previous != 0 {
+        return previous
+    }
+    let f_scope = p.functions[iu].scope
+    let slot: i64 = if kind == .Arguments { local(mut p, id) } else { -1 }
+    let index = install_binding(mut p, bbp.vm.js_syntax.Binding {
+        kind
+        name: tok
+        scope: f_scope
+        owner: id
+        slot
+        next: 0
+        node: 0
+        cell: false
+        fixed: false
+        global: false
+        referenced: false
+        initialized: false
+        ready: 0
+        eval_target: 0
+        lexical: false
+        reassigned: false
+    })
+    if kind == .Arguments {
+        p.functions[iu].arguments = index
+    } else if kind == .Target {
+        p.functions[iu].target = index
+    } else {
+        p.functions[iu].receiver = index
+    }
+    index
+}
+
+pub fn resolve_references(mut p: bbp.vm.js_syntax.Tree) {
+    let n_count = p.nodes.len()
+    for iu in 1..n_count {
+        let i = iu.to_i64()
+        let x_kind = p.nodes[iu].kind
+        let x_tok = p.nodes[iu].tok
+        let x_start = p.nodes[iu].start
+        let x_flags = p.nodes[iu].flags
+        let x_scope = p.nodes[iu].scope
+        if (x_flags & 2097152) == 0 {
+            continue
+        }
+        let owner = p.scopes[x_scope.to_u64()].owner
+        if x_kind == .Name && (x_flags & 4096) == 0 {
+            let f_strict = p.functions[owner.to_u64()].strict
+            let bad = {
+                let name = bbp.vm.js_syntax.text(p, x_tok)
+                bbp.vm.js_syntax.keyword(name) || (f_strict && (strict_word(name) || ((x_flags & 4194304) != 0 && (eq_str(name, "eval") || eq_str(name, "arguments")))))
+            }
+            if bad {
+                bbp.vm.js_syntax.fail_at(mut p, x_tok, "Invalid identifier", false)
+                return
+            }
+        }
+        let index = lookup(mut p, i)
+        p.nodes[iu].binding = index
+        if index == 0 {
+            continue
+        }
+        let bu = index.to_u64()
+        p.bindings[bu].referenced = true
+        if (x_flags & 4194304) != 0 {
+            p.bindings[bu].reassigned = true
+        }
+        if p.bindings[bu].global {
+            continue
+        }
+        let b_owner = p.bindings[bu].owner
+        let b_kind = p.bindings[bu].kind
+        let b_fixed = p.bindings[bu].fixed
+        let b_ready = p.bindings[bu].ready
+        if b_owner != owner {
+            if b_kind != .External && b_kind != .Receiver && b_kind != .Target && b_kind != .Self_ && b_kind != .Private {
+                let child = owner
+                while p.functions[child.to_u64()].parent != b_owner && p.functions[child.to_u64()].parent >= 0 {
+                    child = p.functions[child.to_u64()].parent
+                }
+                let boundary_idx = p.functions[child.to_u64()].node.to_u64()
+                let boundary_start = p.nodes[boundary_idx].start
+                let boundary_flags = p.nodes[boundary_idx].flags
+                let parameter = b_kind == .Parameter && p.functions[b_owner.to_u64()].simple
+                if !parameter && (!b_fixed || b_ready >= boundary_start || (boundary_flags & 2) != 0) {
+                    p.bindings[bu].cell = true
+                }
+            }
+            let slot = capture(mut p, owner, index)
+            p.nodes[iu].ref_slot = slot
+        }
+        if b_ready > x_start || ((x_flags & 4194304) != 0 && b_fixed && b_kind != .Self_) {
+            p.bindings[bu].cell = true
+        }
+    }
+    let cap_count = p.captures.len()
+    for ci in 0..cap_count {
+        let b_idx = p.captures[ci].binding.to_u64()
+        if p.bindings[b_idx].reassigned && p.bindings[b_idx].kind == .Parameter {
+            p.bindings[b_idx].cell = true
+        }
+    }
+    let fn_count = p.functions.len()
+    for idu in 0..fn_count {
+        let f_args = p.functions[idu].arguments
+        let f_strict = p.functions[idu].strict
+        let f_simple = p.functions[idu].simple
+        let f_arrow = p.functions[idu].arrow
+        if f_args == 0 || f_strict || !f_simple || f_arrow {
+            continue
+        }
+        p.functions[idu].mapped = true
+        let f_scope = p.functions[idu].scope
+        let i = p.scopes[f_scope.to_u64()].head
+        while i != 0 {
+            let bu = i.to_u64()
+            if p.bindings[bu].kind == .Parameter {
+                p.bindings[bu].cell = true
+            }
+            i = p.bindings[bu].next
+        }
+    }
+}
+
+priv fn lookup(mut p: bbp.vm.js_syntax.Tree, n: i64) -> i64 {
+    let nu = n.to_u64()
+    let x_kind = p.nodes[nu].kind
+    let x_tok = p.nodes[nu].tok
+    let x_scope = p.nodes[nu].scope
+    let x_flags = p.nodes[nu].flags
+    let scope = x_scope
+    let special = x_kind == .This || x_kind == .NewTarget
+    let args = x_kind == .Name && eq_str(bbp.vm.js_syntax.text(p, x_tok), "arguments")
+    while scope > 0 {
+        let su = scope.to_u64()
+        let owner = p.scopes[su].owner
+        let ou = owner.to_u64()
+        let f_scope = p.functions[ou].scope
+        let f_arrow = p.functions[ou].arrow
+        let f_node = p.functions[ou].node
+        let f_target = p.functions[ou].target
+        if !special {
+            let index = name_in(p, scope, x_tok, (x_flags & 4096) != 0)
+            if index != 0 {
+                return index
+            }
+            let env = p.scopes[su].environment
+            if env != 0 && (x_flags & 4096) == 0 {
+                p.nodes[nu].flags |= 33554432
+                let orig_owner = p.scopes[x_scope.to_u64()].owner
+                let _ = capture(mut p, orig_owner, env)
+            }
+        }
+        if scope == f_scope && !f_arrow {
+            if x_kind == .This {
+                return implicit(mut p, owner, .Receiver, x_tok)
+            }
+            if p.nodes[f_node.to_u64()].kind != .Script {
+                if args {
+                    return implicit(mut p, owner, .Arguments, x_tok)
+                }
+                if x_kind == .NewTarget {
+                    return implicit(mut p, owner, .Target, x_tok)
+                }
+            }
+            if x_kind == .NewTarget && f_target != 0 {
+                return f_target
+            }
+            if x_kind == .NewTarget {
+                bbp.vm.js_syntax.fail_at(mut p, x_tok, "new.target outside a function", false)
+                return 0
+            }
+        }
+        scope = p.scopes[su].parent
+    }
+    if (x_flags & 4096) != 0 {
+        bbp.vm.js_syntax.fail_at(mut p, x_tok, "Unknown private name", false)
+    }
+    0
+}

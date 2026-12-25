@@ -1,0 +1,897 @@
+namespace bbp.vm.js_parser
+
+priv fn eq_str(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    bbp.vm.js_syntax.bytes_eq(a, bs)
+}
+
+pub fn parse(mut p: bbp.vm.js_syntax.Tree, source: [u8]) -> bool {
+    if source.len().to_i64() > 67108864 {
+        bbp.vm.js_syntax.fail_at(mut p, bbp.vm.js_lexer.Token.empty(), "JavaScript source limit exceeded", true)
+        return false
+    }
+    if !bbp.vm.program.source_text(source) {
+        bbp.vm.js_syntax.fail_msg(mut p, "Invalid source encoding")
+        return false
+    }
+    p.source.reserve(source.len())
+    for b in source {
+        p.source.push(b)
+    }
+    p.nodes.push(bbp.vm.js_syntax.Node.default())
+    p.cur = bbp.vm.js_lexer.scan(p.source.view_of(), 0)
+    let start = p.cur
+    let statements = statement_list(mut p, false)
+    if !bbp.vm.js_syntax.done(p) {
+        bbp.vm.js_syntax.fail_msg(mut p, "Unexpected token")
+    }
+    p.root = bbp.vm.js_syntax.add(mut p, .Script, start, statements, 0, 0, 0, 0)
+    p.message.len() == 0
+}
+
+priv fn statement_list(mut p: bbp.vm.js_syntax.Tree, cases: bool) -> i64 {
+    let list = bbp.vm.js_syntax.List.empty()
+    while !bbp.vm.js_syntax.done(p) && !bbp.vm.js_syntax.at(p, "}") && !(cases && (bbp.vm.js_syntax.at(p, "case") || bbp.vm.js_syntax.at(p, "default"))) {
+        let before = p.cur.start
+        let n = statement(mut p)
+        bbp.vm.js_syntax.link(mut p, mut list, n)
+        if p.cur.start == before && !bbp.vm.js_syntax.done(p) {
+            bbp.vm.js_syntax.fail_msg(mut p, "Unexpected token")
+            break
+        }
+    }
+    list.first
+}
+
+priv fn statement(mut p: bbp.vm.js_syntax.Tree) -> i64 {
+    if !bbp.vm.js_syntax.enter(mut p) {
+        return 0
+    }
+    let n = statement_inner(mut p)
+    p.depth -= 1
+    n
+}
+
+priv fn statement_inner(mut p: bbp.vm.js_syntax.Tree) -> i64 {
+    let token = p.cur
+    if bbp.vm.js_syntax.eat(mut p, ";") {
+        return bbp.vm.js_syntax.add(mut p, .Empty, token, 0, 0, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.at(p, "{") {
+        return parse_block(mut p)
+    }
+    if bbp.vm.js_syntax.at(p, "var") || bbp.vm.js_syntax.at(p, "const") || (bbp.vm.js_syntax.at(p, "let") && (bbp.vm.js_syntax.ahead(p).kind == .Identifier || bbp.vm.js_syntax.follows(p, "[") || bbp.vm.js_syntax.follows(p, "{"))) {
+        return declaration(mut p, false)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "function") {
+        return function_expression(mut p, token, 2)
+    }
+    if bbp.vm.js_syntax.at(p, "async") && bbp.vm.js_syntax.follows(p, "function") && !bbp.vm.js_syntax.ahead(p).newline {
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        return function_expression(mut p, token, 18)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "class") {
+        return class_expression(mut p, token, 2)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "with") {
+        let object = parenthesized(mut p)
+        let body = statement(mut p)
+        return bbp.vm.js_syntax.add(mut p, .With, token, object, body, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "if") {
+        let cond = parenthesized(mut p)
+        let yes = statement(mut p)
+        let no: i64 = 0
+        if bbp.vm.js_syntax.eat(mut p, "else") {
+            no = statement(mut p)
+        }
+        return bbp.vm.js_syntax.add(mut p, .If, token, cond, yes, no, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "while") {
+        let cond = parenthesized(mut p)
+        let body = statement(mut p)
+        return bbp.vm.js_syntax.add(mut p, .While, token, cond, body, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "do") {
+        let body = statement(mut p)
+        bbp.vm.js_syntax.expect(mut p, "while")
+        let cond = parenthesized(mut p)
+        let _ = bbp.vm.js_syntax.eat(mut p, ";")
+        return bbp.vm.js_syntax.add(mut p, .DoWhile, token, cond, body, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "for") {
+        return for_statement(mut p, token)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "switch") {
+        return switch_statement(mut p, token)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "try") {
+        return try_statement(mut p, token)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "debugger") {
+        bbp.vm.js_syntax.semi(mut p)
+        return bbp.vm.js_syntax.add(mut p, .Debugger, token, 0, 0, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "return") {
+        if !p.in_function {
+            bbp.vm.js_syntax.fail_at(mut p, token, "Illegal return statement", false)
+            return 0
+        }
+        let value: i64 = 0
+        if !p.cur.newline && !bbp.vm.js_syntax.done(p) && !bbp.vm.js_syntax.at(p, "}") && !bbp.vm.js_syntax.at(p, ";") {
+            value = expression(mut p, 1)
+        }
+        bbp.vm.js_syntax.semi(mut p)
+        return bbp.vm.js_syntax.add(mut p, .Return, token, value, 0, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "throw") {
+        if p.cur.newline {
+            bbp.vm.js_syntax.fail_msg(mut p, "Illegal newline after throw")
+            return 0
+        }
+        let value = expression(mut p, 1)
+        bbp.vm.js_syntax.semi(mut p)
+        return bbp.vm.js_syntax.add(mut p, .Throw, token, value, 0, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "break") || bbp.vm.js_syntax.eat(mut p, "continue") {
+        let name: i64 = 0
+        if !p.cur.newline && p.cur.kind == .Identifier {
+            name = bbp.vm.js_syntax.name_token(mut p)
+        }
+        bbp.vm.js_syntax.semi(mut p)
+        let kind: bbp.vm.js_syntax.Kind = if eq_str(bbp.vm.js_syntax.text(p, token), "break") { .Break } else { .Continue }
+        return bbp.vm.js_syntax.add(mut p, kind, token, name, 0, 0, 0, 0)
+    }
+    if token.kind == .Identifier && bbp.vm.js_syntax.follows(p, ":") {
+        let name = bbp.vm.js_syntax.name_token(mut p)
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        let body = statement(mut p)
+        return bbp.vm.js_syntax.add(mut p, .Label, token, name, body, 0, 0, 0)
+    }
+    let expr = expression(mut p, 1)
+    bbp.vm.js_syntax.semi(mut p)
+    bbp.vm.js_syntax.add(mut p, .Expression, token, expr, 0, 0, 0, 0)
+}
+
+priv fn parse_block(mut p: bbp.vm.js_syntax.Tree) -> i64 {
+    let token = p.cur
+    bbp.vm.js_syntax.expect(mut p, "{")
+    let body = statement_list(mut p, false)
+    bbp.vm.js_syntax.expect(mut p, "}")
+    bbp.vm.js_syntax.add(mut p, .Block, token, body, 0, 0, 0, 0)
+}
+
+priv fn declaration(mut p: bbp.vm.js_syntax.Tree, in_for: bool) -> i64 {
+    let token = bbp.vm.js_syntax.advance(mut p)
+    let is_const = eq_str(bbp.vm.js_syntax.text(p, token), "const")
+    let list = bbp.vm.js_syntax.List.empty()
+    loop {
+        let start = p.cur
+        let lhs = pattern(mut p)
+        let init: i64 = 0
+        if bbp.vm.js_syntax.eat(mut p, "=") {
+            init = expression(mut p, 2)
+        } else if (is_const || p.nodes[lhs.to_u64()].kind != .Name) && !(in_for && (bbp.vm.js_syntax.at(p, "of") || bbp.vm.js_syntax.at(p, "in"))) {
+            bbp.vm.js_syntax.fail_at(mut p, start, "Missing initializer", false)
+        }
+        let n = bbp.vm.js_syntax.add(mut p, .Declarator, start, lhs, init, 0, 0, 0)
+        bbp.vm.js_syntax.link(mut p, mut list, n)
+        if !bbp.vm.js_syntax.eat(mut p, ",") {
+            break
+        }
+    }
+    if !in_for {
+        bbp.vm.js_syntax.semi(mut p)
+    }
+    bbp.vm.js_syntax.add(mut p, .Declaration, token, list.first, 0, 0, 0, 0)
+}
+
+priv fn pattern(mut p: bbp.vm.js_syntax.Tree) -> i64 {
+    let t = p.cur
+    if bbp.vm.js_syntax.eat(mut p, "[") {
+        let parts = items(mut p, "]", true)
+        return bbp.vm.js_syntax.add(mut p, .Array, t, parts, 0, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "{") {
+        let parts = properties(mut p, false, false)
+        return bbp.vm.js_syntax.add(mut p, .Object, t, parts, 0, 0, 0, 0)
+    }
+    bbp.vm.js_syntax.name_token(mut p)
+}
+
+priv fn items(mut p: bbp.vm.js_syntax.Tree, close: [u8], holes: bool) -> i64 {
+    let old = p.no_in
+    p.no_in = false
+    let list = bbp.vm.js_syntax.List.empty()
+    while !bbp.vm.js_syntax.done(p) && !bbp.vm.js_syntax.at(p, close) {
+        if holes && bbp.vm.js_syntax.at(p, ",") {
+            let token = bbp.vm.js_syntax.advance(mut p)
+            let hole = bbp.vm.js_syntax.add(mut p, .Hole, token, 0, 0, 0, 0, 0)
+            bbp.vm.js_syntax.link(mut p, mut list, hole)
+            continue
+        }
+        let item = spread_or_value(mut p)
+        bbp.vm.js_syntax.link(mut p, mut list, item)
+        if !bbp.vm.js_syntax.eat(mut p, ",") {
+            break
+        }
+    }
+    bbp.vm.js_syntax.expect(mut p, close)
+    p.no_in = old
+    list.first
+}
+
+priv fn spread_or_value(mut p: bbp.vm.js_syntax.Tree) -> i64 {
+    let token = p.cur
+    if bbp.vm.js_syntax.eat(mut p, "...") {
+        let value = expression(mut p, 2)
+        return bbp.vm.js_syntax.add(mut p, .Spread, token, value, 0, 0, 0, 0)
+    }
+    expression(mut p, 2)
+}
+
+@derive(Copy, Eq)
+priv enum LogicalOp {
+    None
+    Nullish
+    Logical
+}
+
+priv fn classify_logical(op: [u8]) -> LogicalOp {
+    if eq_str(op, "??") {
+        .Nullish
+    } else if eq_str(op, "&&") || eq_str(op, "||") {
+        .Logical
+    } else {
+        .None
+    }
+}
+
+priv fn logical_mixture_kind(p: bbp.vm.js_syntax.Tree, operand: i64, op_log: LogicalOp) -> bool {
+    let ou = operand.to_u64()
+    if p.nodes[ou].kind != .Binary || (p.nodes[ou].flags & 1024) != 0 {
+        return false
+    }
+    let inner_log = classify_logical(bbp.vm.js_syntax.text(p, p.nodes[ou].tok))
+    (op_log == .Nullish && inner_log == .Logical) || (inner_log == .Nullish && op_log == .Logical)
+}
+
+priv fn expression(mut p: bbp.vm.js_syntax.Tree, min_prec: i64) -> i64 {
+    if !bbp.vm.js_syntax.enter(mut p) {
+        return 0
+    }
+    let left = primary(mut p, min_prec)
+    let operations: i64 = 0
+    while !bbp.vm.js_syntax.done(p) {
+        operations += 1
+        if operations > 4096 {
+            let cur = p.cur
+            bbp.vm.js_syntax.fail_at(mut p, cur, "JavaScript expression limit exceeded", true)
+            break
+        }
+        let op = p.cur
+        let is_dot = false
+        let is_lbracket = false
+        let is_lparen = false
+        let is_backtick = false
+        let is_inc_dec = false
+        let is_in = false
+        let is_eq = false
+        let prec: i64 = 0
+        let op_log: LogicalOp = .None
+        {
+            let s = bbp.vm.js_syntax.text(p, op)
+            is_dot = eq_str(s, ".")
+            is_lbracket = eq_str(s, "[")
+            is_lparen = eq_str(s, "(")
+            is_backtick = eq_str(s, "`")
+            is_inc_dec = eq_str(s, "++") || eq_str(s, "--")
+            is_in = eq_str(s, "in")
+            is_eq = eq_str(s, "=")
+            prec = precedence(s)
+            op_log = classify_logical(s)
+        }
+        let optional = bbp.vm.js_syntax.eat(mut p, "?.")
+        let flags = chain_flags(p, left, optional)
+        if optional || is_dot || is_lbracket || (is_lparen && min_prec <= 18) {
+            if bbp.vm.js_syntax.eat(mut p, "(") {
+                let args = items(mut p, ")", false)
+                left = bbp.vm.js_syntax.join(mut p, .Call, op, left, args, flags)
+            } else if bbp.vm.js_syntax.eat(mut p, "[") {
+                let old = p.no_in
+                p.no_in = false
+                let key = expression(mut p, 1)
+                p.no_in = old
+                bbp.vm.js_syntax.expect(mut p, "]")
+                left = bbp.vm.js_syntax.join(mut p, .Member, op, left, key, flags | 128)
+            } else {
+                if !optional {
+                    bbp.vm.js_syntax.expect(mut p, ".")
+                }
+                let private_key = bbp.vm.js_syntax.eat(mut p, "#")
+                let key = bbp.vm.js_syntax.name_token(mut p)
+                left = bbp.vm.js_syntax.join(mut p, .Member, op, left, key, if private_key { flags | 4096 } else { flags })
+            }
+            continue
+        }
+        if is_backtick {
+            if (flags & 1048576) != 0 {
+                bbp.vm.js_syntax.fail_msg(mut p, "Tagged template on optional chain")
+                break
+            }
+            let template = template_literal(mut p)
+            left = bbp.vm.js_syntax.join(mut p, .Tagged, op, left, template, 0)
+            continue
+        }
+        if is_inc_dec && min_prec <= 17 && !op.newline {
+            if !assignable(p, left, false) {
+                bbp.vm.js_syntax.fail_msg(mut p, "Invalid update target")
+                break
+            }
+            let _ = bbp.vm.js_syntax.advance(mut p)
+            left = bbp.vm.js_syntax.join(mut p, .Update, op, left, 0, 256)
+            continue
+        }
+        if prec < min_prec || (is_in && p.no_in) {
+            break
+        }
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        if prec == 3 {
+            let old = p.no_in
+            p.no_in = false
+            let yes = expression(mut p, 2)
+            p.no_in = old
+            bbp.vm.js_syntax.expect(mut p, ":")
+            let no = expression(mut p, 2)
+            let start = p.nodes[left.to_u64()].start
+            left = bbp.vm.js_syntax.add(mut p, .Conditional, op, left, yes, no, 0, 0)
+            p.nodes[left.to_u64()].start = start
+            continue
+        }
+        if prec == 2 && !assignable(p, left, is_eq) {
+            bbp.vm.js_syntax.fail_at(mut p, op, "Invalid assignment target", false)
+            break
+        }
+        let lu = left.to_u64()
+        if prec == 15 && p.nodes[lu].kind == .Unary && (p.nodes[lu].flags & 1024) == 0 {
+            bbp.vm.js_syntax.fail_at(mut p, op, "Unary expression before exponentiation", false)
+            break
+        }
+        let next_prec = if prec == 2 || prec == 15 { prec } else { prec + 1 }
+        let right = expression(mut p, next_prec)
+        if prec >= 4 && prec <= 6 && (logical_mixture_kind(p, left, op_log) || logical_mixture_kind(p, right, op_log)) {
+            bbp.vm.js_syntax.fail_at(mut p, op, "Nullish coalescing requires parentheses with logical operations", false)
+            break
+        }
+        let kind: bbp.vm.js_syntax.Kind = if prec == 2 { .Assignment } else { .Binary }
+        left = bbp.vm.js_syntax.join(mut p, kind, op, left, right, 0)
+    }
+    p.depth -= 1
+    left
+}
+
+priv fn primary(mut p: bbp.vm.js_syntax.Tree, min_prec: i64) -> i64 {
+    let token = p.cur
+    let is_null_bool = false
+    let is_slash = false
+    let is_backtick = false
+    let is_prefix = false
+    let is_inc_dec = false
+    let is_kw = false
+    let is_async = false
+    {
+        let s = bbp.vm.js_syntax.text(p, token)
+        is_null_bool = eq_str(s, "null") || eq_str(s, "true") || eq_str(s, "false")
+        is_slash = eq_str(s, "/") || eq_str(s, "/=")
+        is_backtick = eq_str(s, "`")
+        is_prefix = prefix_operator(s)
+        is_inc_dec = eq_str(s, "++") || eq_str(s, "--")
+        is_kw = bbp.vm.js_syntax.keyword(s)
+        is_async = eq_str(s, "async")
+    }
+    if token.kind == .String || token.kind == .Number || token.kind == .BigInt || is_null_bool {
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        return bbp.vm.js_syntax.add(mut p, .Literal, token, 0, 0, 0, 0, 0)
+    }
+    if is_slash {
+        let t = bbp.vm.js_lexer.scan_regexp(p.source.view_of(), token.start)
+        p.cur = t
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        return bbp.vm.js_syntax.add(mut p, .Literal, t, 0, 0, 0, 0, 0)
+    }
+    if is_backtick {
+        return template_literal(mut p)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "(") {
+        return group(mut p, token, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "[") {
+        let elements = items(mut p, "]", true)
+        return bbp.vm.js_syntax.add(mut p, .Array, token, elements, 0, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "{") {
+        let fields = properties(mut p, false, false)
+        return bbp.vm.js_syntax.add(mut p, .Object, token, fields, 0, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "this") {
+        return bbp.vm.js_syntax.add(mut p, .This, token, 0, 0, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "super") {
+        return bbp.vm.js_syntax.add(mut p, .Super, token, 0, 0, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "function") {
+        return function_expression(mut p, token, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "class") {
+        return class_expression(mut p, token, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "new") {
+        if bbp.vm.js_syntax.eat(mut p, ".") {
+            bbp.vm.js_syntax.expect(mut p, "target")
+            return bbp.vm.js_syntax.add(mut p, .NewTarget, token, 0, 0, 0, 0, 0)
+        }
+        let ctor = expression(mut p, 19)
+        if (p.nodes[ctor.to_u64()].flags & 1049600) == 1048576 {
+            bbp.vm.js_syntax.fail_at(mut p, token, "Optional chain in new expression", false)
+        }
+        let args: i64 = 0
+        if bbp.vm.js_syntax.eat(mut p, "(") {
+            args = items(mut p, ")", false)
+        }
+        return bbp.vm.js_syntax.add(mut p, .Construct, token, ctor, args, 0, 0, 0)
+    }
+    if (p.context & 8) != 0 && bbp.vm.js_syntax.eat(mut p, "yield") {
+        if p.cur.newline || bbp.vm.js_syntax.done(p) || bbp.vm.js_syntax.at(p, ";") || bbp.vm.js_syntax.at(p, "}") || bbp.vm.js_syntax.at(p, ")") || bbp.vm.js_syntax.at(p, "]") || bbp.vm.js_syntax.at(p, ",") || bbp.vm.js_syntax.at(p, ":") {
+            return bbp.vm.js_syntax.add(mut p, .Yield, token, 0, 0, 0, 0, 0)
+        }
+        let delegated = bbp.vm.js_syntax.eat(mut p, "*")
+        let arg = expression(mut p, 2)
+        return bbp.vm.js_syntax.add(mut p, .Yield, token, arg, 0, 0, 0, if delegated { 8192 } else { 0 })
+    }
+    if (p.context & 16) != 0 && bbp.vm.js_syntax.eat(mut p, "await") {
+        let arg = expression(mut p, 16)
+        return bbp.vm.js_syntax.add(mut p, .Await, token, arg, 0, 0, 0, 0)
+    }
+    if is_prefix {
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        let arg = expression(mut p, 16)
+        if is_inc_dec {
+            if !assignable(p, arg, false) {
+                bbp.vm.js_syntax.fail_at(mut p, token, "Invalid update target", false)
+            }
+            return bbp.vm.js_syntax.add(mut p, .Update, token, arg, 0, 0, 0, 0)
+        }
+        return bbp.vm.js_syntax.add(mut p, .Unary, token, arg, 0, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "#") {
+        let private_name = bbp.vm.js_syntax.name_token(mut p)
+        p.nodes[private_name.to_u64()].flags |= 4096
+        return private_name
+    }
+    if token.kind != .Identifier || is_kw {
+        bbp.vm.js_syntax.fail_msg(mut p, "Unexpected token in expression")
+        return 0
+    }
+    let name = bbp.vm.js_syntax.name_token(mut p)
+    if is_async && !p.cur.newline {
+        if bbp.vm.js_syntax.eat(mut p, "function") {
+            return function_expression(mut p, token, 16)
+        }
+        if min_prec <= 2 && p.cur.kind == .Identifier && bbp.vm.js_syntax.follows(p, "=>") {
+            let param = bbp.vm.js_syntax.name_token(mut p)
+            bbp.vm.js_syntax.expect(mut p, "=>")
+            return function_body(mut p, token, 0, param, 17)
+        }
+        if min_prec <= 2 && bbp.vm.js_syntax.eat(mut p, "(") {
+            return group(mut p, token, name)
+        }
+    }
+    if min_prec <= 2 && !p.cur.newline && bbp.vm.js_syntax.eat(mut p, "=>") {
+        return function_body(mut p, token, 0, name, 1)
+    }
+    name
+}
+
+priv fn template_literal(mut p: bbp.vm.js_syntax.Tree) -> i64 {
+    let start = p.cur
+    let parts = bbp.vm.js_syntax.List.empty()
+    loop {
+        let t = bbp.vm.js_lexer.scan_template(p.source.view_of(), p.cur.start)
+        if t.kind == .Invalid {
+            bbp.vm.js_syntax.fail_msg(mut p, "Unterminated template literal")
+            return 0
+        }
+        p.cur = t
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        let part = bbp.vm.js_syntax.add(mut p, .Literal, t, 0, 0, 0, 0, 0)
+        bbp.vm.js_syntax.link(mut p, mut parts, part)
+        if p.source[(t.end - 1).to_u64()] == 96 {
+            break
+        }
+        let n = expression(mut p, 1)
+        bbp.vm.js_syntax.link(mut p, mut parts, n)
+        if !bbp.vm.js_syntax.at(p, "}") {
+            bbp.vm.js_syntax.fail_msg(mut p, "Missing } in template expression")
+            return 0
+        }
+    }
+    bbp.vm.js_syntax.add(mut p, .Template, start, parts.first, 0, 0, 0, 0)
+}
+
+priv fn group(mut p: bbp.vm.js_syntax.Tree, start: bbp.vm.js_lexer.Token, async_head: i64) -> i64 {
+    let list = bbp.vm.js_syntax.List.empty()
+    let comma = bbp.vm.js_lexer.Token.empty()
+    let comma_end = false
+    let spread = false
+    let old = p.no_in
+    p.no_in = false
+    while !bbp.vm.js_syntax.done(p) && !bbp.vm.js_syntax.at(p, ")") {
+        let item = spread_or_value(mut p)
+        bbp.vm.js_syntax.link(mut p, mut list, item)
+        spread = spread || p.nodes[item.to_u64()].kind == .Spread
+        comma = p.cur
+        comma_end = bbp.vm.js_syntax.eat(mut p, ",")
+        if !comma_end {
+            break
+        }
+    }
+    bbp.vm.js_syntax.expect(mut p, ")")
+    p.no_in = old
+    if !p.cur.newline && bbp.vm.js_syntax.eat(mut p, "=>") {
+        if comma_end && p.nodes[list.last.to_u64()].kind == .Spread {
+            bbp.vm.js_syntax.fail_at(mut p, comma, "Rest parameter must be last", false)
+        }
+        return function_body(mut p, start, 0, list.first, if async_head == 0 { 1 } else { 17 })
+    }
+    if async_head != 0 {
+        return bbp.vm.js_syntax.join(mut p, .Call, start, async_head, list.first, 0)
+    }
+    if list.first == 0 || spread || comma_end {
+        bbp.vm.js_syntax.fail_at(mut p, start, "Invalid parenthesized expression", false)
+        return 0
+    }
+    let n = list.first
+    let right = p.nodes[n.to_u64()].next
+    p.nodes[n.to_u64()].next = 0
+    while right != 0 {
+        let ru = right.to_u64()
+        let next = p.nodes[ru].next
+        p.nodes[ru].next = 0
+        let separator = bbp.vm.js_lexer.scan(p.source.view_of(), p.nodes[n.to_u64()].end)
+        let end = p.nodes[ru].end
+        n = bbp.vm.js_syntax.join(mut p, .Binary, separator, n, right, 0)
+        p.nodes[n.to_u64()].end = end
+        right = next
+    }
+    p.nodes[n.to_u64()].flags |= 1024
+    let prev = p.previous
+    p.nodes[n.to_u64()].end = prev
+    n
+}
+
+priv fn function_body(mut p: bbp.vm.js_syntax.Tree, token: bbp.vm.js_lexer.Token, name: i64, params: i64, flags: i64) -> i64 {
+    let enclosing = p.context
+    let inner = p.in_function
+    let no_in = p.no_in
+    p.context = flags
+    p.in_function = true
+    p.no_in = false
+    let concise = (flags & 1) != 0 && !bbp.vm.js_syntax.at(p, "{")
+    let body = if concise { expression(mut p, 2) } else { parse_block(mut p) }
+    p.context = enclosing
+    p.in_function = inner
+    p.no_in = no_in
+    let f = if concise { flags | 524288 } else { flags }
+    let prev = p.previous
+    bbp.vm.js_syntax.add(mut p, .Function, token, name, params, body, prev, f)
+}
+
+priv fn properties(mut p: bbp.vm.js_syntax.Tree, class_body: bool, derived: bool) -> i64 {
+    let list = bbp.vm.js_syntax.List.empty()
+    while !bbp.vm.js_syntax.done(p) && !bbp.vm.js_syntax.at(p, "}") {
+        if class_body && bbp.vm.js_syntax.eat(mut p, ";") {
+            continue
+        }
+        let n = property(mut p, class_body, derived)
+        bbp.vm.js_syntax.link(mut p, mut list, n)
+        if !class_body && !bbp.vm.js_syntax.eat(mut p, ",") {
+            break
+        }
+    }
+    bbp.vm.js_syntax.expect(mut p, "}")
+    list.first
+}
+
+priv fn property(mut p: bbp.vm.js_syntax.Tree, class_body: bool, derived: bool) -> i64 {
+    let start = p.cur
+    let flags: i64 = 0
+    if !class_body && bbp.vm.js_syntax.at(p, "...") {
+        return spread_or_value(mut p)
+    }
+    if class_body && bbp.vm.js_syntax.at(p, "static") {
+        if bbp.vm.js_syntax.follows(p, "{") {
+            let _ = bbp.vm.js_syntax.advance(mut p)
+            let body = parse_block(mut p)
+            return bbp.vm.js_syntax.add(mut p, .StaticBlock, start, body, 0, 0, 0, 0)
+        }
+        if property_modifier(p) {
+            let _ = bbp.vm.js_syntax.advance(mut p)
+            flags |= 2048
+        }
+    }
+    if bbp.vm.js_syntax.at(p, "async") && property_modifier(p) && !bbp.vm.js_syntax.ahead(p).newline {
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        flags |= 16
+    } else if bbp.vm.js_syntax.at(p, "get") && property_modifier(p) {
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        flags |= 32
+    } else if bbp.vm.js_syntax.at(p, "set") && property_modifier(p) {
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        flags |= 64
+    }
+    if bbp.vm.js_syntax.eat(mut p, "*") {
+        flags |= 8
+    }
+    let (key, key_flags) = property_key(mut p)
+    flags |= key_flags
+    if !class_body && (flags & 4096) != 0 {
+        bbp.vm.js_syntax.fail_at(mut p, start, "Private name outside a class", false)
+    }
+    let value: i64 = 0
+    if bbp.vm.js_syntax.eat(mut p, "(") {
+        flags |= 4
+        if class_body {
+            flags |= 65536
+            if (flags & 6272) == 0 && eq_str(bbp.vm.js_syntax.spelling(p, key), "constructor") {
+                flags |= 131072
+                if derived {
+                    flags |= 262144
+                }
+            }
+        }
+        let params = items(mut p, ")", false)
+        if ((flags & 32) != 0 && params != 0) || ((flags & 64) != 0 && bbp.vm.js_syntax.list_length(p, params) != 1) {
+            bbp.vm.js_syntax.fail_at(mut p, start, "Invalid accessor parameter list", false)
+        }
+        value = function_body(mut p, start, 0, params, flags)
+    } else if (flags & 120) != 0 {
+        bbp.vm.js_syntax.fail_msg(mut p, "Expected method parameters")
+    } else if class_body {
+        if bbp.vm.js_syntax.eat(mut p, "=") {
+            value = expression(mut p, 2)
+        }
+        bbp.vm.js_syntax.semi(mut p)
+        return bbp.vm.js_syntax.add(mut p, .Field, start, key, value, 0, 0, flags)
+    } else if bbp.vm.js_syntax.eat(mut p, ":") {
+        value = expression(mut p, 2)
+    } else {
+        if key_flags != 0 || p.nodes[key.to_u64()].kind != .Name {
+            bbp.vm.js_syntax.fail_msg(mut p, "Expected property value")
+        }
+        flags |= 16384
+        value = bbp.vm.js_syntax.add(mut p, .Name, start, 0, 0, 0, 0, 0)
+        let eq = p.cur
+        if bbp.vm.js_syntax.eat(mut p, "=") {
+            let init = expression(mut p, 2)
+            value = bbp.vm.js_syntax.join(mut p, .Assignment, eq, value, init, 0)
+        }
+    }
+    bbp.vm.js_syntax.add(mut p, .Property, start, key, value, 0, 0, flags)
+}
+
+priv fn property_modifier(p: bbp.vm.js_syntax.Tree) -> bool {
+    let t = bbp.vm.js_syntax.ahead(p)
+    let s = bbp.vm.js_syntax.text(p, t)
+    t.kind == .Identifier || t.kind == .String || t.kind == .Number || t.kind == .BigInt || eq_str(s, "[") || eq_str(s, "#") || eq_str(s, "*")
+}
+
+priv fn property_key(mut p: bbp.vm.js_syntax.Tree) -> (i64, i64) {
+    if bbp.vm.js_syntax.eat(mut p, "[") {
+        let key = expression(mut p, 2)
+        bbp.vm.js_syntax.expect(mut p, "]")
+        return (key, 128)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "#") {
+        let key = bbp.vm.js_syntax.name_token(mut p)
+        return (key, 4096)
+    }
+    if p.cur.kind == .String || p.cur.kind == .Number || p.cur.kind == .BigInt {
+        let token = bbp.vm.js_syntax.advance(mut p)
+        return (bbp.vm.js_syntax.add(mut p, .Literal, token, 0, 0, 0, 0, 0), 0)
+    }
+    (bbp.vm.js_syntax.name_token(mut p), 0)
+}
+
+priv fn function_expression(mut p: bbp.vm.js_syntax.Tree, token: bbp.vm.js_lexer.Token, flags: i64) -> i64 {
+    let generator = bbp.vm.js_syntax.eat(mut p, "*")
+    let name: i64 = 0
+    if p.cur.kind == .Identifier || (flags & 2) != 0 {
+        name = bbp.vm.js_syntax.name_token(mut p)
+    }
+    bbp.vm.js_syntax.expect(mut p, "(")
+    let params = items(mut p, ")", false)
+    function_body(mut p, token, name, params, if generator { flags | 8 } else { flags })
+}
+
+priv fn class_expression(mut p: bbp.vm.js_syntax.Tree, token: bbp.vm.js_lexer.Token, flags: i64) -> i64 {
+    let name: i64 = 0
+    if (flags & 2) != 0 || (p.cur.kind == .Identifier && !bbp.vm.js_syntax.at(p, "extends")) {
+        name = bbp.vm.js_syntax.name_token(mut p)
+    }
+    let base: i64 = 0
+    if bbp.vm.js_syntax.eat(mut p, "extends") {
+        base = expression(mut p, 18)
+    }
+    bbp.vm.js_syntax.expect(mut p, "{")
+    let body = properties(mut p, true, base != 0)
+    bbp.vm.js_syntax.add(mut p, .Class, token, name, base, body, 0, flags)
+}
+
+priv fn prefix_operator(op: [u8]) -> bool {
+    eq_str(op, "+") || eq_str(op, "-") || eq_str(op, "~") || eq_str(op, "!") || eq_str(op, "typeof") || eq_str(op, "void") || eq_str(op, "delete") || eq_str(op, "++") || eq_str(op, "--")
+}
+
+priv fn assignable(p: bbp.vm.js_syntax.Tree, n: i64, is_pattern: bool) -> bool {
+    let nu = n.to_u64()
+    let kind = p.nodes[nu].kind
+    let flags = p.nodes[nu].flags
+    kind == .Name || (kind == .Member && (flags & 1048576) == 0) || (is_pattern && (kind == .Array || kind == .Object))
+}
+
+priv fn chain_flags(p: bbp.vm.js_syntax.Tree, left: i64, optional: bool) -> i64 {
+    if optional {
+        return 1049088
+    }
+    let f = p.nodes[left.to_u64()].flags
+    if (f & 1024) == 0 { f & 1048576 } else { 0 }
+}
+
+priv fn precedence(op: [u8]) -> i64 {
+    if eq_str(op, ",") {
+        return 1
+    }
+    if eq_str(op, "=") || eq_str(op, "+=") || eq_str(op, "-=") || eq_str(op, "*=") || eq_str(op, "/=") || eq_str(op, "%=") || eq_str(op, "&=") || eq_str(op, "|=") || eq_str(op, "^=") || eq_str(op, "**=") || eq_str(op, "<<=") || eq_str(op, ">>=") || eq_str(op, ">>>=") || eq_str(op, "&&=") || eq_str(op, "||=") || eq_str(op, "??=") {
+        return 2
+    }
+    if eq_str(op, "?") {
+        return 3
+    }
+    if eq_str(op, "??") {
+        return 4
+    }
+    if eq_str(op, "||") {
+        return 5
+    }
+    if eq_str(op, "&&") {
+        return 6
+    }
+    if eq_str(op, "|") {
+        return 7
+    }
+    if eq_str(op, "^") {
+        return 8
+    }
+    if eq_str(op, "&") {
+        return 9
+    }
+    if eq_str(op, "==") || eq_str(op, "!=") || eq_str(op, "===") || eq_str(op, "!==") {
+        return 10
+    }
+    if eq_str(op, "<") || eq_str(op, "<=") || eq_str(op, ">") || eq_str(op, ">=") || eq_str(op, "in") || eq_str(op, "instanceof") {
+        return 11
+    }
+    if eq_str(op, "<<") || eq_str(op, ">>") || eq_str(op, ">>>") {
+        return 12
+    }
+    if eq_str(op, "+") || eq_str(op, "-") {
+        return 13
+    }
+    if eq_str(op, "*") || eq_str(op, "/") || eq_str(op, "%") {
+        return 14
+    }
+    if eq_str(op, "**") {
+        return 15
+    }
+    0
+}
+
+priv fn parenthesized(mut p: bbp.vm.js_syntax.Tree) -> i64 {
+    bbp.vm.js_syntax.expect(mut p, "(")
+    let n = expression(mut p, 1)
+    bbp.vm.js_syntax.expect(mut p, ")")
+    n
+}
+
+priv fn for_statement(mut p: bbp.vm.js_syntax.Tree, token: bbp.vm.js_lexer.Token) -> i64 {
+    let asynchronous = bbp.vm.js_syntax.eat(mut p, "await")
+    if asynchronous && (p.context & 16) == 0 {
+        bbp.vm.js_syntax.fail_msg(mut p, "for await outside async function")
+    }
+    bbp.vm.js_syntax.expect(mut p, "(")
+    let old = p.no_in
+    p.no_in = true
+    let init: i64 = 0
+    if bbp.vm.js_syntax.at(p, "var") || bbp.vm.js_syntax.at(p, "let") || bbp.vm.js_syntax.at(p, "const") {
+        init = declaration(mut p, true)
+    } else if !bbp.vm.js_syntax.at(p, ";") {
+        init = expression(mut p, 1)
+    }
+    p.no_in = old
+    if bbp.vm.js_syntax.at(p, "of") || bbp.vm.js_syntax.at(p, "in") {
+        let of_loop = bbp.vm.js_syntax.at(p, "of")
+        let _ = bbp.vm.js_syntax.advance(mut p)
+        if asynchronous && !of_loop {
+            bbp.vm.js_syntax.fail_msg(mut p, "Expected for await of")
+        }
+        let value = expression(mut p, if of_loop { 2 } else { 1 })
+        bbp.vm.js_syntax.expect(mut p, ")")
+        let body = statement(mut p)
+        let flags: i64 = if asynchronous { 32784 } else if of_loop { 32768 } else { 0 }
+        return bbp.vm.js_syntax.add(mut p, .ForEach, token, init, value, body, 0, flags)
+    }
+    if asynchronous {
+        bbp.vm.js_syntax.fail_msg(mut p, "Expected for await of")
+    }
+    bbp.vm.js_syntax.expect(mut p, ";")
+    let cond: i64 = 0
+    let update: i64 = 0
+    if !bbp.vm.js_syntax.at(p, ";") {
+        cond = expression(mut p, 1)
+    }
+    bbp.vm.js_syntax.expect(mut p, ";")
+    if !bbp.vm.js_syntax.at(p, ")") {
+        update = expression(mut p, 1)
+    }
+    bbp.vm.js_syntax.expect(mut p, ")")
+    let body = statement(mut p)
+    bbp.vm.js_syntax.add(mut p, .For, token, init, cond, update, body, 0)
+}
+
+priv fn switch_statement(mut p: bbp.vm.js_syntax.Tree, token: bbp.vm.js_lexer.Token) -> i64 {
+    let arg = parenthesized(mut p)
+    bbp.vm.js_syntax.expect(mut p, "{")
+    let cases = bbp.vm.js_syntax.List.empty()
+    let has_default = false
+    while !bbp.vm.js_syntax.done(p) && !bbp.vm.js_syntax.at(p, "}") {
+        let start = p.cur
+        let value: i64 = 0
+        if bbp.vm.js_syntax.eat(mut p, "case") {
+            value = expression(mut p, 1)
+        } else if !has_default && bbp.vm.js_syntax.eat(mut p, "default") {
+            has_default = true
+        } else {
+            bbp.vm.js_syntax.fail_msg(mut p, "Expected case label")
+            break
+        }
+        bbp.vm.js_syntax.expect(mut p, ":")
+        let body = statement_list(mut p, true)
+        let clause = bbp.vm.js_syntax.add(mut p, .Case, start, value, body, 0, 0, 0)
+        bbp.vm.js_syntax.link(mut p, mut cases, clause)
+    }
+    bbp.vm.js_syntax.expect(mut p, "}")
+    bbp.vm.js_syntax.add(mut p, .Switch, token, arg, cases.first, 0, 0, 0)
+}
+
+priv fn try_statement(mut p: bbp.vm.js_syntax.Tree, token: bbp.vm.js_lexer.Token) -> i64 {
+    let body = parse_block(mut p)
+    let handler: i64 = 0
+    let cleanup: i64 = 0
+    let start = p.cur
+    if bbp.vm.js_syntax.eat(mut p, "catch") {
+        let param: i64 = 0
+        if bbp.vm.js_syntax.eat(mut p, "(") {
+            param = pattern(mut p)
+            bbp.vm.js_syntax.expect(mut p, ")")
+        }
+        let alt = parse_block(mut p)
+        handler = bbp.vm.js_syntax.add(mut p, .Catch, start, param, alt, 0, 0, 0)
+    }
+    if bbp.vm.js_syntax.eat(mut p, "finally") {
+        cleanup = parse_block(mut p)
+    }
+    if handler == 0 && cleanup == 0 {
+        bbp.vm.js_syntax.fail_msg(mut p, "Expected catch or finally")
+    }
+    bbp.vm.js_syntax.add(mut p, .Try, token, body, handler, cleanup, 0, 0)
+}

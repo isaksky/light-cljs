@@ -1,0 +1,130 @@
+namespace bbp.vm.stage7d_tests
+
+priv fn compile_str(src: str, mode: bbp.vm.js_syntax.Mode, strict: bool) -> (bool, bool, Vec<u8>) {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = mode
+    p.inherited_strict = strict
+    let out: Vec<u8> = []
+    let bytes: [u8] = src
+    let ok = bbp.vm.js_lower.compile(mut p, bytes, mut out)
+    if !ok {
+        out.clear()
+        for b in p.message {
+            out.push(b)
+        }
+    }
+    (ok, p.refused, move out)
+}
+
+priv fn extract_first_site(gsp: [u8]) -> Vec<u8> {
+    let l = bbp.vm.program.layout(gsp)
+    let count = bbp.vm.program.word(gsp, l.tail)
+    assert count > 0
+    let off = bbp.vm.program.word(gsp, l.sites + 12)
+    let len = bbp.vm.program.word(gsp, l.sites + 16)
+    let rec: Vec<u8> = []
+    for k in 0..len.to_u64() {
+        rec.push(gsp[(l.records + off).to_u64() + k])
+    }
+    move rec
+}
+
+priv fn utf8_to_u16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let b: [u8] = s
+    let _ = bbp.vm.js_lexer.decode(mut out, b, .Raw)
+    move out
+}
+
+test "compile core language features" {
+    let samples: Vec<str> = [
+        "1 + 2 * 3 - 4 / 2 % 3 ** 2;"
+        "function add(a, b = 1, ...rest) { return a + b + rest.length; }"
+        "const arrow = (x, y) => x * y + (x ?? y);"
+        "class Foo extends Bar { #x = 1; static #s = 2; static { this.#s++; } constructor(v) { super(v); this.#x = v; } get x() { return this.#x; } set x(v) { this.#x = v; } async *gen(xs) { for await (const item of xs) { yield* item; } } }"
+        "const { a, b: [c = 10, , ...d], [k]: v, ...rest } = obj;"
+        "const res = a?.b?.c?.(1, ...args) ?? fallback;"
+        "const s = tag`hi $${name}!\\n\\u0041\\xZZ`;"
+        "const r = /(foo|bar)+$$/gimsu;"
+        "with (env) { x = y + 1; delete z; typeof w; }"
+        "const v = __rt.vector(1, 2, 3); const m = __rt.map('a', 1); const z = __rt.effect(7, v);"
+        "try { outer: for (let i = 0; i < 3; i++) { switch (i) { case 1: continue outer; default: break outer; } } } catch ({ message }) { throw message; } finally { debugger; }"
+    ]
+    for s in samples {
+        let (ok, refused, gsp) = compile_str(s, .Script, false)
+        assert ok
+        assert !refused
+        assert gsp.len() > 32
+        assert bbp.vm.program.validate(gsp.view_of()) == .None
+    }
+}
+
+test "compile_runtime all four modes" {
+    let out1: Vec<u8> = []
+    let u1 = utf8_to_u16("let x = 40 + 2; x;")
+    let (ok1, ref1) = bbp.vm.js_lower.compile_runtime(mut out1, u1.view_of(), .Script, false, 0, [])
+    assert ok1 && !ref1
+    assert bbp.vm.program.validate(out1.view_of()) == .None
+
+    let out2: Vec<u8> = []
+    let u2 = utf8_to_u16("var g = 7; g + 1;")
+    let (ok2, ref2) = bbp.vm.js_lower.compile_runtime(mut out2, u2.view_of(), .IndirectEval, false, 0, [])
+    assert ok2 && !ref2
+    assert bbp.vm.program.validate(out2.view_of()) == .None
+
+    let (ok_outer, _, outer_gsp) = compile_str("function f(a) { let b = 2; return eval('a + b'); }", .Script, false)
+    assert ok_outer
+    let site = extract_first_site(outer_gsp.view_of())
+    let out3: Vec<u8> = []
+    let u3 = utf8_to_u16("var c = a + b; c;")
+    let (ok3, ref3) = bbp.vm.js_lower.compile_runtime(mut out3, u3.view_of(), .DirectEval, false, 0, site.view_of())
+    assert ok3 && !ref3
+    assert bbp.vm.program.validate(out3.view_of()) == .None
+
+    let dyn_src = "function anonymous(a, b\n) {\nreturn a + b;\n}"
+    let u4 = utf8_to_u16(dyn_src)
+    let param_units: i64 = 25 // after "function anonymous(a, b\n)"
+    let out4: Vec<u8> = []
+    let (ok4, ref4) = bbp.vm.js_lower.compile_runtime(mut out4, u4.view_of(), .DynamicFunction, false, param_units, [])
+    assert ok4 && !ref4
+    assert bbp.vm.program.validate(out4.view_of()) == .None
+}
+
+test "compile errors and refusals" {
+    let (ok1, ref1, msg1) = compile_str("return 1;", .Script, false)
+    assert !ok1 && !ref1
+    assert bbp.vm.js_syntax.bytes_eq(msg1.view_of(), "Illegal return statement")
+
+    let (ok2, ref2, msg2) = compile_str("let x = 1; let x = 2;", .Script, false)
+    assert !ok2 && !ref2
+    assert bbp.vm.js_syntax.bytes_eq(msg2.view_of(), "Duplicate binding 'x'")
+
+    let (ok3, ref3, msg3) = compile_str("eval('x')", .DirectEval, false)
+    assert !ok3 && ref3
+    assert bbp.vm.js_syntax.bytes_eq(msg3.view_of(), "Unknown direct eval site")
+
+    let (ok4, ref4, msg4) = compile_str("__rt.doesNotExist(1)", .Script, false)
+    assert !ok4 && !ref4
+    assert bbp.vm.js_syntax.bytes_eq(msg4.view_of(), "Unknown intrinsic '__rt.doesNotExist'")
+
+    let (ok5, ref5, msg5) = compile_str("a && b ?? c", .Script, false)
+    assert !ok5 && !ref5
+    assert bbp.vm.js_syntax.bytes_eq(msg5.view_of(), "Nullish coalescing requires parentheses with logical operations")
+}
+
+test "compile strict and sloppy edge cases" {
+    let (ok1, _, _) = compile_str("with ({}) {}", .Script, true)
+    assert !ok1
+
+    let (ok2, _, gsp2) = compile_str("with ({}) {}", .Script, false)
+    assert ok2 && bbp.vm.program.validate(gsp2.view_of()) == .None
+
+    let (ok3, _, _) = compile_str("delete x;", .Script, true)
+    assert !ok3
+
+    let (ok4, _, gsp4) = compile_str("const n = 077; const b = 0xff_10n; const re = /a\\/b[c]d/v;", .Script, false)
+    assert ok4 && bbp.vm.program.validate(gsp4.view_of()) == .None
+
+    let (ok5, _, _) = compile_str("function f(a = 1) { 'use strict'; return a; }", .Script, false)
+    assert !ok5
+}

@@ -913,6 +913,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd.starts_with("stage7c-") {
         return light_cljs.stage7c_cli.run_stage7c_cmd(args)
     }
+    if cmd.starts_with("stage7d-") {
+        return light_cljs.stage7d_cli.run_stage7d_cmd(args)
+    }
     std.sys.Stdio.eprintln("unknown subcommand: $cmd")
     2
 }

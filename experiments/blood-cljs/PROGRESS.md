@@ -25,8 +25,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6E+ | Git/Maven deps, cache (`cache_key`, `compile_cache`, `compilation_session`), watch/server/REPL | Pending | 0 / 10+ | 0 | ~20,000+ | — | — | — |
 | 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
 | 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | `2d20bd93d` |
-| 7C | Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match`) | Done | 6 new `src/bbp/` + `stage7c_cli` | 3,601 | 2,950 | 76 compile + 71 match (147 lines, 3.9 KB) | 0 | (this commit) |
-| 7D–7E+ | Remaining `crates/bbp-vm` (JS compiler, bytecode VM, builtins, ARM64 JIT, snapshot) | Pending | 18 / 116 | 0 | ~107,000 | — | — | — |
+| 7C | Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match`) | Done | 6 new `src/bbp/` + `stage7c_cli` | 3,601 | 2,950 | 76 compile + 71 match (147 lines, 3.9 KB) | 0 | `8c2c1dc03` |
+| 7D | Complete BBP JS compiler (`js_parser`, `js_bind`, `js_ops`, `js_eval`, `js_expr`, `js_lower`) | Done | 7 new `src/bbp/` + `stage7d_cli` (+ `kind_name`) | 5,552 (incl. tests + cli) | 4,358 | 26 repo + 79 corpus (105 lines, 11.25 KB) | 0 | (this commit) |
+| 7E+ | Remaining `crates/bbp-vm` (bytecode VM, builtins, GC, ARM64 JIT, snapshot, direct session) | Pending | 24 / 116 | 0 | ~102,500 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -72,6 +73,9 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7C | `re-compile` (10 diverse patterns incl. Unicode/emoji/v-mode/lookbehind × 50) | **0.539 ms** | 0.706 ms | **1.31× faster** (`checksum=331800`) |
 | 7C | `re-match-u16` (5 patterns on ~4 KB Unicode/emoji text × 50) | **0.168 ms** | 0.163 ms | **0.97×** (parity; `checksum=4850`) |
 | 7C | `re-match-u8` (5 patterns on 16 KB `bbp_reader.js` × 100) | **10.422 ms** | 9.038 ms | **0.87×** (`checksum=183800`) |
+| 7D | `js-compile-runtime` (1.16 MB `src/js_runtime.js` -> 4.84 MB GSP, 2,729 fns, 153,911 ops) | **73.853 ms** | 74.599 ms | **1.01× faster** (`checksum=4275460254379878379`) |
+| 7D | `js-compile-repo` (12 smaller repo JS files × 10) | **32.567 ms** | 30.658 ms | **0.94×** (XOR checksum=0; per-file FNV verified in `repo`) |
+| 7D | `js-compile-corpus` (70 corpus snippets × 20) | **4.624 ms** | 4.716 ms | **1.02× faster** (`checksum=10625893342240266016`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -754,8 +758,29 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - Passed `term_idx: i64` instead of copying non-`Copy` 80 B `Term`; added `@derive(Copy, Eq)` on `ParseFrame` (57 B) and dispatched `EMOJI_FORWARD`/`EMOJI_REVERSE` through a shared `trie: [u32]` helper.
   - Escaped `$$` inside regex syntax character tables (`"^$$\\.*+?()[]{}|/"`, `"!#$$%&*+,.:;<=>?@^`~"`).
 
+## Stage 7D Details & Verification
+
+- **Files** (`experiments/blood-cljs/src/bbp/`, 5,552 Blood LOC incl. `stage7d_tests.blood` + `stage7d_cli.blood`, + `stage7d_oracle.bb` 76 + `examples/blood_stage7d_oracle.rs` 408):
+  - `vm_js_parser.blood` (897), `vm_js_bind.blood` (1,035), `vm_js_ops.blood` (586), `vm_js_eval.blood` (443), `vm_js_expr.blood` (1,360), `vm_js_lower.blood` (665).
+  - Updated `vm_js_syntax.blood` (+53: `kind_name(k: Kind) -> str` for exact `Kind.<Variant>` error parity) and `cli.blood` (+3: wired `stage7d-`).
+  - Tests & CLI: `stage7d_tests.blood` (130), `stage7d_cli.blood` (436).
+- **Checks**: `blood check --all-errors` ok, `blood test` 114/114 passed, `blood lint` 0 findings, `blood build -o target/blood_cljs` ok, `cargo check` ok, `git diff --stat src/ crates/` empty.
+- **Static profiles (0 nested-enum traps)**:
+  - `bbp.vm.js_parser.parse`: 2,656 B / 664 insns / frame=224 B / spills=3 / traps=1
+  - `bbp.vm.js_bind.build_scopes`: 368 B / 92 insns / frame=64 B / spills=7 / traps=0
+  - `bbp.vm.js_expr.value`: 448 B / 112 insns / frame=128 B / spills=2 / traps=2 (`value_inner`: 1,984 B / 496 insns / frame=160 B / spills=25 / traps=7)
+  - `bbp.vm.js_lower.compile`: 960 B / 240 insns / frame=576 B / spills=0 / traps=4 (`compile_runtime`: 1,216 B / 304 insns / frame=432 B / spills=16 / traps=2)
+- **Oracle (`stage7d_oracle.bb`)**: **2/2 PASS, 0 diffs**:
+  - `repo` (26 lines, 3,626 B): all 13 real repo JS files (sloppy + strict) incl. 1.16 MB `src/js_runtime.js` -> exact byte-for-byte 4,838,826 B GSP image (2,729 fns, 153,911 ops, 14,156 consts, 41 compiled RegExp literals, `program.validate == .None`).
+  - `corpus` (79 lines, 7,624 B): all 4 `Mode`s (`Script`, `IndirectEval`, `DirectEval` with real extracted `GSE1` site records for sloppy/strict/conflict/ctor/with/bad-site, `DynamicFunction` with `parameter_units` boundary after `"\n)"`), classes/private fields/super/generators/async/destructuring/optional chaining/tagged templates/`__rt.*` intrinsics, and errors/refusals.
+- **Benchmarks**: `js-compile-runtime` **73.853 ms** vs 74.599 ms (**1.01× faster**), `js-compile-repo` **32.567 ms** vs 30.658 ms (0.94×), `js-compile-corpus` **4.624 ms** vs 4.716 ms (**1.02× faster**).
+- **Stage 7D lessons**:
+  - `test` is a reserved keyword in Blood (`let cond` instead of `let test` in `vm_js_parser.blood`; tests use `test "..." { ... }`, not `@test`).
+  - Classified hot operator tokens inside zero-alloc `{ let s = text(p, op); ... }` blocks in `vm_js_parser.{expression, primary}` — matched/beat Rust `js_runtime.js` compilation immediately.
+  - Replaced multi-bool public APIs with flat enums (`StoreMode`, `ReadSelectedMode`) and `priv fn pattern_store_inner` so `blood lint` passed with 0 findings on the first fix.
+  - `DynamicFunction` `parameter_units` ends right after `"\n)"` (confirmed via `crates/bbp-vm/src/runtime_compile.rs`).
+
 ## Remaining Work
 
-- Stage 6E: Git/Maven resolvers (or cache/session first: `cache_policy`, `cache_key`, `compile_cache`, `compilation_session`, `parallel_top_level`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
-- Stage 7D: Complete JS compiler (`js_parser`, `js_bind`, `js_ops`, `js_eval`, `js_expr`, `js_lower` — 4,350 Rust LOC) with byte-for-byte GSP parity on all 5 real repo JS files.
-- Stage 7E+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, ARM64 JIT, snapshot/fork, direct session — ~102k Rust LOC), replacing any temporary Stage 6 FFI bridge.
+- Stage 6E: Git/Maven resolvers (`git_resolver`, `resolution_cache`, `jar_extractor`, `maven_resolver`, `maven_pom`), cache/session (`cache_policy`, `cache_key`, `compile_cache`, `compilation_session`, `parallel_top_level`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
+- Stage 7E+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, ARM64 JIT, snapshot/fork, direct session — ~102.5k Rust LOC), replacing any temporary Stage 6 FFI bridge.
