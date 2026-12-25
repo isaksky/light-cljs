@@ -417,6 +417,14 @@ pub fn SourceMapping.empty() -> SourceMapping {
     SourceMapping { segments: [], names: [] }
 }
 
+pub fn SourceMapping.clone_mapping(m: SourceMapping) -> SourceMapping {
+    let segs: Vec<Segment> = Vec.with_capacity(m.segments.len())
+    for i in 0..m.segments.len() { segs.push(m.segments[i]) }
+    let names: Vec<str> = Vec.with_capacity(m.names.len())
+    for i in 0..m.names.len() { names.push(m.names[i].clone()) }
+    SourceMapping { segments: move segs, names: move names }
+}
+
 pub fn SourceMapping.len(m: SourceMapping) -> u64 {
     m.segments.len()
 }

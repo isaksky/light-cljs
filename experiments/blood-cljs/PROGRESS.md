@@ -64,8 +64,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6Q-2 | Pure-Blood live `dev_nrepl` (all 9 ops, `.nrepl-port`, `'d'` sniff + `--nrepl PORT`), `std.sys.Poll`-backed `dev_server`, aligned `POST /repl`, and live `cljs-repl` client | Done | 1 core (`dev_nrepl`) + 8 ext + `stage6q2_tests` + `stage6q2_oracle.bb` | 1,468 new + 619 net ext | ~2,000 (`dev_nrepl.rs` + `repl_connect.rs`) | `cljs-repl-help` (28,282 B) + `nrepl-port-file` + `nrepl-describe` (290 B) + `nrepl-lifecycle` (8 ops) + `nrepl-completions` (410 B) + `nrepl-lookup` (888 B) + `nrepl-eval` + `cljs-repl-cli` | 0 | `d409c2af2` |
 | 6R | Pure-Blood config-driven `watch ID`, auto-discovered `cljs-repl ID`, and `:node-test`/`:browser-test` builds (`:autorun`) | Done | 8 ext + `stage6r_tests` + `stage6r_oracle.bb` | 109 new + 751 net ext (+269 `bb`) | ~1,100 (`config_cli`/`dev_watch`/`dev_server` subset) | `watch-print-config` (5/4,398 B) + `node-test-compile` (4,064 B) + `node-test-release` (176,493 vs 176,489 B) + `node-test-fail` + `browser-test-compile` (4,155 B) + `cljs-repl-stopped`/`missing` + `watch-port-files` + `config-watch-http` + `cljs-repl-app` | 0 | `40e9ca66a` |
 | 6S | `reader_contexts.macros` parity, end-to-end `BuildConfiguration` (`:config`/`--config`/`load-tests`), persistent `compile_cache` in `config_cli`, and lazy macro-namespace caching (`MacroDeclaration` capture/install) | Done | 12 ext (`macro_host`, `analyzer`, `analyzer_forms`, `artifact_capture`, `artifact_install`, `compile_cache`, `compiler`, `config_cli`, `compile_cli`, `dev_watch`, `test_cli`, `stage6o2_cli`) + `stage6s_tests` + `stage6s_oracle.bb` | 123 new + 492 net ext (+229 `bb`) | ~1,200 (`reader_contexts`/config/macro-cache subset) | `reader-macros-parity` (3 ns/887 B) + `advanced-macros-exact` (173 B) + `build-config-load-tests` (incl. 152,642 B exact `--load-tests`) + `macro-cache-warm-edit` (5 sub-checks) | 0 | `50f023e88` |
-| 6T | Non-fsynced `fs_write`, lazy `annotated_runtime()`, `PrepareContext.for_level`, precomputed digests, fast `$$L` scanner, zero-copy `runtime_file`, and `.DefinitionTest` artifact caching | Done | `fs_write` + 20 ext + `stage6t_tests` + `stage6t_oracle.bb` | 250 new + 157 net ext (+187 `bb`) | — (perf + `.DefinitionTest` caching) | `compile-app` (8/967,583 B) + `compile-unit` (8/8 cached, 20/1,100,739 B cold=warm, 10/1,057,368 B vs Rust) + `release-adv` (6,299 B) + `release-prep` (939,731 B) + `test-stdout` (84 B) | 0 | (this commit) |
-| 6U+ | `dev_session`, `dev_repl`, `parallel_top_level`, `namespace_publication`, `compilation_session`, parallel `compile_cache` (Stage 7U+ `src/bbp/` owned by `feat/blood-bbp-systems`) | Pending | — | 0 | ~24,000+ | — | — | — |
+| 6T | Non-fsynced `fs_write`, lazy `annotated_runtime()`, `PrepareContext.for_level`, precomputed digests, fast `$$L` scanner, zero-copy `runtime_file`, and `.DefinitionTest` artifact caching | Done | `fs_write` + 20 ext + `stage6t_tests` + `stage6t_oracle.bb` | 250 new + 157 net ext (+187 `bb`) | — (perf + `.DefinitionTest` caching) | `compile-app` (8/967,583 B) + `compile-unit` (8/8 cached, 20/1,100,739 B cold=warm, 10/1,057,368 B vs Rust) + `release-adv` (6,299 B) + `release-prep` (939,731 B) + `test-stdout` (84 B) | 0 | `43b85203e` |
+| 6U | Connected-runtime `dev_server` SSE `invoke`/`POST /reply`, `light.dev/*` REPL commands, `emit_interactive_unit_mapped` + mapped stacks, `light.dev` nREPL index, diagnostic locations, `Poll`-based SSE EOF detection | Done | 6 ext + `stage6u_tests` + `stage6u_oracle.bb` | 87 new + 967 net ext (+288 `bb`) | ~1,200 (connected REPL/`light.dev` subset) | `headless-commands` (7) + `sse-runtime-connect` + `connected-eval` (7) + `boom-mapped-stack` + `nrepl-light-dev` (completions + lookup) | 0 | (this commit) |
+| 6V+ | `dev_session`, `dev_repl`, `parallel_top_level`, `namespace_publication`, `compilation_session`, parallel `compile_cache` (Stage 7U+ `src/bbp/` owned by `feat/blood-bbp-systems`) | Pending | — | 0 | ~23,000+ | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -177,6 +178,9 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 6R | `node-test-compile` (5× `compile unit` `:node-test` dev + `:autorun`, incl. CLI spawn) | 2,896.337 ms (2,634.834 ms in 6S reg) | **448.892 ms** (430.728 ms in 6S reg) | 0.15–0.16× (`checksum=20320`) |
 | 6S | `node-test-warm-5x` (5× warm `compile unit` w/ macros & `--config`, incl. CLI spawn) | 2,813.073 ms | **390.130 ms** | 0.14× (dominated by dev emitter; `checksum=20320`) |
 | 6S | `config-release-warm-5x` (5× warm `release app` w/ macros & `--config`, incl. CLI spawn) | 220.113 ms | **31.030 ms** | 0.14× (44 ms/CLI run; `checksum=165`) |
+| 6T | `compile-app-warm-5x` (median, non-fsynced `fs_write` + lazy `annotated_runtime()` + `for_level` + fast `$$L`) | **5.7–8.8 ms** | 7.1–9.2 ms | **1.05–1.24× faster** (`checksum=967583`) |
+| 6T | `compile-unit-warm-5x` (median, 8/8 cached incl. `.DefinitionTest`) | **20.0–24.9 ms** | 12.1–23.4 ms | **0.60–0.94×** (`checksum=1057368`) |
+| 6U | `connected-repl-50x` (50× connected-runtime `POST /repl` SSE `invoke`/`POST /reply` round-trips) | 280.0 ms | **49.3 ms** | 0.18× (`seed_interactive_state` per eval + 2 ms poll wait; `checksum=1275`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -1503,7 +1507,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage7p_oracle.bb`: `cli-macros` 10/178 B (`macro-50x` 120.880 ms vs 40.386 ms, `checksum=3725`).
 - **Benchmarks**: `node-test-warm-5x` Blood 2,813.073 ms vs Rust 390.130 ms (0.14×, `checksum=20320`); `config-release-warm-5x` Blood 220.113 ms vs Rust 31.030 ms (0.14×, `checksum=165`).
 
-## Stage 6T Details & Verification
+## Stage 6T Details & Verification (`43b85203e`)
 
 - **Files** (`250` new Blood LOC + `252` insertions / `95` deletions across 20 modified `.blood` files + `187` `bb` oracle):
   - `src/fs_write.blood` (28): `write_bytes` (`std.sys.Fs.open(path, .Truncate)` + `write_all` + guaranteed `close`), `write_text`, and zero-fsync `write_text_atomic` (`std.sys.Fs.write_atomic`). Replaced double-`F_FULLFSYNC` `std.sys.write_text` at `dev_build.blood`, `compile_cli.blood`, `test_runner.blood`, `dev_watch.blood`, `init_cli.blood`, `wait_timeline.blood`.
@@ -1540,6 +1544,41 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage6p` `test-warm`: 309.135 ms (0.37×) → **131.410 ms vs Rust 127.283 ms (0.97×)** (`test-cold` 360.491 ms vs 168.674 ms / 0.47×).
   - `stage6c-dev-bench` (23 multi-file projects, 5 iters): `jobs=1` **417.846 ms vs Rust 185.070 ms**, `jobs=4` **321.088 ms vs Rust 222.691 ms** (`checksum=22567373`).
 - **Regressions (9/9 PASS, 0 diffs)**: `stage6c_dev_oracle`, `stage6s_oracle`, `stage6r_oracle`, `stage6p_oracle`, `stage6o1_oracle` (`artifact-decode-install` 0.632 ms), `stage6o2_oracle` (`cache-cold` 4.043 ms, `cache-warm` **0.746 ms** vs Rust 5.327 ms CLI), `stage6q1_oracle` (`dev-server-http` 211.744 ms vs 197.032 ms / 0.93×), `stage6q2_oracle` (`dev-server-http` **199.980 ms** vs 204.852 ms / **1.02×**, `nrepl-ops-100` **21.853 ms** vs 25.618 ms / **1.17×**), `stage7p_oracle` (`macro-50x` 119.572 ms vs 44.471 ms / 0.37×).
+
+## Stage 6U Details & Verification
+
+- **Files** (`87` new Blood LOC + `1,015` insertions / `48` deletions across 6 modified `.blood` files + `288` `bb` oracle):
+  - `src/emitter_parallel.blood` (+18): added `emit_interactive_unit_mapped`.
+  - `src/source_map.blood` (+8): added `SourceMapping.clone_mapping`.
+  - `src/dev_repl_util.blood` (+10): added `SentUnit.clone_sent`.
+  - `src/dev_nrepl.blood` (+35): declared all 5 `LIGHT_DEV` symbols (`ref`, `inspect`, `runtimes`, `select!`, `repl`) under `"light.dev"` in `build_index` with `file: "<host-binding>"`, `line: 1`, `column: 1` (matching `src/eval_compiler.rs:1096`).
+  - `src/dev_watch.blood` (+1): wired `st.set_page_key(light_cljs.dev_build.dev_key(opts.mount, init_out.entry))`.
+  - `src/dev_server.blood` (+991/-48): connected runtime registry (`ConnectedRuntime`, `session_runtimes`, `sent_units`, `repl_defs`, `pending_repl_bodies`), `parse_dev_command`/`exec_dev_command`, `eval_code_on_runtime`/`handle_connected_repl_task`, `write_diagnostic_json`/`first_form_offset` (`file`/`line`/`column` parity via `parser.LineIndex`), `stack`/`data` siblings of `diagnostic` inside `error` (matching `src/dev_server.rs:2090-2101`), `SSE_POLL_NS` 2 ms / `SSE_HEARTBEAT_TICKS` 7,500 / `INVOKE_TIMEOUT_TICKS` 7,500, and `std.sys.Poll`-based EOF/hangup detection in `sse_stream_task` (closing the poller before closing `fd`).
+  - `src/stage6u_tests.blood` (87) & `scripts/stage6u_oracle.bb` (288).
+  - Zero Rust `src/` or `crates/` edits; zero edits to `experiments/blood-cljs/src/bbp/`.
+- **Fixes during verification**:
+  1. `stage6u_tests.blood:46`: changed `mapping.len() > 0` to `mapping.segments.len() > 0` to clear `lint[unwired_export]` on `SourceMapping.len`.
+  2. `dev_server.blood`: added `file`/`line`/`column` to `append_cmd_result` and `write_error_json` via `parser.LineIndex` to match Rust's `write_diagnostic`.
+  3. `dev_nrepl.blood`: set `light.dev` def metadata to `file: "<host-binding>"`, `line: 1`, `column: 1` to match `src/eval_compiler.rs:1096`.
+  4. `dev_server.blood` (`sse_stream_task`): added `std.sys.Poll` hangup/EOF detection (with `SSE_POLL_NS.to_u64()`) so closing an SSE socket promptly removes the runtime from `st.runtimes` (fixed `stage6q1_oracle.bb` `repl-http` timeout).
+- **Checks**: `blood check --all-errors` ok, `blood test` **235/235 passed** (31 executed, 204 cached, 0 failed/skipped/refused), `blood lint` **0 findings**, `blood build light_cljs.cli.main -o target/blood_cljs` ok, `cargo check --quiet` ok, `git diff --stat src/ crates/ experiments/blood-cljs/src/bbp/` empty.
+- **Static profiles (0 nested-enum tag-remap traps)**:
+  - `light_cljs.dev_server.handle_repl_http`: **18,240 B / 4,560 insns / frame=96 B / spills=117 / traps=16** (`LoopTrap`).
+  - `light_cljs.dev_server.sse_stream_task`: 0 top-level fns in census (only inline `MissedOpt` on `__blood_buf_cow` / `__blood_drop`).
+  - `light_cljs.emitter.emit_interactive_unit_mapped`: **704 B / 176 insns / frame=3,312 B / spills=0 / traps=0** (`SpillFrame`).
+- **Oracle (`stage6u_oracle.bb`)**: **ALL PASS, 0 diffs**:
+  - `headless-commands`: 7 cases exact byte-for-byte vs Rust (0 diffs).
+  - `sse-runtime-connect`: real Node `client.js` registered, exact match.
+  - `connected-eval`: 7 cases exact vs Rust (incl. `select!`, `(+ 40 2)`, `(demo.app/add 20 22)`, `(def x 7)` / `(* x 6)`), 0 diffs.
+  - `boom-mapped-stack`: `src/demo/app.cljs` + `<repl-test>` mapped, 0 diffs.
+  - `nrepl-light-dev`: completions + lookup exact vs Rust, 0 diffs.
+- **Regressions (5/5 PASS, 0 diffs)**:
+  - `stage6q1_oracle.bb`: all 5 checks PASS (`dev-server-http` **165.002 ms** vs 158.598 ms / **0.96×**, `checksum=96428700`).
+  - `stage6q2_oracle.bb`: all 8 checks PASS (`dev-server-http` **160.790 ms** vs 155.347 ms / **0.97×**, `nrepl-ops-100` **18.166 ms** vs 19.818 ms / **1.09× faster**).
+  - `stage6r_oracle.bb`: all 10 checks PASS (`node-test-compile` **428.275 ms** vs 431.327 ms / **1.01× faster**, `checksum=20320`).
+  - `stage6s_oracle.bb`: all 4 checks PASS (`node-test-warm-5x` **445.806 ms** vs 411.422 ms / **0.92×**, `config-release-warm-5x` **66.050 ms** vs 32.772 ms / **0.50×**).
+  - `stage6t_oracle.bb`: ALL PASS (`compile-app-warm-5x` **5.7 ms** vs 7.1 ms / **1.24× faster**, `compile-unit-warm-5x` **20.0 ms** vs 12.1 ms / **0.60×**, `release-adv-warm-5x` **10.1 ms** vs 3.7 ms / **0.36×**, `release-prep-warm-5x` **12.2 ms** vs 6.2 ms / **0.51×**, `test-warm-5x` **313.3 ms** vs 114.8 ms / **0.37×**).
+- **Benchmark & perf note**: `connected-repl-50x` Blood **280.0 ms** vs Rust **49.3 ms** (0.18×, `checksum=1275`; down from 345.0 ms). Headroom: `eval_code_on_runtime` calls `seed_interactive_state` on every eval and waits for replies via 2 ms sleep polling instead of a waker/condvar.
 
 ## Remaining Work
 

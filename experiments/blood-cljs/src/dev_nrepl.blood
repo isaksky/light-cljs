@@ -326,6 +326,41 @@ pub fn build_index(program: light_cljs.ir.Program) -> NreplIndex {
             by_ns.insert(g.ns.clone(), move existing)
         }
     }
+    // Declare `light.dev` functions (matching `dev_repl::declare`).
+    let dev_ns = "light.dev"
+    if !slice_contains_str(namespaces.view_of(), dev_ns) {
+        namespaces.push(dev_ns.clone())
+    }
+    let dev_entry = match by_ns.remove(dev_ns) {
+        .Some(e) => move e
+        .None => NreplNs {
+            name: dev_ns.clone()
+            aliases: []
+            refers: []
+            excludes: []
+            macros: []
+            defs: []
+        }
+    }
+    for li in 0..light_cljs.dev_repl_util.LIGHT_DEV.len() {
+        let nm = light_cljs.dev_repl_util.LIGHT_DEV[li]
+        let already = for di in 0..dev_entry.defs.len() {
+            if dev_entry.defs[di].name == nm { break true }
+        } else { false }
+        if !already {
+            dev_entry.defs.push(NreplDef {
+                name: nm
+                private: false
+                kind: "var"
+                arglists: .None
+                doc: .None
+                file: .Some("<host-binding>")
+                line: .Some(1)
+                column: .Some(1)
+            })
+        }
+    }
+    by_ns.insert(dev_ns, move dev_entry)
     NreplIndex { namespaces: move namespaces, by_ns }
 }
 

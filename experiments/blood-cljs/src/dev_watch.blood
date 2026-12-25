@@ -319,6 +319,7 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
             .None => .None
         }
         st.set_mount(move mount_copy)
+        st.set_page_key(light_cljs.dev_build.dev_key(opts.mount, init_out.entry))
         st.set_initial_build(move init_out.units, move init_out.before_load, move init_out.after_load, opts.reload_dependents)
         st.set_index(move init_out.index)
         let nrepl_listener_raw: Option<i32> = .None

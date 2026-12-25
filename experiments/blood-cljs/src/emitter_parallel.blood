@@ -570,6 +570,24 @@ pub fn emit_interactive_unit(
     out
 }
 
+pub fn emit_interactive_unit_mapped(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+) -> (str, light_cljs.source_map.SourceMapping) {
+    let det = NamespaceRegistration.new()
+    let (out, _, mapping_opt) = emit_js_mode(
+        prog, manifest, tr, Application.empty(prog),
+        true, "__lightInteractiveRuntime", false, true,
+        Interactive.empty(), false, false, true, false, mut det, false
+    )
+    let mapping = match move mapping_opt {
+        .Some(m) => move m
+        .None => light_cljs.source_map.SourceMapping.empty()
+    }
+    (move out, move mapping)
+}
+
 pub fn emit_interactive_expr(
     prog: light_cljs.ir.Program
     manifest: light_cljs.runtime_manifest.RuntimeManifest

@@ -93,6 +93,16 @@ pub struct SentUnit {
     pub start: u64
 }
 
+pub fn SentUnit.clone_sent(u: SentUnit) -> SentUnit {
+    SentUnit {
+        url: u.url.clone()
+        mapping: u.mapping.clone_mapping()
+        file: u.file.clone()
+        text: u.text.clone()
+        start: u.start
+    }
+}
+
 pub fn vlq(segment: str) -> Option<Vec<i64>> {
     let fields: Vec<i64> = []
     let value: i64 = 0
