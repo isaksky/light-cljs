@@ -31,15 +31,30 @@
   function request(message) {
     emptyNamespaces = -1;
     let reply = host(message);
+    let unitException = null;
     // A callback can run more compiler units before returning. Process
     // these on the suspended call's own stack, preserving exception order.
     while (reply[0] === "call") {
       let response;
-      try { response = ["return", dispatch(reply)]; }
-      catch (e) { response = ["throw", String(e)]; }
+      try {
+        const value = dispatch(reply);
+        if (reply[1] === "evaluate") unitException = null;
+        response = ["return", value];
+      } catch (e) {
+        if (reply[1] === "evaluate" || reply[1] === "call") {
+          const err = api.errorValue();
+          if (err !== null) unitException = { value: err };
+        }
+        response = ["throw", String(e)];
+      }
       reply = host(response);
     }
-    if (reply[0] === "error") throw new Error(reply[1]);
+    if (reply[0] === "error") {
+      if (message[0] === "host" && unitException !== null) {
+        api.rethrowError(unitException.value, reply[1]);
+      }
+      throw new Error(reply[1]);
+    }
     return reply[1];
   }
   function dispatch(message, reason, handled) {
@@ -179,6 +194,19 @@
         return request(["callback", index, value]);
       };
       Object.defineProperty(globalThis, args[0], {value: callback, configurable: true, writable: true});
+      return null;
+    }
+    if (name === "holdError") {
+      api.holdError();
+      return null;
+    }
+    if (name === "drainJobs") {
+      return null;
+    }
+    if (name === "finishJobs") {
+      for (const error of failedJobs) api.jobError(error);
+      failedJobs.length = 0;
+      api.releaseError(args[0]);
       return null;
     }
     if (name === "runJobs") {

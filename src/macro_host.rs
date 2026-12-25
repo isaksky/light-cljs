@@ -167,6 +167,11 @@ impl MacroFreeUnit {
     pub(crate) fn active() -> bool {
         MACRO_FREE_UNIT.with(|unit| unit.borrow().is_some())
     }
+    /// Temporarily pause any active unit recording (e.g., while lazily
+    /// compiling process-wide bootstrap macros); restores it on drop.
+    pub(crate) fn suspend() -> Self {
+        Self(Some(MACRO_FREE_UNIT.with(|unit| unit.replace(None))))
+    }
     /// What the analysis recorded, in order.
     pub(crate) fn finish(mut self) -> RecordedUnit {
         let previous = self.0.take().flatten();
@@ -1129,7 +1134,7 @@ impl EngineBinding {
         let mut namespace_error = false;
         if logs_namespaces {
             if let Some(session) = session {
-                match session.flush_namespaces(engine, pooled) {
+                match session.flush_namespaces(engine, pooled, session.namespace_source()) {
                     Ok(()) => {
                         self.work_cache.namespace_pool_mode.set(Some(pooled));
                         self.work_cache.encode_peak_clean.set(false);

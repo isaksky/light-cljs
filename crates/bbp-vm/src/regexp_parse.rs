@@ -109,6 +109,7 @@ impl Default for Name {
 #[derive(Clone, PartialEq)]
 pub struct Parser {
     pub input: bbp_rt::ArenaVec<u16>,
+    pub flags_text: bbp_rt::ArenaVec<u16>,
     pub pos: i64,
     pub flags: i64,
     pub modifiers: i64,
@@ -131,6 +132,7 @@ impl Default for Parser {
     fn default() -> Self {
         Self {
             input: bbp_rt::ArenaVec::new(),
+            flags_text: bbp_rt::ArenaVec::new(),
             pos: 0i64,
             flags: 0i64,
             modifiers: 0i64,
@@ -209,6 +211,8 @@ pub fn parse(p: &mut Parser, pattern: &[u16], flags: &[u16]) -> i64 {
 }
 
 pub fn parse_flags(p: &mut Parser, flags: &[u16]) {
+    (p.flags_text).clear();
+    (p.flags_text).append_slice(flags);
     for &c in (flags)[..].iter() {
         let mut bit: i64 = match c {
             100u16 => 1i64,
@@ -223,13 +227,27 @@ pub fn parse_flags(p: &mut Parser, flags: &[u16]) {
         };
         if ((bit == 0i64) || ((p.flags & bit) != 0i64)) {
             p.flags = 0i64;
-            problem(p, b"Invalid regular expression flags" as &[u8], 1i64);
+            if (p.failure == 0i64) {
+                p.failure = 1i64;
+                for &ch in (b"Invalid flags supplied to RegExp constructor '" as &[u8])[..].iter() {
+                    (p.message).push(((ch) as u16));
+                }
+                (p.message).append_slice(flags);
+                (p.message).push(39u16);
+            }
             return;
         }
         p.flags |= bit;
     }
     if ((p.flags & 96i64) == 96i64) {
-        problem(p, b"Incompatible regular expression flags" as &[u8], 1i64);
+        if (p.failure == 0i64) {
+            p.failure = 1i64;
+            for &ch in (b"Invalid flags supplied to RegExp constructor '" as &[u8])[..].iter() {
+                (p.message).push(((ch) as u16));
+            }
+            (p.message).append_slice(flags);
+            (p.message).push(39u16);
+        }
         p.flags = 0i64;
         return;
     }
@@ -250,14 +268,18 @@ pub fn problem(p: &mut Parser, reason: &[u8], kind: i64) {
         return;
     }
     p.failure = kind;
-    for &c in (reason)[..].iter() {
-        (p.message).push(((c) as u16));
-    }
     if (kind == 1i64) {
-        let mut offset: bbp_rt::ArenaVec<u8> = { let mut _out = bbp_rt::ArenaVec::<u8>::new(); bbp_rt::fmt_write(&mut _out, &(b" at UTF-16 offset " as &[u8])); bbp_rt::fmt_write(&mut _out, &(p.pos)); _out };
-        for &c in (offset)[..].iter() {
+        for &c in (b"Invalid regular expression: /" as &[u8])[..].iter() {
             (p.message).push(((c) as u16));
         }
+        (p.message).append_slice(&(p.input)[..]);
+        (p.message).push(47u16);
+        (p.message).append_slice(&(p.flags_text)[..]);
+        (p.message).push(58u16);
+        (p.message).push(32u16);
+    }
+    for &c in (reason)[..].iter() {
+        (p.message).push(((c) as u16));
     }
 }
 
@@ -402,7 +424,11 @@ pub fn quantifier(p: &mut Parser, term: &mut Term) {
         if (low < 0i64) {
             p.pos = saved;
             if p.unicode {
-                problem(p, b"Incomplete quantifier" as &[u8], 1i64);
+                if (term.kind == Atom::Assert) {
+                    problem(p, b"Lone quantifier brackets" as &[u8], 1i64);
+                } else {
+                    problem(p, b"Incomplete quantifier" as &[u8], 1i64);
+                }
             }
             return;
         }
@@ -413,7 +439,11 @@ pub fn quantifier(p: &mut Parser, term: &mut Term) {
     } else {
         return;
     }
-    if (((term.kind == Atom::Assert) || (term.kind == Atom::Behind)) || ((term.kind == Atom::Look) && p.unicode)) {
+    if (term.kind == Atom::Assert) {
+        problem(p, b"Nothing to repeat" as &[u8], 1i64);
+        return;
+    }
+    if ((term.kind == Atom::Behind) || ((term.kind == Atom::Look) && p.unicode)) {
         problem(p, b"Invalid quantifier" as &[u8], 1i64);
         return;
     }
@@ -604,8 +634,12 @@ pub fn group_modifiers(p: &mut Parser) {
             115i64 => 4i64,
             _ => 0i64,
         };
-        if ((bit == 0i64) || (((enable | disable) & bit) != 0i64)) {
+        if (bit == 0i64) {
             problem(p, b"Invalid group" as &[u8], 1i64);
+            return;
+        }
+        if (((enable | disable) & bit) != 0i64) {
+            problem(p, b"Repeated flag in flag group" as &[u8], 1i64);
             return;
         }
         if removing {
@@ -615,7 +649,7 @@ pub fn group_modifiers(p: &mut Parser) {
         }
     }
     if (!(eat(p, 58i64)) || (removing && (disable == 0i64))) {
-        problem(p, b"Invalid modifier group" as &[u8], 1i64);
+        problem(p, b"Invalid group" as &[u8], 1i64);
         return;
     }
     p.modifiers = ((p.modifiers | enable) & !(disable));
@@ -684,7 +718,10 @@ pub fn atom(p: &mut Parser) -> Term {
     if (((c == 42i64) || (c == 43i64)) || (c == 63i64)) {
         problem(p, b"Nothing to repeat" as &[u8], 1i64);
     }
-    if (p.unicode && (((c == 123i64) || (c == 125i64)) || (c == 93i64))) {
+    if (p.unicode && ((c == 123i64) || (c == 125i64))) {
+        problem(p, b"Lone quantifier brackets" as &[u8], 1i64);
+    }
+    if (p.unicode && (c == 93i64)) {
         problem(p, b"Invalid regular expression character" as &[u8], 1i64);
     }
     return Term { kind: Atom::Char, a: c, b: 0i64, flags: fold, next: 0i64, first_group: 0i64, last_group: 0i64, min_count: -1i64, max_count: 0i64, greedy: true, };
@@ -763,7 +800,7 @@ pub fn escape(p: &mut Parser, bracket: bool) -> i64 {
         return -1i64;
     }
     if (((c == 112i64) || (c == 80i64)) && p.unicode) {
-        { let _a0 = (c == 80i64); property(p, _a0) };
+        { let _a0 = (c == 80i64); property(p, _a0, bracket) };
         return -1i64;
     }
     if (c == 117i64) {
@@ -840,7 +877,7 @@ pub fn escape(p: &mut Parser, bracket: bool) -> i64 {
     return c;
 }
 
-pub fn property(p: &mut Parser, invert: bool) {
+pub fn property(p: &mut Parser, invert: bool, bracket: bool) {
     if !(eat(p, 123i64)) {
         problem(p, b"Invalid Unicode property escape" as &[u8], 1i64);
         return;
@@ -878,7 +915,11 @@ pub fn property(p: &mut Parser, invert: bool) {
         } else if ((&(prefix)[..] == &(b"scx" as &[u8])[..]) || (&(prefix)[..] == &(b"Script_Extensions" as &[u8])[..])) {
             group = crate::regexp_properties::Group::ScriptExtensions;
         } else {
-            problem(p, b"Unknown Unicode property" as &[u8], 1i64);
+            if bracket {
+                problem(p, b"Invalid property name in character class" as &[u8], 1i64);
+            } else {
+                problem(p, b"Unknown Unicode property" as &[u8], 1i64);
+            }
             return;
         }
         break;
@@ -918,7 +959,11 @@ pub fn property(p: &mut Parser, invert: bool) {
         }
         return;
     }
-    problem(p, b"Unknown Unicode property" as &[u8], 1i64);
+    if bracket {
+        problem(p, b"Invalid property name in character class" as &[u8], 1i64);
+    } else {
+        problem(p, b"Unknown Unicode property" as &[u8], 1i64);
+    }
 }
 
 pub fn alias(list: &[u8], key: &[u8]) -> bool {

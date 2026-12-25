@@ -744,6 +744,8 @@ fn compiler_hooks(runtime: &str) -> String {
       if (message === undefined && isNativeError?.(error)) {
         const descriptor = getOwnPropertyDescriptor(error, "message");
         if (descriptor && hasOwn(descriptor, "value")) message = descriptor.value;
+      } else if (message === undefined && typeof error === "string") {
+        message = error;
       }
       return typeof message === "string" && message ? ": " + message : "";
     }

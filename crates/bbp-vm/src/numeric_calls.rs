@@ -26,6 +26,15 @@ impl Default for InlineCall {
 }
 
 pub fn resume_inline(job: &mut crate::source_vm::Job<'_>, cache: &mut crate::numeric_loop::LoopCache, allowance: i64) -> i64 {
+    if (((job.frames).len() as i64) == 0i64) {
+        crate::source_vm::invalidate_loops(cache);
+        return -1i64;
+    }
+    let top = job.frames[(((job.frames).len() as i64).wrapping_sub(1i64)) as usize];
+    if ((top.pc != cache.header) || (top.local_base != cache.base)) {
+        crate::source_vm::invalidate_loops(cache);
+        return -1i64;
+    }
     let t: &mut crate::numeric_loop::NumericTrace = &mut cache.scratch[(0i64) as usize].trace;
     if (t.calls && !(allow_call_loop(&*(job)))) {
         crate::source_vm::invalidate_loops(cache);
@@ -902,7 +911,7 @@ pub fn inline_builtin(t: &mut crate::numeric_loop::NumericTrace, r: &mut crate::
         return false;
     }
     let mut c: u32 = { let _a0 = ((crate::value::id(target)) as i64); crate::source_vm::node(h, _a0) }.function;
-    if (((c) as i64) >= 467i64) {
+    if (((c) as i64) >= 470i64) {
         return false;
     }
     let mut b: i64 = a;
@@ -995,7 +1004,7 @@ pub fn fold_invariants(t: &mut crate::numeric_loop::NumericTrace) {
 }
 
 pub fn scalar_call(heap: &crate::source_vm::Heap, method: u32, args: &[crate::value::Value]) -> crate::value::Value {
-    if ((((method) as i64) >= 467i64) || (((args).len() as i64) == 0i64)) {
+    if ((((method) as i64) >= 470i64) || (((args).len() as i64) == 0i64)) {
         return crate::value::js_hole();
     }
     let mut v: crate::value::Value = bbp_rt::idx_nobc(&(args)[..], (0i64) as usize);

@@ -613,9 +613,13 @@ pub fn date_builtin(job: &mut crate::source_vm::Job<'_>, mut b: crate::realm::Bu
     return crate::value::number(v);
 }
 
-pub fn clock_time(job: &mut crate::source_vm::Job<'_>) -> (bool, f64) {
-    crate::array_copy::range_error(job, b"no host clock supplied" as &[u8]);
-    return (false, 0.0f64);
+pub fn clock_time(_job: &mut crate::source_vm::Job<'_>) -> (bool, f64) {
+    let mode = date_clock.get();
+    if mode == clock_mode__Fixed {
+        return (true, time_clip(date_clock_time.get()));
+    }
+    let ms = (crate::gs_std_os::time_ns() / 1_000_000i64) as f64;
+    return (true, time_clip(ms));
 }
 
 pub fn append_padded(out: &mut bbp_rt::ArenaVec<u8>, n: i64, width: i64) {

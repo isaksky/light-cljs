@@ -794,7 +794,7 @@ impl Default for Limits {
             stack: 1048576i64,
             shapes: 1048576i64,
             conts: 1048576i64,
-            code: 1048576i64,
+            code: 16777216i64,
             buffer_bytes: 67108864i64,
         }
     }
@@ -1874,6 +1874,7 @@ pub struct Job<'a> {
     pub queue: bbp_rt::ArenaVec<crate::continuations::Task>,
     pub queue_head: i64,
     pub draining: bool,
+    pub defer_jobs: bool,
     pub entry: crate::value::Value,
     pub rejections: bbp_rt::ArenaVec<u32>,
     pub rejection_head: i64,
@@ -4931,6 +4932,11 @@ pub fn push_frame(owner: &mut Job<'_>, mut callee: crate::value::Value, mut rece
             }
             return crate::proxy::proxy_call(owner, callee, receiver, arguments, operands, false);
         }
+        if (owner.detail).is_empty() {
+            for &c in (b"not a function" as &[u8])[..].iter() {
+                (owner.detail).push(((c) as u16));
+            }
+        }
         owner.heap.fault = Fault::TypeError;
         return false;
     }
@@ -7519,7 +7525,7 @@ pub fn gensym(job: &mut Job<'_>, args: &[crate::value::Value]) -> crate::value::
 
 pub fn builtin_boundary(job: &mut Job<'_>, id: i64, what: &[u8]) {
     (job.detail).clear();
-    if ((id >= 0i64) && (id < 467i64)) {
+    if ((id >= 0i64) && (id < 470i64)) {
         {
             let mut _fi0: usize = 0;
             while _fi0 < (crate::realm::BUILTINS[(id) as usize].name).len() {
@@ -15354,7 +15360,7 @@ pub fn invoke(owner: &mut Job<'_>, top: i64, at: i64, argc: i64, method: bool) -
     if ((owner.inline_calls && crate::value::is_object(callee)) && ({ let _a11 = ((crate::value::id(callee)) as i64); node(&*(owner.heap), _a11) }.kind == 4i8)) {
         let mut id: u32 = { let _a12 = ((crate::value::id(callee)) as i64); node(&*(owner.heap), _a12) }.function;
         let mut first: i64 = (((owner.operands).len() as i64)).wrapping_sub(argc);
-        let mut v: crate::value::Value = if (method && (((id) as i64) < 467i64)) {
+        let mut v: crate::value::Value = if (method && (((id) as i64) < 470i64)) {
             let _qargs = bbp_rt::SmallSlice::<_, 8>::from_slice(&(owner.operands)[(first) as usize..]);
             { let _a13 = crate::realm::BUILTINS[(id) as usize].which; let _a14 = owner.operands[(base) as usize]; quick_method(owner, _a13, _a14, &_qargs[..]) }
         } else { crate::value::js_hole() };
@@ -22843,7 +22849,7 @@ pub fn escape_description(out: &mut bbp_rt::ArenaVec<u8>, units: &[u16]) {
             c = 65533i64;
         }
         if (c == 10i64) {
-            (out).append_slice(&(b"\\n" as &[u8])[..]);
+            (out).push(10u8);
         } else if (c == 13i64) {
             (out).append_slice(&(b"\\r" as &[u8])[..]);
         } else if (c == 9i64) {

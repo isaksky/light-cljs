@@ -396,6 +396,11 @@ pub fn entry_done(job: &mut crate::source_vm::Job<'_>, mut value: crate::value::
     if job.draining {
         return;
     }
+    if job.defer_jobs {
+        job.result = value;
+        job.status = crate::vm::Status::Complete;
+        return;
+    }
     if (((job.queue_head >= ((job.queue).len() as i64)) && (((job.rejections).len() as i64) == 0i64)) && !(is_promise(&*(job.heap), value))) {
         job.result = value;
         job.status = crate::vm::Status::Complete;

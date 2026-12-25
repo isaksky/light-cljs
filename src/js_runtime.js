@@ -14222,6 +14222,8 @@
   // An eduction is a class of its type's prototype (`EductionCell`,
   // light-cljs-1013).
   viewType(Eduction, EductionCell, 43);
+  //@unit Eduction.masks effect: Eduction requires: classMasks, Eduction
+  classMasks(Eduction, -2121793536, 131072);
   //@unit eduction requires: callable, comp, Eduction, toArray
   const eduction = callable(0, {}, args => {
     const values = toArray(args);
@@ -19226,7 +19228,7 @@
   //@ doubleArray, doubles, drop, dropFirstProtocol, dropLast, dropProtocol, dropWhile, Eduction,
   //@ eduction, EductionFactory, empty, EmptyListValue, emptyProtocol, enableConsolePrint,
   //@ encodeClojureProtocol, encodeJsProtocol, encodeKeyProtocol, ensureReduced, entryKeyProtocol,
-  //@ equal, equivMap, equivProtocol, es6Iterator, evalCore, every, everyPred, exCause,
+  //@ equal, equivMap, equivProtocol, es6EntriesIterator, es6Iterator, evalCore, every, everyPred, exCause,
   //@ ExceptionInfo, exData, exInfo, exMessage, ffirst, filter, filterv, find, findNs, findProtocol,
   //@ first, firstProtocol, flatten, float, floats, flushWriter, Fn, fnext, fnil, force,
   //@ frequencies, gensym, get, getGlobalHierarchy, getIn, getMethodProtocol, getValidator, greater,
@@ -19388,7 +19390,7 @@
     println, prn, pr, newline, prnStr, printStr, printlnStr, TaggedLiteral, taggedLiteral,
     isTaggedLiteral, splitVAt, partitionV, partitionVAll, jsIterable, iteration, cljToJs, jsToClj,
     keyToJs, IEncodeJS, IEncodeClojure, munge, mungeStr, demunge, treeSeq, flatten,
-    iter: sequenceIterator, es6Iterator, es6IteratorSeq: iteratorSeq, encodeJsProtocol,
+    iter: sequenceIterator, es6Iterator, es6EntriesIterator, es6IteratorSeq: iteratorSeq, encodeJsProtocol,
     encodeKeyProtocol, encodeClojureProtocol, Var, test, hash, instMs, instMsProtocol, isVar,
     ExceptionInfo, exInfo, exData, exMessage, exCause, throwableToMap, isInstance, rePattern, reSeq,
     reFind, reMatches, isRegex, vec, concat, sequence, eduction, apply, applyTo, into,

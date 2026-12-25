@@ -192,7 +192,7 @@ pub(crate) fn finish(
         .map(|s| s.take_captured())
         .unwrap_or_default();
     let mut registry = match &session {
-        Some(session) => session.take_namespaces()?,
+        Some(session) => session.take_namespaces(completed.source_index)?,
         None => Vec::new(),
     };
     // A cancelled or failed session leaves no artifact, even of an analysis
@@ -457,7 +457,7 @@ pub(crate) fn finish_bodies(
         None => None,
     };
     let registry = match &session {
-        Some(session) => session.take_namespaces()?,
+        Some(session) => session.take_namespaces(completed.source_index)?,
         None => Vec::new(),
     };
     let unit_charges = session

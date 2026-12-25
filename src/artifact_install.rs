@@ -58,7 +58,7 @@ pub(crate) struct InstallIndex {
     defer_registry: bool,
     /// Registration positions are resolved at install time, before the
     /// program can grow to include later namespaces.
-    deferred_registry: Vec<(RegistryEntry, Option<usize>)>,
+    deferred_registry: Vec<(RegistryEntry, Option<usize>, usize)>,
 }
 
 impl InstallIndex {
@@ -81,7 +81,9 @@ impl InstallIndex {
             && let Some(session) = macro_host.session_handle()
         {
             session.reserve_namespaces(
-                entries.iter().map(|(entry, at)| (entry, *at)),
+                entries
+                    .iter()
+                    .map(|(entry, at, source)| (entry, *at, *source)),
                 &program.namespaces,
             )?;
         }
@@ -441,13 +443,16 @@ fn reserve_registry(
     if index.defer_registry {
         index
             .deferred_registry
-            .extend(entries.map(|(entry, at)| (entry.clone(), at)));
+            .extend(entries.map(|(entry, at)| (entry.clone(), at, source_index)));
         return Ok(());
     }
     let Some(session) = macro_host.session_handle() else {
         return Ok(());
     };
-    session.reserve_namespaces(entries, &program.namespaces)
+    session.reserve_namespaces(
+        entries.map(|(entry, at)| (entry, at, source_index)),
+        &program.namespaces,
+    )
 }
 
 /// What the artifact names outside itself, resolved before anything changes.
