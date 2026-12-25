@@ -1,0 +1,949 @@
+namespace light_cljs.value_hash
+
+// The runtime's `hash`, ported to Blood bit for bit, so `Advanced` output can
+// embed the hash of each pooled constant instead of computing it on first use.
+
+@derive(Copy, Eq, Show)
+pub struct MapHashEntry {
+    pub key: i32
+    pub value: i32
+}
+
+/// The runtime's `rotateLeft(mixK1)` step: `imul(rotl(imul(k, c1), 15), c2)`.
+@overflow(wrap)
+pub fn mix_k1(value: i32) -> i32 {
+    let c1: i32 = 0xcc9e_2d51u32.cast_signed()
+    let c2: i32 = 0x1b87_3593
+    (value * c1).rotate_left(15) * c2
+}
+
+/// `mixH1`: `(imul(rotl(h ^ k, 13), 5) + 0xe6546b64) | 0`.
+@overflow(wrap)
+pub fn mix_h1(hash: i32, value: i32) -> i32 {
+    let c: i32 = 0xe654_6b64u32.cast_signed()
+    (hash ^ value).rotate_left(13) * 5 + c
+}
+
+/// `fmix`, Murmur3's finalizer over `length`.
+@overflow(wrap)
+pub fn fmix(hash: i32, length: i32) -> i32 {
+    let h: u32 = (hash ^ length).cast_unsigned()
+    let h1: u32 = (h ^ (h >> 16)) * 0x85eb_ca6b
+    let h2: u32 = (h1 ^ (h1 >> 13)) * 0xc2b2_ae35
+    (h2 ^ (h2 >> 16)).cast_signed()
+}
+
+/// `hashInt` (upstream `m3-hash-int`).
+pub fn hash_int(value: i32) -> i32 {
+    if value == 0 {
+        0
+    } else {
+        fmix(mix_h1(0, mix_k1(value)), 4)
+    }
+}
+
+/// `stringHash` (upstream `hash-string*`): `s[0]*31^(n-1) + ... + s[n-1]` over
+/// UTF-16 code units, as `int32`.
+@overflow(wrap)
+pub fn string_hash(units: [u16]) -> i32 {
+    let hash: i32 = 0
+    for i in 0..units.len() {
+        hash = hash * 31 + units[i].to_i32()
+    }
+    hash
+}
+
+/// `hashChars` (upstream `m3-hash-unencoded-chars`), the name part of a
+/// keyword or symbol hash.
+@overflow(wrap)
+pub fn hash_chars(units: [u16]) -> i32 {
+    let hash: i32 = 0
+    let n = units.len()
+    let pairs_end = n - (n % 2)
+    loop (i: u64 = 0, h: i32 = hash) {
+        if i >= pairs_end {
+            let final_h: i32 = if i < n {
+                h ^ mix_k1(units[i].to_i32())
+            } else {
+                h
+            }
+            break fmix(final_h, n.to_i32() * 2)
+        }
+        let low = units[i].to_i32()
+        let high = units[i + 1].to_i32()
+        continue(i + 2, mix_h1(h, mix_k1(low | (high << 16))))
+    }
+}
+
+/// `hashNamed`: the hash of a symbol, which a keyword offsets by `0x9e3779b9`.
+@overflow(wrap)
+priv fn hash_named(has_ns: bool, ns: [u16], name: [u16]) -> i32 {
+    let seed = hash_chars(name)
+    let ns_h: i32 = if has_ns { string_hash(ns) } else { 0 }
+    let offset: i32 = 0x9e37_79b9u32.cast_signed()
+    // `seed >> 2` is arithmetic right shift on signed i32, matching Rust.
+    seed ^ (ns_h + offset + (seed << 6) + (seed >> 2))
+}
+
+/// The hash of a keyword with this namespace and name.
+@overflow(wrap)
+pub fn keyword(has_ns: bool, ns: [u16], name: [u16]) -> i32 {
+    let offset: i32 = 0x9e37_79b9u32.cast_signed()
+    hash_named(has_ns, ns, name) + offset
+}
+
+/// The hash of a symbol with this namespace and name.
+pub fn symbol(has_ns: bool, ns: [u16], name: [u16]) -> i32 {
+    hash_named(has_ns, ns, name)
+}
+
+/// The hash of a string of UTF-16 code units.
+pub fn string(units: [u16]) -> i32 {
+    hash_int(string_hash(units))
+}
+
+/// `hashDouble`: the native little-endian bytes of the float read as two
+/// big-endian `int32`s and combined, as upstream reads them.
+pub fn hash_double(value: f64) -> i32 {
+    let bits: u64 = value.to_bits()
+    let lo: u32 = (bits & 0xFFFF_FFFF).to_u32()
+    let hi: u32 = (bits >> 32).to_u32()
+    lo.swap_bytes().cast_signed() ^ hi.swap_bytes().cast_signed()
+}
+
+/// The hash of a number.
+pub fn number(value: f64) -> i32 {
+    if value.is_nan() {
+        return 2_146_959_360
+    }
+    if value == std.f64.INFINITY {
+        return 2_146_435_072
+    }
+    if value == std.f64.NEG_INFINITY {
+        return -1_048_576
+    }
+    let safe: f64 = 9_007_199_254_740_991.0
+    if value.fract() == 0.0 && value.abs() <= safe {
+        (value.to_i64() % 2_147_483_647).to_i32()
+    } else {
+        hash_double(value)
+    }
+}
+
+/// The hash of `true` or `false`.
+pub fn boolean(value: bool) -> i32 {
+    if value { 1231 } else { 1237 }
+}
+
+/// `mixCollectionHash` (upstream `mix-collection-hash`).
+pub fn mix_collection(basis: i32, count: u64) -> i32 {
+    fmix(mix_h1(0, mix_k1(basis)), count.to_i32())
+}
+
+/// `hashOrderedColl`: the hash of a vector, list or sequence of these hashes.
+@overflow(wrap)
+pub fn ordered(hashes: [i32]) -> i32 {
+    let basis: i32 = 1
+    let n = hashes.len()
+    for i in 0..n {
+        basis = basis * 31 + hashes[i]
+    }
+    mix_collection(basis, n)
+}
+
+/// `hashUnorderedColl`: the hash of a set of members with these hashes.
+@overflow(wrap)
+pub fn unordered(hashes: [i32]) -> i32 {
+    let basis: i32 = 0
+    let n = hashes.len()
+    for i in 0..n {
+        basis += hashes[i]
+    }
+    mix_collection(basis, n)
+}
+
+/// The hash of a map with entries of these key and value hashes.
+@overflow(wrap)
+pub fn map(entries: [MapHashEntry]) -> i32 {
+    let basis: i32 = 0
+    let n = entries.len()
+    for i in 0..n {
+        let e = entries[i]
+        let entry_basis: i32 = (31 * (31 + e.key)) + e.value
+        basis += mix_collection(entry_basis, 2)
+    }
+    mix_collection(basis, n)
+}
+
+/// Flat constant pool constructor tag.
+@derive(Copy, Eq, Show)
+pub enum Composite {
+    Vector
+    List
+    Set
+    CheckedSet
+    LiteralSet
+    ArrayMap
+    HashMap
+    LiteralMap
+    WithMeta
+    Uuid
+}
+
+/// Flat constant part (avoids nested Empty(EmptyCollection) enum).
+@derive(Eq, Show)
+pub enum ConstantPart {
+    Nil
+    Bool(bool)
+    Number(u64)
+    String(Vec<u16>)
+    EmptyVector
+    EmptyList
+    EmptyMap
+    EmptySet
+    Entry(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Same {
+    Equal
+    Distinct
+    Unknown
+}
+
+@derive(Copy, Eq, Show)
+priv enum Class {
+    Scalar
+    Named
+    Sequential
+    Map
+    Set
+    Uuid
+}
+
+priv enum Entry {
+    Unknown
+    Named {
+        is_symbol: bool
+        has_ns: bool
+        ns: Vec<u16>
+        name: Vec<u16>
+    }
+    Composite {
+        constructor: Composite
+        parts: Vec<ConstantPart>
+        hash: Option<i32>
+    }
+}
+
+@derive(Eq, Hash, Show)
+priv enum ScalarKey {
+    Nil
+    Bool(bool)
+    Number(u64)
+    String(Vec<u16>)
+    Named {
+        is_symbol: bool
+        spelling: Vec<u16>
+    }
+}
+
+priv struct KeptPair {
+    key: ConstantPart
+    value: Option<ConstantPart>
+}
+
+priv fn units_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clone_units(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn spelling(has_ns: bool, ns: [u16], name: [u16]) -> Vec<u16> {
+    let extra: u64 = if has_ns { ns.len() + 1 } else { 0 }
+    let out: Vec<u16> = Vec.with_capacity(extra + name.len())
+    if has_ns {
+        for i in 0..ns.len() {
+            out.push(ns[i])
+        }
+        out.push('/')
+    }
+    for i in 0..name.len() {
+        out.push(name[i])
+    }
+    out
+}
+
+priv fn uuid_text(text: [u16]) -> Option<Vec<u16>> {
+    let out: Vec<u16> = Vec.with_capacity(text.len())
+    for i in 0..text.len() {
+        let u = text[i]
+        if u > 127 {
+            return .None
+        }
+        let b = u.to_u8()
+        let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push(lower.to_u16())
+    }
+    .Some(out)
+}
+
+/// The hashes of the `Advanced` constant table's entries.
+pub struct ConstantHashes {
+    priv entries: Vec<Entry>
+}
+
+pub fn ConstantHashes.new() -> ConstantHashes {
+    ConstantHashes { entries: [] }
+}
+
+priv fn record_entry(mut ch: ConstantHashes, num: u64, move entry: Entry) {
+    let need = num + 1
+    if ch.entries.len() < need {
+        ch.entries.reserve(need - ch.entries.len())
+        while ch.entries.len() < need {
+            ch.entries.push(.Unknown)
+        }
+    }
+    let _ = std.mem.replace(mut ch.entries[num], move entry)
+}
+
+@derive(Copy, Eq, Show)
+pub enum NamedKind {
+    Symbol
+    Keyword
+}
+
+pub fn ConstantHashes.named(
+    mut ch: ConstantHashes,
+    num: u64,
+    kind: NamedKind,
+    has_ns: bool,
+    ns: [u16],
+    name: [u16]
+) {
+    let is_symbol = kind == .Symbol
+    record_entry(mut ch, num, .Named {
+        is_symbol,
+        has_ns,
+        ns: clone_units(ns),
+        name: clone_units(name)
+    })
+}
+
+pub fn ConstantHashes.composite(
+    mut ch: ConstantHashes,
+    num: u64,
+    constructor: Composite,
+    move parts: Vec<ConstantPart>,
+    hash: Option<i32>
+) {
+    record_entry(mut ch, num, .Composite {
+        constructor,
+        parts: move parts,
+        hash
+    })
+}
+
+pub fn ConstantHashes.part(ch: ConstantHashes, p: ConstantPart) -> Option<i32> {
+    match p {
+        .Nil => .Some(0)
+        .Bool(v) => .Some(boolean(v))
+        .Number(bits) => .Some(number(std.f64.from_bits(bits)))
+        .String(units) => .Some(string(units))
+        .EmptyVector | .EmptyList => {
+            let empty: [i32; 0] = []
+            .Some(ordered(empty))
+        }
+        .EmptyMap | .EmptySet => {
+            let empty: [i32; 0] = []
+            .Some(unordered(empty))
+        }
+        .Entry(num) => {
+            let .Some(ev) = ch.entries.get_view(num) else {
+                return .None
+            }
+            match ev {
+                .Unknown => .None
+                .Named { is_symbol, has_ns, ns, name } => {
+                    if is_symbol {
+                        .Some(symbol(has_ns, ns, name))
+                    } else {
+                        .Some(keyword(has_ns, ns, name))
+                    }
+                }
+                .Composite { hash, .. } => hash
+            }
+        }
+    }
+}
+
+priv fn unwrapped(ch: ConstantHashes, p: ConstantPart) -> ConstantPart {
+    let cur = p.clone()
+    loop {
+        match cur {
+            .Entry(num) => {
+                let .Some(ev) = ch.entries.get_view(num) else {
+                    break cur
+                }
+                match ev {
+                    .Composite { constructor, parts, .. } => {
+                        if constructor == .WithMeta && parts.len() > 0 {
+                            cur = parts[0].clone()
+                            continue
+                        }
+                        break cur
+                    }
+                    _ => break cur
+                }
+            }
+            _ => break cur
+        }
+    }
+}
+
+priv fn part_class(ch: ConstantHashes, p: ConstantPart) -> Option<Class> {
+    match p {
+        .Nil | .Bool(_) | .Number(_) | .String(_) => .Some(.Scalar)
+        .EmptyVector | .EmptyList => .Some(.Sequential)
+        .EmptyMap => .Some(.Map)
+        .EmptySet => .Some(.Set)
+        .Entry(num) => {
+            let .Some(ev) = ch.entries.get_view(num) else {
+                return .None
+            }
+            match ev {
+                .Unknown => .None
+                .Named { .. } => .Some(.Named)
+                .Composite { constructor, .. } => match constructor {
+                    .Vector | .List => .Some(.Sequential)
+                    .ArrayMap | .HashMap | .LiteralMap => .Some(.Map)
+                    .Set | .CheckedSet | .LiteralSet => .Some(.Set)
+                    .Uuid => .Some(.Uuid)
+                    .WithMeta => .None
+                }
+            }
+        }
+    }
+}
+
+priv fn part_items(ch: ConstantHashes, p: ConstantPart) -> Option<u64> {
+    match p {
+        .EmptyVector | .EmptyList | .EmptyMap | .EmptySet => .Some(0)
+        .Entry(num) => {
+            let .Some(ev) = ch.entries.get_view(num) else {
+                return .None
+            }
+            match ev {
+                .Composite { parts, .. } => .Some(parts.len())
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn is_seq_part(ch: ConstantHashes, p: ConstantPart) -> bool {
+    match p {
+        .EmptyVector | .EmptyList => true
+        .Entry(num) => {
+            let .Some(ev) = ch.entries.get_view(num) else {
+                return false
+            }
+            match ev {
+                .Composite { constructor, .. } => constructor == .Vector || constructor == .List
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn seq_part_at(ch: ConstantHashes, p: ConstantPart, i: u64) -> Option<ConstantPart> {
+    match p {
+        .Entry(num) => {
+            let .Some(ev) = ch.entries.get_view(num) else {
+                return .None
+            }
+            match ev {
+                .Composite { constructor, parts, .. } => {
+                    if (constructor == .Vector || constructor == .List) && i < parts.len() {
+                        .Some(parts[i].clone())
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn same_named(ch: ConstantHashes, left: ConstantPart, right: ConstantPart) -> Same {
+    let .Entry(lnum) = left else { return .Unknown }
+    let .Entry(rnum) = right else { return .Unknown }
+    let .Some(le) = ch.entries.get_view(lnum) else { return .Unknown }
+    let .Some(re) = ch.entries.get_view(rnum) else { return .Unknown }
+    match (le, re) {
+        (
+            .Named { is_symbol: ls, has_ns: lhn, ns: lns, name: ln },
+            .Named { is_symbol: rs, has_ns: rhn, ns: rns, name: rn }
+        ) => {
+            if ls != rs {
+                return .Distinct
+            }
+            if lhn == rhn && units_eq(lns, rns) && units_eq(ln, rn) {
+                return .Equal
+            }
+            let lsp = spelling(lhn, lns, ln)
+            let rsp = spelling(rhn, rns, rn)
+            if units_eq(lsp, rsp) { .Unknown } else { .Distinct }
+        }
+        _ => .Unknown
+    }
+}
+
+priv fn uuid_of(ch: ConstantHashes, num: u64) -> Option<Vec<u16>> {
+    let .Some(ev) = ch.entries.get_view(num) else {
+        return .None
+    }
+    match ev {
+        .Composite { constructor, parts, .. } => {
+            if constructor == .Uuid && parts.len() == 1 {
+                match parts[0].clone() {
+                    .String(text) => uuid_text(text)
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn same_parts(ch: ConstantHashes, left_raw: ConstantPart, right_raw: ConstantPart) -> Same {
+    let left = unwrapped(ch, left_raw)
+    let right = unwrapped(ch, right_raw)
+    match (left, right) {
+        (.Nil, .Nil) => return .Equal
+        (.Bool(a), .Bool(b)) => return if a == b { .Equal } else { .Distinct }
+        (.Number(abits), .Number(bbits)) => {
+            let af = std.f64.from_bits(abits)
+            let bf = std.f64.from_bits(bbits)
+            if af.is_nan() && bf.is_nan() {
+                return .Unknown
+            }
+            return if af == bf { .Equal } else { .Distinct }
+        }
+        (.String(au), .String(bu)) => {
+            return if units_eq(au, bu) { .Equal } else { .Distinct }
+        }
+        _ => ()
+    }
+    let lc = part_class(ch, left)
+    let rc = part_class(ch, right)
+    match (lc, rc) {
+        (.Some(lcl), .Some(rcl)) => {
+            if lcl != rcl {
+                return .Distinct
+            }
+            match lcl {
+                .Named => same_named(ch, left, right)
+                .Sequential => {
+                    if !is_seq_part(ch, left) || !is_seq_part(ch, right) {
+                        return .Unknown
+                    }
+                    let .Some(llen) = part_items(ch, left) else { return .Unknown }
+                    let .Some(rlen) = part_items(ch, right) else { return .Unknown }
+                    if llen != rlen {
+                        return .Distinct
+                    }
+                    let acc: Same = .Equal
+                    for i in 0..llen {
+                        let .Some(li) = seq_part_at(ch, left, i) else { return .Unknown }
+                        let .Some(ri) = seq_part_at(ch, right, i) else { return .Unknown }
+                        let sub = same_parts(ch, li, ri)
+                        if sub == .Distinct {
+                            return .Distinct
+                        }
+                        if sub == .Unknown {
+                            acc = .Unknown
+                        }
+                    }
+                    acc
+                }
+                .Scalar => .Distinct
+                .Map | .Set => {
+                    let li = part_items(ch, left)
+                    let ri = part_items(ch, right)
+                    match (li, ri) {
+                        (.Some(0), .Some(0)) => .Equal
+                        (.Some(0), .Some(_)) | (.Some(_), .Some(0)) => .Distinct
+                        _ => .Unknown
+                    }
+                }
+                .Uuid => {
+                    match (left, right) {
+                        (.Entry(ln), .Entry(rn)) => {
+                            match (uuid_of(ch, ln), uuid_of(ch, rn)) {
+                                (.Some(lu), .Some(ru)) => {
+                                    if units_eq(lu, ru) { .Equal } else { .Distinct }
+                                }
+                                _ => .Unknown
+                            }
+                        }
+                        _ => .Unknown
+                    }
+                }
+            }
+        }
+        _ => .Unknown
+    }
+}
+
+/// Returns: 0 = unknown entry, 1 = collection (non-scalar), 2 = scalar (key written to out).
+priv fn scalar_key_of(ch: ConstantHashes, p: ConstantPart) -> Result<Option<ScalarKey>, ()> {
+    let u = unwrapped(ch, p)
+    match u {
+        .Nil => .Ok(.Some(.Nil))
+        .Bool(v) => .Ok(.Some(.Bool(v)))
+        .Number(bits) => {
+            let norm = (std.f64.from_bits(bits) + 0.0).to_bits()
+            .Ok(.Some(.Number(norm)))
+        }
+        .String(units) => .Ok(.Some(.String(clone_units(units))))
+        .EmptyVector | .EmptyList | .EmptyMap | .EmptySet => .Ok(.None)
+        .Entry(num) => {
+            let .Some(ev) = ch.entries.get_view(num) else {
+                return .Err(())
+            }
+            match ev {
+                .Unknown => .Err(())
+                .Named { is_symbol, has_ns, ns, name } => {
+                    .Ok(.Some(.Named {
+                        is_symbol,
+                        spelling: spelling(has_ns, ns, name)
+                    }))
+                }
+                .Composite { .. } => .Ok(.None)
+            }
+        }
+    }
+}
+
+priv fn merge_items(ch: ConstantHashes, keys: [ConstantPart], values: [ConstantPart], with_values: bool) -> Option<Vec<KeptPair>> {
+    let kept: Vec<KeptPair> = []
+    let scalars: Map<ScalarKey, u64> = Map.new()
+    let collections: Vec<u64> = []
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let val: Option<ConstantPart> = if with_values {
+            .Some(values[i].clone())
+        } else {
+            .None
+        }
+        let .Ok(sk_opt) = scalar_key_of(ch, key) else {
+            return .None
+        }
+        let matched = false
+        let is_coll = false
+        match sk_opt {
+            .Some(sk) => {
+                if scalars.get_view(sk) is .Some(idx) {
+                    let s = same_parts(ch, kept[idx].key, key)
+                    if s == .Equal {
+                        kept[idx].value = val.clone()
+                        matched = true
+                    } else if s == .Unknown {
+                        return .None
+                    }
+                } else {
+                    scalars.insert(move sk, kept.len())
+                }
+            }
+            .None => {
+                is_coll = true
+                for c in 0..collections.len() {
+                    let idx = collections[c]
+                    let s = same_parts(ch, kept[idx].key, key)
+                    if s == .Equal {
+                        kept[idx].value = val.clone()
+                        matched = true
+                        break
+                    }
+                    if s == .Unknown {
+                        return .None
+                    }
+                }
+            }
+        }
+        if !matched {
+            if is_coll {
+                collections.push(kept.len())
+            }
+            kept.push(KeptPair { key, value: val })
+        }
+    }
+    .Some(kept)
+}
+
+pub fn ConstantHashes.composite_hash(ch: ConstantHashes, constructor: Composite, parts: [ConstantPart]) -> Option<i32> {
+    match constructor {
+        .Vector | .List => {
+            let hs: Vec<i32> = Vec.with_capacity(parts.len())
+            for i in 0..parts.len() {
+                let .Some(h) = ch.part(parts[i]) else { return .None }
+                hs.push(h)
+            }
+            .Some(ordered(hs))
+        }
+        .LiteralSet => {
+            let hs: Vec<i32> = Vec.with_capacity(parts.len())
+            for i in 0..parts.len() {
+                let .Some(h) = ch.part(parts[i]) else { return .None }
+                hs.push(h)
+            }
+            .Some(unordered(hs))
+        }
+        .LiteralMap => {
+            let pair_count = parts.len() / 2
+            let es: Vec<MapHashEntry> = Vec.with_capacity(pair_count)
+            for i in 0..pair_count {
+                let .Some(kh) = ch.part(parts[i * 2]) else { return .None }
+                let .Some(vh) = ch.part(parts[i * 2 + 1]) else { return .None }
+                es.push(MapHashEntry { key: kh, value: vh })
+            }
+            .Some(map(es))
+        }
+        .Set => {
+            let empty_vals: [ConstantPart; 0] = []
+            let .Some(members) = merge_items(ch, parts, empty_vals, false) else {
+                return .None
+            }
+            let hs: Vec<i32> = Vec.with_capacity(members.len())
+            for i in 0..members.len() {
+                let .Some(h) = ch.part(members[i].key) else { return .None }
+                hs.push(h)
+            }
+            .Some(unordered(hs))
+        }
+        .ArrayMap | .HashMap => {
+            let pair_count = parts.len() / 2
+            let ks: Vec<ConstantPart> = Vec.with_capacity(pair_count)
+            let vs: Vec<ConstantPart> = Vec.with_capacity(pair_count)
+            for i in 0..pair_count {
+                ks.push(parts[i * 2].clone())
+                vs.push(parts[i * 2 + 1].clone())
+            }
+            let .Some(kept) = merge_items(ch, ks, vs, true) else {
+                return .None
+            }
+            let es: Vec<MapHashEntry> = Vec.with_capacity(kept.len())
+            for i in 0..kept.len() {
+                let .Some(kh) = ch.part(kept[i].key) else { return .None }
+                let .Some(vp) = kept[i].value.clone() else { return .None }
+                let .Some(vh) = ch.part(vp) else { return .None }
+                es.push(MapHashEntry { key: kh, value: vh })
+            }
+            .Some(map(es))
+        }
+        .WithMeta => {
+            if parts.len() == 0 { .None } else { ch.part(parts[0]) }
+        }
+        .Uuid => {
+            if parts.len() != 1 {
+                return .None
+            }
+            match parts[0].clone() {
+                .String(text) => {
+                    let .Some(ut) = uuid_text(text) else { return .None }
+                    .Some(string(ut))
+                }
+                _ => .None
+            }
+        }
+        .CheckedSet => .None
+    }
+}
+
+pub fn ConstantHashes.distinct(ch: ConstantHashes, keys: [ConstantPart]) -> bool {
+    let empty_vals: [ConstantPart; 0] = []
+    match merge_items(ch, keys, empty_vals, false) {
+        .Some(kept) => kept.len() == keys.len()
+        .None => false
+    }
+}
+
+priv fn u16_of_str(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c <= 0xFFFF {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000
+            out.push((0xD800 + (v >> 10)).to_u16())
+            out.push((0xDC00 + (v & 0x3FF)).to_u16())
+        }
+    }
+    out
+}
+
+priv fn num_part(v: f64) -> ConstantPart {
+    .Number(v.to_bits())
+}
+
+test "scalars hash as the runtime does" {
+    let empty: [u16; 0] = []
+    let surrogate: [u16; 1] = [0xD800]
+    assert string(u16_of_str("abc")) == 74_834_163
+    assert string(empty) == 0
+    assert string(u16_of_str("\u{1F600}")) == -1_934_073_014
+    assert string(surrogate) == 545_030_712
+    assert number(1.5) == 63_551
+    assert number(-0.0) == 0
+    assert number(std.f64.NAN) == 2_146_959_360
+    assert number(std.f64.INFINITY) == 2_146_435_072
+    assert number(std.f64.NEG_INFINITY) == -1_048_576
+    assert number(9_007_199_254_740_992.0) == 16_451
+    assert number(-5.0) == -5
+    assert number(2_147_483_647.0) == 0
+    assert number(2_147_483_648.0) == 1
+    assert number(-2_147_483_648.0) == -1
+    assert number(4_294_967_296.0) == 2
+    assert number(1e300) == -1_601_095_690
+    assert number(0.1) == 50_340_006
+    assert boolean(true) == 1231
+    assert boolean(false) == 1237
+    assert keyword(false, empty, u16_of_str("a")) == -2_123_407_586
+    assert keyword(true, u16_of_str("a"), u16_of_str("b")) == 1_482_224_565
+    assert symbol(true, u16_of_str("a"), u16_of_str("b")) == -1_172_211_204
+    assert symbol(false, empty, u16_of_str("x")) == -555_367_584
+}
+
+test "collections hash as the runtime does" {
+    let empty_u16: [u16; 0] = []
+    let empty_i32: [i32; 0] = []
+    let a = keyword(false, empty_u16, u16_of_str("a"))
+    let b = keyword(false, empty_u16, u16_of_str("b"))
+    let one_two: [i32; 2] = [number(1.0), number(2.0)]
+    let one_one: [i32; 2] = [number(1.0), number(1.0)]
+    let map1: [MapHashEntry; 1] = [MapHashEntry { key: a, value: number(1.0) }]
+    let map2: [MapHashEntry; 2] = [
+        MapHashEntry { key: number(1.0), value: a },
+        MapHashEntry { key: number(1.0), value: b }
+    ]
+    assert ordered(one_two) == 1_185_709_346
+    assert map(map1) == -2_144_769_406
+    assert unordered(one_two) == -1_751_407_317
+    assert ordered(empty_i32) == -2_017_569_654
+    assert unordered(empty_i32) == -15_128_758
+    assert map(map2) == 440_366_004
+    assert unordered(one_one) == -403_707_546
+    assert string(u16_of_str("00000000-0000-0000-0000-00000000000a")) == 1_804_450_500
+}
+
+test "builders merge equal keys and unknown equality leaves no hash" {
+    let empty: [u16; 0] = []
+    let a = u16_of_str("a")
+    let b = u16_of_str("b")
+    let ab = u16_of_str("a/b")
+    let nan = num_part(std.f64.NAN)
+    let hashes = ConstantHashes.new()
+    hashes.named(0, .Keyword, false, empty, a)
+    hashes.named(1, .Keyword, true, a, b)
+    hashes.named(2, .Keyword, false, empty, ab)
+    hashes.composite(3, .Vector, [num_part(1.0)], .Some(7))
+    hashes.composite(4, .List, [num_part(1.0)], .Some(7))
+    hashes.composite(5, .Set, [num_part(1.0)], .Some(9))
+    let kw_a = keyword(false, empty, a)
+    let m1: [ConstantPart; 4] = [num_part(0.0), .Bool(true), num_part(-0.0), .Entry(0)]
+    let e1: [MapHashEntry; 1] = [MapHashEntry { key: 0, value: kw_a }]
+    assert hashes.composite_hash(.ArrayMap, m1) == .Some(map(e1))
+    let m2: [ConstantPart; 4] = [nan.clone(), .Nil, num_part(1.0), .Nil]
+    let e2: [MapHashEntry; 2] = [
+        MapHashEntry { key: number(std.f64.NAN), value: 0 },
+        MapHashEntry { key: 1, value: 0 }
+    ]
+    assert hashes.composite_hash(.ArrayMap, m2) == .Some(map(e2))
+    let m3: [ConstantPart; 4] = [nan.clone(), .Nil, nan, .Nil]
+    assert hashes.composite_hash(.ArrayMap, m3) == .None
+    let m4: [ConstantPart; 4] = [.Entry(3), .Nil, .Entry(4), .Bool(false)]
+    let e4: [MapHashEntry; 1] = [MapHashEntry { key: 7, value: 1237 }]
+    assert hashes.composite_hash(.ArrayMap, m4) == .Some(map(e4))
+    let m5: [ConstantPart; 4] = [.Entry(5), .Nil, .Entry(5), .Nil]
+    assert hashes.composite_hash(.ArrayMap, m5) == .None
+    let m6: [ConstantPart; 4] = [.Entry(5), .Nil, .EmptySet, .Nil]
+    let empty_i32: [i32; 0] = []
+    let e6: [MapHashEntry; 2] = [
+        MapHashEntry { key: 9, value: 0 },
+        MapHashEntry { key: unordered(empty_i32), value: 0 }
+    ]
+    assert hashes.composite_hash(.ArrayMap, m6) == .Some(map(e6))
+    let m7: [ConstantPart; 4] = [.Entry(1), .Nil, .Entry(2), .Nil]
+    assert hashes.composite_hash(.ArrayMap, m7) == .None
+    let s1: [ConstantPart; 3] = [.Entry(0), .Entry(0), .String(a)]
+    let s1_h: [i32; 2] = [kw_a, string(u16_of_str("a"))]
+    assert hashes.composite_hash(.Set, s1) == .Some(unordered(s1_h))
+}
+
+test "key shapes need keys known to be distinct" {
+    let empty: [u16; 0] = []
+    let a = u16_of_str("a")
+    let b = u16_of_str("b")
+    let ab = u16_of_str("a/b")
+    let hashes = ConstantHashes.new()
+    hashes.named(0, .Keyword, false, empty, a)
+    hashes.named(1, .Keyword, true, a, b)
+    hashes.named(2, .Keyword, false, empty, ab)
+    hashes.named(3, .Symbol, false, empty, a)
+    hashes.composite(4, .Vector, [num_part(1.0)], .Some(7))
+    hashes.composite(5, .List, [num_part(1.0)], .Some(7))
+    hashes.composite(6, .ArrayMap, [.Entry(0), .Nil], .Some(8))
+    let ok_keys: Vec<ConstantPart> = [
+        .Nil,
+        num_part(1.0),
+        num_part(2_147_483_648.0),
+        .String(u16_of_str("Aa")),
+        .String(u16_of_str("BB")),
+        .Bool(true),
+        num_part(1231.0),
+        .Entry(0),
+        .Entry(3),
+        .String(a),
+        .Entry(4),
+        .Entry(6),
+        .EmptyMap,
+        .EmptySet
+    ]
+    assert hashes.distinct(ok_keys)
+    let bad1: [ConstantPart; 2] = [num_part(0.0), num_part(-0.0)]
+    let bad2: [ConstantPart; 2] = [num_part(std.f64.NAN), num_part(std.f64.NAN)]
+    let bad3: [ConstantPart; 2] = [.Entry(4), .Entry(5)]
+    let bad4: [ConstantPart; 2] = [.Entry(1), .Entry(2)]
+    let bad5: [ConstantPart; 2] = [.Entry(6), .Entry(6)]
+    let bad6: [ConstantPart; 2] = [.EmptyVector, .EmptyList]
+    let bad7: [ConstantPart; 2] = [.Entry(9), .Nil]
+    assert !hashes.distinct(bad1)
+    assert !hashes.distinct(bad2)
+    assert !hashes.distinct(bad3)
+    assert !hashes.distinct(bad4)
+    assert !hashes.distinct(bad5)
+    assert !hashes.distinct(bad6)
+    assert !hashes.distinct(bad7)
+}

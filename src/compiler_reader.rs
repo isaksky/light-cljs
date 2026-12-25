@@ -13,11 +13,12 @@ pub(crate) fn selects(feature: &str) -> bool {
 }
 
 /// A reader warning collected while selecting `.lcljs`/`.cljc` reader conditionals.
+#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReaderWarning {
-    pub(crate) kind: &'static str,
-    pub(crate) message: String,
-    pub(crate) span: std::ops::Range<usize>,
+pub struct ReaderWarning {
+    pub kind: &'static str,
+    pub message: String,
+    pub span: std::ops::Range<usize>,
 }
 
 pub(crate) fn select_cljs(
@@ -28,7 +29,8 @@ pub(crate) fn select_cljs(
     select_cljs_with_warnings(source, tree, discards, None)
 }
 
-pub(crate) fn select_cljs_with_warnings(
+#[doc(hidden)]
+pub fn select_cljs_with_warnings(
     source: &str,
     tree: &mut SyntaxTree,
     discards: &mut Vec<NodeId>,

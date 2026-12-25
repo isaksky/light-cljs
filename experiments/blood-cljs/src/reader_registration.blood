@@ -1,0 +1,527 @@
+namespace light_cljs.reader_registration
+
+@derive(Eq, Show)
+pub struct AliasPair {
+    pub alias: str
+    pub target: str
+}
+
+@derive(Eq, Show)
+pub struct ReferTriple {
+    pub local: str
+    pub target: str
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct RuntimeReaderNamespace {
+    pub aliases: Vec<AliasPair>
+    pub refers: Vec<ReferTriple>
+    pub excludes: Vec<str>
+    pub macros: Vec<str>
+}
+
+pub fn RuntimeReaderNamespace.new() -> RuntimeReaderNamespace {
+    RuntimeReaderNamespace { aliases: [], refers: [], excludes: [], macros: [] }
+}
+
+@derive(Eq, Show)
+pub struct GlobalRef {
+    pub ns: str
+    pub name: str
+}
+
+pub struct ReaderTables {
+    pub namespaces: Vec<str>
+    pub globals: Vec<GlobalRef>
+    pub reader_contexts: Map<str, RuntimeReaderNamespace>
+    pub context_version: u64
+}
+
+pub fn ReaderTables.new() -> ReaderTables {
+    ReaderTables {
+        namespaces: [],
+        globals: [],
+        reader_contexts: Map.new(),
+        context_version: 0
+    }
+}
+
+pub fn ReaderTables.set_context(mut tables: ReaderTables, ns: str, move ctx: RuntimeReaderNamespace) {
+    tables.reader_contexts.insert(ns.clone(), move ctx)
+    tables.context_version += 1
+}
+
+pub struct ReaderRow {
+    pub row_id: u64
+    pub ids: Vec<u64>
+    pub cached_source: Option<str>
+}
+
+pub struct Planned {
+    pub ns: str
+    pub full: bool
+    pub row_id: u64
+    pub ids: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct RegistrationCounts {
+    pub registrations: u64
+    pub empty: u64
+    pub restarts: u64
+    pub full: u64
+    pub added: u64
+}
+
+pub fn RegistrationCounts.new() -> RegistrationCounts {
+    RegistrationCounts { registrations: 0, empty: 0, restarts: 0, full: 0, added: 0 }
+}
+
+priv struct Registered {
+    position: u64
+    context: Option<RuntimeReaderNamespace>
+    registered: bool
+    bindings: u64
+    callback_row: Option<u64>
+    callback_ids: Vec<u64>
+}
+
+/// Pure incremental reader namespace registration planner.
+pub struct ReaderNamespaces {
+    priv globals: Vec<GlobalRef>
+    priv namespaces: Vec<str>
+    priv last_contexts: Option<Map<str, RuntimeReaderNamespace>>
+    priv members: Map<str, Vec<u64>>
+    priv state: Map<str, Registered>
+    priv pending: Vec<u64>
+    pub callbacks: u64
+    priv next_row_id: u64
+}
+
+pub fn ReaderNamespaces.new() -> ReaderNamespaces {
+    ReaderNamespaces {
+        globals: [],
+        namespaces: [],
+        last_contexts: .None,
+        members: Map.new(),
+        state: Map.new(),
+        pending: [],
+        callbacks: 0,
+        next_row_id: 1
+    }
+}
+
+pub fn ReaderNamespaces.forget(mut rn: ReaderNamespaces) {
+    let cb = rn.callbacks
+    rn.globals = []
+    rn.namespaces = []
+    rn.last_contexts = .None
+    rn.members = Map.new()
+    rn.state = Map.new()
+    rn.pending = []
+    rn.callbacks = cb
+}
+
+priv fn insert_pending_sorted(mut pending: Vec<u64>, pos: u64) {
+    for i in 0..pending.len() {
+        if pending[i] == pos {
+            return
+        }
+        if pending[i] > pos {
+            let tail: Vec<u64> = Vec.with_capacity(pending.len() - i + 1)
+            tail.push(pos)
+            for j in i..pending.len() {
+                tail.push(pending[j])
+            }
+            pending.truncate(i)
+            Vec.append_copy(mut pending, tail)
+            return
+        }
+    }
+    pending.push(pos)
+}
+
+priv fn below(ids: [u64], limit: u64) -> u64 {
+    if ids.len() == 0 || ids[ids.len() - 1] < limit {
+        return ids.len()
+    }
+    let low: u64 = 0
+    let high = ids.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if ids[mid] < limit {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+priv fn same_opt_ctx(a: Option<RuntimeReaderNamespace>, b: Option<RuntimeReaderNamespace>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn clone_ctx_map(src: Map<str, RuntimeReaderNamespace>) -> Map<str, RuntimeReaderNamespace> {
+    let out: Map<str, RuntimeReaderNamespace> = Map.new()
+    src.for_each { k, v => out.insert(k.clone(), v.clone()) }
+    out
+}
+
+priv fn diverged(rn: ReaderNamespaces, tables: ReaderTables) -> bool {
+    let nlen = if tables.namespaces.len() < rn.namespaces.len() {
+        tables.namespaces.len()
+    } else {
+        rn.namespaces.len()
+    }
+    for i in 0..nlen {
+        if tables.namespaces[i] != rn.namespaces[i] {
+            return true
+        }
+    }
+    let glen = if tables.globals.len() < rn.globals.len() {
+        tables.globals.len()
+    } else {
+        rn.globals.len()
+    }
+    for i in 0..glen {
+        let a = tables.globals[i]
+        let b = rn.globals[i]
+        if a.ns != b.ns || a.name != b.name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ReaderNamespaces.plan(
+    mut rn: ReaderNamespaces,
+    tables: ReaderTables,
+    mut counts: RegistrationCounts
+) -> Vec<Planned> {
+    counts.registrations += 1
+    if diverged(rn, tables) {
+        counts.restarts += 1
+        rn.forget()
+    }
+    // New namespaces
+    if tables.namespaces.len() > rn.namespaces.len() {
+        let start = rn.namespaces.len()
+        for pos in start..tables.namespaces.len() {
+            let ns = tables.namespaces[pos].clone()
+            if rn.state.get_view(ns) is .Some(existing) {
+                insert_pending_sorted(mut rn.pending, existing.position)
+            } else {
+                rn.state.insert(ns.clone(), Registered {
+                    position: pos,
+                    context: .None,
+                    registered: false,
+                    bindings: 0,
+                    callback_row: .None,
+                    callback_ids: []
+                })
+                insert_pending_sorted(mut rn.pending, pos)
+            }
+            rn.namespaces.push(ns)
+        }
+    }
+    // New globals
+    if tables.globals.len() > rn.globals.len() {
+        let start = rn.globals.len()
+        for id in start..tables.globals.len() {
+            let g = tables.globals[id].clone()
+            if rn.members.get_view(g.ns) is .Some(existing) {
+                let copy: Vec<u64> = Vec.with_capacity(existing.len() + 1)
+                for j in 0..existing.len() { copy.push(existing[j]) }
+                copy.push(id)
+                rn.members.insert(g.ns.clone(), move copy)
+            } else {
+                let single: Vec<u64> = [id]
+                rn.members.insert(g.ns.clone(), move single)
+            }
+            if rn.state.get_view(g.ns) is .Some(st) {
+                insert_pending_sorted(mut rn.pending, st.position)
+            }
+            rn.globals.push(g)
+        }
+    }
+    // Changed reader contexts
+    match rn.last_contexts {
+        .Some(before) => {
+            tables.reader_contexts.for_each { ns, ctx =>
+                let changed = match before.get_view(ns) {
+                    .Some(prev) => prev != ctx
+                    .None => true
+                }
+                if changed {
+                    if rn.state.get_view(ns) is .Some(st) {
+                        insert_pending_sorted(mut rn.pending, st.position)
+                    }
+                }
+            }
+            before.for_each { ns, _ =>
+                if !tables.reader_contexts.contains(ns) {
+                    if rn.state.get_view(ns) is .Some(st) {
+                        insert_pending_sorted(mut rn.pending, st.position)
+                    }
+                }
+            }
+        }
+        .None => ()
+    }
+    let inside = rn.callbacks > 0
+    rn.last_contexts = .Some(clone_ctx_map(tables.reader_contexts))
+
+    let plan: Vec<Planned> = []
+    let kept_pending: Vec<u64> = []
+    for p_idx in 0..rn.pending.len() {
+        let position = rn.pending[p_idx]
+        if position >= tables.namespaces.len() {
+            kept_pending.push(position)
+            continue
+        }
+        let ns = tables.namespaces[position].clone()
+        let .Some(st_view) = rn.state.get_view(ns) else {
+            continue
+        }
+        let st_pos = st_view.position
+        let st_ctx = st_view.context.clone()
+        let st_reg = st_view.registered
+        let st_bindings = st_view.bindings
+        let st_cb_row = st_view.callback_row
+        let st_cb_ids: Vec<u64> = Vec.with_capacity(st_view.callback_ids.len())
+        for j in 0..st_view.callback_ids.len() {
+            st_cb_ids.push(st_view.callback_ids[j])
+        }
+        let cur_ctx: Option<RuntimeReaderNamespace> = tables.reader_contexts.get_cloned(ns)
+        let member_len: u64 = 0
+        let available: u64 = 0
+        match rn.members.get_view(ns) {
+            .Some(ids) => {
+                member_len = ids.len()
+                available = below(ids.view_of(), tables.globals.len())
+            }
+            .None => ()
+        }
+        let same = same_opt_ctx(st_ctx, cur_ctx)
+        let full = !st_reg || !same || st_cb_row.is_some() || (inside && available > st_bindings)
+        let from: u64 = if full { 0 } else { st_bindings }
+        let next_cb_row: Option<u64> = st_cb_row
+        let next_cb_ids: Vec<u64> = st_cb_ids
+        let next_bindings = st_bindings
+        if full || available > from {
+            let row_id: u64 = 0
+            let row_ids: Vec<u64> = []
+            if st_cb_row is .Some(cached_id) && same && available == st_bindings {
+                row_id = cached_id
+                for j in 0..next_cb_ids.len() { row_ids.push(next_cb_ids[j]) }
+            } else {
+                row_id = rn.next_row_id
+                rn.next_row_id += 1
+                if rn.members.get_view(ns) is .Some(ids) {
+                    for j in from..available {
+                        row_ids.push(ids[j])
+                    }
+                }
+            }
+            if full {
+                counts.full += 1
+            } else {
+                counts.added += 1
+            }
+            if inside {
+                next_cb_row = .Some(row_id)
+                let saved: Vec<u64> = Vec.with_capacity(row_ids.len())
+                for j in 0..row_ids.len() { saved.push(row_ids[j]) }
+                next_cb_ids = saved
+            } else {
+                next_cb_row = .None
+                next_cb_ids = []
+            }
+            plan.push(Planned { ns: ns.clone(), full, row_id, ids: row_ids })
+            next_bindings = available
+        }
+        let keep = next_cb_row.is_some() || next_bindings < member_len
+        rn.state.insert(ns, Registered {
+            position: st_pos,
+            context: cur_ctx,
+            registered: true,
+            bindings: next_bindings,
+            callback_row: next_cb_row,
+            callback_ids: next_cb_ids
+        })
+        if keep {
+            kept_pending.push(position)
+        }
+    }
+    rn.pending = kept_pending
+    if plan.len() == 0 {
+        counts.empty += 1
+    }
+    plan
+}
+
+priv fn make_ctx(macros: [str]) -> RuntimeReaderNamespace {
+    let ms: Vec<str> = []
+    for i in 0..macros.len() { ms.push(macros[i].clone()) }
+    RuntimeReaderNamespace {
+        aliases: [AliasPair { alias: "d", target: "dep" }],
+        refers: [],
+        excludes: [],
+        macros: ms
+    }
+}
+
+priv fn check_names(tables: ReaderTables, p: Planned, expected: [str]) -> bool {
+    if p.ids.len() != expected.len() { return false }
+    for i in 0..expected.len() {
+        if tables.globals[p.ids[i]].name != expected[i] { return false }
+    }
+    true
+}
+
+test "a registration names only what the engine lacks" {
+    let tables = ReaderTables.new()
+    tables.namespaces = ["a", "b"]
+    tables.globals = [
+        GlobalRef { ns: "a", name: "x" },
+        GlobalRef { ns: "b", name: "y" },
+        GlobalRef { ns: "a", name: "z" }
+    ]
+    let empty_m: [str; 0] = []
+    tables.set_context("a", make_ctx(empty_m))
+    tables.set_context("elsewhere", make_ctx(empty_m))
+    let rn = ReaderNamespaces.new()
+    let counts = RegistrationCounts.new()
+    let p1 = rn.plan(tables, mut counts)
+    assert p1.len() == 2
+    assert p1[0].ns == "a" && p1[0].full && check_names(tables, p1[0], ["x", "z"])
+    assert p1[1].ns == "b" && p1[1].full && check_names(tables, p1[1], ["y"])
+    assert rn.plan(tables, mut counts).len() == 0
+    tables.globals.push(GlobalRef { ns: "b", name: "w" })
+    let p2 = rn.plan(tables, mut counts)
+    assert p2.len() == 1 && p2[0].ns == "b" && !p2[0].full && check_names(tables, p2[0], ["w"])
+    tables.set_context("a", make_ctx(["m"]))
+    tables.namespaces.push("c")
+    tables.globals.push(GlobalRef { ns: "c", name: "v" })
+    let p3 = rn.plan(tables, mut counts)
+    assert p3.len() == 2
+    assert p3[0].ns == "a" && p3[0].full && check_names(tables, p3[0], ["x", "z"])
+    assert p3[1].ns == "c" && p3[1].full && check_names(tables, p3[1], ["v"])
+    assert counts.restarts == 0
+}
+
+test "a namespace registered from an older snapshot catches up" {
+    let tables = ReaderTables.new()
+    tables.namespaces = ["a"]
+    tables.globals = [GlobalRef { ns: "a", name: "x" }]
+    let empty_m: [str; 0] = []
+    tables.set_context("a", make_ctx(empty_m))
+    let older = ReaderTables.new()
+    older.namespaces = ["a"]
+    older.globals = [GlobalRef { ns: "a", name: "x" }]
+    older.set_context("a", make_ctx(empty_m))
+    tables.globals.push(GlobalRef { ns: "a", name: "y" })
+    tables.set_context("a", make_ctx(["m"]))
+    let rn = ReaderNamespaces.new()
+    let counts = RegistrationCounts.new()
+    let p1 = rn.plan(tables, mut counts)
+    assert p1.len() == 1 && p1[0].full && check_names(tables, p1[0], ["x", "y"])
+    let p2 = rn.plan(older, mut counts)
+    assert p2.len() == 1 && p2[0].full && check_names(older, p2[0], ["x"])
+    older.globals.push(GlobalRef { ns: "a", name: "y" })
+    let p3 = rn.plan(older, mut counts)
+    assert p3.len() == 1 && !p3[0].full && check_names(older, p3[0], ["y"])
+    assert rn.plan(older, mut counts).len() == 0
+}
+
+test "a registration inside a callback is full and repeated after it" {
+    let tables = ReaderTables.new()
+    tables.namespaces = ["a", "b"]
+    tables.globals = [GlobalRef { ns: "a", name: "x" }, GlobalRef { ns: "b", name: "y" }]
+    let rn = ReaderNamespaces.new()
+    let counts = RegistrationCounts.new()
+    let _ = rn.plan(tables, mut counts)
+    rn.callbacks = 1
+    tables.globals.push(GlobalRef { ns: "a", name: "z" })
+    let p1 = rn.plan(tables, mut counts)
+    assert p1.len() == 1 && p1[0].ns == "a" && p1[0].full && check_names(tables, p1[0], ["x", "z"])
+    let p2 = rn.plan(tables, mut counts)
+    assert p2.len() == 1 && p2[0].ns == "a" && p2[0].full && p2[0].row_id == p1[0].row_id
+    rn.callbacks = 0
+    let p3 = rn.plan(tables, mut counts)
+    assert p3.len() == 1 && p3[0].ns == "a" && p3[0].full && p3[0].row_id == p1[0].row_id
+    assert rn.plan(tables, mut counts).len() == 0
+    rn.callbacks = 1
+    rn.forget()
+    assert rn.callbacks == 1
+}
+
+test "only identical full callback rows share ids" {
+    let tables = ReaderTables.new()
+    tables.namespaces = ["a"]
+    tables.globals = [GlobalRef { ns: "a", name: "x" }]
+    tables.set_context("a", make_ctx(["m"]))
+    let rn = ReaderNamespaces.new()
+    rn.callbacks = 1
+    let counts = RegistrationCounts.new()
+    let r1 = rn.plan(tables, mut counts)[0].row_id
+    rn.callbacks = 2
+    tables.namespaces.push("b")
+    tables.globals.push(GlobalRef { ns: "b", name: "y" })
+    let p2 = rn.plan(tables, mut counts)
+    assert p2.len() == 2 && p2[0].row_id == r1 && p2[1].ns == "b"
+    rn.callbacks = 1
+    tables.set_context("a", make_ctx(["n"]))
+    let r3 = rn.plan(tables, mut counts)[0].row_id
+    assert r3 != r1
+    let ctx2 = make_ctx(["n"])
+    ctx2.aliases[0].target = "other"
+    tables.set_context("a", move ctx2)
+    let r4 = rn.plan(tables, mut counts)[0].row_id
+    assert r4 != r3
+    rn.callbacks = 0
+    assert rn.plan(tables, mut counts)[0].row_id == r4
+    assert rn.plan(tables, mut counts).len() == 0
+}
+
+test "callback replay tracks each snapshots binding prefix" {
+    let tables = ReaderTables.new()
+    tables.namespaces = ["a"]
+    tables.globals = [GlobalRef { ns: "a", name: "x" }]
+    let older = ReaderTables.new()
+    older.namespaces = ["a"]
+    older.globals = [GlobalRef { ns: "a", name: "x" }]
+    tables.globals.push(GlobalRef { ns: "a", name: "y" })
+    let rn = ReaderNamespaces.new()
+    rn.callbacks = 1
+    let counts = RegistrationCounts.new()
+    assert check_names(tables, rn.plan(tables, mut counts)[0], ["x", "y"])
+    assert check_names(older, rn.plan(older, mut counts)[0], ["x"])
+    assert check_names(tables, rn.plan(tables, mut counts)[0], ["x", "y"])
+    assert counts.restarts == 0
+}
+
+test "another program starts over" {
+    let tables = ReaderTables.new()
+    tables.namespaces = ["a"]
+    tables.globals = [GlobalRef { ns: "a", name: "x" }, GlobalRef { ns: "a", name: "y" }]
+    let rn = ReaderNamespaces.new()
+    let counts = RegistrationCounts.new()
+    let _ = rn.plan(tables, mut counts)
+    assert rn.plan(tables, mut counts).len() == 0
+    let other = ReaderTables.new()
+    other.namespaces = ["a"]
+    other.globals = [GlobalRef { ns: "a", name: "x" }, GlobalRef { ns: "a", name: "renamed" }]
+    let p = rn.plan(other, mut counts)
+    assert p.len() == 1 && check_names(other, p[0], ["x", "renamed"])
+    assert counts.restarts == 1
+    rn.forget()
+    let p2 = rn.plan(other, mut counts)
+    assert p2.len() == 1 && check_names(other, p2[0], ["x", "renamed"])
+}

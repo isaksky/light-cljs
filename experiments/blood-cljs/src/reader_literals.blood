@@ -1,0 +1,1253 @@
+namespace light_cljs.reader_literals
+
+@derive(Eq, Show)
+pub struct NumberKey {
+    pub category: u8
+    pub key: str
+}
+
+/// Unsigned 128-bit integer for exact ratio GCD and equality without heap bigints.
+@derive(Copy, Eq, Show)
+pub struct U128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+pub fn U128.from_u64(v: u64) -> U128 {
+    U128 { hi: 0, lo: v }
+}
+
+pub fn U128.is_zero(a: U128) -> bool {
+    a.hi == 0 && a.lo == 0
+}
+
+pub fn U128.is_even(a: U128) -> bool {
+    (a.lo & 1) == 0
+}
+
+pub fn U128.ge(a: U128, b: U128) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo >= b.lo)
+}
+
+@overflow(wrap)
+pub fn U128.sub(a: U128, b: U128) -> U128 {
+    let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+    U128 { hi: a.hi - b.hi - borrow, lo: a.lo - b.lo }
+}
+
+pub fn U128.shr1(a: U128) -> U128 {
+    U128 { hi: a.hi >> 1, lo: (a.lo >> 1) | (a.hi << 63) }
+}
+
+pub fn U128.shl_by(a: U128, shift: u64) -> U128 {
+    if shift == 0 {
+        return a
+    }
+    if shift >= 128 {
+        return U128 { hi: 0, lo: 0 }
+    }
+    if shift >= 64 {
+        return U128 { hi: a.lo << (shift - 64), lo: 0 }
+    }
+    U128 { hi: (a.hi << shift) | (a.lo >> (64 - shift)), lo: a.lo << shift }
+}
+
+pub fn U128.mul_u64_wide(a: u64, b: u64) -> U128 {
+    let w = std.u64.mul_wide(a, b)
+    U128 { hi: w.hi, lo: w.lo }
+}
+
+@overflow(wrap)
+priv fn u128_add(a: U128, b: U128) -> U128 {
+    let lo = a.lo + b.lo
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    U128 { hi: a.hi + b.hi + carry, lo }
+}
+
+pub fn U128.mul_u64_checked(a: U128, factor: u64) -> Option<U128> {
+    let lo_w = std.u64.mul_wide(a.lo, factor)
+    let hi_w = std.u64.mul_wide(a.hi, factor)
+    if hi_w.hi != 0 {
+        return .None
+    }
+    let hi_sum = hi_w.lo.checked_add(lo_w.hi) ?? return .None
+    .Some(U128 { hi: hi_sum, lo: lo_w.lo })
+}
+
+pub fn U128.add_u64_checked(a: U128, addend: u64) -> Option<U128> {
+    let lo = a.lo.wrapping_add(addend)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    let hi = a.hi.checked_add(carry) ?? return .None
+    .Some(U128 { hi, lo })
+}
+
+pub fn U128.mul_radix_add_checked(a: U128, radix: u64, digit: u64) -> Option<U128> {
+    let .Some(m) = U128.mul_u64_checked(a, radix) else {
+        return .None
+    }
+    U128.add_u64_checked(m, digit)
+}
+
+pub fn U128.to_u64_checked(a: U128) -> Option<u64> {
+    if a.hi == 0 { .Some(a.lo) } else { .None }
+}
+
+pub fn U128.to_f64(a: U128) -> f64 {
+    if a.hi == 0 {
+        return a.lo.to_f64()
+    }
+    // Exact decimal fallback avoids double-rounding on large u128 values.
+    let s = u128_to_dec(a)
+    parse_f64_compat(s) ?? 0.0
+}
+
+priv fn u128_to_dec(a: U128) -> str {
+    let dec: Vec<u32> = [0]
+    let hi = a.hi
+    let lo = a.lo
+    // Convert via 128-bit double-dabble style multiply-by-2 + bit
+    for bit_idx in 0..128 {
+        let shift = 127 - bit_idx
+        let bit: u32 = if shift >= 64 {
+            ((hi >> (shift - 64)) & 1).to_u32()
+        } else {
+            ((lo >> shift) & 1).to_u32()
+        }
+        let carry: u32 = bit
+        for i in 0..dec.len() {
+            let v = dec[i] * 2 + carry
+            if v >= 10 {
+                dec[i] = v - 10
+                carry = 1
+            } else {
+                dec[i] = v
+                carry = 0
+            }
+        }
+        if carry != 0 {
+            dec.push(carry)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(dec.len())
+    let i = dec.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte('0' + dec[i].to_u8())
+    }
+    out.to_str() ?? "0"
+}
+
+/// Binary GCD (Stein's algorithm) on U128 — zero division needed.
+pub fn U128.gcd(a_in: U128, b_in: U128) -> U128 {
+    if a_in.is_zero() {
+        return b_in
+    }
+    if b_in.is_zero() {
+        return a_in
+    }
+    let shift: u64 = 0
+    let a = a_in
+    let b = b_in
+    while a.is_even() && b.is_even() {
+        a = a.shr1()
+        b = b.shr1()
+        shift += 1
+    }
+    while a.is_even() {
+        a = a.shr1()
+    }
+    loop {
+        while b.is_even() {
+            b = b.shr1()
+        }
+        if U128.ge(a, b) {
+            let tmp = a
+            a = b
+            b = tmp
+        }
+        b = U128.sub(b, a)
+        if b.is_zero() {
+            break a.shl_by(shift)
+        }
+    }
+}
+
+/// Exact division of `a` by `b` (returns quotient when `b != 0` and remainder == 0).
+pub fn U128.div_exact(a: U128, b: U128) -> Option<U128> {
+    if b.is_zero() {
+        return .None
+    }
+    let q = U128 { hi: 0, lo: 0 }
+    let r = U128 { hi: 0, lo: 0 }
+    for bit_idx in 0..128 {
+        let shift = 127 - bit_idx
+        let bit: u64 = if shift >= 64 {
+            (a.hi >> (shift - 64)) & 1
+        } else {
+            (a.lo >> shift) & 1
+        }
+        r = U128 { hi: (r.hi << 1) | (r.lo >> 63), lo: (r.lo << 1) | bit }
+        q = U128 { hi: (q.hi << 1) | (q.lo >> 63), lo: q.lo << 1 }
+        if U128.ge(r, b) {
+            r = U128.sub(r, b)
+            q = U128 { hi: q.hi, lo: q.lo | 1 }
+        }
+    }
+    if r.is_zero() { .Some(q) } else { .None }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn digit_radix(b: u8, radix: u64) -> Option<u64> {
+    let d: u64 = if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'z' {
+        (b - 'a' + 10).to_u64()
+    } else if b >= 'A' && b <= 'Z' {
+        (b - 'A' + 10).to_u64()
+    } else {
+        return .None
+    }
+    if d < radix { .Some(d) } else { .None }
+}
+
+priv fn strip_leading_signs(bytes: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < bytes.len() && (bytes[i] == '+' || bytes[i] == '-') {
+        i += 1
+    }
+    i
+}
+
+priv fn strip_leading_zeros(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() && bytes[i] == '0' {
+        i += 1
+    }
+    i
+}
+
+priv fn starts_with_ci_0x(bytes: [u8], start: u64) -> bool {
+    start + 2 <= bytes.len()
+        && bytes[start] == '0'
+        && (bytes[start + 1] == 'x' || bytes[start + 1] == 'X')
+}
+
+priv fn find_radix_sep(bytes: [u8], start: u64) -> Option<u64> {
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if b == 'r' || b == 'R' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_byte(bytes: [u8], start: u64, needle: u8) -> Option<u64> {
+    for i in start..bytes.len() {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_exp_sep(bytes: [u8], start: u64) -> Option<u64> {
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if b == 'e' || b == 'E' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn opt_parse_i64(s: str) -> Option<i64> {
+    try std.num.parse_i64(s)
+}
+
+pub fn opt_parse_u64(s: str) -> Option<u64> {
+    try std.num.parse_u64(s)
+}
+
+pub fn opt_parse_u32(s: str) -> Option<u32> {
+    try std.num.parse_u32(s)
+}
+
+pub fn opt_parse_i32(s: str) -> Option<i32> {
+    try std.num.parse_i32(s)
+}
+
+pub fn opt_parse_u64_radix(s: str, radix: u8) -> Option<u64> {
+    if radix < 2 || radix > 36 {
+        return .None
+    }
+    try std.num.parse_u64_radix(s, radix)
+}
+
+priv fn format_u64_hex_lower(val: u64) -> str {
+    if val == 0 {
+        return "0"
+    }
+    let hex_digits = b"0123456789abcdef"
+    let buf: Vec<u8> = []
+    let v = val
+    while v > 0 {
+        let d = v & 15
+        buf.push(hex_digits[d])
+        v >>= 4
+    }
+    let out = std.bytes.Bytes.with_capacity(buf.len())
+    let i = buf.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(buf[i])
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn format_u64_hex_padded(val: u64, width: u64) -> str {
+    let hex_digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(width)
+    for idx in 0..width {
+        let shift = (width - 1 - idx) * 4
+        let d = (val >> shift) & 15
+        out.push_byte(hex_digits[d])
+    }
+    out.to_str() ?? ""
+}
+
+/// Rust-compatible `f64::from_str` wrapper around `std.num.parse_f64`.
+/// Handles leading `+`, trailing `.`, `1.e5`, and huge-exponent overflow/underflow.
+pub fn parse_f64_compat(s: str) -> Option<f64> {
+    let bytes: [u8] = s
+    if bytes.len() == 0 {
+        return .None
+    }
+    let neg = bytes[0] == '-'
+    let start: u64 = if bytes[0] == '+' || bytes[0] == '-' { 1 } else { 0 }
+    if start >= bytes.len() {
+        return .None
+    }
+    // Check if trailing dot or `.e` needs normalization (e.g. `1.` -> `1.0`, `1.e5` -> `1.0e5`)
+    let norm = std.bytes.Bytes.with_capacity(bytes.len() + 2)
+    if neg {
+        norm.push_byte('-')
+    }
+    let saw_digit = false
+    let i = start
+    while i < bytes.len() {
+        let b = bytes[i]
+        if is_ascii_digit(b) {
+            saw_digit = true
+            norm.push_byte(b)
+        } else if b == '.' {
+            norm.push_byte('.')
+            if i + 1 >= bytes.len() || bytes[i + 1] == 'e' || bytes[i + 1] == 'E' {
+                if !saw_digit {
+                    return .None
+                }
+                norm.push_byte('0')
+            }
+        } else if b == 'e' || b == 'E' {
+            norm.push_byte('e')
+            i += 1
+            while i < bytes.len() {
+                norm.push_byte(bytes[i])
+                i += 1
+            }
+            break
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    let cleaned = norm.to_str() ?? return .None
+    match try std.num.parse_f64(cleaned) {
+        .Ok(v) => .Some(v)
+        .Err(_) => {
+            // Check for valid finite decimal whose exponent overflows f64 (> 308) or underflows (< -324).
+            let cbytes: [u8] = cleaned
+            let cstart: u64 = if cbytes.len() > 0 && cbytes[0] == '-' { 1 } else { 0 }
+            let exp_pos = find_exp_sep(cbytes, cstart)
+            let .Some(ep) = exp_pos else {
+                return .None
+            }
+            let mant_has_nonzero = false
+            for j in cstart..ep {
+                if cbytes[j] >= '1' && cbytes[j] <= '9' {
+                    mant_has_nonzero = true
+                }
+            }
+            if !mant_has_nonzero {
+                return .Some(if neg { -0.0 } else { 0.0 })
+            }
+            let exp_slice: view str = cleaned[(ep + 1)..]
+            if opt_parse_i64(exp_slice.to_owned()) is .Some(e) {
+                if e > 350 {
+                    return .Some(if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+                }
+                if e < -350 {
+                    return .Some(if neg { -0.0 } else { 0.0 })
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Port of `src/analyzer.rs::number(text, kind)`.
+pub fn parse_number_f64(text: str, kind: light_cljs.literals.NumberKind) -> Option<f64> {
+    match kind {
+        .Float | .Decimal => {
+            let s: view str = if text.len() > 0 && text.byte(text.len() - 1) == 'M' {
+                text[..(text.len() - 1)]
+            } else {
+                text
+            }
+            parse_f64_compat(s.to_owned())
+        }
+        .Ratio => {
+            let bytes: [u8] = text
+            let .Some(slash) = find_byte(bytes, 0, '/') else {
+                return .None
+            }
+            let n: view str = text[..slash]
+            let d: view str = text[(slash + 1)..]
+            integral_ratio(n.to_owned(), d.to_owned())
+        }
+        .Integer | .BigInteger => {
+            let bytes: [u8] = text
+            let effective: view str = if kind == .BigInteger {
+                if bytes.len() == 0 || bytes[bytes.len() - 1] != 'N' {
+                    return .None
+                }
+                text[..(bytes.len() - 1)]
+            } else {
+                text
+            }
+            let ebytes: [u8] = effective
+            let neg = ebytes.len() > 0 && ebytes[0] == '-'
+            let ustart: u64 = if ebytes.len() > 0 && (ebytes[0] == '+' || ebytes[0] == '-') {
+                1
+            } else {
+                0
+            }
+            let (radix, dstart): (u64, u64) = if starts_with_ci_0x(ebytes, ustart) {
+                (16, ustart + 2)
+            } else if find_radix_sep(ebytes, ustart) is .Some(rp) {
+                let rslice: view str = effective[ustart..rp]
+                let .Some(rv) = opt_parse_u64(rslice.to_owned()) else {
+                    return .None
+                }
+                (rv, rp + 1)
+            } else if ustart < ebytes.len() && ebytes[ustart] == '0' {
+                (8, ustart)
+            } else {
+                (10, ustart)
+            }
+            let digits_view: view str = effective[dstart..]
+            let magnitude: f64 = if radix == 10 {
+                let .Some(v) = parse_f64_compat(digits_view.to_owned()) else {
+                    return .None
+                }
+                v
+            } else if radix >= 2 && radix <= 36 {
+                let dbytes: [u8] = digits_view
+                if opt_parse_u64_radix(digits_view.to_owned(), radix.to_u8()) is .Some(u) {
+                    u.to_f64()
+                } else {
+                    // Try U128 exact accumulation, else fall back to exact decimal integer_key.
+                    let acc = U128.from_u64(0)
+                    let ok_128 = for i in 0..dbytes.len() {
+                        let .Some(dv) = digit_radix(dbytes[i], radix) else {
+                            return .None
+                        }
+                        if U128.mul_radix_add_checked(acc, radix, dv) is .Some(next) {
+                            acc = next
+                        } else {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok_128 {
+                        acc.to_f64()
+                    } else {
+                        let dec = integer_key(effective.to_owned())
+                        let .Some(fv) = parse_f64_compat(dec) else {
+                            return .None
+                        }
+                        fv.abs()
+                    }
+                }
+            } else {
+                return .None
+            }
+            if neg && magnitude != 0.0 {
+                .Some(-magnitude)
+            } else {
+                .Some(magnitude)
+            }
+        }
+    }
+}
+
+/// Parses a Clojure integer literal (with optional sign, 0x, Nr, octal) into exact `i64`.
+/// Returns `.None` if outside `i64::MIN..=i64::MAX` or invalid.
+pub fn parse_cljs_i64(text: str) -> Option<i64> {
+    let bytes: [u8] = text
+    if bytes.len() == 0 {
+        return .None
+    }
+    let neg = bytes[0] == '-'
+    let ustart: u64 = if bytes[0] == '+' || bytes[0] == '-' { 1 } else { 0 }
+    if ustart >= bytes.len() {
+        return .None
+    }
+    let (radix, dstart): (u64, u64) = if starts_with_ci_0x(bytes, ustart) {
+        (16, ustart + 2)
+    } else if find_radix_sep(bytes, ustart) is .Some(rp) {
+        let rslice: view str = text[ustart..rp]
+        let .Some(rv) = opt_parse_u64(rslice.to_owned()) else {
+            return .None
+        }
+        (rv, rp + 1)
+    } else if ustart + 1 < bytes.len() && bytes[ustart] == '0' {
+        (8, ustart)
+    } else {
+        (10, ustart)
+    }
+    if radix < 2 || radix > 36 || dstart >= bytes.len() {
+        return .None
+    }
+    let mag: u64 = 0
+    for i in dstart..bytes.len() {
+        let .Some(dv) = digit_radix(bytes[i], radix) else {
+            return .None
+        }
+        let m = mag.checked_mul(radix) ?? return .None
+        mag = m.checked_add(dv) ?? return .None
+    }
+    if neg {
+        let limit: u64 = 9_223_372_036_854_775_808
+        if mag > limit {
+            return .None
+        }
+        if mag == limit {
+            return .Some(std.i64.MIN)
+        }
+        .Some(-mag.cast_signed())
+    } else {
+        let limit: u64 = 9_223_372_036_854_775_807
+        if mag > limit {
+            return .None
+        }
+        .Some(mag.cast_signed())
+    }
+}
+
+/// Parses a Clojure integer literal magnitude into `U128` plus sign (for discarded ratios).
+pub fn parse_i128_parts(text: str) -> Option<(bool, U128)> {
+    let bytes: [u8] = text
+    if bytes.len() == 0 {
+        return .None
+    }
+    let neg = bytes[0] == '-'
+    let start: u64 = if bytes[0] == '+' || bytes[0] == '-' { 1 } else { 0 }
+    if start >= bytes.len() {
+        return .None
+    }
+    let acc = U128.from_u64(0)
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        let dv = (b - '0').to_u64()
+        let .Some(next) = U128.mul_radix_add_checked(acc, 10, dv) else {
+            return .None
+        }
+        acc = next
+    }
+    .Some((neg, acc))
+}
+
+/// Canonical exact decimal identity for source-reader duplicate checks.
+pub fn integer_key(text: str) -> str {
+    let bytes: [u8] = text
+    let ustart = strip_leading_signs(bytes)
+    let neg = bytes.len() > 0 && bytes[0] == '-'
+    let (base, dstart): (u32, u64) = if starts_with_ci_0x(bytes, ustart) {
+        (16, ustart + 2)
+    } else if find_radix_sep(bytes, ustart) is .Some(rp) {
+        let rslice: view str = text[ustart..rp]
+        let rv = opt_parse_u32(rslice.to_owned()) ?? 10
+        (rv, rp + 1)
+    } else if ustart < bytes.len() && bytes[ustart] == '0' {
+        (8, ustart)
+    } else {
+        (10, ustart)
+    }
+    let decimal: Vec<u32> = [0]
+    for i in dstart..bytes.len() {
+        let carry = (digit_radix(bytes[i], base.to_u64()) ?? 0).to_u32()
+        for part in mut decimal {
+            let value = part * base + carry
+            part = value % 10
+            carry = value / 10
+        }
+        while carry != 0 {
+            decimal.push(carry % 10)
+            carry /= 10
+        }
+    }
+    let dlen = decimal.len()
+    while dlen > 1 && decimal[dlen - 1] == 0 {
+        dlen -= 1
+    }
+    decimal.truncate(dlen)
+    let is_zero = decimal.len() == 1 && decimal[0] == 0
+    let out = std.bytes.Bytes.with_capacity(decimal.len() + 1)
+    if neg && !is_zero {
+        out.push_byte('-')
+    }
+    let idx = decimal.len()
+    while idx > 0 {
+        idx -= 1
+        out.push_byte('0' + decimal[idx].to_u8())
+    }
+    out.to_str() ?? "0"
+}
+
+/// Port of `src/reader_literals.rs::integral_ratio_text`.
+/// Uses a leading cursor `rem_start` instead of `remove(0)` to avoid O(n) shifts.
+pub fn integral_ratio_text(n: str, d: str) -> Option<str> {
+    let nbytes: [u8] = n
+    let dbytes: [u8] = d
+    let nstart = strip_leading_zeros(nbytes, strip_leading_signs(nbytes))
+    let dstart = strip_leading_zeros(dbytes, strip_leading_signs(dbytes))
+    let dlen = dbytes.len() - dstart
+    if dlen == 0 {
+        return .None
+    }
+    let rem: Vec<u8> = []
+    let rem_start: u64 = 0
+    let quot = std.bytes.Bytes.new()
+    for ni in nstart..nbytes.len() {
+        rem.push(nbytes[ni] - '0')
+        while rem_start < rem.len() && rem[rem_start] == 0 {
+            rem_start += 1
+        }
+        let qdigit: u8 = 0
+        loop {
+            let rlen = rem.len() - rem_start
+            let ge = if rlen > dlen {
+                true
+            } else if rlen < dlen {
+                false
+            } else {
+                let is_ge = true
+                for k in 0..dlen {
+                    let rv = rem[rem_start + k]
+                    let dv = dbytes[dstart + k] - '0'
+                    if rv > dv {
+                        break
+                    }
+                    if rv < dv {
+                        is_ge = false
+                        break
+                    }
+                }
+                is_ge
+            }
+            if !ge {
+                break
+            }
+            let borrow: i16 = 0
+            let offset = rlen - dlen
+            let k = rlen
+            while k > 0 {
+                k -= 1
+                let dv: i16 = if k >= offset {
+                    (dbytes[dstart + k - offset] - '0').to_i16()
+                } else {
+                    0
+                }
+                let val: i16 = rem[rem_start + k].to_i16() - borrow - dv
+                if val < 0 {
+                    borrow = 1
+                    val += 10
+                } else {
+                    borrow = 0
+                }
+                rem[rem_start + k] = val.to_u8()
+            }
+            while rem_start < rem.len() && rem[rem_start] == 0 {
+                rem_start += 1
+            }
+            qdigit += 1
+        }
+        quot.push_byte('0' + qdigit)
+    }
+    if rem_start < rem.len() {
+        return .None
+    }
+    let qstr = quot.to_str() ?? return .None
+    let qbytes: [u8] = qstr
+    let mstart = strip_leading_zeros(qbytes, 0)
+    if mstart >= qbytes.len() {
+        return .Some("0")
+    }
+    let mag: view str = qstr[mstart..]
+    if nbytes.len() > 0 && nbytes[0] == '-' {
+        .Some("-$mag")
+    } else {
+        .Some(mag.to_owned())
+    }
+}
+
+pub fn integral_ratio(n: str, d: str) -> Option<f64> {
+    let .Some(exact) = integral_ratio_text(n, d) else {
+        return .None
+    }
+    parse_f64_compat(exact)
+}
+
+priv fn ratio_limbs(s: str) -> Vec<u32> {
+    let bytes: [u8] = s
+    let start = strip_leading_zeros(bytes, strip_leading_signs(bytes))
+    let out: Vec<u32> = []
+    let end = bytes.len()
+    while end > start {
+        let lo = if end >= start + 9 { end - 9 } else { start }
+        let chunk: view str = s[lo..end]
+        out.push(opt_parse_u32(chunk.to_owned()) ?? 0)
+        end = lo
+    }
+    out
+}
+
+priv fn mul_limbs(x: [u32], y: [u32]) -> Vec<u32> {
+    if x.len() == 0 || y.len() == 0 {
+        return []
+    }
+    let base: u64 = 1_000_000_000
+    let out: Vec<u32> = Vec.with_capacity(x.len() + y.len())
+    for _ in 0..(x.len() + y.len()) {
+        out.push(0)
+    }
+    for i in 0..x.len() {
+        let carry: u64 = 0
+        let a = x[i].to_u64()
+        for j in 0..y.len() {
+            let sum = out[i + j].to_u64() + a * y[j].to_u64() + carry
+            out[i + j] = (sum % base).to_u32()
+            carry = sum / base
+        }
+        out[i + y.len()] = (out[i + y.len()].to_u64() + carry).to_u32()
+    }
+    let len = out.len()
+    while len > 0 && out[len - 1] == 0 {
+        len -= 1
+    }
+    out.truncate(len)
+    out
+}
+
+pub fn ratio_equal(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let .Some(aslash) = find_byte(ab, 0, '/') else { return false }
+    let .Some(bslash) = find_byte(bb, 0, '/') else { return false }
+    let an: view str = a[..aslash]
+    let ad: view str = a[(aslash + 1)..]
+    let bn: view str = b[..bslash]
+    let bd: view str = b[(bslash + 1)..]
+    let an_l = ratio_limbs(an.to_owned())
+    let bn_l = ratio_limbs(bn.to_owned())
+    if an_l.len() == 0 && bn_l.len() == 0 {
+        return true
+    }
+    let aneg = ab.len() > 0 && ab[0] == '-'
+    let bneg = bb.len() > 0 && bb[0] == '-'
+    if aneg != bneg {
+        return false
+    }
+    let lhs = mul_limbs(an_l, ratio_limbs(bd.to_owned()))
+    let rhs = mul_limbs(bn_l, ratio_limbs(ad.to_owned()))
+    if lhs.len() != rhs.len() {
+        return false
+    }
+    for i in 0..lhs.len() {
+        if lhs[i] != rhs[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pow10_i32(exp: i32) -> f64 {
+    if exp == 0 {
+        return 1.0
+    }
+    let neg = exp < 0
+    let e: u32 = if neg { (-exp).cast_unsigned() } else { exp.cast_unsigned() }
+    let acc: f64 = 1.0
+    let base: f64 = 10.0
+    while e > 0 {
+        if (e & 1) == 1 {
+            acc *= base
+        }
+        e >>= 1
+        if e > 0 {
+            base *= base
+        }
+    }
+    if neg { 1.0 / acc } else { acc }
+}
+
+pub fn ratio_f64(n: str, d: str) -> f64 {
+    let nb: [u8] = n
+    let db: [u8] = d
+    let neg = nb.len() > 0 && nb[0] == '-'
+    let nstart = strip_leading_zeros(nb, strip_leading_signs(nb))
+    let dstart = strip_leading_zeros(db, 0)
+    let nlen = nb.len() - nstart
+    let dlen = db.len() - dstart
+    if nlen == 0 {
+        return 0.0
+    }
+    let n_take: u64 = if nlen < 30 { nlen } else { 30 }
+    let d_take: u64 = if dlen < 30 { dlen } else { 30 }
+    let n_slice: view str = n[nstart..(nstart + n_take)]
+    let d_slice: view str = d[dstart..(dstart + d_take)]
+    let n_val = parse_f64_compat(n_slice.to_owned()) ?? 0.0
+    let d_val = parse_f64_compat(d_slice.to_owned()) ?? 1.0
+    let v = n_val / d_val
+    let exp: i64 = (nlen - n_take).to_i64() - (dlen - d_take).to_i64()
+    if exp > 400 {
+        v = std.f64.INFINITY
+    } else if exp < -400 {
+        v = 0.0
+    } else {
+        while exp > 300 {
+            v *= 1e300
+            exp -= 300
+        }
+        while exp < -300 {
+            v *= 1e-300
+            exp += 300
+        }
+        v *= pow10_i32(exp.to_i32())
+    }
+    if neg && v != 0.0 { -v } else { v }
+}
+
+/// Port of `src/reader_literals.rs::number_key`.
+pub fn number_key(text: str, kind: light_cljs.literals.NumberKind) -> Option<NumberKey> {
+    match kind {
+        .Integer => .Some(NumberKey { category: 0, key: integer_key(text) })
+        .BigInteger => {
+            if text.len() == 0 || text.byte(text.len() - 1) != 'N' {
+                return .None
+            }
+            let body: view str = text[..(text.len() - 1)]
+            .Some(NumberKey { category: 0, key: integer_key(body.to_owned()) })
+        }
+        .Ratio => {
+            let bytes: [u8] = text
+            let .Some(slash) = find_byte(bytes, 0, '/') else {
+                return .None
+            }
+            let n: view str = text[..slash]
+            let d: view str = text[(slash + 1)..]
+            let .Some(exact) = integral_ratio_text(n.to_owned(), d.to_owned()) else {
+                return .None
+            }
+            .Some(NumberKey { category: 0, key: exact })
+        }
+        .Float => {
+            let .Some(value) = parse_number_f64(text, kind) else {
+                return .None
+            }
+            let bits: u64 = if value == 0.0 { 0 } else { value.to_bits() }
+            .Some(NumberKey { category: 1, key: format_u64_hex_lower(bits) })
+        }
+        .Decimal => {
+            if text.len() == 0 || text.byte(text.len() - 1) != 'M' {
+                return .None
+            }
+            let body: view str = text[..(text.len() - 1)]
+            let bbytes: [u8] = body
+            let neg = bbytes.len() > 0 && bbytes[0] == '-'
+            let ustart = strip_leading_signs(bbytes)
+            let (mend, exp_str): (u64, str) = match find_exp_sep(bbytes, ustart) {
+                .Some(ep) => {
+                    let es: view str = body[(ep + 1)..]
+                    (ep, es.to_owned())
+                }
+                .None => (bbytes.len(), "0")
+            }
+            let fraction: i64 = match find_byte(bbytes, ustart, '.') {
+                .Some(dp) => {
+                    if dp < mend {
+                        (mend - dp - 1).to_i64()
+                    } else {
+                        0
+                    }
+                }
+                .None => 0
+            }
+            let .Some(parsed_exp) = opt_parse_i64(exp_str) else {
+                return .None
+            }
+            let exponent = parsed_exp.checked_sub(fraction) ?? return .None
+            let digits_buf: Vec<u8> = []
+            let started = false
+            for i in ustart..mend {
+                let b = bbytes[i]
+                if b == '.' {
+                    continue
+                }
+                if !started && b == '0' {
+                    continue
+                }
+                started = true
+                digits_buf.push(b)
+            }
+            if digits_buf.len() == 0 {
+                return .Some(NumberKey { category: 2, key: "0" })
+            }
+            let dlen = digits_buf.len()
+            while dlen > 0 && digits_buf[dlen - 1] == '0' {
+                dlen -= 1
+                exponent = exponent.checked_add(1) ?? return .None
+            }
+            digits_buf.truncate(dlen)
+            let out = std.bytes.Bytes.with_capacity(digits_buf.len() + 24)
+            if neg {
+                out.push_byte('-')
+            }
+            out.push_bytes(digits_buf)
+            out.push_byte('e')
+            out.push_i64(exponent)
+            let ks = out.to_str() ?? return .None
+            .Some(NumberKey { category: 2, key: ks })
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn rl_mix_k(k: u32) -> u32 {
+    (k * 0xcc9e_2d51).rotate_left(15) * 0x1b87_3593
+}
+
+@overflow(wrap)
+priv fn rl_mix_h(h: u32, k: u32) -> u32 {
+    (h ^ rl_mix_k(k)).rotate_left(13) * 5 + 0xe654_6b64
+}
+
+@overflow(wrap)
+priv fn rl_finish(hash: u32, length: u32) -> u32 {
+    let h = hash ^ length
+    let h1 = (h ^ (h >> 16)) * 0x85eb_ca6b
+    let h2 = (h1 ^ (h1 >> 13)) * 0xc2b2_ae35
+    h2 ^ (h2 >> 16)
+}
+
+@overflow(wrap)
+priv fn bigint_hash(text: str) -> Option<u32> {
+    let bytes: [u8] = text
+    let neg = bytes.len() > 0 && bytes[0] == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    let words: Vec<u32> = [0]
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        let carry: u64 = (b - '0').to_u64()
+        for word in mut words {
+            let next: u64 = word.to_u64() * 10 + carry
+            word = next.to_u32()
+            carry = next >> 32
+        }
+        if carry != 0 {
+            words.push(carry.to_u32())
+        }
+    }
+    let h: u32 = 0
+    let idx = words.len()
+    while idx > 0 {
+        idx -= 1
+        h = h * 31 + words[idx]
+    }
+    if neg { .Some(0 - h) } else { .Some(h) }
+}
+
+@overflow(wrap)
+pub fn number_hash(category: u8, key: str) -> Option<u32> {
+    match category {
+        0 => {
+            if opt_parse_i64(key) is .Some(val) {
+                if val == 0 {
+                    return .Some(0)
+                }
+                let bits = val.cast_unsigned()
+                let h = rl_mix_h(rl_mix_h(0, bits.to_u32()), (bits >> 32).to_u32())
+                .Some(rl_finish(h, 8))
+            } else {
+                bigint_hash(key)
+            }
+        }
+        1 => {
+            let .Some(bits) = opt_parse_u64_radix(key, 16) else {
+                return .None
+            }
+            .Some((bits ^ (bits >> 32)).to_u32())
+        }
+        2 => {
+            if key == "0" {
+                return .Some(0)
+            }
+            let kbytes: [u8] = key
+            let .Some(ep) = find_byte(kbytes, 0, 'e') else {
+                return .None
+            }
+            let digits: view str = key[..ep]
+            let exp_str: view str = key[(ep + 1)..]
+            let .Some(exp_i32) = opt_parse_i32(exp_str.to_owned()) else {
+                return .None
+            }
+            let scale: u32 = (0 - exp_i32).cast_unsigned()
+            let .Some(bh) = bigint_hash(digits.to_owned()) else {
+                return .None
+            }
+            .Some(bh * 31 + scale)
+        }
+        _ => .None
+    }
+}
+
+pub fn collection_hash(hash: u32, count: u64) -> u32 {
+    rl_finish(rl_mix_h(0, hash), count.to_u32())
+}
+
+@overflow(wrap)
+priv fn java_string_hash(units: [u16]) -> u32 {
+    let h: u32 = 0
+    for i in 0..units.len() {
+        h = h * 31 + units[i].to_u32()
+    }
+    h
+}
+
+pub fn string_hash(units: [u16]) -> u32 {
+    let h = java_string_hash(units)
+    if h == 0 {
+        0
+    } else {
+        rl_finish(rl_mix_h(0, h), 4)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HashNameKind {
+    Symbol
+    Keyword
+}
+
+@overflow(wrap)
+pub fn named_hash(kind: HashNameKind, has_ns: bool, ns: [u16], name: [u16]) -> u32 {
+    let n = name.len()
+    let pairs_end = n - (n % 2)
+    let h: u32 = 0
+    let i: u64 = 0
+    while i < pairs_end {
+        let k: u32 = name[i].to_u32() | (name[i + 1].to_u32() << 16)
+        h = rl_mix_h(h, k)
+        i += 2
+    }
+    if i < n {
+        h ^= rl_mix_k(name[i].to_u32())
+    }
+    let seed = rl_finish(h, (n * 2).to_u32())
+    let ns_h: u32 = if has_ns { java_string_hash(ns) } else { 0 }
+    let res = seed ^ (ns_h + 0x9e37_79b9 + (seed << 6) + (seed.cast_signed() >> 2).cast_unsigned())
+    match kind {
+        .Keyword => res + 0x9e37_79b9
+        .Symbol => res
+    }
+}
+
+pub fn uuid(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    if bytes.len() > 36 {
+        return .None
+    }
+    let widths: [u64; 5] = [8, 4, 4, 4, 12]
+    let out = std.bytes.Bytes.with_capacity(36)
+    let part_start: u64 = 0
+    let part_idx: u64 = 0
+    for i in 0..(bytes.len() + 1) {
+        let at_sep = i == bytes.len() || bytes[i] == '-'
+        if !at_sep {
+            if !is_ascii_hexdigit(bytes[i]) {
+                return .None
+            }
+            continue
+        }
+        if part_idx >= 5 || i == part_start {
+            return .None
+        }
+        let part: view str = text[part_start..i]
+        let .Some(n) = opt_parse_u64_radix(part.to_owned(), 16) else {
+            return .None
+        }
+        let w = widths[part_idx]
+        let mask: u64 = (1u64 << (w * 4)) - 1
+        if part_idx > 0 {
+            out.push_byte('-')
+        }
+        out.push_str(format_u64_hex_padded(n & mask, w))
+        part_idx += 1
+        part_start = i + 1
+    }
+    if part_idx != 5 {
+        return .None
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn parse_fixed_digits(text: str, pos: u64, n: u64) -> Option<(i64, u64)> {
+    let bytes: [u8] = text
+    if pos + n > bytes.len() {
+        return .None
+    }
+    for i in pos..(pos + n) {
+        if !is_ascii_digit(bytes[i]) {
+            return .None
+        }
+    }
+    let slice: view str = text[pos..(pos + n)]
+    let .Some(v) = opt_parse_i64(slice.to_owned()) else {
+        return .None
+    }
+    .Some((v, pos + n))
+}
+
+priv fn div_euclid_400(y: i64) -> i64 {
+    let q = y / 400
+    let r = y % 400
+    if r < 0 { q - 1 } else { q }
+}
+
+pub fn instant(text: str) -> Option<i64> {
+    let bytes: [u8] = text
+    let .Some((year, pos)) = parse_fixed_digits(text, 0, 4) else {
+        return .None
+    }
+    let delims: [u8; 5] = ['-', '-', 'T', ':', ':']
+    let fields: [i64; 5] = [1, 1, 0, 0, 0]
+    let supplied: u64 = 0
+    for i in 0..5 {
+        if pos < bytes.len() && bytes[pos] == delims[i] {
+            let .Some((val, next_pos)) = parse_fixed_digits(text, pos + 1, 2) else {
+                return .None
+            }
+            fields[i] = val
+            pos = next_pos
+            supplied += 1
+        } else {
+            break
+        }
+    }
+    let month = fields[0]
+    let day = fields[1]
+    let hour = fields[2]
+    let minute = fields[3]
+    let second = fields[4]
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let feb: i64 = if leap { 29 } else { 28 }
+    let days: [i64; 12] = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if month < 1 || month > 12 {
+        return .None
+    }
+    if day < 1 || day > days[(month - 1).to_u64()] || hour > 23 || minute > 59 || second > 59 {
+        return .None
+    }
+    let millis: i64 = 0
+    if pos < bytes.len() && bytes[pos] == '.' {
+        if supplied != 5 {
+            return .None
+        }
+        pos += 1
+        let fstart = pos
+        while pos < bytes.len() && is_ascii_digit(bytes[pos]) {
+            pos += 1
+        }
+        if pos == fstart {
+            return .None
+        }
+        let mbytes: [u8; 3] = ['0', '0', '0']
+        let take: u64 = if pos - fstart < 3 { pos - fstart } else { 3 }
+        for k in 0..take {
+            mbytes[k] = bytes[fstart + k]
+        }
+        millis = ((mbytes[0] - '0').to_i64() * 100)
+            + ((mbytes[1] - '0').to_i64() * 10)
+            + (mbytes[2] - '0').to_i64()
+    }
+    let offset: i64 = 0
+    if pos < bytes.len() && bytes[pos] == 'Z' {
+        pos += 1
+    } else if pos < bytes.len() && (bytes[pos] == '+' || bytes[pos] == '-') {
+        let sign: i64 = if bytes[pos] == '-' { -1 } else { 1 }
+        pos += 1
+        let .Some((h, p1)) = parse_fixed_digits(text, pos, 2) else { return .None }
+        if p1 >= bytes.len() || bytes[p1] != ':' {
+            return .None
+        }
+        let .Some((m, p2)) = parse_fixed_digits(text, p1 + 1, 2) else { return .None }
+        if h > 18 || m > 59 || (h == 18 && m != 0) {
+            return .None
+        }
+        offset = sign * (h * 60 + m)
+        pos = p2
+    }
+    if pos != bytes.len() {
+        return .None
+    }
+    let y: i64 = year - (if month <= 2 { 1 } else { 0 })
+    let era = div_euclid_400(y)
+    let yoe = y - era * 400
+    let mp: i64 = month + (if month > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    .Some(((era * 146097 + doe - 719468) * 86400 + hour * 3600 + minute * 60 + second - offset * 60) * 1000 + millis)
+}
+
+test "reader_literals f64 compat and instant edge cases" {
+    assert parse_f64_compat("+1.5") == .Some(1.5)
+    assert parse_f64_compat("1.") == .Some(1.0)
+    assert parse_f64_compat("1.e5") == .Some(1e5)
+    assert (parse_f64_compat("-0.0") ?? 1.0).to_bits() == (-0.0f64).to_bits()
+    assert parse_f64_compat("1e309") == .Some(std.f64.INFINITY)
+    assert parse_f64_compat("1e-400") == .Some(0.0)
+    assert parse_cljs_i64("-9223372036854775808") == .Some(std.i64.MIN)
+    assert parse_cljs_i64("0x7fffffffffffffff") == .Some(std.i64.MAX)
+    assert uuid("00000000-0-0-0-a") == .Some("00000000-0000-0000-0000-00000000000a")
+    assert instant("1970-01-01T00:00:00Z") == .Some(0)
+    assert instant("0000-01-01T00:00:00Z").is_some()
+    assert ratio_equal("-2/4", "-1/2")
+    assert !ratio_equal("1/2", "-1/2")
+    assert integral_ratio_text("100", "25") == .Some("4")
+    assert integral_ratio_text("100", "3") == .None
+}

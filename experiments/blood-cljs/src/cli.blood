@@ -795,6 +795,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd == "check-file" && args.len() > 1 {
         return run_check_file(args[1])
     }
+    if cmd == "stage2-smoke-internal" {
+        let _ = light_cljs.stage2_cli.exercise_stage2_helpers()
+        return 0
+    }
+    if cmd.starts_with("stage2-") {
+        return light_cljs.stage2_cli.run_stage2_cmd(args)
+    }
     std.sys.Stdio.eprintln("unknown subcommand: $cmd")
     2
 }
