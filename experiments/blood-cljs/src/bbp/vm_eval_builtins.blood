@@ -276,6 +276,37 @@ const B_PROMISE_ALL_SETTLED: u32 = 351
 const B_PROMISE_ANY: u32 = 352
 const B_PROMISE_WITH_RESOLVERS: u32 = 353
 const B_QUEUE_MICROTASK: u32 = 354
+const B_GEN_P_NEXT: u32 = 355
+const B_GEN_P_RETURN: u32 = 356
+const B_GEN_P_THROW: u32 = 357
+const B_TA_INT8: u32 = 358
+const B_TA_UINT8: u32 = 359
+const B_TA_UINT8C: u32 = 360
+const B_TA_INT16: u32 = 361
+const B_TA_UINT16: u32 = 362
+const B_TA_INT32: u32 = 363
+const B_TA_UINT32: u32 = 364
+const B_TA_FLOAT32: u32 = 365
+const B_TA_FLOAT64: u32 = 366
+const B_TA_BIGINT64: u32 = 367
+const B_TA_BIGUINT64: u32 = 368
+const B_TA_FROM: u32 = 369
+const B_TA_OF: u32 = 370
+const B_TA_P_SUBARRAY: u32 = 371
+const B_TA_P_SLICE: u32 = 372
+const B_TA_P_SET: u32 = 373
+const B_TA_P_FILL: u32 = 374
+const B_TA_P_MAP: u32 = 375
+const B_TA_P_FILTER: u32 = 376
+const B_TA_P_REDUCE: u32 = 377
+const B_TA_P_FOREACH: u32 = 378
+const B_TA_P_INDEXOF: u32 = 379
+const B_TA_P_INCLUDES: u32 = 380
+const B_TA_P_JOIN: u32 = 381
+const B_TA_P_REVERSE: u32 = 382
+const B_TA_P_AT: u32 = 383
+const B_TA_P_ITER: u32 = 384
+const B_AB_IS_VIEW: u32 = 385
 
 pub fn install_repl_io_builtins(mut h: bbp.vm.eval_core.VmHeap) {
     let gid = h.global_id
@@ -695,6 +726,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     h.set_prop_own_flags(bbp.vm.value.id(ab_ctor).to_u64(), "prototype", bbp.vm.value.object(h.ab_proto.to_i64()), false)
     h.set_prop_own_flags(h.ab_proto.to_u64(), "constructor", ab_ctor, false)
     def_getter(mut h, h.ab_proto, "byteLength", B_AB_P_BYTE_LEN)
+    def_method(mut h, bbp.vm.value.id(ab_ctor), "isView", B_AB_IS_VIEW)
     h.set_prop_own_flags(gid.to_u64(), "ArrayBuffer", ab_ctor, false)
 
     let dv_ctor = h.alloc_builtin(B_DATA_VIEW)
@@ -755,6 +787,49 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, prom_cid, "withResolvers", B_PROMISE_WITH_RESOLVERS)
     h.set_prop_own_flags(gid.to_u64(), "Promise", prom_ctor, false)
     def_method(mut h, gid, "queueMicrotask", B_QUEUE_MICROTASK)
+
+    // Generator.prototype
+    def_method(mut h, h.gen_proto, "next", B_GEN_P_NEXT)
+    def_method(mut h, h.gen_proto, "return", B_GEN_P_RETURN)
+    def_method(mut h, h.gen_proto, "throw", B_GEN_P_THROW)
+    def_sym_method(mut h, h.gen_proto, 0, B_ITER_SELF)
+
+    // TypedArray shared prototype + 11 constructors
+    def_method(mut h, h.ta_proto, "subarray", B_TA_P_SUBARRAY)
+    def_method(mut h, h.ta_proto, "slice", B_TA_P_SLICE)
+    def_method(mut h, h.ta_proto, "set", B_TA_P_SET)
+    def_method(mut h, h.ta_proto, "fill", B_TA_P_FILL)
+    def_method(mut h, h.ta_proto, "map", B_TA_P_MAP)
+    def_method(mut h, h.ta_proto, "filter", B_TA_P_FILTER)
+    def_method(mut h, h.ta_proto, "reduce", B_TA_P_REDUCE)
+    def_method(mut h, h.ta_proto, "forEach", B_TA_P_FOREACH)
+    def_method(mut h, h.ta_proto, "indexOf", B_TA_P_INDEXOF)
+    def_method(mut h, h.ta_proto, "includes", B_TA_P_INCLUDES)
+    def_method(mut h, h.ta_proto, "join", B_TA_P_JOIN)
+    def_method(mut h, h.ta_proto, "toString", B_TA_P_JOIN)
+    def_method(mut h, h.ta_proto, "reverse", B_TA_P_REVERSE)
+    def_method(mut h, h.ta_proto, "at", B_TA_P_AT)
+    def_sym_method(mut h, h.ta_proto, 0, B_TA_P_ITER)
+    let ta_names: [str; 11] = [
+        "Int8Array", "Uint8Array", "Uint8ClampedArray",
+        "Int16Array", "Uint16Array",
+        "Int32Array", "Uint32Array",
+        "Float32Array", "Float64Array",
+        "BigInt64Array", "BigUint64Array"
+    ]
+    for ti in 0..11u64 {
+        let ctor = h.alloc_builtin(B_TA_INT8 + ti.to_u32())
+        let cid = bbp.vm.value.id(ctor)
+        let proto = h.ta_protos[ti]
+        let bpe = bbp.vm.value.number(bbp.vm.eval_core.ta_elem_size(ti.to_u8()).to_f64())
+        h.set_prop_own_flags(cid.to_u64(), "prototype", bbp.vm.value.object(proto.to_i64()), false)
+        h.set_prop_own_flags(cid.to_u64(), "BYTES_PER_ELEMENT", bpe, false)
+        h.set_prop_own_flags(proto.to_u64(), "constructor", ctor, false)
+        h.set_prop_own_flags(proto.to_u64(), "BYTES_PER_ELEMENT", bpe, false)
+        def_method(mut h, cid, "from", B_TA_FROM)
+        def_method(mut h, cid, "of", B_TA_OF)
+        h.set_prop_own_flags(gid.to_u64(), ta_names[ti], ctor, false)
+    }
 }
 
 // --- JSON parser/serializer directly on VmHeap ---
@@ -1162,6 +1237,117 @@ priv fn propagate_err(mut h: bbp.vm.eval_core.VmHeap, er: bbp.vm.eval_core.EvalR
         h.fault = er.fault
     }
     bbp.vm.value.js_undefined()
+}
+
+priv fn alloc_ta_backing(mut h: bbp.vm.eval_core.VmHeap, elem_kind: u8, length: u64) -> bbp.vm.value.Value {
+    let sz = bbp.vm.eval_core.ta_elem_size(elem_kind)
+    let blen = length * sz
+    let buf: Vec<u8> = Vec.with_capacity(blen)
+    for _ in 0..blen { buf.push(0) }
+    let bidx = h.buffers.len().to_u32()
+    h.buffers.push(move buf)
+    let buf_oid = h.alloc_obj(.JsArrayBuffer, .Some(h.ab_proto))
+    h.objs[buf_oid.to_u64()].func_id = bidx
+    let tidx = h.typed_arrays.len().to_u32()
+    h.typed_arrays.push(bbp.vm.eval_core.TypedArrayState {
+        elem_kind
+        buf_oid
+        buf_idx: bidx
+        byte_offset: 0
+        length
+    })
+    let oid = h.alloc_obj(.JsTypedArray, .Some(h.ta_protos[elem_kind.to_u64()]))
+    h.objs[oid.to_u64()].func_id = tidx
+    bbp.vm.value.object(oid.to_i64())
+}
+
+priv fn construct_typed_array(
+    mut h: bbp.vm.eval_core.VmHeap,
+    elem_kind: u8,
+    args: [bbp.vm.value.Value],
+    constructing: bool
+) -> bbp.vm.value.Value {
+    if !constructing {
+        return h.throw_error(h.type_err_proto, "TypeError", "Constructor TypedArray requires 'new'")
+    }
+    let a0 = if args.len() > 0 { args[0] } else { bbp.vm.value.js_undefined() }
+    let sz = bbp.vm.eval_core.ta_elem_size(elem_kind)
+    if bbp.vm.value.is_object(a0) {
+        let oid = bbp.vm.value.id(a0).to_u64()
+        if h.objs[oid].kind is .JsArrayBuffer {
+            let bidx = h.objs[oid].func_id
+            let blen = h.buffers[bidx.to_u64()].len()
+            let off: u64 = if args.len() > 1 && !bbp.vm.value.is_undefined(args[1]) {
+                bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, args[1])).to_u64()
+            } else { 0 }
+            if off > blen || (off % sz) != 0 {
+                return h.throw_error(h.range_err_proto, "RangeError", "Invalid typed array byte offset")
+            }
+            let len: u64 = if args.len() > 2 && !bbp.vm.value.is_undefined(args[2]) {
+                bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, args[2])).to_u64()
+            } else {
+                if ((blen - off) % sz) != 0 {
+                    return h.throw_error(h.range_err_proto, "RangeError", "byte length must be a multiple of element size")
+                }
+                (blen - off) / sz
+            }
+            if off + len * sz > blen {
+                return h.throw_error(h.range_err_proto, "RangeError", "Invalid typed array length")
+            }
+            let tidx = h.typed_arrays.len().to_u32()
+            h.typed_arrays.push(bbp.vm.eval_core.TypedArrayState {
+                elem_kind
+                buf_oid: bbp.vm.value.id(a0)
+                buf_idx: bidx
+                byte_offset: off
+                length: len
+            })
+            let ta_oid = h.alloc_obj(.JsTypedArray, .Some(h.ta_protos[elem_kind.to_u64()]))
+            h.objs[ta_oid.to_u64()].func_id = tidx
+            return bbp.vm.value.object(ta_oid.to_i64())
+        }
+        if h.objs[oid].kind is .JsTypedArray {
+            let src = h.typed_arrays[h.objs[oid].func_id.to_u64()]
+            let dst_v = alloc_ta_backing(mut h, elem_kind, src.length)
+            let dst = h.typed_arrays[h.objs[bbp.vm.value.id(dst_v).to_u64()].func_id.to_u64()]
+            for i in 0..src.length {
+                let ev = bbp.vm.eval_core.ta_get_elem(mut h, src, i)
+                bbp.vm.eval_core.ta_set_elem(mut h, dst, i, ev)
+            }
+            return dst_v
+        }
+        let items = arr_copy_elems(h, a0)
+        if !items.is_empty() || h.objs[oid].kind is .Array || h.objs[oid].kind is .JsSet {
+            let dst_v = alloc_ta_backing(mut h, elem_kind, items.len())
+            let dst = h.typed_arrays[h.objs[bbp.vm.value.id(dst_v).to_u64()].func_id.to_u64()]
+            for i in 0..items.len() {
+                bbp.vm.eval_core.ta_set_elem(mut h, dst, i, items[i])
+            }
+            return dst_v
+        }
+    }
+    let len_i = if bbp.vm.value.is_undefined(a0) { 0 } else { bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0)) }
+    if len_i < 0 {
+        return h.throw_error(h.range_err_proto, "RangeError", "Invalid typed array length")
+    }
+    alloc_ta_backing(mut h, elem_kind, len_i.to_u64())
+}
+
+priv fn ta_elem_kind_of_ctor(h: bbp.vm.eval_core.VmHeap, ctor: bbp.vm.value.Value) -> Option<u8> {
+    if !bbp.vm.value.is_object(ctor) { return .None }
+    let oid = bbp.vm.value.id(ctor).to_u64()
+    if oid >= h.objs.len() || !(h.objs[oid].kind is .Builtin) { return .None }
+    let bid = h.objs[oid].func_id
+    if bid >= B_TA_INT8 && bid <= B_TA_BIGUINT64 {
+        return .Some((bid - B_TA_INT8).to_u8())
+    }
+    .None
+}
+
+priv fn norm_ta_idx(raw: i64, len: u64) -> u64 {
+    let li = len.to_i64()
+    let c = if raw < 0 { li + raw } else { raw }
+    if c < 0 { 0 } else if c > li { len } else { c.to_u64() }
 }
 
 pub fn call_builtin(
@@ -1732,6 +1918,23 @@ pub fn call_builtin(
                     h.objs[out_id.to_u64()].elems.push(sv)
                 }
             } else if bbp.vm.value.is_object(a0) {
+                let a0_oid = bbp.vm.value.id(a0).to_u64()
+                if h.objs[a0_oid].kind is .JsTypedArray {
+                    let sta = h.typed_arrays[h.objs[a0_oid].func_id.to_u64()]
+                    for i in 0..sta.length {
+                        let ev = bbp.vm.eval_core.ta_get_elem(mut h, sta, i)
+                        if is_callable(h, a1) {
+                            let cargs: [bbp.vm.value.Value] = [ev, bbp.vm.value.number(i.to_f64())]
+                            match h.call_sync(code, step_limit, a1, a2, cargs, false) {
+                                .Ok(mv) => h.objs[out_id.to_u64()].elems.push(mv)
+                                .Err(er) => return propagate_err(mut h, er)
+                            }
+                        } else {
+                            h.objs[out_id.to_u64()].elems.push(ev)
+                        }
+                    }
+                    return bbp.vm.value.object(out_id.to_i64())
+                }
                 let src = arr_copy_elems(h, a0)
                 if !src.is_empty() || h.objs[bbp.vm.value.id(a0).to_u64()].kind is .Array || h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsSet {
                     for i in 0..src.len() {
@@ -3289,6 +3492,311 @@ pub fn call_builtin(
                 fn_val: a0
             })
             bbp.vm.value.js_undefined()
+        }
+
+        // --- Generators ---
+        B_GEN_P_NEXT => bbp.vm.eval_core.gen_resume(mut h, code, step_limit, recv, 0, a0)
+        B_GEN_P_RETURN => bbp.vm.eval_core.gen_resume(mut h, code, step_limit, recv, 1, a0)
+        B_GEN_P_THROW => bbp.vm.eval_core.gen_resume(mut h, code, step_limit, recv, 2, a0)
+
+        // --- ArrayBuffer.isView + TypedArrays ---
+        B_AB_IS_VIEW => {
+            if !bbp.vm.value.is_object(a0) { return bbp.vm.value.boolean(false) }
+            let k = h.objs[bbp.vm.value.id(a0).to_u64()].kind
+            bbp.vm.value.boolean(k is .JsDataView || k is .JsTypedArray)
+        }
+        B_TA_INT8 | B_TA_UINT8 | B_TA_UINT8C | B_TA_INT16 | B_TA_UINT16
+        | B_TA_INT32 | B_TA_UINT32 | B_TA_FLOAT32 | B_TA_FLOAT64
+        | B_TA_BIGINT64 | B_TA_BIGUINT64 => {
+            construct_typed_array(mut h, (bid - B_TA_INT8).to_u8(), args, constructing)
+        }
+        B_TA_FROM => {
+            let ek = ta_elem_kind_of_ctor(h, recv) ?? 1
+            let src_elems: Vec<bbp.vm.value.Value> = if bbp.vm.value.is_object(a0) {
+                let oid = bbp.vm.value.id(a0).to_u64()
+                if h.objs[oid].kind is .JsTypedArray {
+                    let sta = h.typed_arrays[h.objs[oid].func_id.to_u64()]
+                    let tmp: Vec<bbp.vm.value.Value> = Vec.with_capacity(sta.length)
+                    for i in 0..sta.length { tmp.push(bbp.vm.eval_core.ta_get_elem(mut h, sta, i)) }
+                    move tmp
+                } else {
+                    arr_copy_elems(h, a0)
+                }
+            } else { [] }
+            let dst_v = alloc_ta_backing(mut h, ek, src_elems.len())
+            let dst = h.typed_arrays[h.objs[bbp.vm.value.id(dst_v).to_u64()].func_id.to_u64()]
+            for i in 0..src_elems.len() {
+                let v = if is_callable(h, a1) {
+                    let cargs: [bbp.vm.value.Value] = [src_elems[i], bbp.vm.value.number(i.to_f64())]
+                    match h.call_sync(code, step_limit, a1, a2, cargs, false) {
+                        .Ok(mv) => mv
+                        .Err(er) => return propagate_err(mut h, er)
+                    }
+                } else { src_elems[i] }
+                bbp.vm.eval_core.ta_set_elem(mut h, dst, i, v)
+            }
+            dst_v
+        }
+        B_TA_OF => {
+            let ek = ta_elem_kind_of_ctor(h, recv) ?? 1
+            let dst_v = alloc_ta_backing(mut h, ek, args.len())
+            let dst = h.typed_arrays[h.objs[bbp.vm.value.id(dst_v).to_u64()].func_id.to_u64()]
+            for i in 0..args.len() {
+                bbp.vm.eval_core.ta_set_elem(mut h, dst, i, args[i])
+            }
+            dst_v
+        }
+        B_TA_P_SUBARRAY => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return h.throw_error(h.type_err_proto, "TypeError", "subarray requires a TypedArray receiver")
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let s = if args.len() > 0 && !bbp.vm.value.is_undefined(a0) {
+                norm_ta_idx(bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0)), ta.length)
+            } else { 0 }
+            let e = if args.len() > 1 && !bbp.vm.value.is_undefined(a1) {
+                norm_ta_idx(bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a1)), ta.length)
+            } else { ta.length }
+            let nlen = if e > s { e - s } else { 0 }
+            let sz = bbp.vm.eval_core.ta_elem_size(ta.elem_kind)
+            let tidx = h.typed_arrays.len().to_u32()
+            h.typed_arrays.push(bbp.vm.eval_core.TypedArrayState {
+                elem_kind: ta.elem_kind
+                buf_oid: ta.buf_oid
+                buf_idx: ta.buf_idx
+                byte_offset: ta.byte_offset + s * sz
+                length: nlen
+            })
+            let oid = h.alloc_obj(.JsTypedArray, .Some(h.ta_protos[ta.elem_kind.to_u64()]))
+            h.objs[oid.to_u64()].func_id = tidx
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_TA_P_SLICE => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return h.throw_error(h.type_err_proto, "TypeError", "slice requires a TypedArray receiver")
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let s = if args.len() > 0 && !bbp.vm.value.is_undefined(a0) {
+                norm_ta_idx(bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0)), ta.length)
+            } else { 0 }
+            let e = if args.len() > 1 && !bbp.vm.value.is_undefined(a1) {
+                norm_ta_idx(bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a1)), ta.length)
+            } else { ta.length }
+            let nlen = if e > s { e - s } else { 0 }
+            let dst_v = alloc_ta_backing(mut h, ta.elem_kind, nlen)
+            let dst = h.typed_arrays[h.objs[bbp.vm.value.id(dst_v).to_u64()].func_id.to_u64()]
+            for i in 0..nlen {
+                let ev = bbp.vm.eval_core.ta_get_elem(mut h, ta, s + i)
+                bbp.vm.eval_core.ta_set_elem(mut h, dst, i, ev)
+            }
+            dst_v
+        }
+        B_TA_P_SET => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return h.throw_error(h.type_err_proto, "TypeError", "set requires a TypedArray receiver")
+            }
+            let dst = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let off_i = if args.len() > 1 && !bbp.vm.value.is_undefined(a1) {
+                bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a1))
+            } else { 0 }
+            if off_i < 0 { return h.throw_error(h.range_err_proto, "RangeError", "offset is out of bounds") }
+            let off = off_i.to_u64()
+            if bbp.vm.value.is_object(a0) && (h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsTypedArray) {
+                let src = h.typed_arrays[h.objs[bbp.vm.value.id(a0).to_u64()].func_id.to_u64()]
+                if off + src.length > dst.length {
+                    return h.throw_error(h.range_err_proto, "RangeError", "offset is out of bounds")
+                }
+                let tmp: Vec<bbp.vm.value.Value> = Vec.with_capacity(src.length)
+                for i in 0..src.length { tmp.push(bbp.vm.eval_core.ta_get_elem(mut h, src, i)) }
+                for i in 0..tmp.len() { bbp.vm.eval_core.ta_set_elem(mut h, dst, off + i, tmp[i]) }
+            } else {
+                let items = arr_copy_elems(h, a0)
+                if off + items.len() > dst.length {
+                    return h.throw_error(h.range_err_proto, "RangeError", "offset is out of bounds")
+                }
+                for i in 0..items.len() { bbp.vm.eval_core.ta_set_elem(mut h, dst, off + i, items[i]) }
+            }
+            bbp.vm.value.js_undefined()
+        }
+        B_TA_P_FILL => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return h.throw_error(h.type_err_proto, "TypeError", "fill requires a TypedArray receiver")
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let s = if args.len() > 1 && !bbp.vm.value.is_undefined(a1) {
+                norm_ta_idx(bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a1)), ta.length)
+            } else { 0 }
+            let e = if args.len() > 2 && !bbp.vm.value.is_undefined(a2) {
+                norm_ta_idx(bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a2)), ta.length)
+            } else { ta.length }
+            for i in s..e { bbp.vm.eval_core.ta_set_elem(mut h, ta, i, a0) }
+            recv
+        }
+        B_TA_P_MAP => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return h.throw_error(h.type_err_proto, "TypeError", "map requires a TypedArray receiver")
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let dst_v = alloc_ta_backing(mut h, ta.elem_kind, ta.length)
+            let dst = h.typed_arrays[h.objs[bbp.vm.value.id(dst_v).to_u64()].func_id.to_u64()]
+            for i in 0..ta.length {
+                let ev = bbp.vm.eval_core.ta_get_elem(mut h, ta, i)
+                let cargs: [bbp.vm.value.Value] = [ev, bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(mv) => bbp.vm.eval_core.ta_set_elem(mut h, dst, i, mv)
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            dst_v
+        }
+        B_TA_P_FILTER => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return h.throw_error(h.type_err_proto, "TypeError", "filter requires a TypedArray receiver")
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let kept: Vec<bbp.vm.value.Value> = []
+            for i in 0..ta.length {
+                let ev = bbp.vm.eval_core.ta_get_elem(mut h, ta, i)
+                let cargs: [bbp.vm.value.Value] = [ev, bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(mv) => { if bbp.vm.eval_core.to_bool(h, mv) { kept.push(ev) } }
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            let dst_v = alloc_ta_backing(mut h, ta.elem_kind, kept.len())
+            let dst = h.typed_arrays[h.objs[bbp.vm.value.id(dst_v).to_u64()].func_id.to_u64()]
+            for i in 0..kept.len() { bbp.vm.eval_core.ta_set_elem(mut h, dst, i, kept[i]) }
+            dst_v
+        }
+        B_TA_P_REDUCE => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return h.throw_error(h.type_err_proto, "TypeError", "reduce requires a TypedArray receiver")
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let start: u64 = 0
+            let acc = if args.len() > 1 {
+                a1
+            } else {
+                if ta.length == 0 {
+                    return h.throw_error(h.type_err_proto, "TypeError", "Reduce of empty typed array with no initial value")
+                }
+                start = 1
+                bbp.vm.eval_core.ta_get_elem(mut h, ta, 0)
+            }
+            for i in start..ta.length {
+                let ev = bbp.vm.eval_core.ta_get_elem(mut h, ta, i)
+                let cargs: [bbp.vm.value.Value] = [acc, ev, bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, bbp.vm.value.js_undefined(), cargs, false) {
+                    .Ok(nv) => { acc = nv }
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            acc
+        }
+        B_TA_P_FOREACH => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return h.throw_error(h.type_err_proto, "TypeError", "forEach requires a TypedArray receiver")
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            for i in 0..ta.length {
+                let ev = bbp.vm.eval_core.ta_get_elem(mut h, ta, i)
+                let cargs: [bbp.vm.value.Value] = [ev, bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(_) => ()
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            bbp.vm.value.js_undefined()
+        }
+        B_TA_P_INDEXOF => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return bbp.vm.value.number(-1.0f64)
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let from = if args.len() > 1 {
+                norm_ta_idx(bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a1)), ta.length)
+            } else { 0 }
+            for i in from..ta.length {
+                let ev = bbp.vm.eval_core.ta_get_elem(mut h, ta, i)
+                if bbp.vm.eval_core.strict_eq(h, ev, a0) {
+                    return bbp.vm.value.number(i.to_f64())
+                }
+            }
+            bbp.vm.value.number(-1.0f64)
+        }
+        B_TA_P_INCLUDES => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return bbp.vm.value.boolean(false)
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let from = if args.len() > 1 {
+                norm_ta_idx(bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a1)), ta.length)
+            } else { 0 }
+            for i in from..ta.length {
+                let ev = bbp.vm.eval_core.ta_get_elem(mut h, ta, i)
+                let eq = bbp.vm.eval_core.strict_eq(h, ev, a0)
+                    || (bbp.vm.value.is_number(ev) && bbp.vm.value.is_number(a0)
+                        && bbp.vm.value.num(ev) != bbp.vm.value.num(ev)
+                        && bbp.vm.value.num(a0) != bbp.vm.value.num(a0))
+                if eq { return bbp.vm.value.boolean(true) }
+            }
+            bbp.vm.value.boolean(false)
+        }
+        B_TA_P_JOIN => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return h.intern_str("")
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let sep = if args.len() > 0 && !bbp.vm.value.is_undefined(a0) {
+                bbp.vm.eval_core.to_str_utf8(h, a0)
+            } else { "," }
+            let out = std.bytes.Bytes.new()
+            for i in 0..ta.length {
+                if i > 0 { out.push_str(sep) }
+                let ev = bbp.vm.eval_core.ta_get_elem(mut h, ta, i)
+                out.push_str(bbp.vm.eval_core.to_str_utf8(h, ev))
+            }
+            h.intern_str(out.to_str() ?? "")
+        }
+        B_TA_P_REVERSE => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return recv
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let half = ta.length / 2
+            for i in 0..half {
+                let j = ta.length - 1 - i
+                let vi = bbp.vm.eval_core.ta_get_elem(mut h, ta, i)
+                let vj = bbp.vm.eval_core.ta_get_elem(mut h, ta, j)
+                bbp.vm.eval_core.ta_set_elem(mut h, ta, i, vj)
+                bbp.vm.eval_core.ta_set_elem(mut h, ta, j, vi)
+            }
+            recv
+        }
+        B_TA_P_AT => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                return bbp.vm.value.js_undefined()
+            }
+            let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let raw = bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0))
+            let idx = if raw < 0 { ta.length.to_i64() + raw } else { raw }
+            if idx < 0 || idx >= ta.length.to_i64() { return bbp.vm.value.js_undefined() }
+            bbp.vm.eval_core.ta_get_elem(mut h, ta, idx.to_u64())
+        }
+        B_TA_P_ITER => {
+            let it_id = h.alloc_obj(.ArrayIter, .None)
+            if bbp.vm.value.is_object(recv) && (h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsTypedArray) {
+                let ta = h.typed_arrays[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+                for i in 0..ta.length {
+                    let ev = bbp.vm.eval_core.ta_get_elem(mut h, ta, i)
+                    h.objs[it_id.to_u64()].elems.push(ev)
+                }
+            }
+            h.objs[it_id.to_u64()].iter_idx = 0
+            h.objs[it_id.to_u64()].cell_init = false
+            let next_id = h.alloc_obj(.NativeIterNext, .Some(h.fn_proto))
+            h.set_prop_own_flags(it_id.to_u64(), "next", bbp.vm.value.object(next_id.to_i64()), true)
+            bbp.vm.value.object(it_id.to_i64())
         }
 
         _ => bbp.vm.value.js_undefined()

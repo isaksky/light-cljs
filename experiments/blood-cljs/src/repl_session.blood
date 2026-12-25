@@ -616,6 +616,12 @@ priv fn ReplSession.eval_form_internal(
     let unit = light_cljs.emitter.emit_interactive_unit(ares.program, s.manifest, s.terse)
     let call_js = "($unit)(globalThis.__lightRt);"
     let res = s.vm.eval_script(call_js, FORM_STEP_LIMIT)
+    if res.status == .Returned {
+        let jobs = s.vm.run_jobs(FORM_STEP_LIMIT)
+        if jobs.status != .Returned {
+            res = jobs
+        }
+    }
     match res.status {
         .Returned => {
             s.state.macro_host.queue_program_defs(ares.program, s.manifest, s.terse)
@@ -701,6 +707,10 @@ pub fn ReplSession.eval_script_source(
         append_buf(mut err_bytes, step.stderr_bytes.view_of())
         if !step.ok {
             return .Err(move step.error)
+        }
+        let rejs = s.vm.take_unhandled_rejections()
+        if !rejs.is_empty() {
+            return .Err("light-cljs: unhandled promise rejection: ${rejs[0]}")
         }
         last_printed = move step.printed
     }

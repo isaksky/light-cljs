@@ -392,18 +392,33 @@ pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Resul
     let ctx = light_cljs.application.PrepareContext.embedded()
     let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
     let js = prepared.emit_js_ctx(ctx)
-    let (h, res) = bbp.vm.eval_core.eval_js(js, 100000000)
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let res = vm.eval_script(js, 100000000)
+    let jobs = vm.run_jobs(100000000)
+    let out_buf = vm.take_stdout()
+    let err_buf = vm.take_stderr()
     match res.status {
-        .Returned => {
-            let rendered = h.str_as_utf8(res.value)
-            .Ok((move h.stdout_buf, move h.stderr_buf, move rendered))
-        }
+        .Returned => ()
         .Thrown => {
-            let msg = bbp.vm.eval_core.to_str_utf8(h, res.value)
-            .Err(move msg)
+            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
+            return .Err(move msg)
         }
-        .Faulted => .Err("VM fault: ${res.fault}")
+        .Faulted => return .Err("VM fault: ${res.fault}")
     }
+    match jobs.status {
+        .Returned => ()
+        .Thrown => {
+            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, jobs.value)
+            return .Err(move msg)
+        }
+        .Faulted => return .Err("VM fault: ${jobs.fault}")
+    }
+    let rejs = vm.take_unhandled_rejections()
+    if !rejs.is_empty() {
+        return .Err("light-cljs: unhandled promise rejection: ${rejs[0]}")
+    }
+    let rendered = vm.heap.str_as_utf8(res.value)
+    .Ok((move out_buf, move err_buf, move rendered))
 }
 
 priv fn resolve_eval_roots(opts: EvalCliOptions) -> Vec<str> needs { std.sys.Fs } {
@@ -469,15 +484,32 @@ pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec
     let ctx = light_cljs.application.PrepareContext.embedded()
     let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
     let js = prepared.emit_js_ctx(ctx)
-    let (h, res) = bbp.vm.eval_core.eval_js(js, 100000000)
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let res = vm.eval_script(js, 100000000)
+    let jobs = vm.run_jobs(100000000)
+    let out_buf = vm.take_stdout()
+    let err_buf = vm.take_stderr()
     match res.status {
-        .Returned => .Ok((move h.stdout_buf, move h.stderr_buf))
+        .Returned => ()
         .Thrown => {
-            let msg = bbp.vm.eval_core.to_str_utf8(h, res.value)
-            .Err(move msg)
+            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
+            return .Err(move msg)
         }
-        .Faulted => .Err("VM fault: ${res.fault}")
+        .Faulted => return .Err("VM fault: ${res.fault}")
     }
+    match jobs.status {
+        .Returned => ()
+        .Thrown => {
+            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, jobs.value)
+            return .Err(move msg)
+        }
+        .Faulted => return .Err("VM fault: ${jobs.fault}")
+    }
+    let rejs = vm.take_unhandled_rejections()
+    if !rejs.is_empty() {
+        return .Err("light-cljs: unhandled promise rejection: ${rejs[0]}")
+    }
+    .Ok((move out_buf, move err_buf))
 }
 
 priv fn write_bytes_to(out: [u8], is_err: bool) -> bool needs { std.sys.Stdio } {

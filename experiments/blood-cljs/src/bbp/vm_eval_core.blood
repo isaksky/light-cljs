@@ -38,9 +38,29 @@ pub enum ObjKind {
     ProxyRevoke
     JsArrayBuffer
     JsDataView
+    JsTypedArray
     JsPromise
     PromiseClosure
+    JsGenerator
     Error
+}
+
+@derive(Copy, Eq)
+pub struct TypedArrayState {
+    pub elem_kind: u8
+    pub buf_oid: u32
+    pub buf_idx: u32
+    pub byte_offset: u64
+    pub length: u64
+}
+
+pub struct GeneratorState {
+    pub state: u8
+    pub delegated_yield: bool
+    pub frame: CallFrame
+    pub locals: Vec<bbp.vm.value.Value>
+    pub operands: Vec<bbp.vm.value.Value>
+    pub handlers: Vec<ExHandler>
 }
 
 @derive(Copy, Eq)
@@ -172,6 +192,7 @@ pub enum HandlerKind {
     PendingThrow
     PendingJump
     Async
+    Gen
 }
 
 @derive(Copy, Eq)
@@ -220,6 +241,8 @@ pub struct VmHeap {
     pub microtasks: Vec<Microtask>
     pub microtask_head: u64
     pub suspended_asyncs: Vec<SuspendedAsync>
+    pub generators: Vec<GeneratorState>
+    pub typed_arrays: Vec<TypedArrayState>
     pub stdout_buf: Vec<u8>
     pub stderr_buf: Vec<u8>
     pub prng_state: u64
@@ -240,6 +263,9 @@ pub struct VmHeap {
     pub ab_proto: u32
     pub dv_proto: u32
     pub promise_proto: u32
+    pub gen_proto: u32
+    pub ta_proto: u32
+    pub ta_protos: Vec<u32>
     pub err_proto: u32
     pub type_err_proto: u32
     pub range_err_proto: u32
@@ -904,6 +930,23 @@ pub fn VmHeap.get_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
         return bbp.vm.value.js_undefined()
     }
     let key = to_str_utf8(h, key_val)
+    if bbp.vm.value.is_object(obj) {
+        let toid = bbp.vm.value.id(obj).to_u64()
+        if toid < h.objs.len() && (h.objs[toid].kind is .JsTypedArray) {
+            let ta = h.typed_arrays[h.objs[toid].func_id.to_u64()]
+            if key == "length" { return bbp.vm.value.number(ta.length.to_f64()) }
+            if key == "byteLength" { return bbp.vm.value.number((ta.length * ta_elem_size(ta.elem_kind)).to_f64()) }
+            if key == "byteOffset" { return bbp.vm.value.number(ta.byte_offset.to_f64()) }
+            if key == "buffer" { return bbp.vm.value.object(ta.buf_oid.to_i64()) }
+            if key == "BYTES_PER_ELEMENT" { return bbp.vm.value.number(ta_elem_size(ta.elem_kind).to_f64()) }
+            if parse_array_index(key) is .Some(idx) {
+                if idx < ta.length {
+                    return ta_get_elem(mut h, ta, idx)
+                }
+                return bbp.vm.value.js_undefined()
+            }
+        }
+    }
     if bbp.vm.value.is_string(obj) {
         if key == "length" { return bbp.vm.value.number(h.str_len(obj).to_f64()) }
         if parse_array_index(key) is .Some(idx) {
@@ -1172,6 +1215,15 @@ pub fn VmHeap.set_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
         return
     }
     let key = to_str_utf8(h, key_val)
+    if h.objs[oid].kind is .JsTypedArray {
+        if parse_array_index(key) is .Some(idx) {
+            let ta = h.typed_arrays[h.objs[oid].func_id.to_u64()]
+            if idx < ta.length {
+                ta_set_elem(mut h, ta, idx, val)
+            }
+        }
+        return
+    }
     if find_prop_chain(h, obj, key, -1) is .Some((poid, pi)) {
         let setter = h.objs[poid].props[pi].setter
         if !bbp.vm.value.is_hole(setter) {
@@ -1400,6 +1452,8 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
         microtasks: []
         microtask_head: 0
         suspended_asyncs: []
+        generators: []
+        typed_arrays: []
         stdout_buf: []
         stderr_buf: []
         prng_state: 0x9E3779B97F4A7C15
@@ -1420,6 +1474,9 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
         ab_proto: 0
         dv_proto: 0
         promise_proto: 0
+        gen_proto: 0
+        ta_proto: 0
+        ta_protos: []
         err_proto: 0
         type_err_proto: 0
         range_err_proto: 0
@@ -1464,6 +1521,12 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
     h.ab_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
     h.dv_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
     h.promise_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    h.gen_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    h.ta_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    for _ in 0..11u64 {
+        let tp = h.alloc_obj(.Plain, .Some(h.ta_proto))
+        h.ta_protos.push(tp)
+    }
     h.err_proto = h.alloc_obj(.Plain, .Some(h.obj_proto))
     h.type_err_proto = h.alloc_obj(.Plain, .Some(h.err_proto))
     h.range_err_proto = h.alloc_obj(.Plain, .Some(h.err_proto))
@@ -2077,6 +2140,24 @@ priv fn raise_val(mut h: VmHeap, exc: bbp.vm.value.Value, stop_depth: u64) -> Op
             h.operands.push(outer_p)
             return .None
         }
+        if hd.kind is .Gen {
+            let gen_obj = hd.value
+            let gid = h.objs[bbp.vm.value.id(gen_obj).to_u64()].func_id.to_u64()
+            let _ = h.handlers.pop() catch { std.NotFound { .. } => hd }
+            while h.frames.len() > hd.frame {
+                let pf = h.frames.pop() catch { std.NotFound { .. } => break }
+                while h.operands.len() > pf.operand_base { let _ = pop_op(mut h) }
+                while h.locals.len() > pf.local_base {
+                    let _ = h.locals.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+                }
+            }
+            h.generators[gid].state = 3
+            h.generators[gid].delegated_yield = false
+            h.generators[gid].locals.clear()
+            h.generators[gid].operands.clear()
+            h.generators[gid].handlers.clear()
+            return .Some(EvalResult { status: .Thrown, value: exc, fault: .None, steps: h.steps })
+        }
         let _ = h.handlers.pop() catch { std.NotFound { .. } => hd }
     }
 }
@@ -2084,6 +2165,7 @@ priv fn raise_val(mut h: VmHeap, exc: bbp.vm.value.Value, stop_depth: u64) -> Op
 priv fn return_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, val: bbp.vm.value.Value, stop_depth: u64) -> Option<EvalResult> {
     let top = h.frames.len() - 1
     let async_outer: Option<bbp.vm.value.Value> = .None
+    let gen_outer: Option<bbp.vm.value.Value> = .None
     while !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame == top {
         let hidx = h.handlers.len() - 1
         if h.handlers[hidx].kind is .Finally {
@@ -2098,6 +2180,9 @@ priv fn return_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, val: 
         if h.handlers[hidx].kind is .Async {
             async_outer = .Some(h.handlers[hidx].value)
         }
+        if h.handlers[hidx].kind is .Gen {
+            gen_outer = .Some(h.handlers[hidx].value)
+        }
         let hd = h.handlers[hidx]
         let _ = h.handlers.pop() catch { std.NotFound { .. } => hd }
     }
@@ -2105,6 +2190,15 @@ priv fn return_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, val: 
     while h.operands.len() > frame.operand_base { let _ = pop_op(mut h) }
     while h.locals.len() > frame.local_base {
         let _ = h.locals.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+    }
+    if gen_outer is .Some(gen_obj) {
+        let gid = h.objs[bbp.vm.value.id(gen_obj).to_u64()].func_id.to_u64()
+        h.generators[gid].state = 3
+        h.generators[gid].delegated_yield = false
+        h.generators[gid].locals.clear()
+        h.generators[gid].operands.clear()
+        h.generators[gid].handlers.clear()
+        return .Some(EvalResult { status: .Returned, value: val, fault: .None, steps: h.steps })
     }
     if async_outer is .Some(outer_p) {
         let outer_pid = h.objs[bbp.vm.value.id(outer_p).to_u64()].func_id
@@ -2758,6 +2852,14 @@ priv fn exec_cold_ins(
                     }
                     h.objs[it_id.to_u64()].iter_idx = 0
                     h.objs[it_id.to_u64()].cell_init = false
+                } else if h.objs[src_id].kind is .JsTypedArray {
+                    let ta = h.typed_arrays[h.objs[src_id].func_id.to_u64()]
+                    for ei in 0..ta.length {
+                        let tv = ta_get_elem(mut h, ta, ei)
+                        h.objs[it_id.to_u64()].elems.push(tv)
+                    }
+                    h.objs[it_id.to_u64()].iter_idx = 0
+                    h.objs[it_id.to_u64()].cell_init = false
                 } else if h.objs[src_id].kind is .JsSet {
                     let mid = h.objs[src_id].func_id.to_u64()
                     let entry_count = h.map_entries[mid].len()
@@ -3090,6 +3192,17 @@ priv fn exec_cold_ins(
                 }
             }
         }
+        .GeneratorStart { .. } => {}
+        .GeneratorInitialYield => {
+            if gen_initial_yield(mut h, stop_depth, top) is .Some(res) {
+                return .Some(res)
+            }
+        }
+        .GeneratorYield { star } => {
+            if gen_yield(mut h, stop_depth, top, star) is .Some(res) {
+                return .Some(res)
+            }
+        }
         .AsyncStart => {
             let p = alloc_promise(mut h)
             h.handlers.push(ExHandler {
@@ -3315,6 +3428,423 @@ pub fn run_jobs(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64) -> EvalR
         }
     }
     EvalResult { status: .Returned, value: bbp.vm.value.js_undefined(), fault: .None, steps: h.steps }
+}
+
+pub fn ta_elem_size(kind: u8) -> u64 {
+    if kind <= 2 { 1 }
+    else if kind <= 4 { 2 }
+    else if kind <= 7 { 4 }
+    else { 8 }
+}
+
+@overflow(wrap)
+priv fn f64_to_f32_bits(x: f64) -> u32 {
+    let rounded = x.to_f32().to_f64()
+    let b = rounded.to_bits()
+    let sign = ((b >> 63) & 1).to_u32() << 31
+    let exp64 = ((b >> 52) & 0x7FF).to_i64() - 1023
+    let frac64 = b & 0x000FFFFFFFFFFFFF
+    if exp64 == 1024 {
+        return sign | (if frac64 != 0 { 0x7FC00000 } else { 0x7F800000 })
+    }
+    if exp64 < -126 {
+        let shift = -126 - exp64
+        if shift > 24 { return sign }
+        let m = (0x0010000000000000 | frac64) >> (29 + shift.to_u64())
+        return sign | m.to_u32()
+    }
+    sign | ((exp64 + 127).to_u32() << 23) | (frac64 >> 29).to_u32()
+}
+
+@overflow(wrap)
+priv fn f32_bits_to_f64(bits: u32) -> f64 {
+    let sign = ((bits >> 31) & 1).to_u64() << 63
+    let exp = ((bits >> 23) & 0xFF).to_i64()
+    let frac = (bits & 0x7FFFFF).to_u64()
+    if exp == 0 {
+        if frac == 0 { return bbp.vm.value.bits_f64(sign) }
+        let e: i64 = -126
+        let m = frac
+        while (m & 0x800000) == 0 {
+            m = m << 1
+            e -= 1
+        }
+        m = m & 0x7FFFFF
+        return bbp.vm.value.bits_f64(sign | ((e + 1023).to_u64() << 52) | (m << 29))
+    }
+    if exp == 255 {
+        let q: u64 = if frac != 0 { 0x0008000000000000 } else { 0 }
+        return bbp.vm.value.bits_f64(sign | 0x7FF0000000000000 | q)
+    }
+    bbp.vm.value.bits_f64(sign | ((exp - 127 + 1023).to_u64() << 52) | (frac << 29))
+}
+
+@overflow(wrap)
+priv fn clamp_u8(x: f64) -> u8 {
+    if !bbp.rt.math.is_finite(x) {
+        return if x > 0.0f64 { 255 } else { 0 }
+    }
+    if x <= 0.0f64 { return 0 }
+    if x >= 255.0f64 { return 255 }
+    let f = bbp.rt.math.floor_f64(x)
+    let diff = x - f
+    if diff < 0.5f64 { f.to_u8() }
+    else if diff > 0.5f64 { (f + 1.0f64).to_u8() }
+    else {
+        let fi = f.to_u64()
+        if (fi & 1) == 0 { fi.to_u8() } else { (fi + 1).to_u8() }
+    }
+}
+
+@overflow(wrap)
+priv fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+@overflow(wrap)
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() | (buf[off + 1].to_u32() << 8) | (buf[off + 2].to_u32() << 16) | (buf[off + 3].to_u32() << 24)
+}
+
+@overflow(wrap)
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    read_u32_le(buf, off).to_u64() | (read_u32_le(buf, off + 4).to_u64() << 32)
+}
+
+@overflow(wrap)
+priv fn write_u16_le(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFF).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+@overflow(wrap)
+priv fn write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFF).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+@overflow(wrap)
+priv fn write_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    write_u32_le(mut buf, off, (v & 0xFFFFFFFF).to_u32())
+    write_u32_le(mut buf, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32())
+}
+
+@overflow(wrap)
+priv fn u64_to_bigint_val(mut h: VmHeap, v: u64, signed: bool) -> bbp.vm.value.Value {
+    let bi = bbp.vm.integer.BigInt.zero()
+    let mag: u64 = if signed && (v >> 63) == 1 {
+        bi.negative = true
+        0 - v
+    } else {
+        v
+    }
+    let l0 = (mag & 0xFFFF).to_u16()
+    let l1 = ((mag >> 16) & 0xFFFF).to_u16()
+    let l2 = ((mag >> 32) & 0xFFFF).to_u16()
+    let l3 = ((mag >> 48) & 0xFFFF).to_u16()
+    bi.d = [l0, l1, l2, l3]
+    bbp.vm.integer.trim(mut bi)
+    h.write_bigint(bi)
+}
+
+@overflow(wrap)
+priv fn val_to_u64_bits(h: VmHeap, v: bbp.vm.value.Value) -> u64 {
+    if bbp.vm.value.is_bigint(v) {
+        let bi = h.read_bigint(v)
+        let mag: u64 = 0
+        for i in 0..4u64 {
+            if i < bi.d.len() {
+                mag = mag | (bi.d[i].to_u64() << (i * 16))
+            }
+        }
+        return if bi.negative { 0 - mag } else { mag }
+    }
+    to_number(h, v).to_i64().to_u64()
+}
+
+@overflow(wrap)
+pub fn ta_get_elem(mut h: VmHeap, ta: TypedArrayState, idx: u64) -> bbp.vm.value.Value {
+    let sz = ta_elem_size(ta.elem_kind)
+    let off = ta.byte_offset + idx * sz
+    let bidx = ta.buf_idx.to_u64()
+    if bidx >= h.buffers.len() || off + sz > h.buffers[bidx].len() {
+        return bbp.vm.value.js_undefined()
+    }
+    let buf = h.buffers[bidx].view_of()
+    match ta.elem_kind {
+        0 => bbp.vm.value.number(buf[off].to_i8().to_f64())
+        1 | 2 => bbp.vm.value.number(buf[off].to_f64())
+        3 => bbp.vm.value.number(read_u16_le(buf, off).to_i16().to_f64())
+        4 => bbp.vm.value.number(read_u16_le(buf, off).to_f64())
+        5 => bbp.vm.value.number(read_u32_le(buf, off).to_i32().to_f64())
+        6 => bbp.vm.value.number(read_u32_le(buf, off).to_f64())
+        7 => bbp.vm.value.number(f32_bits_to_f64(read_u32_le(buf, off)))
+        8 => bbp.vm.value.number(bbp.vm.value.bits_f64(read_u64_le(buf, off)))
+        9 => u64_to_bigint_val(mut h, read_u64_le(buf, off), true)
+        _ => u64_to_bigint_val(mut h, read_u64_le(buf, off), false)
+    }
+}
+
+@overflow(wrap)
+pub fn ta_set_elem(mut h: VmHeap, ta: TypedArrayState, idx: u64, val: bbp.vm.value.Value) {
+    let sz = ta_elem_size(ta.elem_kind)
+    let off = ta.byte_offset + idx * sz
+    let bidx = ta.buf_idx.to_u64()
+    if bidx >= h.buffers.len() || off + sz > h.buffers[bidx].len() { return }
+    match ta.elem_kind {
+        0 | 1 => {
+            let n = to_int32(to_number(h, val))
+            h.buffers[bidx][off] = (n & 0xFF).to_u8()
+        }
+        2 => {
+            let c = clamp_u8(to_number(h, val))
+            h.buffers[bidx][off] = c
+        }
+        3 | 4 => {
+            let n = to_int32(to_number(h, val))
+            write_u16_le(mut h.buffers[bidx], off, (n & 0xFFFF).to_u16())
+        }
+        5 | 6 => {
+            let n = to_int32(to_number(h, val))
+            write_u32_le(mut h.buffers[bidx], off, n.to_u32())
+        }
+        7 => {
+            let bits = f64_to_f32_bits(to_number(h, val))
+            write_u32_le(mut h.buffers[bidx], off, bits)
+        }
+        8 => {
+            let bits = to_number(h, val).to_bits()
+            write_u64_le(mut h.buffers[bidx], off, bits)
+        }
+        _ => {
+            let bits = val_to_u64_bits(h, val)
+            write_u64_le(mut h.buffers[bidx], off, bits)
+        }
+    }
+}
+
+priv fn make_iter_result(mut h: VmHeap, val: bbp.vm.value.Value, done: bool) -> bbp.vm.value.Value {
+    let oid = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    h.set_prop_own_flags(oid.to_u64(), "value", val, true)
+    h.set_prop_own_flags(oid.to_u64(), "done", bbp.vm.value.boolean(done), true)
+    bbp.vm.value.object(oid.to_i64())
+}
+
+priv fn gen_initial_yield(mut h: VmHeap, stop_depth: u64, top: u64) -> Option<EvalResult> {
+    let frame = h.frames.pop() catch { std.NotFound { .. } => return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps }) }
+    let n_loc = h.locals.len() - frame.local_base
+    let det_locals: Vec<bbp.vm.value.Value> = Vec.with_capacity(n_loc)
+    for i in 0..n_loc { det_locals.push(h.locals[frame.local_base + i]) }
+    while h.locals.len() > frame.local_base {
+        let _ = h.locals.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+    }
+    let n_op = h.operands.len() - frame.operand_base
+    let det_ops: Vec<bbp.vm.value.Value> = Vec.with_capacity(n_op)
+    for i in 0..n_op { det_ops.push(h.operands[frame.operand_base + i]) }
+    while h.operands.len() > frame.operand_base {
+        let _ = pop_op(mut h)
+    }
+    let det_h_rev: Vec<ExHandler> = []
+    while !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame == top {
+        let hd = h.handlers.pop() catch { std.NotFound { .. } => break }
+        hd.operand_base = hd.operand_base - frame.operand_base
+        hd.frame = 0
+        det_h_rev.push(hd)
+    }
+    let det_handlers: Vec<ExHandler> = Vec.with_capacity(det_h_rev.len())
+    let hr = det_h_rev.len()
+    while hr > 0 {
+        hr -= 1
+        det_handlers.push(det_h_rev[hr])
+    }
+    frame.local_base = 0
+    frame.operand_base = 0
+    let gid = h.generators.len().to_u32()
+    h.generators.push(GeneratorState {
+        state: 0
+        delegated_yield: false
+        frame
+        locals: move det_locals
+        operands: move det_ops
+        handlers: move det_handlers
+    })
+    let oid = h.alloc_obj(.JsGenerator, .Some(h.gen_proto))
+    h.objs[oid.to_u64()].func_id = gid
+    let gval = bbp.vm.value.object(oid.to_i64())
+    if h.frames.is_empty() && stop_depth == 0 {
+        return .Some(EvalResult { status: .Returned, value: gval, fault: .None, steps: h.steps })
+    }
+    h.operands.push(gval)
+    .None
+}
+
+priv fn gen_yield(mut h: VmHeap, stop_depth: u64, top: u64, star: bool) -> Option<EvalResult> {
+    let yv = pop_op(mut h)
+    let hi = h.handlers.len()
+    let found_gh: Option<u64> = .None
+    while hi > 0 {
+        hi -= 1
+        if h.handlers[hi].frame != top { break }
+        if h.handlers[hi].kind is .Gen {
+            found_gh = .Some(hi)
+            break
+        }
+    }
+    let .Some(gh_idx) = found_gh else {
+        return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps })
+    }
+    let gen_obj = h.handlers[gh_idx].value
+    let gid = h.objs[bbp.vm.value.id(gen_obj).to_u64()].func_id.to_u64()
+    let frame = h.frames.pop() catch { std.NotFound { .. } => return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps }) }
+    let n_loc = h.locals.len() - frame.local_base
+    let det_locals: Vec<bbp.vm.value.Value> = Vec.with_capacity(n_loc)
+    for i in 0..n_loc { det_locals.push(h.locals[frame.local_base + i]) }
+    while h.locals.len() > frame.local_base {
+        let _ = h.locals.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+    }
+    let n_op = h.operands.len() - frame.operand_base
+    let det_ops: Vec<bbp.vm.value.Value> = Vec.with_capacity(n_op)
+    for i in 0..n_op { det_ops.push(h.operands[frame.operand_base + i]) }
+    while h.operands.len() > frame.operand_base {
+        let _ = pop_op(mut h)
+    }
+    let det_h_rev: Vec<ExHandler> = []
+    while !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame == top {
+        let hd = h.handlers.pop() catch { std.NotFound { .. } => break }
+        if hd.kind is .Gen {
+            continue
+        }
+        hd.operand_base = hd.operand_base - frame.operand_base
+        hd.frame = 0
+        det_h_rev.push(hd)
+    }
+    let det_handlers: Vec<ExHandler> = Vec.with_capacity(det_h_rev.len())
+    let hr = det_h_rev.len()
+    while hr > 0 {
+        hr -= 1
+        det_handlers.push(det_h_rev[hr])
+    }
+    frame.local_base = 0
+    frame.operand_base = 0
+    h.generators[gid].state = 1
+    h.generators[gid].delegated_yield = star
+    h.generators[gid].frame = frame
+    h.generators[gid].locals = move det_locals
+    h.generators[gid].operands = move det_ops
+    h.generators[gid].handlers = move det_handlers
+    if h.frames.len() <= stop_depth {
+        return .Some(EvalResult { status: .Returned, value: yv, fault: .None, steps: h.steps })
+    }
+    h.operands.push(yv)
+    .None
+}
+
+pub fn gen_resume(
+    mut h: VmHeap,
+    code: bbp.vm.code.Code,
+    step_limit: i64,
+    gen_val: bbp.vm.value.Value,
+    kind: u8,
+    arg: bbp.vm.value.Value
+) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_object(gen_val) || !(h.objs[bbp.vm.value.id(gen_val).to_u64()].kind is .JsGenerator) {
+        return h.throw_error(h.type_err_proto, "TypeError", "Method Generator.prototype called on incompatible receiver")
+    }
+    let gid = h.objs[bbp.vm.value.id(gen_val).to_u64()].func_id.to_u64()
+    let st = h.generators[gid].state
+    if st == 2 {
+        return h.throw_error(h.type_err_proto, "TypeError", "cannot invoke a running generator")
+    }
+    if st == 0 && kind != 0 {
+        h.generators[gid].state = 3
+        h.generators[gid].locals.clear()
+        h.generators[gid].operands.clear()
+        h.generators[gid].handlers.clear()
+        st = 3
+    }
+    if st == 3 {
+        if kind == 2 {
+            h.threw = true
+            h.thrown_val = arg
+            return bbp.vm.value.js_undefined()
+        }
+        return make_iter_result(mut h, if kind == 1 { arg } else { bbp.vm.value.js_undefined() }, true)
+    }
+    let stop_depth = h.frames.len()
+    let lb = h.locals.len()
+    let ob = h.operands.len()
+    let hd_base = h.handlers.len()
+    let frame = h.generators[gid].frame
+    let locs = std.mem.take(mut h.generators[gid].locals)
+    let ops = std.mem.take(mut h.generators[gid].operands)
+    let hds = std.mem.take(mut h.generators[gid].handlers)
+    h.generators[gid].state = 2
+    h.generators[gid].delegated_yield = false
+    frame.local_base = lb
+    frame.operand_base = ob
+    h.handlers.push(ExHandler {
+        frame: stop_depth
+        target_pc: 0
+        operand_base: ob
+        kind: .Gen
+        value: gen_val
+    })
+    for hd in hds {
+        h.handlers.push(ExHandler {
+            frame: stop_depth
+            target_pc: hd.target_pc
+            operand_base: ob + hd.operand_base
+            kind: hd.kind
+            value: hd.value
+        })
+    }
+    h.frames.push(frame)
+    for lv in locs { h.locals.push(lv) }
+    for ov in ops { h.operands.push(ov) }
+    if st == 1 {
+        h.operands.push(arg)
+        h.operands.push(bbp.vm.value.number(kind.to_f64()))
+    }
+    let raw_val = match run_until_depth(mut h, code, step_limit, stop_depth) {
+        .Some(er) => {
+            while h.frames.len() > stop_depth {
+                let _ = h.frames.pop() catch { std.NotFound { .. } => break }
+            }
+            while h.locals.len() > lb {
+                let _ = h.locals.pop() catch { std.NotFound { .. } => break }
+            }
+            while h.operands.len() > ob {
+                let _ = pop_op(mut h)
+            }
+            while h.handlers.len() > hd_base {
+                let _ = h.handlers.pop() catch { std.NotFound { .. } => break }
+            }
+            if er.status == .Thrown {
+                h.threw = true
+                h.thrown_val = er.value
+                return bbp.vm.value.js_undefined()
+            }
+            if er.status == .Faulted {
+                h.fault = er.fault
+                return bbp.vm.value.js_undefined()
+            }
+            er.value
+        }
+        .None => {
+            if h.operands.len() > ob { pop_op(mut h) } else { bbp.vm.value.js_undefined() }
+        }
+    }
+    if h.generators[gid].delegated_yield {
+        h.generators[gid].delegated_yield = false
+        return raw_val
+    }
+    let done = h.generators[gid].state != 1
+    if done {
+        h.generators[gid].state = 3
+    }
+    make_iter_result(mut h, raw_val, done)
 }
 
 pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, stop_depth: u64) -> Option<EvalResult> {
@@ -3688,12 +4218,13 @@ priv fn empty_heap(fault: bbp.vm.code.Fault) -> VmHeap {
         proxies: [], buffers: [], templates: []
         promises: [], promise_closures: [], promise_settled_flags: [], promise_counters: []
         microtasks: [], microtask_head: 0, suspended_asyncs: []
+        generators: [], typed_arrays: []
         stdout_buf: [], stderr_buf: []
         prng_state: 0x9E3779B97F4A7C15, clock_ms: 1700000000000.0f64
         global_id: 0, obj_proto: 0, arr_proto: 0, fn_proto: 0
         str_proto: 0, num_proto: 0, bool_proto: 0, sym_proto: 0
         map_proto: 0, set_proto: 0, date_proto: 0, regexp_proto: 0, bigint_proto: 0
-        ab_proto: 0, dv_proto: 0, promise_proto: 0
+        ab_proto: 0, dv_proto: 0, promise_proto: 0, gen_proto: 0, ta_proto: 0, ta_protos: []
         err_proto: 0, type_err_proto: 0, range_err_proto: 0, syntax_err_proto: 0, ref_err_proto: 0
         locals: [], operands: [], frames: [], handlers: [], steps: 0, fault
         threw: false, thrown_val: bbp.vm.value.js_undefined()
@@ -3907,6 +4438,25 @@ pub fn SessionVm.unhandled_rejections(s: SessionVm) -> Vec<str> {
         if p.state == 2 && !p.handled {
             let txt = to_str_utf8(s.heap, p.result)
             if bbp.vm.value.is_string(p.result) {
+                let b = std.bytes.Bytes.new()
+                light_cljs.source_map.json_string_into(mut b, txt)
+                out.push(b.to_str() ?? "\"$txt\"")
+            } else {
+                out.push(move txt)
+            }
+        }
+    }
+    move out
+}
+
+pub fn SessionVm.take_unhandled_rejections(mut s: SessionVm) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.heap.promises.len() {
+        if s.heap.promises[i].state == 2 && !s.heap.promises[i].handled {
+            let rv = s.heap.promises[i].result
+            s.heap.promises[i].handled = true
+            let txt = to_str_utf8(s.heap, rv)
+            if bbp.vm.value.is_string(rv) {
                 let b = std.bytes.Bytes.new()
                 light_cljs.source_map.json_string_into(mut b, txt)
                 out.push(b.to_str() ?? "\"$txt\"")
