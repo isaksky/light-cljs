@@ -1,0 +1,555 @@
+namespace light_cljs.build_services
+
+// Port of `src/build_services.rs` (lines 1-460) and `src/build_services.js`:
+// compile-time `light.build` service protocol over explicit `BuildContext`
+// and `ObservationLog` state (no `Rc`/`RefCell`).
+
+pub const BUILD_OBJECT: str = "// The compile-time services of light.build over one string service (see\n// src/build_services.rs): `service(request)` and `caller()`, which describes\n// the code running. light.build's functions and custom data readers call it.\n(service, caller) => {\n  const call = (operation, first, second) => {\n    const answer = service(caller() + \"\\u0000\" + operation + \"\\u0000\" + first + \"\\u0000\" + second);\n    if (answer[0] === \"v\") return answer.slice(1);\n    if (answer[0] === \"n\") return null;\n    throw new Error(answer.slice(1));\n  };\n  // Requests use NUL to separate fields and cross the bridge as UTF-8.\n  // Reject NUL in a field and reject lone surrogates before conversion.\n  const text = (name, value) => {\n    if (typeof value !== \"string\")\n      throw new TypeError(\"light.build/\" + name + \": expected a string, got \" + (value === null ? \"nil\" : typeof value));\n    for (let i = 0; i < value.length; i++) {\n      const unit = value.charCodeAt(i);\n      if (unit === 0) throw new TypeError(\"light.build/\" + name + \": a string with a NUL character\");\n      if (unit >= 0xd800 && unit <= 0xdfff) {\n        const next = value.charCodeAt(i + 1);\n        if (unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) { i++; continue; }\n        throw new TypeError(\"light.build/\" + name + \": a string with a lone surrogate\");\n      }\n    }\n    return value;\n  };\n  return Object.freeze({\n    resource: path => call(\"resource\", text(\"resource\", path), \"\"),\n    optionalResource: path => call(\"resource?\", text(\"resource?\", path), \"\"),\n    dependResource: path => call(\"depend-resource\", text(\"depend!\", path), \"\"),\n    dependNamespace: name => call(\"depend-namespace\", text(\"depend!\", name), \"\"),\n    dependProvider: (token, fingerprint) => call(\"depend-provider\", text(\"depend!\", token), text(\"depend!\", fingerprint)),\n    // The canonical EDN text of a key's value, or null when it is unset.\n    config: key => call(\"config\", text(\"config\", key), \"\"),\n    dependOn: view => call(\"depend-on\", text(\"depend-on!\", view), \"\"),\n    // What a qualified name names for the macro expanding on this thread:\n    // \"fn-var\", \"var\", \"macro\" or \"unresolved\".\n    classify: name => call(\"classify\", text(\"classify\", name), \"\")\n  });\n}\n"
+
+pub const READER_CALLER: str = "() => 'r\\u0000'"
+
+pub struct Site {
+    pub ns_name: str
+    pub file: Option<str>
+}
+
+pub fn Site.clone_site(s: Site) -> Site {
+    let f: Option<str> = match s.file {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+    Site { ns_name: s.ns_name.clone(), file: move f }
+}
+
+pub struct Caller {
+    pub initializing: bool
+    pub units: Vec<u32>
+    pub analyzing: Option<u32>
+    pub outermost: Option<u32>
+    pub reader: bool
+}
+
+pub struct ResourceInput {
+    pub file: str
+    pub identity: Option<str>
+    pub text: str
+}
+
+pub enum ResourceOutcome {
+    Found(ResourceInput)
+    NotFound
+    Ambiguous(Vec<str>)
+    ProviderErr(str)
+}
+
+pub struct ResourceAnswer {
+    pub outcome: ResourceOutcome
+    pub candidates: Vec<light_cljs.dependency_manifest.Candidate>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResourceSupply {
+    Absent
+    Unstable
+    Stable
+}
+
+pub struct BuildContext {
+    pub active: bool
+    pub supply: ResourceSupply
+    pub configuration: light_cljs.build_config.BuildConfiguration
+    pub sources: Vec<Option<Site>>
+    pub window: u64
+}
+
+pub fn BuildContext.new(
+    supply: ResourceSupply,
+    move configuration: light_cljs.build_config.BuildConfiguration
+) -> BuildContext {
+    BuildContext {
+        active: true
+        supply
+        configuration: move configuration
+        sources: []
+        window: 0
+    }
+}
+
+pub fn BuildContext.inactive() -> BuildContext {
+    BuildContext {
+        active: false
+        supply: .Absent
+        configuration: light_cljs.build_config.BuildConfiguration.new()
+        sources: []
+        window: 0
+    }
+}
+
+pub fn BuildContext.set_resources(mut ctx: BuildContext, supply: ResourceSupply) {
+    ctx.supply = supply
+}
+
+priv fn ensure_source_slot(mut ctx: BuildContext, index: u64) {
+    if ctx.sources.len() <= index {
+        let need = index + 1 - ctx.sources.len()
+        ctx.sources.reserve(need)
+        while ctx.sources.len() <= index {
+            ctx.sources.push(.None)
+        }
+    }
+}
+
+pub fn BuildContext.analyze(mut ctx: BuildContext, index: u64, ns_name: str, file: Option<str>) {
+    ctx.window = index
+    ensure_source_slot(mut ctx, index)
+    let replace = match ctx.sources[index] {
+        .Some(site) => {
+            if site.ns_name != ns_name {
+                true
+            } else {
+                match (site.file, file) {
+                    (.Some(a), .Some(b)) => a != b
+                    (.None, .None) => false
+                    _ => true
+                }
+            }
+        }
+        .None => true
+    }
+    if replace {
+        let f: Option<str> = match file {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        }
+        ctx.sources[index] = .Some(Site { ns_name: ns_name.clone(), file: move f })
+    }
+}
+
+pub fn BuildContext.register_source(mut ctx: BuildContext, index: u64, ns_name: str, file: Option<str>) {
+    ensure_source_slot(mut ctx, index)
+    if ctx.sources[index].is_none() {
+        let f: Option<str> = match file {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        }
+        ctx.sources[index] = .Some(Site { ns_name: ns_name.clone(), file: move f })
+    }
+}
+
+priv fn utf8_part(bytes: [u8], start: u64, end: u64) -> str {
+    (try std.text.from_utf8_slice(bytes[start..end])).ok() ?? ""
+}
+
+priv fn split_n(s: str, max_parts: u64) -> Vec<str> {
+    let bytes: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if out.len() + 1 >= max_parts {
+            break
+        }
+        if bytes[i] == 0 {
+            out.push(utf8_part(bytes, start, i))
+            start = i + 1
+        }
+    }
+    out.push(utf8_part(bytes, start, bytes.len()))
+    out
+}
+
+priv fn split_char(s: str, delim: u8) -> Vec<str> {
+    let bytes: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == delim {
+            out.push(utf8_part(bytes, start, i))
+            start = i + 1
+        }
+    }
+    out.push(utf8_part(bytes, start, bytes.len()))
+    out
+}
+
+priv fn fmt_debug_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let hex: [u8] = "0123456789abcdef"
+    let bytes: [u8] = s
+    for b in bytes {
+        match b {
+            '\\' => out.push_str("\\\\")
+            '"' => out.push_str("\\\"")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            0 => out.push_str("\\0")
+            _ => {
+                if b < 0x20 || b == 0x7f {
+                    out.push_str("\\u{")
+                    let hi = (b >> 4).to_u64()
+                    let lo = (b & 15).to_u64()
+                    if hi != 0 { out.push_byte(hex[hi]) }
+                    out.push_byte(hex[lo])
+                    out.push_byte('}')
+                } else {
+                    out.push_byte(b)
+                }
+            }
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn join_str(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(items[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn public_name(operation: str) -> str {
+    match operation {
+        "depend-resource" | "depend-namespace" | "depend-provider" => "depend!"
+        "depend-on" => "depend-on!"
+        _ => operation.clone()
+    }
+}
+
+pub fn site_directory(site: Site, provider_dir: Option<str>) -> Vec<str> {
+    if site.file.is_some() {
+        if provider_dir is .Some(dir) {
+            let parts = split_char(dir, '/')
+            let out: Vec<str> = []
+            for p in parts {
+                if !p.is_empty() { out.push(p.clone()) }
+            }
+            return out
+        }
+    }
+    let replaced = site.ns_name.replace("-", "_")
+    let segs = split_char(replaced, '.')
+    if segs.len() > 0 {
+        segs.slice(0, segs.len() - 1)
+    } else {
+        segs
+    }
+}
+
+pub fn resolve_path(path: str, directory: Option<Vec<str>>) -> Result<str, str> {
+    let bytes: [u8] = path
+    if path.is_empty() {
+        return .Err("invalid resource path ${fmt_debug_str(path)}")
+    }
+    for b in bytes {
+        if b == '\\' || b == 0 {
+            return .Err("invalid resource path ${fmt_debug_str(path)}")
+        }
+    }
+    if bytes[0] == '/' {
+        return .Err("resource path $path is absolute; paths are relative to the source roots")
+    }
+    let segments: Vec<str> = []
+    if path.starts_with("./") || path.starts_with("../") {
+        match directory {
+            .Some(dir) => {
+                for s in dir { segments.push(s.clone()) }
+            }
+            .None => {
+                return .Err("relative resource path $path has no expansion site: code that runs outside any macro expansion, such as a def's initializer, must use a path relative to the source roots")
+            }
+        }
+    }
+    let parts = split_char(path, '/')
+    for part in parts {
+        if part.is_empty() {
+            return .Err("invalid resource path $path: empty segment")
+        }
+        if part == "." {
+            continue
+        }
+        if part == ".." {
+            let _ = segments.pop() catch {
+                std.NotFound { .. } => {
+                    return .Err("resource path $path leaves the source roots")
+                }
+            }
+        } else {
+            segments.push(part.clone())
+        }
+    }
+    if segments.is_empty() {
+        return .Err("resource path $path names no file")
+    }
+    .Ok(join_str(segments, "/"))
+}
+
+pub fn serve_local(request: str, classify: |str| -> Result<str, str>) -> Option<str> {
+    let parts = split_n(request, 5)
+    if parts.len() < 4 {
+        return .None
+    }
+    if parts[2] != "classify" {
+        return .None
+    }
+    match classify(parts[3]) {
+        .Ok(kind) => .Some("v$kind")
+        .Err(msg) => .Some("e$msg")
+    }
+}
+
+priv fn sort_dedup_u32(mut items: Vec<u32>) {
+    items.sort()
+    if items.len() <= 1 {
+        return
+    }
+    let write: u64 = 1
+    for read in 1..items.len() {
+        if items[read] != items[write - 1] {
+            items[write] = items[read]
+            write += 1
+        }
+    }
+    while items.len() > write {
+        let _ = items.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn record_input(
+    mut log: Option<light_cljs.dependency_manifest.ObservationLog>,
+    own: u32,
+    helpers: [u32],
+    initializer: bool,
+    move input: light_cljs.dependency_manifest.ExternalInput
+) {
+    match std.mem.replace(mut log, .None) {
+        .Some(l) => {
+            let hs: Vec<u32> = Vec.with_capacity(helpers.len())
+            for h in helpers { hs.push(h) }
+            l.inputs.push(light_cljs.dependency_manifest.InputRecord {
+                own
+                helpers: move hs
+                initializer
+                input: move input
+            })
+            log = .Some(move l)
+        }
+        .None => ()
+    }
+}
+
+priv fn serve(
+    context: BuildContext,
+    mut log: Option<light_cljs.dependency_manifest.ObservationLog>,
+    caller: Caller,
+    operation: str,
+    first: str,
+    second: str,
+    load_resource: |str| -> ResourceAnswer,
+    provider_dir: |str| -> Option<str>
+) -> Result<Option<str>, str> {
+    let name = "light.build/${public_name(operation)}"
+    if !context.active {
+        return .Err("$name is only available at compile time, while namespaces compile: in macros, the helper code they run and custom data readers")
+    }
+    let site: Option<Site> = if caller.initializing {
+        .None
+    } else {
+        let src_idx: u64 = match caller.analyzing {
+            .Some(s) => s.to_u64()
+            .None => context.window
+        }
+        if src_idx < context.sources.len() {
+            match context.sources[src_idx] {
+                .Some(s) => .Some(s.clone_site())
+                .None => .None
+            }
+        } else {
+            .None
+        }
+    }
+    let own: u32 = match caller.outermost {
+        .Some(s) => s
+        .None => context.window.to_u32()
+    }
+    let helpers: Vec<u32> = Vec.with_capacity(caller.units.len() + 1)
+    for u in caller.units { helpers.push(u) }
+    if caller.reader {
+        helpers.push(own)
+    }
+    sort_dedup_u32(mut helpers)
+
+    if operation == "resource" || operation == "resource?" || operation == "depend-resource" {
+        let has_res = !(context.supply is .Absent)
+        let res_stable = context.supply is .Stable
+        let dir: Option<Vec<str>> = match site {
+            .Some(s) => {
+                let pdir: Option<str> = if has_res {
+                    match s.file {
+                        .Some(f) => provider_dir(f)
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                .Some(site_directory(s, pdir))
+            }
+            .None => .None
+        }
+        let path = match resolve_path(first, dir) {
+            .Ok(p) => p
+            .Err(e) => return .Err("$name: $e")
+        }
+        if !has_res {
+            record_input(mut log, own, helpers, caller.initializing, .Resource(light_cljs.dependency_manifest.ResourceDependency {
+                path: path.clone()
+                candidates: []
+                found: .None
+                stable: false
+            }))
+            return .Err("$name: the source provider of this compilation supplies no resources")
+        }
+        let ans = load_resource(path)
+        match ans.outcome {
+            .Ambiguous(files) => {
+                record_input(mut log, own, helpers, caller.initializing, .Resource(light_cljs.dependency_manifest.ResourceDependency {
+                    path: path.clone()
+                    candidates: move ans.candidates
+                    found: .None
+                    stable: res_stable
+                }))
+                return .Err("$name: ambiguous resource $path: ${join_str(files, ", ")}")
+            }
+            .ProviderErr(msg) => {
+                record_input(mut log, own, helpers, caller.initializing, .Resource(light_cljs.dependency_manifest.ResourceDependency {
+                    path: path.clone()
+                    candidates: move ans.candidates
+                    found: .None
+                    stable: false
+                }))
+                return .Err("$name: $path: $msg")
+            }
+            .NotFound => {
+                let tried_paths: Vec<str> = Vec.with_capacity(ans.candidates.len())
+                for i in 0..ans.candidates.len() {
+                    tried_paths.push(ans.candidates[i].path.clone())
+                }
+                record_input(mut log, own, helpers, caller.initializing, .Resource(light_cljs.dependency_manifest.ResourceDependency {
+                    path: path.clone()
+                    candidates: move ans.candidates
+                    found: .None
+                    stable: res_stable
+                }))
+                if operation == "depend-resource" || operation == "resource?" {
+                    return .Ok(.None)
+                }
+                return .Err("$name: resource $path not found in any source root (tried ${join_str(tried_paths, ", ")})")
+            }
+            .Found(found) => {
+                let text_bytes: [u8] = found.text
+                let dig = light_cljs.sha256.digest(text_bytes)
+                let stable = res_stable && found.identity.is_some()
+                let id_clone: Option<str> = match found.identity {
+                    .Some(v) => .Some(v.clone())
+                    .None => .None
+                }
+                record_input(mut log, own, helpers, caller.initializing, .Resource(light_cljs.dependency_manifest.ResourceDependency {
+                    path: path.clone()
+                    candidates: move ans.candidates
+                    found: .Some(light_cljs.dependency_manifest.ResolvedResource {
+                        identity: move id_clone
+                        sha256: dig
+                        bytes: text_bytes.len()
+                    })
+                    stable
+                }))
+                if operation == "depend-resource" {
+                    return .Ok(.None)
+                }
+                return .Ok(.Some(move found.text))
+            }
+        }
+    }
+    if operation == "depend-namespace" {
+        if !light_cljs.source_provider.valid_namespace(first) {
+            return .Err("$name: invalid namespace $first")
+        }
+        record_input(mut log, own, helpers, caller.initializing, .Namespace(first.clone()))
+        match std.mem.replace(mut log, .None) {
+            .Some(l) => {
+                l.named_ns(first, light_cljs.dependency_manifest.EdgeKinds { bits: light_cljs.dependency_manifest.EDGE_OBSERVED })
+                log = .Some(move l)
+            }
+            .None => ()
+        }
+        return .Ok(.None)
+    }
+    if operation == "depend-provider" {
+        if first.is_empty() || second.is_empty() {
+            return .Err("$name: a provider dependency needs a token and a nonempty fingerprint")
+        }
+        record_input(mut log, own, helpers, caller.initializing, .Provider { token: first.clone(), fingerprint: second.clone() })
+        return .Ok(.None)
+    }
+    if operation == "config" {
+        return .Ok(context.configuration.get(first))
+    }
+    if operation == "depend-on" {
+        let inp: light_cljs.dependency_manifest.ExternalInput = match first {
+            "namespaces" => .ViewNamespaces
+            "declarations" => .ViewDeclarations
+            "config" => .ViewConfig
+            _ => return .Err("$name: unknown view $first; expected :namespaces, :declarations or :config")
+        }
+        record_input(mut log, own, helpers, caller.initializing, move inp)
+        return .Ok(.None)
+    }
+    .Err("light.build: unknown service $operation")
+}
+
+pub fn serve_request(
+    ctx: BuildContext,
+    mut log: Option<light_cljs.dependency_manifest.ObservationLog>,
+    request: str,
+    unit_source: |u64| -> Option<u32>,
+    analysis: [u32],
+    load_resource: |str| -> ResourceAnswer,
+    provider_dir: |str| -> Option<str>,
+    classify: |str| -> Result<str, str>
+) -> str {
+    if serve_local(request, classify) is .Some(ans) {
+        return ans
+    }
+    let parts = split_n(request, 5)
+    if parts.len() < 5 {
+        return "elight.build: malformed service request"
+    }
+    let sources: Vec<u32> = []
+    for tok in split_char(parts[1], ',') {
+        let u = std.num.parse_u64(tok) catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        if unit_source(u) is .Some(src) {
+            sources.push(src)
+        }
+    }
+    let analyzing: Option<u32> = if analysis.is_empty() { .None } else { .Some(analysis[analysis.len() - 1]) }
+    let outermost: Option<u32> = if analysis.is_empty() { .None } else { .Some(analysis[0]) }
+    for src in analysis { sources.push(src) }
+    let caller = Caller {
+        initializing: parts[0] == "i"
+        units: move sources
+        analyzing
+        outermost
+        reader: parts[0] == "r"
+    }
+    match serve(ctx, mut log, caller, parts[2], parts[3], parts[4], load_resource, provider_dir) {
+        .Ok(.Some(text)) => "v$text"
+        .Ok(.None) => "n"
+        .Err(msg) => "e$msg"
+    }
+}

@@ -22,7 +22,7 @@ pub fn BuildConfiguration.is_empty(c: BuildConfiguration) -> bool {
     c.entries.is_empty()
 }
 
-priv fn BuildConfiguration.get(c: BuildConfiguration, key: str) -> Option<str> {
+pub fn BuildConfiguration.get(c: BuildConfiguration, key: str) -> Option<str> {
     for i in 0..c.entries.len() {
         if c.entries[i].0 == key {
             return .Some(c.entries[i].1.clone())

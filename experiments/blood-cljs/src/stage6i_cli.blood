@@ -1,0 +1,204 @@
+namespace light_cljs.stage6i_cli
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+@overflow(wrap)
+priv fn add_wrap(a: u64, b: u64) -> u64 { a + b }
+
+priv fn cmd_build_object() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(light_cljs.build_services.BUILD_OBJECT)
+    write_stdout(out)
+}
+
+priv fn cmd_public_api() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let lim = light_cljs.form_bridge.ConversionLimits.default()
+    out.push_str("version=${light_cljs.form_bridge.FORM_BRIDGE_VERSION} nodes=${lim.nodes} depth=${lim.depth}\n")
+    let cfg = light_cljs.build_config.BuildConfiguration.new()
+    out.push_str("empty=${cfg.is_empty()} text=${cfg.text()} fp=${cfg.fingerprint().hex()}\n")
+    try { cfg.insert("app/flavor", ":dev")? } catch { e => out.push_str("err=${e.msg}\n") }
+    try { cfg.insert_text("app/count=42")? } catch { e => out.push_str("err=${e.msg}\n") }
+    try { cfg.insert("app/name", "\"hi\\n\\t\\\"ok\\\"\"")? } catch { e => out.push_str("err=${e.msg}\n") }
+    try { cfg.insert("app/negzero", "-0.0")? } catch { e => out.push_str("err=${e.msg}\n") }
+    try { cfg.insert("app/flavor", ":prod")? } catch { e => out.push_str("dup=${e.msg}\n") }
+    try { cfg.set("app/flavor", ":release")? } catch { e => out.push_str("err=${e.msg}\n") }
+    try { cfg.insert(":bad/key", "1")? } catch { e => out.push_str("badk=${e.msg}\n") }
+    try { cfg.insert("app/dup", "{0 1 -0.0 2}")? } catch { e => out.push_str("dupm=${e.msg}\n") }
+    out.push_str("get_flavor=${cfg.get("app/flavor") ?? "<none>"}\n")
+    out.push_str("get_miss=${cfg.get("app/missing") ?? "<none>"}\n")
+    out.push_str("text=${cfg.text()}\n")
+    out.push_str("fp=${cfg.fingerprint().hex()}\n")
+    write_stdout(out)
+}
+
+priv fn cmd_exact() -> u8 needs { std.sys.Stdio } {
+    let a = light_cljs.compiler_data.DatumArena.new()
+    let nil_a = a.nil()
+    let nil_b = a.nil()
+    let p0 = a.double(0.0f64)
+    let n0 = a.double(-0.0f64)
+    let nan1 = a.double(std.f64.from_bits(0x7ff8000000000001u64))
+    let nan2 = a.double(std.f64.from_bits(0x7ff8000000000002u64))
+    let nan1b = a.double(std.f64.from_bits(0x7ff8000000000001u64))
+    let s1 = a.string(light_cljs.compiler_data.utf8_to_utf16("hi"))
+    let s2 = a.string([0x0068u16, 0xd800u16])
+    let s3 = a.string([0x0068u16, 0xd800u16])
+    let l1 = a.list([p0, s1])
+    let l2 = a.list([n0, s1])
+    let v1 = a.vector([p0, s1])
+    let lit1 = a.compiler_literal(.Regex, s2)
+    let lit2 = a.compiler_literal(.Regex, s3)
+    let lit3 = a.compiler_literal(.Uuid, s2)
+    let k1 = a.keyword(light_cljs.compiler_data.Name.new(.None, "m"))
+    let lm1 = a.with_meta(l1, k1) ?? l1
+    let lm2 = a.with_meta(a.list([p0, s1]), k1) ?? l1
+    let out = std.bytes.Bytes.new()
+    out.push_str("nil=${light_cljs.form_bridge.exact(a, nil_a, nil_b)}\n")
+    out.push_str("zero=${light_cljs.form_bridge.exact(a, p0, n0)}\n")
+    out.push_str("nan=${light_cljs.form_bridge.exact(a, nan1, nan2)}/${light_cljs.form_bridge.exact(a, nan1, nan1b)}\n")
+    out.push_str("lone=${light_cljs.form_bridge.exact(a, s2, s3)}/${light_cljs.form_bridge.exact(a, s1, s2)}\n")
+    out.push_str("coll=${light_cljs.form_bridge.exact(a, l1, l2)}/${light_cljs.form_bridge.exact(a, l1, v1)}\n")
+    out.push_str("lit=${light_cljs.form_bridge.exact(a, lit1, lit2)}/${light_cljs.form_bridge.exact(a, lit1, lit3)}\n")
+    out.push_str("meta=${light_cljs.form_bridge.exact(a, l1, lm1)}/${light_cljs.form_bridge.exact(a, lm1, lm2)}\n")
+    write_stdout(out)
+}
+
+priv fn anon_loader(path: str) -> light_cljs.build_services.ResourceAnswer {
+    if path == "x.txt" {
+        return light_cljs.build_services.ResourceAnswer {
+            outcome: .Found(light_cljs.build_services.ResourceInput { file: "memory:x.txt", identity: .None, text: "text" })
+            candidates: []
+        }
+    }
+    if path == "amb.txt" {
+        return light_cljs.build_services.ResourceAnswer {
+            outcome: .Ambiguous(["a/amb.txt", "b/amb.txt"])
+            candidates: [
+                light_cljs.dependency_manifest.Candidate { path: "a/amb.txt", present: true }
+                light_cljs.dependency_manifest.Candidate { path: "b/amb.txt", present: true }
+            ]
+        }
+    }
+    light_cljs.build_services.ResourceAnswer { outcome: .NotFound, candidates: [light_cljs.dependency_manifest.Candidate { path: "root/y.txt", present: false }] }
+}
+
+priv fn cmd_protocol() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let cfg = light_cljs.build_config.BuildConfiguration.new()
+    try { cfg.insert("app/env", ":prod")? } catch { light_cljs.build_config.BuildConfigError { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
+    let ctx = light_cljs.build_services.BuildContext.new(.Stable, move cfg)
+    ctx.analyze(0, "app.core", .None)
+    let log: Option<light_cljs.dependency_manifest.ObservationLog> = .Some(light_cljs.dependency_manifest.ObservationLog.empty())
+    let no_a: Vec<u32> = []
+    let inactive = light_cljs.build_services.BuildContext.inactive()
+    let r1 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}resource\u{0000}x.txt\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("fn-var") })
+    let r2 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}resource?\u{0000}y.txt\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("fn-var") })
+    let r3 = light_cljs.build_services.serve_request(ctx, mut log, "i\u{0000}3\u{0000}resource\u{0000}./x.txt\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("fn-var") })
+    let r4 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}resource\u{0000}amb.txt\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("fn-var") })
+    let r5 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}depend-namespace\u{0000}foo.bar\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("fn-var") })
+    let r6 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}depend-provider\u{0000}tok\u{0000}fp1", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("fn-var") })
+    let r7 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}config\u{0000}app/env\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("fn-var") })
+    let r8 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}depend-on\u{0000}namespaces\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("fn-var") })
+    let r9 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}classify\u{0000}a/b\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("var") })
+    let r10 = light_cljs.build_services.serve_request(inactive, mut log, "e\u{0000}\u{0000}resource\u{0000}x.txt\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("var") })
+    ctx.set_resources(.Absent)
+    let r11 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}resource\u{0000}x.txt\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("var") })
+    ctx.register_source(2, "app.later", .None)
+    ctx.set_resources(.Stable)
+    let r12 = light_cljs.build_services.serve_request(ctx, mut log, "r\u{0000}\u{0000}depend-resource\u{0000}y.txt\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("var") })
+    let r13 = light_cljs.build_services.serve_request(ctx, mut log, "bad", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("var") })
+    let r14 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}resource\u{0000}a\\b\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("var") })
+    out.push_str("r1=$r1\nr2=$r2\nr3=$r3\nr4=$r4\nr5=$r5\nr6=$r6\nr7=$r7\nr8=$r8\nr9=$r9\nr10=$r10\nr11=$r11\nr12=$r12\nr13=$r13\nr14=$r14\n")
+    out.push_str("reader_caller=${light_cljs.build_services.READER_CALLER}\n")
+    if log is .Some(l) {
+        out.push_str("inputs=${l.inputs.len()} named=${l.named.len()}\n")
+    }
+    write_stdout(out)
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let run_cfg = fn_cfg_bench() catch { light_cljs.build_config.BuildConfigError { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
+    let _ = run_cfg
+    let best_c: u64 = std.u64.MAX
+    let chk_c: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0
+        for _ in 0..200u64 {
+            let v = fn_cfg_bench() catch { light_cljs.build_config.BuildConfigError { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
+            acc = add_wrap(acc, v)
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk_c = acc
+        if dt < best_c { best_c = dt }
+    }
+    let cfg = light_cljs.build_config.BuildConfiguration.new()
+    try { cfg.insert("app/env", ":prod")? } catch { light_cljs.build_config.BuildConfigError { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
+    let ctx = light_cljs.build_services.BuildContext.new(.Stable, move cfg)
+    ctx.analyze(0, "app.core", .None)
+    let no_a: Vec<u32> = []
+    let log: Option<light_cljs.dependency_manifest.ObservationLog> = .None
+    let best_s: u64 = std.u64.MAX
+    let chk_s: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0
+        for _ in 0..500u64 {
+            let s1 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}resource\u{0000}x.txt\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("fn-var") })
+            let s2 = light_cljs.build_services.serve_request(ctx, mut log, "e\u{0000}\u{0000}config\u{0000}app/env\u{0000}", { _u => .None }, no_a, anon_loader, { _f => .None }, { _n => .Ok("fn-var") })
+            acc = add_wrap(acc, s1.len() + s2.len())
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk_s = acc
+        if dt < best_s { best_s = dt }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("bench build-config-ops ms=")
+    push_ms(mut out, best_c)
+    out.push_str(" checksum=$chk_c\n")
+    out.push_str("bench build-services-serve ms=")
+    push_ms(mut out, best_s)
+    out.push_str(" checksum=$chk_s\n")
+    write_stdout(out)
+}
+
+priv fn fn_cfg_bench() -> u64 fails { light_cljs.build_config.BuildConfigError } {
+    let cfg = light_cljs.build_config.BuildConfiguration.new()
+    cfg.insert("app/flavor", ":dev")?
+    cfg.insert("app/count", "42")?
+    cfg.insert("app/flags", "#{:a :b :c}")?
+    cfg.set("app/flavor", ":release")?
+    let t = cfg.text()
+    let d = cfg.fingerprint()
+    t.len() + d.byte(0).to_u64()
+}
+
+pub fn run_stage6i_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let cmd = args[0].clone()
+    if cmd == "stage6i-build-object" { return cmd_build_object() }
+    if cmd == "stage6i-public-api" { return cmd_public_api() }
+    if cmd == "stage6i-exact" { return cmd_exact() }
+    if cmd == "stage6i-protocol" { return cmd_protocol() }
+    if cmd == "stage6i-bench" { return cmd_bench() }
+    std.sys.Stdio.eprintln("unknown stage6i command: $cmd")
+    2
+}
