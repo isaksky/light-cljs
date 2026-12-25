@@ -210,11 +210,23 @@ pub fn core_table() -> light_cljs.sha256.Digest {
     light_cljs.cache_key.core_table()
 }
 
+@inline(always)
+priv fn digest_from_bytes32(b: [u8; 32]) -> light_cljs.sha256.Digest {
+    light_cljs.sha256.Digest {
+        d0: std.bytes.load_u32_be(b, 0)
+        d1: std.bytes.load_u32_be(b, 4)
+        d2: std.bytes.load_u32_be(b, 8)
+        d3: std.bytes.load_u32_be(b, 12)
+        d4: std.bytes.load_u32_be(b, 16)
+        d5: std.bytes.load_u32_be(b, 20)
+        d6: std.bytes.load_u32_be(b, 24)
+        d7: std.bytes.load_u32_be(b, 28)
+    }
+}
+
+@inline(always)
 pub fn le32(bytes: [u8], off: u64) -> u32 {
-    bytes[off].to_u32()
-        | (bytes[off + 1].to_u32() << 8)
-        | (bytes[off + 2].to_u32() << 16)
-        | (bytes[off + 3].to_u32() << 24)
+    std.bytes.load_u32_le(bytes, off)
 }
 
 pub fn put_le32(mut out: Vec<u8>, v: u32) {
@@ -237,9 +249,54 @@ pub fn put_digest(mut out: Vec<u8>, d: light_cljs.sha256.Digest) {
     }
 }
 
+@overflow(wrap)
+priv fn write_be32_at(mut bytes: [u8], off: u64, w: u32) {
+    bytes[off] = ((w >> 24) & 0xff).to_u8()
+    bytes[off + 1] = ((w >> 16) & 0xff).to_u8()
+    bytes[off + 2] = ((w >> 8) & 0xff).to_u8()
+    bytes[off + 3] = (w & 0xff).to_u8()
+}
+
+@overflow(wrap)
 pub fn write_digest_at(mut bytes: [u8], off: u64, d: light_cljs.sha256.Digest) {
-    for i in 0..32 {
-        bytes[off + i] = d.byte(i)
+    write_be32_at(mut bytes, off, d.d0)
+    write_be32_at(mut bytes, off + 4, d.d1)
+    write_be32_at(mut bytes, off + 8, d.d2)
+    write_be32_at(mut bytes, off + 12, d.d3)
+    write_be32_at(mut bytes, off + 16, d.d4)
+    write_be32_at(mut bytes, off + 20, d.d5)
+    write_be32_at(mut bytes, off + 24, d.d6)
+    write_be32_at(mut bytes, off + 28, d.d7)
+}
+
+@inline(always)
+priv fn put_digest_bytes(mut out: std.bytes.Bytes, d: light_cljs.sha256.Digest) {
+    out.push_u32_be(d.d0)
+    out.push_u32_be(d.d1)
+    out.push_u32_be(d.d2)
+    out.push_u32_be(d.d3)
+    out.push_u32_be(d.d4)
+    out.push_u32_be(d.d5)
+    out.push_u32_be(d.d6)
+    out.push_u32_be(d.d7)
+}
+
+@cold
+priv fn varint_bytes_slow(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.push_byte(((v & 0x7f) | 0x80).to_u8())
+        v >>= 7
+    }
+    out.push_byte((v & 0x7f).to_u8())
+}
+
+@inline(always)
+priv fn varint_bytes(mut out: std.bytes.Bytes, value: u64) {
+    if value < 0x80 {
+        out.push_byte(value.to_u8())
+    } else {
+        varint_bytes_slow(mut out, value)
     }
 }
 
@@ -264,10 +321,11 @@ pub fn manifest_len_of(bytes: [u8]) -> u64 fails { DecodeError } {
 }
 
 pub fn manifest_hash_of(bytes: [u8], manifest_length: u64) -> light_cljs.sha256.Digest {
-    let h = light_cljs.sha256.Sha256.new()
+    let h = std.crypto.Sha256.new()
+    assert !h.is_wiped()
     h.update(bytes[0..PREFIX_LEN])
     h.update(bytes[MANIFEST_START..MANIFEST_START + manifest_length])
-    h.finish()
+    digest_from_bytes32(h.finish())
 }
 
 pub fn manifest_end(header: [u8]) -> Option<u64> {
@@ -291,7 +349,7 @@ pub fn seal(mut bytes: [u8]) fails { DecodeError } {
         if offset > bytes.len() || length > bytes.len() - offset {
             fail .Truncated("sections")
         }
-        let hash = light_cljs.sha256.digest(bytes[offset..offset + length])
+        let hash = digest_from_bytes32(std.crypto.sha256(bytes[offset..offset + length]))
         write_digest_at(mut bytes, entry + 9, hash)
     }
     let mhash = manifest_hash_of(bytes, mlen)
@@ -374,20 +432,6 @@ priv fn hash_u16_slice(units: [u16]) -> u64 {
 }
 
 @overflow(wrap)
-priv fn hash_ascii_bytes(bs: [u8]) -> u64 {
-    let h: u64 = 0
-    for b in bs { h = hash_step(h, b.to_u16()) }
-    hash_finish(h, bs.len())
-}
-
-priv fn is_ascii(bs: [u8]) -> bool {
-    for b in bs {
-        if b >= 0x80 { return false }
-    }
-    true
-}
-
-@overflow(wrap)
 priv fn Interner.maybe_grow(mut it: Interner) {
     let needed = it.spans.len() + 1
     if needed * 10 < it.buckets.len() * 7 {
@@ -445,96 +489,106 @@ priv fn Interner.intern_units(mut it: Interner, units: [u16]) -> u32 {
     id
 }
 
-@overflow(wrap)
-priv fn Interner.intern_str(mut it: Interner, text: str) -> u32 {
-    let bs: [u8] = text
-    if is_ascii(bs) {
-        let hash = hash_ascii_bytes(bs)
-        if !it.buckets.is_empty() {
-            let mask = it.buckets.len() - 1
-            let slot = hash & mask
-            loop {
-                let id = it.buckets[slot]
-                if id == INTERNER_EMPTY { break }
-                let sp = it.spans[id.to_u64()]
-                if sp.hash == hash && sp.len == bs.len() {
-                    let eq = for k in 0..sp.len {
-                        if it.pool[sp.start + k] != bs[k].to_u16() {
-                            break false
-                        }
-                    } else {
-                        true
-                    }
-                    if eq { return id }
-                }
-                slot = (slot + 1) & mask
-            }
-        }
-        it.maybe_grow()
-        let id = it.spans.len().to_u32()
-        let start = it.pool.len()
-        for b in bs { it.pool.push(b.to_u16()) }
-        it.spans.push(InternSpan { start, len: bs.len(), hash })
-        let mask = it.buckets.len() - 1
-        let slot = hash & mask
-        while it.buckets[slot] != INTERNER_EMPTY {
-            slot = (slot + 1) & mask
-        }
-        it.buckets[slot] = id
-        return id
-    }
+@cold
+priv fn Interner.intern_str_non_ascii(mut it: Interner, text: str) -> u32 {
     let tmp = light_cljs.compiler_data.utf8_to_utf16(text)
     it.scratch.clear()
     for u in tmp { it.scratch.push(u) }
     it.intern_units(it.scratch.view_of())
 }
 
-priv fn Interner.encode(it: Interner) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(it.pool.len() * 2 + it.spans.len() * 2 + 5)
-    varint(mut out, it.spans.len())
-    for sp in it.spans {
-        varint(mut out, sp.len)
-        for k in 0..sp.len {
-            let u = it.pool[sp.start + k]
-            out.push((u & 0xff).to_u8())
-            out.push(((u >> 8) & 0xff).to_u8())
+@overflow(wrap)
+priv fn Interner.intern_str(mut it: Interner, text: str) -> u32 {
+    let bs: [u8] = text
+    let h: u64 = 0
+    for b in bs {
+        if b >= 0x80 {
+            return it.intern_str_non_ascii(text)
+        }
+        h = hash_step(h, b.to_u16())
+    }
+    let hash = hash_finish(h, bs.len())
+    if !it.buckets.is_empty() {
+        let mask = it.buckets.len() - 1
+        let slot = hash & mask
+        loop {
+            let id = it.buckets[slot]
+            if id == INTERNER_EMPTY { break }
+            let sp = it.spans[id.to_u64()]
+            if sp.hash == hash && sp.len == bs.len() {
+                let eq = for k in 0..sp.len {
+                    if it.pool[sp.start + k] != bs[k].to_u16() {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if eq { return id }
+            }
+            slot = (slot + 1) & mask
         }
     }
-    out
+    it.maybe_grow()
+    let id = it.spans.len().to_u32()
+    let start = it.pool.len()
+    for b in bs { it.pool.push(b.to_u16()) }
+    it.spans.push(InternSpan { start, len: bs.len(), hash })
+    let mask = it.buckets.len() - 1
+    let slot = hash & mask
+    while it.buckets[slot] != INTERNER_EMPTY {
+        slot = (slot + 1) & mask
+    }
+    it.buckets[slot] = id
+    id
+}
+
+priv fn Interner.encode(it: Interner) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(it.pool.len() * 2 + it.spans.len() * 2 + 5)
+    varint_bytes(mut out, it.spans.len())
+    for sp in it.spans {
+        varint_bytes(mut out, sp.len)
+        for k in 0..sp.len {
+            out.push_u16_le(it.pool[sp.start + k])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 // ---------------------------------------------------------------------------
 // Writer
 
 struct Writer {
-    bytes: Vec<u8>
+    bytes: std.bytes.Bytes
     max_depth: u32
     too_deep: bool
 }
 
-priv fn Writer.new(max_depth: u32) -> Writer {
-    Writer { bytes: [], max_depth, too_deep: false }
+priv fn Writer.with_capacity(max_depth: u32, cap: u64) -> Writer {
+    Writer { bytes: std.bytes.Bytes.with_capacity(cap), max_depth, too_deep: false }
 }
 
-priv fn w_u8(mut w: Writer, v: u8) { w.bytes.push(v) }
-priv fn w_bool(mut w: Writer, v: bool) { w.bytes.push(if v { 1u8 } else { 0u8 }) }
-priv fn w_uint(mut w: Writer, v: u64) { varint(mut w.bytes, v) }
-priv fn w_index(mut w: Writer, v: u32) { varint(mut w.bytes, v.to_u64()) }
+@inline(always)
+priv fn w_u8(mut w: Writer, v: u8) { w.bytes.push_byte(v) }
+@inline(always)
+priv fn w_bool(mut w: Writer, v: bool) { w.bytes.push_byte(if v { 1u8 } else { 0u8 }) }
+@inline(always)
+priv fn w_uint(mut w: Writer, v: u64) { varint_bytes(mut w.bytes, v) }
+@inline(always)
+priv fn w_index(mut w: Writer, v: u32) { varint_bytes(mut w.bytes, v.to_u64()) }
 
+@inline(always)
 @overflow(wrap)
 priv fn w_int(mut w: Writer, v: i64) {
     let z = ((v << 1) ^ (v >> 63)).to_u64()
-    varint(mut w.bytes, z)
+    varint_bytes(mut w.bytes, z)
 }
 
-@overflow(wrap)
+@inline(always)
 priv fn w_f64(mut w: Writer, v: f64) {
-    let bits = v.to_bits()
-    for i in 0..8 {
-        w.bytes.push(((bits >> (i * 8)) & 0xff).to_u8())
-    }
+    w.bytes.push_u64_le(v.to_bits())
 }
 
+@inline(always)
 priv fn w_opt_u32(mut w: Writer, v: Option<u32>) {
     match v {
         .None => w_uint(mut w, 0)
@@ -600,6 +654,7 @@ priv fn w_triples(mut w: Writer, mut it: Interner, items: [light_cljs.namespace_
     }
 }
 
+@inline(always)
 priv fn w_bytes(mut w: Writer, b: light_cljs.namespace_artifact.Bytes) {
     w_index(mut w, b.start)
     w_index(mut w, b.end)
@@ -925,6 +980,81 @@ priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artif
         .Bool(v) => { w_u8(mut w, 1); w_bool(mut w, v) }
         .Number(v) => { w_u8(mut w, 2); w_f64(mut w, v) }
         .String(s) => { w_u8(mut w, 3); w_index(mut w, s.index) }
+        .Keyword(n) => { w_u8(mut w, 8); w_index(mut w, n.index) }
+        .Symbol(n) => { w_u8(mut w, 9); w_index(mut w, n.index) }
+        .List(items) => { w_u8(mut w, 10); w_exprs(mut w, items) }
+        .Vector(items) => { w_u8(mut w, 11); w_exprs(mut w, items) }
+        .Map(items) => { w_u8(mut w, 12); w_exprs(mut w, items) }
+        .Set(items) => { w_u8(mut w, 13); w_exprs(mut w, items) }
+        .LiteralMap(items) => { w_u8(mut w, 14); w_exprs(mut w, items) }
+        .LiteralSet(items) => { w_u8(mut w, 15); w_exprs(mut w, items) }
+        .CoreFn(id) => { w_u8(mut w, 16); w_uint(mut w, id.table_row()) }
+        .Local(l) => { w_u8(mut w, 17); w_index(mut w, l.index) }
+        .Global(g) => { w_u8(mut w, 18); w_global(mut w, g) }
+        .JsGlobal(j) => { w_u8(mut w, 19); w_index(mut w, j.index) }
+        .Def { global, init, test_expr, once } => {
+            w_u8(mut w, 34)
+            w_global(mut w, global)
+            let io: Option<u32> = match init { .Some(i) => .Some(i.index), .None => .None }
+            w_opt_u32(mut w, io)
+            let to: Option<u32> = match test_expr { .Some(t) => .Some(t.index), .None => .None }
+            w_opt_u32(mut w, to)
+            w_bool(mut w, once)
+        }
+        .BooleanHint(v) => { w_u8(mut w, 42); w_index(mut w, v.index) }
+        .Property { receiver, property } => {
+            w_u8(mut w, 43)
+            w_index(mut w, receiver.index)
+            w_str(mut w, mut it, property)
+        }
+        .MethodCall { receiver, method, args } => {
+            w_u8(mut w, 44)
+            w_index(mut w, receiver.index)
+            w_str(mut w, mut it, method)
+            w_exprs(mut w, args)
+        }
+        .If { test_expr, yes, no } => {
+            w_u8(mut w, 45)
+            w_index(mut w, test_expr.index)
+            w_index(mut w, yes.index)
+            w_index(mut w, no.index)
+        }
+        .Do(items) => { w_u8(mut w, 46); w_exprs(mut w, items) }
+        .Let { bindings, body } => {
+            w_u8(mut w, 47)
+            w_bindings(mut w, bindings)
+            w_index(mut w, body.index)
+        }
+        .Loop { target, bindings, body } => {
+            w_u8(mut w, 49)
+            w_index(mut w, target.index)
+            w_bindings(mut w, bindings)
+            w_index(mut w, body.index)
+        }
+        .Recur { target, args } => {
+            w_u8(mut w, 50)
+            w_index(mut w, target.index)
+            w_exprs(mut w, args)
+        }
+        .Fn { name, methods } => {
+            w_u8(mut w, 55)
+            let no: Option<u32> = match name { .Some(n) => .Some(n.index), .None => .None }
+            w_opt_u32(mut w, no)
+            w_uint(mut w, methods.len())
+            for m in methods { w_fn_method(mut w, m) }
+        }
+        .Call { callee, args } => {
+            w_u8(mut w, 56)
+            w_index(mut w, callee.index)
+            w_exprs(mut w, args)
+        }
+        other => w_kind_rare(mut w, mut it, other)
+    }
+}
+
+@cold
+priv fn w_kind_rare(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artifact.ExprKind) {
+    match kind {
         .ReaderLiteral { kind: lk, items, quoted } => {
             w_u8(mut w, 4)
             w_u8(mut w, literal_tag(lk))
@@ -953,18 +1083,6 @@ priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artif
                 _ => w_u8(mut w, 0)
             }
         }
-        .Keyword(n) => { w_u8(mut w, 8); w_index(mut w, n.index) }
-        .Symbol(n) => { w_u8(mut w, 9); w_index(mut w, n.index) }
-        .List(items) => { w_u8(mut w, 10); w_exprs(mut w, items) }
-        .Vector(items) => { w_u8(mut w, 11); w_exprs(mut w, items) }
-        .Map(items) => { w_u8(mut w, 12); w_exprs(mut w, items) }
-        .Set(items) => { w_u8(mut w, 13); w_exprs(mut w, items) }
-        .LiteralMap(items) => { w_u8(mut w, 14); w_exprs(mut w, items) }
-        .LiteralSet(items) => { w_u8(mut w, 15); w_exprs(mut w, items) }
-        .CoreFn(id) => { w_u8(mut w, 16); w_uint(mut w, id.table_row()) }
-        .Local(l) => { w_u8(mut w, 17); w_index(mut w, l.index) }
-        .Global(g) => { w_u8(mut w, 18); w_global(mut w, g) }
-        .JsGlobal(j) => { w_u8(mut w, 19); w_index(mut w, j.index) }
         .ThisAs { binding, body } => {
             w_u8(mut w, 20)
             w_index(mut w, binding.index)
@@ -1047,15 +1165,6 @@ priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artif
             w_opt_u32(mut w, mo)
             w_index(mut w, form.index)
         }
-        .Def { global, init, test_expr, once } => {
-            w_u8(mut w, 34)
-            w_global(mut w, global)
-            let io: Option<u32> = match init { .Some(i) => .Some(i.index), .None => .None }
-            w_opt_u32(mut w, io)
-            let to: Option<u32> = match test_expr { .Some(t) => .Some(t.index), .None => .None }
-            w_opt_u32(mut w, to)
-            w_bool(mut w, once)
-        }
         .SetGlobal { target, value } => {
             w_u8(mut w, 35)
             w_index(mut w, target.index)
@@ -1079,45 +1188,10 @@ priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artif
         }
         .LoadableType => w_u8(mut w, 40)
         .BindingExists(v) => { w_u8(mut w, 41); w_index(mut w, v.index) }
-        .BooleanHint(v) => { w_u8(mut w, 42); w_index(mut w, v.index) }
-        .Property { receiver, property } => {
-            w_u8(mut w, 43)
-            w_index(mut w, receiver.index)
-            w_str(mut w, mut it, property)
-        }
-        .MethodCall { receiver, method, args } => {
-            w_u8(mut w, 44)
-            w_index(mut w, receiver.index)
-            w_str(mut w, mut it, method)
-            w_exprs(mut w, args)
-        }
-        .If { test_expr, yes, no } => {
-            w_u8(mut w, 45)
-            w_index(mut w, test_expr.index)
-            w_index(mut w, yes.index)
-            w_index(mut w, no.index)
-        }
-        .Do(items) => { w_u8(mut w, 46); w_exprs(mut w, items) }
-        .Let { bindings, body } => {
-            w_u8(mut w, 47)
-            w_bindings(mut w, bindings)
-            w_index(mut w, body.index)
-        }
         .LetFn { bindings, body } => {
             w_u8(mut w, 48)
             w_bindings(mut w, bindings)
             w_index(mut w, body.index)
-        }
-        .Loop { target, bindings, body } => {
-            w_u8(mut w, 49)
-            w_index(mut w, target.index)
-            w_bindings(mut w, bindings)
-            w_index(mut w, body.index)
-        }
-        .Recur { target, args } => {
-            w_u8(mut w, 50)
-            w_index(mut w, target.index)
-            w_exprs(mut w, args)
         }
         .Throw(v) => { w_u8(mut w, 51); w_index(mut w, v.index) }
         .Await(v) => { w_u8(mut w, 52); w_index(mut w, v.index) }
@@ -1147,18 +1221,6 @@ priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artif
             let do_opt: Option<u32> = match default { .Some(d) => .Some(d.index), .None => .None }
             w_opt_u32(mut w, do_opt)
         }
-        .Fn { name, methods } => {
-            w_u8(mut w, 55)
-            let no: Option<u32> = match name { .Some(n) => .Some(n.index), .None => .None }
-            w_opt_u32(mut w, no)
-            w_uint(mut w, methods.len())
-            for m in methods { w_fn_method(mut w, m) }
-        }
-        .Call { callee, args } => {
-            w_u8(mut w, 56)
-            w_index(mut w, callee.index)
-            w_exprs(mut w, args)
-        }
         .InstanceOf { class, value } => {
             w_u8(mut w, 57)
             w_index(mut w, class.index)
@@ -1169,6 +1231,7 @@ priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artif
             w_index(mut w, ns_ref.index)
             w_index(mut w, value.index)
         }
+        _ => ()
     }
 }
 
@@ -1315,59 +1378,60 @@ priv fn w_registry(mut w: Writer, mut it: Interner, items: [light_cljs.namespace
     }
 }
 
-priv fn put_manifest_str(mut manifest: Vec<u8>, s: str) {
+@inline(always)
+priv fn put_manifest_str_bytes(mut manifest: std.bytes.Bytes, s: str) {
     let bs: [u8] = s
-    varint(mut manifest, bs.len())
-    for b in bs { manifest.push(b) }
+    varint_bytes(mut manifest, bs.len())
+    manifest.push_bytes(bs)
 }
 
-priv fn write_external_inputs(
-    mut manifest: Vec<u8>,
+priv fn write_external_inputs_bytes(
+    mut manifest: std.bytes.Bytes,
     inputs: [light_cljs.dependency_manifest.ExternalInput]
 ) {
-    varint(mut manifest, inputs.len())
+    varint_bytes(mut manifest, inputs.len())
     for inp in inputs {
         match inp {
             .Resource(r) => {
-                manifest.push(0)
-                put_manifest_str(mut manifest, r.path)
-                varint(mut manifest, r.candidates.len())
+                manifest.push_byte(0)
+                put_manifest_str_bytes(mut manifest, r.path)
+                varint_bytes(mut manifest, r.candidates.len())
                 for c in r.candidates {
-                    put_manifest_str(mut manifest, c.path)
-                    manifest.push(if c.present { 1u8 } else { 0u8 })
+                    put_manifest_str_bytes(mut manifest, c.path)
+                    manifest.push_byte(if c.present { 1u8 } else { 0u8 })
                 }
                 match r.found {
-                    .None => manifest.push(0)
+                    .None => manifest.push_byte(0)
                     .Some(f) => {
                         match f.identity {
-                            .None => manifest.push(1)
+                            .None => manifest.push_byte(1)
                             .Some(id) => {
-                                manifest.push(2)
-                                put_manifest_str(mut manifest, id)
+                                manifest.push_byte(2)
+                                put_manifest_str_bytes(mut manifest, id)
                             }
                         }
-                        put_digest(mut manifest, f.sha256)
-                        varint(mut manifest, f.bytes)
+                        put_digest_bytes(mut manifest, f.sha256)
+                        varint_bytes(mut manifest, f.bytes)
                     }
                 }
-                manifest.push(if r.stable { 1u8 } else { 0u8 })
+                manifest.push_byte(if r.stable { 1u8 } else { 0u8 })
             }
             .Namespace(n) => {
-                manifest.push(1)
-                put_manifest_str(mut manifest, n)
+                manifest.push_byte(1)
+                put_manifest_str_bytes(mut manifest, n)
             }
             .Provider { token, fingerprint } => {
-                manifest.push(2)
-                put_manifest_str(mut manifest, token)
-                put_manifest_str(mut manifest, fingerprint)
+                manifest.push_byte(2)
+                put_manifest_str_bytes(mut manifest, token)
+                put_manifest_str_bytes(mut manifest, fingerprint)
             }
             .Configuration { sha256 } => {
-                manifest.push(3)
-                put_digest(mut manifest, sha256)
+                manifest.push_byte(3)
+                put_digest_bytes(mut manifest, sha256)
             }
-            .ViewNamespaces => { manifest.push(4); manifest.push(0) }
-            .ViewDeclarations => { manifest.push(4); manifest.push(1) }
-            .ViewConfig => { manifest.push(4); manifest.push(2) }
+            .ViewNamespaces => { manifest.push_byte(4); manifest.push_byte(0) }
+            .ViewDeclarations => { manifest.push_byte(4); manifest.push_byte(1) }
+            .ViewConfig => { manifest.push_byte(4); manifest.push_byte(2) }
         }
     }
 }
@@ -1379,13 +1443,13 @@ pub fn encode(
     let h = artifact.header
     let it = Interner.new()
     let max_depth = DecodeLimits.default().max_depth
-    let sections: Vec<Vec<u8>> = []
+    let sections: Vec<Vec<u8>> = Vec.with_capacity(SECTION_COUNT)
 
     // Section 0: placeholder for interned strings.
     sections.push([])
 
     // Section 1: Declarations
-    let w1 = Writer.new(max_depth)
+    let w1 = Writer.with_capacity(max_depth, 64 + artifact.declarations.globals.len() * 24 + artifact.declarations.macros.len() * 64)
     w_opt_str(mut w1, mut it, h.source_name)
     w_index(mut w1, h.root.index)
     w_policy(mut w1, h.policy)
@@ -1404,10 +1468,10 @@ pub fn encode(
         }
     }
     if w1.too_deep { fail EncodeError { msg: "reader data nests deeper than $max_depth" } }
-    sections.push(move w1.bytes)
+    sections.push(std.bytes.Bytes.into_vec(move w1.bytes))
 
     // Section 2: Ir
-    let w2 = Writer.new(max_depth)
+    let w2 = Writer.with_capacity(max_depth, artifact.ir.exprs.len() * 12 + artifact.ir.locals.len() * 8 + 256)
     w_ir(mut w2, mut it, artifact.ir)
     if artifact.bodies is .Some(b) {
         let bv = b.view()
@@ -1419,22 +1483,22 @@ pub fn encode(
         }
     }
     if w2.too_deep { fail EncodeError { msg: "reader data nests deeper than $max_depth" } }
-    sections.push(move w2.bytes)
+    sections.push(std.bytes.Bytes.into_vec(move w2.bytes))
 
     // Section 3: Units
-    let w3 = Writer.new(max_depth)
+    let w3 = Writer.with_capacity(max_depth, 64 + artifact.units.units.len() * 48)
     w_deferred_units(mut w3, mut it, artifact.units)
     if w3.too_deep { fail EncodeError { msg: "reader data nests deeper than $max_depth" } }
-    sections.push(move w3.bytes)
+    sections.push(std.bytes.Bytes.into_vec(move w3.bytes))
 
     // Section 4: Diagnostics
-    let w4 = Writer.new(max_depth)
+    let w4 = Writer.with_capacity(max_depth, 32 + artifact.diagnostics.warnings.len() * 24 + artifact.diagnostics.expansions.len() * 24)
     w_diagnostics(mut w4, mut it, artifact.diagnostics)
     if w4.too_deep { fail EncodeError { msg: "reader data nests deeper than $max_depth" } }
-    sections.push(move w4.bytes)
+    sections.push(std.bytes.Bytes.into_vec(move w4.bytes))
 
     // Section 5: Names, accounting, bodies charges, registry
-    let w5 = Writer.new(max_depth)
+    let w5 = Writer.with_capacity(max_depth, 64 + artifact.names.gensyms.len() * 4 + artifact.registry.len() * 8)
     w_names(mut w5, mut it, artifact.names)
     match artifact.accounting {
         .None => w_u8(mut w5, 0)
@@ -1465,67 +1529,65 @@ pub fn encode(
     }
     w_registry(mut w5, mut it, artifact.registry)
     if w5.too_deep { fail EncodeError { msg: "reader data nests deeper than $max_depth" } }
-    sections.push(move w5.bytes)
+    sections.push(std.bytes.Bytes.into_vec(move w5.bytes))
 
     // Now encode interned strings as section 0.
     sections[0] = it.encode()
 
     // Manifest
-    let manifest: Vec<u8> = []
-    manifest.push(SECTION_COUNT.to_u8())
-    for _ in 0..(SECTION_ENTRY_LEN * SECTION_COUNT) {
-        manifest.push(0)
-    }
-    put_manifest_str(mut manifest, h.ns_name)
-    put_manifest_str(mut manifest, h.path)
-    varint(mut manifest, h.source_length.to_u64())
+    let manifest = std.bytes.Bytes.with_capacity(768 + fields.front_end_key.dependencies.len() * 48)
+    manifest.push_byte(SECTION_COUNT.to_u8())
+    manifest.resize(1 + SECTION_ENTRY_LEN * SECTION_COUNT, 0)
+    put_manifest_str_bytes(mut manifest, h.ns_name)
+    put_manifest_str_bytes(mut manifest, h.path)
+    varint_bytes(mut manifest, h.source_length.to_u64())
     let id_flags: u8 = (if h.reader_conditionals { 1u8 } else { 0u8 })
         | (if h.entry { 2u8 } else { 0u8 })
         | (extension_bits(h.extension) << 2)
     match h.compile_half {
-        .None => manifest.push(id_flags)
+        .None => manifest.push_byte(id_flags)
         .Some(hf) => {
             let hfv = hf.view()
-            manifest.push(id_flags | (1u8 << 4) | (extension_bits(hfv.extension) << 5))
-            put_manifest_str(mut manifest, hfv.path)
-            varint(mut manifest, hfv.source_length.to_u64())
+            manifest.push_byte(id_flags | (1u8 << 4) | (extension_bits(hfv.extension) << 5))
+            put_manifest_str_bytes(mut manifest, hfv.path)
+            varint_bytes(mut manifest, hfv.source_length.to_u64())
         }
     }
-    put_digest(mut manifest, fields.front_end_key.digest)
+    put_digest_bytes(mut manifest, fields.front_end_key.digest)
     for ci in 0..8 {
-        put_digest(mut manifest, fields.front_end_key.components[ci])
+        put_digest_bytes(mut manifest, fields.front_end_key.components[ci])
     }
-    put_digest(mut manifest, fields.emission_key)
-    put_digest(mut manifest, core_table())
-    varint(mut manifest, artifact.declarations.reqs.len())
-    for req in artifact.declarations.reqs { put_manifest_str(mut manifest, req) }
-    varint(mut manifest, artifact.references.namespaces.len())
-    for ns in artifact.references.namespaces { put_manifest_str(mut manifest, ns) }
-    varint(mut manifest, fields.dependencies.len())
+    put_digest_bytes(mut manifest, fields.emission_key)
+    put_digest_bytes(mut manifest, core_table())
+    varint_bytes(mut manifest, artifact.declarations.reqs.len())
+    for req in artifact.declarations.reqs { put_manifest_str_bytes(mut manifest, req) }
+    varint_bytes(mut manifest, artifact.references.namespaces.len())
+    for ns in artifact.references.namespaces { put_manifest_str_bytes(mut manifest, ns) }
+    varint_bytes(mut manifest, fields.dependencies.len())
     for dep in fields.dependencies {
-        put_manifest_str(mut manifest, dep.ns_name)
-        manifest.push(dep.kinds)
+        put_manifest_str_bytes(mut manifest, dep.ns_name)
+        manifest.push_byte(dep.kinds)
     }
-    varint(mut manifest, fields.front_end_key.dependencies.len())
+    varint_bytes(mut manifest, fields.front_end_key.dependencies.len())
     for dk in fields.front_end_key.dependencies {
-        put_manifest_str(mut manifest, dk.ns_name)
-        manifest.push(dk.kinds)
-        put_digest(mut manifest, dk.key)
+        put_manifest_str_bytes(mut manifest, dk.ns_name)
+        manifest.push_byte(dk.kinds)
+        put_digest_bytes(mut manifest, dk.key)
     }
-    write_external_inputs(mut manifest, fields.inputs)
-    varint(mut manifest, fields.absent.len())
-    for ab in fields.absent { put_manifest_str(mut manifest, ab) }
+    write_external_inputs_bytes(mut manifest, fields.inputs)
+    varint_bytes(mut manifest, fields.absent.len())
+    for ab in fields.absent { put_manifest_str_bytes(mut manifest, ab) }
     let policy_byte: u8 = (if fields.coarse { 1u8 } else { 0u8 })
         | (if fields.no_cache { 2u8 } else { 0u8 })
         | (if fields.always { 4u8 } else { 0u8 })
-    manifest.push(policy_byte)
+    manifest.push_byte(policy_byte)
     match fields.declarations {
-        .None => manifest.push(0)
+        .None => manifest.push_byte(0)
         .Some(dv) => {
-            manifest.push(if dv.prefix.is_some() { 2u8 } else { 1u8 })
-            put_digest(mut manifest, dv.iface)
+            manifest.push_byte(if dv.prefix.is_some() { 2u8 } else { 1u8 })
+            put_digest_bytes(mut manifest, dv.iface)
             if dv.prefix is .Some(pf) {
-                put_digest(mut manifest, pf)
+                put_digest_bytes(mut manifest, pf)
             }
         }
     }
@@ -1536,15 +1598,15 @@ pub fn encode(
     }
     let body_len: u64 = 0
     for s in sections { body_len += s.len() }
-    let bytes: Vec<u8> = Vec.with_capacity(MANIFEST_START + manifest.len() + body_len)
+    let bytes = std.bytes.Bytes.with_capacity(MANIFEST_START + manifest.len() + body_len)
     let magic: [u8] = "LCLJSART"
-    for b in magic { bytes.push(b) }
-    put_le32(mut bytes, SCHEMA_VERSION)
-    put_le32(mut bytes, BYTE_ORDER)
-    put_le32(mut bytes, manifest.len().to_u32())
-    for _ in 0..32 { bytes.push(0) }
+    bytes.push_bytes(magic)
+    bytes.push_u32_le(SCHEMA_VERSION)
+    bytes.push_u32_le(BYTE_ORDER)
+    bytes.push_u32_le(manifest.len().to_u32())
+    bytes.resize(MANIFEST_START, 0)
     let table_off = bytes.len() + 1
-    for b in manifest { bytes.push(b) }
+    bytes.push_bytes(manifest.view_of())
     for idx in 0..SECTION_COUNT {
         let content = sections[idx]
         if bytes.len() > max32 {
@@ -1552,16 +1614,18 @@ pub fn encode(
         }
         let off = bytes.len().to_u32()
         let entry = table_off + idx * SECTION_ENTRY_LEN
-        bytes[entry] = Section.at(idx).tag()
-        write_le32_at(mut bytes, entry + 1, off)
-        write_le32_at(mut bytes, entry + 5, content.len().to_u32())
-        for b in content { bytes.push(b) }
+        let slot = bytes.slice_mut(entry, entry + 1)
+        slot[0] = Section.at(idx).tag()
+        bytes.put_u32_le(entry + 1, off)
+        bytes.put_u32_le(entry + 5, content.len().to_u32())
+        bytes.push_bytes(content)
     }
     if bytes.len() > max32 {
         fail EncodeError { msg: "the artifact exceeds 4 GiB" }
     }
-    seal(mut bytes) catch {
+    let final_vec = std.bytes.Bytes.into_vec(move bytes)
+    seal(mut final_vec) catch {
         err => fail EncodeError { msg: "sealing the artifact: ${err.display()}" }
     }
-    move bytes
+    move final_vec
 }

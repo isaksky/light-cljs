@@ -48,9 +48,68 @@ struct Input {
     limits: light_cljs.artifact_codec.DecodeLimits
 }
 
+@inline(always)
+priv fn digest_from_bytes32(b: [u8; 32]) -> light_cljs.sha256.Digest {
+    light_cljs.sha256.Digest {
+        d0: std.bytes.load_u32_be(b, 0)
+        d1: std.bytes.load_u32_be(b, 4)
+        d2: std.bytes.load_u32_be(b, 8)
+        d3: std.bytes.load_u32_be(b, 12)
+        d4: std.bytes.load_u32_be(b, 16)
+        d5: std.bytes.load_u32_be(b, 20)
+        d6: std.bytes.load_u32_be(b, 24)
+        d7: std.bytes.load_u32_be(b, 28)
+    }
+}
+
+@inline(always)
+priv fn digest_from_slice(b: [u8], off: u64) -> light_cljs.sha256.Digest {
+    light_cljs.sha256.Digest {
+        d0: std.bytes.load_u32_be(b, off)
+        d1: std.bytes.load_u32_be(b, off + 4)
+        d2: std.bytes.load_u32_be(b, off + 8)
+        d3: std.bytes.load_u32_be(b, off + 12)
+        d4: std.bytes.load_u32_be(b, off + 16)
+        d5: std.bytes.load_u32_be(b, off + 20)
+        d6: std.bytes.load_u32_be(b, off + 24)
+        d7: std.bytes.load_u32_be(b, off + 28)
+    }
+}
+
+@cold
+priv fn err_truncated(part: str) -> light_cljs.artifact_codec.DecodeError {
+    .Truncated(part.clone())
+}
+
+@cold
+priv fn err_overflow(part: str) -> light_cljs.artifact_codec.DecodeError {
+    .Overflow(part.clone())
+}
+
+@cold
+priv fn err_text(part: str) -> light_cljs.artifact_codec.DecodeError {
+    .Text(part.clone())
+}
+
+@cold
+priv fn err_limit(what: str, value: u64, limit: u64) -> light_cljs.artifact_codec.DecodeError {
+    .Limit { what: what.clone(), value, limit }
+}
+
+@cold
+priv fn err_tag(what: str, tag: u64) -> light_cljs.artifact_codec.DecodeError {
+    .Tag { what: what.clone(), tag }
+}
+
+@cold
+priv fn err_index(what: str, index: u64, len: u64) -> light_cljs.artifact_codec.DecodeError {
+    .Index { what: what.clone(), index, len }
+}
+
+@inline(always)
 priv fn inp_take_range(mut inp: Input, data: [u8], len: u64) -> (u64, u64) fails { light_cljs.artifact_codec.DecodeError } {
     if len > data.len() || inp.position > data.len() - len {
-        fail .Truncated(inp.part.clone())
+        fail err_truncated(inp.part)
     }
     let start = inp.position
     let end = start + len
@@ -58,24 +117,31 @@ priv fn inp_take_range(mut inp: Input, data: [u8], len: u64) -> (u64, u64) fails
     (start, end)
 }
 
+@inline(always)
 priv fn inp_byte(mut inp: Input, data: [u8]) -> u8 fails { light_cljs.artifact_codec.DecodeError } {
-    let (s, _) = inp_take_range(mut inp, data, 1)?
-    data[s]
+    let pos = inp.position
+    if pos >= data.len() {
+        fail err_truncated(inp.part)
+    }
+    inp.position = pos + 1
+    data[pos]
 }
 
+@inline(always)
 priv fn inp_rem(inp: Input, data: [u8]) -> u64 {
     data.len() - inp.position
 }
 
+@cold
 @overflow(wrap)
-priv fn inp_uint(mut inp: Input, data: [u8]) -> u64 fails { light_cljs.artifact_codec.DecodeError } {
-    let value: u64 = 0
-    let shift: u64 = 0
+priv fn inp_uint_slow(mut inp: Input, data: [u8], first: u8) -> u64 fails { light_cljs.artifact_codec.DecodeError } {
+    let value = (first & 0x7f).to_u64()
+    let shift: u64 = 7
     while shift < 64 {
         let byte = inp_byte(mut inp, data)?
         let bits = (byte & 0x7f).to_u64()
         if shift == 63 && bits > 1 {
-            fail .Overflow(inp.part.clone())
+            fail err_overflow(inp.part)
         }
         value |= bits << shift
         if (byte & 0x80) == 0 {
@@ -83,13 +149,36 @@ priv fn inp_uint(mut inp: Input, data: [u8]) -> u64 fails { light_cljs.artifact_
         }
         shift += 7
     }
-    fail .Overflow(inp.part.clone())
+    fail err_overflow(inp.part)
 }
 
+@inline(always)
+priv fn inp_uint(mut inp: Input, data: [u8]) -> u64 fails { light_cljs.artifact_codec.DecodeError } {
+    let pos = inp.position
+    if pos < data.len() {
+        let byte = data[pos]
+        inp.position = pos + 1
+        if byte < 0x80 {
+            return byte.to_u64()
+        }
+        return inp_uint_slow(mut inp, data, byte)?
+    }
+    fail err_truncated(inp.part)
+}
+
+@inline(always)
 priv fn inp_u32(mut inp: Input, data: [u8]) -> u32 fails { light_cljs.artifact_codec.DecodeError } {
+    let pos = inp.position
+    if pos < data.len() {
+        let byte = data[pos]
+        if byte < 0x80 {
+            inp.position = pos + 1
+            return byte.to_u32()
+        }
+    }
     let v = inp_uint(mut inp, data)?
     if v > std.u32.MAX.to_u64() {
-        fail .Overflow(inp.part.clone())
+        fail err_overflow(inp.part)
     }
     v.to_u32()
 }
@@ -97,25 +186,18 @@ priv fn inp_u32(mut inp: Input, data: [u8]) -> u32 fails { light_cljs.artifact_c
 priv fn inp_count(mut inp: Input, data: [u8]) -> u64 fails { light_cljs.artifact_codec.DecodeError } {
     let c = inp_uint(mut inp, data)?
     if c > inp.limits.max_entries {
-        fail .Limit { what: "entries", value: c, limit: inp.limits.max_entries }
+        fail err_limit("entries", c, inp.limits.max_entries)
     }
     if c > inp_rem(inp, data) {
-        fail .Truncated(inp.part.clone())
+        fail err_truncated(inp.part)
     }
     c
 }
 
+@inline(always)
 priv fn inp_hash(mut inp: Input, data: [u8]) -> light_cljs.sha256.Digest fails { light_cljs.artifact_codec.DecodeError } {
     let (s, _) = inp_take_range(mut inp, data, 32)?
-    let d0 = (data[s].to_u32() << 24) | (data[s + 1].to_u32() << 16) | (data[s + 2].to_u32() << 8) | data[s + 3].to_u32()
-    let d1 = (data[s + 4].to_u32() << 24) | (data[s + 5].to_u32() << 16) | (data[s + 6].to_u32() << 8) | data[s + 7].to_u32()
-    let d2 = (data[s + 8].to_u32() << 24) | (data[s + 9].to_u32() << 16) | (data[s + 10].to_u32() << 8) | data[s + 11].to_u32()
-    let d3 = (data[s + 12].to_u32() << 24) | (data[s + 13].to_u32() << 16) | (data[s + 14].to_u32() << 8) | data[s + 15].to_u32()
-    let d4 = (data[s + 16].to_u32() << 24) | (data[s + 17].to_u32() << 16) | (data[s + 18].to_u32() << 8) | data[s + 19].to_u32()
-    let d5 = (data[s + 20].to_u32() << 24) | (data[s + 21].to_u32() << 16) | (data[s + 22].to_u32() << 8) | data[s + 23].to_u32()
-    let d6 = (data[s + 24].to_u32() << 24) | (data[s + 25].to_u32() << 16) | (data[s + 26].to_u32() << 8) | data[s + 27].to_u32()
-    let d7 = (data[s + 28].to_u32() << 24) | (data[s + 29].to_u32() << 16) | (data[s + 30].to_u32() << 8) | data[s + 31].to_u32()
-    light_cljs.sha256.Digest { d0, d1, d2, d3, d4, d5, d6, d7 }
+    digest_from_slice(data, s)
 }
 
 priv fn inp_utf8_charged(
@@ -240,10 +322,8 @@ priv fn read_manifest_charged(
         fail .Truncated("header")
     }
     let magic: [u8] = "LCLJSART"
-    for i in 0..8 {
-        if bytes[i] != magic[i] {
-            fail .BadMagic
-        }
+    if !std.bytes.eq(bytes[0..8], magic) {
+        fail .BadMagic
     }
     let version = light_cljs.artifact_codec.le32(bytes, 8)
     if version != light_cljs.artifact_codec.SCHEMA_VERSION {
@@ -254,10 +334,8 @@ priv fn read_manifest_charged(
     }
     let mlen = light_cljs.artifact_codec.manifest_len_of(bytes)?
     let mhash = light_cljs.artifact_codec.manifest_hash_of(bytes, mlen)
-    for i in 0..32 {
-        if mhash.byte(i) != bytes[light_cljs.artifact_codec.PREFIX_LEN + i] {
-            fail .Integrity("manifest")
-        }
+    if mhash != digest_from_slice(bytes, light_cljs.artifact_codec.PREFIX_LEN) {
+        fail .Integrity("manifest")
     }
     let body = bytes[light_cljs.artifact_codec.MANIFEST_START..light_cljs.artifact_codec.MANIFEST_START + mlen]
     let inp = Input { position: 0, part: "manifest", limits }
@@ -280,17 +358,7 @@ priv fn read_manifest_charged(
             fail .Layout("sections are not contiguous")
         }
         expected += slen.to_u64()
-        let hs = es + 9
-        let sha = light_cljs.sha256.Digest {
-            d0: (body[hs].to_u32() << 24) | (body[hs + 1].to_u32() << 16) | (body[hs + 2].to_u32() << 8) | body[hs + 3].to_u32()
-            d1: (body[hs + 4].to_u32() << 24) | (body[hs + 5].to_u32() << 16) | (body[hs + 6].to_u32() << 8) | body[hs + 7].to_u32()
-            d2: (body[hs + 8].to_u32() << 24) | (body[hs + 9].to_u32() << 16) | (body[hs + 10].to_u32() << 8) | body[hs + 11].to_u32()
-            d3: (body[hs + 12].to_u32() << 24) | (body[hs + 13].to_u32() << 16) | (body[hs + 14].to_u32() << 8) | body[hs + 15].to_u32()
-            d4: (body[hs + 16].to_u32() << 24) | (body[hs + 17].to_u32() << 16) | (body[hs + 18].to_u32() << 8) | body[hs + 19].to_u32()
-            d5: (body[hs + 20].to_u32() << 24) | (body[hs + 21].to_u32() << 16) | (body[hs + 22].to_u32() << 8) | body[hs + 23].to_u32()
-            d6: (body[hs + 24].to_u32() << 24) | (body[hs + 25].to_u32() << 16) | (body[hs + 26].to_u32() << 8) | body[hs + 27].to_u32()
-            d7: (body[hs + 28].to_u32() << 24) | (body[hs + 29].to_u32() << 16) | (body[hs + 30].to_u32() << 8) | body[hs + 31].to_u32()
-        }
+        let sha = digest_from_slice(body, es + 9)
         sections.push(light_cljs.artifact_codec.SectionBounds {
             section: sec
             offset: off
@@ -429,32 +497,53 @@ pub fn read_manifest(
 // ---------------------------------------------------------------------------
 // String table & section reader
 
+priv struct StringTable {
+    pool: Vec<u16>
+    starts: Vec<u32>
+    utf8_state: Vec<u8>
+    utf8_cache: Vec<str>
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_u16s_le(mut pool: Vec<u16>, data: [u8], s: u64, len: u64) {
+    for k in 0..len {
+        pool.push(std.bytes.load_u16_le(data, s + k * 2))
+    }
+}
+
 priv fn read_string_table(
     data: [u8],
     limits: light_cljs.artifact_codec.DecodeLimits,
     mut budget: Budget
-) -> Vec<Vec<u16>> fails { light_cljs.artifact_codec.DecodeError } {
+) -> StringTable fails { light_cljs.artifact_codec.DecodeError } {
     let inp = Input { position: 0, part: "strings", limits }
     let count = inp_count(mut inp, data)?
     budget.reserve_cost(count, 24)?
-    let table: Vec<Vec<u16>> = Vec.with_capacity(count)
+    let starts: Vec<u32> = Vec.with_capacity(count + 1)
+    let utf8_state: Vec<u8> = Vec.with_capacity(count)
+    let utf8_cache: Vec<str> = Vec.with_capacity(count)
+    let rem_u16 = inp_rem(inp, data) >> 1
+    let pool: Vec<u16> = Vec.with_capacity(rem_u16)
+    starts.push(0)
     for _ in 0..count {
         let len = inp_uint(mut inp, data)?
         if len > limits.max_string {
-            fail .Limit { what: "string code units", value: len, limit: limits.max_string }
+            fail err_limit("string code units", len, limits.max_string)
         }
         let byte_len = sat_mul(len, 2)
         budget.charge(byte_len)?
         let (s, _) = inp_take_range(mut inp, data, byte_len)?
-        let units: Vec<u16> = Vec.with_capacity(len)
-        for k in 0..len {
-            let off = s + k * 2
-            units.push(data[off].to_u16() | (data[off + 1].to_u16() << 8))
+        push_u16s_le(mut pool, data, s, len)
+        if pool.len() > std.u32.MAX.to_u64() {
+            fail err_overflow(inp.part)
         }
-        table.push(move units)
+        starts.push(pool.len().to_u32())
+        utf8_state.push(0)
+        utf8_cache.push("")
     }
     inp_end(inp, data)?
-    table
+    StringTable { pool, starts, utf8_state, utf8_cache }
 }
 
 priv fn r_bool(mut inp: Input, data: [u8]) -> bool fails { light_cljs.artifact_codec.DecodeError } {
@@ -472,21 +561,18 @@ priv fn r_int(mut inp: Input, data: [u8]) -> i64 fails { light_cljs.artifact_cod
     if (v & 1) != 0 { s ^ -1 } else { s }
 }
 
-@overflow(wrap)
+@inline(always)
 priv fn r_f64(mut inp: Input, data: [u8]) -> f64 fails { light_cljs.artifact_codec.DecodeError } {
     let (s, _) = inp_take_range(mut inp, data, 8)?
-    let bits: u64 = 0
-    for i in 0..8 {
-        bits |= data[s + i].to_u64() << (i * 8)
-    }
-    std.f64.from_bits(bits)
+    std.f64.from_bits(std.bytes.load_u64_le(data, s))
 }
 
+@inline(always)
 priv fn r_opt_u32(mut inp: Input, data: [u8]) -> Option<u32> fails { light_cljs.artifact_codec.DecodeError } {
     let v = inp_uint(mut inp, data)?
     if v == 0 { return .None }
     let x = v - 1
-    if x > std.u32.MAX.to_u64() { fail .Overflow(inp.part.clone()) }
+    if x > std.u32.MAX.to_u64() { fail err_overflow(inp.part) }
     .Some(x.to_u32())
 }
 
@@ -495,44 +581,98 @@ priv fn r_opt_bool(mut inp: Input, data: [u8]) -> Option<bool> fails { light_clj
         0 => .None
         1 => .Some(false)
         2 => .Some(true)
-        t => fail .Tag { what: "optional boolean", tag: t.to_u64() }
+        t => fail err_tag("optional boolean", t.to_u64())
     }
 }
 
-priv fn r_units(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> Vec<u16> fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_units(mut inp: Input, data: [u8], strings: StringTable, mut budget: Budget) -> Vec<u16> fails { light_cljs.artifact_codec.DecodeError } {
     let idx = inp_uint(mut inp, data)?
-    if idx >= strings.len() {
-        fail .Index { what: "string", index: idx, len: strings.len() }
+    let count = strings.starts.len() - 1
+    if idx >= count {
+        fail err_index("string", idx, count)
     }
-    let src = strings[idx]
-    budget.charge(sat_mul(src.len(), 2))?
-    let out: Vec<u16> = Vec.with_capacity(src.len())
-    for u in src { out.push(u) }
+    let st = strings.starts[idx].to_u64()
+    let en = strings.starts[idx + 1].to_u64()
+    let len = en - st
+    budget.charge(sat_mul(len, 2))?
+    let out: Vec<u16> = Vec.with_capacity(len)
+    for k in st..en { out.push(strings.pool[k]) }
     out
 }
 
-priv fn r_string(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> str fails { light_cljs.artifact_codec.DecodeError } {
-    let idx = inp_uint(mut inp, data)?
-    if idx >= strings.len() {
-        fail .Index { what: "string", index: idx, len: strings.len() }
+@cold
+priv fn r_string_non_ascii(mut strings: StringTable, idx: u64, st: u64, en: u64, part: str) -> str fails { light_cljs.artifact_codec.DecodeError } {
+    match light_cljs.compiler_data.utf16_to_utf8_strict(strings.pool[st..en]) {
+        .Some(s) => {
+            strings.utf8_cache[idx] = s.clone()
+            strings.utf8_state[idx] = 1
+            move s
+        }
+        .None => {
+            strings.utf8_state[idx] = 2
+            fail err_text(part)
+        }
     }
-    let src = strings[idx]
-    budget.charge(sat_mul(src.len(), 3))?
-    let .Some(s) = light_cljs.compiler_data.utf16_to_utf8_strict(src) else {
-        fail .Text(inp.part.clone())
-    }
-    s
 }
 
-priv fn r_opt_string(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> Option<str> fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_string(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> str fails { light_cljs.artifact_codec.DecodeError } {
+    let idx = inp_uint(mut inp, data)?
+    let count = strings.starts.len() - 1
+    if idx >= count {
+        fail err_index("string", idx, count)
+    }
+    let st = strings.starts[idx].to_u64()
+    let en = strings.starts[idx + 1].to_u64()
+    let len = en - st
+    budget.charge(sat_mul(len, 3))?
+    let state = strings.utf8_state[idx]
+    if state == 1 {
+        return strings.utf8_cache[idx].clone()
+    }
+    if state == 2 {
+        fail err_text(inp.part)
+    }
+    if len <= 64 {
+        let buf: [u8; 64] = [0u8; 64]
+        for k in 0..len {
+            let u = strings.pool[st + k]
+            if u >= 0x80 {
+                return r_string_non_ascii(mut strings, idx, st, en, inp.part)?
+            }
+            buf[k] = u.to_u8()
+        }
+        let s = std.text.from_utf8_slice(buf[0..len]) catch {
+            std.Malformed { .. } => fail err_text(inp.part)
+        }
+        strings.utf8_cache[idx] = s.clone()
+        strings.utf8_state[idx] = 1
+        return move s
+    }
+    let b = std.bytes.Bytes.with_capacity(len)
+    for k in st..en {
+        let u = strings.pool[k]
+        if u >= 0x80 {
+            return r_string_non_ascii(mut strings, idx, st, en, inp.part)?
+        }
+        b.push_byte(u.to_u8())
+    }
+    let s = std.bytes.Bytes.into_str(move b) catch {
+        std.Malformed { .. } => fail err_text(inp.part)
+    }
+    strings.utf8_cache[idx] = s.clone()
+    strings.utf8_state[idx] = 1
+    move s
+}
+
+priv fn r_opt_string(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> Option<str> fails { light_cljs.artifact_codec.DecodeError } {
     if r_present(mut inp, data, "optional text")? {
-        .Some(r_string(mut inp, data, strings, mut budget)?)
+        .Some(r_string(mut inp, data, mut strings, mut budget)?)
     } else {
         .None
     }
 }
 
-priv fn r_opt_units(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> Option<Vec<u16>> fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_opt_units(mut inp: Input, data: [u8], strings: StringTable, mut budget: Budget) -> Option<Vec<u16>> fails { light_cljs.artifact_codec.DecodeError } {
     if r_present(mut inp, data, "optional text")? {
         .Some(r_units(mut inp, data, strings, mut budget)?)
     } else {
@@ -540,34 +680,34 @@ priv fn r_opt_units(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget:
     }
 }
 
-priv fn r_strings(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> Vec<str> fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_strings(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> Vec<str> fails { light_cljs.artifact_codec.DecodeError } {
     let c = inp_count(mut inp, data)?
     budget.reserve_cost(c, 24)?
     let out: Vec<str> = Vec.with_capacity(c)
-    for _ in 0..c { out.push(r_string(mut inp, data, strings, mut budget)?) }
+    for _ in 0..c { out.push(r_string(mut inp, data, mut strings, mut budget)?) }
     out
 }
 
-priv fn r_pairs(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> Vec<light_cljs.namespace_artifact.StrPair> fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_pairs(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> Vec<light_cljs.namespace_artifact.StrPair> fails { light_cljs.artifact_codec.DecodeError } {
     let c = inp_count(mut inp, data)?
     budget.reserve_cost(c, 48)?
     let out: Vec<light_cljs.namespace_artifact.StrPair> = Vec.with_capacity(c)
     for _ in 0..c {
-        let a = r_string(mut inp, data, strings, mut budget)?
-        let b = r_string(mut inp, data, strings, mut budget)?
+        let a = r_string(mut inp, data, mut strings, mut budget)?
+        let b = r_string(mut inp, data, mut strings, mut budget)?
         out.push(light_cljs.namespace_artifact.StrPair { first: a, second: b })
     }
     out
 }
 
-priv fn r_triples(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> Vec<light_cljs.namespace_artifact.StrTriple> fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_triples(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> Vec<light_cljs.namespace_artifact.StrTriple> fails { light_cljs.artifact_codec.DecodeError } {
     let c = inp_count(mut inp, data)?
     budget.reserve_cost(c, 72)?
     let out: Vec<light_cljs.namespace_artifact.StrTriple> = Vec.with_capacity(c)
     for _ in 0..c {
-        let a = r_string(mut inp, data, strings, mut budget)?
-        let b = r_string(mut inp, data, strings, mut budget)?
-        let d = r_string(mut inp, data, strings, mut budget)?
+        let a = r_string(mut inp, data, mut strings, mut budget)?
+        let b = r_string(mut inp, data, mut strings, mut budget)?
+        let d = r_string(mut inp, data, mut strings, mut budget)?
         out.push(light_cljs.namespace_artifact.StrTriple { first: a, second: b, third: d })
     }
     out
@@ -655,13 +795,13 @@ priv fn r_patches(mut inp: Input, data: [u8], mut budget: Budget) -> Vec<light_c
     out
 }
 
-priv fn r_external_globals(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> Vec<light_cljs.namespace_artifact.ExternalGlobal> fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_external_globals(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> Vec<light_cljs.namespace_artifact.ExternalGlobal> fails { light_cljs.artifact_codec.DecodeError } {
     let c = inp_count(mut inp, data)?
     budget.reserve_cost(c, 56)?
     let out: Vec<light_cljs.namespace_artifact.ExternalGlobal> = Vec.with_capacity(c)
     for _ in 0..c {
-        let ns_name = r_string(mut inp, data, strings, mut budget)?
-        let name = r_string(mut inp, data, strings, mut budget)?
+        let ns_name = r_string(mut inp, data, mut strings, mut budget)?
+        let name = r_string(mut inp, data, mut strings, mut budget)?
         let declared = r_bool(mut inp, data)?
         let priv_flag = r_opt_bool(mut inp, data)?
         let function = r_bool(mut inp, data)?
@@ -670,14 +810,14 @@ priv fn r_external_globals(mut inp: Input, data: [u8], strings: [Vec<u16>], mut 
     out
 }
 
-priv fn r_site(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.namespace_artifact.Site fails { light_cljs.artifact_codec.DecodeError } {
-    let source = r_string(mut inp, data, strings, mut budget)?
+priv fn r_site(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> light_cljs.namespace_artifact.Site fails { light_cljs.artifact_codec.DecodeError } {
+    let source = r_string(mut inp, data, mut strings, mut budget)?
     let bytes = r_bytes(mut inp, data)?
     light_cljs.namespace_artifact.Site { source, bytes }
 }
 
-priv fn r_code(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.namespace_artifact.RelocatableCode fails { light_cljs.artifact_codec.DecodeError } {
-    let text = r_string(mut inp, data, strings, mut budget)?
+priv fn r_code(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> light_cljs.namespace_artifact.RelocatableCode fails { light_cljs.artifact_codec.DecodeError } {
+    let text = r_string(mut inp, data, mut strings, mut budget)?
     let c = inp_count(mut inp, data)?
     budget.reserve_cost(c, 12)?
     let units: Vec<light_cljs.namespace_artifact.UnitSpan> = Vec.with_capacity(c)
@@ -689,36 +829,36 @@ priv fn r_code(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
     light_cljs.namespace_artifact.RelocatableCode { text, units }
 }
 
-priv fn r_reader_context(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.namespace_artifact.ReaderContext fails { light_cljs.artifact_codec.DecodeError } {
-    let aliases = r_pairs(mut inp, data, strings, mut budget)?
-    let refers = r_triples(mut inp, data, strings, mut budget)?
-    let excludes = r_strings(mut inp, data, strings, mut budget)?
-    let macros = r_strings(mut inp, data, strings, mut budget)?
+priv fn r_reader_context(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> light_cljs.namespace_artifact.ReaderContext fails { light_cljs.artifact_codec.DecodeError } {
+    let aliases = r_pairs(mut inp, data, mut strings, mut budget)?
+    let refers = r_triples(mut inp, data, mut strings, mut budget)?
+    let excludes = r_strings(mut inp, data, mut strings, mut budget)?
+    let macros = r_strings(mut inp, data, mut strings, mut budget)?
     light_cljs.namespace_artifact.ReaderContext { aliases, refers, excludes, macros }
 }
 
-priv fn r_view(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.namespace_artifact.RegistrationView fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_view(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> light_cljs.namespace_artifact.RegistrationView fails { light_cljs.artifact_codec.DecodeError } {
     let own_globals = inp_u32(mut inp, data)?
     let c = inp_count(mut inp, data)?
     budget.reserve_cost(c, 56)?
     let added: Vec<light_cljs.namespace_artifact.AddedGlobal> = Vec.with_capacity(c)
     for _ in 0..c {
-        let ns_name = r_string(mut inp, data, strings, mut budget)?
-        let name = r_string(mut inp, data, strings, mut budget)?
+        let ns_name = r_string(mut inp, data, mut strings, mut budget)?
+        let name = r_string(mut inp, data, mut strings, mut budget)?
         let flags = r_flags(mut inp, data)?
         added.push(light_cljs.namespace_artifact.AddedGlobal { ns_name, name, flags })
     }
     let reader_context: Option<light_cljs.namespace_artifact.ReaderContext> = if r_present(mut inp, data, "reader context")? {
-        .Some(r_reader_context(mut inp, data, strings, mut budget)?)
+        .Some(r_reader_context(mut inp, data, mut strings, mut budget)?)
     } else {
         .None
     }
     light_cljs.namespace_artifact.RegistrationView { own_globals, added, reader_context }
 }
 
-priv fn r_protocol_method(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.namespace_artifact.ProtocolMethod fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_protocol_method(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> light_cljs.namespace_artifact.ProtocolMethod fails { light_cljs.artifact_codec.DecodeError } {
     let global = r_global(mut inp, data)?
-    let key = r_string(mut inp, data, strings, mut budget)?
+    let key = r_string(mut inp, data, mut strings, mut budget)?
     let ac = inp_count(mut inp, data)?
     budget.reserve_cost(ac, 4)?
     let arities: Vec<u32> = Vec.with_capacity(ac)
@@ -751,7 +891,7 @@ priv fn r_literal_kind(mut inp: Input, data: [u8]) -> light_cljs.compiler_data.C
     }
 }
 
-priv fn r_datum(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget, depth: u32) -> light_cljs.namespace_artifact.Datum fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_datum(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget, depth: u32) -> light_cljs.namespace_artifact.Datum fails { light_cljs.artifact_codec.DecodeError } {
     let limit = inp.limits.max_depth
     if depth >= limit {
         fail .TooDeep(limit)
@@ -769,7 +909,7 @@ priv fn r_datum(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Bud
         }
         5 => {
             let v = inp_uint(mut inp, data)?
-            if v > std.u16.MAX.to_u64() { fail .Overflow(inp.part.clone()) }
+            if v > std.u16.MAX.to_u64() { fail err_overflow(inp.part) }
             .Character(v.to_u16())
         }
         6 => .String(r_units(mut inp, data, strings, mut budget)?)
@@ -789,42 +929,42 @@ priv fn r_datum(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Bud
             budget.reserve_cost(cc, 48)?
             let children: Vec<light_cljs.namespace_artifact.Datum> = Vec.with_capacity(cc)
             for _ in 0..cc {
-                children.push(r_datum(mut inp, data, strings, mut budget, depth + 1)?)
+                children.push(r_datum(mut inp, data, mut strings, mut budget, depth + 1)?)
             }
             .Collection { kind: ck, children }
         }
         10 => {
             let lk = r_literal_kind(mut inp, data)?
             budget.charge(48)?
-            let pl = r_datum(mut inp, data, strings, mut budget, depth + 1)?
+            let pl = r_datum(mut inp, data, mut strings, mut budget, depth + 1)?
             .CompilerLiteral { kind: lk, payload: Box.new(pl) }
         }
-        _ => fail .Tag { what: "datum", tag: tag.to_u64() }
+        _ => fail err_tag("datum", tag.to_u64())
     }
     let metadata: Option<Box<light_cljs.namespace_artifact.Datum>> = if r_present(mut inp, data, "datum metadata")? {
         budget.charge(48)?
-        .Some(Box.new(r_datum(mut inp, data, strings, mut budget, depth + 1)?))
+        .Some(Box.new(r_datum(mut inp, data, mut strings, mut budget, depth + 1)?))
     } else {
         .None
     }
     light_cljs.namespace_artifact.Datum { kind, metadata }
 }
 
-priv fn r_opt_datum(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> Option<light_cljs.namespace_artifact.Datum> fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_opt_datum(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> Option<light_cljs.namespace_artifact.Datum> fails { light_cljs.artifact_codec.DecodeError } {
     if r_present(mut inp, data, "optional datum")? {
-        .Some(r_datum(mut inp, data, strings, mut budget, 0)?)
+        .Some(r_datum(mut inp, data, mut strings, mut budget, 0)?)
     } else {
         .None
     }
 }
 
-priv fn r_declarations(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.namespace_artifact.Declarations fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_declarations(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> light_cljs.namespace_artifact.Declarations fails { light_cljs.artifact_codec.DecodeError } {
     let gc = inp_count(mut inp, data)?
     budget.reserve_cost(gc, 80)?
     let globals: Vec<light_cljs.namespace_artifact.Global> = Vec.with_capacity(gc)
     for _ in 0..gc {
-        let ns_name = r_string(mut inp, data, strings, mut budget)?
-        let name = r_string(mut inp, data, strings, mut budget)?
+        let ns_name = r_string(mut inp, data, mut strings, mut budget)?
+        let name = r_string(mut inp, data, mut strings, mut budget)?
         let flags = r_flags(mut inp, data)?
         let metadata: Option<light_cljs.namespace_artifact.ExprRef> = match r_opt_u32(mut inp, data)? {
             .Some(i) => .Some(light_cljs.namespace_artifact.ExprRef { index: i })
@@ -839,7 +979,7 @@ priv fn r_declarations(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budg
             0 => .None
             1 => .Some(.Value)
             2 => .Some(.Macro)
-            _ => fail .Tag { what: "binding kind", tag: bt.to_u64() }
+            _ => fail err_tag("binding kind", bt.to_u64())
         }
         globals.push(light_cljs.namespace_artifact.Global {
             ns_name, name, flags, metadata, span, source, priv_flag, function, binding
@@ -853,7 +993,7 @@ priv fn r_declarations(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budg
         let pmc = inp_count(mut inp, data)?
         budget.reserve_cost(pmc, 56)?
         let pms: Vec<light_cljs.namespace_artifact.ProtocolMethod> = Vec.with_capacity(pmc)
-        for _ in 0..pmc { pms.push(r_protocol_method(mut inp, data, strings, mut budget)?) }
+        for _ in 0..pmc { pms.push(r_protocol_method(mut inp, data, mut strings, mut budget)?) }
         protocols.push(light_cljs.namespace_artifact.ProtocolDecl { global: pg, methods: pms })
     }
     let rcc = inp_count(mut inp, data)?
@@ -879,54 +1019,54 @@ priv fn r_declarations(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budg
     budget.reserve_cost(mc, 128)?
     let macros: Vec<light_cljs.namespace_artifact.MacroDeclaration> = Vec.with_capacity(mc)
     for _ in 0..mc {
-        let name = r_string(mut inp, data, strings, mut budget)?
+        let name = r_string(mut inp, data, mut strings, mut budget)?
         let generation = inp_u32(mut inp, data)?
-        let metadata = r_datum(mut inp, data, strings, mut budget, 0)?
-        let definition = r_site(mut inp, data, strings, mut budget)?
-        let code = r_code(mut inp, data, strings, mut budget)?
-        let view = r_view(mut inp, data, strings, mut budget)?
+        let metadata = r_datum(mut inp, data, mut strings, mut budget, 0)?
+        let definition = r_site(mut inp, data, mut strings, mut budget)?
+        let code = r_code(mut inp, data, mut strings, mut budget)?
+        let view = r_view(mut inp, data, mut strings, mut budget)?
         macros.push(light_cljs.namespace_artifact.MacroDeclaration { name, generation, metadata, definition, code, view })
     }
-    let aliases = r_pairs(mut inp, data, strings, mut budget)?
-    let refers = r_triples(mut inp, data, strings, mut budget)?
-    let excludes = r_strings(mut inp, data, strings, mut budget)?
+    let aliases = r_pairs(mut inp, data, mut strings, mut budget)?
+    let refers = r_triples(mut inp, data, mut strings, mut budget)?
+    let excludes = r_strings(mut inp, data, mut strings, mut budget)?
     let jrc = inp_count(mut inp, data)?
     budget.reserve_cost(jrc, 64)?
     let js_refers: Vec<light_cljs.namespace_artifact.JsReferEntry> = Vec.with_capacity(jrc)
     for _ in 0..jrc {
-        let local = r_string(mut inp, data, strings, mut budget)?
+        let local = r_string(mut inp, data, mut strings, mut budget)?
         let jt = inp_byte(mut inp, data)?
         let refer: light_cljs.namespace_artifact.JsRefer = match jt {
-            0 => .Global(r_string(mut inp, data, strings, mut budget)?)
+            0 => .Global(r_string(mut inp, data, mut strings, mut budget)?)
             1 => {
-                let pkg = r_string(mut inp, data, strings, mut budget)?
-                let exp = r_opt_string(mut inp, data, strings, mut budget)?
+                let pkg = r_string(mut inp, data, mut strings, mut budget)?
+                let exp = r_opt_string(mut inp, data, mut strings, mut budget)?
                 .Package { pkg, export_name: exp }
             }
-            _ => fail .Tag { what: "host refer", tag: jt.to_u64() }
+            _ => fail err_tag("host refer", jt.to_u64())
         }
         js_refers.push(light_cljs.namespace_artifact.JsReferEntry { local, refer })
     }
-    let reader_context = r_reader_context(mut inp, data, strings, mut budget)?
+    let reader_context = r_reader_context(mut inp, data, mut strings, mut budget)?
     let impc = inp_count(mut inp, data)?
     budget.reserve_cost(impc, 72)?
     let imports: Vec<light_cljs.namespace_artifact.Import> = Vec.with_capacity(impc)
     for _ in 0..impc {
-        let ns_name = r_string(mut inp, data, strings, mut budget)?
-        let alias = r_opt_string(mut inp, data, strings, mut budget)?
-        let imp_refers = r_strings(mut inp, data, strings, mut budget)?
+        let ns_name = r_string(mut inp, data, mut strings, mut budget)?
+        let alias = r_opt_string(mut inp, data, mut strings, mut budget)?
+        let imp_refers = r_strings(mut inp, data, mut strings, mut budget)?
         imports.push(light_cljs.namespace_artifact.Import { ns_name, alias, refers: imp_refers })
     }
-    let renames = r_triples(mut inp, data, strings, mut budget)?
-    let namespace_imports = r_pairs(mut inp, data, strings, mut budget)?
-    let namespace_symbol = r_opt_datum(mut inp, data, strings, mut budget)?
-    let namespace_doc = r_opt_datum(mut inp, data, strings, mut budget)?
+    let renames = r_triples(mut inp, data, mut strings, mut budget)?
+    let namespace_imports = r_pairs(mut inp, data, mut strings, mut budget)?
+    let namespace_symbol = r_opt_datum(mut inp, data, mut strings, mut budget)?
+    let namespace_doc = r_opt_datum(mut inp, data, mut strings, mut budget)?
     let ltc = inp_count(mut inp, data)?
     budget.reserve_cost(ltc, 40)?
     let lazy_targets: Vec<light_cljs.namespace_artifact.LazyTarget> = Vec.with_capacity(ltc)
     for _ in 0..ltc {
         let site = r_expr(mut inp, data)?
-        let ns_name = r_string(mut inp, data, strings, mut budget)?
+        let ns_name = r_string(mut inp, data, mut strings, mut budget)?
         let global = r_opt_global(mut inp, data)?
         lazy_targets.push(light_cljs.namespace_artifact.LazyTarget { site, ns_name, global })
     }
@@ -951,16 +1091,16 @@ priv fn r_fn_method(mut inp: Input, data: [u8], mut budget: Budget) -> light_clj
     light_cljs.namespace_artifact.FnMethod { params, rest, body, target, captures, asynchronous }
 }
 
-priv fn r_methods(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> Vec<light_cljs.namespace_artifact.DispatchMethod> fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_methods(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> Vec<light_cljs.namespace_artifact.DispatchMethod> fails { light_cljs.artifact_codec.DecodeError } {
     let c = inp_count(mut inp, data)?
     budget.reserve_cost(c, 88)?
     let out: Vec<light_cljs.namespace_artifact.DispatchMethod> = Vec.with_capacity(c)
     for _ in 0..c {
         let dt = inp_byte(mut inp, data)?
         let dispatch: light_cljs.ir.MethodDispatch = match dt {
-            0 => .Protocol(r_string(mut inp, data, strings, mut budget)?)
-            1 => .Builtin(r_string(mut inp, data, strings, mut budget)?)
-            _ => fail .Tag { what: "method dispatch", tag: dt.to_u64() }
+            0 => .Protocol(r_string(mut inp, data, mut strings, mut budget)?)
+            1 => .Builtin(r_string(mut inp, data, mut strings, mut budget)?)
+            _ => fail err_tag("method dispatch", dt.to_u64())
         }
         let method = r_fn_method(mut inp, data, mut budget)?
         out.push(light_cljs.namespace_artifact.DispatchMethod { dispatch, method })
@@ -992,13 +1132,102 @@ priv fn r_pairs_expr(mut inp: Input, data: [u8], mut budget: Budget) -> Vec<ligh
     out
 }
 
-priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.namespace_artifact.ExprKind fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_kind(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> light_cljs.namespace_artifact.ExprKind fails { light_cljs.artifact_codec.DecodeError } {
     let tag = inp_byte(mut inp, data)?
     match tag {
         0 => .Nil
         1 => .Bool(r_bool(mut inp, data)?)
         2 => .Number(r_f64(mut inp, data)?)
         3 => .String(light_cljs.namespace_artifact.StringRef { index: inp_u32(mut inp, data)? })
+        8 => .Keyword(light_cljs.namespace_artifact.NamedRef { index: inp_u32(mut inp, data)? })
+        9 => .Symbol(light_cljs.namespace_artifact.NamedRef { index: inp_u32(mut inp, data)? })
+        10 => .List(r_exprs(mut inp, data, mut budget)?)
+        11 => .Vector(r_exprs(mut inp, data, mut budget)?)
+        12 => .Map(r_exprs(mut inp, data, mut budget)?)
+        13 => .Set(r_exprs(mut inp, data, mut budget)?)
+        14 => .LiteralMap(r_exprs(mut inp, data, mut budget)?)
+        15 => .LiteralSet(r_exprs(mut inp, data, mut budget)?)
+        16 => {
+            let row = inp_uint(mut inp, data)?
+            let .Some(id) = light_cljs.core_fn_id.CoreFnId.from_row(row) else {
+                fail err_index("core operation", row, light_cljs.core_fn_id.all_count())
+            }
+            .CoreFn(id)
+        }
+        17 => .Local(r_local(mut inp, data)?)
+        18 => .Global(r_global(mut inp, data)?)
+        19 => .JsGlobal(light_cljs.namespace_artifact.JsGlobalRef { index: inp_u32(mut inp, data)? })
+        34 => {
+            let global = r_global(mut inp, data)?
+            let init: Option<light_cljs.namespace_artifact.ExprRef> = match r_opt_u32(mut inp, data)? {
+                .Some(i) => .Some(light_cljs.namespace_artifact.ExprRef { index: i })
+                .None => .None
+            }
+            let test_expr: Option<light_cljs.namespace_artifact.ExprRef> = match r_opt_u32(mut inp, data)? {
+                .Some(i) => .Some(light_cljs.namespace_artifact.ExprRef { index: i })
+                .None => .None
+            }
+            let once = r_bool(mut inp, data)?
+            .Def { global, init, test_expr, once }
+        }
+        42 => .BooleanHint(r_expr(mut inp, data)?)
+        43 => {
+            let recv = r_expr(mut inp, data)?
+            let prop = r_string(mut inp, data, mut strings, mut budget)?
+            .Property { receiver: recv, property: prop }
+        }
+        44 => {
+            let recv = r_expr(mut inp, data)?
+            let method = r_string(mut inp, data, mut strings, mut budget)?
+            let args = r_exprs(mut inp, data, mut budget)?
+            .MethodCall { receiver: recv, method, args }
+        }
+        45 => {
+            let test_expr = r_expr(mut inp, data)?
+            let yes = r_expr(mut inp, data)?
+            let no = r_expr(mut inp, data)?
+            .If { test_expr, yes, no }
+        }
+        46 => .Do(r_exprs(mut inp, data, mut budget)?)
+        47 => {
+            let bindings = r_bindings(mut inp, data, mut budget)?
+            let body = r_expr(mut inp, data)?
+            .Let { bindings, body }
+        }
+        49 => {
+            let target = light_cljs.namespace_artifact.RecurRef { index: inp_u32(mut inp, data)? }
+            let bindings = r_bindings(mut inp, data, mut budget)?
+            let body = r_expr(mut inp, data)?
+            .Loop { target, bindings, body }
+        }
+        50 => {
+            let target = light_cljs.namespace_artifact.RecurRef { index: inp_u32(mut inp, data)? }
+            let args = r_exprs(mut inp, data, mut budget)?
+            .Recur { target, args }
+        }
+        55 => {
+            let name: Option<light_cljs.namespace_artifact.LocalRef> = match r_opt_u32(mut inp, data)? {
+                .Some(i) => .Some(light_cljs.namespace_artifact.LocalRef { index: i })
+                .None => .None
+            }
+            let mc = inp_count(mut inp, data)?
+            budget.reserve_cost(mc, 64)?
+            let methods: Vec<light_cljs.namespace_artifact.FnMethod> = Vec.with_capacity(mc)
+            for _ in 0..mc { methods.push(r_fn_method(mut inp, data, mut budget)?) }
+            .Fn { name, methods }
+        }
+        56 => {
+            let callee = r_expr(mut inp, data)?
+            let args = r_exprs(mut inp, data, mut budget)?
+            .Call { callee, args }
+        }
+        _ => r_kind_rare(mut inp, data, mut strings, mut budget, tag)?
+    }
+}
+
+@cold
+priv fn r_kind_rare(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget, tag: u8) -> light_cljs.namespace_artifact.ExprKind fails { light_cljs.artifact_codec.DecodeError } {
+    match tag {
         4 => {
             let lk = r_literal_kind(mut inp, data)?
             let items = r_exprs(mut inp, data, mut budget)?
@@ -1024,28 +1253,10 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
                 0 => light_cljs.namespace_artifact.VarMeta.none()
                 1 => light_cljs.namespace_artifact.VarMeta.expr(r_expr(mut inp, data)?)
                 2 => light_cljs.namespace_artifact.VarMeta.global(r_global(mut inp, data)?)
-                _ => fail .Tag { what: "var metadata", tag: mt.to_u64() }
+                _ => fail err_tag("var metadata", mt.to_u64())
             }
             .Var { definition, value, symbol, metadata }
         }
-        8 => .Keyword(light_cljs.namespace_artifact.NamedRef { index: inp_u32(mut inp, data)? })
-        9 => .Symbol(light_cljs.namespace_artifact.NamedRef { index: inp_u32(mut inp, data)? })
-        10 => .List(r_exprs(mut inp, data, mut budget)?)
-        11 => .Vector(r_exprs(mut inp, data, mut budget)?)
-        12 => .Map(r_exprs(mut inp, data, mut budget)?)
-        13 => .Set(r_exprs(mut inp, data, mut budget)?)
-        14 => .LiteralMap(r_exprs(mut inp, data, mut budget)?)
-        15 => .LiteralSet(r_exprs(mut inp, data, mut budget)?)
-        16 => {
-            let row = inp_uint(mut inp, data)?
-            let .Some(id) = light_cljs.core_fn_id.CoreFnId.from_row(row) else {
-                fail .Index { what: "core operation", index: row, len: light_cljs.core_fn_id.all_count() }
-            }
-            .CoreFn(id)
-        }
-        17 => .Local(r_local(mut inp, data)?)
-        18 => .Global(r_global(mut inp, data)?)
-        19 => .JsGlobal(light_cljs.namespace_artifact.JsGlobalRef { index: inp_u32(mut inp, data)? })
         20 => {
             let b = r_local(mut inp, data)?
             let body = r_expr(mut inp, data)?
@@ -1053,7 +1264,7 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
         }
         21 => .JsArguments
         22 => {
-            let segs = r_strings(mut inp, data, strings, mut budget)?
+            let segs = r_strings(mut inp, data, mut strings, mut budget)?
             let args = r_exprs(mut inp, data, mut budget)?
             .JsTemplate { segments: segs, args }
         }
@@ -1069,7 +1280,7 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
         }
         25 => {
             let class = r_expr(mut inp, data)?
-            let method = r_opt_string(mut inp, data, strings, mut budget)?
+            let method = r_opt_string(mut inp, data, mut strings, mut budget)?
             .QualifiedMethod { class, method }
         }
         26 => .CopyArguments(r_expr(mut inp, data)?)
@@ -1078,14 +1289,14 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
             let pmc = inp_count(mut inp, data)?
             budget.reserve_cost(pmc, 56)?
             let methods: Vec<light_cljs.namespace_artifact.ProtocolMethod> = Vec.with_capacity(pmc)
-            for _ in 0..pmc { methods.push(r_protocol_method(mut inp, data, strings, mut budget)?) }
+            for _ in 0..pmc { methods.push(r_protocol_method(mut inp, data, mut strings, mut budget)?) }
             let via_metadata = r_bool(mut inp, data)?
             .DefProtocol { global, methods, via_metadata }
         }
         28 => {
             let protocol = r_expr(mut inp, data)?
             let value = r_expr(mut inp, data)?
-            let key = r_string(mut inp, data, strings, mut budget)?
+            let key = r_string(mut inp, data, mut strings, mut budget)?
             let direct = r_bool(mut inp, data)?
             .ProtocolPredicate { protocol, value, key, direct }
         }
@@ -1093,7 +1304,7 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
             let instance = r_bool(mut inp, data)?
             let return_target = r_bool(mut inp, data)?
             let target = r_expr(mut inp, data)?
-            let methods = r_methods(mut inp, data, strings, mut budget)?
+            let methods = r_methods(mut inp, data, mut strings, mut budget)?
             .ExtendType { instance, return_target, target, methods }
         }
         30 => {
@@ -1102,13 +1313,13 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
                 .None => .None
             }
             let captures = r_locals(mut inp, data, mut budget)?
-            let methods = r_methods(mut inp, data, strings, mut budget)?
+            let methods = r_methods(mut inp, data, mut strings, mut budget)?
             .Reify { metadata, captures, methods }
         }
         31 => {
             let record = r_bool(mut inp, data)?
             let global = r_global(mut inp, data)?
-            let methods = r_methods(mut inp, data, strings, mut budget)?
+            let methods = r_methods(mut inp, data, mut strings, mut budget)?
             budget.charge(64)?
             let constructor = r_opt_global(mut inp, data)?
             let body: Option<light_cljs.namespace_artifact.ExprRef> = match r_opt_u32(mut inp, data)? {
@@ -1120,7 +1331,7 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
                 .None => .None
             }
             let map_constructor = r_opt_global(mut inp, data)?
-            let fields = r_strings(mut inp, data, strings, mut budget)?
+            let fields = r_strings(mut inp, data, mut strings, mut budget)?
             let is_mut = r_bool(mut inp, data)?
             .DefType {
                 record, global, methods
@@ -1143,19 +1354,6 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
             let form = light_cljs.namespace_artifact.StringRef { index: inp_u32(mut inp, data)? }
             .Assert { test_expr, message, form }
         }
-        34 => {
-            let global = r_global(mut inp, data)?
-            let init: Option<light_cljs.namespace_artifact.ExprRef> = match r_opt_u32(mut inp, data)? {
-                .Some(i) => .Some(light_cljs.namespace_artifact.ExprRef { index: i })
-                .None => .None
-            }
-            let test_expr: Option<light_cljs.namespace_artifact.ExprRef> = match r_opt_u32(mut inp, data)? {
-                .Some(i) => .Some(light_cljs.namespace_artifact.ExprRef { index: i })
-                .None => .None
-            }
-            let once = r_bool(mut inp, data)?
-            .Def { global, init, test_expr, once }
-        }
         35 => {
             let target = r_expr(mut inp, data)?
             let value = r_expr(mut inp, data)?
@@ -1175,45 +1373,10 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
         }
         40 => .LoadableType
         41 => .BindingExists(r_expr(mut inp, data)?)
-        42 => .BooleanHint(r_expr(mut inp, data)?)
-        43 => {
-            let recv = r_expr(mut inp, data)?
-            let prop = r_string(mut inp, data, strings, mut budget)?
-            .Property { receiver: recv, property: prop }
-        }
-        44 => {
-            let recv = r_expr(mut inp, data)?
-            let method = r_string(mut inp, data, strings, mut budget)?
-            let args = r_exprs(mut inp, data, mut budget)?
-            .MethodCall { receiver: recv, method, args }
-        }
-        45 => {
-            let test_expr = r_expr(mut inp, data)?
-            let yes = r_expr(mut inp, data)?
-            let no = r_expr(mut inp, data)?
-            .If { test_expr, yes, no }
-        }
-        46 => .Do(r_exprs(mut inp, data, mut budget)?)
-        47 => {
-            let bindings = r_bindings(mut inp, data, mut budget)?
-            let body = r_expr(mut inp, data)?
-            .Let { bindings, body }
-        }
         48 => {
             let bindings = r_bindings(mut inp, data, mut budget)?
             let body = r_expr(mut inp, data)?
             .LetFn { bindings, body }
-        }
-        49 => {
-            let target = light_cljs.namespace_artifact.RecurRef { index: inp_u32(mut inp, data)? }
-            let bindings = r_bindings(mut inp, data, mut budget)?
-            let body = r_expr(mut inp, data)?
-            .Loop { target, bindings, body }
-        }
-        50 => {
-            let target = light_cljs.namespace_artifact.RecurRef { index: inp_u32(mut inp, data)? }
-            let args = r_exprs(mut inp, data, mut budget)?
-            .Recur { target, args }
         }
         51 => .Throw(r_expr(mut inp, data)?)
         52 => .Await(r_expr(mut inp, data)?)
@@ -1248,22 +1411,6 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
             }
             .Case { strict, keyword_tests, test_expr, branches, default }
         }
-        55 => {
-            let name: Option<light_cljs.namespace_artifact.LocalRef> = match r_opt_u32(mut inp, data)? {
-                .Some(i) => .Some(light_cljs.namespace_artifact.LocalRef { index: i })
-                .None => .None
-            }
-            let mc = inp_count(mut inp, data)?
-            budget.reserve_cost(mc, 64)?
-            let methods: Vec<light_cljs.namespace_artifact.FnMethod> = Vec.with_capacity(mc)
-            for _ in 0..mc { methods.push(r_fn_method(mut inp, data, mut budget)?) }
-            .Fn { name, methods }
-        }
-        56 => {
-            let callee = r_expr(mut inp, data)?
-            let args = r_exprs(mut inp, data, mut budget)?
-            .Call { callee, args }
-        }
         57 => {
             let class = r_expr(mut inp, data)?
             let value = r_expr(mut inp, data)?
@@ -1274,11 +1421,11 @@ priv fn r_kind(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budg
             let value = r_expr(mut inp, data)?
             .NamespaceView { ns_ref, value }
         }
-        _ => fail .Tag { what: "expression", tag: tag.to_u64() }
+        _ => fail err_tag("expression", tag.to_u64())
     }
 }
 
-priv fn r_ir(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.namespace_artifact.SemanticIr fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_ir(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> light_cljs.namespace_artifact.SemanticIr fails { light_cljs.artifact_codec.DecodeError } {
     let sc = inp_count(mut inp, data)?
     budget.reserve_cost(sc, 24)?
     let ir_strings: Vec<Vec<u16>> = Vec.with_capacity(sc)
@@ -1299,13 +1446,13 @@ priv fn r_ir(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget
     let jgc = inp_count(mut inp, data)?
     budget.reserve_cost(jgc, 24)?
     let js_globals: Vec<Vec<str>> = Vec.with_capacity(jgc)
-    for _ in 0..jgc { js_globals.push(r_strings(mut inp, data, strings, mut budget)?) }
+    for _ in 0..jgc { js_globals.push(r_strings(mut inp, data, mut strings, mut budget)?) }
 
     let lc = inp_count(mut inp, data)?
     budget.reserve_cost(lc, 40)?
     let locals: Vec<light_cljs.namespace_artifact.LocalBinding> = Vec.with_capacity(lc)
     for _ in 0..lc {
-        let name = r_string(mut inp, data, strings, mut budget)?
+        let name = r_string(mut inp, data, mut strings, mut budget)?
         let span = r_bytes(mut inp, data)?
         let source = r_source(mut inp, data)?
         locals.push(light_cljs.namespace_artifact.LocalBinding { name, span, source })
@@ -1318,7 +1465,7 @@ priv fn r_ir(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget
         let params = r_locals(mut inp, data, mut budget)?
         let bits = inp_byte(mut inp, data)?
         if (bits >> 3) != 0 {
-            fail .Tag { what: "recur target flags", tag: bits.to_u64() }
+            fail err_tag("recur target flags", bits.to_u64())
         }
         let asc = inp_count(mut inp, data)?
         budget.reserve_cost(asc, 8)?
@@ -1343,11 +1490,11 @@ priv fn r_ir(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget
             0 => .Value
             1 => .Discard
             2 => .Return
-            _ => fail .Tag { what: "expression context", tag: flags.to_u64() }
+            _ => fail err_tag("expression context", flags.to_u64())
         }
         let span = r_bytes(mut inp, data)?
         let source = r_source(mut inp, data)?
-        let kind = r_kind(mut inp, data, strings, mut budget)?
+        let kind = r_kind(mut inp, data, mut strings, mut budget)?
         exprs.push(light_cljs.namespace_artifact.Expr { kind, span, context, source, compile_half })
     }
     light_cljs.namespace_artifact.SemanticIr {
@@ -1355,23 +1502,23 @@ priv fn r_ir(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget
     }
 }
 
-priv fn r_deferred_units(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.namespace_artifact.DeferredUnits fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_deferred_units(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> light_cljs.namespace_artifact.DeferredUnits fails { light_cljs.artifact_codec.DecodeError } {
     let uc = inp_count(mut inp, data)?
     budget.reserve_cost(uc, 128)?
     let units: Vec<light_cljs.namespace_artifact.Unit> = Vec.with_capacity(uc)
     for _ in 0..uc {
         let nt = inp_byte(mut inp, data)?
         let name: light_cljs.namespace_artifact.UnitName = match nt {
-            0 => .Var(r_string(mut inp, data, strings, mut budget)?)
+            0 => .Var(r_string(mut inp, data, mut strings, mut budget)?)
             1 => .Declaration
-            2 => .Test(r_string(mut inp, data, strings, mut budget)?)
-            _ => fail .Tag { what: "unit name", tag: nt.to_u64() }
+            2 => .Test(r_string(mut inp, data, mut strings, mut budget)?)
+            _ => fail err_tag("unit name", nt.to_u64())
         }
         let generation = inp_u32(mut inp, data)?
         let analyses = inp_u32(mut inp, data)?
         let emitted = r_bool(mut inp, data)?
-        let code = r_code(mut inp, data, strings, mut budget)?
-        let view = r_view(mut inp, data, strings, mut budget)?
+        let code = r_code(mut inp, data, mut strings, mut budget)?
+        let view = r_view(mut inp, data, mut strings, mut budget)?
         let extension_frontier = inp_u32(mut inp, data)?
         units.push(light_cljs.namespace_artifact.Unit {
             name, generation, analyses, emitted, code, view, extension_frontier
@@ -1384,7 +1531,7 @@ priv fn r_deferred_units(mut inp: Input, data: [u8], strings: [Vec<u16>], mut bu
         let rt = inp_byte(mut inp, data)?
         match rt {
             0 => {
-                let name = r_string(mut inp, data, strings, mut budget)?
+                let name = r_string(mut inp, data, mut strings, mut budget)?
                 let unit: Option<light_cljs.namespace_artifact.UnitRef> = match r_opt_u32(mut inp, data)? {
                     .Some(i) => .Some(light_cljs.namespace_artifact.UnitRef { index: i })
                     .None => .None
@@ -1394,44 +1541,44 @@ priv fn r_deferred_units(mut inp: Input, data: [u8], strings: [Vec<u16>], mut bu
                     .None => .None
                 }
                 let once = r_bool(mut inp, data)?
-                let location = r_string(mut inp, data, strings, mut budget)?
+                let location = r_string(mut inp, data, mut strings, mut budget)?
                 registrations.push(.Root { name, unit, test_unit, once, location })
             }
             1 => {
-                let products = r_strings(mut inp, data, strings, mut budget)?
+                let products = r_strings(mut inp, data, mut strings, mut budget)?
                 let unit = light_cljs.namespace_artifact.UnitRef { index: inp_u32(mut inp, data)? }
                 let exc = inp_count(mut inp, data)?
                 budget.reserve_cost(exc, 80)?
                 let extensions: Vec<light_cljs.namespace_artifact.Extension> = Vec.with_capacity(exc)
                 for _ in 0..exc {
-                    let protocol = r_string(mut inp, data, strings, mut budget)?
-                    let selector = r_opt_string(mut inp, data, strings, mut budget)?
+                    let protocol = r_string(mut inp, data, mut strings, mut budget)?
+                    let selector = r_opt_string(mut inp, data, mut strings, mut budget)?
                     let it = inp_byte(mut inp, data)?
                     let identity: light_cljs.namespace_artifact.ExtensionIdentity = match it {
                         0 => .Method(inp_u32(mut inp, data)?)
-                        1 => .Text(r_string(mut inp, data, strings, mut budget)?)
-                        _ => fail .Tag { what: "extension identity", tag: it.to_u64() }
+                        1 => .Text(r_string(mut inp, data, mut strings, mut budget)?)
+                        _ => fail err_tag("extension identity", it.to_u64())
                     }
                     extensions.push(light_cljs.namespace_artifact.Extension { protocol, selector, identity })
                 }
                 let once = r_bool(mut inp, data)?
                 let group = r_bool(mut inp, data)?
-                let location = r_string(mut inp, data, strings, mut budget)?
+                let location = r_string(mut inp, data, mut strings, mut budget)?
                 registrations.push(.Bundle { products, unit, extensions, once, group, location })
             }
-            _ => fail .Tag { what: "registration", tag: rt.to_u64() }
+            _ => fail err_tag("registration", rt.to_u64())
         }
     }
     light_cljs.namespace_artifact.DeferredUnits { units, registrations }
 }
 
-priv fn r_diagnostics(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.namespace_artifact.Diagnostics fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_diagnostics(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> light_cljs.namespace_artifact.Diagnostics fails { light_cljs.artifact_codec.DecodeError } {
     let wc = inp_count(mut inp, data)?
     budget.reserve_cost(wc, 64)?
     let warnings: Vec<light_cljs.namespace_artifact.Warning> = Vec.with_capacity(wc)
     for _ in 0..wc {
-        let kind = r_string(mut inp, data, strings, mut budget)?
-        let message = r_string(mut inp, data, strings, mut budget)?
+        let kind = r_string(mut inp, data, mut strings, mut budget)?
+        let message = r_string(mut inp, data, mut strings, mut budget)?
         let span = r_bytes(mut inp, data)?
         let raw = inp_uint(mut inp, data)?
         let compile_half = (raw & 1) != 0
@@ -1440,7 +1587,7 @@ priv fn r_diagnostics(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budge
             .Own
         } else {
             let idx = base - 1
-            if idx > std.u32.MAX.to_u64() { fail .Overflow(inp.part.clone()) }
+            if idx > std.u32.MAX.to_u64() { fail err_overflow(inp.part) }
             .Namespace(idx.to_u32())
         }
         warnings.push(light_cljs.namespace_artifact.Warning { kind, message, span, source, compile_half })
@@ -1449,12 +1596,12 @@ priv fn r_diagnostics(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budge
     budget.reserve_cost(exc, 88)?
     let expansions: Vec<light_cljs.namespace_artifact.MacroExpansion> = Vec.with_capacity(exc)
     for _ in 0..exc {
-        let macro_namespace = r_string(mut inp, data, strings, mut budget)?
-        let name = r_string(mut inp, data, strings, mut budget)?
+        let macro_namespace = r_string(mut inp, data, mut strings, mut budget)?
+        let name = r_string(mut inp, data, mut strings, mut budget)?
         let generation = inp_u32(mut inp, data)?
         let call = r_bytes(mut inp, data)?
         let source = r_source(mut inp, data)?
-        let definition = r_site(mut inp, data, strings, mut budget)?
+        let definition = r_site(mut inp, data, mut strings, mut budget)?
         expansions.push(light_cljs.namespace_artifact.MacroExpansion {
             macro_namespace, name, generation, call, source, definition
         })
@@ -1462,7 +1609,7 @@ priv fn r_diagnostics(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budge
     light_cljs.namespace_artifact.Diagnostics { warnings, expansions }
 }
 
-priv fn r_names(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> light_cljs.generated_names.GeneratedNames fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_names(mut inp: Input, data: [u8], strings: StringTable, mut budget: Budget) -> light_cljs.generated_names.GeneratedNames fails { light_cljs.artifact_codec.DecodeError } {
     let fsq = inp_uint(mut inp, data)?
     let fan = inp_uint(mut inp, data)?
     let fbi = inp_uint(mut inp, data)?
@@ -1484,12 +1631,12 @@ priv fn r_names(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Bud
     }
 }
 
-priv fn r_registry(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: Budget) -> Vec<light_cljs.namespace_artifact.RegistryEntry> fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_registry(mut inp: Input, data: [u8], mut strings: StringTable, mut budget: Budget) -> Vec<light_cljs.namespace_artifact.RegistryEntry> fails { light_cljs.artifact_codec.DecodeError } {
     let rc = inp_count(mut inp, data)?
     budget.reserve_cost(rc, 32)?
     let out: Vec<light_cljs.namespace_artifact.RegistryEntry> = Vec.with_capacity(rc)
     for _ in 0..rc {
-        let ns_name = r_string(mut inp, data, strings, mut budget)?
+        let ns_name = r_string(mut inp, data, mut strings, mut budget)?
         let registered = r_bool(mut inp, data)?
         let ut = inp_byte(mut inp, data)?
         let unit: Option<light_cljs.namespace_artifact.UnitDispatch> = match ut {
@@ -1497,7 +1644,7 @@ priv fn r_registry(mut inp: Input, data: [u8], strings: [Vec<u16>], mut budget: 
             1 => .Some(.Definition)
             2 => .Some(.Bundle)
             3 => .Some(.Coordinator)
-            _ => fail .Tag { what: "registry unit", tag: ut.to_u64() }
+            _ => fail err_tag("registry unit", ut.to_u64())
         }
         out.push(light_cljs.namespace_artifact.RegistryEntry { ns_name, registered, unit })
     }
@@ -1514,7 +1661,7 @@ priv fn section_slice(
     let start = b.offset.to_u64()
     let end = start + b.length.to_u64()
     if verify {
-        let got = light_cljs.sha256.digest(bytes[start..end])
+        let got = digest_from_bytes32(std.crypto.sha256(bytes[start..end]))
         if got != b.sha256 {
             fail .Integrity(b.section.name())
         }
@@ -1539,28 +1686,28 @@ priv fn decode_inner(
     let (s1a, s1b) = section_slice(bytes, manifest, 1, verify_sections)?
     let d1 = bytes[s1a..s1b]
     let i1 = Input { position: 0, part: "declarations", limits }
-    let source_name = r_opt_string(mut i1, d1, strings, mut budget)?
+    let source_name = r_opt_string(mut i1, d1, mut strings, mut budget)?
     let root = light_cljs.namespace_artifact.ExprRef { index: inp_u32(mut i1, d1)? }
     let pflags = inp_byte(mut i1, d1)?
     if (pflags >> 2) > 2 {
-        fail .Tag { what: "analysis policy", tag: pflags.to_u64() }
+        fail err_tag("analysis policy", pflags.to_u64())
     }
     let policy = light_cljs.namespace_artifact.AnalysisPolicy {
         warning_mode: (pflags & 1) != 0
         checked_arrays: (pflags & 2) != 0
         array_checks: match pflags >> 2 { 0 => .Off, 1 => .Warn, _ => .Error }
     }
-    let declarations = r_declarations(mut i1, d1, strings, mut budget)?
+    let declarations = r_declarations(mut i1, d1, mut strings, mut budget)?
     declarations.reqs = budget.copy_strs(manifest.reqs)?
     let patches = r_patches(mut i1, d1, mut budget)?
-    let ext_globals = r_external_globals(mut i1, d1, strings, mut budget)?
+    let ext_globals = r_external_globals(mut i1, d1, mut strings, mut budget)?
     let has_bodies = r_present(mut i1, d1, "bodies")?
     let bodies_val = light_cljs.namespace_artifact.Bodies.empty()
     if has_bodies {
-        bodies_val.declarations = r_declarations(mut i1, d1, strings, mut budget)?
+        bodies_val.declarations = r_declarations(mut i1, d1, mut strings, mut budget)?
         bodies_val.patches = r_patches(mut i1, d1, mut budget)?
-        let bns = r_strings(mut i1, d1, strings, mut budget)?
-        let bg = r_external_globals(mut i1, d1, strings, mut budget)?
+        let bns = r_strings(mut i1, d1, mut strings, mut budget)?
+        let bg = r_external_globals(mut i1, d1, mut strings, mut budget)?
         bodies_val.references = light_cljs.namespace_artifact.References { namespaces: bns, globals: bg }
     }
     inp_end(i1, d1)?
@@ -1569,9 +1716,9 @@ priv fn decode_inner(
     let (s2a, s2b) = section_slice(bytes, manifest, 2, verify_sections)?
     let d2 = bytes[s2a..s2b]
     let i2 = Input { position: 0, part: "ir", limits }
-    let ir = r_ir(mut i2, d2, strings, mut budget)?
+    let ir = r_ir(mut i2, d2, mut strings, mut budget)?
     if has_bodies {
-        bodies_val.ir = r_ir(mut i2, d2, strings, mut budget)?
+        bodies_val.ir = r_ir(mut i2, d2, mut strings, mut budget)?
         let phc = inp_count(mut i2, d2)?
         budget.reserve_cost(phc, 8)?
         let phs: Vec<light_cljs.namespace_artifact.PlaceholderPair> = Vec.with_capacity(phc)
@@ -1588,14 +1735,14 @@ priv fn decode_inner(
     let (s3a, s3b) = section_slice(bytes, manifest, 3, verify_sections)?
     let d3 = bytes[s3a..s3b]
     let i3 = Input { position: 0, part: "units", limits }
-    let units = r_deferred_units(mut i3, d3, strings, mut budget)?
+    let units = r_deferred_units(mut i3, d3, mut strings, mut budget)?
     inp_end(i3, d3)?
 
     // Section 4: Diagnostics
     let (s4a, s4b) = section_slice(bytes, manifest, 4, verify_sections)?
     let d4 = bytes[s4a..s4b]
     let i4 = Input { position: 0, part: "diagnostics", limits }
-    let diagnostics = r_diagnostics(mut i4, d4, strings, mut budget)?
+    let diagnostics = r_diagnostics(mut i4, d4, mut strings, mut budget)?
     inp_end(i4, d4)?
 
     // Section 5: Names, accounting, charges, registry
@@ -1615,7 +1762,7 @@ priv fn decode_inner(
             unit_depth: inp_u32(mut i5, d5)?
             conversion_peak: inp_uint(mut i5, d5)?
         })
-        _ => fail .Tag { what: "accounting", tag: atag.to_u64() }
+        _ => fail err_tag("accounting", atag.to_u64())
     }
     if has_bodies {
         let chc = inp_count(mut i5, d5)?
@@ -1628,7 +1775,7 @@ priv fn decode_inner(
             budget.reserve_cost(exc, 48)?
             let exps: Vec<light_cljs.namespace_artifact.ChargedExpansion> = Vec.with_capacity(exc)
             for _ in 0..exc {
-                let operator = r_opt_string(mut i5, d5, strings, mut budget)?
+                let operator = r_opt_string(mut i5, d5, mut strings, mut budget)?
                 let call = r_bytes(mut i5, d5)?
                 let nodes = inp_uint(mut i5, d5)?
                 exps.push(light_cljs.namespace_artifact.ChargedExpansion { operator, call, nodes })
@@ -1642,7 +1789,7 @@ priv fn decode_inner(
     } else {
         .None
     }
-    let registry = r_registry(mut i5, d5, strings, mut budget)?
+    let registry = r_registry(mut i5, d5, mut strings, mut budget)?
     inp_end(i5, d5)?
 
     let compile_half: Option<Box<light_cljs.namespace_artifact.CompileHalfHeader>> = match manifest.compile_half {
