@@ -724,8 +724,8 @@ impl<J: Job, O> State<J, O> {
                 } else if let Some(at) = self.ready[phase].iter().position(&eligible) {
                     selected = Some((None, phase, at));
                 } else {
-                    for peer in 0..self.local.len() {
-                        if let Some(at) = self.local[peer][phase].iter().position(&eligible) {
+                    for (peer, queues) in self.local.iter().enumerate() {
+                        if let Some(at) = queues[phase].iter().position(&eligible) {
                             selected = Some((Some(peer), phase, at));
                             break;
                         }

@@ -1254,7 +1254,10 @@ fn deferred_globals_change_source_macro_reader_views() {
 fn declaration_view_preserves_namespace_inventory_on_mixed_hits() {
     for (jobs, options) in [
         ("1", &["--jobs", "1"][..]),
-        ("4", &["--jobs", "4", "--macro-memory-limit", "67108864"][..]),
+        (
+            "4",
+            &["--jobs", "4", "--macro-memory-limit", "67108864"][..],
+        ),
     ] {
         let mut files = vec![
             (

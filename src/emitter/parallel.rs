@@ -975,8 +975,11 @@ fn emit_application_parallel<'a>(
             writeln!(header, "  let {name};").unwrap();
         }
     };
-    for global in 0..program.globals.len() {
-        if !application.globals[global] {
+    for (global, &used) in application.globals[..program.globals.len()]
+        .iter()
+        .enumerate()
+    {
+        if !used {
             continue;
         }
         if let Some(FunctionShape::Entries {

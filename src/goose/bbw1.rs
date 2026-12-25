@@ -289,14 +289,14 @@ impl BinParser<'_> {
         self.at = end;
         if count <= SHORT_UNITS {
             let mut units = [0u16; SHORT_UNITS];
-            for (dst, chunk) in units.iter_mut().zip(slice.chunks_exact(2)) {
-                *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+            for (dst, &chunk) in units.iter_mut().zip(slice.as_chunks::<2>().0) {
+                *dst = u16::from_le_bytes(chunk);
             }
             return Ok(Json::Short(count as u8, units));
         }
         let mut units = Vec::with_capacity(count);
-        for chunk in slice.chunks_exact(2) {
-            units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        for &chunk in slice.as_chunks::<2>().0 {
+            units.push(u16::from_le_bytes(chunk));
         }
         Ok(Json::String(units))
     }
