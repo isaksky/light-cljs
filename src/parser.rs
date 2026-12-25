@@ -230,12 +230,10 @@ impl LineIndex {
     }
 }
 
-/// Recursive descent over a borrowing scanner with at most one cached token.
+/// Recursive descent over a borrowing scanner.
 /// Siblings use loops; only nested forms recurse. An error terminates the parser.
 pub struct Parser<'src> {
-    source: &'src str,
     lexer: Tokenizer<'src>,
-    lookahead: Option<Token>,
     nodes: Vec<Node>,
     nesting_limit: usize,
     in_anonymous_fn: bool,
@@ -254,9 +252,7 @@ impl<'src> Parser<'src> {
     /// Lower the limit (clamped to 128); zero permits only an empty input.
     pub fn with_nesting_limit(source: &'src str, limit: usize) -> Self {
         Self {
-            source,
             lexer: Tokenizer::new(source),
-            lookahead: None,
             nodes: Vec::new(),
             nesting_limit: limit.min(128),
             in_anonymous_fn: false,
@@ -275,10 +271,13 @@ impl<'src> Parser<'src> {
         parser
     }
 
+    #[inline(always)]
+    fn source(&self) -> &'src str {
+        self.lexer.source
+    }
+
     pub(crate) fn position(&self) -> usize {
-        self.lookahead
-            .as_ref()
-            .map_or(self.lexer.cursor, |t| t.span.start)
+        self.lexer.cursor
     }
 
     /// Retain discarded subtrees in a side table for semantic reader validation.
@@ -309,11 +308,10 @@ impl<'src> Parser<'src> {
         let mark = self.nodes.len();
         let discarded_mark = self.discarded.len();
         let result = (|| {
-            self.skip_discarded(0, false)?;
-            if self.peek().is_none() {
+            let Some(token) = self.next_non_discard(0, false)? else {
                 return Ok(None);
-            }
-            self.read_one(0, false).map(Some)
+            };
+            self.read_token_hot(token, 0, false).map(Some)
         })();
         if !matches!(result, Ok(Some(_))) {
             self.finished = true;
@@ -325,18 +323,18 @@ impl<'src> Parser<'src> {
         result
     }
 
-    fn peek(&mut self) -> Option<&Token> {
-        if self.lookahead.is_none() {
-            self.lookahead = self.lexer.find(|token| token.kind != TokenKind::Comment);
-        }
-        self.lookahead.as_ref()
-    }
-
+    #[inline(always)]
     fn take(&mut self) -> Option<Token> {
-        self.peek();
-        self.lookahead.take()
+        loop {
+            let token = self.lexer.next()?;
+            if token.kind != TokenKind::Comment {
+                return Some(token);
+            }
+        }
     }
 
+    #[cold]
+    #[inline(never)]
     fn error(&self, kind: ErrorKind, span: Range<usize>) -> ParseError {
         ParseError {
             kind,
@@ -345,15 +343,64 @@ impl<'src> Parser<'src> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn eof_error(&self, expected: &'static str, related: Option<Range<usize>>) -> ParseError {
+        let len = self.source().len();
+        ParseError {
+            kind: ErrorKind::UnexpectedEof(expected),
+            span: len..len,
+            related,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mismatched_delimiter_error(
+        &self,
+        expected: char,
+        found: char,
+        span: Range<usize>,
+        related: Range<usize>,
+    ) -> ParseError {
+        ParseError {
+            kind: ErrorKind::MismatchedDelimiter { expected, found },
+            span,
+            related: Some(related),
+        }
+    }
+
+    #[inline(always)]
     fn add(&mut self, kind: NodeKind, span: Range<usize>) -> NodeId {
         let id = NodeId(self.nodes.len());
         self.nodes.push(Node { kind, span });
         id
     }
 
-    fn skip_discarded(&mut self, depth: usize, in_collection: bool) -> Result<(), ParseError> {
-        while self.peek().is_some_and(|t| t.kind == TokenKind::Discard) {
-            let prefix = self.take().unwrap();
+    #[inline(always)]
+    fn next_non_discard(
+        &mut self,
+        depth: usize,
+        in_collection: bool,
+    ) -> Result<Option<Token>, ParseError> {
+        let Some(token) = self.take() else {
+            return Ok(None);
+        };
+        if token.kind == TokenKind::Discard {
+            return self.skip_discarded_slow(token, depth, in_collection);
+        }
+        Ok(Some(token))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_discarded_slow(
+        &mut self,
+        mut prefix: Token,
+        depth: usize,
+        in_collection: bool,
+    ) -> Result<Option<Token>, ParseError> {
+        loop {
             if depth >= self.nesting_limit {
                 return Err(self.error(ErrorKind::NestingLimit, prefix.span));
             }
@@ -367,8 +414,14 @@ impl<'src> Parser<'src> {
             } else {
                 self.nodes.truncate(mark);
             }
+            let Some(next) = self.take() else {
+                return Ok(None);
+            };
+            if next.kind != TokenKind::Discard {
+                return Ok(Some(next));
+            }
+            prefix = next;
         }
-        Ok(())
     }
 
     fn required(
@@ -386,16 +439,64 @@ impl<'src> Parser<'src> {
     }
 
     fn read_one(&mut self, depth: usize, in_collection: bool) -> Result<NodeId, ParseError> {
-        self.skip_discarded(depth, in_collection)?;
-        let token = self.take().ok_or_else(|| {
-            self.error(
-                ErrorKind::UnexpectedEof("a form"),
-                self.source.len()..self.source.len(),
-            )
-        })?;
+        let Some(token) = self.next_non_discard(depth, in_collection)? else {
+            return Err(self.eof_error("a form", None));
+        };
+        self.read_token(token, depth, in_collection)
+    }
+
+    #[inline(always)]
+    fn read_token_hot(
+        &mut self,
+        token: Token,
+        depth: usize,
+        in_collection: bool,
+    ) -> Result<NodeId, ParseError> {
         if depth >= self.nesting_limit {
             return Err(self.error(ErrorKind::NestingLimit, token.span));
         }
+        use TokenKind as T;
+        match token.kind {
+            T::Atom => {
+                if self.in_anonymous_fn && self.source().as_bytes()[token.span.start] == b'%' {
+                    return self.argument(token, depth, in_collection);
+                }
+                let kind = match literals::atom(&self.source()[token.span.clone()]) {
+                    Ok(kind) => kind,
+                    Err(kind) => return Err(self.error(kind, token.span)),
+                };
+                Ok(self.add(kind, token.span))
+            }
+            T::OpenParen | T::OpenBracket | T::OpenBrace | T::SetStart | T::AnonymousFnStart => {
+                self.collection(token, depth)
+            }
+            T::String => {
+                let span = token.span;
+                let value = literals::string(self.source(), span.start + 1..span.end - 1)
+                    .map_err(|err_span| self.error(ErrorKind::InvalidEscape, err_span))?;
+                Ok(self.add(NodeKind::String(value), span))
+            }
+            _ => self.read_token_rare(token, depth, in_collection),
+        }
+    }
+
+    fn read_token(
+        &mut self,
+        token: Token,
+        depth: usize,
+        in_collection: bool,
+    ) -> Result<NodeId, ParseError> {
+        self.read_token_hot(token, depth, in_collection)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_token_rare(
+        &mut self,
+        token: Token,
+        depth: usize,
+        in_collection: bool,
+    ) -> Result<NodeId, ParseError> {
         use TokenKind as T;
         let start = token.span.start;
         let mut end = token.span.end;
@@ -408,21 +509,9 @@ impl<'src> Parser<'src> {
                     token.span,
                 ));
             }
-            T::OpenParen | T::OpenBracket | T::OpenBrace | T::SetStart | T::AnonymousFnStart => {
-                return self.collection(token, depth);
-            }
-            T::Atom if self.in_anonymous_fn && self.source[start..end].starts_with('%') => {
-                return self.argument(token, depth, in_collection);
-            }
-            T::Atom => literals::atom(&self.source[token.span.clone()])
-                .map_err(|kind| self.error(kind, token.span.clone()))?,
-            T::String => NodeKind::String(
-                literals::string(self.source, start + 1..end - 1)
-                    .map_err(|span| self.error(ErrorKind::InvalidEscape, span))?,
-            ),
             T::Regex => NodeKind::Regex,
             T::Character => NodeKind::Character(
-                literals::character(&self.source[start + 1..end])
+                literals::character(&self.source()[start + 1..end])
                     .ok_or_else(|| self.error(ErrorKind::InvalidCharacter, token.span.clone()))?,
             ),
             T::Quote
@@ -480,7 +569,7 @@ impl<'src> Parser<'src> {
             T::NamespacedMap | T::AutoNamespacedMap => {
                 let auto_resolve = token.kind == T::AutoNamespacedMap;
                 let namespace = start + if auto_resolve { 3 } else { 2 }..end;
-                let spelling = &self.source[namespace.clone()];
+                let spelling = &self.source()[namespace.clone()];
                 if (!auto_resolve || !spelling.is_empty())
                     && (!literals::symbol(spelling)
                         || spelling.contains('/')
@@ -511,7 +600,7 @@ impl<'src> Parser<'src> {
                 let mark = self.nodes.len();
                 let value = self.required(child_depth, in_collection, &token.span)?;
                 let node = &self.nodes[value.0];
-                let spelling = &self.source[node.span.clone()];
+                let spelling = &self.source()[node.span.clone()];
                 let value = match (&node.kind, spelling) {
                     (NodeKind::Symbol, "Inf") => SymbolicValue::Infinity,
                     (NodeKind::Symbol, "-Inf") => SymbolicValue::NegativeInfinity,
@@ -529,11 +618,34 @@ impl<'src> Parser<'src> {
                 end = self.nodes[form.0].span.end;
                 NodeKind::ReadEval { form }
             }
-            T::Discard | T::Comment => unreachable!("trivia consumed before dispatch"),
+            T::OpenParen
+            | T::OpenBracket
+            | T::OpenBrace
+            | T::SetStart
+            | T::AnonymousFnStart
+            | T::Atom
+            | T::String
+            | T::Discard
+            | T::Comment => unreachable!("hot tokens and trivia handled before rare dispatch"),
         };
         Ok(self.add(kind, start..end))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn check_odd_map(&self, children: &[NodeId], span: Range<usize>) -> Result<(), ParseError> {
+        // Conditional forms can contribute zero or multiple children.
+        // Validate arity after selection/expansion when one is present.
+        if !children
+            .iter()
+            .any(|id: &NodeId| matches!(self.nodes[id.0].kind, NodeKind::Conditional { .. }))
+        {
+            return Err(self.error(ErrorKind::OddMap, span));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn collection(&mut self, token: Token, depth: usize) -> Result<NodeId, ParseError> {
         let (kind, expected) = match token.kind {
             TokenKind::OpenParen => (CollectionKind::List, ')'),
@@ -550,43 +662,34 @@ impl<'src> Parser<'src> {
             self.in_anonymous_fn = true;
         }
         let mut children = Vec::new();
+        let child_depth = depth + 1;
         loop {
-            self.skip_discarded(depth + 1, true)?;
-            let Some(next) = self.peek() else {
-                let mut error = self.error(
-                    ErrorKind::UnexpectedEof("a closing delimiter"),
-                    self.source.len()..self.source.len(),
-                );
-                error.related = Some(token.span);
-                return Err(error);
+            let Some(next) = self.next_non_discard(child_depth, true)? else {
+                return Err(self.eof_error("a closing delimiter", Some(token.span)));
             };
             if let Some(found) = close_char(next.kind) {
-                let close = self.take().unwrap();
                 if found != expected {
-                    return Err(ParseError {
-                        kind: ErrorKind::MismatchedDelimiter { expected, found },
-                        span: close.span,
-                        related: Some(token.span),
-                    });
+                    return Err(
+                        self.mismatched_delimiter_error(expected, found, next.span, token.span)
+                    );
                 }
-                let span = token.span.start..close.span.end;
-                // Conditional forms can contribute zero or multiple children.
-                // Validate arity after selection/expansion when one is present.
-                if kind == CollectionKind::Map
-                    && children.len() % 2 != 0
-                    && !children.iter().any(|id: &NodeId| {
-                        matches!(self.nodes[id.0].kind, NodeKind::Conditional { .. })
-                    })
-                {
-                    return Err(self.error(ErrorKind::OddMap, span));
+                let span = token.span.start..next.span.end;
+                if kind == CollectionKind::Map && children.len() % 2 != 0 {
+                    self.check_odd_map(&children, span.clone())?;
                 }
                 self.in_anonymous_fn = previous_fn;
                 return Ok(self.add(NodeKind::Collection { kind, children }, span));
             }
-            children.push(self.read_one(depth + 1, true)?);
+            let child = self.read_token_hot(next, child_depth, true)?;
+            if children.is_empty() {
+                children.reserve_exact(8);
+            }
+            children.push(child);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn argument(
         &mut self,
         token: Token,
@@ -599,7 +702,7 @@ impl<'src> Parser<'src> {
         self.lexer.cursor = start + 1;
         let (rest, index, end) = if token.span.end == start + 1 {
             (false, None, start + 1)
-        } else if self.source.as_bytes()[start + 1] == b'&' {
+        } else if self.source().as_bytes()[start + 1] == b'&' {
             self.lexer.cursor += 1;
             (true, None, start + 2)
         } else {
@@ -633,6 +736,8 @@ impl<'src> Parser<'src> {
         result
     }
 
+    #[cold]
+    #[inline(never)]
     fn read_conditional(
         &mut self,
         token: Token,
@@ -669,23 +774,23 @@ impl<'src> Parser<'src> {
         depth: usize,
         in_collection: bool,
     ) -> Result<NodeId, ParseError> {
-        self.skip_discarded(depth, in_collection)?;
-        let Some(next) = self.peek() else {
-            let mut error = self.error(
-                ErrorKind::UnexpectedEof("a form"),
-                self.source.len()..self.source.len(),
-            );
-            error.related = Some(prefix.clone());
-            return Err(error);
+        let Some(open) = self.next_non_discard(depth, in_collection)? else {
+            return Err(self.eof_error("a form", Some(prefix.clone())));
         };
-        if next.kind != TokenKind::OpenParen {
-            let bad = self.required(depth, in_collection, prefix)?;
+        if open.kind != TokenKind::OpenParen {
+            let bad = self
+                .read_token(open, depth, in_collection)
+                .map_err(|mut error| {
+                    if error.related.is_none() {
+                        error.related = Some(prefix.clone());
+                    }
+                    error
+                })?;
             return Err(self.error(
                 ErrorKind::InvalidConditional,
                 self.nodes[bad.0].span.clone(),
             ));
         }
-        let open = self.take().unwrap();
         if depth >= self.nesting_limit {
             return Err(self.error(ErrorKind::NestingLimit, open.span));
         }
@@ -694,30 +799,17 @@ impl<'src> Parser<'src> {
         let mut matched = false;
         loop {
             let suppress_feature = matched || self.suppressed_conditionals > 0;
-            self.with_suppressed_conditionals(suppress_feature, |p| {
-                p.skip_discarded(elem_depth, true)
-            })?;
-            let Some(next) = self.peek() else {
-                let mut error = self.error(
-                    ErrorKind::UnexpectedEof("a closing delimiter"),
-                    self.source.len()..self.source.len(),
-                );
-                error.related = Some(open.span);
-                return Err(error);
+            let Some(next) = self.with_suppressed_conditionals(suppress_feature, |p| {
+                p.next_non_discard(elem_depth, true)
+            })?
+            else {
+                return Err(self.eof_error("a closing delimiter", Some(open.span)));
             };
             if let Some(found) = close_char(next.kind) {
-                let close = self.take().unwrap();
                 if found != ')' {
-                    return Err(ParseError {
-                        kind: ErrorKind::MismatchedDelimiter {
-                            expected: ')',
-                            found,
-                        },
-                        span: close.span,
-                        related: Some(open.span),
-                    });
+                    return Err(self.mismatched_delimiter_error(')', found, next.span, open.span));
                 }
-                let span = open.span.start..close.span.end;
+                let span = open.span.start..next.span.end;
                 return Ok(self.add(
                     NodeKind::Collection {
                         kind: CollectionKind::List,
@@ -727,8 +819,9 @@ impl<'src> Parser<'src> {
                 ));
             }
 
-            let feature = self
-                .with_suppressed_conditionals(suppress_feature, |p| p.read_one(elem_depth, true))?;
+            let feature = self.with_suppressed_conditionals(suppress_feature, |p| {
+                p.read_token(next, elem_depth, true)
+            })?;
             let mut selected_branch = false;
             if !suppress_feature {
                 if !matches!(
@@ -742,7 +835,7 @@ impl<'src> Parser<'src> {
                         self.nodes[feature.0].span.clone(),
                     ));
                 }
-                let feature_text = &self.source[self.nodes[feature.0].span.clone()];
+                let feature_text = &self.source()[self.nodes[feature.0].span.clone()];
                 if let Some(reserved) = reserved_conditional_feature(feature_text) {
                     return Err(self.error(
                         ErrorKind::ReservedConditionalFeature(reserved),
@@ -756,37 +849,25 @@ impl<'src> Parser<'src> {
             children.push(feature);
 
             let suppress_value = !selected_branch;
-            self.with_suppressed_conditionals(suppress_value, |p| {
-                p.skip_discarded(elem_depth, true)
-            })?;
-            let Some(next) = self.peek() else {
-                let mut error = self.error(
-                    ErrorKind::UnexpectedEof("a closing delimiter"),
-                    self.source.len()..self.source.len(),
-                );
-                error.related = Some(open.span);
-                return Err(error);
+            let Some(next) = self.with_suppressed_conditionals(suppress_value, |p| {
+                p.next_non_discard(elem_depth, true)
+            })?
+            else {
+                return Err(self.eof_error("a closing delimiter", Some(open.span)));
             };
             if let Some(found) = close_char(next.kind) {
-                let close = self.take().unwrap();
                 if found != ')' {
-                    return Err(ParseError {
-                        kind: ErrorKind::MismatchedDelimiter {
-                            expected: ')',
-                            found,
-                        },
-                        span: close.span,
-                        related: Some(open.span),
-                    });
+                    return Err(self.mismatched_delimiter_error(')', found, next.span, open.span));
                 }
                 return Err(self.error(
                     ErrorKind::InvalidConditional,
-                    open.span.start..close.span.end,
+                    open.span.start..next.span.end,
                 ));
             }
 
-            let value = self
-                .with_suppressed_conditionals(suppress_value, |p| p.read_one(elem_depth, true))?;
+            let value = self.with_suppressed_conditionals(suppress_value, |p| {
+                p.read_token(next, elem_depth, true)
+            })?;
             children.push(value);
             if selected_branch {
                 matched = true;
@@ -803,6 +884,7 @@ fn reserved_conditional_feature(feature: &str) -> Option<&'static str> {
     }
 }
 
+#[inline(always)]
 fn close_char(kind: TokenKind) -> Option<char> {
     match kind {
         TokenKind::CloseParen => Some(')'),
