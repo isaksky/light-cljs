@@ -1,0 +1,205 @@
+namespace light_cljs.stage6j_cli
+
+@overflow(wrap)
+priv fn add_wrap(a: u64, b: u64) -> u64 { a + b }
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn join_comma(items: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(items[i])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn cmd_discover(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let roots: Vec<str> = []
+    for i in 1..args.len() {
+        roots.push(args[i].clone())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("roots=${light_cljs.test_runner.describe_roots(roots)}\n")
+    match try light_cljs.test_runner.source_namespaces(roots) {
+        .Ok(ns) => out.push_str("ok=${join_comma(ns)}\n")
+        .Err(e) => out.push_str("err=${e.msg}\n")
+    }
+    write_stdout(out)
+}
+
+priv fn cmd_test_ns(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let root = args[1].clone()
+    let roots: Vec<str> = [root]
+    let out = std.bytes.Bytes.new()
+    let empty: Vec<str> = []
+    match try light_cljs.test_runner.test_namespaces(roots, empty, .None) {
+        .Ok(ns) => out.push_str("default=${join_comma(ns)}\n")
+        .Err(e) => out.push_str("default_err=${e.msg}\n")
+    }
+    match try light_cljs.test_runner.test_namespaces(roots, empty, .Some("spec$")) {
+        .Ok(ns) => out.push_str("spec=${join_comma(ns)}\n")
+        .Err(e) => out.push_str("spec_err=${e.msg}\n")
+    }
+    match try light_cljs.test_runner.test_namespaces(roots, ["app.missing"], .None) {
+        .Ok(ns) => out.push_str("miss=${join_comma(ns)}\n")
+        .Err(e) => out.push_str("miss_err=${e.msg}\n")
+    }
+    write_stdout(out)
+}
+
+priv fn sample_names() -> Vec<str> {
+    [
+        "app.core", "app.core-test", "app.util", "app.util-test",
+        "app.foo-spec", "app.bar-spec", "app.baz-check", "lib.num42",
+        "lib.alpha-test", "lib.beta", "ui.view-test", "ui.mod-v2-test",
+        "light-cljs.test-runner", "light-cljs.test-console",
+        "app.unicode-αβ-test", "app.deep.nested-test", "app.helper"
+    ]
+}
+
+priv fn sample_patterns() -> Vec<str> {
+    [
+        "-test$", "^app\\.", "(foo|bar)-spec$", "[0-9]+", "^ui\\..*-test$",
+        "nested", "αβ", "check$", "^lib\\.", "core|util",
+        "(-test|-spec)$", "^app\\.[^.]+$", "v[0-9]+-test$", "helper$",
+        "nomatchxyz", "[a-z]+\\.[a-z]+$", "test$", "^.*$",
+        "[unclosed", "(abc"
+    ]
+}
+
+priv fn cmd_matching() -> u8 needs { std.sys.Stdio } {
+    let names = sample_names()
+    let pats = sample_patterns()
+    let out = std.bytes.Bytes.new()
+    for i in 0..pats.len() {
+        let pat = pats[i]
+        match try light_cljs.test_runner.matching(pat, names) {
+            .Ok(ms) => out.push_str("ok [$pat] ${join_comma(ms)}\n")
+            .Err(e) => {
+                let is_inv = e.msg.starts_with("invalid regular expression $pat:")
+                out.push_str("err [$pat] prefix_ok=$is_inv\n")
+            }
+        }
+    }
+    write_stdout(out)
+}
+
+priv fn dump_sources(mut out: std.bytes.Bytes, tag: str, srcs: [(str, str)]) {
+    for i in 0..srcs.len() {
+        out.push_str("=== $tag ${srcs[i].0} ===\n")
+        out.push_str(srcs[i].1)
+    }
+}
+
+priv fn cmd_runner_sources() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let empty: Vec<str> = []
+    let two: Vec<str> = ["app.a-test", "app.b-test"]
+    dump_sources(mut out, "run-empty", light_cljs.test_runner.runner_sources(empty))
+    dump_sources(mut out, "run-two", light_cljs.test_runner.runner_sources(two))
+    dump_sources(mut out, "node-empty", light_cljs.test_runner.build_runner_sources(.Node, empty))
+    dump_sources(mut out, "node-two", light_cljs.test_runner.build_runner_sources(.Node, two))
+    dump_sources(mut out, "browser-two", light_cljs.test_runner.build_runner_sources(.Browser, two))
+    out.push_str("nf_dev=${light_cljs.test_runner.TestBuild.node_file("out", false)} nf_rel=${light_cljs.test_runner.TestBuild.node_file("out", true)}\n")
+    out.push_str("named=${light_cljs.test_runner.TestTarget.named("node-test").is_some()},${light_cljs.test_runner.TestTarget.named("browser-test").is_some()},${light_cljs.test_runner.TestTarget.named("x").is_some()}\n")
+    write_stdout(out)
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let names: Vec<str> = []
+    for i in 0..50u64 {
+        names.push("app.mod$i.sub-test")
+    }
+    let pats: Vec<str> = [
+        "-test$", "^app\\.mod[0-9]\\.", "(mod1|mod2|mod3)", "sub-test$",
+        "mod[13579]\\.", "app\\.mod[24]0\\.", "nomatch$", "^app\\..*-test$"
+    ]
+    let warm: u64 = 0
+    for i in 0..pats.len() {
+        let ms = light_cljs.test_runner.matching(pats[i], names) catch {
+            light_cljs.test_runner.TestRunnerError { msg } => {
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+        }
+        warm = add_wrap(warm, ms.len())
+    }
+    let _ = warm
+    let best: u64 = std.u64.MAX
+    let chk: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0
+        for _ in 0..5u64 {
+            for i in 0..pats.len() {
+                let ms = light_cljs.test_runner.matching(pats[i], names) catch {
+                    light_cljs.test_runner.TestRunnerError { msg } => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 1
+                    }
+                }
+                acc = add_wrap(acc, ms.len())
+            }
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk = acc
+        if dt < best { best = dt }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("bench test-runner-match ms=")
+    push_ms(mut out, best)
+    out.push_str(" checksum=$chk\n")
+    write_stdout(out)
+}
+
+priv fn cmd_write_runner(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let tb = light_cljs.test_runner.TestBuild {
+        target: .Node
+        roots: [args[1].clone()]
+        ns_regexp: .None
+        autorun: false
+        runner_root: args[2].clone()
+    }
+    let out = std.bytes.Bytes.new()
+    match try tb.write_runner() {
+        .Ok(w1) => {
+            match try tb.write_runner() {
+                .Ok(w2) => out.push_str("wrote1=${w1.len()} wrote2=${w2.len()}\n")
+                .Err(e) => out.push_str("err2=${e.msg}\n")
+            }
+        }
+        .Err(e) => out.push_str("err1=${e.msg}\n")
+    }
+    write_stdout(out)
+}
+
+pub fn run_stage6j_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let cmd = args[0].clone()
+    if cmd == "stage6j-discover" { return cmd_discover(args) }
+    if cmd == "stage6j-test-ns" { return cmd_test_ns(args) }
+    if cmd == "stage6j-write-runner" { return cmd_write_runner(args) }
+    if cmd == "stage6j-matching" { return cmd_matching() }
+    if cmd == "stage6j-runner-sources" { return cmd_runner_sources() }
+    if cmd == "stage6j-bench" { return cmd_bench() }
+    std.sys.Stdio.eprintln("unknown stage6j command: $cmd")
+    2
+}

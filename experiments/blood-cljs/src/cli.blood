@@ -968,6 +968,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             light_cljs.stage7g_cli.run_stage7g_cmd(args)
         }
     }
+    if cmd.starts_with("stage6j-") {
+        return provide { std.sys.Clock.Live } {
+            light_cljs.stage6j_cli.run_stage6j_cmd(args)
+        }
+    }
     if cmd.starts_with("stage6i-") {
         return provide { std.sys.Clock.Live } {
             light_cljs.stage6i_cli.run_stage6i_cmd(args)

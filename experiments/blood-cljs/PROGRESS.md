@@ -31,14 +31,15 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6H-3 | `namespace_artifact`, `artifact_codec` (byte-for-byte `LCLJSART` v16 codec) | Done | 3 core + `stage6h3_tests` + `stage6h3_cli` + `cli` | 5,650 (incl. tests + cli) | ~5,871 | 3 suites (errors 16, synthetic 59 ExprKinds raw=2,661 B, real-cache 3/3 byte-for-byte) | 0 | `a2b4143ce` |
 | 6H-4 | `arena`, `layered`, `compile_trace` (`LCLJS` trace v2 TSV, `--stats`, explicit `Recorder`) | Done | 3 core + `stage6h4_tests` + `stage6h4_cli` + `cli` | 1,384 (incl. tests + cli) | 4,286 | 4 suites (arena 4, trace-tsv 32+40 stat, layered-smoke, recorder-smoke) | 0 | `6639eae63` |
 | 6I | `form_bridge`, `build_services` (`light.build` protocol + `BUILD_OBJECT` JS) | Done | 2 core + `stage6i_tests` + `stage6i_cli` + `build_config` + `cli` | 938 (incl. tests + cli) | 557 | 5 suites (build-object 2,217 B, public-api 9, exact-smoke 7, protocol 16, cargo test) | 0 | `d2aadfd6b` |
-| 6J+ | `test_runner`, `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL | Pending | 0 / 10+ | 0 | ~22,000+ | — | — | — |
+| 6J | `test_runner` pure core (`source_namespaces`, `matching`, `test_namespaces`, `runner_sources`, `build_runner_sources`, `TestBuild`) | Done | 1 core + `stage6j_tests` + `stage6j_cli` + `cli` | 621 (incl. tests + cli) | ~400 (pure core) | 6 suites (discover, miss, test-ns, matching 20, runner-sources 4,067 B, write-runner) | 0 | (this commit) |
+| 6K+ | `bencode`, `dev_json`, `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL | Pending | 0 / 10+ | 0 | ~21,500+ | — | — | — |
 | 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
 | 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | `2d20bd93d` |
 | 7C | Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match`) | Done | 6 new `src/bbp/` + `stage7c_cli` | 3,601 | 2,950 | 76 compile + 71 match (147 lines, 3.9 KB) | 0 | `8c2c1dc03` |
 | 7D | Complete BBP JS compiler (`js_parser`, `js_bind`, `js_ops`, `js_eval`, `js_expr`, `js_lower`) | Done | 7 new `src/bbp/` + `stage7d_cli` (+ `kind_name`) | 5,552 (incl. tests + cli) | 4,358 | 26 repo + 79 corpus (105 lines, 11.25 KB) | 0 | `8609cf453` |
 | 7E | Remaining non-SCC `bbp-vm` leaves (`gs_std_slice_pool_internal`, `gs_std_slice_pool`, `gs_std_binary`, `gs_std_math`, `gs_std_os`, `cell_owner`) | Done | 6 core + `stage7e_tests` + `stage7e_cli` + `cli` + `package.blood` | 1,496 (incl. tests + cli) | 1,023 | 5 suites (binary 13, math 886, cell-owner 5, slice-pool 1, os-smoke) | 0 | `c86a5d8ab` |
 | 7F | Numeric-loop JIT backend (`numeric_loop` POD types, `jit_plan`, `jit_arm64`, `jit_x64`) + live `MAP_JIT` execution | Done | 4 core + `stage7f_tests` + `stage7f_cli` + `cli` | 2,260 (incl. tests + cli) | ~1,800 | 3 suites (matrix 65/12,921 B, edges 6, jit-run 4 live ARM64 loops) | 0 | `cb5dd507f` |
-| 7G | `bbp-vm` `gs_std_std` core (`Rng`, `ByteSet`, `find_any`, `byte_set_pair`, `parse_digit`, `parse_int`, `min`/`max`/`abs`, `sort_by`, bitops) | Done | 1 core + `stage7g_tests` + `stage7g_cli` + `cli` | 456 (incl. tests + cli) | ~200 (non-sort core) | 4 suites (parse-digit 5, parse-int 147, byteset 10, primitives 9) | 0 | (this commit) |
+| 7G | `bbp-vm` `gs_std_std` core (`Rng`, `ByteSet`, `find_any`, `byte_set_pair`, `parse_digit`, `parse_int`, `min`/`max`/`abs`, `sort_by`, bitops) | Done | 1 core + `stage7g_tests` + `stage7g_cli` + `cli` | 456 (incl. tests + cli) | ~200 (non-sort core) | 4 suites (parse-digit 5, parse-int 147, byteset 10, primitives 9) | 0 | `13d0827c1` |
 | 7H+ | Remaining `crates/bbp-vm` (bytecode VM, builtins, GC, snapshot, direct session) | Pending | 52 / 116 | 0 | ~99,500 | — | — | — |
 
 ## Codebase Dependency Map Summary
@@ -110,6 +111,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 6I | `build-services-serve` (`resource` + `config` × 500 rounds, Blood only) | **0.373 ms** | — | `checksum=5500` |
 | 7G | `byteset-find` (`find_any` on 2 KB buffer × 2,000 rounds, 5 iters) | 2.386 ms | **1.402 ms** | 0.59× (`checksum=4094000`) |
 | 7G | `parse-int` (`parse_int` 19-digit signed × 20,000 rounds, 5 iters) | **0.283 ms** | **0.281 ms** | **0.99×** (parity; `checksum=18446744073709477616`) |
+| 6J | `test-runner-match` (8 JS regexes × 50 ns names × 5 rounds, 5 iters) | **0.368 ms** | 45.989 ms | **124.97× faster** (pure-Blood Stage 7C RegExp vs JS heap/call; `checksum=1000`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -974,7 +976,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `rust-unit`: `cargo test --lib build_services --quiet` PASS.
 - **Benchmarks**: `build-config-ops` **0.317 ms** vs Rust 0.378 ms (**1.19× faster**, `checksum=57800`); `build-services-serve` **0.373 ms** (Blood only, `checksum=5500`).
 
-## Stage 7G Details & Verification
+## Stage 7G Details & Verification (`13d0827c1`)
 
 - **Files** (456 Blood LOC + 66 `bb` + 183 Rust oracle): `src/bbp/vm_gs_std_std.blood` (242), `src/bbp/stage7g_tests.blood` (39), `src/stage7g_cli.blood` (175), `src/cli.blood` (+5: wired `stage7g-`), `scripts/stage7g_oracle.bb` (66), `examples/blood_stage7g_oracle.rs` (183). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Upstream note**: `crates/bbp-rt/src/externs.rs::gs_find_any` casts `&gs_std_std::ByteSet` (`members: [bool; 256]`) to `&[u64; 4]` (first 32 bytes); Blood matches Rust byte-for-byte via `bitmap_word`.
@@ -990,9 +992,26 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `primitives`: 9 lines, 487 B (`min`/`max`/`abs` incl. NaN/`-0.0`/`i64::MIN`, `parse_flt`, bitops, `Rng`, `sort_by`, `reverse_slice`), 0 diffs.
 - **Benchmarks**: `byteset-find` 2.386 ms vs Rust 1.402 ms (0.59×, `checksum=4094000`); `parse-int` **0.283 ms** vs Rust 0.281 ms (**0.99× parity**, `checksum=18446744073709477616`).
 
+## Stage 6J Details & Verification
+
+- **Files** (621 Blood LOC + 98 `bb` + 139 Rust oracle): `src/test_runner.blood` (357), `src/stage6j_tests.blood` (59), `src/stage6j_cli.blood` (205), `src/cli.blood` (+5: wired `stage6j-`), `scripts/stage6j_oracle.bb` (98), `examples/blood_stage6j_oracle.rs` (139). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Design**: `matching` uses our pure-Blood Stage 7C JS RegExp engine (`vm_regexp_compile.compile_budgeted` + `vm_regexp_match.search_u16`) directly without spinning up a JS evaluator heap per pattern; `source_namespaces` walks roots deterministically (skipping `.` / `-` entries, non-file symlinks, dotted stems/dirs, deduping `.lcljs`/`.cljs`/`.cljc`).
+- **Checks**: `blood check --all-errors` ok, `blood test` 158/158 passed, `blood lint` 0 findings, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum traps)**:
+  - `light_cljs.test_runner.source_namespaces`: 704 B / 191 insns / frame=432 B / spills=7 / traps=0
+  - `light_cljs.test_runner.matching`: 1,664 B / 430 insns / frame=1,152 B / spills=18 / traps=3
+  - `light_cljs.test_runner.build_runner_sources`: 2,560 B / 640 insns / frame=640 B / spills=31 / traps=0
+- **Oracle (`stage6j_oracle.bb`)**: **6/6 PASS, 0 diffs**:
+  - `discover`: 2 lines, 230 B, 0 diffs.
+  - `discover-miss`: 2 lines, 219 B, 0 diffs.
+  - `test-ns`: 3 lines, 244 B (filters out synthesized runner/console ns + missing-ns error), 0 diffs.
+  - `matching`: 20 lines, 1,479 B (default `-test$`, anchors, classes, alternation, Unicode `αβ`, invalid regexes), 0 diffs.
+  - `runner-sources`: 110 lines, **4,067 B exact byte-for-byte `.cljs` match** (`Node`, `Browser`, empty & multi-ns), 0 diffs.
+  - `write-runner`: `wrote1=2 wrote2=0` (idempotent).
+- **Benchmark**: `test-runner-match` **0.368 ms** vs Rust 45.989 ms (**124.97× faster**, `checksum=1000`).
+
 ## Remaining Work
 
-- Stage 6J: `test_runner` pure core (`source_namespaces`, `matching`, `test_namespaces`, `runner_sources`, `build_runner_sources`, `TestBuild`).
-- Stage 6K: `dev_nrepl` Bencode codec & `dev_server` JSON codec.
+- Stage 6K: `dev_nrepl` Bencode codec & `dev_server` JSON codec (`bencode.blood`, `dev_json.blood`).
 - Stage 6L+: `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL/test modes.
 - Stage 7H+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, snapshot/fork, direct session — ~99.5k Rust LOC), replacing any temporary Stage 6 FFI bridge.
