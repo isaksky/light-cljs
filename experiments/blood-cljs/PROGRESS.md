@@ -9,8 +9,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 1 | Foundation, migration map, lexer & parser | Done | 4 core + cli/par/tests (7 files) | 3,135 | 1,579 | 204,162 | 0 | `7b810efa1` |
 | 2 | Reader, CLJC selection & compiler data | Done | 6 core + core_tables + stage2_cli (8 files) | 9,313 | 7,742 | 534 files + 277 cases (23.13 MB) | 0 | `5fee0beed` |
 | 3A | IR types, core_fn_id, core_ops, name_index, defines, core macros | Done | 9 core/gen + stage3a_cli (10 files) | 12,048 | 6,316 (+~2,300 in `analyzer.rs`) | 721 ops / 748 resolve + 304 cases (636 KB) | 0 | `7253b7baa` |
-| 3B | Core analyzer (`src/analyzer.rs`) | Done | 6 analyzer + stage3b_cli (7 new files) | 8,823 | 15,093 | 281 cases (1.50 MB) | 0 | (this commit) |
-| 4 | Optimization & analysis passes | Pending | 0 / 10 | 0 | ~15,000+ | — | — | — |
+| 3B | Core analyzer (`src/analyzer.rs`) | Done | 6 analyzer + stage3b_cli (7 new files) | 8,823 | 15,093 | 281 cases (1.50 MB) | 0 | `29e9f6bd7` |
+| 4A | `BitSet`, `ProgramFacts`, `Scan`/`ClosedFunctions`, `Inference` | Done | 5 core + stage4a_cli (6 new files) | 6,334 | ~7,900 | 211 cases (1.00 MB) | 0 | (this commit) |
+| 4B–4D | Remaining optimization & analysis passes (`CallShapes`, `RTA`, `folding`, `inlining`, edit fusion) | Pending | 0 / 8+ | 0 | ~19,800 | — | — | — |
 | 5 | JS emitter & source maps | Pending | 0 / 9 | 0 | ~30,000+ | — | — | — |
 | 6 | Compiler pipeline, scheduler, cache & CLI | Pending | 0 / 9+ | 0 | ~20,000+ | — | — | — |
 | 7 | `crates/bbp-{tables,rt,host,vm}` JS runtime | Pending | 0 / 138 | 0 | 130,603 | — | — | — |
@@ -33,9 +34,10 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | Stage | Workload | Blood | Rust | Ratio |
 |---|---|---:|---:|---:|
 | 1 | Lexer/Parser (from prior branch commit `cf2a33c27`) | — | — | 1.2–1.4× faster on real `.cljs` files |
-| 2 | Parse + CLJC Select + Lower (534 files, 799,185 B, 111,068 syntax nodes, 115,877 form nodes, 5 iters after warmup) | **21.480 ms** (21.794–22.047 ms earlier) | 28.413 ms (27.490–27.636 ms) | **1.25–1.32× faster** |
-| 3A | `core_operations` 721-row parse + 200 native core macro expansions (all 47 macros, 5 iters after warmup) | **0.423 ms** (0.418 ms earlier) | 0.584 ms (0.587 ms) | **1.38–1.40× faster** |
-| 3B | Parse + analyze (119 standalone fixtures, 5 iters after warmup) | **56.202 ms** (down from 8,300.553 ms = 147.7× speedup) | 26.896 ms | 2.09× slower (optimization headroom noted) |
+| 2 | Parse + CLJC Select + Lower (534 files, 799,185 B, 111,068 syntax nodes, 115,877 form nodes, 5 iters after warmup) | **20.279 ms** (21.480–22.047 ms earlier) | 26.959 ms (27.490–28.413 ms) | **1.25–1.33× faster** |
+| 3A | `core_operations` 721-row parse + 200 native core macro expansions (all 47 macros, 5 iters after warmup) | **0.393 ms** (0.418–0.423 ms earlier) | 0.557 ms (0.584–0.587 ms) | **1.38–1.42× faster** |
+| 3B | Parse + analyze (119 standalone fixtures, 5 iters after warmup) | **52.116 ms** (56.202 ms earlier; down from 8,300.553 ms) | 24.767 ms (26.896 ms earlier) | 2.10× slower (optimization headroom noted) |
+| 4A | `ProgramFacts` + `closed_functions` + `Inference` (112 analyzable standalone fixtures, 5 iters after warmup) | **2.705 ms** | 2.777 ms | **1.03× faster** |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -100,7 +102,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
     - `binding macros (54 cases)`: 41,271 bytes
     - `native core macros (200 cases)`: 110,941 bytes
 
-## Stage 3B Details & Verification
+## Stage 3B Details & Verification (`29e9f6bd7`)
 
 - **Files created in `experiments/blood-cljs/src/`** (8,823 new Blood LOC vs 15,093 Rust LOC in `src/analyzer.rs`):
   - `analyzer_forms.blood` (2,743), `analyzer_helpers.blood` (701), `analyzer_protocols.blood` (955), `analyzer_state.blood` (2,112), `analyzer_warnings.blood` (524), `analyzer.blood` (516), `stage3b_cli.blood` (1,272).
@@ -130,6 +132,40 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
     - `standalone fixtures (119 files)` [500 total under `tests/fixtures/**`: 381 excluded_ns, 0 excluded_defmacro, 119 included]: 1,315,576 B exact match, 0 diffs
   - Stage 3B benchmark (`parse + analyze`, 119 files, 5 iters after 1 warmup): Blood **56.202 ms** vs Rust 26.896 ms (`checksum=26905`; down from 8,300.553 ms = **147.7× speedup**).
 
+## Stage 4A Details & Verification
+
+- **Files created in `experiments/blood-cljs/src/`** (6,334 new Blood LOC vs ~7,900 Rust LOC in `src/inference.rs` + `src/call_shapes.rs` `Scan`/`ClosedFunctions`):
+  - `bitset.blood` (227), `program_facts.blood` (1,517), `call_shapes_scan.blood` (1,510), `inference_types.blood` (542), `inference.blood` (1,951), `stage4a_cli.blood` (587).
+- **Existing Blood files updated**: `ir.blood` (`RUNTIME_KEY`, `push_globals`, `u16_eq_ascii`, `dynamic_global`, `expr_awaits`, `flatten_top_level`, `conditional_edit`, `utf16_to_lossy_str`, `contains_utf16_ascii`), `analyzer_helpers.blood` (`keyed_name`, `protocol_slot_stem`, `protocol_slot`), `cli.blood` (wired `stage4a-smoke-internal` and `stage4a-*`).
+- **Rust visibility-only changes** (zero logic changes):
+  - `src/inference.rs`: `#[doc(hidden)] pub` on `ProgramFacts::has_map_edit_chain_candidate`, `ProgramFacts::nested_assocs`, and `Inference::pinned`.
+- **Oracle & runner**: `examples/blood_stage4a_oracle.rs` (`dump-hex`, `dump-files`, `bench-stage4a`), `experiments/blood-cljs/scripts/stage4a_oracle.bb`.
+- **Checks**:
+  - `blood check`: ok
+  - `blood test`: 37/37 passed (6 new Stage 4A tests passed on first run)
+  - `blood lint`: 0 findings
+  - `blood build -o target/blood_cljs`: ok
+  - `cargo check`: ok
+  - `cargo test --lib inference`: 9/9 passed (752 filtered out)
+  - `cargo test --lib call_shapes`: 4/4 passed (757 filtered out)
+- **Static profile (`blood profile --static`)**:
+  - `light_cljs.program_facts.build_facts`: 29,792 B / 7,448 insns / frame=3,568 B / spills=1,248 / traps=96
+  - `light_cljs.call_shapes_scan.Scan.new_serial`: 14,208 B / 3,552 insns / frame=800 B / spills=554 / traps=63
+  - `light_cljs.call_shapes_scan.closed_functions`: 4,928 B / frame=1,664 B / spills=248 / traps=25
+  - `light_cljs.inference.walk_expr`: 10,048 B / frame=2,560 B / spills=429 / traps=12
+  - `light_cljs.inference.solve_once`: 6,016 B / frame=1,744 B / spills=197 / traps=12
+  - `light_cljs.inference.compute_narrowing`: 2,432 B / 608 insns / frame=448 B / spills=27 / traps=9
+  - Zero nested-enum tag-remap traps (`Definition`, `FunctionShape`, `CompactInferred`, `Refined`, `LatticeValue`, `Filter`, `Receivers` all flat).
+- **Differential oracles**:
+  - Stage 1 regression (`diff_oracle.bb`): 9/9 PASS (204,162 cases, 0 diffs).
+  - Stage 2 regression (`stage2_oracle.bb`): 7/7 PASS (23,133,124 B, 0 diffs; Blood **20.279 ms** vs Rust 26.959 ms = **1.33× faster**).
+  - Stage 3A regression (`stage3a_oracle.bb`): 4/4 PASS (636,218 B, 0 diffs; Blood **0.393 ms** vs Rust 0.557 ms = **1.42× faster**).
+  - Stage 3B regression (`stage3b_oracle.bb`): 3/3 PASS (281 cases, 1,502,224 B, 0 diffs; Blood **52.116 ms** vs Rust 24.767 ms).
+  - Stage 4A (`stage4a_oracle.bb`): 2/2 PASS on first run (**211 cases, 1,003,679 bytes exact match, 0 diffs**):
+    - `stage4a corpus (92 cases)`: 119,291 B exact match, 0 diffs
+    - `standalone fixtures (119 files)`: 884,388 B exact match, 0 diffs
+  - Stage 4A benchmark (`ProgramFacts + closed_functions + Inference`, 112 analyzable standalone fixtures, 5 iters after 1 warmup): Blood **2.705 ms** vs Rust 2.777 ms (**1.03× faster**, `checksum=81049`).
+
 ## Blood `v0.0.22` Caveats Hit
 
 - Flat enums (`TokenKind`, `ConstantPart`, `DatumKind`, `FormKind`) avoid nested-enum tag-remap chains in `v0.0.22`.
@@ -148,10 +184,15 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 - `an_import_form_at` storing root forms once in `generated_forms: Vec<Form>` with `@derive(Copy) struct GeneratedRef { form_idx: u64, root: FormId }` eliminated an O(N²) `subform_clone` bottleneck (1,661 ms -> 13.1 ms on `sorted-receivers.cljs`; 8,300 ms -> 56.2 ms across 119 files).
 - Exact `defers_source_units()` parity (`DeferredUnit`, `DRAIN_LAG = 1`, `meta_snapshot`, `an_catalog_bundle`, `an_object_methods` deferral, `an_drain_deferred` with `NameGen.scoped_child`/`MacroGensym.new_child`) preserves exact `LocalId` numbering needed by Stage 5 byte-for-byte JS emission (`l{local_id}`).
 - `blood profile --static` accepts one `--fn` per invocation.
+- Blood has no `use` import statements — all cross-namespace references use full paths (`light_cljs.ir.ExprId`).
+- `blood lint` checks `large_copy_struct` (64 B limit — removed `Copy` from 72 B `DirectCall`), `indexed_for_mut` (prefer `for w in mut bs.words`), and `while_push_grow` (guard `reserve` before `while v.len() < need`).
+- High-resolution timing in Blood stdlib is `std.perf.now_ns()` (not `std.sys.Clock.monotonic_ns`).
 
 ## Remaining Work
 
-- Stage 4: Optimization & analysis passes (`inference.rs`, `folding.rs`, `inlining.rs`, `rta.rs`, `call_shapes.rs`, `edit_analysis_work.rs`, `edit_analysis.rs`, `assoc_in_fusion.rs`, `cond_edit_fusion.rs`, `mixed_edit_fusion.rs`).
+- Stage 4B: `CallShapes` (`analyze`, `analyze_for_inlining`, `LocalFunctions`, `Walk`) + `RTA` (`src/rta.rs` + `runtime_slice` static tables).
+- Stage 4C: `folding.blood` (`src/folding.rs`) + `inlining.blood` (`src/inlining.rs`).
+- Stage 4D: `edit_analysis_work.blood`, `cond_edit_fusion.blood`, `assoc_in_fusion.blood`, `mixed_edit_fusion.blood`, `edit_analysis.blood`.
 - Stage 5: JS emitter & source maps.
 - Stage 6: Compiler pipeline, parallel scheduler (`std.tasks.PoolTasks`), cache & CLI.
 - Stage 7: Port `crates/bbp-{tables,rt,host,vm}` (130,603 LOC) to pure Blood (`MAP_JIT` + `@indirect` pattern from `experiments/blood-systems-eval/src/jit.blood`), replacing any temporary Stage 6 FFI bridge.

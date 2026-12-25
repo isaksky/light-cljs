@@ -228,6 +228,100 @@ pub fn keyed_js_member(name: str) -> str {
     }
 }
 
+/// Whether `name` is a keyed protocol slot, marker, or mask name (`src/analyzer.rs::keyed_name`).
+pub fn keyed_name(name: str) -> bool {
+    let key = light_cljs.ir.RUNTIME_KEY
+    if name.len() < key.len() || !name.ends_with(key) {
+        return false
+    }
+    let stem: view str = name[..(name.len() - key.len())]
+    protocol_member(stem.to_owned())
+}
+
+/// `src/rta.rs::protocol_slot_stem`.
+pub fn protocol_slot_stem(key: str, arity: u64) -> str {
+    let bytes: [u8] = key
+    let slash: Option<u64> = for i in 0..bytes.len() {
+        if bytes[i] == '/' { break .Some(i) }
+    } else { .None }
+    let qualified = match slash {
+        .Some(pos) => if arity > 0 {
+            let tail: view str = key[(pos + 1)..]
+            tail.contains("/")
+        } else {
+            true
+        }
+        .None => false
+    }
+    let (ns_part, rem_part): (str, str) = match slash {
+        .Some(pos) => if qualified {
+            let nv: view str = key[..pos]
+            let rv: view str = key[(pos + 1)..]
+            (nv.to_owned(), rv.to_owned())
+        } else {
+            ("cljs.core", key.clone())
+        }
+        .None => ("cljs.core", key.clone())
+    }
+    let separator: Option<u64> = if rem_part.starts_with("//") {
+        .Some(1)
+    } else {
+        let rbytes: [u8] = rem_part
+        for i in 0..rbytes.len() {
+            if rbytes[i] == '/' { break .Some(i) }
+        } else { .None }
+    }
+    let proto_raw: str = if arity == 0 {
+        rem_part.clone()
+    } else {
+        match separator {
+            .Some(sep) => {
+                let pv: view str = rem_part[..sep]
+                pv.to_owned()
+            }
+            .None => rem_part.clone()
+        }
+    }
+    let munged_ns = munge_js_member(ns_part).replace(".", "$$")
+    let munged_proto = munge_js_member(proto_raw)
+    let out = std.bytes.Bytes.with_capacity(munged_ns.len() + munged_proto.len() + 24)
+    out.push_str(munged_ns)
+    out.push_byte('$')
+    out.push_str(munged_proto)
+    out.push_byte('$')
+    if arity == 0 {
+        return out.to_str() ?? ""
+    }
+    let method_raw: str = match separator {
+        .Some(sep) => {
+            let mv: view str = rem_part[(sep + 1)..]
+            mv.to_owned()
+        }
+        .None => rem_part
+    }
+    if method_raw == "/" {
+        out.push_str("_SLASH_")
+    } else {
+        out.push_str(munge_js_member(method_raw))
+    }
+    out.push_str("$$arity$$")
+    out.push_u64(arity)
+    out.to_str() ?? ""
+}
+
+/// `src/rta.rs::protocol_slot`.
+pub fn protocol_slot(key: str, arity: u64) -> str {
+    let stem = protocol_slot_stem(key, arity)
+    if arity != 0 && stem.starts_with("cljs$$core$$IFn$$_invoke$$arity$$") {
+        stem
+    } else {
+        let out = std.bytes.Bytes.with_capacity(stem.len() + light_cljs.ir.RUNTIME_KEY.len())
+        out.push_str(stem)
+        out.push_str(light_cljs.ir.RUNTIME_KEY)
+        out.to_str() ?? stem
+    }
+}
+
 pub fn munge_js_path(name: str) -> Vec<str> {
     let norm = name.replace("..", "_DOT__DOT_").replace("/", ".")
     let out: Vec<str> = []

@@ -1,0 +1,227 @@
+namespace light_cljs.bitset
+
+pub struct BitSet {
+    pub words: Vec<u64>
+    pub len: u64
+}
+
+@overflow(wrap)
+pub fn BitSet.new(bits: u64) -> BitSet {
+    let wc = (bits + 63) / 64
+    let words: Vec<u64> = Vec.with_capacity(wc)
+    for _ in 0..wc {
+        words.push(0)
+    }
+    BitSet { words, len: bits }
+}
+
+@overflow(wrap)
+pub fn BitSet.set(mut bs: BitSet, idx: u64) -> bool {
+    let w = idx / 64
+    let mask: u64 = 1u64 << (idx & 63)
+    let prev = bs.words[w]
+    if (prev & mask) != 0 {
+        return true
+    }
+    bs.words[w] = prev | mask
+    false
+}
+
+@overflow(wrap)
+pub fn BitSet.contains(bs: BitSet, idx: u64) -> bool {
+    if idx >= bs.len {
+        return false
+    }
+    let w = idx / 64
+    let mask: u64 = 1u64 << (idx & 63)
+    (bs.words[w] & mask) != 0
+}
+
+@overflow(wrap)
+pub fn BitSet.clear(mut bs: BitSet, idx: u64) {
+    if idx >= bs.len {
+        return
+    }
+    let w = idx / 64
+    let mask: u64 = 1u64 << (idx & 63)
+    bs.words[w] = bs.words[w] & (mask ^ 0xFFFFFFFFFFFFFFFFu64)
+}
+
+@overflow(wrap)
+pub fn BitSet.union_with(mut bs: BitSet, other: BitSet) -> bool {
+    let changed = false
+    let n = if bs.words.len() < other.words.len() { bs.words.len() } else { other.words.len() }
+    for i in 0..n {
+        let prev = bs.words[i]
+        let next = prev | other.words[i]
+        if next != prev {
+            bs.words[i] = next
+            changed = true
+        }
+    }
+    changed
+}
+
+@overflow(wrap)
+pub fn BitSet.is_empty(bs: BitSet) -> bool {
+    for i in 0..bs.words.len() {
+        if bs.words[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn BitSet.reset_all(mut bs: BitSet) {
+    for w in mut bs.words {
+        w = 0
+    }
+}
+
+@overflow(wrap)
+priv fn popcount_u64(v_in: u64) -> u64 {
+    let v = v_in
+    v = v - ((v >> 1) & 0x5555555555555555u64)
+    v = (v & 0x3333333333333333u64) + ((v >> 2) & 0x3333333333333333u64)
+    v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0Fu64
+    (v * 0x0101010101010101u64) >> 56
+}
+
+@overflow(wrap)
+pub fn BitSet.count_ones(bs: BitSet) -> u64 {
+    let total: u64 = 0
+    for i in 0..bs.words.len() {
+        total += popcount_u64(bs.words[i])
+    }
+    total
+}
+
+@overflow(wrap)
+pub fn BitSet.clone_bits(bs: BitSet) -> BitSet {
+    let words: Vec<u64> = Vec.with_capacity(bs.words.len())
+    for i in 0..bs.words.len() {
+        words.push(bs.words[i])
+    }
+    BitSet { words, len: bs.len }
+}
+
+@overflow(wrap)
+pub fn BitSet.first_set(bs: BitSet, start_word: u64) -> Option<u64> {
+    for w in start_word..bs.words.len() {
+        let word = bs.words[w]
+        if word != 0 {
+            let bit: u64 = 0
+            while (word & (1u64 << bit)) == 0 {
+                bit += 1
+            }
+            let idx = w * 64 + bit
+            if idx < bs.len {
+                return .Some(idx)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn ctz_u64(x_in: u64) -> u64 {
+    let x = x_in
+    let n: u64 = 0
+    if (x & 0xFFFFFFFFu64) == 0 { n += 32; x = x >> 32 }
+    if (x & 0xFFFFu64) == 0 { n += 16; x = x >> 16 }
+    if (x & 0xFFu64) == 0 { n += 8; x = x >> 8 }
+    if (x & 0xFu64) == 0 { n += 4; x = x >> 4 }
+    if (x & 0x3u64) == 0 { n += 2; x = x >> 2 }
+    if (x & 0x1u64) == 0 { n += 1 }
+    n
+}
+
+@overflow(wrap)
+priv fn clz_u64(x_in: u64) -> u64 {
+    let x = x_in
+    let n: u64 = 0
+    if (x & 0xFFFFFFFF00000000u64) == 0 { n += 32; x = x << 32 }
+    if (x & 0xFFFF000000000000u64) == 0 { n += 16; x = x << 16 }
+    if (x & 0xFF00000000000000u64) == 0 { n += 8; x = x << 8 }
+    if (x & 0xF000000000000000u64) == 0 { n += 4; x = x << 4 }
+    if (x & 0xC000000000000000u64) == 0 { n += 2; x = x << 2 }
+    if (x & 0x8000000000000000u64) == 0 { n += 1 }
+    n
+}
+
+/// Remove and return the smallest set bit `>= from`.
+@overflow(wrap)
+pub fn BitSet.pop_next(mut bs: BitSet, from: u64) -> Option<u64> {
+    let word_idx = from >> 6
+    if word_idx >= bs.words.len() {
+        return .None
+    }
+    let word = bs.words[word_idx] & (0xFFFFFFFFFFFFFFFFu64 << (from & 63))
+    while word == 0 {
+        word_idx += 1
+        if word_idx >= bs.words.len() {
+            return .None
+        }
+        word = bs.words[word_idx]
+    }
+    let bit = ctz_u64(word)
+    bs.words[word_idx] = bs.words[word_idx] & ((1u64 << bit) ^ 0xFFFFFFFFFFFFFFFFu64)
+    let idx = (word_idx << 6) | bit
+    if idx < bs.len { .Some(idx) } else { .None }
+}
+
+/// Remove and return the largest set bit `<= from`.
+@overflow(wrap)
+pub fn BitSet.pop_prev(mut bs: BitSet, from: u64) -> Option<u64> {
+    if bs.words.len() == 0 {
+        return .None
+    }
+    let raw_w = from >> 6
+    let word_idx = if raw_w < bs.words.len() { raw_w } else { bs.words.len() - 1 }
+    let mask = if raw_w < bs.words.len() {
+        0xFFFFFFFFFFFFFFFFu64 >> (63 - (from & 63))
+    } else {
+        0xFFFFFFFFFFFFFFFFu64
+    }
+    let word = bs.words[word_idx] & mask
+    while word == 0 {
+        if word_idx == 0 {
+            return .None
+        }
+        word_idx -= 1
+        word = bs.words[word_idx]
+    }
+    let bit = 63 - clz_u64(word)
+    bs.words[word_idx] = bs.words[word_idx] & ((1u64 << bit) ^ 0xFFFFFFFFFFFFFFFFu64)
+    .Some((word_idx << 6) | bit)
+}
+
+test "bitset operations" {
+    let bs = BitSet.new(130)
+    assert bs.is_empty()
+    assert !bs.set(0)
+    assert bs.set(0)
+    assert !bs.set(63)
+    assert !bs.set(64)
+    assert !bs.set(129)
+    assert bs.contains(0)
+    assert bs.contains(63)
+    assert bs.contains(64)
+    assert bs.contains(129)
+    assert !bs.contains(62)
+    assert !bs.contains(130)
+    assert bs.count_ones() == 4
+    bs.clear(63)
+    assert !bs.contains(63)
+    assert bs.count_ones() == 3
+    let other = BitSet.new(130)
+    let _ = other.set(5)
+    assert bs.union_with(other)
+    assert !bs.union_with(other)
+    assert bs.contains(5)
+    assert bs.count_ones() == 4
+    bs.reset_all()
+    assert bs.is_empty()
+}

@@ -1,0 +1,587 @@
+namespace light_cljs.stage4a_cli
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10
+    } else {
+        0
+    }
+}
+
+priv fn decode_hex(hex: str) -> str {
+    let hb: [u8] = hex
+    let out = std.bytes.Bytes.with_capacity(hb.len() / 2)
+    let i: u64 = 0
+    while i + 1 < hb.len() {
+        let hi = hex_val(hb[i])
+        let lo = hex_val(hb[i + 1])
+        out.push_byte((hi << 4) | lo)
+        i += 2
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_sanitized(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_known(mut out: std.bytes.Bytes, k: light_cljs.inference_types.Known) {
+    match k {
+        .Unknown => out.push_byte('U')
+        .Function(id) => {
+            out.push_byte('F')
+            out.push_u64(id.index)
+        }
+        .Instance(g) => {
+            out.push_byte('I')
+            out.push_u64(g.index)
+        }
+        .Vector => out.push_byte('V')
+        .Array => out.push_byte('A')
+    }
+}
+
+priv fn push_opt_u64(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(x) => out.push_u64(x)
+        .None => out.push_byte('-')
+    }
+}
+
+priv fn b01(v: bool) -> u64 {
+    if v { 1 } else { 0 }
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try std.sys.Stdio.read_in(mut buf)
+        match n {
+            .Ok(got) => if got == 0 { break }
+            .Err(_) => break
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn strip_error_kind_prefix(raw: str) -> str {
+    if raw.starts_with("ErrorKind.") {
+        let tail: view str = raw[10..]
+        tail.to_owned()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn dump_program_stage4a(
+    mut out: std.bytes.Bytes,
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation]
+) {
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(prog, top)
+    let closed = light_cljs.call_shapes_scan.closed_functions(prog, ops, [])
+    let inf = light_cljs.inference.Inference.new(prog, ops, move facts, closed)
+    let f = inf.facts()
+
+    out.push_str("FACTS core_proto="); out.push_u64(b01(f.core_protocols_intact()))
+    out.push_str(" core_slots="); out.push_u64(b01(f.core_slots_runtime_only()))
+    out.push_str(" proto_named="); out.push_u64(b01(f.protocol_members_named()))
+    out.push_str(" equiv="); out.push_u64(b01(f.implements_equiv()))
+    out.push_str(" equiv_name="); out.push_u64(b01(f.equiv_by_name()))
+    out.push_str(" recv_fn="); out.push_u64(b01(f.receives_functions()))
+    out.push_str(" vec="); out.push_u64(b01(f.implements_vector()))
+    out.push_str(" me="); out.push_u64(b01(f.implements_map_entry()))
+    out.push_str(" set="); out.push_u64(b01(f.implements_set()))
+    out.push_str(" tr="); out.push_u64(b01(f.implements_transient()))
+    out.push_str(" wm="); out.push_u64(b01(f.implements_with_meta()))
+    out.push_str(" red="); out.push_u64(b01(f.implements_reduce()))
+    out.push_str(" vary="); out.push_u64(b01(f.has_vary_meta()))
+    out.push_str(" assoc_in="); out.push_u64(b01(f.has_assoc_in()))
+    out.push_str(" dis_upd="); out.push_u64(b01(f.has_dissoc_or_update()))
+    out.push_str(" edit_cand="); out.push_u64(b01(f.has_map_edit_chain_candidate()))
+    out.push_str(" cond_edit="); out.push_u64(b01(f.has_cond_map_edit()))
+    out.push_str(" has_var="); out.push_u64(b01(f.has_var()))
+    out.push_str(" var_ifn="); out.push_u64(b01(f.var_ifn_extended()))
+    out.push_str(" var_deref="); out.push_u64(b01(f.var_deref_extended()))
+    out.push_str(" dyn_eval="); out.push_u64(b01(f.has_dynamic_eval()))
+    out.push_str(" cmw=")
+    match f.core_method_write() {
+        .Some(e) => out.push_u64(e.index)
+        .None => out.push_byte('-')
+    }
+    out.push_byte('\n')
+
+    out.push_str("MASKS")
+    out.push_str(" ICollection="); out.push_u64(b01(f.core_predicate_mask_only(.ICollection)))
+    out.push_str(" IList="); out.push_u64(b01(f.core_predicate_mask_only(.IList)))
+    out.push_str(" ISequential="); out.push_u64(b01(f.core_predicate_mask_only(.ISequential)))
+    out.push_str(" IVector="); out.push_u64(b01(f.core_predicate_mask_only(.IVector)))
+    out.push_str(" IMap="); out.push_u64(b01(f.core_predicate_mask_only(.IMap)))
+    out.push_str(" ISet="); out.push_u64(b01(f.core_predicate_mask_only(.ISet)))
+    out.push_str(" IRecord="); out.push_u64(b01(f.core_predicate_mask_only(.IRecord)))
+    out.push_str(" IDeref="); out.push_u64(b01(f.core_predicate_mask_only(.IDeref)))
+    out.push_str(" ISeq="); out.push_u64(b01(f.core_predicate_mask_only(.ISeq)))
+    out.push_byte('\n')
+
+    let rep = f.replaced_names()
+    out.push_str("REPLACED [")
+    for i in 0..rep.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(rep[i])
+    }
+    out.push_str("]\n")
+
+    let na = f.nested_assocs()
+    out.push_str("NESTED_ASSOCS [")
+    for i in 0..na.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(na[i].index)
+    }
+    out.push_str("]\n")
+
+    for g in 0..prog.globals.len() {
+        let gid = light_cljs.ir.GlobalId { index: g }
+        let lkp = b01(f.implements_lookup(gid))
+        out.push_str("G ")
+        out.push_u64(g)
+        match f.definition(gid) {
+            .Unknown => out.push_str(" U")
+            .Def(e) => {
+                out.push_str(" D(")
+                out.push_u64(e.index)
+                out.push_byte(')')
+            }
+            .TypeConstructor { definition, type_global, record } => {
+                out.push_str(" TC(")
+                out.push_u64(definition.index); out.push_byte(',')
+                out.push_u64(type_global.index); out.push_byte(',')
+                out.push_u64(b01(record)); out.push_byte(')')
+            }
+            .TypeFactory { definition, type_global, record } => {
+                out.push_str(" TF(")
+                out.push_u64(definition.index); out.push_byte(',')
+                out.push_u64(type_global.index); out.push_byte(',')
+                out.push_u64(b01(record)); out.push_byte(')')
+            }
+            .TypeMapFactory { definition, type_global, record } => {
+                out.push_str(" TM(")
+                out.push_u64(definition.index); out.push_byte(',')
+                out.push_u64(type_global.index); out.push_byte(',')
+                out.push_u64(b01(record)); out.push_byte(')')
+            }
+            .Protocol(e) => {
+                out.push_str(" P(")
+                out.push_u64(e.index)
+                out.push_byte(')')
+            }
+        }
+        out.push_str(" lkp=")
+        out.push_u64(lkp)
+        out.push_byte('\n')
+    }
+
+    let pkeys = f.protocol_keys_sorted()
+    for i in 0..pkeys.len() {
+        let key = pkeys[i]
+        if f.implementors(key) is .Some(imp) {
+            out.push_str("PROTO ")
+            push_sanitized(mut out, key)
+            out.push_str(" cls=")
+            out.push_u64(imp.classes.bits.to_u64())
+            out.push_str(" sole=")
+            match imp.sole {
+                .Some(g) => out.push_u64(g.index)
+                .None => out.push_byte('-')
+            }
+            out.push_byte('\n')
+        }
+    }
+
+    out.push_str("CLOSED inh="); out.push_u64(b01(closed.inherits()))
+    out.push_str(" atoms="); out.push_u64(closed.atoms())
+    out.push_str(" len="); out.push_u64(closed.len())
+    out.push_str(" empty="); out.push_u64(b01(closed.is_empty()))
+    out.push_byte('\n')
+
+    out.push_str("CFNS [")
+    let first = true
+    for i in 0..prog.exprs.len() {
+        if closed.closed(light_cljs.ir.ExprId { index: i }) {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_u64(i)
+        }
+    }
+    out.push_str("]\n")
+
+    out.push_str("CCALLS [")
+    first = true
+    for i in 0..prog.exprs.len() {
+        if closed.call(light_cljs.ir.ExprId { index: i }) is .Some((func, m)) {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_u64(i); out.push_byte(':')
+            out.push_u64(func.index); out.push_byte(':')
+            out.push_u64(m)
+        }
+    }
+    out.push_str("]\n")
+
+    out.push_str("CCBS [")
+    first = true
+    for i in 0..prog.exprs.len() {
+        let (cs, ce) = closed.callback_range(light_cljs.ir.ExprId { index: i })
+        for ci in cs..ce {
+            let cb = closed.callbacks_list[ci]
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_u64(i); out.push_byte(':')
+            out.push_u64(cb.arg_index); out.push_byte(':')
+            out.push_u64(cb.function.index)
+        }
+    }
+    out.push_str("]\n")
+
+    out.push_str("CIMPLS [")
+    let imps = closed.implementations()
+    for idx in 0..imps.len() {
+        if idx > 0 { out.push_byte(',') }
+        out.push_u64(imps[idx].global.index); out.push_byte(':')
+        out.push_u64(imps[idx].owner.index); out.push_byte(':')
+        out.push_u64(imps[idx].method)
+    }
+    out.push_str("]\n")
+
+    out.push_str("CDISPS [")
+    first = true
+    for i in 0..prog.exprs.len() {
+        let (ds, de) = closed.dispatch_range(light_cljs.ir.ExprId { index: i })
+        if ds < de {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_u64(i); out.push_byte(':')
+            for k in ds..de {
+                if k > ds { out.push_byte('|') }
+                out.push_u64(k)
+            }
+        }
+    }
+    out.push_str("]\n")
+
+    out.push_str("CATOMS [")
+    first = true
+    for i in 0..prog.exprs.len() {
+        if closed.atom(light_cljs.ir.ExprId { index: i }) is .Some(a) {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_u64(i); out.push_byte(':')
+            out.push_u64(a)
+        }
+    }
+    out.push_str("]\n")
+
+    out.push_str("INFER rounds="); out.push_u64(inf.rounds())
+    out.push_str(" typed_params="); out.push_u64(inf.typed_parameters())
+    out.push_byte('\n')
+
+    for i in 0..prog.exprs.len() {
+        let eid = light_cljs.ir.ExprId { index: i }
+        let v = inf.value(eid)
+        out.push_str("E "); out.push_u64(i)
+        out.push_str(" ty="); out.push_u64(v.ty.bits.to_u64())
+        out.push_str(" k="); push_known(mut out, v.known)
+        out.push_str(" ety="); out.push_u64(v.elements.ty.bits.to_u64())
+        out.push_str(" ek="); push_known(mut out, v.elements.known)
+        match prog.exprs[i].kind {
+            .Call { .. } => {
+                out.push_str(" callee=")
+                let cid: Option<u64> = match inf.callee(prog, eid) {
+                    .Some(e) => .Some(e.index)
+                    .None => .None
+                }
+                push_opt_u64(mut out, cid)
+            }
+            .Fn { .. } => {
+                let r = inf.returns(prog, eid)
+                out.push_str(" ret="); out.push_u64(r.ty.bits.to_u64())
+                out.push_byte('/'); push_known(mut out, r.known)
+                out.push_byte('/'); out.push_u64(r.elements.ty.bits.to_u64())
+                out.push_byte('/'); push_known(mut out, r.elements.known)
+            }
+            _ => ()
+        }
+        out.push_byte('\n')
+    }
+    for i in 0..prog.locals.len() {
+        let lid = light_cljs.ir.LocalId { index: i }
+        let v = inf.local(lid)
+        out.push_str("L "); out.push_u64(i)
+        out.push_str(" ty="); out.push_u64(v.ty.bits.to_u64())
+        out.push_str(" k="); push_known(mut out, v.known)
+        out.push_str(" ety="); out.push_u64(v.elements.ty.bits.to_u64())
+        out.push_str(" ek="); push_known(mut out, v.elements.known)
+        out.push_str(" u="); out.push_u64(inf.uses(lid))
+        out.push_str(" p="); out.push_u64(b01(inf.pinned(lid)))
+        out.push_byte('\n')
+    }
+    for i in 0..prog.exprs.len() {
+        if prog.exprs[i].kind is .Let { bindings, body } {
+            if light_cljs.inference_types.short_circuit(prog, bindings, body) is .Some((tmp, init, other, is_and)) {
+                out.push_str("SC "); out.push_u64(i)
+                out.push_byte(' '); out.push_u64(tmp.index)
+                out.push_byte(':'); out.push_u64(init.index)
+                out.push_byte(':'); out.push_u64(other.index)
+                out.push_byte(':'); out.push_u64(b01(is_and))
+                out.push_byte('\n')
+            }
+        }
+    }
+}
+
+priv fn process_source(
+    mut out: std.bytes.Bytes,
+    source: str,
+    ops: [light_cljs.core_operations.Operation]
+) {
+    let tree_res = try light_cljs.parser.parse(source)
+    let tree = match tree_res {
+        .Ok(t) => t
+        .Err(e) => {
+            out.push_str("PARSE_ERR ")
+            push_sanitized(mut out, strip_error_kind_prefix(std.text.show(e.kind)))
+            out.push_byte('\n')
+            return
+        }
+    }
+    let prog_res = try light_cljs.analyzer.analyze(source, tree)
+    let prog = match prog_res {
+        .Ok(p) => p
+        .Err(e) => {
+            out.push_str("ERR ")
+            push_sanitized(mut out, e.message())
+            out.push_byte('\n')
+            return
+        }
+    }
+    dump_program_stage4a(mut out, prog, ops)
+}
+
+@overflow(wrap)
+priv fn stage4a_checksum(
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    closed: light_cljs.call_shapes_scan.ClosedFunctions
+) -> u64 {
+    let f = inf.facts()
+    (inf.rounds() * 31)
+        ^ (inf.typed_parameters() * 17)
+        ^ inf.ty(prog.root).bits.to_u64()
+        ^ (closed.len() * 13)
+        ^ (closed.atoms() * 7)
+        ^ b01(f.core_protocols_intact())
+}
+
+@overflow(wrap)
+priv fn run_bench_stage4a(ops: [light_cljs.core_operations.Operation]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input = read_stdin_text()
+    let lines = input.lines()
+    let progs: Vec<light_cljs.ir.Program> = []
+    let tops: Vec<Vec<light_cljs.ir.ExprId>> = []
+    for i in 0..lines.len() {
+        let path = lines[i]
+        if path.len() == 0 { continue }
+        let src = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return 1,
+            std.Malformed { .. } => return 1
+        }
+        let tree_res = try light_cljs.parser.parse(src)
+        let .Ok(tree) = tree_res else { continue }
+        let prog_res = try light_cljs.analyzer.analyze(src, tree)
+        let .Ok(prog) = prog_res else { continue }
+        let top: Vec<light_cljs.ir.ExprId> = []
+        light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+        progs.push(move prog)
+        tops.push(move top)
+    }
+
+    // Warmup
+    let warm: u64 = 0
+    for i in 0..progs.len() {
+        let facts = light_cljs.program_facts.ProgramFacts.new(progs[i], tops[i])
+        let closed = light_cljs.call_shapes_scan.closed_functions(progs[i], ops, [])
+        let inf = light_cljs.inference.Inference.new(progs[i], ops, move facts, closed)
+        warm += stage4a_checksum(progs[i], inf, closed)
+    }
+    let _ = warm.black_box()
+
+    let iters: u64 = 5
+    let t0 = std.perf.now_ns()
+    let checksum: u64 = 0
+    for _ in 0..iters {
+        let sum: u64 = 0
+        for i in 0..progs.len() {
+            let facts = light_cljs.program_facts.ProgramFacts.new(progs[i], tops[i])
+            let closed = light_cljs.call_shapes_scan.closed_functions(progs[i], ops, [])
+            let inf = light_cljs.inference.Inference.new(progs[i], ops, move facts, closed)
+            sum += stage4a_checksum(progs[i], inf, closed)
+        }
+        checksum = sum.black_box()
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let avg_ms = elapsed_ns.to_f64() / (1_000_000.0 * iters.to_f64())
+    let scaled = (avg_ms * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let pad = if frac < 10 { "00${frac}" } else if frac < 100 { "0${frac}" } else { "${frac}" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("BLOOD_STAGE4A avg_ms=${whole}.${pad} checksum=${checksum} files=${progs.len()}\n")
+    write_stdout(out)
+}
+
+pub fn exercise_stage4a_helpers() -> u64 {
+    let acc: u64 = 0
+    if light_cljs.analyzer.keyed_name("cljs$$core$$IFn$$_invoke$$arity$$1$$LKEY") { acc += 1 }
+    if light_cljs.analyzer.protocol_slot("cljs.user/Shape/area", 1).len() > 0 { acc += 1 }
+    let bs = light_cljs.bitset.BitSet.new(64)
+    let _ = bs.set(3)
+    if bs.contains(3) { acc += 1 }
+    bs.clear(3)
+    let _ = bs.set(7)
+    if bs.count_ones() == 1 { acc += 1 }
+    if bs.pop_next(0) == .Some(7) { acc += 1 }
+    let _ = bs.set(9)
+    if bs.pop_prev(63) == .Some(9) { acc += 1 }
+    let other = light_cljs.bitset.BitSet.new(64)
+    let _ = other.set(1)
+    if bs.union_with(other) { acc += 1 }
+    bs.reset_all()
+    if bs.is_empty() { acc += 1 }
+
+    let inf = light_cljs.inference_types.Inferred.with_known(
+        light_cljs.core_operations.VECTOR,
+        .Vector
+    )
+    if inf.truth_is_js() { acc += 1 }
+    let inf2 = inf.keep(light_cljs.core_operations.VECTOR).remove(light_cljs.core_operations.NIL)
+    if inf2.element().ty == light_cljs.core_operations.ANY { acc += 1 }
+    let lv = light_cljs.inference_types.LatticeValue.known_instance(
+        light_cljs.core_operations.OBJECT,
+        light_cljs.ir.GlobalId { index: 0 }
+    )
+    if lv.to_compact().ty == light_cljs.core_operations.OBJECT { acc += 1 }
+
+    let ops = light_cljs.core_operations.load_operations() catch {
+        light_cljs.core_operations.TableError { .. } => return acc
+    }
+    let src = "(let [x 1] x)"
+    let tree = light_cljs.parser.parse(src) catch {
+        light_cljs.parser.ParseError { .. } => return acc
+    }
+    let prog = light_cljs.analyzer.analyze(src, tree) catch {
+        light_cljs.ir.AnalysisError { .. } => return acc
+    }
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    if light_cljs.ir.expr_awaits(prog, prog.root) { acc += 1 }
+    let facts = light_cljs.program_facts.ProgramFacts.new_light(prog, top)
+    facts.clear_pessimistic()
+    facts.extend_exprs(prog.exprs.len() + 1)
+    facts.extend_exprs_keeping_vary_meta(prog.exprs.len() + 2)
+    let _ = facts.any_pessimistic_dropped([])
+    if facts.replaced(.Assoc) { acc += 1 }
+    if facts.trusted(.Assoc, .None) { acc += 1 }
+    let _ = facts.program_type(light_cljs.ir.GlobalId { index: 0 })
+    let _ = facts.top_position(prog.root)
+    let _ = facts.definition(light_cljs.ir.GlobalId { index: 0 })
+    facts.discard_tables()
+
+    let scan = light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, [], .Full)
+    if scan.has_multiple_parents(prog.root) { acc += 1 }
+    let _ = scan.parent_of(prog.root)
+    let _ = scan.sole_use(prog, prog.root)
+    let _ = scan.callback_site(prog, ops, prog.root)
+    if scan.name_closed(.None) { acc += 1 }
+    if light_cljs.call_shapes_scan.FunctionShape.Generic.function().is_none() { acc += 1 }
+    if light_cljs.call_shapes_scan.dispatched_method([], 0).is_none() { acc += 1 }
+    acc
+}
+
+pub fn run_stage4a_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = args[0]
+    let ops = light_cljs.core_operations.load_operations() catch {
+        light_cljs.core_operations.TableError { .. } => return 1
+    }
+    if cmd == "stage4a-dump-hex" {
+        let input = read_stdin_text()
+        let lines = input.lines()
+        let out = std.bytes.Bytes.new()
+        for i in 0..lines.len() {
+            let line = lines[i]
+            if line.len() == 0 { continue }
+            let tab: Option<u64> = for j in 0..line.len() {
+                if line.byte(j) == '\t' { break .Some(j) }
+            } else { .None }
+            let .Some(tpos) = tab else { continue }
+            let label: view str = line[..tpos]
+            let hex: view str = line[(tpos + 1)..]
+            let src = decode_hex(hex.to_owned())
+            out.push_str("=== CASE ")
+            out.push_str(label.to_owned())
+            out.push_str(" ===\n")
+            process_source(mut out, src, ops)
+        }
+        return write_stdout(out)
+    }
+    if cmd == "stage4a-dump-files" {
+        let input = read_stdin_text()
+        let lines = input.lines()
+        let out = std.bytes.Bytes.new()
+        for i in 0..lines.len() {
+            let path = lines[i]
+            if path.len() == 0 { continue }
+            let src = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => return 1,
+                std.Malformed { .. } => return 1
+            }
+            out.push_str("=== FILE ")
+            out.push_str(path)
+            out.push_str(" ===\n")
+            process_source(mut out, src, ops)
+        }
+        return write_stdout(out)
+    }
+    if cmd == "stage4a-bench" {
+        return run_bench_stage4a(ops)
+    }
+    std.sys.Stdio.eprintln("unknown stage4a command: $cmd")
+    2
+}

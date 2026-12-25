@@ -2325,11 +2325,13 @@ impl ProgramFacts {
         self.has_dissoc_or_update
     }
 
-    pub(crate) fn has_map_edit_chain_candidate(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_map_edit_chain_candidate(&self) -> bool {
         self.has_dissoc_or_update || self.has_multiple_assocs
     }
 
-    pub(crate) fn nested_assocs(&self) -> &[ExprId] {
+    #[doc(hidden)]
+    pub fn nested_assocs(&self) -> &[ExprId] {
         &self.nested_assocs
     }
 
@@ -2683,7 +2685,8 @@ impl Inference {
 
     /// Locals pinned to `any` because a write or an escaped `arguments`
     /// object can change the binding, even during a callback.
-    pub(crate) fn pinned(&self, local: LocalId) -> bool {
+    #[doc(hidden)]
+    pub fn pinned(&self, local: LocalId) -> bool {
         self.pinned.get(local.0).copied().unwrap_or(true)
     }
 

@@ -1,6 +1,7 @@
 namespace light_cljs.ir
 
 pub const PACKAGE_REGISTRY: str = "lightCljsPackages"
+pub const RUNTIME_KEY: str = "$$LKEY"
 
 @derive(Copy, Eq, Hash, Show)
 pub struct ExprId {
@@ -607,4 +608,194 @@ pub fn unwrap_do(prog: Program, id_in: ExprId) -> ExprId {
             _ => break id
         }
     }
+}
+
+/// Pushes every global an expression directly reads or defines (`src/application.rs::visit_globals`).
+pub fn push_globals(kind: ExprKind, mut out: Vec<GlobalId>) {
+    match kind {
+        .Global(g) | .Def { global: g, .. } => out.push(g)
+        .DefProtocol { global, methods, .. } => {
+            out.push(global)
+            for i in 0..methods.len() {
+                out.push(methods[i].global)
+            }
+        }
+        .DefType { global, layout, .. } => {
+            out.push(global)
+            let lv = layout.view()
+            if lv.constructor is .Some(c) { out.push(c) }
+            if lv.map_constructor is .Some(mc) { out.push(mc) }
+        }
+        _ => ()
+    }
+}
+
+/// Returns true if `units` equals ASCII byte slice `needle`.
+@overflow(wrap)
+pub fn u16_eq_ascii(units: [u16], needle: [u8]) -> bool {
+    if units.len() != needle.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if units[i] != needle[i].to_u16() {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `g` carries truthy `:dynamic` metadata (`src/application.rs::dynamic`).
+pub fn dynamic_global(prog: Program, g: GlobalId) -> bool {
+    let .Some(id) = prog.globals[g.index].metadata else {
+        return false
+    }
+    let .Map(items) = prog.exprs[id.index].kind else {
+        return true
+    }
+    let dyn_bytes: [u8] = "dynamic"
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let key_id = items[i]
+        let val_id = items[i + 1]
+        i += 2
+        if prog.exprs[key_id.index].kind is .Keyword(nid) {
+            let nl = prog.named_literals[nid.index]
+            if nl.ns.is_none() && u16_eq_ascii(nl.name, dyn_bytes) {
+                match prog.exprs[val_id.index].kind {
+                    .Nil | .Bool(false) => ()
+                    _ => return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `id` contains an `Await` outside nested `Fn` expressions (`src/program_fragment.rs::awaits`).
+pub fn expr_awaits(prog: Program, id: ExprId) -> bool {
+    let pending: Vec<ExprId> = [id]
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[cur.index].kind {
+            .Await(_) => return true
+            .Fn { .. } => ()
+            _ => push_children(prog.exprs[cur.index].kind, mut pending)
+        }
+    }
+    false
+}
+
+/// Flatten top-level `Do` spines in evaluation order (`src/application.rs::flatten`).
+pub fn flatten_top_level(prog: Program, id: ExprId, mut out: Vec<ExprId>) {
+    match prog.exprs[id.index].kind {
+        .Do(items) => {
+            for i in 0..items.len() {
+                flatten_top_level(prog, items[i], mut out)
+            }
+        }
+        _ => out.push(id)
+    }
+}
+
+priv fn is_map_edit_call_expr(prog: Program, id: ExprId) -> bool {
+    match prog.exprs[id.index].kind {
+        .Call { callee, .. } => match prog.exprs[callee.index].kind {
+            .CoreFn(.Assoc) | .CoreFn(.Dissoc) | .CoreFn(.Update) => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Matches `src/cond_edit_fusion.rs::conditional_edit`.
+pub fn conditional_edit(prog: Program, yes: ExprId, no: ExprId) -> bool {
+    let no_local = prog.exprs[no.index].kind is .Local(_)
+    let yes_local = prog.exprs[yes.index].kind is .Local(_)
+    (no_local && is_map_edit_call_expr(prog, yes))
+        || (yes_local && is_map_edit_call_expr(prog, no))
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Convert UTF-16 code units to UTF-8 matching Rust `String::from_utf16_lossy`.
+@overflow(wrap)
+pub fn utf16_to_lossy_str(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 < units.len() {
+                let lo = units[i + 1]
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    let cp: u32 = 0x10000 + (((u - 0xD800).to_u32()) << 10) + (lo - 0xDC00).to_u32()
+                    push_utf8_cp(mut out, cp)
+                    i += 2
+                    continue
+                }
+            }
+            out.push_byte(0xEF)
+            out.push_byte(0xBF)
+            out.push_byte(0xBD)
+            i += 1
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            out.push_byte(0xEF)
+            out.push_byte(0xBF)
+            out.push_byte(0xBD)
+            i += 1
+        } else {
+            push_utf8_cp(mut out, u.to_u32())
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether `units` contains ASCII byte sequence `needle` (`src/call_shapes.rs::contains_utf16_ascii`).
+@overflow(wrap)
+pub fn contains_utf16_ascii(units: [u16], needle: [u8]) -> bool {
+    let n = needle.len()
+    if n == 0 {
+        return true
+    }
+    if units.len() < n {
+        return false
+    }
+    let first = needle[0].to_u16()
+    let limit = units.len() - n
+    let i: u64 = 0
+    while i <= limit {
+        if units[i] == first {
+            let ok = true
+            let j: u64 = 1
+            while j < n {
+                if units[i + j] != needle[j].to_u16() {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
 }

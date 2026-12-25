@@ -1,0 +1,1517 @@
+namespace light_cljs.program_facts
+
+pub const NO_TOP_POS: u32 = 0xFFFFFFFFu32
+
+@derive(Copy, Eq, Show)
+pub enum TypeRole {
+    Constructor
+    Factory
+    MapFactory
+}
+
+/// Flattened `src/inference.rs::Definition` (no nested enum payload).
+@derive(Copy, Eq, Show)
+pub enum Definition {
+    Unknown
+    Def(light_cljs.ir.ExprId)
+    TypeConstructor {
+        definition: light_cljs.ir.ExprId
+        type_global: light_cljs.ir.GlobalId
+        record: bool
+    }
+    TypeFactory {
+        definition: light_cljs.ir.ExprId
+        type_global: light_cljs.ir.GlobalId
+        record: bool
+    }
+    TypeMapFactory {
+        definition: light_cljs.ir.ExprId
+        type_global: light_cljs.ir.GlobalId
+        record: bool
+    }
+    Protocol(light_cljs.ir.ExprId)
+}
+
+pub fn Definition.type_role(d: Definition) -> Option<TypeRole> {
+    match d {
+        .TypeConstructor { .. } => .Some(.Constructor)
+        .TypeFactory { .. } => .Some(.Factory)
+        .TypeMapFactory { .. } => .Some(.MapFactory)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Implementors {
+    pub classes: light_cljs.core_operations.Type
+    pub sole: Option<light_cljs.ir.GlobalId>
+}
+
+pub struct ProgramFacts {
+    replaced_bits: Vec<bool>
+    core_protocols: bool
+    core_slots_by_name: bool
+    core_method_write_expr: Option<light_cljs.ir.ExprId>
+    protocol_members_named_flag: bool
+    dynamic_predicates: u16
+    equiv: bool
+    equiv_by_name_flag: bool
+    receives_functions_flag: bool
+    implements_vector_flag: bool
+    implements_map_entry_flag: bool
+    implements_set_flag: bool
+    implements_transient_flag: bool
+    implements_with_meta_flag: bool
+    implements_reduce_flag: bool
+    has_vary_meta_flag: bool
+    has_assoc_in_flag: bool
+    has_dissoc_or_update_flag: bool
+    has_multiple_assocs: bool
+    nested_assocs_list: Vec<light_cljs.ir.ExprId>
+    has_cond_map_edit_flag: bool
+    has_var_flag: bool
+    var_ifn_extended_flag: bool
+    var_deref_extended_flag: bool
+    has_dynamic_eval_flag: bool
+    globals: Vec<Definition>
+    lookups: Vec<bool>
+    top: Vec<u32>
+    protocols: Map<str, Implementors>
+    pessimistic_exprs: Vec<light_cljs.ir.ExprId>
+}
+
+priv fn predicate_bit(name: str) -> u16 {
+    match name {
+        "ICollection" => 1u16 << 0
+        "IList" => 1u16 << 1
+        "ISequential" => 1u16 << 2
+        "IVector" => 1u16 << 3
+        "IMap" => 1u16 << 4
+        "ISet" => 1u16 << 5
+        "IRecord" => 1u16 << 6
+        "IDeref" => 1u16 << 7
+        "ISeq" => 1u16 << 8
+        _ => 0
+    }
+}
+
+priv fn key_protocol_prefix(key: str) -> str {
+    let bytes: [u8] = key
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            let v: view str = key[..i]
+            return v.to_owned()
+        }
+    }
+    key.clone()
+}
+
+priv fn dispatch_implements(dispatch: light_cljs.ir.MethodDispatch, protocol: str) -> bool {
+    match dispatch {
+        .Builtin(key) => {
+            if key == protocol {
+                true
+            } else {
+                key.len() > protocol.len()
+                    && key.starts_with(protocol)
+                    && key.byte(protocol.len()) == '/'
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn marker_key_of(markers: Set<str>, dm_dispatch: light_cljs.ir.MethodDispatch, method: light_cljs.ir.FnMethod) -> Option<str> {
+    match dm_dispatch {
+        .Builtin(key) => {
+            if method.params.len() == 0 && method.rest.is_none() && markers.contains(key) {
+                .Some(key.clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn is_core_protocol_method(markers: Set<str>, dm_dispatch: light_cljs.ir.MethodDispatch, method: light_cljs.ir.FnMethod) -> bool {
+    match dm_dispatch {
+        .Builtin(_) => marker_key_of(markers, dm_dispatch, method).is_none()
+        _ => false
+    }
+}
+
+priv fn protocol_member_name(name: str) -> bool {
+    (name.starts_with("cljs$$core$$") || name.starts_with("cljs$$lang$$protocol_mask$$"))
+        && light_cljs.analyzer.keyed_name(name)
+}
+
+priv fn core_member(name: str) -> bool {
+    name.starts_with("cljs$$core$$") && light_cljs.analyzer.keyed_name(name)
+}
+
+priv fn core_slot_target(prog: light_cljs.ir.Program, target: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[target.index].kind {
+        .Property { property, .. } => core_member(property)
+        .JsGlobal(global) => {
+            let path = prog.js_globals[global.index].path
+            for i in 0..path.len() {
+                if core_member(path[i]) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn core_method_target(prog: light_cljs.ir.Program, target: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[target.index].kind {
+        .Property { property, .. } => core_member(property) && property.contains("$$arity$$")
+        .JsGlobal(global) => {
+            let path = prog.js_globals[global.index].path
+            for i in 0..path.len() {
+                if core_member(path[i]) && path[i].contains("$$arity$$") { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn spelled(segment: str, method: bool) -> bool {
+    segment.contains("cljs$$core$$")
+        && segment.contains(light_cljs.ir.RUNTIME_KEY)
+        && (!method || segment.contains("$$arity$$"))
+}
+
+priv fn equiv_member(name: str) -> bool {
+    name == "cljs$$core$$IEquiv$$_equiv$$arity$$2$$LKEY"
+}
+
+priv fn equiv_target(prog: light_cljs.ir.Program, target: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[target.index].kind {
+        .Property { property, .. } => equiv_member(property)
+        .JsGlobal(global) => {
+            let path = prog.js_globals[global.index].path
+            for i in 0..path.len() {
+                if equiv_member(path[i]) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_ifn_prop_name(s: str) -> bool {
+    s == "call" || s == "apply" || s == "cljs$$lang$$applyTo" || s.starts_with("cljs$$core$$IFn$$")
+}
+
+priv fn var_write_flags(prog: light_cljs.ir.Program, target: light_cljs.ir.ExprId) -> (bool, bool) {
+    match prog.exprs[target.index].kind {
+        .Property { property, .. } => {
+            (is_ifn_prop_name(property), property.starts_with("cljs$$core$$IDeref$$"))
+        }
+        .JsGlobal(global) => {
+            let path = prog.js_globals[global.index].path
+            let ifn = false
+            let deref = false
+            for i in 0..path.len() {
+                if is_ifn_prop_name(path[i]) { ifn = true }
+                if path[i].starts_with("cljs$$core$$IDeref$$") { deref = true }
+            }
+            (ifn, deref)
+        }
+        .JsIndex { receiver, indices } => {
+            if prog.exprs[receiver.index].kind is .Property { property, .. } {
+                if property == "prototype" {
+                    return (true, true)
+                }
+            }
+            let ifn = false
+            let deref = false
+            for i in 0..indices.len() {
+                if prog.exprs[indices[i].index].kind is .String(sid) {
+                    let s = light_cljs.ir.utf16_to_lossy_str(prog.strings[sid.index])
+                    if is_ifn_prop_name(s) { ifn = true }
+                    if s.starts_with("cljs$$core$$IDeref$$") { deref = true }
+                }
+            }
+            (ifn, deref)
+        }
+        _ => (false, false)
+    }
+}
+
+priv fn assign_target(
+    prog: light_cljs.ir.Program,
+    expr_index: u64,
+    target_in: light_cljs.ir.ExprId,
+    mut replaced: Vec<bool>,
+    mut assigned: Vec<bool>,
+    full: bool,
+    mut assigned_exprs: Vec<(light_cljs.ir.GlobalId, light_cljs.ir.ExprId)>
+) -> bool {
+    let target = match prog.exprs[target_in.index].kind {
+        .Property { receiver, .. } | .JsIndex { receiver, .. } => receiver
+        _ => target_in
+    }
+    match prog.exprs[target.index].kind {
+        .CoreFn(core) => {
+            replaced[core.table_row()] = true
+            true
+        }
+        .Global(global) => {
+            assigned[global.index] = true
+            if !full {
+                assigned_exprs.push((global, light_cljs.ir.ExprId { index: expr_index }))
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn native_classes_for(prog: light_cljs.ir.Program, target: light_cljs.ir.ExprId) -> light_cljs.core_operations.Type {
+    let .String(sid) = prog.exprs[target.index].kind else {
+        return light_cljs.core_operations.ANY
+    }
+    let name = light_cljs.ir.utf16_to_lossy_str(prog.strings[sid.index])
+    match name {
+        "nil" => light_cljs.core_operations.NIL
+        "boolean" => light_cljs.core_operations.BOOLEAN
+        "number" => light_cljs.core_operations.NUMBER
+        "string" => light_cljs.core_operations.STRING
+        "function" => light_cljs.core_operations.FN.union(light_cljs.core_operations.OBJECT)
+        _ => light_cljs.core_operations.ANY
+    }
+}
+
+priv fn js_global_is_last(prog: light_cljs.ir.Program, jg_idx: u64, target: str) -> bool {
+    let path = prog.js_globals[jg_idx].path
+    path.len() > 0 && path[path.len() - 1] == target
+}
+
+priv fn is_disjoint_var_ext_string(s: str) -> bool {
+    match s {
+        "null" | "string" | "symbol" | "bigint" | "number" | "boolean" | "array" | "function" => true
+        _ => false
+    }
+}
+
+priv fn may_be_var_expr(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[id.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .List(_) | .Vector(_) | .Map(_) | .LiteralMap(_) | .Set(_) | .LiteralSet(_)
+        | .Fn { .. } => false
+        _ => true
+    }
+}
+
+priv fn chunk_escapes(prog: light_cljs.ir.Program, emitted: [bool]) -> bool {
+    let loop_params: Map<light_cljs.ir.RecurTargetId, Vec<light_cljs.ir.LocalId>> = Map.new()
+    let let_inits: Map<light_cljs.ir.ExprId, light_cljs.ir.LocalId> = Map.new()
+    let call_of_callee: Map<light_cljs.ir.ExprId, light_cljs.ir.ExprId> = Map.new()
+    let safe_chunk_exprs: Set<light_cljs.ir.ExprId> = Set.new()
+    let safe_local_exprs: Set<light_cljs.ir.ExprId> = Set.new()
+    let recur_edges: Map<light_cljs.ir.ExprId, Option<light_cljs.ir.LocalId>> = Map.new()
+    let local_uses: Map<light_cljs.ir.LocalId, Vec<light_cljs.ir.ExprId>> = Map.new()
+
+    for index in 0..prog.exprs.len() {
+        if !emitted[index] { continue }
+        let id = light_cljs.ir.ExprId { index }
+        match prog.exprs[index].kind {
+            .Loop { target, bindings, .. } => {
+                let ps: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(bindings.len())
+                for bi in 0..bindings.len() {
+                    ps.push(bindings[bi].local)
+                    let_inits.insert(bindings[bi].init, bindings[bi].local)
+                }
+                loop_params.insert(target, move ps)
+            }
+            .Let { bindings, .. } => {
+                for bi in 0..bindings.len() {
+                    let_inits.insert(bindings[bi].init, bindings[bi].local)
+                }
+            }
+            .Call { callee, args } => {
+                call_of_callee.insert(callee, id)
+                if args.len() > 0 {
+                    let first_arg = args[0]
+                    if prog.exprs[callee.index].kind is .CoreFn(core) {
+                        match core {
+                            .ChunkCons => {
+                                let _ = safe_chunk_exprs.insert(first_arg)
+                            }
+                            .Count | .CountProtocol | .Nth | .NthProtocol => {
+                                let _ = safe_local_exprs.insert(first_arg)
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+            .Local(local) => {
+                match local_uses.get_view(local) {
+                    .Some(_) => {
+                        let existing = local_uses.get(local) catch { std.NotFound { .. } => [] }
+                        existing.push(id)
+                        local_uses.insert(local, move existing)
+                    }
+                    .None => {
+                        local_uses.insert(local, [id])
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    for index in 0..prog.exprs.len() {
+        if !emitted[index] { continue }
+        if prog.exprs[index].kind is .Recur { target, args } {
+            let params_opt = loop_params.get_view(target)
+            for slot in 0..args.len() {
+                let dest: Option<light_cljs.ir.LocalId> = match params_opt {
+                    .Some(ps) => if slot < ps.len() { .Some(ps[slot]) } else { .None }
+                    .None => .None
+                }
+                recur_edges.insert(args[slot], dest)
+            }
+        }
+    }
+
+    let chunk_locals: Set<light_cljs.ir.LocalId> = Set.new()
+    let worklist: Vec<light_cljs.ir.LocalId> = []
+    for index in 0..prog.exprs.len() {
+        if !emitted[index] { continue }
+        let id = light_cljs.ir.ExprId { index }
+        match prog.exprs[index].kind {
+            .CoreFn(.Chunk) => {
+                let .Some(call_expr) = call_of_callee.get_view(id) else {
+                    return true
+                }
+                if !safe_chunk_exprs.contains(call_expr) {
+                    return true
+                }
+            }
+            .CoreFn(.ChunkFirst) => {
+                let .Some(call_expr) = call_of_callee.get_view(id) else {
+                    return true
+                }
+                let .Some(local) = let_inits.get_view(call_expr) else {
+                    return true
+                }
+                let loc = light_cljs.ir.LocalId { index: local.index }
+                if chunk_locals.insert(loc) {
+                    worklist.push(loc)
+                }
+            }
+            _ => ()
+        }
+    }
+
+    while worklist.len() > 0 {
+        let local = worklist.pop() catch { std.NotFound { .. } => break }
+        if local_uses.get_view(local) is .Some(uses) {
+            for ui in 0..uses.len() {
+                let use_expr = uses[ui]
+                if safe_local_exprs.contains(use_expr) {
+                    continue
+                }
+                if recur_edges.get_view(use_expr) is .Some(dest_opt) {
+                    let .Some(dest_local) = dest_opt else {
+                        return true
+                    }
+                    let dloc = light_cljs.ir.LocalId { index: dest_local.index }
+                    if chunk_locals.insert(dloc) {
+                        worklist.push(dloc)
+                    }
+                    continue
+                }
+                if let_inits.get_view(use_expr) is .Some(dest_local) {
+                    let dloc = light_cljs.ir.LocalId { index: dest_local.index }
+                    if chunk_locals.insert(dloc) {
+                        worklist.push(dloc)
+                    }
+                    continue
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv struct ImplAccum {
+    classes: light_cljs.core_operations.Type
+    types: Vec<light_cljs.ir.GlobalId>
+    other: bool
+}
+
+priv fn build_facts(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId], full: bool) -> ProgramFacts {
+    let g_len = prog.globals.len()
+    let e_len = prog.exprs.len()
+    let definitions: Vec<u64> = Vec.with_capacity(g_len)
+    let declarations: Vec<u64> = Vec.with_capacity(g_len)
+    let assigned: Vec<bool> = Vec.with_capacity(g_len)
+    for _ in 0..g_len {
+        definitions.push(0)
+        declarations.push(0)
+        assigned.push(false)
+    }
+    let op_count = light_cljs.core_fn_id.all_count()
+    let replaced: Vec<bool> = Vec.with_capacity(op_count)
+    for _ in 0..op_count {
+        replaced.push(false)
+    }
+    let extended: Vec<light_cljs.ir.ExprId> = []
+    let dynamic_predicates: u16 = 0
+    let protocol_reads: Vec<(light_cljs.ir.ExprId, light_cljs.core_fn_id.CoreFnId)> = []
+    let predicate_operands: Set<light_cljs.ir.ExprId> = Set.new()
+    let lookup_targets: Vec<light_cljs.ir.ExprId> = []
+
+    let markers: Set<str> = Set.new()
+    let proto_keys = prog.protocols.keys_view()
+    for pi in 0..proto_keys.len() {
+        let p = proto_keys[pi]
+        let b = prog.globals[p.index]
+        let _ = markers.insert("${b.ns}/${b.name}")
+    }
+
+    let equiv = false
+    let receives_functions = false
+    let implements_vector = !full
+    let implements_map_entry = !full
+    let implements_set = !full
+    let implements_transient = !full
+    let implements_with_meta = !full
+    let implements_reduce = !full
+    let has_chunk_op = false
+    let has_vary_meta = false
+    let has_assoc_in = false
+    let has_dissoc_or_update = false
+    let assoc_count: u64 = 0
+    let track_nested_assocs = true
+    let nested_assocs: Vec<light_cljs.ir.ExprId> = []
+    let has_cond_map_edit = false
+    let has_var = false
+    let var_ifn_extended = !full
+    let var_deref_extended = !full
+    let has_dynamic_eval = !full
+    let var_class_exprs: Vec<light_cljs.ir.ExprId> = []
+    let var_class_safe: Vec<light_cljs.ir.ExprId> = []
+    let var_proto_receivers: Vec<light_cljs.ir.ExprId> = []
+    let var_ext_targets: Vec<(light_cljs.ir.ExprId, bool, bool)> = []
+    let assigned_exprs: Vec<(light_cljs.ir.GlobalId, light_cljs.ir.ExprId)> = []
+
+    // Reachability from program.root
+    let emitted: Vec<bool> = Vec.with_capacity(e_len)
+    for _ in 0..e_len { emitted.push(false) }
+    let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        if !emitted[id.index] {
+            emitted[id.index] = true
+            children_buf.clear()
+            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+            for ci in 0..children_buf.len() {
+                let c = children_buf[ci]
+                if !emitted[c.index] {
+                    pending.push(c)
+                }
+            }
+        }
+    }
+
+    let core_slots_by_name = false
+    let core_method_write: Option<light_cljs.ir.ExprId> = .None
+    let protocol_members_named = false
+    let equiv_by_name = false
+    let def_exprs: Vec<u64> = []
+    let protocol_impl_exprs: Vec<u64> = []
+    let via_metadata: Vec<light_cljs.ir.GlobalId> = []
+    let pessimistic_exprs: Vec<light_cljs.ir.ExprId> = []
+    let globals_buf: Vec<light_cljs.ir.GlobalId> = []
+
+    for index in 0..e_len {
+        let kind = prog.exprs[index].kind
+        let pessimistic = false
+        let is_em = emitted[index]
+
+        if full && !protocol_members_named {
+            let hit = match kind {
+                .Property { property, .. } => protocol_member_name(property)
+                .JsGlobal(global) => {
+                    let path = prog.js_globals[global.index].path
+                    for pi in 0..path.len() {
+                        if protocol_member_name(path[pi]) { break true }
+                    } else { false }
+                }
+                .JsTemplate { segments, .. } => {
+                    for si in 0..segments.len() {
+                        let seg = segments[si]
+                        if (seg.contains("cljs$$core$$") || seg.contains("cljs$$lang$$protocol_mask$$"))
+                            && seg.contains(light_cljs.ir.RUNTIME_KEY)
+                        {
+                            break true
+                        }
+                    } else { false }
+                }
+                _ => false
+            }
+            if hit { protocol_members_named = true }
+        }
+
+        let method_write = match kind {
+            .SetGlobal { target, .. } => core_method_target(prog, target)
+            .Binding { bindings, .. } => {
+                for bi in 0..bindings.len() {
+                    if core_method_target(prog, bindings[bi].first) { break true }
+                } else { false }
+            }
+            .JsTemplate { segments, args } => {
+                let hit = for ai in 0..args.len() {
+                    if core_method_target(prog, args[ai]) { break true }
+                } else { false }
+                if !hit {
+                    for si in 0..segments.len() {
+                        if spelled(segments[si], true) { break true }
+                    } else { false }
+                } else {
+                    true
+                }
+            }
+            _ => false
+        }
+        if full && method_write && core_method_write.is_none() {
+            core_method_write = .Some(light_cljs.ir.ExprId { index })
+        }
+        if method_write {
+            let eq_hit = match kind {
+                .SetGlobal { target, .. } => equiv_target(prog, target)
+                .Binding { bindings, .. } => {
+                    for bi in 0..bindings.len() {
+                        if equiv_target(prog, bindings[bi].first) { break true }
+                    } else { false }
+                }
+                .JsTemplate { segments, args } => {
+                    let hit = for ai in 0..args.len() {
+                        if equiv_target(prog, args[ai]) { break true }
+                    } else { false }
+                    if !hit {
+                        for si in 0..segments.len() {
+                            if segments[si].contains("cljs$$core$$IEquiv$$_equiv$$")
+                                && segments[si].contains(light_cljs.ir.RUNTIME_KEY)
+                            {
+                                break true
+                            }
+                        } else { false }
+                    } else {
+                        true
+                    }
+                }
+                _ => false
+            }
+            if eq_hit {
+                equiv_by_name = true
+                pessimistic = true
+            }
+        }
+
+        match kind {
+            .SetGlobal { target, .. } => {
+                if full {
+                    if core_slot_target(prog, target) { core_slots_by_name = true }
+                    if is_em {
+                        let (w_ifn, w_deref) = var_write_flags(prog, target)
+                        if w_ifn { var_ifn_extended = true }
+                        if w_deref { var_deref_extended = true }
+                    }
+                }
+                if assign_target(prog, index, target, mut replaced, mut assigned, full, mut assigned_exprs) {
+                    pessimistic = true
+                }
+            }
+            .Binding { bindings, .. } => {
+                if full {
+                    for bi in 0..bindings.len() {
+                        if core_slot_target(prog, bindings[bi].first) {
+                            core_slots_by_name = true
+                            break
+                        }
+                    }
+                    if is_em {
+                        for bi in 0..bindings.len() {
+                            let (w_ifn, w_deref) = var_write_flags(prog, bindings[bi].first)
+                            if w_ifn { var_ifn_extended = true }
+                            if w_deref { var_deref_extended = true }
+                        }
+                    }
+                }
+                for bi in 0..bindings.len() {
+                    if assign_target(prog, index, bindings[bi].first, mut replaced, mut assigned, full, mut assigned_exprs) {
+                        pessimistic = true
+                    }
+                }
+            }
+            .JsTemplate { segments, args } => {
+                if full {
+                    if is_em {
+                        track_nested_assocs = false
+                        nested_assocs.clear()
+                    }
+                    if !core_slots_by_name {
+                        let hit = for ai in 0..args.len() {
+                            if core_slot_target(prog, args[ai]) { break true }
+                        } else { false }
+                        let hit2 = if !hit {
+                            for si in 0..segments.len() {
+                                if spelled(segments[si], false) { break true }
+                            } else { false }
+                        } else {
+                            true
+                        }
+                        if hit2 { core_slots_by_name = true }
+                    }
+                    if is_em {
+                        for si in 0..segments.len() {
+                            let seg = segments[si]
+                            let dyn_hit = seg.contains("eval") || seg.contains("Function") || seg.contains("import(")
+                            if dyn_hit {
+                                has_dynamic_eval = true
+                                var_ifn_extended = true
+                                var_deref_extended = true
+                            } else if seg.contains("prototype")
+                                || seg.contains("Reflect.set")
+                                || seg.contains("Reflect.deleteProperty")
+                                || seg.contains("cljs$$core$$IFn")
+                                || seg.contains("cljs$$core$$IDeref")
+                                || seg.contains("cljs$$lang$$applyTo")
+                            {
+                                var_ifn_extended = true
+                                var_deref_extended = true
+                            }
+                        }
+                    }
+                }
+                for ai in 0..args.len() {
+                    if assign_target(prog, index, args[ai], mut replaced, mut assigned, full, mut assigned_exprs) {
+                        pessimistic = true
+                    }
+                }
+            }
+            .ExtendType { instance, target, methods, .. } => {
+                if full {
+                    protocol_impl_exprs.push(index)
+                    if is_em {
+                        if !instance {
+                            var_class_safe.push(target)
+                        }
+                        let ext_ifn = false
+                        let ext_deref = false
+                        for mi in 0..methods.len() {
+                            let dm = methods[mi].dispatch
+                            if dispatch_implements(dm, "IFn") {
+                                ext_ifn = true
+                            } else if dm is .Builtin(k) {
+                                if k == "Object/call" || k == "Object/apply" || k == "Object/cljs$$lang$$applyTo" || k.starts_with("Object/cljs$$core$$IFn") {
+                                    ext_ifn = true
+                                }
+                            }
+                            if dispatch_implements(dm, "IDeref") {
+                                ext_deref = true
+                            } else if dm is .Builtin(k) {
+                                if k.starts_with("Object/cljs$$core$$IDeref") {
+                                    ext_deref = true
+                                }
+                            }
+                        }
+                        if ext_ifn || ext_deref {
+                            if instance {
+                                if ext_ifn { var_ifn_extended = true }
+                                if ext_deref { var_deref_extended = true }
+                            } else {
+                                var_ext_targets.push((target, ext_ifn, ext_deref))
+                            }
+                        }
+                    }
+                }
+                let has_core_proto = false
+                for mi in 0..methods.len() {
+                    let dm = methods[mi].dispatch
+                    if is_core_protocol_method(markers, dm, methods[mi].method) {
+                        has_core_proto = true
+                        if dm is .Builtin(k) {
+                            dynamic_predicates = dynamic_predicates | predicate_bit(key_protocol_prefix(k))
+                        }
+                    }
+                    if full && dispatch_implements(dm, "ILookup") {
+                        lookup_targets.push(target)
+                    }
+                    if dispatch_implements(dm, "IEquiv") {
+                        equiv = true
+                        pessimistic = true
+                    }
+                    if full {
+                        if dispatch_implements(dm, "IReduce") || dispatch_implements(dm, "IKVReduce") || dispatch_implements(dm, "ISwap") {
+                            receives_functions = true
+                        }
+                        if dispatch_implements(dm, "IVector") { implements_vector = true }
+                        if dispatch_implements(dm, "IMapEntry") { implements_map_entry = true }
+                        if dispatch_implements(dm, "ISet") { implements_set = true }
+                        if dispatch_implements(dm, "ITransientCollection") { implements_transient = true }
+                        if dispatch_implements(dm, "IWithMeta") { implements_with_meta = true }
+                        if dispatch_implements(dm, "IReduce") || dispatch_implements(dm, "IIterable") { implements_reduce = true }
+                    }
+                }
+                if has_core_proto {
+                    extended.push(target)
+                    pessimistic = true
+                }
+            }
+            .Reify { methods, .. } => {
+                if full {
+                    protocol_impl_exprs.push(index)
+                }
+                for mi in 0..methods.len() {
+                    let dm = methods[mi].dispatch
+                    if dispatch_implements(dm, "IEquiv") {
+                        equiv = true
+                        pessimistic = true
+                    }
+                    if full {
+                        if dispatch_implements(dm, "IReduce") || dispatch_implements(dm, "IKVReduce") || dispatch_implements(dm, "ISwap") {
+                            receives_functions = true
+                        }
+                        if dispatch_implements(dm, "IVector") { implements_vector = true }
+                        if dispatch_implements(dm, "IMapEntry") { implements_map_entry = true }
+                        if dispatch_implements(dm, "ISet") { implements_set = true }
+                        if dispatch_implements(dm, "ITransientCollection") { implements_transient = true }
+                        if dispatch_implements(dm, "IWithMeta") { implements_with_meta = true }
+                        if dispatch_implements(dm, "IReduce") || dispatch_implements(dm, "IIterable") { implements_reduce = true }
+                    }
+                }
+            }
+            .Global(_) => ()
+            _ => {
+                if is_em {
+                    match kind {
+                        .Var { .. } => if full { has_var = true }
+                        .CoreFn(core) => if full {
+                            if predicate_bit(core.runtime_name()) != 0 {
+                                protocol_reads.push((light_cljs.ir.ExprId { index }, core))
+                            }
+                            match core {
+                                .VarClass => var_class_exprs.push(light_cljs.ir.ExprId { index })
+                                .Eval | .LoadFile => {
+                                    var_ifn_extended = true
+                                    var_deref_extended = true
+                                    has_dynamic_eval = true
+                                }
+                                .VaryMeta => has_vary_meta = true
+                                .AssocIn => has_assoc_in = true
+                                .Assoc => assoc_count += 1
+                                .Dissoc | .Update => has_dissoc_or_update = true
+                                .Eduction | .EductionType | .EductionFactory
+                                | .ArrayChunk | .ChunkedFirstProtocol | .DropFirstProtocol => {
+                                    implements_reduce = true
+                                }
+                                .ChunkFirst | .Chunk => has_chunk_op = true
+                                _ => ()
+                            }
+                        }
+                        .Call { callee, args } => if full {
+                            if args.len() == 2 {
+                                match prog.exprs[callee.index].kind {
+                                    .CoreFn(.Satisfies) | .CoreFn(.Implements) => {
+                                        let _ = predicate_operands.insert(args[0])
+                                    }
+                                    .CoreFn(.IsInstance) => var_class_safe.push(args[0])
+                                    _ => ()
+                                }
+                            }
+                            if args.len() >= 3
+                                && prog.exprs[callee.index].kind is .CoreFn(.Assoc)
+                                && prog.exprs[args[0].index].kind is .Call { .. }
+                                && track_nested_assocs
+                            {
+                                nested_assocs.push(light_cljs.ir.ExprId { index })
+                            }
+                        }
+                        .InstanceOf { class, .. } => if full {
+                            var_class_safe.push(class)
+                        }
+                        .JsGlobal(global) => if full {
+                            let path = prog.js_globals[global.index].path
+                            let last_dyn = path.len() > 0 && (path[path.len() - 1] == "eval" || path[path.len() - 1] == "Function")
+                            if last_dyn {
+                                has_dynamic_eval = true
+                                var_ifn_extended = true
+                                var_deref_extended = true
+                            } else {
+                                let proto_hit = for pi in 0..path.len() {
+                                    if path[pi] == "__proto__" {
+                                        break true
+                                    }
+                                } else { false }
+                                if !proto_hit && path.len() >= 2 {
+                                    for pi in 0..(path.len() - 1) {
+                                        let a = path[pi]
+                                        let b = path[pi + 1]
+                                        if a == "Object" {
+                                            if b == "prototype" || b == "getPrototypeOf" || b == "defineProperty" || b == "defineProperties" || b == "setPrototypeOf" {
+                                                proto_hit = true
+                                                break
+                                            }
+                                        } else if a == "Reflect" {
+                                            if b == "getPrototypeOf" || b == "defineProperty" || b == "setPrototypeOf" || b == "set" || b == "deleteProperty" {
+                                                proto_hit = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                                if proto_hit {
+                                    var_ifn_extended = true
+                                    var_deref_extended = true
+                                }
+                            }
+                        }
+                        .If { yes, no, .. } => if full && !has_cond_map_edit {
+                            has_cond_map_edit = light_cljs.ir.conditional_edit(prog, yes, no)
+                        }
+                        .MethodCall { receiver, method, .. } => if full {
+                            if method == "chunk" { implements_reduce = true }
+                            let reflect_recv = match prog.exprs[receiver.index].kind {
+                                .JsGlobal(jg) => js_global_is_last(prog, jg.index, "Reflect")
+                                _ => false
+                            }
+                            if method == "eval" {
+                                has_dynamic_eval = true
+                            }
+                            if method == "eval" || method == "getPrototypeOf" || method == "defineProperty"
+                                || method == "defineProperties" || method == "setPrototypeOf" || method == "deleteProperty"
+                                || (reflect_recv && method == "set")
+                            {
+                                var_ifn_extended = true
+                                var_deref_extended = true
+                            }
+                        }
+                        .Property { receiver, property } => if full {
+                            if property == "chunk" { implements_reduce = true }
+                            if property == "__proto__" {
+                                var_ifn_extended = true
+                                var_deref_extended = true
+                            } else if property == "prototype" {
+                                let is_obj = match prog.exprs[receiver.index].kind {
+                                    .JsGlobal(jg) => js_global_is_last(prog, jg.index, "Object")
+                                    _ => false
+                                }
+                                if is_obj {
+                                    var_ifn_extended = true
+                                    var_deref_extended = true
+                                } else {
+                                    var_proto_receivers.push(receiver)
+                                }
+                            }
+                        }
+                        .JsIndex { receiver, indices } => if full {
+                            let obj_recv = match prog.exprs[receiver.index].kind {
+                                .JsGlobal(jg) => js_global_is_last(prog, jg.index, "Object")
+                                _ => false
+                            }
+                            let touches_proto = false
+                            for ii in 0..indices.len() {
+                                match prog.exprs[indices[ii].index].kind {
+                                    .String(sid) => {
+                                        let s = light_cljs.ir.utf16_to_lossy_str(prog.strings[sid.index])
+                                        if s == "__proto__" || (obj_recv && s == "prototype") {
+                                            touches_proto = true
+                                        } else if s == "prototype" {
+                                            var_proto_receivers.push(receiver)
+                                        }
+                                    }
+                                    _ => if obj_recv { touches_proto = true }
+                                }
+                            }
+                            if touches_proto {
+                                var_ifn_extended = true
+                                var_deref_extended = true
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                match kind {
+                    .Def { global, init, test_expr, once } => {
+                        if is_em {
+                            def_exprs.push(index)
+                            if init.is_none() && test_expr.is_none() && !once {
+                                declarations[global.index] += 1
+                            } else {
+                                definitions[global.index] += 1
+                            }
+                        }
+                    }
+                    .DefType { methods, .. } => {
+                        if full {
+                            protocol_impl_exprs.push(index)
+                        }
+                        for mi in 0..methods.len() {
+                            let dm = methods[mi].dispatch
+                            if dispatch_implements(dm, "IEquiv") {
+                                equiv = true
+                                pessimistic = true
+                            }
+                            if full {
+                                if dispatch_implements(dm, "IReduce") || dispatch_implements(dm, "IKVReduce") || dispatch_implements(dm, "ISwap") {
+                                    receives_functions = true
+                                }
+                                if dispatch_implements(dm, "IVector") { implements_vector = true }
+                                if dispatch_implements(dm, "IMapEntry") { implements_map_entry = true }
+                                if dispatch_implements(dm, "ISet") { implements_set = true }
+                                if dispatch_implements(dm, "ITransientCollection") { implements_transient = true }
+                                if dispatch_implements(dm, "IWithMeta") { implements_with_meta = true }
+                                if dispatch_implements(dm, "IReduce") || dispatch_implements(dm, "IIterable") { implements_reduce = true }
+                            }
+                        }
+                        if is_em {
+                            def_exprs.push(index)
+                            globals_buf.clear()
+                            light_cljs.ir.push_globals(kind, mut globals_buf)
+                            for gi in 0..globals_buf.len() {
+                                definitions[globals_buf[gi].index] += 1
+                            }
+                        }
+                    }
+                    .DefProtocol { global, via_metadata: is_via, .. } => {
+                        if full && is_via {
+                            via_metadata.push(global)
+                        }
+                        if is_em {
+                            def_exprs.push(index)
+                            globals_buf.clear()
+                            light_cljs.ir.push_globals(kind, mut globals_buf)
+                            for gi in 0..globals_buf.len() {
+                                definitions[globals_buf[gi].index] += 1
+                            }
+                        }
+                    }
+                    _ => {
+                        if is_em {
+                            globals_buf.clear()
+                            light_cljs.ir.push_globals(kind, mut globals_buf)
+                            for gi in 0..globals_buf.len() {
+                                definitions[globals_buf[gi].index] += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !full && pessimistic {
+            pessimistic_exprs.push(light_cljs.ir.ExprId { index })
+        }
+    }
+
+    for ri in 0..protocol_reads.len() {
+        let (rid, core) = protocol_reads[ri]
+        if !predicate_operands.contains(rid)
+            || replaced[light_cljs.core_fn_id.CoreFnId.Satisfies.table_row()]
+            || replaced[light_cljs.core_fn_id.CoreFnId.Implements.table_row()]
+        {
+            dynamic_predicates = dynamic_predicates | predicate_bit(core.runtime_name())
+        }
+    }
+    if full && !implements_reduce && has_chunk_op && chunk_escapes(prog, emitted) {
+        implements_reduce = true
+    }
+
+    let globals: Vec<Definition> = Vec.with_capacity(g_len)
+    for _ in 0..g_len { globals.push(.Unknown) }
+    let lookups: Vec<bool> = if full {
+        let ls: Vec<bool> = Vec.with_capacity(g_len)
+        for _ in 0..g_len { ls.push(false) }
+        ls
+    } else {
+        []
+    }
+
+    for di in 0..def_exprs.len() {
+        let idx = def_exprs[di]
+        let id = light_cljs.ir.ExprId { index: idx }
+        match prog.exprs[idx].kind {
+            .Def { global, init, test_expr, once } => {
+                if init.is_none() && test_expr.is_none() && !once {
+                    if definitions[global.index] == 0 && declarations[global.index] == 1 && !assigned[global.index] {
+                        globals[global.index] = .Def(id)
+                    }
+                } else if definitions[global.index] == 1 && !assigned[global.index] {
+                    globals[global.index] = .Def(id)
+                }
+            }
+            .DefType { record, global, layout, methods } => {
+                let sole_u = definitions[global.index] == 1 && declarations[global.index] == 0 && !assigned[global.index]
+                if sole_u {
+                    globals[global.index] = .TypeConstructor { definition: id, type_global: global, record }
+                    let lv = layout.view()
+                    if lv.constructor is .Some(factory) {
+                        if definitions[factory.index] == 1 && declarations[factory.index] == 0 && !assigned[factory.index] {
+                            globals[factory.index] = .TypeFactory { definition: id, type_global: global, record }
+                        }
+                    }
+                    if lv.map_constructor is .Some(factory) {
+                        if definitions[factory.index] == 1 && declarations[factory.index] == 0 && !assigned[factory.index] {
+                            globals[factory.index] = .TypeMapFactory { definition: id, type_global: global, record }
+                        }
+                    }
+                    if full {
+                        let has_lkp = for mi in 0..methods.len() {
+                            if dispatch_implements(methods[mi].dispatch, "ILookup") {
+                                break true
+                            }
+                        } else { false }
+                        lookups[global.index] = has_lkp
+                    }
+                }
+            }
+            .DefProtocol { global, methods, .. } => {
+                if definitions[global.index] == 1 && declarations[global.index] == 0 && !assigned[global.index] {
+                    globals[global.index] = .Protocol(id)
+                }
+                for mi in 0..methods.len() {
+                    let mg = methods[mi].global
+                    if definitions[mg.index] == 1 && declarations[mg.index] == 0 && !assigned[mg.index] {
+                        globals[mg.index] = .Protocol(id)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    if full {
+        for li in 0..lookup_targets.len() {
+            let tid = lookup_targets[li]
+            if prog.exprs[tid.index].kind is .Global(g) {
+                if globals[g.index] is .TypeConstructor { .. } {
+                    lookups[g.index] = true
+                }
+            }
+        }
+    }
+
+    let top_positions: Vec<u32> = Vec.with_capacity(e_len)
+    for _ in 0..e_len { top_positions.push(NO_TOP_POS) }
+    for pos in 0..top.len() {
+        top_positions[top[pos].index] = pos.to_u32()
+    }
+
+    let core_protocols = for ei in 0..extended.len() {
+        let target = extended[ei]
+        let ok = match prog.exprs[target.index].kind {
+            .Global(g) => match globals[g.index] {
+                .TypeConstructor { definition, .. } => top_positions[definition.index] != NO_TOP_POS
+                _ => false
+            }
+            _ => false
+        }
+        if !ok {
+            break false
+        }
+    } else { true }
+
+    if !full && !core_protocols && assigned_exprs.len() > 0 {
+        let extended_globals: Set<light_cljs.ir.GlobalId> = Set.new()
+        for ei in 0..extended.len() {
+            if prog.exprs[extended[ei].index].kind is .Global(g) {
+                let _ = extended_globals.insert(g)
+            }
+        }
+        for ai in 0..assigned_exprs.len() {
+            let (g, expr_id) = assigned_exprs[ai]
+            if extended_globals.contains(g) {
+                pessimistic_exprs.push(expr_id)
+            }
+        }
+    }
+
+    let protocols: Map<str, Implementors> = Map.new()
+    if full {
+        let impls_map: Map<str, ImplAccum> = Map.new()
+        for ii in 0..protocol_impl_exprs.len() {
+            let idx = protocol_impl_exprs[ii]
+            let (classes, ptype, meths): (light_cljs.core_operations.Type, Option<light_cljs.ir.GlobalId>, [light_cljs.ir.DispatchMethod]) = match prog.exprs[idx].kind {
+                .DefType { record, global, methods, .. } => {
+                    let own = match globals[global.index] {
+                        .TypeConstructor { definition, .. } => definition.index == idx
+                        _ => false
+                    }
+                    let cls = if record { light_cljs.core_operations.RECORD } else { light_cljs.core_operations.OBJECT }
+                    (cls, if own { .Some(global) } else { .None }, methods)
+                }
+                .Reify { methods, .. } => (light_cljs.core_operations.OBJECT, .None, methods)
+                .ExtendType { instance, target, methods, .. } => {
+                    if !instance {
+                        let pt: Option<(light_cljs.ir.GlobalId, bool)> = match prog.exprs[target.index].kind {
+                            .Global(g) => match globals[g.index] {
+                                .TypeConstructor { record, .. } => .Some((g, record))
+                                _ => .None
+                            }
+                            _ => .None
+                        }
+                        match pt {
+                            .Some((g, rec)) => (if rec { light_cljs.core_operations.RECORD } else { light_cljs.core_operations.OBJECT }, .Some(g), methods)
+                            .None => (native_classes_for(prog, target), .None, methods)
+                        }
+                    } else {
+                        (light_cljs.core_operations.ANY, .None, methods)
+                    }
+                }
+                _ => continue
+            }
+            for mi in 0..meths.len() {
+                if marker_key_of(markers, meths[mi].dispatch, meths[mi].method) is .Some(key) {
+                    let acc = match impls_map.get_view(key) {
+                        .Some(_) => impls_map.get(key) catch { std.NotFound { .. } => ImplAccum { classes: light_cljs.core_operations.NEVER, types: [], other: false } }
+                        .None => ImplAccum { classes: light_cljs.core_operations.NEVER, types: [], other: false }
+                    }
+                    acc.classes = acc.classes.union(classes)
+                    match ptype {
+                        .Some(g) => {
+                            if !acc.types.contains(g) {
+                                acc.types.push(g)
+                            }
+                        }
+                        .None => acc.other = true
+                    }
+                    impls_map.insert(key, move acc)
+                }
+            }
+        }
+        let pkeys = prog.protocols.keys_view()
+        for pi in 0..pkeys.len() {
+            let protocol = pkeys[pi]
+            let b = prog.globals[protocol.index]
+            let key = "${b.ns}/${b.name}"
+            let imp = if via_metadata.contains(protocol) {
+                Implementors { classes: light_cljs.core_operations.ANY, sole: .None }
+            } else {
+                match impls_map.get_view(key) {
+                    .Some(acc) => {
+                        let sole_g: Option<light_cljs.ir.GlobalId> = if !acc.other && acc.types.len() == 1 {
+                            .Some(acc.types[0])
+                        } else {
+                            .None
+                        }
+                        Implementors { classes: acc.classes, sole: sole_g }
+                    }
+                    .None => Implementors { classes: light_cljs.core_operations.NEVER, sole: .None }
+                }
+            }
+            protocols.insert(key, imp)
+        }
+    }
+
+    if full {
+        let unsafe_var_class = for vi in 0..var_class_exprs.len() {
+            if !var_class_safe.contains(var_class_exprs[vi]) {
+                break true
+            }
+        } else { false }
+        if core_slots_by_name || replaced[light_cljs.core_fn_id.CoreFnId.VarClass.table_row()] || unsafe_var_class {
+            var_ifn_extended = true
+            var_deref_extended = true
+        }
+        if has_var && (!var_ifn_extended || !var_deref_extended) && var_proto_receivers.len() > 0 {
+            let local_inits: Vec<Option<light_cljs.ir.ExprId>> = []
+            let loaded_locals = false
+            let any_proto_var = for ri in 0..var_proto_receivers.len() {
+                let cur = var_proto_receivers[ri]
+                let hit = false
+                for _ in 0..8 {
+                    match prog.exprs[cur.index].kind {
+                        .Call { callee, args } => {
+                            if prog.exprs[callee.index].kind is .CoreFn(.Type) {
+                                hit = args.len() == 0 || may_be_var_expr(prog, args[0])
+                            }
+                            break
+                        }
+                        .Property { receiver, property } => {
+                            if property == "constructor" {
+                                hit = may_be_var_expr(prog, receiver)
+                            }
+                            break
+                        }
+                        .Global(g) => {
+                            if globals[g.index] is .Def(def_id) {
+                                if prog.exprs[def_id.index].kind is .Def { init: .Some(next_id), .. } {
+                                    cur = next_id
+                                    continue
+                                }
+                            }
+                            break
+                        }
+                        .Local(local) => {
+                            if !loaded_locals {
+                                local_inits = Vec.with_capacity(prog.locals.len())
+                                for _ in 0..prog.locals.len() { local_inits.push(.None) }
+                                for ei in 0..e_len {
+                                    if !emitted[ei] { continue }
+                                    if prog.exprs[ei].kind is .Let { bindings, .. } {
+                                        for bi in 0..bindings.len() {
+                                            local_inits[bindings[bi].local.index] = .Some(bindings[bi].init)
+                                        }
+                                    }
+                                }
+                                loaded_locals = true
+                            }
+                            if local_inits[local.index] is .Some(next_id) {
+                                cur = next_id
+                                continue
+                            }
+                            break
+                        }
+                        .Do(items) => {
+                            if items.len() == 1 {
+                                cur = items[0]
+                                continue
+                            }
+                            break
+                        }
+                        _ => break
+                    }
+                }
+                if hit {
+                    break true
+                }
+            } else { false }
+            if any_proto_var {
+                var_ifn_extended = true
+                var_deref_extended = true
+            }
+        }
+        for vi in 0..var_ext_targets.len() {
+            let (target, ext_ifn, ext_deref) = var_ext_targets[vi]
+            let disjoint = match prog.exprs[target.index].kind {
+                .String(sid) => is_disjoint_var_ext_string(light_cljs.ir.utf16_to_lossy_str(prog.strings[sid.index]))
+                .Global(g) => match globals[g.index] {
+                    .TypeConstructor { definition, .. } => top_positions[definition.index] != NO_TOP_POS
+                    _ => false
+                }
+                .CoreFn(core) => core != .VarClass && !replaced[core.table_row()]
+                _ => false
+            }
+            if !disjoint {
+                if ext_ifn { var_ifn_extended = true }
+                if ext_deref { var_deref_extended = true }
+            }
+        }
+    }
+
+    ProgramFacts {
+        replaced_bits: replaced,
+        core_protocols,
+        core_slots_by_name,
+        core_method_write_expr: core_method_write,
+        protocol_members_named_flag: protocol_members_named,
+        dynamic_predicates,
+        equiv,
+        equiv_by_name_flag: equiv_by_name,
+        receives_functions_flag: receives_functions,
+        implements_vector_flag: implements_vector,
+        implements_map_entry_flag: implements_map_entry,
+        implements_set_flag: implements_set,
+        implements_transient_flag: implements_transient,
+        implements_with_meta_flag: implements_with_meta,
+        implements_reduce_flag: implements_reduce,
+        has_vary_meta_flag: has_vary_meta,
+        has_assoc_in_flag: has_assoc_in,
+        has_dissoc_or_update_flag: has_dissoc_or_update,
+        has_multiple_assocs: assoc_count >= 2,
+        nested_assocs_list: nested_assocs,
+        has_cond_map_edit_flag: has_cond_map_edit,
+        has_var_flag: has_var,
+        var_ifn_extended_flag: var_ifn_extended,
+        var_deref_extended_flag: var_deref_extended,
+        has_dynamic_eval_flag: has_dynamic_eval,
+        globals,
+        lookups,
+        top: top_positions,
+        protocols,
+        pessimistic_exprs
+    }
+}
+
+pub fn ProgramFacts.new(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId]) -> ProgramFacts {
+    build_facts(prog, top, true)
+}
+
+pub fn ProgramFacts.new_light(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId]) -> ProgramFacts {
+    build_facts(prog, top, false)
+}
+
+pub fn ProgramFacts.discard_tables(mut f: ProgramFacts) {
+    f.globals = []
+    f.lookups = []
+    f.top = []
+    f.protocols = Map.new()
+}
+
+pub fn ProgramFacts.clear_pessimistic(mut f: ProgramFacts) {
+    f.pessimistic_exprs = []
+}
+
+pub fn ProgramFacts.extend_exprs(mut f: ProgramFacts, expr_count: u64) {
+    if f.top.len() < expr_count {
+        f.top.reserve(expr_count - f.top.len())
+        while f.top.len() < expr_count {
+            f.top.push(NO_TOP_POS)
+        }
+    }
+    f.has_vary_meta_flag = false
+}
+
+pub fn ProgramFacts.extend_exprs_keeping_vary_meta(mut f: ProgramFacts, expr_count: u64) {
+    if f.top.len() < expr_count {
+        f.top.reserve(expr_count - f.top.len())
+        while f.top.len() < expr_count {
+            f.top.push(NO_TOP_POS)
+        }
+    }
+}
+
+pub fn ProgramFacts.any_pessimistic_dropped(f: ProgramFacts, ids: [light_cljs.ir.ExprId]) -> bool {
+    for i in 0..f.pessimistic_exprs.len() {
+        let old = f.pessimistic_exprs[i].index
+        if old >= ids.len() || ids[old].index == 0xFFFFFFFFFFFFFFFFu64 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ProgramFacts.replaced(f: ProgramFacts, core: light_cljs.core_fn_id.CoreFnId) -> bool {
+    f.replaced_bits[core.table_row()]
+}
+
+pub fn ProgramFacts.replaced_names(f: ProgramFacts) -> Vec<str> {
+    let names: Vec<str> = []
+    let n = light_cljs.core_fn_id.all_count()
+    for row in 0..n {
+        if f.replaced_bits[row] {
+            if light_cljs.core_fn_id.CoreFnId.from_row(row) is .Some(core) {
+                names.push(core.runtime_name())
+            }
+        }
+    }
+    names.sort()
+    let dedup: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        if dedup.len() == 0 || dedup[dedup.len() - 1] != names[i] {
+            dedup.push(names[i].clone())
+        }
+    }
+    dedup
+}
+
+pub fn ProgramFacts.core_protocols_intact(f: ProgramFacts) -> bool { f.core_protocols }
+pub fn ProgramFacts.core_slots_runtime_only(f: ProgramFacts) -> bool { f.core_protocols && !f.core_slots_by_name }
+
+pub fn ProgramFacts.core_predicate_mask_only(f: ProgramFacts, protocol: light_cljs.core_fn_id.CoreFnId) -> bool {
+    let bit = predicate_bit(protocol.runtime_name())
+    bit != 0
+        && f.core_protocols
+        && !f.core_slots_by_name
+        && !f.protocol_members_named_flag
+        && (f.dynamic_predicates & bit) == 0
+}
+
+pub fn ProgramFacts.core_method_write(f: ProgramFacts) -> Option<light_cljs.ir.ExprId> { f.core_method_write_expr }
+pub fn ProgramFacts.protocol_members_named(f: ProgramFacts) -> bool { f.protocol_members_named_flag }
+pub fn ProgramFacts.implements_equiv(f: ProgramFacts) -> bool { f.equiv || f.equiv_by_name_flag }
+pub fn ProgramFacts.equiv_by_name(f: ProgramFacts) -> bool { f.equiv_by_name_flag }
+pub fn ProgramFacts.receives_functions(f: ProgramFacts) -> bool { f.receives_functions_flag }
+pub fn ProgramFacts.implements_vector(f: ProgramFacts) -> bool { f.implements_vector_flag }
+pub fn ProgramFacts.implements_map_entry(f: ProgramFacts) -> bool { f.implements_map_entry_flag }
+pub fn ProgramFacts.implements_set(f: ProgramFacts) -> bool { f.implements_set_flag }
+pub fn ProgramFacts.implements_transient(f: ProgramFacts) -> bool { f.implements_transient_flag }
+pub fn ProgramFacts.implements_with_meta(f: ProgramFacts) -> bool { f.implements_with_meta_flag }
+pub fn ProgramFacts.implements_reduce(f: ProgramFacts) -> bool { f.implements_reduce_flag }
+pub fn ProgramFacts.has_vary_meta(f: ProgramFacts) -> bool { f.has_vary_meta_flag }
+pub fn ProgramFacts.has_assoc_in(f: ProgramFacts) -> bool { f.has_assoc_in_flag }
+pub fn ProgramFacts.has_dissoc_or_update(f: ProgramFacts) -> bool { f.has_dissoc_or_update_flag }
+pub fn ProgramFacts.has_map_edit_chain_candidate(f: ProgramFacts) -> bool { f.has_dissoc_or_update_flag || f.has_multiple_assocs }
+pub fn ProgramFacts.nested_assocs(f: ProgramFacts) -> [light_cljs.ir.ExprId] { f.nested_assocs_list }
+pub fn ProgramFacts.has_cond_map_edit(f: ProgramFacts) -> bool { f.has_cond_map_edit_flag }
+pub fn ProgramFacts.has_var(f: ProgramFacts) -> bool { f.has_var_flag }
+pub fn ProgramFacts.var_ifn_extended(f: ProgramFacts) -> bool { f.var_ifn_extended_flag }
+pub fn ProgramFacts.var_deref_extended(f: ProgramFacts) -> bool { f.var_deref_extended_flag }
+pub fn ProgramFacts.has_dynamic_eval(f: ProgramFacts) -> bool { f.has_dynamic_eval_flag }
+
+pub fn ProgramFacts.trusted(f: ProgramFacts, core: light_cljs.core_fn_id.CoreFnId, calls: light_cljs.core_operations.Calls) -> bool {
+    !f.replaced_bits[core.table_row()] && (calls == .None || f.core_protocols)
+}
+
+pub fn ProgramFacts.definition(f: ProgramFacts, global: light_cljs.ir.GlobalId) -> Definition {
+    if global.index < f.globals.len() {
+        f.globals[global.index]
+    } else {
+        .Unknown
+    }
+}
+
+pub fn ProgramFacts.program_type(f: ProgramFacts, global: light_cljs.ir.GlobalId) -> Option<(light_cljs.ir.ExprId, bool)> {
+    match f.definition(global) {
+        .TypeConstructor { definition, record, .. } => .Some((definition, record))
+        _ => .None
+    }
+}
+
+pub fn ProgramFacts.implements_lookup(f: ProgramFacts, global: light_cljs.ir.GlobalId) -> bool {
+    if global.index < f.lookups.len() {
+        f.lookups[global.index]
+    } else {
+        true
+    }
+}
+
+pub fn ProgramFacts.top_position(f: ProgramFacts, id: light_cljs.ir.ExprId) -> Option<u64> {
+    if id.index < f.top.len() {
+        let pos = f.top[id.index]
+        if pos != NO_TOP_POS {
+            return .Some(pos.to_u64())
+        }
+    }
+    .None
+}
+
+pub fn ProgramFacts.implementors(f: ProgramFacts, key: str) -> Option<Implementors> {
+    f.protocols.get_cloned(key)
+}
+
+pub fn ProgramFacts.protocol_keys_sorted(f: ProgramFacts) -> Vec<str> {
+    let ks = f.protocols.keys_view()
+    let out: Vec<str> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        out.push(ks[i].clone())
+    }
+    out.sort()
+    out
+}
+
+test "program facts basic flags" {
+    let src = "(def x 1) (assoc {} :a 1) (assoc {:a 1} :b 2)"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let facts = ProgramFacts.new(prog, top)
+    assert facts.core_protocols_intact()
+    assert facts.core_slots_runtime_only()
+    assert facts.has_map_edit_chain_candidate()
+    assert !facts.has_var()
+    assert !facts.implements_equiv()
+    assert facts.replaced_names().len() == 0
+}
