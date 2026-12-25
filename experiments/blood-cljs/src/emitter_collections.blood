@@ -1,0 +1,377 @@
+namespace light_cljs.emitter
+
+// Collection operations whose intermediates cannot escape evaluated units
+// (`src/emitter/compiler_collections.rs`).
+
+priv fn numeric_callback(
+    e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    id_in: light_cljs.ir.ExprId
+) -> Option<(u64, Vec<str>)> {
+    if !e.compiler_collections { return .None }
+    let id = id_in
+    let m_idx: u64 = 0
+    while true {
+        match prog.exprs[id.index].kind {
+            .Do(items) => {
+                if items.is_empty() { return .None }
+                id = items[items.len() - 1]
+            }
+            .Let { body, .. } | .LetFn { body, .. } => id = body
+            .Fn { methods, .. } => {
+                if prog.macro_functions.contains(id) { return .None }
+                if methods.len() != 1 { return .None }
+                let m = methods[0]
+                if m.params.is_empty() || m.params.len() > 2 || m.rest.is_some() || m.asynchronous || !m.captures.is_empty() {
+                    return .None
+                }
+                let todo: Vec<light_cljs.ir.ExprId> = [m.body]
+                let .Some(deps) = numeric_values(e, prog, app, m.params.view_of(), mut todo) else { return .None }
+                return .Some((m.params.len(), move deps))
+            }
+            _ => return .None
+        }
+        m_idx += 1
+    }
+    .None
+}
+
+priv fn push_js_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_byte('"')
+        out.push_str(items[i])
+        out.push_byte('"')
+    }
+    out.push_byte(']')
+}
+
+pub fn Emitter.local_callback(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    local: light_cljs.ir.LocalId
+    init: light_cljs.ir.ExprId
+) {
+    if numeric_callback(e, prog, app, init) is .Some((arity, deps)) {
+        e.indentation()
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("compiledNumeric"))
+        e.output.push_byte('(')
+        e.local(local)
+        e.output.push_str(", $arity, ")
+        push_js_str_array(mut e.output, deps.view_of())
+        e.output.push_str(");\n")
+    }
+}
+
+pub fn Emitter.callback_value(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    id: light_cljs.ir.ExprId
+) {
+    if numeric_callback(e, prog, app, id) is .Some((arity, deps)) {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("compiledNumeric"))
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, id)
+        e.output.push_str(", $arity, ")
+        push_js_str_array(mut e.output, deps.view_of())
+        e.output.push_byte(')')
+    } else {
+        e.value(prog, manifest, app, shared, fns, id)
+    }
+}
+
+priv fn numeric_values(
+    e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    params: [light_cljs.ir.LocalId]
+    mut todo: Vec<light_cljs.ir.ExprId>
+) -> Option<Vec<str>> {
+    let deps: Vec<str> = []
+    for _ in 0..64 {
+        let id = todo.pop() catch { std.NotFound { .. } => return .Some(deps) }
+        match prog.exprs[id.index].kind {
+            .Number(_) => ()
+            .Local(lid) => {
+                if !contains_local(params, lid) || prog.field_bindings.contains(lid) { return .None }
+            }
+            .Do(items) => {
+                if items.len() == 1 { todo.push(items[0]) } else { return .None }
+            }
+            .Call { callee, args } => {
+                let .CoreFn(op) = prog.exprs[callee.index].kind else { return .None }
+                let ok = match op {
+                    .Inc | .Dec | .Identity => args.len() == 1
+                    .Add | .Multiply | .Subtract | .Divide => args.len() == 1 || args.len() == 2
+                    .Mod => args.len() == 2
+                    _ => false
+                }
+                if !ok { return .None }
+                let nm = op.runtime_name()
+                if e.replaced(app, nm) { return .None }
+                if !deps.contains(nm) { deps.push(nm.clone()) }
+                for ai in 0..args.len() { todo.push(args[ai]) }
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn compiler_callee(
+    e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    id: light_cljs.ir.ExprId
+) -> Option<light_cljs.core_fn_id.CoreFnId> {
+    if prog.exprs[id.index].kind is .CoreFn(op) {
+        if !e.replaced(app, op.runtime_name()) { .Some(op) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn Emitter.fold_call(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    callee: light_cljs.ir.ExprId
+    args: [light_cljs.ir.ExprId]
+) {
+    e.output.push_byte('[')
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("compiledCall"))
+    e.output.push_byte('(')
+    e.value(prog, manifest, app, shared, fns, callee)
+    e.output.push_byte(')')
+    for i in 0..args.len() {
+        e.output.push_str(", ")
+        e.callback_value(prog, manifest, app, shared, fns, args[i])
+    }
+    e.output.push_byte(']')
+}
+
+priv fn Emitter.compiled_fold(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    callee: light_cljs.ir.ExprId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    if args.len() < 2 || args.len() > 3 { return false }
+    let source = args[args.len() - 1]
+    let stages: Vec<(light_cljs.ir.ExprId, light_cljs.ir.ExprId)> = []
+    let range_callee = light_cljs.ir.ExprId { index: 0 }
+    let range_args: Vec<light_cljs.ir.ExprId> = []
+    while true {
+        let .Call { callee: sc, args: sa } = prog.exprs[source.index].kind else { return false }
+        match compiler_callee(e, prog, app, sc) {
+            .Some(.MapSeq) | .Some(.Filter) => {
+                if sa.len() == 2 && stages.len() < 32 {
+                    stages.push((sc, sa[0]))
+                    source = sa[1]
+                } else {
+                    return false
+                }
+            }
+            .Some(.Range) => {
+                if sa.len() >= 1 && sa.len() <= 3 && !stages.is_empty() {
+                    range_callee = sc
+                    range_args = clone_expr_ids(sa.view_of())
+                    break
+                } else {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("compiledFold"))
+    e.output.push_byte('(')
+    e.fold_call(prog, manifest, app, shared, fns, callee, args[0..(args.len() - 1)])
+    e.output.push_str(", [")
+    for i in 0..stages.len() {
+        if i > 0 { e.output.push_str(", ") }
+        let single: [light_cljs.ir.ExprId; 1] = [stages[i].1]
+        e.fold_call(prog, manifest, app, shared, fns, stages[i].0, single)
+    }
+    e.output.push_str("], ")
+    e.fold_call(prog, manifest, app, shared, fns, range_callee, range_args.view_of())
+    e.output.push_byte(')')
+    true
+}
+
+priv fn single_expr(prog: light_cljs.ir.Program, id_in: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    let id = id_in
+    while true {
+        match prog.exprs[id.index].kind {
+            .Do(items) => {
+                if items.len() == 1 { id = items[0] } else { break }
+            }
+            _ => break
+        }
+    }
+    id
+}
+
+pub fn Emitter.map_edit(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    target: light_cljs.ir.RecurTargetId
+    bindings: [light_cljs.ir.LocalInit]
+    body: light_cljs.ir.ExprId
+) -> Option<(light_cljs.ir.ExprId, light_cljs.ir.RecurTargetId)> {
+    let .If { test_expr, yes, no } = prog.exprs[single_expr(prog, body).index].kind else { return .None }
+    let matched_arm: u8 = 0
+    let recur_args: Vec<light_cljs.ir.ExprId> = []
+    let exit_id = no
+    match prog.exprs[single_expr(prog, yes).index].kind {
+        .Recur { target: tid, args } => {
+            if tid == target {
+                matched_arm = 1
+                recur_args = clone_expr_ids(args.view_of())
+                exit_id = no
+            }
+        }
+        _ => ()
+    }
+    if matched_arm == 0 {
+        match prog.exprs[single_expr(prog, no).index].kind {
+            .Recur { target: tid, args } => {
+                if tid == target {
+                    matched_arm = 2
+                    recur_args = clone_expr_ids(args.view_of())
+                    exit_id = yes
+                }
+            }
+            _ => ()
+        }
+    }
+    if matched_arm == 0 { return .None }
+    let idx_opt: Option<u64> = for i in 0..recur_args.len() {
+        let .Call { callee, .. } = prog.exprs[single_expr(prog, recur_args[i]).index].kind else { continue }
+        if compiler_callee(e, prog, app, callee) == .Some(.Assoc) { break .Some(i) }
+    } else { .None }
+    let .Some(index) = idx_opt else { return .None }
+    let map_loc = bindings[index].local
+    let initial = bindings[index].init
+    let is_empty_map = match prog.exprs[initial.index].kind {
+        .Map(items) => items.is_empty()
+        _ => false
+    }
+    if !is_empty_map || recurs_outward(prog, exit_id) { return .None }
+    let site = single_expr(prog, recur_args[index])
+    let .Call { args: update, .. } = prog.exprs[site.index].kind else { return .None }
+    if update.len() != 3 { return .None }
+    if !(prog.exprs[update[0].index].kind is .Local(lid) && lid == map_loc) { return .None }
+    let .Call { callee: test_callee, args: operands } = prog.exprs[single_expr(prog, test_expr).index].kind else { return .None }
+    let .Some(comparison) = compiler_callee(e, prog, app, test_callee) else { return .None }
+    let is_cmp = comparison == .Less || comparison == .LessEqual || comparison == .Greater || comparison == .GreaterEqual
+    if !is_cmp || operands.len() != 2 { return .None }
+    let inputs: Vec<light_cljs.ir.LocalId> = []
+    for i in 0..bindings.len() {
+        if bindings[i].local != map_loc { inputs.push(bindings[i].local) }
+    }
+    let values: Vec<light_cljs.ir.ExprId> = []
+    for i in 0..recur_args.len() {
+        if i != index { values.push(recur_args[i]) }
+    }
+    values.push(update[1])
+    values.push(update[2])
+    values.push(operands[0])
+    values.push(operands[1])
+    let .Some(deps) = numeric_values(e, prog, app, inputs.view_of(), mut values) else { return .None }
+    deps.push(comparison.runtime_name())
+    deps.push(light_cljs.core_fn_id.CoreFnId.Assoc.runtime_name())
+    e.indentation()
+    e.output.push_str("const edit${target.index} = ")
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("compiledMapStep"))
+    e.output.push_byte('(')
+    e.local(map_loc)
+    e.output.push_str(", [")
+    for i in 0..inputs.len() {
+        if i > 0 { e.output.push_str(", ") }
+        e.local(inputs[i])
+    }
+    e.output.push_str("], ")
+    push_js_str_array(mut e.output, deps.view_of())
+    e.output.push_str(");\n")
+    .Some((site, target))
+}
+
+priv fn Emitter.compiled_zipmap(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    callee: light_cljs.ir.ExprId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    if args.len() != 2 { return false }
+    for i in 0..2 {
+        let .Call { callee: rc, args: ra } = prog.exprs[args[i].index].kind else { return false }
+        if compiler_callee(e, prog, app, rc) != .Some(.Range) || ra.is_empty() || ra.len() > 3 {
+            return false
+        }
+    }
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("compiledZipmap"))
+    e.output.push_byte('(')
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("compiledCall"))
+    e.output.push_byte('(')
+    e.value(prog, manifest, app, shared, fns, callee)
+    e.output.push_byte(')')
+    for i in 0..2 {
+        let .Call { callee: rc, args: ra } = prog.exprs[args[i].index].kind else { assert false; return false }
+        e.output.push_str(", ")
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("compiledRange"))
+        e.output.push_byte('(')
+        e.fold_call(prog, manifest, app, shared, fns, rc, ra.view_of())
+        e.output.push_byte(')')
+    }
+    e.output.push_byte(')')
+    true
+}
+
+pub fn Emitter.compiler_collection(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    id: light_cljs.ir.ExprId
+    callee: light_cljs.ir.ExprId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    match compiler_callee(e, prog, app, callee) {
+        .Some(.Reduce) => e.compiled_fold(prog, manifest, app, shared, fns, callee, args)
+        .Some(.Zipmap) => e.compiled_zipmap(prog, manifest, app, shared, fns, callee, args)
+        .Some(.Assoc) => {
+            if !e.compiler_edit_active || e.compiler_edit_site != id { return false }
+            e.output.push_str("(edit${e.compiler_edit_target.index} || ")
+            e.value(prog, manifest, app, shared, fns, callee)
+            e.output.push_str(").call(null, ")
+            e.arguments(prog, manifest, app, shared, fns, args)
+            e.output.push_byte(')')
+            true
+        }
+        _ => false
+    }
+}

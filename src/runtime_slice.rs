@@ -634,15 +634,16 @@ pub enum RuntimeEmbedding {
 }
 
 /// What [`crate::emitter`] reports about the runtime of one emission.
-pub(crate) struct EmittedRuntime {
-    pub(crate) roots: RuntimeRoots,
-    pub(crate) embedding: RuntimeEmbedding,
+#[doc(hidden)]
+pub struct EmittedRuntime {
+    pub roots: RuntimeRoots,
+    pub embedding: RuntimeEmbedding,
     /// Bytes of the embedded runtime factory expression.
-    pub(crate) bytes: usize,
+    pub bytes: usize,
     /// Per unit, by `UnitId`, its bytes in a terse slice
     /// ([`crate::terse::terse_slice`]); `None` for readable text.
-    pub(crate) unit_bytes: Option<Vec<usize>>,
-    pub(crate) constants: ConstantPool,
+    pub unit_bytes: Option<Vec<usize>>,
+    pub constants: ConstantPool,
 }
 
 /// The constant table of `Advanced` output (docs/advanced-optimization.md,

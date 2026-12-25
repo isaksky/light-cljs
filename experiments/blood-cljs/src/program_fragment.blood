@@ -1,0 +1,36 @@
+namespace light_cljs.program_fragment
+
+/// Calls `visit` for each direct child `ExprId` of `kind` in fragment-linking order.
+pub fn visit_children(kind: light_cljs.ir.ExprKind, visit: (light_cljs.ir.ExprId) -> ()) {
+    let kids: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.push_children(kind, mut kids)
+    for i in 0..kids.len() {
+        visit(kids[i])
+    }
+}
+
+/// Whether `id` contains an `Await` expression within the current function boundary.
+pub fn awaits(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    let pending: Vec<light_cljs.ir.ExprId> = [id]
+    while pending.len() > 0 {
+        let cur = pending.pop() ?? light_cljs.ir.ExprId { index: 0 }
+        match prog.exprs[cur.index].kind {
+            .Await(_) => return true
+            .Fn { .. } => ()
+            _ => light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut pending)
+        }
+    }
+    false
+}
+
+test "awaits detects await inside do but stops at nested fn" {
+    let prog = light_cljs.ir.Program.new()
+    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    prog.exprs.push(light_cljs.ir.Expr { kind: .Nil, span: sp, context: .Value, source_index: 0, compile_half: false })
+    prog.exprs.push(light_cljs.ir.Expr { kind: .Await(light_cljs.ir.ExprId { index: 0 }), span: sp, context: .Value, source_index: 0, compile_half: false })
+    prog.exprs.push(light_cljs.ir.Expr { kind: .Do([light_cljs.ir.ExprId { index: 1 }]), span: sp, context: .Value, source_index: 0, compile_half: false })
+    let m = light_cljs.ir.FnMethod { params: [], rest: .None, body: light_cljs.ir.ExprId { index: 1 }, target: light_cljs.ir.RecurTargetId { index: 0 }, captures: [], asynchronous: true }
+    prog.exprs.push(light_cljs.ir.Expr { kind: .Fn { name: .None, methods: [m] }, span: sp, context: .Value, source_index: 0, compile_half: false })
+    assert(awaits(prog, light_cljs.ir.ExprId { index: 2 }))
+    assert(!awaits(prog, light_cljs.ir.ExprId { index: 3 }))
+}

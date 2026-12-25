@@ -171,6 +171,30 @@ pub fn Marks.absorb(mut m: Marks, move other: Marks, at: u64) {
     }
 }
 
+pub fn Marks.absorb_detached(mut m: Marks, owner: Marks, move list: Vec<Mark>, at: u64) {
+    for mark in list {
+        if mark.has_name {
+            m.named(
+                mark.output + at
+                mark.has_origin
+                mark.origin_source
+                mark.origin_byte
+                owner.names[mark.name_idx.to_u64()].clone()
+            )
+        } else {
+            m.list.push(Mark {
+                output: mark.output + at
+                has_origin: mark.has_origin
+                origin_source: mark.origin_source
+                origin_byte: mark.origin_byte
+                has_name: false
+                name_idx: 0
+                seq: mark.seq
+            })
+        }
+    }
+}
+
 pub fn Marks.relocate(mut m: Marks, relocate: (u64) -> Option<u64>) {
     let write: u64 = 0
     for i in 0..m.list.len() {
@@ -230,6 +254,45 @@ pub fn Marks.verbatim_runtime(mut m: Marks, text: str, at: u64, source: u64) {
             m.position(at + pos + indent, RUNTIME, source + pos + indent)
         }
         pos = end
+    }
+}
+
+priv fn slice_starts_with(haystack: [u8], offset: u64, needle: [u8]) -> bool {
+    if offset + needle.len() > haystack.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if haystack[offset + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Marks.readable_slice(
+    mut m: Marks
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    text: str
+    at: u64
+) {
+    let ann = light_cljs.runtime_source_data.annotated_runtime()
+    let ab: [u8] = ann
+    let tb: [u8] = text
+    let offset: u64 = 0
+    let p_start = manifest.prologue.start
+    let p_end = manifest.prologue.end
+    if p_end > p_start && slice_starts_with(tb, offset, ab[p_start..p_end]) {
+        let len = p_end - p_start
+        m.verbatim_runtime(ann[p_start..p_end], at + offset, p_start)
+        offset += len
+    }
+    for ui in 0..manifest.units.len() {
+        let br = manifest.units[ui].body_range
+        if br.end > br.start && slice_starts_with(tb, offset, ab[br.start..br.end]) {
+            let len = br.end - br.start
+            m.verbatim_runtime(ann[br.start..br.end], at + offset, br.start)
+            offset += len
+        }
     }
 }
 
@@ -720,10 +783,14 @@ pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [Sour
     }
     used.sort()
     let n_pos = used.len() + if use_runtime { 1 } else { 0 }
-    let positions: Vec<Option<Positions>> = Vec.with_capacity(n_pos)
-    for _ in 0..n_pos {
-        positions.push(.None)
+    let positions: Vec<Positions> = Vec.with_capacity(n_pos)
+    for u in used {
+        positions.push(Positions.new(sources[u].text))
     }
+    if use_runtime {
+        positions.push(Positions.new(ann))
+    }
+    let ab: [u8] = ann
     let mappings = std.bytes.Bytes.new()
     let line: u32 = 0
     let prev0: i64 = 0
@@ -744,13 +811,15 @@ pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [Sour
         let field_count: u64 = 1
         if seg.source != UNMAPPED {
             let compact: u64 = 0
-            let txt: str = ""
+            let byte = seg.byte
             if seg.source == RUNTIME {
-                if seg.byte > ann_len { continue }
+                if byte > ann_len { continue }
                 compact = used.len()
-                txt = ann.clone()
+                while byte > 0 && !is_char_boundary(ab, byte) {
+                    byte -= 1
+                }
             } else if seg.source < sources.len() {
-                if seg.byte > sources[seg.source].text.len() { continue }
+                if byte > sources[seg.source].text.len() { continue }
                 compact = if has_last_mapped && last_mapped_src == seg.source {
                     last_mapped_compact
                 } else {
@@ -760,24 +829,14 @@ pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [Sour
                     last_mapped_compact = c
                     c
                 }
-                txt = sources[seg.source].text.clone()
+                let tb: [u8] = sources[seg.source].text
+                while byte > 0 && !is_char_boundary(tb, byte) {
+                    byte -= 1
+                }
             } else {
                 continue
             }
-            let tb: [u8] = txt
-            let byte = seg.byte
-            while byte > 0 && !is_char_boundary(tb, byte) {
-                byte -= 1
-            }
-            let (orig_line, orig_col) = match positions[compact] {
-                .Some(p) => p.at(byte)
-                .None => {
-                    let p = Positions.new(txt)
-                    let pos = p.at(byte)
-                    positions[compact] = .Some(p)
-                    pos
-                }
-            }
+            let (orig_line, orig_col) = positions[compact].at(byte)
             f1 = compact.cast_signed()
             f2 = orig_line.cast_signed()
             f3 = orig_col.cast_signed()

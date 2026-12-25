@@ -31,7 +31,8 @@ pub(super) fn release_slice_count(weight: u64, active: usize) -> usize {
 /// substitution: either one string (serial or source-mapped) or
 /// statement-boundary pieces ready for streaming SHA-256 and parallel
 /// placeholder substitution.
-pub(crate) enum EmittedCode {
+#[doc(hidden)]
+pub enum EmittedCode {
     Single(String),
     Pieces {
         pieces: Vec<String>,
@@ -384,7 +385,8 @@ struct SliceOutput<'a> {
 /// Emit a prepared single-chunk application using `slots` CPU work slots
 /// (`--jobs N`). Small programs use the whole-program emitter. At one
 /// slot the scheduler executes the same plan inline without a worker pool.
-pub(crate) fn emit_application_with_slots(
+#[doc(hidden)]
+pub fn emit_application_with_slots(
     program: &Program,
     application: Application<'_>,
     module: bool,
@@ -403,8 +405,9 @@ pub(crate) fn emit_application_with_slots(
     )
 }
 
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-fn emit_application_parallel<'a>(
+pub fn emit_application_parallel<'a>(
     program: &'a Program,
     application: Application<'a>,
     module: bool,

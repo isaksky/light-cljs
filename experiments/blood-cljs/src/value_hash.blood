@@ -176,7 +176,7 @@ pub fn map(entries: [MapHashEntry]) -> i32 {
 }
 
 /// Flat constant pool constructor tag.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum Composite {
     Vector
     List
@@ -191,7 +191,7 @@ pub enum Composite {
 }
 
 /// Flat constant part (avoids nested Empty(EmptyCollection) enum).
-@derive(Eq, Show)
+@derive(Eq, Hash, Show)
 pub enum ConstantPart {
     Nil
     Bool(bool)

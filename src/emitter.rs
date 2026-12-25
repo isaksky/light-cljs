@@ -26,7 +26,8 @@ mod chunked;
 mod compiler_collections;
 mod parallel;
 pub(crate) use chunked::{ChunkConstant, EmittedChunk, emit_chunked_with_slots};
-pub(crate) use parallel::{EmittedCode, emit_application_with_slots};
+#[doc(hidden)]
+pub use parallel::{EmittedCode, emit_application_parallel, emit_application_with_slots};
 
 #[cfg(test)]
 thread_local! {
@@ -299,7 +300,8 @@ pub fn emit_js(program: &Program) -> String {
 /// bindings directly and embeds only the units those reads reach (see
 /// [`crate::runtime_slice`]); see [`Application`] for the other decisions.
 /// With `mapped`, also the output's source map ([`crate::source_map`]).
-pub(crate) fn emit_application(
+#[doc(hidden)]
+pub fn emit_application(
     program: &Program,
     application: Application<'_>,
     module: bool,
@@ -320,8 +322,9 @@ pub(crate) fn emit_application(
 }
 
 /// What application preparation decided for emission.
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(crate) struct Application<'a> {
+pub struct Application<'a> {
     /// Retained globals, by `GlobalId`. At `Advanced` a `defprotocol` defines
     /// only the retained ones of its protocol and methods.
     pub globals: &'a [bool],
@@ -1399,7 +1402,8 @@ mod deferred_storage_tests {
 // locals and helpers. It never needs a scan through unrelated prior literals.
 const UNIT_RUNTIME: &str = "__lightSessionRuntime";
 
-fn emit_unit_mode(program: &Program, demand_roots: bool) -> String {
+#[doc(hidden)]
+pub fn emit_unit_mode(program: &Program, demand_roots: bool) -> String {
     emit_unit_parts(program, demand_roots, None)
 }
 
@@ -1471,7 +1475,8 @@ struct Interactive<'a> {
 }
 
 /// The globals of each namespace of a program, in ID order.
-pub(crate) type NamespaceGlobals = HashMap<String, crate::arena::Arena<GlobalId>>;
+#[doc(hidden)]
+pub type NamespaceGlobals = HashMap<String, crate::arena::Arena<GlobalId>>;
 
 /// The position of `namespace`'s first added definition in `added`
 /// ([`Interactive::added`]): a unit registers a few namespaces.
@@ -13108,7 +13113,8 @@ pub(crate) fn emit_interactive_unit(program: &Program) -> String {
 /// retains, and `namespace_globals` indexes its globals. Of the namespaces
 /// in `added`, the unit registers only the definitions from their positions
 /// in `namespace_globals` on ([`Interactive::added`]).
-pub(crate) fn emit_mapped_interactive_unit(
+#[doc(hidden)]
+pub fn emit_mapped_interactive_unit(
     program: &Program,
     registered: &[&str],
     added: &[(&str, usize)],
@@ -13170,7 +13176,8 @@ fn emit_interactive(
 /// functions and its globals by namespace. Each unit then visits only its
 /// namespace's expressions and definitions, so that emitting the build does
 /// not grow with the square of the program (light-cljs-992).
-pub(crate) struct NamespaceUnits<'a> {
+#[doc(hidden)]
+pub struct NamespaceUnits<'a> {
     program: &'a Program,
     function_names: FunctionNames<'a>,
     js_exposed_locals: Vec<bool>,
@@ -13271,7 +13278,8 @@ impl<'a> NamespaceUnits<'a> {
 /// session's globals of each namespace and the namespaces' positions in
 /// `program`, only the registered namespaces' globals are visited, not every
 /// global of the program.
-pub(crate) fn emit_namespace_registration(
+#[doc(hidden)]
+pub fn emit_namespace_registration(
     program: &Program,
     registered: Option<&[&str]>,
     indexes: Option<(&NamespaceGlobals, &HashMap<String, usize>)>,

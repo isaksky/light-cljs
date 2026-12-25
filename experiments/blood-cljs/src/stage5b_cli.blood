@@ -1,0 +1,467 @@
+namespace light_cljs.stage5b_cli
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 0 }
+}
+
+priv fn decode_hex(hex: str) -> str {
+    let hb: [u8] = hex
+    let out = std.bytes.Bytes.with_capacity(hb.len() / 2)
+    let i: u64 = 0
+    while i + 1 < hb.len() {
+        out.push_byte((hex_val(hb[i]) << 4) | hex_val(hb[i + 1]))
+        i += 2
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sha_hex(s: str) -> str {
+    light_cljs.sha256.hex(light_cljs.sha256.digest_str(s))
+}
+
+priv fn build_candidates(p: light_cljs.ir.Program, top: [light_cljs.ir.ExprId]) -> Vec<bool> {
+    let candidates: Vec<bool> = Vec.with_capacity(p.exprs.len())
+    for _ in 0..p.exprs.len() { candidates.push(false) }
+    for i in 0..top.len() {
+        let id = top[i]
+        if p.exprs[id.index].kind is .Def { .. } {
+            candidates[id.index] = true
+        }
+    }
+    candidates
+}
+
+priv fn emb_name(e: light_cljs.runtime_slice.RuntimeEmbedding) -> str {
+    match e {
+        .None => "None"
+        .Whole => "Whole"
+        .Slice => "Slice"
+    }
+}
+
+priv fn push_rt_summary(mut out: std.bytes.Bytes, rt: light_cljs.runtime_slice.EmittedRuntime) {
+    let c = rt.constants
+    let ub_len = if rt.has_unit_bytes { rt.unit_bytes.len() } else { 0 }
+    let ub_sum: u64 = 0
+    if rt.has_unit_bytes {
+        for i in 0..rt.unit_bytes.len() { ub_sum += rt.unit_bytes[i] }
+    }
+    out.push_str("emb=${emb_name(rt.embedding)} rtb=${rt.bytes} ubl=$ub_len ubs=$ub_sum ce=${c.entries} cc=${c.composites} cf=${c.functions} cl=${c.lazy} cb=${c.bytes}")
+}
+
+priv fn join_code(code: light_cljs.emitter.EmittedCode) -> str {
+    match code {
+        .Single(s) => s.clone()
+        .Pieces { pieces, total_len, .. } => {
+            let b = std.bytes.Bytes.with_capacity(total_len)
+            for i in 0..pieces.len() { b.push_str(pieces[i]) }
+            b.to_str() ?? ""
+        }
+    }
+}
+
+priv fn map_json(mp: Option<light_cljs.source_map.SourceMapping>, src: str) -> str {
+    match mp {
+        .Some(m) => {
+            let sf: Vec<light_cljs.source_map.SourceFile> = [light_cljs.source_map.SourceFile { url: "in.cljs", text: src.clone() }]
+            m.to_json(.Some("out.js"), sf.view_of(), false)
+        }
+        .None => ""
+    }
+}
+
+priv fn none_app(prog: light_cljs.ir.Program) -> light_cljs.emitter.Application {
+    let retained: Vec<bool> = Vec.with_capacity(prog.globals.len())
+    for _ in 0..prog.globals.len() { retained.push(true) }
+    let app = light_cljs.emitter.Application.empty(prog)
+    app.globals = move retained
+    app.basis = true
+    app.keeps_full_filter = true
+    app.keeps_full_remove = true
+    app
+}
+
+priv fn clone_unit_sites(src: [light_cljs.rta.UnitSite]) -> Vec<light_cljs.rta.UnitSite> {
+    let out: Vec<light_cljs.rta.UnitSite> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn build_adv_app(
+    mut prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+) -> light_cljs.emitter.Application {
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(prog, top.view_of())
+    let ag = light_cljs.assoc_in_fusion.share_assoc_in_ancestors(mut prog, facts)
+    if ag > 0 {
+        facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
+    }
+    let repeats: Map<light_cljs.ir.ExprId, light_cljs.mixed_edit_fusion.RepeatedUpdate> = Map.new()
+    let mr = light_cljs.mixed_edit_fusion.fuse_mixed_map_edits(mut prog, facts, ops, mut repeats)
+    if mr > 0 {
+        facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
+    }
+    let closed = light_cljs.call_shapes_scan.closed_functions(prog, ops, [])
+    let inf = light_cljs.inference.Inference.new(prog, ops, move facts, closed)
+    let candidates = build_candidates(prog, top.view_of())
+    let ta = light_cljs.rta.analyze(prog, inf, candidates.view_of(), [])
+    let retained: Vec<bool> = Vec.with_capacity(prog.globals.len())
+    for _ in 0..prog.globals.len() { retained.push(true) }
+    let _ = ta.apply(mut prog, mut retained, candidates.view_of())
+    let lookups = light_cljs.folding.entry_lookups(prog, inf.facts())
+    let kw = light_cljs.edit_analysis.keyword_assocs(prog, inf)
+    let ce = light_cljs.cond_edit_fusion.analyze(prog, inf.facts())
+    let shapes = light_cljs.call_shapes.analyze_with_inference(prog, ops, inf, [])
+    let methods: Map<light_cljs.ir.ExprId, str> = Map.new()
+    let dcs = ta.direct_calls_sorted()
+    for i in 0..dcs.len() {
+        methods.insert(dcs[i].call, dcs[i].slot.clone())
+    }
+    let app = light_cljs.emitter.Application {
+        globals: move retained
+        calls: Map.new()
+        has_direct: true
+        direct: []
+        has_inference: true
+        inference: move inf
+        has_methods: true
+        methods: move methods
+        has_entries: true
+        entries: move lookups
+        has_repeated_updates: true
+        repeated_updates: move repeats
+        has_keyword_assocs: true
+        keyword_assocs: move kw
+        has_cond_edits: true
+        cond_edits: move ce
+        basis: ta.names_basis()
+        type_static: ta.names_type_static()
+        member_units: clone_unit_sites(ta.named_member_units())
+        record_methods: clone_unit_sites(ta.named_record_methods())
+        protocol_declarations: clone_unit_sites(ta.named_protocol_declarations())
+        loadable_members: clone_unit_sites(ta.named_loadable_members())
+        multi_tables: ta.needs_multi_tables()
+        lean_multi: ta.lean_multimethods()
+        has_vary_meta_mutable_locals: false
+        vary_meta_mutable_locals: []
+        keeps_full_filter: ta.keeps_full_filter()
+        keeps_full_remove: ta.keeps_full_remove()
+        has_pooled_var_symbols: false
+        pooled_var_symbols: Set.new()
+        has_const_vars: false
+        const_vars: Set.new()
+        has_shapes: true
+        shapes: move shapes
+        terse: false
+    }
+    app
+}
+
+priv fn push_mode_line_exact(
+    mut out: std.bytes.Bytes
+    mode: str
+    js: str
+    has_rt: bool
+    rt: light_cljs.runtime_slice.EmittedRuntime
+    mp: Option<light_cljs.source_map.SourceMapping>
+    src: str
+) {
+    out.push_str("  $mode|${js.len()}|${sha_hex(js)}")
+    if has_rt {
+        out.push_byte('|')
+        push_rt_summary(mut out, rt)
+    }
+    if mp.is_some() {
+        let mj = map_json(mp, src)
+        out.push_str("|sm=${mj.len()}:${sha_hex(mj)}")
+    }
+    out.push_byte('\n')
+}
+
+priv fn analyze_scoped(
+    src: str
+    tree: light_cljs.parser.SyntaxTree
+) -> light_cljs.ir.Program fails { light_cljs.ir.AnalysisError } {
+    light_cljs.analyzer.analyze_with_warnings(
+        src
+        tree
+        light_cljs.analyzer.default_options()
+        .Some(7)
+        true
+    )?.program
+}
+
+priv fn dump_one(
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    ops: [light_cljs.core_operations.Operation]
+    src: str
+    mode: str
+) -> str {
+    let tree = light_cljs.parser.parse(src) catch { light_cljs.parser.ParseError { .. } => { assert false; return "" } }
+    let prog = analyze_scoped(src, tree) catch { light_cljs.ir.AnalysisError { .. } => { assert false; return "" } }
+    let napp = none_app(prog)
+    let opts_u = light_cljs.emitter.EmitOptions { module: false, mapped: false, count_lkeys: false, force: false }
+    let opts_m = light_cljs.emitter.EmitOptions { module: true, mapped: true, count_lkeys: false, force: false }
+    let opts_pu = light_cljs.emitter.EmitOptions { module: false, mapped: false, count_lkeys: true, force: true }
+    let opts_pm = light_cljs.emitter.EmitOptions { module: true, mapped: true, count_lkeys: false, force: true }
+    if mode == "none_u" {
+        return light_cljs.emitter.emit_application(prog, manifest, tr, napp, opts_u).0
+    }
+    if mode == "none_m" {
+        let (js, _, mp) = light_cljs.emitter.emit_application(prog, manifest, tr, napp, opts_m)
+        return "$js\n===SOURCEMAP===\n${map_json(mp, src)}"
+    }
+    if mode == "unit" {
+        return light_cljs.emitter.emit_unit_mode(prog, manifest, tr, false)
+    }
+    if mode == "unit_d" {
+        return light_cljs.emitter.emit_unit_mode(prog, manifest, tr, true)
+    }
+    if mode == "nsreg" {
+        let empty_reg: [str; 0] = []
+        return light_cljs.emitter.emit_namespace_registration(prog, manifest, false, empty_reg)
+    }
+    let app = build_adv_app(mut prog, ops)
+    if mode == "adv_r_u" {
+        return light_cljs.emitter.emit_application(prog, manifest, tr, app, opts_u).0
+    }
+    if mode == "adv_r_m" {
+        let (js, _, mp) = light_cljs.emitter.emit_application(prog, manifest, tr, app, opts_m)
+        return "$js\n===SOURCEMAP===\n${map_json(mp, src)}"
+    }
+    app.terse = true
+    if mode == "adv_t_u" {
+        return light_cljs.emitter.emit_application(prog, manifest, tr, app, opts_u).0
+    }
+    if mode == "adv_t_m" {
+        let (js, _, mp) = light_cljs.emitter.emit_application(prog, manifest, tr, app, opts_m)
+        return "$js\n===SOURCEMAP===\n${map_json(mp, src)}"
+    }
+    if mode == "adv_p_u" {
+        return join_code(light_cljs.emitter.emit_application_parallel(prog, manifest, tr, app, opts_pu).0)
+    }
+    if mode == "adv_p_m" {
+        let (c, _, mp) = light_cljs.emitter.emit_application_parallel(prog, manifest, tr, app, opts_pm)
+        return "${join_code(c)}\n===SOURCEMAP===\n${map_json(mp, src)}"
+    }
+    ""
+}
+
+priv fn process_source_exact(
+    mut out: std.bytes.Bytes
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    ops: [light_cljs.core_operations.Operation]
+    src: str
+) {
+    let tres = try light_cljs.parser.parse(src)
+    let tree = match tres {
+        .Ok(t) => t
+        .Err(e) => {
+            out.push_str("PARSE_ERR ${std.text.show(e.kind)}\n")
+            return
+        }
+    }
+    let ares = try analyze_scoped(src, tree)
+    let prog = match ares {
+        .Ok(p) => p
+        .Err(e) => {
+            out.push_str("ERR ${e.message()}\n")
+            return
+        }
+    }
+    let napp = none_app(prog)
+    let opts_u = light_cljs.emitter.EmitOptions { module: false, mapped: false, count_lkeys: false, force: false }
+    let opts_m = light_cljs.emitter.EmitOptions { module: true, mapped: true, count_lkeys: false, force: false }
+    let opts_pu = light_cljs.emitter.EmitOptions { module: false, mapped: false, count_lkeys: true, force: true }
+    let opts_pm = light_cljs.emitter.EmitOptions { module: true, mapped: true, count_lkeys: false, force: true }
+
+    let (js_nu, rt_nu, mp_nu) = light_cljs.emitter.emit_application(prog, manifest, tr, napp, opts_u)
+    push_mode_line_exact(mut out, "none_u", js_nu, true, rt_nu, mp_nu, src)
+
+    let (js_nm, rt_nm, mp_nm) = light_cljs.emitter.emit_application(prog, manifest, tr, napp, opts_m)
+    push_mode_line_exact(mut out, "none_m", js_nm, true, rt_nm, mp_nm, src)
+
+    let u0 = light_cljs.emitter.emit_unit_mode(prog, manifest, tr, false)
+    push_mode_line_exact(mut out, "unit", u0, false, rt_nu, .None, src)
+
+    let ud = light_cljs.emitter.emit_unit_mode(prog, manifest, tr, true)
+    push_mode_line_exact(mut out, "unit_d", ud, false, rt_nu, .None, src)
+
+    let empty_reg: [str; 0] = []
+    let nr = light_cljs.emitter.emit_namespace_registration(prog, manifest, false, empty_reg)
+    push_mode_line_exact(mut out, "nsreg", nr, false, rt_nu, .None, src)
+
+    let app = build_adv_app(mut prog, ops)
+    let (js_ru, rt_ru, mp_ru) = light_cljs.emitter.emit_application(prog, manifest, tr, app, opts_u)
+    push_mode_line_exact(mut out, "adv_r_u", js_ru, true, rt_ru, mp_ru, src)
+
+    let (js_rm, rt_rm, mp_rm) = light_cljs.emitter.emit_application(prog, manifest, tr, app, opts_m)
+    push_mode_line_exact(mut out, "adv_r_m", js_rm, true, rt_rm, mp_rm, src)
+
+    app.terse = true
+    let (js_tu, rt_tu, mp_tu) = light_cljs.emitter.emit_application(prog, manifest, tr, app, opts_u)
+    push_mode_line_exact(mut out, "adv_t_u", js_tu, true, rt_tu, mp_tu, src)
+
+    let (js_tm, rt_tm, mp_tm) = light_cljs.emitter.emit_application(prog, manifest, tr, app, opts_m)
+    push_mode_line_exact(mut out, "adv_t_m", js_tm, true, rt_tm, mp_tm, src)
+
+    let (c_pu, rt_pu, mp_pu) = light_cljs.emitter.emit_application_parallel(prog, manifest, tr, app, opts_pu)
+    let js_pu = join_code(c_pu)
+    push_mode_line_exact(mut out, "adv_p_u", js_pu, true, rt_pu, mp_pu, src)
+
+    let (c_pm, rt_pm, mp_pm) = light_cljs.emitter.emit_application_parallel(prog, manifest, tr, app, opts_pm)
+    let js_pm = join_code(c_pm)
+    push_mode_line_exact(mut out, "adv_p_m", js_pm, true, rt_pm, mp_pm, src)
+}
+
+@overflow(wrap)
+priv fn bench_once(
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    ops: [light_cljs.core_operations.Operation]
+    sources: [str]
+) -> u64 {
+    let sum: u64 = 0
+    let opts_m = light_cljs.emitter.EmitOptions { module: true, mapped: true, count_lkeys: false, force: false }
+    for i in 0..sources.len() {
+        let src = sources[i]
+        let tres = try light_cljs.parser.parse(src)
+        let .Ok(tree) = tres else { continue }
+        let ares = try analyze_scoped(src, tree)
+        let .Ok(prog) = ares else { continue }
+        let app = build_adv_app(mut prog, ops)
+        app.terse = true
+        let (js, rt, mp) = light_cljs.emitter.emit_application(prog, manifest, tr, app, opts_m)
+        let mj = map_json(mp, src)
+        sum = sum + js.len() + mj.len() + rt.bytes + rt.constants.entries
+    }
+    sum.black_box()
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+pub fn run_stage5b_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    let tr = light_cljs.terse.TerseRuntime.embedded()
+    let ops: Vec<light_cljs.core_operations.Operation> = light_cljs.core_operations.load_operations() catch {
+        light_cljs.core_operations.TableError { .. } => { assert false; [] }
+    }
+    let cmd = args[0]
+    let out = std.bytes.Bytes.new()
+    if cmd == "stage5b-dump-hex" {
+        let stdin = read_stdin_text()
+        let lines = stdin.lines()
+        for i in 0..lines.len() {
+            let line = lines[i]
+            if line.is_empty() { continue }
+            let tab = try { line.find("\t")? } catch { std.NotFound { .. } => continue }
+            let lb: [u8] = line
+            let name = std.text.from_utf8_slice(lb[0..tab]) catch { std.Malformed { .. } => continue }
+            let hex = std.text.from_utf8_slice(lb[(tab + 1)..lb.len()]) catch { std.Malformed { .. } => continue }
+            out.push_str("=== CASE $name ===\n")
+            process_source_exact(mut out, manifest, tr, ops.view_of(), decode_hex(hex))
+        }
+        return write_stdout(out)
+    }
+    if cmd == "stage5b-dump-files" {
+        let stdin = read_stdin_text()
+        let lines = stdin.lines()
+        for i in 0..lines.len() {
+            let path = lines[i].trim()
+            if path.is_empty() { continue }
+            out.push_str("=== FILE $path ===\n")
+            let src_res: Option<str> = try std.sys.Fs.read_text(path)
+            match src_res {
+                .Some(src) => process_source_exact(mut out, manifest, tr, ops.view_of(), src)
+                .None => out.push_str("READ_ERR\n")
+            }
+        }
+        return write_stdout(out)
+    }
+    if cmd == "stage5b-dump-one" && args.len() >= 3 {
+        let arg = args[1]
+        let ab: [u8] = arg
+        let src = if ab.len() > 0 && ab[0] == '@' {
+            let p = std.text.from_utf8_slice(ab[1..ab.len()]) catch { std.Malformed { .. } => return 1 }
+            std.sys.Fs.read_text(p) catch {
+                std.sys.IoError { .. } => return 1
+                std.Malformed { .. } => return 1
+            }
+        } else {
+            decode_hex(arg)
+        }
+        out.push_str(dump_one(manifest, tr, ops.view_of(), src, args[2]))
+        return write_stdout(out)
+    }
+    if cmd == "stage5b-bench" {
+        let stdin = read_stdin_text()
+        let lines = stdin.lines()
+        let sources: Vec<str> = []
+        for i in 0..lines.len() {
+            let path = lines[i].trim()
+            if path.is_empty() { continue }
+            let src = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            let tres = try light_cljs.parser.parse(src)
+            let .Ok(tree) = tres else { continue }
+            let ares = try analyze_scoped(src, tree)
+            if ares.is_ok() {
+                sources.push(move src)
+            }
+        }
+        let _ = bench_once(manifest, tr, ops.view_of(), sources.view_of())
+        let iters: u64 = 5
+        let times: Vec<u64> = []
+        let checksum: u64 = 0
+        for _ in 0..iters {
+            let t0 = std.perf.now_ns()
+            checksum = bench_once(manifest, tr, ops.view_of(), sources.view_of())
+            let t1 = std.perf.now_ns()
+            times.push(t1 - t0)
+        }
+        times.sort()
+        let med_int = times[iters / 2] / 1000000
+        let med_frac = (times[iters / 2] % 1000000) / 1000
+        let pad = if med_frac < 10 { "00$med_frac" } else if med_frac < 100 { "0$med_frac" } else { "$med_frac" }
+        out.push_str("blood stage5b median_ms=$med_int.$pad checksum=$checksum files=${sources.len()}\n")
+        return write_stdout(out)
+    }
+    std.sys.Stdio.eprintln("unknown stage5b subcommand: $cmd")
+    2
+}
+
+pub fn exercise_stage5b_helpers() -> u64 {
+    let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    let tr = light_cljs.terse.TerseRuntime.embedded()
+    let src = "(ns demo) (defn f [x] (+ x 1)) (f 2)"
+    let tree = light_cljs.parser.parse(src) catch { light_cljs.parser.ParseError { .. } => return 0 }
+    let prog = light_cljs.analyzer.analyze(src, tree) catch { light_cljs.ir.AnalysisError { .. } => return 0 }
+    let iu = light_cljs.emitter.emit_interactive_unit(prog, manifest, tr)
+    iu.len()
+}
